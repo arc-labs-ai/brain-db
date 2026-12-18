@@ -55,6 +55,7 @@ fn test_scope() -> RowScope {
 fn make_test_entity(metadata: &MetadataDb, name: &str) -> EntityId {
     let id = EntityId::new();
     let wtxn = metadata.write_txn().unwrap();
+    brain_metadata::test_support::fixture_entity_types(&wtxn, test_scope().namespace_id);
     entity_put(
         &wtxn,
         metadata

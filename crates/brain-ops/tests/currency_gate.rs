@@ -151,8 +151,19 @@ impl Fixture {
     }
 }
 
+/// The predicates the fixture's claims name, declared by the space.
+const TEST_PREDICATES: &str = "namespace test
+define predicate born_in { kind: Any object: Any }
+define predicate height { kind: Any object: Any }
+define predicate home_city { kind: Any object: Any }
+define predicate leases { kind: Any object: Any }
+define predicate lives_in { kind: Any object: Any }
+define predicate nickname { kind: Any object: Any }
+define predicate will_live_in { kind: Any object: Any }
+define predicate works_at { kind: Any object: Any }";
+
 fn fixture() -> Fixture {
-    let published = PublishedSpace::new(Arc::new(NopDispatcher), &["claims"]);
+    let published = PublishedSpace::for_reasoning(Arc::new(NopDispatcher), &["claims"]);
     let space: SpaceId = published.space("claims");
     let evidence = published.seed_memory(
         space,
@@ -173,6 +184,16 @@ fn fixture() -> Fixture {
     let identity = placement.intent().identity();
     let paths = SpaceGenerationPaths::new(catalog.shard_root(), &namespace, identity).unwrap();
     let records = Database::open(paths.records()).unwrap();
+    brain_metadata::test_support::declare_fixture_entity_types(
+        &records,
+        published.namespace().raw(),
+    );
+    published_space::declare_space_schema(
+        &records,
+        identity,
+        published.namespace(),
+        TEST_PREDICATES,
+    );
     Fixture {
         records,
         identity,
@@ -181,7 +202,10 @@ fn fixture() -> Fixture {
     }
 }
 
+/// Stage, check and commit one edit the way dispatch does, under a fresh
+/// operation identity admission binds to each request.
 fn edit(fix: &Fixture, body: RequestBody, caller: RequestCaller) -> Result<ResponseBody, OpError> {
+    let caller = caller.with_operation_key(*uuid::Uuid::now_v7().as_bytes());
     let request = NativeSpaceEdit::prepare(&caller, body)?;
     let edit = request.stage(
         &fix.records.begin_read().unwrap(),

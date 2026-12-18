@@ -708,6 +708,9 @@ fn open_grouped_records(
 
     let pin = PublishedSpaceRecords::pin(&generation, active, snapshot).unwrap();
     let (db, pin) = pin.open_for_replay(RECORDS_CACHE).unwrap();
+    let txn = db.write_txn().unwrap();
+    brain_metadata::test_support::fixture_entity_type(&txn, scope().namespace_id, "Person");
+    txn.commit().unwrap();
     (db.with_entity_keys(keys), pin, active)
 }
 

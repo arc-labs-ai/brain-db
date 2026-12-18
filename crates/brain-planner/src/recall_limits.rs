@@ -103,12 +103,14 @@ impl StatementKindBudgets {
                 STATEMENT_DECODED_CITATIONS as u64,
             )
         };
-        let facts = StatementWork::new(candidates / 2, lookups / 2, citations / 2);
+        // Facts take half and the rounding remainder, so an allowance too
+        // small to split still searches facts.
         let documents = StatementWork::new(candidates / 4, lookups / 4, citations / 4);
-        let questions = StatementWork::new(
-            candidates - facts.candidates - documents.candidates,
-            lookups - facts.evidence_lookups - documents.evidence_lookups,
-            citations - facts.decoded_citations - documents.decoded_citations,
+        let questions = documents;
+        let facts = StatementWork::new(
+            candidates - documents.candidates - questions.candidates,
+            lookups - documents.evidence_lookups - questions.evidence_lookups,
+            citations - documents.decoded_citations - questions.decoded_citations,
         );
         Self {
             total: StatementWork::new(candidates, lookups, citations),

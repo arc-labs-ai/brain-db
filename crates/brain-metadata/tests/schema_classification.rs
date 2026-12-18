@@ -23,7 +23,10 @@ use redb::{ReadableDatabase, ReadableTable};
 const T0: u64 = 1_700_000_000_000_000_000;
 
 fn open_metadata(dir: &tempfile::TempDir) -> MetadataDb {
-    MetadataDb::open(dir.path().join("metadata.redb")).expect("open metadata")
+    brain_metadata::test_support::open_fixture_store(
+        dir.path().join("metadata.redb"),
+        brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+    )
 }
 
 fn validated_schema(src: &str) -> ValidatedSchema {

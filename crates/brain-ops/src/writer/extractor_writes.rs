@@ -296,7 +296,10 @@ mod tests {
     #[test]
     fn statement_create_internal_writes_and_reads_back() {
         let dir = TempDir::new().unwrap();
-        let mut db = MetadataDb::open(dir.path().join("metadata.redb")).unwrap();
+        let mut db = brain_metadata::test_support::open_fixture_store(
+            dir.path().join("metadata.redb"),
+            brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+        );
         let subject = put_person(&mut db, "Priya");
 
         let (predicate_id, statement_id) = {
@@ -346,7 +349,10 @@ mod tests {
     #[test]
     fn relation_create_internal_writes_and_reads_back() {
         let dir = TempDir::new().unwrap();
-        let mut db = MetadataDb::open(dir.path().join("metadata.redb")).unwrap();
+        let mut db = brain_metadata::test_support::open_fixture_store(
+            dir.path().join("metadata.redb"),
+            brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+        );
         let from = put_person(&mut db, "Priya");
         let to = {
             // Distinct entity_type so we exercise interning.

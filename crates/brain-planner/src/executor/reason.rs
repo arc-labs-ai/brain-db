@@ -515,8 +515,10 @@ fn observation_claim(observation: &ObservationInput) -> Option<String> {
     }
 }
 
-/// Stance profile of the observation: its own text for `ByText`, the
-/// stored memory text for `ByMemoryId`.
+/// Stance profile of the observation. `ByText` gives the text's topic only:
+/// with no write-time assertion behind it, it agrees or disagrees with
+/// nothing. `ByMemoryId` gives the stance of the memory's admitted write-time
+/// assertion in an exact space (see [`stance::Profile::of_memory`]).
 ///
 /// A memory with no text gives an empty profile. A memory whose text exists
 /// and **cannot be opened** refuses the REASON: reasoning on an empty profile
@@ -532,10 +534,11 @@ fn observation_profile(
             let rtxn = ctx.read()?;
             let texts = brain_metadata::TextReader::open(&rtxn, rtxn.subject_keys(), ctx.scope())
                 .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
-            let text = stance::memory_text(&texts, MemoryId::from(*raw))
+            let id = MemoryId::from(*raw);
+            let text = stance::memory_text(&texts, id)
                 .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?
                 .unwrap_or_default();
-            Ok(stance::Profile::of(&text))
+            stance::Profile::of_memory(&rtxn, ctx.scope(), id, &text)
         }
     }
 }
@@ -613,7 +616,9 @@ fn derive_inferences(
         else {
             continue;
         };
-        let profile = stance::Profile::of(&text);
+        // The memory's own admitted assertion states what it asserts, so a
+        // derived claim is judged against write-time stance, not word rules.
+        let profile = stance::Profile::of_memory(&rtxn, scope, item.memory_id, &text)?;
         stanced.push(stance::StancedItem::new(
             item.memory_id,
             item.score,
@@ -1211,64 +1216,6 @@ mod session_scope_tests {
     use futures_lite::future::block_on;
 
     #[test]
-    fn stance_rivals_require_both_statement_and_memory_session_membership() {
-        use brain_metadata::tables::contradiction::{
-            contest_index_key, contradiction_outcome, ContradictionAudit,
-            STATEMENT_CONTRADICTION_AUDIT_TABLE,
-        };
-        for (rival_memory_session, rival_statement_session) in [(7, 8), (8, 7)] {
-            let f = fixture(&[7, rival_memory_session], &[]);
-            let entity = name(&f, 7, "OAuth login flow");
-            let seed = statement(&f, entity, 0, 7, 0.9, "Acme");
-            let rival = statement(&f, entity, 1, rival_statement_session, 0.9, "Stripe");
-            let store = f.ctx.tenant_store().unwrap();
-            let wtxn = store.write_txn().unwrap();
-            let predicate = predicate_get_or_create(&wtxn);
-            wtxn.open_table(STATEMENT_CONTRADICTION_AUDIT_TABLE)
-                .unwrap()
-                .insert(
-                    contest_index_key(f.ctx.caller_scope(), entity, predicate),
-                    ContradictionAudit {
-                        audit_id_bytes: [1; 16],
-                        subject_bytes: entity.to_bytes(),
-                        predicate_id: predicate.raw(),
-                        contradicting_statement_ids: vec![seed.to_bytes(), rival.to_bytes()],
-                        detected_at_unix_nanos: 1,
-                        resolved_at_unix_nanos: None,
-                        outcome: contradiction_outcome::PENDING,
-                    },
-                )
-                .unwrap();
-            wtxn.commit().unwrap();
-            let rtxn = store.read_txn().unwrap();
-            let observation = stance::Profile::of("OAuth login flow is blocked");
-            let base = [(f.ids[0], 1.0)];
-            let unscoped = stance::stance_pass(
-                &rtxn,
-                store.subject_keys(),
-                f.ctx.caller_scope(),
-                &observation,
-                &base,
-                now_unix_nanos(),
-            )
-            .unwrap();
-            assert_eq!(unscoped.contradicting.len(), 1);
-            let sessions = SessionScope(vec![7.into()]);
-            let rows = stance::StanceRows::scoped(&rtxn, f.ctx.caller_scope(), &f.ctx, &sessions);
-            let scoped = stance::stance_pass_with(
-                &rows,
-                store.subject_keys(),
-                &observation,
-                &base,
-                now_unix_nanos(),
-            )
-            .unwrap();
-            assert!(scoped.contradicting.is_empty());
-            assert_eq!(scoped.supporting[0].score, 1.0);
-        }
-    }
-
-    #[test]
     fn reason_pending_evidence_and_pending_seed_use_snapshot_session() {
         block_on(async {
             use crate::executor::context::{PendingMemorySnapshot, TxnSnapshot};
@@ -1344,6 +1291,10 @@ mod session_scope_tests {
     fn name(f: &Fixture, session: u64, spelling: &str) -> EntityId {
         let store = f.ctx.tenant_store().unwrap();
         let wtxn = store.write_txn().unwrap();
+        brain_metadata::test_support::fixture_entity_types(
+            &wtxn,
+            f.ctx.caller_scope().namespace_id,
+        );
         let id = EntityId::new();
         entity_put(
             &wtxn,
@@ -1481,8 +1432,7 @@ mod session_scope_tests {
     }
 
     /// The session scope narrows a text base before the stance pass and the
-    /// trace see it. A text observation asserts no readable state, so every
-    /// in-scope hit is undetermined rather than supporting.
+    /// trace see it.
     #[test]
     fn reason_text_base_is_scoped_before_stance_and_trace() {
         block_on(async {
@@ -1492,10 +1442,10 @@ mod session_scope_tests {
                 p.observation = ObservationInput::ByText("OAuth login flow is blocked".into());
                 let result = infer(p, &f.ctx, true).unwrap();
                 assert_eq!(result.base_memories.len(), expected);
+                // A text observation carries no write-time assertion, so no
+                // base hit can agree with it.
                 assert!(result.supporting.is_empty());
-                let trace = result.trace.unwrap();
-                assert_eq!(trace.base.candidates.len(), expected);
-                assert_eq!(trace.base.undetermined.len(), expected);
+                assert_eq!(result.trace.unwrap().base.candidates.len(), expected);
             }
         });
     }

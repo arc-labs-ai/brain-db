@@ -847,7 +847,10 @@ mod project_view_tests {
     /// `MetadataDb::open` seeds the system schema, so every catalog table
     /// the projection reads already exists.
     fn fresh_db(dir: &tempfile::TempDir) -> MetadataDb {
-        MetadataDb::open(dir.path().join("meta.redb")).expect("open metadata")
+        brain_metadata::test_support::open_fixture_store(
+            dir.path().join("meta.redb"),
+            brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+        )
     }
 
     fn intern(db: &MetadataDb, name: &str) -> PredicateId {
@@ -1356,7 +1359,10 @@ mod supersession_walk_tests {
     #[test]
     fn a_cyclic_chain_stops_instead_of_spinning() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let db = MetadataDb::open(dir.path().join("meta.redb")).expect("open metadata");
+        let db = brain_metadata::test_support::open_fixture_store(
+            dir.path().join("meta.redb"),
+            brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+        );
         let first = statement();
         let second = statement();
         insert_rows(
@@ -1387,7 +1393,10 @@ mod supersession_walk_tests {
     #[test]
     fn a_long_but_legal_chain_still_resolves() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let db = MetadataDb::open(dir.path().join("meta.redb")).expect("open metadata");
+        let db = brain_metadata::test_support::open_fixture_store(
+            dir.path().join("meta.redb"),
+            brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+        );
         let rows: Vec<Statement> = (0..=STATEMENT_SUPERSESSION_MAX_HOPS)
             .map(|_| statement())
             .collect();
@@ -1433,7 +1442,7 @@ mod auto_supersede_question_bridge_tests {
     };
     use brain_index::{IndexParams, SharedHnsw};
     use brain_metadata::schema::predicate::predicate_intern;
-    use brain_metadata::{DeclScope, MetadataDb, RowScope};
+    use brain_metadata::{DeclScope, RowScope};
     use brain_planner::SharedMetadataDb;
     use parking_lot::RwLock;
     use std::sync::Arc;
@@ -1458,7 +1467,10 @@ mod auto_supersede_question_bridge_tests {
     /// rows back, and run real searches.
     fn fixture() -> Fixture {
         let dir = TempDir::new().unwrap();
-        let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
+        let db = brain_metadata::test_support::open_fixture_store(
+            dir.path().join("meta.redb"),
+            brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+        );
         let metadata: SharedMetadataDb = Arc::new(db);
         let (_shared, hnsw_writer) = SharedHnsw::new(IndexParams::default()).unwrap();
         let mut writer = RealWriterHandle::for_tests(Arc::clone(&metadata), hnsw_writer);
@@ -1491,6 +1503,7 @@ mod auto_supersede_question_bridge_tests {
         let normalized = brain_metadata::entity::ops::normalize_name(name);
         let e = Entity::new_active(id, EntityType::PERSON_ID, name.to_string(), normalized, NOW);
         let wtxn = self_write_txn(fx);
+        brain_metadata::test_support::fixture_entity_types(&wtxn, scope_for(fx.space).namespace_id);
         brain_metadata::entity::ops::entity_put_named(
             &wtxn,
             &brain_metadata::tables::entity_mention::fixture_entity_keys(),

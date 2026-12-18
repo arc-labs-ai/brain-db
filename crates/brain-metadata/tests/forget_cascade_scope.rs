@@ -59,7 +59,10 @@ mod tests {
     impl Fixture {
         fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
-            let db = MetadataDb::open(dir.path().join("metadata.redb")).unwrap();
+            let db = brain_metadata::test_support::open_fixture_store(
+                dir.path().join("metadata.redb"),
+                brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+            );
             let space_a = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xA1; 16]);
             let space_b = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xB2; 16]);
             let memory_a = MemoryId::from_raw(1);

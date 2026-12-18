@@ -77,20 +77,19 @@ fn space_id() -> brain_core::SpaceId {
 /// A fresh store. Every test builds two of these and compares them.
 fn open_db() -> (tempfile::TempDir, MetadataDb) {
     let dir = tempfile::tempdir().unwrap();
-    let md = MetadataDb::open(dir.path().join("metadata.redb"))
-        .expect("open metadata")
-        .with_entity_keys(std::sync::Arc::new(
-            brain_metadata::tables::entity_mention::fixture_entity_keys(),
-        ));
+    let md = brain_metadata::test_support::open_fixture_store(
+        dir.path().join("metadata.redb"),
+        brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+    )
+    .with_entity_keys(std::sync::Arc::new(
+        brain_metadata::tables::entity_mention::fixture_entity_keys(),
+    ));
     // Every claim in this suite cites one resident evidence memory; the fixture
     // seeds it with the store so a claim builder needs no write access.
     let wtxn = md.db().begin_write().unwrap();
-    resident_memory::write_memory(
-        &wtxn,
-        scope(),
-        MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
-    )
-    .unwrap();
+    let evidence = MemoryId::pack(NamespaceId::SYSTEM.raw(), SessionId::DEFAULT.into(), 0);
+    resident_memory::write_memory(&wtxn, scope(), evidence).unwrap();
+    resident_memory::write_memory_text(&wtxn, evidence, "ada works at acme");
     wtxn.commit().unwrap();
     (dir, md)
 }
@@ -128,7 +127,7 @@ fn claim(
     tier: TrustTier,
     valid_from: Option<u64>,
 ) -> Statement {
-    let memory = MemoryId::pack(1, SessionId::DEFAULT.into(), 0);
+    let memory = MemoryId::pack(NamespaceId::SYSTEM.raw(), SessionId::DEFAULT.into(), 0);
     let evidence = EvidenceEntry {
         memory_id: memory,
         source_group: brain_core::SourceGroup::from_group_id(1),

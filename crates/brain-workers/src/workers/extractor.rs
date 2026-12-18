@@ -9556,6 +9556,7 @@ mod tests {
         memory_id: brain_core::MemoryId,
         scope: brain_metadata::RowScope,
         created_at_nanos: u64,
+        text: &str,
     ) {
         use brain_core::{MemoryKind, SessionId};
         use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
@@ -9600,7 +9601,7 @@ mod tests {
                 region: None,
                 segments: Vec::new(),
             },
-            "",
+            text,
         )
         .unwrap();
         let sealed = brain_metadata::recovery::memory::seal_encode_source_context(
@@ -9616,12 +9617,20 @@ mod tests {
             Some(&source),
         )
         .unwrap();
-        let row = row.with_sealed_source_context(sealed);
+        let mut row = row.with_sealed_source_context(sealed);
+        row.text_size = u32::try_from(text.len()).expect("fixture text fits a memory");
         let wtxn = metadata.write_txn().unwrap();
         {
             let mut t = wtxn.open_table(MEMORIES_TABLE).unwrap();
             t.insert(&memory_id.to_be_bytes(), &row).unwrap();
         }
+        brain_metadata::tables::memory_payload::put_text_self_scoped(
+            &wtxn,
+            metadata.subject_keys(),
+            memory_id,
+            text.as_bytes(),
+        )
+        .unwrap();
         wtxn.commit().unwrap();
     }
 
@@ -9676,11 +9685,6 @@ mod tests {
             .find(|row| row.kind == brain_core::ExtractorKind::Classifier.as_u8())
             .expect("system classifier is registered")
             .extractor_id
-    }
-
-    fn seed_cited_memory(store: &MetadataStore, id: MemoryId, text: &str) {
-        __seed_memory_row(store, id, __ts());
-        set_cited_text(store, id, text);
     }
 
     fn set_cited_text(store: &MetadataStore, id: MemoryId, text: &str) {
@@ -10766,7 +10770,7 @@ mod tests {
         use std::sync::atomic::AtomicBool;
         use std::sync::Arc;
 
-        use brain_core::{EntityType, MemoryId, TrustTier};
+        use brain_core::{MemoryId, TrustTier};
         use brain_metadata::entity::ops::entity_lookup_by_name_tag;
         use brain_metadata::statement::{statement_list, StatementListFilter};
 
@@ -10810,7 +10814,7 @@ mod tests {
                 &rtxn,
                 &brain_metadata::tables::entity_mention::fixture_entity_keys(),
                 scope,
-                EntityType::PERSON_ID,
+                __person_in(&rtxn, scope),
                 name,
             )
             .unwrap()
@@ -10856,7 +10860,7 @@ mod tests {
         use std::sync::atomic::AtomicBool;
         use std::sync::Arc;
 
-        use brain_core::{EntityType, MemoryId, TrustTier};
+        use brain_core::{MemoryId, TrustTier};
         use brain_metadata::entity::ops::{entity_lookup_by_name_tag, entity_mentions};
         use brain_metadata::tables::entity_mention::SubjectId;
 
@@ -10909,7 +10913,7 @@ mod tests {
         };
         let rtxn = metadata.read_txn().unwrap();
         let subjects_of = |name: &str| -> Vec<SubjectId> {
-            let e = entity_lookup_by_name_tag(&rtxn, &keys, scope, EntityType::PERSON_ID, name)
+            let e = entity_lookup_by_name_tag(&rtxn, &keys, scope, __person_in(&rtxn, scope), name)
                 .unwrap()
                 .unwrap_or_else(|| panic!("{name} created by the apply pass"));
             entity_mentions(&rtxn, e)
@@ -11438,7 +11442,7 @@ mod tests {
         use std::sync::atomic::AtomicBool;
         use std::sync::Arc;
 
-        use brain_core::{EntityType, MemoryId, StatementKind};
+        use brain_core::{MemoryId, StatementKind};
         use brain_embed::{Dispatcher, VECTOR_DIM};
 
         use brain_metadata::entity::ops::entity_lookup_by_name_tag;
@@ -11482,6 +11486,7 @@ mod tests {
             ops,
             shutdown: Arc::new(AtomicBool::new(false)),
         };
+        let scope = __fixture_scope(&ctx, &metadata);
         let (_tx, rx) = flume::unbounded();
         let worker = ExtractorWorker::new(rx);
 
@@ -11562,7 +11567,8 @@ mod tests {
         };
 
         let memory_id = MemoryId::pack(0, 1, 1);
-        seed_cited_memory(&metadata, memory_id, source);
+        __seed_memory_row(&metadata, memory_id, scope);
+        set_cited_text(&metadata, memory_id, source);
         let applied =
             futures_lite::future::block_on(apply_outcome(&worker, &ctx, memory_id, &outcome))
                 .expect("apply_outcome must not error on per-item problems");
@@ -11608,8 +11614,8 @@ mod tests {
         let liming = entity_lookup_by_name_tag(
             &rtxn,
             &brain_metadata::tables::entity_mention::fixture_entity_keys(),
-            __ts(),
-            EntityType::PERSON_ID,
+            scope,
+            __person_in(&rtxn, scope),
             "李明",
         )
         .unwrap()
@@ -11618,7 +11624,7 @@ mod tests {
         // Non-ASCII predicate statement persisted.
         let zuo = statement_list(
             &rtxn,
-            __ts(),
+            scope,
             &StatementListFilter {
                 subject: Some(liming),
                 predicate: Some(zuoyongyu),
@@ -11638,7 +11644,7 @@ mod tests {
         // Event-with-no-timestamp persisted AS an Event, event_at = None.
         let trav = statement_list(
             &rtxn,
-            __ts(),
+            scope,
             &StatementListFilter {
                 subject: Some(liming),
                 predicate: Some(traveled_to),
@@ -11662,7 +11668,7 @@ mod tests {
             !brain_metadata::entity_resolve_canonical_all_types(
                 &rtxn,
                 &brain_metadata::tables::entity_mention::fixture_entity_keys(),
-                __ts(),
+                scope,
                 "Sam"
             )
             .unwrap()
@@ -11671,7 +11677,7 @@ mod tests {
         );
         let rels = relation_list_from(
             &rtxn,
-            __ts(),
+            scope,
             liming,
             &RelationListFilter {
                 relation_type: Some(collaborates),
@@ -11690,7 +11696,7 @@ mod tests {
             brain_metadata::entity_resolve_canonical_all_types(
                 &rtxn,
                 &brain_metadata::tables::entity_mention::fixture_entity_keys(),
-                __ts(),
+                scope,
                 "they"
             )
             .unwrap()
@@ -11715,7 +11721,7 @@ mod tests {
         use std::sync::atomic::AtomicBool;
         use std::sync::Arc;
 
-        use brain_core::{EntityType, MemoryId, StatementKind, StatementObject};
+        use brain_core::{MemoryId, StatementKind, StatementObject};
         use brain_embed::{Dispatcher, VECTOR_DIM};
 
         use brain_metadata::entity::ops::entity_lookup_by_name_tag;
@@ -11757,6 +11763,7 @@ mod tests {
             ops,
             shutdown: Arc::new(AtomicBool::new(false)),
         };
+        let scope = __fixture_scope(&ctx, &metadata);
         let (_tx, rx) = flume::unbounded();
         let worker = ExtractorWorker::new(rx);
 
@@ -11850,7 +11857,8 @@ mod tests {
         };
 
         let memory_id = MemoryId::pack(0, 1, 1);
-        seed_cited_memory(&metadata, memory_id, source);
+        __seed_memory_row(&metadata, memory_id, scope);
+        set_cited_text(&metadata, memory_id, source);
         futures_lite::future::block_on(apply_outcome(&worker, &ctx, memory_id, &outcome))
             .expect("apply_outcome");
 
@@ -11895,8 +11903,8 @@ mod tests {
         let alice = entity_lookup_by_name_tag(
             &rtxn,
             &brain_metadata::tables::entity_mention::fixture_entity_keys(),
-            __ts(),
-            EntityType::PERSON_ID,
+            scope,
+            __person_in(&rtxn, scope),
             "Alice",
         )
         .unwrap()
@@ -11904,7 +11912,7 @@ mod tests {
         let one = |pred| {
             let v = statement_list(
                 &rtxn,
-                __ts(),
+                scope,
                 &StatementListFilter {
                     subject: Some(alice),
                     predicate: Some(pred),
@@ -11938,7 +11946,7 @@ mod tests {
             !brain_metadata::entity_resolve_canonical_all_types(
                 &rtxn,
                 &brain_metadata::tables::entity_mention::fixture_entity_keys(),
-                __ts(),
+                scope,
                 "Tokyo"
             )
             .unwrap()
@@ -11957,7 +11965,7 @@ mod tests {
             brain_metadata::entity_resolve_canonical_all_types(
                 &rtxn,
                 &brain_metadata::tables::entity_mention::fixture_entity_keys(),
-                __ts(),
+                scope,
                 "blue"
             )
             .unwrap()
@@ -12000,7 +12008,7 @@ mod tests {
         use std::sync::atomic::AtomicBool;
         use std::sync::Arc;
 
-        use brain_core::{EntityType, StatementKind};
+        use brain_core::StatementKind;
         use brain_embed::{Dispatcher, VECTOR_DIM};
 
         use brain_metadata::entity::ops::entity_lookup_by_name_tag;
@@ -12048,17 +12056,22 @@ mod tests {
             ops,
             shutdown: Arc::new(AtomicBool::new(false)),
         };
+        let scope = __fixture_scope(&ctx, &metadata);
         let (_tx, rx) = flume::unbounded();
         let worker = ExtractorWorker::new(rx);
 
+        let source = "Diego joined the billing team";
         let mention = |text: &str, ty: &str| {
+            let start = source
+                .find(text)
+                .expect("the mention is cut from the source");
             ExtractedItem::EntityMention(EntityMention {
                 entity_type_qname: ty.into(),
                 text: text.into(),
-                start: 0,
-                end: text.chars().count(),
+                start,
+                end: start + text.len(),
                 confidence: 0.95,
-                extractor_id: 2,
+                extractor_id: __CLASSIFIER_EXTRACTOR,
             })
         };
         // What the LLM tier emits for this sentence: an Event triple with NO
@@ -12105,7 +12118,7 @@ mod tests {
         };
 
         let memory_id = MemoryId::pack(0, 1, 1);
-        __seed_memory_row_created_at(&metadata, memory_id, __ts(), INGEST);
+        __seed_memory_row_created_at(&metadata, memory_id, scope, INGEST, source);
         futures_lite::future::block_on(apply_outcome(&worker, &ctx, memory_id, &outcome))
             .expect("apply_outcome");
 
@@ -12126,15 +12139,15 @@ mod tests {
         let diego = entity_lookup_by_name_tag(
             &rtxn,
             &brain_metadata::tables::entity_mention::fixture_entity_keys(),
-            __ts(),
-            EntityType::PERSON_ID,
+            scope,
+            __person_in(&rtxn, scope),
             "Diego",
         )
         .unwrap()
         .expect("Diego minted");
         let stmts = statement_list(
             &rtxn,
-            __ts(),
+            scope,
             &StatementListFilter {
                 subject: Some(diego),
                 predicate: Some(joined_pid),
@@ -12160,7 +12173,7 @@ mod tests {
         use std::sync::atomic::AtomicBool;
         use std::sync::Arc;
 
-        use brain_core::{EntityType, MemoryId, StatementKind};
+        use brain_core::{MemoryId, StatementKind};
         use brain_embed::{Dispatcher, VECTOR_DIM};
 
         use brain_metadata::entity::ops::entity_lookup_by_name_tag;
@@ -12202,6 +12215,7 @@ mod tests {
             ops,
             shutdown: Arc::new(AtomicBool::new(false)),
         };
+        let scope = __fixture_scope(&ctx, &metadata);
         let (_tx, rx) = flume::unbounded();
         let worker = ExtractorWorker::new(rx);
 
@@ -12220,7 +12234,7 @@ mod tests {
                     start: 0,
                     end: 5,
                     confidence: 0.95,
-                    extractor_id: 2,
+                    extractor_id: __CLASSIFIER_EXTRACTOR,
                 }),
                 // The LLM emitted subject + predicate but no "object" key at
                 // all — the exact malformed shape schema validation should
@@ -12252,7 +12266,8 @@ mod tests {
         };
 
         let memory_id = MemoryId::pack(0, 1, 1);
-        __seed_memory_row(&metadata, memory_id, __ts());
+        __seed_memory_row(&metadata, memory_id, scope);
+        __cite_outcome(&metadata, memory_id, &outcome);
         futures_lite::future::block_on(apply_outcome(&worker, &ctx, memory_id, &outcome))
             .expect("apply_outcome");
 
@@ -12273,8 +12288,8 @@ mod tests {
         let priya = entity_lookup_by_name_tag(
             &rtxn,
             &brain_metadata::tables::entity_mention::fixture_entity_keys(),
-            __ts(),
-            EntityType::PERSON_ID,
+            scope,
+            __person_in(&rtxn, scope),
             "Priya",
         )
         .unwrap()
@@ -12284,7 +12299,7 @@ mod tests {
         // particular, never a fabricated `Value(Text(""))`.
         let stmts = statement_list(
             &rtxn,
-            __ts(),
+            scope,
             &StatementListFilter {
                 subject: Some(priya),
                 predicate: Some(manages),
@@ -12412,7 +12427,7 @@ mod tests {
             start: 0,
             end: 5,
             confidence: 0.95,
-            extractor_id: 2,
+            extractor_id: __CLASSIFIER_EXTRACTOR,
         })
     }
 
@@ -12496,12 +12511,12 @@ mod tests {
         outcome: &PipelineOutcome,
         name: &str,
     ) -> brain_core::Statement {
-        use brain_core::EntityType;
-        use brain_metadata::entity::ops::entity_lookup_by_name_tag;
         use brain_metadata::schema::predicate::predicate_intern_or_get;
         use brain_metadata::statement::{statement_list, StatementListFilter};
 
-        __seed_memory_row(metadata, memory_id, __ts());
+        let scope = __fixture_scope(ctx, metadata);
+        __seed_memory_row(metadata, memory_id, scope);
+        __cite_outcome(metadata, memory_id, outcome);
         futures_lite::future::block_on(apply_outcome(worker, ctx, memory_id, outcome))
             .expect("apply_outcome");
 
@@ -12519,18 +12534,10 @@ mod tests {
             p
         };
         let rtxn = metadata.read_txn().unwrap();
-        let alice = entity_lookup_by_name_tag(
-            &rtxn,
-            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
-            __ts(),
-            EntityType::PERSON_ID,
-            "Alice",
-        )
-        .unwrap()
-        .expect("Alice minted");
+        let alice = __alice_in(&rtxn, scope);
         let v = statement_list(
             &rtxn,
-            __ts(),
+            scope,
             &StatementListFilter {
                 subject: Some(alice),
                 predicate: Some(pid),
@@ -12840,12 +12847,12 @@ mod tests {
                 None,
             ),
         ]);
-        __seed_memory_row(&metadata, memory_id, __ts());
+        let scope = __fixture_scope(&ctx, &metadata);
+        __seed_memory_row(&metadata, memory_id, scope);
+        __cite_outcome(&metadata, memory_id, &outcome);
         futures_lite::future::block_on(apply_outcome(&worker, &ctx, memory_id, &outcome))
             .expect("apply_outcome");
 
-        use brain_core::EntityType;
-        use brain_metadata::entity::ops::entity_lookup_by_name_tag;
         use brain_metadata::schema::predicate::predicate_intern_or_get;
         use brain_metadata::statement::{statement_list, StatementListFilter};
         let (ran_pid, color_pid) = {
@@ -12870,19 +12877,11 @@ mod tests {
             (a, b)
         };
         let rtxn = metadata.read_txn().unwrap();
-        let alice = entity_lookup_by_name_tag(
-            &rtxn,
-            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
-            __ts(),
-            EntityType::PERSON_ID,
-            "Alice",
-        )
-        .unwrap()
-        .expect("Alice minted");
+        let alice = __alice_in(&rtxn, scope);
         let one = |pid| {
             statement_list(
                 &rtxn,
-                __ts(),
+                scope,
                 &StatementListFilter {
                     subject: Some(alice),
                     predicate: Some(pid),
@@ -13025,13 +13024,18 @@ mod tests {
         created_at_nanos: u64,
         items: Vec<ExtractedItem>,
     ) -> brain_core::Statement {
-        use brain_core::EntityType;
-        use brain_metadata::entity::ops::entity_lookup_by_name_tag;
         use brain_metadata::schema::predicate::predicate_intern_or_get;
         use brain_metadata::statement::{statement_list, StatementListFilter};
 
-        __seed_memory_row_created_at(metadata, memory_id, __ts(), created_at_nanos);
+        let scope = __fixture_scope(ctx, metadata);
         let outcome = __outcome(items);
+        __seed_memory_row_created_at(
+            metadata,
+            memory_id,
+            scope,
+            created_at_nanos,
+            &__cited_text(&outcome),
+        );
         futures_lite::future::block_on(apply_outcome(worker, ctx, memory_id, &outcome))
             .expect("apply_outcome");
         let pid = {
@@ -13048,18 +13052,10 @@ mod tests {
             p
         };
         let rtxn = metadata.read_txn().unwrap();
-        let alice = entity_lookup_by_name_tag(
-            &rtxn,
-            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
-            __ts(),
-            EntityType::PERSON_ID,
-            "Alice",
-        )
-        .unwrap()
-        .expect("Alice minted");
+        let alice = __alice_in(&rtxn, scope);
         let v = statement_list(
             &rtxn,
-            __ts(),
+            scope,
             &StatementListFilter {
                 subject: Some(alice),
                 predicate: Some(pid),
@@ -13516,8 +13512,9 @@ mod tests {
     /// A user schema for namespace `mirror` declaring the predicates /
     /// relation types the live test exercised. Relation endpoints are `Any` so
     /// the declared endpoint-type check doesn't reject the Person test subject.
-    const __MIRROR_SCHEMA: &str = r#"
-        namespace mirror
+    macro_rules! __mirror_declarations {
+        () => {
+            r#"
         define entity_type CloneEnv { attributes {} }
         define predicate success_rate {
             kind: Fact
@@ -13542,7 +13539,94 @@ mod tests {
             to: Any
             cardinality: many-to-one
         }
+    "#
+        };
+    }
+    const __MIRROR_SCHEMA: &str = concat!("namespace mirror\n", __mirror_declarations!());
+
+    /// [`__MIRROR_SCHEMA`] that also declares the `Person` the fixture's
+    /// "Alice" mention names: a classifier mention grounds only a type the
+    /// memory's namespace declares.
+    const __MIRROR_PERSON_SCHEMA: &str = concat!(
+        "namespace mirror\ndefine entity_type Person { attributes {} }\n",
+        __mirror_declarations!()
+    );
+
+    /// The entity types the fixture's classifier mentions name, declared by a
+    /// tenant namespace of their own.
+    const __FIXTURE_VOCABULARY: &str = r#"
+        namespace fixture
+        define entity_type Person { attributes {} }
+        define entity_type Organization { attributes {} }
     "#;
+
+    /// A memory scope in the `fixture` namespace, whose schema declares the
+    /// types the fixture's mentions name.
+    fn __fixture_scope(
+        ctx: &crate::context::WorkerContext,
+        metadata: &brain_planner::SharedMetadataDb,
+    ) -> brain_metadata::RowScope {
+        __upload_schema_scope(ctx, metadata, __FIXTURE_VOCABULARY, "fixture")
+    }
+
+    /// The id the system classifier registers under on a fresh store. An
+    /// entity mention grounds only when the classifier is its source.
+    const __CLASSIFIER_EXTRACTOR: u32 = 1;
+
+    /// Store the source text `outcome` cites as `memory_id`'s text: the
+    /// subject spelling every entity mention opens at offset 0, followed by
+    /// each statement and relation object, so every mention and entity object
+    /// is cited by the memory it was extracted from.
+    fn __cite_outcome(
+        metadata: &MetadataStore,
+        memory_id: brain_core::MemoryId,
+        outcome: &PipelineOutcome,
+    ) {
+        assert_eq!(
+            fixture_classifier_id(metadata),
+            __CLASSIFIER_EXTRACTOR,
+            "the fixture's mentions cite the system classifier",
+        );
+        set_cited_text(metadata, memory_id, &__cited_text(outcome));
+    }
+
+    /// A classifier mention of `text` of type `ty`, cut from `source`.
+    fn __mention_in(source: &str, text: &str, ty: &str) -> ExtractedItem {
+        let start = source
+            .find(text)
+            .expect("the mention is cut from the source");
+        ExtractedItem::EntityMention(EntityMention {
+            entity_type_qname: ty.into(),
+            text: text.into(),
+            start,
+            end: start + text.len(),
+            confidence: 0.95,
+            extractor_id: __CLASSIFIER_EXTRACTOR,
+        })
+    }
+
+    /// The source text [`__cite_outcome`] stores for `outcome`.
+    fn __cited_text(outcome: &PipelineOutcome) -> String {
+        let mut text = String::new();
+        for item in &outcome.items {
+            let object = match item {
+                ExtractedItem::EntityMention(mention) => {
+                    if text.is_empty() {
+                        text.push_str(&mention.text);
+                    }
+                    continue;
+                }
+                ExtractedItem::StatementMention(statement) => statement.object_text.as_deref(),
+                ExtractedItem::RelationMention(relation) => Some(relation.object_text.as_str()),
+                _ => None,
+            };
+            if let Some(object) = object {
+                text.push(' ');
+                text.push_str(object);
+            }
+        }
+        text
+    }
 
     /// Upload `src` and intern its namespace; returns the row scope a memory
     /// owned by that namespace carries.
@@ -13604,6 +13688,21 @@ mod tests {
         brain_metadata::RowScope::from_bytes(ns_id.raw(), [0xA1; 16])
     }
 
+    /// The `Person` type `scope`'s namespace declares.
+    fn __person_in(
+        rtxn: &redb::ReadTransaction,
+        scope: brain_metadata::RowScope,
+    ) -> brain_core::EntityTypeId {
+        brain_metadata::entity_type_lookup_rtxn(
+            rtxn,
+            brain_metadata::TypeScope::space(scope.namespace_id, scope.space_id_bytes),
+            "Person",
+        )
+        .unwrap()
+        .expect("the memory's namespace declares Person")
+        .id()
+    }
+
     fn __alice_in(
         rtxn: &redb::ReadTransaction,
         scope: brain_metadata::RowScope,
@@ -13612,7 +13711,7 @@ mod tests {
             rtxn,
             &brain_metadata::tables::entity_mention::fixture_entity_keys(),
             scope,
-            brain_core::EntityType::PERSON_ID,
+            __person_in(rtxn, scope),
             "Alice",
         )
         .unwrap()
@@ -13667,13 +13766,14 @@ mod tests {
         use brain_core::{MemoryId, StatementKind};
 
         let (worker, ctx, metadata) = __join_env();
-        let scope = __upload_schema_scope(&ctx, &metadata, __MIRROR_SCHEMA, "mirror");
+        let scope = __upload_schema_scope(&ctx, &metadata, __MIRROR_PERSON_SCHEMA, "mirror");
         let memory_id = MemoryId::pack(0, 1, 8);
         __seed_memory_row(&metadata, memory_id, scope);
         let outcome = __outcome(vec![
             __alice(),
             __entity_stmt("mirror:clones", "20-step", false, StatementKind::Fact, None),
         ]);
+        __cite_outcome(&metadata, memory_id, &outcome);
         futures_lite::future::block_on(apply_outcome(&worker, &ctx, memory_id, &outcome))
             .expect("apply_outcome");
 
@@ -13707,7 +13807,7 @@ mod tests {
         use brain_core::{MemoryId, StatementKind};
 
         let (worker, ctx, metadata) = __join_env();
-        let scope = __upload_schema_scope(&ctx, &metadata, __MIRROR_SCHEMA, "mirror");
+        let scope = __upload_schema_scope(&ctx, &metadata, __MIRROR_PERSON_SCHEMA, "mirror");
         let memory_id = MemoryId::pack(0, 1, 41);
         __seed_memory_row(&metadata, memory_id, scope);
 
@@ -13728,6 +13828,7 @@ mod tests {
                 None,
             ),
         ]);
+        __cite_outcome(&metadata, memory_id, &outcome);
         futures_lite::future::block_on(apply_outcome(&worker, &ctx, memory_id, &outcome))
             .expect("apply_outcome");
 
@@ -13749,7 +13850,7 @@ mod tests {
         use brain_core::{MemoryId, StatementKind};
 
         let (worker, ctx, metadata) = __join_env();
-        let scope = __upload_schema_scope(&ctx, &metadata, __MIRROR_SCHEMA, "mirror");
+        let scope = __upload_schema_scope(&ctx, &metadata, __MIRROR_PERSON_SCHEMA, "mirror");
         let memory_id = MemoryId::pack(0, 1, 42);
         __seed_memory_row(&metadata, memory_id, scope);
 
@@ -13763,6 +13864,7 @@ mod tests {
                 None,
             ),
         ]);
+        __cite_outcome(&metadata, memory_id, &outcome);
         futures_lite::future::block_on(apply_outcome(&worker, &ctx, memory_id, &outcome))
             .expect("apply_outcome");
 
@@ -13790,7 +13892,7 @@ mod tests {
         use brain_core::{MemoryId, StatementKind};
 
         let (worker, ctx, metadata) = __join_env();
-        let scope = __upload_schema_scope(&ctx, &metadata, __MIRROR_SCHEMA, "mirror");
+        let scope = __upload_schema_scope(&ctx, &metadata, __MIRROR_PERSON_SCHEMA, "mirror");
         let memory_id = MemoryId::pack(0, 1, 31);
         __seed_memory_row(&metadata, memory_id, scope);
 
@@ -13799,6 +13901,7 @@ mod tests {
             // Object text == the mentioned entity's name, tier says entity.
             __entity_stmt("brain:blocked_by", "Alice", true, StatementKind::Fact, None),
         ]);
+        __cite_outcome(&metadata, memory_id, &outcome);
         futures_lite::future::block_on(apply_outcome(&worker, &ctx, memory_id, &outcome))
             .expect("apply_outcome");
 
@@ -13824,14 +13927,20 @@ mod tests {
         use brain_core::{MemoryId, StatementKind};
 
         let (worker, ctx, metadata) = __join_env();
-        let scope = __upload_schema_scope(&ctx, &metadata, __MIRROR_SCHEMA, "mirror");
+        let scope = __upload_schema_scope(&ctx, &metadata, __MIRROR_PERSON_SCHEMA, "mirror");
         let memory_id = MemoryId::pack(0, 1, 21);
         __seed_memory_row(&metadata, memory_id, scope);
 
-        let outcome = __outcome(vec![
+        let mut outcome = __outcome(vec![
             __alice(),
             __entity_stmt("brain:clones", "Linear", true, StatementKind::Fact, None),
         ]);
+        // The object is an entity the classifier found in the same memory.
+        let source = __cited_text(&outcome);
+        outcome
+            .items
+            .push(__mention_in(&source, "Linear", "mirror:CloneEnv"));
+        __cite_outcome(&metadata, memory_id, &outcome);
         futures_lite::future::block_on(apply_outcome(&worker, &ctx, memory_id, &outcome))
             .expect("apply_outcome");
 
@@ -13882,7 +13991,7 @@ mod tests {
         use brain_core::{MemoryId, StatementKind};
 
         let (worker, ctx, metadata) = __join_env();
-        let scope = __upload_schema_scope(&ctx, &metadata, __MIRROR_SCHEMA, "mirror");
+        let scope = __upload_schema_scope(&ctx, &metadata, __MIRROR_PERSON_SCHEMA, "mirror");
         let memory_id = MemoryId::pack(0, 1, 22);
         __seed_memory_row(&metadata, memory_id, scope);
 
@@ -13899,13 +14008,17 @@ mod tests {
                 None,
             ),
         ]);
+        __cite_outcome(&metadata, memory_id, &outcome);
         futures_lite::future::block_on(apply_outcome(&worker, &ctx, memory_id, &outcome))
             .expect("apply_outcome");
 
         let rtxn = metadata.read_txn().unwrap();
         // Whichever axis it landed on, the triple was not dropped on the floor.
         let alice = __alice_in(&rtxn, scope);
-        let as_statement = __statements_for(&rtxn, scope, alice, "mirror", "clones");
+        // The namespace declares `clones` only as a relation type, so the
+        // value statement's predicate is coined under the emitted `brain:`
+        // prefix (see `vocab_target_namespace`).
+        let as_statement = __statements_for(&rtxn, scope, alice, "brain", "clones");
         let rt = brain_metadata::relation_type_lookup_by_qname(
             &rtxn,
             brain_metadata::DeclScope::base("mirror"),
@@ -13939,7 +14052,7 @@ mod tests {
         use brain_core::{MemoryId, StatementKind};
 
         let (worker, ctx, metadata) = __join_env();
-        let scope = __upload_schema_scope(&ctx, &metadata, __MIRROR_SCHEMA, "mirror");
+        let scope = __upload_schema_scope(&ctx, &metadata, __MIRROR_PERSON_SCHEMA, "mirror");
         let memory_id = MemoryId::pack(0, 1, 23);
         __seed_memory_row(&metadata, memory_id, scope);
 
@@ -13962,6 +14075,7 @@ mod tests {
                 None,
             ),
         ]);
+        __cite_outcome(&metadata, memory_id, &outcome);
         futures_lite::future::block_on(apply_outcome(&worker, &ctx, memory_id, &outcome))
             .expect("apply_outcome");
 
@@ -13982,11 +14096,11 @@ mod tests {
         use brain_metadata::relation_type_lookup_by_qname;
 
         let (worker, ctx, metadata) = __join_env();
-        let scope = __upload_schema_scope(&ctx, &metadata, __MIRROR_SCHEMA, "mirror");
+        let scope = __upload_schema_scope(&ctx, &metadata, __MIRROR_PERSON_SCHEMA, "mirror");
         let memory_id = MemoryId::pack(0, 1, 7);
         __seed_memory_row(&metadata, memory_id, scope);
 
-        let outcome = __outcome(vec![
+        let mut outcome = __outcome(vec![
             __alice(),
             __entity_stmt(
                 "brain:success_rate",
@@ -14014,6 +14128,14 @@ mod tests {
                 extractor_id: 3,
             }),
         ]);
+        // Both relation objects are entities the classifier found in the memory.
+        let source = __cited_text(&outcome);
+        for object in ["Linear", "linear-sandbox"] {
+            outcome
+                .items
+                .push(__mention_in(&source, object, "mirror:CloneEnv"));
+        }
+        __cite_outcome(&metadata, memory_id, &outcome);
         futures_lite::future::block_on(apply_outcome(&worker, &ctx, memory_id, &outcome))
             .expect("apply_outcome");
 
@@ -14154,7 +14276,7 @@ mod tests {
             brain_metadata::predicate_embedding_put(&wtxn, p, &v).unwrap();
             wtxn.commit().unwrap();
         }
-        let scope = __upload_schema_scope(&ctx, &metadata, __MIRROR_SCHEMA, "mirror");
+        let scope = __upload_schema_scope(&ctx, &metadata, __MIRROR_PERSON_SCHEMA, "mirror");
         let memory_id = MemoryId::pack(0, 1, 8);
         __seed_memory_row(&metadata, memory_id, scope);
         let outcome = __outcome(vec![
@@ -14167,6 +14289,7 @@ mod tests {
                 None,
             ),
         ]);
+        __cite_outcome(&metadata, memory_id, &outcome);
         futures_lite::future::block_on(apply_outcome(&worker, &ctx, memory_id, &outcome))
             .expect("apply_outcome");
 
@@ -14286,7 +14409,7 @@ mod tests {
             shutdown: ctx.shutdown.clone(),
         };
 
-        let scope = __upload_schema_scope(&ctx, &metadata, __MIRROR_SCHEMA, "mirror");
+        let scope = __upload_schema_scope(&ctx, &metadata, __MIRROR_PERSON_SCHEMA, "mirror");
         let memory_id = MemoryId::pack(0, 1, 9);
         __seed_memory_row(&metadata, memory_id, scope);
         let outcome = __outcome(vec![
@@ -14299,6 +14422,7 @@ mod tests {
                 None,
             ),
         ]);
+        __cite_outcome(&metadata, memory_id, &outcome);
         glommio::LocalExecutorBuilder::default()
             .make()
             .expect("create glommio test executor")
@@ -14334,7 +14458,12 @@ mod tests {
 
         let (worker, ctx, metadata) = __join_env();
         let _mirror = __upload_schema_scope(&ctx, &metadata, __MIRROR_SCHEMA, "mirror");
-        let globex = __plain_namespace_scope(&ctx, &metadata, "globex");
+        let globex = __upload_schema_scope(
+            &ctx,
+            &metadata,
+            "namespace globex\ndefine entity_type Person { attributes {} }",
+            "globex",
+        );
         let memory_id = MemoryId::pack(0, 1, 9);
         __seed_memory_row(&metadata, memory_id, globex);
         let outcome = __outcome(vec![
@@ -14354,6 +14483,7 @@ mod tests {
                 None,
             ),
         ]);
+        __cite_outcome(&metadata, memory_id, &outcome);
         futures_lite::future::block_on(apply_outcome(&worker, &ctx, memory_id, &outcome))
             .expect("apply_outcome");
 
@@ -14362,7 +14492,7 @@ mod tests {
         assert_eq!(
             __statements_for(&rtxn, globex, alice, "brain", "blocked_by").len(),
             1,
-            "an unschema'd namespace keeps the open-vocab brain: predicate"
+            "a namespace declaring no predicate keeps the open-vocab brain: predicate"
         );
         assert!(
             __statements_for(&rtxn, globex, alice, "mirror", "blocked_by").is_empty(),

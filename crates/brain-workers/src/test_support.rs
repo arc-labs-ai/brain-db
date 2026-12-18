@@ -180,15 +180,22 @@ pub fn executor_over(
 }
 
 /// The store the authenticated caller's writes land in, and the one
-/// `sweep_targets()` visits.
+/// `sweep_targets()` visits, with
+/// [`brain_metadata::test_support::FIXTURE_ENTITY_TYPES`] declared in the
+/// caller's namespace for the entities a fixture seeds.
 ///
 /// # Panics
 /// On a namespace store that will not open.
 #[must_use]
 pub fn tenant_store(executor: &ExecutorContext) -> SharedMetadataDb {
-    executor
+    let store = executor
         .tenant_store()
-        .expect("caller namespace store must open")
+        .expect("caller namespace store must open");
+    brain_metadata::test_support::declare_fixture_entity_types(
+        store.db(),
+        executor.caller_namespace.raw(),
+    );
+    store
 }
 
 /// The whole default fixture: one keyed shard root, one resolver shared by the

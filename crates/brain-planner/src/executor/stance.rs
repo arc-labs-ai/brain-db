@@ -185,6 +185,36 @@ impl Profile {
         }
     }
 
+    /// The profile of memory `id` as an observation. In an exact space it is
+    /// the stance of the memory's first admitted write-time assertion that
+    /// asserts one; otherwise, and for a memory with no such assertion, it is
+    /// the text's topic alone, which agrees or disagrees with nothing.
+    pub fn of_memory(
+        read: &ReasoningRead<'_>,
+        scope: RowScope,
+        id: MemoryId,
+        text: &str,
+    ) -> Result<Self, ExecError> {
+        let ReasoningRead::Exact(txn, keys) = read else {
+            return Ok(Self::of(text));
+        };
+        let Some(row) = scoped_memory(txn, scope, id) else {
+            return Ok(Self::of(text));
+        };
+        let table = SpaceAssertionTable::for_generation(keys.identity(), scope.namespace(), *keys);
+        let Some((_, rows)) = table
+            .read(txn, id, row.subject(), text)
+            .map_err(super::reasoning_read::read_error)?
+        else {
+            return Ok(Self::of(text));
+        };
+        Ok(rows
+            .assertions()
+            .iter()
+            .find(|assertion| AssertedStance::from_assertion(assertion).is_some())
+            .map_or_else(|| Self::of(text), Self::of_assertion))
+    }
+
     /// Creates an observation from an already authorized assertion.
     pub fn of_assertion(assertion: &Assertion) -> Self {
         Self {

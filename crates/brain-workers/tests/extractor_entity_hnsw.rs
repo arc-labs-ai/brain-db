@@ -65,6 +65,14 @@ const SURFACES: [&str; 4] = [BILLING_TEAM, BILLING_PLATFORM_TEAM, DIEGOS_TEAM, O
 
 const ENTITY_TYPE_QNAME: &str = "fixture:Organization";
 
+/// The tenant namespace the fixture's memories belong to. Its schema declares
+/// the entity type the stub's mentions name: a classifier mention grounds only
+/// a type the memory's namespace declares.
+const FIXTURE_NAMESPACE: &str = "fixture";
+const FIXTURE_VOCABULARY: &str = "namespace fixture
+define entity_type Organization { attributes {} }
+define entity_type Person { attributes {} }";
+
 /// Unit vector with the given weights on three fixed, otherwise-unused
 /// axes. Cosine between two such vectors is the dot product of their
 /// (normalised) weights.
@@ -177,8 +185,8 @@ impl LlmClient for AlwaysYesLlm {
 }
 
 /// Extractor that files an `EntityMention` for every fixture surface that
-/// appears in the memory text. Stands in for the pattern / classifier
-/// tiers without pulling a model into the test.
+/// appears in the memory text. Stands in for the classifier tier, the only
+/// tier whose mentions ground entities, without pulling a model into the test.
 struct SurfaceMentionStub {
     id: ExtractorId,
 }
@@ -188,7 +196,7 @@ impl Extractor for SurfaceMentionStub {
         self.id
     }
     fn kind(&self) -> ExtractorKind {
-        ExtractorKind::Pattern
+        ExtractorKind::Classifier
     }
     fn name(&self) -> &str {
         "test:surface_mentions"
@@ -221,19 +229,20 @@ impl Extractor for SurfaceMentionStub {
 }
 
 /// Marks a memory whose text drives a cross-type exact-reuse resolution: the
-/// stub emits a *statement* whose subject is a surface minted (as an entity of
-/// another type) by an earlier memory, but files NO entity mention for it this
-/// memory. That is the exact shape that sends `resolve_statement_subject` down
-/// the deterministic cross-type reuse branch.
+/// stub files a mention of a surface an earlier memory minted, under another
+/// declared type, and two statements about it.
 const CROSS_TYPE_STMT_MARKER: &str = "STMT";
 
+/// The type the cross-type mention names: declared, and not [`ENTITY_TYPE_QNAME`].
+const CROSS_TYPE_QNAME: &str = "fixture:Person";
+
 /// Extractor for the cross-type reuse test. On a memory whose text carries
-/// [`CROSS_TYPE_STMT_MARKER`] it emits two statements, both with subject
-/// [`BILLING_TEAM`] and NO entity mention for it — the first drives cross-type
-/// exact reuse, the second must hit the per-memory `entity_map` cache (writing
-/// no second audit row). On any other memory it behaves like the surface stub,
-/// filing an entity mention for each fixture surface present (so a prior memory
-/// can MINT the entity the statement later reuses).
+/// [`CROSS_TYPE_STMT_MARKER`] it files a [`CROSS_TYPE_QNAME`] mention of
+/// [`BILLING_TEAM`], which binds to the earlier entity by exact name, and two
+/// statements about it, which read the per-memory `entity_map` and write no
+/// audit row. On any other memory it behaves like the surface stub, filing an
+/// entity mention for each fixture surface present (so a prior memory can MINT
+/// the entity the later mention reuses).
 struct CrossTypeReuseStub {
     id: ExtractorId,
 }
@@ -243,7 +252,7 @@ impl Extractor for CrossTypeReuseStub {
         self.id
     }
     fn kind(&self) -> ExtractorKind {
-        ExtractorKind::Pattern
+        ExtractorKind::Classifier
     }
     fn name(&self) -> &str {
         "test:cross_type_reuse"
@@ -257,9 +266,9 @@ impl Extractor for CrossTypeReuseStub {
         Box::pin(async move {
             let text = mem.text.as_deref().unwrap_or_default();
             if text.contains(CROSS_TYPE_STMT_MARKER) {
-                // Two statements, same subject, distinct literal objects: the
-                // first resolves the subject via cross-type reuse, the second
-                // must reuse the cached id without a second resolution audit.
+                // One mention under another type, resolved by cross-type
+                // reuse, and two statements that reuse its cached id without
+                // a resolution audit of their own.
                 let stmt = |object: &str| {
                     ExtractedItem::StatementMention(StatementMention {
                         kind: 1, // Fact
@@ -277,7 +286,20 @@ impl Extractor for CrossTypeReuseStub {
                         retract: false,
                     })
                 };
-                return ExtractionResult::success(vec![stmt("invoicing"), stmt("billing")], 0, 0);
+                let start = text.find(BILLING_TEAM).unwrap_or_default();
+                let mention = ExtractedItem::EntityMention(EntityMention {
+                    entity_type_qname: CROSS_TYPE_QNAME.to_string(),
+                    text: BILLING_TEAM.to_string(),
+                    start,
+                    end: start + BILLING_TEAM.len(),
+                    confidence: 0.9,
+                    extractor_id: id.raw(),
+                });
+                return ExtractionResult::success(
+                    vec![mention, stmt("invoicing"), stmt("billing")],
+                    0,
+                    0,
+                );
             }
             let items: Vec<ExtractedItem> = SURFACES
                 .iter()
@@ -300,6 +322,7 @@ impl Extractor for CrossTypeReuseStub {
 
 struct Fixture {
     metadata: SharedMetadataDb,
+    namespace: brain_core::NamespaceId,
     entity_hnsw: Arc<PLRwLock<EntityHnswIndex>>,
     extractor_tx: flume::Sender<brain_ops::ExtractorEnqueue>,
     worker: ExtractorWorker,
@@ -312,13 +335,13 @@ impl Fixture {
     /// Mirror `apply_upsert_memory`: memory row + text + durable queue
     /// row in one commit, then nudge the worker's wakeup channel.
     fn enqueue(&self, memory_id: MemoryId, text: &str) {
-        use brain_core::{MemoryKind, NamespaceId, SessionId};
+        use brain_core::{MemoryKind, SessionId};
         use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 
         let now = now_unix_nanos();
         let row = MemoryMetadata::new_active(
             memory_id,
-            NamespaceId::SYSTEM,
+            self.namespace,
             SpaceId(uuid::Uuid::from_bytes([0xC3; 16])),
             SessionId(0),
             0,
@@ -418,24 +441,59 @@ fn build_fixture() -> Fixture {
 }
 
 fn build_fixture_with_embedder(embedder: Arc<dyn Dispatcher>) -> Fixture {
-    build_fixture_full(
-        embedder,
-        Arc::new(SurfaceMentionStub {
-            id: ExtractorId::from(4242),
-        }),
-    )
+    build_fixture_full(embedder, |id| Arc::new(SurfaceMentionStub { id }))
 }
 
-fn build_fixture_full(embedder: Arc<dyn Dispatcher>, extractor: Arc<dyn Extractor>) -> Fixture {
+/// The registered classifier's id: the apply pass grounds an entity mention
+/// only when its source is the classifier.
+fn classifier_id(metadata: &SharedMetadataDb) -> ExtractorId {
+    let rtxn = metadata.read_txn().unwrap();
+    let row = brain_metadata::extractor_list(&rtxn)
+        .unwrap()
+        .into_iter()
+        .find(|row| row.kind == ExtractorKind::Classifier.as_u8())
+        .expect("the system classifier is registered");
+    ExtractorId::from(row.extractor_id)
+}
+
+/// Register [`FIXTURE_NAMESPACE`] on the shard and upload its vocabulary to
+/// the store the sweep reaches.
+fn declare_fixture_namespace(
+    shard: &SharedMetadataDb,
+    metadata: &SharedMetadataDb,
+) -> brain_core::NamespaceId {
+    use brain_protocol::schema::{parse_schema, validate};
+    let wtxn = shard.write_txn().unwrap();
+    let namespace =
+        brain_metadata::namespace::namespace_intern_or_get(&wtxn, FIXTURE_NAMESPACE, 1).unwrap();
+    wtxn.commit().unwrap();
+    let schema = validate(&parse_schema(FIXTURE_VOCABULARY).unwrap()).unwrap();
+    let wtxn = metadata.write_txn().unwrap();
+    brain_metadata::schema::store::schema_upload(
+        &wtxn,
+        &schema,
+        brain_metadata::tables::scope::SPACE_BASE,
+        1,
+    )
+    .unwrap();
+    wtxn.commit().unwrap();
+    namespace
+}
+
+fn build_fixture_full(
+    embedder: Arc<dyn Dispatcher>,
+    extractor: impl FnOnce(ExtractorId) -> Arc<dyn Extractor>,
+) -> Fixture {
     let tempdir = tempfile::tempdir().unwrap();
 
     let fx = brain_workers::test_support::shard_fixture(tempdir.path(), embedder.clone());
     // The store the sweep reaches, not the shard store.
     let metadata = fx.tenant.clone();
+    let namespace = declare_fixture_namespace(&fx.shard, &metadata);
     let executor = fx.executor;
 
     let mut registry = ExtractorRegistry::new();
-    registry.register(extractor);
+    registry.register(extractor(classifier_id(&metadata)));
     let ops = Rc::new(
         brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)
             .with_extractor_registry(registry),
@@ -462,6 +520,7 @@ fn build_fixture_full(embedder: Arc<dyn Dispatcher>, extractor: Arc<dyn Extracto
 
     Fixture {
         metadata,
+        namespace,
         entity_hnsw,
         extractor_tx: tx,
         worker,
@@ -720,22 +779,19 @@ async fn paraphrase_logs_disambiguated_outcome_with_real_confidence() {
     });
 }
 
-/// A statement subject that binds to an existing entity of a DIFFERENT type by
-/// exact canonical name (cross-type exact reuse) is a genuine mention→entity
+/// A mention that binds to an existing entity of a DIFFERENT type by exact
+/// canonical name (cross-type exact reuse) is a genuine mention→entity
 /// derivation, so it writes ONE `TIER_1_EXACT` resolution row at full (1.0)
-/// confidence pointing at the reused entity. A second statement reusing the same
-/// subject this memory hits the per-memory `entity_map` cache and writes NO
-/// further row — proving the reuse is logged exactly once, not double-counted,
-/// and the cache-hit path stays silent.
+/// confidence pointing at the reused entity. The statements about that subject
+/// read the per-memory `entity_map` and write NO further row — proving the reuse
+/// is logged exactly once, not double-counted, and the cache-hit path stays
+/// silent.
 #[tokio::test(flavor = "current_thread")]
 async fn cross_type_exact_reuse_writes_one_tier1_row() {
     glommio::LocalExecutor::default().run(async {
-        let fixture = build_fixture_full(
-            Arc::new(ScriptedEmbedder::new()),
-            Arc::new(CrossTypeReuseStub {
-                id: ExtractorId::from(4343),
-            }),
-        );
+        let fixture = build_fixture_full(Arc::new(ScriptedEmbedder::new()), |id| {
+            Arc::new(CrossTypeReuseStub { id })
+        });
 
         // Memory 1 mints "billing team" as an Organization entity (one CREATED row).
         encode(&fixture, 1, "the billing team owns invoicing").await;
@@ -743,9 +799,9 @@ async fn cross_type_exact_reuse_writes_one_tier1_row() {
         assert_eq!(entities.len(), 1, "one entity minted: {entities:?}");
         let reused = entities[0].0;
 
-        // Memory 2 asserts two statements whose subject is that same surface,
-        // without re-filing it as an entity mention — the cross-type reuse shape.
-        encode(&fixture, 2, "STMT about the roster").await;
+        // Memory 2 names that same surface under another type and asserts two
+        // statements about it — the cross-type reuse shape.
+        encode(&fixture, 2, "STMT about the billing team roster").await;
 
         // The subject reused the existing entity rather than minting a second one.
         assert_eq!(

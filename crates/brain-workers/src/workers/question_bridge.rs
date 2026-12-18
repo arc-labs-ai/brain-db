@@ -332,7 +332,10 @@ mod tests {
 
     fn open_db() -> (TempDir, MetadataDb) {
         let dir = TempDir::new().unwrap();
-        let db = MetadataDb::open(dir.path().join("md.redb")).unwrap();
+        let db = brain_metadata::test_support::open_fixture_store(
+            dir.path().join("md.redb"),
+            brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+        );
         (dir, db)
     }
 

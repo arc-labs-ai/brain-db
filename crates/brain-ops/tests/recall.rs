@@ -1034,6 +1034,7 @@ impl Corpus {
         name: &str,
         source: MemoryId,
     ) -> EntityId {
+        brain_metadata::test_support::fixture_entity_types(txn, self.0.published.namespace().raw());
         let id = EntityId::new();
         let mention = Self::mention_of(txn, source, name);
         entity_put(

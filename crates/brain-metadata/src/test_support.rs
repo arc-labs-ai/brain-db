@@ -134,10 +134,173 @@ pub fn fixture_entity_types(
 /// `namespace`, as a fixture whose entities use those types needs it.
 pub fn open_fixture_store(path: impl AsRef<std::path::Path>, namespace: u32) -> crate::MetadataDb {
     let db = crate::MetadataDb::open(path).expect("open fixture store");
-    let txn = db.write_txn().expect("fixture vocabulary transaction");
-    fixture_entity_types(&txn, namespace);
-    txn.commit().expect("commit fixture vocabulary");
+    declare_fixture_entity_types(db.db(), namespace);
     db
+}
+
+/// The namespace a fixture registers [`FIXTURE_ENTITY_TYPES`] in when its
+/// entities name those types by id alone. No interned namespace takes this id,
+/// so a schema the fixture uploads under its own namespace never collides
+/// with them.
+pub const FIXTURE_TYPE_NAMESPACE: u32 = u32::MAX;
+
+/// Register [`FIXTURE_ENTITY_TYPES`] in `namespace` in their own committed
+/// transaction. On a store holding no other entity type the ids follow
+/// [`FIXTURE_ENTITY_TYPES`] from [`brain_core::EntityType::PERSON_ID`].
+pub fn declare_fixture_entity_types(
+    db: &redb::Database,
+    namespace: u32,
+) -> [brain_core::EntityTypeId; 6] {
+    let txn = db.begin_write().expect("fixture vocabulary transaction");
+    let ids = fixture_entity_types(&txn, namespace);
+    txn.commit().expect("commit fixture vocabulary");
+    ids
+}
+
+/// A memory's write-time assertion as a fixture states it: one actual,
+/// single-occurrence `kind` claim over the memory's whole text, with an open
+/// predicate named `predicate` and `polarity`.
+pub struct FixtureAssertion<'a> {
+    pub predicate: &'a str,
+    pub kind: brain_core::nodes::AssertionKind,
+    pub polarity: brain_core::nodes::Polarity,
+    /// The statement this assertion projected, when the fixture's claim is
+    /// one the derivation owner wrote from it.
+    pub projects: Option<brain_core::StatementId>,
+}
+
+/// Admit `assertion` as resident memory `memory`'s write-time assertion set
+/// in the exact space `identity`: derived from the memory's encoded revision,
+/// sealed under `keys` for the memory's subject and filed at `lsn`, as the
+/// derivation owner files an admitted set.
+pub fn put_fixture_assertion(
+    txn: &crate::StatementWriteTransaction,
+    keys: &dyn crate::SubjectDataKeys,
+    identity: brain_storage::SpaceIdentity,
+    memory: brain_core::MemoryId,
+    text: &str,
+    assertion: &FixtureAssertion<'_>,
+    lsn: u64,
+) {
+    use brain_core::nodes::assertion_derivation::{
+        AdmissionDisposition, AdmitReceiptRow, AdmitRows, AssertionSetRows, ComposeDisposition,
+        ComposeReceiptRow, ComposeRows, DerivationGeneration, DerivationKey, DerivationReceipt,
+        DetectFindings, SchemaGenerationId, StageState,
+    };
+    use brain_core::nodes::{
+        Assertion, AssertionParts, AssertionPredicate, Citation, CitedValue, Fallback, Modality,
+        PredicateResolution, Recurrence, Role, Value,
+    };
+    use brain_core::time::Span;
+
+    let mut row = txn
+        .open_table(MEMORIES_TABLE)
+        .expect("memories table")
+        .get(memory.to_be_bytes())
+        .expect("memory row")
+        .expect("the asserting memory is resident")
+        .value();
+    // An assertion set derives from an encoded revision; a row seeded without
+    // one is stamped as encoded at the set's record LSN.
+    if row.encoded_at_lsn == 0 {
+        row.encoded_at_lsn = lsn;
+        txn.open_table(MEMORIES_TABLE)
+            .expect("memories table")
+            .insert(memory.to_be_bytes(), &row)
+            .expect("stamp the encoded revision");
+    }
+    let subject = row.subject();
+    let key = DerivationKey::new(memory, DerivationGeneration::new(1).expect("generation"))
+        .expect("derivation key");
+    let id = key.assertion_id(1);
+    let span = Span::new(
+        0,
+        u32::try_from(text.len()).expect("fixture text fits a span"),
+    )
+    .expect("whole-text span");
+    let schema = SchemaGenerationId::from_bytes([0x5E; 32]);
+    let admitted = Assertion::new(
+        AssertionParts {
+            id: id.ordinal(),
+            text: text.into(),
+            span,
+            predicate: Some(
+                AssertionPredicate::new(
+                    assertion.predicate.into(),
+                    assertion.predicate.into(),
+                    None,
+                    None,
+                    "en".into(),
+                    PredicateResolution::Open,
+                    text,
+                )
+                .expect("fixture predicate"),
+            ),
+            kind: assertion.kind,
+            roles: vec![Role::Content {
+                value: CitedValue {
+                    value: Value::Literal(text.into()),
+                    citation: Citation::Span(span),
+                    schema_role: None,
+                },
+                question: None,
+            }],
+            circumstances: Vec::new(),
+            polarity: assertion.polarity,
+            modality: Modality::Actual,
+            recurrence: Recurrence::Single,
+            property: None,
+            attribution: Vec::new(),
+            links: Vec::new(),
+            nested: false,
+            schema_generation: schema,
+            fallback: Fallback::Open,
+        },
+        text,
+    )
+    .expect("fixture assertion");
+    let receipt = DerivationReceipt::new(
+        StageState::Completed(DetectFindings::new(Vec::new()).expect("findings")),
+        StageState::Completed(
+            ComposeRows::new(
+                Vec::new(),
+                Vec::new(),
+                vec![ComposeReceiptRow {
+                    ordinal: id.ordinal(),
+                    outcome: ComposeDisposition::Decoded,
+                }],
+            )
+            .expect("compose rows"),
+        ),
+        StageState::Completed(
+            AdmitRows::new(
+                vec![AdmitReceiptRow {
+                    ordinal: id.ordinal(),
+                    disposition: AdmissionDisposition::Admitted(id),
+                }],
+                Vec::new(),
+                Vec::new(),
+            )
+            .expect("admit rows"),
+        ),
+    )
+    .expect("receipt");
+    let set = AssertionSetRows::new(key, row.encoded_at_lsn, schema, vec![admitted], receipt)
+        .expect("assertion set");
+    crate::SpaceAssertionTable::for_generation(identity, memory.namespace(), keys)
+        .put(txn, &set, subject, brain_storage::wal::Lsn(lsn))
+        .expect("file the assertion set");
+    if let Some(statement) = assertion.projects {
+        let row = set
+            .rows()
+            .next()
+            .expect("the set holds the fixture assertion");
+        let time =
+            crate::space_occurrence::EventPostingTime::new(row, None).expect("timeless posting");
+        crate::AssertionProjection::Statement(statement)
+            .record(txn, memory, time, lsn)
+            .expect("record the statement projection");
+    }
 }
 
 #[cfg(test)]

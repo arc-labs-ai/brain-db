@@ -204,11 +204,22 @@ An unknown predicate or relation type is **coined**, not refused. The [system sc
 
 ## 4. Auto-creation policy, and the merge-review queue
 
-Entities, predicates and relation types are **all** coined at write time. An
-entity type that no active schema declares does not block the write either: the
-entity lands, and the worker counts it on the memory's
-`undeclared_entity_count` so an operator can see the gap between what was
-extracted and what the schema declares.
+Predicates and relation types are coined at write time. Entity types are not:
+the system schema declares none (detection labels only find spans), so a
+classifier `EntityMention` grounds an entity only when
+
+- the memory's namespace (any of its scopes) or the system namespace declares
+  the mention's type name in an active schema,
+- the mention's `extractor_id` is a registered `classifier` extractor, and
+- the memory's text holds the mention's surface at its `start..end` offsets.
+
+Any other mention is dropped before resolution and counted on the apply's
+`entity_evidence_unresolved` drop metric. A statement or relation whose subject
+or object surface no grounded mention of the same memory names does not mint an
+entity: an unresolved object that the memory's text cites becomes a text value,
+and an uncited one drops the triple. A memory written in a namespace with no
+declared entity types therefore derives no typed-graph entities from classifier
+mentions.
 
 What the resolver refuses to do silently is **merge** on a weak signal. A
 surface form whose best embedding neighbour lands in the ambiguous band — close

@@ -85,9 +85,11 @@ impl Env {
     /// delete that coverage.
     fn open_meta(&self) -> std::sync::Arc<MetadataDb> {
         std::sync::Arc::new(
-            MetadataDb::open(&self.meta_path)
-                .expect("open metadata")
-                .with_space_keys(std::sync::Arc::new(brain_metadata::InMemorySpaceKeys::new())),
+            brain_metadata::test_support::open_fixture_store(
+                &self.meta_path,
+                brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+            )
+            .with_space_keys(std::sync::Arc::new(brain_metadata::InMemorySpaceKeys::new())),
         )
     }
 

@@ -140,8 +140,10 @@ impl Deployment {
 /// A store whose entity graph and relation rows read `keys`.
 fn store(keys: &Arc<Keys>) -> (tempfile::TempDir, MetadataDb) {
     let dir = tempfile::tempdir().unwrap();
-    let db = MetadataDb::open(dir.path().join("meta.redb"))
-        .unwrap()
+    let db = brain_metadata::test_support::open_fixture_store(
+        dir.path().join("meta.redb"),
+        brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+    )
         .with_entity_keys(keys.clone())
         .with_space_keys(Arc::new(InMemorySpaceKeys::new()))
         // §2's `aids.cache`, beside the row store. Phase 1 drops an erased

@@ -140,7 +140,10 @@ fn check(db: &MetadataDb, scope: RowScope, keys: &Keys, stage: &str) -> Names {
 #[test]
 fn subject_names_follow_entity_lifecycle() {
     let dir = tempfile::tempdir().unwrap();
-    let db = MetadataDb::open(dir.path().join("metadata.redb")).unwrap();
+    let db = brain_metadata::test_support::open_fixture_store(
+        dir.path().join("metadata.redb"),
+        brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+    );
     let signer = LogSigner::generate().unwrap();
     let keys = key_source(&dir, &signer, "target");
     let sibling_keys = key_source(&dir, &signer, "sibling");

@@ -412,7 +412,10 @@ mod tenant_wall_tests {
 
     fn open_db() -> (TempDir, MetadataDb) {
         let dir = TempDir::new().unwrap();
-        let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
+        let db = brain_metadata::test_support::open_fixture_store(
+            dir.path().join("meta.redb"),
+            brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+        );
         (dir, db)
     }
 
@@ -601,7 +604,7 @@ mod content_dedup_tests {
     use brain_core::{Entity, EntityId, EntityType, ExtractorId, RelationTypeId, SessionId};
     use brain_metadata::entity::ops::normalize_name;
     use brain_metadata::relation::ops::relation_get;
-    use brain_metadata::{MetadataDb, RowScope};
+    use brain_metadata::RowScope;
     use tempfile::TempDir;
 
     use crate::write::{Phase, PhaseAck, Write, WriteId};
@@ -647,7 +650,10 @@ mod content_dedup_tests {
     #[test]
     fn repeating_an_identical_edge_acks_the_relation_that_already_exists() {
         let dir = TempDir::new().unwrap();
-        let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
+        let db = brain_metadata::test_support::open_fixture_store(
+            dir.path().join("meta.redb"),
+            brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+        );
         let scope = scope();
 
         let put_entity = |name: &str| {
@@ -809,7 +815,10 @@ mod missing_endpoint_tests {
     #[test]
     fn dispatch_refuses_invalid_relation_type_intern_hint() {
         let dir = TempDir::new().unwrap();
-        let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
+        let db = brain_metadata::test_support::open_fixture_store(
+            dir.path().join("meta.redb"),
+            brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+        );
         let mut phase = upsert_phase(RelationTypeId::from(0), EntityId::new(), EntityId::new());
         let Phase::UpsertRelation {
             relation_type_intern_hint,
@@ -832,7 +841,10 @@ mod missing_endpoint_tests {
     #[test]
     fn missing_from_entity_is_not_found() {
         let dir = TempDir::new().unwrap();
-        let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
+        let db = brain_metadata::test_support::open_fixture_store(
+            dir.path().join("meta.redb"),
+            brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+        );
         let scope = scope();
         let to = put_entity(&db, "grace");
         let from = EntityId::new();
@@ -856,7 +868,10 @@ mod missing_endpoint_tests {
     #[test]
     fn missing_to_entity_is_not_found() {
         let dir = TempDir::new().unwrap();
-        let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
+        let db = brain_metadata::test_support::open_fixture_store(
+            dir.path().join("meta.redb"),
+            brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+        );
         let scope = scope();
         let from = put_entity(&db, "ada");
         let to = EntityId::new();
@@ -909,11 +924,13 @@ mod tests {
     fn relation_type_redeclaration_is_a_state_conflict() {
         use brain_core::Cardinality;
         use brain_metadata::relation::types::relation_type_intern;
-        use brain_metadata::MetadataDb;
         use tempfile::TempDir;
 
         let dir = TempDir::new().unwrap();
-        let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
+        let db = brain_metadata::test_support::open_fixture_store(
+            dir.path().join("meta.redb"),
+            brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+        );
         let wtxn = db.write_txn().unwrap();
         let declare = |symmetric| {
             relation_type_intern(
@@ -1023,7 +1040,10 @@ mod subject_tests {
     /// entity names no end user, so its mention carries none.
     fn fixture_in(scope: RowScope) -> Fixture {
         let dir = TempDir::new().unwrap();
-        let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
+        let db = brain_metadata::test_support::open_fixture_store(
+            dir.path().join("meta.redb"),
+            brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+        );
         let wtxn = db.write_txn().unwrap();
         let put = |name: &str| {
             let id = EntityId::new();

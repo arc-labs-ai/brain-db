@@ -113,6 +113,10 @@ fn replay_into_store(dir: &std::path::Path, records: Vec<WalRecord>, sinks: &One
 }
 
 fn keyed_replay_store(db: MetadataDb) -> MetadataDb {
+    brain_metadata::test_support::declare_fixture_entity_types(
+        db.db(),
+        brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+    );
     db.with_entity_keys(Arc::new(
         brain_metadata::tables::entity_mention::fixture_entity_keys(),
     ))
@@ -464,7 +468,10 @@ impl RecoverySinks for OneStore<'_> {
 #[test]
 fn a_relation_tombstone_refused_at_write_time_does_not_fail_the_next_boot() {
     let dir = tempfile::tempdir().unwrap();
-    let db: Arc<MetadataDb> = Arc::new(MetadataDb::open(dir.path().join("live.redb")).unwrap());
+    let db: Arc<MetadataDb> = Arc::new(brain_metadata::test_support::open_fixture_store(
+        dir.path().join("live.redb"),
+        brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+    ));
 
     // No relation was ever created at this id, which is what the apply
     // layer refuses the tombstone on.
@@ -521,7 +528,10 @@ fn a_relation_tombstone_refused_at_write_time_does_not_fail_the_next_boot() {
 #[test]
 fn an_entity_tombstone_refused_at_write_time_does_not_fail_the_next_boot() {
     let dir = tempfile::tempdir().unwrap();
-    let db: Arc<MetadataDb> = Arc::new(MetadataDb::open(dir.path().join("live.redb")).unwrap());
+    let db: Arc<MetadataDb> = Arc::new(brain_metadata::test_support::open_fixture_store(
+        dir.path().join("live.redb"),
+        brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+    ));
 
     let ghost = EntityId::new();
     let write = Write::single(
@@ -574,7 +584,10 @@ fn an_entity_tombstone_refused_at_write_time_does_not_fail_the_next_boot() {
 #[test]
 fn a_relation_create_refused_at_write_time_leaves_no_row_after_replay() {
     let dir = tempfile::tempdir().unwrap();
-    let db: Arc<MetadataDb> = Arc::new(MetadataDb::open(dir.path().join("live.redb")).unwrap());
+    let db: Arc<MetadataDb> = Arc::new(brain_metadata::test_support::open_fixture_store(
+        dir.path().join("live.redb"),
+        brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+    ));
 
     // `to` is registered; `from` never is, which is what the apply layer
     // refuses the create on.
@@ -760,13 +773,16 @@ fn fresh_writer(
         }
         wtxn.commit().unwrap();
     }
+    let stores = brain_ops::test_support::keyed_stores_for_tests(db, shard_root);
+    // Each namespace's writes land in its own store, which declares the
+    // fixture entity types its creates name.
+    for namespace in [OWNER_NAMESPACE, OTHER_NAMESPACE] {
+        let store = stores.get(NamespaceId::from(namespace)).unwrap();
+        brain_metadata::test_support::declare_fixture_entity_types(store.db(), namespace);
+    }
     let (_shared, hnsw_writer) = SharedHnsw::new(IndexParams::default()).unwrap();
     let sink = Arc::new(RecordingWalSink::new());
-    let writer = RealWriterHandle::new(
-        brain_ops::test_support::keyed_stores_for_tests(db, shard_root),
-        hnsw_writer,
-    )
-    .with_wal_sink(sink.clone());
+    let writer = RealWriterHandle::new(stores, hnsw_writer).with_wal_sink(sink.clone());
     (writer, sink)
 }
 
@@ -832,7 +848,10 @@ fn merge_phase(source: EntityId, target: EntityId, actor: MergeActor) -> Phase {
 #[test]
 fn an_entity_tombstone_from_another_namespace_leaves_the_row_active_after_replay() {
     let dir = tempfile::tempdir().unwrap();
-    let db: Arc<MetadataDb> = Arc::new(MetadataDb::open(dir.path().join("live.redb")).unwrap());
+    let db: Arc<MetadataDb> = Arc::new(brain_metadata::test_support::open_fixture_store(
+        dir.path().join("live.redb"),
+        brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+    ));
     let (writer, sink) = fresh_writer(db.clone(), dir.path());
 
     let retired = EntityId::new();
@@ -912,7 +931,10 @@ fn a_statement_tombstone_from_another_space_leaves_the_row_current_after_replay(
     use brain_metadata::tables::statement::OpenStatementRows;
 
     let dir = tempfile::tempdir().unwrap();
-    let db: Arc<MetadataDb> = Arc::new(MetadataDb::open(dir.path().join("live.redb")).unwrap());
+    let db: Arc<MetadataDb> = Arc::new(brain_metadata::test_support::open_fixture_store(
+        dir.path().join("live.redb"),
+        brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+    ));
     let (writer, sink) = fresh_writer(db.clone(), dir.path());
 
     let subject = EntityId::new();
@@ -1013,7 +1035,10 @@ fn a_statement_tombstone_from_another_space_leaves_the_row_current_after_replay(
 #[test]
 fn a_relation_tombstone_from_another_space_leaves_the_sidecar_current_after_replay() {
     let dir = tempfile::tempdir().unwrap();
-    let db: Arc<MetadataDb> = Arc::new(MetadataDb::open(dir.path().join("live.redb")).unwrap());
+    let db: Arc<MetadataDb> = Arc::new(brain_metadata::test_support::open_fixture_store(
+        dir.path().join("live.redb"),
+        brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+    ));
     let (writer, sink) = fresh_writer(db.clone(), dir.path());
 
     let endpoints: Vec<EntityId> = ["Alpha", "Beta", "Gamma"]
@@ -1121,7 +1146,10 @@ fn a_statement_tombstone_refused_at_write_time_does_not_fail_the_next_boot() {
     use brain_metadata::tables::statement::OpenStatementRows;
 
     let dir = tempfile::tempdir().unwrap();
-    let db: Arc<MetadataDb> = Arc::new(MetadataDb::open(dir.path().join("live.redb")).unwrap());
+    let db: Arc<MetadataDb> = Arc::new(brain_metadata::test_support::open_fixture_store(
+        dir.path().join("live.redb"),
+        brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+    ));
     let (writer, sink) = fresh_writer(db.clone(), dir.path());
 
     let ghost = brain_core::StatementId::new();
@@ -1188,7 +1216,10 @@ fn two_owned_entities(writer: &RealWriterHandle, names: [&str; 2]) -> (EntityId,
 #[test]
 fn an_entity_update_from_another_namespace_leaves_the_row_unchanged_after_replay() {
     let dir = tempfile::tempdir().unwrap();
-    let db: Arc<MetadataDb> = Arc::new(MetadataDb::open(dir.path().join("live.redb")).unwrap());
+    let db: Arc<MetadataDb> = Arc::new(brain_metadata::test_support::open_fixture_store(
+        dir.path().join("live.redb"),
+        brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+    ));
     let (writer, sink) = fresh_writer(db.clone(), dir.path());
 
     let (updated, defended) =
@@ -1283,7 +1314,10 @@ fn an_entity_update_from_another_namespace_leaves_the_row_unchanged_after_replay
 #[test]
 fn an_entity_rename_from_another_space_leaves_the_name_alone_after_replay() {
     let dir = tempfile::tempdir().unwrap();
-    let db: Arc<MetadataDb> = Arc::new(MetadataDb::open(dir.path().join("live.redb")).unwrap());
+    let db: Arc<MetadataDb> = Arc::new(brain_metadata::test_support::open_fixture_store(
+        dir.path().join("live.redb"),
+        brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+    ));
     let (writer, sink) = fresh_writer(db.clone(), dir.path());
 
     let (renamed, defended) =
@@ -1391,7 +1425,10 @@ fn an_entity_rename_from_another_space_leaves_the_name_alone_after_replay() {
 #[test]
 fn an_entity_merge_from_another_namespace_leaves_both_rows_independent_after_replay() {
     let dir = tempfile::tempdir().unwrap();
-    let db: Arc<MetadataDb> = Arc::new(MetadataDb::open(dir.path().join("live.redb")).unwrap());
+    let db: Arc<MetadataDb> = Arc::new(brain_metadata::test_support::open_fixture_store(
+        dir.path().join("live.redb"),
+        brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+    ));
     let (writer, sink) = fresh_writer(db.clone(), dir.path());
 
     let (survivor, defended) = two_owned_entities(&writer, ["Survivor Row", "Defended Row"]);
@@ -1463,7 +1500,10 @@ fn an_entity_merge_from_another_namespace_leaves_both_rows_independent_after_rep
 #[test]
 fn an_entity_unmerge_from_another_namespace_leaves_the_merge_standing_after_replay() {
     let dir = tempfile::tempdir().unwrap();
-    let db: Arc<MetadataDb> = Arc::new(MetadataDb::open(dir.path().join("live.redb")).unwrap());
+    let db: Arc<MetadataDb> = Arc::new(brain_metadata::test_support::open_fixture_store(
+        dir.path().join("live.redb"),
+        brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+    ));
     let (writer, sink) = fresh_writer(db.clone(), dir.path());
 
     let (survivor, defended) = two_owned_entities(&writer, ["Survivor Row", "Defended Row"]);
@@ -1553,7 +1593,10 @@ fn a_statement_supersede_from_another_namespace_leaves_the_row_current_after_rep
     use brain_metadata::tables::statement::OpenStatementRows;
 
     let dir = tempfile::tempdir().unwrap();
-    let db: Arc<MetadataDb> = Arc::new(MetadataDb::open(dir.path().join("live.redb")).unwrap());
+    let db: Arc<MetadataDb> = Arc::new(brain_metadata::test_support::open_fixture_store(
+        dir.path().join("live.redb"),
+        brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+    ));
     let (writer, sink) = fresh_writer(db.clone(), dir.path());
 
     let subject = EntityId::new();
@@ -1761,7 +1804,10 @@ fn a_link_from_another_space_forges_no_edge_after_replay() {
     use redb::ReadableTable;
 
     let dir = tempfile::tempdir().unwrap();
-    let db: Arc<MetadataDb> = Arc::new(MetadataDb::open(dir.path().join("live.redb")).unwrap());
+    let db: Arc<MetadataDb> = Arc::new(brain_metadata::test_support::open_fixture_store(
+        dir.path().join("live.redb"),
+        brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+    ));
     let (writer, sink) = fresh_writer(db.clone(), dir.path());
 
     let a = brain_core::MemoryId::pack(0, 3, 0);
@@ -1956,7 +2002,10 @@ fn link_envelope_with_forgotten_endpoint_keeps_its_sibling_on_apply_and_replay()
 #[test]
 fn link_envelope_with_invalid_weight_leaves_no_wal_records_or_rows() {
     let dir = tempfile::tempdir().unwrap();
-    let db = Arc::new(MetadataDb::open(dir.path().join("live.redb")).unwrap());
+    let db = Arc::new(brain_metadata::test_support::open_fixture_store(
+        dir.path().join("live.redb"),
+        brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+    ));
     let (writer, sink) = fresh_writer(db, dir.path());
     let source = MemoryId::pack(0, 1, 0);
     let sibling = MemoryId::pack(0, 2, 0);
@@ -1990,7 +2039,10 @@ fn link_envelope_with_invalid_weight_leaves_no_wal_records_or_rows() {
 #[test]
 fn valid_link_envelope_applies_every_phase_live_and_from_wal() {
     let dir = tempfile::tempdir().unwrap();
-    let db = Arc::new(MetadataDb::open(dir.path().join("live.redb")).unwrap());
+    let db = Arc::new(brain_metadata::test_support::open_fixture_store(
+        dir.path().join("live.redb"),
+        brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+    ));
     let (writer, sink) = fresh_writer(db, dir.path());
     let source = MemoryId::pack(0, 1, 0);
     let sibling = MemoryId::pack(0, 2, 0);

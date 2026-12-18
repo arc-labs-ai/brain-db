@@ -183,6 +183,7 @@ fn make_entity(metadata: &MetadataDb, name: &str) -> EntityId {
         RECORDED_AT,
     );
     let wtxn = metadata.write_txn().unwrap();
+    brain_metadata::test_support::fixture_entity_types(&wtxn, scope().namespace_id);
     brain_metadata::entity::ops::entity_put_named(
         &wtxn,
         &brain_metadata::tables::entity_mention::fixture_entity_keys(),

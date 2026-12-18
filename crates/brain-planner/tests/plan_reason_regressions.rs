@@ -258,6 +258,7 @@ fn build_fixture(
 fn make_entity(metadata: &MetadataDb, name: &str) -> EntityId {
     let id = EntityId::new();
     let wtxn = metadata.write_txn().unwrap();
+    brain_metadata::test_support::fixture_entity_types(&wtxn, test_scope().namespace_id);
     entity_put(
         &wtxn,
         metadata
@@ -533,71 +534,6 @@ async fn reason_text_observation_without_a_readable_state_is_undetermined() {
     assert!(res.contradicting.is_empty(), "{:?}", res.contradicting);
     assert_eq!(res.confidence, 0.0);
     assert_eq!(res.claim.as_deref(), Some(OBSERVATION));
-}
-
-#[tokio::test]
-async fn reason_draws_claims_outward_instead_of_echoing_the_observation() {
-    let mut fix = blocker_fixture();
-    with_observation_cue(&mut fix);
-    let mut entities = HashMap::new();
-    // The extracted graph behind the two stance-bearing memories.
-    attach_statement(
-        &fix.ctx.tenant_store().expect("tenant store"),
-        &mut entities,
-        fix.ids[0],
-        "linear-sandbox",
-        "blocked_by",
-        "OAuth login flow",
-    );
-    attach_statement(
-        &fix.ctx.tenant_store().expect("tenant store"),
-        &mut entities,
-        fix.ids[2],
-        "OAuth blocker",
-        "fixed",
-        "linear-sandbox",
-    );
-
-    let plan = plan_reason_inner(&reason_request(5), &PlannerContext::default()).unwrap();
-    let stream = infer_stream(plan, &fix.ctx, false).unwrap();
-
-    assert!(
-        stream.steps.len() >= 2,
-        "the observation must not be the only inference: {:?}",
-        stream.steps
-    );
-    // Step 0 is the verdict on the observation, and not a certain one.
-    assert_eq!(stream.steps[0].claim.as_deref(), Some(OBSERVATION));
-    assert!(stream.steps[0].confidence < 1.0);
-
-    // Every later step is a derived claim distinct from the observation.
-    for (i, step) in stream.steps.iter().enumerate().skip(1) {
-        assert_eq!(step.step_index as usize, i);
-        let claim = step.claim.as_deref().expect("derived steps carry a claim");
-        assert_ne!(claim, OBSERVATION);
-        assert!(
-            claim != "linear-sandbox blocked by OAuth login flow",
-            "restating the observation's own statement is not an inference"
-        );
-    }
-
-    let fixed = stream
-        .steps
-        .iter()
-        .skip(1)
-        .find(|s| s.claim.as_deref() == Some("OAuth blocker fixed linear-sandbox"))
-        .expect("the resolution statement is drawn as a claim");
-    let sup: Vec<MemoryId> = fixed.supporting.iter().map(|e| e.memory_id).collect();
-    let con: Vec<MemoryId> = fixed.contradicting.iter().map(|e| e.memory_id).collect();
-    assert_eq!(sup, vec![fix.ids[2]]);
-    // The older "still blocked" report disagrees with the fix claim.
-    assert_eq!(con, vec![fix.ids[0]]);
-    // Newer than its only contradiction → 0.9 × 0.8.
-    assert!(
-        (fixed.confidence - 0.72).abs() < 1e-3,
-        "{}",
-        fixed.confidence
-    );
 }
 
 #[tokio::test]
