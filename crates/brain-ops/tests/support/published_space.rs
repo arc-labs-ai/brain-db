@@ -59,6 +59,9 @@ struct FixtureSpace {
     semantic: Arc<GenerationRetriever>,
 }
 
+/// The record LSN fixture assertion sets are filed at.
+const ASSERTION_LSN: u64 = 1_000;
+
 pub struct MemorySeed<'a> {
     pub text: &'a str,
     pub kind: MemoryKind,
@@ -269,6 +272,30 @@ impl PublishedSpace {
         MetadataDb::open(self.entry(space).paths.records())
             .unwrap()
             .with_entity_keys(self.read_keys(space).clone())
+    }
+
+    /// File `assertion` as `memory`'s admitted write-time assertion over its
+    /// whole `text`, sealed for the memory's own subject under the
+    /// generation's keys.
+    pub fn seed_assertion(
+        &self,
+        space: SpaceId,
+        memory: MemoryId,
+        text: &str,
+        assertion: &brain_metadata::test_support::FixtureAssertion<'_>,
+    ) {
+        let db = self.reasoning_db(space);
+        let txn = db.statement_write_txn().unwrap();
+        brain_metadata::test_support::put_fixture_assertion(
+            &txn,
+            self.read_keys(space).as_ref(),
+            self.read_keys(space).identity(),
+            memory,
+            text,
+            assertion,
+            ASSERTION_LSN,
+        );
+        txn.commit().unwrap();
     }
 
     pub fn payload_key_loader(

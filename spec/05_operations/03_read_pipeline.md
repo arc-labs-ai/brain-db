@@ -1759,6 +1759,21 @@ singleton base set, so the `alignment` term in each item's score is absent. The
 trace reports that explicitly — `ReasonTrace.centroid.computed = false` with a
 `skipped_reason` (§20d).
 
+Stance comes only from write-time assertions; no word rule reads agreement out
+of text.
+
+- A `ByText` observation carries no assertion, so it agrees or disagrees with
+  nothing: its base hits are reported as undetermined or unrelated, and its
+  supporting and contradicting evidence comes from the outward edge walks.
+- A `ByMemoryId` observation in an exact space takes the stance of the
+  memory's first admitted assertion that states one.
+- Each derived claim (an inference step after the first) is judged against the
+  evidence memories' own admitted assertions: an evidence memory whose
+  assertion states the same predicate, kind and recurrence with the opposite
+  polarity counts against a claim written from an assertion. A rival statement
+  on the claim's own contested fact counts against it only when the rival
+  statement and its evidence memory are both inside the session filter.
+
 ### 16. The "confidence is a hint" warning
 
 The aggregate confidence is a rough indicator. It's not:

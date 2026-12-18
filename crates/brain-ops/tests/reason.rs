@@ -736,3 +736,333 @@ fn text_reason_with_unknown_txn_is_refused_before_its_cue_embeds() {
         assert_eq!(calls.load(Ordering::SeqCst), before, "no cue was embedded");
     })
 }
+
+// ---------------------------------------------------------------------------
+// Derived claims judged against write-time assertions.
+// ---------------------------------------------------------------------------
+
+/// Seeds memories, typed facts and write-time assertions in the reasoning
+/// space, the way the write path leaves them for REASON to read.
+struct ClaimSpace {
+    space: PlanReasonSpace,
+    caller: RequestCaller,
+}
+
+impl ClaimSpace {
+    const SESSION: u64 = 42;
+
+    fn new() -> Self {
+        let space = PlanReasonSpace::new(Arc::new(NopDispatcher));
+        let id = space.space().space("reasoning");
+        let caller = space.space().caller(id, u32::MAX);
+        Self { space, caller }
+    }
+
+    fn context(&self) -> &OpsContext {
+        self.space.space().context_for(self.caller.space_id)
+    }
+
+    fn memory(&self, text: &str, session: u64, vector: Option<&[f32; VECTOR_DIM]>) -> MemoryId {
+        self.space.space().seed_record(
+            self.caller.space_id,
+            published_space::MemorySeed {
+                text,
+                kind: MemoryKind::Episodic,
+                session: SessionId(session),
+                vector,
+                subject_keyed: true,
+                file_text: true,
+            },
+        )
+    }
+
+    fn link(&self, from: MemoryId, to: MemoryId, kind: EdgeKind) {
+        self.space
+            .space()
+            .seed_link(self.caller.space_id, from, to, kind);
+    }
+
+    /// `subject predicate object`, evidenced by `memory`, written in
+    /// `session`; a new subject entity is named from `memory`.
+    fn fact(
+        &self,
+        memory: MemoryId,
+        session: u64,
+        subject: &str,
+        predicate: &str,
+        object: &str,
+    ) -> (EntityId, brain_core::PredicateId, brain_core::StatementId) {
+        self.fact_about(memory, session, Err(subject), predicate, object)
+    }
+
+    /// [`Self::fact`] about an existing entity (`Ok`) or a new one named
+    /// from `memory` (`Err`).
+    fn fact_about(
+        &self,
+        memory: MemoryId,
+        session: u64,
+        subject: Result<EntityId, &str>,
+        predicate: &str,
+        object: &str,
+    ) -> (EntityId, brain_core::PredicateId, brain_core::StatementId) {
+        let published = self.space.space();
+        let scope = self.context().executor.caller_scope();
+        let db = published.reasoning_db(self.caller.space_id);
+        let keys = published.read_keys(self.caller.space_id);
+        let wtxn = db.statement_write_txn().expect("write txn");
+        let entity =
+            subject.unwrap_or_else(|name| seed_entity(&wtxn, keys.as_ref(), scope, name, memory));
+        let predicate = brain_metadata::schema::predicate::predicate_intern_or_get(
+            &wtxn,
+            brain_metadata::DeclScope::base("test"),
+            predicate,
+            0,
+            1,
+        )
+        .expect("intern predicate");
+        let statement = Statement::new_root(
+            brain_core::StatementId::new(),
+            StatementKind::Fact,
+            SubjectRef::Entity(entity),
+            predicate,
+            StatementObject::Value(StatementValue::Text(object.into())),
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Asserted,
+            brain_core::WriterChannel::first_party(1),
+            0.9,
+            EvidenceRef::inline_from_slice(&[EvidenceEntry::from_parts(
+                memory,
+                brain_core::SourceGroup::from_group_id(1),
+                0.9,
+                1,
+                ExtractorId::from(0),
+            )]),
+            ExtractorId::from(0),
+            1,
+            1,
+        );
+        let id = brain_metadata::statement::statement_create(
+            &wtxn,
+            scope,
+            SessionId(session),
+            &statement,
+            1,
+        )
+        .expect("create fact");
+        wtxn.commit().expect("commit fact");
+        (entity, predicate, id)
+    }
+
+    /// `memory` asserts its whole `text` as a `block` state of `polarity`,
+    /// optionally as the assertion `projects` was written from.
+    fn assert_state(
+        &self,
+        memory: MemoryId,
+        text: &str,
+        polarity: brain_core::nodes::Polarity,
+        projects: Option<brain_core::StatementId>,
+    ) {
+        self.space.space().seed_assertion(
+            self.caller.space_id,
+            memory,
+            text,
+            &brain_metadata::test_support::FixtureAssertion {
+                predicate: "block",
+                kind: brain_core::nodes::AssertionKind::State,
+                polarity,
+                projects,
+            },
+        );
+    }
+
+    async fn reason(
+        &self,
+        observation: MemoryId,
+        sessions: Option<Vec<u64>>,
+    ) -> ReasonResponseFrame {
+        let mut req = reason_req(ObservationInput::ByMemoryId(observation.into()), 2, 10);
+        req.session_filter = sessions;
+        collect_reason_frames(self.space.reason(req, self.context()).await.unwrap())
+    }
+}
+
+/// A derived claim written from a memory's admitted assertion is contradicted
+/// by an evidence memory whose own admitted assertion states the opposite.
+#[test]
+fn a_derived_claim_is_contradicted_by_an_opposite_write_time_assertion() {
+    run_in_glommio(|| async {
+        const OBSERVED: &str = "the release is blocked";
+        const CLAIM: &str = "the release blocks the deploy pipeline";
+        const LIFTED: &str = "the release is not blocked anymore";
+        let fix = ClaimSpace::new();
+        let session = ClaimSpace::SESSION;
+        let observation = fix.memory(OBSERVED, session, Some(&VECTOR));
+        let claimed = fix.memory(CLAIM, session, None);
+        let lifted = fix.memory(LIFTED, session, None);
+        fix.link(observation, claimed, EdgeKind::Supports);
+        fix.link(observation, lifted, EdgeKind::Supports);
+        let (_, _, fact) = fix.fact(claimed, session, "release", "blocks", "deploy pipeline");
+        use brain_core::nodes::Polarity;
+        fix.assert_state(observation, OBSERVED, Polarity::Positive, None);
+        fix.assert_state(claimed, CLAIM, Polarity::Positive, Some(fact));
+        fix.assert_state(lifted, LIFTED, Polarity::Negative, None);
+
+        let frame = fix.reason(observation, None).await;
+        let derived = frame
+            .inferences
+            .iter()
+            .skip(1)
+            .find(|step| step.claim == CLAIM)
+            .unwrap_or_else(|| panic!("the asserted fact is drawn as a claim: {frame:?}"));
+        assert_eq!(derived.supporting_memories, vec![claimed.raw()]);
+        assert_eq!(derived.contradicting_memories, vec![lifted.raw()]);
+    })
+}
+
+/// A rival claim on a derived claim's own fact counts against it only when
+/// both the rival statement's session and its evidence memory's session are
+/// inside the session filter.
+#[test]
+fn stance_rivals_require_both_statement_and_memory_session_membership() {
+    use brain_metadata::tables::contradiction::{
+        contest_index_key, contradiction_outcome, ContradictionAudit,
+        STATEMENT_CONTRADICTION_AUDIT_TABLE,
+    };
+
+    const OBSERVED: &str = "status of the OAuth login flow today";
+    const OTHER: u64 = ClaimSpace::SESSION + 1;
+    for (rival_memory_session, rival_statement_session) in
+        [(ClaimSpace::SESSION, OTHER), (OTHER, ClaimSpace::SESSION)]
+    {
+        run_in_glommio(move || async move {
+            let fix = ClaimSpace::new();
+            let session = ClaimSpace::SESSION;
+            let observation = fix.memory(OBSERVED, session, Some(&VECTOR));
+            fix.assert_state(
+                observation,
+                OBSERVED,
+                brain_core::nodes::Polarity::Positive,
+                None,
+            );
+            // Reachable only as a rival's evidence: no vector, no edge.
+            let rival_memory = fix.memory(
+                "the OAuth login flow works at Stripe",
+                rival_memory_session,
+                None,
+            );
+            let (entity, predicate, seed) =
+                fix.fact(observation, session, "OAuth login flow", "works_at", "Acme");
+            let (_, _, rival) = fix.fact_about(
+                rival_memory,
+                rival_statement_session,
+                Ok(entity),
+                "works_at",
+                "Stripe",
+            );
+            {
+                let published = fix.space.space();
+                let db = published.reasoning_db(fix.caller.space_id);
+                let wtxn = db.statement_write_txn().expect("write txn");
+                wtxn.open_table(STATEMENT_CONTRADICTION_AUDIT_TABLE)
+                    .unwrap()
+                    .insert(
+                        contest_index_key(fix.context().executor.caller_scope(), entity, predicate),
+                        ContradictionAudit {
+                            audit_id_bytes: [1; 16],
+                            subject_bytes: entity.to_bytes(),
+                            predicate_id: predicate.raw(),
+                            contradicting_statement_ids: vec![seed.to_bytes(), rival.to_bytes()],
+                            detected_at_unix_nanos: 1,
+                            resolved_at_unix_nanos: None,
+                            outcome: contradiction_outcome::PENDING,
+                        },
+                    )
+                    .unwrap();
+                wtxn.commit().expect("commit contest");
+            }
+
+            // The observation's own claim, and what counts against it.
+            let seed_claim_contradicting = |frame: &ReasonResponseFrame| {
+                frame
+                    .inferences
+                    .iter()
+                    .skip(1)
+                    .find(|step| step.claim == "OAuth login flow works at Acme")
+                    .map(|step| step.contradicting_memories.clone())
+                    .unwrap_or_default()
+            };
+            let unscoped = fix.reason(observation, None).await;
+            assert_eq!(
+                seed_claim_contradicting(&unscoped),
+                vec![rival_memory.raw()],
+                "unscoped, the rival claim's memory counts against the seed claim: {unscoped:?}"
+            );
+            let scoped = fix.reason(observation, Some(vec![session])).await;
+            assert!(
+                seed_claim_contradicting(&scoped).is_empty(),
+                "a rival outside the session filter on either side does not count: {scoped:?}"
+            );
+        });
+    }
+}
+
+/// REASON draws claims outward from the typed graph around its evidence
+/// instead of restating the observation, and judges each against the
+/// write-time assertions of the memories around it.
+#[test]
+fn reason_draws_claims_outward_instead_of_echoing_the_observation() {
+    run_in_glommio(|| async {
+        // The observation reads as its own typed fact renders, so drawing
+        // that fact back would restate it.
+        const OBSERVED: &str = "linear-sandbox blocked by OAuth login flow";
+        const FIXED: &str = "OAuth blocker fixed linear-sandbox";
+        let fix = ClaimSpace::new();
+        let session = ClaimSpace::SESSION;
+        use brain_core::nodes::Polarity;
+        let observation = fix.memory(OBSERVED, session, Some(&VECTOR));
+        let resolution = fix.memory(FIXED, session, None);
+        fix.link(observation, resolution, EdgeKind::Contradicts);
+        // The observation's own fact, and the newer resolution's fact.
+        fix.fact(
+            observation,
+            session,
+            "linear-sandbox",
+            "blocked_by",
+            "OAuth login flow",
+        );
+        let (_, _, fixed) = fix.fact(
+            resolution,
+            session,
+            "OAuth blocker",
+            "fixed",
+            "linear-sandbox",
+        );
+        fix.assert_state(observation, OBSERVED, Polarity::Positive, None);
+        fix.assert_state(resolution, FIXED, Polarity::Negative, Some(fixed));
+
+        let frame = fix.reason(observation, None).await;
+        let steps = &frame.inferences;
+        assert!(
+            steps.len() >= 2,
+            "the observation must not be the only inference: {steps:?}"
+        );
+        // Step 0 is the verdict on the observation, and not a certain one.
+        assert!(steps[0].confidence < 1.0);
+        for (i, step) in steps.iter().enumerate().skip(1) {
+            assert_eq!(step.step_index as usize, i);
+            assert_ne!(step.claim, OBSERVED);
+            assert_ne!(
+                step.claim, "linear-sandbox blocked by OAuth login flow",
+                "restating the observation's own statement is not an inference"
+            );
+        }
+        let drawn = steps
+            .iter()
+            .skip(1)
+            .find(|step| step.claim == FIXED)
+            .expect("the resolution statement is drawn as a claim");
+        assert_eq!(drawn.supporting_memories, vec![resolution.raw()]);
+        // The older "still blocked" report disagrees with the fix claim.
+        assert_eq!(drawn.contradicting_memories, vec![observation.raw()]);
+    })
+}
