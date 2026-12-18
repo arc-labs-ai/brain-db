@@ -160,7 +160,7 @@ mod offer_check;
 mod space_permits;
 
 use kept_compositions::{KeptComposition, KeptCompositions};
-use offer_check::{offer_is_stale, reads_offer, OfferRefreshes};
+use offer_check::{offer_is_stale, reads_offer};
 use space_permits::{PreparationPermit, SpacePermitLimits, SpacePermits};
 
 type MetadataStore = brain_planner::SharedMetadataDb;
@@ -306,9 +306,6 @@ pub struct ExtractorWorker {
     /// Finished compositions of members prepared but not committed; their
     /// next attempt resumes from them while its inputs are unchanged.
     kept_compositions: Mutex<KeptCompositions>,
-    /// Members already sent back once because an earlier member committed a
-    /// cell their composition was not offered.
-    offer_refreshes: Mutex<OfferRefreshes>,
     /// Classifier cursors and results for still-queued memories. Capacity follows the
     /// configured wake queue; fresh work waits when every slot holds pending
     /// progress, so incomplete state is never evicted.
@@ -618,7 +615,6 @@ impl ExtractorWorker {
             kept_compositions: Mutex::new(KeptCompositions::new(
                 bounds.derivation_preparation_bytes,
             )),
-            offer_refreshes: Mutex::new(OfferRefreshes::new(SpaceDerivationInput::MAX_TRACKED_IDS)),
             classifier_progress: Mutex::new(ClassifierProgressState::new(progress_capacity)),
             last_llm_success_unix_nanos: AtomicU64::new(0),
             rebuild_deps: None,
@@ -1169,8 +1165,8 @@ struct SpacePhaseReport {
     deferred: usize,
     /// Memories waiting until their next extraction attempt.
     backing_off: usize,
-    /// Memories left queued because an earlier member committed a cell their
-    /// composition was not offered; counted in `deferred` too.
+    /// Members composed a second time because an earlier member committed a
+    /// cell their composition was not offered.
     offers_refreshed: usize,
     statements: u32,
     /// Commit batches sent to the owner.
@@ -1545,7 +1541,6 @@ fn note_space_error(
         SpaceDerivationPortError::SpaceGone => {
             worker.space_retries.lock().forget_target(target);
             worker.kept_compositions.lock().forget_target(target);
-            worker.offer_refreshes.lock().forget_target(target);
             worker.space_backoff.lock().forget(target);
         }
         error @ SpaceDerivationPortError::NoCredential(_) => {
@@ -2124,17 +2119,7 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
                     lane.admission.close();
                 }
                 if !batch.is_empty() {
-                    match commit_space_batch(
-                        self.worker,
-                        self.ctx,
-                        self.port,
-                        lane.target,
-                        batch,
-                        &self.now,
-                        report,
-                    )
-                    .await
-                    {
+                    match commit_space_batch(self, lane.target, batch, report).await {
                         Ok(SpaceProgress::Advanced) => {}
                         blocked => break 'chunks blocked,
                     }
@@ -2671,18 +2656,21 @@ async fn commit_stale_batch(
 /// Settle completed attempts even after the cycle stops admitting new work,
 /// in order, each member that reads its offer after every earlier member
 /// that states a single-valued property has committed: the batch is cut
-/// before such a member, and a member whose offer is stale stays queued for
-/// a fresh composition ([`offer_check`]).
-async fn commit_space_batch(
-    worker: &ExtractorWorker,
-    ctx: &WorkerContext,
-    port: &dyn SpaceDerivationPort,
+/// before such a member. A member whose offer is stale is composed once more
+/// against the current cells while the rest of the batch commits, and that
+/// composition commits at the end of the batch without another check
+/// ([`offer_check`]); an attempt therefore composes at most twice.
+async fn commit_space_batch<F: Fn() -> u64>(
+    cycle: &SpaceCycle<'_, F>,
     target: SpaceDerivationTarget,
     round: Vec<SpaceSettle<'_>>,
-    now: &impl Fn() -> u64,
     report: &mut SpacePhaseReport,
 ) -> Result<SpaceProgress, SpaceDerivationPortError> {
+    let SpaceCycle {
+        worker, ctx, port, ..
+    } = cycle;
     let mut rest = round.into_iter().peekable();
+    let mut recompositions = Vec::new();
     while rest.peek().is_some() {
         let mut sub_round = Vec::new();
         let mut states_property = false;
@@ -2694,20 +2682,34 @@ async fn commit_space_batch(
             states_property |= reads;
             sub_round.extend(rest.next());
         }
-        let sub_round = drop_stale_offers(worker, port, target, sub_round, report).await;
+        let (sub_round, stale) = split_stale_offers(*port, target, sub_round).await;
+        for (settle, fresh) in stale {
+            report.offers_refreshed += 1;
+            recompositions.push(Box::pin(recompose(cycle, target, settle, fresh)));
+        }
         if sub_round.is_empty() {
             continue;
         }
-        let progress = commit_space_round(worker, ctx, port, target, sub_round, now, report).await;
+        let progress =
+            commit_space_round(worker, ctx, *port, target, sub_round, &cycle.now, report).await;
         if !matches!(progress, Ok(SpaceProgress::Advanced)) {
             for (input, member, _) in rest {
+                report.deferred += 1;
+                keep_member(worker, target, &input, member);
+            }
+            for settle in futures_util::future::join_all(recompositions).await {
+                let (input, member, _) = settle;
                 report.deferred += 1;
                 keep_member(worker, target, &input, member);
             }
             return progress;
         }
     }
-    Ok(SpaceProgress::Advanced)
+    if recompositions.is_empty() {
+        return Ok(SpaceProgress::Advanced);
+    }
+    let recomposed = futures_util::future::join_all(recompositions).await;
+    commit_space_round(worker, ctx, *port, target, recomposed, &cycle.now, report).await
 }
 
 /// Whether the member's composition states a single-valued property and so
@@ -2719,32 +2721,27 @@ fn member_reads_offer(input: &SpaceDerivationInput, member: &SpaceDerivationMemb
     }
 }
 
-/// The members of `round` whose offer is still current. Each member that
-/// reads its offer and was not already sent back for it is offered again from
-/// the current snapshot; a stale one stays queued, recorded so its next
-/// attempt commits with the offer it composed against. A failed read keeps
-/// every member.
-async fn drop_stale_offers<'a>(
-    worker: &ExtractorWorker,
+/// `round` split into the members whose offer is still current and the
+/// members whose offer is stale, each with its input as loaded now. Every
+/// member that reads its offer is offered again from the current snapshot.
+/// A failed read keeps every member as composed.
+async fn split_stale_offers<'a>(
     port: &dyn SpaceDerivationPort,
     target: SpaceDerivationTarget,
     round: Vec<SpaceSettle<'a>>,
-    report: &mut SpacePhaseReport,
-) -> Vec<SpaceSettle<'a>> {
-    let checked: Vec<MemoryId> = {
-        let refreshes = worker.offer_refreshes.lock();
-        round
-            .iter()
-            .filter(|(input, member, _)| {
-                member_reads_offer(input, member) && !refreshes.refreshed(target, input.memory_id())
-            })
-            .map(|(input, _, _)| input.memory_id())
-            .collect()
-    };
+) -> (
+    Vec<SpaceSettle<'a>>,
+    Vec<(SpaceSettle<'a>, SpaceDerivationInput)>,
+) {
+    let checked: Vec<MemoryId> = round
+        .iter()
+        .filter(|(input, member, _)| member_reads_offer(input, member))
+        .map(|(input, _, _)| input.memory_id())
+        .collect();
     if checked.is_empty() {
-        return round;
+        return (round, Vec::new());
     }
-    let current = match port.load_tracked(target, checked).await {
+    let mut current = match port.load_tracked(target, checked).await {
         Ok(current) => current,
         Err(error) => {
             debug!(
@@ -2754,43 +2751,64 @@ async fn drop_stale_offers<'a>(
                 %error,
                 "exact-space offer check read failed",
             );
-            return round;
+            return (round, Vec::new());
         }
     };
     let mut kept = Vec::with_capacity(round.len());
+    let mut stale = Vec::new();
     for settle in round {
         let (input, member, _) = &settle;
-        let stale = match member.stages() {
+        let fresh = match member.stages() {
             SpaceDerivationStages::Completed { composed, .. } => current
                 .iter()
-                .find(|fresh| fresh.memory_id() == input.memory_id())
-                .and_then(SpaceDerivationInput::attempt)
-                .is_some_and(|fresh| {
-                    offer_is_stale(
-                        member.attempt().known_properties(),
-                        fresh.known_properties(),
-                        composed,
-                    )
-                }),
-            SpaceDerivationStages::Failed(_) => false,
+                .position(|fresh| {
+                    fresh.memory_id() == input.memory_id()
+                        && fresh.attempt().is_some_and(|fresh| {
+                            offer_is_stale(
+                                member.attempt().known_properties(),
+                                fresh.known_properties(),
+                                composed,
+                            )
+                        })
+                })
+                .map(|index| current.swap_remove(index)),
+            SpaceDerivationStages::Failed(_) => None,
         };
-        if !stale {
-            kept.push(settle);
-            continue;
+        match fresh {
+            Some(fresh) => {
+                debug!(
+                    target: "brain_workers::extractor",
+                    memory_id = %format_args!("{:032x}", u128::from(input.memory_id())),
+                    space = %target.space().0,
+                    "exact-space member offered a stale cell set; recomposing",
+                );
+                stale.push((settle, fresh));
+            }
+            None => kept.push(settle),
         }
-        let id = input.memory_id();
-        debug!(
-            target: "brain_workers::extractor",
-            memory_id = %format_args!("{id:032x}", id = u128::from(id)),
-            space = %target.space().0,
-            "exact-space member offered a stale cell set; recomposing",
-        );
-        worker.offer_refreshes.lock().record(target, id);
-        worker.space_retries.lock().remove(target, id);
-        report.deferred += 1;
-        report.offers_refreshed += 1;
     }
-    kept
+    (kept, stale)
+}
+
+/// The member composed once more from `fresh`, the input loaded with the
+/// current cells; the member as first composed when that composition does
+/// not complete.
+async fn recompose<'a, F: Fn() -> u64>(
+    cycle: &SpaceCycle<'_, F>,
+    target: SpaceDerivationTarget,
+    settle: SpaceSettle<'a>,
+    fresh: SpaceDerivationInput,
+) -> SpaceSettle<'a> {
+    let fresh = Rc::new(fresh);
+    match Box::pin(derive_space_member(cycle, target, &fresh)).await {
+        SpaceVerdict::Settle(member)
+            if matches!(member.stages(), SpaceDerivationStages::Completed { .. }) =>
+        {
+            let (_, _, timing) = settle;
+            (fresh, *member, timing)
+        }
+        _ => settle,
+    }
 }
 
 /// Commit one round in input order. The owner answers a prefix of a batch.
@@ -2980,7 +2998,6 @@ async fn settle_committed(
     report: &mut SpacePhaseReport,
 ) {
     worker.space_retries.lock().remove(target, memory_id);
-    worker.offer_refreshes.lock().settle(target, memory_id);
     report.settled += 1;
     report.statements = report.statements.saturating_add(counts.statements);
     let (status, reason) = match abandoning {
@@ -16360,13 +16377,12 @@ define kind audit_entry {
             }
         }
 
-        /// An update composed beside the fact it updates commits only after it
-        /// is composed again against the cell that fact committed: the first
-        /// member commits, the second is sent back once and cites the cell in
-        /// its next composition, and a member stating no property is never
-        /// held back.
+        /// An update composed beside the fact it updates is composed again
+        /// against the cell that fact committed, in the same phase, and cites
+        /// it; the members after it commit meanwhile, a member stating no
+        /// property is never held back, and no attempt composes a third time.
         #[test]
-        fn space_drain_sends_back_a_member_offered_a_cell_an_earlier_member_committed() {
+        fn space_drain_recomposes_once_a_member_offered_a_cell_an_earlier_member_committed() {
             let mut env = setup(None);
             let composer = Rc::new(PropertyComposer {
                 properties: BTreeMap::from([(1, "contract price"), (2, "renewal price")]),
@@ -16393,28 +16409,31 @@ define kind audit_entry {
                     Some("$48,000 per year"),
                 )
                 .unwrap()]);
+            // Member 3 commits one more cell before member 2's second
+            // composition commits: no third composition follows.
+            let later = brain_core::nodes::KnownProperties::new([
+                brain_core::nodes::KnownProperty::new("Acme Corp", "contract price", None).unwrap(),
+                brain_core::nodes::KnownProperty::new("Acme Corp", "headcount", None).unwrap(),
+            ]);
             port.offers_after_commit
                 .borrow_mut()
-                .insert(id(1), (id(2), cell));
+                .extend([(id(1), (id(2), cell)), (id(3), (id(2), later))]);
             glommio::LocalExecutor::default().run(async {
-                let first = run_phase(&env, &port, 8, now_unix_nanos).await;
-                assert_eq!(first.offers_refreshed, 1);
-                assert_eq!(port.queued(target()), vec![id(2)]);
+                let report = run_phase(&env, &port, 8, now_unix_nanos).await;
+                assert_eq!((report.settled, report.offers_refreshed), (3, 1));
+                assert!(port.queued(target()).is_empty());
                 assert_eq!(
                     port.commits()
                         .iter()
                         .map(|(id, _, _)| *id)
                         .collect::<Vec<_>>(),
-                    vec![id(1), id(3)]
+                    vec![id(1), id(3), id(2)]
                 );
-                let second = run_phase(&env, &port, 8, now_unix_nanos).await;
-                assert_eq!((second.settled, second.offers_refreshed), (1, 0));
-                assert!(port.queued(target()).is_empty());
+                assert_eq!(env.worker.space_retries.lock().len, 0);
             });
             let mut offers = composer.offers.borrow().clone();
             offers.sort_unstable();
             assert_eq!(offers, vec![(1, 0), (2, 0), (2, 1), (3, 0)]);
-            assert!(!env.worker.offer_refreshes.lock().refreshed(target(), id(2)));
         }
 
         struct Env {
