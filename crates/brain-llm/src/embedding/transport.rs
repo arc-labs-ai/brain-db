@@ -242,7 +242,7 @@ mod tests {
         let transport = ReqwestTransport::new("openai", AuthScheme::BEARER);
         let refused = transport
             .post(EmbedHttpRequest {
-                url: "http://169.254.169.254/v1/embeddings".into(),
+                url: "https://169.254.169.254/v1/embeddings".into(),
                 api_key: "sk-supersecret-value".into(),
                 body: b"{}".to_vec(),
                 timeout: Duration::from_secs(5),
@@ -287,7 +287,11 @@ mod client_rules {
     /// Serve `/v1/embeddings` as a redirect to a second path, and anything
     /// else as a success, recording every request and the header `watch`
     /// names.
+    ///
+    /// A loopback HTTP endpoint is a development destination, so the process
+    /// runs under the development egress policy.
     async fn redirecting_server(watch: &'static str) -> (String, Arc<Mutex<Vec<Seen>>>) {
+        crate::egress::enable_test_development();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("a loopback port");

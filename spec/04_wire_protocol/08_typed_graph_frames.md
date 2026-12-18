@@ -921,7 +921,7 @@ pub struct RelationEvidence {
 }
 
 pub struct RelationSource {
-    pub memory_id: WireUuid,
+    pub memory_id: WireMemoryId,        // packed u128, as on ENCODE and MEMORY_INSPECT
     pub assertion_id: Option<AssertionId>, // absent for a directly written relation
 }
 

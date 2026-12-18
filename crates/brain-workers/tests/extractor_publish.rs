@@ -394,34 +394,47 @@ async fn drain_pipeline_failure_publishes_one_failed_event() {
     }
 }
 
-/// End-to-end: the seeded `brain:entity_mentions` pattern extractor,
-/// materialised verbatim from the system schema and driven through a
-/// full worker cycle, must persist at least one entity for entity-rich
-/// text. This reproduces the `entities=0` ENCODE bug at the apply
-/// boundary — if the entity count comes back zero here, candidates are
-/// being dropped at resolution / write, not at the tier.
+/// End-to-end: admission takes entities only from cited classifier
+/// detections of declared types. A pattern extractor declared in the schema
+/// language, persisted as an extractor definition, materialised from that
+/// row and driven through a full worker cycle, matches spans but mints no
+/// entity, and its stage still completes successfully exactly once.
 #[tokio::test(flavor = "current_thread")]
-async fn seeded_pattern_extractor_persists_entities_end_to_end() {
-    // Build the fixture first so its DB is seeded with the system
-    // schema; then read the seeded pattern extractor def back out and
-    // materialise it into the worker's registry — exactly the shard
-    // path minus the live classifier model.
-    let mut fixture = build_fixture_with_registry(ExtractorRegistry::new());
-    let pattern_def = {
-        let rtxn = fixture.metadata.read_txn().unwrap();
-        let defs = brain_metadata::extractor_list(&rtxn).expect("extractor_list");
-        defs.into_iter()
-            .find(|d| d.kind() == Some(ExtractorKind::Pattern))
-            .expect("system schema seeds a pattern extractor")
-    };
+async fn pattern_extractor_mentions_mint_no_entities() {
+    let schema = brain_protocol::schema::parse_schema(
+        r"define extractor entity_mentions {
+    kind: pattern
+    target: entity_or_statement
+    patterns [
+        /\b([A-Z]\.\s*[A-Z][a-z]+)\b/
+    ]
+    confidence: 0.7
+}",
+    )
+    .expect("pattern extractor declaration parses");
+    let ast = schema
+        .items
+        .into_iter()
+        .find_map(|item| match item {
+            brain_protocol::schema::SchemaItem::Extractor(ext) => Some(ext),
+            _ => None,
+        })
+        .expect("the declaration names an extractor");
+    let pattern_def = brain_metadata::tables::extractor::ExtractorDefinition::new(
+        ExtractorId::from(1),
+        "fixture".into(),
+        "entity_mentions".into(),
+        ExtractorKind::Pattern,
+        1,
+        serde_json::to_vec(&ast).expect("definition blob"),
+        0,
+    );
     let pattern = brain_extractors::materialize_pattern_extractor(&pattern_def)
-        .expect("materialize seeded pattern extractor");
+        .expect("materialize declared pattern extractor");
     let mut registry = ExtractorRegistry::new();
     registry.register(Arc::new(pattern));
 
-    // Rebuild the fixture with the populated registry, keeping the same
-    // seeded DB semantics (a fresh seeded DB is equivalent).
-    fixture = build_fixture_with_registry(registry);
+    let fixture = build_fixture_with_registry(registry);
     let mut rx = fixture.ops.events.receiver();
 
     let memory_id = make_memory_id(99);
@@ -439,12 +452,12 @@ async fn seeded_pattern_extractor_persists_entities_end_to_end() {
     assert_eq!(stage.len(), 1, "expected one StageCompleted");
     match stage[0].stage_payload.as_ref().expect("payload") {
         StagePayload::Extractor(p) => {
-            assert!(
-                p.entity_count > 0,
-                "seeded pattern extractor must persist entities for entity-rich text; \
-                 got entity_count=0 with audit_status={:?}",
+            assert_eq!(
+                p.entity_count, 0,
+                "a pattern extractor is not a classifier source; audit_status={:?}",
                 p.audit_status,
             );
+            assert_eq!(p.audit_status, StageAuditStatus::Succeeded);
         }
         other => panic!("unexpected payload: {other:?}"),
     }

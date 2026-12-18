@@ -91,9 +91,10 @@ fn every_tabulated_opcode_exists_in_the_enum() {
     );
 }
 
-/// Retired substrate admin opcode values: 16 requests (`0x0060–0x006F`)
-/// and 16 responses (`0x00E0–0x00EF`), none of which may be reassigned.
-const RETIRED_OPCODE_COUNT: u32 = 32;
+/// Retired substrate admin opcode values: 15 requests (`0x0061–0x006F`)
+/// and 15 responses (`0x00E1–0x00EF`), none of which may be reassigned.
+/// `0x0060` / `0x00E0` carry space status.
+const RETIRED_OPCODE_COUNT: u32 = 30;
 
 #[test]
 fn retired_wire_identities_are_unknown() {

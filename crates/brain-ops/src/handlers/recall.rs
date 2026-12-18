@@ -403,7 +403,7 @@ fn event_witnesses(
             let span = TraceSpan::new(witness.start(), witness.end())
                 .map_err(|error| OpError::Internal(error.to_string()))?;
             Ok(EventWitnessWire {
-                memory_id: witness.memory().to_be_bytes(),
+                memory_id: witness.memory().raw(),
                 span,
             })
         })

@@ -1338,8 +1338,8 @@ Passage and declared-cell responses omit `event_result`.
 Each `values` entry contains `value` and one to eight `witnesses`. The
 `value` map has a `kind` tag of `event_id` (`event_id`), `entity` (`entity_id`)
 or `scalar` (`value`, a typed `StatementValueWire`). Event and entity IDs are
-16-byte CBOR byte strings. A witness contains `memory_id` as a 16-byte CBOR
-byte string and `span: {start, end}` as checked `u32` UTF-8 byte offsets.
+16-byte CBOR byte strings. A witness contains `memory_id` as the packed `u128`
+memory ID and `span: {start, end}` as checked `u32` UTF-8 byte offsets.
 Intersection reserves a witness for each operand before filling the sample,
 with shared citations represented once. Counts have no continuation for any
 outcome. `evidence_complete` is true on a complete page, follows the inverse
