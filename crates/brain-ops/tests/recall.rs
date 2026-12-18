@@ -1027,6 +1027,7 @@ impl Corpus {
         name: &str,
         source: MemoryId,
     ) -> EntityId {
+        brain_metadata::test_support::fixture_entity_types(txn, self.0.published.namespace().raw());
         let id = EntityId::new();
         let mention = Self::mention_of(txn, source, name);
         entity_put(
@@ -2118,7 +2119,9 @@ fn memories_recall_eligibility_precedes_top_k_pipeline() {
             let mut farther = nearest;
             farther[1] = 1.0;
 
-            let seed = |text, vector, model| {
+            // A memory an entity is named from carries the subject whose key
+            // seals the mention.
+            let seed = |text, vector, model, subject_keyed| {
                 published.seed_record_with_model(
                     space,
                     MemorySeed {
@@ -2126,19 +2129,19 @@ fn memories_recall_eligibility_precedes_top_k_pipeline() {
                         kind: MemoryKind::Episodic,
                         session: SessionId::from(42),
                         vector: Some(vector),
-                        subject_keyed: false,
+                        subject_keyed,
                         file_text: true,
                     },
                     model,
                 )
             };
-            let rejected = seed(cue, &nearest, model);
-            let committed = seed("planetarium", &farther, model);
-            let vector_only = seed("unrelated", &nearest, model);
-            seed("unrelated", &nearest, model);
+            let rejected = seed(cue, &nearest, model, false);
+            let committed = seed("planetarium", &farther, model, true);
+            let vector_only = seed("unrelated", &nearest, model, false);
+            seed("unrelated", &nearest, model, false);
             // Four committed and four overlay rows share the query's model.
             for _ in 8..size {
-                seed("unrelated", &nearest, [0xCD; 16]);
+                seed("unrelated", &nearest, [0xCD; 16], false);
             }
 
             let db = redb::Database::open(corpus.0.paths.records()).unwrap();

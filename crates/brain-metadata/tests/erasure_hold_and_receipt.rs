@@ -118,10 +118,12 @@ impl Deployment {
 
 fn store(keys: &Arc<Keys>) -> (tempfile::TempDir, MetadataDb) {
     let dir = tempfile::tempdir().unwrap();
-    let db = MetadataDb::open(dir.path().join("meta.redb"))
-        .unwrap()
-        .with_entity_keys(keys.clone())
-        .with_space_keys(Arc::new(InMemorySpaceKeys::new()));
+    let db = brain_metadata::test_support::open_fixture_store(
+        dir.path().join("meta.redb"),
+        brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+    )
+    .with_entity_keys(keys.clone())
+    .with_space_keys(Arc::new(InMemorySpaceKeys::new()));
     (dir, db)
 }
 

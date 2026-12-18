@@ -123,10 +123,13 @@ fn fresh_metadata() -> (TempDir, NamespaceStores, Arc<MetadataDb>) {
 /// The store holding `namespace`'s rows, from the same resolver the retriever
 /// under test holds — so a row planted here is one the retriever can reach
 /// only by resolving that namespace.
+/// The namespace's store, with the fixture entity types its rows name.
 fn store_for(stores: &NamespaceStores, namespace: u32) -> Arc<MetadataDb> {
-    stores
+    let store = stores
         .get(brain_core::NamespaceId::from(namespace))
-        .expect("open namespace store")
+        .expect("open namespace store");
+    brain_metadata::test_support::declare_fixture_entity_types(store.db(), namespace);
+    store
 }
 
 /// Admit the namespace in the registry and durable catalog before opening its store.

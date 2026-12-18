@@ -850,7 +850,10 @@ mod tests {
     impl Generation {
         fn open() -> Self {
             let dir = tempfile::tempdir().unwrap();
-            let db = MetadataDb::open(dir.path().join("records.redb")).unwrap();
+            let db = brain_metadata::test_support::open_fixture_store(
+                dir.path().join("records.redb"),
+                brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+            );
             let identity =
                 SpaceIdentity::new(NamespaceUuid::allocate(), space(), uuid::Uuid::now_v7())
                     .unwrap();
@@ -861,6 +864,11 @@ mod tests {
             let wtxn = db.write_txn().unwrap();
             materialize_space_edit_receipts(&wtxn).unwrap();
             brain_metadata::test_support::write_memory(&wtxn, scope, evidence).unwrap();
+            brain_metadata::test_support::write_memory_text(
+                &wtxn,
+                evidence,
+                "ada lives in london, then paris",
+            );
             entity_put_named(
                 &wtxn,
                 &keys,

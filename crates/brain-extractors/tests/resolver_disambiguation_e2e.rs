@@ -209,7 +209,10 @@ fn axis_pair(peak: usize, co: usize, peak_w: f32, co_w: f32) -> [f32; VECTOR_DIM
 
 fn fresh_db() -> (TempDir, MetadataDb) {
     let dir = TempDir::new().unwrap();
-    let db = MetadataDb::open(dir.path().join("metadata.redb")).expect("open");
+    let db = brain_metadata::test_support::open_fixture_store(
+        dir.path().join("metadata.redb"),
+        test_scope().namespace_id,
+    );
     (dir, db)
 }
 

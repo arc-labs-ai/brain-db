@@ -666,6 +666,7 @@ mod index {
     fn put_subject(db: &MetadataDb) -> EntityId {
         let id = EntityId::new();
         let wtxn = db.write_txn().expect("wtxn");
+        brain_metadata::test_support::fixture_entity_types(&wtxn, scope().namespace_id);
         entity_put(
             &wtxn,
             db.entity_keys().expect("keys"),

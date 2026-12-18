@@ -1286,6 +1286,7 @@ fn put_named_entity(
     id: EntityId,
     name: &str,
 ) {
+    brain_metadata::test_support::fixture_entity_types(wtxn, __ts().namespace_id);
     brain_metadata::entity_put(
         wtxn,
         metadata.entity_keys().expect("entity keys"),

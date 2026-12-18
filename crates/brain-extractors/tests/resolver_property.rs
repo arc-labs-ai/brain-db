@@ -57,9 +57,11 @@ const NOW: u64 = 1_700_000_000_000_000_000;
 
 fn open_db() -> (TempDir, MetadataDb) {
     let dir = TempDir::new().unwrap();
-    let db = MetadataDb::open(dir.path().join("metadata.redb"))
-        .unwrap()
-        .with_entity_keys(std::sync::Arc::new(keys()));
+    let db = brain_metadata::test_support::open_fixture_store(
+        dir.path().join("metadata.redb"),
+        test_scope().namespace_id,
+    )
+    .with_entity_keys(std::sync::Arc::new(keys()));
     (dir, db)
 }
 

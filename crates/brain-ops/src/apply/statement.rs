@@ -512,7 +512,10 @@ mod tenant_wall_tests {
 
     fn open_db() -> (TempDir, MetadataDb) {
         let dir = TempDir::new().unwrap();
-        let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
+        let db = brain_metadata::test_support::open_fixture_store(
+            dir.path().join("meta.redb"),
+            brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+        );
         (dir, db)
     }
 
@@ -742,7 +745,7 @@ mod content_dedup_tests {
     use brain_metadata::entity::ops::normalize_name;
     use brain_metadata::schema::predicate::predicate_intern;
     use brain_metadata::statement::statement_get;
-    use brain_metadata::{MetadataDb, RowScope};
+    use brain_metadata::RowScope;
     use tempfile::TempDir;
 
     use crate::write::{EvidenceRefPhase, Phase, PhaseAck, Write, WriteId};
@@ -791,7 +794,10 @@ mod content_dedup_tests {
         use brain_metadata::schema::predicate::{predicate_intern_with_subject, ObjectConstraint};
 
         let dir = TempDir::new().unwrap();
-        let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
+        let db = brain_metadata::test_support::open_fixture_store(
+            dir.path().join("meta.redb"),
+            brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+        );
         let scope = scope();
         let entity = Entity::new_active(
             EntityId::new(),
@@ -853,7 +859,10 @@ mod content_dedup_tests {
     #[test]
     fn repeating_an_identical_fact_acks_the_row_that_already_exists() {
         let dir = TempDir::new().unwrap();
-        let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
+        let db = brain_metadata::test_support::open_fixture_store(
+            dir.path().join("meta.redb"),
+            brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+        );
         let scope = scope();
 
         let subject = EntityId::new();
@@ -1185,7 +1194,10 @@ mod asserted_by_tests {
 
     fn fixture() -> (TempDir, MetadataDb, EntityId, PredicateId) {
         let dir = TempDir::new().unwrap();
-        let db = MetadataDb::open(dir.path().join("meta.redb")).unwrap();
+        let db = brain_metadata::test_support::open_fixture_store(
+            dir.path().join("meta.redb"),
+            brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+        );
         let wtxn = db.write_txn().unwrap();
         let subject = EntityId::new();
         let e = Entity::new_active(

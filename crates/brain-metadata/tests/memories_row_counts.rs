@@ -342,6 +342,7 @@ fn memories_row_counts_stay_constant_and_track_replay() {
     let root = tempfile::tempdir().unwrap();
     let (pin, active) = create_space(root.path());
     let (db, pin) = pin.open_for_replay(CACHE).unwrap();
+    brain_metadata::test_support::declare_fixture_entity_types(db.db(), NAMESPACE.raw());
     let identity = pin.identity();
     let scope = RowScope::new(NAMESPACE, identity.space());
     let [source, target] = [memory(1), memory(2)].map(NodeRef::Memory);
@@ -538,6 +539,7 @@ fn people_count_tracks_person_entities() {
     let root = tempfile::tempdir().unwrap();
     let (pin, _) = create_space(root.path());
     let (db, pin) = pin.open_for_replay(CACHE).unwrap();
+    brain_metadata::test_support::declare_fixture_entity_types(db.db(), NAMESPACE.raw());
     let identity = pin.identity();
     let scope = RowScope::new(NAMESPACE, identity.space());
     let owner = SubjectId::from_bytes([1; 16]);

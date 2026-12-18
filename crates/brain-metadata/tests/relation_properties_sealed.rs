@@ -63,9 +63,11 @@ fn keys() -> InMemoryEntityKeys {
 
 fn open_db() -> (tempfile::TempDir, MetadataDb) {
     let dir = tempfile::tempdir().unwrap();
-    let db = MetadataDb::open(dir.path().join("md.redb"))
-        .unwrap()
-        .with_space_keys(std::sync::Arc::new(InMemorySpaceKeys::new()));
+    let db = brain_metadata::test_support::open_fixture_store(
+        dir.path().join("md.redb"),
+        brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+    )
+    .with_space_keys(std::sync::Arc::new(InMemorySpaceKeys::new()));
     (dir, db)
 }
 

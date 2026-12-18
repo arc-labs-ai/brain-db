@@ -1344,6 +1344,10 @@ mod session_scope_tests {
     fn name(f: &Fixture, session: u64, spelling: &str) -> EntityId {
         let store = f.ctx.tenant_store().unwrap();
         let wtxn = store.write_txn().unwrap();
+        brain_metadata::test_support::fixture_entity_types(
+            &wtxn,
+            f.ctx.caller_scope().namespace_id,
+        );
         let id = EntityId::new();
         entity_put(
             &wtxn,

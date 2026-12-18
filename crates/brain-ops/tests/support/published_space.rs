@@ -575,3 +575,34 @@ impl SemanticRetriever for GenerationRetriever {
         )
     }
 }
+
+/// Commit `document` as the exact space's schema in its records store, so the
+/// claims a fixture writes name declared predicates.
+pub fn declare_space_schema(
+    records: &redb::Database,
+    identity: brain_storage::SpaceIdentity,
+    namespace: brain_core::NamespaceId,
+    document: &str,
+) {
+    use brain_metadata::space_schema::{
+        commit_space_schema, SpaceSchemaDecls, SpaceSchemaMode, SpaceSchemaOrigin,
+        SpaceSchemaRequest,
+    };
+    let schema = brain_protocol::schema::parse_schema(document).unwrap();
+    let decls =
+        SpaceSchemaDecls::from_schema(brain_protocol::schema::validate(&schema).unwrap()).unwrap();
+    let origin = SpaceSchemaOrigin {
+        identity,
+        namespace,
+        request_id: brain_core::RequestId::from([0xD5; 16]),
+        request_digest: [0xD5; 32],
+        at_unix_nanos: 1,
+    };
+    let request = SpaceSchemaRequest::new(origin, SpaceSchemaMode::Merge(decls), 1).unwrap();
+    commit_space_schema(
+        brain_metadata::StatementWriteTransaction::begin(records, None).unwrap(),
+        &request,
+        brain_storage::wal::Lsn(1),
+    )
+    .unwrap();
+}

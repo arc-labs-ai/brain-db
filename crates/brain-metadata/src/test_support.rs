@@ -134,10 +134,27 @@ pub fn fixture_entity_types(
 /// `namespace`, as a fixture whose entities use those types needs it.
 pub fn open_fixture_store(path: impl AsRef<std::path::Path>, namespace: u32) -> crate::MetadataDb {
     let db = crate::MetadataDb::open(path).expect("open fixture store");
-    let txn = db.write_txn().expect("fixture vocabulary transaction");
-    fixture_entity_types(&txn, namespace);
-    txn.commit().expect("commit fixture vocabulary");
+    declare_fixture_entity_types(db.db(), namespace);
     db
+}
+
+/// The namespace a fixture registers [`FIXTURE_ENTITY_TYPES`] in when its
+/// entities name those types by id alone. No interned namespace takes this id,
+/// so a schema the fixture uploads under its own namespace never collides
+/// with them.
+pub const FIXTURE_TYPE_NAMESPACE: u32 = u32::MAX;
+
+/// Register [`FIXTURE_ENTITY_TYPES`] in `namespace` in their own committed
+/// transaction. On a store holding no other entity type the ids follow
+/// [`FIXTURE_ENTITY_TYPES`] from [`brain_core::EntityType::PERSON_ID`].
+pub fn declare_fixture_entity_types(
+    db: &redb::Database,
+    namespace: u32,
+) -> [brain_core::EntityTypeId; 6] {
+    let txn = db.begin_write().expect("fixture vocabulary transaction");
+    let ids = fixture_entity_types(&txn, namespace);
+    txn.commit().expect("commit fixture vocabulary");
+    ids
 }
 
 #[cfg(test)]

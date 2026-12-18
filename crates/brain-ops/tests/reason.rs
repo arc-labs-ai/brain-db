@@ -423,6 +423,7 @@ fn seed_entity(
     name: &str,
     memory_id: MemoryId,
 ) -> EntityId {
+    brain_metadata::test_support::fixture_entity_types(wtxn, scope.namespace_id);
     let id = EntityId::new();
     let normalized = brain_metadata::entity::ops::normalize_name(name);
     let e = Entity::new_active(

@@ -228,13 +228,15 @@ fn subject_postings_follow_withdrawal_and_merge() {
     for merge_first in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let rejection = Arc::new(RejectChange::default());
-        let db = MetadataDb::open(dir.path().join("metadata.redb"))
-            .unwrap()
-            .with_statement_maintainers(Arc::new(StatementMaintainers::new(
-                vec![rejection.clone()],
-                Vec::new(),
-                0,
-            )));
+        let db = brain_metadata::test_support::open_fixture_store(
+            dir.path().join("metadata.redb"),
+            brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+        )
+        .with_statement_maintainers(Arc::new(StatementMaintainers::new(
+            vec![rejection.clone()],
+            Vec::new(),
+            0,
+        )));
         let space_keys = InMemorySpaceKeys::new();
         let target = RowScope::from_bytes(1, [1; 16]);
         let sibling = RowScope::from_bytes(1, [2; 16]);

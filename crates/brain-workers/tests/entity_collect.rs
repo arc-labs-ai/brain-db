@@ -93,9 +93,11 @@ fn keyring_erasing(live: &[SubjectId], erased: &[SubjectId]) -> Arc<InMemoryEnti
 fn store(subjects: &[SubjectId]) -> (tempfile::TempDir, MetadataDb, Arc<InMemoryEntityKeys>) {
     let dir = tempfile::tempdir().unwrap();
     let keys = keyring(subjects);
-    let db = MetadataDb::open(dir.path().join("meta.redb"))
-        .unwrap()
-        .with_entity_keys(keys.clone());
+    let db = brain_metadata::test_support::open_fixture_store(
+        dir.path().join("meta.redb"),
+        brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+    )
+    .with_entity_keys(keys.clone());
     (dir, db, keys)
 }
 
@@ -461,9 +463,11 @@ fn seeded_store(dir: &tempfile::TempDir, keys: Arc<InMemoryEntityKeys>) -> (Meta
     let path = dir.path().join("meta.redb");
     let id = EntityId::new();
     {
-        let db = MetadataDb::open(&path)
-            .unwrap()
-            .with_entity_keys(keyring(&[alice()]));
+        let db = brain_metadata::test_support::open_fixture_store(
+            &path,
+            brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+        )
+        .with_entity_keys(keyring(&[alice()]));
         let wtxn = db.write_txn().unwrap();
         entity_put(
             &wtxn,
@@ -476,7 +480,14 @@ fn seeded_store(dir: &tempfile::TempDir, keys: Arc<InMemoryEntityKeys>) -> (Meta
         .unwrap();
         wtxn.commit().unwrap();
     }
-    (MetadataDb::open(&path).unwrap().with_entity_keys(keys), id)
+    (
+        brain_metadata::test_support::open_fixture_store(
+            &path,
+            brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+        )
+        .with_entity_keys(keys),
+        id,
+    )
 }
 
 #[test]
@@ -581,9 +592,11 @@ fn the_phase_two_pass_collects_an_orphaned_row_and_reports_the_count() {
     let dir = tempfile::tempdir().unwrap();
     // The store's key source is the post-erasure ring: alice's data key
     // is destroyed, so no mention of hers is recoverable.
-    let db = MetadataDb::open(dir.path().join("meta.redb"))
-        .unwrap()
-        .with_entity_keys(keyring(&[]));
+    let db = brain_metadata::test_support::open_fixture_store(
+        dir.path().join("meta.redb"),
+        brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+    )
+    .with_entity_keys(keyring(&[]));
     let id = orphan_one(&db);
     assert!(
         is_orphaned(&db, id),
@@ -619,13 +632,18 @@ fn a_phase_two_pass_that_cannot_meet_its_deadline_reports_it_rather_than_retryin
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("meta.redb");
     let id = {
-        let db = MetadataDb::open(&path)
-            .unwrap()
-            .with_entity_keys(keyring(&[]));
+        let db = brain_metadata::test_support::open_fixture_store(
+            &path,
+            brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+        )
+        .with_entity_keys(keyring(&[]));
         orphan_one(&db)
     };
     // Reopened with NO key source — the state a purged space is in.
-    let db = MetadataDb::open(&path).unwrap();
+    let db = brain_metadata::test_support::open_fixture_store(
+        &path,
+        brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+    );
 
     // First sight of the scope starts the clock; nothing is overdue yet.
     let first = erasure_phase2_pass(&db, NOW, DEADLINE, 16).unwrap();
@@ -671,9 +689,11 @@ fn phase_two_keeps_an_orphaned_row_that_something_readable_still_cites() {
     // row is outside its scope, so keeping it is not a missed deadline —
     // the scope completes with the row still orphaned and unnamed.
     let dir = tempfile::tempdir().unwrap();
-    let db = MetadataDb::open(dir.path().join("meta.redb"))
-        .unwrap()
-        .with_entity_keys(keyring(&[]));
+    let db = brain_metadata::test_support::open_fixture_store(
+        dir.path().join("meta.redb"),
+        brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+    )
+    .with_entity_keys(keyring(&[]));
     let keys = keyring(&[alice()]);
     let id = EntityId::new();
     let statement_id = StatementId::new();
@@ -970,12 +990,17 @@ fn the_worker_fails_the_cycle_and_names_the_scope_when_a_keyless_store_misses_th
         // Seeded and erased through explicit key sources, then closed: the
         // store the sweep reopens has none of its own.
         let id = {
-            let db = MetadataDb::open(&ns_path).unwrap();
+            let db = brain_metadata::test_support::open_fixture_store(
+                &ns_path,
+                brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+            );
             orphan_one(&db)
         };
 
-        let shard =
-            Arc::new(MetadataDb::open(root.join("metadata.redb")).expect("open shard store"));
+        let shard = Arc::new(brain_metadata::test_support::open_fixture_store(
+            root.join("metadata.redb"),
+            brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+        ));
         let (hnsw, hnsw_writer) = SharedHnsw::new(IndexParams::default()).expect("SharedHnsw");
         let writer: Arc<dyn WriterHandle> =
             Arc::new(RealWriterHandle::for_tests(shard.clone(), hnsw_writer));

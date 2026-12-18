@@ -5390,6 +5390,7 @@ mod tests {
             let memory_id = memory(1);
             seed_statement_with_evidence(&db, scope, SessionId::DEFAULT, memory(2), memory_id, AT);
             let write = db.write_txn().unwrap();
+            crate::test_support::fixture_entity_types(&write, NAMESPACE.raw());
             let relation_type = relation_type_intern(
                 &write,
                 DeclScope::space("fixture", scope.space_id_bytes),

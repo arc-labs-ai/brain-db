@@ -550,9 +550,11 @@ mod tests {
     /// and the assertions compute the same tags and open the same mentions.
     fn open_db() -> (TempDir, MetadataDb) {
         let dir = TempDir::new().unwrap();
-        let db = MetadataDb::open(dir.path().join("meta.redb"))
-            .unwrap()
-            .with_entity_keys(Arc::new(keys()));
+        let db = brain_metadata::test_support::open_fixture_store(
+            dir.path().join("meta.redb"),
+            brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+        )
+        .with_entity_keys(Arc::new(keys()));
         (dir, db)
     }
 

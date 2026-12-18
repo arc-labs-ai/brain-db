@@ -73,11 +73,13 @@ fn scope() -> RowScope {
 
 fn open_db() -> (tempfile::TempDir, MetadataDb) {
     let dir = tempfile::tempdir().unwrap();
-    let md = MetadataDb::open(dir.path().join("metadata.redb"))
-        .expect("open metadata")
-        .with_entity_keys(std::sync::Arc::new(
-            brain_metadata::tables::entity_mention::fixture_entity_keys(),
-        ));
+    let md = brain_metadata::test_support::open_fixture_store(
+        dir.path().join("metadata.redb"),
+        brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+    )
+    .with_entity_keys(std::sync::Arc::new(
+        brain_metadata::tables::entity_mention::fixture_entity_keys(),
+    ));
     (dir, md)
 }
 
@@ -118,6 +120,7 @@ fn seeded(
             memory.to_be_bytes(),
         )
         .unwrap();
+        brain_metadata::test_support::write_memory_text(&wtxn, memory, "Acme employs the claimant");
     }
     entity_put_named(
         &wtxn,
@@ -145,7 +148,7 @@ fn entries(n: usize) -> Vec<EvidenceEntry> {
     (0..n)
         .map(|i| {
             EvidenceEntry::from_parts(
-                MemoryId::pack((i as u16 + 1).into(), SessionId::DEFAULT.into(), 0),
+                MemoryId::pack(NamespaceId::SYSTEM.raw(), i as u64 + 1, 0),
                 brain_core::SourceGroup::from_group_id(1),
                 0.5 + (i as f32) * 0.01,
                 T0 + i as u64 + 1,

@@ -1205,7 +1205,10 @@ mod tests {
     #[test]
     fn a_zero_batch_collects_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        let db = MetadataDb::open(dir.path().join("m.redb")).unwrap();
+        let db = brain_metadata::test_support::open_fixture_store(
+            dir.path().join("m.redb"),
+            brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+        );
         assert_eq!(
             forget_grace_expire_pass(&db, 0, 0, 0).unwrap(),
             GracePassReport::default(),
@@ -1302,10 +1305,12 @@ mod tests {
             let mut keys = InMemoryEntityKeys::new([0x5a; 32]);
             keys.admit_subject(subject, [0x77; 32]);
             let aids = Arc::new(brain_metadata::AidsCache::open_beside(&path).unwrap());
-            let metadata = MetadataDb::open(&path)
-                .unwrap()
-                .with_entity_keys(Arc::new(keys))
-                .with_aids(aids);
+            let metadata = brain_metadata::test_support::open_fixture_store(
+                &path,
+                brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+            )
+            .with_entity_keys(Arc::new(keys))
+            .with_aids(aids);
             let write = metadata.write_txn().unwrap();
             entity_put(
                 &write,

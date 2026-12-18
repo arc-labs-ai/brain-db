@@ -30,7 +30,10 @@ const T0: u64 = 1_700_000_000_000_000_000;
 
 fn open_db() -> (tempfile::TempDir, MetadataDb) {
     let dir = tempfile::tempdir().unwrap();
-    let md = MetadataDb::open(dir.path().join("metadata.redb")).expect("open metadata");
+    let md = brain_metadata::test_support::open_fixture_store(
+        dir.path().join("metadata.redb"),
+        brain_metadata::test_support::FIXTURE_TYPE_NAMESPACE,
+    );
     (dir, md)
 }
 
