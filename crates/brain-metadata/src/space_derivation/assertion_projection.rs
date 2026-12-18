@@ -182,7 +182,7 @@ pub fn project_assertions(
             candidate,
             creations,
             &mut created,
-            reports.contains(&ordinal),
+            Telling::of(&reports, ordinal),
         )
         .map_err(|refusal| OwnerRefusal::Projection {
             ordinal,
@@ -204,12 +204,21 @@ pub fn project_assertions(
 /// source states. Content told by anyone else ("Lee says the lift works"),
 /// content only inferred, and content the source does not assert as
 /// holding stay inside the fact that carries them.
-fn self_reports<'a>(assertions: impl IntoIterator<Item = &'a Assertion>) -> HashSet<u32> {
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SelfReports {
+    /// The told content, each filing its own claim.
+    told: HashSet<u32>,
+    /// The facts that tell it: the told claim is their one statement, so they
+    /// file none of their own.
+    tellers: HashSet<u32>,
+}
+
+fn self_reports<'a>(assertions: impl IntoIterator<Item = &'a Assertion>) -> SelfReports {
     let by_ordinal: BTreeMap<u32, &Assertion> = assertions
         .into_iter()
         .map(|assertion| (assertion.id(), assertion))
         .collect();
-    let mut reports = HashSet::new();
+    let mut reports = SelfReports::default();
     for host in by_ordinal.values() {
         if host.nested() || !host.modality().is_asserted() {
             continue;
@@ -232,7 +241,8 @@ fn self_reports<'a>(assertions: impl IntoIterator<Item = &'a Assertion>) -> Hash
                     .iter()
                     .all(|step| step.basis != AttributionBasis::Inferred)
             {
-                reports.insert(content.ordinal());
+                reports.told.insert(content.ordinal());
+                reports.tellers.insert(host.id());
             }
         }
     }
@@ -271,12 +281,34 @@ fn amount_form(object: &StatementObject) -> Option<String> {
     }
 }
 
+/// A row's part in a self-report.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Telling {
+    None,
+    /// The content a subject tells of itself.
+    Told,
+    /// The fact that tells it.
+    Teller,
+}
+
+impl Telling {
+    fn of(reports: &SelfReports, ordinal: u32) -> Self {
+        if reports.told.contains(&ordinal) {
+            Self::Told
+        } else if reports.tellers.contains(&ordinal) {
+            Self::Teller
+        } else {
+            Self::None
+        }
+    }
+}
+
 fn project_row<'a>(
     input: &AdmissionInput<'a>,
     candidate: &'a BoundCandidate,
     creations: &'a BTreeMap<EntityId, EntityCreation>,
     created: &mut HashSet<EntityId>,
-    self_report: bool,
+    telling: Telling,
 ) -> Result<AssertionEffects<'a>, AdmissionReason> {
     let assertion = candidate.assertion();
     validate_assertion_citations(assertion, input.text())
@@ -341,7 +373,7 @@ fn project_row<'a>(
         .predicate()
         .map(|predicate| predicate.resolution())
     {
-        _ if assertion.nested() && !self_report => (None, Vec::new()),
+        _ if assertion.nested() && telling != Telling::Told => (None, Vec::new()),
         Some(PredicateResolution::Declared(id)) => {
             let predicate = input
                 .schema()
@@ -355,14 +387,15 @@ fn project_row<'a>(
     // Only a fact the source asserts as holding files a statement. Content
     // its subject reports of itself files its statement and links nothing.
     let asserted = assertion.modality().is_asserted();
-    let statement = statement.filter(|_| asserted);
+    // A fact that tells a self-report files no claim beside the told one.
+    let statement = statement.filter(|_| asserted && telling != Telling::Teller);
     let edges = if assertion.nested() {
         Vec::new()
     } else {
         edges
     };
     let amounts = match (&statement, asserted) {
-        (Some(statement), true) => stated_amounts(assertion, statement.subject),
+        (Some(statement), true) => stated_amounts(assertion, statement.subject, input.text()),
         _ => Vec::new(),
     };
     let reference_unix_nanos = input
@@ -384,10 +417,20 @@ fn project_row<'a>(
 
 /// The amounts a fact states beside its value ([`AmountEffect`]): every
 /// quantity filler of a qualifier or a circumstance that the source states
-/// (neither inferred nor derived) and that names the property it measures —
-/// an amount under one of [`UNNAMED_QUANTITY_KINDS`] names none. A
-/// participant's amount is the fact's own value, never a second one.
-fn stated_amounts(assertion: &Assertion, subject: EntityId) -> Vec<AmountEffect> {
+/// (neither inferred nor derived). A participant's amount is the fact's own
+/// value, never a second one.
+///
+/// The amount's cell is named from the fact it belongs to: the fact's sense
+/// and what the amount measures — its property ("renew" + "term duration",
+/// "start" + "dose"), else its unit ("take" + "mg") when the property is one
+/// of [`UNNAMED_QUANTITY_KINDS`] or only repeats words of the amount's own
+/// quote ("cada 12 horas" → "start horas"). Amounts of different facts never
+/// share a cell, and no cell is named by a word that only introduces the
+/// amount.
+fn stated_amounts(assertion: &Assertion, subject: EntityId, text: &str) -> Vec<AmountEffect> {
+    let Some(sense) = assertion.predicate().map(|sense| sense.base_form()) else {
+        return Vec::new();
+    };
     fillers(assertion)
         .filter(|(slot, _)| {
             !matches!(
@@ -401,12 +444,20 @@ fn stated_amounts(assertion: &Assertion, subject: EntityId) -> Vec<AmountEffect>
             )
         })
         .filter_map(|(_, filler)| match (&filler.value, &filler.citation) {
-            (Value::Quantity(quantity), Citation::Span(_))
-                if !quantity.inferred()
-                    && !quantity.derived()
-                    && !UNNAMED_QUANTITY_KINDS.contains(&quantity.property()) =>
+            (Value::Quantity(quantity), Citation::Span(span))
+                if !quantity.inferred() && !quantity.derived() =>
             {
-                let property = StateProperty::new(quantity.property(), PropertyValues::One).ok()?;
+                let quote = span.slice(text).unwrap_or_default();
+                let measure = if names_measure(quantity.property(), quote) {
+                    quantity.property()
+                } else {
+                    quantity.unit().text.trim()
+                };
+                if measure.is_empty() {
+                    return None;
+                }
+                let property =
+                    StateProperty::new(&format!("{sense} {measure}"), PropertyValues::One).ok()?;
                 let holder = match quantity.of() {
                     Some(QuantityOf::Entity(id)) => *id,
                     _ => subject,
@@ -420,6 +471,24 @@ fn stated_amounts(assertion: &Assertion, subject: EntityId) -> Vec<AmountEffect>
             _ => None,
         })
         .collect()
+}
+
+/// Whether an amount's property label names what it measures: neither one
+/// of the contract's kinds for an unnamed amount nor only words of the
+/// amount's own quote.
+fn names_measure(property: &str, quote: &str) -> bool {
+    if property.trim().is_empty() || UNNAMED_QUANTITY_KINDS.contains(&property) {
+        return false;
+    }
+    let quoted: HashSet<String> = quote
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    !property
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .all(|word| quoted.contains(&word.to_lowercase()))
 }
 
 /// A declared predicate projects its statement and declared edge from its
@@ -1364,13 +1433,20 @@ mod tests {
                 )
             };
             let own = [report.clone(), content_of(SUBJECT, Stated)];
-            assert_eq!(self_reports(&own), HashSet::from([2]), "{text}");
+            assert_eq!(
+                self_reports(&own),
+                SelfReports {
+                    told: HashSet::from([2]),
+                    tellers: HashSet::from([1]),
+                },
+                "{text}"
+            );
             // Someone else's account of another referent stays inside the report.
             let other = [report.clone(), content_of(PLACE, Stated)];
-            assert!(self_reports(&other).is_empty(), "{text}");
+            assert_eq!(self_reports(&other), SelfReports::default(), "{text}");
             // Content only inferred is never asserted.
             let inferred = [report, content_of(SUBJECT, Inferred)];
-            assert!(self_reports(&inferred).is_empty(), "{text}");
+            assert_eq!(self_reports(&inferred), SelfReports::default(), "{text}");
         }
     }
 
@@ -1425,14 +1501,26 @@ mod tests {
     }
 
     fn quantity(text: &str, quote: &str, property: &str, inferred: bool) -> CitedValue {
-        let (amount, unit) = quote.split_once(' ').unwrap();
+        quantity_in(text, quote, quote, property, inferred)
+    }
+
+    /// A quantity cited by `quote`, whose amount and unit are the two words of
+    /// `amount` inside it.
+    fn quantity_in(
+        text: &str,
+        quote: &str,
+        amount: &str,
+        property: &str,
+        inferred: bool,
+    ) -> CitedValue {
+        let (value, unit) = amount.split_once(' ').unwrap();
         cited(
             text,
             quote,
             Value::Quantity(Box::new(
                 Quantity::new(
                     brain_core::nodes::QuantityParts {
-                        value: QuantityValue::Value(amount.into()),
+                        value: QuantityValue::Value(value.into()),
                         unit: brain_core::nodes::QuantityUnit {
                             text: unit.into(),
                             code: None,
@@ -1444,7 +1532,7 @@ mod tests {
                         inferred,
                         derived: false,
                         spans: brain_core::nodes::QuantitySpans {
-                            value: Some(span(text, amount)),
+                            value: Some(span(text, value)),
                             unit: Some(span(text, unit)),
                             of: None,
                         },
@@ -1491,10 +1579,11 @@ mod tests {
                 None,
                 None,
             );
-            let amounts = stated_amounts(&renewed, SUBJECT);
+            let amounts = stated_amounts(&renewed, SUBJECT, text);
             assert_eq!(amounts.len(), 1, "{text}");
             assert_eq!(amounts[0].holder, SUBJECT);
-            assert_eq!(amounts[0].property, property);
+            // Named from the fact it belongs to: its sense, then the measure.
+            assert_eq!(amounts[0].property, format!("change {property}"));
             assert_eq!(Some(&amounts[0].object), text_value(stated).as_ref());
             // An amount the source only implies is no stated value.
             let implied = fact(
@@ -1509,23 +1598,50 @@ mod tests {
                 None,
                 None,
             );
-            assert!(stated_amounts(&implied, SUBJECT).is_empty(), "{text}");
+            assert!(stated_amounts(&implied, SUBJECT, text).is_empty(), "{text}");
         }
-        // An amount under a kind that names no property measures nothing.
-        let text = "Sensor T-12 read 37.5 C at 14:02";
-        let reading = fact(
-            text,
-            vec![
-                Role::Subject(entity(text, "Sensor T-12", SUBJECT)),
-                Role::Qualifier {
-                    label: "quantity".into(),
-                    value: quantity(text, "37.5 C", "quantity", false),
-                },
-            ],
-            None,
-            None,
-        );
-        assert!(stated_amounts(&reading, SUBJECT).is_empty());
+        // An amount whose label names no measure — the contract's unnamed
+        // kind, or a word that only introduces it in the quote ("cada",
+        // "pour") — takes its unit as the measure.
+        for (text, quote, amount, label, cell) in [
+            (
+                "Sie nimmt Metoprolol 50 mg täglich",
+                "50 mg",
+                "50 mg",
+                "quantity",
+                "change mg",
+            ),
+            (
+                "Empezó naproxeno cada 12 horas",
+                "cada 12 horas",
+                "12 horas",
+                "cada",
+                "change horas",
+            ),
+            (
+                "Globex a renouvelé pour 12 mois",
+                "pour 12 mois",
+                "12 mois",
+                "pour",
+                "change mois",
+            ),
+        ] {
+            let taken = fact(
+                text,
+                vec![
+                    Role::Subject(entity(text, text.split(' ').next().unwrap(), SUBJECT)),
+                    Role::Qualifier {
+                        label: label.into(),
+                        value: quantity_in(text, quote, amount, label, false),
+                    },
+                ],
+                None,
+                None,
+            );
+            let amounts = stated_amounts(&taken, SUBJECT, text);
+            assert_eq!(amounts.len(), 1, "{text}");
+            assert_eq!(amounts[0].property, cell, "{text}");
+        }
     }
 
     #[test]

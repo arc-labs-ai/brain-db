@@ -4017,7 +4017,8 @@ impl FactValidity {
     /// A standing claim holds from [`standing_valid_from`] and ends where its
     /// cited time states an end ("until Friday"). A period that only bounds
     /// when a property value held ("during the June window") states no end
-    /// of that value.
+    /// of that value, nor does a period that ends in the unit its source was
+    /// said in ("since Tuesday" through the day of writing).
     fn standing(
         assertion: &brain_core::nodes::Assertion,
         property: bool,
@@ -4035,6 +4036,19 @@ impl FactValidity {
             }
             _ => None,
         });
+        // A period whose last unit holds the reference instant ends where the
+        // source was said: "chest pain since Tuesday", resolved through the
+        // day of writing, says the state held then, never that it ended.
+        let end_unit_start = time.and_then(|time| match time.end_unit_start() {
+            AssertionTimeBound::Known(point) | AssertionTimeBound::Uncertain(point) => {
+                instant_nanos(point)
+            }
+            _ => None,
+        });
+        let ends_when_said = matches!(
+            (end_unit_start, reference, end),
+            (Some(unit), Some(said), Some(end)) if unit <= said && said < end
+        );
         // A time the fact only inherits from its memory, citing no words,
         // does not date the claim; the reference instant does.
         let cited = time
@@ -4045,7 +4059,7 @@ impl FactValidity {
             });
         Self {
             from: standing_valid_from(cited, reference),
-            to: end.filter(|_| states_end && (!property || !bounding)),
+            to: end.filter(|_| states_end && (!property || !bounding) && !ends_when_said),
             event_at: None,
             comes_to_pass_at: None,
         }

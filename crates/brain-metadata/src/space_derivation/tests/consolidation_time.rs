@@ -577,6 +577,62 @@ fn a_state_with_a_stated_end_ends_there() {
     assert_eq!(relation.valid_to_unix_nanos, Some(nanos("2023-03-11")));
 }
 
+/// A period that ends in the day its source was written says the state held
+/// then, not that it ended there ("pain since Monday" resolved through the
+/// day of writing); the same period written days later ends where it says.
+/// A clinical self-report, an employment record and a site status alike.
+#[test]
+fn a_period_ending_on_the_day_it_was_written_leaves_the_state_open() {
+    for (text, surface, names) in [
+        (
+            "From 2023-03-06/2023-03-10 Alice Johnson works_at Acme Corporation.",
+            "works_at",
+            [
+                ("Alice Johnson", "individual"),
+                ("Acme Corporation", "employer"),
+            ],
+        ),
+        (
+            "From 2023-03-06/2023-03-10 Ravi Kumar visits Pune Clinic.",
+            "visits",
+            [("Ravi Kumar", "individual"), ("Pune Clinic", "place")],
+        ),
+        (
+            "From 2023-03-06/2023-03-10 Depot 4 serves Harbor Market.",
+            "serves",
+            [("Depot 4", "thing"), ("Harbor Market", "place")],
+        ),
+    ] {
+        for (written, ends) in [
+            ("2023-03-10T15:00:00", None),
+            ("2023-03-20T15:00:00", Some(nanos("2023-03-11"))),
+        ] {
+            let (_dir, db, first) = fixture();
+            let vocabulary = vocabulary(&db);
+            let mut input = FixtureExtraction::new(&vocabulary, text, &names);
+            input.ingested_at(nanos(written));
+            let values: Vec<&str> = names.iter().map(|(name, _)| *name).collect();
+            input.candidate_with_timestamp(
+                AssertionKind::State,
+                surface,
+                &values,
+                Some("2023-03-06/2023-03-10"),
+            );
+            input.publish(&db, first, 10);
+            let [relation] = relations(&db).try_into().unwrap();
+            assert_eq!(
+                relation.valid_from_unix_nanos,
+                Some(nanos("2023-03-06")),
+                "{text}"
+            );
+            assert_eq!(
+                relation.valid_to_unix_nanos, ends,
+                "{text} written {written}"
+            );
+        }
+    }
+}
+
 /// A summary's relation between the endpoints of a current source relation
 /// joins that relation and holds over its validity, not from the time the
 /// summary cites; a summary relation no source states is not projected.
