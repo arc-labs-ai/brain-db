@@ -605,6 +605,27 @@ fn graph_reads_answer_from_the_generation() {
     assert_eq!(listed, vec![fixture.relation.to_bytes()]);
 }
 
+/// A relation page names both endpoints from the snapshot that read it, so a
+/// caller needs no entity read per row.
+#[test]
+fn a_relation_page_names_its_endpoints_from_its_own_snapshot() {
+    let fixture = graph_fixture();
+    let txn = fixture.db.read_txn().unwrap();
+    let keys = fixture_entity_keys();
+    let ResponseBody::RelationListFrom(page) = prepare(relation_list_from(fixture.alice))
+        .read(&txn, own_scope(), generation(own_scope(), 1), &keys)
+        .unwrap()
+    else {
+        panic!("a RELATION_LIST_FROM answers a list page");
+    };
+    let [row] = page.items.as_slice() else {
+        panic!("one edge leaves Alice");
+    };
+    assert_eq!(row.from_caption.name.as_deref(), Some("Alice Johnson"));
+    assert_eq!(row.from_caption.kind.as_deref(), None);
+    assert_eq!(row.to_caption.name.as_deref(), Some("Bob Smith"));
+}
+
 #[test]
 fn a_creating_resolve_is_not_a_space_read() {
     let error = NativeSpaceRead::prepare(

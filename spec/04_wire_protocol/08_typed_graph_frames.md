@@ -311,6 +311,7 @@ pub struct EntityResolveResponse {
     pub resolved_entity: WireUuid,  // the resolved/created entity; [0;16] when outcome is Ambiguous or NotFound
     pub candidate_ids: Vec<WireUuid>, // present when outcome=Ambiguous; ranked
     pub audit_id: WireUuid,         // [0;16] unless an ambiguity audit was written
+    pub short_form: bool,           // true when the candidate matched as a short form of a name or alias
 }
 
 #[repr(u8)]
@@ -326,13 +327,16 @@ Tier 1 is an exact name or alias. Tier 2 first tries the short-form rule: a
 candidate whose whitespace-separated tokens, after the Unicode and case fold
 name tags use, are a strict subset of the tokens of a live entity's canonical
 name or alias ("Acme" for "Acme Corp", "Chen" for "Maria Chen"). Exactly one
-such entity resolves at tier 2 with confidence 0.9 when the candidate keeps a
+such entity resolves at tier 2 with `short_form: true` and confidence 0.9
+times the share of the closest spelling's words the candidate keeps ("Acme" of
+"Acme Corp": 0.45; "hôpital louis" of "Hôpital Saint Louis": 0.6), below every
+exact name or alias (1.0), when the candidate keeps a
 word that no spelling it shortens writes as a common word — a word whose cased
 letters are all lowercase and that holds no digit ("warehouse" in "warehouse B"
 is one; "Acme", "T-12" and a word of a script without letter case are not).
 Otherwise — several such entities, or one shortened only by common words — the
-answer is `Ambiguous` with up to 8 `candidate_ids` in ascending id order, and
-none is resolved. The rule applies with and without a type hint; with a hint it
+answer is `Ambiguous` with up to 8 `candidate_ids` in ascending id order and
+`short_form: true`, and none is resolved. The rule applies with and without a type hint; with a hint it
 considers that type only, then falls back to the trigram match. A script
 written without spaces between words resolves by exact name or alias.
 
@@ -535,6 +539,8 @@ pub struct StatementView {
     pub subject_pending_audit_id: WireUuid,  // [0;16] unless subject is pending
     pub predicate: String,             // "namespace:name" canonical form
     pub object: StatementObjectWire,
+    pub subject_caption: EntityCaptionWire, // the entity subject's name and kind; empty for a pending or memory subject
+    pub object_caption: EntityCaptionWire,  // the entity object's name and kind; empty for a non-entity object
     pub polarity: Polarity,            // "positive" affirms the object; "negative" denies it
     pub confidence: f32,
     pub evidence: EvidenceRefWire,
@@ -560,6 +566,10 @@ pub struct StatementView {
 stored polarity as text (`positive` or `negative`); a `negative` claim names a
 value its subject does not hold and is never read as the value it states.
 Optional fields become "sentinel zero" rather than `Option<T>` for the same sentinel-zero wire reason as `EntityView`.
+
+`subject_caption` and `object_caption` name the claim's entity endpoints as the
+read's own snapshot saw them (see `EntityCaptionWire` under `RelationView`), so
+a reader needs no ENTITY_GET per row.
 
 ### STATEMENT_CREATE (0x0140)
 
@@ -923,6 +933,8 @@ pub struct RelationView {
     pub recurrence: Recurrence,
     pub from_entity: WireUuid,
     pub to_entity: WireUuid,
+    pub from_caption: EntityCaptionWire, // from_entity's name and kind
+    pub to_caption: EntityCaptionWire,   // to_entity's name and kind
     pub properties_blob: RelationPropertiesBlob,
     pub extractor_id: u32,
     pub extracted_at_unix_nanos: u64,
@@ -934,6 +946,18 @@ pub struct RelationView {
     pub supersedes: WireUuid,          // [0;16] if root of chain
     pub tombstoned: bool,
     pub tombstoned_at_unix_nanos: u64,
+}
+```
+
+`from_caption` and `to_caption` name the endpoints as the read's own snapshot
+saw them, so a reader needs no ENTITY_GET per row. A merged endpoint is named
+as its survivor; an endpoint that is gone or outside the read's space has an
+empty caption.
+
+```rust
+pub struct EntityCaptionWire {
+    pub name: Option<String>,          // canonical name; None when no readable mention names it
+    pub kind: Option<String>,          // open kind (person, organization, place, thing, a detection label); None when unlabelled
 }
 ```
 
@@ -1117,7 +1141,10 @@ Graph walk from a starting entity over eligible relations. Default expansion
 follows `positive` relations of `actual` modality for either recurrence value,
 and `positive` `intended` or `scheduled` relations whose stated start
 (`valid_from`) has come by the walk's instant: the `as_of` instant when
-`validity` is `AsOf`, else the time of the read. A plan with no stated start,
+`validity` is `AsOf`, else the time of the read. An intended or scheduled event
+an extractor dates ("the standup moves to room 4 on Monday") projects its
+relations with `valid_from` = the event's resolved start, so they become
+walkable once that time passes. A plan with no stated start,
 and every other qualified relation, is followed only when
 `include_qualified` is true; the walk then follows every relation whatever its
 polarity and modality. Every step reports its relation's qualification. The

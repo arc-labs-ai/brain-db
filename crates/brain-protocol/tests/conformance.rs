@@ -832,6 +832,7 @@ fn sample_entity_resolve() -> EntityResolveResponse {
         resolved_entity: EID,
         candidate_ids: Vec::new(),
         audit_id: [0u8; 16],
+        short_form: false,
     }
 }
 
@@ -843,6 +844,8 @@ fn sample_statement_view() -> StatementView {
         subject_pending_audit_id: [0u8; 16],
         predicate: "org:works_on".into(),
         object: StatementObjectWire::Value(StatementValueWire::Text("brain".into())),
+        subject_caption: Default::default(),
+        object_caption: Default::default(),
         polarity: brain_core::nodes::Polarity::Positive,
         confidence: 0.9,
         evidence: EvidenceRefWire::Inline(vec![mid().to_be_bytes()]),
@@ -955,6 +958,8 @@ fn sample_relation_view() -> RelationView {
         recurrence: Recurrence::Single,
         from_entity: EID,
         to_entity: SPACE,
+        from_caption: Default::default(),
+        to_caption: Default::default(),
         properties_blob: Vec::new(),
         extractor_id: 0,
         extracted_at_unix_nanos: 1_700_000_000_000_000_000,
@@ -4639,6 +4644,8 @@ define predicate calibrated {
         recurrence: Recurrence::Single,
         from_entity: EID,
         to_entity: REL_TO_EID,
+        from_caption: Default::default(),
+        to_caption: Default::default(),
         properties_blob: b"since=2024-03-01;weight=0.80".to_vec(),
         extractor_id: 3,
         extracted_at_unix_nanos: EVENT_AT,
@@ -4661,6 +4668,8 @@ define predicate calibrated {
         // direction, and swapping `from_entity` / `to_entity` must change bytes.
         from_entity: REL_TO_EID,
         to_entity: EID,
+        from_caption: Default::default(),
+        to_caption: Default::default(),
         properties_blob: b"since=2023-11-14".to_vec(),
         extractor_id: 7,
         extracted_at_unix_nanos: EVENT_AT - 3_600_000_000_000,
@@ -5107,6 +5116,8 @@ define predicate calibrated {
         // only the variant-name key distinguishes them. An SDK that collapses
         // the two numeric variants is caught here and nowhere else.
         object: StatementObjectWire::Value(StatementValueWire::UnixNanos(EVENT_AT)),
+        subject_caption: Default::default(),
+        object_caption: Default::default(),
         polarity: brain_core::nodes::Polarity::Positive,
         confidence: 0.55,
         // Only place in the corpus that pins an EMPTY evidence list on a
@@ -5145,6 +5156,8 @@ define predicate calibrated {
         subject_pending_audit_id: [0u8; 16],
         predicate: "org:shipped_release".into(),
         object: StatementObjectWire::StatementRef(STMT_OLD_ID),
+        subject_caption: Default::default(),
+        object_caption: Default::default(),
         polarity: brain_core::nodes::Polarity::Positive,
         confidence: 0.83,
         evidence: EvidenceRefWire::Inline(vec![mid().to_be_bytes(), STMT_OLD_ID]),
@@ -5183,6 +5196,8 @@ define predicate calibrated {
         subject_pending_audit_id: [0u8; 16],
         predicate: "org:custom_signal".into(),
         object: StatementObjectWire::MemoryRef(mid().to_be_bytes()),
+        subject_caption: Default::default(),
+        object_caption: Default::default(),
         polarity: brain_core::nodes::Polarity::Positive,
         confidence: 0.99,
         evidence: EvidenceRefWire::Inline(vec![mid().to_be_bytes()]),

@@ -326,13 +326,13 @@ impl NativeSpaceRead {
                 self.list_settings,
             )?),
             SpaceRead::StatementGet(request) => {
-                ResponseBody::StatementGet(statement_get_in(txn, scope, request)?)
+                ResponseBody::StatementGet(statement_get_in(txn, scope, keys, request)?)
             }
             SpaceRead::StatementHistory(request) => {
-                ResponseBody::StatementHistory(statement_history_in(txn, scope, request)?)
+                ResponseBody::StatementHistory(statement_history_in(txn, scope, keys, request)?)
             }
             SpaceRead::StatementList(request) => {
-                ResponseBody::StatementList(statement_list_in(txn, scope, request)?)
+                ResponseBody::StatementList(statement_list_in(txn, scope, keys, request)?)
             }
             SpaceRead::EntityGet(request) => {
                 ResponseBody::EntityGet(entity_get_in(txn, scope, keys, request)?)

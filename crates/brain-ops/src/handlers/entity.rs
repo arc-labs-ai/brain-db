@@ -70,6 +70,73 @@ fn entity_id_in_scope(
     })
 }
 
+/// The names and kinds of the entities one read's rows point at, read in the
+/// read's own snapshot so a caption always agrees with the row beside it.
+///
+/// A merged entity is captioned as its survivor. An entity that is gone,
+/// tombstoned or outside the read's scope gets an empty caption, so one
+/// dangling endpoint never denies the rows beside it. Each distinct entity
+/// is read once per resolver; a resolver lives for one page, so it holds at
+/// most two entries per row of the page.
+pub struct EntityCaptions<'k> {
+    keys: &'k dyn EntityKeys,
+    scope: brain_metadata::RowScope,
+    read: HashMap<EntityId, brain_protocol::EntityCaptionWire>,
+}
+
+impl<'k> EntityCaptions<'k> {
+    /// A resolver for the entities of `scope`, opening names with `keys`.
+    #[must_use]
+    pub fn new(keys: &'k dyn EntityKeys, scope: brain_metadata::RowScope) -> Self {
+        Self {
+            keys,
+            scope,
+            read: HashMap::new(),
+        }
+    }
+
+    /// The caption of entity `id` as `rtxn` sees it.
+    ///
+    /// # Errors
+    /// A storage or key failure reading the entity's rows.
+    pub fn caption(
+        &mut self,
+        rtxn: &redb::ReadTransaction,
+        id: EntityId,
+    ) -> Result<brain_protocol::EntityCaptionWire, OpError> {
+        if let Some(caption) = self.read.get(&id) {
+            return Ok(caption.clone());
+        }
+        let caption = self.read_caption(rtxn, id)?;
+        self.read.insert(id, caption.clone());
+        Ok(caption)
+    }
+
+    fn read_caption(
+        &self,
+        rtxn: &redb::ReadTransaction,
+        id: EntityId,
+    ) -> Result<brain_protocol::EntityCaptionWire, OpError> {
+        let survivor = match resolve_survivor(rtxn, self.keys, id) {
+            Ok(survivor) => survivor,
+            Err(EntityOpError::NotFound(_) | EntityOpError::Tombstoned(_)) => {
+                return Ok(brain_protocol::EntityCaptionWire::default())
+            }
+            Err(error) => return Err(OpError::from(error)),
+        };
+        if !entity_id_in_scope(rtxn, self.scope, survivor) {
+            return Ok(brain_protocol::EntityCaptionWire::default());
+        }
+        let entity = entity_get(rtxn, self.keys, survivor).map_err(OpError::from)?;
+        Ok(entity.map_or_else(Default::default, |entity| {
+            brain_protocol::EntityCaptionWire {
+                name: entity.canonical_name,
+                kind: entity.kind.map(String::from),
+            }
+        }))
+    }
+}
+
 /// Read an entity's `(namespace_id, space_id_bytes, entity_type_id)` in a
 /// single lookup against a caller-provided read txn. Used by the resolver's
 /// tier-3 scope+type filter so it can screen many HNSW hits under one txn
@@ -435,6 +502,7 @@ fn resolve_not_found() -> EntityResolveResponse {
         resolved_entity: [0; 16],
         candidate_ids: Vec::new(),
         audit_id: [0; 16],
+        short_form: false,
     }
 }
 
@@ -469,7 +537,7 @@ fn resolve_by_name(
         Some(answer) if answer.outcome == ResolutionOutcomeWire::Resolved && answer.tier == 1 => {
             Some(EntityResolveResponse {
                 tier: 2,
-                confidence: SHORT_FORM_CONFIDENCE,
+                confidence: STRIPPED_SURFACE_CONFIDENCE,
                 ..answer
             })
         }
@@ -600,6 +668,7 @@ fn resolve_surface(
                 resolved_entity: id.to_bytes(),
                 candidate_ids: Vec::new(),
                 audit_id: [0; 16],
+                short_form: false,
             },
             [] => resolve_not_found(),
             many => EntityResolveResponse {
@@ -609,6 +678,7 @@ fn resolve_surface(
                 resolved_entity: [0; 16],
                 candidate_ids: many.iter().map(|id| id.to_bytes()).collect(),
                 audit_id: [0; 16],
+                short_form: false,
             },
         }));
     }
@@ -632,6 +702,7 @@ fn resolve_surface(
             resolved_entity: eid.to_bytes(),
             candidate_ids: Vec::new(),
             audit_id: [0; 16],
+            short_form: false,
         }));
     }
 
@@ -647,6 +718,7 @@ fn resolve_surface(
             resolved_entity: alias_hits[0].to_bytes(),
             candidate_ids: Vec::new(),
             audit_id: [0; 16],
+            short_form: false,
         }));
     }
 
@@ -690,6 +762,7 @@ fn resolve_surface(
             resolved_entity: id.to_bytes(),
             candidate_ids: Vec::new(),
             audit_id: [0; 16],
+            short_form: false,
         }),
         many => Some(EntityResolveResponse {
             outcome: ResolutionOutcomeWire::Ambiguous,
@@ -698,17 +771,26 @@ fn resolve_surface(
             resolved_entity: [0; 16],
             candidate_ids: many.iter().map(|(id, _)| id.to_bytes()).collect(),
             audit_id: [0; 16],
+            short_form: false,
         }),
     })
 }
 
-/// Confidence of a short form that names exactly one entity.
+/// Confidence of a short form that keeps every word of the name it
+/// shortens; a short form reports this times the share of the name's words
+/// it keeps, so it always ranks below an exact name or alias (`1.0`).
 const SHORT_FORM_CONFIDENCE: f32 = 0.9;
+
+/// Confidence of a candidate that names an entity exactly once its leading
+/// common words are set aside ("the patient" for "Patient").
+const STRIPPED_SURFACE_CONFIDENCE: f32 = 0.9;
 
 /// Tier 2's short-form rule: a candidate whose tokens are a strict subset of
 /// exactly one live entity's name or alias, keeping a word written as a name,
-/// resolves to it; otherwise the entities that extend it are listed as
-/// ambiguous candidates; `None` when none does.
+/// resolves to it, flagged as a short form at [`SHORT_FORM_CONFIDENCE`] times
+/// the share of the closest spelling's words it keeps ("Acme" of "Acme
+/// Corp": 0.45); otherwise the entities that extend it are listed as
+/// ambiguous short-form candidates; `None` when none does.
 fn resolve_short_form(
     rtxn: &redb::ReadTransaction,
     keys: &dyn EntityKeys,
@@ -722,13 +804,14 @@ fn resolve_short_form(
             .map_err(OpError::from)?
         {
             ShortFormMatch::None => None,
-            ShortFormMatch::Unique(id) => Some(EntityResolveResponse {
+            ShortFormMatch::Unique { entity, share } => Some(EntityResolveResponse {
                 outcome: ResolutionOutcomeWire::Resolved,
                 tier: 2,
-                confidence: SHORT_FORM_CONFIDENCE,
-                resolved_entity: id.to_bytes(),
+                confidence: SHORT_FORM_CONFIDENCE * share.fraction(),
+                resolved_entity: entity.to_bytes(),
                 candidate_ids: Vec::new(),
                 audit_id: [0; 16],
+                short_form: true,
             }),
             ShortFormMatch::Candidates(ids) => Some(EntityResolveResponse {
                 outcome: ResolutionOutcomeWire::Ambiguous,
@@ -737,6 +820,7 @@ fn resolve_short_form(
                 resolved_entity: [0; 16],
                 candidate_ids: ids.iter().map(|id| id.to_bytes()).collect(),
                 audit_id: [0; 16],
+                short_form: true,
             }),
         },
     )
@@ -829,6 +913,7 @@ fn resolve_by_vector(
             resolved_entity: id.to_bytes(),
             candidate_ids: Vec::new(),
             audit_id: [0; 16],
+            short_form: false,
         }),
         many => Some(EntityResolveResponse {
             outcome: ResolutionOutcomeWire::Ambiguous,
@@ -837,6 +922,7 @@ fn resolve_by_vector(
             resolved_entity: [0; 16],
             candidate_ids: many.iter().map(|(id, _)| id.to_bytes()).collect(),
             audit_id: [0; 16],
+            short_form: false,
         }),
     })
 }
@@ -1553,6 +1639,47 @@ mod tests {
                 ResolutionOutcomeWire::NotFound,
                 "{surface}"
             );
+        }
+    }
+
+    #[test]
+    fn a_short_form_says_so_and_is_as_confident_as_the_share_of_the_name_it_keeps() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = fixture_store(&dir);
+        let scope = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xAB; 16]);
+        let open = EntityTypeId(0);
+        put_named(
+            &db,
+            scope,
+            &[
+                (&["Acme Corp"], open),
+                (&["Maria Chen"], open),
+                (&["Hôpital Saint Louis"], open),
+                (&["Robert Smith", "Bob Smith"], open),
+            ],
+        );
+        for (surface, kept) in [
+            ("Acme", 0.5),
+            ("Maria", 0.5),
+            ("hôpital louis", 2.0 / 3.0),
+            ("Hôpital", 1.0 / 3.0),
+            ("Bob", 0.5),
+        ] {
+            let answer = resolve(&db, scope, surface, 0);
+            assert_eq!(answer.outcome, ResolutionOutcomeWire::Resolved, "{surface}");
+            assert!(answer.short_form, "{surface}");
+            assert!(
+                (answer.confidence - 0.9 * kept).abs() < 1e-6,
+                "{surface}: {}",
+                answer.confidence
+            );
+        }
+        // An exact name or alias is no short form and outranks every one.
+        for surface in ["Acme Corp", "Bob Smith"] {
+            let answer = resolve(&db, scope, surface, 0);
+            assert_eq!(answer.outcome, ResolutionOutcomeWire::Resolved, "{surface}");
+            assert!(!answer.short_form, "{surface}");
+            assert!((answer.confidence - 1.0).abs() < f32::EPSILON, "{surface}");
         }
     }
 

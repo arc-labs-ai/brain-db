@@ -28,6 +28,7 @@ use brain_protocol::{
 use redb::ReadableTable;
 
 use crate::error::OpError;
+use crate::handlers::entity::EntityCaptions;
 use crate::handlers::limits::{check_byte_len, QNAME_MAX_BYTES, RELATION_PROPERTIES_MAX_BYTES};
 use crate::metrics::read_degrade::{global as read_degrade_metrics, ReadDegradeReason};
 
@@ -96,7 +97,12 @@ pub fn relation_get_in(
         })?
         .ok_or_else(|| map_relation_op_error(RelationOpError::NotFound(id)))?;
     let properties = std::mem::take(&mut current.properties_blob);
-    let mut view = project_view(rtxn, &mut RelationTypeQnames::new(), &current)?;
+    let mut view = project_view(
+        rtxn,
+        &mut RelationTypeQnames::new(),
+        &mut EntityCaptions::new(keys, scope),
+        &current,
+    )?;
     view.properties_blob = properties;
     Ok(RelationGetResponse {
         relation: view,
@@ -106,7 +112,8 @@ pub fn relation_get_in(
 
 /// RELATION_LIST_FROM of one store's read transaction: one keyset page of
 /// `scope`'s relations leaving `from_entity` that pass the type, label and
-/// validity filters. Relation lists carry no names, so `keys` is not read.
+/// validity filters, each edge's endpoints captioned from the same snapshot
+/// with names opened by `keys`.
 ///
 /// # Errors
 /// InvalidRequest for an empty or unbounded validity window, a limit outside
@@ -116,21 +123,14 @@ pub fn relation_get_in(
 pub fn relation_list_from_in(
     rtxn: &redb::ReadTransaction,
     scope: brain_metadata::RowScope,
-    _keys: &dyn EntityKeys,
-    req: RelationListFromRequest,
-) -> Result<RelationListFromResponseFrame, OpError> {
-    relation_list_from(rtxn, scope, req)
-}
-
-fn relation_list_from(
-    rtxn: &redb::ReadTransaction,
-    scope: brain_metadata::RowScope,
+    keys: &dyn EntityKeys,
     req: RelationListFromRequest,
 ) -> Result<RelationListFromResponseFrame, OpError> {
     let filter = list_filter(req.validity, &req.label_filter)?;
     let (items, count, next_cursor) = run_list(
         rtxn,
         scope,
+        &mut EntityCaptions::new(keys, scope),
         EntityId::from(req.from_entity),
         &req.relation_type_filter,
         &filter,
@@ -150,29 +150,22 @@ fn relation_list_from(
 }
 
 /// RELATION_LIST_TO of one store's read transaction: one keyset page of
-/// `scope`'s relations arriving at `to_entity`. Relation lists carry no
-/// names, so `keys` is not read.
+/// `scope`'s relations arriving at `to_entity`, captioned as
+/// [`relation_list_from_in`] captions them.
 ///
 /// # Errors
 /// As [`relation_list_from_in`].
 pub fn relation_list_to_in(
     rtxn: &redb::ReadTransaction,
     scope: brain_metadata::RowScope,
-    _keys: &dyn EntityKeys,
-    req: RelationListToRequest,
-) -> Result<RelationListToResponseFrame, OpError> {
-    relation_list_to(rtxn, scope, req)
-}
-
-fn relation_list_to(
-    rtxn: &redb::ReadTransaction,
-    scope: brain_metadata::RowScope,
+    keys: &dyn EntityKeys,
     req: RelationListToRequest,
 ) -> Result<RelationListToResponseFrame, OpError> {
     let filter = list_filter(req.validity, &req.label_filter)?;
     let (items, count, next_cursor) = run_list(
         rtxn,
         scope,
+        &mut EntityCaptions::new(keys, scope),
         EntityId::from(req.to_entity),
         &req.relation_type_filter,
         &filter,
@@ -195,6 +188,7 @@ fn relation_list_to(
 fn run_list(
     rtxn: &redb::ReadTransaction,
     scope: brain_metadata::RowScope,
+    captions: &mut EntityCaptions<'_>,
     entity: EntityId,
     type_filter: &str,
     edge_filter: &RelationFilter,
@@ -285,7 +279,7 @@ fn run_list(
         }
         .map_err(map_relation_op_error)?;
         for row in page.rows.iter().filter(|row| edge_filter.admits(row)) {
-            out.push(project_view(rtxn, &mut qnames, row)?);
+            out.push(project_view(rtxn, &mut qnames, captions, row)?);
         }
         match (page.has_more, page.last_key) {
             (true, Some(key)) if out.len() == limit as usize => {
@@ -763,7 +757,8 @@ fn split_qname(q: &str) -> Result<(&str, &str), OpError> {
 }
 
 /// Project a brain-core `Relation` to a wire `RelationView` by
-/// resolving the `RelationTypeId` to its canonical qname string.
+/// resolving the `RelationTypeId` to its canonical qname string and
+/// captioning both endpoints with `captions`.
 ///
 /// `qnames` is the caller's resolver, shared across a page. It memoises
 /// the registry, so a projection loop costs one lookup per DISTINCT
@@ -781,6 +776,7 @@ fn split_qname(q: &str) -> Result<(&str, &str), OpError> {
 fn project_view(
     rtxn: &redb::ReadTransaction,
     qnames: &mut RelationTypeQnames,
+    captions: &mut EntityCaptions<'_>,
     r: &Relation,
 ) -> Result<RelationView, OpError> {
     let qname = qnames.resolve(rtxn, r.relation_type);
@@ -791,10 +787,15 @@ fn project_view(
     if qname.is_empty() {
         read_degrade_metrics().inc(ReadDegradeReason::RelationTypeQnameMissing);
     }
+    let endpoints = [
+        captions.caption(rtxn, r.from_entity)?,
+        captions.caption(rtxn, r.to_entity)?,
+    ];
     Ok(RelationView::from_relation(
         r,
         qname,
         relation_evidence(rtxn, r)?,
+        endpoints,
     ))
 }
 
@@ -1011,10 +1012,13 @@ mod validate_relation_tests {
 #[cfg(all(test, not(miri)))]
 mod project_view_tests {
     use super::project_view;
+    use crate::handlers::entity::EntityCaptions;
     use crate::metrics::read_degrade::{global as read_degrade_metrics, ReadDegradeReason};
     use brain_core::{Cardinality, EntityId, ExtractorId, Relation, RelationId, RelationTypeId};
     use brain_metadata::relation::qnames::RelationTypeQnames;
     use brain_metadata::relation::types::relation_type_intern;
+    use brain_metadata::tables::entity_mention::{fixture_entity_keys, EntityKeys};
+    use brain_metadata::tables::scope::RowScope;
     use brain_metadata::{DeclScope, MetadataDb};
 
     /// The degraded-row counters are process-wide, so a test reading them as a
@@ -1048,6 +1052,11 @@ mod project_view_tests {
         id
     }
 
+    /// A caption resolver over a scope that holds no entity.
+    fn no_captions(keys: &dyn EntityKeys) -> EntityCaptions<'_> {
+        EntityCaptions::new(keys, RowScope::from_bytes(0, [0; 16]))
+    }
+
     fn relation(relation_type: RelationTypeId) -> Relation {
         Relation::new_root(
             RelationId::new(),
@@ -1072,7 +1081,13 @@ mod project_view_tests {
         let db = fresh_db(&dir);
         let rt = intern(&db, "works_at");
         let rtxn = db.read_txn().expect("read txn");
-        let view = project_view(&rtxn, &mut RelationTypeQnames::new(), &relation(rt)).unwrap();
+        let view = project_view(
+            &rtxn,
+            &mut RelationTypeQnames::new(),
+            &mut no_captions(&fixture_entity_keys()),
+            &relation(rt),
+        )
+        .unwrap();
         assert_eq!(view.identity.relation_type, "acme:works_at");
     }
 
@@ -1092,6 +1107,7 @@ mod project_view_tests {
         let view = project_view(
             &rtxn,
             &mut RelationTypeQnames::new(),
+            &mut no_captions(&fixture_entity_keys()),
             &relation(RelationTypeId::from(4242)),
         )
         .unwrap();
@@ -1118,7 +1134,13 @@ mod project_view_tests {
         let before = read_degrade_metrics()
             .snapshot()
             .rows(ReadDegradeReason::RelationTypeQnameMissing);
-        let view = project_view(&rtxn, &mut RelationTypeQnames::new(), &relation(rt)).unwrap();
+        let view = project_view(
+            &rtxn,
+            &mut RelationTypeQnames::new(),
+            &mut no_captions(&fixture_entity_keys()),
+            &relation(rt),
+        )
+        .unwrap();
         assert_eq!(view.identity.relation_type, "acme:works_at");
         let after = read_degrade_metrics()
             .snapshot()
@@ -1142,7 +1164,13 @@ mod project_view_tests {
         let db = fresh_db(&dir);
         let rtxn = db.read_txn().expect("read txn");
         let orphan = relation(RelationTypeId::from(4242));
-        let view = project_view(&rtxn, &mut RelationTypeQnames::new(), &orphan).unwrap();
+        let view = project_view(
+            &rtxn,
+            &mut RelationTypeQnames::new(),
+            &mut no_captions(&fixture_entity_keys()),
+            &orphan,
+        )
+        .unwrap();
         assert_eq!(view.identity.relation_type, "");
         assert_eq!(view.identity.relation_id, orphan.id.to_bytes());
     }
@@ -1168,10 +1196,15 @@ mod project_view_tests {
         let names: Vec<String> = page
             .iter()
             .map(|r| {
-                project_view(&rtxn, &mut qnames, r)
-                    .unwrap()
-                    .identity
-                    .relation_type
+                project_view(
+                    &rtxn,
+                    &mut qnames,
+                    &mut no_captions(&fixture_entity_keys()),
+                    r,
+                )
+                .unwrap()
+                .identity
+                .relation_type
             })
             .collect();
         assert_eq!(names, vec!["acme:works_at", "", "acme:works_at"]);

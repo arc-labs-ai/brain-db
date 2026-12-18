@@ -988,3 +988,91 @@ fn a_summary_denies_a_time_value_only_when_a_source_denies_that_time() {
         )
     );
 }
+
+/// The edge one event projects in a fresh space, stated with `modality` and
+/// dated by `day` when one is given.
+fn event_edge(
+    text: &str,
+    surface: &str,
+    names: &[(&str, &str)],
+    modality: brain_core::nodes::Modality,
+    day: Option<&str>,
+) -> brain_core::Relation {
+    let (_dir, db, first) = fixture();
+    let schema = vocabulary(&db);
+    let mut input = FixtureExtraction::new(&schema, text, names).with_modality(modality);
+    let values: Vec<&str> = names.iter().map(|(name, _)| *name).collect();
+    input.candidate_with_timestamp(AssertionKind::Event, surface, &values, day);
+    input.publish(&db, first, 10);
+    let mut edges = relations(&db);
+    assert!(!edges.is_empty(), "{text}: the event projects an edge");
+    edges.swap_remove(0)
+}
+
+/// A scheduled or intended event dated to a day comes to pass on that day:
+/// its edge holds from the day and is walkable from then on, in a meeting,
+/// logistics and clinical record alike.
+#[test]
+fn a_dated_scheduled_event_becomes_walkable_at_its_time() {
+    use brain_core::nodes::Modality;
+    const DAY: &str = "2026-12-21";
+    let start = nanos(DAY);
+    for (text, surface, names, modality) in [
+        (
+            "On 2026-12-21 Team Standup moves Room 4.",
+            "moves",
+            [("Team Standup", "thing"), ("Room 4", "place")],
+            Modality::Scheduled,
+        ),
+        (
+            "On 2026-12-21 Shipment 88 departs Rotterdam.",
+            "departs",
+            [("Shipment 88", "thing"), ("Rotterdam", "place")],
+            Modality::Scheduled,
+        ),
+        (
+            "On 2026-12-21 Ravi Kumar starts Metformin.",
+            "starts",
+            [("Ravi Kumar", "individual"), ("Metformin", "thing")],
+            Modality::Intended,
+        ),
+    ] {
+        let edge = event_edge(text, surface, &names, modality, Some(DAY));
+        assert_eq!(edge.valid_from_unix_nanos, Some(start), "{text}");
+        assert_eq!(edge.valid_to_unix_nanos, None, "{text}");
+        let walkable = |at| {
+            brain_core::Relation::is_walkable_at(
+                edge.polarity,
+                edge.modality,
+                edge.valid_from_unix_nanos,
+                at,
+            )
+        };
+        assert!(!walkable(start - 1), "{text}: not before its day");
+        assert!(walkable(start), "{text}: from its day");
+    }
+}
+
+/// An event that happened, and a plan with no date, hold no window: the one
+/// is dated only by when it happened, the other has not come to pass.
+#[test]
+fn an_actual_or_undated_event_holds_no_window() {
+    use brain_core::nodes::Modality;
+    let names = [("Shipment 88", "thing"), ("Rotterdam", "place")];
+    let happened = event_edge(
+        "On 2026-12-21 Shipment 88 departs Rotterdam.",
+        "departs",
+        &names,
+        Modality::Actual,
+        Some("2026-12-21"),
+    );
+    assert_eq!(happened.valid_from_unix_nanos, None);
+    let undated = event_edge(
+        "Shipment 88 departs Rotterdam.",
+        "departs",
+        &names,
+        Modality::Scheduled,
+        None,
+    );
+    assert_eq!(undated.valid_from_unix_nanos, None);
+}
