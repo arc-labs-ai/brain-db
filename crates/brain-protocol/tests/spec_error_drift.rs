@@ -81,30 +81,58 @@ fn spec_md_files() -> Vec<PathBuf> {
 }
 
 /// Every error-code name the spec's tables and prose declare.
+///
+/// A table whose header names a details type in backticks (the
+/// `MemoryLifecycleReason` table) lists values of that type, not codes; only
+/// its `Native code` column names error codes.
 fn table_codes() -> BTreeSet<String> {
     let text = std::fs::read_to_string(spec_file()).unwrap_or_default();
     let mut out = BTreeSet::new();
+    // `Some(column)`: the current table lists details values, and only
+    // `column` names codes.
+    let mut code_column: Option<Option<usize>> = None;
     for line in text.lines() {
+        let Some(row) = line.trim().strip_prefix('|') else {
+            code_column = None;
+            continue;
+        };
+        let cells: Vec<&str> = row
+            .trim_end_matches('|')
+            .split('|')
+            .map(str::trim)
+            .collect();
+        if code_column.is_none() {
+            let lists_details = cells.first().is_some_and(|first| first.starts_with('`'));
+            code_column = Some(lists_details.then(|| {
+                cells
+                    .iter()
+                    .position(|cell| *cell == "Native code")
+                    .unwrap_or(usize::MAX)
+            }));
+            if lists_details {
+                continue;
+            }
+        }
         // Formats 1, 2 and 4: any backticked CamelCase cell in a table row.
-        if line.trim_start().starts_with('|') {
-            for cell in line.split('|') {
-                let cell = cell.trim();
-                // `Name`, or `Name` (0xNNNN). The backticks are required: an
-                // unquoted CamelCase cell is a table HEADER ("Category",
-                // "Action"), and accepting those reported 29 phantom codes.
-                let candidate = cell
-                    .split_once(" (0x")
-                    .map_or(cell, |(head, _)| head)
-                    .trim();
-                let Some(candidate) = candidate
-                    .strip_prefix('`')
-                    .and_then(|s| s.strip_suffix('`'))
-                else {
-                    continue;
-                };
-                if is_code_name(candidate) && !is_category(candidate) {
-                    out.insert(candidate.to_string());
-                }
+        for (column, cell) in cells.into_iter().enumerate() {
+            if code_column.flatten().is_some_and(|code| code != column) {
+                continue;
+            }
+            // `Name`, or `Name` (0xNNNN). The backticks are required: an
+            // unquoted CamelCase cell is a table HEADER ("Category",
+            // "Action"), and accepting those reported 29 phantom codes.
+            let candidate = cell
+                .split_once(" (0x")
+                .map_or(cell, |(head, _)| head)
+                .trim();
+            let Some(candidate) = candidate
+                .strip_prefix('`')
+                .and_then(|s| s.strip_suffix('`'))
+            else {
+                continue;
+            };
+            if is_code_name(candidate) && !is_category(candidate) {
+                out.insert(candidate.to_string());
             }
         }
     }

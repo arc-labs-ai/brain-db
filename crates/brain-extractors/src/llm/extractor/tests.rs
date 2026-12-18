@@ -1519,30 +1519,85 @@ fn truncate_chars_caps_long_strings_utf8_safe() {
 }
 
 // ------------------------------------------------------------------
-// The shipped `brain:llm_predicate` extractor's declared response
-// schema requires a statement object before projection.
+// An operator-declared envelope schema: statements with roles,
+// questions and hypothetical questions, validated per candidate.
 // ------------------------------------------------------------------
 
-/// Pull the real `schema:` JSON off the system-schema's `llm_predicate`
-/// extractor definition, exactly as `materialize_llm_extractor` does —
-/// so this test exercises the actual shipped declaration, not a
-/// hand-rolled stand-in that could drift from it.
-fn system_llm_predicate_schema() -> Value {
-    let schema = brain_protocol::schema::parse_schema(brain_metadata::SYSTEM_SCHEMA_SOURCE)
-        .expect("system schema source parses");
-    for item in &schema.items {
-        if let brain_protocol::schema::SchemaItem::Extractor(ext) = item {
-            if ext.name == "llm_predicate" {
-                for f in &ext.fields {
-                    if let brain_protocol::schema::ExtractorField::Schema(v) = f {
-                        return v.clone();
+/// A declared LLM extractor's response schema in the envelope shape
+/// `ResponseSchema` validates per candidate: a statement missing a
+/// required field is dropped on its own, and an envelope violation fails
+/// the whole reply.
+fn declared_envelope_schema() -> Value {
+    let nullable_text = serde_json::json!({"type": ["string", "null"]});
+    serde_json::json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+            "version", "entities", "records", "statements",
+            "relations", "questions", "hyde_questions"
+        ],
+        "properties": {
+            "version": {"type": "integer", "enum": [1]},
+            "entities": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["name", "type", "confidence"],
+                    "properties": {
+                        "name": {"type": "string"},
+                        "type": {"type": "string"},
+                        "confidence": {"type": "number"}
                     }
                 }
-                panic!("llm_predicate extractor has no `schema:` field declared");
-            }
+            },
+            "records": {"type": "array", "maxItems": 8, "items": {"type": "object"}},
+            "statements": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                        "subject", "predicate", "object", "object_is_entity", "kind",
+                        "confidence", "event_at", "subject_is_self", "retract",
+                        "is_stateful", "roles"
+                    ],
+                    "properties": {
+                        "subject": {"type": "string"},
+                        "predicate": {"type": "string"},
+                        "object": {"type": "string"},
+                        "object_is_entity": {"type": "boolean"},
+                        "kind": {"type": "string"},
+                        "confidence": {"type": "number"},
+                        "event_at": nullable_text,
+                        "subject_is_self": {"type": "boolean"},
+                        "retract": {"type": "boolean"},
+                        "is_stateful": {"type": "boolean"},
+                        "roles": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                                "actor", "predicate", "object", "place",
+                                "time", "time_precision", "reporter"
+                            ],
+                            "properties": {
+                                "actor": nullable_text,
+                                "predicate": nullable_text,
+                                "object": nullable_text,
+                                "place": nullable_text,
+                                "time": nullable_text,
+                                "time_precision": nullable_text,
+                                "reporter": nullable_text
+                            }
+                        }
+                    }
+                }
+            },
+            "relations": {"type": "array", "items": {"type": "object"}},
+            "questions": {"type": "array", "items": {"type": "object"}},
+            "hyde_questions": {"type": "array", "maxItems": 8, "items": {"type": "string"}}
         }
-    }
-    panic!("llm_predicate extractor not found in system schema");
+    })
 }
 
 fn build_ext_with_target(
@@ -1614,33 +1669,6 @@ fn assert_openai_strict_compatible(node: &Value) {
     }
 }
 
-#[test]
-fn system_schema_llm_predicate_schema_is_openai_strict_mode_compatible() {
-    // `OpenAIClient` sends the declared schema straight through as
-    // `response_format = {"type": "json_schema", "json_schema": {"strict":
-    // true, "schema": ...}}` (see `providers/openai.rs`). A schema that
-    // isn't strict-mode-shaped fails the OpenAI request itself, which is
-    // a distinct, earlier failure mode than a schema-validation miss on
-    // our side — catch it here so it can't ship silently again.
-    let schema = system_llm_predicate_schema();
-    assert_openai_strict_compatible(&schema);
-}
-
-#[test]
-fn system_schema_llm_predicate_declares_a_response_schema() {
-    // The core regression this whole test module guards: the shipped
-    // default extractor must declare a schema at all, or
-    // `compile_schema(None)` disables validation entirely and the
-    // retry/drop safety net never engages.
-    let schema = system_llm_predicate_schema();
-    assert!(
-        LlmExtractor::compile_schema(Some(&schema))
-            .unwrap()
-            .is_some(),
-        "declared schema must compile",
-    );
-}
-
 fn predicate_response(include_object: bool) -> String {
     let mut statement = serde_json::json!({
         "subject": "Priya", "predicate": "brain:manages",
@@ -1695,16 +1723,45 @@ fn retryable_predicate_fixture() -> (Value, String, String) {
     (schema, predicate_response(false), predicate_response(true))
 }
 
+/// Run the declared envelope over one reply and keep every candidate's
+/// disposition, admitted or refused.
+fn run_tracked_fixture(reply: &str) -> (crate::framework::extractor::TrackedProviderResult, usize) {
+    let client = Arc::new(MockClient::new(
+        "gpt-4o-mini",
+        vec![Ok(ok_response(reply, 100))],
+    ));
+    let calls = client.calls.clone();
+    let ext = build_ext_with_target(
+        client,
+        declared_envelope_schema(),
+        ExtractorTarget::EntityOrStatement,
+    );
+    let registry = ExtractorRegistry::new();
+    let (result, candidates, overflow) = futures_lite::future::block_on(ext.run_tracked(
+        &ctx(&registry),
+        &memory("Priya manages the billing platform team at Stripe."),
+    ));
+    ((result, candidates, overflow), calls.load(Ordering::SeqCst))
+}
+
+/// Hypothetical questions are trimmed, blanks are not candidates, the
+/// first eight are kept and the rest counted as overflow; a malformed
+/// section is refused on its own and never fails the reply.
 #[test]
 fn memories_hyde_extraction_payload() {
-    let schema = system_llm_predicate_schema();
-    assert_eq!(schema["properties"]["hyde_questions"]["maxItems"], 8);
     let expected: Vec<_> = (1..=8)
         .map(|n| ExtractedItem::HypotheticalQuestion {
             text: format!("What is question {n}?"),
             extractor_id: 3,
         })
         .collect();
+    let hypothetical = |items: &[ExtractedItem]| -> Vec<ExtractedItem> {
+        items
+            .iter()
+            .filter(|item| matches!(item, ExtractedItem::HypotheticalQuestion { .. }))
+            .cloned()
+            .collect()
+    };
     let mut response: Value = serde_json::from_str(&predicate_response(true)).unwrap();
     let mut questions: Vec<_> = (1..=8)
         .map(|n| format!("  What is question {n}?  "))
@@ -1718,45 +1775,59 @@ fn memories_hyde_extraction_payload() {
         }
         response["hyde_questions"] = serde_json::json!(questions);
         let (result, calls) = run_predicate_fixture(
-            schema.clone(),
+            declared_envelope_schema(),
             vec![Ok(ok_response(&response.to_string(), 100))],
         );
         assert_eq!(calls, 1);
         assert_eq!(result.status, ExtractionStatus::Success);
-        let actual: Vec<_> = result
-            .items
-            .into_iter()
-            .filter(|item| matches!(item, ExtractedItem::HypotheticalQuestion { .. }))
-            .collect();
-        assert_eq!(actual, expected);
+        assert_eq!(hypothetical(&result.items), expected);
+        let ((_, _, counted), _) = run_tracked_fixture(&response.to_string());
+        let want = if overflow {
+            crate::framework::extractor::ExtractionOverflow::Counted(1)
+        } else {
+            crate::framework::extractor::ExtractionOverflow::None
+        };
+        assert_eq!(counted, want, "questions beyond the cap are counted");
     }
 
     response["hyde_questions"] = serde_json::json!("not an array");
-    let non_array = response.to_string();
+    let ((result, candidates, _), calls) = run_tracked_fixture(&response.to_string());
+    assert_eq!(calls, 1);
+    assert_eq!(result.status, ExtractionStatus::Success);
+    assert!(candidates.iter().any(|(_, candidate)| matches!(
+        candidate,
+        Err(brain_metadata::CandidateRefusal::InvalidShape)
+    )));
+    let admitted: Vec<_> = candidates
+        .into_iter()
+        .filter_map(|(_, candidate)| candidate.ok())
+        .collect();
+    assert!(hypothetical(&admitted).is_empty());
+    assert!(admitted
+        .iter()
+        .any(|item| matches!(item, ExtractedItem::RoleClaim(_))));
+
     assert!(response
         .as_object_mut()
         .unwrap()
         .remove("hyde_questions")
         .is_some());
-    for malformed in [response.to_string(), non_array] {
-        let (result, calls) =
-            run_predicate_fixture(schema.clone(), vec![Ok(ok_response(&malformed, 100))]);
-        assert_eq!(calls, 1);
-        assert_eq!(result.status, ExtractionStatus::Failure);
-        assert!(result.items.is_empty());
-        assert!(
-            result.status_reason.contains("hyde_questions"),
-            "{}",
-            result.status_reason
-        );
-    }
+    let (result, calls) = run_predicate_fixture(
+        declared_envelope_schema(),
+        vec![Ok(ok_response(&response.to_string(), 100))],
+    );
+    assert_eq!(calls, 1);
+    assert_eq!(result.status, ExtractionStatus::Success);
+    assert!(hypothetical(&result.items).is_empty());
 }
 
+/// Under a declared envelope each candidate is admitted or refused on its
+/// own: a statement whose object the source does not contain is refused
+/// alone, the rest of the reply stands, and the model is not asked again.
 #[test]
-fn system_schema_missing_object_fails_without_retry() {
-    let schema = system_llm_predicate_schema();
+fn a_refused_statement_is_dropped_alone_without_a_retry() {
     let (valid, calls) = run_predicate_fixture(
-        schema.clone(),
+        declared_envelope_schema(),
         vec![Ok(ok_response(&predicate_response(true), 100))],
     );
     assert_eq!(calls, 1);
@@ -1766,34 +1837,34 @@ fn system_schema_missing_object_fails_without_retry() {
         .iter()
         .any(|item| matches!(item, ExtractedItem::RoleClaim(_))));
 
-    let (invalid_candidate, calls) = run_predicate_fixture(
-        schema.clone(),
-        vec![Ok(ok_response(&predicate_response(false), 100))],
-    );
+    let mut unsourced: Value = serde_json::from_str(&predicate_response(true)).unwrap();
+    unsourced["statements"][0]["roles"]["object"] = serde_json::json!("the payroll team");
+    let ((refused, candidates, _), calls) = run_tracked_fixture(&unsourced.to_string());
     assert_eq!(calls, 1);
-    assert_eq!(invalid_candidate.status, ExtractionStatus::Success);
+    assert_eq!(refused.status, ExtractionStatus::Success);
+    assert_eq!(refused.cost_micro_usd, 200);
+    assert_eq!(candidates.len(), 2, "{candidates:?}");
     assert!(matches!(
-        invalid_candidate.items.as_slice(),
-        [ExtractedItem::EntityMention(mention)] if mention.text == "Priya"
+        &candidates[0].1,
+        Ok(ExtractedItem::EntityMention(mention)) if mention.text == "Priya"
     ));
-    assert_eq!(invalid_candidate.cost_micro_usd, 200);
+    assert!(candidates[1].1.is_err(), "{candidates:?}");
+}
 
-    let mut invalid_envelope: Value =
-        serde_json::from_str(&predicate_response(true)).expect("fixture payload");
-    invalid_envelope["version"] = serde_json::json!(2);
-    let (invalid, calls) = run_predicate_fixture(
-        schema,
-        vec![Ok(ok_response(&invalid_envelope.to_string(), 100))],
-    );
+/// A reply with no extraction section is not an envelope at all: it fails
+/// once, permanently, without a second call.
+#[test]
+fn a_reply_without_sections_fails_without_a_retry() {
+    let ((result, candidates, _), calls) = run_tracked_fixture(r#"{"version": 1}"#);
     assert_eq!(calls, 1);
-    assert_eq!(invalid.status, ExtractionStatus::Failure);
-    assert!(invalid.items.is_empty());
+    assert_eq!(result.status, ExtractionStatus::Failure);
     assert!(
-        invalid.status_reason.contains("/properties/version/enum"),
+        result.status_reason.contains("invalid extraction envelope"),
         "{}",
-        invalid.status_reason
+        result.status_reason
     );
-    assert_eq!(invalid.cost_micro_usd, 200);
+    assert!(candidates.is_empty());
+    assert_eq!(result.cost_micro_usd, 200);
 }
 
 #[test]

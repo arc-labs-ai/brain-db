@@ -225,7 +225,7 @@ impl<'a> EventWriter<'a> {
             support_exchange::encode(self.client, self.space, SUBJECT, 0, &text, None).await;
         self.events.wait_for_extraction(&[memory]).await;
         EventWitnessWire {
-            memory_id: memory.to_be_bytes(),
+            memory_id: memory,
             span: TraceSpan::new(0, text.len().try_into().expect("short source"))
                 .expect("source span"),
         }
@@ -239,7 +239,7 @@ fn seed_over_budget(data: &Path, witness: EventWitnessWire, actor: EntityId) -> 
         let read = db.read_txn().expect("read native seed");
         let page = event_postings(
             &read,
-            &EventLookup::Source(MemoryId::from_be_bytes(witness.memory_id)),
+            &EventLookup::Source(MemoryId::from_raw(witness.memory_id)),
             EventProjection::Event,
             None,
             EventPostingStart::First,
@@ -405,7 +405,7 @@ async fn check_controls(
     assert!(passage
         .memories
         .iter()
-        .any(|memory| memory.memory_id == u128::from_be_bytes(source.memory_id)));
+        .any(|memory| memory.memory_id == source.memory_id));
 
     let cell = ResolvedCell {
         subject: actor.to_bytes(),
@@ -421,9 +421,10 @@ async fn check_controls(
     assert_eq!(answer.shape, AnswerShapeWire::Set);
     assert_eq!(answer.cell, Some(cell));
     assert!(answer.event_result.is_none());
-    assert!(answer.claims.iter().any(|claim| claim
-        .evidence
-        .contains(&u128::from_be_bytes(source.memory_id))));
+    assert!(answer
+        .claims
+        .iter()
+        .any(|claim| claim.evidence.contains(&source.memory_id)));
 
     for request in [
         RecallRequest {
@@ -796,7 +797,7 @@ async fn event_operators_return_distinct_values_with_evidence() {
     let forgotten = expected.remove(&lot(100)).expect("witness after cursor")[0];
     fixture
         .client
-        .forget(SPACE, SUBJECT, u128::from_be_bytes(forgotten.memory_id))
+        .forget(SPACE, SUBJECT, forgotten.memory_id)
         .await;
     native
         .refuse(

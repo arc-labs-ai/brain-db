@@ -5,7 +5,7 @@
 //! stay decoupled from brain-core. Conversion lives alongside
 //! [`RelationView`] in this module.
 
-use crate::envelope::request::WireUuid;
+use crate::envelope::request::{WireMemoryId, WireUuid};
 use crate::ops::memory::ActAs;
 use crate::ops::statement::EvidenceRefWire;
 
@@ -296,8 +296,7 @@ pub struct RelationEvidence {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RelationSource {
-    #[serde(with = "crate::cbor::byte_array16")]
-    pub memory_id: WireUuid,
+    pub memory_id: WireMemoryId,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -332,7 +331,7 @@ impl RelationEvidence {
                     break;
                 }
                 sources.push(RelationSource {
-                    memory_id: memory.to_be_bytes(),
+                    memory_id: memory.raw(),
                     assertion_id,
                 });
             }
@@ -718,9 +717,9 @@ mod tests {
                 .map(|source| (source.memory_id, source.assertion_id))
                 .collect::<Vec<_>>(),
             vec![
-                (first.to_be_bytes(), Some(assertion(first, 0))),
-                (first.to_be_bytes(), Some(assertion(first, 2))),
-                (second.to_be_bytes(), None),
+                (first.raw(), Some(assertion(first, 0))),
+                (first.raw(), Some(assertion(first, 2))),
+                (second.raw(), None),
             ],
             "each projecting assertion, else the memory alone"
         );

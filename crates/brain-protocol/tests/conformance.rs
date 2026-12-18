@@ -892,8 +892,8 @@ fn sample_typed_relation_identity(
     assertion_id: Option<AssertionId>,
 ) -> RelationIdentity {
     let memory_id = match assertion_id {
-        Some(_) => INSPECT_MEMORY.to_be_bytes(),
-        None => mid().to_be_bytes(),
+        Some(_) => INSPECT_MEMORY.raw(),
+        None => mid(),
     };
     RelationIdentity {
         relation_id,
@@ -937,11 +937,11 @@ fn sample_projected_relation_identity() -> RelationIdentity {
             count: 3,
             sources: vec![
                 RelationSource {
-                    memory_id: INSPECT_MEMORY.to_be_bytes(),
+                    memory_id: INSPECT_MEMORY.raw(),
                     assertion_id: Some(sample_relation_origin()),
                 },
                 RelationSource {
-                    memory_id: mid().to_be_bytes(),
+                    memory_id: mid(),
                     assertion_id: None,
                 },
             ],
@@ -7095,7 +7095,7 @@ fn assert_bad_event_request(request: &Cbor, path: &[&str], value: Cbor) {
 #[cfg(test)]
 fn multihop_event_result_matrix() -> Cbor {
     let witness = EventWitnessWire {
-        memory_id: mid().to_be_bytes(),
+        memory_id: mid(),
         span: TraceSpan::new(2, 9).unwrap(),
     };
     let witnesses = EventWitnessesWire::try_from(vec![witness]).unwrap();
@@ -7112,18 +7112,22 @@ fn multihop_event_result_matrix() -> Cbor {
     assert_wire_text(row, &["value", "kind"], "event_id");
     assert_wire_bytes(row, &["value", "event_id"], &FP);
     let wire_witness = &wire_rows(row, &["witnesses"])[0];
-    assert_wire_bytes(wire_witness, &["memory_id"], &witness.memory_id);
+    assert_eq!(
+        wire_at(wire_witness, &["memory_id"]),
+        &Cbor::serialized(&witness.memory_id).unwrap(),
+        "a witness carries the packed memory id"
+    );
     let mut bad_span = wire_witness.clone();
     set_wire_field(&mut bad_span, &["span", "end"], Cbor::Integer(2u32.into()));
     for (case, bad_witnesses) in [
         ("missing page evidence", vec![]),
         ("too many page witnesses", vec![wire_witness.clone(); 9]),
         (
-            "wrong witness ID width",
+            "witness ID as a byte string",
             vec![with_wire_field(
                 wire_witness.clone(),
                 "memory_id",
-                Cbor::Bytes(vec![0; 17]),
+                Cbor::Bytes(vec![0; 16]),
             )],
         ),
         ("empty citation", vec![bad_span]),
@@ -7188,7 +7192,7 @@ fn multihop_event_result_matrix() -> Cbor {
             EventWitnessesWire::try_from(
                 (0..8u8)
                     .map(|index| EventWitnessWire {
-                        memory_id: [index; 16],
+                        memory_id: u128::from(index),
                         span: witness.span,
                     })
                     .collect::<Vec<_>>(),

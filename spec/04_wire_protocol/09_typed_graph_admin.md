@@ -940,7 +940,7 @@ Cross-references:
 
 Responses live at `0x01F0–0x01FF`: `0x01F0`, `0x01F1`, `0x01F2` and `0x01F8`. `0x0173`–`0x0177` are unallocated.
 
-The four typed-graph admin operations act on a shard's reconciliation state. The substrate admin opcodes `0x0060–0x006F` and `0x00E0–0x00EF` are retired and reserved. Frames carrying them return `BadOpcode`, and the connection stays open. Operator actions use the [HTTP admin listener](../05_operations/06_admin.md).
+The four typed-graph admin operations act on a shard's reconciliation state. The substrate admin opcodes `0x0061–0x006F` and `0x00E1–0x00EF` are retired and reserved; `0x0060` / `0x00E0` carry space status. Frames carrying them return `BadOpcode`, and the connection stays open. Operator actions use the [HTTP admin listener](../05_operations/06_admin.md).
 
 ### ADMIN_LIST_MERGE_PROPOSALS (0x0170)
 
