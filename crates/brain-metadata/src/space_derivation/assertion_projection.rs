@@ -14,7 +14,7 @@ use brain_core::{
         statement::{StatedTime, StatementObject, StatementValue},
         Assertion, AssertionTime, AttributionAgent, AttributionBasis, Citation, CitedValue,
         EntityKind, PredicateResolution, PropertyValues, Quantity, QuantityOf, QuantityValue, Role,
-        StateProperty, StructuralSlot, Value, STATED_TIME_VALUE,
+        StateProperty, StructuralSlot, Value, STATED_TIME_VALUE, UNNAMED_QUANTITY_KINDS,
     },
     time::{Span, TimePoint},
     EntityId, EntityTypeId, PredicateId, RelationTypeId,
@@ -384,8 +384,9 @@ fn project_row<'a>(
 
 /// The amounts a fact states beside its value ([`AmountEffect`]): every
 /// quantity filler of a qualifier or a circumstance that the source states
-/// (neither inferred nor derived) and that names the property it measures.
-/// A participant's amount is the fact's own value, never a second one.
+/// (neither inferred nor derived) and that names the property it measures —
+/// an amount under one of [`UNNAMED_QUANTITY_KINDS`] names none. A
+/// participant's amount is the fact's own value, never a second one.
 fn stated_amounts(assertion: &Assertion, subject: EntityId) -> Vec<AmountEffect> {
     fillers(assertion)
         .filter(|(slot, _)| {
@@ -401,7 +402,9 @@ fn stated_amounts(assertion: &Assertion, subject: EntityId) -> Vec<AmountEffect>
         })
         .filter_map(|(_, filler)| match (&filler.value, &filler.citation) {
             (Value::Quantity(quantity), Citation::Span(_))
-                if !quantity.inferred() && !quantity.derived() =>
+                if !quantity.inferred()
+                    && !quantity.derived()
+                    && !UNNAMED_QUANTITY_KINDS.contains(&quantity.property()) =>
             {
                 let property = StateProperty::new(quantity.property(), PropertyValues::One).ok()?;
                 let holder = match quantity.of() {
@@ -1508,6 +1511,21 @@ mod tests {
             );
             assert!(stated_amounts(&implied, SUBJECT).is_empty(), "{text}");
         }
+        // An amount under a kind that names no property measures nothing.
+        let text = "Sensor T-12 read 37.5 C at 14:02";
+        let reading = fact(
+            text,
+            vec![
+                Role::Subject(entity(text, "Sensor T-12", SUBJECT)),
+                Role::Qualifier {
+                    label: "quantity".into(),
+                    value: quantity(text, "37.5 C", "quantity", false),
+                },
+            ],
+            None,
+            None,
+        );
+        assert!(stated_amounts(&reading, SUBJECT).is_empty());
     }
 
     #[test]
