@@ -2119,9 +2119,9 @@ fn memories_recall_eligibility_precedes_top_k_pipeline() {
             let mut farther = nearest;
             farther[1] = 1.0;
 
-            // A memory an entity is named from carries the subject whose key
-            // seals the mention.
-            let seed = |text, vector, model, subject_keyed| {
+            // Every seeded memory names its subject, as an attributed write
+            // does: the entity named from one is sealed under that subject.
+            let seed = |text, vector, model| {
                 published.seed_record_with_model(
                     space,
                     MemorySeed {
@@ -2129,19 +2129,19 @@ fn memories_recall_eligibility_precedes_top_k_pipeline() {
                         kind: MemoryKind::Episodic,
                         session: SessionId::from(42),
                         vector: Some(vector),
-                        subject_keyed,
+                        subject_keyed: true,
                         file_text: true,
                     },
                     model,
                 )
             };
-            let rejected = seed(cue, &nearest, model, false);
-            let committed = seed("planetarium", &farther, model, true);
-            let vector_only = seed("unrelated", &nearest, model, false);
-            seed("unrelated", &nearest, model, false);
+            let rejected = seed(cue, &nearest, model);
+            let committed = seed("planetarium", &farther, model);
+            let vector_only = seed("unrelated", &nearest, model);
+            seed("unrelated", &nearest, model);
             // Four committed and four overlay rows share the query's model.
             for _ in 8..size {
-                seed("unrelated", &nearest, [0xCD; 16], false);
+                seed("unrelated", &nearest, [0xCD; 16]);
             }
 
             let db = redb::Database::open(corpus.0.paths.records()).unwrap();
@@ -2191,7 +2191,9 @@ fn memories_recall_eligibility_precedes_top_k_pipeline() {
             let ranked = LogicalPlan::TxnOverlay(TxnOverlay::new(fused).unwrap());
             let limited = LogicalPlan::Limit(Limit::new(ranked, 1).unwrap());
             let logical = LogicalPlan::Hydrate(Hydrate::new(limited, false).unwrap());
-            let stats = resident.stats_for(cue, |_| Ok(keys())).unwrap();
+            let stats = resident
+                .stats_for(cue, published.payload_key_loader(space))
+                .unwrap();
             let config = PlannerConfig::default();
             let context = SpacePlanContext::new(&config, stats, EXACT_RECALL_BUDGET);
             let plan =
@@ -2232,7 +2234,7 @@ fn memories_recall_eligibility_precedes_top_k_pipeline() {
                     QueryDeadline::new(deadline, Arc::new(AtomicBool::new(cancelled))),
                     inputs,
                     |_| true,
-                    |_| Ok(keys()),
+                    published.payload_key_loader(space),
                     true,
                 )
             };

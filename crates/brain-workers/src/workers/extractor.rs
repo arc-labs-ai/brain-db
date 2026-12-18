@@ -10770,7 +10770,7 @@ mod tests {
         use std::sync::atomic::AtomicBool;
         use std::sync::Arc;
 
-        use brain_core::{EntityType, MemoryId, TrustTier};
+        use brain_core::{MemoryId, TrustTier};
         use brain_metadata::entity::ops::entity_lookup_by_name_tag;
         use brain_metadata::statement::{statement_list, StatementListFilter};
 
@@ -10814,7 +10814,7 @@ mod tests {
                 &rtxn,
                 &brain_metadata::tables::entity_mention::fixture_entity_keys(),
                 scope,
-                EntityType::PERSON_ID,
+                __person_in(&rtxn, scope),
                 name,
             )
             .unwrap()
@@ -10860,7 +10860,7 @@ mod tests {
         use std::sync::atomic::AtomicBool;
         use std::sync::Arc;
 
-        use brain_core::{EntityType, MemoryId, TrustTier};
+        use brain_core::{MemoryId, TrustTier};
         use brain_metadata::entity::ops::{entity_lookup_by_name_tag, entity_mentions};
         use brain_metadata::tables::entity_mention::SubjectId;
 
@@ -10913,7 +10913,7 @@ mod tests {
         };
         let rtxn = metadata.read_txn().unwrap();
         let subjects_of = |name: &str| -> Vec<SubjectId> {
-            let e = entity_lookup_by_name_tag(&rtxn, &keys, scope, EntityType::PERSON_ID, name)
+            let e = entity_lookup_by_name_tag(&rtxn, &keys, scope, __person_in(&rtxn, scope), name)
                 .unwrap()
                 .unwrap_or_else(|| panic!("{name} created by the apply pass"));
             entity_mentions(&rtxn, e)
@@ -14015,7 +14015,10 @@ mod tests {
         let rtxn = metadata.read_txn().unwrap();
         // Whichever axis it landed on, the triple was not dropped on the floor.
         let alice = __alice_in(&rtxn, scope);
-        let as_statement = __statements_for(&rtxn, scope, alice, "mirror", "clones");
+        // The namespace declares `clones` only as a relation type, so the
+        // value statement's predicate is coined under the emitted `brain:`
+        // prefix (see `vocab_target_namespace`).
+        let as_statement = __statements_for(&rtxn, scope, alice, "brain", "clones");
         let rt = brain_metadata::relation_type_lookup_by_qname(
             &rtxn,
             brain_metadata::DeclScope::base("mirror"),

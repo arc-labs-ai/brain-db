@@ -336,9 +336,19 @@ impl LexicalUpdates {
         txn: &brain_metadata::StatementWriteTransaction,
         space: SpaceId,
     ) -> Option<LexicalGenerationIdentity> {
-        let owners = txn
-            .open_table(brain_metadata::db::SPACE_RECORDS_OWNER_TABLE)
-            .ok()?;
+        use redb::TableHandle;
+        // A store with no owner table has no generation owner, and the probe
+        // must not create one: an empty owner table marks the store as a
+        // space's records with a missing owner record.
+        let table = brain_metadata::db::SPACE_RECORDS_OWNER_TABLE;
+        if !txn
+            .list_tables()
+            .ok()?
+            .any(|owned| owned.name() == table.name())
+        {
+            return None;
+        }
+        let owners = txn.open_table(table).ok()?;
         let owner = owners.get("generation").ok()??;
         let ([namespace, stored_space, generation, _binding], []) = owner.value().as_chunks::<16>()
         else {
