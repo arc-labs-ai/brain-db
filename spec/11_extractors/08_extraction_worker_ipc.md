@@ -31,6 +31,24 @@ uses `batch_id` to match replies to requests and treats a timeout or crash as a
 retryable batch failure. At cutover, stop the daemon, worker and parity
 binaries together, close their sockets and discard in-flight batches.
 
+## Detection batching
+
+Derivation detects each memory separately, and the shard's classifier offload
+gathers them. Every grouped detection request queues and waits for a
+classifier lane within its own deadline. The request whose admission wins a
+lane takes the oldest queued request and every later one that uses the same
+model, up to the model's `batch_max` and one classifier frame of request
+bytes, and classifies them in one call. The client sends those memories as
+shared requests of up to `batch_max` items each, and each item keeps its own
+labels and finding limit.
+
+- Every queued request is answered once: by the batch that took it, or by its
+  own refused admission while it is still queued.
+- A request whose caller has gone, or whose deadline passed before its batch
+  ran, is answered as deferred and is not sent to the worker.
+- A request runs until the latest deadline among the memories it carries.
+  A failed request answers each of its memories with that failure.
+
 ## Image artifacts
 
 The worker binary is installed at `/usr/local/bin/brain-extraction-worker`.
