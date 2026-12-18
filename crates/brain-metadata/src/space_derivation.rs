@@ -2304,6 +2304,7 @@ fn statement_objects(
             })
             .collect(),
         CellEnding::Admitted
+        | CellEnding::Scheduled { .. }
         | CellEnding::Won { .. }
         | CellEnding::Lost { .. }
         | CellEnding::Contested { .. } => vec![CommittedObject::StatementCreated {
