@@ -204,9 +204,7 @@ impl Fixture {
         let (stage, records) = stage.into_parts().unwrap();
         let snapshot = self.snapshot(identity, true);
         let file = records.file_identity();
-        let evidence =
-            RecordsEvidence::new(*snapshot.binding().as_bytes(), file.device(), file.inode())
-                .unwrap();
+        let evidence = RecordsEvidence::new(*snapshot.binding().as_bytes(), file).unwrap();
         let initializing = placements
             .attest_initializing(reserved.intent(), evidence)
             .unwrap();
@@ -5835,7 +5833,7 @@ fn generation_frame_paths_remain_at_the_held_root_after_pathname_substitution() 
     assert_eq!(fs::read(sibling.paths.records()).unwrap(), before);
     assert!(brain_storage::PinnedSpaceGeneration::open_published(
         &first.paths,
-        brain_storage::GenerationFileIdentity::new(1, 1).unwrap()
+        brain_storage::GenerationFileIdentity::new([1; 16]).unwrap()
     )
     .is_err());
     drop(operation_write);
@@ -6260,8 +6258,7 @@ fn active_selection_missing_and_all_pending_states_remain_invisible_without_muta
         .mint_root()
         .unwrap();
     let file = records.file_identity();
-    let evidence =
-        RecordsEvidence::new(*snapshot.binding().as_bytes(), file.device(), file.inode()).unwrap();
+    let evidence = RecordsEvidence::new(*snapshot.binding().as_bytes(), file).unwrap();
     placements
         .attest_initializing(reserved.intent(), evidence)
         .unwrap();
@@ -6411,8 +6408,9 @@ fn active_selection_does_not_touch_records_until_pin_and_never_recreates_missing
         fs::rename(first.paths.records(), &retained).unwrap();
         let original_bytes = fs::read(&retained).unwrap();
         if replaced {
-            fs::write(first.paths.records(), b"owned-foreign-inode").unwrap();
+            fs::copy(sibling.paths.records(), first.paths.records()).unwrap();
         }
+        let foreign_bytes = replaced.then(|| fs::read(first.paths.records()).unwrap());
         let before = fixture.selection_bytes(&sibling);
         // Selection succeeds with absent/foreign records: it cannot have
         // pinned or opened that file. File admission belongs to consuming pin.
@@ -6422,15 +6420,15 @@ fn active_selection_does_not_touch_records_until_pin_and_never_recreates_missing
         assert_eq!(fixture.selection_bytes(&sibling), before);
         let result = selected.pin();
         if replaced {
+            // The manifest still names the original records file, so the pin
+            // holds; opening the foreign records file is refused.
             assert!(matches!(
-                result,
-                Err(ActiveSpaceSelectionError::Records(
-                    SpaceRecordsError::Generation(GenerationIoError::Changed)
-                ))
+                result.unwrap().open_clean(cache()),
+                Err(SpaceRecordsError::OwnerRecordMismatch)
             ));
             assert_eq!(
-                fs::read(first.paths.records()).unwrap(),
-                b"owned-foreign-inode"
+                Some(fs::read(first.paths.records()).unwrap()),
+                foreign_bytes
             );
         } else {
             assert!(matches!(

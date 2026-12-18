@@ -150,7 +150,11 @@ mod tests {
         let ReservePlacement::Reserved(_) = repo.reserve(intent).unwrap() else {
             panic!("space was already placed");
         };
-        let evidence = RecordsEvidence::new([5; 16], 1, 42).unwrap();
+        let evidence = RecordsEvidence::new(
+            [5; 16],
+            brain_storage::GenerationFileIdentity::new([42; 16]).unwrap(),
+        )
+        .unwrap();
         repo.attest_initializing(intent, evidence).unwrap();
         let prepared = repo.prepare(intent, evidence).unwrap();
         repo.activate(prepared).unwrap()

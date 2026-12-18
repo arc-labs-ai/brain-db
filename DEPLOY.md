@@ -485,25 +485,51 @@ metadata, `namespaces.catalog`, and each namespace's own `keystore/` key tree
 inside its directory) and `brain-destruction-log`. Take both in the same stop
 window and restore them as a pair.
 
-`namespaces.catalog` binds each numeric namespace ID and name to its storage
-UUID. Boot refuses malformed records, or a missing catalog when namespace
-directories contain data. Restore the catalog with its shard and keep each
-space publication record with its namespace, space and generation. A keystore
-opens only when its state matches the paired destruction log's head.
+**A file-level copy of a stopped Brain is a complete backup.** Every file a
+data directory holds identifies itself by what it contains, never by where it
+lives on disk: each space generation's manifest and its records file carry the
+same durable records-file identity, and the shard's placement records name it.
+A copy made with `tar`, `cp -a`, `rsync` or a volume copy restores onto any
+disk and boots with every space readable. A records file or manifest that is
+not the one the placement names — another generation's, another
+deployment's, a file swapped by hand — is refused when its space opens.
 
 ```bash
+# Back up (Brain stopped).
 docker compose stop brain
 docker run --rm -v brain-data:/data -v "$PWD":/backup alpine \
   tar czf /backup/brain-data-$(date +%F).tar.gz -C /data .
 docker run --rm -v brain-destruction-log:/log -v "$PWD":/backup alpine \
   tar czf /backup/brain-destruction-log-$(date +%F).tar.gz -C /log .
 docker compose start brain
+
+# Restore into empty volumes, then start Brain on them.
+docker run --rm -v brain-data:/data -v "$PWD":/backup alpine \
+  tar xzf /backup/brain-data-2026-01-31.tar.gz -C /data
+docker run --rm -v brain-destruction-log:/log -v "$PWD":/backup alpine \
+  tar xzf /backup/brain-destruction-log-2026-01-31.tar.gz -C /log
 ```
+
+`tar` reports `run/extraction.sock: socket ignored`; the socket belongs to the
+running process and is recreated at boot.
+
+`namespaces.catalog` binds each numeric namespace ID and name to its storage
+UUID. Boot refuses malformed records, or a missing catalog when namespace
+directories contain data. Restore the catalog with its shard and keep each
+space publication record with its namespace, space and generation. A keystore
+opens only when its state matches the paired destruction log's head.
 
 The archive carries the key tree, so it is as sensitive as the data it opens.
 
-For hot backups, use the volume driver's snapshot facility (LVM/ZFS/EBS) rather
-than copying files from under a running writer, or Brain's own HTTP snapshot +
+**Do not copy files from under a running Brain.** A live copy reads the WAL and
+each space's records at different instants. Brain detects the mismatch and
+refuses rather than serving a torn state: a space that was idle during the copy
+opens normally, and a space written during the copy fails its repair check
+("space records source LSN … exceeds reconciled WAL LSN …") and refuses every
+operation; restarting does not clear it. Restore such a space from a stopped
+copy. For a backup without a stop window, take an atomic snapshot of the whole
+data volume (LVM, ZFS or EBS snapshot): it is crash-consistent, and Brain
+recovers it as it recovers from power loss. Or use Brain's own HTTP snapshot +
 restore endpoints (`/v1/snapshots`) — see
 [`spec/17_observability/04_admin_ops.md`](spec/17_observability/04_admin_ops.md).
 

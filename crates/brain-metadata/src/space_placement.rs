@@ -9,7 +9,7 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::ops::Bound;
 
 use brain_core::SpaceId;
-use brain_storage::{NamespaceUuid, SpaceIdentity};
+use brain_storage::{GenerationFileIdentity, NamespaceUuid, SpaceIdentity};
 use redb::{
     Database, Durability, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition,
     TableHandle, WriteTransaction,
@@ -72,26 +72,24 @@ impl CreatePlacement {
     }
 }
 
-/// Persisted local file binding and opaque custody identity. This is data,
-/// distinct from a verified descriptor or permission to open it.
+/// Persisted custody binding and the durable identity of the generation's
+/// records file. This is data, distinct from a verified descriptor or
+/// permission to open it, and it names no filesystem location.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RecordsEvidence {
     key_binding: [u8; 16],
-    device: u64,
-    inode: NonZeroU64,
+    file: GenerationFileIdentity,
 }
 
 impl RecordsEvidence {
-    pub fn new(key_binding: [u8; 16], device: u64, inode: u64) -> Result<Self, PlacementError> {
+    pub fn new(
+        key_binding: [u8; 16],
+        file: GenerationFileIdentity,
+    ) -> Result<Self, PlacementError> {
         if key_binding == [0; 16] {
             return Err(PlacementError::InvalidEvidence);
         }
-        let inode = NonZeroU64::new(inode).ok_or(PlacementError::InvalidEvidence)?;
-        Ok(Self {
-            key_binding,
-            device,
-            inode,
-        })
+        Ok(Self { key_binding, file })
     }
 
     #[must_use]
@@ -100,13 +98,8 @@ impl RecordsEvidence {
     }
 
     #[must_use]
-    pub fn device(self) -> u64 {
-        self.device
-    }
-
-    #[must_use]
-    pub fn inode(self) -> u64 {
-        self.inode.get()
+    pub fn file(self) -> GenerationFileIdentity {
+        self.file
     }
 }
 
@@ -198,7 +191,7 @@ pub enum PlacementCorruption {
 pub enum PlacementError {
     #[error("placement is outside the admitted namespace or has a nil selector")]
     Scope,
-    #[error("records evidence requires a nonnil key binding and nonzero inode")]
+    #[error("records evidence requires a nonnil key binding and records file identity")]
     InvalidEvidence,
     #[error("request ID already names a different create input")]
     RequestConflict,
@@ -778,8 +771,7 @@ fn encode(placement: SpacePlacement) -> Vec<u8> {
     bytes.extend(intent.created_at_unix_nanos.to_be_bytes());
     if let Some(evidence) = evidence {
         bytes.extend(evidence.key_binding);
-        bytes.extend(evidence.device.to_be_bytes());
-        bytes.extend(evidence.inode.get().to_be_bytes());
+        bytes.extend(evidence.file.as_bytes());
     }
     if let Some(request_id) = retire_request {
         bytes.extend(request_id);
@@ -820,12 +812,10 @@ fn decode(key: &Key, bytes: &[u8]) -> Result<SpacePlacement, PlacementCorruption
     let state = if tag == 0 {
         PlacementState::Reserved
     } else {
-        let evidence = RecordsEvidence::new(
-            field(bytes, INTENT_LEN)?,
-            u64::from_be_bytes(field(bytes, INTENT_LEN + 16)?),
-            u64::from_be_bytes(field(bytes, INTENT_LEN + 24)?),
-        )
-        .map_err(|_| PlacementCorruption::Evidence)?;
+        let file = GenerationFileIdentity::new(field(bytes, INTENT_LEN + 16)?)
+            .map_err(|_| PlacementCorruption::Evidence)?;
+        let evidence = RecordsEvidence::new(field(bytes, INTENT_LEN)?, file)
+            .map_err(|_| PlacementCorruption::Evidence)?;
         match tag {
             1 => PlacementState::Initializing(evidence),
             2 => PlacementState::Prepared(evidence),
@@ -879,7 +869,7 @@ mod tests {
     }
 
     fn evidence() -> RecordsEvidence {
-        RecordsEvidence::new([5; 16], 1, 42).unwrap()
+        RecordsEvidence::new([5; 16], GenerationFileIdentity::new([42; 16]).unwrap()).unwrap()
     }
 
     fn activate(db: &Database, identity: SpaceIdentity) -> SpacePlacement {

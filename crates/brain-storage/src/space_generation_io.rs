@@ -4,6 +4,10 @@
 //! blocking I/O off the reactor. These handles confer no placement, key or
 //! engine authority. Operator-controlled directory ancestry must remain owned;
 //! in-place writes by another holder of the same inode are outside this proof.
+//! A generation's records file is identified by a durable random identity kept
+//! in its manifest and in the records' owner record, so a file-level copy of a
+//! stopped data directory keeps every identity; descriptor and inode checks
+//! only guard the pathnames a running process has already pinned.
 //! Staging initialization must close its writer and durably flush nested frame
 //! contents before publication; this adapter syncs direct members and directories.
 
@@ -37,7 +41,7 @@ pub enum GenerationIoError {
     Membership,
     #[error("generation records are empty")]
     EmptyRecords,
-    #[error("generation file evidence has a zero inode")]
+    #[error("generation file identity is nil")]
     InvalidFileIdentity,
     #[error("generation file identity changed")]
     Changed,
@@ -49,33 +53,47 @@ pub enum GenerationIoError {
     PublishedUncertain(#[source] Box<GenerationIoError>),
 }
 
-/// Filesystem-local evidence; relocation requires a newly admitted binding.
+/// Durable identity of one generation's records file, minted once when the
+/// stage is created and stored in the generation manifest and the records'
+/// owner record. It never names a filesystem location, so it is unchanged by
+/// a file-level copy or restore, and a records file or manifest from any other
+/// stage carries a different identity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct GenerationFileIdentity {
+pub struct GenerationFileIdentity([u8; 16]);
+
+impl GenerationFileIdentity {
+    pub fn new(bytes: [u8; 16]) -> Result<Self, GenerationIoError> {
+        if bytes == [0; 16] {
+            return Err(GenerationIoError::InvalidFileIdentity);
+        }
+        Ok(Self(bytes))
+    }
+
+    /// A fresh random identity; never nil.
+    #[must_use]
+    pub fn mint() -> Self {
+        Self(*uuid::Uuid::new_v4().as_bytes())
+    }
+
+    #[must_use]
+    pub fn as_bytes(self) -> [u8; 16] {
+        self.0
+    }
+}
+
+/// The file a descriptor names inside this process; never persisted.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct OpenedFile {
     device: u64,
     inode: u64,
 }
 
-impl GenerationFileIdentity {
-    pub fn new(device: u64, inode: u64) -> Result<Self, GenerationIoError> {
-        if inode == 0 {
-            return Err(GenerationIoError::InvalidFileIdentity);
+impl OpenedFile {
+    fn of(metadata: &Metadata) -> Self {
+        Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
         }
-        Ok(Self { device, inode })
-    }
-
-    #[must_use]
-    pub fn device(self) -> u64 {
-        self.device
-    }
-
-    #[must_use]
-    pub fn inode(self) -> u64 {
-        self.inode
-    }
-
-    fn of(metadata: &Metadata) -> Result<Self, GenerationIoError> {
-        Self::new(metadata.dev(), metadata.ino())
     }
 }
 
@@ -139,8 +157,8 @@ impl Directory {
         self.0.sync_all().map_err(Into::into)
     }
 
-    fn identity(&self) -> Result<GenerationFileIdentity, GenerationIoError> {
-        GenerationFileIdentity::of(&self.0.metadata()?)
+    fn identity(&self) -> Result<OpenedFile, GenerationIoError> {
+        Ok(OpenedFile::of(&self.0.metadata()?))
     }
 }
 
@@ -207,7 +225,8 @@ pub struct ExclusiveStageDirectory {
     directory: Directory,
     parents: Parents,
     records: File,
-    records_identity: GenerationFileIdentity,
+    records_opened: OpenedFile,
+    file_identity: GenerationFileIdentity,
 }
 
 impl ExclusiveStageDirectory {
@@ -249,14 +268,15 @@ impl ExclusiveStageDirectory {
         records.sync_all()?;
         // A separate open-file description must not prolong the engine's lock.
         let records_pin = open_at(&directory.0, member_name(&paths.records())?, false)?;
-        let records_identity = GenerationFileIdentity::of(&regular(&records)?)?;
-        if GenerationFileIdentity::of(&regular(&records_pin)?)? != records_identity {
+        let records_opened = OpenedFile::of(&regular(&records)?);
+        if OpenedFile::of(&regular(&records_pin)?) != records_opened {
             return Err(GenerationIoError::Changed);
         }
         directory.create_child(member_name(&paths.vectors())?, true)?;
+        let file_identity = GenerationFileIdentity::mint();
         let mut publication =
             create_new_file(&directory, member_name(&paths.publication_record())?)?;
-        let bytes = SpacePublicationRecord::new(paths.identity()).to_bytes()?;
+        let bytes = SpacePublicationRecord::new(paths.identity(), file_identity).to_bytes()?;
         publication.write_all(&bytes)?;
         publication.sync_all()?;
         directory.sync()?;
@@ -270,7 +290,8 @@ impl ExclusiveStageDirectory {
             directory,
             parents,
             records: records_pin,
-            records_identity,
+            records_opened,
+            file_identity,
         };
         owner.verify_new(&records)?;
         Ok((owner, records))
@@ -288,7 +309,7 @@ impl ExclusiveStageDirectory {
 
     #[must_use]
     pub fn file_identity(&self) -> GenerationFileIdentity {
-        self.records_identity
+        self.file_identity
     }
 
     fn check_current(&self) -> Result<(), GenerationIoError> {
@@ -312,7 +333,7 @@ impl ExclusiveStageDirectory {
             return Err(GenerationIoError::Changed);
         }
         let records = open_at(&stage.0, member_name(&self.paths.records())?, false)?;
-        if GenerationFileIdentity::of(&regular(&records)?)? != self.records_identity {
+        if OpenedFile::of(&regular(&records)?) != self.records_opened {
             return Err(GenerationIoError::Changed);
         }
         Ok(())
@@ -321,7 +342,7 @@ impl ExclusiveStageDirectory {
     pub fn verify_new(&self, records: &File) -> Result<(), GenerationIoError> {
         self.check_current()?;
         let metadata = regular(records)?;
-        if GenerationFileIdentity::of(&metadata)? != self.records_identity {
+        if OpenedFile::of(&metadata) != self.records_opened {
             return Err(GenerationIoError::Changed);
         }
         if metadata.len() != 0 || regular(&self.records)?.len() != 0 {
@@ -339,7 +360,11 @@ impl ExclusiveStageDirectory {
             false,
         )?;
         regular(&publication)?;
-        SpacePublicationRecord::from_reader(publication, self.identity())?;
+        if SpacePublicationRecord::from_reader(publication, self.identity())?.records()
+            != self.file_identity
+        {
+            return Err(GenerationIoError::Changed);
+        }
         Ok(())
     }
 
@@ -348,7 +373,10 @@ impl ExclusiveStageDirectory {
         self.check_current()?;
         self.records.sync_all()?;
         let pin =
-            PinnedSpaceGeneration::pin(&self.paths, self.directory, Some(self.records_identity))?;
+            PinnedSpaceGeneration::pin(&self.paths, self.directory, Some(self.file_identity))?;
+        if OpenedFile::of(&regular(&pin.records)?) != self.records_opened {
+            return Err(GenerationIoError::Changed);
+        }
         pin.sync(&self.paths)?;
         self.parents.sync()?;
         Ok(pin)
@@ -367,7 +395,8 @@ fn member_name(path: &Path) -> Result<&OsStr, GenerationIoError> {
     path.file_name().ok_or(GenerationIoError::UnsafeMember)
 }
 
-/// Pins the scope manifest, generation directory and exact records inode.
+/// Pins the scope manifest, generation directory and the records file whose
+/// durable identity the manifest names.
 /// Keep this owner alive throughout any existing-only engine open through its
 /// descriptor path, and retain the independent Active/key/lifecycle authority.
 #[derive(Debug)]
@@ -416,14 +445,14 @@ impl PinnedSpaceGeneration {
             false,
         )?;
         regular(&publication)?;
-        SpacePublicationRecord::from_reader(&publication, paths.identity())?;
+        let file_identity =
+            SpacePublicationRecord::from_reader(&publication, paths.identity())?.records();
         let records = open_at(&directory.0, member_name(&paths.records())?, false)?;
         let vectors = directory.child(OsStr::new(SPACE_VECTORS_DIR))?;
         let metadata = regular(&records)?;
         if metadata.len() == 0 {
             return Err(GenerationIoError::EmptyRecords);
         }
-        let file_identity = GenerationFileIdentity::of(&metadata)?;
         if expected.is_some_and(|expected| expected != file_identity) {
             return Err(GenerationIoError::Changed);
         }
@@ -601,8 +630,10 @@ pub fn publish_space_generation(
         return Err(GenerationIoError::Changed);
     }
     let checked = PinnedSpaceGeneration::pin(paths, current, Some(expected))?;
-    if GenerationFileIdentity::of(&checked.publication.metadata()?)?
-        != GenerationFileIdentity::of(&stage.publication.metadata()?)?
+    if OpenedFile::of(&checked.publication.metadata()?)
+        != OpenedFile::of(&stage.publication.metadata()?)
+        || OpenedFile::of(&checked.records.metadata()?)
+            != OpenedFile::of(&stage.records.metadata()?)
     {
         return Err(GenerationIoError::Changed);
     }
@@ -618,8 +649,10 @@ pub fn publish_space_generation(
             return Err(GenerationIoError::Changed);
         }
         let pin = PinnedSpaceGeneration::pin(paths, final_dir, Some(expected))?;
-        if GenerationFileIdentity::of(&pin.publication.metadata()?)?
-            != GenerationFileIdentity::of(&stage.publication.metadata()?)?
+        if OpenedFile::of(&pin.publication.metadata()?)
+            != OpenedFile::of(&stage.publication.metadata()?)
+            || OpenedFile::of(&pin.records.metadata()?)
+                != OpenedFile::of(&stage.records.metadata()?)
         {
             return Err(GenerationIoError::Changed);
         }
@@ -869,7 +902,7 @@ mod tests {
         fs::write(paths.staged_records(), b"original prepared records").unwrap();
         fs::write(
             paths.staged_publication_record(),
-            SpacePublicationRecord::new(paths.identity())
+            SpacePublicationRecord::new(paths.identity(), GenerationFileIdentity::mint())
                 .to_bytes()
                 .unwrap(),
         )
@@ -980,34 +1013,52 @@ mod tests {
         assert!(dir.path().join("destination").is_dir());
     }
 
+    /// Rewrite `manifest` as the same generation's manifest naming another records file.
+    fn replace_with_foreign_manifest(paths: &SpaceGenerationPaths, manifest: &Path) {
+        let foreign = SpacePublicationRecord::new(paths.identity(), GenerationFileIdentity::mint())
+            .to_bytes()
+            .unwrap();
+        fs::remove_file(manifest).unwrap();
+        fs::write(manifest, foreign).unwrap();
+    }
+
+    fn copy_tree(from: &Path, to: &Path) {
+        fs::create_dir_all(to).unwrap();
+        for entry in fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_tree(&entry.path(), &target);
+            } else {
+                fs::copy(entry.path(), &target).unwrap();
+            }
+        }
+    }
+
     #[test]
-    fn record_replacement_before_publication_or_final_open_is_refused() {
+    fn a_manifest_naming_another_records_file_is_refused_before_publication_and_at_final_open() {
         let dir = tempfile::tempdir().unwrap();
         let paths = paths(dir.path(), 1, 3);
         let expected = staged(&paths);
-        let retained = dir.path().join("retained");
-        fs::rename(paths.staged_records(), &retained).unwrap();
-        fs::write(paths.staged_records(), b"replacement bytes").unwrap();
+        replace_with_foreign_manifest(&paths, &paths.staged_publication_record());
         assert!(matches!(
             publish_space_generation(&paths, expected),
             Err(GenerationIoError::Changed)
         ));
         assert!(!paths.root().exists());
-        assert_eq!(fs::read(&retained).unwrap(), b"original prepared records");
         assert_eq!(
             fs::read(paths.staged_records()).unwrap(),
-            b"replacement bytes"
+            b"original prepared records"
         );
         fs::rename(paths.staged_root(), paths.root()).unwrap();
         assert!(matches!(
             PinnedSpaceGeneration::open_published(&paths, expected),
             Err(GenerationIoError::Changed)
         ));
-        assert_eq!(fs::read(paths.records()).unwrap(), b"replacement bytes");
     }
 
     #[test]
-    fn descriptor_handoff_stays_on_the_opened_inode_after_path_swap() {
+    fn descriptor_handoff_stays_on_the_opened_file_after_path_swap() {
         let dir = tempfile::tempdir().unwrap();
         let paths = paths(dir.path(), 1, 3);
         let expected = staged(&paths);
@@ -1015,6 +1066,7 @@ mod tests {
         let pin = PinnedSpaceGeneration::open_published(&paths, expected).unwrap();
         fs::rename(paths.records(), dir.path().join("retained")).unwrap();
         fs::write(paths.records(), b"foreign replacement").unwrap();
+        replace_with_foreign_manifest(&paths, &paths.publication_record());
         assert_eq!(
             fs::read(pin.records_path()).unwrap(),
             b"original prepared records"
@@ -1023,6 +1075,26 @@ mod tests {
         assert_eq!(fs::read(paths.records()).unwrap(), b"foreign replacement");
         assert!(matches!(
             PinnedSpaceGeneration::open_published(&paths, expected),
+            Err(GenerationIoError::Changed)
+        ));
+    }
+
+    #[test]
+    fn a_file_level_copy_of_a_published_generation_opens_with_its_recorded_identity() {
+        let original = tempfile::tempdir().unwrap();
+        let source = paths(original.path(), 1, 3);
+        let expected = staged(&source);
+        publish_space_generation(&source, expected).unwrap();
+        let restored = tempfile::tempdir().unwrap();
+        copy_tree(original.path(), restored.path());
+        let copy = paths(restored.path(), 1, 3);
+        let source_inode = fs::metadata(source.records()).unwrap().ino();
+        assert_ne!(fs::metadata(copy.records()).unwrap().ino(), source_inode);
+        let pin = PinnedSpaceGeneration::open_published(&copy, expected).unwrap();
+        assert_eq!(pin.file_identity(), expected);
+        assert_eq!(bytes(pin.records_file()), b"original prepared records");
+        assert!(matches!(
+            PinnedSpaceGeneration::open_published(&copy, GenerationFileIdentity::mint()),
             Err(GenerationIoError::Changed)
         ));
     }
@@ -1073,7 +1145,7 @@ mod tests {
         let one = paths(dir.path(), 1, 3);
         let expected = staged(&one);
         let foreign = paths(dir.path(), 4, 3);
-        let bytes = SpacePublicationRecord::new(foreign.identity())
+        let bytes = SpacePublicationRecord::new(foreign.identity(), GenerationFileIdentity::mint())
             .to_bytes()
             .unwrap();
         fs::write(one.staged_publication_record(), &bytes).unwrap();

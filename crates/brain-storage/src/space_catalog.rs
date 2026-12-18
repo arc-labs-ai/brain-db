@@ -17,7 +17,9 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{NamespaceUuid, SpaceGenerationPaths, SpaceIdentity, SpaceLayoutError};
+use crate::{
+    GenerationFileIdentity, NamespaceUuid, SpaceGenerationPaths, SpaceIdentity, SpaceLayoutError,
+};
 
 const MAX_PUBLICATION_BYTES: usize = 1024;
 const MAX_GENERATION_MEMBERS: usize = 5;
@@ -51,12 +53,18 @@ pub enum SpaceCatalogError {
     Changed(PathBuf),
     #[error("published space records are empty: {0}")]
     EmptyRecords(PathBuf),
+    #[error("space publication checksum does not match its fields")]
+    Checksum,
 }
 
-/// Strict identity record. It contains no caller-selected paths or filenames.
+/// Strict identity record of one generation and the records file it owns.
+/// It contains no caller-selected paths or filenames. The records file identity
+/// is durable: it survives a file-level copy of the data directory, and a
+/// manifest whose checksum does not cover its exact fields is refused.
 #[derive(Clone, Debug)]
 pub struct SpacePublicationRecord {
     identity: SpaceIdentity,
+    records: GenerationFileIdentity,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -65,12 +73,14 @@ struct PublicationWire {
     namespace: String,
     space: String,
     generation: String,
+    records: String,
+    checksum: String,
 }
 
 impl SpacePublicationRecord {
     #[must_use]
-    pub fn new(identity: SpaceIdentity) -> Self {
-        Self { identity }
+    pub fn new(identity: SpaceIdentity, records: GenerationFileIdentity) -> Self {
+        Self { identity, records }
     }
 
     #[must_use]
@@ -78,11 +88,19 @@ impl SpacePublicationRecord {
         self.identity
     }
 
+    /// The durable identity of the generation's records file.
+    #[must_use]
+    pub fn records(&self) -> GenerationFileIdentity {
+        self.records
+    }
+
     pub fn to_bytes(&self) -> Result<Vec<u8>, SpaceCatalogError> {
         let bytes = serde_json::to_vec(&PublicationWire {
             namespace: self.identity.namespace().to_string(),
             space: self.identity.space().0.to_string(),
             generation: self.identity.generation().to_string(),
+            records: Uuid::from_bytes(self.records.as_bytes()).to_string(),
+            checksum: format!("{:08x}", publication_checksum(self.identity, self.records)),
         })?;
         if bytes.len() > MAX_PUBLICATION_BYTES {
             return Err(SpaceCatalogError::TooLarge);
@@ -108,10 +126,16 @@ impl SpacePublicationRecord {
             brain_core::SpaceId(canonical_uuid(&wire.space, "space")?),
             canonical_uuid(&wire.generation, "generation")?,
         )?;
+        let records =
+            GenerationFileIdentity::new(*canonical_uuid(&wire.records, "records")?.as_bytes())
+                .map_err(|_| SpaceCatalogError::InvalidUuid("records"))?;
+        if wire.checksum != format!("{:08x}", publication_checksum(identity, records)) {
+            return Err(SpaceCatalogError::Checksum);
+        }
         if identity != expected {
             return Err(SpaceCatalogError::OwnerMismatch);
         }
-        Ok(Self { identity })
+        Ok(Self { identity, records })
     }
 
     /// Read at most the publication format's byte bound from an opened member.
@@ -129,6 +153,16 @@ impl SpacePublicationRecord {
             })?;
         Self::from_bytes(&bytes, expected)
     }
+}
+
+/// CRC-32C over the raw bytes of the four identity fields, in wire order.
+fn publication_checksum(identity: SpaceIdentity, records: GenerationFileIdentity) -> u32 {
+    let mut bytes = [0u8; 64];
+    bytes[..16].copy_from_slice(identity.namespace().as_bytes());
+    bytes[16..32].copy_from_slice(identity.space().0.as_bytes());
+    bytes[32..48].copy_from_slice(identity.generation().as_bytes());
+    bytes[48..].copy_from_slice(&records.as_bytes());
+    crc32c::crc32c(&bytes)
 }
 
 fn canonical_uuid(value: &str, field: &'static str) -> Result<Uuid, SpaceCatalogError> {
@@ -324,7 +358,7 @@ mod tests {
         fs::write(projected.records(), b"owned synthetic records").unwrap();
         fs::write(
             projected.publication_record(),
-            SpacePublicationRecord::new(projected.identity())
+            SpacePublicationRecord::new(projected.identity(), GenerationFileIdentity::mint())
                 .to_bytes()
                 .unwrap(),
         )
@@ -423,7 +457,9 @@ mod tests {
     #[test]
     fn record_round_trip_binds_the_exact_three_part_identity() {
         let id = identity(1, 2, 3);
-        let bytes = SpacePublicationRecord::new(id).to_bytes().unwrap();
+        let bytes = SpacePublicationRecord::new(id, GenerationFileIdentity::mint())
+            .to_bytes()
+            .unwrap();
         assert!(bytes.len() <= MAX_PUBLICATION_BYTES);
         assert_eq!(
             SpacePublicationRecord::from_bytes(&bytes, id)
@@ -442,7 +478,9 @@ mod tests {
     #[test]
     fn record_refuses_unknown_duplicate_missing_and_malformed_fields() {
         let id = identity(1, 2, 3);
-        let bytes = SpacePublicationRecord::new(id).to_bytes().unwrap();
+        let bytes = SpacePublicationRecord::new(id, GenerationFileIdentity::mint())
+            .to_bytes()
+            .unwrap();
         let text = String::from_utf8(bytes).unwrap();
         let extra = text.replacen('{', "{\"path\":\"../foreign\",", 1);
         let duplicate = text.replacen('{', "{\"namespace\":\"foreign\",", 1);
@@ -463,7 +501,9 @@ mod tests {
     #[test]
     fn record_refuses_noncanonical_and_nil_uuid_spellings() {
         let id = identity(10, 11, 12);
-        let bytes = SpacePublicationRecord::new(id).to_bytes().unwrap();
+        let bytes = SpacePublicationRecord::new(id, GenerationFileIdentity::mint())
+            .to_bytes()
+            .unwrap();
         let text = String::from_utf8(bytes).unwrap();
         let upper = text.replace(
             &id.generation().to_string(),
@@ -512,7 +552,9 @@ mod tests {
     fn foreign_or_stale_publication_refuses_without_rewriting_it() {
         let (_dir, projected) = fixture();
         for foreign in [identity(4, 2, 3), identity(1, 4, 3), identity(1, 2, 4)] {
-            let bytes = SpacePublicationRecord::new(foreign).to_bytes().unwrap();
+            let bytes = SpacePublicationRecord::new(foreign, GenerationFileIdentity::mint())
+                .to_bytes()
+                .unwrap();
             fs::write(projected.publication_record(), &bytes).unwrap();
             assert!(matches!(
                 SpacePublication::admit(&projected),
@@ -530,7 +572,7 @@ mod tests {
         fs::write(projected.staged_records(), b"staged records").unwrap();
         fs::write(
             projected.staged_publication_record(),
-            SpacePublicationRecord::new(projected.identity())
+            SpacePublicationRecord::new(projected.identity(), GenerationFileIdentity::mint())
                 .to_bytes()
                 .unwrap(),
         )
@@ -593,7 +635,7 @@ mod tests {
         ));
         fs::write(
             projected.publication_record(),
-            SpacePublicationRecord::new(projected.identity())
+            SpacePublicationRecord::new(projected.identity(), GenerationFileIdentity::mint())
                 .to_bytes()
                 .unwrap(),
         )

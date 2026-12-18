@@ -70,13 +70,17 @@ The redb value names are `brain_metadata::MemoryMetadata` and
 
 Space placement encodes the state first and requires an exact width of
 73, 105 or 121 bytes according to the state. It checks scope identity and
-the key binding, device and inode evidence where required
+the key binding and the 16-byte records-file identity where required
 (`crates/brain-metadata/src/space_placement.rs`). The 119-byte stats control
 row begins with state and bank. Its checksum binds the row to its scope
 (`crates/brain-metadata/src/space_stats/header.rs`).
 
 The 64-byte records owner comprises four 16-byte values in order: namespace,
-space, generation and key binding. The registration receipt is 105 bytes:
+space, generation and key binding. A separate `__space_records_file` row
+holds the 16-byte records-file identity that the generation manifest and the
+placement evidence also name; opening the records refuses any other value. The
+manifest `space.json` carries the same identity as `records`
+and a CRC-32C `checksum` over the four identity fields. The registration receipt is 105 bytes:
 a first-create result byte, the three 16-byte identity fields, a 16-byte
 request ID, a 32-byte digest and a little-endian timestamp. Generation
 admission checks the owner and opens the typed checkpoint table. Checkpoint

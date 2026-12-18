@@ -42,8 +42,12 @@ fn intent(namespace: u8, space: u8, generation: u8, request: u8, digest: u8) -> 
     CreatePlacement::new(identity, [request; 16], [digest; 32], u64::from(generation))
 }
 
-fn evidence(inode: u64) -> RecordsEvidence {
-    RecordsEvidence::new([99; 16], 3, inode).unwrap()
+fn evidence(file: u8) -> RecordsEvidence {
+    RecordsEvidence::new(
+        [99; 16],
+        brain_storage::GenerationFileIdentity::new([file; 16]).unwrap(),
+    )
+    .unwrap()
 }
 
 fn row_key(namespace: u8, space: u8) -> [u8; 32] {

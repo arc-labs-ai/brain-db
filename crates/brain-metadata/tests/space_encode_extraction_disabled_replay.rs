@@ -135,9 +135,7 @@ impl Fixture {
             .unwrap();
         let (stage, records) = NewSpaceStage::create(&paths).unwrap().into_parts().unwrap();
         let file = records.file_identity();
-        let evidence =
-            RecordsEvidence::new(*snapshot.binding().as_bytes(), file.device(), file.inode())
-                .unwrap();
+        let evidence = RecordsEvidence::new(*snapshot.binding().as_bytes(), file).unwrap();
         let attested = self
             .placements()
             .attest_initializing(reserved.intent(), evidence)

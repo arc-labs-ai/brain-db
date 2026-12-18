@@ -184,7 +184,11 @@ impl Shard {
         let intent = brain_metadata::CreatePlacement::new(identity, space, [3; 32], 1);
         placements.reserve(intent).expect("reserve");
         if active {
-            let evidence = brain_metadata::RecordsEvidence::new([9; 16], 1, 42).expect("evidence");
+            let evidence = brain_metadata::RecordsEvidence::new(
+                [9; 16],
+                brain_storage::GenerationFileIdentity::new([42; 16]).expect("file identity"),
+            )
+            .expect("evidence");
             placements
                 .attest_initializing(intent, evidence)
                 .expect("initializing");

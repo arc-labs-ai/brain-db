@@ -115,7 +115,7 @@ mod tests {
     use std::fs;
     use std::io::Write;
     use std::os::fd::AsRawFd;
-    use std::os::unix::fs::{symlink, MetadataExt};
+    use std::os::unix::fs::symlink;
     use std::path::Path;
     use uuid::Uuid;
 
@@ -152,17 +152,12 @@ mod tests {
         assert_eq!(records.file_identity(), expected);
         let mut file = records.into_file(&paths).unwrap();
         assert_eq!(file.metadata().unwrap().len(), 0);
-        assert_eq!(file.metadata().unwrap().dev(), expected.device());
-        assert_eq!(file.metadata().unwrap().ino(), expected.inode());
         assert!(!paths.root().exists());
         assert!(paths.staged_vectors().is_dir());
         let record = fs::read(paths.staged_publication_record()).unwrap();
-        assert_eq!(
-            SpacePublicationRecord::from_bytes(&record, paths.identity())
-                .unwrap()
-                .identity(),
-            paths.identity()
-        );
+        let record = SpacePublicationRecord::from_bytes(&record, paths.identity()).unwrap();
+        assert_eq!(record.identity(), paths.identity());
+        assert_eq!(record.records(), expected);
         file.write_all(b"simulated closed engine records").unwrap();
         drop(file);
         let pin = stage.sync_and_pin().unwrap();
@@ -187,6 +182,7 @@ mod tests {
             .unwrap()
             .into_parts()
             .unwrap();
+        let foreign_records_identity = foreign_records.file_identity();
         let local_manifest = fs::read(local.staged_publication_record()).unwrap();
         let foreign_manifest = fs::read(foreign.staged_publication_record()).unwrap();
         assert!(matches!(
@@ -201,10 +197,8 @@ mod tests {
             );
             assert!(!paths.root().exists());
         }
-        let expected = local_records.file_identity();
+        assert_ne!(local_records.file_identity(), foreign_records_identity);
         let file = local_records.into_file(&local).unwrap();
-        assert_eq!(file.metadata().unwrap().dev(), expected.device());
-        assert_eq!(file.metadata().unwrap().ino(), expected.inode());
         drop(file);
         drop(local_stage);
         drop(foreign_stage);
@@ -315,7 +309,7 @@ mod tests {
         let foreign = paths(dir.path(), 4, 3);
         let paths = admitted(dir.path(), 1, 3);
         let new = NewSpaceStage::create(&paths).unwrap();
-        let bytes = SpacePublicationRecord::new(foreign.identity())
+        let bytes = SpacePublicationRecord::new(foreign.identity(), GenerationFileIdentity::mint())
             .to_bytes()
             .unwrap();
         fs::write(paths.staged_publication_record(), &bytes).unwrap();
