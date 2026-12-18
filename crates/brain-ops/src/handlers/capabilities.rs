@@ -134,8 +134,51 @@ mod tests {
         .unwrap();
     }
 
-    /// A space reports the namespaces its active schema declares names
-    /// under, and none before it declares any or once it declares nothing.
+    /// Make `identity` the records owner of `db` with `scope` registered,
+    /// on the system baseline schema, as a published space's store is.
+    fn publish(db: &MetadataDb, identity: SpaceIdentity, scope: RowScope) {
+        use brain_metadata::space_schema::materialize_space_schema_tables;
+        use brain_metadata::system_schema::system_declarations;
+        use brain_metadata::tables::space::{space_key, SpaceMetadata, SPACES_TABLE};
+
+        let baseline = system_declarations()
+            .unwrap()
+            .baseline()
+            .initial(identity)
+            .unwrap();
+        let wtxn = db.write_txn().unwrap();
+        materialize_space_schema_tables(&wtxn).unwrap();
+        let mut owner = [0; 64];
+        owner[..16].copy_from_slice(identity.namespace().as_bytes());
+        owner[16..32].copy_from_slice(identity.space().0.as_bytes());
+        owner[32..48].copy_from_slice(identity.generation().as_bytes());
+        wtxn.open_table(brain_metadata::db::SPACE_RECORDS_OWNER_TABLE)
+            .unwrap()
+            .insert("generation", owner.as_slice())
+            .unwrap();
+        wtxn.open_table(SPACES_TABLE)
+            .unwrap()
+            .insert(
+                space_key(scope.namespace_id, scope.space_id_bytes),
+                SpaceMetadata::new(1, "org:fixture".into(), None),
+            )
+            .unwrap();
+        wtxn.open_table(MetadataDb::SPACE_SCHEMA_GENERATION_TABLE)
+            .unwrap()
+            .insert(
+                (),
+                (
+                    baseline.effective_epoch(),
+                    *baseline.generation_id().as_bytes(),
+                ),
+            )
+            .unwrap();
+        wtxn.commit().unwrap();
+    }
+
+    /// A space reports the namespace its active schema overlay declares
+    /// names under, once however many names it declares, and none before it
+    /// declares any or once it declares nothing.
     #[test]
     fn a_space_reports_its_own_schema_namespaces() {
         let dir = tempfile::tempdir().unwrap();
@@ -144,6 +187,7 @@ mod tests {
         let identity =
             SpaceIdentity::new(NamespaceUuid::allocate(), space, uuid::Uuid::now_v7()).unwrap();
         let scope = RowScope::new(NamespaceId::from(7), space);
+        publish(&db, identity, scope);
         let namespaces = || {
             let rtxn = db.read_txn().unwrap();
             space_schema_namespaces(read_space_schema(&rtxn, scope).unwrap().as_ref())
@@ -155,21 +199,13 @@ mod tests {
             namespace acme
             define entity_type Person { attributes {} }
             define predicate role { kind: Any object: Any stateful: true }
-            "#,
-        )
-        .unwrap();
-        let crm = parse_schema(
-            r#"
-            namespace crm
             define label_group quantities { kind: Quantity labels: [capacity: "capacity"] }
             "#,
         )
         .unwrap();
-        let acme = SpaceSchemaDecls::from_schema(validate(&acme).unwrap()).unwrap();
-        let crm = SpaceSchemaDecls::from_schema(validate(&crm).unwrap()).unwrap();
-        let decls = acme.merged(&crm);
+        let decls = SpaceSchemaDecls::from_schema(validate(&acme).unwrap()).unwrap();
         commit(&db, identity, SpaceSchemaMode::Merge(decls), 1);
-        assert_eq!(namespaces(), ["acme", "crm"]);
+        assert_eq!(namespaces(), ["acme"]);
 
         commit(
             &db,

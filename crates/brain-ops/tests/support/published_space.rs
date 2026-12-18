@@ -452,6 +452,22 @@ impl PublishedSpace {
     }
 }
 
+/// Register a foreign row scope in one space's records store. A store admits
+/// graph rows only for a scope its space registry holds, so a fixture that
+/// plants another tenant's rows in the same physical store registers that
+/// scope first.
+pub fn register_row_scope(txn: &redb::WriteTransaction, scope: RowScope) {
+    use brain_metadata::tables::space::{space_key, SpaceMetadata, SPACES_TABLE};
+
+    txn.open_table(SPACES_TABLE)
+        .unwrap()
+        .insert(
+            space_key(scope.namespace_id, scope.space_id_bytes),
+            SpaceMetadata::new(1, "org:foreign".into(), None),
+        )
+        .unwrap();
+}
+
 fn row(
     id: MemoryId,
     namespace: NamespaceId,

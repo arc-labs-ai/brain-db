@@ -367,13 +367,25 @@ mod tests {
             layout.dir(address, identity, LexicalScope::MemoryText),
             Err(LexicalOpenError::Unaddressed { .. })
         ));
-        assert!(indexes.get_existing(address).unwrap().is_none());
+        assert!(matches!(
+            indexes.get_existing(address),
+            Err(LexicalOpenError::Unaddressed { .. })
+        ));
         assert!(!indexes.is_resident(address));
-        let (_, paths) = generation(&catalog, namespace, address.space());
-        let expected = paths
-            .derived()
-            .join(brain_storage::layout::MEMORY_TEXT_TANTIVY_DIR);
-        assert!(!expected.exists());
+        let mut pending = vec![root.path().to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                assert_ne!(
+                    path.file_name().and_then(|name| name.to_str()),
+                    Some(brain_storage::layout::MEMORY_TEXT_TANTIVY_DIR),
+                    "a refused namespace creates no lexical index on disk"
+                );
+                if path.is_dir() {
+                    pending.push(path);
+                }
+            }
+        }
     }
 
     #[test]

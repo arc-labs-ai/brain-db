@@ -1412,8 +1412,11 @@ mod tests {
     fn remove_absent_is_noop() {
         let db = database();
         let budget = StatsBudget::PER_SPACE;
+        let mut absent = row(5, 1, 9, DAY, false);
+        absent.tombstoned_at_unix_nanos = None;
+        apply(&db, &budget, Some(&absent), None);
+        assert_eq!(members(&db, scope(), StatsDimension::Tombstoned), 0);
         let gone = row(5, 1, 9, DAY, false);
-        apply(&db, &budget, Some(&gone), None);
         let live = row(5, 1, 9, DAY, true);
         apply(&db, &budget, None, Some(&live));
         apply(&db, &budget, Some(&live), Some(&gone));

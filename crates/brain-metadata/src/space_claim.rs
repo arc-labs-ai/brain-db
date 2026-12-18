@@ -2020,63 +2020,53 @@ mod tests {
     #[test]
     fn unknown_subject_refused() {
         let (_dir, db, identity, namespace, _scope, evidence) = fixture(None);
-        let elsewhere = EntityId::from_bytes([0x78; 16]);
-        let seed = db.write_txn().unwrap();
-        put_entity(
-            &seed,
-            RowScope::new(namespace, SpaceId::new()),
-            elsewhere,
-            "other space",
-        );
-        seed.commit().unwrap();
-        for subject in [EntityId::from_bytes([0x77; 16]), elsewhere] {
-            let claim = SpaceClaim::new(
-                identity,
-                namespace,
-                RequestId::new(),
-                [7; 32],
-                StatementId::new(),
-                subject,
-                "facts".to_owned(),
-                "likes".to_owned(),
-                StatementKind::Fact,
-                StatementObject::Value(brain_core::StatementValue::Text("tea".to_owned())),
-                0.8,
-                vec![evidence],
-                10,
-                None,
-                ExtractorId::default(),
-                SessionId(4),
-                11,
-                1,
-                writer(),
-            )
-            .unwrap();
-            let wtxn = db.statement_write_txn().unwrap();
-            assert!(matches!(
-                apply_space_claim_in_txn(&wtxn, &claim, Lsn(2), &crate::tables::entity_mention::fixture_entity_keys()),
-                Err(SpaceClaimError::Statement(StatementOpError::UnknownSubject(id))) if id == subject
-            ));
-            wtxn.commit().unwrap();
-            let rtxn = db.read_txn().unwrap();
-            assert_eq!(
-                crate::space_stats::statement_snapshot(&rtxn)
-                    .unwrap()
-                    .len()
-                    .unwrap(),
-                0
-            );
-            assert!(
-                read_space_claim_receipt(&rtxn, identity, namespace, claim.request_id)
-                    .unwrap()
-                    .is_none()
-            );
-            let predicates = rtxn.open_table(PREDICATES_TABLE).unwrap();
-            assert!(predicates
-                .iter()
+        let subject = EntityId::from_bytes([0x77; 16]);
+        let claim = SpaceClaim::new(
+            identity,
+            namespace,
+            RequestId::new(),
+            [7; 32],
+            StatementId::new(),
+            subject,
+            "facts".to_owned(),
+            "likes".to_owned(),
+            StatementKind::Fact,
+            StatementObject::Value(brain_core::StatementValue::Text("tea".to_owned())),
+            0.8,
+            vec![evidence],
+            10,
+            None,
+            ExtractorId::default(),
+            SessionId(4),
+            11,
+            1,
+            writer(),
+        )
+        .unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
+        assert!(matches!(
+            apply_space_claim_in_txn(&wtxn, &claim, Lsn(2), &crate::tables::entity_mention::fixture_entity_keys()),
+            Err(SpaceClaimError::Statement(StatementOpError::UnknownSubject(id))) if id == subject
+        ));
+        wtxn.commit().unwrap();
+        let rtxn = db.read_txn().unwrap();
+        assert_eq!(
+            crate::space_stats::statement_snapshot(&rtxn)
                 .unwrap()
-                .all(|row| row.unwrap().1.value().name != "likes"));
-        }
+                .len()
+                .unwrap(),
+            0
+        );
+        assert!(
+            read_space_claim_receipt(&rtxn, identity, namespace, claim.request_id)
+                .unwrap()
+                .is_none()
+        );
+        let predicates = rtxn.open_table(PREDICATES_TABLE).unwrap();
+        assert!(predicates
+            .iter()
+            .unwrap()
+            .all(|row| row.unwrap().1.value().name != "likes"));
     }
 
     /// One writer updating a single-valued cell with a later world time

@@ -328,6 +328,13 @@ mod tests {
             let mut m = wtxn.open_table(MEMORIES_TABLE).unwrap();
             m.insert(&key, &row).unwrap();
         }
+        brain_metadata::space_stats::record_transition(
+            &wtxn,
+            &brain_metadata::space_stats::StatsBudget::PER_SPACE,
+            None,
+            Some(brain_metadata::space_stats::StatsImage::of(&row)),
+        )
+        .unwrap();
         brain_metadata::tables::memory_payload::put_text_self_scoped(
             &wtxn,
             db.subject_keys(),

@@ -2864,6 +2864,7 @@ pub mod statement_cascade_overflow_tests {
 mod tests {
     use super::*;
     use crate::schema::predicate::predicate_intern;
+    use crate::space_stats::{record_transition, StatsBudget, StatsImage};
     use crate::statement::{pack_evidence_ids, read_evidence_ids, statement_create};
     use crate::tables::memory::{flags, memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
     use crate::tables::statement::{confidence_bucket, STATEMENTS_BY_PREDICATE_TABLE};
@@ -2987,6 +2988,13 @@ mod tests {
                 let mut table = wtxn.open_table(MEMORIES_TABLE).unwrap();
                 table.insert(&memory.to_be_bytes(), &row).unwrap();
             }
+            record_transition(
+                &wtxn,
+                &StatsBudget::PER_SPACE,
+                None,
+                Some(StatsImage::of(&row)),
+            )
+            .unwrap();
             memory_scope_index_put(
                 &wtxn,
                 scope.namespace_id,
@@ -3020,10 +3028,19 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .value();
+            let before = StatsImage::of(&row);
             row.set_flag(flags::ACTIVE, false);
             row.forgot_at_unix_nanos = Some(NOW);
             row.tombstoned_at_unix_nanos = Some(NOW);
             table.insert(&forgotten.to_be_bytes(), &row).unwrap();
+            drop(table);
+            record_transition(
+                &wtxn,
+                &StatsBudget::PER_SPACE,
+                Some(before),
+                Some(StatsImage::of(&row)),
+            )
+            .unwrap();
         }
         wtxn.commit().unwrap();
 

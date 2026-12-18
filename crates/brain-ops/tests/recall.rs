@@ -597,7 +597,7 @@ fn memories_recall_neighbour_filters() {
 
     use brain_core::{MemoryId, RequestId};
     use brain_metadata::recovery::memory::seal_encode_payloads;
-    use brain_metadata::{LexicalIndexing, RowScope};
+    use brain_metadata::{LexicalIndexing, RowScope, SubjectDataKeys};
     use brain_planner::executor::ProcessLexicalAnalyzer;
     use brain_storage::wal::{EncodePayload, Lsn, SpaceEncodePayload};
 
@@ -608,12 +608,12 @@ fn memories_recall_neighbour_filters() {
         let scope = RowScope::new(namespace, fix.space);
         let anchor = MemoryId::pack(namespace.raw(), 1, 1);
         let neighbour = MemoryId::pack(namespace.raw(), 2, 1);
-        let keys = InMemoryEntityKeys::new([8; 32]);
+        let keys: &dyn SubjectDataKeys = fix.published.read_keys(fix.space).as_ref();
         let (pin, placement) = fix.published.pin_for_fixture_write(fix.space);
         let (db, pin) = pin
             .open_clean_pinned(NonZeroUsize::new(1024 * 1024).unwrap())
             .unwrap();
-        let lexical = LexicalIndexing::new(&ProcessLexicalAnalyzer, &keys);
+        let lexical = LexicalIndexing::new(&ProcessLexicalAnalyzer, keys);
         for slot in 1_u64..=10 {
             let (text, speaker, session) = match slot {
                 1 => ("exchange anchor", Some("ada"), SessionId::from(42)),
@@ -623,13 +623,13 @@ fn memories_recall_neighbour_filters() {
             let id = MemoryId::pack(namespace.raw(), slot, 1);
             let request_id = RequestId::from(u128::from(slot).to_be_bytes());
             let vector = MockDispatcher.embed(text).await.unwrap();
-            let sealed = seal_encode_payloads(Some(&keys), scope, id, None, text, &vector).unwrap();
+            let sealed = seal_encode_payloads(Some(keys), scope, id, None, text, &vector).unwrap();
             let record = SpaceEncodePayload::new(
                 pin.identity(),
                 request_id,
                 EncodePayload {
                     sealed_source_context: seal_encode_source_context(
-                        Some(&keys),
+                        Some(keys),
                         scope,
                         id,
                         None,
@@ -683,7 +683,7 @@ fn memories_recall_neighbour_filters() {
                 placement,
                 Lsn(20 + slot),
                 &record,
-                &keys,
+                keys,
                 Some(&lexical),
             )
             .unwrap();
@@ -2037,7 +2037,9 @@ fn memories_recall_row_snapshot_through_recall() {
         let ranked = LogicalPlan::TxnOverlay(TxnOverlay::new(fused).unwrap());
         let limited = LogicalPlan::Limit(Limit::new(ranked, 2).unwrap());
         let logical = LogicalPlan::Hydrate(Hydrate::new(limited, false).unwrap());
-        let stats = resident.stats_for(cue, |_| Ok(keys())).unwrap();
+        let stats = resident
+            .stats_for(cue, published.payload_key_loader(space))
+            .unwrap();
         let config = PlannerConfig::default();
         let context = SpacePlanContext::new(&config, stats, EXACT_RECALL_BUDGET);
         let plan =
@@ -2060,7 +2062,7 @@ fn memories_recall_row_snapshot_through_recall() {
                 QueryDeadline::new(deadline, Arc::default()),
                 inputs,
                 |_| true,
-                |_| Ok(keys()),
+                published.payload_key_loader(space),
                 false,
             )
             .unwrap()
