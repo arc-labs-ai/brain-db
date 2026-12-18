@@ -350,7 +350,13 @@ pub fn resolve_cell(
     match verdict {
         CellVerdict::Admit => {
             insert_current(wtxn, scope, session, incoming, now_unix_nanos)?;
-            Ok(CellEnding::Admitted)
+            if succession.closes.is_empty() {
+                Ok(CellEnding::Admitted)
+            } else {
+                Ok(CellEnding::Scheduled {
+                    succeeds: succession.closes,
+                })
+            }
         }
         CellVerdict::Win { superseded, .. } => {
             // The displaced claim's world-time end comes from the winner's

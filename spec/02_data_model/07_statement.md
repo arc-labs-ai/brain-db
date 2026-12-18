@@ -77,6 +77,19 @@ found through the entity name trigram index and confirmed against that
 entity's name. The compose model cites an offered cell to restate a value in
 it; an offered cell it does not cite has no effect.
 
+The offer is read again when the memory commits. Members of one derivation
+batch compose concurrently and commit in order, so a member composed beside
+the memory whose fact it updates may not have been offered that fact's cell.
+A member that states a `one` property commits only after every earlier member
+that states one has committed, and its offer is then read against that state.
+When it now holds a cell the member was not offered, of a property the member
+states no value of, the member does not commit: it stays queued and is
+composed again against the current cells. A memory is sent back for its offer
+at most once (the worker's bounded ledger; a restart forgets it), so the extra
+cost is at most one more composition per memory. Whether a fact states the
+same property as a cell is still the compose model's citation, never a name
+or vector comparison.
+
 A `one` property is stateful and volatile, so in its cell:
 
 - a value with a later `valid_from` supersedes the current value: the old row
@@ -92,7 +105,10 @@ A `one` property is stateful and volatile, so in its cell:
   `valid_from` later than a claim it meets takes the cell over at its own
   start: both stay `Current`, and the earlier claim's `valid_to` is set to the
   plan's start ("starting Monday the standup moves to 10:00" leaves 9:30 in
-  force until Monday and 10:00 from Monday, never both). A value stated
+  force until Monday and 10:00 from Monday, never both). The plan's memory
+  `SUPERSEDES` the earlier claim's memory from the moment it is written
+  ([edges](05_edges.md)); the earlier row's `superseded_by` stays empty, since
+  it is still the reportable value until the start. A value stated
   before a plan's start, after the plan, holds until that start. `valid_to`
   only ever moves earlier. An entity merge that brings a plan and an earlier
   claim into one cell hands it over the same way, and unmerge restores the

@@ -156,9 +156,11 @@ use brain_planner::executor::context::NamespaceStores;
 use futures_lite::future::block_on;
 
 mod kept_compositions;
+mod offer_check;
 mod space_permits;
 
 use kept_compositions::{KeptComposition, KeptCompositions};
+use offer_check::{offer_is_stale, reads_offer, OfferRefreshes};
 use space_permits::{PreparationPermit, SpacePermitLimits, SpacePermits};
 
 type MetadataStore = brain_planner::SharedMetadataDb;
@@ -304,6 +306,9 @@ pub struct ExtractorWorker {
     /// Finished compositions of members prepared but not committed; their
     /// next attempt resumes from them while its inputs are unchanged.
     kept_compositions: Mutex<KeptCompositions>,
+    /// Members already sent back once because an earlier member committed a
+    /// cell their composition was not offered.
+    offer_refreshes: Mutex<OfferRefreshes>,
     /// Classifier cursors and results for still-queued memories. Capacity follows the
     /// configured wake queue; fresh work waits when every slot holds pending
     /// progress, so incomplete state is never evicted.
@@ -613,6 +618,7 @@ impl ExtractorWorker {
             kept_compositions: Mutex::new(KeptCompositions::new(
                 bounds.derivation_preparation_bytes,
             )),
+            offer_refreshes: Mutex::new(OfferRefreshes::new(SpaceDerivationInput::MAX_TRACKED_IDS)),
             classifier_progress: Mutex::new(ClassifierProgressState::new(progress_capacity)),
             last_llm_success_unix_nanos: AtomicU64::new(0),
             rebuild_deps: None,
@@ -1163,6 +1169,9 @@ struct SpacePhaseReport {
     deferred: usize,
     /// Memories waiting until their next extraction attempt.
     backing_off: usize,
+    /// Memories left queued because an earlier member committed a cell their
+    /// composition was not offered; counted in `deferred` too.
+    offers_refreshed: usize,
     statements: u32,
     /// Commit batches sent to the owner.
     batches: usize,
@@ -1192,6 +1201,7 @@ impl SpacePhaseReport {
             abandoned = self.abandoned,
             deferred = self.deferred,
             backing_off = self.backing_off,
+            offers_refreshed = self.offers_refreshed,
             statements = self.statements,
             batches = self.batches,
             queue_full = self.queue_full,
@@ -1237,6 +1247,7 @@ impl SpacePhaseReport {
         self.abandoned += other.abandoned;
         self.deferred += other.deferred;
         self.backing_off += other.backing_off;
+        self.offers_refreshed += other.offers_refreshed;
         self.statements = self.statements.saturating_add(other.statements);
         self.batches += other.batches;
         if other.queue_full {
@@ -1534,6 +1545,7 @@ fn note_space_error(
         SpaceDerivationPortError::SpaceGone => {
             worker.space_retries.lock().forget_target(target);
             worker.kept_compositions.lock().forget_target(target);
+            worker.offer_refreshes.lock().forget_target(target);
             worker.space_backoff.lock().forget(target);
         }
         error @ SpaceDerivationPortError::NoCredential(_) => {
@@ -2656,9 +2668,134 @@ async fn commit_stale_batch(
     Ok(())
 }
 
-/// Settle completed attempts even after the cycle stops admitting new work.
-/// The owner answers a prefix of a batch. Stale and unanswered attempts stay queued.
+/// Settle completed attempts even after the cycle stops admitting new work,
+/// in order, each member that reads its offer after every earlier member
+/// that states a single-valued property has committed: the batch is cut
+/// before such a member, and a member whose offer is stale stays queued for
+/// a fresh composition ([`offer_check`]).
 async fn commit_space_batch(
+    worker: &ExtractorWorker,
+    ctx: &WorkerContext,
+    port: &dyn SpaceDerivationPort,
+    target: SpaceDerivationTarget,
+    round: Vec<SpaceSettle<'_>>,
+    now: &impl Fn() -> u64,
+    report: &mut SpacePhaseReport,
+) -> Result<SpaceProgress, SpaceDerivationPortError> {
+    let mut rest = round.into_iter().peekable();
+    while rest.peek().is_some() {
+        let mut sub_round = Vec::new();
+        let mut states_property = false;
+        while let Some((input, member, _)) = rest.peek() {
+            let reads = member_reads_offer(input, member);
+            if reads && states_property {
+                break;
+            }
+            states_property |= reads;
+            sub_round.extend(rest.next());
+        }
+        let sub_round = drop_stale_offers(worker, port, target, sub_round, report).await;
+        if sub_round.is_empty() {
+            continue;
+        }
+        let progress = commit_space_round(worker, ctx, port, target, sub_round, now, report).await;
+        if !matches!(progress, Ok(SpaceProgress::Advanced)) {
+            for (input, member, _) in rest {
+                report.deferred += 1;
+                keep_member(worker, target, &input, member);
+            }
+            return progress;
+        }
+    }
+    Ok(SpaceProgress::Advanced)
+}
+
+/// Whether the member's composition states a single-valued property and so
+/// read the cells it was offered.
+fn member_reads_offer(input: &SpaceDerivationInput, member: &SpaceDerivationMember) -> bool {
+    match member.stages() {
+        SpaceDerivationStages::Completed { composed, .. } => reads_offer(input.kind(), composed),
+        SpaceDerivationStages::Failed(_) => false,
+    }
+}
+
+/// The members of `round` whose offer is still current. Each member that
+/// reads its offer and was not already sent back for it is offered again from
+/// the current snapshot; a stale one stays queued, recorded so its next
+/// attempt commits with the offer it composed against. A failed read keeps
+/// every member.
+async fn drop_stale_offers<'a>(
+    worker: &ExtractorWorker,
+    port: &dyn SpaceDerivationPort,
+    target: SpaceDerivationTarget,
+    round: Vec<SpaceSettle<'a>>,
+    report: &mut SpacePhaseReport,
+) -> Vec<SpaceSettle<'a>> {
+    let checked: Vec<MemoryId> = {
+        let refreshes = worker.offer_refreshes.lock();
+        round
+            .iter()
+            .filter(|(input, member, _)| {
+                member_reads_offer(input, member) && !refreshes.refreshed(target, input.memory_id())
+            })
+            .map(|(input, _, _)| input.memory_id())
+            .collect()
+    };
+    if checked.is_empty() {
+        return round;
+    }
+    let current = match port.load_tracked(target, checked).await {
+        Ok(current) => current,
+        Err(error) => {
+            debug!(
+                target: "brain_workers::extractor",
+                namespace = target.namespace().raw(),
+                space = %target.space().0,
+                %error,
+                "exact-space offer check read failed",
+            );
+            return round;
+        }
+    };
+    let mut kept = Vec::with_capacity(round.len());
+    for settle in round {
+        let (input, member, _) = &settle;
+        let stale = match member.stages() {
+            SpaceDerivationStages::Completed { composed, .. } => current
+                .iter()
+                .find(|fresh| fresh.memory_id() == input.memory_id())
+                .and_then(SpaceDerivationInput::attempt)
+                .is_some_and(|fresh| {
+                    offer_is_stale(
+                        member.attempt().known_properties(),
+                        fresh.known_properties(),
+                        composed,
+                    )
+                }),
+            SpaceDerivationStages::Failed(_) => false,
+        };
+        if !stale {
+            kept.push(settle);
+            continue;
+        }
+        let id = input.memory_id();
+        debug!(
+            target: "brain_workers::extractor",
+            memory_id = %format_args!("{id:032x}", id = u128::from(id)),
+            space = %target.space().0,
+            "exact-space member offered a stale cell set; recomposing",
+        );
+        worker.offer_refreshes.lock().record(target, id);
+        worker.space_retries.lock().remove(target, id);
+        report.deferred += 1;
+        report.offers_refreshed += 1;
+    }
+    kept
+}
+
+/// Commit one round in input order. The owner answers a prefix of a batch.
+/// Stale and unanswered attempts stay queued.
+async fn commit_space_round(
     worker: &ExtractorWorker,
     ctx: &WorkerContext,
     port: &dyn SpaceDerivationPort,
@@ -2843,6 +2980,7 @@ async fn settle_committed(
     report: &mut SpacePhaseReport,
 ) {
     worker.space_retries.lock().remove(target, memory_id);
+    worker.offer_refreshes.lock().settle(target, memory_id);
     report.settled += 1;
     report.statements = report.statements.saturating_add(counts.statements);
     let (status, reason) = match abandoning {
@@ -15563,6 +15701,10 @@ define kind audit_entry {
             schema_ids: RefCell<Vec<SchemaGenerationId>>,
             failure_receipts: RefCell<Vec<(MemoryId, DerivationReceipt)>>,
             stale_inputs: RefCell<HashMap<MemoryId, SpaceDerivationInput>>,
+            /// Cells a committed memory records: committing the key offers the
+            /// listed known properties to the queued memory beside it.
+            offers_after_commit:
+                RefCell<HashMap<MemoryId, (MemoryId, brain_core::nodes::KnownProperties)>>,
         }
 
         impl FakePort {
@@ -15592,6 +15734,7 @@ define kind audit_entry {
                     schema_ids: RefCell::new(Vec::new()),
                     failure_receipts: RefCell::new(Vec::new()),
                     stale_inputs: RefCell::new(HashMap::new()),
+                    offers_after_commit: RefCell::new(HashMap::new()),
                 })
             }
 
@@ -15809,6 +15952,15 @@ define kind audit_entry {
                                 .position(|input| input.memory_id() == member.memory_id)
                                 .expect("the owner settles a pending memory once");
                             queue.remove(index);
+                            if let Some((later, known)) = self
+                                .offers_after_commit
+                                .borrow_mut()
+                                .remove(&member.memory_id)
+                            {
+                                for row in queue.iter_mut().filter(|row| row.memory_id() == later) {
+                                    *row = offered(row, known.clone());
+                                }
+                            }
                         }
                         outcomes.push(DerivationMemberOutcome::Committed(
                             SpaceDerivationCommitted::new(
@@ -16092,6 +16244,177 @@ define kind audit_entry {
                     input.complete(1, vec![fixture_rejected_row()])
                 })
             }
+        }
+
+        /// `input` with `known` offered to its composition.
+        fn offered(
+            input: &SpaceDerivationInput,
+            known: brain_core::nodes::KnownProperties,
+        ) -> SpaceDerivationInput {
+            SpaceDerivationInput::new(
+                input
+                    .attempt()
+                    .unwrap()
+                    .clone()
+                    .with_known_properties(known),
+                input.text().clone(),
+                input.namespace_name().to_owned(),
+                input.session_id(),
+                input.kind(),
+                input.subject(),
+            )
+        }
+
+        /// A composer that states one single-valued property per memory: the
+        /// first offered cell's property when it is offered one (it cites it),
+        /// else the property its script names for the memory's slot; a slot
+        /// with no scripted property states none. Records each slot's offer size.
+        #[derive(Default)]
+        struct PropertyComposer {
+            properties: BTreeMap<u64, &'static str>,
+            offers: RefCell<Vec<(u64, usize)>>,
+        }
+
+        impl ComposePort for PropertyComposer {
+            fn compose<'a>(
+                &'a self,
+                input: ComposeInput<'a>,
+            ) -> StageFuture<'a, Result<StageOutput<ComposedAssertions>, ComposeFailure>>
+            {
+                Box::pin(async move {
+                    if input.followup().is_some() {
+                        return input.complete(0, Vec::new());
+                    }
+                    let text = input.memory_text();
+                    let (_, slot) = text.rsplit_once('(').unwrap();
+                    let slot = slot.trim_end_matches(')').parse::<u64>().unwrap();
+                    let known = input.known_properties();
+                    self.offers
+                        .borrow_mut()
+                        .push((slot, known.as_slice().len()));
+                    let property = match known.as_slice().first() {
+                        Some(cell) => Some(cell.property().name().to_owned()),
+                        None => self.properties.get(&slot).map(|name| (*name).to_owned()),
+                    };
+                    let mut rows = vec![fixture_rejected_row()];
+                    rows.extend(property.map(|name| property_row(text, &name)));
+                    input.complete(1, rows)
+                })
+            }
+        }
+
+        /// A decoded fact stating `name`, single-valued, of the memory's text.
+        fn property_row(text: &str, name: &str) -> ComposedCandidate {
+            use brain_core::nodes::assertion_derivation::{
+                AssertionCandidate, AssertionCandidateParts, CandidateCitation, CandidatePredicate,
+                CandidateRole, CandidateSlot, CitationRef,
+            };
+            use brain_core::nodes::{
+                AssertionKind, AssertionPredicate, Modality, Polarity, PredicateResolution,
+                PropertyValues, Recurrence, StateProperty, StructuralSlot,
+            };
+            let whole = Span::new(0, text.len() as u32).unwrap();
+            let literal = |slot| CandidateRole::Slot {
+                slot,
+                value: CandidateSlot::Literal {
+                    text: text.into(),
+                    citation: CandidateCitation::Quote(CitationRef::Text(whole)),
+                },
+            };
+            let candidate = AssertionCandidate::new(AssertionCandidateParts {
+                id: 1,
+                text: text.into(),
+                span: CitationRef::Text(whole),
+                kind: AssertionKind::State,
+                predicate: Some(CandidatePredicate {
+                    sense: AssertionPredicate::new(
+                        "be".into(),
+                        "have a value".into(),
+                        None,
+                        None,
+                        "en".into(),
+                        PredicateResolution::Open,
+                        text,
+                    )
+                    .unwrap(),
+                    citation: None,
+                }),
+                roles: vec![
+                    literal(StructuralSlot::Subject),
+                    literal(StructuralSlot::Object),
+                ],
+                circumstances: Vec::new(),
+                polarity: Polarity::Positive,
+                modality: Modality::Actual,
+                recurrence: Recurrence::Single,
+                property: Some(StateProperty::new(name, PropertyValues::One).unwrap()),
+                attribution: Vec::new(),
+                links: Vec::new(),
+                nested: false,
+                schema_generation: SchemaGenerationId::from_bytes([1; 32]),
+            })
+            .unwrap();
+            ComposedCandidate {
+                ordinal: 1,
+                outcome: CandidateOutcome::Decoded(candidate),
+            }
+        }
+
+        /// An update composed beside the fact it updates commits only after it
+        /// is composed again against the cell that fact committed: the first
+        /// member commits, the second is sent back once and cites the cell in
+        /// its next composition, and a member stating no property is never
+        /// held back.
+        #[test]
+        fn space_drain_sends_back_a_member_offered_a_cell_an_earlier_member_committed() {
+            let mut env = setup(None);
+            let composer = Rc::new(PropertyComposer {
+                properties: BTreeMap::from([(1, "contract price"), (2, "renewal price")]),
+                offers: RefCell::default(),
+            });
+            env.worker.space_composer = Some(composer.clone());
+            let row = |slot: u64, text: &str| input_with_text(slot, format!("{text} ({slot})"));
+            let id = |slot| MemoryId::pack(7, slot, 1);
+            let port = FakePort::new(
+                env.running.clone(),
+                vec![(
+                    target(),
+                    vec![
+                        row(1, "Acme Corp renewed the contract at $48,000 per year"),
+                        row(2, "Acme Corp later reduced the renewal to $45,000 per year"),
+                        row(3, "Maria Chen met Bob Smith"),
+                    ],
+                )],
+            );
+            let cell =
+                brain_core::nodes::KnownProperties::new([brain_core::nodes::KnownProperty::new(
+                    "Acme Corp",
+                    "contract price",
+                    Some("$48,000 per year"),
+                )
+                .unwrap()]);
+            port.offers_after_commit
+                .borrow_mut()
+                .insert(id(1), (id(2), cell));
+            glommio::LocalExecutor::default().run(async {
+                let first = run_phase(&env, &port, 8, now_unix_nanos).await;
+                assert_eq!(first.offers_refreshed, 1);
+                assert_eq!(port.queued(target()), vec![id(2)]);
+                assert_eq!(
+                    port.commits()
+                        .iter()
+                        .map(|(id, _, _)| *id)
+                        .collect::<Vec<_>>(),
+                    vec![id(1), id(3)]
+                );
+                let second = run_phase(&env, &port, 8, now_unix_nanos).await;
+                assert_eq!((second.settled, second.offers_refreshed), (1, 0));
+                assert!(port.queued(target()).is_empty());
+            });
+            let mut offers = composer.offers.borrow().clone();
+            offers.sort_unstable();
+            assert_eq!(offers, vec![(1, 0), (2, 0), (2, 1), (3, 0)]);
+            assert!(!env.worker.offer_refreshes.lock().refreshed(target(), id(2)));
         }
 
         struct Env {

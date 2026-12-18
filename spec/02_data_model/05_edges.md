@@ -241,7 +241,7 @@ This deriver is why the graph retriever is not a no-op on a deployment that neve
 
 **Weight.** 1.0.
 
-**Auto-derivation.** Written when a memory's assertion set is published: a statement that displaces another memory's statement in its `(subject, predicate)` cell, a statement recorded already displaced by another memory's, and a relation that supersedes another memory's relation each link the two memories, with `derived_by = 6`. Forgetting either memory removes the edge; republishing the newer memory's assertion set replaces it. MEMORY_RELATED lists the pair in `supersedes` and `superseded_by`.
+**Auto-derivation.** Written when a memory's assertion set is published: a statement that displaces another memory's statement in its `(subject, predicate)` cell, a statement recorded already displaced by another memory's, a statement scheduled to take its cell over from another memory's at a later start (the earlier value stays current until then), and a relation that supersedes another memory's relation each link the two memories, with `derived_by = 6`. Forgetting either memory removes the edge; republishing the newer memory's assertion set replaces it. MEMORY_RELATED lists the pair in `supersedes` and `superseded_by`.
 
 **Used by.** Update history, MEMORY_RELATED, graph export.
 

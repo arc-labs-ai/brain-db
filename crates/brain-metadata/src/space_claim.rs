@@ -52,6 +52,7 @@ const ENDING_WON: u8 = 2;
 const ENDING_LOST: u8 = 3;
 const ENDING_FOLDED: u8 = 4;
 const ENDING_CONTESTED: u8 = 5;
+const ENDING_SCHEDULED: u8 = 6;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SpaceClaimInvalid {
@@ -614,6 +615,10 @@ fn encode_receipt(receipt: &SpaceClaimReceipt) -> Result<Vec<u8>, SpaceClaimErro
     };
     match &receipt.ending {
         CellEnding::Admitted => bytes.push(ENDING_ADMITTED),
+        CellEnding::Scheduled { succeeds } => {
+            bytes.push(ENDING_SCHEDULED);
+            ids(&mut bytes, succeeds)?;
+        }
         CellEnding::Won {
             superseded,
             chain_root,
@@ -706,6 +711,9 @@ fn decode_receipt(
     let stored_statement_id = reader.statement()?;
     let ending = match reader.take::<1>()?[0] {
         ENDING_ADMITTED => CellEnding::Admitted,
+        ENDING_SCHEDULED => CellEnding::Scheduled {
+            succeeds: reader.statements()?,
+        },
         ENDING_WON => CellEnding::Won {
             chain_root: reader.statement()?,
             superseded: reader.statements()?,
@@ -2295,6 +2303,9 @@ mod tests {
         let (a, b) = (StatementId::new(), StatementId::new());
         let endings = [
             CellEnding::Admitted,
+            CellEnding::Scheduled {
+                succeeds: vec![a, b],
+            },
             CellEnding::Won {
                 superseded: vec![a, b],
                 chain_root: a,

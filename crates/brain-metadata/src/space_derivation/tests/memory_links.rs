@@ -188,6 +188,116 @@ fn an_update_links_the_newer_memory_as_superseding_the_older_in_each_domain() {
     }
 }
 
+/// A value scheduled to take over a property at a later start supersedes the
+/// earlier memory's value from that start: the newer memory `Supersedes` the
+/// older at once, while the earlier value stays current until the start its
+/// successor names, in a meeting, a contract and a prescription alike.
+#[test]
+fn a_scheduled_change_links_the_newer_memory_as_superseding_the_older_in_each_domain() {
+    use brain_core::nodes::Modality;
+    use brain_core::truth::Currency;
+    const START: &str = "2026-12-21T00:00:00Z";
+    let start = 1_797_811_200_000_000_000;
+    for (subject, label, name, earlier, later) in [
+        (
+            "Team Standup",
+            "thing",
+            "start time",
+            (
+                "At 2023-11-01T09:00:00Z Team Standup starts 09:30.",
+                "starts",
+                "09:30",
+                "2023-11-01T09:00:00Z",
+            ),
+            (
+                "From 2026-12-21T00:00:00Z Team Standup starts 10:00.",
+                "starts",
+                "10:00",
+                START,
+            ),
+        ),
+        (
+            "Acme Corp",
+            "organization",
+            "annual price",
+            (
+                "On 2023-11-01T09:00:00Z Acme Corp pays $48,000 per year.",
+                "pays",
+                "$48,000 per year",
+                "2023-11-01T09:00:00Z",
+            ),
+            (
+                "From 2026-12-21T00:00:00Z Acme Corp pays $45,000 per year.",
+                "pays",
+                "$45,000 per year",
+                START,
+            ),
+        ),
+        (
+            "Ravi Kumar",
+            "person",
+            "metformin dose",
+            (
+                "At 2023-11-01T09:00:00Z Ravi Kumar takes 500 mg.",
+                "takes",
+                "500 mg",
+                "2023-11-01T09:00:00Z",
+            ),
+            (
+                "From 2026-12-21T00:00:00Z Ravi Kumar takes 1000 mg.",
+                "takes",
+                "1000 mg",
+                START,
+            ),
+        ),
+    ] {
+        let (_dir, db, first) = fixture();
+        let vocabulary = vocabulary(&db);
+        let property = || StateProperty::new(name, PropertyValues::One).unwrap();
+        let mut ids = Vec::new();
+        for (memory_id, lsn, (text, surface, value, at), modality) in [
+            (first, 10, earlier, Modality::Actual),
+            (memory(2), 11, later, Modality::Scheduled),
+        ] {
+            if memory_id != memory(1) {
+                seed_memory(&db, memory_id, Some(SUBJECT));
+            }
+            let mut input = FixtureExtraction::new(&vocabulary, text, &[(subject, label)])
+                .with_modality(modality);
+            input.stated_value(surface, &[subject, value], Some(at), property());
+            let (applied, _) = input.publish(&db, memory_id, lsn);
+            ids.push(applied.into_documents()[0].id);
+        }
+        let read = db.read_txn().unwrap();
+        let row = |id| crate::statement::statement_get(&read, id).unwrap().unwrap();
+        let (old_row, new_row) = (row(ids[0]), row(ids[1]));
+        assert_eq!(old_row.predicate, new_row.predicate, "{name}: one cell");
+        assert_eq!(
+            old_row.currency,
+            Currency::Current,
+            "{name}: in force until the start"
+        );
+        assert_eq!(old_row.superseded_by, None, "{name}");
+        assert_eq!(old_row.valid_to_unix_nanos, Some(start), "{name}");
+        assert_eq!(new_row.currency, Currency::Current, "{name}");
+        assert_eq!(new_row.valid_from_unix_nanos, Some(start), "{name}");
+        assert_eq!(
+            linked(&db, memory(2), EdgeKind::Supersedes),
+            [first],
+            "{name}"
+        );
+        assert!(
+            linked(&db, first, EdgeKind::Supersedes).is_empty(),
+            "{name}"
+        );
+        assert_eq!(
+            related(&db, first, RelatedGroup::SupersededBy),
+            (1, true, vec![(memory(2), 0)]),
+            "{name}"
+        );
+    }
+}
+
 #[test]
 fn forgetting_the_newer_memory_removes_its_supersession_link() {
     let update = &UPDATES[0];

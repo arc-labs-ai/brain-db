@@ -178,6 +178,12 @@ pub enum CellEnding {
     /// The claim is current and displaced nothing. Also every claim that
     /// enters no cell: a memory-subject claim and a new `Event`.
     Admitted,
+    /// The claim is current and takes over from `succeeds` at its own
+    /// `valid_from`, which lies after the claims it succeeds began: each of
+    /// them ends there (`valid_to`) and stays current, and reported, until
+    /// then. A scheduled change is this ending ("from next Monday the standup
+    /// is at 10:00" succeeds "the standup is at 9:30").
+    Scheduled { succeeds: Vec<StatementId> },
     /// The claim is current and superseded exactly `superseded`, each kept on
     /// record. `chain_root` is the root of the chain the claim continues: the
     /// longest chain it displaced, or its own when it displaced none.
@@ -206,9 +212,11 @@ impl CellEnding {
     pub fn stored_id(&self, incoming: StatementId) -> StatementId {
         match self {
             Self::Folded { into } => *into,
-            Self::Admitted | Self::Won { .. } | Self::Lost { .. } | Self::Contested { .. } => {
-                incoming
-            }
+            Self::Admitted
+            | Self::Scheduled { .. }
+            | Self::Won { .. }
+            | Self::Lost { .. }
+            | Self::Contested { .. } => incoming,
         }
     }
 }
