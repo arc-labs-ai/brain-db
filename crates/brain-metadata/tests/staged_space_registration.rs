@@ -512,6 +512,8 @@ fn canonical_digest_is_exact_domain_separated_and_uses_the_native_aggregate_byte
     expected.update(fixture.paths.identity().space().0.as_bytes());
     expected.update(&2u64.to_le_bytes());
     expected.update(b"ab");
+    // No metadata, then extraction enabled.
+    expected.update(&[0]);
     expected.update(&[0]);
     assert_eq!(none, *expected.finalize().as_bytes());
     // The limit applies to the aggregate registration input.

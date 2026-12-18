@@ -876,8 +876,11 @@ fn path_and_reason_use_namespace_credentials() {
     });
 }
 
+/// A REASON that reaches evidence whose subject key was erased refuses rather
+/// than answer over a payload it can no longer open. The observation is a
+/// stored record, so the walk from it along `Supports` reaches the evidence.
 #[test]
-fn reason_refuses_erased_alignment_evidence() {
+fn reason_refuses_walk_evidence_whose_subject_key_is_erased() {
     use brain_core::{EdgeKind, MemoryKind, SessionId};
     use published_space::MemorySeed;
 
@@ -886,21 +889,22 @@ fn reason_refuses_erased_alignment_evidence() {
         let published = fixture.space();
         let space = published.space("reasoning");
         let evidence = fixture.evidence();
-        for _ in 0..2 {
-            let base = published.seed_record(
-                space,
-                MemorySeed {
-                    text: REASON_CUE,
-                    kind: MemoryKind::Episodic,
-                    session: SessionId(1),
-                    vector: Some(&VECTOR),
-                    subject_keyed: false,
-                    file_text: true,
-                },
-            );
-            published.seed_link(space, base, evidence, EdgeKind::Supports);
-        }
-        let request = || text_reason(ROOMY_WALL_MS);
+        let base = published.seed_record(
+            space,
+            MemorySeed {
+                text: REASON_CUE,
+                kind: MemoryKind::Episodic,
+                session: SessionId(1),
+                vector: Some(&VECTOR),
+                subject_keyed: false,
+                file_text: true,
+            },
+        );
+        published.seed_link(space, base, evidence, EdgeKind::Supports);
+        let request = || ReasonRequest {
+            observation: ObservationInput::ByMemoryId(base.raw()),
+            ..text_reason(ROOMY_WALL_MS)
+        };
 
         let frames = fixture.reason(request(), fixture.context()).await.unwrap();
         assert!(frames

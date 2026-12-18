@@ -155,8 +155,7 @@ impl Restart {
     /// would make every second pass in this file pass for the wrong reason.
     fn open(&self) -> Arc<MetadataDb> {
         Arc::new(
-            MetadataDb::open(&self.meta_path)
-                .expect("open metadata")
+            brain_metadata::test_support::open_fixture_store(&self.meta_path, NAMESPACE)
                 .with_entity_keys(Arc::new(
                     brain_metadata::tables::entity_mention::fixture_entity_keys(),
                 ))
@@ -216,8 +215,7 @@ impl Restart {
             "the fixture source held the subject's key before this destroyed it",
         );
         Arc::new(
-            MetadataDb::open(&self.meta_path)
-                .expect("open metadata")
+            brain_metadata::test_support::open_fixture_store(&self.meta_path, NAMESPACE)
                 .with_entity_keys(Arc::new(keys))
                 .with_space_keys(Arc::new(brain_metadata::InMemorySpaceKeys::new())),
         )

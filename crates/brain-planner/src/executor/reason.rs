@@ -1480,6 +1480,9 @@ mod session_scope_tests {
         });
     }
 
+    /// The session scope narrows a text base before the stance pass and the
+    /// trace see it. A text observation asserts no readable state, so every
+    /// in-scope hit is undetermined rather than supporting.
     #[test]
     fn reason_text_base_is_scoped_before_stance_and_trace() {
         block_on(async {
@@ -1489,8 +1492,10 @@ mod session_scope_tests {
                 p.observation = ObservationInput::ByText("OAuth login flow is blocked".into());
                 let result = infer(p, &f.ctx, true).unwrap();
                 assert_eq!(result.base_memories.len(), expected);
-                assert_eq!(result.supporting.len(), expected);
-                assert_eq!(result.trace.unwrap().base.candidates.len(), expected);
+                assert!(result.supporting.is_empty());
+                let trace = result.trace.unwrap();
+                assert_eq!(trace.base.candidates.len(), expected);
+                assert_eq!(trace.base.undetermined.len(), expected);
             }
         });
     }

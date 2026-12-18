@@ -99,7 +99,10 @@ fn space_validation_codes() {
         assert_eq!(decoded_wire, wire);
         assert_eq!(ErrorCode::from(decoded_wire), code);
     }
-    assert_eq!(ErrorCodeWire::try_from(0x004F), Err(0x004F));
+    assert_eq!(
+        ErrorCodeWire::try_from(0x004F),
+        Ok(ErrorCodeWire::InvalidInspectCursor)
+    );
 }
 
 #[test]

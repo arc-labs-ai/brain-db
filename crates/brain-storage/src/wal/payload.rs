@@ -2135,11 +2135,11 @@ mod tests {
 
     #[test]
     fn one_variant_per_spec_kind() {
-        // 12 substrate kinds + 3 typed-relation kinds = 15 first-class
+        // 11 substrate kinds + 3 typed-relation kinds = 14 first-class
         // payload kinds. The fixture function must hit every one.
         let payloads = all_variants();
         let kinds: std::collections::HashSet<_> = payloads.iter().map(|p| p.kind()).collect();
-        assert_eq!(kinds.len(), 15);
+        assert_eq!(kinds.len(), 14);
     }
 
     #[test]
@@ -3268,6 +3268,7 @@ mod tests {
         body.request_hash = [0; 32];
         let mut missing_digest = bytes[..header_len].to_vec();
         encode_encode(&body, &mut missing_digest);
+        put_sealed(&mut missing_digest, &[]);
         assert!(matches!(
             SpaceEncodePayload::new(identity, NATIVE_ENCODE_REQUEST, body),
             Err(SpaceEncodePayloadError::MissingRequestDigest)

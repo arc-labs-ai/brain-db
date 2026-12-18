@@ -952,12 +952,19 @@ fn recall_trace_refuses_untyped_graph_candidates() {
         let trace = frame
             .trace
             .expect("trace=true must populate the frame trace");
+        // Graph reach walks occurrence postings and witnessed entity hops; an
+        // untyped memory-to-memory edge is never a path, so it admits nothing.
         assert!(trace.assembly.graph_only.is_empty());
-        assert!(was_refused(
-            trace.diagnostics.multihop.as_ref().unwrap(),
-            RecallTraceLane::OccurrenceWalk,
-            RecallTraceRefusal::UnresolvedSlot,
-        ));
+        assert!(!trace
+            .diagnostics
+            .multihop
+            .as_ref()
+            .unwrap()
+            .dispositions
+            .iter()
+            .flat_map(|section| &section.rows)
+            .any(|decision| decision.lane == RecallTraceLane::OccurrenceWalk
+                && decision.admission == RecallTraceAdmission::Admitted));
         let returned: Vec<u128> = frame.memories.iter().map(|m| m.memory_id).collect();
         assert!(returned.contains(&lexical_hit));
         assert!(!returned.contains(&graph_only));
@@ -2118,7 +2125,7 @@ fn memories_recall_eligibility_precedes_top_k_pipeline() {
             let mut farther = nearest;
             farther[1] = 1.0;
 
-            let seed = |text, vector, model| {
+            let seed_as = |text, vector, model, subject_keyed| {
                 published.seed_record_with_model(
                     space,
                     MemorySeed {
@@ -2126,14 +2133,17 @@ fn memories_recall_eligibility_precedes_top_k_pipeline() {
                         kind: MemoryKind::Episodic,
                         session: SessionId::from(42),
                         vector: Some(vector),
-                        subject_keyed: false,
+                        subject_keyed,
                         file_text: true,
                     },
                     model,
                 )
             };
+            let seed = |text, vector, model| seed_as(text, vector, model, false);
             let rejected = seed(cue, &nearest, model);
-            let committed = seed("planetarium", &farther, model);
+            // The entity's mention cites this memory, so it names the subject
+            // whose spelling the mention records.
+            let committed = seed_as("planetarium", &farther, model, true);
             let vector_only = seed("unrelated", &nearest, model);
             seed("unrelated", &nearest, model);
             // Four committed and four overlay rows share the query's model.
@@ -2188,7 +2198,9 @@ fn memories_recall_eligibility_precedes_top_k_pipeline() {
             let ranked = LogicalPlan::TxnOverlay(TxnOverlay::new(fused).unwrap());
             let limited = LogicalPlan::Limit(Limit::new(ranked, 1).unwrap());
             let logical = LogicalPlan::Hydrate(Hydrate::new(limited, false).unwrap());
-            let stats = resident.stats_for(cue, |_| Ok(keys())).unwrap();
+            let stats = resident
+                .stats_for(cue, published.payload_key_loader(space))
+                .unwrap();
             let config = PlannerConfig::default();
             let context = SpacePlanContext::new(&config, stats, EXACT_RECALL_BUDGET);
             let plan =
@@ -2229,7 +2241,7 @@ fn memories_recall_eligibility_precedes_top_k_pipeline() {
                     QueryDeadline::new(deadline, Arc::new(AtomicBool::new(cancelled))),
                     inputs,
                     |_| true,
-                    |_| Ok(keys()),
+                    published.payload_key_loader(space),
                     true,
                 )
             };

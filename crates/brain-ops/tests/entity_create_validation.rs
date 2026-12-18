@@ -60,12 +60,49 @@ fn create_request(entity_type_id: u32) -> EntityCreateRequest {
     }
 }
 
+/// The records store of `space`'s published generation.
+fn records(fixture: &PublishedSpace, space: brain_core::SpaceId) -> redb::Database {
+    use brain_metadata::SpacePlacements;
+    use brain_storage::SpaceGenerationPaths;
+    use std::num::NonZeroU64;
+
+    let stores = &fixture.context_for(space).executor.stores;
+    let catalog = stores.catalog();
+    let locator = catalog.lookup(fixture.namespace()).unwrap();
+    let tenant = stores.get(fixture.namespace()).unwrap();
+    let placement = SpacePlacements::new(tenant.db(), locator.uuid(), NonZeroU64::MIN)
+        .unwrap()
+        .lookup(space)
+        .unwrap()
+        .unwrap();
+    let paths = SpaceGenerationPaths::new(
+        catalog.shard_root(),
+        &locator,
+        placement.intent().identity(),
+    )
+    .unwrap();
+    redb::Database::open(paths.records()).unwrap()
+}
+
 #[test]
 fn registered_type_is_available_for_entity_creation() {
     let fixture = PublishedSpace::new(Arc::new(MockDispatcher), &["entities"]);
     let space = fixture.space("entities");
     let caller = fixture.caller(space, FULL);
-    let request = create_request(1);
+    // The system schema declares no entity type: a type is available only
+    // once the tenant has declared it.
+    let person = {
+        let db = records(&fixture, space);
+        let txn = db.begin_write().unwrap();
+        let person = brain_metadata::test_support::fixture_entity_type(
+            &txn,
+            fixture.namespace().raw(),
+            "Person",
+        );
+        txn.commit().unwrap();
+        person
+    };
+    let request = create_request(person.raw());
     authorize_native_request(&caller, &RequestBody::EntityCreate(request.clone())).unwrap();
     validate_entity_create_request(&request).unwrap();
 

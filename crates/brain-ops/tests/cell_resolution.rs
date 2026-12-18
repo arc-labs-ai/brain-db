@@ -1011,17 +1011,18 @@ fn two_claims_at_one_world_instant_contest_at_the_contest_rung() {
     assert_eq!(read_row(&fix.records, second).is_current, 0);
 }
 
-/// A `valid_from` in the future of the write is a plan, and rung 3 answers
-/// `Coexist` for one — so a chain **backdates the value it replaces** rather
-/// than post-dating the value replacing it.
+/// A `valid_from` in the future of the write is a plan: rung 3 answers
+/// `Succeeds` for one, so the plan takes the cell over at its own start and
+/// the present claim stays current until then. A chain that replaces a value
+/// today **backdates the value it replaces** instead.
 ///
-/// Post-dating would retire a fact that is true today and leave the cell with
-/// no current member, which is why rung 3 refuses to let a plan supersede.
+/// A plan never supersedes: that would retire a fact that is true today and
+/// leave the cell with no current member.
 #[test]
-fn a_future_valid_from_coexists_so_a_chain_backdates_what_it_replaces() {
+fn a_future_valid_from_succeeds_at_its_start_so_a_chain_backdates_what_it_replaces() {
     // The rung: the plan check is rung 3's, and it fires before the
-    // instant comparison, so a strictly later `valid_from` still does not
-    // win when it is in the future.
+    // instant comparison, so a strictly later `valid_from` does not hold the
+    // cell when it is in the future; it follows the present claim.
     let plan = world_time_verdict(Some(FAR_FUTURE), Some(A_WHILE_AGO), now());
     assert_eq!(
         plan.rung,
@@ -1030,8 +1031,8 @@ fn a_future_valid_from_coexists_so_a_chain_backdates_what_it_replaces() {
     );
     assert_eq!(
         plan.outcome,
-        brain_core::Outcome::Coexist,
-        "a plan is stored and both claims stay current; read-time eligibility decides"
+        brain_core::Outcome::Succeeds(brain_core::Side::Left),
+        "a plan is stored and both claims stay current; the plan takes over at its start"
     );
 
     // The working shape is the reverse: the replaced value is backdated

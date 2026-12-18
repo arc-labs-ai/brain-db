@@ -161,21 +161,62 @@ fn put_memory_row(
     created_at_ms: u64,
     active: bool,
 ) {
+    use brain_core::nodes::{CreatedAt, SourceContext, SourceContextParts, Zone};
+    use brain_core::time::{TimePoint, TimePrecision, ZoneOffset};
+    use brain_metadata::tables::entity_mention::FIXTURE_SUBJECT;
+    use brain_metadata::tables::memory::MemorySubject;
+
+    // The time filter reads the source's own creation time, which the
+    // memory carries in its sealed source context.
+    let created_at = created_at_ms.saturating_mul(1_000_000);
+    let subject = MemorySubject::new(FIXTURE_SUBJECT).expect("fixture subject");
+    let scope = brain_metadata::RowScope::new(brain_core::NamespaceId::SYSTEM, SpaceId::new());
+    let source = SourceContext::new(
+        SourceContextParts {
+            created_at: Some(
+                CreatedAt::new(
+                    TimePoint::Instant(i128::from(created_at)),
+                    TimePrecision::Nanos,
+                    Some(Zone::Offset(ZoneOffset::UTC)),
+                )
+                .expect("source time"),
+            ),
+            creator: None,
+            submitter: None,
+            audience: Vec::new(),
+            source: None,
+            attachments: Vec::new(),
+            lang: None,
+            region: None,
+            segments: Vec::new(),
+        },
+        "",
+    )
+    .expect("source context");
+    let sealed = brain_metadata::recovery::memory::seal_encode_source_context(
+        metadata.subject_keys(),
+        scope,
+        id,
+        Some(subject),
+        Some(&source),
+    )
+    .expect("seal source context");
     let mut row = MemoryMetadata::new_active(
         id,
-        brain_core::NamespaceId::SYSTEM,
-        SpaceId::new(),
+        scope.namespace(),
+        scope.space(),
         SessionId::from(0),
         id.slot(),
         id.version(),
-        None,
+        Some(subject),
         brain_core::TrustTier::Observed,
         kind,
         [0u8; 16],
         salience,
         0,
-        created_at_ms.saturating_mul(1_000_000),
-    );
+        created_at,
+    )
+    .with_sealed_source_context(sealed);
     if !active {
         row.flags &= !memory_flags::ACTIVE;
     }
@@ -370,19 +411,19 @@ fn time_filter_for_memory_uses_created_at() {
     assert!(matches!(out[0].id, RankedItemId::Memory(m) if m == id2));
 }
 
+/// A statement's time is the posted time of the canonical assertion that
+/// produced it, read through a live source memory. A row's own `event_at`
+/// or `extracted_at` never places it in a window, so a statement with no
+/// posted assertion time is outside every bounded time filter.
 #[test]
-fn time_filter_for_event_statement_uses_event_at() {
+fn time_filter_drops_a_statement_without_a_posted_assertion_time() {
     let (_dir, mut metadata) = fresh();
     let type_id = ensure_person_type(&mut metadata);
     let alice = put_entity(&mut metadata, "Alice", type_id);
     let p = intern_predicate(&mut metadata, "test", "happened");
-    let s_in = create_event_statement(&mut metadata, alice, p, 500);
-    let s_out = create_event_statement(&mut metadata, alice, p, 9_000);
+    let statement = create_event_statement(&mut metadata, alice, p, 500);
 
-    let items = vec![
-        fused(RankedItemId::Statement(s_in), 1),
-        fused(RankedItemId::Statement(s_out), 2),
-    ];
+    let items = vec![fused(RankedItemId::Statement(statement), 1)];
     let chain = FilterChain {
         time_filter: Some(TimeRange {
             from_unix_ms: Some(100),
@@ -390,9 +431,13 @@ fn time_filter_for_event_statement_uses_event_at() {
         }),
         ..Default::default()
     };
-    let (out, _) = apply_filter_chain(items, &chain, &metadata, 0, false).expect("ok");
-    assert_eq!(out.len(), 1);
-    assert!(matches!(out[0].id, RankedItemId::Statement(id) if id == s_in));
+    let (out, stats) = apply_filter_chain(items.clone(), &chain, &metadata, 0, false).expect("ok");
+    assert!(out.is_empty());
+    assert_eq!(stats.after_temporal, 0);
+
+    let (out, _) =
+        apply_filter_chain(items, &FilterChain::default(), &metadata, 0, false).expect("ok");
+    assert_eq!(out.len(), 1, "no time filter keeps the statement");
 }
 
 #[test]
@@ -922,77 +967,6 @@ fn as_of_returns_superseded_row_without_include_superseded() {
         vec![RankedItemId::Statement(manager_id)],
         "current state must return only the Manager row"
     );
-}
-
-#[test]
-fn fact_unset_valid_from_defaults_to_extracted_at_not_epoch() {
-    // Spec 02_data_model/07_statement.md: valid_from defaults to
-    // extracted_at when unset. A Fact extracted in ~2027 with no
-    // valid_from has validity window [extracted_at, ∞), so a time filter
-    // over [2008, 2014] must NOT match it. With the epoch-0 bug the
-    // window was [0, ∞) and it falsely matched.
-    let (_dir, mut metadata) = fresh();
-    let type_id = ensure_person_type(&mut metadata);
-    let alice = put_entity(&mut metadata, "Alice", type_id);
-    let pred = intern_predicate(&mut metadata, "test", "born_in");
-
-    // extracted_at ≈ 2027-01 (ms → nanos).
-    let extracted_ms: u64 = 1_800_000_000_000;
-    let mut fact = Statement::new_root(
-        StatementId::new(),
-        StatementKind::Fact,
-        SubjectRef::Entity(alice),
-        pred,
-        StatementObject::Value(StatementValue::Text("Paris".into())),
-        brain_core::Polarity::Affirmed,
-        brain_core::TrustTier::Observed,
-        brain_core::WriterChannel::first_party(1),
-        0.9,
-        EvidenceRef::default(),
-        ExtractorId::from(0),
-        extracted_ms.saturating_mul(1_000_000),
-        1,
-    );
-    fact.valid_from_unix_nanos = None;
-    fact.valid_to_unix_nanos = None;
-    let wtxn = metadata.statement_write_txn().unwrap();
-    let fact_id = brain_metadata::statement::statement_create(
-        &wtxn,
-        __ts(),
-        brain_core::SessionId::DEFAULT,
-        &fact,
-        extracted_ms.saturating_mul(1_000_000),
-    )
-    .unwrap();
-    wtxn.commit().unwrap();
-
-    // Time filter [2008, 2014] (ms) — well before the extraction.
-    let items = vec![fused(RankedItemId::Statement(fact_id), 1)];
-    let chain = FilterChain {
-        time_filter: Some(TimeRange {
-            from_unix_ms: Some(1_200_000_000_000),
-            to_unix_ms: Some(1_400_000_000_000),
-        }),
-        ..Default::default()
-    };
-    let (out, stats) = apply_filter_chain(items, &chain, &metadata, 0, false).expect("ok");
-    assert_eq!(
-        stats.after_temporal, 0,
-        "window [extracted, ∞) must not overlap the past filter"
-    );
-    assert!(out.is_empty());
-
-    // Sanity: a filter covering the extraction instant still matches.
-    let items = vec![fused(RankedItemId::Statement(fact_id), 1)];
-    let chain = FilterChain {
-        time_filter: Some(TimeRange {
-            from_unix_ms: Some(extracted_ms - 1),
-            to_unix_ms: None,
-        }),
-        ..Default::default()
-    };
-    let (out, _stats) = apply_filter_chain(items, &chain, &metadata, 0, false).expect("ok");
-    assert_eq!(out.len(), 1);
 }
 
 fn __ts() -> brain_metadata::RowScope {

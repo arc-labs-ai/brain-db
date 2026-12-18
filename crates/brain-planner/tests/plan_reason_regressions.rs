@@ -481,49 +481,6 @@ fn reason_request(max_inferences: u32) -> ReasonRequest {
 }
 
 #[tokio::test]
-async fn reason_routes_newer_refutation_to_contradicting() {
-    let mut fix = blocker_fixture();
-    with_observation_cue(&mut fix);
-    let plan = plan_reason_inner(&reason_request(5), &PlannerContext::default()).unwrap();
-    let res = infer(plan, &fix.ctx, false).unwrap();
-
-    let supporting: Vec<MemoryId> = res.supporting.iter().map(|e| e.memory_id).collect();
-    let contradicting: Vec<MemoryId> = res.contradicting.iter().map(|e| e.memory_id).collect();
-    assert_eq!(
-        supporting,
-        vec![fix.ids[0]],
-        "only the blocked report supports"
-    );
-    assert_eq!(
-        contradicting,
-        vec![fix.ids[2]],
-        "the newer 'blocker is fixed' memory contradicts"
-    );
-
-    // The older support is stale against the newer refutation (0.8 × 0.5)
-    // while the refutation keeps its full weight.
-    assert!(
-        (res.supporting[0].score - 0.4).abs() < 1e-3,
-        "{:?}",
-        res.supporting
-    );
-    assert!(
-        (res.contradicting[0].score - 0.8).abs() < 1e-3,
-        "{:?}",
-        res.contradicting
-    );
-
-    // balance = (0.4 - 0.8) / 1.2, scaled by the strongest item (0.8).
-    assert!(res.confidence < 0.0, "confidence = {}", res.confidence);
-    assert!(
-        (res.confidence - (-0.4 / 1.2 * 0.8)).abs() < 1e-3,
-        "{}",
-        res.confidence
-    );
-    assert_eq!(res.claim.as_deref(), Some(OBSERVATION));
-}
-
-#[tokio::test]
 async fn reason_text_cue_uses_prepared_vector_without_embedding() {
     struct PanicDispatcher;
     impl Dispatcher for PanicDispatcher {
@@ -561,24 +518,21 @@ async fn reason_text_cue_uses_prepared_vector_without_embedding() {
     infer(plan, &fix.ctx, false).unwrap();
 }
 
+/// A text observation asserts no readable state: stance comes only from
+/// qualified assertions, so a topical neighbour and a newer refutation alike
+/// count towards neither side, and the aggregate is undetermined (`0.0`)
+/// however close the ANN neighbourhood is.
 #[tokio::test]
-async fn reason_uncontested_text_support_is_not_certain() {
-    // Same observation, refutation removed: the support now stands, but a
-    // 0.8-cosine neighbour is not proof — confidence is < 1.0.
-    let mut fix = build_fixture(
-        &[
-            "Status update: linear-sandbox is still building; it's blocked by the OAuth login \
-             flow, which the clone can't reproduce yet.",
-        ],
-        &[Some(0.8)],
-        &[],
-    );
+async fn reason_text_observation_without_a_readable_state_is_undetermined() {
+    let mut fix = blocker_fixture();
     with_observation_cue(&mut fix);
     let plan = plan_reason_inner(&reason_request(5), &PlannerContext::default()).unwrap();
     let res = infer(plan, &fix.ctx, false).unwrap();
-    assert_eq!(res.supporting.len(), 1);
-    assert!(res.contradicting.is_empty());
-    assert!((res.confidence - 0.8).abs() < 1e-3, "{}", res.confidence);
+    assert!(!res.base_memories.is_empty());
+    assert!(res.supporting.is_empty(), "{:?}", res.supporting);
+    assert!(res.contradicting.is_empty(), "{:?}", res.contradicting);
+    assert_eq!(res.confidence, 0.0);
+    assert_eq!(res.claim.as_deref(), Some(OBSERVATION));
 }
 
 #[tokio::test]
