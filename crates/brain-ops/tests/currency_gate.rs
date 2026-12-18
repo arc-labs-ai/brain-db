@@ -182,6 +182,8 @@ fn fixture() -> Fixture {
 }
 
 fn edit(fix: &Fixture, body: RequestBody, caller: RequestCaller) -> Result<ResponseBody, OpError> {
+    // Every edit is its own admitted operation.
+    let caller = caller.with_operation_key(StatementId::new().to_bytes());
     let request = NativeSpaceEdit::prepare(&caller, body)?;
     let edit = request.stage(
         &fix.records.begin_read().unwrap(),
