@@ -6,10 +6,11 @@ use brain_metadata::StatementWriteTransaction;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
+use brain_core::nodes::statement::EvidenceEntry;
 use brain_core::{
     Cardinality, EntityId, EntityKind, EvidenceRef, ExtractorId, MemoryId, Polarity, Relation,
-    RelationId, SessionId, SpaceId, Statement, StatementId, StatementKind, StatementObject,
-    StatementValue, SubjectRef, TrustTier, WriterChannel,
+    RelationId, SessionId, SourceGroup, SpaceId, Statement, StatementId, StatementKind,
+    StatementObject, StatementValue, SubjectRef, TrustTier, WriterChannel,
 };
 use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_metadata::api_keys::bits::FULL;
@@ -110,6 +111,8 @@ fn seed_entity(
     .unwrap();
 }
 
+/// Create one claim about `subject` in `scope`, cited by a resident memory
+/// of the same scope. A claim is listed only while it cites a live source.
 fn seed_statement(
     txn: &StatementWriteTransaction,
     scope: RowScope,
@@ -124,28 +127,40 @@ fn seed_statement(
         1,
     )
     .unwrap();
-    brain_metadata::statement::crud::statement_create(
-        txn,
+    let source = MemoryId::pack(scope.namespace_id, 900, 1);
+    brain_metadata::test_support::write_memory(txn, scope, source).unwrap();
+    brain_metadata::test_support::write_memory_text(txn, source, "evidence");
+    let id = StatementId::new();
+    let statement = Statement::new_root(
+        id,
+        StatementKind::Fact,
+        SubjectRef::Entity(subject),
+        predicate,
+        StatementObject::Value(StatementValue::Text(text.into())),
+        Polarity::Affirmed,
+        TrustTier::Observed,
+        WriterChannel::first_party(1),
+        0.95,
+        EvidenceRef::inline_from_slice(&[EvidenceEntry::from_parts(
+            source,
+            SourceGroup::from_group_id(1),
+            0.95,
+            1,
+            ExtractorId::default(),
+        )]),
+        ExtractorId::from(0),
+        1,
+        1,
+    );
+    txn.create_authored_fact(
         scope,
         SessionId::DEFAULT,
-        &Statement::new_root(
-            StatementId::new(),
-            StatementKind::Fact,
-            SubjectRef::Entity(subject),
-            predicate,
-            StatementObject::Value(StatementValue::Text(text.into())),
-            Polarity::Affirmed,
-            TrustTier::Observed,
-            WriterChannel::first_party(1),
-            0.95,
-            EvidenceRef::default(),
-            ExtractorId::from(0),
-            1,
-            1,
-        ),
+        &statement,
+        &fixture_entity_keys(),
         1,
     )
     .unwrap()
+    .stored_id(id)
 }
 
 fn read(
@@ -298,6 +313,7 @@ fn entity_name_resolves_within_the_callers_namespace() {
         let keys = fixture_entity_keys();
         let own = RowScope::new(fixture.namespace(), space);
         let foreign = RowScope::from_bytes(own.namespace_id + 1, own.space_id_bytes);
+        published_space::register_row_scope(&txn, foreign);
         seed_entity(&txn, &keys, own, own_id, "John Smith");
         seed_entity(&txn, &keys, foreign, foreign_id, "John Smith");
         txn.commit().unwrap();
@@ -326,6 +342,9 @@ fn statement_does_not_leak_across_namespaces() {
         let txn = brain_metadata::StatementWriteTransaction::begin(&db, None).unwrap();
         let own = RowScope::new(fixture.namespace(), space);
         let scope = RowScope::from_bytes(own.namespace_id + u32::from(foreign), own.space_id_bytes);
+        if foreign {
+            published_space::register_row_scope(&txn, scope);
+        }
         seed_entity(&txn, &fixture_entity_keys(), scope, subject, "Acme Subject");
         let statement = seed_statement(&txn, scope, subject, "ceo");
         if !foreign {
@@ -354,6 +373,9 @@ fn relation_does_not_leak_across_namespaces() {
         let txn = db.begin_write().unwrap();
         let own = RowScope::new(fixture.namespace(), space);
         let scope = RowScope::from_bytes(own.namespace_id + u32::from(foreign), own.space_id_bytes);
+        if foreign {
+            published_space::register_row_scope(&txn, scope);
+        }
         let keys = fixture_entity_keys();
         seed_entity(&txn, &keys, scope, from, "Acme From");
         seed_entity(&txn, &keys, scope, to, "Acme To");

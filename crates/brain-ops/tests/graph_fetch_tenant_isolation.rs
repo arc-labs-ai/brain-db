@@ -229,6 +229,7 @@ fn graph_fetch_edge_expansion_excludes_foreign_tenant() {
     {
         let db = records(&fixture, space);
         let txn = brain_metadata::StatementWriteTransaction::begin(&db, None).unwrap();
+        published_space::register_row_scope(&txn, foreign);
         let keys = fixture_entity_keys();
         seed_entity(&txn, &keys, own, alpha, "Alpha Public");
         seed_entity(&txn, &keys, own, friend, "Alpha Friend");
@@ -291,10 +292,11 @@ fn graph_fetch_forged_zero_scope_cursor_rejected_and_no_leak() {
     let fixture = PublishedSpace::new(Arc::new(MockDispatcher), &["export"]);
     let space = fixture.space("export");
     let own = RowScope::new(fixture.namespace(), space);
-    let foreign = RowScope::from_bytes(0, [0; 16]);
+    let foreign = RowScope::from_bytes(own.namespace_id + 1, own.space_id_bytes);
     {
         let db = records(&fixture, space);
         let txn = brain_metadata::StatementWriteTransaction::begin(&db, None).unwrap();
+        published_space::register_row_scope(&txn, foreign);
         let keys = fixture_entity_keys();
         let alpha = EntityId::from_bytes([1; 16]);
         let beta = EntityId::from_bytes([2; 16]);

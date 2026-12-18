@@ -102,6 +102,18 @@ impl RebuildFixture {
             .unwrap()
             .insert("generation", stamp.as_slice())
             .unwrap();
+        {
+            use brain_metadata::tables::space::{space_key, SpaceMetadata, SPACES_TABLE};
+            use redb::ReadableTable;
+
+            let mut spaces = txn.open_table(SPACES_TABLE).unwrap();
+            let key = space_key(address.namespace().raw(), *address.space().0.as_bytes());
+            if spaces.get(key).unwrap().is_none() {
+                spaces
+                    .insert(key, SpaceMetadata::new(1, "org:fixture".into(), None))
+                    .unwrap();
+            }
+        }
         txn.commit().unwrap();
         let txn = metadata.read_txn().unwrap();
         let snapshot = RebuildSnapshot::new(
@@ -670,11 +682,14 @@ fn rebuild_statements_preserves_record_time_history() {
         );
     }
 
+    // An evidence-state tombstone keeps the claim's citations, so the
+    // record-invalidated row is history a rebuild carries; a withdrawal
+    // strips its citations and leaves nothing to index.
     let wtxn = metadata.statement_write_txn().expect("wtxn");
     statement_tombstone(
         &wtxn,
         historical,
-        brain_core::TombstoneReason::UserRequest,
+        brain_core::TombstoneReason::SourceMemoryForgotten,
         10,
     )
     .expect("invalidate historical statement");
