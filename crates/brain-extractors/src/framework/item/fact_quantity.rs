@@ -92,6 +92,11 @@ pub fn is_approximate(text: &str) -> bool {
     APPROXIMATE.is_match(text)
 }
 
+/// A unit written onto its number is the letters after the digits: no decimal
+/// digit follows a letter of it, except an exponent after `^` ("5m^2").
+static WRITTEN_ON_UNIT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[^\p{Nd}]*(?:\^\p{Nd}+[^\p{Nd}]*)*$").unwrap());
+
 static MEASUREMENT: LazyLock<Regex> = LazyLock::new(|| {
     let amount = r"[+−-]?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?";
     Regex::new(&format!(
@@ -110,6 +115,10 @@ static MEASUREMENT: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 impl<'a> QuantityPhrase<'a> {
+    /// Reads an amount with its unit. One word that starts with a number reads
+    /// as that number and a unit only in the shape digits-then-letters ("500mg",
+    /// "2GB", "10am", "3rd", "3B"); a digit among the letters after the number
+    /// ("1Z999AA10123456784", "12AB34") makes the word a code, never an amount.
     fn parse(text: &'a str) -> Option<Self> {
         let qualifier = QUALIFIED_AMOUNT.captures(text);
         if qualifier
@@ -128,6 +137,13 @@ impl<'a> QuantityPhrase<'a> {
             (Some(unit), None) | (None, Some(unit)) => unit,
             _ => return None,
         };
+        let low = parts.name("low")?;
+        let high = parts.name("high");
+        if suffix.is_some_and(|unit| {
+            unit.start() == high.unwrap_or(low).end() && !WRITTEN_ON_UNIT.is_match(unit.as_str())
+        }) {
+            return None;
+        }
         if unit.as_str().eq_ignore_ascii_case("of")
             || parts
                 .name("high_currency")
@@ -142,8 +158,8 @@ impl<'a> QuantityPhrase<'a> {
         }
         Some(Self {
             start,
-            low: parts.name("low")?,
-            high: parts.name("high"),
+            low,
+            high,
             unit,
             property: before.or(after),
             approximate: qualifier.is_some(),
@@ -197,3 +213,6 @@ pub fn duration_nanos(kind: &str, value: &str) -> Option<i128> {
     };
     whole.checked_add(fraction)?.checked_mul(seconds)
 }
+
+#[cfg(test)]
+mod tests;
