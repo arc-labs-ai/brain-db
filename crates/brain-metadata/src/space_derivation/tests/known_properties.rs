@@ -252,3 +252,96 @@ fn an_update_in_its_own_words_misses_the_earlier_cell_in_each_domain() {
         assert_eq!(old_row.currency, Currency::Current, "{}", domain.later.text);
     }
 }
+
+/// A value of `holder`, stated as `<holder> <property> is <value>.`.
+fn value_of(holder: &'static str, property: &'static str, value: &'static str) -> Stated {
+    let text: &'static str = Box::leak(
+        format!("On 2023-03-01T00:00:00Z {holder} {property} is {value}.").into_boxed_str(),
+    );
+    Stated {
+        text,
+        surface: "is",
+        holder,
+        value,
+        at: "2023-03-01T00:00:00Z",
+        property,
+    }
+}
+
+#[test]
+fn a_word_only_one_longer_name_holds_offers_that_holder_in_each_domain() {
+    for (label, holder, property, value, update) in [
+        (
+            "thing",
+            "Pump P-7",
+            "outlet pressure",
+            "7 kPa",
+            "P-7 is now pushing 9 kPa.",
+        ),
+        (
+            "organization",
+            "Hotel Miramar",
+            "nightly rate",
+            "180 EUR",
+            "Miramar now charges 210 EUR.",
+        ),
+        (
+            "person",
+            "Hannah Wu",
+            "salary",
+            "$92,000",
+            "Wu now earns $101,000.",
+        ),
+    ] {
+        let (_dir, db, first) = fixture();
+        let vocabulary = vocabulary(&db);
+        publish(
+            &db,
+            &vocabulary,
+            first,
+            10,
+            label,
+            &value_of(holder, property, value),
+            one(property),
+        );
+        let cells: Vec<_> = offered(&db, update)
+            .as_slice()
+            .iter()
+            .map(|cell| (cell.holder().to_owned(), cell.property().name().to_owned()))
+            .collect();
+        assert_eq!(
+            cells,
+            [(holder.to_owned(), property.to_owned())],
+            "{update}"
+        );
+    }
+}
+
+#[test]
+fn a_word_several_names_hold_offers_no_holder() {
+    let (_dir, db, first) = fixture();
+    let vocabulary = vocabulary(&db);
+    publish(
+        &db,
+        &vocabulary,
+        first,
+        10,
+        "person",
+        &value_of("Jordan Lee", "salary", "$92,000"),
+        one("salary"),
+    );
+    publish(
+        &db,
+        &vocabulary,
+        memory(2),
+        11,
+        "person",
+        &value_of("Kim Lee", "salary", "$70,000"),
+        one("salary"),
+    );
+    assert!(offered(&db, "Lee now earns $101,000.").is_empty());
+    assert_eq!(
+        offered(&db, "Kim Lee now earns $75,000.").as_slice().len(),
+        1
+    );
+}

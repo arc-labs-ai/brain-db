@@ -4,7 +4,7 @@ use brain_core::nodes::assertion_derivation::{
     CandidateAttributionAgent, CandidateCitation, CandidateEntity, CandidateRole, CandidateSlot,
     CitationRef, DetectionLabelId, NamedMention, RoleValueKind,
 };
-use brain_core::nodes::{AssertionEntityType, EntityTypeResolution, StructuralSlot};
+use brain_core::nodes::{AssertionEntityType, EntityTypeResolution, StateProperty, StructuralSlot};
 
 use super::*;
 
@@ -161,6 +161,7 @@ pub fn bind(
             }
             CandidateSlot::Entity(named)
         };
+        let mut property = parts.property.clone();
         let declared = parts.predicate.as_ref().and_then(|predicate| {
             input.declared_predicate(predicate.sense.base_form(), predicate.sense.definition())
         });
@@ -279,6 +280,18 @@ pub fn bind(
                     }
                 } else if let Some(reference) = source_referent(input, evidence.span(), spelling) {
                     *value = source_entity(reference);
+                } else if let Some((index, described)) = (slot == StructuralSlot::Subject)
+                    .then_some(property.as_ref())
+                    .flatten()
+                    .filter(|_| !named_in(names, text, spelling))
+                    .and_then(|stated| {
+                        let index = description_holder(&referents, text, quote, spelling)?;
+                        Some((index, described_property(spelling, stated)?))
+                    })
+                {
+                    used.insert(index);
+                    *value = entity(&referents[index], None);
+                    property = Some(described);
                 } else {
                     named.proposed_type =
                         role_type("named referent", "referent the composer named")
@@ -396,6 +409,7 @@ pub fn bind(
                     value,
                 }
             }));
+        parts.property = property;
         if candidate.replace_grounded_parts(parts).is_ok() {
             remaining -= added;
         }
@@ -415,6 +429,71 @@ fn heads(text: &str, quote: Span, span: Span) -> bool {
             .trim_end_matches(|ch: char| !ch.is_alphanumeric())
             .len();
     span.end() as usize == end && span.start() > quote.start()
+}
+
+/// Whether the memory gives `spelling` as a proper name: a listed name spells
+/// it, or [`super::identity::name_evidence`] marks it in the text.
+fn named_in(names: &[NamedMention], text: &str, spelling: &str) -> bool {
+    let wanted = sense(spelling);
+    names.iter().any(|name| {
+        name.span
+            .slice(text)
+            .is_ok_and(|listed| sense(listed) == wanted)
+    }) || super::identity::name_evidence(text, spelling, false, false, std::iter::empty())
+}
+
+/// The one named referent a description's own quote holds besides the
+/// description: the holder of a value the memory states of that description
+/// ("Unit 2" in "the tenant in Unit 2", "Dataloop" in "our contract with
+/// Dataloop"). The description's words occur in the quote outside that
+/// referent, and the quote holds no other referent; a quote holding none or
+/// several gives no holder.
+fn description_holder(
+    referents: &[Referent],
+    text: &str,
+    quote: Span,
+    description: &str,
+) -> Option<usize> {
+    let description = sense(description);
+    let mut outer = inside(referents, quote).filter(|&index| {
+        let span = referents[index].span;
+        span.slice(text)
+            .is_ok_and(|name| sense(name) != description)
+            && !inside(referents, quote).any(|other| {
+                let around = referents[other].span;
+                around != span && contains(around, span)
+            })
+    });
+    let index = outer.next()?;
+    if outer.any(|other| referents[other].span != referents[index].span) {
+        return None;
+    }
+    let held = referents[index].span;
+    let wanted: Vec<&str> = description.split(' ').collect();
+    let quoted: Vec<String> = words(text)
+        .filter(|word| contains(quote, word.span) && !overlaps(word.span, held))
+        .map(|word| sense(word.text))
+        .collect();
+    quoted
+        .windows(wanted.len())
+        .any(|run| run.iter().map(String::as_str).eq(wanted.iter().copied()))
+        .then_some(index)
+}
+
+fn overlaps(left: Span, right: Span) -> bool {
+    left.start() < right.end() && right.start() < left.end()
+}
+
+/// The property a description's value is filed under once its holder is the
+/// named referent the description belongs to: the description's words lead
+/// the property name ("tenant notice period"), unless the name already holds
+/// them. `None` when the longer name is not a property name.
+fn described_property(description: &str, property: &StateProperty) -> Option<StateProperty> {
+    let (description, name) = (sense(description), sense(property.name()));
+    if name == description || spells_inside(&name, &description) {
+        return Some(property.clone());
+    }
+    StateProperty::new(&format!("{description} {name}"), property.values()).ok()
 }
 
 /// The open entity type a referent label proposes.

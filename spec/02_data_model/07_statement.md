@@ -62,6 +62,21 @@ assertion that states the value its subject holds for a property carries a
 `property` (name and `one` / `many`) from the compose model's structured
 output, and its statement files under the space's predicate for that property
 ([system schema §4](../03_schema/06_system_schema.md#4-fallback-and-projections)).
+A value stated of a description the memory gives no name evidence for, whose
+own quote holds exactly one named referent besides it ("the tenant in Unit 2",
+"our contract with Dataloop"), is held by that referent: grounding makes it
+the subject and leads the property name with the description's words
+(`Unit 2 · tenant notice period`), so two instances of one description never
+share a cell. A quote holding no named referent, or several, keeps the
+description as the subject.
+
+Before compose, a memory is offered the current `one` cells of the entities
+it names: by an exact name or alias run of its words, or by a word that is a
+whole word of exactly one entity name of the space ("P-7" offers `Pump P-7`),
+found through the entity name trigram index and confirmed against that
+entity's name. The compose model cites an offered cell to restate a value in
+it; an offered cell it does not cite has no effect.
+
 A `one` property is stateful and volatile, so in its cell:
 
 - a value with a later `valid_from` supersedes the current value: the old row
