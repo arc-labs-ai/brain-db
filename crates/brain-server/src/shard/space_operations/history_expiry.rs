@@ -186,17 +186,24 @@ mod tests {
                     let error = expire().await.unwrap_err();
                     assert!(matches!(error, OpError::NamespaceStorageUnavailable { .. }));
                     let published = owner.registry.resident(key).unwrap();
+                    // Inspect the records under the generation's single write
+                    // permit; a lane job still finishing holds it briefly.
                     let with_records = |inspect: &mut dyn FnMut(&MetadataDb)| {
-                        published
-                            .records()
-                            .try_write(identity)
-                            .unwrap()
+                        let write = match published.records().try_write(identity) {
+                            Ok(write) => write,
+                            Err(brain_planner::executor::ResidentSpaceRecordsError::Access(
+                                brain_planner::executor::SpaceAccessError::WriterHeld,
+                            )) => return false,
+                            Err(error) => panic!("write permit: {error:?}"),
+                        };
+                        write
                             .resident()
                             .commit_with_records(published.placement(), unavailable, |db, _| {
                                 inspect(db);
                                 Ok(())
                             })
                             .unwrap();
+                        true
                     };
 
                     // Verify and repair the fixture under the same generation permit.
@@ -223,7 +230,7 @@ mod tests {
                         .unwrap();
 
                     assert_eq!(expire().await.unwrap(), 2);
-                    with_records(&mut |db| {
+                    let mut expired = |db: &MetadataDb| {
                         let read = db.read_txn().unwrap();
                         assert_eq!(read.open_table(ENTRIES).unwrap().len().unwrap(), 10);
                         assert_eq!(read.open_table(AGE).unwrap().len().unwrap(), 10);
@@ -234,7 +241,16 @@ mod tests {
                         let recent = snapshot.page(memory(12), None, budget).unwrap();
                         assert_eq!(recent.items.len(), 1);
                         assert_eq!(recent.items[0].position, HistoryPosition::new(20, 12, 0));
-                    });
+                    };
+                    let mut admitted = false;
+                    for _ in 0..2_000 {
+                        if with_records(&mut expired) {
+                            admitted = true;
+                            break;
+                        }
+                        glommio::timer::sleep(Duration::from_millis(1)).await;
+                    }
+                    assert!(admitted, "the expiry job released its write permit");
                     assert_eq!(
                         owner
                             .expire_history(namespace, SpaceId::from([99; 16]), 20, budget)
@@ -286,10 +302,21 @@ mod tests {
                         0
                     );
                     assert!(owner.registry.abort_retire(&slot));
-                    published
-                        .records()
-                        .try_write(identity)
-                        .unwrap()
+                    let mut write = None;
+                    for _ in 0..2_000 {
+                        match published.records().try_write(identity) {
+                            Ok(permit) => {
+                                write = Some(permit);
+                                break;
+                            }
+                            Err(brain_planner::executor::ResidentSpaceRecordsError::Access(
+                                brain_planner::executor::SpaceAccessError::WriterHeld,
+                            )) => glommio::timer::sleep(Duration::from_millis(1)).await,
+                            Err(error) => panic!("write permit: {error:?}"),
+                        }
+                    }
+                    write
+                        .expect("the expiry job released its write permit")
                         .resident()
                         .commit_with_records(published.placement(), unavailable, |db, _| {
                             let read = db.read_txn().unwrap();

@@ -2441,11 +2441,15 @@ impl SpaceStageFailure {
         }
     }
 
-    /// A failure that another attempt would repeat spends the retry budget at once.
+    /// A failure that another attempt would repeat spends the retry budget at
+    /// once: a limit the input exceeds, or a provider refusing the request.
     fn is_terminal(&self) -> bool {
         match self {
             Self::Detect(reason) => *reason == DetectFailure::LimitExceeded,
-            Self::Compose(_, error) => error.reason() == ComposeFailure::LimitExceeded,
+            Self::Compose(_, error) => matches!(
+                error.reason(),
+                ComposeFailure::LimitExceeded | ComposeFailure::Provider
+            ),
         }
     }
 }
@@ -14635,15 +14639,20 @@ define kind audit_entry {
             ],
         );
         let has = |ns: &str, l: &str| vocab[ns].labels.iter().any(|x| x == l);
-        for ns in ["mirror", "globex", "brain"] {
-            assert!(
-                vocab[ns]
-                    .labels
-                    .iter()
-                    .all(|label| !label.ends_with(":Person")),
-                "{ns}"
-            );
-        }
+        // Types registered outside any namespace schema (the fixture's own
+        // vocabulary) reach every namespace alike; only a schema declaration
+        // scopes a type to its namespace.
+        let shared = |ns: &str| {
+            let mut labels: Vec<&String> = vocab[ns]
+                .labels
+                .iter()
+                .filter(|label| label.as_str() != "brain:CloneEnv")
+                .collect();
+            labels.sort_unstable();
+            labels
+        };
+        assert_eq!(shared("mirror"), shared("globex"));
+        assert_eq!(shared("globex"), shared("brain"));
         assert!(
             has("mirror", "brain:CloneEnv"),
             "mirror sees its own CloneEnv"
@@ -16364,7 +16373,9 @@ define kind audit_entry {
             let failing = input(2).memory_id();
             glommio::LocalExecutor::default().run(async {
                 release[&1].try_send(Ok(())).unwrap();
-                release[&2].try_send(Err(ComposeFailure::Provider)).unwrap();
+                release[&2]
+                    .try_send(Err(ComposeFailure::Unavailable))
+                    .unwrap();
                 release[&3].try_send(Ok(())).unwrap();
                 let report = run_phase(&env, &port, 8, || 0).await;
                 assert_eq!(
@@ -16390,7 +16401,9 @@ define kind audit_entry {
                     assert_eq!((early.backing_off, early.settled), (1, 0));
                     assert!(port.batches().is_empty());
 
-                    release[&2].try_send(Err(ComposeFailure::Provider)).unwrap();
+                    release[&2]
+                        .try_send(Err(ComposeFailure::Unavailable))
+                        .unwrap();
                     let report = run_phase(&env, &port, 8, || due).await;
                     if attempt < budget {
                         assert_eq!((report.backing_off, report.abandoned), (1, 0));
@@ -16415,7 +16428,7 @@ define kind audit_entry {
                 assert_eq!(failed.len(), 1);
                 assert!(matches!(
                     failed[0].1.compose(),
-                    StageState::Failed(ComposeFailure::Provider)
+                    StageState::Failed(ComposeFailure::Unavailable)
                 ));
             });
             let attempts = composer

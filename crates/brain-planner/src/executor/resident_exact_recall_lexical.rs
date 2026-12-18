@@ -26,6 +26,25 @@ use super::{
 };
 
 const MAX_CONTENT_TERMS: usize = 16;
+
+/// The committed memories a pending encode of `overlay` rewrites: their
+/// committed text no longer counts in the transaction's view.
+pub fn pending_replacements(
+    resident: &ResidentSpaceUse,
+    read: &RecallRead<'_>,
+    overlay: Option<&RecallTxnOverlay>,
+) -> RecallResult<HashSet<MemoryId>> {
+    let mut replacements = HashSet::new();
+    if let Some(overlay) = overlay {
+        for &id in overlay.encodes.keys() {
+            read.context.check()?;
+            if resident.read_memory_from(read.table, id)?.is_some() {
+                replacements.insert(id);
+            }
+        }
+    }
+    Ok(replacements)
+}
 const MAX_CONTENT_TERM_BYTES: usize = 256;
 
 pub fn selects_assertion_posting(item: &FusedItem, slots: &RecallSlots) -> bool {
@@ -222,15 +241,7 @@ where
                 .is_none_or(|at| row.ingested_at <= at)
             && accepts_source(row)
     };
-    let mut replacements = HashSet::new();
-    if let Some(overlay) = overlay {
-        for &id in overlay.encodes.keys() {
-            read.context.check()?;
-            if resident.read_memory_from(read.table, id)?.is_some() {
-                replacements.insert(id);
-            }
-        }
-    }
+    let replacements = pending_replacements(resident, &read, overlay)?;
     let overlay = overlay.map(|pending| LexicalOverlay::new(pending, &replacements));
     let mut trace_counters = LexicalCounters::default();
     let mut counters = match counters {

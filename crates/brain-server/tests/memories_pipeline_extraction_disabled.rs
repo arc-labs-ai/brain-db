@@ -31,6 +31,9 @@ const ENABLED_TEXTS: [&str; 2] = [
 ];
 
 async fn start_engine(data: &Path, base_url: &str) -> Server {
+    // The fixture provider listens on plain HTTP at the loopback, which only
+    // the development egress policy reaches.
+    brain_llm::egress::configure(brain_llm::EgressPolicy::Development);
     let dispatcher = support_harness::stub_dispatcher();
     support_harness::start_with_configured_provider(
         data,

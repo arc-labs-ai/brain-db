@@ -227,21 +227,20 @@ fn emit_derivation_timing(out: &mut String) {
         let _ = writeln!(out, "{IN_FLIGHT}{{kind=\"{label}\"}} {}", value.count());
     }
     let (safety_net, throttles) = derivation_timing::counters();
-    for (name, help, count) in [
-        (
-            "brain_derivation_safety_net_runs_total",
-            "Targeted follow-up compose calls.",
-            safety_net,
-        ),
-        (
-            "brain_llm_provider_throttles_total",
-            "Rate-limit responses from completion providers.",
-            throttles,
-        ),
-    ] {
-        emit_header(out, name, help, "counter");
-        emit_scalar(out, name, count);
-    }
+    emit_header(
+        out,
+        "brain_derivation_safety_net_runs_total",
+        "Targeted follow-up compose calls.",
+        "counter",
+    );
+    emit_scalar(out, "brain_derivation_safety_net_runs_total", safety_net);
+    emit_header(
+        out,
+        "brain_llm_provider_throttles_total",
+        "Rate-limit responses from completion providers.",
+        "counter",
+    );
+    emit_scalar(out, "brain_llm_provider_throttles_total", throttles);
 }
 
 /// What provider calls are holding right now, and the most they ever held.

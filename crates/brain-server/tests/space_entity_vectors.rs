@@ -50,11 +50,13 @@ const KEYWORDS: &[(&str, usize)] = &[("acme", 1), ("globex", 2), ("johnson", 3)]
 
 /// Each variant shares the keyword of its name and a part of its spelling,
 /// too little for the lexical tiers and enough to corroborate a vector hit.
+/// No variant is a short form (a strict subset of its name's words), which
+/// resolves at tier 2.
 const ACME: &str = "Acme Corporation";
 const ACME_VARIANT: &str = "Acme Corp Inc";
 const GLOBEX: &str = "Globex Industries";
 const GLOBEX_VARIANT: &str = "Globex Ind";
-const JOHNSON_VARIANT: &str = "Johnson";
+const JOHNSON_VARIANT: &str = "Ann Johnson";
 
 fn keyword_dispatcher() -> Arc<KeywordDispatcher> {
     KeywordDispatcher::new(KEYWORDS, MODEL)

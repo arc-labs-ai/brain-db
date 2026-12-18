@@ -457,6 +457,27 @@ pub async fn start_with_real_keystore_and_classifier(
     start_configured_shard(data_dir, dispatcher, configure, classifier, None).await
 }
 
+/// [`start_with_real_keystore_and_classifier`] with `key` registered for its
+/// namespace. Detection runs inside composition, so a space's classifier is
+/// consulted only when its namespace holds a chat provider.
+pub async fn start_with_real_keystore_classifier_and_provider(
+    data_dir: &Path,
+    dispatcher: Arc<dyn Dispatcher>,
+    key: ProviderKey<'_>,
+    configure: impl Fn(&mut config::Config),
+    classifier: brain_server::shard::ShardClassifier,
+) -> Server {
+    let credentials = fixture_credentials(data_dir, key);
+    start_configured_shard(
+        data_dir,
+        dispatcher,
+        configure,
+        classifier,
+        Some(credentials),
+    )
+    .await
+}
+
 /// Boot a configured shard with a registered chat provider for native derivation.
 pub async fn start_with_provider_from_config(
     data_dir: &Path,

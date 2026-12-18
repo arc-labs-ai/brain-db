@@ -590,7 +590,12 @@ pub enum DetectFailure {
 pub enum ComposeFailure {
     Deferred,
     Deadline,
+    /// The provider refused the request in a way no retry can change: a
+    /// rejected or absent key, no balance, or a request it will not serve.
     Provider,
+    /// The provider failed transiently: a server error, a transport fault or
+    /// an interrupted stream. Another attempt may succeed.
+    Unavailable,
     InvalidOutput,
     LimitExceeded,
 }

@@ -68,8 +68,8 @@ use crate::retrieval::fusion::{
 use crate::retrieval::router::Retriever;
 
 use super::postings::{
-    Bm25Scorer, LexicalCounters, LexicalCoverageRefusal, LexicalTraversal, PredicateWork,
-    LOOKUP_STEPS,
+    Bm25Scorer, LexicalCounters, LexicalCoverageRefusal, LexicalOverlay, LexicalTraversal,
+    PredicateWork, LOOKUP_STEPS,
 };
 use super::*;
 use crate::executor::{ResidentStatementVectors, StatementVectorWidth};
@@ -103,8 +103,8 @@ use coverage::{CoveragePool, CoverageRead, CoverageSelection};
 use cue_terms::{weigh_cue, WeightedCue};
 use diversity::Diversity;
 use lexical::{
-    merge_memory_lexical, MemoryLexicalFallback, MemoryLexicalProvenance, MemoryLexicalSearch,
-    MemoryLexicalWork,
+    merge_memory_lexical, pending_replacements, MemoryLexicalFallback, MemoryLexicalProvenance,
+    MemoryLexicalSearch, MemoryLexicalWork,
 };
 use occurrences::OccurrenceRead;
 use reverse::{reverse_candidates, ReverseSource};
@@ -2543,12 +2543,20 @@ impl ResidentSpaceUse {
                         Ok(generation)
                             if pipeline.lexical.is_some() || !pipeline.statements.is_empty() =>
                         {
+                            let pending = inputs.overlay.as_ref();
+                            let replacements = pending_replacements(self, &read, pending)?;
                             weigh_cue(
                                 txn,
                                 inputs.cue,
                                 &mut keys,
                                 (self.records.namespace, owner.space(), generation),
-                                inputs.memory_retriever,
+                                (
+                                    inputs.memory_retriever,
+                                    pending.map(|overlay| {
+                                        LexicalOverlay::new(overlay, &replacements)
+                                    }),
+                                ),
+                                || Ok(context.check()?),
                             )?
                         }
                         _ => WeightedCue::unweighed(inputs.cue),

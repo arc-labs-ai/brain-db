@@ -845,16 +845,27 @@ fn restart_policy_model_unavailable_has_separate_bounded_backoff() {
 async fn model_unavailable_counts_failures_and_settles_queue() {
     use crate::classifier_native_fixture::{
         generation_records, queued,
-        support_harness::{start_with_real_keystore_and_classifier, stub_dispatcher},
-        wal_extractions, Client, TARGET,
+        support_harness::{
+            start_with_real_keystore_classifier_and_provider, stub_dispatcher, ProviderKey,
+        },
+        wal_extractions, Client, NAMESPACE, TARGET,
     };
 
     let (_socket_dir, listener, client) = fixture(NonZeroUsize::MIN);
     let worker = Arc::new(client);
     let dir = tempfile::tempdir().unwrap();
-    let server = start_with_real_keystore_and_classifier(
+    // Detection runs inside composition, so the namespace holds a chat
+    // provider; a failed detection settles before any provider call.
+    let server = start_with_real_keystore_classifier_and_provider(
         dir.path(),
         stub_dispatcher(),
+        ProviderKey {
+            namespace: NAMESPACE,
+            provider: "openai",
+            base_url: "https://provider.invalid/v1",
+            model: "fixture-chat",
+            api_key: "sk-fixture-model-unavailable",
+        },
         |config| {
             config.workers.extractor.interval_ms = 20;
             config.workers.extractor.batch_size = Some(1);

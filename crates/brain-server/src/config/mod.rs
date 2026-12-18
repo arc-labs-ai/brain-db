@@ -3029,7 +3029,7 @@ mod tests {
         {
             let events = crate::logging::capture_json(|| config.log_provider_summary());
             assert_eq!(events.len(), 3);
-            assert_eq!(events[0]["fields"]["max_tokens"], 32_000);
+            assert_eq!(events[0]["fields"]["declared_max_tokens"], 32_000);
             assert_eq!(events[1]["fields"]["effort"], "medium");
             assert_eq!(events[2]["fields"]["reasoning_effort"], "none");
         }
@@ -4008,8 +4008,8 @@ key_env = "BRAIN_TEST_EMBEDDER_KEY"
         assert!(cfg.validate_post().is_ok());
     }
 
-    /// A key sent over plain http is readable by everything on the path, and
-    /// a private address is still a network. The refusal happens at load.
+    /// A key sent over plain http is readable by everything on the path. The
+    /// hosted egress policy admits only https, and the refusal happens at load.
     #[test]
     fn http_to_a_host_that_is_not_the_loopback_is_refused_at_load() {
         for base in [
@@ -4019,11 +4019,12 @@ key_env = "BRAIN_TEST_EMBEDDER_KEY"
         ] {
             let cfg = hosted(entry(base));
             let err = cfg.validate_post().unwrap_err().to_string();
-            assert!(err.contains("cleartext"), "{base}: {err}");
+            assert!(err.contains("allowed scheme"), "{base}: {err}");
         }
     }
 
-    /// Local vLLM and Ollama development is why the exception exists.
+    /// Local vLLM and Ollama development is why the development egress
+    /// policy exists: under it a loopback engine may be reached over http.
     #[test]
     fn a_loopback_engine_may_be_reached_over_http() {
         for base in [
@@ -4031,10 +4032,9 @@ key_env = "BRAIN_TEST_EMBEDDER_KEY"
             "http://127.0.0.1:11434/v1",
             "http://[::1]:8000/v1",
         ] {
-            assert!(
-                hosted(entry(base)).validate_post().is_ok(),
-                "{base} is a local engine",
-            );
+            let mut cfg = hosted(entry(base));
+            cfg.egress.allow_local_base_url = true;
+            assert!(cfg.validate_post().is_ok(), "{base} is a local engine");
         }
     }
 
@@ -4232,7 +4232,7 @@ key_env = "BRAIN_TEST_EMBEDDER_KEY"
         let err = cfg
             .validate_post()
             .expect_err("a cleartext host is refused at load");
-        assert!(err.to_string().contains("cleartext"), "{err}");
+        assert!(err.to_string().contains("allowed scheme"), "{err}");
     }
 
     /// `dimensions` defaults to the stored width, so an entry that omits it

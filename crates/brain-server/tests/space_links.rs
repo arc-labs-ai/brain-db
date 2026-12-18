@@ -258,10 +258,10 @@ async fn a_disabled_link_stage_settles_empty() {
 
     let seen = events.link_events(&[a, b]).await;
     for memory in [a, b] {
-        assert_eq!(
-            only_event(&seen, memory, LifecycleStage::AutoEdges).count,
-            0,
-            "a disabled stage completes without writing edges"
+        let auto = only_event(&seen, memory, LifecycleStage::AutoEdges);
+        assert!(
+            auto.skipped && auto.count == 0,
+            "a disabled stage is skipped without writing edges: {auto:?}"
         );
     }
     assert_eq!(

@@ -51,9 +51,9 @@ use brain_metadata::RelationAttribution;
 use std::collections::BTreeSet;
 
 use brain_core::{
-    Cardinality, Entity, EntityId, EntityType, EvidenceRef, ExtractorId, NamespaceId, PredicateId,
-    Relation, RelationId, SessionId, Statement, StatementId, StatementKind, StatementObject,
-    StatementValue, SubjectRef, TombstoneReason,
+    Cardinality, Entity, EntityId, EntityType, EvidenceEntry, EvidenceRef, ExtractorId, MemoryId,
+    NamespaceId, PredicateId, Relation, RelationId, SessionId, SourceGroup, Statement, StatementId,
+    StatementKind, StatementObject, StatementValue, SubjectRef, TombstoneReason,
 };
 use brain_metadata::{
     entity_put_named, normalize_name, predicate_intern, relation_create, relation_list_from_page,
@@ -139,7 +139,24 @@ fn intern_fact_pred(db: &MetadataDb, name: &str) -> PredicateId {
 
 /// Build a cumulative `Fact` statement over a distinct `Value(Text)`
 /// object so no two collide (no content dedup, no supersession).
-fn fact(subject: EntityId, pred: PredicateId, object: &str, confidence: f32) -> Statement {
+/// The resident memory every claim in `scope` cites, with source text the
+/// citation lies within. A claim is listed only while it cites a live source.
+fn seed_source(db: &MetadataDb, scope: RowScope) -> MemoryId {
+    let source = MemoryId::pack(scope.namespace_id, u64::from(scope.space_id_bytes[0]), 1);
+    let wtxn = db.write_txn().unwrap();
+    brain_metadata::test_support::write_memory(&wtxn, scope, source).unwrap();
+    brain_metadata::test_support::write_memory_text(&wtxn, source, "evidence");
+    wtxn.commit().unwrap();
+    source
+}
+
+fn fact(
+    source: MemoryId,
+    subject: EntityId,
+    pred: PredicateId,
+    object: &str,
+    confidence: f32,
+) -> Statement {
     Statement::new_root(
         StatementId::new(),
         StatementKind::Fact,
@@ -150,11 +167,33 @@ fn fact(subject: EntityId, pred: PredicateId, object: &str, confidence: f32) -> 
         brain_core::TrustTier::Observed,
         brain_core::WriterChannel::first_party(1),
         confidence,
-        EvidenceRef::default(),
+        EvidenceRef::inline_from_slice(&[EvidenceEntry::from_parts(
+            source,
+            SourceGroup::from_group_id(1),
+            confidence,
+            T0,
+            ExtractorId::from(0),
+        )]),
         ExtractorId::from(0),
         T0,
         1,
     )
+}
+
+/// Create `statement` with the citations its source text supports, as the
+/// write path does.
+fn create(
+    wtxn: &brain_metadata::StatementWriteTransaction,
+    scope: RowScope,
+    statement: &Statement,
+) -> StatementId {
+    let keys = brain_metadata::tables::entity_mention::fixture_entity_keys();
+    let spans = wtxn
+        .authored_citations(scope, statement, Some(&keys))
+        .unwrap();
+    let id = statement_create(wtxn, scope, SessionId::DEFAULT, statement, T0).unwrap();
+    wtxn.attach_authored_citations(scope, id, &spans).unwrap();
+    id
 }
 
 // ---------------------------------------------------------------------------
@@ -335,6 +374,7 @@ proptest! {
     ) {
         let (_dir, db) = open_db();
         let scope = scope_a();
+        let source = seed_source(&db, scope);
         let subject = put_entity(&db, scope, "subject");
         let preds: Vec<PredicateId> =
             (0..3).map(|i| intern_fact_pred(&db, &format!("p{i}"))).collect();
@@ -345,8 +385,8 @@ proptest! {
         {
             let wtxn = db.statement_write_txn().unwrap();
             for (i, (pi, conf)) in rows.iter().enumerate() {
-                let s = fact(subject, preds[*pi], &format!("o{i}"), *conf);
-                let id = statement_create(&wtxn, scope, SessionId::DEFAULT, &s, T0).unwrap();
+                let s = fact(source, subject, preds[*pi], &format!("o{i}"), *conf);
+                let id = create(&wtxn, scope, &s);
                 let matches_pred = match pred_choice {
                     Some(c) => c == *pi,
                     None => true,
@@ -391,6 +431,7 @@ proptest! {
     ) {
         let (_dir, db) = open_db();
         let scope = scope_a();
+        let source = seed_source(&db, scope);
         let target = intern_fact_pred(&db, "target");
         // A second predicate whose rows must never surface under the filter.
         let noise = intern_fact_pred(&db, "noise");
@@ -421,14 +462,14 @@ proptest! {
                     .unwrap();
                     id
                 };
-                let s = fact(subj, target, &format!("o{i}"), *conf);
-                let id = statement_create(&wtxn, scope, SessionId::DEFAULT, &s, T0).unwrap();
+                let s = fact(source, subj, target, &format!("o{i}"), *conf);
+                let id = create(&wtxn, scope, &s);
                 if *conf >= min_choice {
                     expected.insert(id.to_bytes());
                 }
                 // Noise row under the other predicate + same subject.
-                let n = fact(subj, noise, &format!("n{i}"), *conf);
-                statement_create(&wtxn, scope, SessionId::DEFAULT, &n, T0).unwrap();
+                let n = fact(source, subj, noise, &format!("n{i}"), *conf);
+                create(&wtxn, scope, &n);
             }
             wtxn.commit().unwrap();
         }
@@ -480,6 +521,7 @@ proptest! {
     ) {
         let (_dir, db) = open_db();
         let scope = scope_a();
+        let source = seed_source(&db, scope);
         let subject = put_entity(&db, scope, "subject");
         let pred = intern_fact_pred(&db, "knows");
 
@@ -488,8 +530,8 @@ proptest! {
         {
             let wtxn = db.statement_write_txn().unwrap();
             for i in 0..n {
-                let s = fact(subject, pred, &format!("o{i}"), 0.9);
-                created.push(statement_create(&wtxn, scope, SessionId::DEFAULT, &s, T0).unwrap());
+                let s = fact(source, subject, pred, &format!("o{i}"), 0.9);
+                created.push(create(&wtxn, scope, &s));
             }
             wtxn.commit().unwrap();
         }
@@ -524,8 +566,12 @@ proptest! {
             created.iter().map(|id| id.to_bytes()).collect();
         match mutation {
             MidMutation::Supersede => {
-                let replacement = fact(subject, pred, "REPLACEMENT", 0.9);
+                let replacement = fact(source, subject, pred, "REPLACEMENT", 0.9);
                 let wtxn = db.statement_write_txn().unwrap();
+                let keys = brain_metadata::tables::entity_mention::fixture_entity_keys();
+                let spans = wtxn
+                    .authored_citations(scope, &replacement, Some(&keys))
+                    .unwrap();
                 let rid = statement_supersede(
                     &wtxn,
                     scope,
@@ -535,6 +581,7 @@ proptest! {
                     T0,
                 )
                 .unwrap();
+                wtxn.attach_authored_citations(scope, rid, &spans).unwrap();
                 wtxn.commit().unwrap();
                 // Victim stays as history (current_only=false); replacement joins.
                 expected.insert(rid.to_bytes());
@@ -807,6 +854,7 @@ proptest! {
     ) {
         let (_dir, db) = open_db();
         let (sa, sb) = (scope_a(), scope_b());
+        let (source_a, source_b) = (seed_source(&db, sa), seed_source(&db, sb));
         let subj_a = put_entity(&db, sa, "subject_a");
         let subj_b = put_entity(&db, sb, "subject_b");
         let pred = intern_fact_pred(&db, "knows");
@@ -816,14 +864,13 @@ proptest! {
         {
             let wtxn = db.statement_write_txn().unwrap();
             for i in 0..na {
-                let s = fact(subj_a, pred, &format!("a{i}"), 0.9);
-                a_ids.push(statement_create(&wtxn, sa, SessionId::DEFAULT, &s, T0).unwrap());
+                let s = fact(source_a, subj_a, pred, &format!("a{i}"), 0.9);
+                a_ids.push(create(&wtxn, sa, &s));
             }
             for i in 0..nb {
-                let s = fact(subj_b, pred, &format!("b{i}"), 0.9);
+                let s = fact(source_b, subj_b, pred, &format!("b{i}"), 0.9);
                 b_ids.insert(
-                    statement_create(&wtxn, sb, SessionId::DEFAULT, &s, T0)
-                        .unwrap()
+                    create(&wtxn, sb, &s)
                         .to_bytes(),
                 );
             }
@@ -888,6 +935,7 @@ proptest! {
 fn deterministic_walk_reaches_past_the_old_1000_ceiling() {
     let (_dir, db) = open_db();
     let scope = scope_a();
+    let source = seed_source(&db, scope);
     let subject = put_entity(&db, scope, "subject");
     let pred = intern_fact_pred(&db, "knows");
 
@@ -896,8 +944,8 @@ fn deterministic_walk_reaches_past_the_old_1000_ceiling() {
     {
         let wtxn = db.statement_write_txn().unwrap();
         for i in 0..total {
-            let s = fact(subject, pred, &format!("o{i}"), 0.9);
-            let id = statement_create(&wtxn, scope, SessionId::DEFAULT, &s, T0).unwrap();
+            let s = fact(source, subject, pred, &format!("o{i}"), 0.9);
+            let id = create(&wtxn, scope, &s);
             expected.insert(id.to_bytes());
         }
         wtxn.commit().unwrap();

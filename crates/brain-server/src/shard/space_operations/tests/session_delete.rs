@@ -63,8 +63,42 @@ struct Seeder<'f> {
 }
 
 impl Seeder<'_> {
-    /// ENCODE memory `slot` into `identity` under `session` and commit it.
+    /// ENCODE memory `slot` into `identity` under `session` and commit it. A
+    /// write the space's lane refuses with backpressure (the lane still
+    /// applying earlier work past the wait limit) leaves the space unchanged
+    /// and is sent again after its retry estimate, as a client does.
     async fn encode(&mut self, identity: SpaceIdentity, slot: u64, session: SessionId) {
+        loop {
+            let mut write = glommio::spawn_local(self.owner.clone().persist_encode(
+                full_caller(identity),
+                self.encode_intent(identity, slot, session),
+            ));
+            let logged = futures_lite::future::or(
+                async { Ok(self.drain.recv_async().await.unwrap()) },
+                async { Err((&mut write).await) },
+            )
+            .await;
+            match logged {
+                Ok(message) => {
+                    self.deliver(message);
+                    write.await.unwrap();
+                    return;
+                }
+                Err(Err(OpError::SpaceWriteBackpressure { retry_after_ms, .. })) => {
+                    glommio::timer::sleep(Duration::from_millis(u64::from(retry_after_ms.get())))
+                        .await;
+                }
+                Err(answer) => panic!("ENCODE {slot} answered without logging: {answer:?}"),
+            }
+        }
+    }
+
+    fn encode_intent(
+        &self,
+        identity: SpaceIdentity,
+        slot: u64,
+        session: SessionId,
+    ) -> SpaceEncodeIntent {
         let caller = full_caller(identity);
         let request = RequestId::from((u128::from(slot) | (1 << 100)).to_be_bytes());
         let write = Write::single(
@@ -94,13 +128,7 @@ impl Seeder<'_> {
         )
         .with_namespace(self.fixture.namespace)
         .with_request_hash([11; 32]);
-        let intent =
-            SpaceEncodeIntent::new(identity, self.fixture.stores.catalog(), request, write)
-                .unwrap();
-        let write = glommio::spawn_local(self.owner.clone().persist_encode(caller, intent));
-        let message = self.drain.recv_async().await.unwrap();
-        self.deliver(message);
-        write.await.unwrap();
+        SpaceEncodeIntent::new(identity, self.fixture.stores.catalog(), request, write).unwrap()
     }
 
     /// ENCODE memories `slots` into `identity` under `session`, committing

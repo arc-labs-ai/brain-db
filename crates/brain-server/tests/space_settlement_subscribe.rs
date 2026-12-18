@@ -187,9 +187,9 @@ impl Peer {
     }
 
     async fn quiet(&mut self) {
-        assert!(timeout(QUIET, read_one_frame(&mut self.socket))
-            .await
-            .is_err());
+        if let Ok(frame) = timeout(QUIET, read_one_frame(&mut self.socket)).await {
+            panic!("expected a quiet stream, got {:?}", decode(&frame));
+        }
     }
 
     async fn unsubscribe(&mut self, stream: u32, cursor: Option<SubscriptionCursor>) {
@@ -252,12 +252,15 @@ fn subscription(
     from_cursor: Option<SubscriptionCursor>,
 ) -> RequestBody {
     RequestBody::Subscribe(SubscribeRequest {
+        // No memory kind matches an empty kind list, so the stream carries
+        // only the space's journal: lifecycle and lag events. A memory-id
+        // filter would narrow the journal too, to those memories' writes.
         filter: SubscriptionFilter {
             session_filter: None,
-            kinds: None,
+            kinds: Some(Vec::new()),
             similar_to: None,
             spaces: Some(vec![space.id()]),
-            memory_ids: Some(vec![u128::from(u64::MAX)]),
+            memory_ids: None,
         },
         include_history: false,
         from_cursor,
@@ -385,6 +388,11 @@ async fn subscribe_delivers_every_stage_for_other_principals_writes() {
         let event = reader.lifecycle(stream).await;
         assert_eq!(event.cursor.position, position);
         assert_eq!(event.cursor.generation, accepted.cursor.generation);
+        // A memory's history change is journaled under the write that made
+        // it, not under the write whose stages this loop follows.
+        if matches!(event.state, LifecycleState::HistoryChanged { .. }) {
+            continue;
+        }
         assert_eq!((event.write_lsn, event.member, event.attempt), (lsn, 0, 0));
         match event.state {
             LifecycleState::Queued { obligation } => {
@@ -746,8 +754,26 @@ async fn subscribe_settled_matches_space_status() {
         memory_id: None,
     };
     assert_failure_details(&status, &detail);
+    // A failed extraction records each stage that depends on it queued and
+    // skipped, after the failure itself.
+    let mut failed_through = failure.cursor;
+    for stage in [
+        LifecycleStage::EntityResolution,
+        LifecycleStage::StatementIndexing,
+        LifecycleStage::LexicalPublication,
+        LifecycleStage::StatementVectors,
+    ] {
+        let queued = events.lifecycle(stream).await;
+        let LifecycleState::Queued { obligation } = queued.state else {
+            panic!("expected queued {stage:?}, got {queued:?}");
+        };
+        assert_eq!(obligation.stage, stage);
+        let skipped = events.lifecycle(stream).await;
+        assert_eq!(skipped.state, LifecycleState::Skipped { obligation });
+        failed_through = skipped.cursor;
+    }
     events.quiet().await;
-    events.unsubscribe(stream, Some(failure.cursor)).await;
+    events.unsubscribe(stream, Some(failed_through)).await;
     drop((reader, events));
     server.stop().await;
 
@@ -794,12 +820,12 @@ async fn subscribe_settled_matches_space_status() {
     let mut reader = Peer::direct(&server, TARGET, bits::RECALL).await;
     let mut events = Peer::direct(&server, TARGET, bits::RECALL).await;
     let stream = events
-        .open(subscription(TARGET, None, Some(failure.cursor)))
+        .open(subscription(TARGET, None, Some(failed_through)))
         .await;
     let settled = read_attempt(
         &mut events,
         stream,
-        failure.cursor,
+        failed_through,
         1,
         LifecycleState::RepairStarted,
     )

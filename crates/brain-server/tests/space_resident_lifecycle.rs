@@ -4095,7 +4095,11 @@ fn exact_recall_refuses_budget_overflows() {
         },
         |error| assert_recall_budget(error, "lexical candidate", 65_536),
     );
-    assert_eq!(calls.get(), 1, "only the cold rebuild acquires a key");
+    assert_eq!(
+        calls.get(),
+        2,
+        "only the cue weighing and the cold rebuild acquire a key"
+    );
 }
 
 #[test]
@@ -4487,14 +4491,15 @@ fn exact_recall_postings_lookup_is_bounded() {
             Err(error) => panic!("expected lookup work refusal, got {error:?}"),
             Ok(_) => panic!("over-budget lookup returned results"),
         }
-        let complete_terms = STEPS / (size + 1);
-        let partial_term_entries = STEPS % (size + 1) - 1;
-        let admitted_probes = complete_terms + 1;
-        assert_eq!(
-            predicates.get(),
-            complete_terms * size + partial_term_entries
-        );
-        assert_eq!(predicates.get() + admitted_probes, STEPS);
+        // The lane probes every cue term and every speaker alias of the cue,
+        // one lookup step each, before it reads a posting; each posting read
+        // is one more step, and the step that exceeds the budget refuses.
+        let terms = brain_index::tantivy_shard::tokenizer::lexical_terms(&text).len();
+        let aliases = brain_index::tantivy_shard::SpeakerCue::new(&text)
+            .aliases()
+            .count();
+        assert!(terms * size > STEPS);
+        assert_eq!(predicates.get() + terms + aliases, STEPS);
         assert_postings_read(operation, warm, 0, 4, postings_work_deadline());
     }
 }
@@ -5006,7 +5011,9 @@ fn exact_recall_postings_work_is_independent_of_unrelated_rows() {
         let lane = metrics.lexical().unwrap();
         counts.push((lane.posting_entries(), lane.rows_visited(), calls.get()));
     }
-    assert_eq!(counts, vec![(2, 0, 2), (2, 0, 2)]);
+    // Weighing the cue opens the space's term key once, and the lexical lane
+    // opens it again for its postings.
+    assert_eq!(counts, vec![(2, 0, 3), (2, 0, 3)]);
 }
 
 /// The semantic row cap and the anchor text allowance precede payload access.
@@ -5082,7 +5089,10 @@ fn generation_search_checks_row_and_text_budgets_before_payload_keys() {
                 .unwrap()
                 .into_parts();
             assert!(hits.is_empty());
-            assert_eq!(calls.get(), 1);
+            // A lexical cue is weighed under the space's term key before the
+            // lane opens it.
+            let opened = if key_owner.is_none() { 2 } else { 1 };
+            assert_eq!(calls.get(), opened);
             assert_eq!(metrics.is_some(), capture_trace);
             if let Some(metrics) = metrics {
                 let lane = metrics.lexical().or_else(|| metrics.semantic()).unwrap();
@@ -5657,11 +5667,16 @@ async fn check_scoped_forget_scan_expiry(incoming: bool, degree: u64) {
 
     // A scan with time remaining reaches candidate 66, whose missing peer
     // makes any traversal past the expiry checkpoint observable.
-    assert!(matches!(
-        handle_forget(request, key, &ctx).await,
-        Err(OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(message)))
-            if message == ResidentSpaceRecordsError::MemoryOwnerMismatch.to_string()
-    ));
+    let scanned = handle_forget(request, key, &ctx).await;
+    assert!(
+        matches!(
+            &scanned,
+            Err(OpError::RecallRecords(
+                ResidentSpaceRecordsError::MemoryOwnerMismatch
+            ))
+        ),
+        "{scanned:?}"
+    );
 
     let draining = resident.begin_close();
     assert_eq!(draining.active(), 1);
@@ -8311,7 +8326,10 @@ mod native_encode_owner {
         assert!(owner.finish((1, 0)).await.is_empty());
     }
 
+    /// A loopback HTTP embedding endpoint is a development destination, so
+    /// the process runs under the development egress policy.
     async fn tenant_endpoint() -> (String, Arc<AtomicUsize>) {
+        brain_llm::egress::configure(brain_llm::EgressPolicy::Development);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}/v1", listener.local_addr().unwrap());
         let calls = Arc::new(AtomicUsize::new(0));
@@ -8380,12 +8398,13 @@ mod native_encode_owner {
             owner.encode(request(3, "", None)).await,
             Err(OpError::PlanError(_))
         ));
-        assert!(matches!(
-            owner
-                .encode(request(4, "unopened transaction", Some(TXN)))
-                .await,
-            Err(OpError::TxnNotFound)
-        ));
+        let unopened = owner
+            .encode(request(4, "unopened transaction", Some(TXN)))
+            .await;
+        assert!(
+            matches!(unopened, Err(OpError::TxnNotFound)),
+            "{unopened:?}"
+        );
         assert_eq!(calls.load(Ordering::Relaxed), 0);
 
         let standalone = request(1, "standalone memory", None);

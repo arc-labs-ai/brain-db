@@ -1139,7 +1139,9 @@ impl FailedDerivation {
                 ComposeFailure::InvalidOutput | ComposeFailure::LimitExceeded => {
                     FailureCause::InvalidData
                 }
-                ComposeFailure::Deferred | ComposeFailure::Deadline => FailureCause::RetryExhausted,
+                ComposeFailure::Deferred
+                | ComposeFailure::Deadline
+                | ComposeFailure::Unavailable => FailureCause::RetryExhausted,
             };
         }
         if let StageState::Failed(failure) = self.receipt.admit() {

@@ -17,11 +17,12 @@ use brain_index::tantivy_shard::tokenizer::{lexical_query_terms, lexical_terms};
 use brain_index::{LexicalGenerationIdentity, LexicalRetriever, SpaceAddress};
 use brain_metadata::tables::lexical_postings::term_tells_apart;
 
-use super::super::postings::cue_term_postings;
+use super::super::postings::{cue_term_postings, LexicalOverlay};
 use super::{GenerationKeyError, RecallResult, SubjectDataKeys, SubjectId};
 
-/// Weighs `cue` against the space's memories: their text postings in
-/// `source` and, through `retriever`, the derived documents of `generation`.
+/// Weighs `cue` against the space's memories as the recall's transaction
+/// sees them: their text postings in `source` with `overlay`'s pending writes
+/// applied and, through `retriever`, the derived documents of `generation`.
 /// A space whose term key does not open keeps every term; the lexical lane
 /// reports that refusal itself. A derived index that cannot be read leaves
 /// the text postings to weigh the cue.
@@ -30,7 +31,8 @@ pub fn weigh_cue<K: SubjectDataKeys>(
     cue: &str,
     keys: impl FnOnce(Option<SubjectId>) -> Result<K, GenerationKeyError>,
     (namespace, space, generation): (NamespaceId, SpaceId, LexicalGenerationIdentity),
-    retriever: Option<&dyn LexicalRetriever>,
+    (retriever, overlay): (Option<&dyn LexicalRetriever>, Option<LexicalOverlay<'_>>),
+    checkpoint: impl FnMut() -> RecallResult<()>,
 ) -> RecallResult<WeightedCue> {
     let mut terms = lexical_terms(cue);
     terms.sort_unstable();
@@ -38,7 +40,14 @@ pub fn weigh_cue<K: SubjectDataKeys>(
     if terms.is_empty() {
         return Ok(WeightedCue::unweighed(cue));
     }
-    let Some((memories, text)) = cue_term_postings(source, &terms, keys, namespace.raw(), space)?
+    let Some((memories, text)) = cue_term_postings(
+        source,
+        &terms,
+        keys,
+        (namespace.raw(), space),
+        overlay,
+        checkpoint,
+    )?
     else {
         return Ok(WeightedCue::unweighed(cue));
     };

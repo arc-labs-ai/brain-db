@@ -1051,7 +1051,7 @@ mod tests {
         assert!(matches!(
             resolver(access, &transport).embedder_for(NS, SPACE_BASE),
             Err(TenantEmbedderResolutionError::InvalidEndpoint(
-                "cleartext credential transport"
+                "URL refused by provider egress policy"
             ))
         ));
         assert!(transport.keys().is_empty());

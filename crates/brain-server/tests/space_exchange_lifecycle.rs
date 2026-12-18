@@ -218,6 +218,13 @@ async fn exchange_hydration_preserves_rank_count_and_lookup_budget() {
         for n in 0..corpus_size {
             written.push(turn(&mut client, &format!("quasar {n} {text}")).await);
         }
+        // The lexical lane merges the committed text index with the postings
+        // of writes past its frontier, ranking each side by its own score, so
+        // tied hits order by where that frontier stands. Both recalls compared
+        // below run after a restart, over one fully indexed corpus.
+        drop(client);
+        server.stop().await;
+        let (server, mut client) = boot(data.path()).await;
         let req = request("quasar", 4);
         take_lookups();
         let hydrated = recall(&mut client, req.clone()).await;
@@ -266,10 +273,24 @@ async fn exchange_hydration_preserves_rank_count_and_lookup_budget() {
         let ids = |hits: &[brain_protocol::MemoryResult]| {
             hits.iter().map(|h| h.memory_id).collect::<Vec<_>>()
         };
+        let ranks = |hits: &[brain_protocol::MemoryResult]| {
+            hits.iter()
+                .map(|h| {
+                    (
+                        brain_core::MemoryId::from_raw(h.memory_id).slot(),
+                        h.similarity_score,
+                        h.fused_score,
+                        h.contributing_retrievers.clone(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
         assert_eq!(
             ids(&hydrated),
             ids(&baseline),
-            "ordered ids at {corpus_size} turns"
+            "ordered ids at {corpus_size} turns: {:?} vs {:?}",
+            ranks(&hydrated),
+            ranks(&baseline)
         );
         drop(client);
         server.stop().await;

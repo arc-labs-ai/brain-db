@@ -199,10 +199,14 @@ fn close_object(
         }
     }
     schema.insert("type".into(), "object".into());
+    // Every property is required, listed in name order whatever order the
+    // property map iterates in.
+    let mut names: Vec<&String> = properties.keys().collect();
+    names.sort_unstable();
     schema.insert(
         "required".into(),
-        properties
-            .keys()
+        names
+            .into_iter()
             .map(|key| Value::String(key.clone()))
             .collect::<Vec<_>>()
             .into(),

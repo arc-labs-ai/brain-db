@@ -331,7 +331,9 @@ fn subject_postings_follow_withdrawal_and_merge() {
             let txn = db.statement_write_txn().unwrap();
             statement_retract(&txn, withdrawn, TombstoneReason::Retract, NOW + 40).unwrap();
             txn.commit().unwrap();
-            let state = check(&db, stage, sibling_posting, 3);
+            // A withdrawal strips the claim's citations, so it leaves no
+            // subject posting behind.
+            let state = check(&db, stage, sibling_posting, 2);
             if let Some(previous) = after_withdrawal.replace(state.clone()) {
                 assert_eq!(state, previous, "{stage}");
             }
@@ -350,7 +352,7 @@ fn subject_postings_follow_withdrawal_and_merge() {
         )
         .unwrap();
         txn.commit().unwrap();
-        assert!(check(&db, "soft forget", sibling_posting, 2)
+        assert!(check(&db, "soft forget", sibling_posting, 1)
             .iter()
             .all(|((_, _, _, _, id), _)| *id != forgotten.to_bytes()));
 
@@ -358,16 +360,16 @@ fn subject_postings_follow_withdrawal_and_merge() {
         cascade_revert_forget(&txn, target, source, NOW + 51, 16).unwrap();
         txn.commit().unwrap();
         assert_eq!(
-            check(&db, "restore in grace", sibling_posting, 3),
+            check(&db, "restore in grace", sibling_posting, 2),
             before_forget
         );
 
         let txn = db.statement_write_txn().unwrap();
         cascade_forget_to_cited_statements(&txn, target, source, 0.5, NOW + 52, None).unwrap();
         txn.commit().unwrap();
-        check(&db, "hard forget", sibling_posting, 2);
+        check(&db, "hard forget", sibling_posting, 1);
         if !merge_first {
-            merge_round_trip(2, NOW + 60);
+            merge_round_trip(1, NOW + 60);
         }
 
         assert_eq!(
@@ -381,7 +383,7 @@ fn subject_postings_follow_withdrawal_and_merge() {
         let txn = db.statement_write_txn().unwrap();
         subject_erase_phase1_live_store(&txn, None, &keys, target, FIXTURE_SUBJECT).unwrap();
         txn.commit().unwrap();
-        check(&db, "subject erasure", sibling_posting, 2);
+        check(&db, "subject erasure", sibling_posting, 1);
         assert_eq!(
             statement_get(&db.read_txn().unwrap(), control)
                 .unwrap()

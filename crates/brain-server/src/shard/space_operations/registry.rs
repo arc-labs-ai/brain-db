@@ -1012,6 +1012,9 @@ impl<J: LaneWork> SpaceRegistry<J> {
                     self.wait_for_open(wait, deadline).await?;
                 }
                 OpenTurn::Faulted(fault) => {
+                    // A slot faulted by a custody loss answers the namespace's
+                    // quarantine, which names the re-anchor that lifts it.
+                    self.source.stores().check_admission(key.namespace())?;
                     tracing::debug!(
                         request_id = %fault.request_id().0,
                         "space refused: its slot faulted"

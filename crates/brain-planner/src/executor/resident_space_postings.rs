@@ -680,30 +680,51 @@ pub fn cue_document_frequency<K: SubjectDataKeys>(
 /// `terms` (analyzed) the number of those memories whose text holds it, read
 /// under the generation's term key. `None` when the space key or the term key
 /// does not open, a refusal the lexical lane reports itself when it runs.
-pub fn cue_term_postings<K: SubjectDataKeys>(
+/// The memory count and, per term of `terms`, how many memories hold it in
+/// their text postings, as the recall's transaction sees them: `overlay`'s
+/// pending encodes are counted and the memories it forgets or rewrites are
+/// not. `None` when the space's term key does not open.
+pub fn cue_term_postings<K: SubjectDataKeys, E: From<ResidentSpaceRecordsError>>(
     source: &redb::ReadTransaction,
     terms: &[String],
     keys: impl FnOnce(Option<SubjectId>) -> Result<K, GenerationKeyError>,
-    namespace_id: u32,
-    space: SpaceId,
-) -> Result<Option<(u64, Vec<u64>)>, ResidentSpaceRecordsError> {
+    (namespace_id, space): (u32, SpaceId),
+    overlay: Option<LexicalOverlay<'_>>,
+    checkpoint: impl FnMut() -> Result<(), E>,
+) -> Result<Option<(u64, Vec<u64>)>, E> {
     let Ok(space_keys) = keys(None) else {
         return Ok(None);
     };
     let key = match lexical_key(source, Some(&space_keys), namespace_id, space) {
         Ok(key) => key,
         Err(LexicalPostingsError::Storage(cause)) => {
-            return Err(LexicalPostingsError::Storage(cause).into())
+            return Err(
+                ResidentSpaceRecordsError::from(LexicalPostingsError::Storage(cause)).into(),
+            )
         }
         Err(_) => return Ok(None),
     };
-    let postings = PostingsReader::open(source)?;
-    let memories = postings.corpus(source)?.stats().documents();
-    let held = terms
+    let postings = PostingsReader::open(source).map_err(ResidentSpaceRecordsError::from)?;
+    let corpus = postings
+        .corpus(source)
+        .map_err(ResidentSpaceRecordsError::from)?;
+    let committed = terms
         .iter()
         .map(|term| postings.document_frequency(&key.digest(term)))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(Some((memories, held)))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(ResidentSpaceRecordsError::from)?;
+    let Some(overlay) = overlay else {
+        return Ok(Some((corpus.stats().documents(), committed)));
+    };
+    let wanted: HashSet<String> = terms.iter().cloned().collect();
+    let view = OverlayCorpus::read(source, &corpus, overlay, Some(&key), &wanted, checkpoint)?;
+    let held = terms
+        .iter()
+        .zip(committed)
+        .map(|(term, df)| view.document_frequency(term, Some(&key.digest(term)), df))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(ResidentSpaceRecordsError::from)?;
+    Ok(Some((view.stats.documents(), held)))
 }
 
 fn charge(

@@ -4,7 +4,7 @@ use brain_core::nodes::assertion_derivation::{AdmissionDisposition, AssertionId}
 use brain_core::nodes::{
     AssertionKind, AssertionTimeBound as Bound, AssertionTimeBounds, EventInterval, Zone,
 };
-use brain_core::time::{CivilDateTime, TimePoint, TimePrecision, ZoneOffset};
+use brain_core::time::{TimePoint, TimePrecision, ZoneOffset};
 use brain_metadata::{
     event_postings, event_time_postings, AssertionProjection, EventLookup, EventPostingStart,
     EventPostingTime, EventProjection, MetadataDb,
@@ -28,10 +28,18 @@ use support_assertions::{
 const JAN_1_NANOS: i128 = 946_684_800_000_000_000;
 const HOUR_NANOS: i128 = 3_600_000_000_000;
 
-fn civil(year: i32, month: u8, day: u8) -> Bound {
-    Bound::Known(TimePoint::Civil(
-        CivilDateTime::new(year, month, day, 0, 0, 0, 0).unwrap(),
-    ))
+/// The start of a calendar day in UTC. A time that writes no offset takes
+/// its reference time's zone, and a source with no said-at time is
+/// referenced by its UTC ingestion time.
+fn utc_day(year: i32, month: u8, day: u8) -> Bound {
+    let (year, month, day) = (i64::from(year), i64::from(month), i64::from(day));
+    let shifted = if month <= 2 { year - 1 } else { year };
+    let era = shifted.div_euclid(400);
+    let year_of_era = shifted - era * 400;
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    instant(i128::from(days) * 24 * HOUR_NANOS)
 }
 
 fn instant(nanos: i128) -> Bound {
@@ -76,8 +84,8 @@ async fn time_anchor_resolves_cited_bounds() {
         "rested for the last two days of January; waited until January; operated around January; ",
         "logged January 1 at +02:00; recorded January 1 in Europe/Paris.",
     );
-    let jan = |day| civil(2000, 1, day);
-    let feb = |day| civil(2000, 2, day);
+    let jan = |day| utc_day(2000, 1, day);
+    let feb = |day| utc_day(2000, 2, day);
     let cases = [
         (
             "arrived two days before January",
@@ -86,7 +94,7 @@ async fn time_anchor_resolves_cited_bounds() {
             "day",
             "two days before January 2000",
             TimePrecision::Day,
-            bounds(civil(1999, 12, 30), civil(1999, 12, 31)),
+            bounds(utc_day(1999, 12, 30), utc_day(1999, 12, 31)),
         ),
         (
             "departed within two days after January",
@@ -202,7 +210,7 @@ async fn time_anchor_resolves_cited_bounds() {
         let zone = if wording.contains("+02:00") {
             Zone::Offset(ZoneOffset::from_seconds(7_200).unwrap())
         } else {
-            Zone::Floating
+            Zone::Offset(ZoneOffset::UTC)
         };
         assert_eq!(time.zone, zone);
         assert_eq!(time.approximate, wording == "around January");
@@ -246,7 +254,7 @@ async fn time_anchor_keeps_unresolved_time() {
             Some("civil day"),
             Some("2000-01-01"),
             "stated civil date",
-            bounds(civil(2000, 1, 1), civil(2000, 1, 2)),
+            bounds(start, end),
         ),
         (
             "the term had an unknown end",
@@ -295,7 +303,7 @@ async fn time_anchor_keeps_unresolved_time() {
             Some("during the civil day"),
             Some("2000-01-01"),
             "during the stated civil date",
-            bounds(civil(2000, 1, 1), civil(2000, 1, 2)),
+            bounds(start, end),
         ),
         (
             "after the unknown end",
@@ -468,6 +476,7 @@ async fn time_anchor_keeps_unresolved_time() {
     assert_eq!(
         indexed,
         [
+            (view.assertions()[8].assertion_id, bounds(start, end)),
             (view.assertions()[12].assertion_id, bounds(start, end)),
             (view.assertions()[13].assertion_id, bounds(end, Bound::Open)),
         ]

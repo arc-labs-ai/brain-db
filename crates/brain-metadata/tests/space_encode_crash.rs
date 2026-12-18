@@ -881,7 +881,8 @@ fn content_hit_crash_survives_kill_and_reopen() {
     assert_eq!(sibling_receipt.source_lsn(), Lsn(1));
     assert_eq!(receipt.lsn(), Lsn::ZERO);
     assert_eq!(receipt.session_id(), HIT_SESSION);
-    assert_eq!(receipt.ingested_at(), 0);
+    // A content hit reports when the memory it matched was ingested.
+    assert_eq!(receipt.ingested_at(), target_before.receipt.ingested_at());
     assert_eq!(
         receipt.embedding_model_fp(),
         target_before.receipt.embedding_model_fp()

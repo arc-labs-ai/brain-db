@@ -26,8 +26,8 @@ use brain_core::{ExtractorId, Memory};
 use brain_core::{ExtractorKind, Statement, StatementObject, StatementValue, SubjectRef};
 use brain_llm::types::SystemBlock;
 use brain_llm::{
-    CredentialOutcome, LlmCredentialResolver, LlmError, LlmMessage, LlmRequest, LlmRole,
-    ModelPricing,
+    CredentialOutcome, FailureClass, LlmCredentialResolver, LlmError, LlmMessage, LlmRequest,
+    LlmRole, ModelPricing,
 };
 use brain_metadata::entity::ops::entity_get;
 use brain_metadata::schema::predicate::predicate_get;
@@ -256,7 +256,10 @@ fn compose_provider_failure(error: LlmError) -> ComposeFailure {
         LlmError::EmptyContent { .. }
         | LlmError::OutputDecodeFailed { .. }
         | LlmError::ValidationFailed { .. } => ComposeFailure::InvalidOutput,
-        _ => ComposeFailure::Provider,
+        error => match error.failure_class() {
+            FailureClass::Transient => ComposeFailure::Unavailable,
+            FailureClass::Permanent => ComposeFailure::Provider,
+        },
     }
 }
 

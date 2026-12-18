@@ -904,6 +904,19 @@ async fn verify_slot(
                 Some(expected)
             );
         }
+        // A code the composer quotes as a literal is an identifier: the
+        // identifier floor grounds it as the entity it names.
+        (ValueKind::Literal, AssertionValueView::Entity { id, .. }, Citation::Span(actual))
+            if floor_identifier(citation) =>
+        {
+            let expected = span(text, citation);
+            assert_eq!(actual, expected);
+            let quote = expected.slice(text).unwrap();
+            assert_eq!(
+                entity(client, scope, *id).await.canonical_name.as_deref(),
+                Some(quote)
+            );
+        }
         (ValueKind::Literal, AssertionValueView::Literal(literal), Citation::Span(actual)) => {
             let expected = span(text, citation);
             assert_eq!(actual, expected);
@@ -1145,11 +1158,21 @@ async fn check_view(
                     };
                     assert_eq!(extra.slot, StructuralSlot::Qualifiers);
                     assert_eq!(surface.as_ref(), citation.slice(text).unwrap());
-                    assert!(case
-                        .script
-                        .findings
-                        .iter()
-                        .any(|(_, selector)| span(text, selector) == citation));
+                    assert!(
+                        floor_identifier(surface)
+                            || case
+                                .script
+                                .findings
+                                .iter()
+                                .any(|(_, selector)| span(text, selector) == citation),
+                        "{}: referent {surface:?} cites {citation:?} outside the findings {:?}",
+                        case.oracle["id"],
+                        case.script
+                            .findings
+                            .iter()
+                            .map(|(_, selector)| span(text, selector).slice(text).unwrap())
+                            .collect::<Vec<_>>()
+                    );
                 }
                 let slots: Vec<_> = slots
                     .into_iter()
@@ -1256,7 +1279,8 @@ async fn check_view(
         .as_array()
         .into_iter()
         .flatten()
-        .map(string);
+        .map(string)
+        .filter(|surface| !floor_identifier(surface));
     for surface in blocked {
         let (_, reply) = client
             .call(RequestBody::EntityResolve(EntityResolveRequest {
@@ -1279,6 +1303,25 @@ async fn check_view(
             other => panic!("entity lookup for {surface}: {other:?}"),
         }
     }
+}
+
+/// Whether `surface` is one word mixing letters and digits that is not a
+/// number with a unit written onto it: the identifier floor makes every such
+/// word a memory mentions a referent, even where the composer quotes it as a
+/// literal (spec/05_operations/02_write_pipeline.md, identifier floor). Such a
+/// referent cites the memory's text rather than a detection, and it resolves
+/// as an entity, so the oracles' older "must not be an entity" entries for
+/// codes ("v4.2") do not apply to it.
+fn floor_identifier(surface: &str) -> bool {
+    let mut words = surface.split_whitespace();
+    let (Some(word), None) = (words.next(), words.next()) else {
+        return false;
+    };
+    let word = word.trim_matches(|ch: char| !ch.is_alphanumeric());
+    let rest = word.trim_start_matches(|ch: char| ch.is_numeric() || matches!(ch, '.' | ','));
+    let unit_shaped =
+        rest.len() < word.len() && !rest.is_empty() && rest.chars().all(char::is_alphabetic);
+    word.chars().any(char::is_alphabetic) && word.chars().any(char::is_numeric) && !unit_shaped
 }
 
 /// A projected relation: its type, endpoint names and, for a labelled

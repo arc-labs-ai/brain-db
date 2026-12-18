@@ -2138,6 +2138,18 @@ fn compose_provider_outcomes_take_precedence_over_invalid_output() {
         compose_provider_failure(LlmError::QuotaExhausted),
         ComposeFailure::Provider
     );
+    // A refused key can never succeed; a server error may on another attempt.
+    assert_eq!(
+        compose_provider_failure(LlmError::Auth { provider: "openai" }),
+        ComposeFailure::Provider
+    );
+    assert_eq!(
+        compose_provider_failure(LlmError::ProviderError {
+            status: 503,
+            message: "unavailable".into(),
+        }),
+        ComposeFailure::Unavailable
+    );
     assert_eq!(
         compose_provider_failure(LlmError::Refused {
             category: None,

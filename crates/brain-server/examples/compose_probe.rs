@@ -329,6 +329,7 @@ mod probe {
             ComposeFailure::Deferred => "deferred",
             ComposeFailure::Deadline => "deadline",
             ComposeFailure::Provider => "provider",
+            ComposeFailure::Unavailable => "unavailable",
             ComposeFailure::InvalidOutput => "invalid_output",
             ComposeFailure::LimitExceeded => "limit_exceeded",
         }

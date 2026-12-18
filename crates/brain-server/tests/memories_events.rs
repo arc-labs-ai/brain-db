@@ -373,7 +373,12 @@ async fn memories_events_overflow_refetch() {
     timeout(DEADLINE, async {
         let data = tempfile::tempdir().expect("fixture directory");
         let server = start_with_real_keystore(data.path()).await;
-        let mut writer = create_space(&server).await;
+        // No provider credential is registered, so an extracting space would
+        // fail its write's extraction; this space derives nothing and settles.
+        let mut writer = Client::connect(&server, &[SPACE.namespace]).await;
+        writer
+            .create_space_extracting(SPACE, SUBJECT, brain_protocol::ExtractionMode::Disabled)
+            .await;
         let mut settlement = Subscription::open(&server, SPACE).await;
         let memory = writer
             .encode(SPACE, SUBJECT, "The library lends maps.")

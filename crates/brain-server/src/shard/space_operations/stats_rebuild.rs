@@ -750,11 +750,11 @@ mod tests {
             let records = SpaceGenerationPaths::new(&shard_root, &paths, identity)
                 .unwrap()
                 .records();
-            if seed {
+            {
                 let db = MetadataDb::open(&records).unwrap();
                 let transaction = db.write_txn().unwrap();
                 let mut table = transaction.open_table(MEMORIES_TABLE).unwrap();
-                for slot in [1, 2, 65_537] {
+                for slot in [1, 2, 65_537].into_iter().filter(|_| seed) {
                     let id = MemoryId::pack(namespace.raw(), slot, 1);
                     let row = MemoryMetadata::new_active(
                         id,
@@ -781,6 +781,22 @@ mod tests {
                     .unwrap();
                 }
                 drop(table);
+                // A space whose stats are unindexed, as rows written without
+                // their stats transitions leave it: publication's empty index
+                // is dropped, so the owner must rebuild it from the rows.
+                let scope = RowScope::new(namespace, key.space());
+                let (ns, space) = (scope.namespace_id, scope.space_id_bytes);
+                let mut stats = transaction.open_table(SPACE_STATS_TABLE).unwrap();
+                for row in stats
+                    .extract_if(
+                        (ns, space, 0, 0, 0)..=(ns, space, u8::MAX, u64::MAX, u32::MAX),
+                        |_, _| true,
+                    )
+                    .unwrap()
+                {
+                    row.unwrap();
+                }
+                drop(stats);
                 transaction.commit().unwrap();
             }
             let (wal, drain) = channel_wal_sink();

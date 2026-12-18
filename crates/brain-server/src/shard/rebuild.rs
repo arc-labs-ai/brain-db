@@ -533,7 +533,7 @@ pub fn load_or_rebuild_entity_hnsw(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use brain_core::{EntityType, MemoryId, SessionId};
+    use brain_core::{MemoryId, SessionId};
     use brain_index::entity_hnsw::EntityHnswParams;
     use brain_metadata::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
     use brain_metadata::MetadataDb;
@@ -641,12 +641,16 @@ mod tests {
         memory: u128,
     ) -> EntityId {
         let id = EntityId::new();
+        let [person, ..] = brain_metadata::test_support::fixture_entity_types(
+            wtxn,
+            brain_core::NamespaceId::SYSTEM.raw(),
+        );
         brain_metadata::entity_put(
             wtxn,
             keys(db),
             scope(),
             id,
-            EntityType::PERSON_ID,
+            person,
             &mention(spelling, memory),
         )
         .unwrap();

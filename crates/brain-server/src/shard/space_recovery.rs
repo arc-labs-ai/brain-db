@@ -2587,7 +2587,10 @@ mod tests {
                 flags, space_timeline_key, MemoryMetadata, MemorySubject,
                 MEMORIES_BY_SPACE_TIMELINE_TABLE,
             },
-            memory_payload::{open_artifacts_in_write, put_artifacts, put_text},
+            memory_artifacts::ArtifactSectionData,
+            memory_payload::{
+                artifact_outputs_in_write, keying_in_write, put_artifact_sections, put_text,
+            },
             text::TEXTS_TABLE,
             vector_pointer::MEMORY_VECTOR_POINTERS_TABLE,
         },
@@ -2597,10 +2600,7 @@ mod tests {
     };
     use brain_ops::write::{Phase, SpaceEncodeIntent, Write, WriteId};
     use brain_ops::{DispatchOutcome, OpError, RequestCaller};
-    use brain_protocol::envelope::{
-        request::RequestBody,
-        response::{EncodeStageArtifact, ResponseBody},
-    };
+    use brain_protocol::envelope::{request::RequestBody, response::ResponseBody};
     use brain_protocol::ops::memory::{RecallRequest, RecallScopeWire};
     use brain_protocol::shared::enums::RetrieverNameWire;
     use brain_protocol::MemoryInspectRequest;
@@ -5890,13 +5890,17 @@ mod tests {
                     vector_reason
                 }
                 Self::ChangedArtifact => {
-                    let bytes = open_artifacts_in_write(&write, Some(keys), id)
-                        .unwrap()
-                        .unwrap();
-                    let mut artifact: EncodeStageArtifact = serde_json::from_slice(&bytes).unwrap();
+                    let keying = keying_in_write(&write, scope, id).unwrap();
+                    let mut artifact =
+                        artifact_outputs_in_write(&write, Some(keys), &keying).unwrap();
                     artifact.record.as_mut().unwrap().lsn += 1;
-                    let bytes = serde_json::to_vec(&artifact).unwrap();
-                    put_artifacts(&write, Some(keys), scope, id, &bytes).unwrap();
+                    put_artifact_sections(
+                        &write,
+                        Some(keys),
+                        &keying,
+                        [ArtifactSectionData::Record(artifact.record)],
+                    )
+                    .unwrap();
                     "pending repair requires the WAL-derived ENCODE artifact record"
                 }
                 Self::WrongTimelineSession => {

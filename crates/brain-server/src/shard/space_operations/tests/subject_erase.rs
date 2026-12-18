@@ -484,7 +484,9 @@ fn warm_memory_index_readmits_a_restored_row() {
         let restored = read_settlement(&owner, key).await;
         assert_eq!(restored.counts(ReportedStage::AutoEdges).pending(), 0);
         assert_eq!(restored.counts(ReportedStage::TemporalEdges).pending(), 0);
-        assert_eq!(restored.event_tail(), linked.event_tail());
+        // The forget and the restore each append one memory-history notice;
+        // neither reopens a link stage.
+        assert_eq!(restored.event_tail(), linked.event_tail() + 2);
 
         link_pass(&owner, &drain, target, &[one], 6).await;
         assert_eq!(vectors.memory_state(), WarmState::Warm { rows: 2 });

@@ -297,10 +297,21 @@ impl Client {
     }
 
     pub async fn create_space(&mut self, space: Space, subject: &str) {
+        self.create_space_extracting(space, subject, brain_protocol::ExtractionMode::Enabled)
+            .await;
+    }
+
+    /// Create `space` with `extraction` as its derivation mode.
+    pub async fn create_space_extracting(
+        &mut self,
+        space: Space,
+        subject: &str,
+        extraction: brain_protocol::ExtractionMode,
+    ) {
         let request = RequestBody::SpaceCreate(SpaceCreateRequest {
             metadata: None,
             act_as: space.act_as(subject),
-            extraction: brain_protocol::ExtractionMode::Enabled,
+            extraction,
         });
         match self.call(request).await {
             (_, ResponseBody::SpaceCreate(response)) => {
@@ -448,12 +459,14 @@ impl Client {
 
 const LINK_STAGES: [LifecycleStage; 2] = [LifecycleStage::AutoEdges, LifecycleStage::TemporalEdges];
 
-/// One link obligation's completion and the number of edges it wrote.
+/// One link obligation's completion and the number of edges it wrote. A
+/// stage the shard runs with its worker disabled is skipped and writes none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LinkCompletion {
     pub memory: u128,
     pub stage: LifecycleStage,
     pub count: u64,
+    pub skipped: bool,
 }
 
 /// A SUBSCRIBE stream over one space.
@@ -507,33 +520,37 @@ impl Subscription {
         }
     }
 
-    /// The next link completion within the deadline. A failed link stage,
-    /// lag, a stream error or a repeated completion fails the test.
+    /// The next link completion or skip within the deadline. A failed link
+    /// stage, lag, a stream error or a repeated completion fails the test.
     pub async fn next_stage(&mut self, within: Duration) -> Option<LinkCompletion> {
         tokio::time::timeout(within, async {
             loop {
                 let event = self.lifecycle().await;
-                match event.state {
+                let (obligation, count, skipped) = match event.state {
                     LifecycleState::Completed {
                         obligation, count, ..
-                    } if LINK_STAGES.contains(&obligation.stage) => {
-                        let memory = u128::from_be_bytes(obligation.item);
-                        let stage = obligation.stage;
-                        assert!(
-                            self.completed_links.insert((memory, stage as u8)),
-                            "duplicate {stage:?} completion for memory {memory}: {event:?}"
-                        );
-                        return LinkCompletion {
-                            memory,
-                            stage,
-                            count,
-                        };
-                    }
+                    } => (obligation, count, false),
+                    LifecycleState::Skipped { obligation } => (obligation, 0, true),
                     LifecycleState::Failed { stage, .. } if LINK_STAGES.contains(&stage) => {
                         panic!("link stage failed: {event:?}");
                     }
-                    _ => {}
+                    _ => continue,
+                };
+                if !LINK_STAGES.contains(&obligation.stage) {
+                    continue;
                 }
+                let memory = u128::from_be_bytes(obligation.item);
+                let stage = obligation.stage;
+                assert!(
+                    self.completed_links.insert((memory, stage as u8)),
+                    "duplicate {stage:?} completion for memory {memory}: {event:?}"
+                );
+                return LinkCompletion {
+                    memory,
+                    stage,
+                    count,
+                    skipped,
+                };
             }
         })
         .await

@@ -198,6 +198,18 @@ impl NamespaceCustody {
         GenerationReadKeys::open(identity, binding, Arc::clone(&self.ring), reader, cache)
     }
 
+    /// Why a key access refused: a replica failure that `check_custody`
+    /// confirms as lost answers `Lost` and quarantines the namespace; any other
+    /// refusal leaves custody unchanged.
+    pub fn refusal(&self, error: GenerationKeyError) -> CustodyError {
+        if replica_failed(&error) {
+            if let Some(lost) = self.loss.confirm() {
+                return CustodyError::Lost(lost);
+            }
+        }
+        CustodyError::Key(error)
+    }
+
     /// Mutating custody access for the duration of `f` only. An uncertain
     /// outcome latches so later writes answer [`CustodyError::Faulted`] without running.
     /// A failed replica append that `check_custody` confirms as lost answers

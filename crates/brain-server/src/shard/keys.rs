@@ -1720,12 +1720,13 @@ mod tests {
         let id = EntityId::new();
         {
             let wtxn = store.write_txn().expect("wtxn");
+            let [person, ..] = brain_metadata::test_support::fixture_entity_types(&wtxn, NS.raw());
             entity_put(
                 &wtxn,
                 store.entity_keys().expect("key source"),
                 scope(),
                 id,
-                EntityType::PERSON_ID,
+                person,
                 &mention(subject(), 1, NOW, "Priya Raman"),
             )
             .expect("an entity write lands");
@@ -2382,12 +2383,13 @@ mod tests {
         let id = EntityId::new();
         {
             let wtxn = store.write_txn().expect("wtxn");
+            let [person, ..] = brain_metadata::test_support::fixture_entity_types(&wtxn, NS.raw());
             entity_put(
                 &wtxn,
                 store.entity_keys().expect("keys"),
                 scope(),
                 id,
-                EntityType::PERSON_ID,
+                person,
                 &mention(subject(), 1, NOW, "Priya Raman"),
             )
             .expect("write");

@@ -1584,13 +1584,12 @@ async fn native_assertion_read_contract() {
         .unwrap()
         .as_array()
         .unwrap();
-    assert_eq!(
-        field(&sources[0], "memory_id")
-            .unwrap()
-            .as_bytes()
-            .map(Vec::as_slice),
-        Some(source.memory_id.to_be_bytes().as_slice())
-    );
+    // A relation source names its memory by the packed u128 memory id, as
+    // every other memory id on the wire does.
+    let mut bytes = Vec::new();
+    ciborium::into_writer(&source.memory_id, &mut bytes).unwrap();
+    let expected_memory: Cbor = ciborium::from_reader(bytes.as_slice()).unwrap();
+    assert_eq!(field(&sources[0], "memory_id"), Some(&expected_memory));
 
     let query = RelationListFromRequest {
         from_entity: actor,

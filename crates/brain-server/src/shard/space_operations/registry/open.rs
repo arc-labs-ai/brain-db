@@ -229,7 +229,7 @@ pub fn open_slot(
     drop(control);
     let keys = custody
         .read_keys(opened_identity, binding, store.read_keys())
-        .map_err(unavailable)?;
+        .map_err(|error| custody_refusal(custody.refusal(error)))?;
     let applied_lsn = applied_lsn(&records, opened_identity)?;
     let records = Arc::new(records);
     Ok(OpenedSlot {

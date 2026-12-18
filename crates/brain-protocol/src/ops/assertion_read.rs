@@ -952,6 +952,7 @@ enum ComposeFailureCodec {
     Deferred,
     Deadline,
     Provider,
+    Unavailable,
     InvalidOutput,
     LimitExceeded,
 }

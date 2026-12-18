@@ -1009,9 +1009,11 @@ async fn irreparable_statement_records_leave_sibling_space_serving() {
             allow_duplicates: false,
         }))
         .await;
+    // A space whose storage failed its repair check refuses every operation
+    // as a permanent fault; its sibling keeps serving.
     assert!(
         matches!(&response, ResponseBody::Error(error)
-            if error.code == brain_protocol::ErrorCodeWire::Internal),
+            if error.code == brain_protocol::ErrorCodeWire::UnrecoverableInternal),
         "{response:?}"
     );
     client.encode(sibling, SUBJECT, MEMORY).await;

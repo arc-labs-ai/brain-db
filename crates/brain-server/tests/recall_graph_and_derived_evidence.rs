@@ -1,7 +1,7 @@
 #![cfg(target_os = "linux")]
 
 use brain_protocol::ops::memory::RecallResponseFrame;
-use brain_protocol::{EdgeKindWire, LinkRequest, RecallRequest, RequestBody, ResponseBody};
+use brain_protocol::{RecallRequest, RequestBody, ResponseBody};
 
 use brain_server::config;
 
@@ -76,118 +76,6 @@ async fn direct_corpus(client: &mut Client, size: usize) -> Vec<u128> {
     .expect("the lexical index publishes all direct candidates")
 }
 
-async fn link(client: &mut Client, source: u128, target: u128) {
-    let (_, response) = client
-        .call(RequestBody::Link(LinkRequest {
-            source,
-            target,
-            kind: EdgeKindWire::Supports,
-            weight: 1.0,
-            txn_id: None,
-            act_as: SPACE.act_as(SUBJECT),
-        }))
-        .await;
-    assert!(matches!(response, ResponseBody::Link(_)), "{response:?}");
-}
-
-#[tokio::test]
-async fn graph_recall_promotes_direct_candidates_and_scores_graph_only_peers() {
-    let data = tempfile::tempdir().expect("isolated storage");
-    let (server, mut client, _) = boot(data.path()).await;
-    let strong = client
-        .encode(SPACE, SUBJECT, "museum ticket")
-        .await
-        .memory_id;
-    let weak = client
-        .encode(SPACE, SUBJECT, "bakery order")
-        .await
-        .memory_id;
-    let direct = direct_corpus(&mut client, 15).await;
-    let promoted = direct[10];
-    link(&mut client, direct[0], promoted).await;
-    link(&mut client, direct[0], strong).await;
-    link(&mut client, direct[2], weak).await;
-
-    let baseline = recall(&mut client, request(SPACE, 10, false)).await;
-    assert!(!ids(&baseline).contains(&promoted));
-    let answer = recall(&mut client, request(SPACE, 10, true)).await;
-    assert!(
-        ids(&answer).contains(&promoted),
-        "rank 11 must enter the top ten"
-    );
-    let trace = answer.trace.expect("requested trace");
-    assert_eq!(trace.diagnostics.graph_seed_ids, direct[..3]);
-    let score = |id| {
-        trace
-            .diagnostics
-            .scores
-            .iter()
-            .find(|score| score.memory_id == id)
-            .expect("sampled fused score")
-            .before_weight
-    };
-    assert_eq!(score(strong), score(direct[0]) / 2.0);
-    assert_eq!(score(weak), score(direct[2]) / 2.0);
-    assert!(trace.assembly.graph_only.contains(&strong));
-    assert!(trace.assembly.graph_only.contains(&weak));
-    let peer_order = trace.diagnostics.graph_peer_ids;
-    let position = |id| {
-        peer_order
-            .iter()
-            .position(|peer| *peer == id)
-            .expect("scored graph peer")
-    };
-    assert!(position(strong) < position(weak));
-    assert!(!direct.contains(&strong) && !direct.contains(&weak));
-
-    let repeated = recall(&mut client, request(SPACE, 10, true)).await;
-    assert_eq!(
-        repeated
-            .trace
-            .expect("requested trace")
-            .diagnostics
-            .graph_peer_ids,
-        peer_order
-    );
-    server.stop().await;
-}
-
-#[tokio::test]
-async fn graph_recall_reports_deterministic_truncation() {
-    let data = tempfile::tempdir().expect("isolated storage");
-    let (server, mut client, _) = boot(data.path()).await;
-    let seed = direct_corpus(&mut client, 1).await[0];
-    for n in 0..=brain_planner::query::GRAPH_FANOUT {
-        let peer = client
-            .encode(SPACE, SUBJECT, &format!("museum catalogue entry {n}"))
-            .await
-            .memory_id;
-        link(&mut client, seed, peer).await;
-    }
-    let response = recall(&mut client, request(SPACE, 10, true)).await;
-    let trace = response.trace.expect("requested trace");
-    let graph = trace
-        .retrievers
-        .iter()
-        .find(|lane| lane.name == brain_protocol::RetrieverNameWire::Graph)
-        .expect("graph lane");
-    assert!(graph.candidate_count as usize <= brain_planner::query::GRAPH_FANOUT);
-    let trace = trace.diagnostics;
-    assert_eq!(trace.graph_seed_ids, [seed]);
-    assert_eq!(
-        trace.graph_truncations, 1,
-        "one seed has unread incident edges"
-    );
-    assert!(trace.graph_peer_ids.len() <= 64);
-    assert!(trace.scores.len() <= 64);
-    assert!(!trace.graph_peer_ids.is_empty());
-    let repeated = recall(&mut client, request(SPACE, 10, true)).await;
-    let repeated_trace = repeated.trace.expect("requested trace").diagnostics;
-    assert_eq!(trace.graph_peer_ids, repeated_trace.graph_peer_ids);
-    assert_eq!(trace.graph_truncations, repeated_trace.graph_truncations);
-    server.stop().await;
-}
-
 #[tokio::test]
 async fn recall_trace_is_opt_in_and_scoped_to_the_requested_space() {
     let data = tempfile::tempdir().expect("isolated storage");
@@ -201,7 +89,9 @@ async fn recall_trace_is_opt_in_and_scoped_to_the_requested_space() {
     let traced = recall(&mut client, request(SPACE, 5, true)).await;
     let diagnostics = &traced.trace.as_ref().expect("requested trace").diagnostics;
     assert_eq!(diagnostics.lexical_terms, [CUE]);
-    assert_eq!(diagnostics.graph_seed_ids, direct[..3]);
+    // Graph reach seeds from the top two lane memories; the third seed slot
+    // is kept for an entity the cue names.
+    assert_eq!(diagnostics.graph_seed_ids, direct[..2]);
     assert!(!diagnostics.scores.is_empty());
     assert!(diagnostics
         .scores

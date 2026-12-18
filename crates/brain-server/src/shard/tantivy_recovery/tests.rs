@@ -38,11 +38,23 @@ impl Shard {
                 .unwrap();
         let namespace = catalog.lookup(NS).expect("namespace address");
         fs::create_dir_all(namespace.root()).expect("namespace dir");
-        let metadata = Arc::new(MetadataDb::open(namespace.metadata_db()).expect("open control"));
-        let stores = brain_planner::executor::context::NamespaceStores::from_catalog(
-            metadata.clone(),
-            catalog,
+        let shared = Arc::new(
+            MetadataDb::open(brain_storage::ShardPaths::at(dir.path()).metadata_db())
+                .expect("open shard store"),
         );
+        let stores =
+            brain_planner::executor::context::NamespaceStores::from_catalog(shared, catalog);
+        // The namespace's control store is the one the shard's resolver
+        // opens; control-store initialization creates its placement tables.
+        let metadata = stores.get(NS).expect("open control");
+        brain_metadata::SpacePlacements::new(
+            metadata.db(),
+            namespace.uuid(),
+            std::num::NonZeroU64::new(8).unwrap(),
+        )
+        .expect("placements")
+        .initialize()
+        .expect("placement tables");
         let source = Arc::new(
             crate::shard::keys::open(
                 &crate::config::KeystoreConfig {

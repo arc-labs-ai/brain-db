@@ -47,7 +47,7 @@ use support_extraction_provider::Provider;
 use support_harness::Server;
 
 const FLAG_EOS: u8 = 1 << 7;
-const NAMESPACE: &str = "tenant_space_extraction";
+pub const NAMESPACE: &str = "tenant_space_extraction";
 const SUBJECT: &str = "end-user-1";
 pub const TARGET: &str = "space-target";
 pub const SIBLING: &str = "space-sibling";

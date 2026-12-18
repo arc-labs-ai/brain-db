@@ -1486,9 +1486,9 @@ fn admission_refuses_stale_publication_and_replays_the_atomic_generation() {
     );
     let txn = owner.db.statement_write_txn().unwrap();
     let unpublished = apply_space_derivation_in_txn(&txn, &second, &owner.keys, Lsn(4)).unwrap();
-    // The declared supply edge, and the second fact's subject linked to the
-    // referent its quote names.
-    assert_eq!(unpublished.relations().len(), 2);
+    // The declared supply edge. The second fact's bare association between
+    // the same pair is not projected beside the stated relation.
+    assert_eq!(unpublished.relations().len(), 1);
     assert_eq!(owner.snapshot(&owner.db.read_txn().unwrap()), original);
     drop(txn);
     assert_eq!(owner.snapshot(&owner.db.read_txn().unwrap()), original);
@@ -1531,13 +1531,7 @@ fn admission_refuses_stale_publication_and_replays_the_atomic_generation() {
             (role.slot(), role.name().map(str::to_owned))
         })
         .collect();
-    assert_eq!(
-        related,
-        [(
-            brain_core::nodes::relation::GenericRelationSlot::Qualifier,
-            Some("referent".to_owned())
-        )]
-    );
+    assert!(related.is_empty(), "{related:?}");
     assert!(detected_only
         .entities()
         .iter()
