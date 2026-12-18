@@ -58,8 +58,7 @@ use brain_metadata::statement::{resolve::currency_byte, statement_retract, State
 use brain_metadata::{
     entity_mention_record, entity_put,
     tables::memory::{flags, MemoryMetadata, MemorySubject, MEMORIES_TABLE},
-    DeclScope, MentionWrite, RowScope, SpacePlacements,
-    StatementWriteTransaction,
+    DeclScope, MentionWrite, RowScope, SpacePlacements, StatementWriteTransaction,
 };
 use brain_ops::handlers::limits::RECALL_CUE_MAX_BYTES;
 use brain_ops::handlers::recall::{RecallTxnContext, ResidentRecall};
