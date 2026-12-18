@@ -1467,8 +1467,25 @@ Each stage uses that snapshot.
    An entity created from labelled evidence (a finding, a marked name, or a
    source agent whose referent findings agree on one label) carries the
    label key as its open kind (`person`, `organization`, `place`, `thing` or
-   a user label). The kind is not a declared type, never takes part in
-   identity, and is fixed when the entity is created.
+   a user label). The kind is not a declared type and is fixed when the
+   entity is created. It takes part in identity only to keep a person apart
+   from a non-person spelled alike: within one memory a spelling whose cited
+   spans the composer (or, on an uncited span, every detector label) gives a
+   person and a non-person kind is two referents ("Georgia moved to
+   Georgia"); across memories a mention of one side never binds an entity of
+   the other. The second entity's identity tag is its spelling qualified by
+   its kind, and the plain spelling is an alias of both, so a mention with no
+   kind that names both stays unresolved. Other kinds never split a name (an
+   organization and its premises stay one entity).
+   A person's or an organization's name no entity holds binds the one
+   entity of the same kind whose name holds it as a part: any of a person's
+   name words in order ("Margaret" for "Margaret Okonkwo"), an
+   organization's leading words ("Brightline" for "Brightline Logistics"),
+   searched over a bounded trigram candidate set. When several entities hold
+   it, a new entity is created and each is recorded as its merge proposal.
+   A detected name that the composer names by another referent's name
+   ("Robert Mensah, whom everyone calls Bobby": the quote "Bobby" named
+   Robert Mensah) is a spelling of that referent's entity.
    Unlinked values can remain literals.
 7. **Admit and store** checks assertion and reference invariants, binds declared
    predicates when the role shapes match, stamps the pinned schema generation

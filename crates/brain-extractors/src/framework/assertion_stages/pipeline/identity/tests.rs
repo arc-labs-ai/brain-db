@@ -973,3 +973,141 @@ fn a_code_cited_as_a_value_is_a_mention_while_a_unit_shaped_value_stays_a_quanti
     );
     assert!(kinds_of(&slots, "3B").is_empty(), "{text}: {slots:#?}");
 }
+
+#[test]
+fn a_person_and_a_place_spelled_alike_in_one_memory_stay_two_referents() {
+    // Travel diary, as composed live: the composer lists the name once as a
+    // person, the detector labels both spans a place, and the roles give the
+    // traveller person and the destination place.
+    let text = "Paris spent the summer in Paris working at a bookshop.";
+    let facts = vec![fact(
+        "Paris spent the summer in Paris",
+        "spend",
+        json!([
+            {"role": "subject", "quote": "Paris", "name": "Paris", "kind": "person"},
+            {"role": "location", "quote": "Paris", "name": "Paris", "kind": "place"}
+        ]),
+        None,
+    )];
+    let slots = ground(
+        text,
+        &[
+            detected("Paris", 0, "place", 1.0),
+            detected("Paris", 1, "place", 1.0),
+        ],
+        facts,
+        json!([{"name": "Paris", "kind": "person"}]),
+    );
+    let kinds: Vec<_> = slots
+        .iter()
+        .filter(|slot| slot.cited == "Paris")
+        .map(|slot| slot.kind)
+        .collect();
+    assert_eq!(kinds, vec![Some("person"), Some("place")], "{slots:?}");
+}
+
+#[test]
+fn a_spelling_the_roles_give_one_kind_stays_one_referent() {
+    // Chat: the detector labels the second span a place, but no role gives
+    // the name another kind, so both spans are the one person.
+    let text = "Jordan called Sam, and later Jordan wrote back.";
+    let facts = vec![
+        fact(
+            "Jordan called Sam",
+            "call",
+            json!([
+                {"role": "subject", "quote": "Jordan", "name": "Jordan", "kind": "person"},
+                {"role": "object", "quote": "Sam", "name": "Sam", "kind": "person"}
+            ]),
+            None,
+        ),
+        fact(
+            "later Jordan wrote back",
+            "write",
+            json!([{"role": "subject", "quote": "Jordan", "name": "Jordan", "kind": "person"}]),
+            None,
+        ),
+    ];
+    let slots = ground(
+        text,
+        &[
+            detected("Jordan", 0, "person", 0.9),
+            detected("Jordan", 1, "place", 0.6),
+        ],
+        facts,
+        json!([{"name": "Jordan", "kind": "person"}, {"name": "Sam", "kind": "person"}]),
+    );
+    assert_eq!(
+        identities(&slots, |cited| cited == "Jordan"),
+        vec![("Jordan".to_owned(), Some("person"))],
+        "{slots:?}"
+    );
+}
+
+#[test]
+fn a_destination_the_composer_calls_a_place_stays_apart_from_a_listed_person_of_its_name() {
+    // Personal note, as composed live with no detector span: the name is
+    // listed once as a person, so both of its spans carry that label, and
+    // only the destination role says place.
+    let text = "Georgia moved to Georgia last spring.";
+    let facts = vec![fact(
+        "Georgia moved to Georgia",
+        "move",
+        json!([
+            {"role": "subject", "quote": "Georgia", "name": "Georgia", "kind": "person"},
+            {"role": "destination", "quote": "Georgia", "name": "Georgia", "kind": "place"}
+        ]),
+        None,
+    )];
+    let slots = ground(
+        text,
+        &[],
+        facts,
+        json!([{"name": "Georgia", "kind": "person"}]),
+    );
+    let kinds: Vec<_> = slots
+        .iter()
+        .filter(|slot| slot.cited == "Georgia")
+        .map(|slot| slot.kind)
+        .collect();
+    assert_eq!(kinds, vec![Some("person"), Some("place")], "{slots:?}");
+}
+
+#[test]
+fn a_detected_name_the_composer_names_as_another_referent_is_that_referents_spelling() {
+    // Sports club roster: the nickname is detected and listed, and the
+    // composer names the quoted nickname by the person's full name.
+    let text = "Robert Mensah, whom everyone calls Bobby, coaches the swim team.";
+    let facts = vec![
+        fact(
+            "whom everyone calls Bobby",
+            "call",
+            json!([
+                {"role": "object", "quote": "Bobby", "name": "Robert Mensah", "kind": "person"}
+            ]),
+            None,
+        ),
+        fact(
+            "Robert Mensah, whom everyone calls Bobby, coaches the swim team",
+            "coach",
+            json!([
+                {"role": "subject", "quote": "Robert Mensah", "name": "Robert Mensah", "kind": "person"}
+            ]),
+            None,
+        ),
+    ];
+    let slots = ground(
+        text,
+        &[
+            detected("Robert Mensah", 0, "person", 0.99),
+            detected("Bobby", 0, "person", 0.88),
+        ],
+        facts,
+        json!([{"name": "Robert Mensah", "kind": "person"}, {"name": "Bobby", "kind": "person"}]),
+    );
+    assert_eq!(
+        identities(&slots, |cited| cited == "Bobby" || cited == "Robert Mensah"),
+        vec![("Robert Mensah".to_owned(), Some("person"))],
+        "{slots:?}"
+    );
+}

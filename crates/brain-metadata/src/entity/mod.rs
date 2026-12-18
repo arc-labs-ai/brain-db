@@ -8,6 +8,7 @@ pub mod keys;
 pub mod lifecycle;
 pub mod merge;
 pub mod ops;
+pub mod partial_names;
 pub mod reindex;
 pub mod review;
 pub mod subject_names;

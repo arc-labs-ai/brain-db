@@ -218,6 +218,11 @@ impl<'a> AdmissionBindings<'a> {
                                     spelling: name.into(),
                                 });
                             }
+                            // A detected name the composer gave the referent's
+                            // name is another name of the entity, recorded as
+                            // its spelling ("Bobby" for Robert Mensah).
+                            CandidateEntityRef::Named(_)
+                                if is_name_sized(surface) && self.detects_name_at(*span) => {}
                             CandidateEntityRef::Named(_) => references.push(Reference {
                                 span: *span,
                                 name: name.into(),
@@ -642,6 +647,16 @@ impl<'a> AdmissionBindings<'a> {
             value: cited(Value::Literal(spelling.into()), citation),
             entity_type: None,
             downgrade: Some(DowngradeReason::UnresolvedEntity),
+        })
+    }
+
+    /// Whether a detector finding of an entity label spans exactly `span`.
+    fn detects_name_at(&self, span: Span) -> bool {
+        let labels = self.input.schema().detection_labels();
+        self.input.findings().as_slice().iter().any(|finding| {
+            finding.span == span
+                && labels.kind(finding.label)
+                    == Some(brain_core::nodes::assertion_derivation::LabelGroupKind::Entity)
         })
     }
 

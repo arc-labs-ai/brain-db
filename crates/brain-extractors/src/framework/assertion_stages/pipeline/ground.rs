@@ -8,6 +8,10 @@ use brain_core::nodes::{AssertionEntityType, EntityTypeResolution, StateProperty
 
 use super::*;
 
+/// The qualifier label of a referent grounding found inside a fact's
+/// evidence that no role of the fact holds.
+pub const EMBEDDED_REFERENT: &str = "referent";
+
 /// One span that may name an entity: a detector finding, or a proper name the
 /// compose call marked where no finding covers the same span.
 #[derive(Clone, Copy)]
@@ -405,7 +409,7 @@ pub fn bind(
                     entity(&referents[index], None)
                 };
                 CandidateRole::Qualifier {
-                    label: "referent".into(),
+                    label: EMBEDDED_REFERENT.into(),
                     value,
                 }
             }));

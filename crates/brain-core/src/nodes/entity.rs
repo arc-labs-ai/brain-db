@@ -96,9 +96,11 @@ impl EntityType {
 /// The open, coarse kind of an entity: the key of the detection label whose
 /// evidence named it, such as `person` or `place`.
 ///
-/// A kind is not a declared entity type. It never takes part in identity, so
-/// one name labelled differently in two memories stays one entity, and a user
-/// schema's declared types are unaffected by it.
+/// A kind is not a declared entity type, and a user schema's declared types
+/// are unaffected by it. It takes part in identity only to keep a person
+/// apart from a non-person spelled alike ("Georgia" the person and "Georgia"
+/// the state); one name labelled two non-person kinds in two memories (an
+/// organization and its premises) stays one entity.
 ///
 /// - Chat "Tessa arrived." detected as `person` → kind `person`.
 /// - Ticket "The payments-api leaked connections." named as `thing` → kind `thing`.
@@ -112,6 +114,8 @@ impl EntityKind {
     pub const MAX_BYTES: usize = 64;
     /// The system schema's referent label for a named individual.
     pub const PERSON: &'static str = "person";
+    /// The system schema's referent label for a named organization.
+    pub const ORGANIZATION: &'static str = "organization";
 
     /// The kind for a detection label key; `None` for an empty or over-long key.
     #[must_use]
@@ -136,6 +140,19 @@ impl EntityKind {
     #[must_use]
     pub fn is_person(&self) -> bool {
         &*self.0 == Self::PERSON
+    }
+
+    /// Whether the kind names an organization.
+    #[must_use]
+    pub fn is_organization(&self) -> bool {
+        &*self.0 == Self::ORGANIZATION
+    }
+
+    /// Whether an entity of this kind and one of `other` may be one
+    /// individual: a person never is a non-person.
+    #[must_use]
+    pub fn may_be_same_individual(&self, other: &Self) -> bool {
+        self.is_person() == other.is_person()
     }
 }
 
