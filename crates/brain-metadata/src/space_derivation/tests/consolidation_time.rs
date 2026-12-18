@@ -2,7 +2,7 @@
 //! never decides a cell against them; a state dated to a period ("as of
 //! today") holds from that period on instead of ending with it.
 
-use super::liveness::{vocabulary, FixtureExtraction};
+use super::liveness::{citation, vocabulary, FixtureExtraction};
 use super::*;
 use crate::statement::{contest_claims, read_evidence_ids_w, statement_get};
 use crate::tables::edge::{
@@ -1125,5 +1125,83 @@ fn an_event_keeps_the_time_its_source_states_and_is_dated_only_by_a_date() {
             "{text}"
         );
         assert_eq!(events[0].event_at_unix_nanos, event_at, "{text}");
+    }
+}
+
+/// Content a subject tells of itself commits as its own claim, while the
+/// telling fact keeps its event; content told of someone else files no claim.
+/// Clinical intake, a personal note and an ops handover alike.
+#[test]
+fn a_self_report_commits_its_claim_and_anothers_account_files_none() {
+    use brain_core::nodes::assertion_derivation::{CandidateCitation, CandidateRef, CandidateSlot};
+    use brain_core::nodes::{Modality, StructuralSlot};
+    for (text, teller, verb, content, told, sense, value) in [
+        (
+            "Ravi Kumar reports chest pain since Tuesday.",
+            "Ravi Kumar",
+            "reports",
+            "chest pain since Tuesday",
+            "Ravi Kumar",
+            "pain",
+            "chest pain",
+        ),
+        (
+            "Ana Lima says Ana Lima moved to Quito.",
+            "Ana Lima",
+            "says",
+            "Ana Lima moved to Quito",
+            "Ana Lima",
+            "moved",
+            "Quito",
+        ),
+        (
+            "Priya Nair says Omar Haddad fixed the leak.",
+            "Priya Nair",
+            "says",
+            "Omar Haddad fixed the leak",
+            "Omar Haddad",
+            "fixed",
+            "the leak",
+        ),
+    ] {
+        let names = [(teller, "individual"), (told, "individual")];
+        let (_dir, db, first) = fixture();
+        let schema = vocabulary(&db);
+        let mut input =
+            FixtureExtraction::new(&schema, text, &names[..1 + usize::from(teller != told)])
+                .with_modality(Modality::Actual);
+        let report = vec![
+            input.slot_role(StructuralSlot::Subject, teller),
+            CandidateRole::Content {
+                value: CandidateSlot::Assertion {
+                    target: CandidateRef::Local(2),
+                    citation: CandidateCitation::Quote(CitationRef::Text(citation(text, content))),
+                },
+                question: None,
+            },
+        ];
+        input.push(AssertionKind::Event, verb, report, Vec::new(), None);
+        let told_roles = vec![
+            input.slot_role(StructuralSlot::Subject, told),
+            input.slot_role(StructuralSlot::Object, value),
+        ];
+        input.push(AssertionKind::Event, sense, told_roles, Vec::new(), None);
+        input.publish(&db, first, 10);
+        let claims: Vec<String> = statements(&db)
+            .iter()
+            .filter_map(|statement| match &statement.object {
+                StatementObject::Value(StatementValue::Text(text)) => Some(text.clone()),
+                StatementObject::Entity(_) => Some("entity".to_owned()),
+                _ => None,
+            })
+            .collect();
+        let self_report = teller == told;
+        assert_eq!(
+            claims
+                .iter()
+                .any(|claim| claim == value || claim == "entity"),
+            self_report,
+            "{text}: {claims:?}"
+        );
     }
 }

@@ -3651,7 +3651,8 @@ fn apply_prepared_assertion_set(
                     session_id: derivation.session.raw(),
                 });
             }
-            if kind == AssertionKind::Event {
+            // A self-report's event is posted by the fact that tells it.
+            if kind == AssertionKind::Event && !assertion.nested() {
                 let event = EventId::from_source(
                     derivation.identity.generation(),
                     EventSourceKey::new(first, id.generation().get(), id.ordinal()),
