@@ -8,6 +8,13 @@
 //! current claims of its single-valued properties: the open, write-coined
 //! stateful predicates a stated property is filed under.
 //!
+//! A word of the memory that is a whole word of exactly one entity name of
+//! the space, and of no other, names that entity too ("P-7" names `Pump
+//! P-7`): the entity name trigram index finds every name holding all of the
+//! word's trigrams, and the one candidate's name is read to confirm the word.
+//! A word whose trigrams are common to more names than the index reads, or
+//! that more than one name holds, names nothing.
+//!
 //! - Chat "Our team standup is at 9:30" → `team standup · start time · T10:00`.
 //! - Contract note "Acme Corp cut the price" → `Acme Corp · annual price · $48,000 per year`.
 //! - Sensor log "Sensor T-12 now reads 36.1 C" → `Sensor T-12 · temperature reading · 37.5 C`.
@@ -17,7 +24,11 @@ use brain_core::{EntityId, EntityTypeId};
 use redb::{ReadTransaction, ReadableTable};
 
 use super::admission_bind::{word_spans, MAX_KNOWN_NAME_WORDS};
-use crate::entity::ops::{entity_identity_get, entity_lookup_by_name_tag, EntityOpError};
+use crate::entity::ops::{
+    entity_identity_get, entity_lookup_by_name_tag, entity_rendered_name, normalize_name,
+    EntityOpError,
+};
+use crate::entity::trigram::{bounded_candidates, extract_trigrams, TrigramBounds, TrigramOpError};
 use crate::statement::StatementOpError;
 use crate::tables::entity_mention::EntityKeys;
 use crate::tables::predicate::PREDICATES_TABLE;
@@ -35,6 +46,14 @@ pub const MAX_KNOWN_HOLDERS: usize = 16;
 /// Cell-index rows read per holder.
 pub const MAX_KNOWN_ROWS_PER_HOLDER: usize = 64;
 
+/// Distinct words of one memory probed as the distinctive word of a longer
+/// name; later words are not probed.
+pub const MAX_DISTINCT_WORD_PROBES: usize = 64;
+
+/// Index rows read per trigram of a probed word: a trigram more names hold
+/// leaves the word without a distinctive holder.
+const DISTINCT_WORD_POSTINGS: usize = 32;
+
 /// Longest redirect chain followed from a merged entity to its survivor.
 const MAX_MERGE_HOPS: usize = 8;
 
@@ -44,6 +63,8 @@ pub enum KnownPropertiesError {
     Entity(#[from] EntityOpError),
     #[error(transparent)]
     Statement(#[from] StatementOpError),
+    #[error(transparent)]
+    Trigram(#[from] TrigramOpError),
     #[error(transparent)]
     Table(#[from] redb::TableError),
     #[error(transparent)]
@@ -159,7 +180,68 @@ fn named_holders(
             None => first += 1,
         }
     }
+    let mut probed: Vec<String> = Vec::new();
+    for word in text.split_whitespace().take(MAX_KNOWN_SCAN_WORDS) {
+        if holders.len() >= MAX_KNOWN_HOLDERS || probed.len() >= MAX_DISTINCT_WORD_PROBES {
+            break;
+        }
+        let word = normalize_name(word.trim_matches(|ch: char| !ch.is_alphanumeric()));
+        if word.is_empty() || probed.contains(&word) {
+            continue;
+        }
+        if let Some(found) = distinct_word_holder(txn, keys, scope, entity_types, &word)? {
+            if !holders.iter().any(|(known, _)| *known == found.0) {
+                holders.push(found);
+            }
+        }
+        probed.push(word);
+    }
     Ok(holders)
+}
+
+/// The one live entity whose longer name holds `word` (normalised) as a whole
+/// word, with that name; `None` when no name or several names hold it, or
+/// when a trigram of the word is too common to read every name holding it.
+fn distinct_word_holder(
+    txn: &ReadTransaction,
+    keys: &dyn EntityKeys,
+    scope: RowScope,
+    entity_types: &[EntityTypeId],
+    word: &str,
+) -> Result<Option<(EntityId, String)>, KnownPropertiesError> {
+    let trigrams = extract_trigrams(word).len();
+    if trigrams == 0 {
+        return Ok(None);
+    }
+    let bounds = TrigramBounds::new(trigrams, DISTINCT_WORD_POSTINGS, 2);
+    let mut found = None;
+    for &entity_type in entity_types {
+        let candidates = bounded_candidates(txn, scope, entity_type, word, bounds)?;
+        if candidates.stop_trigrams() > 0 {
+            return Ok(None);
+        }
+        for &(id, matched) in candidates.candidates() {
+            if usize::from(matched) < trigrams {
+                continue;
+            }
+            let Some(live) = survivor(txn, scope, id)? else {
+                continue;
+            };
+            if found.is_some_and(|other| other != live) {
+                return Ok(None);
+            }
+            found = Some(live);
+        }
+    }
+    let Some(entity) = found else {
+        return Ok(None);
+    };
+    let Some(name) = entity_rendered_name(txn, keys, entity)? else {
+        return Ok(None);
+    };
+    let normalized = normalize_name(&name.canonical_name);
+    let holds = normalized != word && normalized.split(' ').any(|part| part == word);
+    Ok(holds.then_some((entity, name.canonical_name)))
 }
 
 /// The one live entity of `scope` that `spelling` names under any of

@@ -487,6 +487,20 @@ fn window_detection_rebases_the_same_source_spans() {
 /// `slot#name` for a named entity no detection spells, or `slot:'text'` for
 /// a literal.
 fn ground_subject(text: &str, subject: &str, name: Option<&str>, detected: &[&str]) -> Vec<String> {
+    ground_fact(text, subject, name, None, detected).0
+}
+
+/// Grounds one composed fact over `text` whose subject role quotes `subject`
+/// with the composer's `name`, stating a single value of `property` when
+/// given; renders the roles as [`ground_subject`] does, with the fact's
+/// grounded property name.
+fn ground_fact(
+    text: &str,
+    subject: &str,
+    name: Option<&str>,
+    property: Option<&str>,
+    detected: &[&str],
+) -> (Vec<String>, Option<String>) {
     let schema = schema();
     let deadline = Instant::now() + Duration::from_secs(30);
     let findings = DetectInput {
@@ -537,6 +551,9 @@ fn ground_subject(text: &str, subject: &str, name: Option<&str>, detected: &[&st
         Some(name) => json!([{"role": "subject", "quote": subject, "name": name, "kind": ""}]),
         None => json!([{"role": "subject", "quote": subject}]),
     };
+    if let Some(property) = property {
+        composed["property"] = json!({"name": property, "values": "one", "known": null});
+    }
     let mut rows = composition::decode(input, &json!({"assertions": [composed]}).to_string())
         .unwrap()
         .into_value()
@@ -546,7 +563,7 @@ fn ground_subject(text: &str, subject: &str, name: Option<&str>, detected: &[&st
     let CandidateOutcome::Decoded(candidate) = &rows[0].outcome else {
         panic!("{rows:?}");
     };
-    candidate
+    let roles = candidate
         .parts()
         .roles
         .iter()
@@ -564,7 +581,112 @@ fn ground_subject(text: &str, subject: &str, name: Option<&str>, detected: &[&st
             CandidateSlot::Literal { text, .. } => format!("{:?}:'{text}'", role.slot()),
             other => panic!("{other:?}"),
         })
-        .collect()
+        .collect();
+    let property = candidate
+        .parts()
+        .property
+        .as_ref()
+        .map(|property| property.name().to_owned());
+    (roles, property)
+}
+
+#[test]
+fn a_value_of_a_description_is_held_by_the_one_named_referent_its_quote_holds_in_any_domain() {
+    for (text, subject, name, property, detected, roles, filed) in [
+        // Two tenants' notice periods stay two cells: each is held by its unit.
+        (
+            "The tenant in Unit 2 must give 60 days notice.",
+            "The tenant in Unit 2",
+            "tenant",
+            "notice period",
+            &["Unit 2"][..],
+            &["Subject=Unit 2"][..],
+            "tenant notice period",
+        ),
+        (
+            "Our contract with Dataloop is billed at $15 per seat.",
+            "Our contract with Dataloop",
+            "contract",
+            "price per seat",
+            &["Dataloop"][..],
+            &["Subject=Dataloop"][..],
+            "contract price per seat",
+        ),
+        // A property name that already says what the value is of keeps it.
+        (
+            "The on-call owner for Search Cluster is Priya.",
+            "The on-call owner for Search Cluster",
+            "on-call owner",
+            "on-call owner",
+            &["Search Cluster"][..],
+            &["Subject=Search Cluster"][..],
+            "on-call owner",
+        ),
+    ] {
+        assert_eq!(
+            ground_fact(text, subject, Some(name), Some(property), detected),
+            (
+                roles.iter().map(|role| (*role).to_owned()).collect(),
+                Some(filed.to_owned())
+            ),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_description_keeps_its_value_when_its_quote_names_no_single_holder_or_it_is_a_name() {
+    for (text, subject, name, property, detected, roles, filed) in [
+        // Two named parties: the description belongs to neither alone.
+        (
+            "The contract between Acme and Globex is worth $9,000.",
+            "The contract between Acme and Globex",
+            "contract",
+            Some("contract value"),
+            &["Acme", "Globex"][..],
+            &["Subject#contract", "Qualifiers=Acme", "Qualifiers=Globex"][..],
+            Some("contract value"),
+        ),
+        // No named referent in the quote.
+        (
+            "The patient weighs 82 kg.",
+            "The patient",
+            "patient",
+            Some("weight"),
+            &[][..],
+            &["Subject#patient"][..],
+            Some("weight"),
+        ),
+        // A fact stating no property value keeps its subject.
+        (
+            "The tenant in Unit 2 moved out.",
+            "The tenant in Unit 2",
+            "tenant",
+            None,
+            &["Unit 2"][..],
+            &["Subject#tenant", "Qualifiers=Unit 2"][..],
+            None,
+        ),
+        // A name the text marks as one is no description.
+        (
+            "The Harbor Lease for Unit 9 runs at $2,100 per month.",
+            "The Harbor Lease for Unit 9",
+            "Harbor Lease",
+            Some("monthly rent"),
+            &["Unit 9"][..],
+            &["Subject#Harbor Lease", "Qualifiers=Unit 9"][..],
+            Some("monthly rent"),
+        ),
+    ] {
+        assert_eq!(
+            ground_fact(text, subject, Some(name), property, detected),
+            (
+                roles.iter().map(|role| (*role).to_owned()).collect(),
+                filed.map(str::to_owned)
+            ),
+            "{text}"
+        );
+    }
 }
 
 #[test]
