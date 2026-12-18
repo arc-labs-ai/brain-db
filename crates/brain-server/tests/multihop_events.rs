@@ -794,7 +794,16 @@ async fn event_operators_return_distinct_values_with_evidence() {
     revoked_client.finish().await;
 
     let (_, cursor) = page(native.event(SPACE, first_page.clone()).await);
-    let forgotten = expected.remove(&lot(100)).expect("witness after cursor")[0];
+    // Values order by their UTF-8 bytes, so the greatest key ("lot 90") is
+    // read only after the two-value first page.
+    let after_cursor = expected
+        .keys()
+        .next_back()
+        .cloned()
+        .expect("a value after the cursor");
+    let forgotten = expected
+        .remove(&after_cursor)
+        .expect("witness after cursor")[0];
     fixture
         .client
         .forget(SPACE, SUBJECT, forgotten.memory_id)
