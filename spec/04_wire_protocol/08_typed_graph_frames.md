@@ -515,8 +515,15 @@ pub enum StatementValueWire {
     Bool(bool),
     UnixNanos(u64),
     Blob(Vec<u8>),                     // ≤ 64 KiB per blob cap
+    Time(String),                      // a stated time in its single ISO 8601 / EDTF form
 }
 ```
+
+`Time` carries a time of day (`"T09:30"`, `"T02:00Z"`), a date, month or year
+(`"2026-12-21"`, `"XXXX-03-03"` for an unstated year, `"2026-11"`), a date and
+time (`"2026-12-21T10:00"`) or a period of these (`"T10:05/T10:19"`). Two equal
+times have one form: a clock reads `hh:mm`, with seconds only when not zero
+(`"7:30"`, `"07:30:00"` → `"T07:30"`). A decoder refuses any other string.
 
 The schema DSL enforces object-type constraints per predicate (e.g. `manages` requires `EntityRef<Person>`). The wire layer carries the typed value; semantic validation happens in the handler against the predicate's declared type.
 
@@ -550,6 +557,7 @@ pub struct StatementView {
     pub valid_from_unix_nanos: u64,    // 0 if None
     pub valid_to_unix_nanos: u64,      // 0 if None
     pub event_at_unix_nanos: u64,      // 0 if None / not an Event
+    pub event_time: Option<String>,    // an Event's time as its source states it; omitted when None
     pub version: u32,
     pub superseded_by: WireUuid,       // [0;16] if not superseded
     pub supersedes: WireUuid,          // [0;16] if root of chain
@@ -566,6 +574,14 @@ pub struct StatementView {
 stored polarity as text (`positive` or `negative`); a `negative` claim names a
 value its subject does not hold and is never read as the value it states.
 Optional fields become "sentinel zero" rather than `Option<T>` for the same sentinel-zero wire reason as `EntityView`.
+
+`event_time` is an Event's time as its source states it, in the `Time` form
+above, whether or not it names an instant: the "10:05 deploy" → `"T10:05"`,
+errors "for 14 minutes after the 10:05 deploy" → `"T10:05/T10:19"`, a signing
+"on March 3" with the year inferred → `"2026-03-03?"`. `event_at_unix_nanos` is
+its start when it names one (a known date, or one whose year the reference
+supplies); a time of day with no date leaves it `0`. The key is omitted for a
+claim that is no Event and for an Event whose source states no time.
 
 `subject_caption` and `object_caption` name the claim's entity endpoints as the
 read's own snapshot saw them (see `EntityCaptionWire` under `RelationView`), so

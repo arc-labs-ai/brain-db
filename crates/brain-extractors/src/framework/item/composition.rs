@@ -20,7 +20,7 @@ use brain_core::nodes::assertion_derivation::{DetectionLabelId, NamedMention, MA
 use brain_core::nodes::{
     AssertionKind, AssertionPredicate, AssertionTime, AttributionBasis, KnownProperties, Modality,
     Polarity, PredicateResolution, PropertyValues, Recurrence, SourceContext, StateProperty,
-    StructuralSlot, STATED_TIME_VALUE,
+    StructuralSlot, STATED_TIME_VALUE, UNNAMED_QUANTITY_KINDS,
 };
 use brain_core::time::Span;
 use serde::Deserialize;
@@ -1297,7 +1297,7 @@ impl ValueFillers<'_> {
 }
 
 fn is_quantity(kind: &str) -> bool {
-    matches!(kind, "quantity" | "measurement" | "derived_quantity") || kind.contains("duration")
+    UNNAMED_QUANTITY_KINDS.contains(&kind) || kind.contains("duration")
 }
 
 fn circumstance_slot(kind: &str) -> StructuralSlot {

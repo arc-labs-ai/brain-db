@@ -38,8 +38,10 @@ use crate::nodes::kinds::StatementKind;
 use crate::MemoryId;
 
 mod derived_fact;
+mod stated_time;
 
 pub use derived_fact::{CanonicalFact, EvidenceSpan, FactObjectKey, FactValidationError};
+pub use stated_time::StatedTime;
 
 // ---------------------------------------------------------------------------
 // Constants.
@@ -121,6 +123,9 @@ pub enum StatementValue {
     UnixNanos(u64),
     /// Opaque bytes (caps at 64 KiB at the wire layer).
     Blob(Vec<u8>),
+    /// A time of day, date, date and time or period the claim states as its
+    /// value ("the standup is at 9:30" → `T09:30`).
+    Time(StatedTime),
 }
 
 impl Eq for StatementValue {}
@@ -490,6 +495,14 @@ pub struct Statement {
     pub valid_to_unix_nanos: Option<u64>,
     /// Required for `Event` kind; `None` for `Fact` / `Preference`.
     pub event_at_unix_nanos: Option<u64>,
+    /// When an event happened as its source states it — a date, a date and
+    /// time, a time of day or a period — whether or not that places it on
+    /// the timeline: the "10:05 deploy" → `T10:05`, errors "for 14 minutes
+    /// after the 10:05 deploy" → `T10:05/T10:19`, a signing "on March 3" →
+    /// `XXXX-03-03`. `event_at` is its start when it names an instant.
+    /// `None` for a claim that is no event and for an event whose source
+    /// states no time.
+    pub event_time: Option<StatedTime>,
 
     pub version: u32,
     pub superseded_by: Option<StatementId>,
@@ -540,7 +553,8 @@ impl Statement {
     /// - `version = 1`
     /// - `superseded_by = None`, `supersedes = None`
     /// - `tombstoned = false`
-    /// - `valid_from / valid_to / event_at = None` (caller may override)
+    /// - `valid_from / valid_to / event_at / event_time = None` (caller may
+    ///   override)
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn new_root(
@@ -576,6 +590,7 @@ impl Statement {
             valid_from_unix_nanos: None,
             valid_to_unix_nanos: None,
             event_at_unix_nanos: None,
+            event_time: None,
             version: 1,
             superseded_by: None,
             supersedes: None,

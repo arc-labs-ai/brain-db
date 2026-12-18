@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 
-use super::{StatementObject, StatementValue};
+use super::{StatedTime, StatementObject, StatementValue};
 use crate::ids::{EntityId, MemoryId, PredicateId};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -152,6 +152,7 @@ impl TryFrom<&StatementObject> for FactObjectKey {
             ObjectKey::Bool(value) => ObjectKey::Bool(value),
             ObjectKey::UnixNanos(value) => ObjectKey::UnixNanos(value),
             ObjectKey::Blob(bytes) => ObjectKey::Blob(bytes.to_vec()),
+            ObjectKey::Time(time) => ObjectKey::Time(time.clone()),
         }))
     }
 }
@@ -166,6 +167,7 @@ impl From<FactObjectKey> for StatementObject {
             ObjectKey::Bool(value) => StatementValue::Bool(value),
             ObjectKey::UnixNanos(value) => StatementValue::UnixNanos(value),
             ObjectKey::Blob(bytes) => StatementValue::Blob(bytes),
+            ObjectKey::Time(time) => StatementValue::Time(time),
         };
         Self::Value(value)
     }
@@ -180,6 +182,7 @@ enum ObjectKey<Text, Blob> {
     Bool(bool),
     UnixNanos(u64),
     Blob(Blob),
+    Time(StatedTime),
 }
 
 impl<'a> ObjectKey<&'a str, &'a [u8]> {
@@ -198,6 +201,7 @@ impl<'a> ObjectKey<&'a str, &'a [u8]> {
             StatementValue::Bool(value) => Self::Bool(*value),
             StatementValue::UnixNanos(value) => Self::UnixNanos(*value),
             StatementValue::Blob(bytes) => Self::Blob(bytes),
+            StatementValue::Time(time) => Self::Time(time.clone()),
         })
     }
 }

@@ -870,6 +870,7 @@ fn render_value(v: &StatementValue) -> String {
         StatementValue::Bool(b) => b.to_string(),
         StatementValue::UnixNanos(n) => format!("unix_ns:{n}"),
         StatementValue::Blob(b) => format!("<blob:{}>", b.len()),
+        StatementValue::Time(time) => time.to_string(),
     }
 }
 

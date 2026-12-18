@@ -56,6 +56,11 @@ pub fn validate_statement_shape(s: &Statement) -> Result<(), StatementOpError> {
                     "only Event may set event_at_unix_nanos",
                 ));
             }
+            if s.event_time.is_some() {
+                return Err(StatementOpError::InvalidArgument(
+                    "only Event may set event_time",
+                ));
+            }
         }
     }
     if let (Some(from), Some(to)) = (s.valid_from_unix_nanos, s.valid_to_unix_nanos) {

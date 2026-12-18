@@ -311,34 +311,7 @@ impl<'a> FixtureExtraction<'a> {
         let roles = [StructuralSlot::Subject, StructuralSlot::Object]
             .into_iter()
             .zip(values)
-            .map(|(slot, quote)| {
-                let span = citation(self.text, quote);
-                let value = self
-                    .findings
-                    .as_slice()
-                    .iter()
-                    .find(|finding| finding.span == span)
-                    .map_or_else(
-                        || CandidateSlot::Literal {
-                            citation: CandidateCitation::Quote(CitationRef::Text(span)),
-                            text: (*quote).into(),
-                        },
-                        |finding| {
-                            let mut entity = CandidateEntity::new(
-                                CandidateEntityRef::Finding(finding.id),
-                                None,
-                                false,
-                            );
-                            if let (StructuralSlot::Subject, Some(name)) =
-                                (slot, self.resolved_subject)
-                            {
-                                entity.record_resolved_name(name).unwrap();
-                            }
-                            CandidateSlot::Entity(entity)
-                        },
-                    );
-                CandidateRole::Slot { slot, value }
-            })
+            .map(|(slot, quote)| self.slot_role(slot, quote))
             .collect();
         let circumstances = timestamp
             .into_iter()
@@ -368,6 +341,32 @@ impl<'a> FixtureExtraction<'a> {
             })
             .collect();
         self.push(kind, surface, roles, circumstances, property);
+    }
+
+    /// The role filling `slot` with `quote`: the finding that spells it, else
+    /// a literal cited by it.
+    pub fn slot_role(&self, slot: StructuralSlot, quote: &str) -> CandidateRole {
+        let span = citation(self.text, quote);
+        let value = self
+            .findings
+            .as_slice()
+            .iter()
+            .find(|finding| finding.span == span)
+            .map_or_else(
+                || CandidateSlot::Literal {
+                    citation: CandidateCitation::Quote(CitationRef::Text(span)),
+                    text: quote.into(),
+                },
+                |finding| {
+                    let mut entity =
+                        CandidateEntity::new(CandidateEntityRef::Finding(finding.id), None, false);
+                    if let (StructuralSlot::Subject, Some(name)) = (slot, self.resolved_subject) {
+                        entity.record_resolved_name(name).unwrap();
+                    }
+                    CandidateSlot::Entity(entity)
+                },
+            );
+        CandidateRole::Slot { slot, value }
     }
 
     /// An open or declared candidate over the whole text, its predicate cited

@@ -2234,6 +2234,11 @@ pub struct ClaimView {
     /// equals an entity's name.
     #[serde(default, with = "crate::cbor::opt_byte_array16")]
     pub object_entity_id: Option<WireUuid>,
+    /// The typed literal the claim states — a `Time` (`"T09:30"`), text, an
+    /// amount — so a caller compares values by type, never by the label;
+    /// `None` for an entity object.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_value: Option<crate::ops::statement::StatementValueWire>,
     /// The claim's stored state. `Contested` on every claim of a contested
     /// cell; `Current` on a `SINGULAR` or `SET` member.
     pub state: ClaimStateWire,

@@ -14,7 +14,7 @@ pub mod relation;
 pub mod source_context;
 pub mod statement;
 
-pub use default_assertion::year_from_reference;
+pub use default_assertion::{weekday_from_reference, year_from_reference};
 pub use default_assertion::{
     Alias, AnchorOffset, AnchorRelation, Assertion, AssertionError, AssertionKind, AssertionParts,
     AssertionTime, AssertionTimeBound, AssertionTimeBounds, AssertionTimeError, Attachment,
@@ -26,6 +26,7 @@ pub use default_assertion::{
     QuantityValue, Question, Recurrence, ReferenceBasis, ReferenceTime, Role, SegmentSource,
     Source, SourceContext, SourceContextError, SourceContextParts, StateProperty, StructuralSlot,
     TimeAnchor, TimeExplanationRef, Value, ValueError, YearSide, Zone, STATED_TIME_VALUE,
+    UNNAMED_QUANTITY_KINDS,
 };
 pub use entity::{Entity, EntityAttributes, EntityKind, EntityType};
 pub use event::{
@@ -41,6 +42,6 @@ pub use memory::{Memory, MemoryKind, Salience};
 pub use relation::{canonical_pair, Relation, RelationType};
 pub use source_context::SourceIdentity;
 pub use statement::{
-    EvidenceEntry, EvidenceRef, Predicate, Slot, Statement, StatementObject, StatementValue,
-    SubjectRef, TombstoneReason, INLINE_EVIDENCE_CAP,
+    EvidenceEntry, EvidenceRef, Predicate, Slot, StatedTime, Statement, StatementObject,
+    StatementValue, SubjectRef, TombstoneReason, INLINE_EVIDENCE_CAP,
 };

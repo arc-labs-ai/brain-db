@@ -11,9 +11,10 @@ use brain_core::{
             AdmissionReason, AssertionPredicateDef, AssertionRowRef, AssertionSetRows,
             CandidateSourceRole, MAX_DERIVATION_CANDIDATES,
         },
-        statement::{StatementObject, StatementValue},
-        Assertion, AttributionAgent, Citation, CitedValue, EntityKind, PredicateResolution,
-        Quantity, QuantityOf, QuantityValue, Role, StructuralSlot, Value, STATED_TIME_VALUE,
+        statement::{StatedTime, StatementObject, StatementValue},
+        Assertion, AssertionTime, AttributionAgent, AttributionBasis, Citation, CitedValue,
+        EntityKind, PredicateResolution, PropertyValues, Quantity, QuantityOf, QuantityValue, Role,
+        StateProperty, StructuralSlot, Value, STATED_TIME_VALUE, UNNAMED_QUANTITY_KINDS,
     },
     time::{Span, TimePoint},
     EntityId, EntityTypeId, PredicateId, RelationTypeId,
@@ -79,6 +80,19 @@ pub struct StatementEffect {
     pub object: StatementObject,
 }
 
+/// A stated amount a fact gives beside the value it states — a contract's
+/// term, a medication's dose, an outage's duration — filed as the value of
+/// the property the amount measures, held by the entity it is of, else by
+/// the fact's subject: "renew the contract for 2 years" → Acme Corp `term
+/// duration` 2 years; "started amlodipine 5 mg" → Patient `dose` 5 mg.
+#[derive(Serialize, Deserialize)]
+pub struct AmountEffect {
+    pub holder: EntityId,
+    /// The normalized name of the property the amount measures.
+    pub property: String,
+    pub object: StatementObject,
+}
+
 /// The relation type a projected edge carries.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProjectedRelation {
@@ -112,6 +126,13 @@ pub struct AssertionEffects<'a> {
     pub mentions: Vec<MentionEffect<'a>>,
     pub aliases: Cow<'a, [ResolvedAlias]>,
     pub statement: Option<StatementEffect>,
+    /// The amounts the fact states beside its value ([`AmountEffect`]), each
+    /// one no other fact of the memory already states for its holder.
+    pub amounts: Vec<AmountEffect>,
+    /// For content a subject tells of itself, the ordinal of the fact that
+    /// tells it: a told fact citing no time of its own is dated by the time
+    /// its telling cites ("Patient reports chest pain since Tuesday").
+    pub told_by: Option<u32>,
     pub edges: Vec<EdgeEffect>,
 }
 
@@ -149,6 +170,8 @@ pub fn project_assertions(
     };
     let mut previous = None;
     let mut created = HashSet::new();
+    let reports = self_reports(candidates.iter().map(BoundCandidate::assertion));
+    let mut rows = Vec::with_capacity(candidates.len());
     for candidate in candidates {
         let assertion = candidate.assertion();
         let ordinal = assertion.id();
@@ -158,16 +181,136 @@ pub fn project_assertions(
             return Err(OwnerRefusal::EffectsMismatch);
         }
         previous = Some(ordinal);
-        let effects =
-            project_row(input, candidate, creations, &mut created).map_err(|refusal| {
-                OwnerRefusal::Projection {
-                    ordinal,
-                    reason: refusal,
-                }
-            })?;
-        ciborium::into_writer(&effects, &mut writer).map_err(|_| OwnerRefusal::EffectsLimit)?;
+        let effects = project_row(
+            input,
+            candidate,
+            creations,
+            &mut created,
+            Telling::of(&reports, ordinal),
+        )
+        .map_err(|refusal| OwnerRefusal::Projection {
+            ordinal,
+            reason: refusal,
+        })?;
+        rows.push(effects);
+    }
+    let properties = candidates
+        .iter()
+        .filter_map(|candidate| candidate.assertion().property())
+        .map(|property| property.name().to_owned())
+        .collect();
+    keep_unstated_amounts(&mut rows, &properties);
+    for effects in &rows {
+        ciborium::into_writer(effects, &mut writer).map_err(|_| OwnerRefusal::EffectsLimit)?;
     }
     prepare_effects(input, writer.bytes.into_boxed_slice(), writer.max_bytes)
+}
+
+/// The facts a memory reports as told by their own subject — the content
+/// of a fact whose subject is the content's subject ("Patient reports chest
+/// pain since Tuesday", "Mia says she moved to Quito"). Such testimony is
+/// the subject's own account of itself, so it is asserted like a fact the
+/// source states. Content told by anyone else ("Lee says the lift works"),
+/// content only inferred, and content the source does not assert as
+/// holding stay inside the fact that carries them.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SelfReports {
+    /// The told content, each filing its own claim, with the fact that tells it.
+    told: BTreeMap<u32, u32>,
+    /// The facts that tell it: the told claim is their one statement, so they
+    /// file none of their own.
+    tellers: HashSet<u32>,
+}
+
+fn self_reports<'a>(assertions: impl IntoIterator<Item = &'a Assertion>) -> SelfReports {
+    let by_ordinal: BTreeMap<u32, &Assertion> = assertions
+        .into_iter()
+        .map(|assertion| (assertion.id(), assertion))
+        .collect();
+    let mut reports = SelfReports::default();
+    for host in by_ordinal.values() {
+        if host.nested() || !host.modality().is_asserted() {
+            continue;
+        }
+        let Some(teller) = subject_entity(host) else {
+            continue;
+        };
+        for role in host.roles() {
+            let Value::Assertion(content) = &role.filler().value else {
+                continue;
+            };
+            let Some(told) = by_ordinal.get(&content.ordinal()) else {
+                continue;
+            };
+            if told.nested()
+                && told.modality().is_asserted()
+                && subject_entity(told) == Some(teller)
+                && told
+                    .attribution()
+                    .iter()
+                    .all(|step| step.basis != AttributionBasis::Inferred)
+            {
+                reports.told.insert(content.ordinal(), host.id());
+                reports.tellers.insert(host.id());
+            }
+        }
+    }
+    reports
+}
+
+/// Keeps one claim per stated amount: drops every amount another fact of the
+/// memory already states — as its value or as an amount, for any holder (one
+/// "12 mois" is one claim, never one per party) — and every amount whose cell
+/// is a property a fact of the memory states as its own value (the term of a
+/// renewal is never filed in the renewal's price cell).
+fn keep_unstated_amounts(rows: &mut [AssertionEffects<'_>], properties: &HashSet<String>) {
+    let mut stated: HashSet<String> = rows
+        .iter()
+        .filter_map(|row| row.statement.as_ref())
+        .filter_map(|statement| amount_form(&statement.object))
+        .collect();
+    for row in rows {
+        row.amounts.retain(|amount| {
+            !properties.contains(&amount.property)
+                && amount_form(&amount.object).is_some_and(|object| stated.insert(object))
+        });
+    }
+}
+
+/// A text value in the form two statements of one amount share: compared
+/// without case or spacing differences.
+fn amount_form(object: &StatementObject) -> Option<String> {
+    match object {
+        StatementObject::Value(StatementValue::Text(text)) => Some(
+            text.split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase(),
+        ),
+        _ => None,
+    }
+}
+
+/// A row's part in a self-report.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Telling {
+    None,
+    /// The content a subject tells of itself, and the fact that tells it.
+    Told(u32),
+    /// The fact that tells it.
+    Teller,
+}
+
+impl Telling {
+    fn of(reports: &SelfReports, ordinal: u32) -> Self {
+        if let Some(&teller) = reports.told.get(&ordinal) {
+            Self::Told(teller)
+        } else if reports.tellers.contains(&ordinal) {
+            Self::Teller
+        } else {
+            Self::None
+        }
+    }
 }
 
 fn project_row<'a>(
@@ -175,6 +318,7 @@ fn project_row<'a>(
     candidate: &'a BoundCandidate,
     creations: &'a BTreeMap<EntityId, EntityCreation>,
     created: &mut HashSet<EntityId>,
+    telling: Telling,
 ) -> Result<AssertionEffects<'a>, AdmissionReason> {
     let assertion = candidate.assertion();
     validate_assertion_citations(assertion, input.text())
@@ -239,7 +383,7 @@ fn project_row<'a>(
         .predicate()
         .map(|predicate| predicate.resolution())
     {
-        _ if assertion.nested() => (None, Vec::new()),
+        _ if assertion.nested() && !matches!(telling, Telling::Told(_)) => (None, Vec::new()),
         Some(PredicateResolution::Declared(id)) => {
             let predicate = input
                 .schema()
@@ -250,8 +394,20 @@ fn project_row<'a>(
         Some(PredicateResolution::Open) => project_open(assertion, input.text())?,
         None => (None, Vec::new()),
     };
-    // Only a fact the source asserts as holding files a statement.
-    let statement = statement.filter(|_| assertion.modality().is_asserted());
+    // Only a fact the source asserts as holding files a statement. Content
+    // its subject reports of itself files its statement and links nothing.
+    let asserted = assertion.modality().is_asserted();
+    // A fact that tells a self-report files no claim beside the told one.
+    let statement = statement.filter(|_| asserted && telling != Telling::Teller);
+    let edges = if assertion.nested() {
+        Vec::new()
+    } else {
+        edges
+    };
+    let amounts = match (&statement, asserted) {
+        (Some(statement), true) => stated_amounts(assertion, statement.subject, input.text()),
+        _ => Vec::new(),
+    };
     let reference_unix_nanos = input
         .reference_time_for(assertion.span())
         .and_then(|reference| match reference.at().value() {
@@ -264,8 +420,89 @@ fn project_row<'a>(
         mentions,
         aliases: Cow::Borrowed(candidate.aliases()),
         statement,
+        amounts,
+        told_by: match telling {
+            Telling::Told(teller) => Some(teller),
+            Telling::None | Telling::Teller => None,
+        },
         edges,
     })
+}
+
+/// The amounts a fact states beside its value ([`AmountEffect`]): every
+/// quantity filler of a qualifier or a circumstance that the source states
+/// (neither inferred nor derived). A participant's amount is the fact's own
+/// value, never a second one.
+///
+/// The amount's cell is named from the fact it belongs to: the fact's sense
+/// and what the amount measures — its property ("renew" + "term duration",
+/// "start" + "dose"), else its unit ("take" + "mg") when the property is one
+/// of [`UNNAMED_QUANTITY_KINDS`] or only repeats words of the amount's own
+/// quote ("cada 12 horas" → "start horas"). Amounts of different facts never
+/// share a cell, and no cell is named by a word that only introduces the
+/// amount.
+fn stated_amounts(assertion: &Assertion, subject: EntityId, text: &str) -> Vec<AmountEffect> {
+    let Some(sense) = assertion.predicate().map(|sense| sense.base_form()) else {
+        return Vec::new();
+    };
+    fillers(assertion)
+        .filter(|(slot, _)| {
+            !matches!(
+                slot,
+                StructuralSlot::Subject
+                    | StructuralSlot::Object
+                    | StructuralSlot::Recipient
+                    | StructuralSlot::Participant
+                    | StructuralSlot::Origin
+                    | StructuralSlot::Destination
+            )
+        })
+        .filter_map(|(_, filler)| match (&filler.value, &filler.citation) {
+            (Value::Quantity(quantity), Citation::Span(span))
+                if !quantity.inferred() && !quantity.derived() =>
+            {
+                let quote = span.slice(text).unwrap_or_default();
+                let measure = if names_measure(quantity.property(), quote) {
+                    quantity.property()
+                } else {
+                    quantity.unit().text.trim()
+                };
+                if measure.is_empty() {
+                    return None;
+                }
+                let property =
+                    StateProperty::new(&format!("{sense} {measure}"), PropertyValues::One).ok()?;
+                let holder = match quantity.of() {
+                    Some(QuantityOf::Entity(id)) => *id,
+                    _ => subject,
+                };
+                Some(AmountEffect {
+                    holder,
+                    property: property.name().to_owned(),
+                    object: quantity_text(quantity),
+                })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether an amount's property label names what it measures: neither one
+/// of the contract's kinds for an unnamed amount nor only words of the
+/// amount's own quote.
+fn names_measure(property: &str, quote: &str) -> bool {
+    if property.trim().is_empty() || UNNAMED_QUANTITY_KINDS.contains(&property) {
+        return false;
+    }
+    let quoted: HashSet<String> = quote
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    !property
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .all(|word| quoted.contains(&word.to_lowercase()))
 }
 
 /// A declared predicate projects its statement and declared edge from its
@@ -348,8 +585,10 @@ fn project_open(
     text: &str,
 ) -> Result<(Option<StatementEffect>, Vec<EdgeEffect>), AdmissionReason> {
     let edges = related_edges(assertion, |_, _| false)?;
-    let Some(subject) = subject_entity(assertion) else {
-        return Ok((None, edges));
+    let (subject, undergoer) = match (subject_entity(assertion), undergoer(assertion)) {
+        (Some(subject), _) => (subject, false),
+        (None, Some(undergoer)) => (undergoer, true),
+        (None, None) => return Ok((None, edges)),
     };
     let property = assertion.property().is_some();
     let predicate = if property {
@@ -364,14 +603,34 @@ fn project_open(
         );
         return Ok((None, edges));
     }
-    let statement = stated_value(assertion, subject, text, property)
-        .or_else(|| cited_time(assertion))
+    // A property's value is never the words of when it holds ("renew the
+    // contract for 2 years" states no price); only a typed time is.
+    let statement = stated_value(assertion, subject, text, property, undergoer)
+        .or_else(|| {
+            cited_time(assertion).filter(|object| {
+                !property || matches!(object, StatementObject::Value(StatementValue::Time(_)))
+            })
+        })
         .map(|object| StatementEffect {
             subject,
             predicate,
             object,
         });
     Ok((statement, edges))
+}
+
+/// The entity a fact that names no subject at all is about: what it affects
+/// ("Sensor T-12 was recalibrated on Friday" → Sensor T-12). Its statement
+/// holds what the fact states of that entity, never the entity itself.
+fn undergoer(assertion: &Assertion) -> Option<EntityId> {
+    if assertion
+        .roles()
+        .iter()
+        .any(|role| matches!(role, Role::Subject(_)))
+    {
+        return None;
+    }
+    slot_filler(assertion, StructuralSlot::Object).and_then(entity)
 }
 
 /// One `related_to` edge from the entity subject to each entity link the
@@ -417,6 +676,7 @@ fn stated_value(
     subject: EntityId,
     text: &str,
     property: bool,
+    undergoer: bool,
 ) -> Option<StatementObject> {
     if let Some(stated) = stated_time_value(assertion) {
         return Some(stated);
@@ -432,6 +692,7 @@ fn stated_value(
         StructuralSlot::Participant,
     ]
     .into_iter()
+    .filter(|slot| !(undergoer && *slot == StructuralSlot::Object))
     .find_map(|slot| slot_filler(assertion, slot).and_then(value))
     .or_else(|| {
         fillers(assertion).find_map(|(slot, filler)| match (&filler.value, slot) {
@@ -441,11 +702,9 @@ fn stated_value(
     })
     .or_else(|| {
         fillers(assertion).find_map(|(slot, filler)| match (&filler.value, slot) {
-            (Value::Time(time), StructuralSlot::Qualifiers) if time.span().is_some() => time
-                .value()
-                .map(canonical_time)
-                .or_else(|| time.text().map(str::to_owned))
-                .map(|value| StatementObject::Value(StatementValue::Text(value))),
+            (Value::Time(time), StructuralSlot::Qualifiers) if time.span().is_some() => {
+                time_object(time)
+            }
             _ => None,
         })
     })
@@ -460,55 +719,25 @@ fn stated_time_value(assertion: &Assertion) -> Option<StatementObject> {
         Role::Qualifier { label, value } if &**label == STATED_TIME_VALUE => match &value.value {
             Value::Time(time) => time
                 .value()
-                .map(|value| StatementObject::Value(StatementValue::Text(canonical_time(value)))),
+                .and_then(StatedTime::parse)
+                .map(|time| StatementObject::Value(StatementValue::Time(time))),
             _ => None,
         },
         _ => None,
     })
 }
 
-/// One time of day in the single form two equal times share: `Thh:mm`, with
-/// seconds only when they are not zero (`T7:30` → `T07:30`, `T10` →
-/// `T10:00`, `T10:00:00` → `T10:00`). Any other value (a date, a period, a
-/// zoned time) is kept as resolved.
-#[must_use]
-pub fn canonical_time(value: &str) -> String {
-    let Some(clock) = value.strip_prefix('T') else {
-        return value.to_owned();
-    };
-    let mut parts = clock.split(':');
-    let field = |part: Option<&str>| {
-        part.filter(|part| {
-            (1..=2).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_digit())
+/// A cited time as a statement value: the stated time its normalized value
+/// names ([`StatedTime`]), else the words cited for it.
+fn time_object(time: &AssertionTime) -> Option<StatementObject> {
+    time.value()
+        .and_then(StatedTime::parse)
+        .map(StatementValue::Time)
+        .or_else(|| {
+            time.text()
+                .map(|text| StatementValue::Text(text.to_owned()))
         })
-        .and_then(|part| part.parse::<u8>().ok())
-    };
-    let (hour, minute, second, rest) = (parts.next(), parts.next(), parts.next(), parts.next());
-    let (Some(hour), None) = (field(hour), rest) else {
-        return value.to_owned();
-    };
-    let minute = match minute {
-        None => 0,
-        Some(minute) => match field(Some(minute)) {
-            Some(minute) => minute,
-            None => return value.to_owned(),
-        },
-    };
-    let second = match second {
-        None => 0,
-        Some(second) => match field(Some(second)) {
-            Some(second) => second,
-            None => return value.to_owned(),
-        },
-    };
-    if hour > 24 || minute > 59 || second > 60 {
-        return value.to_owned();
-    }
-    if second == 0 {
-        format!("T{hour:02}:{minute:02}")
-    } else {
-        format!("T{hour:02}:{minute:02}:{second:02}")
-    }
+        .map(StatementObject::Value)
 }
 
 /// Whether a projected statement's value is the very time its fact cites
@@ -516,24 +745,26 @@ pub fn canonical_time(value: &str) -> String {
 /// what the value is, never when the claim holds.
 #[must_use]
 pub fn value_is_cited_time(assertion: &Assertion, object: &StatementObject) -> bool {
-    let (Some(time), StatementObject::Value(StatementValue::Text(value))) =
-        (assertion.time(), object)
-    else {
+    let Some(time) = assertion.time().filter(|time| time.span().is_some()) else {
         return false;
     };
-    if time.span().is_none() {
-        return false;
+    match object {
+        StatementObject::Value(StatementValue::Time(value)) => time
+            .value()
+            .and_then(StatedTime::parse)
+            .is_some_and(|cited| cited == *value),
+        StatementObject::Value(StatementValue::Text(value)) => {
+            time.text().is_some_and(|cited| cited == value)
+        }
+        _ => false,
     }
-    time.value()
-        .is_some_and(|cited| canonical_time(cited) == *value)
-        || time.text().is_some_and(|cited| cited == value)
 }
 
 /// Every form in which a statement could carry a value the fact states, from
 /// each filler other than its subject: an entity as itself, a literal as its
 /// text, an amount as its cited words and its canonical amount and unit, a
-/// time as its value in the form two equal times share ([`canonical_time`])
-/// and its cited words. A derived memory's denial is matched against its
+/// time as the stated time its value names ([`StatedTime`]) and its cited
+/// words. A derived memory's denial is matched against its
 /// sources' denials by these forms.
 pub fn value_forms(assertion: &Assertion, text: &str) -> Vec<StatementObject> {
     let mut forms = Vec::new();
@@ -548,10 +779,14 @@ pub fn value_forms(assertion: &Assertion, text: &str) -> Vec<StatementObject> {
             }
             Value::Time(time) => forms.extend(
                 time.value()
-                    .map(canonical_time)
+                    .and_then(StatedTime::parse)
+                    .map(StatementValue::Time)
                     .into_iter()
-                    .chain(time.text().map(str::to_owned))
-                    .map(|value| StatementObject::Value(StatementValue::Text(value))),
+                    .chain(
+                        time.text()
+                            .map(|text| StatementValue::Text(text.to_owned())),
+                    )
+                    .map(StatementObject::Value),
             ),
             _ => forms.extend(statement_object(filler, text)),
         }
@@ -643,17 +878,14 @@ fn statement_object(object: &CitedValue, text: &str) -> Option<StatementObject> 
     }
 }
 
-/// The time the source cites for the fact: its normalized value ("2026-03-02",
-/// "T09:30") when resolved, otherwise the cited words ("9:30"). A time the
-/// fact only inherits from its memory, citing no words, is none.
+/// The time the source cites for the fact: the stated time its normalized
+/// value names ("2026-03-02", "T09:30") when resolved, otherwise the cited
+/// words ("two days later"). A time the fact only inherits from its memory,
+/// citing no words, is none.
 fn cited_time(assertion: &Assertion) -> Option<StatementObject> {
     let time = assertion.time()?;
     time.span()?;
-    let value = time
-        .value()
-        .map(canonical_time)
-        .or_else(|| time.text().map(str::to_owned))?;
-    Some(StatementObject::Value(StatementValue::Text(value)))
+    time_object(time)
 }
 
 fn cited_text(span: Span, text: &str) -> Result<&str, AdmissionReason> {
@@ -735,7 +967,7 @@ pub fn decode_assertion_effects<'a>(
             || effects.aliases.iter().any(|alias| !effects.mentions.iter().any(|mention| {
                 mention.entity == alias.entity() && matches!(mention.provenance, MentionCitation::Span(span) if span == alias.span())
             }))
-            || (row.assertion().nested() && (effects.statement.is_some() || !effects.edges.is_empty()))
+            || (row.assertion().nested() && !effects.edges.is_empty())
             || !projects_row_predicate(row.assertion(), &effects)
         {
             return Err(OwnerRefusal::EffectsMismatch);
@@ -870,6 +1102,12 @@ mod tests {
         Some(StatementObject::Value(StatementValue::Text(value.into())))
     }
 
+    fn time_value(value: &str) -> Option<StatementObject> {
+        Some(StatementObject::Value(StatementValue::Time(
+            StatedTime::parse(value).unwrap(),
+        )))
+    }
+
     #[test]
     fn a_transition_states_where_it_ends_never_when_it_happened() {
         // Personal chat: the move's value is the destination, not "last month".
@@ -911,7 +1149,7 @@ mod tests {
             Some(time(text, "May 2", "2026-05-02", TimePrecision::Day)),
             None,
         );
-        assert_eq!(value(&left, text), text_value("2026-05-02"));
+        assert_eq!(value(&left, text), time_value("2026-05-02"));
     }
 
     #[test]
@@ -939,7 +1177,7 @@ mod tests {
             )),
             None,
         );
-        assert_eq!(value(&moved, text), text_value("T10:00"));
+        assert_eq!(value(&moved, text), time_value("T10:00"));
 
         // Clinical schedule property whose value is a clock time: the cited time is the value.
         let text = "Rounds are at 07:30";
@@ -949,7 +1187,7 @@ mod tests {
             Some(time(text, "07:30", "T07:30", TimePrecision::Minute)),
             Some(StateProperty::new("start time", brain_core::nodes::PropertyValues::One).unwrap()),
         );
-        assert_eq!(value(&moved, text), text_value("T07:30"));
+        assert_eq!(value(&moved, text), time_value("T07:30"));
     }
 
     #[test]
@@ -965,27 +1203,6 @@ mod tests {
             ("-2.50", "-2.5"),
         ] {
             assert_eq!(canonical_decimal(written), canonical, "{written}");
-        }
-    }
-
-    /// One time of day compares equal however the source wrote it: ops
-    /// "7:30" / "07:30", German "10 Uhr" (hour precision) / "10:00", a log's
-    /// "10:00:00"; a date, a zoned time or a malformed value is kept.
-    #[test]
-    fn a_time_of_day_reads_in_one_form() {
-        for (written, canonical) in [
-            ("T7:30", "T07:30"),
-            ("T07:30", "T07:30"),
-            ("T10", "T10:00"),
-            ("T10:00:00", "T10:00"),
-            ("T10:00:30", "T10:00:30"),
-            ("T18:30Z", "T18:30Z"),
-            ("2027-03-03", "2027-03-03"),
-            ("XXXX-03-03", "XXXX-03-03"),
-            ("T25:00", "T25:00"),
-            ("Tnoon", "Tnoon"),
-        ] {
-            assert_eq!(canonical_time(written), canonical, "{written}");
         }
     }
 
@@ -1116,5 +1333,433 @@ mod tests {
             ],
         );
         assert_eq!(value(&described, text), text_value("my"));
+    }
+
+    /// A fact with the given kind, modality, nesting and attribution basis.
+    fn told(
+        text: &str,
+        quote: &str,
+        id: u32,
+        sense: &str,
+        roles: Vec<Role>,
+        nested: bool,
+        basis: brain_core::nodes::AttributionBasis,
+    ) -> Assertion {
+        Assertion::new(
+            brain_core::nodes::AssertionParts {
+                id,
+                text: quote.into(),
+                span: span(text, quote),
+                kind: AssertionKind::Event,
+                predicate: Some(
+                    AssertionPredicate::new(
+                        sense.into(),
+                        "sense".into(),
+                        None,
+                        None,
+                        "en".into(),
+                        PredicateResolution::Open,
+                        text,
+                    )
+                    .unwrap(),
+                ),
+                roles,
+                circumstances: Vec::new(),
+                polarity: Polarity::Positive,
+                modality: Modality::Actual,
+                recurrence: Recurrence::Single,
+                property: None,
+                attribution: vec![brain_core::nodes::Attribution {
+                    agent: brain_core::nodes::AttributionAgent::Creator,
+                    basis,
+                    span: None,
+                }],
+                links: Vec::new(),
+                nested,
+                schema_generation: SchemaGenerationId::from_bytes([3; 32]),
+                fallback: Fallback::Open,
+            },
+            text,
+        )
+        .unwrap()
+    }
+
+    fn content(text: &str, quote: &str, ordinal: u32) -> Role {
+        use brain_core::nodes::assertion_derivation::{DerivationGeneration, DerivationKey};
+        let key = DerivationKey::new(
+            brain_core::MemoryId::from_raw(79_228_162_514_264_619_068_520_726_528),
+            DerivationGeneration::new(1).unwrap(),
+        )
+        .unwrap();
+        Role::Content {
+            value: cited(text, quote, Value::Assertion(key.assertion_id(ordinal))),
+            question: None,
+        }
+    }
+
+    #[test]
+    fn content_a_subject_tells_of_itself_is_asserted_and_anothers_account_is_not() {
+        use brain_core::nodes::AttributionBasis::{Inferred, Stated};
+        // Clinical note, chat and HR record: the teller is the content's subject.
+        for (text, teller, told_quote, report_quote) in [
+            (
+                "Patient reports chest pain since Tuesday",
+                "Patient",
+                "chest pain since Tuesday",
+                "Patient reports",
+            ),
+            (
+                "Mia says she moved to Quito",
+                "Mia",
+                "she moved to Quito",
+                "Mia says",
+            ),
+            (
+                "Kai confirmed he paid the rent",
+                "Kai",
+                "he paid the rent",
+                "Kai confirmed",
+            ),
+        ] {
+            let report = told(
+                text,
+                report_quote,
+                1,
+                "report",
+                vec![
+                    Role::Subject(entity(text, teller, SUBJECT)),
+                    content(text, told_quote, 2),
+                ],
+                false,
+                Stated,
+            );
+            let content_of = |subject: EntityId, basis| {
+                told(
+                    text,
+                    told_quote,
+                    2,
+                    "have",
+                    vec![Role::Subject(cited(
+                        text,
+                        told_quote,
+                        Value::Entity {
+                            id: subject,
+                            text: None,
+                            open_type: None,
+                        },
+                    ))],
+                    true,
+                    basis,
+                )
+            };
+            let own = [report.clone(), content_of(SUBJECT, Stated)];
+            assert_eq!(
+                self_reports(&own),
+                SelfReports {
+                    told: BTreeMap::from([(2, 1)]),
+                    tellers: HashSet::from([1]),
+                },
+                "{text}"
+            );
+            // Someone else's account of another referent stays inside the report.
+            let other = [report.clone(), content_of(PLACE, Stated)];
+            assert_eq!(self_reports(&other), SelfReports::default(), "{text}");
+            // Content only inferred is never asserted.
+            let inferred = [report, content_of(SUBJECT, Inferred)];
+            assert_eq!(self_reports(&inferred), SelfReports::default(), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_fact_that_names_no_doer_states_what_happened_to_what_it_affects() {
+        // IoT, logistics and ops: an agentless passive is about what it affects,
+        // and its value is when it happened, never the entity itself.
+        for (text, affected, when, day) in [
+            (
+                "Sensor T-12 was recalibrated on Friday",
+                "Sensor T-12",
+                "on Friday",
+                "2026-12-18",
+            ),
+            (
+                "Truck 14 was unloaded on Tuesday",
+                "Truck 14",
+                "on Tuesday",
+                "2026-12-15",
+            ),
+            (
+                "Server db-7 was restarted on May 2",
+                "Server db-7",
+                "on May 2",
+                "2026-05-02",
+            ),
+        ] {
+            let passive = fact(
+                text,
+                vec![Role::Object(entity(text, affected, PLACE))],
+                Some(time(text, when, day, TimePrecision::Day)),
+                None,
+            );
+            let (statement, edges) = project_open(&passive, text).unwrap();
+            let statement = statement.expect(text);
+            assert_eq!(statement.subject, PLACE, "{text}");
+            assert_eq!(Some(statement.object), time_value(day), "{text}");
+            assert!(edges.is_empty(), "{text}");
+        }
+        // A fact whose subject is stated but no entity keeps no statement.
+        let text = "The blood pressure dropped to 130/85";
+        let dropped = fact(
+            text,
+            vec![
+                Role::Subject(literal(text, "The blood pressure")),
+                Role::Destination(literal(text, "130/85")),
+            ],
+            None,
+            None,
+        );
+        assert!(project_open(&dropped, text).unwrap().0.is_none());
+    }
+
+    fn quantity(text: &str, quote: &str, property: &str, inferred: bool) -> CitedValue {
+        quantity_in(text, quote, quote, property, inferred)
+    }
+
+    /// A quantity cited by `quote`, whose amount and unit are the two words of
+    /// `amount` inside it.
+    fn quantity_in(
+        text: &str,
+        quote: &str,
+        amount: &str,
+        property: &str,
+        inferred: bool,
+    ) -> CitedValue {
+        let (value, unit) = amount.split_once(' ').unwrap();
+        cited(
+            text,
+            quote,
+            Value::Quantity(Box::new(
+                Quantity::new(
+                    brain_core::nodes::QuantityParts {
+                        value: QuantityValue::Value(value.into()),
+                        unit: brain_core::nodes::QuantityUnit {
+                            text: unit.into(),
+                            code: None,
+                        },
+                        property: property.into(),
+                        of: None,
+                        approximate: false,
+                        subset_of: None,
+                        inferred,
+                        derived: false,
+                        spans: brain_core::nodes::QuantitySpans {
+                            value: Some(span(text, value)),
+                            unit: Some(span(text, unit)),
+                            of: None,
+                        },
+                    },
+                    text,
+                )
+                .unwrap(),
+            )),
+        )
+    }
+
+    #[test]
+    fn an_amount_stated_beside_a_facts_value_is_the_value_of_what_it_measures() {
+        // Contract term, medication dose, outage duration.
+        for (text, amount, property, stated) in [
+            (
+                "Acme renewed the contract for 2 years",
+                "2 years",
+                "term duration",
+                "2 years",
+            ),
+            (
+                "The patient started amlodipine 5 mg",
+                "5 mg",
+                "dose",
+                "5 mg",
+            ),
+            (
+                "payments-api returned errors for 14 minutes",
+                "14 minutes",
+                "error duration",
+                "14 minutes",
+            ),
+        ] {
+            let renewed = fact(
+                text,
+                vec![
+                    Role::Subject(entity(text, text.split(' ').next().unwrap(), SUBJECT)),
+                    Role::Qualifier {
+                        label: property.into(),
+                        value: quantity(text, amount, property, false),
+                    },
+                ],
+                None,
+                None,
+            );
+            let amounts = stated_amounts(&renewed, SUBJECT, text);
+            assert_eq!(amounts.len(), 1, "{text}");
+            assert_eq!(amounts[0].holder, SUBJECT);
+            // Named from the fact it belongs to: its sense, then the measure.
+            assert_eq!(amounts[0].property, format!("change {property}"));
+            assert_eq!(Some(&amounts[0].object), text_value(stated).as_ref());
+            // An amount the source only implies is no stated value.
+            let implied = fact(
+                text,
+                vec![
+                    Role::Subject(entity(text, text.split(' ').next().unwrap(), SUBJECT)),
+                    Role::Qualifier {
+                        label: property.into(),
+                        value: quantity(text, amount, property, true),
+                    },
+                ],
+                None,
+                None,
+            );
+            assert!(stated_amounts(&implied, SUBJECT, text).is_empty(), "{text}");
+        }
+        // An amount whose label names no measure — the contract's unnamed
+        // kind, or a word that only introduces it in the quote ("cada",
+        // "pour") — takes its unit as the measure.
+        for (text, quote, amount, label, cell) in [
+            (
+                "Sie nimmt Metoprolol 50 mg täglich",
+                "50 mg",
+                "50 mg",
+                "quantity",
+                "change mg",
+            ),
+            (
+                "Empezó naproxeno cada 12 horas",
+                "cada 12 horas",
+                "12 horas",
+                "cada",
+                "change horas",
+            ),
+            (
+                "Globex a renouvelé pour 12 mois",
+                "pour 12 mois",
+                "12 mois",
+                "pour",
+                "change mois",
+            ),
+        ] {
+            let taken = fact(
+                text,
+                vec![
+                    Role::Subject(entity(text, text.split(' ').next().unwrap(), SUBJECT)),
+                    Role::Qualifier {
+                        label: label.into(),
+                        value: quantity_in(text, quote, amount, label, false),
+                    },
+                ],
+                None,
+                None,
+            );
+            let amounts = stated_amounts(&taken, SUBJECT, text);
+            assert_eq!(amounts.len(), 1, "{text}");
+            assert_eq!(amounts[0].property, cell, "{text}");
+        }
+    }
+
+    #[test]
+    fn an_amount_another_fact_of_the_memory_states_files_once() {
+        const OTHER: EntityId = EntityId::from_bytes([7; 16]);
+        let amount = |holder, property: &str, object: &str| AmountEffect {
+            holder,
+            property: property.into(),
+            object: text_value(object).unwrap(),
+        };
+        let effects = |statement: Option<&str>, amounts: Vec<AmountEffect>| AssertionEffects {
+            ordinal: 1,
+            reference_unix_nanos: None,
+            mentions: Vec::new(),
+            aliases: Cow::Owned(Vec::new()),
+            statement: statement.map(|object| StatementEffect {
+                subject: SUBJECT,
+                predicate: ProjectedPredicate::Open,
+                object: text_value(object).unwrap(),
+            }),
+            amounts,
+            told_by: None,
+            edges: Vec::new(),
+        };
+        let mut rows = vec![
+            // Sensor: the reading's own value is no second amount.
+            effects(Some("37.5 C"), vec![amount(SUBJECT, "read c", "37.5  c")]),
+            // Clinic: one dose stated twice files once.
+            effects(None, vec![amount(SUBJECT, "start dose", "5 mg")]),
+            effects(
+                None,
+                vec![
+                    amount(SUBJECT, "start dose", "5 mg"),
+                    amount(SUBJECT, "take dose", "10 mg"),
+                ],
+            ),
+            // Subscription: "12 mois" another party's fact states is not filed again.
+            effects(Some("12 mois"), Vec::new()),
+            effects(None, vec![amount(OTHER, "renouveler duration", "12 mois")]),
+            // Contract: a term is never filed in the cell a fact states its price in.
+            effects(None, vec![amount(SUBJECT, "contract price", "2 years")]),
+        ];
+        keep_unstated_amounts(&mut rows, &HashSet::from(["contract price".to_owned()]));
+        let kept: Vec<Vec<_>> = rows
+            .iter()
+            .map(|row| {
+                row.amounts
+                    .iter()
+                    .map(|amount| amount_form(&amount.object))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            kept,
+            vec![
+                vec![],
+                vec![Some("5 mg".to_owned())],
+                vec![Some("10 mg".to_owned())],
+                vec![],
+                vec![],
+                vec![],
+            ]
+        );
+    }
+
+    #[test]
+    fn a_property_value_is_never_the_words_of_when_it_holds() {
+        // Contract, lease and subscription: an unresolved duration is no price.
+        for (text, when) in [
+            ("Acme renewed the contract for 2 years", "for 2 years"),
+            ("The tenant renewed the lease for a while", "for a while"),
+            (
+                "Globex extended the plan until further notice",
+                "until further notice",
+            ),
+        ] {
+            let renewed = fact(
+                text,
+                vec![Role::Subject(entity(
+                    text,
+                    text.split(' ').next().unwrap(),
+                    SUBJECT,
+                ))],
+                Some(Box::new(
+                    AssertionTime::new(
+                        Some(when.into()),
+                        Some(span(text, when)),
+                        None,
+                        TimePrecision::Unknown,
+                        Zone::Offset(ZoneOffset::UTC),
+                        false,
+                        None,
+                    )
+                    .unwrap(),
+                )),
+                Some(StateProperty::new("contract price", PropertyValues::One).unwrap()),
+            );
+            assert_eq!(value(&renewed, text), None, "{text}");
+        }
     }
 }

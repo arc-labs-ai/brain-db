@@ -2,7 +2,7 @@
 //! never decides a cell against them; a state dated to a period ("as of
 //! today") holds from that period on instead of ending with it.
 
-use super::liveness::{vocabulary, FixtureExtraction};
+use super::liveness::{citation, vocabulary, FixtureExtraction};
 use super::*;
 use crate::statement::{contest_claims, read_evidence_ids_w, statement_get};
 use crate::tables::edge::{
@@ -577,6 +577,62 @@ fn a_state_with_a_stated_end_ends_there() {
     assert_eq!(relation.valid_to_unix_nanos, Some(nanos("2023-03-11")));
 }
 
+/// A period that ends in the day its source was written says the state held
+/// then, not that it ended there ("pain since Monday" resolved through the
+/// day of writing); the same period written days later ends where it says.
+/// A clinical self-report, an employment record and a site status alike.
+#[test]
+fn a_period_ending_on_the_day_it_was_written_leaves_the_state_open() {
+    for (text, surface, names) in [
+        (
+            "From 2023-03-06/2023-03-10 Alice Johnson works_at Acme Corporation.",
+            "works_at",
+            [
+                ("Alice Johnson", "individual"),
+                ("Acme Corporation", "employer"),
+            ],
+        ),
+        (
+            "From 2023-03-06/2023-03-10 Ravi Kumar visits Pune Clinic.",
+            "visits",
+            [("Ravi Kumar", "individual"), ("Pune Clinic", "place")],
+        ),
+        (
+            "From 2023-03-06/2023-03-10 Depot 4 serves Harbor Market.",
+            "serves",
+            [("Depot 4", "thing"), ("Harbor Market", "place")],
+        ),
+    ] {
+        for (written, ends) in [
+            ("2023-03-10T15:00:00", None),
+            ("2023-03-20T15:00:00", Some(nanos("2023-03-11"))),
+        ] {
+            let (_dir, db, first) = fixture();
+            let vocabulary = vocabulary(&db);
+            let mut input = FixtureExtraction::new(&vocabulary, text, &names);
+            input.ingested_at(nanos(written));
+            let values: Vec<&str> = names.iter().map(|(name, _)| *name).collect();
+            input.candidate_with_timestamp(
+                AssertionKind::State,
+                surface,
+                &values,
+                Some("2023-03-06/2023-03-10"),
+            );
+            input.publish(&db, first, 10);
+            let [relation] = relations(&db).try_into().unwrap();
+            assert_eq!(
+                relation.valid_from_unix_nanos,
+                Some(nanos("2023-03-06")),
+                "{text}"
+            );
+            assert_eq!(
+                relation.valid_to_unix_nanos, ends,
+                "{text} written {written}"
+            );
+        }
+    }
+}
+
 /// A summary's relation between the endpoints of a current source relation
 /// joins that relation and holds over its validity, not from the time the
 /// summary cites; a summary relation no source states is not projected.
@@ -1075,4 +1131,220 @@ fn an_actual_or_undated_event_holds_no_window() {
         None,
     );
     assert_eq!(undated.valid_from_unix_nanos, None);
+}
+
+/// An event's statement keeps the time its source states for it, typed: a
+/// dated time also places it on the timeline, and a clock time stated with no
+/// date keeps no day, in an incident log, a shipping record and a clinic
+/// diary alike.
+#[test]
+fn an_event_keeps_the_time_its_source_states_and_is_dated_only_by_a_date() {
+    use brain_core::nodes::Modality;
+    for (text, surface, names, stated, event_at) in [
+        (
+            "At T10:05 Payments API returned errors.",
+            "returned",
+            [("Payments API", "thing"), ("errors", "thing")],
+            "T10:05",
+            None,
+        ),
+        (
+            "On 2026-12-21 Shipment 88 departs Rotterdam.",
+            "departs",
+            [("Shipment 88", "thing"), ("Rotterdam", "place")],
+            "2026-12-21",
+            Some(nanos("2026-12-21")),
+        ),
+        (
+            "On 2026-03-03 Ravi Kumar started Metformin.",
+            "started",
+            [("Ravi Kumar", "individual"), ("Metformin", "thing")],
+            "2026-03-03",
+            Some(nanos("2026-03-03")),
+        ),
+    ] {
+        let (_dir, db, first) = fixture();
+        let schema = vocabulary(&db);
+        let mut input =
+            FixtureExtraction::new(&schema, text, &names).with_modality(Modality::Actual);
+        let values: Vec<&str> = names.iter().map(|(name, _)| *name).collect();
+        input.candidate_with_timestamp(AssertionKind::Event, surface, &values, Some(stated));
+        input.publish(&db, first, 10);
+        let events: Vec<Statement> = statements(&db)
+            .into_iter()
+            .filter(|statement| statement.kind == StatementKind::Event)
+            .collect();
+        assert_eq!(events.len(), 1, "{text}");
+        assert_eq!(
+            events[0].event_time,
+            brain_core::StatedTime::parse(stated),
+            "{text}"
+        );
+        assert_eq!(events[0].event_at_unix_nanos, event_at, "{text}");
+    }
+}
+
+/// Content a subject tells of itself commits as its own claim, while the
+/// telling fact keeps its event; content told of someone else files no claim.
+/// Clinical intake, a personal note and an ops handover alike.
+#[test]
+fn a_self_report_commits_its_claim_and_anothers_account_files_none() {
+    use brain_core::nodes::assertion_derivation::{CandidateCitation, CandidateRef, CandidateSlot};
+    use brain_core::nodes::{Modality, StructuralSlot};
+    for (text, teller, verb, content, told, sense, value) in [
+        (
+            "Ravi Kumar reports chest pain since Tuesday.",
+            "Ravi Kumar",
+            "reports",
+            "chest pain since Tuesday",
+            "Ravi Kumar",
+            "pain",
+            "chest pain",
+        ),
+        (
+            "Ana Lima says Ana Lima moved to Quito.",
+            "Ana Lima",
+            "says",
+            "Ana Lima moved to Quito",
+            "Ana Lima",
+            "moved",
+            "Quito",
+        ),
+        (
+            "Priya Nair says Omar Haddad fixed the leak.",
+            "Priya Nair",
+            "says",
+            "Omar Haddad fixed the leak",
+            "Omar Haddad",
+            "fixed",
+            "the leak",
+        ),
+    ] {
+        let names = [(teller, "individual"), (told, "individual")];
+        let (_dir, db, first) = fixture();
+        let schema = vocabulary(&db);
+        let mut input =
+            FixtureExtraction::new(&schema, text, &names[..1 + usize::from(teller != told)])
+                .with_modality(Modality::Actual);
+        let report = vec![
+            input.slot_role(StructuralSlot::Subject, teller),
+            CandidateRole::Content {
+                value: CandidateSlot::Assertion {
+                    target: CandidateRef::Local(2),
+                    citation: CandidateCitation::Quote(CitationRef::Text(citation(text, content))),
+                },
+                question: None,
+            },
+        ];
+        input.push(AssertionKind::Event, verb, report, Vec::new(), None);
+        let told_roles = vec![
+            input.slot_role(StructuralSlot::Subject, told),
+            input.slot_role(StructuralSlot::Object, value),
+        ];
+        input.push(AssertionKind::Event, sense, told_roles, Vec::new(), None);
+        input.publish(&db, first, 10);
+        let claims: Vec<String> = statements(&db)
+            .iter()
+            .filter_map(|statement| match &statement.object {
+                StatementObject::Value(StatementValue::Text(text)) => Some(text.clone()),
+                StatementObject::Entity(_) => Some("entity".to_owned()),
+                _ => None,
+            })
+            .collect();
+        let self_report = teller == told;
+        assert_eq!(
+            claims
+                .iter()
+                .any(|claim| claim == value || claim == "entity"),
+            self_report,
+            "{text}: {claims:?}"
+        );
+    }
+}
+
+/// A told fact that cites no time of its own is dated by the time its telling
+/// cites: a symptom, a move and a payment told "on 2023-03-06".
+#[test]
+fn a_self_report_without_its_own_time_is_dated_by_its_telling() {
+    use brain_core::nodes::assertion_derivation::{CandidateCitation, CandidateRef, CandidateSlot};
+    use brain_core::nodes::{Modality, StructuralSlot};
+    for (text, teller, verb, content, sense, value) in [
+        (
+            "On 2023-03-06 Ravi Kumar reports chest pain.",
+            "Ravi Kumar",
+            "reports",
+            "chest pain",
+            "pain",
+            "chest pain",
+        ),
+        (
+            "On 2023-03-06 Ana Lima says Ana Lima moved to Quito.",
+            "Ana Lima",
+            "says",
+            "Ana Lima moved to Quito",
+            "moved",
+            "Quito",
+        ),
+        (
+            "On 2023-03-06 Omar Haddad confirms Omar Haddad paid the rent.",
+            "Omar Haddad",
+            "confirms",
+            "Omar Haddad paid the rent",
+            "paid",
+            "the rent",
+        ),
+    ] {
+        let names = [(teller, "individual")];
+        let (_dir, db, first) = fixture();
+        let schema = vocabulary(&db);
+        let mut input =
+            FixtureExtraction::new(&schema, text, &names).with_modality(Modality::Actual);
+        let span = citation(text, "2023-03-06");
+        let when = AssertionTime::new(
+            Some("2023-03-06".into()),
+            Some(span),
+            Some("2023-03-06".into()),
+            TimePrecision::Day,
+            Zone::Offset(brain_core::time::ZoneOffset::UTC),
+            false,
+            None,
+        )
+        .unwrap();
+        let report = vec![
+            input.slot_role(StructuralSlot::Subject, teller),
+            CandidateRole::Content {
+                value: CandidateSlot::Assertion {
+                    target: CandidateRef::Local(2),
+                    citation: CandidateCitation::Quote(CitationRef::Text(citation(text, content))),
+                },
+                question: None,
+            },
+        ];
+        let dated = vec![CandidateRole::Slot {
+            slot: StructuralSlot::Time,
+            value: CandidateSlot::Time(Box::new(
+                ProposedTime::new(
+                    when,
+                    ProposedTimeUse::Standalone,
+                    Some(CitationRef::Text(span)),
+                )
+                .unwrap(),
+            )),
+        }];
+        input.push(AssertionKind::Event, verb, report, dated, None);
+        let told = vec![
+            input.slot_role(StructuralSlot::Subject, teller),
+            input.slot_role(StructuralSlot::Object, value),
+        ];
+        input.push(AssertionKind::Event, sense, told, Vec::new(), None);
+        input.publish(&db, first, 10);
+        let [claim] = statements(&db)
+            .try_into()
+            .unwrap_or_else(|rows: Vec<Statement>| panic!("{text}: one claim, got {}", rows.len()));
+        assert_eq!(
+            claim.event_at_unix_nanos,
+            Some(nanos("2023-03-06")),
+            "{text}"
+        );
+    }
 }

@@ -189,6 +189,7 @@ pub fn fetch_enrichment_for(
                         brain_core::StatementValue::Bool(b) => b.to_string(),
                         brain_core::StatementValue::UnixNanos(t) => t.to_string(),
                         brain_core::StatementValue::Blob(b) => format!("<{} bytes>", b.len()),
+                        brain_core::StatementValue::Time(time) => time.to_string(),
                     }),
                     brain_core::StatementObject::Memory(mid) => {
                         Some(format!("memory:{:x?}", mid.to_be_bytes()))

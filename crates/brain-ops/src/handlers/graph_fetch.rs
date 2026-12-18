@@ -944,6 +944,7 @@ fn render_value(v: &StatementValue) -> String {
         StatementValue::Bool(b) => b.to_string(),
         StatementValue::UnixNanos(t) => t.to_string(),
         StatementValue::Blob(b) => format!("<{} bytes>", b.len()),
+        StatementValue::Time(time) => time.to_string(),
     }
 }
 

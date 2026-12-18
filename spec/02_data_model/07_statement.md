@@ -270,6 +270,7 @@ struct Statement {
     valid_from: Option<u64>,         // Fact, Preference
     valid_to: Option<u64>,           // Fact, Preference (None = still valid)
     event_at: Option<u64>,           // Event (required for Event kind)
+    event_time: Option<StatedTime>,  // Event: its time as the source states it ("T10:05", "XXXX-03-03")
 
     // Versioning
     version: u32,                    // increments on supersession
@@ -284,10 +285,25 @@ struct Statement {
 
 enum StatementObject {
     Entity(EntityId),
-    Value(rkyv_Value),               // typed literal
+    Value(StatementValue),           // typed literal
     Memory(MemoryId),
     Statement(StatementId),          // meta-statement
 }
+
+enum StatementValue {
+    Text(String),
+    Integer(i64),
+    Float(f64),
+    Bool(bool),
+    UnixNanos(u64),
+    Blob(Vec<u8>),
+    Time(StatedTime),                // a time of day, date, date and time or period
+}
+// A StatedTime is the ISO 8601 / EDTF form the assertion layer resolves times
+// to (T09:30, 2026-12-21, XXXX-03-03, 2026-12-21T10:00, T10:05/T10:19), one
+// form for two equal times: a clock reads hh:mm, seconds only when not zero.
+// A time a claim states as its value is always a Time, never text, so "9:30"
+// and "09:30:00" fill one cell with one value and supersede like any other.
 
 enum SubjectRef {
     Entity(EntityId),
@@ -380,6 +396,7 @@ source memory through the statement vote path.
 
 - **Object**: typically `Entity` (predicate=scheduled, predicate=met_with) or `Value` (predicate=said, with the said-thing as value).
 - **`event_at`**: **required.**
+- **`event_time`**: the event's time as its source states it — a date, a date and time, a time of day or a period (`T10:05`, `T10:05/T10:19`, `XXXX-03-03`) — whether or not it names an instant; `event_at` is its start when it does (a known date, or one whose year the reference supplies). A time of day with no date keeps `event_time` and no `event_at`: the database never invents the day. Only an Event may carry it.
 - **`valid_from`, `valid_to`**: must be `None` — events are point-in-time, not validity ranges.
 - **Supersession**: **never**, under any flag. `stateful: true` on an Event predicate does nothing, and `statement_supersede` refuses an Event outright. Corrections are new Events with provenance noting the correction.
 - **Default query**: events in a time range, sorted by `event_at`.

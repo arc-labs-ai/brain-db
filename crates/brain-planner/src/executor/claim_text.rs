@@ -13,6 +13,7 @@ pub fn claim_object_display(object: &StatementObject) -> (String, Option<EntityI
             StatementValue::Bool(value) => value.to_string(),
             StatementValue::UnixNanos(value) => value.to_string(),
             StatementValue::Blob(bytes) => format!("<{} bytes>", bytes.len()),
+            StatementValue::Time(time) => time.to_string(),
         },
     };
     (text, None)

@@ -765,6 +765,7 @@ fn value_order(value: FactObjectKey) -> Vec<u8> {
             StatementValue::Bool(value) => vec![4, u8::from(value)],
             StatementValue::UnixNanos(value) => tagged(5, &value.to_be_bytes()),
             StatementValue::Blob(value) => tagged(6, &value),
+            StatementValue::Time(value) => tagged(7, value.as_str().as_bytes()),
         },
         StatementObject::Memory(_) | StatementObject::Statement(_) => {
             unreachable!("canonical objects contain only entities and scalars")

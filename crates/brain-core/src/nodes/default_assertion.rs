@@ -19,7 +19,7 @@ pub use source::{
     Attachment, AudienceMember, CreatedAt, IngestedAt, ReferenceBasis, ReferenceTime,
     SegmentSource, Source, SourceContext, SourceContextError, SourceContextParts,
 };
-pub use time::year_from_reference;
+pub use time::{is_time_value, weekday_from_reference, year_from_reference};
 pub use time::{
     AnchorOffset, AnchorRelation, AssertionTime, AssertionTimeBound, AssertionTimeBounds,
     AssertionTimeError, TimeAnchor, TimeExplanationRef, YearSide, Zone,
@@ -228,6 +228,11 @@ pub enum Fallback {
 /// moves to 10:00 starting Monday" → `value` = `T10:00`, beside the fact's own
 /// time (Monday), when that value holds.
 pub const STATED_TIME_VALUE: &str = "value";
+
+/// The circumstance kinds the compose contract gives an amount that names no
+/// property of its own ("37.5 C at 14:02" → kind `quantity`). An amount under
+/// one of them measures nothing a holder has a value of.
+pub const UNNAMED_QUANTITY_KINDS: [&str; 3] = ["quantity", "measurement", "derived_quantity"];
 
 /// A cited participant, proposition, or qualifier in the structural assertion.
 ///

@@ -120,6 +120,7 @@ pub fn render_statement_value(v: &StatementValue) -> String {
         // Blob-valued statement is unusual; recall over them goes
         // through structured filters, not text similarity.
         StatementValue::Blob(b) => format!("blob:{}", b.len()),
+        StatementValue::Time(time) => time.to_string(),
     }
 }
 

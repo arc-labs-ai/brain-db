@@ -2128,10 +2128,17 @@ fn claim_view(claim: &brain_core::Statement) -> ClaimView {
     let (object_label, object_entity_id) =
         brain_planner::executor::claim_text::claim_object_display(&claim.object);
     let object_entity_id = object_entity_id.map(|id| id.to_bytes());
+    let object_value = match &claim.object {
+        brain_core::StatementObject::Value(value) => Some(
+            brain_protocol::ops::statement::statement_value_to_wire(value),
+        ),
+        _ => None,
+    };
     ClaimView {
         statement_id: claim.id.to_bytes(),
         object_label,
         object_entity_id,
+        object_value,
         state: ClaimStateWire::from(claim.currency),
         polarity: brain_protocol::ops::statement::polarity_to_wire(claim.polarity),
         tier: claim.tier as u8,

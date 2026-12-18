@@ -135,6 +135,7 @@ pub fn known_properties(
                 StatementObject::Value(StatementValue::Text(text)) => Some(text.clone()),
                 StatementObject::Value(StatementValue::Integer(value)) => Some(value.to_string()),
                 StatementObject::Value(StatementValue::Float(value)) => Some(value.to_string()),
+                StatementObject::Value(StatementValue::Time(time)) => Some(time.to_string()),
                 _ => None,
             };
             if let Some(cell) =

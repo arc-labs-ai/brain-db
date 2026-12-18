@@ -1705,6 +1705,7 @@ impl SpaceStatementDocument {
                 StatementValue::Bool(b) => b.to_string(),
                 StatementValue::UnixNanos(n) => n.to_string(),
                 StatementValue::Blob(_) => String::new(),
+                StatementValue::Time(time) => time.to_string(),
             },
             _ => String::new(),
         };
@@ -3596,6 +3597,11 @@ fn apply_prepared_assertion_set(
     )?;
     let dated_starts = DatedStarts::of(&effects.assertions, &times);
     let stated_ends = StatedEnds::of(&effects.assertions, &times, &dated_starts);
+    let tellers: HashMap<u32, &brain_core::nodes::Assertion> = effects
+        .assertions
+        .iter()
+        .map(|projected| (projected.row.id().ordinal(), projected.row.assertion()))
+        .collect();
     for projected in effects.assertions {
         let row = projected.row;
         let assertion = row.assertion();
@@ -3609,7 +3615,8 @@ fn apply_prepared_assertion_set(
             write_mention(&mut rows, mention)?;
         }
         aliases.extend(effects.aliases.into_owned());
-        if assertion.nested() {
+        // Nested content projects only the claim of a self-report.
+        if assertion.nested() && effects.statement.is_none() {
             continue;
         }
         let resolved_time = times[&id.ordinal()];
@@ -3617,10 +3624,18 @@ fn apply_prepared_assertion_set(
         AssertionProjection::Occurrence(id).record(txn, memory, posting_time, at)?;
         let kind = assertion.kind();
         let property = states_open_property(assertion);
+        // A told fact citing no time of its own is dated by its telling.
+        let (dated_by, dated_time) = match effects.told_by.and_then(|teller| tellers.get(&teller)) {
+            Some(&teller) if assertion.time().is_none_or(|time| time.span().is_none()) => {
+                (teller, times[&teller.id()])
+            }
+            _ => (assertion, resolved_time),
+        };
         let mut validity = FactValidity::of(
             assertion,
+            dated_by,
             effects.statement.as_ref(),
-            resolved_time,
+            dated_time,
             effects.reference_unix_nanos,
             &dated_starts,
         );
@@ -3724,6 +3739,12 @@ fn apply_prepared_assertion_set(
             statement.valid_from_unix_nanos = validity.from;
             statement.valid_to_unix_nanos = validity.to;
             statement.event_at_unix_nanos = validity.event_at;
+            if statement_kind == StatementKind::Event {
+                statement.event_time = assertion
+                    .time()
+                    .and_then(|time| time.value())
+                    .and_then(brain_core::StatedTime::parse);
+            }
             let ending = match &source_claims {
                 None => txn.create_canonical_statement(
                     scope,
@@ -3784,7 +3805,8 @@ fn apply_prepared_assertion_set(
                     session_id: derivation.session.raw(),
                 });
             }
-            if kind == AssertionKind::Event {
+            // A self-report's event is posted by the fact that tells it.
+            if kind == AssertionKind::Event && !assertion.nested() {
                 let event = EventId::from_source(
                     derivation.identity.generation(),
                     EventSourceKey::new(first, id.generation().get(), id.ordinal()),
@@ -3827,6 +3849,108 @@ fn apply_prepared_assertion_set(
                     resolved_time,
                 )?;
                 event_id = Some(event);
+            }
+        }
+        // Each stated amount beside the fact's value holds as the value of
+        // the property it measures, from when the fact holds.
+        let amount_validity = FactValidity::standing(
+            dated_by,
+            true,
+            validity_bounds(dated_time),
+            effects.reference_unix_nanos,
+        );
+        for (index, amount) in effects.amounts.into_iter().enumerate() {
+            let property = brain_core::nodes::StateProperty::new(
+                &amount.property,
+                brain_core::nodes::PropertyValues::One,
+            )
+            .map_err(|_| OwnerRefusal::EffectsMismatch)?;
+            let predicate_id = open_vocabulary.property(txn, derivation, &property, lsn, at)?;
+            let polarity = match assertion.polarity() {
+                AssertionPolarity::Positive => Polarity::Affirmed,
+                AssertionPolarity::Negative => Polarity::Denied,
+            };
+            let evidence = pack_evidence_ids(
+                txn,
+                scope,
+                vec![memory],
+                writer.source_group(),
+                1.0,
+                at,
+                extractor,
+            )?;
+            let fact = CanonicalFact::new(
+                amount.holder,
+                predicate_id,
+                amount.object.clone(),
+                vec![first],
+            )
+            .map_err(|_| SpaceDerivationInvalid::SourceSpan)?;
+            let mut statement = Statement::new_root(
+                StatementId::from_bytes(amount_projection_id(id, index)),
+                StatementKind::Fact,
+                SubjectRef::Entity(amount.holder),
+                predicate_id,
+                amount.object,
+                polarity,
+                tier,
+                writer,
+                1.0,
+                evidence,
+                extractor,
+                at,
+                1,
+            );
+            statement.asserted_by = derivation.subject;
+            statement.valid_from_unix_nanos = amount_validity.from;
+            statement.valid_to_unix_nanos = amount_validity.to;
+            let ending = match &source_claims {
+                None => txn.create_canonical_statement(
+                    scope,
+                    derivation.session,
+                    &statement,
+                    &fact,
+                    keys,
+                    at,
+                )?,
+                Some(claims) => {
+                    let Some(restated) = claims.restated(&statement) else {
+                        continue;
+                    };
+                    txn.restate_canonical_statement(scope, restated, &statement, &fact, keys, at)?
+                }
+            };
+            let stored = ending.stored_id(statement.id);
+            record_cell_ending(
+                txn,
+                scope,
+                memory,
+                stored,
+                &ending,
+                &mut rows.history,
+                &mut rows.supersessions,
+            )?;
+            AssertionProjection::Statement(stored).record(txn, memory, posting_time, at)?;
+            rows.statements.push(stored);
+            rows.counts.statements += 1;
+            if let Some((subject_name, object_text)) = SpaceStatementDocument::project_text(
+                statement.subject,
+                Some(&statement.object),
+                |entity| entity_name(txn, keys, entity),
+                |entity| entity_name(txn, keys, entity),
+            )? {
+                rows.documents.push(SpaceStatementDocument {
+                    space: derivation.identity.space(),
+                    id: stored,
+                    subject_name,
+                    predicate_id: u64::from(predicate_id.raw()),
+                    predicate_name: amount.property,
+                    object_text,
+                    kind: StatementKind::Fact,
+                    confidence: 1.0,
+                    extracted_at_unix_ms: at / 1_000_000,
+                    session_id: derivation.session.raw(),
+                });
             }
         }
 
@@ -3929,7 +4053,8 @@ fn apply_prepared_assertion_set(
             Some(relation) => DerivedDocumentPath::Relationship { relation },
             None => DerivedDocumentPath::Occurrence { event: event_id },
         };
-        let Some((restatement, proof)) = search_document else {
+        // A self-report's claim is searched through the fact that tells it.
+        let (Some((restatement, proof)), false) = (search_document, assertion.nested()) else {
             continue;
         };
         let proof = EvidenceSpan::new(memory, text, proof.start(), proof.end())
@@ -4053,7 +4178,8 @@ impl FactValidity {
     /// A standing claim holds from [`standing_valid_from`] and ends where its
     /// cited time states an end ("until Friday"). A period that only bounds
     /// when a property value held ("during the June window") states no end
-    /// of that value.
+    /// of that value, nor does a period that ends in the unit its source was
+    /// said in ("since Tuesday" through the day of writing).
     fn standing(
         assertion: &brain_core::nodes::Assertion,
         property: bool,
@@ -4071,6 +4197,19 @@ impl FactValidity {
             }
             _ => None,
         });
+        // A period whose last unit holds the reference instant ends where the
+        // source was said: "chest pain since Tuesday", resolved through the
+        // day of writing, says the state held then, never that it ended.
+        let end_unit_start = time.and_then(|time| match time.end_unit_start() {
+            AssertionTimeBound::Known(point) | AssertionTimeBound::Uncertain(point) => {
+                instant_nanos(point)
+            }
+            _ => None,
+        });
+        let ends_when_said = matches!(
+            (end_unit_start, reference, end),
+            (Some(unit), Some(said), Some(end)) if unit <= said && said < end
+        );
         // A time the fact only inherits from its memory, citing no words,
         // does not date the claim; the reference instant does.
         let cited = time
@@ -4081,7 +4220,7 @@ impl FactValidity {
             });
         Self {
             from: standing_valid_from(cited, reference),
-            to: end.filter(|_| states_end && (!property || !bounding)),
+            to: end.filter(|_| states_end && (!property || !bounding) && !ends_when_said),
             event_at: None,
             comes_to_pass_at: None,
         }
@@ -4094,6 +4233,7 @@ impl FactValidity {
     /// standup moves to 10:00"), else from the reference instant.
     fn of(
         assertion: &brain_core::nodes::Assertion,
+        dated_by: &brain_core::nodes::Assertion,
         statement: Option<&assertion_projection::StatementEffect>,
         resolved_time: Option<AssertionTimeBounds>,
         reference: Option<u64>,
@@ -4101,7 +4241,7 @@ impl FactValidity {
     ) -> Self {
         let property = states_open_property(assertion);
         if !property && assertion.kind() == AssertionKind::Event {
-            return Self::event(assertion.modality(), instant_bounds(resolved_time));
+            return Self::event(assertion.modality(), validity_bounds(resolved_time));
         }
         if statement.is_some_and(|statement| value_is_cited_time(assertion, &statement.object)) {
             return Self {
@@ -4112,7 +4252,7 @@ impl FactValidity {
             };
         }
         Self::standing(
-            assertion,
+            dated_by,
             property,
             validity_bounds(resolved_time),
             reference,
@@ -4180,6 +4320,7 @@ impl StatedEnds {
                 continue;
             };
             let validity = FactValidity::of(
+                assertion,
                 assertion,
                 Some(statement),
                 times.get(&projected.row.id().ordinal()).copied().flatten(),
@@ -4707,6 +4848,19 @@ fn assertion_document_id(id: AssertionId) -> StatementId {
     StatementId::from_bytes(projection_id(id, "brain:assertion-document"))
 }
 
+/// The id of the claim one stated amount of an assertion files: one per
+/// amount, in the order the assertion states them.
+fn amount_projection_id(id: AssertionId, index: usize) -> [u8; 16] {
+    let mut hash = blake3::Hasher::new_derive_key("brain:assertion-amount");
+    hash.update(&id.memory_id().to_be_bytes());
+    hash.update(&id.generation().get().to_le_bytes());
+    hash.update(&id.ordinal().to_le_bytes());
+    hash.update(&(index as u64).to_le_bytes());
+    let mut bytes = [0; 16];
+    hash.finalize_xof().fill(&mut bytes);
+    bytes
+}
+
 fn projection_id(id: AssertionId, domain: &'static str) -> [u8; 16] {
     let mut hash = blake3::Hasher::new_derive_key(domain);
     hash.update(&id.memory_id().to_be_bytes());
@@ -4724,23 +4878,14 @@ fn instant_nanos(point: brain_core::time::TimePoint) -> Option<u64> {
     }
 }
 
-/// The bounds a standing claim's validity reads: a known point, or a point
-/// whose year the time inferred ("As of March 1" → the coming March 1).
+/// The bounds a claim's validity or an event's time reads: a known point, or
+/// a point whose year the time inferred ("As of March 1" → the coming March
+/// 1; "Maria signed it on March 3" → the past March 3).
 fn validity_bounds(bounds: Option<AssertionTimeBounds>) -> (Option<u64>, Option<u64>) {
     let instant = |bound| match bound {
         AssertionTimeBound::Known(point) | AssertionTimeBound::Uncertain(point) => {
             instant_nanos(point)
         }
-        _ => None,
-    };
-    bounds.map_or((None, None), |bounds| {
-        (instant(bounds.start()), instant(bounds.end()))
-    })
-}
-
-fn instant_bounds(bounds: Option<AssertionTimeBounds>) -> (Option<u64>, Option<u64>) {
-    let instant = |bound| match bound {
-        AssertionTimeBound::Known(point) => instant_nanos(point),
         _ => None,
     };
     bounds.map_or((None, None), |bounds| {

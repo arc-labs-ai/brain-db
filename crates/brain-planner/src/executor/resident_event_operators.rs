@@ -335,6 +335,7 @@ impl PostingScan {
             let payload = match posting.object() {
                 StatementObject::Value(StatementValue::Text(text)) => text.len(),
                 StatementObject::Value(StatementValue::Blob(bytes)) => bytes.len(),
+                StatementObject::Value(StatementValue::Time(time)) => time.as_str().len(),
                 _ => 0,
             };
             let bytes = size_of::<EventPosting>()

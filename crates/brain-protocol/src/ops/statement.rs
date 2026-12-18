@@ -53,6 +53,10 @@ pub enum StatementValueWire {
     Bool(bool),
     UnixNanos(u64),
     Blob(Vec<u8>),
+    /// A stated time in its single ISO 8601 / EDTF form (`"T09:30"`,
+    /// `"2026-12-21"`, `"T10:05/T10:19"`); any other string is refused on
+    /// decode.
+    Time(brain_core::StatedTime),
 }
 
 // `From` impls for ergonomic `.object_value(...)` setters on the client
@@ -453,6 +457,12 @@ mod tests_req {
             StatementObjectWire::Value(StatementValueWire::Bool(true)),
             StatementObjectWire::Value(StatementValueWire::UnixNanos(42)),
             StatementObjectWire::Value(StatementValueWire::Blob(vec![0xDE, 0xAD])),
+            StatementObjectWire::Value(StatementValueWire::Time(
+                brain_core::StatedTime::parse("T09:30").unwrap(),
+            )),
+            StatementObjectWire::Value(StatementValueWire::Time(
+                brain_core::StatedTime::parse("T10:05/T10:19").unwrap(),
+            )),
             StatementObjectWire::MemoryRef([3u8; 16]),
             StatementObjectWire::StatementRef(sample_uuid(11)),
         ];
@@ -555,6 +565,11 @@ pub struct StatementView {
     pub valid_from_unix_nanos: u64,
     pub valid_to_unix_nanos: u64,
     pub event_at_unix_nanos: u64,
+    /// When an event happened as its source states it (`"T10:05"`,
+    /// `"T10:05/T10:19"`, `"2026-12-21"`), whether or not it names an
+    /// instant; absent for a claim that is no event or states no time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_time: Option<brain_core::StatedTime>,
     pub version: u32,
     #[serde(with = "serde_bytes")]
     pub superseded_by: WireUuid,
@@ -613,6 +628,7 @@ pub fn statement_value_to_wire(v: &StatementValue) -> StatementValueWire {
         StatementValue::Bool(b) => StatementValueWire::Bool(*b),
         StatementValue::UnixNanos(n) => StatementValueWire::UnixNanos(*n),
         StatementValue::Blob(b) => StatementValueWire::Blob(b.clone()),
+        StatementValue::Time(t) => StatementValueWire::Time(t.clone()),
     }
 }
 
@@ -625,6 +641,7 @@ pub fn statement_value_from_wire(w: &StatementValueWire) -> StatementValue {
         StatementValueWire::Bool(b) => StatementValue::Bool(*b),
         StatementValueWire::UnixNanos(n) => StatementValue::UnixNanos(*n),
         StatementValueWire::Blob(b) => StatementValue::Blob(b.clone()),
+        StatementValueWire::Time(t) => StatementValue::Time(t.clone()),
     }
 }
 
@@ -830,6 +847,7 @@ impl StatementView {
             valid_from_unix_nanos: s.valid_from_unix_nanos.unwrap_or(0),
             valid_to_unix_nanos: s.valid_to_unix_nanos.unwrap_or(0),
             event_at_unix_nanos: s.event_at_unix_nanos.unwrap_or(0),
+            event_time: s.event_time.clone(),
             version: s.version,
             superseded_by: s
                 .superseded_by
@@ -926,6 +944,7 @@ impl StatementView {
             valid_from_unix_nanos: opt_nz(self.valid_from_unix_nanos),
             valid_to_unix_nanos: opt_nz(self.valid_to_unix_nanos),
             event_at_unix_nanos: opt_nz(self.event_at_unix_nanos),
+            event_time: self.event_time.clone(),
             version: self.version,
             superseded_by: opt_id(self.superseded_by),
             supersedes: opt_id(self.supersedes),
@@ -1165,6 +1184,34 @@ mod tests_resp {
     }
 
     #[test]
+    fn a_time_value_reads_in_its_single_form_and_refuses_any_other_string() {
+        let decode = |text: &str| {
+            let mut bytes = Vec::new();
+            ciborium::into_writer(
+                &std::collections::BTreeMap::from([("Time", text)]),
+                &mut bytes,
+            )
+            .unwrap();
+            ciborium::from_reader::<StatementValueWire, _>(bytes.as_slice())
+        };
+        // Ops schedule, legal deadline, outage window.
+        for (written, stated) in [
+            ("T09:30:00", "T09:30"),
+            ("XXXX-03-03", "XXXX-03-03"),
+            ("T10:05/T10:19", "T10:05/T10:19"),
+        ] {
+            assert_eq!(
+                decode(written).unwrap(),
+                StatementValueWire::Time(brain_core::StatedTime::parse(stated).unwrap()),
+                "{written}"
+            );
+        }
+        for words in ["half past nine", "next Monday", ""] {
+            assert!(decode(words).is_err(), "{words}");
+        }
+    }
+
+    #[test]
     fn view_round_trip_value_variants() {
         let cases = [
             StatementObject::Value(StatementValue::Text("hi".into())),
@@ -1173,6 +1220,9 @@ mod tests_resp {
             StatementObject::Value(StatementValue::Bool(true)),
             StatementObject::Value(StatementValue::UnixNanos(42)),
             StatementObject::Value(StatementValue::Blob(vec![1, 2, 3])),
+            StatementObject::Value(StatementValue::Time(
+                brain_core::StatedTime::parse("XXXX-03-03").unwrap(),
+            )),
             StatementObject::Memory(mem(9)),
             StatementObject::Statement(StatementId::new()),
         ];

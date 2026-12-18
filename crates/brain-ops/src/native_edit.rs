@@ -669,6 +669,10 @@ fn hash_claim(hasher: &mut blake3::Hasher, claim: &StatementCreateRequest) {
                 hasher.update(b"L");
                 hash_bytes(hasher, bytes);
             }
+            StatementValueWire::Time(time) => {
+                hasher.update(b"D");
+                hash_bytes(hasher, time.as_str().as_bytes());
+            }
         },
     }
     hasher.update(&claim.confidence.to_bits().to_be_bytes());
