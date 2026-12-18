@@ -16,7 +16,7 @@ use brain_core::{
     MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId, StatementId, SubjectId, VECTOR_DIM,
 };
 use brain_extractors::framework::assertion_stages::StageOutput;
-use brain_metadata::{DerivationUsage, DerivedCounts, SpaceStatementDocument};
+use brain_metadata::{CommittedObjects, DerivationUsage, DerivedCounts, SpaceStatementDocument};
 
 pub type PortFuture<'a, T> =
     Pin<Box<dyn Future<Output = Result<T, SpaceDerivationPortError>> + 'a>>;
@@ -155,14 +155,15 @@ impl SpaceDerivationInput {
     }
 }
 
-/// What the owner committed for one memory: the row counts and the lexical
-/// documents of its statements.
+/// What the owner committed for one memory: the row counts, the lexical
+/// documents of its statements and the graph objects it committed.
 #[derive(Clone, Debug)]
 pub struct SpaceDerivationCommitted {
     counts: DerivedCounts,
     documents: Vec<SpaceStatementDocument>,
     search_documents: Vec<(MemoryId, StatementId)>,
     source_revision: Option<u64>,
+    objects: CommittedObjects,
 }
 
 impl SpaceDerivationCommitted {
@@ -172,7 +173,18 @@ impl SpaceDerivationCommitted {
             documents,
             search_documents: Vec::new(),
             source_revision: None,
+            objects: CommittedObjects::default(),
         }
+    }
+
+    #[must_use]
+    pub fn with_objects(mut self, objects: CommittedObjects) -> Self {
+        self.objects = objects;
+        self
+    }
+
+    pub fn objects(&self) -> &CommittedObjects {
+        &self.objects
     }
 
     pub fn with_search_documents(

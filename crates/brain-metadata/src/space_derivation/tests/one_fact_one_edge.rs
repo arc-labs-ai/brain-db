@@ -176,6 +176,60 @@ fn a_reciprocal_predicate_is_one_relation_stated_from_either_side() {
     }
 }
 
+/// Friendship, paired equipment and a business partnership, each stated from
+/// both sides in one memory: the two facts' edges fold into one stored
+/// relation, which the derivation counts and publishes once.
+#[test]
+fn two_edges_of_one_memory_folding_into_one_relation_count_once() {
+    let domains = [
+        (
+            "Tom is Leah's friend and Leah is Tom's friend.",
+            "friend",
+            ("Tom", "Leah"),
+            "person",
+        ),
+        (
+            "Pump P-7 pairs with Pump P-8 and Pump P-8 pairs with Pump P-7.",
+            "pairs",
+            ("Pump P-7", "Pump P-8"),
+            "thing",
+        ),
+        (
+            "Novum Ltd partners Vega Labs and Vega Labs partners Novum Ltd.",
+            "partners",
+            ("Novum Ltd", "Vega Labs"),
+            "organization",
+        ),
+    ];
+    for (text, surface, (left, right), kind) in domains {
+        let (_dir, db, first) = fixture();
+        let schema = vocabulary(&db);
+        let mut input = FixtureExtraction::new(&schema, text, &[(left, kind), (right, kind)])
+            .symmetric_senses();
+        input.candidate(AssertionKind::State, surface, &[left, right]);
+        input.candidate(AssertionKind::State, surface, &[right, left]);
+        let (mut applied, rows) = input.publish(&db, first, 10);
+        assert_eq!(rows.assertions().len(), 2, "{surface}: both facts admitted");
+        let [edge] = relations(&db)
+            .try_into()
+            .unwrap_or_else(|edges: Vec<_>| panic!("{surface}: {} stored relations", edges.len()));
+        assert_eq!(applied.relations(), [edge.id], "{surface}");
+        assert_eq!(
+            applied.outcome().receipt().counts().relations,
+            1,
+            "{surface}"
+        );
+        let created: Vec<_> = applied
+            .take_committed()
+            .objects()
+            .iter()
+            .filter(|object| matches!(object, CommittedObject::RelationCreated { .. }))
+            .cloned()
+            .collect();
+        assert_eq!(created.len(), 1, "{surface}: {created:?}");
+    }
+}
+
 /// Facilities "Priya manages Warehouse B", HR "Maria Chen leads Acme Corp"
 /// and clinic "Ravi Kumar takes Amlodipine", with no time stated: the state
 /// holds from the instant it was said, exactly as a stated property value of

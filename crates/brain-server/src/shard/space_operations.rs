@@ -72,6 +72,7 @@ mod consolidation;
 mod create;
 mod custody;
 mod derivation;
+mod derivation_events;
 mod derivation_timing;
 mod derived_index;
 mod derived_reads;
@@ -1346,6 +1347,15 @@ impl SpaceOperations {
                         .await;
                 }
                 if let AppliedReply::Derivations(_, Ok(Ok(outcomes))) = &answer {
+                    for outcome in outcomes {
+                        if let DerivationMemberOutcome::Committed(committed) = outcome {
+                            derivation_events::publish(
+                                &self.events,
+                                identity.space(),
+                                committed.objects(),
+                            );
+                        }
+                    }
                     let publication = derivation_record
                         .ok_or_else(|| "applied derivation has no WAL payload".to_owned())
                         .and_then(|record| record.map_err(|error| error.to_string()))
@@ -1396,7 +1406,7 @@ impl SpaceOperations {
                 if let Some(stages) = stages {
                     answer.record_encode_stages(stages);
                 }
-                answer.publish_replacement(&self.events);
+                answer.publish_encoded(&self.events);
                 answer.send();
             }
             AppliedReply::Derivations(reply, result) => reply.send(result),

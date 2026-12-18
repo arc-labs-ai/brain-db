@@ -777,9 +777,9 @@ enum Reply {
 }
 
 impl Answer {
-    pub fn publish_replacement(&mut self, events: &brain_ops::EventBus) {
+    pub fn publish_encoded(&mut self, events: &brain_ops::EventBus) {
         if let Reply::Encode(_, Ok(answer)) = &mut self.0 {
-            answer.publish_replacement(events);
+            answer.publish_encoded(events);
         }
     }
 

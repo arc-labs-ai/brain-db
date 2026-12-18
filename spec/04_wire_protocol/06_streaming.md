@@ -133,6 +133,21 @@ notice; a repeated FORGET and WAL replay append none.
 - Live business events, including `encoded` and `forgotten`, have their own
   feed and carry no journal resume cursor. The native `from_cursor` applies
   to journal delivery.
+- Every ENCODE that inserts a memory publishes one `encoded` event at the
+  LSN it committed at; a repeated ENCODE publishes none.
+- An applied derivation publishes one typed-graph event per object it
+  committed, in commit order. Each carries the source memory's `memory_id`,
+  LSN 0 and the derivation's commit time:
+  - `EntityCreated` for an entity it created. An entity already on record is
+    only mentioned and publishes nothing.
+  - `StatementCreated` for a statement that became its own row, or
+    `StatementSuperseded` once per claim it displaced.
+  - `StatementTombstoned`, reason `re-derived`, for a claim a re-derivation
+    retired.
+  - `RelationCreated` for a relation that became its own row, or
+    `RelationSuperseded` when it replaced one.
+  A statement or relation folded into one already on record publishes
+  nothing.
 
 ### 3.4 EOS as a contract
 
