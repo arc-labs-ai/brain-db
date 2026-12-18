@@ -793,7 +793,7 @@ mod tests {
                     let meter = EmbedUsageMeter::new();
                     UsageScope::new(
                         Arc::clone(&meter),
-                        embed_batched_reactor_safe(&embedder, text),
+                        embed_batched_reactor_safe(&embedder, text, WriteEmbedHedge::Off),
                     )
                     .await
                     .expect("batched embed");
