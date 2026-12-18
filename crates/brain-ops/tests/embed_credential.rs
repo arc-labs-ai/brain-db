@@ -1027,7 +1027,7 @@ async fn encode_in_space(
     )?
     .select(ctx, fixture.namespace(), fixture.read(space).identity())
     .await?
-    .embed()
+    .embed(brain_ops::WriteEmbedHedge::Off)
     .await
 }
 

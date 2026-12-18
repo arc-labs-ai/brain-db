@@ -853,6 +853,8 @@ pub struct ShardSpawnConfig {
     cue_cache: Arc<brain_embed::CueCache>,
     /// When a recall's query-cue embed sends its one hedge.
     query_embed_hedge: brain_ops::QueryEmbedHedge,
+    /// When a write window's embedding pass sends its one hedge.
+    write_embed_hedge: brain_ops::WriteEmbedHedge,
     /// Operator gate on the cross-encoder rerank capability. Operator
     /// flips `enabled = false` to opt out — recall then orders by RRF
     /// alone, with no rerank stage and no error. Enabled-but-fails-to-load
@@ -1279,6 +1281,9 @@ pub enum ShardSpawnConfigError {
     /// The query-embed hedge delay is out of range.
     #[error("retrieval.query_embed_hedge_ms: {0}")]
     QueryEmbedHedge(#[from] brain_ops::HedgeDelayTooLong),
+    /// The write-embed hedge share is out of range.
+    #[error("shard.write_embed_hedge_percent: {0}")]
+    WriteEmbedHedge(#[from] brain_ops::HedgeShareTooHigh),
 }
 
 /// Bounds the number of queued requests in a shard's request channel.
@@ -1395,6 +1400,7 @@ impl ShardSpawnConfig {
             dispatcher,
             cue_cache: Arc::new(brain_embed::CueCache::disabled()),
             query_embed_hedge: brain_ops::QueryEmbedHedge::default(),
+            write_embed_hedge: brain_ops::WriteEmbedHedge::default(),
             rerank: RerankSpawnConfig::default(),
             llm: LlmSpawnConfig::default(),
             embedding_identity: None,
@@ -1572,6 +1578,9 @@ impl ShardSpawnConfig {
             cue_cache: deps.cue_cache,
             query_embed_hedge: brain_ops::QueryEmbedHedge::from_millis(
                 cfg.retrieval.query_embed_hedge_ms,
+            )?,
+            write_embed_hedge: brain_ops::WriteEmbedHedge::from_percent(
+                cfg.shard.write_embed_hedge_percent,
             )?,
             rerank: RerankSpawnConfig {
                 enabled: cfg.rerank.enabled,
@@ -5836,6 +5845,7 @@ fn spawn_shard_with_bounds(
     let dispatcher_for_closure = cfg.dispatcher.clone();
     let cue_cache_for_closure = cfg.cue_cache.clone();
     let query_embed_hedge = cfg.query_embed_hedge;
+    let write_embed_hedge = cfg.write_embed_hedge;
     let cue_cache_for_handle = cfg.cue_cache.clone();
     let embedding_identity_for_closure = cfg.embedding_identity.clone();
     // `IndexParams` is `Copy`, so the move-closure gets its own copy.
@@ -6383,6 +6393,7 @@ fn spawn_shard_with_bounds(
                 .with_tenant_embedder_resolver(tenant_embedder_for_ops)
                 .with_cue_cache(cue_cache_for_closure)
                 .with_query_embed_hedge(query_embed_hedge)
+                .with_write_embed_hedge(write_embed_hedge)
                 .with_entity_vector_index(std::sync::Arc::new(
                     self::adapters::ShardEntityVectorIndex::new(entity_hnsw_for_shard.clone()),
                 ))

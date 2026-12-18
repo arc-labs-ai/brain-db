@@ -49,6 +49,9 @@ fn fact(quote: &str, name: &str) -> Value {
 struct ScriptedDetector<'a> {
     started: &'a Cell<bool>,
     result: Option<Result<(), DetectFailure>>,
+    /// Polls that stay pending before the result, so a detection can settle
+    /// after composition's requests have answered.
+    late_by: usize,
 }
 
 impl DetectPort for ScriptedDetector<'_> {
@@ -58,6 +61,9 @@ impl DetectPort for ScriptedDetector<'_> {
     ) -> StageFuture<'a, Result<StageOutput<DetectedSpans>, DetectFailure>> {
         Box::pin(async move {
             self.started.set(true);
+            for _ in 0..self.late_by {
+                yield_now().await;
+            }
             let Some(result) = self.result else {
                 return pending().await;
             };
@@ -135,11 +141,29 @@ fn run_observed(
     budget: usize,
     observation: Option<ExtractionObservation<'_>>,
 ) -> (DetectedSpans, ComposedAssertions, Vec<ComposeCall>) {
+    run_detected(result, 0, all_cited, budget, observation)
+}
+
+/// A detection that never settles meets its deadline at once; every other
+/// timer stays pending.
+fn run_detected(
+    result: Option<Result<(), DetectFailure>>,
+    late_by: usize,
+    all_cited: bool,
+    budget: usize,
+    observation: Option<ExtractionObservation<'_>>,
+) -> (DetectedSpans, ComposedAssertions, Vec<ComposeCall>) {
     let schema = schema();
     let started = Cell::new(false);
+    let detect_within = if result.is_some() {
+        Duration::from_secs(30)
+    } else {
+        Duration::ZERO
+    };
     let detector = ScriptedDetector {
         started: &started,
         result,
+        late_by,
     };
     let composer = ScriptedComposer {
         started: &started,
@@ -152,7 +176,7 @@ fn run_observed(
             memory_id: MemoryId::NULL,
             text: TEXT,
             schema: &schema,
-            deadline: Instant::now() + Duration::from_secs(30),
+            deadline: Instant::now() + detect_within,
             limits: DetectLimits {
                 max_group_windows: 1,
                 max_findings: 2,
@@ -175,7 +199,11 @@ fn run_observed(
             windows: ComposeWindowLimits::for_prompt(budget, 1),
             timeout: Duration::from_secs(30),
         },
-        |_| pending(),
+        |remaining: Duration| async move {
+            if !remaining.is_zero() {
+                pending::<()>().await;
+            }
+        },
         observation,
     ))
     .unwrap();
@@ -244,6 +272,20 @@ fn pending_and_failed_detection_leave_compose_results_available() {
             CandidateOutcome::Decoded(_)
         ));
     }
+}
+
+#[test]
+fn a_detection_settling_after_composition_still_reaches_the_safety_net_and_grounding() {
+    let (findings, output, calls) = run_detected(Some(Ok(())), 8, false, 4096, None);
+    assert_eq!(calls.len(), 2, "the late findings start the safety net");
+    assert_eq!(calls[0].1, [], "the window request did not wait for them");
+    assert_eq!(calls[1].1, [Span::new(13, 16).unwrap()]);
+    assert_eq!(
+        findings.as_slice().len(),
+        2,
+        "the findings reach the receipt"
+    );
+    assert_eq!(output.receipt_rows(&findings).unwrap().used().len(), 2);
 }
 
 #[test]

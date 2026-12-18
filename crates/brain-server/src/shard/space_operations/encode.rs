@@ -426,7 +426,7 @@ impl SpaceOperations {
                 "selected ENCODE embedding model does not match the shard's active model".into(),
             ));
         }
-        let vector = prepared.embed().await;
+        let vector = prepared.embed(ctx.write_embed_hedge()).await;
         clock.mark(ReceiptStage::Embed);
         let write = EncodeWrite::Native {
             caller,
@@ -644,7 +644,7 @@ impl SpaceOperations {
             ));
         }
 
-        let vector = prepared.embed().await;
+        let vector = prepared.embed(ctx.write_embed_hedge()).await;
         clock.mark(ReceiptStage::Embed);
         let vector = vector?;
         let authority_for_admission = authority.clone();

@@ -606,6 +606,25 @@ pub struct ShardConfig {
     /// `GET /v1/bounds`.
     #[serde(default, deserialize_with = "deserialize_optional_human_bytes")]
     pub wal_batch_bytes: Option<u64>,
+    /// The share of write embedding passes, in percent, that may send one
+    /// hedge when a pass is still open past the delay the shard observed
+    /// for passes of its size. `0` sends no hedge. Refused above
+    /// [`brain_ops::MAX_WRITE_EMBED_HEDGE_PERCENT`]. Default
+    /// [`brain_ops::DEFAULT_WRITE_EMBED_HEDGE_PERCENT`].
+    #[serde(default = "default_write_embed_hedge_percent")]
+    pub write_embed_hedge_percent: u8,
+}
+
+fn default_write_embed_hedge_percent() -> u8 {
+    brain_ops::DEFAULT_WRITE_EMBED_HEDGE_PERCENT
+}
+
+impl ShardConfig {
+    /// When a write window's embedding pass sends its hedge.
+    pub fn write_embed_hedge(&self) -> Result<brain_ops::WriteEmbedHedge, ConfigError> {
+        brain_ops::WriteEmbedHedge::from_percent(self.write_embed_hedge_percent)
+            .map_err(|e| ConfigError::Invariant(format!("shard.write_embed_hedge_percent: {e}")))
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -1634,7 +1653,8 @@ pub struct RetrievalConfig {
     pub bm25: brain_core::Bm25Config,
     /// How long a recall's query-cue embed may stay open before one identical
     /// request is sent through the same embedder, and whichever answers first
-    /// is used. `0` sends no hedge. Write-path embeds are never hedged.
+    /// is used. `0` sends no hedge. Write-path passes are hedged by
+    /// `[shard] write_embed_hedge_percent`.
     /// Refused above [`brain_ops::MAX_QUERY_EMBED_HEDGE_MS`]. Default
     /// [`brain_ops::DEFAULT_QUERY_EMBED_HEDGE_MS`].
     #[serde(default = "default_query_embed_hedge_ms")]
@@ -2627,6 +2647,7 @@ impl Config {
                 arena_capacity_bytes: 1u64 << 20,
                 wal_segment_size_bytes: 1u64 << 20,
                 wal_batch_bytes: None,
+                write_embed_hedge_percent: default_write_embed_hedge_percent(),
             },
             bounds: BoundsConfig::default(),
             hnsw: HnswConfig {
@@ -2667,6 +2688,7 @@ impl Config {
     #[allow(clippy::too_many_lines)]
     fn validate_post(&self) -> Result<(), ConfigError> {
         self.retrieval.query_embed_hedge()?;
+        self.shard.write_embed_hedge()?;
         let width = self.statement_vectors.width;
         #[cfg(target_os = "linux")]
         let width_valid = StatementVectorWidth::new(width).is_ok();

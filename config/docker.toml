@@ -98,6 +98,11 @@ wal_segment_size_bytes = "64MiB"
 # fsync over more records and admits more concurrency; lowering it commits
 # sooner. The figure in force is reported at GET /v1/bounds.
 # wal_batch_bytes = "60KiB"
+# A write embedding pass still open past the 90th percentile this shard has
+# observed for passes of its size sends one identical pass through the same
+# embedder; the first answer is used. At most this percent of passes send one.
+# 0 sends no hedge.
+write_embed_hedge_percent = 10
 
 [hnsw]
 # Defaults trade recall against latency and memory; change deliberately.

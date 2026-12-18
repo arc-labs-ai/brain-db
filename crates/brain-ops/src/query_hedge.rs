@@ -22,16 +22,14 @@
 //!   because a second pass would double the CPU spent instead of waiting out
 //!   a slow peer.
 //!
-//! Read path only. Write-path embeds go through the shard's batch window in
-//! [`crate::embedding`] and are never duplicated.
+//! A recall's delay is configured. A write's window pass is hedged by
+//! [`crate::write_hedge`], whose delay follows the provider's observed pass
+//! latency.
 
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 use std::time::Duration;
 
-use brain_embed::{Dispatcher, EmbedError, EmbedFuture, VECTOR_DIM};
+use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
 
 /// The hedge delay a deployment runs with when it names none, in
 /// milliseconds: about the 90th percentile of a hosted embedder's answer
@@ -163,92 +161,14 @@ pub async fn embed_query_hedged(
         }
     };
     let mut primary = embedder.embed_query(text);
-    let mut timer = None;
-    let before_delay = std::future::poll_fn(|cx| {
-        if let Poll::Ready(result) = primary.as_mut().poll(cx) {
-            return Poll::Ready(Some(result));
-        }
-        let timer = timer.get_or_insert_with(|| glommio::timer::Timer::new(delay));
-        match Pin::new(timer).poll(cx) {
-            Poll::Ready(_) => Poll::Ready(None),
-            Poll::Pending => Poll::Pending,
-        }
-    })
-    .await;
-    if let Some(result) = before_delay {
+    if let Some(result) = crate::hedge_race::before_delay(&mut primary, delay).await {
         return HedgedEmbed {
             result,
             outcome: HedgeOutcome::NotSent,
         };
     }
-    Race::new(primary, embedder.embed_query(text)).await
-}
-
-/// The first request and its hedge, polled together until one answers with a
-/// vector or both have failed. Dropping it drops whichever request is still
-/// open.
-struct Race<'a> {
-    primary: Option<EmbedFuture<'a>>,
-    hedge: Option<EmbedFuture<'a>>,
-    primary_error: Option<EmbedError>,
-    hedge_error: Option<EmbedError>,
-}
-
-impl<'a> Race<'a> {
-    fn new(primary: EmbedFuture<'a>, hedge: EmbedFuture<'a>) -> Self {
-        Self {
-            primary: Some(primary),
-            hedge: Some(hedge),
-            primary_error: None,
-            hedge_error: None,
-        }
-    }
-}
-
-impl Future for Race<'_> {
-    type Output = HedgedEmbed;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<HedgedEmbed> {
-        let race = &mut *self;
-        if let Some(Poll::Ready(result)) = race.primary.as_mut().map(|f| f.as_mut().poll(cx)) {
-            race.primary = None;
-            match result {
-                Ok(vector) => {
-                    race.hedge = None;
-                    return Poll::Ready(HedgedEmbed {
-                        result: Ok(vector),
-                        outcome: HedgeOutcome::PrimaryWon,
-                    });
-                }
-                Err(error) => race.primary_error = Some(error),
-            }
-        }
-        if let Some(Poll::Ready(result)) = race.hedge.as_mut().map(|f| f.as_mut().poll(cx)) {
-            race.hedge = None;
-            match result {
-                Ok(vector) => {
-                    race.primary = None;
-                    return Poll::Ready(HedgedEmbed {
-                        result: Ok(vector),
-                        outcome: HedgeOutcome::HedgeWon,
-                    });
-                }
-                Err(error) => race.hedge_error = Some(error),
-            }
-        }
-        if race.primary.is_some() || race.hedge.is_some() {
-            return Poll::Pending;
-        }
-        let error = race
-            .primary_error
-            .take()
-            .or_else(|| race.hedge_error.take())
-            .expect("a finished request without a vector left its error");
-        Poll::Ready(HedgedEmbed {
-            result: Err(error),
-            outcome: HedgeOutcome::BothFailed,
-        })
-    }
+    let (result, outcome) = crate::hedge_race::Race::new(primary, embedder.embed_query(text)).await;
+    HedgedEmbed { result, outcome }
 }
 
 #[cfg(test)]
@@ -257,7 +177,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
 
-    use brain_embed::EmbedBatchFuture;
+    use brain_embed::{EmbedBatchFuture, EmbedFuture};
 
     /// How one call to [`Scripted`] answers.
     #[derive(Clone, Copy)]

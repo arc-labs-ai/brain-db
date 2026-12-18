@@ -58,6 +58,8 @@ fn fixture_with_config(
             process: Mutex::default(),
             metrics: Arc::new(ExtractionWorkerMetrics::new()),
             next_batch: AtomicU64::new(1),
+            seats: Mutex::new(()),
+            seat_freed: Condvar::new(),
         }),
         ids: Vec::new(),
         threshold: 0.75,
@@ -298,6 +300,35 @@ fn concurrent_first_batches_start_one_worker() {
         }
     });
     assert_eq!(client.inner.metrics.starts.get(), 1);
+}
+
+#[test]
+fn classifications_beyond_the_in_flight_exchanges_wait_for_a_seat() {
+    let (_dir, listener, client) = fixture_with_config(ExtractionWorkerConfig {
+        batch_max: NonZeroUsize::MIN,
+        max_inflight_batches: NonZeroUsize::MIN,
+        ..ExtractionWorkerConfig::default()
+    });
+    let barrier = Barrier::new(3);
+    thread::scope(|scope| {
+        let callers: Vec<_> = (0..3)
+            .map(|_| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    classify_one(&client)
+                })
+            })
+            .collect();
+        for _ in 0..3 {
+            let (stream, bytes) = receive(&listener);
+            assert_eq!(client.inner.metrics.active.load(Relaxed), 1);
+            reply(stream, ciborium::from_reader(bytes.as_slice()).unwrap());
+        }
+        for caller in callers {
+            assert_eq!(caller.join().unwrap().unwrap()[0].text, "Ada");
+        }
+    });
+    assert_eq!(client.inner.metrics.active.load(Relaxed), 0);
 }
 
 #[test]

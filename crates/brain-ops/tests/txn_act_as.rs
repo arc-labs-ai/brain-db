@@ -220,7 +220,10 @@ fn txn_begun_with_act_as_buffers_encode_under_delegated_identity() {
         .prepare(pinned.namespace(), pinned.identity(), embedder)
         .unwrap();
         let memory_id = MemoryId::pack(fixture.namespace().raw(), 1, 1);
-        let vector = prepared.embed().await.unwrap();
+        let vector = prepared
+            .embed(brain_ops::WriteEmbedHedge::Off)
+            .await
+            .unwrap();
         let buffered = prepared
             .into_buffered_encode(memory_id, vector, 100)
             .unwrap();

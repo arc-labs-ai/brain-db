@@ -108,6 +108,7 @@ type AttemptOutput = (
 );
 
 /// Detection is polled alongside compose and only settled findings can inform a request.
+/// The safety net and grounding wait for detection to settle, by its deadline at the latest.
 pub async fn extract_assertions<F: Future<Output = ()>>(
     detector: Option<&dyn DetectPort>,
     detect: DetectInput<'_>,
@@ -283,11 +284,8 @@ pub async fn compose_windows<F: Future<Output = ()>>(
             .map_err(|_| ComposeFailure::LimitExceeded)?,
     )
     .map_err(|_| ComposeFailure::InvalidOutput)?;
-    // Composition consumes the detector snapshot without waiting on it.
-    if let Some(obs) = input.observation {
-        obs.timing
-            .add(Stage::HintWait, Duration::ZERO, Outcome::Success);
-    }
+    // Window requests start without waiting for detection and carry the
+    // findings settled when each is sent.
     let window_count = windows.len().max(1);
     let mut merged = Merged::new(input.limits.candidates);
     let mut completed = 0;
@@ -313,7 +311,6 @@ pub async fn compose_windows<F: Future<Output = ()>>(
             }),
         }
     }
-    let findings = input.findings();
     let can_recover = completed != 0
         || merged.failures.iter().any(|row| {
             matches!(
@@ -322,6 +319,16 @@ pub async fn compose_windows<F: Future<Output = ()>>(
             )
         });
     if can_recover {
+        // The safety net and grounding read the detector's findings, so they
+        // wait for detection to settle, which it does by its own deadline.
+        let waiting = input
+            .observation
+            .map(|obs| obs.timing.start(Stage::HintWait));
+        detection_settled(input.detection).await;
+        if let Some(waiting) = waiting {
+            waiting.finish(Outcome::Success);
+        }
+        let findings = input.findings();
         let targets = uncovered(
             input.text,
             input.schema.detection_labels(),
@@ -442,6 +449,22 @@ pub async fn compose_windows<F: Future<Output = ()>>(
             .with_questions(merged.questions)
             .with_names(names),
     })
+}
+
+/// Ready once `detection` holds its result. The detection future is polled
+/// alongside composition by [`extract_assertions_observed`] on the same task,
+/// so the wake that settles it also re-polls this wait.
+async fn detection_settled(
+    detection: Option<&OnceCell<Result<StageOutput<DetectedSpans>, DetectFailure>>>,
+) {
+    poll_fn(|_| {
+        if detection.is_none_or(|cell| cell.get().is_some()) {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
 }
 
 fn uncovered(

@@ -166,6 +166,7 @@ pub fn run() -> ExitCode {
     tracing::info!(
         rerank = cfg.rerank.enabled,
         query_embed_hedge_ms = cfg.retrieval.query_embed_hedge_ms,
+        write_embed_hedge_percent = cfg.shard.write_embed_hedge_percent,
         "retrieval configured"
     );
 

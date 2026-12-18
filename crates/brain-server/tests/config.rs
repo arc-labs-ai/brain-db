@@ -920,3 +920,32 @@ key_env    = "BRAIN_EMBED_OPENAI_KEY"
         Config::load_with_env(&path, &HashMap::new()).expect("an undescribed model loads");
     assert_eq!(cfg.embedder.model(), "qwen3-embedding-8b");
 }
+
+#[test]
+fn write_embed_hedge_defaults_to_a_tenth_of_passes_zero_turns_it_off_and_above_half_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_tmp(&dir, MINIMAL_CONFIG);
+    let (cfg, _) = Config::load_with_env(&path, &HashMap::new()).expect("minimal config loads");
+    assert_eq!(cfg.shard.write_embed_hedge_percent, 10);
+    assert_eq!(cfg.shard.write_embed_hedge().unwrap().percent(), 10);
+
+    let env = HashMap::from([(
+        "BRAIN__SHARD__WRITE_EMBED_HEDGE_PERCENT".to_owned(),
+        "0".to_owned(),
+    )]);
+    let (cfg, _) = Config::load_with_env(&path, &env).expect("a zero share loads");
+    assert_eq!(
+        cfg.shard.write_embed_hedge().unwrap(),
+        brain_ops::WriteEmbedHedge::Off
+    );
+
+    let env = HashMap::from([(
+        "BRAIN__SHARD__WRITE_EMBED_HEDGE_PERCENT".to_owned(),
+        "51".to_owned(),
+    )]);
+    let err = Config::load_with_env(&path, &env).unwrap_err();
+    assert!(
+        matches!(err, ConfigError::Invariant(ref m) if m.contains("write_embed_hedge_percent")),
+        "got: {err:?}"
+    );
+}

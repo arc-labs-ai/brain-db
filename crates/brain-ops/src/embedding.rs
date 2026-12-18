@@ -373,6 +373,7 @@ impl Drop for CollectorSlot {
 pub async fn embed_batched_reactor_safe(
     embedder: &Arc<dyn Dispatcher>,
     text: &str,
+    hedge: crate::WriteEmbedHedge,
 ) -> Result<[f32; VECTOR_DIM], EmbedError> {
     let bound = embedder.max_concurrent_passes();
     if bound == 0 {
@@ -393,7 +394,7 @@ pub async fn embed_batched_reactor_safe(
     // the bound exact: a shard runs one task at a time, so no other request can
     // observe room inside that gap.
     if let Some(_slot) = CollectorSlot::acquire(&dispatcher, bound) {
-        run_batches(&dispatcher).await;
+        run_batches(&dispatcher, hedge).await;
     }
     answer.await.unwrap_or_else(|_| {
         Err(EmbedError::BatchFailed(
@@ -410,7 +411,7 @@ pub async fn embed_batched_reactor_safe(
 /// the retained dispatcher identity guarantees every drained text reaches the
 /// endpoint and credential resolved for its request, even when tenants share
 /// a model fingerprint. Other dispatchers' requests stay in arrival order.
-async fn run_batches(dispatcher: &DispatcherIdentity) {
+async fn run_batches(dispatcher: &DispatcherIdentity, hedge: crate::WriteEmbedHedge) {
     loop {
         let batch: Vec<PendingEmbed> = EMBED_QUEUE.with(|queue| {
             let mut queue = queue.borrow_mut();
@@ -442,7 +443,16 @@ async fn run_batches(dispatcher: &DispatcherIdentity) {
             texts.push(pending.text);
             responders.push(pending.respond);
         }
-        match embed_batch_reactor_safe(&dispatcher.0, texts).await {
+        let texts_in_pass = responders.len();
+        let pass = crate::write_hedge::embed_pass_hedged(&dispatcher.0, texts, hedge).await;
+        if pass.outcome.fired() {
+            tracing::debug!(
+                texts = texts_in_pass,
+                outcome = pass.outcome.label(),
+                "write embed pass hedged"
+            );
+        }
+        match pass.result {
             Ok(vectors) if vectors.len() == responders.len() => {
                 for (respond, vector) in responders.into_iter().zip(vectors) {
                     // A requester that has gone away has nothing left to
@@ -482,6 +492,7 @@ async fn run_batches(dispatcher: &DispatcherIdentity) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::WriteEmbedHedge;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
@@ -696,9 +707,13 @@ mod tests {
             for serial in 0..requests {
                 let embedder = Arc::clone(&embedder);
                 tasks.push(glommio::spawn_local(async move {
-                    embed_batched_reactor_safe(&embedder, &format!("passage {serial}"))
-                        .await
-                        .expect("batched embed")
+                    embed_batched_reactor_safe(
+                        &embedder,
+                        &format!("passage {serial}"),
+                        WriteEmbedHedge::Off,
+                    )
+                    .await
+                    .expect("batched embed")
                 }));
             }
             for task in tasks {
@@ -765,10 +780,13 @@ mod tests {
             for serial in 0..REQUESTS {
                 let embedder = Arc::clone(&embedder);
                 tasks.push(glommio::spawn_local(async move {
-                    let vector =
-                        embed_batched_reactor_safe(&embedder, &format!("passage {serial}"))
-                            .await
-                            .expect("batched embed");
+                    let vector = embed_batched_reactor_safe(
+                        &embedder,
+                        &format!("passage {serial}"),
+                        WriteEmbedHedge::Off,
+                    )
+                    .await
+                    .expect("batched embed");
                     (serial, vector[0])
                 }));
             }
@@ -804,7 +822,9 @@ mod tests {
         let batcher = IdentityBatcher::new();
         let embedder: Arc<dyn Dispatcher> = Arc::clone(&batcher) as Arc<dyn Dispatcher>;
         let vector = glommio::LocalExecutor::default()
-            .run(async move { embed_batched_reactor_safe(&embedder, "passage 3").await })
+            .run(async move {
+                embed_batched_reactor_safe(&embedder, "passage 3", WriteEmbedHedge::Off).await
+            })
             .expect("batched embed");
         assert_eq!(vector[0], 3.0);
         assert_eq!(
@@ -909,8 +929,16 @@ mod tests {
         assert_eq!(alpha_embedder.fingerprint(), bravo_embedder.fingerprint());
 
         block_on(async {
-            let mut alpha_first = Box::pin(embed_batched_reactor_safe(&alpha_embedder, "alpha 1"));
-            let mut bravo_first = Box::pin(embed_batched_reactor_safe(&bravo_embedder, "bravo 11"));
+            let mut alpha_first = Box::pin(embed_batched_reactor_safe(
+                &alpha_embedder,
+                "alpha 1",
+                WriteEmbedHedge::Off,
+            ));
+            let mut bravo_first = Box::pin(embed_batched_reactor_safe(
+                &bravo_embedder,
+                "bravo 11",
+                WriteEmbedHedge::Off,
+            ));
             assert!(futures_lite::future::poll_once(&mut alpha_first)
                 .await
                 .is_none());
@@ -932,11 +960,26 @@ mod tests {
                 );
             });
 
-            let mut alpha_second = Box::pin(embed_batched_reactor_safe(&alpha_embedder, "alpha 2"));
-            let mut bravo_second =
-                Box::pin(embed_batched_reactor_safe(&bravo_embedder, "bravo 12"));
-            let mut alpha_third = Box::pin(embed_batched_reactor_safe(&alpha_embedder, "alpha 3"));
-            let mut bravo_third = Box::pin(embed_batched_reactor_safe(&bravo_embedder, "bravo 13"));
+            let mut alpha_second = Box::pin(embed_batched_reactor_safe(
+                &alpha_embedder,
+                "alpha 2",
+                WriteEmbedHedge::Off,
+            ));
+            let mut bravo_second = Box::pin(embed_batched_reactor_safe(
+                &bravo_embedder,
+                "bravo 12",
+                WriteEmbedHedge::Off,
+            ));
+            let mut alpha_third = Box::pin(embed_batched_reactor_safe(
+                &alpha_embedder,
+                "alpha 3",
+                WriteEmbedHedge::Off,
+            ));
+            let mut bravo_third = Box::pin(embed_batched_reactor_safe(
+                &bravo_embedder,
+                "bravo 13",
+                WriteEmbedHedge::Off,
+            ));
             assert!(futures_lite::future::poll_once(&mut alpha_second)
                 .await
                 .is_none());
@@ -1017,11 +1060,21 @@ mod tests {
             .collect();
 
         block_on(async {
-            let mut first = Box::pin(embed_batched_reactor_safe(&embedder, "passage 99"));
+            let mut first = Box::pin(embed_batched_reactor_safe(
+                &embedder,
+                "passage 99",
+                WriteEmbedHedge::Off,
+            ));
             assert!(futures_lite::future::poll_once(&mut first).await.is_none());
             let mut requests: Vec<_> = texts
                 .iter()
-                .map(|text| Box::pin(embed_batched_reactor_safe(&embedder, text)))
+                .map(|text| {
+                    Box::pin(embed_batched_reactor_safe(
+                        &embedder,
+                        text,
+                        WriteEmbedHedge::Off,
+                    ))
+                })
                 .collect();
             for request in &mut requests {
                 assert!(futures_lite::future::poll_once(request).await.is_none());
@@ -1062,7 +1115,11 @@ mod tests {
 
         block_on(async {
             let first_embedder = cache.scoped("acme", space, &inner);
-            let mut first = Box::pin(embed_batched_reactor_safe(&first_embedder, "passage 99"));
+            let mut first = Box::pin(embed_batched_reactor_safe(
+                &first_embedder,
+                "passage 99",
+                WriteEmbedHedge::Off,
+            ));
             assert!(futures_lite::future::poll_once(&mut first).await.is_none());
             let embedders: Vec<Arc<dyn Dispatcher>> = texts
                 .iter()
@@ -1071,7 +1128,13 @@ mod tests {
             let mut requests: Vec<_> = texts
                 .iter()
                 .zip(&embedders)
-                .map(|(text, embedder)| Box::pin(embed_batched_reactor_safe(embedder, text)))
+                .map(|(text, embedder)| {
+                    Box::pin(embed_batched_reactor_safe(
+                        embedder,
+                        text,
+                        WriteEmbedHedge::Off,
+                    ))
+                })
                 .collect();
             for request in &mut requests {
                 assert!(futures_lite::future::poll_once(request).await.is_none());
@@ -1096,7 +1159,11 @@ mod tests {
     fn a_dispatcher_with_no_passes_refuses_before_queueing() {
         let (batcher, _release) = PausedBatcher::new(0, 100.0);
         let embedder: Arc<dyn Dispatcher> = batcher.clone();
-        let refusal = block_on(embed_batched_reactor_safe(&embedder, "passage 1"));
+        let refusal = block_on(embed_batched_reactor_safe(
+            &embedder,
+            "passage 1",
+            WriteEmbedHedge::Off,
+        ));
         match refusal {
             Err(EmbedError::BatchFailed(detail)) => {
                 assert_eq!(detail, "embedding dispatcher permits no concurrent passes");
@@ -1359,10 +1426,13 @@ mod tests {
                 for serial in 0..requests {
                     let embedder = Arc::clone(&embedder);
                     tasks.push(glommio::spawn_local(async move {
-                        let vector =
-                            embed_batched_reactor_safe(&embedder, &format!("passage {serial}"))
-                                .await
-                                .expect("batched embed");
+                        let vector = embed_batched_reactor_safe(
+                            &embedder,
+                            &format!("passage {serial}"),
+                            WriteEmbedHedge::Off,
+                        )
+                        .await
+                        .expect("batched embed");
                         (serial, vector[0])
                     }));
                 }

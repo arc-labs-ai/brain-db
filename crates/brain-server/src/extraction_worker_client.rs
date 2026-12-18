@@ -16,7 +16,7 @@ use brain_extractors::classifier::model::{
 };
 use brain_extractors::framework::assertion_stages::{DetectInput, StageOutput};
 use brain_extractors::{ClassifiedSpan, ClassifierModel, ExtractorError};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
 use socket2::{Domain, SockAddr, Socket, Type};
 use tracing::Instrument;
@@ -569,6 +569,10 @@ struct Inner {
     process: Mutex<Process>,
     metrics: Arc<ExtractionWorkerMetrics>,
     next_batch: AtomicU64,
+    /// Held while a caller checks for a free exchange seat and while a
+    /// leaving exchange announces one, so no announcement is missed.
+    seats: Mutex<()>,
+    seat_freed: Condvar,
 }
 
 impl Drop for Inner {
@@ -584,11 +588,14 @@ impl Drop for Inner {
     }
 }
 
-struct Admission<'a>(&'a AtomicUsize);
+/// One of the worker's `max_inflight_batches` exchange seats.
+struct Admission<'a>(&'a Inner);
 
 impl Drop for Admission<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Relaxed);
+        self.0.metrics.active.fetch_sub(1, Relaxed);
+        let _seats = self.0.seats.lock();
+        self.0.seat_freed.notify_one();
     }
 }
 
@@ -695,23 +702,48 @@ impl Inner {
         }
     }
 
+    /// Take an exchange seat, waiting for one to free until `until`. A
+    /// classifier lane is a thread of its own, so it waits here instead of
+    /// answering its memory without findings.
+    fn admit(&self, until: Instant) -> Option<Admission<'_>> {
+        let mut seats = self.seats.lock();
+        loop {
+            let seated = self
+                .metrics
+                .active
+                .try_update(Relaxed, Relaxed, |active| {
+                    (active < self.config.max_inflight_batches.get()).then(|| active + 1)
+                })
+                .is_ok();
+            if seated {
+                return Some(Admission(self));
+            }
+            if self.seat_freed.wait_until(&mut seats, until).timed_out() {
+                return None;
+            }
+        }
+    }
+
     fn exchange(
         &self,
         request: &Request<'_>,
         deadline: Option<Instant>,
     ) -> Result<Success, ExchangeError> {
-        let _admission = self
-            .metrics
-            .active
-            .try_update(Relaxed, Relaxed, |active| {
-                (active < self.config.max_inflight_batches.get()).then(|| active + 1)
-            })
-            .map(|_| Admission(&self.metrics.active))
-            .map_err(|_| unavailable("overloaded", "extraction worker client is busy"))?;
-        let started = Instant::now();
         let item_budget = u64::from(self.config.batch_item_budget_sec.get());
         let batch_budget =
             Duration::from_secs(item_budget.saturating_mul(request.items.len() as u64));
+        let queued_until = Instant::now().checked_add(batch_budget).ok_or_else(|| {
+            unavailable("internal", "classifier batch budget exceeds clock range")
+        })?;
+        let _admission = self
+            .admit(deadline.map_or(queued_until, |deadline| deadline.min(queued_until)))
+            .ok_or_else(|| {
+                unavailable(
+                    "overloaded",
+                    "no extraction worker exchange freed before the deadline",
+                )
+            })?;
+        let started = Instant::now();
         let batch_deadline = started.checked_add(batch_budget).ok_or_else(|| {
             unavailable("internal", "classifier batch budget exceeds clock range")
         })?;
@@ -1106,6 +1138,8 @@ impl ExtractionWorkerClient {
             process: Mutex::default(),
             metrics,
             next_batch: AtomicU64::new(1),
+            seats: Mutex::new(()),
+            seat_freed: Condvar::new(),
         });
         let process = Arc::downgrade(&inner);
         runtime.spawn(

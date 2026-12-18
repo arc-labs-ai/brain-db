@@ -127,7 +127,7 @@ fn same_shard_operation_progresses_during_offloaded_embed() {
         let prepared = prepare(&fixture, encode_req([1; 16], "slow cue"), None)
             .await
             .unwrap();
-        let embed = prepared.embed();
+        let embed = prepared.embed(brain_ops::WriteEmbedHedge::Off);
         let second = async {
             while !started.load(Ordering::SeqCst) {
                 glommio::timer::sleep(Duration::from_millis(1)).await;

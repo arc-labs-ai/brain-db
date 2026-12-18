@@ -253,6 +253,8 @@ pub struct OpsContext {
     pub no_embed_credential_policy: NoEmbedCredentialPolicy,
     /// When a recall's query-cue embed sends its one hedge.
     query_embed_hedge: crate::QueryEmbedHedge,
+    /// When a write window's embedding pass sends its one hedge.
+    write_embed_hedge: crate::WriteEmbedHedge,
     /// The shard's lexical indexers, the destination of every committed
     /// change to a space's lexical documents.
     pub lexical: LexicalUpdates,
@@ -521,6 +523,7 @@ impl OpsContext {
             cue_cache: Arc::new(brain_embed::CueCache::disabled()),
             no_embed_credential_policy: NoEmbedCredentialPolicy::FallbackToOperator,
             query_embed_hedge: crate::QueryEmbedHedge::default(),
+            write_embed_hedge: crate::WriteEmbedHedge::default(),
             llm_credentials: None,
             lexical: LexicalUpdates::default(),
             lexical_retriever,
@@ -711,6 +714,19 @@ impl OpsContext {
     #[must_use]
     pub fn query_embed_hedge(&self) -> crate::QueryEmbedHedge {
         self.query_embed_hedge
+    }
+
+    /// Set when a write window's embedding pass sends its one hedge.
+    #[must_use]
+    pub fn with_write_embed_hedge(mut self, hedge: crate::WriteEmbedHedge) -> Self {
+        self.write_embed_hedge = hedge;
+        self
+    }
+
+    /// When a write window's embedding pass sends its one hedge.
+    #[must_use]
+    pub fn write_embed_hedge(&self) -> crate::WriteEmbedHedge {
+        self.write_embed_hedge
     }
 
     /// Install (or clear) the credential store the LLM_CREDENTIAL ops write
