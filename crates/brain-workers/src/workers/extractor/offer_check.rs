@@ -9,8 +9,8 @@
 //!
 //! Before a member that states a single-valued property commits, its offer is
 //! read again from the snapshot every earlier member has committed into. A
-//! cell it was not offered, of a property it states no value of, makes its
-//! composition stale: the member is not committed, stays queued, and its next
+//! cell it was not offered, and does not itself state a value of (the same
+//! property for a holder of the same name), makes its composition stale: the member is not committed, stays queued, and its next
 //! attempt composes against the current cells, where it can cite the cell its
 //! fact updates. The composer, not this check, decides whether a fact states
 //! the same property as a cell.
@@ -30,23 +30,51 @@
 
 use std::collections::{HashSet, VecDeque};
 
-use brain_core::nodes::assertion_derivation::{CandidateOutcome, ComposedAssertions};
-use brain_core::nodes::{KnownProperties, PropertyValues};
+use brain_core::nodes::assertion_derivation::{
+    CandidateOutcome, CandidateRole, CandidateSlot, ComposedAssertions,
+};
+use brain_core::nodes::{KnownProperties, PropertyValues, StructuralSlot};
 use brain_core::{MemoryId, MemoryKind};
 
 use crate::workers::space_derivation::SpaceDerivationTarget;
 
-/// The names of the single-valued properties `composed` states a value of.
-fn stated_single_properties(composed: &ComposedAssertions) -> Vec<&str> {
+/// One single-valued value a composition states: the name its subject role
+/// gives the holder, when it gives one, and the property.
+struct StatedCell<'a> {
+    holder: Option<&'a str>,
+    property: &'a str,
+}
+
+/// The single-valued property values `composed` states.
+fn stated_cells(composed: &ComposedAssertions) -> Vec<StatedCell<'_>> {
     composed
         .as_slice()
         .iter()
         .filter_map(|row| match &row.outcome {
-            CandidateOutcome::Decoded(candidate) => candidate.parts().property.as_ref(),
+            CandidateOutcome::Decoded(candidate) => Some(candidate),
             CandidateOutcome::Rejected(_) => None,
         })
-        .filter(|property| property.values() == PropertyValues::One)
-        .map(|property| property.name())
+        .filter_map(|candidate| {
+            let property = candidate.parts().property.as_ref()?;
+            if property.values() != PropertyValues::One {
+                return None;
+            }
+            let holder = candidate.fields().find_map(|field| match field {
+                CandidateRole::Slot {
+                    slot: StructuralSlot::Subject,
+                    value: CandidateSlot::Entity(entity),
+                } => entity.resolved_name(),
+                CandidateRole::Slot {
+                    slot: StructuralSlot::Subject,
+                    value: CandidateSlot::Literal { text, .. },
+                } => Some(&**text),
+                _ => None,
+            });
+            Some(StatedCell {
+                holder,
+                property: property.name(),
+            })
+        })
         .collect()
 }
 
@@ -54,26 +82,27 @@ fn stated_single_properties(composed: &ComposedAssertions) -> Vec<&str> {
 /// single-valued property, and the memory is not a summary that only restates
 /// its sources.
 pub fn reads_offer(kind: MemoryKind, composed: &ComposedAssertions) -> bool {
-    kind != MemoryKind::Consolidated && !stated_single_properties(composed).is_empty()
+    kind != MemoryKind::Consolidated && !stated_cells(composed).is_empty()
 }
 
-/// Whether `current` holds a cell `offered` lacked, of a property `composed`
-/// states no single-valued value of. Cells are compared by holder spelling
+/// Whether `current` holds a cell `offered` lacked that `composed` does not
+/// already state a value of: the same property for the holder of the same
+/// name (case-folded). Offered cells are compared by holder spelling
 /// (case-folded) and property name.
 pub fn offer_is_stale(
     offered: &KnownProperties,
     current: &KnownProperties,
     composed: &ComposedAssertions,
 ) -> bool {
-    offers_another_property(offered, current, &stated_single_properties(composed))
+    offers_another_cell(offered, current, &stated_cells(composed))
 }
 
-/// Whether `current` holds a cell `offered` lacked, of a property outside
-/// `stated`; never when `stated` is empty.
-fn offers_another_property(
+/// Whether `current` holds a cell `offered` lacked and `stated` does not
+/// fill; never when `stated` is empty.
+fn offers_another_cell(
     offered: &KnownProperties,
     current: &KnownProperties,
-    stated: &[&str],
+    stated: &[StatedCell<'_>],
 ) -> bool {
     if stated.is_empty() {
         return false;
@@ -83,7 +112,13 @@ fn offers_another_property(
             known.property() == cell.property()
                 && known.holder().eq_ignore_ascii_case(cell.holder())
         });
-        !was_offered && !stated.contains(&cell.property().name())
+        let filled = stated.iter().any(|stated| {
+            stated.property == cell.property().name()
+                && stated
+                    .holder
+                    .is_some_and(|holder| holder.eq_ignore_ascii_case(cell.holder()))
+        });
+        !was_offered && !filled
     })
 }
 
@@ -151,41 +186,63 @@ mod tests {
         }))
     }
 
-    /// One domain: the cell an earlier member commits, and the property the
-    /// later member states under its own wording.
-    const DOMAINS: [(&str, &str, &str, &str); 3] = [
+    /// One domain: the cell an earlier member commits, and the cell the later
+    /// member states under its own wording (holder, property).
+    const DOMAINS: [(&str, &str, &str, (&str, &str)); 3] = [
         (
             "Acme Corp",
             "contract price",
             "$48,000 per year",
-            "renewal price",
+            ("Acme Corp", "renewal price"),
         ),
-        ("tenant", "lease notice period", "60 days", "notice period"),
-        ("Sensor T-12", "temperature reading", "37.5 C", "reading"),
+        // The same property under another holder.
+        (
+            "tenant",
+            "notice period",
+            "60 days",
+            ("landlord", "notice period"),
+        ),
+        (
+            "Sensor T-12",
+            "temperature reading",
+            "37.5 C",
+            ("Sensor T-12", "reading"),
+        ),
     ];
 
+    fn stated<'a>(holder: Option<&'a str>, property: &'a str) -> [StatedCell<'a>; 1] {
+        [StatedCell { holder, property }]
+    }
+
     #[test]
-    fn a_cell_committed_after_the_offer_of_a_property_the_member_names_otherwise_makes_it_stale() {
-        for (holder, property, value, stated) in DOMAINS {
+    fn a_cell_committed_after_the_offer_that_the_member_states_no_value_of_makes_it_stale() {
+        for (holder, property, value, (own_holder, own_property)) in DOMAINS {
             let current = cells(&[(holder, property, value)]);
+            let none = KnownProperties::default();
             assert!(
-                offers_another_property(&KnownProperties::default(), &current, &[stated]),
+                offers_another_cell(&none, &current, &stated(Some(own_holder), own_property)),
                 "{holder}"
             );
-            // The member stated the cell's own property: it already files there.
+            // A subject the composition gives no name fills no cell.
             assert!(
-                !offers_another_property(&KnownProperties::default(), &current, &[property]),
+                offers_another_cell(&none, &current, &stated(None, property)),
+                "{holder}"
+            );
+            // The member stated the cell itself: it already files there.
+            let upper = holder.to_uppercase();
+            assert!(
+                !offers_another_cell(&none, &current, &stated(Some(&upper), property)),
                 "{holder}"
             );
             // The member was offered the cell: its composition read it.
             assert!(
-                !offers_another_property(&current, &current, &[stated]),
+                !offers_another_cell(&current, &current, &stated(Some(own_holder), own_property)),
                 "{holder}"
             );
             // A new value in an offered cell is the same cell.
-            let revalued = cells(&[(&holder.to_uppercase(), property, "another value")]);
+            let revalued = cells(&[(&upper, property, "another value")]);
             assert!(
-                !offers_another_property(&current, &revalued, &[stated]),
+                !offers_another_cell(&current, &revalued, &stated(Some(own_holder), own_property)),
                 "{holder}"
             );
         }
@@ -195,7 +252,7 @@ mod tests {
     fn a_member_stating_no_single_valued_property_never_reads_its_offer() {
         for (holder, property, value, _) in DOMAINS {
             let current = cells(&[(holder, property, value)]);
-            assert!(!offers_another_property(
+            assert!(!offers_another_cell(
                 &KnownProperties::default(),
                 &current,
                 &[]

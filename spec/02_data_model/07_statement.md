@@ -82,8 +82,9 @@ batch compose concurrently and commit in order, so a member composed beside
 the memory whose fact it updates may not have been offered that fact's cell.
 A member that states a `one` property commits only after every earlier member
 that states one has committed, and its offer is then read against that state.
-When it now holds a cell the member was not offered, of a property the member
-states no value of, the member does not commit: it stays queued and is
+When it now holds a cell the member was not offered and does not itself state
+a value of (the same property for a holder of the same name), the member does
+not commit: it stays queued and is
 composed again against the current cells. A memory is sent back for its offer
 at most once (the worker's bounded ledger; a restart forgets it), so the extra
 cost is at most one more composition per memory. Whether a fact states the
