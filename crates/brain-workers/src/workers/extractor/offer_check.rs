@@ -11,9 +11,10 @@
 //! read again from the snapshot every earlier member has committed into. A
 //! cell it was not offered, and does not itself state a value of (the same
 //! property for a holder of the same name), makes its composition stale: the
-//! member is composed once more, with the current cells offered, while the
-//! rest of its batch commits, and that composition commits without another
-//! check. The composer, not this check, decides whether a fact states the
+//! member is composed once more, with the current cells offered, starting as
+//! soon as it is found stale and running while the rest of its batch commits;
+//! that composition commits without another check, unless it decodes fewer
+//! facts than the first, which then commits. The composer, not this check, decides whether a fact states the
 //! same property as a cell. An attempt composes at most twice; nothing is
 //! recorded, so the bound holds across restarts and leaves the retry ledger
 //! untouched.
@@ -115,8 +116,28 @@ fn offers_another_cell(
     })
 }
 
+/// Facts a composition decoded.
+fn decoded_facts(composed: &ComposedAssertions) -> usize {
+    composed
+        .as_slice()
+        .iter()
+        .filter(|row| matches!(row.outcome, CandidateOutcome::Decoded(_)))
+        .count()
+}
+
+/// Whether a second composition of a memory replaces its first: it decodes
+/// at least one fact and no fewer than the first did. A composition that
+/// lost facts never replaces one that kept them.
+pub fn replaces_first(first: &ComposedAssertions, second: &ComposedAssertions) -> bool {
+    second_replaces(decoded_facts(first), decoded_facts(second))
+}
+
+fn second_replaces(first: usize, second: usize) -> bool {
+    second > 0 && second >= first
+}
+
 /// Whether two holder names are the same name: equal once both are
-/// lowercased (Unicode case folding by `char::to_lowercase`).
+/// lowercased character by character (`char::to_lowercase`).
 fn same_name(a: &str, b: &str) -> bool {
     a.chars()
         .flat_map(char::to_lowercase)
@@ -210,8 +231,21 @@ mod tests {
     }
 
     #[test]
-    fn holder_names_compare_case_folded_beyond_ascii() {
-        // Lowercasing is not full case folding: "ß" and "SS" stay different names.
+    fn a_second_composition_with_fewer_or_no_facts_never_replaces_the_first() {
+        assert!(!second_replaces(3, 0), "an empty second composition");
+        assert!(!second_replaces(0, 0), "nothing on either side");
+        assert!(
+            !second_replaces(3, 2),
+            "a second composition that lost a fact"
+        );
+        assert!(second_replaces(3, 3));
+        assert!(second_replaces(2, 3));
+        assert!(second_replaces(0, 1));
+    }
+
+    #[test]
+    fn holder_names_compare_lowercased_beyond_ascii() {
+        // Lowercasing leaves "ß" and "SS" different names.
         assert!(!same_name("Lindenstraße", "LINDENSTRASSE"));
         assert!(same_name(
             "Wohnung in der Lindenstraße",

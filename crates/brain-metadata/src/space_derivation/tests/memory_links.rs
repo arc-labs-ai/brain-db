@@ -298,6 +298,85 @@ fn a_scheduled_change_links_the_newer_memory_as_superseding_the_older_in_each_do
     }
 }
 
+/// Two updates of one value written after the original, where the earlier
+/// update commits last (its composition was redone against the cell the
+/// original committed): each value holds from when its memory was written, so
+/// the later update stays current whatever order they commit in, the earlier
+/// update is recorded already superseded by it, and every link runs from the
+/// newer memory to the older one.
+#[test]
+fn an_earlier_update_committed_after_a_later_one_never_displaces_it() {
+    use brain_core::truth::Currency;
+    let (t1, t2, t3) = (
+        1_699_000_000_000_000_000,
+        1_699_000_100_000_000_000,
+        1_699_000_200_000_000_000,
+    );
+    for (subject, label, name, values) in [
+        (
+            "Acme Corp",
+            "organization",
+            "annual price",
+            ["$48,000 per year", "$46,000 per year", "$45,000 per year"],
+        ),
+        (
+            "Unit 4B",
+            "thing",
+            "monthly rent",
+            ["$2,100", "$2,250", "$2,300"],
+        ),
+        (
+            "Ravi Kumar",
+            "person",
+            "blood pressure",
+            ["150/95", "140/90", "130/85"],
+        ),
+    ] {
+        let (_dir, db, first) = fixture();
+        let vocabulary = vocabulary(&db);
+        let property = || StateProperty::new(name, PropertyValues::One).unwrap();
+        // Commit order: original, the later update, then the earlier update.
+        let mut ids = std::collections::HashMap::new();
+        for (memory_id, lsn, value, ingested) in [
+            (first, 10, values[0], t1),
+            (memory(3), 11, values[2], t3),
+            (memory(2), 12, values[1], t2),
+        ] {
+            if memory_id != memory(1) {
+                seed_memory(&db, memory_id, Some(SUBJECT));
+            }
+            let text = format!("{subject} is at {value}.");
+            let mut input = FixtureExtraction::new(&vocabulary, &text, &[(subject, label)]);
+            input.ingested_at(ingested);
+            input.stated_value("is", &[subject, value], None, property());
+            let (applied, _) = input.publish(&db, memory_id, lsn);
+            ids.insert(memory_id, applied.into_documents()[0].id);
+        }
+        let read = db.read_txn().unwrap();
+        let row = |memory| {
+            crate::statement::statement_get(&read, ids[&memory])
+                .unwrap()
+                .unwrap()
+        };
+        let (original, earlier, later) = (row(first), row(memory(2)), row(memory(3)));
+        assert_eq!(later.currency, Currency::Current, "{name}");
+        assert_eq!(later.valid_from_unix_nanos, Some(t3), "{name}");
+        assert_eq!(original.currency, Currency::Superseded, "{name}");
+        assert_eq!(original.superseded_by, Some(later.id), "{name}");
+        assert_eq!(original.valid_to_unix_nanos, Some(t3), "{name}");
+        assert_eq!(earlier.currency, Currency::Superseded, "{name}");
+        assert_eq!(earlier.superseded_by, Some(later.id), "{name}");
+        assert_eq!(earlier.valid_from_unix_nanos, Some(t2), "{name}");
+        let mut newer = linked(&db, memory(3), EdgeKind::Supersedes);
+        newer.sort_unstable();
+        assert_eq!(newer, [first, memory(2)], "{name}");
+        assert!(
+            linked(&db, memory(2), EdgeKind::Supersedes).is_empty(),
+            "{name}"
+        );
+    }
+}
+
 #[test]
 fn forgetting_the_newer_memory_removes_its_supersession_link() {
     let update = &UPDATES[0];

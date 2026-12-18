@@ -84,9 +84,11 @@ A member that states a `one` property commits only after every earlier member
 that states one has committed, and its offer is then read against that state.
 When it now holds a cell the member was not offered and does not itself state
 a value of (the same property for a holder of the same name, compared after
-lowercasing), the member is composed once more with the current cells offered
-while the rest of its batch commits, and that composition commits at the end
-of the batch without another check. An attempt therefore composes at most
+lowercasing), the member is composed once more with the current cells offered,
+starting as soon as it is found stale and running while the rest of its batch
+commits, and that composition commits at the end of the batch without another
+check. A second composition that decodes fewer facts than the first, or none,
+never replaces it: the first commits. An attempt therefore composes at most
 twice; nothing is recorded for it, so the bound holds across a restart and the
 member's retry state is untouched. Whether a fact states the same property as
 a cell is still the compose model's citation, never a name or vector
