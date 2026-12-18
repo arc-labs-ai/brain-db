@@ -29,7 +29,10 @@ the judgement is a fixed similarity: each population is measured from the
 space when the recall runs.
 
 - **Memory evidence.** The recall samples up to 128 of the space's
-  answered questions (HyPE), taking sources whole and spread evenly. While
+  answered questions (HyPE), taking sources whole and spread evenly in
+  source- and question-id order, and pairs them with memories in key order,
+  so every read of one stored state measures the same populations and
+  returns the same verdict. While
   the semantic lane scans the memories, it measures at the statement-vector
   width the cosine of each sampled question to the memory it was generated
   from (it answers) and, for at most 4096 pairs, to other memories (it does
@@ -41,7 +44,11 @@ space when the recall runs.
   (§13.02 step 7) that the hit's text and matched question hold. A cue term
   no memory holds weighs the most a space of that size gives; terms held by
   half the memories or more weigh nothing. A cue with no positive weight
-  gives no term evidence.
+  gives no term evidence. Each weight is the term's log-odds of relevance
+  in this space, so the share is measured on the space's own statistics,
+  and a hit holding half the weight or more holds at least as much of the
+  cue's evidence as it lacks: one half is the definition of term evidence,
+  the same equal split the cosine populations decide at, not a tuned value.
 - **Structured evidence.** The reverse index admitted the hit on the cue's
   resolved subject and relation.
 

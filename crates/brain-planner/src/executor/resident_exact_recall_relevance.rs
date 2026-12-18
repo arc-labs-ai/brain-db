@@ -13,9 +13,18 @@
 //!   answered question with the cosine between two questions of one memory
 //!   and between questions of different memories.
 //! - **Term evidence** is the share of the cue's relevance weight the hit's
-//!   text and matched question hold ([`WeightedCue::coverage`]).
+//!   text and matched question hold ([`WeightedCue::coverage`]). Each term's
+//!   weight is its Robertson–Spärck Jones log-odds of relevance in this
+//!   space, so the share is already measured on the space's own statistics;
+//!   a hit holding half the cue's weight or more holds at least as much of
+//!   the cue's evidence as it lacks. That is the definition of term evidence,
+//!   the same equal split the cosine scales decide at.
 //! - A hit the reverse index admitted holds a fact whose resolved subject and
 //!   relation the cue names, and that is evidence on its own.
+//!
+//! Every population is measured from a sample chosen by stored ids
+//! ([`super::ResidentHypeVectors::sample`]) and from memories in key order,
+//! so every read of one stored state judges with the same populations.
 //!
 //! Cosines are compared at the statement-vector width, where answered
 //! questions are stored. A cosine is evidence when it is at least as typical

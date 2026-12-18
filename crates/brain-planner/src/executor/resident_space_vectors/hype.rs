@@ -377,7 +377,9 @@ impl ResidentHypeVectors {
     /// `cue_model`, dequantized, each with the memory it was generated from.
     /// Sources are taken whole and spread evenly over the set, so the sample
     /// holds questions that share a source as well as questions that do not.
-    /// Empty when the set is not warm under that model.
+    /// Selection follows source and question ids, never the order rows were
+    /// warmed or replaced in, so every read of one stored state takes the same
+    /// sample. Empty when the set is not warm under that model.
     pub fn sample(&self, cue_model: [u8; 16], questions: usize) -> Vec<(MemoryId, Vec<f32>)> {
         let set = self.set.read();
         let HypeSet::Warm(rows) = &*set else {
@@ -387,11 +389,11 @@ impl ResidentHypeVectors {
             return Vec::new();
         }
         let width = usize::from(rows.width.get());
-        let mut by_source: Vec<(MemoryId, usize)> = rows
+        let mut by_source: Vec<(MemoryId, [u8; 16], usize)> = rows
             .keys
             .iter()
             .enumerate()
-            .map(|(slot, (source, _))| (*source, slot))
+            .map(|(slot, (source, id))| (*source, id.to_bytes(), slot))
             .collect();
         by_source.sort_unstable();
         let sources = by_source
@@ -404,7 +406,7 @@ impl ResidentHypeVectors {
         let mut sample = Vec::with_capacity(questions.min(rows.keys.len()));
         let mut source_at = 0;
         let mut previous = None;
-        for &(source, slot) in &by_source {
+        for &(source, _, slot) in &by_source {
             if previous != Some(source) {
                 if previous.is_some() {
                     source_at += 1;
@@ -584,7 +586,7 @@ mod tests {
     }
 
     #[test]
-    fn a_relevance_sample_takes_whole_sources_spread_over_the_set() {
+    fn a_relevance_sample_takes_whole_sources_spread_over_the_set_whatever_the_warm_order() {
         let set = ResidentHypeVectors::cold();
         let rows: Vec<HypeRow> = (0..8_u64)
             .flat_map(|source| {
@@ -606,6 +608,19 @@ mod tests {
             assert!((norm - 1.0).abs() < 0.02, "{norm}");
         }
         assert!(set.sample([8; 16], 12).is_empty());
+
+        let reordered = ResidentHypeVectors::cold();
+        let mut rows: Vec<HypeRow> = (0..8_u64)
+            .flat_map(|source| {
+                (0..3_u8)
+                    .map(move |question| row(source, source as u8 * 3 + question, question.into()))
+            })
+            .collect();
+        rows.reverse();
+        assert!(reordered.begin_warm(NonZeroUsize::new(64).unwrap(), width(), rows.len() as u64));
+        assert!(reordered.absorb(rows));
+        reordered.publish().unwrap();
+        assert_eq!(reordered.sample(MODEL, 12), sample);
         assert!(ResidentHypeVectors::cold().sample(MODEL, 12).is_empty());
     }
 
