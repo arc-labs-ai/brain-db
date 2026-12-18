@@ -387,10 +387,7 @@ fn require_evidence(
     file: GenerationFileIdentity,
     binding: brain_crypto::GenerationBindingId,
 ) -> Result<(), SpaceRegistrationError> {
-    if evidence.key_binding() != *binding.as_bytes()
-        || evidence.device() != file.device()
-        || evidence.inode() != file.inode()
-    {
+    if evidence.key_binding() != *binding.as_bytes() || evidence.file() != file {
         return Err(SpaceRegistrationError::AttestationEvidenceMismatch);
     }
     Ok(())
@@ -574,7 +571,8 @@ pub fn verify_staged_registration(
 }
 
 /// Internal shared staged/final proof. Its caller selects the exact location
-/// using typed descriptor operations and validates any persisted inode first.
+/// using typed descriptor operations and validates any persisted records-file
+/// identity first.
 pub fn verify_pinned_registration(
     paths: &SpaceGenerationPaths,
     intent: CreatePlacement,
@@ -592,7 +590,7 @@ pub fn verify_pinned_registration(
     }
     require_locator(paths, namespace, catalog)?;
     let binding = snapshot.binding();
-    let owner = SpaceRecordsOwnerRecord::from_snapshot(snapshot);
+    let owner = SpaceRecordsOwnerRecord::from_snapshot(snapshot, pin.file_identity());
     let receipt = verify_registration_read_only(&pin, &owner, intent, namespace, cache_bytes)?;
     // Construct the positive type only after all checks and engine guards close.
     Ok(VerifiedRegistration {
@@ -772,9 +770,7 @@ mod tests {
             drop(custody);
             let (stage, records) = NewSpaceStage::create(&paths).unwrap().into_parts().unwrap();
             let file = records.file_identity();
-            let evidence =
-                RecordsEvidence::new(*snapshot.binding().as_bytes(), file.device(), file.inode())
-                    .unwrap();
+            let evidence = RecordsEvidence::new(*snapshot.binding().as_bytes(), file).unwrap();
             let reserved = repo
                 .attest_initializing(reserved.intent(), evidence)
                 .unwrap();

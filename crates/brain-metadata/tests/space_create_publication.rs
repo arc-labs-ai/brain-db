@@ -16,8 +16,8 @@ use brain_metadata::{
     verify_staged_registration, CreatePlacement, GenerationKeySnapshot, GenerationKeyState,
     GenerationRootKeys, MetadataDb, PlacementState, RecordsEvidence, ReservePlacement,
     SpaceCreateReceipt, SpacePlacement, SpacePlacements, SpaceProvisionOutcome,
-    SpacePublicationContinuation, SpacePublicationError, SpaceRegistrationError, StagedGeneration,
-    StagedSpaceRegistration,
+    SpacePublicationContinuation, SpacePublicationError, SpaceRecordsError, SpaceRegistrationError,
+    StagedGeneration, StagedSpaceRegistration,
 };
 use brain_storage::{
     publish_space_generation, GenerationFileIdentity, GenerationIoError, NamespaceCatalog,
@@ -138,9 +138,7 @@ impl Fixture {
             .unwrap();
         let (stage, records) = NewSpaceStage::create(&paths).unwrap().into_parts().unwrap();
         let file = records.file_identity();
-        let evidence =
-            RecordsEvidence::new(*snapshot.binding().as_bytes(), file.device(), file.inode())
-                .unwrap();
+        let evidence = RecordsEvidence::new(*snapshot.binding().as_bytes(), file).unwrap();
         let reserved = self
             .repo(owners)
             .attest_initializing(reserved.intent(), evidence)
@@ -204,8 +202,7 @@ impl Fixture {
         )
         .unwrap();
         let file = proof.file_identity();
-        let evidence =
-            RecordsEvidence::new(*proof.binding().as_bytes(), file.device(), file.inode()).unwrap();
+        let evidence = RecordsEvidence::new(*proof.binding().as_bytes(), file).unwrap();
         self.repo(owners)
             .prepare(case.placement.intent(), evidence)
             .unwrap()
@@ -259,11 +256,7 @@ impl Fixture {
             panic!("must be Active after final verified commit")
         };
         assert_eq!(active.intent(), case.placement.intent());
-        let pin = PinnedSpaceGeneration::open_published(
-            &case.paths,
-            GenerationFileIdentity::new(evidence.device(), evidence.inode()).unwrap(),
-        )
-        .unwrap();
+        let pin = PinnedSpaceGeneration::open_published(&case.paths, evidence.file()).unwrap();
         let reader = Database::builder()
             .set_cache_size(cache().get())
             .open_read_only(pin.records_path())
@@ -355,8 +348,7 @@ fn overwrite_initializing_evidence(
         let mut bytes = table.get(&key).unwrap().unwrap().value().to_vec();
         assert_eq!(&bytes[..2], &[2, 1]);
         bytes[78..94].copy_from_slice(&evidence.key_binding());
-        bytes[94..102].copy_from_slice(&evidence.device().to_be_bytes());
-        bytes[102..110].copy_from_slice(&evidence.inode().to_be_bytes());
+        bytes[94..110].copy_from_slice(&evidence.file().as_bytes());
         table.insert(&key, bytes.as_slice()).unwrap();
     }
     txn.commit().unwrap();
@@ -408,7 +400,7 @@ fn resumes_prepared_after_rename_with_same_inode_before_the_only_active_commit()
     let PlacementState::Prepared(evidence) = prepared.state() else {
         unreachable!()
     };
-    let expected = GenerationFileIdentity::new(evidence.device(), evidence.inode()).unwrap();
+    let expected = evidence.file();
     drop(publish_space_generation(&target.paths, expected).unwrap());
     assert!(!target.paths.staged_root().exists());
     fixture.assert_pending(&owners, &target, prepared); // rename alone has no Active credit
@@ -520,11 +512,10 @@ fn persisted_wrong_inode_or_binding_refuses_before_publication_and_preserves_pre
         }
         let evidence = RecordsEvidence::new(
             binding,
-            file.device(),
             if wrong_binding {
-                file.inode()
+                file
             } else {
-                file.inode().checked_add(1).unwrap()
+                GenerationFileIdentity::mint()
             },
         )
         .unwrap();
@@ -573,7 +564,7 @@ fn conflicting_missing_and_replaced_final_artifacts_remain_pending_without_overw
         let PlacementState::Prepared(evidence) = prepared.state() else {
             unreachable!()
         };
-        let expected = GenerationFileIdentity::new(evidence.device(), evidence.inode()).unwrap();
+        let expected = evidence.file();
         let retained = fixture.root.path().join("retained-original");
         match fault {
             0 => {
@@ -633,12 +624,20 @@ fn conflicting_missing_and_replaced_final_artifacts_remain_pending_without_overw
                     GenerationIoError::Missing
                 ))
             )),
-            2 => assert!(matches!(
-                result,
-                Err(SpacePublicationError::Generation(
-                    GenerationIoError::Changed
-                ))
-            )),
+            // A records file the manifest does not name is refused when its
+            // owner record is read, before any write.
+            2 => assert!(
+                matches!(
+                    result,
+                    Err(SpacePublicationError::Registration(
+                        SpaceRegistrationError::Records(
+                            SpaceRecordsError::OwnerRecordMismatch
+                                | SpaceRecordsError::RecordsFileMismatch
+                        )
+                    ))
+                ),
+                "{result:?}"
+            ),
             _ => assert!(matches!(
                 result,
                 Err(SpacePublicationError::Registration(
@@ -893,13 +892,7 @@ fn same_input_pending_retry_uses_original_timestamp_generation_and_receipt() {
             let PlacementState::Prepared(evidence) = prepared.state() else {
                 unreachable!()
             };
-            drop(
-                publish_space_generation(
-                    &target.paths,
-                    GenerationFileIdentity::new(evidence.device(), evidence.inode()).unwrap(),
-                )
-                .unwrap(),
-            );
+            drop(publish_space_generation(&target.paths, evidence.file()).unwrap());
         }
         let sibling_before = tree(sibling.paths.root());
         drop(owners);
@@ -976,12 +969,7 @@ fn incomplete_prior_reservation_never_gains_new_stage_or_mint_authority_on_retry
             let (stage, records) = stage.into_parts().unwrap();
             if boundary == 2 {
                 let file = records.file_identity();
-                let evidence = RecordsEvidence::new(
-                    *snapshot.binding().as_bytes(),
-                    file.device(),
-                    file.inode(),
-                )
-                .unwrap();
+                let evidence = RecordsEvidence::new(*snapshot.binding().as_bytes(), file).unwrap();
                 pending = fixture
                     .repo(&owners)
                     .attest_initializing(reserved.intent(), evidence)
@@ -1241,8 +1229,7 @@ fn run_recovery_child_if_requested() {
         .mint_root()
         .unwrap();
     let file = records.file_identity();
-    let evidence =
-        RecordsEvidence::new(*snapshot.binding().as_bytes(), file.device(), file.inode()).unwrap();
+    let evidence = RecordsEvidence::new(*snapshot.binding().as_bytes(), file).unwrap();
     let initializing = repo
         .attest_initializing(reserved.intent(), evidence)
         .unwrap();
@@ -1562,8 +1549,7 @@ fn explicit_recovery_rejects_stale_missing_foreign_inode_and_binding_before_repa
                 if binding == [0; 16] {
                     binding[1] = 1;
                 }
-                let bad =
-                    RecordsEvidence::new(binding, evidence.device(), evidence.inode()).unwrap();
+                let bad = RecordsEvidence::new(binding, evidence.file()).unwrap();
                 overwrite_initializing_evidence(&fixture, &owners, &paths, bad);
             }
             2 => {

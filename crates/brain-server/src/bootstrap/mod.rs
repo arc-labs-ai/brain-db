@@ -14,9 +14,13 @@ pub mod signals;
 #[cfg(target_os = "linux")]
 pub mod tls;
 #[cfg(target_os = "linux")]
+mod trace_export_health;
+#[cfg(target_os = "linux")]
 pub mod tracing;
 
 #[cfg(target_os = "linux")]
 pub use dependencies::{DependencyActivation, DependencyError, PendingDependencies};
 #[cfg(target_os = "linux")]
 pub use recent_errors::{ConfigureRecentErrorsError, RecentError, RecentErrorLayer, RecentErrors};
+#[cfg(target_os = "linux")]
+pub use trace_export_health::{TraceExportHealth, TraceExportReport};

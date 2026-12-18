@@ -14,8 +14,9 @@ use brain_metadata::{
     SpaceRecordsError,
 };
 use brain_storage::{
-    publish_space_generation, GenerationIoError, NamespacePaths, NamespaceUuid, NewSpaceStage,
-    SpaceGenerationPaths, SpaceIdentity, SpaceStage,
+    publish_space_generation, GenerationFileIdentity, GenerationIoError, NamespacePaths,
+    NamespaceUuid, NewSpaceStage, SpaceGenerationPaths, SpaceIdentity, SpacePublicationRecord,
+    SpaceStage,
 };
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use tempfile::TempDir;
@@ -103,8 +104,7 @@ impl Fixture {
         let file = new_records.file_identity();
         let evidence = RecordsEvidence::new(
             binding.unwrap_or(*self.key_snapshot().binding().as_bytes()),
-            file.device(),
-            file.inode(),
+            file,
         )
         .unwrap();
         SpacePlacements::new(
@@ -132,7 +132,7 @@ impl Fixture {
     fn publish_with_binding(&self, stage: SpaceStage, binding: [u8; 16]) -> SpacePlacement {
         let staged = stage.sync_and_pin().unwrap();
         let file = staged.file_identity();
-        let evidence = RecordsEvidence::new(binding, file.device(), file.inode()).unwrap();
+        let evidence = RecordsEvidence::new(binding, file).unwrap();
         let repo = SpacePlacements::new(
             &self.control,
             staged.identity().namespace(),
@@ -465,8 +465,8 @@ fn existing_open_stays_on_the_pinned_inode_when_the_name_is_replaced() {
     fs::copy(&sibling_path, &path).unwrap();
     let replacement = fs::read(&path).unwrap();
     assert!(matches!(
-        fixture.pin(active),
-        Err(SpaceRecordsError::Generation(GenerationIoError::Changed))
+        fixture.pin(active).unwrap().open_clean(cache()),
+        Err(SpaceRecordsError::OwnerRecordMismatch)
     ));
 
     let opened = pinned.open_clean(cache()).unwrap();
@@ -647,4 +647,46 @@ fn dirty_published_records_require_separate_repair_and_stay_unchanged() {
         Err(SpaceRecordsError::RepairRequired)
     ));
     assert_eq!(fs::read(path).unwrap(), before);
+}
+
+#[test]
+fn a_records_file_that_is_not_the_one_the_manifest_names_is_refused_at_open() {
+    const RECORDS_FILE: TableDefinition<(), [u8; 16]> =
+        TableDefinition::new("__space_records_file");
+    let fixture = Fixture::new(2);
+    let active = fixture.initialized_and_published();
+    let manifest = fs::read(fixture.paths.publication_record()).unwrap();
+    let named = SpacePublicationRecord::from_bytes(&manifest, fixture.paths.identity())
+        .unwrap()
+        .records();
+    {
+        let db = Database::open(fixture.paths.records()).unwrap();
+        let txn = db.begin_read().unwrap();
+        let table = txn.open_table(RECORDS_FILE).unwrap();
+        assert_eq!(table.get(()).unwrap().unwrap().value(), named.as_bytes());
+    }
+    {
+        let db = Database::open(fixture.paths.records()).unwrap();
+        let txn = db.begin_write().unwrap();
+        txn.open_table(RECORDS_FILE)
+            .unwrap()
+            .insert((), GenerationFileIdentity::mint().as_bytes())
+            .unwrap();
+        txn.commit().unwrap();
+    }
+    assert!(matches!(
+        fixture.pin(active).unwrap().open_clean(cache()),
+        Err(SpaceRecordsError::RecordsFileMismatch)
+    ));
+
+    let local = Fixture::new(2);
+    let foreign = Fixture::new(2);
+    let active = local.initialized_and_published();
+    foreign.initialized_and_published();
+    fs::remove_file(local.paths.records()).unwrap();
+    fs::copy(foreign.paths.records(), local.paths.records()).unwrap();
+    assert!(matches!(
+        local.pin(active).unwrap().open_clean(cache()),
+        Err(SpaceRecordsError::OwnerRecordMismatch | SpaceRecordsError::RecordsFileMismatch)
+    ));
 }

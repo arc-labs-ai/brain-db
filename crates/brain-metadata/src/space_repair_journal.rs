@@ -10,7 +10,7 @@ use std::num::NonZeroUsize;
 use std::ops::Range;
 
 use brain_core::{NamespaceId, SpaceId};
-use brain_storage::{wal::Lsn, NamespaceUuid, ShardPaths, SpaceIdentity};
+use brain_storage::{wal::Lsn, GenerationFileIdentity, NamespaceUuid, ShardPaths, SpaceIdentity};
 use redb::{Durability, ReadableTable, ReadableTableMetadata, TableDefinition, WriteTransaction};
 use uuid::Uuid;
 
@@ -27,8 +27,7 @@ const NAMESPACE: Range<usize> = 24..40;
 const SPACE: Range<usize> = 40..56;
 const GENERATION: Range<usize> = 56..72;
 const BINDING: Range<usize> = 72..88;
-const DEVICE: Range<usize> = 88..96;
-const INODE: Range<usize> = 96..104;
+const RECORDS_FILE: Range<usize> = 88..104;
 const RESOLVED_THROUGH: Range<usize> = 104..112;
 const ATTEMPT: Range<usize> = 112..128;
 const ROW_LENGTH: usize = ATTEMPT.end;
@@ -138,8 +137,7 @@ impl SpaceRepairIntent {
         row[SPACE].copy_from_slice(self.target.identity.space().0.as_bytes());
         row[GENERATION].copy_from_slice(self.target.identity.generation().as_bytes());
         row[BINDING].copy_from_slice(&self.target.evidence.key_binding());
-        row[DEVICE].copy_from_slice(&self.target.evidence.device().to_be_bytes());
-        row[INODE].copy_from_slice(&self.target.evidence.inode().to_be_bytes());
+        row[RECORDS_FILE].copy_from_slice(&self.target.evidence.file().as_bytes());
         row[RESOLVED_THROUGH].copy_from_slice(&self.resolved_through.raw().to_be_bytes());
         row[ATTEMPT].copy_from_slice(self.attempt.as_bytes());
         row
@@ -173,12 +171,10 @@ impl SpaceRepairIntent {
             Uuid::from_bytes(field(row, GENERATION)),
         )
         .map_err(|_| MalformedIntent)?;
-        let evidence = RecordsEvidence::new(
-            field(row, BINDING),
-            u64::from_be_bytes(field(row, DEVICE)),
-            u64::from_be_bytes(field(row, INODE)),
-        )
-        .map_err(|_| MalformedIntent)?;
+        let file =
+            GenerationFileIdentity::new(field(row, RECORDS_FILE)).map_err(|_| MalformedIntent)?;
+        let evidence =
+            RecordsEvidence::new(field(row, BINDING), file).map_err(|_| MalformedIntent)?;
         Ok(Self {
             shard,
             target: SpaceRepairTarget {
@@ -401,7 +397,11 @@ mod tests {
         let ReservePlacement::Reserved(_) = placements.reserve(intent).unwrap() else {
             panic!("new fixture placement");
         };
-        let evidence = RecordsEvidence::new([number; 16], 1, u64::from(number)).unwrap();
+        let evidence = RecordsEvidence::new(
+            [number; 16],
+            GenerationFileIdentity::new([number; 16]).unwrap(),
+        )
+        .unwrap();
         let initializing = placements.attest_initializing(intent, evidence).unwrap();
         let prepared = placements.prepare(initializing.intent(), evidence).unwrap();
         placements.activate(prepared).unwrap()
@@ -414,7 +414,11 @@ mod tests {
     /// Another exact generation file of `target`'s slot.
     fn other_file(target: SpaceRepairTarget) -> SpaceRepairTarget {
         SpaceRepairTarget {
-            evidence: RecordsEvidence::new(target.evidence.key_binding(), 2, 2).unwrap(),
+            evidence: RecordsEvidence::new(
+                target.evidence.key_binding(),
+                GenerationFileIdentity::new([0xf2; 16]).unwrap(),
+            )
+            .unwrap(),
             ..target
         }
     }
@@ -453,7 +457,11 @@ mod tests {
         assert_eq!(original.target().identity(), repair_target.identity());
         assert_eq!(original.resolved_through(), Lsn(12));
         let foreign_binding = SpaceRepairTarget {
-            evidence: RecordsEvidence::new([9; 16], 1, 2).unwrap(),
+            evidence: RecordsEvidence::new(
+                [9; 16],
+                GenerationFileIdentity::new([0xf2; 16]).unwrap(),
+            )
+            .unwrap(),
             ..repair_target
         };
         let other_generation =
@@ -485,7 +493,11 @@ mod tests {
         let ReservePlacement::Reserved(_) = placements.reserve(intent).unwrap() else {
             panic!("new fixture placement");
         };
-        let evidence = RecordsEvidence::new([number; 16], 1, u64::from(number)).unwrap();
+        let evidence = RecordsEvidence::new(
+            [number; 16],
+            GenerationFileIdentity::new([number; 16]).unwrap(),
+        )
+        .unwrap();
         let initializing = placements.attest_initializing(intent, evidence).unwrap();
         let prepared = placements.prepare(initializing.intent(), evidence).unwrap();
         placements.activate(prepared).unwrap()
@@ -582,7 +594,7 @@ mod tests {
         ));
 
         let mut malformed = original.encode();
-        malformed[INODE].fill(0);
+        malformed[RECORDS_FILE].fill(0);
         store_row(&db, repair_target.key(), &malformed);
         assert!(matches!(
             journal.pending_all(),

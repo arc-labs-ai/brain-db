@@ -38,7 +38,7 @@ pub enum SpacePublicationError {
     InitializationNotAttested,
     #[error("explicit staged recovery requires current exact Initializing evidence")]
     RecoveryRequiresInitializing,
-    #[error("published or staged inode differs from persisted Prepared evidence")]
+    #[error("published or staged records file differs from persisted Prepared evidence")]
     FileEvidenceMismatch,
     #[error("the exact pending generation has no existing custody root")]
     KeyAbsent,
@@ -165,11 +165,7 @@ impl<'a, R: WriteOnceReplica> SpacePublicationContinuation<'a, R> {
                 let snapshot =
                     GenerationRootKeys::new(identity, self.custody, self.ring)?.mint_root()?;
                 let file = records.file_identity();
-                let evidence = RecordsEvidence::new(
-                    *snapshot.binding().as_bytes(),
-                    file.device(),
-                    file.inode(),
-                )?;
+                let evidence = RecordsEvidence::new(*snapshot.binding().as_bytes(), file)?;
                 let initializing = self
                     .placements
                     .attest_initializing(reserved.intent(), evidence)?;
@@ -271,7 +267,7 @@ impl<'a, R: WriteOnceReplica> SpacePublicationContinuation<'a, R> {
             }
         };
         let binding = GenerationBindingId::from_bytes(evidence.key_binding())?;
-        let expected_file = GenerationFileIdentity::new(evidence.device(), evidence.inode())?;
+        let expected_file = evidence.file();
         let snapshot = self.snapshot(expected, Some(binding))?;
         let pin = match current.state() {
             PlacementState::Initializing(_) => PinnedSpaceGeneration::open_staged(&paths)?,
@@ -323,7 +319,7 @@ impl<'a, R: WriteOnceReplica> SpacePublicationContinuation<'a, R> {
         )
         .map_err(|_| SpacePublicationError::StalePlacement)?;
         let binding = GenerationBindingId::from_bytes(evidence.key_binding())?;
-        let expected_file = GenerationFileIdentity::new(evidence.device(), evidence.inode())?;
+        let expected_file = evidence.file();
         let snapshot = self.snapshot(expected, Some(binding))?;
         let pin = PinnedSpaceGeneration::open_staged(&paths)?;
         Self::require_file(&pin, expected_file)?;

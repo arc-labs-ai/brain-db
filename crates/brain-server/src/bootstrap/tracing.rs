@@ -194,17 +194,20 @@ fn install_error_handler() {
     use opentelemetry::trace::TraceError;
 
     let metrics = crate::metrics::otel::global().clone();
+    let health = super::TraceExportHealth::new("opentelemetry");
     let _ = opentelemetry::global::set_error_handler(move |err| {
-        match &err {
+        let dropped = match &err {
             OtelError::Trace(TraceError::ExportFailed(_) | TraceError::ExportTimedOut(_)) => {
                 metrics.export_errors.inc();
+                0
             }
             OtelError::Trace(TraceError::Other(_)) => {
                 metrics.spans_dropped.inc();
+                1
             }
-            _ => {}
-        }
-        tracing::warn!(otel_error = %err, "opentelemetry trace pipeline error");
+            _ => 0,
+        };
+        health.failed(&err, dropped);
     });
 }
 

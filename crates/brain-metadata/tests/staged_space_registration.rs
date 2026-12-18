@@ -15,8 +15,8 @@ use brain_metadata::{
     SpacePlacements, SpaceRegistrationError, StagedGeneration, StagedSpaceRegistration,
 };
 use brain_storage::{
-    NamespaceCatalog, NewSpaceRecords, NewSpaceStage, ShardPaths, SpaceGenerationPaths,
-    SpaceIdentity, SpaceStage,
+    GenerationFileIdentity, NamespaceCatalog, NewSpaceRecords, NewSpaceStage, ShardPaths,
+    SpaceGenerationPaths, SpaceIdentity, SpacePublicationRecord, SpaceStage,
 };
 use redb::{Database, ReadableDatabase, TableDefinition};
 use tempfile::TempDir;
@@ -113,12 +113,7 @@ impl Fixture {
 
     fn attest(&self, reserved: SpacePlacement, records: &NewSpaceRecords) -> SpacePlacement {
         let file = records.file_identity();
-        let evidence = RecordsEvidence::new(
-            *self.snapshot().binding().as_bytes(),
-            file.device(),
-            file.inode(),
-        )
-        .unwrap();
+        let evidence = RecordsEvidence::new(*self.snapshot().binding().as_bytes(), file).unwrap();
         self.repo()
             .attest_initializing(reserved.intent(), evidence)
             .unwrap()
@@ -447,12 +442,7 @@ fn prepared_placement_cannot_be_reinterpreted_as_new_file_authority() {
     let (stage, records) = fixture.stage();
     let reserved = fixture.attest(reserved, &records);
     let file = records.file_identity();
-    let evidence = RecordsEvidence::new(
-        *fixture.snapshot().binding().as_bytes(),
-        file.device(),
-        file.inode(),
-    )
-    .unwrap();
+    let evidence = RecordsEvidence::new(*fixture.snapshot().binding().as_bytes(), file).unwrap();
     let prepared = fixture.repo().prepare(reserved.intent(), evidence).unwrap();
     assert!(matches!(
         request.initialize(
@@ -607,7 +597,6 @@ fn complete_stage(
 
 #[test]
 fn staged_verification_after_close_reconstructs_exact_receipt_and_keeps_read_only_pin() {
-    use std::os::unix::fs::MetadataExt;
     for metadata in [None, Some(vec![]), Some(vec![0, 255, 0])] {
         let fixture = Fixture::new();
         let (reserved, receipt) = complete_stage(&fixture, metadata);
@@ -629,9 +618,10 @@ fn staged_verification_after_close_reconstructs_exact_receipt_and_keeps_read_onl
         assert_eq!(proof.binding(), binding);
         assert_eq!(proof.receipt(), receipt);
         assert!(proof.matches_paths(&fixture.paths));
-        let file = fs::metadata(fixture.paths.staged_records()).unwrap();
-        assert_eq!(proof.file_identity().device(), file.dev());
-        assert_eq!(proof.file_identity().inode(), file.ino());
+        let manifest = fs::read(fixture.paths.staged_publication_record()).unwrap();
+        let manifest =
+            SpacePublicationRecord::from_bytes(&manifest, fixture.paths.identity()).unwrap();
+        assert_eq!(proof.file_identity(), manifest.records());
         assert_eq!(fixture_bytes(&fixture), before);
         // Proof holds only independent descriptors: a new writable owner can
         // take the engine lock after the verifier's reader has closed.
@@ -767,12 +757,7 @@ fn staged_verification_refuses_foreign_scope_locator_and_same_scope_custody_unch
     let file = brain_storage::PinnedSpaceGeneration::open_staged(&fixture.paths)
         .unwrap()
         .file_identity();
-    let evidence = RecordsEvidence::new(
-        *fixture.snapshot().binding().as_bytes(),
-        file.device(),
-        file.inode(),
-    )
-    .unwrap();
+    let evidence = RecordsEvidence::new(*fixture.snapshot().binding().as_bytes(), file).unwrap();
     let prepared = fixture.repo().prepare(reserved.intent(), evidence).unwrap();
     let before = fixture_bytes(&fixture);
     assert!(matches!(
@@ -916,11 +901,10 @@ fn initializing_attestation_must_match_new_descriptor_and_exact_custody() {
         }
         let evidence = RecordsEvidence::new(
             binding,
-            file.device(),
             if wrong_inode {
-                file.inode() + 1
+                GenerationFileIdentity::mint()
             } else {
-                file.inode()
+                file
             },
         )
         .unwrap();

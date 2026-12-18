@@ -7917,7 +7917,9 @@ mod tests {
         std::fs::create_dir_all(paths.root().parent().unwrap()).unwrap();
         std::fs::write(
             paths.staged_publication_record(),
-            SpacePublicationRecord::new(identity).to_bytes().unwrap(),
+            SpacePublicationRecord::new(identity, brain_storage::GenerationFileIdentity::mint())
+                .to_bytes()
+                .unwrap(),
         )
         .unwrap();
         let db = MetadataDb::open(paths.staged_records()).unwrap();

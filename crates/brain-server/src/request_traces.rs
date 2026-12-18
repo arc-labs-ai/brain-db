@@ -17,6 +17,8 @@ use crate::{config::TracingConfig, connection::ShutdownSignal, shard::ShardHandl
 use brain_server::bootstrap::tracing::{
     request_span_id, BRAIN_SERVICE_NAME, BRAIN_SERVICE_REVISION, BRAIN_SERVICE_VERSION,
 };
+#[cfg(feature = "telemetry")]
+use brain_server::bootstrap::TraceExportHealth;
 
 /// Attributes opted-in recall diagnostics to the request admitted by dispatch.
 pub fn prepare_recall_trace(
@@ -52,13 +54,15 @@ pub async fn export(
             return;
         }
     };
+    let health = Arc::new(TraceExportHealth::new("request_traces"));
     let mut drains = tokio::task::JoinSet::new();
     for shard in shards.iter().cloned() {
         let client = client.clone();
         let endpoint = endpoint.to_owned();
         let shutdown = shutdown.clone();
+        let health = Arc::clone(&health);
         drains.spawn(tracing::Instrument::in_current_span(async move {
-            export_shard(shard, client, &endpoint, shutdown).await;
+            export_shard(shard, client, &endpoint, &health, shutdown).await;
         }));
     }
     while let Some(outcome) = drains.join_next().await {
@@ -73,6 +77,7 @@ async fn export_shard(
     shard: ShardHandle,
     client: reqwest::Client,
     endpoint: &str,
+    health: &TraceExportHealth,
     mut shutdown: ShutdownSignal,
 ) {
     let mut buffer = Vec::with_capacity(DRAIN_CAPACITY);
@@ -123,11 +128,14 @@ async fn export_shard(
             .send()
             .await
             .and_then(reqwest::Response::error_for_status);
-        if let Err(error) = result {
-            let metrics = crate::metrics::otel::global();
-            metrics.export_errors.inc();
-            metrics.spans_dropped.add(spans.len() as u64);
-            tracing::warn!(%error, dropped = spans.len(), "request trace export failed");
+        match result {
+            Ok(_) => health.succeeded(),
+            Err(error) => {
+                let metrics = crate::metrics::otel::global();
+                metrics.export_errors.inc();
+                metrics.spans_dropped.add(spans.len() as u64);
+                health.failed(&error, spans.len() as u64);
+            }
         }
     }
 }

@@ -44,6 +44,10 @@ use crate::{
 
 pub const OWNER_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("__space_records_owner");
 pub const OWNER_KEY: &str = "generation";
+/// The durable identity of the records file, equal to the one its generation
+/// manifest and placement evidence name.
+const RECORDS_FILE_TABLE: TableDefinition<(), [u8; 16]> =
+    TableDefinition::new("__space_records_file");
 
 const SPACE_RECORDS_OWNER_LENGTH: usize = 64;
 
@@ -64,12 +68,17 @@ pub enum SpaceRecordsOwnerRecordError {
 #[derive(Debug)]
 pub struct SpaceRecordsOwnerRecord {
     snapshot: crate::GenerationKeySnapshot,
+    file: GenerationFileIdentity,
 }
 
 impl SpaceRecordsOwnerRecord {
+    /// The owner of the records file whose durable identity is `file`.
     #[must_use]
-    pub fn from_snapshot(snapshot: crate::GenerationKeySnapshot) -> Self {
-        Self { snapshot }
+    pub fn from_snapshot(
+        snapshot: crate::GenerationKeySnapshot,
+        file: GenerationFileIdentity,
+    ) -> Self {
+        Self { snapshot, file }
     }
 
     #[must_use]
@@ -114,7 +123,7 @@ pub enum SpaceRecordsError {
     WrongGeneration,
     #[error("space records placement has a different custody binding")]
     KeyBindingMismatch,
-    #[error("space records placement differs from the pinned records inode")]
+    #[error("space records placement names a different records file identity")]
     FileEvidenceMismatch,
     #[error("space records initialization requires an exclusive empty file")]
     InvalidNewFile,
@@ -122,6 +131,8 @@ pub enum SpaceRecordsError {
     MissingOwnerRecord,
     #[error("existing space records have a different owner record")]
     OwnerRecordMismatch,
+    #[error("existing space records belong to a different records file of the generation")]
+    RecordsFileMismatch,
     #[error("space records owner record format: {0}")]
     OwnerRecordFormat(#[source] SpaceRecordsOwnerRecordError),
     #[error("existing space records require an authorized repair before opening")]
@@ -232,16 +243,10 @@ impl MetadataDb {
             .map_err(crate::system_schema::SystemSchemaError::from)
             .map_err(MetadataDbError::from)?;
         let schema = system.baseline().initial(identity)?;
-        let owner = SpaceRecordsOwnerRecord::from_snapshot(snapshot);
-        let expected = new_records.file_identity();
+        let owner = SpaceRecordsOwnerRecord::from_snapshot(snapshot, new_records.file_identity());
         let file = new_records.into_file(paths)?;
         let metadata = file.metadata()?;
-        if !metadata.is_file()
-            || metadata.nlink() != 1
-            || metadata.len() != 0
-            || metadata.dev() != expected.device()
-            || metadata.ino() != expected.inode()
-        {
+        if !metadata.is_file() || metadata.nlink() != 1 || metadata.len() != 0 {
             return Err(SpaceRecordsError::InvalidNewFile);
         }
         let db = Database::builder()
@@ -540,13 +545,7 @@ impl PublishedSpaceRecords {
             .records_file()
             .metadata()
             .map_err(SpaceRecordsError::from)?;
-        if !file.is_file()
-            || file.nlink() != 1
-            || file.dev() != evidence.device()
-            || file.ino() != evidence.inode()
-            || self.file_identity().device() != evidence.device()
-            || self.file_identity().inode() != evidence.inode()
-        {
+        if !file.is_file() || file.nlink() != 1 || self.file_identity() != evidence.file() {
             return Err(SpaceRecordsError::FileEvidenceMismatch);
         }
         Ok(())
@@ -631,12 +630,11 @@ impl PublishedSpaceRecords {
         if evidence.key_binding() != *snapshot.binding().as_bytes() {
             return Err(SpaceRecordsError::KeyBindingMismatch);
         }
-        let expected = GenerationFileIdentity::new(evidence.device(), evidence.inode())?;
-        let generation = PinnedSpaceGeneration::open_published(paths, expected)?;
+        let generation = PinnedSpaceGeneration::open_published(paths, evidence.file())?;
         Ok(Self {
+            owner: SpaceRecordsOwnerRecord::from_snapshot(snapshot, generation.file_identity()),
             generation,
             diagnostic_path: paths.records(),
-            owner: SpaceRecordsOwnerRecord::from_snapshot(snapshot),
             statement_maintainers: None,
             forget_grace: ForgetGrace::DEFAULT,
             history_retention: HistoryRetention::default(),
@@ -739,6 +737,10 @@ fn initialize_space_schema(
         .map_err(MetadataDbError::from)?
         .insert(OWNER_KEY, owner.to_bytes().as_slice())
         .map_err(MetadataDbError::from)?;
+    txn.open_table(RECORDS_FILE_TABLE)
+        .map_err(MetadataDbError::from)?
+        .insert((), owner.file.as_bytes())
+        .map_err(MetadataDbError::from)?;
     crate::tables::materialize_all_tables(&txn).map_err(MetadataDbError::from)?;
     crate::space_history::initialize_history(&txn).map_err(MetadataDbError::from)?;
     crate::system_schema::seed_system_schema_in(&txn, SPACE_SYSTEM_SCHEMA_SEEDED_AT_UNIX_NANOS)
@@ -784,6 +786,17 @@ pub fn validate_space_records_transaction(
             SpaceRecordsOwnerRecordError::Mismatch => SpaceRecordsError::OwnerRecordMismatch,
             other => SpaceRecordsError::OwnerRecordFormat(other),
         })?;
+    let file = match txn.open_table(RECORDS_FILE_TABLE) {
+        Ok(table) => table
+            .get(())
+            .map_err(MetadataDbError::from)?
+            .map(|row| row.value()),
+        Err(redb::TableError::TableDoesNotExist(_)) => None,
+        Err(error) => return Err(MetadataDbError::from(error).into()),
+    };
+    if file != Some(owner_record.file.as_bytes()) {
+        return Err(SpaceRecordsError::RecordsFileMismatch);
+    }
     Ok(())
 }
 
@@ -815,8 +828,8 @@ impl AttestedStageRecords {
         namespace: brain_core::NamespaceId,
     ) -> Result<Self, crate::SpaceRegistrationError> {
         let stage = Self {
+            owner: SpaceRecordsOwnerRecord::from_snapshot(snapshot, pin.file_identity()),
             pin,
-            owner: SpaceRecordsOwnerRecord::from_snapshot(snapshot),
             initializing,
             namespace,
         };
@@ -851,10 +864,7 @@ impl AttestedStageRecords {
             || !metadata.is_file()
             || metadata.nlink() != 1
             || metadata.len() == 0
-            || metadata.dev() != evidence.device()
-            || metadata.ino() != evidence.inode()
-            || actual.device() != evidence.device()
-            || actual.inode() != evidence.inode()
+            || actual != evidence.file()
         {
             return Err(SpaceRegistrationError::AttestationEvidenceMismatch);
         }
