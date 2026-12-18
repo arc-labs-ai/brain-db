@@ -4536,6 +4536,7 @@ mod consolidation;
 mod consolidation_hint;
 mod consolidation_reads;
 mod derivation_corrections;
+mod derivation_events;
 mod derived_reads;
 mod isolation;
 mod retire;

@@ -988,6 +988,11 @@ pub struct RelationPredecessor {
 }
 
 impl RelationPredecessor {
+    /// The relation the new row superseded.
+    pub fn superseded(&self) -> RelationId {
+        RelationId::from_bytes(self.before.id)
+    }
+
     pub fn into_parts(self) -> (HistoryRelation, Vec<[u8; 16]>) {
         (self.before, self.evidence)
     }

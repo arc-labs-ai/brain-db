@@ -106,8 +106,9 @@ and `usage` when the attempt's compose call reported model tokens:
 `completion_tokens` and `reasoning_tokens` (uint64 each). `usage` is absent
 when no model call was made, when the provider reported none, and when the
 derivation was applied from the WAL rather than by the attempt that ran it.
-Every other completion omits `extracted`; its `count` is the obligation's
-own result count.
+`relations` counts distinct stored relations: two edges of one memory that
+fold into one stored relation count once. Every other completion omits
+`extracted`; its `count` is the obligation's own result count.
 
 Stage codes are 0 extraction, 1 entity resolution, 2 statement indexing,
 3 lexical publication, 4 statement vectors, 5 auto edges and 6 temporal

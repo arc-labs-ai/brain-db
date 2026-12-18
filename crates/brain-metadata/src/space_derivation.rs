@@ -114,6 +114,7 @@ mod admission_bind;
 mod admission_graph;
 mod assertion_projection;
 mod batch;
+mod committed;
 mod documents;
 mod edge_plan;
 mod hype;
@@ -128,6 +129,7 @@ pub use batch::{
     SpaceDerivationBatchCheck, MAX_DERIVATIONS_PER_RECORD,
 };
 pub use brain_core::nodes::assertion_derivation::MAX_DERIVATION_CANDIDATES;
+pub use committed::{CommittedObject, CommittedObjects};
 pub use documents::{
     bounded_source_documents, discard_document, erase_derived_search_documents,
     read_derived_search_document, read_space_search_documents, DerivedDocumentKind,
@@ -1772,6 +1774,7 @@ pub struct SpaceDerivationApplied {
     documents: Vec<SpaceStatementDocument>,
     search_documents: Vec<DerivedSearchDocument>,
     extraction_receipt: Option<DerivationReceipt>,
+    committed: CommittedObjects,
 }
 
 impl SpaceDerivationApplied {
@@ -1804,6 +1807,11 @@ impl SpaceDerivationApplied {
         self.extraction_receipt.as_ref()
     }
 
+    /// Takes the graph objects the derivation committed; empty unless applied.
+    pub fn take_committed(&mut self) -> CommittedObjects {
+        std::mem::take(&mut self.committed)
+    }
+
     fn settled(outcome: SpaceDerivationOutcome) -> Self {
         Self {
             outcome,
@@ -1813,6 +1821,7 @@ impl SpaceDerivationApplied {
             documents: Vec::new(),
             search_documents: Vec::new(),
             extraction_receipt: None,
+            committed: CommittedObjects::default(),
         }
     }
 }
@@ -2272,6 +2281,97 @@ fn record_published_assertions(
 /// Records a relation `predecessor` superseded by a new one: each memory that
 /// evidenced it logs the supersession and leaves the relation's related group,
 /// and `newer`, the memory whose relation superseded it, supersedes it.
+/// The statement objects a claim stored as `stored` committed, by how its
+/// cell ended: a claim folded into one on record committed none.
+fn statement_objects(
+    ending: &crate::statement::CellEnding,
+    stored: StatementId,
+    kind: StatementKind,
+    subject: EntityId,
+    predicate: String,
+    polarity: AssertionPolarity,
+) -> Vec<CommittedObject> {
+    use crate::statement::CellEnding;
+    match ending {
+        CellEnding::Folded { .. } => Vec::new(),
+        CellEnding::Won {
+            superseded,
+            chain_root,
+        } if !superseded.is_empty() => superseded
+            .iter()
+            .map(|&old| CommittedObject::StatementSuperseded {
+                old,
+                new: stored,
+                chain_root: *chain_root,
+            })
+            .collect(),
+        CellEnding::Admitted
+        | CellEnding::Won { .. }
+        | CellEnding::Lost { .. }
+        | CellEnding::Contested { .. } => vec![CommittedObject::StatementCreated {
+            id: stored,
+            kind,
+            subject,
+            predicate,
+            confidence: 1.0,
+            polarity,
+        }],
+    }
+}
+
+/// A relation a derivation asks to store, with the name its committed
+/// object reports: its open label's wording, else its type's name.
+struct RelationRequest {
+    id: RelationId,
+    label: String,
+    from: EntityId,
+    to: EntityId,
+}
+
+fn relation_request(
+    txn: &WriteTransaction,
+    relation: &Relation,
+) -> Result<RelationRequest, SpaceDerivationError> {
+    let label = match &relation.open_label {
+        Some(label) => label.text.clone(),
+        None => txn
+            .open_table(crate::tables::relation_type::RELATION_TYPES_TABLE)?
+            .get(&relation.relation_type.raw())?
+            .map(|row| row.value().name)
+            .unwrap_or_default(),
+    };
+    Ok(RelationRequest {
+        id: relation.id,
+        label,
+        from: relation.from_entity,
+        to: relation.to_entity,
+    })
+}
+
+impl RelationRequest {
+    /// The object storing this request as `stored` committed: none when it
+    /// folded into a relation already on record.
+    fn committed(
+        self,
+        stored: RelationId,
+        predecessor: Option<&RelationPredecessor>,
+    ) -> Option<CommittedObject> {
+        match predecessor {
+            Some(predecessor) => Some(CommittedObject::RelationSuperseded {
+                old: predecessor.superseded(),
+                new: stored,
+            }),
+            None if stored == self.id => Some(CommittedObject::RelationCreated {
+                id: stored,
+                relation_type: self.label,
+                from: self.from,
+                to: self.to,
+            }),
+            None => None,
+        }
+    }
+}
+
 fn record_relation_supersession(
     txn: &WriteTransaction,
     scope: RowScope,
@@ -2709,6 +2809,15 @@ fn apply_space_derivation_member(
         };
         DerivationSummary::new(key, schema, Some(stage_receipt)).render(None);
     }
+    let committed = if receipt.stale {
+        CommittedObjects::default()
+    } else {
+        let source = match derivation.origin {
+            DerivationOrigin::Extraction { memory_id } => Some(memory_id),
+            DerivationOrigin::Request { .. } => None,
+        };
+        CommittedObjects::new(source, derivation.derived_at_unix_nanos, rows.objects)
+    };
     Ok((
         SpaceDerivationApplied {
             outcome: if receipt.stale {
@@ -2722,6 +2831,7 @@ fn apply_space_derivation_member(
             documents: rows.documents,
             search_documents: rows.search_documents,
             extraction_receipt,
+            committed,
         },
         rows.history,
     ))
@@ -3017,6 +3127,7 @@ struct GraphRows {
     counts: DerivedCounts,
     search_documents: Vec<DerivedSearchDocument>,
     supersessions: memory_links::Supersessions,
+    objects: Vec<CommittedObject>,
 }
 
 /// What a re-derivation withdrew from its source's previous assertion set,
@@ -3099,14 +3210,22 @@ fn apply_graph(
             entity_mention_record(txn, keys, id, &mention(payload, at))?;
             id
         } else {
-            entity_resolve_or_create(
+            let id = entity_resolve_or_create(
                 txn,
                 keys,
                 scope,
                 entity.id,
                 entity_type,
                 &mention(payload, at),
-            )?
+            )?;
+            if id == entity.id {
+                rows.objects.push(CommittedObject::EntityCreated {
+                    id,
+                    entity_type,
+                    name: entity.spelling.clone(),
+                });
+            }
+            id
         };
         txn.open_table(ENTITY_BY_TYPE_TABLE)?.insert(
             (
@@ -3162,6 +3281,7 @@ fn apply_graph(
                 )
             };
             let attribution = RelationAttribution::Subject { subject, keys };
+            let requested = relation_request(txn, &relation)?;
             let (id, predecessor) = relation_create_with_supersession(
                 txn,
                 scope,
@@ -3170,6 +3290,10 @@ fn apply_graph(
                 &relation,
                 at,
             )?;
+            if commit {
+                rows.objects
+                    .extend(requested.committed(id, predecessor.as_ref()));
+            }
             if let (true, Some(predecessor)) = (commit, predecessor) {
                 record_relation_supersession(txn, scope, predecessor, &mut rows.history, None)?;
             }
@@ -3352,6 +3476,8 @@ fn apply_prepared_assertion_set(
                 if matches!(withdrawal, StatementWithdrawal::Retired(_)) {
                     rows.retracted.push(fact);
                     rows.counts.retracted += 1;
+                    rows.objects
+                        .push(CommittedObject::StatementRetracted { id: fact });
                 }
                 rows.previous.facts.push((fact, withdrawal));
             }
@@ -3406,7 +3532,11 @@ fn apply_prepared_assertion_set(
                 creation.kind.as_ref(),
                 &mention_write(&creation.spelling),
             ) {
-                Ok(()) => {}
+                Ok(()) => rows.objects.push(CommittedObject::EntityCreated {
+                    id: mention.entity,
+                    entity_type: creation.entity_type,
+                    name: creation.spelling.clone(),
+                }),
                 Err(EntityOpError::DuplicateNameTag { existing, .. })
                     if existing == mention.entity && live_entity_in(txn, scope, existing)? =>
                 {
@@ -3611,6 +3741,17 @@ fn apply_prepared_assertion_set(
                 }
             };
             let stored = ending.stored_id(statement.id);
+            let shown_predicate = predicate_name
+                .clone()
+                .unwrap_or_else(|| predicate.name.clone());
+            rows.objects.extend(statement_objects(
+                &ending,
+                stored,
+                statement_kind,
+                effect.subject,
+                shown_predicate,
+                assertion.polarity(),
+            ));
             record_cell_ending(
                 txn,
                 scope,
@@ -3752,6 +3893,7 @@ fn apply_prepared_assertion_set(
                 Some(subject) => RelationAttribution::Subject { subject, keys },
                 None => RelationAttribution::Unattributed,
             };
+            let requested = relation_request(txn, &relation)?;
             let (relation, predecessor) = relation_create_with_supersession(
                 txn,
                 scope,
@@ -3760,6 +3902,8 @@ fn apply_prepared_assertion_set(
                 &relation,
                 at,
             )?;
+            rows.objects
+                .extend(requested.committed(relation, predecessor.as_ref()));
             if let Some(predecessor) = predecessor {
                 record_relation_supersession(
                     txn,
@@ -3771,8 +3915,12 @@ fn apply_prepared_assertion_set(
             }
             projections.record_relation(txn, id, relation)?;
             AssertionProjection::Relation(relation).record(txn, memory, posting_time, at)?;
-            rows.relations.push(relation);
-            rows.counts.relations += 1;
+            // Two edges of one memory that fold into one stored relation are
+            // one relation of its derivation.
+            if !rows.relations.contains(&relation) {
+                rows.relations.push(relation);
+                rows.counts.relations += 1;
+            }
             if is_primary && primary.is_none() {
                 primary = Some(relation);
             }

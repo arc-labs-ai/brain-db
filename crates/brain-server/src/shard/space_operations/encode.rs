@@ -118,14 +118,15 @@ impl EncodeFacts {
     }
 }
 
-/// A staged ENCODE: its admitted payload keys, its WAL payload and the
-/// lexical changes it makes once applied.
+/// A staged ENCODE: its admitted payload keys, its WAL payload, the
+/// lexical changes it makes and the `Encoded` event it publishes once applied.
 pub struct PendingEncode {
     keys: PayloadKeys,
     payload: EncodeCommit,
     request_id: RequestId,
     lexical: Vec<LexicalChange>,
     schema: EncodeSchema,
+    event: Box<brain_ops::EventEnvelope>,
 }
 
 enum EncodeCommit {
@@ -133,7 +134,6 @@ enum EncodeCommit {
     Replacement {
         predecessor: MemoryId,
         payload: brain_storage::wal::payload::SpaceTransactionPayload,
-        event: Box<brain_ops::EventEnvelope>,
     },
 }
 
@@ -151,9 +151,11 @@ impl EncodeAnswer {
         }
     }
 
-    pub fn publish_replacement(&mut self, events: &brain_ops::EventBus) {
+    /// Publishes the `Encoded` event of a newly inserted memory; a repeated
+    /// or failed ENCODE publishes nothing.
+    pub fn publish_encoded(&mut self, events: &brain_ops::EventBus) {
         if let Ok(applied) = &mut self.result {
-            if let Some(event) = applied.take_replacement_event() {
+            if let Some(event) = applied.take_encoded_event() {
                 events.publish_prestamped(*event);
             }
         }
@@ -221,7 +223,7 @@ pub enum AppliedEncode {
     Inserted {
         receipt: SpaceEncodeReceipt,
         schema_version: Option<u32>,
-        replacement_event: Option<Box<brain_ops::EventEnvelope>>,
+        encoded_event: Option<Box<brain_ops::EventEnvelope>>,
     },
 }
 
@@ -237,11 +239,9 @@ impl AppliedEncode {
         }
     }
 
-    fn take_replacement_event(&mut self) -> Option<Box<brain_ops::EventEnvelope>> {
+    fn take_encoded_event(&mut self) -> Option<Box<brain_ops::EventEnvelope>> {
         match self {
-            Self::Inserted {
-                replacement_event, ..
-            } => replacement_event.take(),
+            Self::Inserted { encoded_event, .. } => encoded_event.take(),
             Self::Existing(_) => None,
         }
     }
@@ -951,6 +951,7 @@ impl PendingEncode {
             request_id,
             lexical,
             schema,
+            mut event,
         } = self;
         let lsn = match outcome {
             Ok(lsn) => lsn,
@@ -960,16 +961,13 @@ impl PendingEncode {
             EncodeCommit::Standalone(payload) => ctx
                 .records()
                 .commit_stamped_encode(ctx.placement(), lsn, &payload, &keys, schema.generation)
-                .map(|receipt| (receipt, None))
                 .map_err(unavailable),
-            EncodeCommit::Replacement {
-                payload, mut event, ..
-            } => ctx
+            EncodeCommit::Replacement { payload, .. } => ctx
                 .records()
                 .commit_transaction(ctx.placement(), lsn, &payload, Some(&keys))
                 .map_err(unavailable)
                 .and_then(|mut receipts| {
-                    let receipt = receipts
+                    receipts
                         .pop()
                         .filter(|receipt| {
                             receipts.is_empty()
@@ -980,13 +978,12 @@ impl PendingEncode {
                             OpError::Internal(
                                 "replacement commit omitted its encode receipt".into(),
                             )
-                        })?;
-                    event.lsn = receipt.lsn().raw();
-                    Ok((receipt, Some(event)))
+                        })
                 }),
         };
         match applied {
-            Ok((receipt, replacement_event)) => {
+            Ok(receipt) => {
+                event.lsn = receipt.lsn().raw();
                 ctx.measure_backlog();
                 (
                     Effect::Applied {
@@ -996,7 +993,7 @@ impl PendingEncode {
                     Ok(AppliedEncode::Inserted {
                         receipt,
                         schema_version: schema.revision,
-                        replacement_event,
+                        encoded_event: Some(event),
                     }),
                 )
             }
@@ -1047,6 +1044,8 @@ impl PendingEncode {
                 run.into_iter()
                     .zip(receipts)
                     .map(|((pending, _), receipt)| {
+                        let mut event = pending.event;
+                        event.lsn = receipt.lsn().raw();
                         (
                             Effect::Applied {
                                 lsn: receipt.lsn(),
@@ -1055,7 +1054,7 @@ impl PendingEncode {
                             Ok(AppliedEncode::Inserted {
                                 receipt,
                                 schema_version: pending.schema.revision,
-                                replacement_event: None,
+                                encoded_event: Some(event),
                             }),
                         )
                     })
@@ -1299,10 +1298,10 @@ fn stage_intent(
         .with_effects(SpaceEncodeEffects::derivations(
             schema.has_user_declarations,
         ));
+    let event = encoded_event(intent.write())?;
     let mut lexical = LexicalChange::of_write(intent.write());
     let (record, payload) = match predecessor {
         Some(predecessor) => {
-            let event = replacement_event(intent.write())?;
             let payload = replacement_transaction(payload, predecessor)?;
             lexical.push(LexicalChange::MemoryForgotten {
                 id: predecessor,
@@ -1314,7 +1313,6 @@ fn stage_intent(
                 EncodeCommit::Replacement {
                     predecessor,
                     payload,
-                    event,
                 },
             )
         }
@@ -1333,11 +1331,12 @@ fn stage_intent(
             request_id: request.request_id(),
             lexical,
             schema,
+            event,
         },
     })
 }
 
-fn replacement_event(write: &Write) -> Result<Box<brain_ops::EventEnvelope>, OpError> {
+fn encoded_event(write: &Write) -> Result<Box<brain_ops::EventEnvelope>, OpError> {
     let [Phase::UpsertMemory {
         id,
         text,
@@ -1349,9 +1348,7 @@ fn replacement_event(write: &Write) -> Result<Box<brain_ops::EventEnvelope>, OpE
         ..
     }] = write.phases.as_slice()
     else {
-        return Err(OpError::Internal(
-            "replacement must encode one memory".into(),
-        ));
+        return Err(OpError::Internal("an ENCODE writes one memory".into()));
     };
     Ok(Box::new(brain_ops::EventEnvelope {
         lsn: 0,
@@ -1463,9 +1460,10 @@ mod tests {
     use brain_metadata::api_keys::KeyId;
     use brain_ops::write::WriteId;
     use brain_protocol::ops::memory::ClientRequestId;
+    use brain_protocol::shared::enums::EventType;
 
     #[test]
-    fn memories_supersede_owner() {
+    fn memories_inserted_encodes_publish_encoded_and_supersede_owner() {
         use crate::shard::WalReplyDisposition;
         use brain_metadata::MetadataDb;
         use brain_ops::writer::{channel_wal_sink, WalAppendMessage};
@@ -1556,10 +1554,17 @@ mod tests {
                         })
                     };
 
+                    // Every inserted memory publishes its `Encoded` event at
+                    // the LSN it committed at, not only a replacement.
                     for slot in 1..=10 {
                         let seed = submit(make(slot, slot as u8, 1, None));
                         deliver(drain.recv_async().await.unwrap(), &owner, Lsn(slot));
                         assert_eq!(seed.await.unwrap().memory_id(), memory(slot));
+                        let event = observer.try_recv().unwrap();
+                        assert_eq!(event.event_type, EventType::Encoded);
+                        assert_eq!(event.memory_id, memory(slot));
+                        assert_eq!(event.lsn, slot);
+                        assert_eq!(event.space_id, identity.space());
                     }
 
                     let predecessor = Some(memory(1));
@@ -1586,6 +1591,7 @@ mod tests {
                         ))
                     ));
                     let event = observer.try_recv().unwrap();
+                    assert_eq!(event.event_type, EventType::Encoded);
                     assert_eq!(event.memory_id, receipt.memory_id());
                     assert_eq!(event.lsn, receipt.lsn().raw());
                     assert!(observer.try_recv().is_err());

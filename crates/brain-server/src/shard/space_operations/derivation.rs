@@ -1206,7 +1206,7 @@ impl PendingDerivations {
                 .into_iter()
                 .map(|answer| match answer {
                     MemberAnswer::Recorded => {
-                        let applied = applied.next().ok_or_else(|| {
+                        let mut applied = applied.next().ok_or_else(|| {
                             SpaceDerivationPortError::Unavailable(
                                 "a derivation record applied fewer members than it holds".into(),
                             )
@@ -1218,10 +1218,12 @@ impl PendingDerivations {
                             .iter()
                             .map(|document| (document.source(), document.id()))
                             .collect();
+                        let objects = applied.take_committed();
                         Ok(DerivationMemberOutcome::Committed(
                             SpaceDerivationCommitted::new(counts, applied.into_documents())
                                 .with_search_documents(search_documents)
-                                .with_source_revision(source_revision),
+                                .with_source_revision(source_revision)
+                                .with_objects(objects),
                         ))
                     }
                     MemberAnswer::Stale => Ok(DerivationMemberOutcome::Stale),
