@@ -178,6 +178,14 @@
         68,
         68
       ],
+      "from_caption": {
+        "name": null,
+        "kind": null
+      },
+      "to_caption": {
+        "name": null,
+        "kind": null
+      },
       "properties_blob": [],
       "extractor_id": 7,
       "extracted_at_unix_nanos": 1767222000000000000,

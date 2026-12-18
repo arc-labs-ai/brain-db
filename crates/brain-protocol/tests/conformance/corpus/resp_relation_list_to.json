@@ -150,6 +150,14 @@
           115,
           115
         ],
+        "from_caption": {
+          "name": null,
+          "kind": null
+        },
+        "to_caption": {
+          "name": null,
+          "kind": null
+        },
         "properties_blob": [
           115,
           105,
@@ -330,6 +338,14 @@
           68,
           68
         ],
+        "from_caption": {
+          "name": null,
+          "kind": null
+        },
+        "to_caption": {
+          "name": null,
+          "kind": null
+        },
         "properties_blob": [
           115,
           105,

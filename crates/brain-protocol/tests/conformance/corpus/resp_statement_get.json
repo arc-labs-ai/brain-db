@@ -127,6 +127,14 @@
           "Text": "brain"
         }
       },
+      "subject_caption": {
+        "name": null,
+        "kind": null
+      },
+      "object_caption": {
+        "name": null,
+        "kind": null
+      },
       "polarity": "positive",
       "confidence": 0.9,
       "evidence": {
