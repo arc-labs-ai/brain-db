@@ -1795,7 +1795,7 @@ alongside that tag.
 | `queued` | `obligation: LifecycleObligation` | The obligation is waiting to run. |
 | `started` | `obligation: LifecycleObligation` | The obligation started running. |
 | `retrying` | `obligation: LifecycleObligation` | The obligation returned to the queue. |
-| `completed` | `obligation: LifecycleObligation, count: u64` | The obligation completed and reported its result count. |
+| `completed` | `obligation: LifecycleObligation, count: u64, extracted: ExtractionYield?` | The obligation completed and reported its result count; an extraction completion also carries what it derived and the model tokens it spent. |
 | `skipped` | `obligation: LifecycleObligation` | The obligation reached a terminal state without running. |
 | `replaced` | `obligation: LifecycleObligation, replacement: LifecycleObligation` | A replacement took over the obligation. |
 | `failed` | `stage: LifecycleStage, cause: LifecycleFailureCause` | The attempt ended with an unrepaired stage failure. |

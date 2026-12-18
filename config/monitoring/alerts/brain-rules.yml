@@ -185,26 +185,6 @@ groups:
 
   - name: brain-medium
     rules:
-      - alert: BrainHighTombstoneRatio
-        expr: brain_hnsw_tombstone_ratio > 0.3
-        for: 30m
-        labels:
-          severity: medium
-        annotations:
-          summary: "HNSW tombstone ratio above 30%"
-          description: "Index is accumulating tombstones — recall latency/quality will degrade until maintenance compacts it."
-
-      - alert: BrainArenaNearCapacity
-        expr: brain_arena_used_bytes / clamp_min(brain_arena_capacity_bytes, 1) > 0.9
-        for: 15m
-        labels:
-          severity: medium
-        annotations:
-          summary: "Arena above 90% capacity"
-          description: >-
-            Shard {{ $labels.shard }} arena is over 90% full. When the arena
-            fills, encodes fail — provision more capacity or age out memories.
-
       - alert: BrainConnectionsChurning
         expr: rate(brain_connections_closed_total[5m]) > 20
         for: 10m
@@ -270,9 +250,8 @@ groups:
             attempts in the last 15m — traces are not reaching the collector.
 
       # Headroom ahead of the starvation case above: under 10% of the budget
-      # still admittable. The 10% figure mirrors the 90%-full convention
-      # BrainArenaNearCapacity already uses in this file — a house convention,
-      # not a measured bound. The `> 0` arm leaves the fully-parked case to
+      # still admittable. The 10% figure is a house convention, not a
+      # measured bound. The `> 0` arm leaves the fully-parked case to
       # BrainDerivationAdmissionStarved so one condition does not notify
       # twice, and clamp_min guards the division if the budget gauge is
       # momentarily absent.

@@ -36,8 +36,6 @@ const REQUIRED_ALERTS: &[&str] = &[
     "BrainDerivationQueueUnbounded",
     "BrainDerivationQueueStale",
     // medium
-    "BrainHighTombstoneRatio",
-    "BrainArenaNearCapacity",
     "BrainConnectionsChurning",
     "BrainDerivationAdmissionStarved",
     // low

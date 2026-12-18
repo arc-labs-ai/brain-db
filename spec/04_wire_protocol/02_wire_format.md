@@ -304,6 +304,12 @@ of 1–128 UTF-8 bytes. An empty or oversized value makes the request malformed.
 **Stage codes.** 0 `queue`, 1 `admit`, 2 `route`, 3 `embed`, 4 `plan`, 5 `retrieve`, 6 `rank`, 7 `wal`, 8 `apply`,
 9 `index`, 10 `execute`, 11 `respond` (`Stage::COUNT = 12`). `provider_usage` aggregates per model; a fifth distinct
 model in one request folds into the fourth entry renamed `other`.
+ENCODE and RECALL report the embedding round trips the request made: one
+entry per embedding model, `provider_calls` the round trips, and `embed_tokens`
+the input tokens when every model reported them. Requests whose texts shared
+one round trip each report that trip and a share of its input tokens in
+proportion to their text's length; the shares sum to the trip's tokens. A
+request answered from the cue cache reports none of these fields.
 
 **Opcodes.** SPACE_STATE `0x007D` / `0x00FD`; RECEIPT_LOOKUP `0x007E` / `0x00FE`.
 

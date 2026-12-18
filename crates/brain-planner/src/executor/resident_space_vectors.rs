@@ -489,6 +489,46 @@ impl Drop for MemoryChange<'_> {
     }
 }
 
+/// The rows and heap bytes the warm vector sets of one space generation
+/// hold. Bytes count each set's reserved capacity.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VectorFootprint {
+    memories: Option<usize>,
+    memory_bytes: usize,
+    entity_bytes: usize,
+    statement_bytes: usize,
+    hype_bytes: usize,
+}
+
+impl VectorFootprint {
+    /// The active memories a warm memory index holds; `None` while the index
+    /// is cold, warming or over capacity, when it holds no exact count.
+    pub fn memories(&self) -> Option<usize> {
+        self.memories
+    }
+
+    pub fn memory_bytes(&self) -> usize {
+        self.memory_bytes
+    }
+
+    pub fn entity_bytes(&self) -> usize {
+        self.entity_bytes
+    }
+
+    pub fn statement_bytes(&self) -> usize {
+        self.statement_bytes
+    }
+
+    pub fn hype_bytes(&self) -> usize {
+        self.hype_bytes
+    }
+
+    /// Heap bytes of all four sets.
+    pub fn bytes(&self) -> usize {
+        self.memory_bytes + self.entity_bytes + self.statement_bytes + self.hype_bytes
+    }
+}
+
 /// The warm memory, entity and statement vector indexes of one space generation.
 pub struct ResidentSpaceVectors {
     identity: SpaceIdentity,
@@ -540,10 +580,27 @@ impl ResidentSpaceVectors {
 
     /// Heap bytes all four sets hold now.
     pub fn bytes(&self) -> usize {
-        self.memories.lock().index.bytes()
-            + self.entities.lock().bytes()
-            + self.statements.bytes()
-            + self.hype.bytes()
+        self.footprint().bytes()
+    }
+
+    /// What the four sets hold now, read from their lengths and reserved
+    /// capacities; never visits a row.
+    pub fn footprint(&self) -> VectorFootprint {
+        let (memories, memory_bytes) = {
+            let memories = self.memories.lock();
+            let warm = match &memories.index {
+                WarmIndex::Warm(index) => Some(index.len()),
+                WarmIndex::Cold | WarmIndex::Warming { .. } | WarmIndex::OverCapacity => None,
+            };
+            (warm, memories.index.bytes())
+        };
+        VectorFootprint {
+            memories,
+            memory_bytes,
+            entity_bytes: self.entities.lock().bytes(),
+            statement_bytes: self.statements.bytes(),
+            hype_bytes: self.hype.bytes(),
+        }
     }
 
     pub fn memory_state(&self) -> WarmState {

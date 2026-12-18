@@ -15,6 +15,7 @@ blake3.workspace = true
 tracing.workspace = true
 lru.workspace = true
 parking_lot.workspace = true
+pin-project-lite.workspace = true
 # The cue cache's per-process key: drawn from the system's random source and
 # wiped from memory when the cache is dropped.
 aws-lc-rs.workspace = true

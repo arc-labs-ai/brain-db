@@ -2321,6 +2321,7 @@ async fn derive_space_member(
                 .last_llm_success_unix_nanos
                 .store(now(), Ordering::Relaxed);
             SpaceDerivationMember::new(input, findings, composed)
+                .map(|member| member.with_usage(brain_metadata::DerivationUsage::reported(usage)))
         }
         Some(Err(failure)) if !failure.is_deferred() => {
             let mut retries = worker.space_retries.lock();

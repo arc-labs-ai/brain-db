@@ -37,6 +37,7 @@ pub mod dispatcher;
 pub mod error;
 pub mod fingerprint;
 pub mod passes;
+pub mod usage;
 pub mod vector;
 
 pub use dispatcher::{

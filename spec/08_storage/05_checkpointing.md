@@ -245,10 +245,9 @@ What the storage layer does expose per shard on `GET /metrics`:
 
 - `brain_wal_size_bytes` — total size of the shard's WAL segments.
 - `brain_wal_segments` — segment count.
-- `brain_arena_capacity_bytes` — `capacity_slots × 64`.
-- `brain_arena_used_bytes`, `brain_arena_slots_used`, `brain_arena_slots_free` — derived from the **metadata store's memory-row count**, not from the arena header's `slot_count_in_use` (always 0) and not from the slot allocator (which never advances in production).
+- `brain_metadata_size_bytes` — size of the shard's `metadata.redb`.
 
-The same figures appear per shard in `GET /v1/diagnostics/debug-snapshot`.
+No series reports arena occupancy. What resident spaces hold in memory is `brain_space_footprint_bytes{structure}` and `brain_space_memories`, summed from each resident space's published structures.
 
 So a checkpoint is observable only indirectly: the WAL's size and segment count drop after the retention sweep that follows one. An operator who needs to know when the last checkpoint happened has to list snapshots (`GET /v1/snapshots`), since a checkpoint happens exactly when a snapshot does (§4).
 

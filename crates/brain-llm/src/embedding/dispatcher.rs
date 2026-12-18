@@ -86,6 +86,12 @@ pub trait EmbeddingProvider: Send + Sync {
     /// knows what Brain's storage accepts.
     fn decode(&self, body: &[u8]) -> Result<Vec<Vec<f32>>, EmbedError>;
 
+    /// [`Self::decode`], plus the input tokens the provider reported for the
+    /// whole request, when it reported any.
+    fn decode_metered(&self, body: &[u8]) -> Result<(Vec<Vec<f32>>, Option<u64>), EmbedError> {
+        self.decode(body).map(|rows| (rows, None))
+    }
+
     /// What this provider wants in front of a retrieval query, or the empty
     /// string when it wants nothing.
     fn query_prefix(&self) -> &str;
@@ -103,6 +109,8 @@ pub trait EmbeddingProvider: Send + Sync {
 /// one `Arc<dyn Dispatcher>` a shard owns.
 pub struct ApiDispatcher<P: EmbeddingProvider> {
     provider: P,
+    /// The model id usage is reported under, shared by every record.
+    model: Arc<str>,
     transport: Arc<dyn EmbedTransport>,
     fingerprint: [u8; 16],
     max_concurrent_passes: usize,
@@ -137,6 +145,7 @@ impl<P: EmbeddingProvider> ApiDispatcher<P> {
             max_concurrent_passes: hosted_passes(
                 brain_core::bounds::active().provider_worker_threads,
             ),
+            model: Arc::from(provider.model()),
             provider,
             transport,
         }
@@ -177,7 +186,8 @@ impl<P: EmbeddingProvider> ApiDispatcher<P> {
                 })
             }
         }
-        let rows = self.provider.decode(&response.body)?;
+        let (rows, prompt_tokens) = self.provider.decode_metered(&response.body)?;
+        brain_embed::usage::record_round_trip(&self.model, prompt_tokens);
         if rows.len() != texts.len() {
             return Err(EmbedError::ProviderRowCountMismatch {
                 provider: name,

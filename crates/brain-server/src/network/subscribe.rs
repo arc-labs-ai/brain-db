@@ -678,6 +678,23 @@ fn project_obligation(work: Obligation) -> LifecycleObligation {
     }
 }
 
+fn project_yield(extracted: brain_metadata::ExtractionYield) -> brain_protocol::ExtractionYield {
+    brain_protocol::ExtractionYield {
+        entities: extracted.entities,
+        statements: extracted.statements,
+        relations: extracted.relations,
+        dropped: extracted.dropped,
+        usage: extracted
+            .usage
+            .map(|usage| brain_protocol::DerivationUsage {
+                prompt_tokens: usage.prompt_tokens,
+                cached_tokens: usage.cached_tokens,
+                completion_tokens: usage.completion_tokens,
+                reasoning_tokens: usage.reasoning_tokens,
+            }),
+    }
+}
+
 fn lifecycle_frame(
     stream_id: u32,
     cursor: SubscriptionCursor,
@@ -696,9 +713,14 @@ fn lifecycle_frame(
         WriteEvent::Retrying(work) => LifecycleState::Retrying {
             obligation: project_obligation(work),
         },
-        WriteEvent::Completed { obligation, count } => LifecycleState::Completed {
+        WriteEvent::Completed {
+            obligation,
+            count,
+            extracted,
+        } => LifecycleState::Completed {
             obligation: project_obligation(obligation),
             count,
+            extracted: extracted.map(project_yield),
         },
         WriteEvent::Skipped(work) => LifecycleState::Skipped {
             obligation: project_obligation(work),
@@ -968,6 +990,7 @@ mod slot_reclaim_tests {
             ProgressChange::Complete {
                 obligation: extraction,
                 count: 1,
+                extracted: None,
                 successors: vec![],
             },
         ];
@@ -1016,6 +1039,7 @@ mod slot_reclaim_tests {
                 LifecycleState::Completed {
                     obligation: extraction_wire,
                     count: 1,
+                    extracted: None,
                 },
             ]
         );

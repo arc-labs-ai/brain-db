@@ -305,6 +305,62 @@ fn warm_memory_index_forget_advances_the_revision() {
 }
 
 #[test]
+fn a_resident_space_reports_its_footprint() {
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let (owner, drain) = fixture.owner();
+        let memories = vec![fixture.memory(1), fixture.memory(2), fixture.memory(3)];
+        for slot in 1..=3 {
+            encode(&fixture, &owner, &drain, slot, slot).await;
+        }
+        let (vectors, _) = warm(&fixture, &owner, memories).await;
+
+        let footprint = owner.registry_sample().footprint();
+        assert_eq!(footprint.memories(), 3);
+        assert_eq!(footprint.unmeasured_spaces(), 0);
+        let [(label, memory_bytes), ..] = footprint.bytes();
+        assert_eq!(label, "memory_vectors");
+        let row = brain_index::FlatVectorIndex::<MemoryId>::ROW_BYTES as u64;
+        assert!(row >= (VECTOR_DIM * std::mem::size_of::<f32>()) as u64);
+        assert_eq!(memory_bytes % row, 0, "whole rows of {row} bytes");
+        assert!(memory_bytes >= 3 * row, "{memory_bytes} holds three rows");
+        assert_eq!(memory_bytes, vectors.footprint().memory_bytes() as u64);
+        assert_eq!(footprint.total_bytes(), vectors.bytes() as u64);
+        owner.close().await;
+    });
+}
+
+#[test]
+fn an_evicted_space_leaves_the_footprint() {
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let (owner, drain) = fixture.owner();
+        encode(&fixture, &owner, &drain, 1, 1).await;
+        encode(&fixture, &owner, &drain, 2, 2).await;
+        let (vectors, _) = warm(&fixture, &owner, vec![fixture.memory(1), fixture.memory(2)]).await;
+        drop(vectors);
+        let resident = owner.registry_sample().footprint();
+        assert_eq!(resident.memories(), 2);
+        assert!(resident.total_bytes() > 0);
+
+        let mut evicted = false;
+        for _ in 0..8 {
+            if owner.registry.evict_idle() {
+                evicted = true;
+                break;
+            }
+            glommio::timer::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(evicted, "the idle space was evicted");
+        let footprint = owner.registry_sample().footprint();
+        assert_eq!(footprint.memories(), 0);
+        assert_eq!(footprint.unmeasured_spaces(), 0);
+        assert_eq!(footprint.total_bytes(), 0);
+        owner.close().await;
+    });
+}
+
+#[test]
 fn warm_memory_index_session_forget_advances_the_revision() {
     let fixture = Fixture::new();
     run_on_shard(move || async move {

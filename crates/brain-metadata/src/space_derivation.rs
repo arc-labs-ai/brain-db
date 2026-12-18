@@ -80,8 +80,8 @@ use crate::space_schema::{
     SchemaRebuildError, SchemaRebuildState, SchemaRebuildTicket, SchemaTicketOutcome,
 };
 use crate::space_settlement::{
-    apply_transition, obligation_is_open, FailureCause, Obligation, ProgressChange,
-    SettlementError, Stage, Transition, WriteKey,
+    apply_transition, obligation_is_open, DerivationUsage, ExtractionYield, FailureCause,
+    Obligation, ProgressChange, SettlementError, Stage, Transition, WriteKey,
 };
 use crate::statement::{pack_evidence_ids, StatementOpError};
 use crate::system_schema::SYSTEM_SCHEMA_NAMESPACE;
@@ -1228,6 +1228,10 @@ pub struct SpaceDerivation {
     session: SessionId,
     derived_at_unix_nanos: u64,
     body: DerivationBody,
+    /// Model tokens the attempt that produced this derivation spent. Known only
+    /// to the process that ran the attempt; a derivation read back from the
+    /// WAL reports none.
+    usage: Option<DerivationUsage>,
 }
 
 impl SpaceDerivation {
@@ -1370,6 +1374,7 @@ impl SpaceDerivation {
             session,
             derived_at_unix_nanos,
             body,
+            usage: None,
         })
     }
 
@@ -1515,6 +1520,13 @@ impl SpaceDerivation {
     pub fn derived_at_unix_nanos(&self) -> u64 {
         self.derived_at_unix_nanos
     }
+    /// Attaches the model tokens the attempt behind this derivation spent.
+    #[must_use]
+    pub fn with_usage(mut self, usage: Option<DerivationUsage>) -> Self {
+        self.usage = usage;
+        self
+    }
+
     /// Attaches the questions an extracted memory answers (HyPE); refused for
     /// any other body.
     pub fn with_questions(
@@ -2011,6 +2023,7 @@ pub fn complete_derivation_lexical_publication(
             ProgressChange::Complete {
                 obligation,
                 count,
+                extracted: None,
                 successors: Vec::new(),
             },
         )
@@ -2665,7 +2678,7 @@ fn apply_space_derivation_member(
                         ProgressChange::Skip(memory_obligation(root, memory_id, Stage::Extraction)),
                     )?;
                 } else {
-                    progress.apply(txn, &derivation.body, &rows)?;
+                    progress.apply(txn, &derivation.body, &rows, derivation.usage)?;
                 }
             }
         }
@@ -2740,6 +2753,7 @@ impl DerivationProgress {
         stage: Stage,
         step: u32,
         count: u64,
+        extracted: Option<ExtractionYield>,
         successors: Vec<Obligation>,
     ) -> Result<(), SpaceDerivationError> {
         let obligation = memory_obligation(self.root, self.memory_id, stage);
@@ -2750,6 +2764,7 @@ impl DerivationProgress {
             ProgressChange::Complete {
                 obligation,
                 count,
+                extracted,
                 successors,
             },
         )
@@ -2760,6 +2775,7 @@ impl DerivationProgress {
         txn: &WriteTransaction,
         body: &DerivationBody,
         rows: &GraphRows,
+        usage: Option<DerivationUsage>,
     ) -> Result<(), SpaceDerivationError> {
         let failure = match body {
             DerivationBody::Abandoned { cause, .. } => Some(*cause),
@@ -2799,11 +2815,19 @@ impl DerivationProgress {
                 publications.push(entry);
             }
         }
+        let extracted = ExtractionYield {
+            entities: rows.counts.entities,
+            statements: rows.counts.statements,
+            relations: rows.counts.relations,
+            dropped: rows.counts.dropped,
+            usage,
+        };
         self.complete(
             txn,
             Stage::Extraction,
             0,
             1,
+            Some(extracted),
             vec![memory_obligation(
                 self.root,
                 self.memory_id,
@@ -2815,6 +2839,7 @@ impl DerivationProgress {
             Stage::EntityResolution,
             2,
             u64::from(rows.counts.entities),
+            None,
             vec![memory_obligation(
                 self.root,
                 self.memory_id,
@@ -2826,6 +2851,7 @@ impl DerivationProgress {
             Stage::StatementIndexing,
             4,
             u64::from(rows.counts.statements),
+            None,
             publications,
         )?;
         for entry in running_vectors {
@@ -6584,6 +6610,82 @@ mod tests {
                 Some(derivation.derived_at_unix_nanos())
             );
         }
+    }
+
+    #[test]
+    fn an_extraction_completion_carries_its_yield_and_the_attempts_usage() {
+        use crate::space_settlement::{initialize_settlement, read_events, WriteEvent};
+
+        let (_dir, db, memory_id) = fixture();
+        let vocabulary = liveness::vocabulary(&db);
+        let root = WriteKey::new(1, 0);
+        let txn = db.write_txn().unwrap();
+        initialize_settlement(&txn).unwrap();
+        apply_transition(
+            &txn,
+            Transition::new(
+                root,
+                root,
+                ProgressChange::Accept {
+                    obligations: vec![memory_obligation(root, memory_id, Stage::Extraction)],
+                },
+            )
+            .with_event_time(AT - 1),
+        )
+        .unwrap();
+        txn.open_table(MEMORY_WRITES)
+            .unwrap()
+            .insert(memory_id.to_be_bytes(), (root.lsn(), root.member()))
+            .unwrap();
+        txn.commit().unwrap();
+
+        let usage = DerivationUsage {
+            prompt_tokens: 1200,
+            cached_tokens: 800,
+            completion_tokens: 90,
+            reasoning_tokens: 0,
+        };
+        let derivation = employment(&vocabulary)
+            .prepare(&db, memory_id, AT)
+            .with_usage(Some(usage));
+        let applied = commit(&db, &derivation, 9).unwrap();
+        let SpaceDerivationOutcome::Applied(receipt) = *applied.outcome() else {
+            panic!("first apply writes rows");
+        };
+        let counts = receipt.counts();
+        assert!(counts.statements > 0, "{counts:?}");
+
+        let read = db.read_txn().unwrap();
+        let (_, events) = read_events(&read, 0, 64).unwrap().into_parts();
+        let extracted = events
+            .iter()
+            .find_map(|item| match item.event() {
+                WriteEvent::Completed {
+                    obligation,
+                    extracted,
+                    ..
+                } if obligation.stage() == Stage::Extraction => Some(extracted),
+                _ => None,
+            })
+            .expect("the extraction obligation completed");
+        assert_eq!(
+            extracted,
+            Some(ExtractionYield {
+                entities: counts.entities,
+                statements: counts.statements,
+                relations: counts.relations,
+                dropped: counts.dropped,
+                usage: Some(usage),
+            })
+        );
+        let other_yields = events
+            .iter()
+            .filter(|item| {
+                matches!(item.event(), WriteEvent::Completed { obligation, extracted: Some(_), .. }
+                    if obligation.stage() != Stage::Extraction)
+            })
+            .count();
+        assert_eq!(other_yields, 0, "only extraction carries a yield");
     }
 
     #[cfg(target_os = "linux")]

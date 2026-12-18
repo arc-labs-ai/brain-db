@@ -192,19 +192,28 @@ impl EmbeddingProvider for OpenAiEmbeddings {
     /// the lanes exactly as served in either encoding. A payload this client
     /// cannot read is a refusal, never an empty or partial row.
     fn decode(&self, body: &[u8]) -> Result<Vec<Vec<f32>>, EmbedError> {
+        self.decode_metered(body).map(|(rows, _)| rows)
+    }
+
+    /// The rows, and the `usage.prompt_tokens` the endpoint reported for the
+    /// request; an endpoint that omits `usage` reports none.
+    fn decode_metered(&self, body: &[u8]) -> Result<(Vec<Vec<f32>>, Option<u64>), EmbedError> {
         let payload: EmbeddingsResponse =
             serde_json::from_slice(body).map_err(|e| EmbedError::ProviderDecode {
                 provider: PROVIDER_OPENAI,
                 detail: format!("embeddings response JSON decode: {e}"),
             })?;
+        let prompt_tokens = payload.usage.map(|usage| usage.prompt_tokens);
         let mut data = payload.data;
         data.sort_unstable_by_key(|row| row.index);
-        data.into_iter()
+        let rows = data
+            .into_iter()
             .map(|row| match row.embedding {
                 RowPayload::Packed(encoded) => decode_base64_row(&encoded),
                 RowPayload::Lanes(lanes) => Ok(lanes),
             })
-            .collect()
+            .collect::<Result<_, _>>()?;
+        Ok((rows, prompt_tokens))
     }
 
     /// OpenAI's embedding models are symmetric: the query side carries no
@@ -263,6 +272,13 @@ struct EmbeddingsRequest<'a> {
 #[derive(Deserialize, Debug)]
 struct EmbeddingsResponse {
     data: Vec<EmbeddingRow>,
+    #[serde(default)]
+    usage: Option<EmbeddingsUsage>,
+}
+
+#[derive(Deserialize, Debug)]
+struct EmbeddingsUsage {
+    prompt_tokens: u64,
 }
 
 #[derive(Deserialize, Debug)]
@@ -322,6 +338,22 @@ mod tests {
             "usage": {"prompt_tokens": 8, "total_tokens": 8},
         }))
         .expect("a response body")
+    }
+
+    #[test]
+    fn an_embeddings_response_reports_the_prompt_tokens_it_spent() {
+        let (rows, tokens) = client()
+            .decode_metered(&response(&[(0, vec![1.0_f32; 384])]))
+            .expect("decode");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(tokens, Some(8));
+
+        let without_usage = serde_json::to_vec(&serde_json::json!({
+            "data": [{"index": 0, "embedding": encode_row(&[1.0_f32; 384])}],
+        }))
+        .expect("a response body");
+        let (_, tokens) = client().decode_metered(&without_usage).expect("decode");
+        assert_eq!(tokens, None);
     }
 
     /// The width asked for is what preserves every layer below the

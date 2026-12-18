@@ -790,6 +790,7 @@ mod tests {
                     LifecycleState::Completed {
                         obligation,
                         count: BIG,
+                        extracted: None,
                     },
                 ),
             ),
@@ -890,7 +891,61 @@ mod tests {
             roundtrip(LifecycleState::Completed {
                 obligation,
                 count: 0,
+                extracted: None,
             })
+        );
+    }
+
+    #[test]
+    fn an_extraction_completion_carries_its_yield_across_the_wire() {
+        use crate::{
+            DerivationUsage, ExtractionYield, LifecycleEvent, LifecycleObligation, LifecycleStage,
+            LifecycleState, ResponseBody, SubscriptionCursor, SubscriptionEvent,
+            SubscriptionJournalEvent,
+        };
+
+        let state = LifecycleState::Completed {
+            obligation: LifecycleObligation {
+                stage: LifecycleStage::Extraction,
+                item: [0x33; 16],
+                token: 9,
+            },
+            count: 1,
+            extracted: Some(ExtractionYield {
+                entities: 5,
+                statements: 3,
+                relations: 2,
+                dropped: 1,
+                usage: Some(DerivationUsage {
+                    prompt_tokens: 1200,
+                    cached_tokens: 800,
+                    completion_tokens: 90,
+                    reasoning_tokens: 0,
+                }),
+            }),
+        };
+        let body = ResponseBody::SubscribeEvent(SubscriptionEvent::from_journal(
+            SubscriptionJournalEvent::Lifecycle(LifecycleEvent {
+                cursor: SubscriptionCursor {
+                    generation: [0x11; 16],
+                    position: 4,
+                },
+                memory_id: Some(7),
+                write_lsn: 3,
+                member: 0,
+                attempt: 1,
+                state,
+            }),
+        ));
+        let opcode = body.opcode();
+        assert_eq!(
+            ResponseBody::decode(opcode, &body.encode()).expect("decode subscription event"),
+            body
+        );
+        assert_eq!(
+            serde_json::to_value(state).expect("serialize completed state")["extracted"]
+                ["statements"],
+            3
         );
     }
 

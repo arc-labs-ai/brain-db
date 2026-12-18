@@ -282,6 +282,7 @@ pub enum ProgressChange {
     Complete {
         obligation: Obligation,
         count: u64,
+        extracted: Option<ExtractionYield>,
         successors: Vec<Obligation>,
     },
     Skip(Obligation),
@@ -340,6 +341,47 @@ impl From<WriteProgressRow> for WriteProgress {
     }
 }
 
+/// What one extraction verdict derived from its memory, journalled on the
+/// extraction obligation's completion.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub struct ExtractionYield {
+    pub entities: u32,
+    pub statements: u32,
+    pub relations: u32,
+    /// Extracted statements and relations the space's schema or merges left out.
+    pub dropped: u32,
+    /// Model tokens the verdict's compose attempt spent; `None` when no model
+    /// call was made or the provider reported no usage.
+    pub usage: Option<DerivationUsage>,
+}
+
+/// Model tokens one derivation attempt spent, as its provider reported them.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Archive, Deserialize, Serialize)]
+pub struct DerivationUsage {
+    /// Every input token, cached ones included.
+    pub prompt_tokens: u64,
+    /// The input tokens served from the provider's prompt cache.
+    pub cached_tokens: u64,
+    pub completion_tokens: u64,
+    pub reasoning_tokens: u64,
+}
+
+impl DerivationUsage {
+    /// The usage a provider reported as `[input, cached, output, reasoning]`
+    /// tokens; `None` when it reported none.
+    #[must_use]
+    pub fn reported(
+        [prompt_tokens, cached_tokens, completion_tokens, reasoning_tokens]: [u64; 4],
+    ) -> Option<Self> {
+        (prompt_tokens != 0 || completion_tokens != 0 || reasoning_tokens != 0).then_some(Self {
+            prompt_tokens,
+            cached_tokens,
+            completion_tokens,
+            reasoning_tokens,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub enum WriteEvent {
     Accepted,
@@ -350,6 +392,7 @@ pub enum WriteEvent {
     Completed {
         obligation: Obligation,
         count: u64,
+        extracted: Option<ExtractionYield>,
     },
     Skipped(Obligation),
     Replaced {
@@ -1260,7 +1303,10 @@ impl Effects {
                 self.change_state(obligation, key, current, WorkState::Queued, summary)?;
             }
             ProgressChange::Complete {
-                count, successors, ..
+                count,
+                extracted,
+                successors,
+                ..
             } => {
                 if current != WorkState::Running {
                     return Err(SettlementError::Invalid(
@@ -1268,8 +1314,11 @@ impl Effects {
                     ));
                 }
                 self.release(key, obligation.stage, current, summary)?;
-                self.events
-                    .push(WriteEvent::Completed { obligation, count });
+                self.events.push(WriteEvent::Completed {
+                    obligation,
+                    count,
+                    extracted,
+                });
                 self.enqueue(root, summary, table, successors)?;
             }
             ProgressChange::Skip(_) | ProgressChange::SkipExtractionOnAdmission(_) => {
@@ -2105,6 +2154,7 @@ mod tests {
                 ProgressChange::Complete {
                     obligation: vectors,
                     count: 0,
+                    extracted: None,
                     successors: vec![],
                 },
             ),
@@ -2126,6 +2176,7 @@ mod tests {
                 WriteEvent::Completed {
                     obligation: vectors,
                     count: 0,
+                    extracted: None,
                 },
                 WriteEvent::Settled,
             ]
@@ -2492,6 +2543,7 @@ mod tests {
                 ProgressChange::Complete {
                     obligation: extraction,
                     count: 0,
+                    extracted: None,
                     successors: vec![],
                 },
             ),
@@ -2641,6 +2693,7 @@ mod tests {
                 ProgressChange::Complete {
                     obligation: vectors,
                     count: 0,
+                    extracted: None,
                     successors: vec![],
                 },
             );
@@ -2687,6 +2740,7 @@ mod tests {
                 ProgressChange::Complete {
                     obligation: replacement,
                     count: 0,
+                    extracted: None,
                     successors: vec![],
                 },
             );

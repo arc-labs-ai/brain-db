@@ -202,6 +202,10 @@ pub enum LifecycleState {
     Completed {
         obligation: LifecycleObligation,
         count: u64,
+        /// What an extraction verdict derived. Present only on an extraction
+        /// completion; `count` stays the obligation's own count.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        extracted: Option<ExtractionYield>,
     },
     Skipped {
         obligation: LifecycleObligation,
@@ -219,6 +223,31 @@ pub enum LifecycleState {
     HistoryChanged {
         ordinal: u16,
     },
+}
+
+/// What one extraction verdict derived from its memory.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ExtractionYield {
+    pub entities: u32,
+    pub statements: u32,
+    pub relations: u32,
+    /// Extracted statements and relations the space's schema or merges left out.
+    pub dropped: u32,
+    /// Model tokens the verdict's compose attempt spent. Absent when no model
+    /// call was made or the provider reported no usage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<DerivationUsage>,
+}
+
+/// Model tokens one derivation attempt spent, as its provider reported them.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DerivationUsage {
+    /// Every input token, cached ones included.
+    pub prompt_tokens: u64,
+    /// The input tokens served from the provider's prompt cache.
+    pub cached_tokens: u64,
+    pub completion_tokens: u64,
+    pub reasoning_tokens: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]

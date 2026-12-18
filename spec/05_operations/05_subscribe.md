@@ -92,12 +92,22 @@ a map with `stage` (uint8), `item` (16-byte CBOR byte string), and
 | `queued` | `obligation` | Required work is pending |
 | `started` | `obligation` | Work was claimed |
 | `retrying` | `obligation` | Work returned to the queue |
-| `completed` | `obligation`, `count` (uint64) | Work reached its completion boundary |
+| `completed` | `obligation`, `count` (uint64), `extracted` (ExtractionYield, extraction only) | Work reached its completion boundary |
 | `skipped` | `obligation` | Work reached a terminal state without running. The frame has no count field |
 | `replaced` | `obligation`, `replacement` | Pending work transferred to a successor obligation |
 | `failed` | `stage`, `cause` (both uint8) | The attempt ended with an unrepaired failure |
 | `settled` | — | The attempt ended with all required work complete |
 | `history_changed` | `ordinal` | The durable memory history changed |
+
+An extraction completion carries `extracted`, a map of what the verdict
+derived: `entities`, `statements`, `relations` and `dropped` (uint32 each),
+and `usage` when the attempt's compose call reported model tokens:
+`prompt_tokens` (cached tokens included), `cached_tokens`,
+`completion_tokens` and `reasoning_tokens` (uint64 each). `usage` is absent
+when no model call was made, when the provider reported none, and when the
+derivation was applied from the WAL rather than by the attempt that ran it.
+Every other completion omits `extracted`; its `count` is the obligation's
+own result count.
 
 Stage codes are 0 extraction, 1 entity resolution, 2 statement indexing,
 3 lexical publication, 4 statement vectors, 5 auto edges and 6 temporal

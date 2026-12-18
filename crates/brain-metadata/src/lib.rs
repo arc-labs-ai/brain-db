@@ -372,10 +372,10 @@ pub use space_session_index::{select_session_forget, session_memories_first_n};
 pub use space_settlement::observations as settlement_observations;
 pub use space_settlement::{
     apply_transition, initialize_settlement, read_events, read_pipeline, read_status,
-    read_write_settlement, EventPage, Failure, FailureCause, JournalItem, MemoryPipeline,
-    MissedEvents, Obligation, PipelineStage, PipelineStageState, PipelineSummary, ProgressChange,
-    ReportedStage, SettlementError, SpaceSettlement, Stage, StageCounts, StatusFailure, Transition,
-    WriteEvent, WriteKey, WriteSettlement,
+    read_write_settlement, DerivationUsage, EventPage, ExtractionYield, Failure, FailureCause,
+    JournalItem, MemoryPipeline, MissedEvents, Obligation, PipelineStage, PipelineStageState,
+    PipelineSummary, ProgressChange, ReportedStage, SettlementError, SpaceSettlement, Stage,
+    StageCounts, StatusFailure, Transition, WriteEvent, WriteKey, WriteSettlement,
 };
 pub use space_statement_vectors::{
     materialize_space_statement_vector_tables, statement_embed_queue, statement_embed_queue_len,

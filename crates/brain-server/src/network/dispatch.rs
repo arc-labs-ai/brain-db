@@ -1529,6 +1529,36 @@ pub fn receipt_outcome(result: &Result<brain_ops::DispatchOutcome, OpError>) -> 
     }
 }
 
+/// Puts the embedding usage a request recorded on its receipt: one entry per
+/// model, the round trips as `provider_calls`, and the input tokens as
+/// `embed_tokens` when every model reported them. A request that made no
+/// round trip, such as one answered from the cue cache, reports none of these.
+pub fn record_embed_usage(receipt: &mut Receipt, usage: &[brain_embed::usage::EmbedUsage]) {
+    use brain_protocol::receipt::{ModelName, ProviderUsage};
+    if usage.is_empty() {
+        return;
+    }
+    let mut calls = 0_u64;
+    let mut tokens = Some(0_u64);
+    for model in usage {
+        calls = calls.saturating_add(model.calls);
+        tokens = tokens
+            .zip(model.prompt_tokens)
+            .map(|(held, added)| held.saturating_add(added));
+        let entry = ProviderUsage {
+            model: ModelName::new(Arc::clone(&model.model)),
+            calls: model.calls,
+            prompt_tokens: model.prompt_tokens,
+            completion_tokens: None,
+        };
+        if receipt.provider_usage.try_push(entry).is_err() {
+            break;
+        }
+    }
+    receipt.provider_calls = Some(calls);
+    receipt.embed_tokens = tokens;
+}
+
 fn outcome_for_code(code: ErrorCode) -> ReceiptOutcome {
     let wire = ErrorCodeWire::from(code) as u16;
     if code == ErrorCode::MalformedPayload

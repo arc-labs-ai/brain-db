@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use brain_ops::metrics::DEFAULT_CYCLE_BUCKETS_SECONDS;
 use brain_ops::{BackpressureCause, WorkerHistogram, WorkerHistogramSnapshot};
+use brain_planner::executor::VectorFootprint;
 
 use super::slot::SlotPhase;
 use super::write_lane::LaneLoad;
@@ -268,6 +269,7 @@ pub struct SlotCensus {
     max_service_ewma_us: u64,
     max_append_ewma_us: u64,
     reserved_bytes: u64,
+    footprint: SpaceFootprint,
 }
 
 impl SlotCensus {
@@ -299,6 +301,11 @@ impl SlotCensus {
         self.reserved_bytes = self.reserved_bytes.saturating_add(bytes);
     }
 
+    /// Add what one resident space's published structures hold.
+    pub fn resident(&mut self, footprint: SpaceFootprint) {
+        self.footprint.add(footprint);
+    }
+
     /// Slots that refuse every operation until the shard restarts.
     pub fn faulted(&self) -> u64 {
         self.faulted + self.repair_faulted
@@ -315,6 +322,77 @@ impl SlotCensus {
             ("closing", self.closing),
             ("retiring", self.retiring),
         ]
+    }
+}
+
+/// What the published structures of resident spaces hold in memory: one
+/// space's, or the sum over a shard's resident spaces. Read from each
+/// structure's length and reserved capacity, never by visiting rows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SpaceFootprint {
+    memories: u64,
+    unmeasured_spaces: u64,
+    /// By [`SpaceFootprint::STRUCTURES`].
+    bytes: [u64; 4],
+}
+
+impl SpaceFootprint {
+    /// Each measured structure's `structure` label: the warm memory, entity,
+    /// statement and answered-question vector sets.
+    const STRUCTURES: [&'static str; 4] = [
+        "memory_vectors",
+        "entity_vectors",
+        "statement_vectors",
+        "hype_vectors",
+    ];
+
+    /// One space's footprint from its warm vector sets. A space whose memory
+    /// index holds no exact count adds no memories and counts as unmeasured.
+    pub fn of(vectors: VectorFootprint) -> Self {
+        let wide = |value: usize| u64::try_from(value).unwrap_or(u64::MAX);
+        Self {
+            memories: vectors.memories().map_or(0, wide),
+            unmeasured_spaces: u64::from(vectors.memories().is_none()),
+            bytes: [
+                wide(vectors.memory_bytes()),
+                wide(vectors.entity_bytes()),
+                wide(vectors.statement_bytes()),
+                wide(vectors.hype_bytes()),
+            ],
+        }
+    }
+
+    fn add(&mut self, other: Self) {
+        self.memories = self.memories.saturating_add(other.memories);
+        self.unmeasured_spaces = self
+            .unmeasured_spaces
+            .saturating_add(other.unmeasured_spaces);
+        for (sum, bytes) in self.bytes.iter_mut().zip(other.bytes) {
+            *sum = sum.saturating_add(bytes);
+        }
+    }
+
+    /// Active memories held by warm memory indexes.
+    pub fn memories(&self) -> u64 {
+        self.memories
+    }
+
+    /// Resident spaces whose memory index is cold, warming or over capacity,
+    /// so that their memories are not in [`Self::memories`].
+    pub fn unmeasured_spaces(&self) -> u64 {
+        self.unmeasured_spaces
+    }
+
+    /// Heap bytes by structure, each with its `structure` label.
+    pub fn bytes(&self) -> [(&'static str, u64); 4] {
+        [0, 1, 2, 3].map(|index| (Self::STRUCTURES[index], self.bytes[index]))
+    }
+
+    /// Heap bytes of every structure.
+    pub fn total_bytes(&self) -> u64 {
+        self.bytes
+            .iter()
+            .fold(0, |sum, bytes| sum.saturating_add(*bytes))
     }
 }
 
@@ -344,6 +422,11 @@ impl RegistrySample {
     /// Bytes the residency ledger holds for resident and draining slots.
     pub fn reserved_bytes(&self) -> u64 {
         self.report.census.reserved_bytes
+    }
+
+    /// What the shard's resident spaces hold in memory.
+    pub fn footprint(&self) -> SpaceFootprint {
+        self.report.census.footprint
     }
 
     /// The deepest write lane's admitted, unanswered jobs.
@@ -452,6 +535,8 @@ macro_rules! registry_event {
             closing = census.closing,
             retiring = census.retiring,
             reserved_bytes = census.reserved_bytes,
+            resident_memories = census.footprint.memories,
+            footprint_bytes = census.footprint.total_bytes(),
             max_lane_depth = census.max_lane_depth,
             service_ewma_us = census.max_service_ewma_us,
             append_ewma_us = census.max_append_ewma_us,

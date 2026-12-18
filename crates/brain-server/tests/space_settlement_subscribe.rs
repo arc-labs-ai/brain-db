@@ -782,6 +782,7 @@ async fn subscribe_settled_matches_space_status() {
             ProgressChange::Complete {
                 obligation,
                 count: 3,
+                extracted: None,
                 successors,
             },
         );
@@ -991,7 +992,8 @@ async fn read_attempt(
             next().await.state,
             LifecycleState::Completed {
                 obligation,
-                count: 3
+                count: 3,
+                extracted: None,
             }
         );
     }

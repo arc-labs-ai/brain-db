@@ -589,6 +589,7 @@ mod settlement {
                 ProgressChange::Complete {
                     obligation: predecessor,
                     count: 1,
+                    extracted: None,
                     successors: successor.into_iter().collect(),
                 },
             );
@@ -682,6 +683,7 @@ mod settlement {
                     ProgressChange::Complete {
                         obligation,
                         count: 1,
+                        extracted: None,
                         successors: Vec::new(),
                     },
                 );

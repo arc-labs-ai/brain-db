@@ -7762,7 +7762,8 @@ async fn shard_main_loop(
                         let mut flight = None;
                         let mut original = None;
                         let mut admin_replay = None;
-                        let result = async {
+                        let embed_usage = brain_embed::usage::EmbedUsageMeter::new();
+                        let result = brain_embed::usage::UsageScope::new(Arc::clone(&embed_usage), async {
                         let route = NativeRoute::for_caller(req, &caller);
                         clock.mark(Stage::Route);
                         let route = route?;
@@ -8121,7 +8122,7 @@ async fn shard_main_loop(
                                     )),
                             },
                         }
-                        }.await;
+                        }).await;
                         if result.is_ok() && !matches!(opcode, brain_protocol::Opcode::EncodeReq | brain_protocol::Opcode::RecallReq) {
                             clock.mark(Stage::Execute);
                         }
@@ -8134,6 +8135,7 @@ async fn shard_main_loop(
                         }
                         receipt.namespace = receipt_scope.map(|scope| scope.namespace);
                         receipt.memories_written = memories_written;
+                        crate::network::record_embed_usage(&mut receipt, &embed_usage.snapshot());
                         if let Ok(brain_ops::DispatchOutcome::Single(body)) = &result {
                             use brain_protocol::envelope::response::ResponseBody;
                             let version = match body {

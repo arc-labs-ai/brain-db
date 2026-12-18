@@ -82,7 +82,7 @@ offset  size  field
 
 The header is read and validated at startup.
 
-- **`slot_count_in_use`** is set to 0 at create and never updated. It is advisory in the strongest sense — it is always 0. The occupancy figure an operator sees (`brain_arena_slots_used`) is the metadata store's memory-row count, not this field and not the allocator's.
+- **`slot_count_in_use`** is set to 0 at create and never updated. It is advisory in the strongest sense — it is always 0.
 - **`embedding_model_fp_active`** is zeroed at create and bound at the first startup that loads an embedding model: `ArenaFile::bind_embedding_model` writes the fingerprint, refreshes the header CRC and `msync`s the header page. A populated arena keeps the model it already holds, and that value is what the write and query paths refuse a different model against — see [`07.05 Model Fingerprinting`](../07_embedding/05_fingerprinting.md).
 
 The arena header is a multiple of the system page size (4096) so that the slot array starts page-aligned.
@@ -407,7 +407,7 @@ procedure.
 
 There is **no pre-allocation knob**. `[shard.<shard_uuid>]` is not a config section and `initial_arena_slots` is not a key; writing either is a boot failure, because the config is `deny_unknown_fields`.
 
-`[shard] arena_capacity_bytes` is a real key and does **not** size the arena. It is parsed, validated, reported as a `brain_build_info` label and exposed as the `brain_arena_capacity_bytes` gauge's sibling — and never reaches `ArenaFile::open`. Every shard opens at `DEFAULT_INITIAL_CAPACITY_SLOTS = 1024` and grows during replay.
+`[shard] arena_capacity_bytes` is a real key and does **not** size the arena. It is parsed, validated and reported as a `brain_build_info` label — and never reaches `ArenaFile::open`. Every shard opens at `DEFAULT_INITIAL_CAPACITY_SLOTS = 1024` and grows during replay.
 
 That costs nothing worth a knob: growth happens only during replay, where the doubling sequence reaches any size in `O(log n)` `mremap` calls, and no client write ever waits on one.
 

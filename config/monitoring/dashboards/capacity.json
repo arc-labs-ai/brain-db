@@ -10,13 +10,13 @@
   "panels": [
     {
       "id": 1,
-      "title": "HNSW Nodes — 24h Projection",
+      "title": "Resident Space Footprint — 24h Projection",
       "type": "timeseries",
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
-        { "expr": "sum(brain_hnsw_node_count)", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"} },
-        { "expr": "predict_linear(sum(brain_hnsw_node_count)[6h:], 86400)", "refId": "B", "datasource": {"type": "prometheus", "uid": "prometheus"} }
+        { "expr": "sum(brain_space_footprint_bytes)", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"} },
+        { "expr": "predict_linear(sum(brain_space_footprint_bytes)[6h:], 86400)", "refId": "B", "datasource": {"type": "prometheus", "uid": "prometheus"} }
       ]
     },
     {
