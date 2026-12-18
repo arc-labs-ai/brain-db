@@ -1300,7 +1300,7 @@ async fn verify_relations(
             _ => None,
         })
         .collect();
-    let memory = view.memory_id.to_be_bytes();
+    let memory = view.memory_id;
     // A declared relation the script names keeps its type and pair; every
     // other entity link of a fact's entity subject (an entity filler of a
     // participant slot, a labelled qualifier naming a role or the location,
@@ -1846,7 +1846,7 @@ async fn user_schema_preserves_declared_clinical_assertions() {
             .iter()
             .map(|source| source.memory_id)
             .collect::<Vec<_>>(),
-        vec![before.memory_id.to_be_bytes()]
+        vec![before.memory_id]
     );
     assert_eq!(edge.identity.relation_type, key);
     assert_eq!(

@@ -55,11 +55,10 @@ use brain_index::{
 use brain_metadata::recovery::memory::seal_encode_source_context;
 use brain_metadata::schema::predicate::{predicate_intern, ObjectConstraint};
 use brain_metadata::statement::{resolve::currency_byte, statement_retract, StatementEligibility};
-use brain_metadata::tables::entity_mention::FIXTURE_SUBJECT;
 use brain_metadata::{
     entity_mention_record, entity_put,
     tables::memory::{flags, MemoryMetadata, MemorySubject, MEMORIES_TABLE},
-    DeclScope, InMemoryEntityKeys, MentionWrite, RowScope, SpacePlacements,
+    DeclScope, MentionWrite, RowScope, SpacePlacements,
     StatementWriteTransaction,
 };
 use brain_ops::handlers::limits::RECALL_CUE_MAX_BYTES;
@@ -1296,12 +1295,6 @@ fn reverse_witness(frame: &RecallResponseFrame, source: MemoryId, fact: Statemen
                 && decision.source_memory_id == Some(source.raw())
                 && decision.evidence == Some(TraceEvidenceId::Fact(fact.to_bytes()))
         })
-}
-
-fn keys() -> InMemoryEntityKeys {
-    let mut keys = InMemoryEntityKeys::new([8; 32]);
-    keys.admit_subject(FIXTURE_SUBJECT, [4; 32]);
-    keys
 }
 
 struct StatementCandidates {

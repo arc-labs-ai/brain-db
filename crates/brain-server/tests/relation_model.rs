@@ -395,7 +395,7 @@ fn sources(edge: &RelationView) -> Vec<(u128, Option<u128>)> {
         .iter()
         .map(|source| {
             (
-                u128::from_be_bytes(source.memory_id),
+                source.memory_id,
                 source
                     .assertion_id
                     .map(|assertion| assertion.key().memory_id().raw()),

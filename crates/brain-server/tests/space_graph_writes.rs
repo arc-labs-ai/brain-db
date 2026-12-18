@@ -768,7 +768,7 @@ fn evidence_ids(relation: &RelationView) -> Vec<u128> {
         .evidence
         .sources
         .iter()
-        .map(|source| u128::from_be_bytes(source.memory_id))
+        .map(|source| source.memory_id)
         .collect();
     ids.sort_unstable();
     ids.dedup();
