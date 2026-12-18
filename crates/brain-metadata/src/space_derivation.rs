@@ -2278,9 +2278,6 @@ fn record_published_assertions(
     Ok(())
 }
 
-/// Records a relation `predecessor` superseded by a new one: each memory that
-/// evidenced it logs the supersession and leaves the relation's related group,
-/// and `newer`, the memory whose relation superseded it, supersedes it.
 /// The statement objects a claim stored as `stored` committed, by how its
 /// cell ended: a claim folded into one on record committed none.
 fn statement_objects(
@@ -2372,6 +2369,9 @@ impl RelationRequest {
     }
 }
 
+/// Records a relation `predecessor` superseded by a new one: each memory that
+/// evidenced it logs the supersession and leaves the relation's related group,
+/// and `newer`, the memory whose relation superseded it, supersedes it.
 fn record_relation_supersession(
     txn: &WriteTransaction,
     scope: RowScope,
