@@ -1235,6 +1235,7 @@ fn settle_edge_obligations(
                 ProgressChange::Complete {
                     obligation,
                     count: u64::from(count),
+                    extracted: None,
                     successors: Vec::new(),
                 },
             )

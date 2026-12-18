@@ -1018,6 +1018,7 @@ impl DerivationBatch {
                 answers.push(MemberAnswer::Stale);
                 continue;
             }
+            let usage = member.and_then(|member| member.usage());
             let (subject, session, settlement) = match (active, member) {
                 (Some(row), Some(member)) => {
                     let attempt = member.attempt();
@@ -1097,6 +1098,7 @@ impl DerivationBatch {
             let derivation = SpaceDerivation::new(
                 identity, namespace, origin, subject, session, derived_at, settlement,
             )
+            .map(|derivation| derivation.with_usage(usage))
             .and_then(|derivation| {
                 if answers_questions {
                     derivation.with_questions(member_questions)

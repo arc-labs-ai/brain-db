@@ -374,6 +374,7 @@ dependencies = [
  "futures-lite",
  "lru",
  "parking_lot",
+ "pin-project-lite",
  "thiserror 1.0.69",
  "tracing",
  "zeroize",

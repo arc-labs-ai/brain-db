@@ -373,6 +373,7 @@ pub fn finish_obligation(
                     ProgressChange::Complete {
                         obligation: entry,
                         count,
+                        extracted: None,
                         successors: Vec::new(),
                     },
                     at,

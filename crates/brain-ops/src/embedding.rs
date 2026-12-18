@@ -36,6 +36,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use brain_embed::usage::{EmbedUsage, EmbedUsageMeter, UsageScope};
 use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
 use futures_lite::future::block_on;
 use tokio::sync::oneshot;
@@ -257,11 +258,14 @@ impl Hash for DispatcherIdentity {
     }
 }
 
+/// One requester's row of a batch and its share of the batch's usage.
+type SharedRow = ([f32; VECTOR_DIM], Option<EmbedUsage>);
+
 /// A request waiting on its vector.
 struct PendingEmbed {
     text: String,
     /// The task that queued this text, parked until its own row comes back.
-    respond: oneshot::Sender<Result<[f32; VECTOR_DIM], EmbedError>>,
+    respond: oneshot::Sender<Result<SharedRow, EmbedError>>,
     /// Only a collector holding this resolved dispatcher may send this text.
     dispatcher: DispatcherIdentity,
 }
@@ -395,11 +399,34 @@ pub async fn embed_batched_reactor_safe(
     if let Some(_slot) = CollectorSlot::acquire(&dispatcher, bound) {
         run_batches(&dispatcher).await;
     }
-    answer.await.unwrap_or_else(|_| {
+    let (vector, share) = answer.await.unwrap_or_else(|_| {
         Err(EmbedError::BatchFailed(
             "the batch collector went away before answering this request".to_owned(),
         ))
-    })
+    })?;
+    if let Some(share) = share {
+        brain_embed::usage::record_in_scope(&share);
+    }
+    Ok(vector)
+}
+
+/// Each requester's share of one batch's usage, in requester order.
+fn share_usage(batch: Option<EmbedUsage>, weights: &[u64]) -> Vec<Option<EmbedUsage>> {
+    let Some(batch) = batch else {
+        return vec![None; weights.len()];
+    };
+    let tokens = batch
+        .prompt_tokens
+        .map(|total| brain_embed::usage::apportion(total, weights));
+    (0..weights.len())
+        .map(|index| {
+            Some(EmbedUsage {
+                model: Arc::clone(&batch.model),
+                calls: batch.calls,
+                prompt_tokens: tokens.as_ref().map(|shares| shares[index]),
+            })
+        })
+        .collect()
 }
 
 /// Run batches until this dispatcher has nothing waiting on this shard.
@@ -438,17 +465,30 @@ async fn run_batches(dispatcher: &DispatcherIdentity) {
         });
         let mut texts = Vec::with_capacity(batch.len());
         let mut responders = Vec::with_capacity(batch.len());
+        let mut weights = Vec::with_capacity(batch.len());
         for pending in batch {
+            weights.push(pending.text.len() as u64);
             texts.push(pending.text);
             responders.push(pending.respond);
         }
-        match embed_batch_reactor_safe(&dispatcher.0, texts).await {
+        // The batch's usage is metered apart from the collecting request's
+        // own, then shared out: each requester is charged the round trips its
+        // text rode in and the batch's input tokens in proportion to its
+        // text's length.
+        let meter = EmbedUsageMeter::new();
+        let embedded = UsageScope::new(
+            Arc::clone(&meter),
+            embed_batch_reactor_safe(&dispatcher.0, texts),
+        )
+        .await;
+        match embedded {
             Ok(vectors) if vectors.len() == responders.len() => {
-                for (respond, vector) in responders.into_iter().zip(vectors) {
+                let shares = share_usage(meter.snapshot().into_iter().next(), &weights);
+                for ((respond, vector), share) in responders.into_iter().zip(vectors).zip(shares) {
                     // A requester that has gone away has nothing left to
                     // receive its row, which costs the rest of the batch
                     // nothing.
-                    let _ = respond.send(Ok(vector));
+                    let _ = respond.send(Ok((vector, share)));
                 }
             }
             Ok(vectors) => {
@@ -683,6 +723,88 @@ mod tests {
         }
         fn fingerprint(&self) -> [u8; 16] {
             [0; 16]
+        }
+    }
+
+    /// A provider that reports one input token per byte of every text in a
+    /// round trip, for one model.
+    #[derive(Default)]
+    struct TokenReporter {
+        widest: AtomicUsize,
+    }
+
+    impl Dispatcher for TokenReporter {
+        fn embed<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
+            Box::pin(async move {
+                let mut rows = self.embed_batch(&[text]).await?;
+                Ok(rows.remove(0))
+            })
+        }
+
+        fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+            Box::pin(async move {
+                // Inside the provider long enough for the other requests to
+                // queue behind this pass and share the next one.
+                self.widest.fetch_max(texts.len(), Ordering::SeqCst);
+                futures_lite::future::yield_now().await;
+                let tokens = texts.iter().map(|text| text.len() as u64).sum();
+                brain_embed::usage::record_round_trip(&Arc::from("reporter-1"), Some(tokens));
+                Ok(vec![[0.0_f32; VECTOR_DIM]; texts.len()])
+            })
+        }
+
+        fn query_prefix(&self) -> &str {
+            ""
+        }
+        fn max_concurrent_passes(&self) -> usize {
+            1
+        }
+        /// A hosted provider: its round trip is awaited on the reactor.
+        fn occupies_calling_thread(&self) -> bool {
+            false
+        }
+        fn fingerprint(&self) -> [u8; 16] {
+            [0; 16]
+        }
+    }
+
+    /// Requests that share one provider round trip are each charged their
+    /// own text's share of it, never the collecting request the whole batch.
+    #[test]
+    fn a_shared_batch_charges_each_request_its_own_share_of_the_usage() {
+        let reporter = Arc::new(TokenReporter::default());
+        let embedder: Arc<dyn Dispatcher> = Arc::clone(&reporter) as Arc<dyn Dispatcher>;
+        let texts = ["a", "bb", "cccc", "dddddddd", "eeeeeeeeeeeeeeee"];
+        let charged = glommio::LocalExecutor::default().run(async move {
+            let mut tasks = Vec::with_capacity(texts.len());
+            for text in texts {
+                let embedder = Arc::clone(&embedder);
+                tasks.push(glommio::spawn_local(async move {
+                    let meter = EmbedUsageMeter::new();
+                    UsageScope::new(
+                        Arc::clone(&meter),
+                        embed_batched_reactor_safe(&embedder, text),
+                    )
+                    .await
+                    .expect("batched embed");
+                    (text.len() as u64, meter.snapshot())
+                }));
+            }
+            let mut charged = Vec::with_capacity(tasks.len());
+            for task in tasks {
+                charged.push(task.await);
+            }
+            charged
+        });
+        assert!(
+            reporter.widest.load(Ordering::SeqCst) > 1,
+            "the requests shared a round trip"
+        );
+        for (own_tokens, usage) in charged {
+            assert_eq!(usage.len(), 1, "one model was used: {usage:?}");
+            assert_eq!(&*usage[0].model, "reporter-1");
+            assert_eq!(usage[0].calls, 1);
+            assert_eq!(usage[0].prompt_tokens, Some(own_tokens));
         }
     }
 

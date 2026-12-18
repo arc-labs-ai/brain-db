@@ -16,7 +16,7 @@ use brain_core::{
     MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId, StatementId, SubjectId, VECTOR_DIM,
 };
 use brain_extractors::framework::assertion_stages::StageOutput;
-use brain_metadata::{DerivedCounts, SpaceStatementDocument};
+use brain_metadata::{DerivationUsage, DerivedCounts, SpaceStatementDocument};
 
 pub type PortFuture<'a, T> =
     Pin<Box<dyn Future<Output = Result<T, SpaceDerivationPortError>> + 'a>>;
@@ -279,6 +279,7 @@ pub struct SpaceDerivationMember {
     attempt: Arc<DerivationAttemptContext>,
     stages: SpaceDerivationStages,
     question_embeddings: Option<QuestionEmbeddings>,
+    usage: Option<DerivationUsage>,
 }
 
 impl SpaceDerivationMember {
@@ -304,6 +305,7 @@ impl SpaceDerivationMember {
                 composed: composed.into_value(),
             },
             question_embeddings: None,
+            usage: None,
         })
     }
 
@@ -319,6 +321,7 @@ impl SpaceDerivationMember {
             attempt: Arc::clone(&input.active().attempt),
             stages: SpaceDerivationStages::Completed { findings, composed },
             question_embeddings: None,
+            usage: None,
         })
     }
 
@@ -355,11 +358,25 @@ impl SpaceDerivationMember {
             attempt: Arc::clone(&input.active().attempt),
             stages: SpaceDerivationStages::Failed(receipt),
             question_embeddings: None,
+            usage: None,
         })
     }
 
     pub fn memory_id(&self) -> MemoryId {
         self.attempt.key().memory_id()
+    }
+
+    /// Records the model tokens this member's attempt spent.
+    #[must_use]
+    pub fn with_usage(mut self, usage: Option<DerivationUsage>) -> Self {
+        self.usage = usage;
+        self
+    }
+
+    /// Model tokens this member's attempt spent; `None` when no model call was
+    /// made, the provider reported none, or the member resumed earlier results.
+    pub fn usage(&self) -> Option<DerivationUsage> {
+        self.usage
     }
 
     pub fn attempt(&self) -> &DerivationAttemptContext {

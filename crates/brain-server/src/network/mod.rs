@@ -17,4 +17,4 @@ pub mod routing;
 pub mod subscribe;
 
 #[cfg(target_os = "linux")]
-pub use dispatch::receipt_outcome;
+pub use dispatch::{receipt_outcome, record_embed_usage};

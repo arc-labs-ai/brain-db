@@ -514,9 +514,9 @@ impl Subscription {
             loop {
                 let event = self.lifecycle().await;
                 match event.state {
-                    LifecycleState::Completed { obligation, count }
-                        if LINK_STAGES.contains(&obligation.stage) =>
-                    {
+                    LifecycleState::Completed {
+                        obligation, count, ..
+                    } if LINK_STAGES.contains(&obligation.stage) => {
                         let memory = u128::from_be_bytes(obligation.item);
                         let stage = obligation.stage;
                         assert!(
