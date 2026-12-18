@@ -809,6 +809,10 @@ impl From<&LlmRequest> for OpenAIRequestBody {
                     },
                 });
 
+        // The key names the prefix every compose call shares — system text and
+        // response schema — so calls for different memories route to the same
+        // provider cache. The memory and the task follow that prefix and are
+        // never part of the key.
         let prompt_cache_key = req.has_cached_user_context().then(|| {
             let mut hash = blake3::Hasher::new();
             let mut add = |bytes: &[u8]| {
@@ -820,11 +824,6 @@ impl From<&LlmRequest> for OpenAIRequestBody {
             }
             if let Some(schema) = &req.response_schema {
                 add(schema.to_string().as_bytes());
-            }
-            for message in &req.messages {
-                if message.role == LlmRole::CachedUserContext {
-                    add(message.content.as_bytes());
-                }
             }
             hash.finalize().to_hex().to_string()
         });

@@ -7,10 +7,15 @@
 //! is a bounded queue: a job waits for a free lane until its deadline, and is
 //! refused only when the deadline passes, when its bytes cannot fit, or while
 //! the offload drains.
+//!
+//! Grouped detections share lanes: each request queues and takes its own
+//! admission, and whichever admission wins a lane classifies every queued
+//! request that shares its model in one model call ([`GroupedQueue`]).
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -38,7 +43,160 @@ pub struct GlommioClassifierOffload {
     /// One token per free lane; a job holds one from admission to its answer.
     seats: flume::Receiver<()>,
     lanes: flume::Sender<LaneJob>,
-    lanes_count: usize,
+    grouped: Arc<GroupedQueue>,
+}
+
+type GroupedAnswer = Result<GroupedClassifyOutcome, ExtractorError>;
+
+/// Grouped detection requests waiting for a lane, in arrival order.
+///
+/// A lane that runs a batch takes the oldest waiting request and every later
+/// one that shares its model, up to the model's batch width and one classifier
+/// frame of request bytes, and classifies them in one model call. Each request
+/// is answered exactly once: by the batch that took it, by its own refused
+/// admission, or not at all once its caller has gone.
+#[derive(Default)]
+struct GroupedQueue {
+    jobs: Mutex<VecDeque<GroupedJob>>,
+    next_id: AtomicU64,
+}
+
+struct GroupedJob {
+    id: u64,
+    model: Arc<dyn ClassifierModel>,
+    request: GroupedClassifyRequest,
+    budget: ClassifyBudget,
+    reply: flume::Sender<GroupedAnswer>,
+}
+
+impl std::fmt::Debug for GroupedQueue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GroupedQueue")
+            .field("waiting", &self.jobs.lock().len())
+            .finish()
+    }
+}
+
+fn same_model(a: &Arc<dyn ClassifierModel>, b: &Arc<dyn ClassifierModel>) -> bool {
+    std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b))
+}
+
+impl GroupedQueue {
+    fn push(
+        &self,
+        model: Arc<dyn ClassifierModel>,
+        request: GroupedClassifyRequest,
+        budget: ClassifyBudget,
+        reply: flume::Sender<GroupedAnswer>,
+    ) -> u64 {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.jobs.lock().push_back(GroupedJob {
+            id,
+            model,
+            request,
+            budget,
+            reply,
+        });
+        id
+    }
+
+    fn take(&self, id: u64) -> Option<GroupedJob> {
+        let mut jobs = self.jobs.lock();
+        let index = jobs.iter().position(|job| job.id == id)?;
+        jobs.remove(index)
+    }
+
+    /// The oldest waiting request and the later ones that may share its call.
+    fn take_batch(&self) -> Vec<GroupedJob> {
+        let mut jobs = self.jobs.lock();
+        let Some(first) = jobs.pop_front() else {
+            return Vec::new();
+        };
+        let width = first
+            .model
+            .batch_width()
+            .map_or(1, std::num::NonZeroUsize::get);
+        let mut bytes = first.request.reservation_bytes();
+        let mut batch = vec![first];
+        let mut index = 0;
+        while index < jobs.len() && batch.len() < width {
+            let job = &jobs[index];
+            let fits =
+                bytes.saturating_add(job.request.reservation_bytes()) <= CLASSIFIER_FRAME_BYTES;
+            if same_model(&job.model, &batch[0].model) && fits {
+                bytes += job.request.reservation_bytes();
+                batch.extend(jobs.remove(index));
+            } else {
+                index += 1;
+            }
+        }
+        batch
+    }
+
+    /// Classify one batch on the calling lane and answer every request in it.
+    fn run_batch(&self) {
+        let mut live = Vec::new();
+        for mut job in self.take_batch() {
+            if job.budget.is_spent() {
+                let _ = job.reply.send(Ok(job.request.defer()));
+            } else {
+                live.push(job);
+            }
+        }
+        let Some(first) = live.first() else {
+            return;
+        };
+        let model = Arc::clone(&first.model);
+        let deadline = live
+            .iter()
+            .map(|job| job.request.deadline())
+            .max()
+            .unwrap_or_else(Instant::now);
+        let (mut requests, answers): (Vec<_>, Vec<_>) = live
+            .into_iter()
+            .map(|job| (job.request, (job.budget, job.reply)))
+            .unzip();
+        let budget = ClassifyBudget::new(deadline, Arc::new(AtomicBool::new(false)));
+        let outcomes = model.predict_grouped_many(&mut requests, &budget);
+        for ((mut request, (budget, reply)), outcome) in
+            requests.into_iter().zip(answers).zip(outcomes)
+        {
+            let answer = outcome.and_then(|outcome| {
+                if matches!(outcome, GroupedClassifyOutcome::Complete(_)) && budget.is_spent() {
+                    return Ok(request.defer());
+                }
+                request.validate_outcome(&outcome)?;
+                Ok(outcome)
+            });
+            let _ = reply.send(answer);
+        }
+    }
+}
+
+/// A queued request leaves the queue with its caller.
+struct Queued {
+    queue: Arc<GroupedQueue>,
+    id: u64,
+}
+
+impl Queued {
+    /// Answer a request whose own admission was refused, unless a batch
+    /// already took it.
+    fn refuse(&self, error: ExtractorError) {
+        if let Some(mut job) = self.queue.take(self.id) {
+            let answer = match error {
+                ExtractorError::ClassifierUnavailable { .. } => Ok(job.request.defer()),
+                error => Err(error),
+            };
+            let _ = job.reply.send(answer);
+        }
+    }
+}
+
+impl Drop for Queued {
+    fn drop(&mut self) {
+        drop(self.queue.take(self.id));
+    }
 }
 
 #[derive(Debug)]
@@ -102,12 +260,6 @@ impl GlommioClassifierOffload {
         )
     }
 
-    /// How many classifications may run at once.
-    #[must_use]
-    pub fn lanes(&self) -> usize {
-        self.lanes_count
-    }
-
     /// An offload with `lanes` classifier threads of its own and at most
     /// `max_bytes` of admitted input.
     #[must_use]
@@ -140,7 +292,7 @@ impl GlommioClassifierOffload {
             active,
             seats,
             lanes: jobs,
-            lanes_count: lanes,
+            grouped: Arc::default(),
         }
     }
 
@@ -318,6 +470,10 @@ fn unavailable(code: &'static str, reason: &str) -> ExtractorError {
 }
 
 impl ClassifierOffload for GlommioClassifierOffload {
+    /// The request queues, then waits for a lane until its deadline. The
+    /// admission that wins a lane runs one batch from the queue, which may or
+    /// may not include its own request; the caller's answer comes from
+    /// whichever batch took its request.
     fn predict_grouped(
         &self,
         model: Arc<dyn ClassifierModel>,
@@ -331,24 +487,37 @@ impl ClassifierOffload for GlommioClassifierOffload {
             return Box::pin(std::future::ready(Ok(request.defer())));
         }
         let bytes = request.reservation_bytes();
-        let result = self.offload(bytes, Some(request.deadline()), move |admit| match admit {
-            Admit::Refused(ExtractorError::ClassifierUnavailable { .. }) => Ok(request.defer()),
-            Admit::Refused(error) => Err(error),
-            Admit::Granted => {
-                if budget.is_spent() {
-                    return Ok(request.defer());
-                }
-                let outcome = model.predict_grouped(&mut request, &budget)?;
-                if matches!(outcome, GroupedClassifyOutcome::Complete(_)) && budget.is_spent() {
-                    return Ok(request.defer());
-                }
-                request.validate_outcome(&outcome)?;
-                Ok(outcome)
+        let deadline = request.deadline();
+        let (reply, answer) = flume::bounded(1);
+        let queued = Arc::new(Queued {
+            id: self.grouped.push(model, request, budget, reply),
+            queue: Arc::clone(&self.grouped),
+        });
+        let lane = Arc::clone(&queued);
+        let seat = self.offload(bytes, Some(deadline), move |admit| {
+            match admit {
+                Admit::Granted => lane.queue.run_batch(),
+                Admit::Refused(error) => lane.refuse(error),
             }
+            Ok(())
         });
         Box::pin(async move {
             let _abandonment = abandonment;
-            result.await
+            let ended = async {
+                if let Err(error) = seat.await {
+                    queued.refuse(error);
+                }
+                std::future::pending::<GroupedAnswer>().await
+            };
+            let answered = async {
+                answer.recv_async().await.unwrap_or_else(|_| {
+                    Err(unavailable(
+                        "offload_ended",
+                        "classifier offload ended before returning a result",
+                    ))
+                })
+            };
+            futures_lite::future::or(answered, ended).await
         })
     }
 
@@ -556,6 +725,212 @@ mod tests {
                 assert_eq!(returned.next_window(), 2);
                 assert_eq!(returned.spans(), &[span]);
                 assert!(returned.matches("Alice met Bob", &["Person"], "progress-echo"));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn person_schema() -> brain_core::nodes::assertion_derivation::AssertionSchema {
+        use brain_core::nodes::assertion_derivation::{
+            AssertionSchema, DetectionLabel, DetectionLabelGroup, DetectionLabelId, LabelGroupKind,
+            SchemaGenerationId, SchemaViewLimits,
+        };
+        AssertionSchema::new(
+            SchemaGenerationId::from_bytes([1; 32]),
+            vec![DetectionLabelGroup {
+                key: "referents".into(),
+                kind: LabelGroupKind::Entity,
+                labels: vec![DetectionLabel {
+                    id: DetectionLabelId(0),
+                    key: "person".into(),
+                    prompt: "Person".into(),
+                    entity_type: Some(brain_core::EntityTypeId::from(1)),
+                }]
+                .into(),
+            }]
+            .into(),
+            Box::new([]),
+            SchemaViewLimits {
+                max_entries: 128,
+                max_text_bytes: 8192,
+            },
+        )
+        .unwrap()
+    }
+
+    fn grouped_request(
+        schema: &brain_core::nodes::assertion_derivation::AssertionSchema,
+        id: u128,
+        text: &str,
+        within: Duration,
+    ) -> GroupedClassifyRequest {
+        GroupedClassifyRequest::new(
+            &brain_extractors::framework::assertion_stages::DetectInput {
+                memory_id: brain_core::MemoryId::from_raw(id),
+                text,
+                schema,
+                deadline: Instant::now() + within,
+                limits: brain_extractors::framework::assertion_stages::DetectLimits {
+                    max_group_windows: 8,
+                    max_findings: 16,
+                },
+            },
+            None,
+        )
+        .unwrap()
+    }
+
+    /// Answers each request with one finding spanning its whole text, records
+    /// the memories of every model call, and holds its first call until
+    /// released.
+    struct BatchRecorder {
+        calls: parking_lot::Mutex<Vec<Vec<u128>>>,
+        entered: flume::Sender<()>,
+        release: flume::Receiver<()>,
+    }
+
+    impl ClassifierModel for BatchRecorder {
+        fn predict(
+            &self,
+            _text: &str,
+            _labels: &[&str],
+        ) -> Result<Vec<ClassifiedSpan>, ExtractorError> {
+            unreachable!("grouped detection calls predict_grouped_many")
+        }
+
+        fn predict_grouped_many(
+            &self,
+            requests: &mut [GroupedClassifyRequest],
+            _budget: &ClassifyBudget,
+        ) -> Vec<Result<GroupedClassifyOutcome, ExtractorError>> {
+            let first = {
+                let mut calls = self.calls.lock();
+                calls.push(requests.iter().map(|r| r.memory_id().raw()).collect());
+                calls.len() == 1
+            };
+            if first {
+                let _ = self.entered.try_send(());
+                let _ = self.release.recv();
+            }
+            requests
+                .iter()
+                .map(|request| {
+                    let end = u32::try_from(request.text().len()).unwrap();
+                    Ok(GroupedClassifyOutcome::Complete(vec![vec![
+                        brain_core::nodes::assertion_derivation::DetectedMatch {
+                            label: request.groups()[0][0].id,
+                            span: brain_core::time::Span::new(0, end).unwrap(),
+                            score: 0.9,
+                        },
+                    ]]))
+                })
+                .collect()
+        }
+
+        fn batch_width(&self) -> Option<std::num::NonZeroUsize> {
+            std::num::NonZeroUsize::new(16)
+        }
+
+        fn version(&self) -> &str {
+            "batch-recorder"
+        }
+    }
+
+    fn recorder() -> (Arc<BatchRecorder>, flume::Receiver<()>, flume::Sender<()>) {
+        let (entered, running) = flume::bounded(1);
+        let (release, blocked) = flume::bounded(0);
+        let model = Arc::new(BatchRecorder {
+            calls: parking_lot::Mutex::new(Vec::new()),
+            entered,
+            release: blocked,
+        });
+        (model, running, release)
+    }
+
+    fn whole_text_end(outcome: GroupedAnswer) -> u32 {
+        match outcome {
+            Ok(GroupedClassifyOutcome::Complete(groups)) => groups[0][0].span.end(),
+            other => panic!("expected findings, got {other:?}"),
+        }
+    }
+
+    /// Detections that queue while the lane is busy are classified together
+    /// in the next model call, and each caller gets its own findings.
+    #[test]
+    fn detections_waiting_for_a_lane_share_one_model_call() {
+        glommio::LocalExecutorBuilder::default()
+            .spawn(|| async {
+                let offload = GlommioClassifierOffload::with_lanes(1, usize::MAX);
+                let (model, running, release) = recorder();
+                let shared: Arc<dyn ClassifierModel> = model.clone();
+                let schema = person_schema();
+                let detect = |id: u128, text: &str| {
+                    offload.predict_grouped(
+                        Arc::clone(&shared),
+                        grouped_request(&schema, id, text, Duration::from_secs(10)),
+                        Arc::new(AtomicBool::new(false)),
+                    )
+                };
+                let first = glommio::spawn_local(detect(1, "Ada")).detach();
+                running.recv_async().await.unwrap();
+                let waiting = [(2, "Grace"), (3, "Edsger"), (4, "Barbara")]
+                    .map(|(id, text)| glommio::spawn_local(detect(id, text)).detach());
+                glommio::timer::sleep(Duration::from_millis(50)).await;
+                drop(release);
+                assert_eq!(whole_text_end(first.await.unwrap()), 3);
+                for (task, text) in waiting.into_iter().zip(["Grace", "Edsger", "Barbara"]) {
+                    let end = whole_text_end(task.await.unwrap());
+                    assert_eq!(
+                        end as usize,
+                        text.len(),
+                        "{text} got another memory's findings"
+                    );
+                }
+                assert_eq!(*model.calls.lock(), vec![vec![1], vec![2, 3, 4]]);
+                assert_eq!(offload.grouped.jobs.lock().len(), 0);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// A caller that leaves takes its waiting request out of the queue, and a
+    /// request whose own admission is refused is answered by that refusal
+    /// without disturbing the others.
+    #[test]
+    fn a_departed_or_refused_detection_leaves_the_queue_and_the_rest_are_classified() {
+        glommio::LocalExecutorBuilder::default()
+            .spawn(|| async {
+                let offload = GlommioClassifierOffload::with_lanes(1, usize::MAX);
+                let (model, running, release) = recorder();
+                let shared: Arc<dyn ClassifierModel> = model.clone();
+                let schema = person_schema();
+                let detect = |id: u128, text: &str, within: Duration| {
+                    offload.predict_grouped(
+                        Arc::clone(&shared),
+                        grouped_request(&schema, id, text, within),
+                        Arc::new(AtomicBool::new(false)),
+                    )
+                };
+                let long = Duration::from_secs(10);
+                let first = glommio::spawn_local(detect(1, "Ada", long)).detach();
+                running.recv_async().await.unwrap();
+                let departed = detect(2, "Grace", long);
+                let refused =
+                    glommio::spawn_local(detect(3, "Edsger", Duration::from_millis(150))).detach();
+                let kept = glommio::spawn_local(detect(4, "Barbara", long)).detach();
+                glommio::timer::sleep(Duration::from_millis(20)).await;
+                drop(departed);
+                assert!(matches!(
+                    refused.await.unwrap(),
+                    Ok(GroupedClassifyOutcome::Deferred(_))
+                ));
+                drop(release);
+                assert_eq!(whole_text_end(first.await.unwrap()), 3);
+                assert_eq!(whole_text_end(kept.await.unwrap()), 7);
+                assert_eq!(*model.calls.lock(), vec![vec![1], vec![4]]);
+                assert_eq!(offload.grouped.jobs.lock().len(), 0);
             })
             .unwrap()
             .join()

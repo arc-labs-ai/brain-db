@@ -14,6 +14,10 @@ use crate::framework::assertion_stages::{DetectInput, DetectPort, StageFuture, S
 use crate::framework::extractor::ExtractorError;
 
 /// Detects cited spans using the schema pinned to the derivation attempt.
+///
+/// Every detection goes to the offload with one shared model handle bound to
+/// the configured threshold, so the offload can classify concurrent memories
+/// in one call.
 pub struct ClassifierExtractor {
     model: Arc<dyn ClassifierModel>,
     offload: Arc<dyn ClassifierOffload>,
@@ -26,6 +30,9 @@ impl ClassifierExtractor {
         offload: Arc<dyn ClassifierOffload>,
         config: ClassifierDetectionConfig,
     ) -> Self {
+        let model = model
+            .for_batch(Vec::new(), config.threshold())
+            .unwrap_or(model);
         Self {
             model,
             offload,
@@ -47,13 +54,13 @@ impl DetectPort for ClassifierExtractor {
                 return input.complete(Vec::new());
             }
 
-            let model = self
-                .model
-                .for_batch(vec![request.memory_id()], self.config.threshold())
-                .unwrap_or_else(|| Arc::clone(&self.model));
             let outcome = self
                 .offload
-                .predict_grouped(model, request, Arc::new(AtomicBool::new(false)))
+                .predict_grouped(
+                    Arc::clone(&self.model),
+                    request,
+                    Arc::new(AtomicBool::new(false)),
+                )
                 .await;
             check_deadline(deadline)?;
 

@@ -6094,7 +6094,6 @@ fn spawn_shard_with_bounds(
             } else {
                 GlommioClassifierOffload::with_lane_count(classifier_lanes)
             });
-            let detection_lanes = classifier_offload.lanes();
             let materialize_deps = brain_extractors::MaterializeDeps {
                 classifier_model,
                 classifier_offload: Some(classifier_offload.clone()),
@@ -6974,7 +6973,6 @@ fn spawn_shard_with_bounds(
                     batch_size: extractor_spawn_cfg.batch_size,
                 };
                 let mut extractor_worker = ExtractorWorker::new(rx)
-                    .with_space_detection_lanes(detection_lanes)
                     .with_config(worker_cfg)
                     .with_knobs(knobs)
                     .with_retry_policy(extractor_spawn_cfg.retry_policy)

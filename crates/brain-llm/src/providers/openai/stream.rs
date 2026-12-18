@@ -208,22 +208,68 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn cached_prefix_key_and_stream_settings_are_stable_across_compose_tasks() {
-        let mut request = LlmRequest::new("gpt-6-luna", "base task");
+    fn compose_request(system: &str, memory: &str, task: &str) -> LlmRequest {
+        let mut request = LlmRequest::new("gpt-6-luna", task);
+        request
+            .system_blocks
+            .push(crate::types::SystemBlock::cached(system));
+        request.response_schema = Some(serde_json::json!({"type": "object"}));
         request.messages.insert(
             0,
             LlmMessage {
                 role: LlmRole::CachedUserContext,
-                content: "memory".into(),
+                content: memory.into(),
             },
         );
-        let first = super::super::OpenAIRequestBody::from(&request);
-        request.messages[1].content = "follow-up task".into();
-        let second = super::super::OpenAIRequestBody::from(&request);
+        request
+    }
+
+    #[test]
+    fn compose_calls_for_different_memories_share_one_prompt_cache_key() {
+        let first = super::super::OpenAIRequestBody::from(&compose_request(
+            "instructions",
+            "first memory",
+            "extract",
+        ));
+        let second = super::super::OpenAIRequestBody::from(&compose_request(
+            "instructions",
+            "another memory",
+            "follow-up task",
+        ));
+        assert!(first.prompt_cache_key.is_some());
         assert_eq!(first.prompt_cache_key, second.prompt_cache_key);
         assert!(first.stream);
         assert!(first.stream_options.unwrap().include_usage);
         assert!(first.max_completion_tokens.is_none());
+    }
+
+    #[test]
+    fn a_changed_shared_prefix_changes_the_prompt_cache_key() {
+        let base = compose_request("instructions", "memory", "extract");
+        let mut schema = base.clone();
+        schema.response_schema = Some(serde_json::json!({"type": "array"}));
+        let keys = [
+            base,
+            compose_request("other instructions", "memory", "extract"),
+            schema,
+        ]
+        .map(|request| super::super::OpenAIRequestBody::from(&request).prompt_cache_key);
+        assert_ne!(keys[0], keys[1]);
+        assert_ne!(keys[0], keys[2]);
+    }
+
+    #[test]
+    fn the_shared_prefix_leads_the_compose_request_body() {
+        let body = serde_json::to_value(super::super::OpenAIRequestBody::from(&compose_request(
+            "instructions",
+            "memory",
+            "extract",
+        )))
+        .unwrap();
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages[0]["role"], "system");
+        assert_eq!(messages[0]["content"], "instructions");
+        assert_eq!(messages[1]["content"], "memory");
+        assert_eq!(messages[2]["content"], "extract");
     }
 }

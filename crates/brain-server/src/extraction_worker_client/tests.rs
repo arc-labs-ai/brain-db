@@ -395,6 +395,94 @@ fn batching_preserves_memory_ids_and_input_order() {
     });
 }
 
+fn person_schema() -> brain_core::nodes::assertion_derivation::AssertionSchema {
+    use brain_core::nodes::assertion_derivation::{
+        AssertionSchema, DetectionLabel, DetectionLabelGroup, LabelGroupKind, SchemaGenerationId,
+        SchemaViewLimits,
+    };
+    AssertionSchema::new(
+        SchemaGenerationId::from_bytes([1; 32]),
+        vec![DetectionLabelGroup {
+            key: "referents".into(),
+            kind: LabelGroupKind::Entity,
+            labels: vec![DetectionLabel {
+                id: DetectionLabelId(0),
+                key: "person".into(),
+                prompt: "Person".into(),
+                entity_type: Some(brain_core::EntityTypeId::from(1)),
+            }]
+            .into(),
+        }]
+        .into(),
+        Box::new([]),
+        SchemaViewLimits {
+            max_entries: 128,
+            max_text_bytes: 8192,
+        },
+    )
+    .unwrap()
+}
+
+fn grouped_request(
+    schema: &brain_core::nodes::assertion_derivation::AssertionSchema,
+    id: u128,
+    text: &str,
+) -> GroupedClassifyRequest {
+    GroupedClassifyRequest::new(
+        &DetectInput {
+            memory_id: MemoryId::from_raw(id),
+            text,
+            schema,
+            deadline: Instant::now() + Duration::from_secs(30),
+            limits: brain_extractors::framework::assertion_stages::DetectLimits {
+                max_group_windows: 8,
+                max_findings: 16,
+            },
+        },
+        None,
+    )
+    .unwrap()
+}
+
+/// Grouped detections of several memories share worker frames of up to
+/// `batch_max` memories, and each memory gets back its own findings.
+#[test]
+fn grouped_detections_of_several_memories_share_worker_frames() {
+    let (_dir, listener, client) = fixture(NonZeroUsize::new(2).unwrap());
+    let schema = person_schema();
+    let names = ["Ada", "Grace", "Edsger"];
+    let mut requests: Vec<_> = (1..)
+        .zip(names)
+        .map(|(id, name)| grouped_request(&schema, id, name))
+        .collect();
+    let budget = ClassifyBudget::new(
+        Instant::now() + Duration::from_secs(30),
+        Arc::new(AtomicBool::new(false)),
+    );
+    thread::scope(|scope| {
+        let result = scope.spawn(|| client.predict_grouped_many(&mut requests, &budget));
+        for expected in [&[1_u128, 2][..], &[3]] {
+            let (stream, bytes) = receive(&listener);
+            let request: Received = ciborium::from_reader(bytes.as_slice()).unwrap();
+            let ids: Vec<_> = request
+                .items
+                .iter()
+                .map(|item| u128::from_be_bytes(item.memory_id))
+                .collect();
+            assert_eq!(ids, expected, "one frame carries several memories");
+            reply(stream, request);
+        }
+        let outcomes = result.join().unwrap();
+        assert_eq!(outcomes.len(), names.len());
+        for (outcome, name) in outcomes.into_iter().zip(names) {
+            let Ok(GroupedClassifyOutcome::Complete(groups)) = outcome else {
+                panic!("{name} was not classified");
+            };
+            assert_eq!(groups[0][0].span.end() as usize, name.len(), "{name}");
+        }
+    });
+}
+
 const PROBE_LABELS: &[&str] = &["Person", "Organization", "Location", "Date"];
 const PROBE_CORPUS: &[&str] = &[
     "In April 2024, Maya Patel joined Northstar Labs in Toronto.",

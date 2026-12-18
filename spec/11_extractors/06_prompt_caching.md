@@ -55,15 +55,30 @@ the provider adapter asserts that bound. Brain's two blocks sit well under it,
 but an extractor surface that grew more cached blocks would hit a hard provider
 limit rather than degrading.
 
-**OpenAI ignores the flag.** The Chat Completions API has no per-block
-`cache_control` equivalent, so the adapter concatenates every system block —
-cached or not — into a single system message and the `cache` flag has no
-effect on the request. Prefix caching there is automatic and provider-decided;
-the adapter reads the result back out of
-`usage.prompt_tokens_details.cached_tokens` and subtracts it from
-`prompt_tokens`, so the live-input count and the cached count are billed at
-their own rates. The two providers are therefore uniform in what Brain *reads*,
-not in what Brain *asks for*.
+**OpenAI: the cached blocks lead, and the cache key names them.** The Chat
+Completions API has no per-block `cache_control`, so the adapter concatenates
+every system block into one system message. The request carries, in order: the
+response schema (`response_format`), the system message, the memory (the
+cached user context) and the task. Everything up to the end of the system
+message is byte-identical for every compose call of one extractor version, so
+the provider's automatic prefix cache serves it for every memory, not only for
+repeated calls on the same memory.
+
+A compose request also sets `prompt_cache_key` to a hash of the system blocks
+and the response schema — the shared prefix and nothing after it. The provider
+routes requests by this key together with the prefix hash; a key that changed
+per memory would spread compose calls over machines whose caches never saw the
+prefix. The memory and the task never enter the key.
+
+Provider rules this relies on
+(<https://developers.openai.com/api/docs/guides/prompt-caching>): a cache hit
+needs the whole rendered prefix to match; prompts under 1,024 tokens are not
+cached; the cache lives on individual machines and requests are routed by the
+initial prefix tokens and the `prompt_cache_key`; cached reads are reported as
+`usage.prompt_tokens_details.cached_tokens` and cache writes as
+`usage.prompt_tokens_details.cache_write_tokens`. The adapter subtracts both
+from `prompt_tokens`, so live input, cache writes and cache reads are each
+billed at their own rate.
 
 ## Cache TTL behavior
 
@@ -90,27 +105,21 @@ The 0.7 floor reflects that some calls always pay the cold-start tax — first c
 returns, on every `LlmResponse`:
 
 - `cache_creation_input_tokens` — tokens written to cache on this call, billed
-  at the cache-write rate. Anthropic reports it; OpenAI always reports zero,
-  because it does not bill writes separately.
+  at the cache-write rate. Anthropic reports it; OpenAI reports it as
+  `prompt_tokens_details.cache_write_tokens`.
 - `cache_read_input_tokens` — tokens read from cache on this call, billed at
   the cache-read rate.
 
-The LLM extractor consumes these responses inside `LlmExtractor::run`, but
-returns only extracted items and cost in `ExtractionResult`. The cache-token
-breakdown is not propagated to the worker or extraction audit. Billed errors
-likewise propagate cost without token usage.
+Each compose call's usage is added to its derivation attempt
+(`ProviderCallDiagnostics::add_usage`), and the attempt reports it as the
+verdict's `DerivationUsage` — `prompt_tokens` (cached included),
+`cached_tokens`, `completion_tokens`, `reasoning_tokens` — on the subscription
+stream ([05.05](../05_operations/05_subscribe.md)). That is where a cache-hit
+ratio is read: cached tokens over prompt tokens per derivation.
 
-**There are no per-shard cache-token metric series.** No
-`llm_cache_read_input_tokens_total`, no
-`llm_cache_creation_input_tokens_total`, no `llm_input_tokens_total` — none of
-those names exist, and the config structs' `deny_unknown_fields` discipline has
-no bearing here: a dashboard querying them would simply find nothing.
-
-What does exist as a metric is the tier's spend
-(`brain_extractor_llm_micro_usd_spent_total`) and its per-call input-token
-histogram. That histogram records approximate prompt size, not billed input.
-Cache-hit ratios require retaining provider token usage beyond the extractor's
-response handling.
+There are no per-shard cache-token metric series: no
+`llm_cache_read_input_tokens_total` and no `llm_input_tokens_total`. The
+tier's spend is `brain_extractor_llm_micro_usd_spent_total`.
 
 ## Invalidation triggers
 
