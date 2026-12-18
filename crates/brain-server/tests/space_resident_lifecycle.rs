@@ -2305,10 +2305,15 @@ fn assert_records_refusal(
 
 struct RecallObservationEmbedder;
 
+/// A cue whose embedding times out, so recall answers from the lexical lane
+/// alone. Its one word is held by every memory of the fixture, as is the plain
+/// "orchard" cue's: a word no memory holds would make it a cue nothing answers.
+const FALLBACK_CUE: &str = "Orchard";
+
 impl brain_embed::Dispatcher for RecallObservationEmbedder {
     fn embed<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
         Box::pin(async move {
-            if text == "orchard fallback" {
+            if text == FALLBACK_CUE {
                 return Err(brain_embed::EmbedError::ProviderTimeout {
                     provider: "fixture",
                 });
@@ -2695,7 +2700,10 @@ fn exact_recall_analysis_preserves_results() {
             .iter()
             .map(|word| {
                 rows.iter()
-                    .filter(|(_, text)| text.split_whitespace().any(|term| term == *word))
+                    .filter(|(_, text)| {
+                        text.split_whitespace()
+                            .any(|term| term.eq_ignore_ascii_case(word))
+                    })
                     .count()
             })
             .sum();
@@ -2727,7 +2735,7 @@ fn exact_recall_analysis_preserves_results() {
         ("orchard", 0.25, 0),
         ("orchard", 1.0, 0),
         ("!!!", decayed, 2),
-        ("orchard fallback", decayed, 2),
+        (FALLBACK_CUE, decayed, 2),
         ("", decayed, 0),
     ] {
         let execute = |trace| {
@@ -2776,7 +2784,7 @@ fn exact_recall_analysis_preserves_results() {
             decoded
         };
 
-        let single_lane = cue == "orchard fallback";
+        let single_lane = cue == FALLBACK_CUE;
         let plain = execute(false);
         let mut traced = execute(true);
         assert!(plain.trace.is_none());
@@ -3147,6 +3155,9 @@ fn overlay_recall_matches_post_commit_ranking() {
         dead.tombstoned_at_unix_nanos = Some(2000);
         memories.insert(recall_id(3).to_be_bytes(), &dead).unwrap();
     }
+    // A committed forget takes the memory's postings out of the corpus, as the
+    // overlay's tombstone does for the pending read.
+    brain_metadata::tables::lexical_postings::remove_memory(&txn, recall_id(3)).unwrap();
     txn.commit().unwrap();
     drop(db);
     let committed_query = query;

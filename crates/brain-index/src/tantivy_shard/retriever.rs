@@ -133,9 +133,10 @@ pub trait LexicalRetriever: Send + Sync {
     }
 
     /// For each analyzed index term, the number of distinct memories whose
-    /// derived documents (answered questions, occurrences, relationships) in
-    /// one admitted statement generation hold it, counted up to `cap`. A
-    /// generation with no derived index holds no term.
+    /// facts (subject, predicate label, object) or derived documents
+    /// (answered questions, occurrences, relationships) in one admitted
+    /// statement generation hold it, counted up to `cap`. A generation with
+    /// no statement index holds no term.
     fn derived_term_holders(
         &self,
         _space: SpaceAddress,
@@ -1127,6 +1128,8 @@ struct DerivedSearchFields {
     source: Field,
     text: Field,
     session: Field,
+    /// The fact fields that name a term: subject, predicate label and object.
+    fact_text: [Field; 3],
 }
 
 impl DerivedSearchFields {
@@ -1137,6 +1140,11 @@ impl DerivedSearchFields {
             source: schema.get_field("derived_source").ok()?,
             text: schema.get_field("derived_text").ok()?,
             session: schema.get_field("derived_session").ok()?,
+            fact_text: [
+                schema.get_field("subject_name").ok()?,
+                schema.get_field("predicate_label").ok()?,
+                schema.get_field("object_text").ok()?,
+            ],
         })
     }
 
@@ -1166,8 +1174,10 @@ impl DerivedSearchFields {
         Ok(BooleanQuery::new(clauses))
     }
 
-    /// The number of distinct source memories whose live derived documents
-    /// hold the analyzed `term`, counted up to `cap`: reading stops at `cap`.
+    /// The number of distinct source memories whose live facts or derived
+    /// documents hold the analyzed `term`, counted up to `cap`: reading stops
+    /// at `cap`. A fact holds a term in its subject, predicate label or
+    /// object, and every memory it cites holds it.
     fn holders(
         &self,
         searcher: &Searcher,
@@ -1177,44 +1187,48 @@ impl DerivedSearchFields {
         let internal = |error: &dyn std::fmt::Display| {
             LexicalError::Internal(format!("derived term holders: {error}"))
         };
-        let term = Term::from_field_text(self.text, term);
         let mut sources: HashSet<[u8; 16]> = HashSet::new();
         let mut source = Vec::with_capacity(16);
-        for segment in searcher.segment_readers() {
-            let Some(column) = segment
-                .fast_fields()
-                .bytes("derived_source")
-                .map_err(|e| internal(&e))?
-            else {
-                continue;
-            };
-            let Some(mut postings) = segment
-                .inverted_index(self.text)
-                .map_err(|e| internal(&e))?
-                .read_postings(&term, IndexRecordOption::Basic)
-                .map_err(|e| internal(&e))?
-            else {
-                continue;
-            };
-            let mut doc = postings.doc();
-            while doc != TERMINATED {
-                if !segment.is_deleted(doc) {
-                    for ord in column.term_ords(doc) {
-                        source.clear();
-                        if column
-                            .ord_to_bytes(ord, &mut source)
-                            .map_err(|e| internal(&e))?
-                        {
-                            if let Ok(id) = <[u8; 16]>::try_from(source.as_slice()) {
-                                sources.insert(id);
+        let readings = std::iter::once((self.text, "derived_source"))
+            .chain(self.fact_text.iter().map(|&field| (field, "fact_source")));
+        for (field, source_column) in readings {
+            let term = Term::from_field_text(field, term);
+            for segment in searcher.segment_readers() {
+                let Some(column) = segment
+                    .fast_fields()
+                    .bytes(source_column)
+                    .map_err(|e| internal(&e))?
+                else {
+                    continue;
+                };
+                let Some(mut postings) = segment
+                    .inverted_index(field)
+                    .map_err(|e| internal(&e))?
+                    .read_postings(&term, IndexRecordOption::Basic)
+                    .map_err(|e| internal(&e))?
+                else {
+                    continue;
+                };
+                let mut doc = postings.doc();
+                while doc != TERMINATED {
+                    if !segment.is_deleted(doc) {
+                        for ord in column.term_ords(doc) {
+                            source.clear();
+                            if column
+                                .ord_to_bytes(ord, &mut source)
+                                .map_err(|e| internal(&e))?
+                            {
+                                if let Ok(id) = <[u8; 16]>::try_from(source.as_slice()) {
+                                    sources.insert(id);
+                                }
                             }
                         }
+                        if sources.len() as u64 >= cap.get() {
+                            return Ok(cap.get());
+                        }
                     }
-                    if sources.len() as u64 >= cap.get() {
-                        return Ok(cap.get());
-                    }
+                    doc = postings.advance();
                 }
-                doc = postings.advance();
             }
         }
         Ok(sources.len() as u64)

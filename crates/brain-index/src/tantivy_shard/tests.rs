@@ -86,6 +86,7 @@ fn statements_schema_matches_spec() {
         ("statement_id", "bytes"),
         ("subject_name", "text"),
         ("predicate_name", "text"),
+        ("predicate_label", "text"),
         ("predicate_id", "u64"),
         ("object_text", "text"),
         ("kind", "u64"),

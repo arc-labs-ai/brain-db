@@ -1472,6 +1472,61 @@ fn a_derived_term_is_counted_once_per_memory_that_holds_it() {
     assert_eq!(holders(&retriever, &shard, &["which", "was"], 1), [1, 1]);
 }
 
+/// Index one canonical fact citing `sources` the way the statement indexer
+/// files it: its subject, predicate label and object are words of the fact.
+fn write_fact(shard: &SpaceLexical, id: u8, sources: &[MemoryId], words: [&str; 3]) {
+    let schema = shard.statements.index.schema();
+    let field = |name: &str| schema.get_field(name).unwrap();
+    let mut doc = TantivyDocument::default();
+    doc.add_u64(field("document_kind"), 0);
+    doc.add_bytes(field("statement_id"), &[id; 16]);
+    doc.add_text(field("subject_name"), words[0]);
+    doc.add_text(field("predicate_label"), words[1]);
+    doc.add_text(field("object_text"), words[2]);
+    for source in sources {
+        doc.add_bytes(field("fact_source"), &source.to_be_bytes());
+    }
+    let mut writer = shard
+        .statements
+        .index
+        .writer_with_num_threads(1, 50_000_000)
+        .expect("writer");
+    writer.add_document(doc).expect("add doc");
+    writer.commit().expect("commit");
+    shard.statements.bump_commit_generation();
+}
+
+/// Freight routing: a memory holds a word its facts name in their subject,
+/// predicate or object, once however many of its facts name it, and a memory
+/// holding it through a fact and an answered question counts once. A word no
+/// fact or question holds has no holder.
+#[test]
+fn a_word_a_fact_names_is_held_by_every_memory_the_fact_cites() {
+    let (_dir, shard, retriever) = fresh();
+    let manifest = MemoryId::pack(0, 1, 0);
+    let ledger = MemoryId::pack(0, 2, 0);
+    let note = MemoryId::pack(0, 3, 0);
+    write_fact(
+        &shard,
+        1,
+        &[manifest, ledger],
+        ["Orchid", "routes", "Beacon Station"],
+    );
+    write_fact(&shard, 2, &[manifest], ["Orchid", "routes", "parcel"]);
+    write_fact(&shard, 3, &[note], ["Anna", "archives", "parcel"]);
+    write_derived(&shard, note, 0, "which parcel was routed");
+
+    assert_eq!(
+        holders(
+            &retriever,
+            &shard,
+            &["rout", "beacon", "parcel", "anna", "capital"],
+            8
+        ),
+        [3, 2, 2, 1, 0],
+    );
+}
+
 /// A memory whose derived documents were removed no longer holds their terms.
 #[test]
 fn removed_derived_documents_hold_no_term() {

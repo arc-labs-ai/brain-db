@@ -360,6 +360,7 @@ pub struct StatementFields {
     statement_id: Field,
     subject_name: Field,
     predicate_name: Field,
+    predicate_label: Field,
     predicate_id: Field,
     object_text: Field,
     kind: Field,
@@ -400,6 +401,7 @@ impl StatementFields {
             statement_id: get("statement_id")?,
             subject_name: get("subject_name")?,
             predicate_name: get("predicate_name")?,
+            predicate_label: get("predicate_label")?,
             predicate_id: get("predicate_id")?,
             object_text: get("object_text")?,
             kind: get("kind")?,
@@ -1029,6 +1031,7 @@ fn fact_fields(
     doc.add_bytes(fields.statement_id, &statement_id_bytes(id));
     doc.add_text(fields.subject_name, subject_name);
     doc.add_text(fields.predicate_name, predicate_name);
+    doc.add_text(fields.predicate_label, predicate_label(predicate_name));
     doc.add_u64(fields.predicate_id, predicate_id);
     doc.add_text(fields.object_text, object_text);
     doc.add_u64(fields.kind, kind_to_u64(kind));
@@ -1036,6 +1039,13 @@ fn fact_fields(
     doc.add_u64(fields.extracted_at, extracted_at_ms);
     doc.add_u64(fields.session, session);
     doc
+}
+
+/// A predicate's local name as words: `ns:lives_in` → "lives in".
+fn predicate_label(name: &str) -> String {
+    name.rsplit_once(':')
+        .map_or(name, |(_, local)| local)
+        .replace(['_', '-'], " ")
 }
 
 fn statement_id_bytes(id: StatementId) -> [u8; 16] {

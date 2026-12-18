@@ -951,6 +951,8 @@ async fn mismatched_statement_and_graph_votes_contribute_nothing() {
     // Beside words that tell memories apart, "beacon" carries no weight in any
     // lexical match: no statement or occurrence is admitted on it, and only the
     // memory whose own words hold a telling word ("archived") is a candidate.
+    // "routes" names the predicate of facts citing five of the seven memories,
+    // so it is as common as "beacon"; "archives" names facts of two.
     let cue = "routes archives beacon";
     let answer = recall(&mut client, request(cue, 10, true)).await;
     assert_unresolved_relation(
@@ -965,7 +967,7 @@ async fn mismatched_statement_and_graph_votes_contribute_nothing() {
             .expect("requested trace")
             .diagnostics
             .lexical_terms,
-        brain_index::lexical_terms("routes archives")
+        brain_index::lexical_terms("archives")
     );
     for lane in [StatementLexical, OccurrenceWalk] {
         assert!(

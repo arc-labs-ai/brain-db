@@ -1,8 +1,10 @@
 //! The cue terms that carry weight in one recall's lexical matching.
 //!
-//! A memory holds a term when its text holds it or when one of its derived
-//! documents does: the questions it answers, its occurrences and its
-//! relationships. A term held by half the space's memories or more tells no
+//! A memory holds a term when its text holds it or when one of the documents
+//! the recall's lanes search for it does: the facts it cites (subject,
+//! predicate and object), the questions it answers, its occurrences and its
+//! relationships. A term no document of any kind holds is the most specific
+//! thing a cue asks about. A term held by half the space's memories or more tells no
 //! memories apart (its Robertson–Spärck Jones relevance weight is not
 //! positive; see [`Spread`]). Whenever the cue holds a term that tells them
 //! apart or that no memory holds, the terms held by half the memories or more

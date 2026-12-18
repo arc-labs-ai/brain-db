@@ -518,6 +518,9 @@ pub fn statements_schema() -> Schema {
     // whole value as one untokenised term, giving exact-match
     // semantics without leaving the text-field analyzer path.
     sb.add_text_field("predicate_name", STRING);
+    // The predicate's local name as words (`lives_in` → "lives in"); recall
+    // counts the memories whose facts name a cue word through it.
+    sb.add_text_field("predicate_label", TEXT);
     sb.add_u64_field("predicate_id", INDEXED);
     sb.add_text_field("object_text", TEXT);
     sb.add_u64_field("kind", INDEXED);
@@ -528,7 +531,9 @@ pub fn statements_schema() -> Schema {
     // filter naming a session.
     sb.add_u64_field("session", INDEXED | FAST);
     sb.add_u64_field("document_kind", INDEXED | STORED);
-    sb.add_bytes_field("fact_source", INDEXED | STORED);
+    // Read per document: recall counts the distinct memories whose facts
+    // hold a term.
+    sb.add_bytes_field("fact_source", INDEXED | STORED | FAST);
     sb.add_bytes_field("derived_document_id", INDEXED | STORED);
     // Read per document: recall counts the distinct memories whose derived
     // documents hold a term.

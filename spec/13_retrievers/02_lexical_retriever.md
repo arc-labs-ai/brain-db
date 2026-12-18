@@ -127,8 +127,11 @@ Steps, in order
    "Relevance: no match"). Answered questions are written the way
    questions are asked, so the question and function words of the
    space's language reach that share even where few memory texts use
-   them. Holders of a derived term are counted from the
-   `derived_source` fast field, stopping at half the memories.
+   them. A memory holds a term through its text and through every
+   document a lane searches for it: the facts it cites (subject,
+   predicate label and object) and its derived documents. Holders are
+   counted from the `fact_source` and `derived_source` fast fields,
+   stopping at half the memories.
 8. **Stemming** — applied only to the whitespace-delimited stretches of
    step 5, NOT to the sublanguage tokens from step 3 and NOT to the
    bigrams from step 6. The language is the process-wide `[retrieval]
