@@ -31,6 +31,10 @@ impl ReducedVector {
     pub fn values(&self) -> &[f32] {
         &self.0
     }
+
+    pub fn into_values(self) -> Vec<f32> {
+        self.0
+    }
 }
 
 pub fn reduce(full: &[f32; VECTOR_DIM], width: StatementVectorWidth) -> Option<ReducedVector> {

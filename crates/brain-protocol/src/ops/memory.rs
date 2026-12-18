@@ -2180,6 +2180,37 @@ impl Default for ShapeDispositionWire {
     }
 }
 
+/// Whether a passage recall found anything that answers its cue.
+///
+/// Rank fusion orders candidates but cannot say that none of them answers;
+/// each hit's `confidence` is judged against the space's own statistics, and
+/// this is the answer-level verdict over them.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    Eq,
+    PartialEq,
+    Hash,
+    serde_repr::Serialize_repr,
+    serde_repr::Deserialize_repr,
+)]
+#[repr(u8)]
+pub enum RecallRelevanceWire {
+    /// Relevance was not judged: a cell, event or scalar answer, or a space
+    /// whose answered questions measured no cosine populations while no hit
+    /// held term or structured evidence. The memories are returned as ranked.
+    #[default]
+    Unjudged = 0,
+    /// At least one returned memory's `confidence` reaches one half.
+    Matched = 1,
+    /// No candidate's `confidence` reached one half against populations the
+    /// space measured: nothing in the space answers the cue, and `memories`
+    /// is empty.
+    NoMatch = 2,
+}
+
 /// One claim in a shaped answer — the value the resolution ladder read out
 /// of the cell, not a memory that mentions it.
 ///
@@ -2299,6 +2330,10 @@ pub struct RecallResponseFrame {
     /// filter set, so it is true; for `EMPTY` there is no claim and so
     /// nothing that could be missing, and it is true.
     pub evidence_complete: bool,
+    /// Whether a `PASSAGES` answer found anything that answers the cue.
+    /// `Unjudged` for every other shape.
+    #[serde(default)]
+    pub relevance: RecallRelevanceWire,
     /// The memories that evidence the answer. For `PASSAGES` these are the
     /// answer; for every claim shape they are its provenance.
     pub memories: Vec<MemoryResult>,
@@ -2338,6 +2373,7 @@ impl RecallResponseFrame {
             claims: Vec::new(),
             claims_next_cursor: Vec::new(),
             evidence_complete,
+            relevance: RecallRelevanceWire::Unjudged,
             memories: Vec::new(),
             is_final: true,
             cumulative_count: 0,
@@ -2507,6 +2543,56 @@ pub struct RecallTraceDiagnostics {
     pub graph_truncations: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub multihop: Option<MultihopRecallTrace>,
+    /// How a passage recall judged whether it found anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relevance: Option<RecallTraceRelevance>,
+}
+
+/// The populations a passage recall measured from the space's answered
+/// questions, and the evidence each judged hit held. Cosines are at the
+/// statement-vector width. A population pair is absent when the space did
+/// not measure both of its sides.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RecallTraceRelevance {
+    pub verdict: RecallRelevanceWire,
+    /// Question-to-memory cosines: to the memory the question was generated
+    /// from, and to other memories.
+    pub memory_scale: Option<RecallTraceCosineScale>,
+    /// Question-to-question cosines: two questions of one memory, and
+    /// questions of different memories.
+    pub question_scale: Option<RecallTraceCosineScale>,
+    /// Every judged candidate, in rank order, including those a `NoMatch`
+    /// answer did not return.
+    pub hits: Vec<RecallTraceHitEvidence>,
+}
+
+/// Two measured cosine populations and the least measured cosine whose
+/// confidence reaches one half.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RecallTraceCosineScale {
+    pub answering: u32,
+    pub other: u32,
+    pub floor: Option<f32>,
+}
+
+/// The evidence one judged hit held; each confidence is in `[0, 1]` with
+/// one half its decision point.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RecallTraceHitEvidence {
+    pub memory_id: WireMemoryId,
+    /// The cue's cosine to the memory.
+    pub cosine: Option<f32>,
+    pub memory: Option<f32>,
+    /// The cue's cosine to the memory's closest matched answered question.
+    pub question_cosine: Option<f32>,
+    pub question: Option<f32>,
+    /// Share of the cue's relevance weight the memory's text and matched
+    /// question hold.
+    pub terms: Option<f32>,
+    /// The reverse index admitted the memory on the cue's resolved subject
+    /// and relation.
+    pub structured: bool,
+    pub confidence: f32,
 }
 
 /// Memory candidates emitted by one scorer before fusion.
@@ -3064,7 +3150,15 @@ pub struct MemoryResult {
     /// Null when no indexed question matched this hit.
     pub matched_question: Option<MatchedQuestion>,
     pub exchange: Vec<ExchangeMember>,
+    /// The cue's raw cosine to the memory; `0.0` when the semantic lane did
+    /// not score it.
     pub similarity_score: f32,
+    /// How strongly the memory answers the cue, in `[0, 1]`, judged against
+    /// the space's own statistics: the largest of its cosine and matched
+    /// question's confidence against the space's answered-question
+    /// populations and the share of the cue's relevance weight it holds, or
+    /// `1.0` when the reverse index admitted it. One half is the decision
+    /// point the frame's `relevance` applies. `0.0` when nothing was judged.
     pub confidence: f32,
     pub salience_now: f32,
     pub kind: MemoryKindWire,

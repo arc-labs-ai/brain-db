@@ -4,10 +4,12 @@
 //! documents does: the questions it answers, its occurrences and its
 //! relationships. A term held by half the space's memories or more tells no
 //! memories apart (its Robertson–Spärck Jones relevance weight is not
-//! positive; see [`Spread`]). Whenever the cue holds a term that does tell them apart, the
-//! terms that do not carry no weight in any lexical match of the recall:
-//! memory text, statements, derived documents and the relevance gate. A cue
-//! with no such term keeps every term.
+//! positive; see [`Spread`]). Whenever the cue holds a term that tells them
+//! apart or that no memory holds, the terms held by half the memories or more
+//! carry no weight in any lexical match of the recall: memory text,
+//! statements, derived documents and the relevance gate. A cue made only of
+//! such common terms keeps them, and they never count as evidence that a hit
+//! answers the cue ([`WeightedCue::coverage`]).
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU64;
@@ -89,14 +91,18 @@ pub struct WeightedCue {
     index_terms: HashSet<String>,
     /// Surface terms, unstemmed, as lexical queries take them.
     query_terms: Vec<String>,
+    /// Each distinct analyzed term's relevance weight in the space; empty
+    /// when the space's statistics did not weigh the cue.
+    weights: Vec<(String, f64)>,
 }
 
 impl WeightedCue {
-    /// Every term of `cue` carries weight.
+    /// Every term of `cue` carries weight, and none has a relevance weight.
     pub fn unweighed(cue: &str) -> Self {
         Self {
             index_terms: lexical_terms(cue).into_iter().collect(),
             query_terms: lexical_query_terms(cue),
+            weights: Vec::new(),
         }
     }
 
@@ -105,11 +111,18 @@ impl WeightedCue {
     /// many as its text postings or its derived documents show.
     pub fn weigh(cue: &str, memories: u64, holders: impl Fn(&str) -> u64) -> Self {
         let mut cue_terms = Self::unweighed(cue);
+        let mut weights: Vec<(String, f64)> = cue_terms
+            .index_terms
+            .iter()
+            .map(|term| (term.clone(), relevance_weight(holders(term), memories)))
+            .collect();
+        weights.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        cue_terms.weights = weights;
         let spread = |term: &String| Spread::of(holders(term), memories);
         if !cue_terms
             .index_terms
             .iter()
-            .any(|term| spread(term) == Spread::TellsApart)
+            .any(|term| spread(term) != Spread::Common)
         {
             return cue_terms;
         }
@@ -154,6 +167,34 @@ impl WeightedCue {
             .iter()
             .any(|term| self.query_terms.binary_search(term).is_ok())
     }
+
+    /// The share of the cue's relevance weight that the analyzed terms
+    /// `held` hold, in `[0, 1]`. `None` when the space did not weigh the cue
+    /// or no cue term has a positive weight: then no term tells a memory that
+    /// answers from one that does not.
+    pub fn coverage(&self, held: &HashSet<String>) -> Option<f32> {
+        let total: f64 = self.weights.iter().map(|(_, weight)| weight).sum();
+        if total <= 0.0 {
+            return None;
+        }
+        let covered: f64 = self
+            .weights
+            .iter()
+            .filter(|(term, _)| held.contains(term))
+            .map(|(_, weight)| weight)
+            .sum();
+        Some((covered / total) as f32)
+    }
+}
+
+/// The Robertson–Spärck Jones relevance weight `ln((N − n + 0.5) / (n + 0.5))`
+/// of a term `held` by `n` of `memories` memories, and zero where it is not
+/// positive. A term no memory holds has the largest weight a space of that
+/// size gives: it is the most specific thing the cue asks about.
+fn relevance_weight(held: u64, memories: u64) -> f64 {
+    let held = held.min(memories) as f64;
+    let memories = memories as f64;
+    ((memories - held + 0.5) / (held + 0.5)).ln().max(0.0)
 }
 
 /// How a term spreads over a space's memories.
@@ -264,16 +305,61 @@ mod tests {
         assert_eq!(surface(&telling), ["kündigt"]);
     }
 
-    /// A cue term no memory holds does not tell memories apart, and an empty
-    /// space weighs nothing.
+    /// Contracts: a cue whose specific words no memory holds ("Australia",
+    /// "capital") drops the words most memories hold, so the lexical lanes
+    /// match nothing on "the"; an empty space weighs nothing.
     #[test]
-    fn absent_terms_and_empty_spaces_remove_nothing() {
+    fn a_cue_whose_specific_terms_no_memory_holds_drops_its_common_terms_in_contracts() {
         let space = [
-            "the lease ends",
-            "the deploy failed",
+            "the lease ends in May",
+            "the deploy failed on Friday",
             "the sensor read high",
         ];
-        assert_eq!(surface(&weigh("the unknown", &space)), ["the", "unknown"]);
+        assert_eq!(surface(&weigh("the unknown", &space)), ["unknown"]);
         assert_eq!(surface(&weigh("the lease", &[])), ["lease", "the"]);
+    }
+
+    fn held(text: &str) -> std::collections::HashSet<String> {
+        lexical_terms(text).into_iter().collect()
+    }
+
+    /// Clinical notes: a memory holding the cue's specific terms covers most of
+    /// its weight, while memories sharing only the words most cues use cover
+    /// little of an unrelated cue whose specific words no memory holds.
+    #[test]
+    fn coverage_counts_specific_terms_not_function_words_in_clinical_notes() {
+        let space = [
+            "Patient reports chest pain. Started amlodipine. What was started?",
+            "After two weeks the patient's blood pressure dropped. What is the blood pressure?",
+            "The capsule of the device is sealed. What is sealed?",
+            "Sensor T-12 was recalibrated on Friday. When was the sensor recalibrated?",
+            "The tenant must give 60 days notice. What notice must the tenant give?",
+            "The deploy failed at 10:05. What failed?",
+        ];
+        let unrelated = weigh("What is the capital of Australia?", &space);
+        for text in space {
+            let share = unrelated.coverage(&held(text)).expect("weighed cue");
+            assert!(share < 0.5, "{text}: {share}");
+        }
+        let asked = weigh("Which patient reports chest pain?", &space);
+        let share = asked.coverage(&held(space[0])).expect("weighed cue");
+        assert!(share >= 0.5, "{share}");
+    }
+
+    /// Spanish logistics notes: a cue made only of words most memories hold
+    /// has no positive weight, so coverage says nothing either way.
+    #[test]
+    fn a_cue_of_common_words_has_no_coverage_in_spanish_logistics() {
+        let space = [
+            "El sensor del almacén marcó 37 grados.",
+            "Priya dirige el almacén B.",
+            "El camión del almacén llegó el lunes.",
+        ];
+        let cue = weigh("¿El almacén?", &space);
+        assert_eq!(cue.coverage(&held(space[0])), None);
+        assert_eq!(
+            WeightedCue::unweighed("el sensor").coverage(&held(space[0])),
+            None
+        );
     }
 }

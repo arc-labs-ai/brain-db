@@ -697,6 +697,7 @@ impl CoverageHit {
             matched_statements: self.facts,
             matched_question: None,
             statement_supported: self.statement_supported,
+            confidence: 0.0,
         }
     }
 }

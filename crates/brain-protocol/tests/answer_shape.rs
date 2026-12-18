@@ -73,6 +73,7 @@ fn base_frame() -> RecallResponseFrame {
         claims: Vec::new(),
         claims_next_cursor: Vec::new(),
         evidence_complete: true,
+        relevance: brain_protocol::ops::memory::RecallRelevanceWire::Unjudged,
         memories: Vec::new(),
         is_final: true,
         cumulative_count: 0,

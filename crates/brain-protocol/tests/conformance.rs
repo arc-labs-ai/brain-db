@@ -2575,6 +2575,7 @@ define predicate calibrated {
         claims: Vec::new(),
         claims_next_cursor: Vec::new(),
         evidence_complete: true,
+        relevance: brain_protocol::ops::memory::RecallRelevanceWire::Unjudged,
         memories: vec![MemoryResult {
             speaker: Some("alice".into()),
             memory_id: recalled_memory.raw(),
@@ -2669,6 +2670,7 @@ define predicate calibrated {
         claims: Vec::new(),
         claims_next_cursor: Vec::new(),
         evidence_complete: true,
+        relevance: brain_protocol::ops::memory::RecallRelevanceWire::Unjudged,
         memories: Vec::new(),
         is_final: true,
         cumulative_count: 0,
@@ -2721,6 +2723,7 @@ define predicate calibrated {
         ],
         claims_next_cursor: Vec::new(),
         evidence_complete: false,
+        relevance: brain_protocol::ops::memory::RecallRelevanceWire::Unjudged,
         memories: Vec::new(),
         is_final: true,
         cumulative_count: 0,
@@ -2743,6 +2746,7 @@ define predicate calibrated {
         claims: Vec::new(),
         claims_next_cursor: Vec::new(),
         evidence_complete: true,
+        relevance: brain_protocol::ops::memory::RecallRelevanceWire::Unjudged,
         memories: recall_resp.memories.clone(),
         is_final: true,
         cumulative_count: 1,
@@ -2772,6 +2776,7 @@ define predicate calibrated {
             },
             diagnostics: RecallTraceDiagnostics {
                 multihop: None,
+                relevance: None,
                 lexical_terms: vec!["kettl".to_owned()],
                 scorer_promotions: vec![RecallTraceScorerPromotion {
                     scorer: "claim:lexical".to_owned(),
@@ -4110,6 +4115,7 @@ define predicate calibrated {
         claims: Vec::new(),
         claims_next_cursor: Vec::new(),
         evidence_complete: true,
+        relevance: brain_protocol::ops::memory::RecallRelevanceWire::Unjudged,
         memories: Vec::new(),
         is_final: true,
         cumulative_count: 0,
