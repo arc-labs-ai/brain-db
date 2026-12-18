@@ -68,7 +68,7 @@ mod plan_reason_space {
                 [0; 16],
                 [1; 16],
                 NAMESPACE_NAME.into(),
-                0,
+                brain_metadata::api_keys::bits::RECALL,
             );
             let request = RecallRequest {
                 scope: Default::default(),

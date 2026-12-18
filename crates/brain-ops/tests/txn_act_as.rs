@@ -92,7 +92,10 @@ fn delegated_forget_is_claimed_and_replayed_under_begin_scope() {
         let fixture = PublishedSpace::new(Arc::new(MockDispatcher), &["delegated", "gateway"]);
         let space = fixture.space("delegated");
         let gateway = fixture.space("gateway");
-        let caller = fixture.caller(space, STANDARD_SPACE).with_session_id(CONN);
+        let caller = fixture
+            .caller(space, STANDARD_SPACE)
+            .with_session_id(CONN)
+            .with_operation_key([0x0f; 16]);
         let connection = fixture
             .caller(gateway, STANDARD_SPACE)
             .with_session_id(CONN);
@@ -184,7 +187,10 @@ fn txn_begun_with_act_as_buffers_encode_under_delegated_identity() {
         let fixture = PublishedSpace::new(embedder.clone(), &["delegated", "gateway"]);
         let space = fixture.space("delegated");
         let gateway = fixture.space("gateway");
-        let caller = fixture.caller(space, STANDARD_SPACE).with_session_id(CONN);
+        let caller = fixture
+            .caller(space, STANDARD_SPACE)
+            .with_session_id(CONN)
+            .with_operation_key([0x0e; 16]);
         let connection = RequestCaller::from_scope(
             gateway,
             [0; 16],

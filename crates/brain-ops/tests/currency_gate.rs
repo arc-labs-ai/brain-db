@@ -205,7 +205,8 @@ fn fixture() -> Fixture {
 /// Stage, check and commit one edit the way dispatch does, under a fresh
 /// operation identity admission binds to each request.
 fn edit(fix: &Fixture, body: RequestBody, caller: RequestCaller) -> Result<ResponseBody, OpError> {
-    let caller = caller.with_operation_key(*uuid::Uuid::now_v7().as_bytes());
+    // Every edit is its own admitted operation.
+    let caller = caller.with_operation_key(StatementId::new().to_bytes());
     let request = NativeSpaceEdit::prepare(&caller, body)?;
     let edit = request.stage(
         &fix.records.begin_read().unwrap(),
