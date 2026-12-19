@@ -168,7 +168,13 @@ fn ground(text: &str, source: &SourceContext, facts: Vec<Value>, detected: &[&st
                     .fields()
                     .filter_map(|field| match field.value() {
                         CandidateSlot::Entity(entity) => Some(match entity.reference {
-                            CandidateEntityRef::Source(role) => Held::Agent(role),
+                            CandidateEntityRef::Source(role) => {
+                                assert!(
+                                    entity.proposed_type.is_some(),
+                                    "a declared agent binds to the entity its identity names"
+                                );
+                                Held::Agent(role)
+                            }
                             CandidateEntityRef::Finding(id) => Held::Referent(
                                 findings
                                     .value()

@@ -944,7 +944,7 @@ impl Fact {
                     Resolution::Agent(agent) => {
                         let value = CandidateSlot::Entity(CandidateEntity::new(
                             CandidateEntityRef::Source(agent),
-                            None,
+                            source_agent_type(),
                             false,
                         ));
                         let field = bind_role(role, value, &mut occupied, slot);
@@ -1181,6 +1181,17 @@ impl Fact {
             })
             .collect()
     }
+}
+
+/// The open type a declared agent of the utterance is proposed with, so
+/// admission binds it to the entity its source identity names.
+fn source_agent_type() -> Option<brain_core::nodes::AssertionEntityType> {
+    brain_core::nodes::AssertionEntityType::new(
+        "source agent".into(),
+        "agent identified in the memory envelope".into(),
+        brain_core::nodes::EntityTypeResolution::Open,
+    )
+    .ok()
 }
 
 /// Where a role's quote stands: its located span, else its first occurrence
