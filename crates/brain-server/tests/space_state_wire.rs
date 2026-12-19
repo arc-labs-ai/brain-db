@@ -102,6 +102,8 @@ async fn space_state_wire_drops_deleted_generation() {
     let mut client = Client::connect(&server, &[NAMESPACE]).await;
     client.create_space(SPACE, SUBJECT).await;
     client.encode(SPACE, SUBJECT, "one stored memory").await;
+    // The memory's vector is stored once its embedding lands after the ack.
+    client.wait_embedded(SPACE, SUBJECT).await;
     let before = exact_state(&mut client).await;
     assert!(matches!(before.counts, Known::Exact { value } if value.memories == exact(1)));
     assert!(
