@@ -253,6 +253,16 @@ lto = "thin"
 codegen-units = 1
 panic = "abort"
 
+# Local and evaluation images (Dockerfile CARGO_PROFILE=release-local): the
+# release optimisation level and panic strategy, built in parallel — sixteen
+# codegen units per crate, LTO only within each crate — with line tables for
+# backtraces and profiles. Published images and benchmarks use `release`.
+[profile.release-local]
+inherits = "release"
+lto = false
+codegen-units = 16
+debug = "line-tables-only"
+
 [profile.bench]
 opt-level = 3
 debug = 1

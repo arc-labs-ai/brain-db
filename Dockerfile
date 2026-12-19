@@ -15,6 +15,8 @@
 #
 # Build:
 #   docker build -t brain:latest .
+#   local and evaluation images (scripts/local-up.sh in the work tree):
+#   docker build --build-arg CARGO_PROFILE=release-local --build-arg SCCACHE=1 -t brain:latest .
 #
 # Run:
 #   io_uring syscalls are blocked by Docker's default seccomp profile, and each
@@ -50,35 +52,69 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # the published image must still run on pre-v8.2 aarch64 hardware.
 ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C target-feature=+fp16"
 
+# SCCACHE=1 (local builds) compiles through sccache, its entries kept in the
+# BuildKit cache mount brain-sccache, so a crate whose source, flags and
+# environment are unchanged is not compiled again in any later build. The release
+# binary is pinned and checked against the sha256 the release publishes
+# (https://github.com/mozilla/sccache/releases/tag/v0.21.0).
+ARG SCCACHE=0
+RUN set -eu; [ "$SCCACHE" = 1 ] || exit 0; v=0.21.0; \
+    case "$(uname -m)" in \
+      aarch64) triple=aarch64-unknown-linux-musl; sum=3665b29aa28a6bf40eb13cbc559a0597822d3cf6c868015de1dacd8372266918 ;; \
+      x86_64) triple=x86_64-unknown-linux-musl; sum=178e37c0b0d48f8f95f72b6ea9e1f2c1327be93822dc98de36d25c851dc65c80 ;; \
+      *) echo "no sccache build for $(uname -m)" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL -o /tmp/sccache.tar.gz \
+      "https://github.com/mozilla/sccache/releases/download/v${v}/sccache-v${v}-${triple}.tar.gz"; \
+    echo "${sum}  /tmp/sccache.tar.gz" | sha256sum -c -; \
+    tar -xzf /tmp/sccache.tar.gz -C /usr/local/cargo/bin --strip-components=1 "sccache-v${v}-${triple}/sccache"; \
+    rm /tmp/sccache.tar.gz
+
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ ./crates/
 
 FROM rust-build AS builder
 ARG CARGO_FEATURES=""
 ARG GIT_COMMIT
+# CARGO_PROFILE names the Cargo profile the binaries are built with: `release`
+# for published images, `release-local` for local and evaluation images.
+ARG CARGO_PROFILE=release
+ARG SCCACHE=0
 
 # BuildKit cache mounts keep ~/.cargo and target/ across image rebuilds.
 # Each Cargo build recompiles workspace crates from the copied context and
 # can reuse compiled third-party dependencies.
 # Final binaries must be copied OUT of the cached target/ before the mount
 # is unmounted, otherwise they vanish.
+# The sccache mount is locked like the target, so one sccache server at a time
+# owns its local cache.
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,target=/build/target,sharing=locked \
-    cargo clean --workspace --release \
- && GIT_COMMIT="$GIT_COMMIT" cargo build --locked --release \
+    --mount=type=cache,id=brain-sccache,target=/sccache,sharing=locked \
+    set -eu; \
+    if [ "$SCCACHE" = 1 ]; then export RUSTC_WRAPPER=sccache SCCACHE_DIR=/sccache SCCACHE_CACHE_SIZE=20G; fi; \
+    cargo clean --workspace --profile "$CARGO_PROFILE"; \
+    GIT_COMMIT="$GIT_COMMIT" cargo build --locked --profile "$CARGO_PROFILE" \
         -p brain-server \
-        ${CARGO_FEATURES:+--features ${CARGO_FEATURES}} \
- && mkdir -p /out \
- && cp target/release/brain-server /out/
+        ${CARGO_FEATURES:+--features ${CARGO_FEATURES}}; \
+    mkdir -p /out; \
+    cp "target/$CARGO_PROFILE/brain-server" /out/; \
+    if [ "$SCCACHE" = 1 ]; then sccache --show-stats; sccache --stop-server; fi
 
 FROM rust-build AS converter
+ARG CARGO_PROFILE=release
+ARG SCCACHE=0
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,target=/build/target,sharing=locked \
-    cargo build --locked --release -p brain-extraction-worker -p brain-extraction-convert \
- && mkdir -p /out \
- && cp target/release/brain-extraction-worker target/release/brain-extraction-convert /out/
+    --mount=type=cache,id=brain-sccache,target=/sccache,sharing=locked \
+    set -eu; \
+    if [ "$SCCACHE" = 1 ]; then export RUSTC_WRAPPER=sccache SCCACHE_DIR=/sccache SCCACHE_CACHE_SIZE=20G; fi; \
+    cargo build --locked --profile "$CARGO_PROFILE" -p brain-extraction-worker -p brain-extraction-convert; \
+    mkdir -p /out; \
+    cp "target/$CARGO_PROFILE/brain-extraction-worker" "target/$CARGO_PROFILE/brain-extraction-convert" /out/; \
+    if [ "$SCCACHE" = 1 ]; then sccache --show-stats; sccache --stop-server; fi
 
 # ----------------------------------------------------------------------------
 # Classifier model bundle
