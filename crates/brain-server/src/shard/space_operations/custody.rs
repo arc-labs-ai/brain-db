@@ -248,6 +248,24 @@ impl NamespaceCustody {
         }
     }
 
+    /// Confirm every custody replica is present before a change custody must
+    /// record. A latched fault answers `Faulted`; a replica that
+    /// `check_custody` finds lost answers `Lost`, quarantines the namespace
+    /// and latches like a failed write.
+    pub fn require_intact(&self) -> Result<(), CustodyError> {
+        if let Some(fault) = self.faulted() {
+            return Err(CustodyError::Faulted(fault.to_owned()));
+        }
+        match self.loss.confirm() {
+            Some(lost) => {
+                // The first latched cause is kept.
+                let _ = self.shared.uncertain.set(lost.to_string());
+                Err(CustodyError::Lost(lost))
+            }
+            None => Ok(()),
+        }
+    }
+
     /// The latched cause when custody publication is uncertain.
     #[must_use]
     pub fn faulted(&self) -> Option<&str> {

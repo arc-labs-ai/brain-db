@@ -27,7 +27,7 @@ use brain_storage::wal::Lsn;
 use super::super::space_retire::crash;
 use super::super::space_retire::{GenerationRetirement, RetireError};
 use super::custody::NamespaceCustody;
-use super::errors::{owner_faulted, unavailable, use_refusal};
+use super::errors::{custody_refusal, owner_faulted, unavailable, use_refusal};
 use super::registry::{RetiredGeneration, RetiringClose, RetiringGeneration, SlotFault};
 use super::writes::{self, LaneReply};
 use super::{
@@ -230,11 +230,9 @@ impl SpaceOperations {
         job: &RetireJob,
     ) -> Result<(LaneHold, SpaceRetirePayload, u64, Arc<GenerationReadKeys>), OpError> {
         let control = self.stores.get(key.namespace()).map_err(OpError::from)?;
-        if let Some(cause) = custody.faulted() {
-            return Err(unavailable(format!(
-                "namespace key custody requires reconciliation: {cause}"
-            )));
-        }
+        // The erase destroys the generation's root key, so a delete stages
+        // only while every custody replica is present.
+        custody.require_intact().map_err(custody_refusal)?;
         let held = LaneHold::take(published, custody)?;
         let identity = held.published.identity();
         let memories = held
@@ -369,6 +367,9 @@ impl SpaceOperations {
         if erased.is_err() {
             let fault = SlotFault::new(order.identity(), order.request_id(), Some(lsn));
             self.registry.fault_retired(key, slot, retired, fault);
+            // An erase stopped by a custody loss answers the namespace's
+            // quarantine, which names the re-anchor that lifts it.
+            self.stores.check_admission(key.namespace())?;
             return Err(owner_faulted());
         }
         self.watermark.commit(lsn.raw(), lsn.raw());

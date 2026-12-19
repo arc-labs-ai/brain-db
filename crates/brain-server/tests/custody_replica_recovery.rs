@@ -635,8 +635,12 @@ async fn assert_runtime_delete_enters_quarantine() {
     let stores = [fixture.paths.metadata_db(), fixture.paths.aids_cache()];
     let shard = &server.handles[0];
     pause_completed_audit_sweeper(shard).await;
-    // Boot may already hold the space resident; either way a delete whose
-    // custody replica is gone opens nothing more.
+    // The space is resident, so the delete reaches its lane with custody
+    // already open; a delete whose custody replica is gone still opens and
+    // stages nothing.
+    let ResponseBody::Recall(_) = client.call(recall()).await else {
+        panic!("the space opens before its custody replica is removed");
+    };
     let opens = shard.space_registry_sample().await.unwrap().cold_opens();
     let before = stores.each_ref().map(|path| file_stamp(path));
     fs::remove_dir_all(&path).unwrap();
