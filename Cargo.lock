@@ -319,27 +319,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "brain-extraction-worker"
-version = "0.4.3"
-dependencies = [
- "anyhow",
- "candle-core",
- "ciborium",
- "gliner-rs",
- "half",
- "libc",
- "memmap2",
- "rayon",
- "serde",
- "serde_bytes",
- "serde_json",
- "sha2",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "brain-core"
 version = "0.4.3"
 dependencies = [
@@ -381,6 +360,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "brain-extraction-convert"
+version = "0.4.3"
+dependencies = [
+ "anyhow",
+ "candle-core",
+ "ciborium",
+ "gliner-rs",
+ "serde",
+ "serde_bytes",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
+name = "brain-extraction-worker"
+version = "0.4.3"
+dependencies = [
+ "anyhow",
+ "candle-core",
+ "ciborium",
+ "gliner-rs",
+ "half",
+ "libc",
+ "memmap2",
+ "rayon",
+ "serde",
+ "serde_bytes",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "brain-extractors"
 version = "0.4.3"
 dependencies = [
@@ -411,21 +426,6 @@ dependencies = [
  "tracing",
  "unicode-normalization",
  "unicode-segmentation",
-]
-
-[[package]]
-name = "brain-extraction-convert"
-version = "0.4.3"
-dependencies = [
- "anyhow",
- "candle-core",
- "ciborium",
- "gliner-rs",
- "serde",
- "serde_bytes",
- "serde_json",
- "sha2",
- "tempfile",
 ]
 
 [[package]]
