@@ -521,11 +521,18 @@ fn inspect_members(
     let derived = paths.derived();
     let mut required = [false; 3];
     // /proc/self/fd resolves the held directory descriptor, never an input path.
-    for (count, entry) in fs::read_dir(directory.anchor())?.enumerate() {
+    let mut count = 0;
+    for entry in fs::read_dir(directory.anchor())? {
+        let name = entry?.file_name();
+        // A tip being replaced is staged beside it and renamed over it; the
+        // staging file belongs to an in-flight write, not to the generation.
+        if is_tip_staging(&name) {
+            continue;
+        }
         if count >= MAX_MEMBERS {
             return Err(GenerationIoError::Membership);
         }
-        let name = entry?.file_name();
+        count += 1;
         let is_directory = if name == member_name(&vectors)? {
             required[2] = true;
             true
@@ -555,6 +562,15 @@ fn inspect_members(
     } else {
         Err(GenerationIoError::Missing)
     }
+}
+
+/// Whether `name` is the staging file of a tip replacement:
+/// `tip.<uuid>.tmp`.
+fn is_tip_staging(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .and_then(|name| name.strip_prefix("tip."))
+        .and_then(|rest| rest.strip_suffix(".tmp"))
+        .is_some_and(|id| uuid::Uuid::try_parse(id).is_ok())
 }
 
 #[derive(Debug)]
@@ -1185,6 +1201,27 @@ mod tests {
             assert!(!paths.root().exists());
             assert!(paths.staged_publication_record().exists());
         }
+    }
+
+    #[test]
+    fn a_tip_replacement_in_flight_does_not_unpublish_the_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path(), 1, 3);
+        published(&paths);
+        fs::write(
+            paths
+                .root()
+                .join(format!("tip.{}.tmp", uuid::Uuid::now_v7())),
+            b"tip",
+        )
+        .unwrap();
+        let directory = Directory::open_path(paths.root()).unwrap();
+        inspect_members(&paths, &directory, false).unwrap();
+        fs::write(paths.root().join("tip.not-an-id.tmp"), b"tip").unwrap();
+        assert!(matches!(
+            inspect_members(&paths, &directory, false),
+            Err(GenerationIoError::Membership)
+        ));
     }
 
     fn published(paths: &SpaceGenerationPaths) {
