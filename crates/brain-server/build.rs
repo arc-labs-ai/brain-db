@@ -29,6 +29,10 @@ fn repository_commit() -> Option<String> {
             println!("cargo:rerun-if-changed={path}");
         }
     }
+    // The dirty mark reads every tracked file: the workspace sources and manifests.
+    println!("cargo:rerun-if-changed={root}/crates");
+    println!("cargo:rerun-if-changed={root}/Cargo.toml");
+    println!("cargo:rerun-if-changed={root}/Cargo.lock");
     let mut commit = git(&["rev-parse", "--short=8", "HEAD"])?;
     let status = git(&[
         "--no-optional-locks",
@@ -44,9 +48,6 @@ fn repository_commit() -> Option<String> {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=../../crates");
-    println!("cargo:rerun-if-changed=../../Cargo.toml");
-    println!("cargo:rerun-if-changed=../../Cargo.lock");
     println!("cargo:rerun-if-env-changed=GIT_COMMIT");
     let commit = std::env::var("GIT_COMMIT")
         .ok()
