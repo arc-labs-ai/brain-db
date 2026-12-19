@@ -175,9 +175,12 @@ async fn memories_pipeline_extraction_disabled_shows_skipped() {
                     }],
                     "usage": {"prompt_tokens": 12, "completion_tokens": 12}
                 });
+                // Each answer closes its connection, so shutting the provider down
+                // waits on no idle keep-alive connection.
                 Ok(Response::builder()
                     .status(StatusCode::OK)
                     .header("content-type", "application/json")
+                    .header("connection", "close")
                     .body(full(response.to_string()))
                     .expect("build provider response"))
             }

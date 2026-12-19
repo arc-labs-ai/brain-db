@@ -255,6 +255,32 @@ async fn a_space_without_entity_vectors_answers_not_found_without_embedding() {
     server.stop().await;
 }
 
+/// Connections that create filler entities at once.
+const FILLER_WRITERS: usize = 4;
+
+/// ENTITY_CREATE of one person named `Filler <n>` in [`TARGET`] for each `n`
+/// of `numbers`, spread over [`FILLER_WRITERS`] concurrent connections.
+async fn create_fillers(server: &Server, person: u32, numbers: std::ops::Range<usize>) {
+    let mut writers = tokio::task::JoinSet::new();
+    for writer in 0..FILLER_WRITERS {
+        let mut svc = Client::connect(server, &[NAMESPACE]).await;
+        let names: Vec<String> = numbers
+            .clone()
+            .skip(writer)
+            .step_by(FILLER_WRITERS)
+            .map(|n| format!("Filler {n:05}"))
+            .collect();
+        writers.spawn(async move {
+            for name in names {
+                svc.create_entity(TARGET, SUBJECT, person, &name).await;
+            }
+        });
+    }
+    while let Some(written) = writers.join_next().await {
+        written.expect("filler writer finished");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_index_over_capacity_answers_not_found() {
     support_harness::install_multi_namespace_bounds();
@@ -270,10 +296,7 @@ async fn an_index_over_capacity_answers_not_found() {
     let types = declare_fixture_vocabulary(&server, TARGET, SUBJECT).await;
 
     // A full index still answers: Acme is the last of `capacity` vectors.
-    for n in 1..capacity {
-        svc.create_entity(TARGET, SUBJECT, types.person, &format!("Filler {n:05}"))
-            .await;
-    }
+    create_fillers(&server, types.person, 1..capacity).await;
     let acme = svc
         .create_entity(TARGET, SUBJECT, types.organization, ACME)
         .await;

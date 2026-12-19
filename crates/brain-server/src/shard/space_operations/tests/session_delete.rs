@@ -11,14 +11,15 @@ use brain_protocol::{
 };
 use brain_storage::wal::payload::{
     ForgetMode, SpaceTransactionOperationPayload, SpaceTransactionPayload,
+    MAX_SPACE_TRANSACTION_OPS,
 };
 
 use super::*;
 
 const DELETED: SessionId = SessionId(7);
 const KEPT: SessionId = SessionId(8);
-/// Memories committed per seeding transaction.
-const SEED_BATCH: usize = 500;
+/// Memories one session FORGET record lists at most.
+const FORGET_BATCH: u64 = MAX_SPACE_TRANSACTION_OPS as u64;
 
 fn run<F: Future<Output = ()> + 'static>(make: impl FnOnce() -> F + Send + 'static) {
     run_with_timeout(Duration::from_secs(120), make);
@@ -99,6 +100,29 @@ impl Seeder<'_> {
         slot: u64,
         session: SessionId,
     ) -> SpaceEncodeIntent {
+        self.intent(identity, slot, session, Some(Box::new(VECTOR)), [11; 32])
+    }
+
+    /// An ENCODE of memory `slot` under `session` without an embedding,
+    /// whose request digest is its own, so it may share the write pipeline.
+    fn unembedded_intent(
+        &self,
+        identity: SpaceIdentity,
+        slot: u64,
+        session: SessionId,
+    ) -> SpaceEncodeIntent {
+        let digest = *blake3::hash(&slot.to_be_bytes()).as_bytes();
+        self.intent(identity, slot, session, None, digest)
+    }
+
+    fn intent(
+        &self,
+        identity: SpaceIdentity,
+        slot: u64,
+        session: SessionId,
+        vector: Option<Box<[f32; brain_core::VECTOR_DIM]>>,
+        request_hash: [u8; 32],
+    ) -> SpaceEncodeIntent {
         let caller = full_caller(identity);
         let request = RequestId::from((u128::from(slot) | (1 << 100)).to_be_bytes());
         let write = Write::single(
@@ -108,7 +132,7 @@ impl Seeder<'_> {
                 source_context: None,
                 id: self.fixture.memory(slot),
                 text: format!("{TEXT} {slot}"),
-                vector: Some(Box::new(VECTOR)),
+                vector,
                 kind: MemoryKind::Episodic,
                 salience: Salience::default(),
                 session_id: session,
@@ -127,112 +151,79 @@ impl Seeder<'_> {
             },
         )
         .with_namespace(self.fixture.namespace)
-        .with_request_hash([11; 32]);
+        .with_request_hash(request_hash);
         SpaceEncodeIntent::new(identity, self.fixture.stores.catalog(), request, write).unwrap()
     }
 
-    /// ENCODE memories `slots` into `identity` under `session`, committing
-    /// each [`SEED_BATCH`] of them as one scoped transaction.
+    /// ENCODE memories `slots` into `identity` under `session` without
+    /// embeddings, as many at once as the space's write budget admits. Writes
+    /// queued together are logged as one batch and applied in one metadata
+    /// commit. A write refused with backpressure is sent again after its
+    /// retry estimate, as a client does.
     async fn encode_many(
         &mut self,
         identity: SpaceIdentity,
         slots: std::ops::RangeInclusive<u64>,
         session: SessionId,
     ) {
-        use brain_ops::handlers::txn::{BufferedEncode, TxnAuthority};
-
-        let slots: Vec<u64> = slots.collect();
-        for (batch, chunk) in slots.chunks(SEED_BATCH).enumerate() {
-            let transaction_id = (u128::from(chunk[0]) | (2 << 100)).to_be_bytes();
-            let caller = full_caller(identity).with_session_id(transaction_id);
-            let store = Arc::new(brain_ops::TxnStore::new());
-            self.owner
-                .clone()
-                .begin_transaction(
-                    caller.clone(),
-                    brain_protocol::TxnBeginRequest {
-                        txn_id: transaction_id,
-                        timeout_seconds: 300,
-                        act_as: None,
-                    },
-                    &store,
-                )
-                .await
-                .unwrap();
-            let subject = MemorySubject::for_scope(
-                self.fixture.namespace,
-                identity.space(),
-                caller.mention_subject(),
-            )
-            .unwrap();
-            let authority = TxnAuthority::new(
-                identity,
-                self.fixture.namespace,
-                identity.space(),
-                caller.space_string.clone(),
-                subject.map(MemorySubject::subject),
-                caller.trust_tier(),
-                caller.connection_id,
-            )
-            .unwrap();
-            for &slot in chunk {
-                let memory_id = self.fixture.memory(slot);
-                let ingested_at = 100 + slot;
-                let encode = BufferedEncode {
-                    source_context: None,
-                    source: None,
-                    memory_id,
-                    metadata: MemoryMetadata::new_active(
-                        memory_id,
-                        self.fixture.namespace,
-                        identity.space(),
-                        session,
-                        memory_id.slot(),
-                        memory_id.version(),
-                        subject,
-                        caller.trust_tier(),
-                        MemoryKind::Episodic,
-                        [1; 16],
-                        0.5,
-                        u32::try_from(TEXT.len()).unwrap(),
-                        ingested_at,
-                    ),
-                    text: TEXT.into(),
-                    vector: VECTOR,
-                    edges: Vec::new(),
-                    kind: MemoryKind::Episodic,
-                    session_id: session,
-                    salience_initial: 0.5,
-                    fingerprint: [1; 16],
-                    request_id: (u128::from(slot) | (3 << 100)).to_be_bytes(),
-                    request_hash: [12; 32],
-                    space_id: identity.space(),
-                    subject,
-                    tier: caller.trust_tier(),
-                };
-                store
-                    .admit_scoped_encode(transaction_id, &authority, encode)
-                    .unwrap();
+        let admitted = self.owner.registry.bounds().write_budget_bytes().get()
+            / u64::try_from(brain_core::bounds::WAL_RECORD_BUDGET_BYTES).unwrap();
+        let window = usize::try_from(admitted).unwrap().max(1);
+        let mut pending: Vec<u64> = slots.collect();
+        while !pending.is_empty() {
+            let chunk: Vec<u64> = pending.drain(..pending.len().min(window)).collect();
+            let writes: Vec<_> = chunk
+                .iter()
+                .map(|&slot| {
+                    let write = self.owner.clone().persist_pipelined_encode(
+                        full_caller(identity),
+                        self.unembedded_intent(identity, slot, session),
+                    );
+                    (slot, glommio::spawn_local(write))
+                })
+                .collect();
+            let mut answered = glommio::spawn_local(async move {
+                let mut refused = Vec::new();
+                for (slot, write) in writes {
+                    match write.await {
+                        Ok(_) => {}
+                        Err(OpError::SpaceWriteBackpressure { retry_after_ms, .. }) => {
+                            refused.push((slot, retry_after_ms.get()));
+                        }
+                        Err(error) => panic!("ENCODE {slot} refused: {error:?}"),
+                    }
+                }
+                refused
+            });
+            let refused = loop {
+                let next = futures_lite::future::or(async { Ok((&mut answered).await) }, async {
+                    Err(self.drain.recv_async().await.unwrap())
+                })
+                .await;
+                match next {
+                    Ok(refused) => break refused,
+                    Err(message) => self.deliver(message),
+                }
+            };
+            if let Some(wait) = refused.iter().map(|&(_, wait)| wait).max() {
+                glommio::timer::sleep(Duration::from_millis(u64::from(wait))).await;
+                pending.splice(0..0, refused.into_iter().map(|(slot, _)| slot));
             }
-            let committing = glommio::spawn_local(self.owner.clone().commit_transaction(
-                caller,
-                transaction_id,
-                store,
-            ));
-            let message = self.drain.recv_async().await.unwrap();
-            self.deliver(message);
-            let committed = committing.await.unwrap();
-            assert_eq!(
-                committed.operations_applied as usize,
-                chunk.len(),
-                "seed batch {batch}"
-            );
         }
     }
 
+    /// Commit `message` with one LSN per record, counting up.
     fn deliver(&mut self, message: WalAppendMessage) {
-        self.lsn += 1;
-        deliver(message, &self.owner, Lsn(self.lsn));
+        let lsns: Vec<Lsn> = (self.lsn + 1..)
+            .take(message.records.len().max(1))
+            .map(Lsn)
+            .collect();
+        self.lsn += lsns.len() as u64;
+        WalReplyDisposition::for_records(&message.records).complete(
+            &self.owner.watermark,
+            message.reply,
+            Ok(lsns),
+        );
     }
 
     /// Run `request` as `identity`'s caller, committing each session FORGET
@@ -450,8 +441,9 @@ fn hold(fixture: &Fixture, space: SpaceId, covers: HoldScope, place: bool) {
     txn.commit().unwrap();
 }
 
-/// 2,500 memories of one session are forgotten in three records of 1000,
-/// 1000 and 500, lowest id first; the space's other sessions and a sibling
+/// A session of two full FORGET records and one memory more is forgotten in
+/// three records, lowest id first, the first and the last record each
+/// holding a memory with an embedding; the space's other sessions and a sibling
 /// space's memories of the same session stay active. An unknown-session
 /// request binds its result without listing any memories to forget.
 #[test]
@@ -466,8 +458,12 @@ fn session_delete_forgets_a_large_session_in_three_records_and_nothing_else() {
             lsn: 0,
         };
         let (space, sibling) = (fixture.first, fixture.sibling);
-        seed.encode_many(space, 1..=2_500, DELETED).await;
-        seed.encode_many(space, 3_001..=3_003, KEPT).await;
+        let forgotten = 2 * FORGET_BATCH + 1;
+        seed.encode(space, 1, DELETED).await;
+        seed.encode_many(space, 2..=forgotten - 1, DELETED).await;
+        seed.encode(space, forgotten, DELETED).await;
+        seed.encode(space, 3_001, KEPT).await;
+        seed.encode_many(space, 3_002..=3_003, KEPT).await;
         seed.encode(space, 3_004, SessionId::DEFAULT).await;
         seed.encode(sibling, 4_001, DELETED).await;
 
@@ -476,13 +472,13 @@ fn session_delete_forgets_a_large_session_in_three_records_and_nothing_else() {
         assert_eq!(answer.space_id, <[u8; 16]>::from(space.space()));
         assert_eq!(answer.session_id, DELETED.raw());
         assert!(answer.existed);
-        assert_eq!(answer.memories_forgotten, 2_500);
+        assert_eq!(answer.memories_forgotten, forgotten);
         assert_eq!(
             records.iter().map(Vec::len).collect::<Vec<_>>(),
-            [1_000, 1_000, 500]
+            [MAX_SPACE_TRANSACTION_OPS, MAX_SPACE_TRANSACTION_OPS, 1]
         );
         let listed: Vec<_> = records.concat();
-        let expected: Vec<_> = (1..=2_500).map(|slot| fixture.memory(slot)).collect();
+        let expected: Vec<_> = (1..=forgotten).map(|slot| fixture.memory(slot)).collect();
         let mut sorted = expected.clone();
         sorted.sort_unstable();
         assert_eq!(listed, sorted, "every memory once, lowest id first");
@@ -855,7 +851,9 @@ fn session_delete_resumes_after_interrupted_batch() {
             lsn: 0,
         };
         let space = fixture.first;
-        seed.encode_many(space, 1..=1_001, DELETED).await;
+        seed.encode(space, 1, DELETED).await;
+        seed.encode_many(space, 2..=FORGET_BATCH, DELETED).await;
+        seed.encode(space, FORGET_BATCH + 1, DELETED).await;
         let key = [91; 16];
         let pending = glommio::spawn_local(seed.owner.clone().delete_session(
             full_caller(space).with_operation_key(key),
@@ -863,11 +861,11 @@ fn session_delete_resumes_after_interrupted_batch() {
         ));
         let message = seed.drain.recv_async().await.unwrap();
         let batch = session_forget_members(&message, space, false);
-        assert_eq!(batch.len(), 1_000);
+        assert_eq!(batch.len(), MAX_SPACE_TRANSACTION_OPS);
         assert!(pending.cancel().await.is_none());
         seed.deliver(message);
 
-        seed.encode(space, 1_002, DELETED).await;
+        seed.encode(space, FORGET_BATCH + 2, DELETED).await;
         let restore = glommio::spawn_local(seed.owner.clone().restore_memory(
             NAMESPACE.into(),
             space.space(),
@@ -888,7 +886,7 @@ fn session_delete_resumes_after_interrupted_batch() {
         assert!(resumed.existed);
         assert_eq!(records[0].len(), 3);
         assert!(records[0].contains(&batch[0]));
-        assert_eq!(resumed.memories_forgotten, 1_003);
+        assert_eq!(resumed.memories_forgotten, FORGET_BATCH + 3);
         assert!(seed.sessions(space).await.is_empty());
 
         assert!(

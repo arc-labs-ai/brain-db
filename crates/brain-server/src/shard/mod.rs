@@ -772,6 +772,8 @@ pub struct ShardSpawnConfig {
     memory_inspect_max_rows: brain_ops::memory_artifact::InspectPageLimit,
     telemetry_switches: Arc<brain_telemetry::TelemetrySwitches>,
     channel_capacity: usize,
+    /// How long an event page stays resumable after its cursor is issued.
+    event_cursor_idle: std::time::Duration,
     /// How many shards this deployment runs in total (`[storage]
     /// shard_count`). A shard only ever reads its own data, so handlers
     /// need this to say whether their answer covers the deployment —
@@ -1369,6 +1371,7 @@ impl ShardSpawnConfig {
                 u32::MAX,
             )),
             channel_capacity: SHARD_CHANNEL_CAPACITY,
+            event_cursor_idle: space_operations::RegistryBounds::EVENT_CURSOR_IDLE,
             total_shards: 1,
             data_dir: data_dir.into(),
             arena_initial_capacity_slots: DEFAULT_INITIAL_CAPACITY_SLOTS,
@@ -1457,6 +1460,7 @@ impl ShardSpawnConfig {
                 u32::MAX,
             )),
             channel_capacity: SHARD_CHANNEL_CAPACITY,
+            event_cursor_idle: space_operations::RegistryBounds::EVENT_CURSOR_IDLE,
             total_shards: cfg.storage.shards(),
             data_dir: cfg.storage.data_dir.clone(),
             arena_initial_capacity_slots: DEFAULT_INITIAL_CAPACITY_SLOTS,
@@ -1600,6 +1604,13 @@ impl ShardSpawnConfig {
             #[cfg(feature = "wal-crash-test-hooks")]
             wal_sync_marker: None,
         })
+    }
+
+    /// Event pages stay resumable for `idle` after each cursor is issued.
+    #[must_use]
+    pub fn with_event_cursor_idle(mut self, idle: std::time::Duration) -> Self {
+        self.event_cursor_idle = idle;
+        self
     }
 
     /// Subscribe the shard scheduler to the process's live worker cadences.
@@ -5728,7 +5739,8 @@ fn spawn_shard_with_bounds(
     let space_registry_bounds = space_operations::RegistryBounds::for_shard(
         brain_core::bounds::active(),
         requests_in_flight_for(&cfg),
-    );
+    )
+    .with_event_cursor_idle(cfg.event_cursor_idle);
     let dispatch_permits = permit_rx.clone();
     let wal_config = cfg.wal_config;
     let total_shards_for_ops = cfg.total_shards;
@@ -10125,7 +10137,10 @@ mod tests {
             brain_metadata::api_keys::bits::FULL,
         )
         .with_space_string("publication-cycles".into());
-        for cycle in 1..=100_u8 {
+        // One cycle more than the envelope has grants: a grant a cycle failed
+        // to return would refuse the last create.
+        let cycles = u8::try_from(brain_core::bounds::active().blocking_pool_width + 1).unwrap();
+        for cycle in 1..=cycles {
             let created = handle
                 .dispatch_op(
                     RequestBody::SpaceCreate(SpaceCreateRequest {

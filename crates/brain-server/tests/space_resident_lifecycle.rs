@@ -76,6 +76,10 @@ const LOCAL_NAMESPACE: u32 = 7;
 const GRAPH_DEPTH: usize = 1;
 const GRAPH_FANOUT: usize = 200;
 const CACHE: usize = 1024 * 1024;
+/// Page cache of a fixture's seeding transaction. redb holds dirty pages in
+/// half its cache, so every page a seeding transaction writes stays in memory
+/// until it commits.
+const SEED_CACHE: usize = 256 * 1024 * 1024;
 
 struct Fixture {
     root: TempDir,
@@ -422,6 +426,10 @@ fn request(
 
 fn cache() -> NonZeroUsize {
     NonZeroUsize::new(CACHE).unwrap()
+}
+
+fn seed_cache() -> NonZeroUsize {
+    NonZeroUsize::new(SEED_CACHE).unwrap()
 }
 
 fn resident_memory_row(published: &Published, id: MemoryId, marker: u8) -> MemoryMetadata {
@@ -2219,7 +2227,7 @@ fn seed_recall_document_rows<'a>(
     documents: impl IntoIterator<Item = (u64, &'a str)>,
     subject_for: impl Fn(u64) -> Option<SubjectId>,
 ) {
-    let db = fixture.pin(published).open_clean(cache()).unwrap();
+    let db = fixture.pin(published).open_clean(seed_cache()).unwrap();
     let txn = db.write_txn().unwrap();
     let scope = brain_metadata::RowScope::new(
         NamespaceId::from(LOCAL_NAMESPACE),
@@ -4506,11 +4514,16 @@ fn exact_recall_postings_lookup_is_bounded() {
     let text = postings_fixture_terms(300);
     let warm = RecallFixtureQuery::lexical("orchard0");
     let all = RecallFixtureQuery::lexical(&text);
+    let published = fixture.publish(2);
+    let identity = published.paths.identity();
+    // The smallest corpus whose cue postings exceed the lane's lookup steps,
+    // then the same space grown to twice that corpus.
+    let smallest = STEPS / brain_index::tantivy_shard::tokenizer::lexical_terms(&text).len() + 1;
+    let mut seeded = 0;
 
-    for (number, size) in [(2, 1024_usize), (4, 2048)] {
-        let published = fixture.publish(number);
-        seed_recall_documents(&fixture, &published, 1..=size as u64, &text);
-        let identity = published.paths.identity();
+    for size in [smallest, 2 * smallest] {
+        seed_recall_documents(&fixture, &published, seeded + 1..=size as u64, &text);
+        seeded = size as u64;
         let resident = fixture.open(&published);
         let operation_write = resident.try_write(identity).unwrap();
         let operation = operation_write.resident();
@@ -4557,6 +4570,8 @@ fn exact_recall_postings_lookup_is_bounded() {
         assert!(terms * size > STEPS);
         assert_eq!(predicates.get() + terms + aliases, STEPS);
         assert_postings_read(operation, warm, 0, 4, postings_work_deadline());
+        drop(operation_write);
+        assert!(resident.begin_close().try_close().is_ok());
     }
 }
 

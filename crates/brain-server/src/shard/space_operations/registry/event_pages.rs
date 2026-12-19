@@ -25,7 +25,6 @@ use parking_lot::Mutex;
 use redb::ReadableTable;
 
 const MAX_LEASES: usize = 32;
-const IDLE_TTL: Duration = Duration::from_secs(60);
 const CURSOR_FORMAT: u8 = 1;
 const CURSOR_DOMAIN: &[u8] = b"brain-db:event-cursor";
 const POSITION_LEN: usize = 1 + 16 + 8;
@@ -409,6 +408,8 @@ impl Leases {
 pub struct EventPages {
     secret: &'static CursorSecret,
     capacity: usize,
+    /// How long a parked page is held for its cursor before it is dropped.
+    idle_lease: Duration,
     leases: Mutex<Leases>,
 }
 
@@ -440,7 +441,9 @@ impl Drop for Seat {
 }
 
 impl EventPages {
-    pub fn new(read_capacity: SpaceReadCapacity) -> Result<Self, OpError> {
+    /// Leases for at most `read_capacity` (and never more than 32) parked
+    /// pages, each held for `idle_lease` after its page completes.
+    pub fn new(read_capacity: SpaceReadCapacity, idle_lease: Duration) -> Result<Self, OpError> {
         let secret = CURSOR_SECRET
             .get_or_init(brain_crypto::generate_kek)
             .as_ref()
@@ -448,6 +451,7 @@ impl EventPages {
         Ok(Self {
             secret,
             capacity: MAX_LEASES.min(read_capacity.get()),
+            idle_lease,
             leases: Mutex::default(),
         })
     }
@@ -516,7 +520,7 @@ impl EventPages {
         };
         let cursor = EventCursor::issue(self.secret, seat.id, page.sequence);
         *entry = Entry::Idle {
-            until: Instant::now() + IDLE_TTL,
+            until: Instant::now() + self.idle_lease,
             page,
         };
         if !leases.expiry_running {

@@ -3,6 +3,7 @@
 #![cfg(target_os = "linux")]
 
 use brain_metadata::api_keys::bits;
+use brain_ops::handlers::limits::SPACE_LIST_MAX_LIMIT;
 use brain_protocol::envelope::{request::RequestBody, response::ResponseBody};
 use brain_protocol::{ActAs, SpaceCreateRequest, SpaceDeleteRequest, SpaceListRequest};
 use brain_server::config;
@@ -80,37 +81,59 @@ async fn lists_only_the_callers_namespace() {
     server.stop().await;
 }
 
+/// Connections that create spaces side by side.
+const CREATORS: usize = 8;
+
+async fn create_numbered_space(client: &mut Client, index: usize) {
+    let request = RequestBody::SpaceCreate(SpaceCreateRequest {
+        metadata: None,
+        act_as: Some(ActAs {
+            namespace: TENANT.into(),
+            space: format!("space-{index:04}"),
+            subject: SUBJECT.into(),
+            grant: bits::STANDARD_SPACE,
+        }),
+        extraction: brain_protocol::ExtractionMode::Enabled,
+    });
+    let (_, response) = client.call(request).await;
+    assert!(
+        matches!(&response, ResponseBody::SpaceCreate(created) if created.created),
+        "SPACE_CREATE failed for space {index}: {response:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn honors_requested_limit_and_cap_in_stable_order() {
-    const CAP: usize = 1_000;
-
     let data = tempfile::tempdir().expect("isolated data directory");
     let server = start_with_real_keystore(data.path()).await;
     let mut client = Client::connect(&server, &[TENANT]).await;
-    for index in 0..=CAP {
-        let request = RequestBody::SpaceCreate(SpaceCreateRequest {
-            metadata: None,
-            act_as: Some(ActAs {
-                namespace: TENANT.into(),
-                space: format!("space-{index:04}"),
-                subject: SUBJECT.into(),
-                grant: bits::STANDARD_SPACE,
-            }),
-            extraction: brain_protocol::ExtractionMode::Enabled,
+    // One space more than SPACE_LIST returns.
+    create_numbered_space(&mut client, 0).await;
+    let mut creators = tokio::task::JoinSet::new();
+    for lane in 0..CREATORS {
+        let mut creator = Client::connect(&server, &[TENANT]).await;
+        creators.spawn(async move {
+            for index in (1 + lane..=SPACE_LIST_MAX_LIMIT).step_by(CREATORS) {
+                create_numbered_space(&mut creator, index).await;
+            }
         });
-        let (_, response) = client.call(request).await;
-        assert!(
-            matches!(&response, ResponseBody::SpaceCreate(created) if created.created),
-            "SPACE_CREATE failed for space {index}: {response:?}"
-        );
+    }
+    while let Some(created) = creators.join_next().await {
+        created.expect("space creator");
     }
 
     let scope = Space::new(TENANT, "space-0000");
-    let capped = list(&mut client, scope, u32::MAX).await;
-    assert_eq!(capped.len(), CAP);
-    assert_eq!(list(&mut client, scope, u32::MAX).await, capped);
-    assert_eq!(list(&mut client, scope, 0).await, capped);
+    let mut again = Client::connect(&server, &[TENANT]).await;
+    let mut unlimited = Client::connect(&server, &[TENANT]).await;
+    let (capped, repeated, zero) = tokio::join!(
+        list(&mut client, scope, u32::MAX),
+        list(&mut again, scope, u32::MAX),
+        list(&mut unlimited, scope, 0),
+    );
+    assert_eq!(capped.len(), SPACE_LIST_MAX_LIMIT);
+    assert_eq!(repeated, capped);
+    assert_eq!(zero, capped);
     assert_eq!(list(&mut client, scope, 3).await, capped[..3]);
-    drop(client);
+    drop((client, again, unlimited));
     server.stop().await;
 }

@@ -137,9 +137,12 @@ async fn exercise_failure(
                     .position(|text| body.contains(text))
                     .unwrap_or(texts.len());
                 calls.lock().expect("provider call counts")[index] += 1;
+                // Each answer closes its connection, so shutting the provider down
+                // waits on no idle keep-alive connection.
                 Ok(Response::builder()
                     .status(status)
                     .header("content-type", "application/json")
+                    .header("connection", "close")
                     .body(full(
                         r#"{"error":{"message":"fixture extraction failure"}}"#,
                     ))

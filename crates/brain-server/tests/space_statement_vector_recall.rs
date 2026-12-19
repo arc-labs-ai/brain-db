@@ -57,10 +57,33 @@ const ALLOWANCE: u64 = 7;
 
 static HARNESS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-#[derive(Default)]
+/// What the statement-vector worker's turn reports have counted: its turns,
+/// the spaces it warmed, and the vectors it stored.
 struct WarmCounts {
     turns: AtomicUsize,
     warmed: AtomicUsize,
+    stored: tokio::sync::watch::Sender<usize>,
+}
+
+impl Default for WarmCounts {
+    fn default() -> Self {
+        Self {
+            turns: AtomicUsize::new(0),
+            warmed: AtomicUsize::new(0),
+            stored: tokio::sync::watch::Sender::new(0),
+        }
+    }
+}
+
+impl WarmCounts {
+    /// Wait until the worker's turns have stored `vectors` vectors in all.
+    async fn wait_stored(&self, vectors: usize) {
+        let mut stored = self.stored.subscribe();
+        tokio::time::timeout(POLL_DEADLINE, stored.wait_for(|&total| total >= vectors))
+            .await
+            .unwrap_or_else(|_| panic!("the worker never stored {vectors} statement vectors"))
+            .expect("the turn observer outlives the wait");
+    }
 }
 
 struct WarmTurns(Arc<WarmCounts>);
@@ -79,9 +102,15 @@ impl Visit for WarmCount<'_> {
     fn record_debug(&mut self, _: &Field, _: &dyn std::fmt::Debug) {}
 
     fn record_u64(&mut self, field: &Field, count: u64) {
-        if field.name() == "warmed" {
-            self.0.warmed.fetch_add(count as usize, Ordering::Relaxed);
-            self.0.turns.fetch_add(1, Ordering::Release);
+        match field.name() {
+            "warmed" => {
+                self.0.warmed.fetch_add(count as usize, Ordering::Relaxed);
+                self.0.turns.fetch_add(1, Ordering::Release);
+            }
+            "stored" if count > 0 => {
+                self.0.stored.send_modify(|total| *total += count as usize);
+            }
+            _ => {}
         }
     }
 }
@@ -170,6 +199,30 @@ impl Fixture {
         (server, client, entity, evidence)
     }
 
+    /// Hold every embedding call, create the claim `value`, and return once
+    /// the statement-vector worker has loaded it and entered the held call.
+    /// Until the hold is released the worker leaves the space writer to the
+    /// test's writes.
+    async fn create_held(
+        &self,
+        client: &mut Client,
+        entity: [u8; 16],
+        evidence: u128,
+        value: &str,
+    ) {
+        let before = self.dispatcher.calls_matching(|_| true);
+        self.dispatcher.hold_matching(|_| true);
+        create(client, claim(entity, evidence, value)).await;
+        // The embedding call starts after the worker releases the space writer.
+        tokio::time::timeout(POLL_DEADLINE, async {
+            while self.dispatcher.calls_matching(|_| true) == before {
+                tokio::time::sleep(HELD_CALL_POLL).await;
+            }
+        })
+        .await
+        .expect("statement vector worker entered the held embedding call");
+    }
+
     async fn create_claims(
         &self,
         client: &mut Client,
@@ -179,17 +232,8 @@ impl Fixture {
     ) {
         let mut values = values.into_iter();
         let first = values.next().expect("claim batch is nonempty");
-        let before = self.dispatcher.calls_matching(|_| true);
-        self.dispatcher.hold_matching(|_| true);
-        create(client, claim(entity, evidence, first.as_ref())).await;
-        // The embedding call starts after the worker releases the space writer.
-        tokio::time::timeout(POLL_DEADLINE, async {
-            while self.dispatcher.calls_matching(|_| true) == before {
-                tokio::time::sleep(POLL_INTERVAL).await;
-            }
-        })
-        .await
-        .expect("statement vector worker entered the held embedding call");
+        self.create_held(client, entity, evidence, first.as_ref())
+            .await;
         for value in values {
             create(client, claim(entity, evidence, value.as_ref())).await;
         }
@@ -257,6 +301,42 @@ async fn create(client: &mut Client, claim: StatementCreateRequest) -> [u8; 16] 
         panic!("STATEMENT_CREATE failed: {body:?}");
     };
     created.statement_id
+}
+
+/// How often a test checks whether the worker entered a held embedding call.
+const HELD_CALL_POLL: std::time::Duration = std::time::Duration::from_millis(5);
+
+/// Claims the statement-vector worker embeds for one space in one turn: the
+/// batch size the fixture's configuration leaves in force.
+fn claims_per_turn() -> usize {
+    config::Config::for_tests().statement_vectors.batch_size
+}
+
+/// Connections that seed claims at once.
+const SEED_WRITERS: usize = 4;
+
+/// STATEMENT_CREATE of one claim per value, spread over `writers` at once.
+/// Returns the writers once every claim is created.
+async fn create_concurrently(
+    writers: Vec<Client>,
+    entity: [u8; 16],
+    evidence: u128,
+    values: impl Iterator<Item = String>,
+) -> Vec<Client> {
+    let mut shares: Vec<Vec<String>> = vec![Vec::new(); writers.len()];
+    for (index, value) in values.enumerate() {
+        shares[index % writers.len()].push(value);
+    }
+    let mut created = tokio::task::JoinSet::new();
+    for (mut writer, share) in writers.into_iter().zip(shares) {
+        created.spawn(async move {
+            for value in share {
+                create(&mut writer, claim(entity, evidence, &value)).await;
+            }
+            writer
+        });
+    }
+    created.join_all().await
 }
 
 async fn retract(server: &Server, id: [u8; 16]) {
@@ -549,20 +629,39 @@ async fn over_capacity_statement_set_drops_the_lane_without_scoring() {
         .slot_store()
         .statement_vector_rows(width);
     let count = cap.get() + 1;
-    // Drain fixture writes in batches before testing the final resident row count.
-    const SEED_BATCH: usize = 64;
-    for start in (0..count).step_by(SEED_BATCH) {
-        let end = (start + SEED_BATCH).min(count);
+    // The worker embeds one batch per space each turn and backs off from a
+    // space whose writer is taken. Each seeding round creates its first claim,
+    // lets the worker load it and hold in its embedding call, creates one
+    // batch more meanwhile, and releases the call: the woken turn after the
+    // commit takes that batch, and the round ends once every claim is stored.
+    let mut writers = Vec::with_capacity(SEED_WRITERS);
+    for _ in 0..SEED_WRITERS {
+        writers.push(connect(&server).await);
+    }
+    let seeded_before = *warm_turns.stored.borrow();
+    let round = 1 + claims_per_turn();
+    for start in (0..count).step_by(round) {
+        let end = (start + round).min(count);
         fixture
-            .create_claims(
-                &mut client,
+            .create_held(
+                &mut writers[0],
                 entity,
                 evidence,
-                (start..end).map(|index| format!("relic item {index}")),
+                &format!("relic item {start}"),
             )
             .await;
-        fixture.wait_for_vectors(end).await;
+        writers = create_concurrently(
+            writers,
+            entity,
+            evidence,
+            (start + 1..end).map(|index| format!("relic item {index}")),
+        )
+        .await;
+        fixture.dispatcher.release();
+        warm_turns.wait_stored(seeded_before + end).await;
     }
+    drop(writers);
+    fixture.wait_for_vectors(count).await;
 
     let set = ResidentStatementVectors::cold();
     let width = StatementVectorWidth::new(width).expect("valid width");
@@ -705,7 +804,9 @@ async fn boot_lexical(data: &std::path::Path) -> (Server, Client, Provider) {
     (server, client, provider)
 }
 
-async fn extracted_event(client: &mut Client) -> (u128, [u8; 16]) {
+/// Create the space, encode [`MEMORY`] and wait for its extraction, which
+/// commits the composed dated fact as a statement citing the memory.
+async fn extracted_event(server: &Server, client: &mut Client) -> (u128, [u8; 16]) {
     client.create_space(SPACE, SUBJECT).await;
     let (_, declared) = client
         .call(declare_with_claims(support_compose::schema(
@@ -713,7 +814,9 @@ async fn extracted_event(client: &mut Client) -> (u128, [u8; 16]) {
         )))
         .await;
     support_compose::assert_declared(&declared);
+    let mut events = Subscription::open(server, SPACE).await;
     let memory = client.encode(SPACE, SUBJECT, MEMORY).await.memory_id;
+    events.wait_for_extraction(&[memory]).await;
     let evidence = EvidenceRefWire::Inline(vec![memory_bytes(memory)]);
     let request = StatementListRequest {
         subject: [0; 16],
@@ -728,24 +831,16 @@ async fn extracted_event(client: &mut Client) -> (u128, [u8; 16]) {
         cursor: Vec::new(),
         act_as: SPACE.act_as(SUBJECT),
     };
-    let event = tokio::time::timeout(POLL_DEADLINE, async {
-        loop {
-            let (_, response) = client
-                .call(RequestBody::StatementList(request.clone()))
-                .await;
-            let ResponseBody::StatementList(list) = response else {
-                panic!("STATEMENT_LIST failed: {response:?}");
-            };
-            if let Some(event) = list.items.iter().find(|row| {
-                row.event_at_unix_nanos.to_string() == EVENT_AT && row.evidence == evidence
-            }) {
-                return event.statement_id;
-            }
-            tokio::time::sleep(POLL_INTERVAL).await;
-        }
-    })
-    .await
-    .expect("the composed dated fact is a statement citing the memory");
+    let (_, response) = client.call(RequestBody::StatementList(request)).await;
+    let ResponseBody::StatementList(list) = response else {
+        panic!("STATEMENT_LIST failed: {response:?}");
+    };
+    let event = list
+        .items
+        .iter()
+        .find(|row| row.event_at_unix_nanos.to_string() == EVENT_AT && row.evidence == evidence)
+        .expect("the composed dated fact is a statement citing the memory")
+        .statement_id;
     (memory, event)
 }
 
@@ -791,7 +886,7 @@ async fn extracted_statement_promotes_its_source_through_lexical_recall() {
     let _harness = HARNESS.lock().await;
     let data = tempfile::tempdir().expect("isolated data");
     let (server, mut client, _provider) = boot_lexical(data.path()).await;
-    let (memory, event) = extracted_event(&mut client).await;
+    let (memory, event) = extracted_event(&server, &mut client).await;
     wait_for_lexical_promotion(&mut client, memory, event).await;
     drop(client);
     server.stop().await;
@@ -802,7 +897,7 @@ async fn extracted_statement_promotion_survives_a_statement_index_rebuild() {
     let _harness = HARNESS.lock().await;
     let data = tempfile::tempdir().expect("isolated data");
     let (server, mut client, _provider) = boot_lexical(data.path()).await;
-    let (memory, event) = extracted_event(&mut client).await;
+    let (memory, event) = extracted_event(&server, &mut client).await;
     wait_for_lexical_promotion(&mut client, memory, event).await;
     drop(client);
     server.stop().await;
@@ -827,7 +922,7 @@ async fn retracted_extracted_statement_no_longer_promotes_its_source() {
     let _harness = HARNESS.lock().await;
     let data = tempfile::tempdir().expect("isolated data");
     let (server, mut client, _provider) = boot_lexical(data.path()).await;
-    let (memory, event) = extracted_event(&mut client).await;
+    let (memory, event) = extracted_event(&server, &mut client).await;
     wait_for_lexical_promotion(&mut client, memory, event).await;
 
     retract(&server, event).await;
@@ -848,7 +943,7 @@ async fn entity_anchored_lexical_recall_still_renders_the_claim() {
     let _harness = HARNESS.lock().await;
     let data = tempfile::tempdir().expect("isolated data");
     let (server, mut client, _provider) = boot_lexical(data.path()).await;
-    let (memory, _) = extracted_event(&mut client).await;
+    let (memory, _) = extracted_event(&server, &mut client).await;
     let (entity, _) = client.extracted_entity(SPACE, ENTITY).await;
     let statement = create(&mut client, claim(entity, memory, VALUE)).await;
     tokio::time::timeout(POLL_DEADLINE, async {
@@ -960,7 +1055,7 @@ async fn statement_records_repair_on_boot_and_reopen_cleanly() {
     .expect("capture structured startup events");
     let data = tempfile::tempdir().expect("isolated data");
     let (server, mut client, _provider) = boot_lexical(data.path()).await;
-    let (memory, statement) = extracted_event(&mut client).await;
+    let (memory, statement) = extracted_event(&server, &mut client).await;
     wait_for_lexical_promotion(&mut client, memory, statement).await;
     drop(client);
     server.stop().await;

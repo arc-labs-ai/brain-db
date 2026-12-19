@@ -44,7 +44,8 @@ use tokio::net::TcpStream;
 use tokio::time::Instant;
 
 use support_derived::{Client, Space, Subscription, FLAG_EOS, POLL_DEADLINE};
-use support_harness::Server;
+use support_extraction_provider::Provider;
+use support_harness::{KeywordDispatcher, Server};
 use support_occurrence::{PREDICATE, SIBLING, SPACE, SUBJECT};
 
 const LEFT: &str = "A. Avery";
@@ -54,7 +55,9 @@ const EVENT_ID: EventProjectionWire = EventProjectionWire::EventId {};
 /// 2023-11-14T22:13:20Z: facts dated one second apart around it.
 const WINDOW_START: u64 = 1_700_000_000_000_000_000;
 const SECOND: u64 = 1_000_000_000;
-const IDLE_LEASE: Duration = Duration::from_secs(60);
+/// How long the shard under test keeps an event page resumable after its
+/// cursor is issued.
+const CURSOR_IDLE: Duration = Duration::from_secs(8);
 
 struct WireClient {
     stream: TcpStream,
@@ -322,6 +325,29 @@ fn count(operand: &EventOperandWire, projection: EventProjectionWire) -> EventOp
     }
 }
 
+/// The occurrence fixture's shard, with event pages resumable for
+/// [`CURSOR_IDLE`].
+async fn boot_with_cursor_idle(path: &Path, provider: &Provider) -> (Server, Client) {
+    support_harness::install_multi_namespace_bounds();
+    let embed = KeywordDispatcher::new(&[("unmatched-embedding-token", 0)], [0x34; 16]);
+    let server = support_compose::start(path, SPACE.namespace, provider, embed, |spawn| {
+        spawn.with_event_cursor_idle(CURSOR_IDLE)
+    })
+    .await;
+    let client = Client::connect(&server, &[SPACE.namespace]).await;
+    (server, client)
+}
+
+/// A cursor refused by `case` was refused for what the case changed, not
+/// because its lease had already run out.
+fn assert_within_lease(issued: Instant, case: &str) {
+    let held = issued.elapsed();
+    assert!(
+        held < CURSOR_IDLE,
+        "{case}: the cursor was held {held:?}, past its {CURSOR_IDLE:?} lease"
+    );
+}
+
 fn page(result: EventResultWire) -> (Vec<EventPageValueWire>, Option<ByteBuf>) {
     let EventResultWire::CompletePage {
         values,
@@ -462,7 +488,7 @@ async fn event_operators_return_distinct_values_with_evidence() {
     server.stop().await;
     let budget_predicate = seed_over_budget(data.path(), budget_source, budget_actor);
 
-    let (server, mut writer) = support_occurrence::boot(data.path(), &provider).await;
+    let (server, mut writer) = boot_with_cursor_idle(data.path(), &provider).await;
     support_occurrence::create(&server, &mut writer, SPACE).await;
     let credential = mint(&server);
     let mut native = WireClient::connect(&server, &credential.secret_bytes).await;
@@ -688,6 +714,7 @@ async fn event_operators_return_distinct_values_with_evidence() {
 
     let first_page = list(&left, VALUE, 2, None);
     let (first, cursor) = page(native.event(SPACE, first_page.clone()).await);
+    let continuation_issued = Instant::now();
     assert_same_rows(&first, &baseline[..2]);
     let cursor = cursor.expect("list continuation");
     let resume = |cursor| list(&left, VALUE, 50, Some(cursor));
@@ -747,6 +774,7 @@ async fn event_operators_return_distinct_values_with_evidence() {
             "foreign credential",
         )
         .await;
+    assert_within_lease(continuation_issued, "foreign credential");
     other_client.finish().await;
 
     let reordered = operand([missing_id, left_id]);
@@ -763,6 +791,7 @@ async fn event_operators_return_distinct_values_with_evidence() {
             "consumed cursor",
         )
         .await;
+    assert_within_lease(continuation_issued, "consumed cursor");
 
     let (_, cursor) = page(native.event(SPACE, first_page.clone()).await);
     native
@@ -775,11 +804,12 @@ async fn event_operators_return_distinct_values_with_evidence() {
 
     let (_, cursor) = page(native.event(SPACE, list(&right, VALUE, 2, None)).await);
     let expired = cursor.expect("idle cursor");
-    let expires_after = Instant::now() + IDLE_LEASE + Duration::from_secs(1);
+    let expires_after = Instant::now() + CURSOR_IDLE;
 
     let revoked = mint(&server);
     let mut revoked_client = WireClient::connect(&server, &revoked.secret_bytes).await;
     let (_, cursor) = page(revoked_client.event(SPACE, first_page.clone()).await);
+    let revoked_issued = Instant::now();
     assert!(server
         .auth_store
         .revoke(&revoked.key_hash)
@@ -791,9 +821,11 @@ async fn event_operators_return_distinct_values_with_evidence() {
             "revoked credential",
         )
         .await;
+    assert_within_lease(revoked_issued, "revoked credential");
     revoked_client.finish().await;
 
     let (_, cursor) = page(native.event(SPACE, first_page.clone()).await);
+    let forget_issued = Instant::now();
     // Values order by their UTF-8 bytes, so the greatest key ("lot 90") is
     // read only after the two-value first page.
     let after_cursor = expected
@@ -815,6 +847,7 @@ async fn event_operators_return_distinct_values_with_evidence() {
             "tombstoned witness",
         )
         .await;
+    assert_within_lease(forget_issued, "tombstoned witness");
     let after_forget = full_page(native.event(SPACE, all).await);
     assert_literals(
         &after_forget,

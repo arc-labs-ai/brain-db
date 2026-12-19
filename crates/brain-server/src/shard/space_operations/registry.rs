@@ -449,7 +449,10 @@ impl<J: LaneWork> SpaceRegistry<J> {
             .map_err(|error| OpError::Internal(format!("space read capacity: {error}")))?;
         let residency = Residency::new(&bounds)
             .map_err(|error| OpError::Internal(format!("space store budget: {error}")))?;
-        let event_pages = Arc::new(event_pages::EventPages::new(read_capacity)?);
+        let event_pages = Arc::new(event_pages::EventPages::new(
+            read_capacity,
+            bounds.event_cursor_idle(),
+        )?);
         let metrics = Arc::new(RegistryMetrics::default());
         metrics.record_replay_retired_skipped(source.replay_retired_skipped());
         Ok(Self {

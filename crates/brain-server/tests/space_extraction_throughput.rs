@@ -422,11 +422,13 @@ async fn memories_written_while_one_composes_start_their_provider_calls_at_once(
     server.stop().await;
 }
 
-/// A hundred pending memories run at the provider's admission limit from the
-/// first call, wave after wave, with no gap between waves.
+/// Pending memories filling the provider's admission limit [`WAVES`] times
+/// over run at that limit from the first call, wave after wave, with no gap
+/// between waves.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_hundred_pending_memories_run_at_the_admission_limit_without_gaps() {
-    const PENDING: usize = 100;
+async fn pending_memories_run_wave_after_wave_at_the_admission_limit_without_gaps() {
+    /// Back-to-back waves of provider calls the pending memories need.
+    const WAVES: usize = 4;
     let _alone = ONE_DEPLOYMENT.lock().await;
     let data_dir = tempfile::tempdir().expect("data directory");
     let provider = SlowProvider::start(LATENCY).await;
@@ -434,15 +436,16 @@ async fn a_hundred_pending_memories_run_at_the_admission_limit_without_gaps() {
     let mut client = Client::connect(&server).await;
     client.create_space().await;
 
+    let permits = provider_permits();
+    let pending = WAVES * permits;
     let written = provider.started.elapsed();
-    for n in 0..PENDING {
+    for n in 0..pending {
         client.encode(note(n)).await;
     }
-    let settled = wait_for_compose_calls(&provider, PENDING).await;
+    let settled = wait_for_compose_calls(&provider, pending).await;
 
-    let permits = provider_permits();
     let calls = provider.calls.lock().expect("calls").clone();
-    let waves = PENDING.div_ceil(permits) as u32;
+    let waves = pending.div_ceil(permits) as u32;
     let wall = settled - written;
     let first_call = calls.starts[0];
     eprintln!(
@@ -454,7 +457,7 @@ async fn a_hundred_pending_memories_run_at_the_admission_limit_without_gaps() {
         (LATENCY * waves).as_millis()
     );
     eprintln!("throughput.pending: {}", timeline(&calls));
-    assert_eq!(calls.peak, PENDING.min(permits));
+    assert_eq!(calls.peak, pending.min(permits));
     assert!(
         calls.peak_at - first_call < LATENCY,
         "the admission limit is reached within the first provider latency"
@@ -472,7 +475,7 @@ async fn a_hundred_pending_memories_run_at_the_admission_limit_without_gaps() {
     }
     assert!(
         wall < LATENCY * waves + Duration::from_secs(2),
-        "{PENDING} memories settle in {waves} provider latencies: {wall:?}"
+        "{pending} memories settle in {waves} provider latencies: {wall:?}"
     );
     drop(client);
     server.stop().await;

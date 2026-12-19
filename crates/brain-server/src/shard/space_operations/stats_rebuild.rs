@@ -930,6 +930,86 @@ mod tests {
         }
 
         async fn encode(&self, slot: u64) {
+            let intent = self.encode_intent(slot, Some(Box::new([1.0; brain_core::VECTOR_DIM])));
+            let (receipt, ()) = futures_lite::future::zip(
+                self.owner
+                    .clone()
+                    .persist_encode(self.caller.clone(), intent),
+                self.acknowledge(slot),
+            )
+            .await;
+            receipt.unwrap();
+        }
+
+        /// ENCODE memories `slots` without embeddings, as many at once as the
+        /// space's write budget admits. Writes queued together are logged as
+        /// one batch and applied in one metadata commit, and each memory
+        /// records its own stats transition. Records commit at LSNs counting
+        /// up from the first slot. A write refused with backpressure is sent
+        /// again after its retry estimate, as a client does.
+        async fn encode_unembedded_many(&self, slots: std::ops::RangeInclusive<u64>) {
+            let admitted = self.owner.registry.bounds().write_budget_bytes().get()
+                / u64::try_from(brain_core::bounds::WAL_RECORD_BUDGET_BYTES).unwrap();
+            let window = usize::try_from(admitted).unwrap().max(1);
+            let mut lsn = *slots.start();
+            let mut pending: Vec<u64> = slots.collect();
+            while !pending.is_empty() {
+                let chunk: Vec<u64> = pending.drain(..pending.len().min(window)).collect();
+                let writes: Vec<_> = chunk
+                    .iter()
+                    .map(|&slot| {
+                        let write = self.owner.clone().persist_pipelined_encode(
+                            self.caller.clone(),
+                            self.encode_intent(slot, None),
+                        );
+                        (slot, glommio::spawn_local(write))
+                    })
+                    .collect();
+                let mut answered = glommio::spawn_local(async move {
+                    let mut refused = Vec::new();
+                    for (slot, write) in writes {
+                        match write.await {
+                            Ok(_) => {}
+                            Err(OpError::SpaceWriteBackpressure { retry_after_ms, .. }) => {
+                                refused.push((slot, retry_after_ms.get()));
+                            }
+                            Err(error) => panic!("ENCODE {slot} refused: {error:?}"),
+                        }
+                    }
+                    refused
+                });
+                let refused = loop {
+                    let next =
+                        futures_lite::future::or(async { Ok((&mut answered).await) }, async {
+                            Err(self.drain.recv_async().await.unwrap())
+                        })
+                        .await;
+                    match next {
+                        Ok(refused) => break refused,
+                        Err(message) => {
+                            let lsns: Vec<Lsn> =
+                                (lsn..).take(message.records.len()).map(Lsn).collect();
+                            lsn += lsns.len() as u64;
+                            WalReplyDisposition::for_records(&message.records).complete(
+                                &self.owner.watermark,
+                                message.reply,
+                                Ok(lsns),
+                            );
+                        }
+                    }
+                };
+                if let Some(wait) = refused.iter().map(|&(_, wait)| wait).max() {
+                    glommio::timer::sleep(Duration::from_millis(u64::from(wait))).await;
+                    pending.splice(0..0, refused.into_iter().map(|(slot, _)| slot));
+                }
+            }
+        }
+
+        fn encode_intent(
+            &self,
+            slot: u64,
+            vector: Option<Box<[f32; brain_core::VECTOR_DIM]>>,
+        ) -> SpaceEncodeIntent {
             let request = RequestId(uuid::Uuid::from_u128(u128::from(slot)));
             let space = self.key.space();
             let namespace = self.key.namespace();
@@ -940,7 +1020,7 @@ mod tests {
                     source_context: None,
                     id: MemoryId::pack(namespace.raw(), slot, 1),
                     text: "stats worker concurrent write".into(),
-                    vector: Some(Box::new([1.0; brain_core::VECTOR_DIM])),
+                    vector,
                     kind: MemoryKind::Episodic,
                     salience: Salience::default(),
                     session_id: SessionId::DEFAULT,
@@ -955,17 +1035,8 @@ mod tests {
             )
             .with_namespace(namespace)
             .with_request_hash(*blake3::hash(request.0.as_bytes()).as_bytes());
-            let intent =
-                SpaceEncodeIntent::new(self.identity, self.owner.stores.catalog(), request, write)
-                    .unwrap();
-            let (receipt, ()) = futures_lite::future::zip(
-                self.owner
-                    .clone()
-                    .persist_encode(self.caller.clone(), intent),
-                self.acknowledge(slot),
-            )
-            .await;
-            receipt.unwrap();
+            SpaceEncodeIntent::new(self.identity, self.owner.stores.catalog(), request, write)
+                .unwrap()
         }
 
         async fn close_and_recount(self, expected: u64) {
@@ -1272,9 +1343,7 @@ mod tests {
             let reader = Arc::new(fixture.reader().await);
             scan.paused.recv_async().await.unwrap();
             let first = fixture.owner.stats.attempt(fixture.identity).unwrap();
-            for slot in 1..=JOURNAL_LIMIT + 2 {
-                fixture.encode(slot).await;
-            }
+            fixture.encode_unembedded_many(1..=JOURNAL_LIMIT + 2).await;
             let expected = (StatsAnswer::Unindexed, JOURNAL_LIMIT + 2);
             assert_eq!(Fixture::read_cardinality(reader.clone()).await, expected);
 

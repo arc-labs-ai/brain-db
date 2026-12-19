@@ -40,15 +40,35 @@ use super::write_budget::WriteBudget;
 pub struct RegistryBounds {
     limits: SpaceRegistryBounds,
     write_budget_bytes: NonZeroU64,
+    event_cursor_idle: Duration,
 }
 
 impl RegistryBounds {
+    /// How long an event page stays resumable after its cursor is issued,
+    /// unless the shard is configured otherwise.
+    pub const EVENT_CURSOR_IDLE: Duration = Duration::from_secs(60);
+
     /// The bounds of one shard that dispatches `requests_in_flight` requests
     /// at once on `machine`.
     pub fn for_shard(machine: &MachineBounds, requests_in_flight: usize) -> Self {
         Self {
             limits: space_registry_bounds(machine, requests_in_flight),
             write_budget_bytes: WriteBudget::capacity_for(machine),
+            event_cursor_idle: Self::EVENT_CURSOR_IDLE,
+        }
+    }
+
+    /// How long an event page stays resumable after its cursor is issued; a
+    /// cursor presented later is refused as stale.
+    pub fn event_cursor_idle(&self) -> Duration {
+        self.event_cursor_idle
+    }
+
+    /// These bounds with event pages resumable for `idle` after each cursor.
+    pub fn with_event_cursor_idle(self, idle: Duration) -> Self {
+        Self {
+            event_cursor_idle: idle,
+            ..self
         }
     }
 
