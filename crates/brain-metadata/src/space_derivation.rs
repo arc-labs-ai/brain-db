@@ -1899,7 +1899,21 @@ pub fn remove_memory_write_identity(
     Ok(())
 }
 
+/// The write that admitted this memory, whether its processing is still
+/// running or one of its stages failed: a failed stage leaves the write's
+/// independent stages to settle against it.
 pub fn memory_write_root(
+    txn: &WriteTransaction,
+    memory_id: MemoryId,
+) -> Result<Option<WriteKey>, SettlementError> {
+    if let Some(root) = active_memory_write_root(txn, memory_id)? {
+        return Ok(Some(root));
+    }
+    memory_write_key(&txn.open_table(FAILED_MEMORY_WRITES)?, memory_id)
+}
+
+/// The write that admitted this memory while none of its stages has failed.
+fn active_memory_write_root(
     txn: &WriteTransaction,
     memory_id: MemoryId,
 ) -> Result<Option<WriteKey>, SettlementError> {
@@ -2640,13 +2654,9 @@ fn apply_space_derivation_member(
         }
         DerivationBody::Failed(failed) => {
             let memory = failed.key.memory_id();
-            let source = active_memory(txn, scope, memory)?.ok_or(OwnerRefusal::SourceNotActive)?;
-            if source.subject() != derivation.subject || source.session() != derivation.session {
-                return Err(OwnerRefusal::WrongScope.into());
-            }
-            if source.encoded_at_lsn != failed.source_revision {
-                return Err(OwnerRefusal::StaleSourceRevision.into());
-            }
+            // A failure already recorded at this LSN is an exact repeat
+            // whatever has happened to its source since: replay recognises
+            // its own record before judging the source.
             let mut failed_receipts = txn.open_table(FAILED_RECEIPTS)?;
             if let Some(prior) = failed_receipts.get(memory.to_be_bytes())? {
                 let (previous_lsn, derived_at, sealed) = prior.value();
@@ -2673,6 +2683,13 @@ fn apply_space_derivation_member(
                     applied.extraction_receipt = Some(failed.receipt.clone());
                     return Ok((applied, DerivationHistory::default()));
                 }
+            }
+            let source = active_memory(txn, scope, memory)?.ok_or(OwnerRefusal::SourceNotActive)?;
+            if source.subject() != derivation.subject || source.session() != derivation.session {
+                return Err(OwnerRefusal::WrongScope.into());
+            }
+            if source.encoded_at_lsn != failed.source_revision {
+                return Err(OwnerRefusal::StaleSourceRevision.into());
             }
             let text = open_source_text(txn, keys, memory)?.ok_or(OwnerRefusal::SourceNotActive)?;
             let text = source_str(&text)?;

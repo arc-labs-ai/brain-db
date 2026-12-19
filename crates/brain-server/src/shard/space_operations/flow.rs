@@ -68,12 +68,30 @@ pub struct ProcessingFlow {
 }
 
 impl ProcessingFlow {
-    /// A flow whose budget is measured on the volume holding `data_dir`, or
-    /// fixed at `budget` when `data_dir` is `None`. Writes wait at most
-    /// `wait` for their space to drain.
-    pub fn new(data_dir: Option<PathBuf>, budget: u64, wait: Duration) -> Self {
+    /// A flow whose budget comes from the volume holding `data_dir`, measured
+    /// now, before the shard admits its first write, and again at most every
+    /// [`BUDGET_REFRESH`]. A volume that cannot be measured leaves the budget
+    /// at [`MIN_LAG_BUDGET`]. Writes wait at most `wait` for their space to
+    /// drain. Blocking: it reads the volume's free space once.
+    pub fn on_volume(data_dir: PathBuf, wait: Duration) -> Self {
+        let flow = Self {
+            data_dir: Some(data_dir),
+            budget: AtomicU64::new(MIN_LAG_BUDGET),
+            budget_measured: Mutex::new(Some(Instant::now())),
+            spaces: Mutex::new(HashMap::new()),
+            drained: ResidencySignal::default(),
+            wait,
+        };
+        flow.measure_budget();
+        flow
+    }
+
+    /// A flow whose budget is fixed at `budget`. Writes wait at most `wait`
+    /// for their space to drain.
+    #[cfg(test)]
+    pub fn fixed(budget: u64, wait: Duration) -> Self {
         Self {
-            data_dir,
+            data_dir: None,
             budget: AtomicU64::new(budget.clamp(1, MAX_LAG_BUDGET)),
             budget_measured: Mutex::new(None),
             spaces: Mutex::new(HashMap::new()),
@@ -283,8 +301,25 @@ mod tests {
     }
 
     #[test]
+    fn a_flow_on_a_volume_measures_its_budget_before_the_first_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let before = free_bytes(dir.path()).map(budget_for_free_bytes).unwrap();
+        let flow = ProcessingFlow::on_volume(dir.path().to_path_buf(), Duration::from_secs(5));
+        let after = free_bytes(dir.path()).map(budget_for_free_bytes).unwrap();
+        let budget = flow.budget();
+        assert!(
+            (before.min(after)..=before.max(after)).contains(&budget),
+            "budget {budget} is the volume's, measured between {before} and {after}"
+        );
+        assert!(
+            !flow.budget_due(),
+            "the boot measurement counts as the latest"
+        );
+    }
+
+    #[test]
     fn a_space_within_budget_is_admitted_at_once() {
-        let flow = ProcessingFlow::new(None, 10, Duration::from_secs(5));
+        let flow = ProcessingFlow::fixed(10, Duration::from_secs(5));
         flow.record(key(), 10);
         let admitted = futures_lite::future::block_on(flow.admit(key(), Instant::now()));
         assert!(admitted.is_ok(), "a lag at the budget is not an error");
@@ -292,7 +327,7 @@ mod tests {
 
     #[test]
     fn a_lagging_space_refuses_at_the_deadline_with_its_drain_estimate() {
-        let flow = ProcessingFlow::new(None, 10, Duration::from_secs(5));
+        let flow = ProcessingFlow::fixed(10, Duration::from_secs(5));
         flow.record(key(), 50);
         std::thread::sleep(Duration::from_millis(20));
         flow.record(key(), 30);
@@ -314,7 +349,7 @@ mod tests {
 
     #[test]
     fn a_drain_wakes_a_writer_waiting_on_a_lagging_space() {
-        let flow = Arc::new(ProcessingFlow::new(None, 10, Duration::from_secs(5)));
+        let flow = Arc::new(ProcessingFlow::fixed(10, Duration::from_secs(5)));
         flow.record(key(), 11);
         let seen = flow.drained.epoch();
         let waiting = flow.drained.listen(seen).expect("no drain yet");

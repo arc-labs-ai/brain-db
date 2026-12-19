@@ -2410,7 +2410,7 @@ async fn assert_custody_memory(client: &mut TcpStream, stream_id: u32, id: u128,
 fn capture_custody_startup_events() {
     tracing_subscriber::fmt()
         .with_ansi(false)
-        .with_max_level(tracing::Level::INFO)
+        .with_max_level(tracing::Level::DEBUG)
         .try_init()
         .expect("capture startup events in the fixture process");
 }

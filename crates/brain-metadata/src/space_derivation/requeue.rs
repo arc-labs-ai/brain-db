@@ -512,7 +512,7 @@ impl MetadataDb {
             let (lsn, member) = root.value();
             WriteKey::new(lsn, member)
         });
-        let active_root = super::memory_write_root(txn, memory_id)?;
+        let active_root = super::active_memory_write_root(txn, memory_id)?;
         let skipped_root = match active_root {
             Some(root) if root.extraction_skipped(txn)? => Some(root),
             _ => None,

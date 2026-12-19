@@ -41,7 +41,7 @@ mod replay_generations;
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell, RefMut};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -79,7 +79,7 @@ use brain_metadata::{
     SpaceEntityVectorsError, SpaceEntityVectorsOutcome, SpaceLinkBatch, SpaceLinkCorruption,
     SpaceLinkError, SpaceLinkOutcome, SpacePlacement, SpacePlacements, SpaceRepairIntent,
     SpaceRepairJournal, SpaceRepairJournalError, SpaceRepairTarget, SpaceRetirementError,
-    SpaceTxnReceipt, SubjectDataKeys, SubjectKeyState, SubjectSweep,
+    SpaceTxnReceipt, SpaceWork, SubjectDataKeys, SubjectKeyState, SubjectSweep,
 };
 use brain_planner::executor::context::NamespaceStores;
 use brain_planner::executor::{ProcessLexicalAnalyzer, ResidentSpaceRecords};
@@ -263,7 +263,7 @@ pub fn replay_held_namespace(
     address: NamespaceUuid,
     resident: NonZeroUsize,
     faulted: Vec<WalRecord>,
-) -> Result<(u64, HashSet<SpaceIdentity>), ShardError> {
+) -> Result<HeldReplay, ShardError> {
     let ns_paths = stores
         .catalog()
         .lookup(namespace)
@@ -275,7 +275,7 @@ pub fn replay_held_namespace(
     }
     let records: Arc<[WalRecord]> = held.into_values().collect();
     if records.is_empty() {
-        return Ok((0, HashSet::new()));
+        return Ok(HeldReplay::default());
     }
     let view = stores.admitting(namespace);
     let pending = SpaceRepairJournal::new(view.shared(), paths, shard_uuid, resident)?
@@ -292,15 +292,34 @@ pub fn replay_held_namespace(
         space.derivation_log = Some(DerivationReplayLog::Held(Arc::clone(&records)));
     }
     let n = brain_storage::recovery::replay_held(&sinks, &records)?;
-    let repairs = match sinks.space {
+    let (records_repairs, marked_work) = match sinks.space {
         Some(space) => {
             space.finish(&view)?;
-            space.records_repairs.into_inner()
+            let marked = space.take_marked_work();
+            (space.records_repairs.into_inner(), marked)
         }
-        None => HashSet::new(),
+        None => (HashSet::new(), BTreeSet::new()),
     };
     debug!(namespace = %address, held_replayed = n, "held WAL records replayed");
-    Ok((n, repairs))
+    Ok(HeldReplay {
+        replayed: n,
+        records_repairs,
+        marked_work,
+    })
+}
+
+/// The spaces a replay marked as holding post-ack work, by kind.
+pub type ReplayedWork = BTreeSet<(SlotKey, SpaceWork)>;
+
+/// What replaying a quarantined namespace's held records did.
+#[derive(Default)]
+pub struct HeldReplay {
+    /// The held records replayed.
+    pub replayed: u64,
+    /// The generations whose records replay repaired.
+    pub records_repairs: HashSet<SpaceIdentity>,
+    /// The spaces the replay marked as holding post-ack work, by kind.
+    pub marked_work: ReplayedWork,
 }
 
 /// The records the faulted space of `identity` logged from `lsn` on, every
@@ -438,6 +457,8 @@ pub struct SpaceRecovery {
     /// The generations whose replay left out an erased subject's entries.
     left_out_rows: RefCell<HashSet<SpaceIdentity>>,
     derivation_log: Option<DerivationReplayLog>,
+    /// The spaces this replay has marked as holding post-ack work, by kind.
+    marked_work: RefCell<ReplayedWork>,
 }
 
 enum DerivationReplayLog {
@@ -592,6 +613,7 @@ impl SpaceRecovery {
             erased_skipped: Cell::new(0),
             left_out_rows: RefCell::new(HashSet::new()),
             derivation_log: None,
+            marked_work: RefCell::new(BTreeSet::new()),
         })
     }
 
@@ -608,8 +630,50 @@ impl SpaceRecovery {
             return Ok(());
         };
         let erased = owner.apply(lsn, record)?;
+        drop(owner);
         self.count_erased(identity, erased);
+        if record.effects().embeds_later() {
+            self.mark_work(
+                stores,
+                namespace,
+                identity.space(),
+                SpaceWork::MemoryVectors,
+            )?;
+        }
         Ok(())
+    }
+
+    /// Marks the space durably as holding `kind` work that a replayed record
+    /// queued, once per space and kind in this replay: the record's live write
+    /// marked it before the WAL, and a replay that applies the record keeps
+    /// the mark, so the queued work is found without waiting for another
+    /// write. A spurious mark is cleared by the worker that finds the queue
+    /// empty.
+    fn mark_work(
+        &self,
+        stores: &NamespaceStores,
+        namespace: NamespaceId,
+        space: SpaceId,
+        kind: SpaceWork,
+    ) -> Result<(), MetadataSinkError> {
+        let key = SlotKey::new(namespace, space).map_err(scope)?;
+        if !self.marked_work.borrow_mut().insert((key, kind)) {
+            return Ok(());
+        }
+        let at_unix_nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(unavailable)?
+            .as_nanos();
+        let at_unix_nanos = u64::try_from(at_unix_nanos).map_err(unavailable)?;
+        let control = stores.get(namespace).map_err(unavailable)?;
+        let txn = control.write_txn().map_err(unavailable)?;
+        brain_metadata::work_pending_mark(&txn, space, kind, at_unix_nanos).map_err(unavailable)?;
+        txn.commit().map_err(unavailable)
+    }
+
+    /// The spaces this replay marked as holding post-ack work, by kind.
+    pub fn take_marked_work(&self) -> ReplayedWork {
+        std::mem::take(&mut *self.marked_work.borrow_mut())
     }
 
     pub fn apply_transaction(
@@ -649,6 +713,18 @@ impl SpaceRecovery {
         let erased = generation.apply_transaction(lsn, transaction)?;
         drop(generation);
         self.count_erased(identity, erased);
+        if transaction
+            .operations()
+            .iter()
+            .any(|record| record.effects().embeds_later())
+        {
+            self.mark_work(
+                stores,
+                namespace,
+                identity.space(),
+                SpaceWork::MemoryVectors,
+            )?;
+        }
         Ok(())
     }
 
@@ -930,9 +1006,17 @@ impl SpaceRecovery {
         else {
             return Ok(());
         };
-        let erased = owner.apply_entity_vectors(lsn, record)?;
+        let (erased, queued_links) = owner.apply_entity_vectors(lsn, record)?;
         drop(owner);
         self.count_erased(record.identity(), erased);
+        if queued_links {
+            self.mark_work(
+                stores,
+                record.local_namespace(),
+                record.identity().space(),
+                SpaceWork::Links,
+            )?;
+        }
         Ok(())
     }
 
@@ -1842,7 +1926,7 @@ impl ReplayGeneration {
         &mut self,
         lsn: Lsn,
         record: &SpaceEntityVectorsPayload,
-    ) -> Result<u64, MetadataSinkError> {
+    ) -> Result<(u64, bool), MetadataSinkError> {
         if let Some(ceiling) = self.verify_through {
             if lsn.raw() > ceiling.raw() {
                 return Err(scope("WAL record exceeds its pending space repair ceiling"));
@@ -1878,7 +1962,7 @@ impl ReplayGeneration {
                     drop(txn);
                     return match checked.outcome() {
                         SpaceEntityVectorsOutcome::ExactRepeat(receipt) if receipt.lsn() == lsn => {
-                            Ok(0)
+                            Ok((0, false))
                         }
                         _ => Err(unproven("entity vector", identity, lsn)),
                     };
@@ -1904,7 +1988,7 @@ impl ReplayGeneration {
                 self.pin
                     .require_encode_owner(&self.db, &txn, self.namespace, self.placement)?;
                 commit_space_entity_vectors(txn, &sealed, keys, &frames, lsn).map_err(refused)?;
-                Ok(erased)
+                Ok((erased, false))
             }
             DerivedVectorRecord::Memories(sealed) => {
                 if self.verify_through.is_some() {
@@ -1913,7 +1997,7 @@ impl ReplayGeneration {
                     drop(txn);
                     return match checked.outcome() {
                         SpaceEntityVectorsOutcome::ExactRepeat(receipt) if receipt.lsn() == lsn => {
-                            Ok(0)
+                            Ok((0, false))
                         }
                         _ => Err(unproven("memory vector", identity, lsn)),
                     };
@@ -1923,7 +2007,7 @@ impl ReplayGeneration {
                 self.pin
                     .require_encode_owner(&self.db, &txn, self.namespace, self.placement)?;
                 commit_space_memory_vectors(txn, &sealed, keys, &frames, lsn).map_err(refused)?;
-                Ok(0)
+                Ok((0, true))
             }
             DerivedVectorRecord::Statements(sealed) => {
                 if self.verify_through.is_some() {
@@ -1933,7 +2017,7 @@ impl ReplayGeneration {
                     drop(txn);
                     return match checked.outcome() {
                         SpaceEntityVectorsOutcome::ExactRepeat(receipt) if receipt.lsn() == lsn => {
-                            Ok(0)
+                            Ok((0, false))
                         }
                         _ => Err(unproven("statement vector", identity, lsn)),
                     };
@@ -1944,7 +2028,7 @@ impl ReplayGeneration {
                     .require_encode_owner(&self.db, &txn, self.namespace, self.placement)?;
                 commit_space_statement_vectors(txn, &sealed, keys, &frames, lsn)
                     .map_err(refused)?;
-                Ok(0)
+                Ok((0, false))
             }
         }
     }
@@ -8622,6 +8706,82 @@ define predicate met {
             INTERLEAVED_KINDS * INTERLEAVED_SPACES.len(),
             "each record past the bound reopens its evicted generation"
         );
+    }
+
+    /// A failed extraction applied once replays as its own repeat even after
+    /// its memory left the space: replay recognises the record it applied
+    /// before judging the memory, so a restart never refuses it.
+    #[test]
+    fn a_failed_extraction_replays_as_its_own_repeat_after_its_memory_left() {
+        let fixture = Fixture::new();
+        let number = INTERLEAVED_SPACES[0];
+        let (_, records) = interleaved_records(&fixture, number);
+        {
+            let stores = stores_of(&fixture);
+            let live =
+                SpaceRecovery::new(fixture.custody.clone(), Vec::new(), REPAIR_CAPACITY).unwrap();
+            for (kind, record) in records.iter().enumerate().take(3) {
+                record.commit(&live, &stores, interleaved_lsn(kind, 0));
+            }
+            live.finish(&stores).unwrap();
+        }
+        {
+            let (pin, _, _) =
+                select_fixture_generation(fixture.root.path(), fixture.namespace, number);
+            let (db, _pin) = pin.open_clean_pinned(CACHE).unwrap();
+            let txn = db.write_txn().unwrap();
+            {
+                let mut memories = txn.open_table(MEMORIES_TABLE).unwrap();
+                let key = fixture.memory().to_be_bytes();
+                let mut row = memories.get(key).unwrap().unwrap().value();
+                row.set_flag(brain_metadata::tables::memory::flags::ACTIVE, false);
+                memories.insert(key, row).unwrap();
+            }
+            txn.commit().unwrap();
+        }
+
+        let replay =
+            SpaceRecovery::new(fixture.custody.clone(), Vec::new(), REPAIR_CAPACITY).unwrap();
+        {
+            let stores = stores_of(&fixture);
+            records[0].commit(&replay, &stores, interleaved_lsn(0, 0));
+            records[2].commit(&replay, &stores, interleaved_lsn(2, 0));
+            replay.finish(&stores).unwrap();
+        }
+    }
+
+    /// Replaying an ENCODE whose memory is embedded after its ack marks the
+    /// space durably as holding embedding work, so the embedder finds the
+    /// queued memory without waiting for another write.
+    #[test]
+    fn replaying_an_encode_without_its_vector_marks_the_space_for_embedding() {
+        let fixture = Fixture::new();
+        let embedded = fixture.payload(31, "replay embeds this memory after its ack");
+        let identity = embedded.identity();
+        let namespace = embedded.local_namespace();
+        let mut body = embedded.body_for(identity, namespace).unwrap().clone();
+        body.sealed_vector = Vec::new();
+        body.vector_dims = 0;
+        let later = SpaceEncodePayload::new(identity, embedded.native_request_id(), body).unwrap();
+        assert!(later.effects().embeds_later());
+
+        let replay =
+            SpaceRecovery::new(fixture.custody.clone(), Vec::new(), REPAIR_CAPACITY).unwrap();
+        {
+            let stores = stores_of(&fixture);
+            replay.apply(&stores, Lsn(1), &later).unwrap();
+            replay.finish(&stores).unwrap();
+        }
+        let key = SlotKey::new(namespace, identity.space()).unwrap();
+        assert_eq!(
+            replay.take_marked_work().into_iter().collect::<Vec<_>>(),
+            [(key, SpaceWork::MemoryVectors)]
+        );
+        let control = MetadataDb::open(fixture.paths.metadata_db()).unwrap();
+        let hint = brain_metadata::work_pending_get(&control.read_txn().unwrap(), identity.space())
+            .unwrap()
+            .expect("the replayed ENCODE leaves a durable hint");
+        assert!(hint.is_pending(SpaceWork::MemoryVectors));
     }
 
     pub use retire::with_retired_replay_proof;

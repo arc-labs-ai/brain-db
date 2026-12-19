@@ -3143,7 +3143,7 @@ impl QuarantineLiftJob {
         // the lift applies them with the held records, then the space opens
         // again.
         let faults = self.space_operations.synced_faults_in(id);
-        let result: Result<Option<(u64, u64)>, String> = async {
+        let result: Result<Option<(u64, u64, space_recovery::ReplayedWork)>, String> = async {
             let restore_root = self.shard_root.clone();
             let restore_stores = stores.clone();
             let lexical_indexes = self.lexical_indexes;
@@ -3175,18 +3175,18 @@ impl QuarantineLiftJob {
                                 replayable.push(fault);
                             }
                         }
-                        let (held_replayed, records_repairs) =
-                            space_recovery::replay_held_namespace(
-                                &restore_stores,
-                                Arc::clone(&custody),
-                                &shard_paths,
-                                shard_uuid,
-                                id,
-                                address,
-                                resident,
-                                faulted,
-                            )
-                            .map_err(|error| error.to_string())?;
+                        let held = space_recovery::replay_held_namespace(
+                            &restore_stores,
+                            Arc::clone(&custody),
+                            &shard_paths,
+                            shard_uuid,
+                            id,
+                            address,
+                            resident,
+                            faulted,
+                        )
+                        .map_err(|error| error.to_string())?;
+                        let records_repairs = held.records_repairs;
                         let store = restore_stores.get(id).map_err(|error| error.to_string())?;
                         let dirs = lexical_keys.dirs();
                         let mut recovery =
@@ -3198,11 +3198,11 @@ impl QuarantineLiftJob {
                         recovery.finish().log();
                         quarantine::HeldRecords::remove(&namespace)
                             .map_err(|error| error.to_string())?;
-                        Ok(Some((held_replayed, replayable)))
+                        Ok(Some((held.replayed, held.marked_work, replayable)))
                     })
                 })
                 .await?;
-            let Some((held_replayed, replayable)) = replayed else {
+            let Some((held_replayed, marked_work, replayable)) = replayed else {
                 return Ok(None);
             };
             for fault in &replayable {
@@ -3251,7 +3251,7 @@ impl QuarantineLiftJob {
                     Err(reason) => Err(reason),
                 };
                 match result {
-                    Ok(epoch) => return Ok(Some((held_replayed, epoch))),
+                    Ok(epoch) => return Ok(Some((held_replayed, epoch, marked_work))),
                     Err(reason) => {
                         #[cfg(feature = "wal-crash-test-hooks")]
                         if let Some(saturation) = &mut saturation {
@@ -3279,10 +3279,20 @@ impl QuarantineLiftJob {
         }
         .await;
         match result {
-            Ok(Some((count, published_epoch))) => {
+            Ok(Some((count, published_epoch, marked_work))) => {
                 #[cfg(feature = "wal-crash-test-hooks")]
                 lift_pause::pause_if_requested(&pause_root).await;
                 let outcome = quarantine.finish_lift(ticket, count);
+                // The replay marked its queued post-ack work durably; the
+                // running shard tracks it once the namespace admits again.
+                if let Err(error) = self.space_operations.track_replayed_work(marked_work) {
+                    tracing::warn!(
+                        target: "brain_server::shard",
+                        namespace = %address,
+                        %error,
+                        "queued work replayed by the quarantine lift is not tracked; it is found on the next write to its space or the next restart"
+                    );
+                }
                 // Rebuilds that scan during a lift may omit the namespace. Re-seed
                 // unless the lift's publication still covers it.
                 let covered = match self.hnsw_shared.try_begin_publication() {
@@ -5626,13 +5636,13 @@ fn spawn_shard_with_bounds(
                 resident,
                 Vec::new(),
             )
-            .and_then(|(count, repairs)| {
+            .and_then(|held| {
                 let namespace = stores
                     .catalog()
                     .lookup(id)
                     .ok_or_else(|| ShardError::QuarantinedNamespaceMissing(address.to_string()))?;
                 quarantine::HeldRecords::remove(&namespace)?;
-                Ok((count, repairs))
+                Ok((held.replayed, held.records_repairs))
             });
             match replayed {
                 Ok((count, repairs)) => {

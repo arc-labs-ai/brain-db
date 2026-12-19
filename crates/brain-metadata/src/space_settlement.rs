@@ -97,6 +97,34 @@ impl Stage {
         Self::StatementVectors,
     ];
 
+    const MEANING: [Self; 3] = [Self::Embedding, Self::AutoEdges, Self::TemporalEdges];
+
+    const LINKS: [Self; 2] = [Self::AutoEdges, Self::TemporalEdges];
+
+    const EXTRACTION_FAMILY: [Self; 5] = [
+        Self::Extraction,
+        Self::EntityResolution,
+        Self::StatementIndexing,
+        Self::LexicalPublication,
+        Self::StatementVectors,
+    ];
+
+    /// The stages a terminal failure of this stage ends: the stage itself and
+    /// the work that cannot proceed without it. A memory's links need its
+    /// embedding; extraction's dependents need extraction. Every other stage
+    /// of the write proceeds and settles on its own.
+    fn ended_by_failure(self) -> &'static [Self] {
+        match self {
+            Self::Embedding => &Self::MEANING,
+            Self::AutoEdges | Self::TemporalEdges => &Self::LINKS,
+            Self::Extraction
+            | Self::EntityResolution
+            | Self::StatementIndexing
+            | Self::LexicalPublication
+            | Self::StatementVectors => &Self::EXTRACTION_FAMILY,
+        }
+    }
+
     const ALL: [Self; 8] = [
         Self::Embedding,
         Self::Extraction,
@@ -603,8 +631,9 @@ impl MemoryPipeline {
             }
             WriteEvent::Failed(failure) => {
                 self.summary = PipelineSummary::Failed(failure);
-                self.outstanding.fill(0);
-                for stage in &mut self.stages {
+                for ended in failure.stage.ended_by_failure() {
+                    self.outstanding[ended.index()] = 0;
+                    let stage = &mut self.stages[ended.index()];
                     if stage.is_some_and(|entry| {
                         matches!(
                             entry.state,
@@ -1367,6 +1396,7 @@ impl Effects {
                         "failure requires a running obligation",
                     ));
                 }
+                let ended = obligation.stage.ended_by_failure();
                 let first = (root, 0, [0; 16], 0);
                 let last = (root, u8::MAX, [u8::MAX; 16], u64::MAX);
                 for row in table.range(first..=last)? {
@@ -1375,10 +1405,9 @@ impl Effects {
                     let stage = *Stage::ALL
                         .get(usize::from(key.1))
                         .ok_or(SettlementError::Inconsistent)?;
-                    self.release(key, stage, WorkState::from_running(state.value()), summary)?;
-                }
-                if self.progress.outstanding != 0 {
-                    return Err(SettlementError::Inconsistent);
+                    if ended.contains(&stage) {
+                        self.release(key, stage, WorkState::from_running(state.value()), summary)?;
+                    }
                 }
                 let failure = Failure {
                     write: transition.write,
@@ -1521,6 +1550,10 @@ pub fn apply_transition(
         .get(root)?
         .map(|row| decode_pipeline(row.value()))
         .transpose()?;
+    // A failure recorded in this attempt while the write's other stages
+    // still drain: the write stays failed once they settle.
+    let draining_failure = previous_failure
+        .is_some_and(|row| progress.is_some_and(|progress| progress.attempt == row.attempt));
     let mut effects = match (transition.change, progress, previous_failure) {
         (
             ProgressChange::Accept {
@@ -1592,6 +1625,27 @@ pub fn apply_transition(
             effects.enqueue(root, &mut summary, &obligations, initial)?;
             effects
         }
+        // A failed stage is repaired while the write's independent stages
+        // still drain: the repair opens the next attempt beside them.
+        (
+            ProgressChange::Repair {
+                obligations: initial,
+            },
+            Some(progress),
+            Some(failure),
+        ) if !initial.is_empty() && draining_failure => {
+            let attempt = failure
+                .attempt
+                .checked_add(1)
+                .ok_or(SettlementError::Overflow)?;
+            let mut effects = Effects::new(WriteProgress {
+                attempt,
+                outstanding: progress.outstanding,
+            });
+            effects.events.push(WriteEvent::RepairStarted);
+            effects.enqueue(root, &mut summary, &obligations, initial)?;
+            effects
+        }
         (change, Some(progress), _) => {
             let mut effects = Effects::new(progress);
             effects.update(
@@ -1612,26 +1666,25 @@ pub fn apply_transition(
         }
     };
 
+    // A failure is recorded when it happens, whether or not the write's other
+    // stages still drain; a repaired write that completes clears it.
     let terminal = effects.progress.outstanding == 0;
-    if terminal {
-        match (previous_failure, effects.failure) {
-            (None, Some(_)) => {
-                summary.failed_writes = summary
-                    .failed_writes
-                    .checked_add(1)
-                    .ok_or(SettlementError::Overflow)?;
-            }
-            (Some(_), None) => {
-                summary.failed_writes = summary
-                    .failed_writes
-                    .checked_sub(1)
-                    .ok_or(SettlementError::Inconsistent)?;
-            }
-            _ => {}
-        }
-        if effects.failure.is_none() {
-            effects.events.push(WriteEvent::Settled);
-        }
+    let repaired = terminal && previous_failure.is_some() && !draining_failure;
+    let write_failed = effects.failure.is_some() || draining_failure;
+    if effects.failure.is_some() && previous_failure.is_none() {
+        summary.failed_writes = summary
+            .failed_writes
+            .checked_add(1)
+            .ok_or(SettlementError::Overflow)?;
+    }
+    if repaired && effects.failure.is_none() {
+        summary.failed_writes = summary
+            .failed_writes
+            .checked_sub(1)
+            .ok_or(SettlementError::Inconsistent)?;
+    }
+    if terminal && !write_failed {
+        effects.events.push(WriteEvent::Settled);
     }
 
     summary.append_events(txn, effects.events.into_iter(), |position, event| {
@@ -1662,16 +1715,17 @@ pub fn apply_transition(
             None => obligations.remove(key)?,
         };
     }
+    let replaced = failure_bytes.is_some() || (repaired && effects.failure.is_none());
+    if let Some(previous) = previous_failure.filter(|_| replaced) {
+        failure_order.remove((previous.operation.key(), root))?;
+        failed.remove(root)?;
+    }
+    if let Some((operation, bytes)) = failure_bytes {
+        failed.insert(root, bytes.as_slice())?;
+        failure_order.insert((operation, root), ())?;
+    }
     if terminal {
         pending.remove(root)?;
-        if let Some(previous) = previous_failure {
-            failure_order.remove((previous.operation.key(), root))?;
-            failed.remove(root)?;
-        }
-        if let Some((operation, bytes)) = failure_bytes {
-            failed.insert(root, bytes.as_slice())?;
-            failure_order.insert((operation, root), ())?;
-        }
     } else {
         pending.insert(
             root,
@@ -1689,7 +1743,7 @@ pub fn apply_transition(
     if terminal {
         register(Observation::Terminal {
             write,
-            outcome: if effects.failure.is_some() {
+            outcome: if write_failed {
                 brain_core::derivation_timing::Outcome::Failed
             } else {
                 brain_core::derivation_timing::Outcome::Success
@@ -1764,6 +1818,205 @@ mod tests {
         apply(24, retried, complete(extraction(3)));
         assert_eq!(status().settled_through_lsn(), 20);
         assert_eq!(status().failed_writes(), 1);
+    }
+
+    #[test]
+    fn an_extraction_failure_leaves_the_embedding_to_settle_on_its_own() {
+        let db = generation();
+        let write = WriteKey::new(5, 0);
+        let embedding = Obligation::new(Stage::Embedding, [1; 16], 1);
+        let extraction = Obligation::new(Stage::Extraction, [1; 16], 1);
+        let links = [
+            Obligation::new(Stage::AutoEdges, [1; 16], 1),
+            Obligation::new(Stage::TemporalEdges, [1; 16], 1),
+        ];
+        let apply = |operation: u64, change| {
+            let txn = db.begin_write().unwrap();
+            apply_transition(
+                &txn,
+                Transition::new(WriteKey::new(operation, 0), write, change)
+                    .with_event_time(100 + operation),
+            )
+            .unwrap();
+            txn.commit().unwrap();
+        };
+        let complete = |obligation| ProgressChange::Complete {
+            obligation,
+            count: 0,
+            extracted: None,
+            successors: Vec::new(),
+        };
+        let status = || read_status(&db.begin_read().unwrap()).unwrap();
+
+        let mut obligations = vec![embedding, extraction];
+        obligations.extend(links);
+        apply(5, ProgressChange::Accept { obligations });
+        apply(6, ProgressChange::Start(extraction));
+        apply(
+            7,
+            ProgressChange::Fail {
+                obligation: extraction,
+                cause: FailureCause::PermanentProviderFailure,
+            },
+        );
+        let failed = status();
+        assert_eq!(failed.failed_writes(), 1, "the failure is reported at once");
+        assert_eq!(failed.first_failure().map(|f| f.write()), Some(write));
+        assert_eq!(
+            failed.settled_through_lsn(),
+            4,
+            "the outstanding embedding holds the watermark"
+        );
+        assert!(!failed.settled());
+        assert_eq!(failed.counts(ReportedStage::Embedding).pending(), 1);
+        assert_eq!(failed.counts(ReportedStage::AutoEdges).pending(), 1);
+
+        apply(8, ProgressChange::Start(embedding));
+        apply(9, complete(embedding));
+        for (operation, link) in (10..).step_by(2).zip(links) {
+            apply(operation, ProgressChange::Start(link));
+            apply(operation + 1, complete(link));
+        }
+        let settled = status();
+        assert_eq!(settled.settled_through_lsn(), 5);
+        assert!(settled.settled());
+        assert_eq!(settled.failed_writes(), 1, "the write stays failed");
+        assert_eq!(
+            settled.first_failure().map(|f| f.stage()),
+            Some(ReportedStage::Extraction)
+        );
+        let pipeline = read_pipeline(&db.begin_read().unwrap(), write)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(pipeline.summary(), PipelineSummary::Failed(_)));
+    }
+
+    #[test]
+    fn a_failed_extraction_is_repaired_while_its_embedding_still_drains() {
+        let db = generation();
+        let write = WriteKey::new(5, 0);
+        let embedding = Obligation::new(Stage::Embedding, [1; 16], 1);
+        let extraction = Obligation::new(Stage::Extraction, [1; 16], 1);
+        let retried = Obligation::new(Stage::Extraction, [1; 16], 2);
+        let apply = |operation: u64, change| {
+            let txn = db.begin_write().unwrap();
+            apply_transition(
+                &txn,
+                Transition::new(WriteKey::new(operation, 0), write, change)
+                    .with_event_time(100 + operation),
+            )
+            .unwrap();
+            txn.commit().unwrap();
+        };
+        let complete = |obligation| ProgressChange::Complete {
+            obligation,
+            count: 0,
+            extracted: None,
+            successors: Vec::new(),
+        };
+        let status = || read_status(&db.begin_read().unwrap()).unwrap();
+
+        apply(
+            5,
+            ProgressChange::Accept {
+                obligations: vec![embedding, extraction],
+            },
+        );
+        apply(6, ProgressChange::Start(extraction));
+        apply(
+            7,
+            ProgressChange::Fail {
+                obligation: extraction,
+                cause: FailureCause::RetryExhausted,
+            },
+        );
+        apply(
+            8,
+            ProgressChange::Repair {
+                obligations: vec![retried],
+            },
+        );
+        apply(9, ProgressChange::Start(retried));
+        apply(10, complete(retried));
+        assert_eq!(
+            status().settled_through_lsn(),
+            4,
+            "the embedding still holds"
+        );
+        apply(11, ProgressChange::Start(embedding));
+        apply(12, complete(embedding));
+
+        let repaired = status();
+        assert_eq!(repaired.settled_through_lsn(), 5);
+        assert_eq!(
+            repaired.failed_writes(),
+            0,
+            "the repair cleared the failure"
+        );
+        assert!(repaired.first_failure().is_none());
+        let pipeline = read_pipeline(&db.begin_read().unwrap(), write)
+            .unwrap()
+            .unwrap();
+        assert_eq!(pipeline.summary(), PipelineSummary::Settled);
+    }
+
+    #[test]
+    fn an_embedding_failure_ends_the_links_that_need_it() {
+        let db = generation();
+        let write = WriteKey::new(5, 0);
+        let embedding = Obligation::new(Stage::Embedding, [1; 16], 1);
+        let extraction = Obligation::new(Stage::Extraction, [1; 16], 1);
+        let auto = Obligation::new(Stage::AutoEdges, [1; 16], 1);
+        let temporal = Obligation::new(Stage::TemporalEdges, [1; 16], 1);
+        let apply = |operation: u64, change| {
+            let txn = db.begin_write().unwrap();
+            apply_transition(
+                &txn,
+                Transition::new(WriteKey::new(operation, 0), write, change)
+                    .with_event_time(100 + operation),
+            )
+            .unwrap();
+            txn.commit().unwrap();
+        };
+        let status = || read_status(&db.begin_read().unwrap()).unwrap();
+
+        apply(
+            5,
+            ProgressChange::Accept {
+                obligations: vec![embedding, extraction, auto, temporal],
+            },
+        );
+        apply(6, ProgressChange::Start(embedding));
+        apply(
+            7,
+            ProgressChange::Fail {
+                obligation: embedding,
+                cause: FailureCause::PermanentProviderFailure,
+            },
+        );
+        let failed = status();
+        assert_eq!(failed.counts(ReportedStage::AutoEdges).pending(), 0);
+        assert_eq!(failed.counts(ReportedStage::TemporalEdges).pending(), 0);
+        assert_eq!(
+            failed.counts(ReportedStage::Extraction).pending(),
+            1,
+            "extraction does not need the embedding"
+        );
+        assert_eq!(failed.settled_through_lsn(), 4);
+
+        apply(8, ProgressChange::Start(extraction));
+        apply(
+            9,
+            ProgressChange::Complete {
+                obligation: extraction,
+                count: 0,
+                extracted: None,
+                successors: Vec::new(),
+            },
+        );
+        let settled = status();
+        assert_eq!(settled.settled_through_lsn(), 5);
+        assert_eq!(settled.failed_writes(), 1);
     }
 
     #[test]
@@ -2822,9 +3075,9 @@ mod tests {
             let read = db.begin_read().unwrap();
             let failure = read_pipeline(&read, failed).unwrap().unwrap();
             assert_eq!(
-                failure.stage(Stage::AutoEdges),
-                None,
-                "failure clears live sibling stages"
+                failure.stage(Stage::AutoEdges).map(PipelineStage::state),
+                Some(PipelineStageState::Started),
+                "an extraction failure leaves the independent link stage live"
             );
             assert_eq!(
                 failure.stage(Stage::LexicalPublication).unwrap().state(),
@@ -2867,6 +3120,21 @@ mod tests {
             }
             assert_eq!(from_journal, skipped_pipeline);
             assert!(read_pipeline(&read, WriteKey::new(1, 2)).unwrap().is_none());
+            // The independent link stage settles on its own; the write stays failed.
+            apply(
+                WriteKey::new(19, 1),
+                failed,
+                ProgressChange::Complete {
+                    obligation: auto_edges,
+                    count: 0,
+                    extracted: None,
+                    successors: vec![],
+                },
+            );
+            let drained = read_pipeline(&db.begin_read().unwrap(), failed)
+                .unwrap()
+                .unwrap();
+            assert!(matches!(drained.summary(), PipelineSummary::Failed(_)));
             apply(
                 WriteKey::new(20, 0),
                 failed,

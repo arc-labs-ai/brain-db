@@ -1484,11 +1484,8 @@ async fn quarantine_isolates_namespace_and_replays_held_records() {
             "lift event preceded durable hold removal"
         );
         assert!(!hold_path.try_exists().unwrap());
-        // The fixture's image predates the held writes' durable embedding
-        // hint; the next write hints the space, and its embedder drains every
-        // queued memory, the replayed ones included.
-        assert_write_and_recall(&mut client).await;
         assert_held_memories(&mut client, &lsns, true).await;
+        assert_write_and_recall(&mut client).await;
         drop((client, other));
         server.stop().await;
     }

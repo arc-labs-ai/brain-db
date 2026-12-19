@@ -22,7 +22,8 @@ use brain_metadata::settlement_observations::capture;
 use brain_metadata::space_schema::SystemSchemaBaseline;
 use brain_metadata::tables::memory::MemorySubject;
 use brain_metadata::{
-    complete_derivation_lexical_publication, PlacementState, SpacePlacement, SpacePlacements, Stage,
+    complete_derivation_lexical_publication, PlacementState, SpacePlacement, SpacePlacements,
+    SpaceWork, Stage,
 };
 use brain_ops::dispatch::blocking_storage;
 use brain_ops::handlers::limits::SPACE_LIST_MAX_LIMIT;
@@ -320,6 +321,27 @@ impl SpaceOperations {
         self.hints.link_input()
     }
 
+    /// Track the post-ack work a replay on the running shard marked durably,
+    /// and wake the worker that drains each kind.
+    pub fn track_replayed_work(
+        &self,
+        work: impl IntoIterator<Item = (SlotKey, SpaceWork)>,
+    ) -> Result<(), OpError> {
+        let at_unix_nanos = now_unix_nanos()?;
+        for (key, kind) in work {
+            self.hints.mark(&self.stores, key, kind, at_unix_nanos)?;
+            match kind {
+                SpaceWork::Links => self.hints.signal_links(),
+                SpaceWork::MemoryVectors => self.hints.signal_memory_vectors(),
+                SpaceWork::StatementVectors => self.hints.signal_statement_vectors(),
+                SpaceWork::Derivation | SpaceWork::EntityVectors | SpaceWork::Consolidation => {
+                    self.hints.signal_extraction()
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The shard's space operations, its registry sized for one shard that
     /// dispatches the deployment's requests per shard.
     #[cfg(test)]
@@ -419,9 +441,8 @@ impl SpaceOperations {
             Some(proof) => source.with_reconciled_wal(proof),
             None => source,
         };
-        let flow = Arc::new(flow::ProcessingFlow::new(
-            Some(stores.catalog().shard_root().to_path_buf()),
-            flow::MIN_LAG_BUDGET,
+        let flow = Arc::new(flow::ProcessingFlow::on_volume(
+            stores.catalog().shard_root().to_path_buf(),
             flow::DEFAULT_WRITE_FLOW_WAIT,
         ));
         let hooks = Arc::new(stats_rebuild::StatsRebuildSlots::new(bounds.max_resident()));
