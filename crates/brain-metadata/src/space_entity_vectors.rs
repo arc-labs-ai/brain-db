@@ -17,7 +17,16 @@
 //! state it is applied to, so the rows a record leaves are a function of that
 //! state, the record and the keys alone.
 
+mod memories;
 mod statements;
+
+pub use memories::{
+    check_space_memory_vectors, commit_space_memory_vectors, memory_embed_dequeue,
+    memory_embed_enqueue, memory_embed_queue, memory_embed_queue_len,
+    memory_embed_queue_len_in_write, MemoryVectorEntry, MemoryVectorSettlement,
+    SealedSpaceMemoryVectors, SpaceMemoryVectors, SpaceMemoryVectorsApplied,
+    MAX_MEMORY_VECTORS_PER_RECORD, MEMORY_BODY_TAG,
+};
 
 pub use statements::{
     check_space_statement_vectors, commit_space_statement_vectors, statement_vector_placements,
@@ -96,6 +105,7 @@ const VECTOR_BYTES: usize = VECTOR_DIM * 4;
 pub enum DerivedVectorRecord {
     Entities(SealedSpaceEntityVectors),
     Statements(SealedSpaceStatementVectors),
+    Memories(SealedSpaceMemoryVectors),
 }
 
 pub fn open_derived_vectors(
@@ -125,6 +135,15 @@ pub fn open_derived_vectors(
             keys,
         )
         .map(DerivedVectorRecord::Statements),
+        Some(MEMORY_BODY_TAG) => SealedSpaceMemoryVectors::open(
+            identity,
+            namespace,
+            batch,
+            derived_at_unix_nanos,
+            body,
+            keys,
+        )
+        .map(DerivedVectorRecord::Memories),
         _ => Err(SpaceEntityVectorsInvalid::BodyEncoding.into()),
     }
 }
@@ -162,6 +181,8 @@ pub enum SpaceEntityVectorsInvalid {
     DuplicateEntity(EntityId),
     #[error("statement {0:?} appears more than once")]
     DuplicateStatement(brain_core::StatementId),
+    #[error("memory {0:?} appears more than once")]
+    DuplicateMemory(brain_core::MemoryId),
     #[error("entity ids must be non-nil")]
     NilEntity,
     #[error("the model fingerprint must be non-nil")]
@@ -225,6 +246,12 @@ pub enum SpaceEntityVectorsError {
     Storage(#[from] redb::StorageError),
     #[error("redb commit: {0}")]
     Commit(#[from] redb::CommitError),
+    #[error("memory vector frame: {0}")]
+    MemoryFrame(crate::MemoryPayloadError),
+    #[error("memory vector settlement: {0}")]
+    Settlement(Box<crate::SettlementError>),
+    #[error("memory vector link queue: {0}")]
+    LinkQueue(Box<crate::SpaceLinkError>),
 }
 
 // ---------------------------------------------------------------------------

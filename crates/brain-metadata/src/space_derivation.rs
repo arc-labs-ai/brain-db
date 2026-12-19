@@ -1838,6 +1838,9 @@ const MEMORY_WRITES: TableDefinition<[u8; 16], (u64, u32)> =
 const WRITE_MEMORIES: TableDefinition<(u64, u32), [u8; 16]> =
     TableDefinition::new("__space_settlement_write_memories");
 
+/// Accept a memory's write into the settlement ledger with its stage
+/// obligations. A memory written without its vector (`embedding`) also waits
+/// for its embedding before its write settles.
 #[cfg(target_os = "linux")]
 pub fn admit_memory_write(
     txn: &WriteTransaction,
@@ -1845,6 +1848,7 @@ pub fn admit_memory_write(
     lsn: Lsn,
     member: u32,
     at_unix_nanos: u64,
+    embedding: bool,
 ) -> Result<(), SettlementError> {
     use redb::ReadableTableMetadata;
 
@@ -1856,18 +1860,16 @@ pub fn admit_memory_write(
         crate::space_settlement::initialize_settlement(txn)?;
     }
     let root = WriteKey::new(lsn.raw(), member);
-    let obligations = [Stage::Extraction, Stage::AutoEdges, Stage::TemporalEdges]
-        .map(|stage| memory_obligation(root, memory_id, stage));
+    let obligations = embedding
+        .then_some(Stage::Embedding)
+        .into_iter()
+        .chain([Stage::Extraction, Stage::AutoEdges, Stage::TemporalEdges])
+        .map(|stage| memory_obligation(root, memory_id, stage))
+        .collect();
     apply_transition(
         txn,
-        Transition::new(
-            root,
-            root,
-            ProgressChange::Accept {
-                obligations: obligations.into(),
-            },
-        )
-        .with_event_time(at_unix_nanos),
+        Transition::new(root, root, ProgressChange::Accept { obligations })
+            .with_event_time(at_unix_nanos),
     )?;
     txn.open_table(MEMORY_WRITES)?
         .insert(memory_id.to_be_bytes(), (root.lsn(), root.member()))?;

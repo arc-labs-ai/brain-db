@@ -180,6 +180,9 @@ pub enum SpaceEncodeStage {
     AutoEdge = 0,
     TemporalEdge = 1,
     Extractor = 2,
+    /// The memory's embedding, written after the acknowledgement. Promised
+    /// exactly when the body carries no vector.
+    Embedding = 3,
 }
 
 /// Original schema observation and the bounded stages queued by this write.
@@ -200,6 +203,19 @@ impl SpaceEncodeEffects {
                 | 1 << SpaceEncodeStage::Extractor as u8,
         }
     }
+    /// The derivation stages plus the memory's embedding: an insert whose
+    /// body carries no vector.
+    pub const fn embedded_later(has_active_schema: bool) -> Self {
+        Self {
+            has_active_schema,
+            stages: Self::derivations(has_active_schema).stages
+                | 1 << SpaceEncodeStage::Embedding as u8,
+        }
+    }
+    /// Whether the write's memory is embedded after its acknowledgement.
+    pub const fn embeds_later(self) -> bool {
+        self.stages & (1 << SpaceEncodeStage::Embedding as u8) != 0
+    }
     pub fn new(
         has_active_schema: bool,
         stages: impl IntoIterator<Item = SpaceEncodeStage>,
@@ -215,7 +231,10 @@ impl SpaceEncodeEffects {
         Self::from_encoded(has_active_schema as u8, mask)
     }
     pub fn from_encoded(schema: u8, stages: u8) -> Result<Self, SpaceEncodePayloadError> {
-        if schema > 1 || stages != Self::derivations(false).stages {
+        if schema > 1
+            || (stages != Self::derivations(false).stages
+                && stages != Self::embedded_later(false).stages)
+        {
             return Err(SpaceEncodePayloadError::InvalidEffects);
         }
         Ok(Self {
@@ -231,6 +250,7 @@ impl SpaceEncodeEffects {
     }
     pub fn stages(self) -> impl Iterator<Item = SpaceEncodeStage> {
         [
+            SpaceEncodeStage::Embedding,
             SpaceEncodeStage::AutoEdge,
             SpaceEncodeStage::TemporalEdge,
             SpaceEncodeStage::Extractor,
@@ -284,10 +304,15 @@ impl SpaceEncodePayload {
         if body.tier > 3 {
             return Err(WalPayloadError::BadTrustTier(body.tier).into());
         }
+        let effects = if body.sealed_vector.is_empty() {
+            SpaceEncodeEffects::embedded_later(false)
+        } else {
+            SpaceEncodeEffects::derivations(false)
+        };
         Ok(Self {
             identity,
             native_request_id,
-            effects: SpaceEncodeEffects::derivations(false),
+            effects,
             body,
             sealed_source: Vec::new(),
             encoded_len,
@@ -408,6 +433,9 @@ impl SpaceEncodePayload {
         if !reader.is_at_end() {
             return Err(WalPayloadError::TrailingBytes(reader.remaining()).into());
         }
+        if effects.embeds_later() != body.sealed_vector.is_empty() {
+            return Err(SpaceEncodePayloadError::InvalidEffects);
+        }
         Self::new(identity, native_request_id, body)?
             .with_effects(effects)
             .with_sealed_source(sealed_source)
@@ -416,7 +444,7 @@ impl SpaceEncodePayload {
 
 #[derive(Debug, thiserror::Error)]
 pub enum SpaceEncodePayloadError {
-    #[error("space ENCODE requires exactly the extraction stage and a boolean schema flag")]
+    #[error("space ENCODE requires exactly the derivation stages, the embedding stage exactly when it carries no vector, and a boolean schema flag")]
     InvalidEffects,
     #[error("space ENCODE salience must be finite and within [0, 1]")]
     InvalidSalience,
@@ -3106,7 +3134,14 @@ mod tests {
                 SpaceEncodeEffects::from_encoded(u8::from(schema), 0x07).unwrap(),
                 effects
             );
-            for refused in [0x04, 0x03, 0x0f, 0x0c] {
+            let later = SpaceEncodeEffects::embedded_later(schema);
+            assert_eq!(
+                later.stages().collect::<Vec<_>>(),
+                [Embedding, AutoEdge, TemporalEdge, Extractor]
+            );
+            assert_eq!(later.encoded(), [u8::from(schema), 0x0f]);
+            assert!(later.embeds_later());
+            for refused in [0x04, 0x03, 0x0b, 0x0c, 0x08] {
                 assert!(matches!(
                     SpaceEncodeEffects::from_encoded(u8::from(schema), refused),
                     Err(SpaceEncodePayloadError::InvalidEffects)
@@ -3121,6 +3156,23 @@ mod tests {
             decoded.effects().stages().collect::<Vec<_>>(),
             [AutoEdge, TemporalEdge, Extractor]
         );
+        // A record whose promise disagrees with its body is refused.
+        let promises_embedding = payload.with_effects(SpaceEncodeEffects::embedded_later(false));
+        assert!(matches!(
+            SpaceEncodePayload::decode(&promises_embedding.encode_to_bytes()),
+            Err(SpaceEncodePayloadError::InvalidEffects)
+        ));
+    }
+
+    #[test]
+    fn an_encode_without_its_vector_promises_its_embedding() {
+        let (identity, mut body) = space_encode_fixture();
+        body.sealed_vector = Vec::new();
+        body.vector_dims = 0;
+        let payload = SpaceEncodePayload::new(identity, NATIVE_ENCODE_REQUEST, body).unwrap();
+        assert!(payload.effects().embeds_later());
+        let decoded = SpaceEncodePayload::decode(&payload.encode_to_bytes()).unwrap();
+        assert_eq!(decoded.effects(), SpaceEncodeEffects::embedded_later(false));
     }
 
     #[test]

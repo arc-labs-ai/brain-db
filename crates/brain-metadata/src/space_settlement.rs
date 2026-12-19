@@ -79,6 +79,7 @@ impl WriteKey {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Archive, Deserialize, Serialize)]
 #[repr(u8)]
 pub enum Stage {
+    Embedding,
     Extraction,
     EntityResolution,
     StatementIndexing,
@@ -96,7 +97,8 @@ impl Stage {
         Self::StatementVectors,
     ];
 
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
+        Self::Embedding,
         Self::Extraction,
         Self::EntityResolution,
         Self::StatementIndexing,
@@ -106,7 +108,8 @@ impl Stage {
         Self::TemporalEdges,
     ];
 
-    const PROJECTED: [Self; 7] = [
+    const PROJECTED: [Self; 8] = [
+        Self::Embedding,
         Self::Extraction,
         Self::EntityResolution,
         Self::StatementIndexing,
@@ -118,19 +121,21 @@ impl Stage {
 
     fn index(self) -> usize {
         match self {
-            Self::Extraction => 0,
-            Self::EntityResolution => 1,
-            Self::StatementIndexing => 2,
-            Self::LexicalPublication => 3,
-            Self::StatementVectors => 4,
-            Self::AutoEdges => 5,
-            Self::TemporalEdges => 6,
+            Self::Embedding => 0,
+            Self::Extraction => 1,
+            Self::EntityResolution => 2,
+            Self::StatementIndexing => 3,
+            Self::LexicalPublication => 4,
+            Self::StatementVectors => 5,
+            Self::AutoEdges => 6,
+            Self::TemporalEdges => 7,
         }
     }
 
     /// The lifecycle stage that owns this work in read projections.
     pub fn reported(self) -> ReportedStage {
         match self {
+            Self::Embedding => ReportedStage::Embedding,
             Self::Extraction => ReportedStage::Extraction,
             Self::EntityResolution => ReportedStage::EntityResolution,
             Self::StatementIndexing => ReportedStage::StatementIndexing,
@@ -145,6 +150,7 @@ impl Stage {
 /// The set of lifecycle stages shown on every external surface.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReportedStage {
+    Embedding,
     Extraction,
     EntityResolution,
     StatementIndexing,
@@ -157,13 +163,14 @@ pub enum ReportedStage {
 impl ReportedStage {
     fn index(self) -> usize {
         match self {
-            Self::Extraction => 0,
-            Self::EntityResolution => 1,
-            Self::StatementIndexing => 2,
-            Self::LexicalPublication => 3,
-            Self::StatementVectors => 4,
-            Self::AutoEdges => 5,
-            Self::TemporalEdges => 6,
+            Self::Embedding => 0,
+            Self::Extraction => 1,
+            Self::EntityResolution => 2,
+            Self::StatementIndexing => 3,
+            Self::LexicalPublication => 4,
+            Self::StatementVectors => 5,
+            Self::AutoEdges => 6,
+            Self::TemporalEdges => 7,
         }
     }
 }
@@ -1704,6 +1711,7 @@ mod tests {
         assert_eq!(
             Stage::ALL.map(Stage::reported),
             [
+                ReportedStage::Embedding,
                 ReportedStage::Extraction,
                 ReportedStage::EntityResolution,
                 ReportedStage::StatementIndexing,
@@ -1715,8 +1723,8 @@ mod tests {
         );
 
         let summary = Summary {
-            queued: [1, 2, 3, 4, 5, 6, 7],
-            running: [7, 6, 5, 4, 3, 2, 1],
+            queued: [8, 1, 2, 3, 4, 5, 6, 7],
+            running: [9, 7, 6, 5, 4, 3, 2, 1],
             ..Summary::default()
         };
         let status = SpaceSettlement {
@@ -1726,6 +1734,7 @@ mod tests {
             latest_failure: None,
         };
         for (stage, queued, running) in [
+            (ReportedStage::Embedding, 8, 9),
             (ReportedStage::Extraction, 1, 7),
             (ReportedStage::EntityResolution, 2, 6),
             (ReportedStage::StatementIndexing, 3, 5),
@@ -1970,7 +1979,7 @@ mod tests {
         let write = WriteKey::new(1, 0);
         let memory = MemoryId::pack(1, 1, 1);
         let txn = db.begin_write().unwrap();
-        admit_memory_write(&txn, memory, Lsn(1), 0, 10).unwrap();
+        admit_memory_write(&txn, memory, Lsn(1), 0, 10, false).unwrap();
         txn.commit().unwrap();
 
         let txn = db.begin_write().unwrap();
@@ -2016,7 +2025,7 @@ mod tests {
                 (ReportedStage::TemporalEdges, Queued),
             ]
         );
-        assert_eq!(live.outstanding, [0, 0, 0, 0, 0, 1, 1]);
+        assert_eq!(live.outstanding, [0, 0, 0, 0, 0, 0, 1, 1]);
         assert_eq!(live.summary(), PipelineSummary::Processing);
 
         let txn = db.begin_write().unwrap();

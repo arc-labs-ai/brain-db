@@ -241,8 +241,8 @@ fn folded_derivation_round_trip_queues_one_vector_per_write() {
     ));
     let txn = db.write_txn().unwrap();
     crate::space_settlement::initialize_settlement(&txn).unwrap();
-    admit_memory_write(&txn, first, Lsn(1), 0, AT).unwrap();
-    admit_memory_write(&txn, second, Lsn(2), 0, AT).unwrap();
+    admit_memory_write(&txn, first, Lsn(1), 0, AT, false).unwrap();
+    admit_memory_write(&txn, second, Lsn(2), 0, AT, false).unwrap();
     crate::space_statement_vectors::statement_embed_enqueue(&txn, stored, AT).unwrap();
     txn.commit().unwrap();
     assert_eq!(statement_len(&db), 0);
