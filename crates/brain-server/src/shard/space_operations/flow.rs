@@ -237,7 +237,7 @@ fn free_bytes(dir: &std::path::Path) -> Option<u64> {
     }
     // SAFETY: statvfs returned 0, so it initialised `stat`.
     let stat = unsafe { stat.assume_init() };
-    Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+    Some(stat.f_bavail.saturating_mul(stat.f_frsize))
 }
 
 impl SpaceOperations {

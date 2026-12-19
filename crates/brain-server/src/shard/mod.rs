@@ -8756,6 +8756,14 @@ const _: fn() = || {
 // Unit tests
 // ---------------------------------------------------------------------------
 
+/// Spaces one shard embeds memories for at once: the machine's parallelism,
+/// at most eight.
+fn memory_vector_permits() -> NonZeroUsize {
+    std::thread::available_parallelism().map_or(NonZeroUsize::MIN, |cores| {
+        cores.min(NonZeroUsize::new(8).unwrap_or(NonZeroUsize::MIN))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::snapshot_bundle::NewSnapshotManifest as _;
@@ -12944,12 +12952,4 @@ mod tests {
             "nothing is written to the shard store on the way to the refusal",
         );
     }
-}
-
-/// Spaces one shard embeds memories for at once: the machine's parallelism,
-/// at most eight.
-fn memory_vector_permits() -> NonZeroUsize {
-    std::thread::available_parallelism().map_or(NonZeroUsize::MIN, |cores| {
-        cores.min(NonZeroUsize::new(8).unwrap_or(NonZeroUsize::MIN))
-    })
 }
