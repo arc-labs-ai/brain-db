@@ -656,7 +656,8 @@ mod settlement {
             let value = status(&mut client, SPACE.act_as(SUBJECT)).await;
             assert_pending(&value, 1, 1, 0, 1);
             assert_eq!(value.accepted_write_lsn, 2);
-            assert_eq!(value.settled_through_lsn, 0);
+            // Write 1 failed terminally and is settled; write 2 is pending.
+            assert_eq!(value.settled_through_lsn, 1);
             assert!(!value.settled);
             assert_eq!(value.failed_writes, 1);
             assert_eq!(value.first_failure, value.latest_failure);
@@ -694,8 +695,8 @@ mod settlement {
         let failed_only = status(&mut client, SPACE.act_as(SUBJECT)).await;
         assert_pending(&failed_only, 0, 0, 0, 0);
         assert_eq!(failed_only.failed_writes, 1);
-        assert_eq!(failed_only.settled_through_lsn, 0);
-        assert!(!failed_only.settled);
+        assert_eq!(failed_only.settled_through_lsn, 2);
+        assert!(failed_only.settled, "failures are reported, not pending");
         server.stop().await;
     }
 

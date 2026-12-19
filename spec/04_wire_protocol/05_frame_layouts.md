@@ -1220,7 +1220,7 @@ struct ClaimView {
 | `evidence_complete` | Whether all cited memories are present in `memories`. For Passages, dropping any candidate makes it false. For Scalar and Empty it is true. A gap in evidence leaves the answer shape intact. |
 | `relevance` | Unjudged=0, Matched=1, NoMatch=2. Whether a Passages answer found anything that answers the cue, judged per memory against the space's own statistics (§13.01 "Relevance: no match"). NoMatch returns no memories. Every other shape is Unjudged. |
 | `trace` | Omitted unless requested. |
-| `settled_through_lsn` | The space's settled watermark when the read started: every write at or below it was fully processed (meaning, links, facts) and is visible to this read. A memory found by text can be newer. |
+| `settled_through_lsn` | The space's settled watermark when the read started: every write at or below it finished processing (meaning, links, facts) and is visible to this read, or ended in a terminal failure that SPACE_STATUS reports. A memory found by text can be newer. |
 | `accepted_write_lsn` | The space's newest accepted write when the read started. |
 
 When omitted, `shape` decodes as Passages, `shape_disposition` as

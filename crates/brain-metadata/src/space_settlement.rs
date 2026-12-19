@@ -1024,11 +1024,10 @@ pub fn read_status(txn: &ReadTransaction) -> Result<SpaceSettlement, SettlementE
         }
         None => None,
     };
-    let earliest_pending = pending.first()?.map(|(key, _)| key.value().0);
-    let earliest_blocking = earliest_pending
-        .into_iter()
-        .chain(first_failure.map(|row| row.failure.write.lsn))
-        .min();
+    // Only outstanding work holds the watermark. A write whose processing
+    // ended in a terminal failure is settled with that failure: it stays
+    // reported through the failure fields and never holds later writes.
+    let earliest_blocking = pending.first()?.map(|(key, _)| key.value().0);
     let accepted = summary.accepted.map_or(0, WriteKey::lsn);
     let settled_through_lsn = match earliest_blocking {
         Some(lsn) => accepted.min(lsn.checked_sub(1).ok_or(SettlementError::Inconsistent)?),
@@ -1705,6 +1704,67 @@ mod tests {
     use redb::{Database, ReadableDatabase, ReadableTableMetadata};
 
     use super::*;
+
+    #[test]
+    fn a_terminal_failure_does_not_hold_the_watermark_below_later_processed_writes() {
+        let db = generation();
+        let failing = WriteKey::new(5, 0);
+        let later = WriteKey::new(13, 0);
+        let retried = WriteKey::new(20, 0);
+        let extraction = |item| Obligation::new(Stage::Extraction, [item; 16], 1);
+        let apply = |operation: u64, write: WriteKey, change| {
+            let txn = db.begin_write().unwrap();
+            apply_transition(
+                &txn,
+                Transition::new(WriteKey::new(operation, 0), write, change)
+                    .with_event_time(100 + operation),
+            )
+            .unwrap();
+            txn.commit().unwrap();
+        };
+        let accept = |obligation| ProgressChange::Accept {
+            obligations: vec![obligation],
+        };
+        let complete = |obligation| ProgressChange::Complete {
+            obligation,
+            count: 1,
+            extracted: None,
+            successors: Vec::new(),
+        };
+        let status = || read_status(&db.begin_read().unwrap()).unwrap();
+
+        apply(5, failing, accept(extraction(1)));
+        apply(13, later, accept(extraction(2)));
+        apply(14, failing, ProgressChange::Start(extraction(1)));
+        apply(
+            15,
+            failing,
+            ProgressChange::Fail {
+                obligation: extraction(1),
+                cause: FailureCause::InvalidData,
+            },
+        );
+        apply(16, later, ProgressChange::Start(extraction(2)));
+        apply(17, later, complete(extraction(2)));
+
+        let settled = status();
+        assert_eq!(settled.settled_through_lsn(), 13);
+        assert!(settled.settled(), "a terminal failure is settled with it");
+        assert_eq!(settled.failed_writes(), 1);
+        assert_eq!(settled.first_failure().map(|f| f.write()), Some(failing));
+
+        // A transient failure goes back to the queue and still holds the watermark.
+        apply(20, retried, accept(extraction(3)));
+        apply(21, retried, ProgressChange::Start(extraction(3)));
+        apply(22, retried, ProgressChange::Retry(extraction(3)));
+        let held = status();
+        assert_eq!(held.settled_through_lsn(), 19);
+        assert!(!held.settled());
+        apply(23, retried, ProgressChange::Start(extraction(3)));
+        apply(24, retried, complete(extraction(3)));
+        assert_eq!(status().settled_through_lsn(), 20);
+        assert_eq!(status().failed_writes(), 1);
+    }
 
     #[test]
     fn memories_reported_stage() {

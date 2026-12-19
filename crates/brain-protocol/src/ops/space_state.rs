@@ -32,7 +32,10 @@ pub struct SpaceStatusRequest {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SpaceStatusResponse {
     pub accepted_write_lsn: u64,
+    /// Every write at or below this LSN has no outstanding work: it finished
+    /// processing or ended in a terminal failure reported below.
     pub settled_through_lsn: u64,
+    /// No write has outstanding work; terminal failures do not hold it false.
     pub settled: bool,
     /// Writes whose memory still waits for its embedding.
     pub embedding_pending: u64,
@@ -44,6 +47,7 @@ pub struct SpaceStatusResponse {
     pub statement_vectors_in_flight: u64,
     pub auto_edges_pending: u64,
     pub temporal_edges_pending: u64,
+    /// Writes whose processing ended in a terminal failure.
     pub failed_writes: u64,
     pub first_failure: Option<SpaceStatusFailure>,
     pub latest_failure: Option<SpaceStatusFailure>,

@@ -740,9 +740,10 @@ async fn subscribe_settled_matches_space_status() {
     assert_eq!(stage, LifecycleStage::Extraction);
     assert_eq!(cause, brain_protocol::LifecycleFailureCause::RetryExhausted);
     let status = reader.status(None).await;
-    assert!(!status.settled);
+    // A terminal failure is settled with its failure; it is reported, not pending.
+    assert!(status.settled);
     assert_eq!(status.accepted_write_lsn, failure.write_lsn);
-    assert!(status.settled_through_lsn < failure.write_lsn);
+    assert_eq!(status.settled_through_lsn, failure.write_lsn);
     assert_eq!(status.extraction_pending, 0);
     assert_eq!(status.failed_writes, 1);
     let detail = SpaceStatusFailure {
@@ -906,7 +907,10 @@ async fn space_status_reports_failure_time_and_memory_id() {
     let mut reader = Peer::direct(&server, TARGET, bits::RECALL).await;
     let status = reader.status(None).await;
     assert_eq!(status.failed_writes, 1);
-    assert!(!status.settled);
+    assert!(
+        status.settled,
+        "a terminal failure does not hold the watermark"
+    );
     let detail = SpaceStatusFailure {
         write_lsn: root.lsn(),
         member: root.member(),
