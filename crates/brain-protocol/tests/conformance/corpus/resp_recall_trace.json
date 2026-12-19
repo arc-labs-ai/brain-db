@@ -509,6 +509,8 @@
         ],
         "graph_truncations": 1
       }
-    }
+    },
+    "settled_through_lsn": 0,
+    "accepted_write_lsn": 0
   }
 }

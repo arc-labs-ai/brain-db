@@ -334,11 +334,13 @@ payload is two CBOR empty maps (`a0 a0`).
 |---|---|
 | `accepted_write_lsn`, `settled_through_lsn` | uint, up to 64 bits each |
 | `settled` | bool |
+| `embedding_pending` | uint, up to 64 bits |
 | `extraction_pending`, `entity_resolution_pending`, `statement_indexing_pending`, `lexical_publication_pending` | uint, up to 64 bits each |
 | `statement_vectors_queued`, `statement_vectors_in_flight` | uint, up to 64 bits each |
 | `auto_edges_pending`, `temporal_edges_pending`, `failed_writes` | uint, up to 64 bits each |
 | `first_failure`, `latest_failure` | failure map or CBOR null, each key present |
 | `schema_rederivation` | required map |
+| `processing_lag`, `processing_lag_budget` | uint, up to 64 bits each |
 
 `extraction_pending` includes queued and running extraction work.
 

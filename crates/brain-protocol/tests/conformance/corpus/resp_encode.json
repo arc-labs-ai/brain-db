@@ -113,6 +113,7 @@
     "pending_stages": [
       0
     ],
-    "has_active_schema": true
+    "has_active_schema": true,
+    "processing_lag": 0
   }
 }

@@ -2,20 +2,19 @@
 
 The consistency guarantees Brain provides for its operations.
 
-## 1. The model: per-shard linearizable writes, immediately-visible semantic reads
+## 1. The model: per-shard linearizable writes, immediately-visible text, settled meaning
 
 - **Writes within a shard** are linearizable. Requests overlap on a shard, but their commits do not: the order is the order in which their redb write transactions commit, and a write issued after another's ack sees it.
-- **A write's own memory is in the semantic index the moment its ack returns.** The HNSW insert happens inside the write submission, before the metadata commit and before the ack (`crates/brain-ops/src/writer/submit.rs:339-349`), and the index serves a freshly-inserted vector from a pending buffer at exact cosine until a later flush folds it into the main graph. There is no publication lag to wait out and nothing to opt into.
-- **That is not a promise that the next RECALL returns it.** RECALL fuses three lanes, and the new memory's lexical entry rides a group commit; when it lands it changes how RRF ranks the whole pool. Measured, a fresh memory comes back on the first recall after its ack **47 times out of 57**. Index membership is immediate; *retrieval* of it on the first attempt is not guaranteed.
-- **What is eventual is everything derived from the write**, not the write: the lexical index's group commit, and the three post-ack derivation stages (auto-edge, temporal-edge, extractor) — which are the **three** `StageKind`s, the whole set. `CausalEdge` is a worker, not a stage kind, and emits no `StageCompleted`.
+- **A write's own memory is readable by text the moment its ack returns.** The ack follows the WAL sync and the owner commit of the memory row and its lexical posting; no embedder or model call precedes it.
+- **Meaning follows the embedding stage.** The memory's vector is written after the ack ([02_write_pipeline.md §3a](02_write_pipeline.md#3a-embedding-after-the-acknowledgement)); until it lands the memory has no similarity hits and no similarity or temporal edges.
+- **What is eventual is everything derived from the write**: the embedding, the link stages (auto-edge, temporal-edge) and extraction — the four `StageKind`s. `CausalEdge` is a worker, not a stage kind, and emits no `StageCompleted`.
+- **Every RECALL reports the watermark it read at.** `settled_through_lsn` is the space's settled watermark when the read started: every write at or below it is fully visible, meaning and facts included. A client that needs a write's meaning or facts waits until `settled_through_lsn ≥` the write's `lsn` (SPACE_STATUS, SUBSCRIBE or `wait: derived`).
 
 There is **no `consistency` parameter and no `ReadAfterWrite` mode.** It would have nothing to wait for on the path it was designed for, and it could not deliver what it promised on the paths that really are asynchronous — a flag that blocked until extraction finished would turn every read into a write-latency read.
 
-## 2. Why the semantic index is synchronous
+## 2. Why the embedding is not on the write path
 
-The alternative — insert into the index from a background worker and let reads see an epoch-old snapshot — buys a shorter write path and pays for it with a class of bug the caller cannot work around: `encode` returns success, the immediately following `recall` misses, and nothing in either response says why. Every client then grows a sleep or a retry loop.
-
-Inserting on the write path costs the encode a buffer append, which is cheap because the pending buffer is a flat vector searched by brute force. The brute-force scan is bounded by how often the flush runs, not by corpus size, so the cost stays with the writer instead of leaking into every reader's mental model.
+An embedding is a provider call that dominated the write: hundreds of milliseconds per write, paid before the ack, made the ack latency and the write throughput a function of the provider. The write is acknowledged on its durable record instead, and its text is searchable at once. A read that missed a fresh memory says so: its `settled_through_lsn` is below the write's `lsn`.
 
 A tombstone is visible on the same terms: `FORGET` marks the id in the pending tombstone set, and the very next search filters it out.
 

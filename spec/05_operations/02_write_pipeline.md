@@ -1,8 +1,9 @@
 # 05.02 Write Pipeline
 
 The write-side cognitive primitives are ENCODE (store), FORGET (delete), and
-LINK / UNLINK (relate). ENCODE's synchronous phases are `validate` → `embed` →
-`reserve` → `persist`. The ack follows WAL sync and owner apply.
+LINK / UNLINK (relate). ENCODE's synchronous phases are `validate` → `reserve`
+→ `persist`. The ack follows WAL sync and owner apply; no embedder or model call
+precedes it. The memory's embedding is the first post-ack stage (§3a).
 MATERIALIZE_PROCEDURAL is a structured read documented below.
 
 Every latency number in this file is a **design target**. No percentile in this
@@ -34,13 +35,14 @@ request field through which to try.
 Brain, in order:
 
 1. **`validate`** checks the text, source context and session, applies router policy (kind, salience), and peeks the idempotency table.
-2. **`embed`** — BGE-small → the 384-dimension vector.
-3. **`reserve`** — mints the version-stamped `MemoryId` from the shard's slot counter.
-4. **`persist`** appends and syncs the WAL, inserts the memory's HNSW point, and commits the source record and pending work in the owner transaction.
+2. **`reserve`** — mints the version-stamped `MemoryId` from the shard's slot counter.
+3. **`persist`** appends the WAL record (group-committed with the other writes in flight), and once it is synced commits the memory row, its sealed text, its lexical posting, its settlement obligations and its queue rows in the owner transaction.
 
-After the response, the memory is durable and its vector is in the semantic
-index. What the write *derives* — the lexical index entry and the three post-ack
-stages — is still settling; see §6 and §17a.
+After the response, the memory is durable and readable by text. Its meaning
+(vector), similarity and temporal links and its facts are derived after the
+ack: the embedding stage (§3a), then the link and extraction stages. The space's
+settled watermark stays below the write until every one of them has settled;
+see §6 and §17a.
 
 ### 2. The arguments
 
@@ -165,9 +167,10 @@ struct EncodeResponse {
     created_at_unix_nanos: u64,       // Server write time
     edges_out_count: u32,             // Outgoing edges that survived
     embedding_model_fp: [u8; 16],     // The model that produced this vector
-    pending_stages: Vec<StageKind>,   // The background stages this write queued
+    pending_stages: Vec<StageKind>,   // The background stages this write queued, `Embedding` first
     has_active_schema: bool,          // Whether a user schema is declared for this write's scope
     trace: Option<EncodeTrace>,       // Populated only under `wait: derived` (§17)
+    processing_lag: u64,              // Memories of the space queued for embedding and extraction at the ack
 }
 ```
 
@@ -181,6 +184,50 @@ predicate (a deployment story) versus a schema is declared and this text had
 nothing matching (a per-memory story).
 
 `was_deduplicated` is `true` when Brain found a matching content fingerprint — always-on for text `ENCODE`, opt-in (`deduplicate = true`) for `ENCODE_VECTOR_DIRECT` (see §4a and [`../10_metadata/03_substrate_tables.md`](../10_metadata/03_substrate_tables.md) §"Fingerprint deduplication"). Idempotency-replay does not set this flag — replay is transparent to the caller and returns whatever the original response carried.
+
+### 3a. Embedding after the acknowledgement
+
+The ENCODE record carries no vector, and its effects promise the `Embedding`
+stage. The owner commits the memory into the generation's embedding queue in
+the same transaction as its row, and opens the write's `Embedding` obligation.
+One embedding task per shard drains the queues of the spaces that hold work in
+batches of at most 32 memories: one embedder call per batch, one derived-vector
+WAL record per batch (a memory-vector body of the derived-vector record kind).
+Applying that record stores each still-queued, still-active memory's vector as
+its frame, completes its `Embedding` obligation and queues its link work, since
+similarity edges read the vector. A memory that left the space before it was
+embedded leaves the queue with its obligation skipped. Replay applies the same
+rule, so a record applied twice changes nothing the second time.
+
+Until its embedding lands a memory is found by text but not by meaning, and
+has no similarity or temporal edges. Extraction does not wait for it.
+
+### 3b. Flow control by processing lag
+
+A space's processing lag is the number of its acknowledged memories still queued
+for embedding or extraction, measured after every commit. Its budget comes from
+the disk that holds the queues: the free bytes of the data volume divided by
+64 KiB per queued write, within 1 024 ..= 1 000 000.
+
+- Lag within budget is not an error: the write is admitted at once.
+- Above the budget the write waits for the space to drain, up to its deadline
+  (30 s when the request names none).
+- At the deadline the write is refused `Overloaded` with cause
+  `processing_lag` and a `retry_after_ms` estimated from how fast the space has
+  been draining (100 ms ..= 60 s). Nothing was read or written.
+
+Each ack reports `processing_lag`; SPACE_STATUS reports `processing_lag`,
+`processing_lag_budget` and `embedding_pending`.
+
+### 3c. Derived commits and client writes
+
+Writes to one space apply in admission order through one pipeline: ENCODEs
+are staged, their records submitted together and group-synced, and applied in
+LSN order. A derivation batch or a memory-vector batch enters the same pipeline
+behind the ENCODEs in flight without draining them, because it reads only
+memories applied before it was asked for. Two derived commits never stage
+together: the second stages after the first applied, so a member that re-reads
+its offered cells sees every earlier member's commit ([offered cells](../02_data_model/07_statement.md)).
 
 ### 4. Idempotency
 

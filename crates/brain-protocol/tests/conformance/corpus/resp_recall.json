@@ -278,6 +278,8 @@
     ],
     "is_final": true,
     "cumulative_count": 1,
-    "estimated_remaining": 0
+    "estimated_remaining": 0,
+    "settled_through_lsn": 0,
+    "accepted_write_lsn": 0
   }
 }

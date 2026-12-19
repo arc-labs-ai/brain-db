@@ -374,6 +374,7 @@
         }
       },
       "total_latency_us": 44010
-    }
+    },
+    "processing_lag": 0
   }
 }
