@@ -309,11 +309,15 @@ async fn exchange_materialization_makes_no_model_calls() {
     .await;
     let mut client = connect(&server).await;
     client.create_space(SPACE, SUBJECT).await;
+    // Each memory's embedding follows its acknowledgement; count calls once it lands.
     encode(&mut client, SPACE, SUBJECT, 0, "conversation control", None).await;
+    client.wait_embedded(SPACE, SUBJECT).await;
     let control_calls = model.calls_matching(|_| true);
     let first = turn(&mut client, "conversation start").await;
+    client.wait_embedded(SPACE, SUBJECT).await;
     assert_eq!(model.calls_matching(|_| true), 2 * control_calls);
     let second = turn(&mut client, "conversation finish").await;
+    client.wait_embedded(SPACE, SUBJECT).await;
     assert_eq!(model.calls_matching(|_| true), 3 * control_calls);
     exchange(
         &hit_for(&mut client, "conversation finish", second).await,

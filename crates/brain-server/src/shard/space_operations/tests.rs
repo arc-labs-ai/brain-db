@@ -3536,18 +3536,17 @@ async fn native_scoped_encode_dispatch_ack_uses_published_generation_and_real_wa
     ));
     assert_eq!(embedder.calls.load(Ordering::Relaxed), embeds_at_boot);
 
+    // A provider refusal does not fail the write: the ack follows the
+    // durable record, and the embedding after it fails on its own.
     let mut failed = request.clone();
     failed.text = "fixture provider refusal".into();
-    let refusal = dispatch(failed, caller.clone(), [41; 16]).await;
-    assert!(
-        matches!(
-            refusal,
-            Err(DispatchError::Op(OpError::ExecError(
-                brain_planner::ExecError::EmbedFailed(brain_embed::EmbedError::BatchFailed(ref detail))
-            ))) if detail.contains("embedding provider fixture rejected the credential")
-        ),
-        "{refusal:?}"
-    );
+    let DispatchOutcome::Single(ResponseBody::Encode(refused)) =
+        dispatch(failed, caller.clone(), [41; 16]).await.unwrap()
+    else {
+        panic!("expected the write to be acknowledged before its embedding");
+    };
+    assert!(refused.lsn > 0);
+    assert_eq!(refused.pending_stages.first(), Some(&StageKind::Embedding));
 
     let DispatchOutcome::Single(ResponseBody::Encode(inserted)) =
         dispatch(request.clone(), caller.clone(), [40; 16])
@@ -3564,6 +3563,7 @@ async fn native_scoped_encode_dispatch_ack_uses_published_generation_and_real_wa
     assert_eq!(
         inserted.pending_stages,
         [
+            StageKind::Embedding,
             StageKind::AutoEdge,
             StageKind::TemporalEdge,
             StageKind::Extractor
@@ -3596,38 +3596,36 @@ async fn native_scoped_encode_dispatch_ack_uses_published_generation_and_real_wa
     assert_eq!(hit.lsn, 0);
     assert!(hit.pending_stages.is_empty());
     assert!(hit.has_active_schema);
-    assert_eq!(embedder.calls.load(Ordering::Relaxed), embeds_at_boot + 2);
 
-    let mut slow_request = request.clone();
-    slow_request.text = RACE_TEXT.into();
-    let fast_request = slow_request.clone();
-    let slower = dispatch(slow_request, caller.clone(), [43; 16]);
-    let faster = async {
-        embedder.embedding_paused.notified().await;
-        let result = dispatch(fast_request, caller.clone(), [44; 16]).await;
-        embedder.resume_embedding.notify_one();
-        result
-    };
+    // Two concurrent writes of the same new content: one inserts, the other
+    // binds to the memory it inserted.
+    embedder.race_started.store(true, Ordering::Relaxed);
+    let mut first_race = request.clone();
+    first_race.text = RACE_TEXT.into();
+    let second_race = first_race.clone();
     let outcomes = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        tokio::join!(slower, faster)
+        tokio::join!(
+            dispatch(first_race, caller.clone(), [43; 16]),
+            dispatch(second_race, caller.clone(), [44; 16])
+        )
     })
-    .await;
-    if outcomes.is_err() {
-        embedder.resume_embedding.notify_one();
-    }
-    let (slower, faster) = outcomes.expect("both ENCODE requests must settle");
-    let DispatchOutcome::Single(ResponseBody::Encode(race_hit)) = slower.unwrap() else {
-        panic!("expected acknowledgment for the paused request");
+    .await
+    .expect("both ENCODE requests must settle");
+    let race_ack = |outcome: Result<DispatchOutcome, DispatchError>| match outcome {
+        Ok(DispatchOutcome::Single(ResponseBody::Encode(ack))) => ack,
+        other => panic!("expected acknowledgment for the concurrent write: {other:?}"),
     };
-    let DispatchOutcome::Single(ResponseBody::Encode(race_insert)) = faster.unwrap() else {
-        panic!("expected acknowledgment for the concurrent insert");
+    let (first_ack, second_ack) = (race_ack(outcomes.0), race_ack(outcomes.1));
+    let (race_insert, race_hit, insert_key, hit_key) = if first_ack.was_deduplicated {
+        (second_ack, first_ack, [44; 16], [43; 16])
+    } else {
+        (first_ack, second_ack, [43; 16], [44; 16])
     };
     assert!(race_insert.lsn > inserted.lsn);
     assert!(!race_insert.was_deduplicated);
     assert_eq!(race_hit.lsn, 0);
     assert!(race_hit.was_deduplicated);
     assert_eq!(race_hit.memory_id, race_insert.memory_id);
-    assert_eq!(embedder.calls.load(Ordering::Relaxed), embeds_at_boot + 4);
 
     let inspect = RequestBody::MemoryInspect(MemoryInspectRequest {
         limit: None,
@@ -3660,7 +3658,7 @@ async fn native_scoped_encode_dispatch_ack_uses_published_generation_and_real_wa
         .unwrap();
 
     let shard_root = root.path().join("0");
-    for (identity, count) in [(first, 2), (sibling, 0)] {
+    for (identity, count) in [(first, 3), (sibling, 0)] {
         let records = SpaceGenerationPaths::new(&shard_root, &paths, identity).unwrap();
         let db = redb::Database::open(records.records()).unwrap();
         let txn = db.begin_read().unwrap();
@@ -3674,9 +3672,9 @@ async fn native_scoped_encode_dispatch_ack_uses_published_generation_and_real_wa
         for (request_id, expected) in [
             ([40; 16], Some((inserted.lsn, inserted.memory_id))),
             ([42; 16], Some((0, inserted.memory_id))),
-            ([41; 16], None),
-            ([43; 16], Some((0, race_insert.memory_id))),
-            ([44; 16], Some((race_insert.lsn, race_insert.memory_id))),
+            ([41; 16], Some((refused.lsn, refused.memory_id))),
+            (hit_key, Some((0, race_insert.memory_id))),
+            (insert_key, Some((race_insert.lsn, race_insert.memory_id))),
         ] {
             let receipt = brain_metadata::read_space_encode_receipt(
                 &txn,

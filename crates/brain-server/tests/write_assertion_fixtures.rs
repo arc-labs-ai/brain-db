@@ -1899,7 +1899,15 @@ async fn user_schema_preserves_declared_clinical_assertions() {
     let sibling_after = inspect(&mut client, SIBLING, sibling_before.memory_id).await;
     assert_eq!(asserted(&sibling_after), asserted(&sibling_before));
     assert_eq!(sibling_after.artifact.graph, sibling_before.artifact.graph);
-    assert_eq!(status(&mut client, SIBLING).await, sibling_status);
+    // The processing-lag budget follows the data volume's free space, not the
+    // space's writes.
+    assert_eq!(
+        SpaceStatusResponse {
+            processing_lag_budget: sibling_status.processing_lag_budget,
+            ..status(&mut client, SIBLING).await
+        },
+        sibling_status
+    );
     drop(client);
     server.stop().await;
     assert!(open_projections(dir.path(), PRIMARY, before.memory_id, original_from).is_empty());

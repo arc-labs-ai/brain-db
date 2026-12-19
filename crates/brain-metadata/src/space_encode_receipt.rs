@@ -923,7 +923,14 @@ mod tests {
     #[test]
     fn space_encode_receipt_restores_reply_facts_from_wal() {
         use brain_storage::wal::payload::{EncodePayload, SpaceEncodeStage};
-        let expected = receipt(identity(1, 2, 3), 5, 123);
+        // A body without its vector promises the embedding after the ack.
+        let expected = SpaceEncodeReceipt {
+            outcome: ReceiptOutcome::insert(Lsn(123), SpaceEncodeEffects::embedded_later(true))
+                .unwrap(),
+            ..receipt(identity(1, 2, 3), 5, 123)
+        }
+        .checked()
+        .unwrap();
         let body = EncodePayload {
             sealed_source_context: Vec::new(),
             memory_id: expected.memory_id(),
@@ -962,7 +969,7 @@ mod tests {
         ));
         let payload = SpaceEncodePayload::new(expected.identity(), expected.request_id(), body)
             .unwrap()
-            .with_effects(SpaceEncodeEffects::derivations(
+            .with_effects(SpaceEncodeEffects::embedded_later(
                 expected.has_active_schema(),
             ));
         let decoded = SpaceEncodePayload::decode(&payload.encode_to_bytes()).unwrap();
@@ -973,6 +980,7 @@ mod tests {
         assert_eq!(
             restored.queued_stages().collect::<Vec<_>>(),
             [
+                SpaceEncodeStage::Embedding,
                 SpaceEncodeStage::AutoEdge,
                 SpaceEncodeStage::TemporalEdge,
                 SpaceEncodeStage::Extractor
@@ -1005,7 +1013,7 @@ mod tests {
             (EFFECTS.start + 1, 3),
             (EFFECTS.start + 1, 12),
             (EFFECTS.start + 1, 8),
-            (EFFECTS.start + 1, 15),
+            (EFFECTS.start + 1, 11),
             (EFFECTS.start + 1, 16),
         ] {
             let mut bytes = original.encode();

@@ -113,6 +113,7 @@ async fn link_stages_settle_in_their_space_and_edges_stay_there() {
     assert_eq!(
         first.pending_stages,
         [
+            StageKind::Embedding,
             StageKind::AutoEdge,
             StageKind::TemporalEdge,
             StageKind::Extractor
@@ -251,7 +252,10 @@ async fn a_disabled_link_stage_settles_empty() {
         })
         .await;
     let mut svc = Client::connect(&server, &[NAMESPACE]).await;
-    svc.create_space(TARGET, SUBJECT).await;
+    // No provider serves this space: extraction stays off so the write's link
+    // stages are the only derivation it waits for.
+    svc.create_space_extracting(TARGET, SUBJECT, brain_protocol::ExtractionMode::Disabled)
+        .await;
     let mut events = Subscription::open(&server, TARGET).await;
     let a = svc.encode(TARGET, SUBJECT, INVOICE).await.memory_id;
     let b = svc.encode(TARGET, SUBJECT, INVOICE_AGAIN).await.memory_id;

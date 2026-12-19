@@ -266,21 +266,21 @@ async fn every_stage_recorded_once() {
         (
             encode,
             "encode",
-            [
+            // The ack follows the durable record; the embedding comes after it.
+            &[
                 Stage::Queue,
                 Stage::Admit,
                 Stage::Route,
-                Stage::Embed,
                 Stage::Wal,
                 Stage::Apply,
                 Stage::Index,
                 Stage::Respond,
-            ],
+            ][..],
         ),
         (
             recall,
             "recall",
-            [
+            &[
                 Stage::Queue,
                 Stage::Admit,
                 Stage::Route,
@@ -289,7 +289,7 @@ async fn every_stage_recorded_once() {
                 Stage::Retrieve,
                 Stage::Rank,
                 Stage::Respond,
-            ],
+            ][..],
         ),
     ] {
         let actual: Vec<_> = receipt
@@ -304,7 +304,7 @@ async fn every_stage_recorded_once() {
             .filter(|line| line.contains(&format!("op=\"{op}\"")))
             .collect();
         assert_eq!(counts.len(), stages.len(), "{counts:?}");
-        for stage in stages {
+        for &stage in stages {
             let label = Stage::LABELS[stage as usize];
             let count = counts
                 .iter()

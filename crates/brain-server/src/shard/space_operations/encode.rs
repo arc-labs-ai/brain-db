@@ -396,14 +396,6 @@ impl SpaceOperations {
                 .await
                 .map(|response| (response, None, None));
         }
-        if writer
-            .embedding_model_fp_active()
-            .is_some_and(|active| active != prepared.embedding_model_fp())
-        {
-            return Err(OpError::InvalidRequest(
-                "selected ENCODE embedding model does not match the shard's active model".into(),
-            ));
-        }
         let deadline = self.processing_flow().deadline();
         self.await_processing_lag(key, deadline).await?;
         let write = EncodeWrite::Native {
@@ -808,6 +800,19 @@ impl EncodeWrite {
                     }
                     Probe::Insert(schema) => schema,
                 };
+                // A prior receipt or content binding answers under any model; a
+                // new memory is refused when its selected model is not the
+                // shard's active one.
+                if writer
+                    .embedding_model_fp_active()
+                    .is_some_and(|active| active != prepared.embedding_model_fp())
+                {
+                    return Err(OpError::InvalidRequest(
+                        "selected ENCODE embedding model does not match the shard's active model"
+                            .into(),
+                    )
+                    .into());
+                }
                 let slot = writer.reserve_memory_slot().map_err(|error| {
                     OpError::ExecError(brain_planner::ExecError::WriterFailed(error))
                 })?;

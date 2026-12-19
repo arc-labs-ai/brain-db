@@ -1380,19 +1380,27 @@ async fn assert_held_memories(client: &mut Native, lsns: &[u64], trace: bool) {
             }),
             "lexical recall did not find a replayed memory: {recalled:?}"
         );
-        let reply = client.call(recall_text(HELD_TEXTS[0], true)).await;
-        let ResponseBody::Recall(vector) = reply else {
-            panic!("vector recall failed: {reply:?}");
-        };
-        assert!(
-            vector.memories.iter().any(|memory| {
+        // Meaning reads see a replayed memory once its embedding lands.
+        let started = std::time::Instant::now();
+        loop {
+            let reply = client.call(recall_text(HELD_TEXTS[0], true)).await;
+            let ResponseBody::Recall(vector) = reply else {
+                panic!("vector recall failed: {reply:?}");
+            };
+            if vector.memories.iter().any(|memory| {
                 memory.text == HELD_TEXTS[0]
                     && memory
                         .contributing_retrievers
                         .contains(&RetrieverNameWire::Semantic)
-            }),
-            "semantic recall did not find a replayed memory: {vector:?}"
-        );
+            }) {
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "semantic recall did not find a replayed memory: {vector:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 }
 
@@ -1476,8 +1484,11 @@ async fn quarantine_isolates_namespace_and_replays_held_records() {
             "lift event preceded durable hold removal"
         );
         assert!(!hold_path.try_exists().unwrap());
-        assert_held_memories(&mut client, &lsns, true).await;
+        // The fixture's image predates the held writes' durable embedding
+        // hint; the next write hints the space, and its embedder drains every
+        // queued memory, the replayed ones included.
         assert_write_and_recall(&mut client).await;
+        assert_held_memories(&mut client, &lsns, true).await;
         drop((client, other));
         server.stop().await;
     }

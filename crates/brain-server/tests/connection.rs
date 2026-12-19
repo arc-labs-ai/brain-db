@@ -835,11 +835,30 @@ async fn cancel_stream_aborts_reads_preserves_writes_and_acks_idle_streams() {
         }),
     )
     .await;
+    // The write is acknowledged on its durable record; its embedding follows.
+    let frame = cancellation_reply(&mut client, 1, Opcode::EncodeResp).await;
+    let ResponseBody::Encode(write) = ResponseBody::decode(
+        Opcode::EncodeResp,
+        support_harness::operation_response(&frame.payload),
+    )
+    .expect("decode write response") else {
+        panic!("expected write response");
+    };
+    assert!(write.lsn > 0);
+    assert!(write
+        .pending_stages
+        .contains(&brain_protocol::StageKind::Embedding));
     tokio::time::timeout(Duration::from_secs(5), dispatcher.write.entered.notified())
         .await
-        .expect("write reached the embedder");
+        .expect("the acknowledged write's embedding reached the embedder");
+    dispatcher.write.release.add_permits(1);
     cancel_target(&mut client, 5, 1).await;
     assert_cancel_ack(&mut client, 5, 1).await;
+
+    send_gated_recall(&mut client, 7).await;
+    tokio::time::timeout(Duration::from_secs(5), dispatcher.read.entered.notified())
+        .await
+        .expect("read reached the embedder");
     send_request(
         &mut client,
         11,
@@ -857,21 +876,6 @@ async fn cancel_stream_aborts_reads_preserves_writes_and_acks_idle_streams() {
     .await;
     let frame = cancellation_reply(&mut client, 11, Opcode::Error).await;
     assert_wire_error(&frame, ErrorCodeWire::from(ErrorCode::StreamLimitExceeded));
-    dispatcher.write.release.add_permits(1);
-    let frame = cancellation_reply(&mut client, 1, Opcode::EncodeResp).await;
-    let ResponseBody::Encode(write) = ResponseBody::decode(
-        Opcode::EncodeResp,
-        support_harness::operation_response(&frame.payload),
-    )
-    .expect("decode write response") else {
-        panic!("expected write response");
-    };
-    assert!(write.lsn > 0);
-
-    send_gated_recall(&mut client, 7).await;
-    tokio::time::timeout(Duration::from_secs(5), dispatcher.read.entered.notified())
-        .await
-        .expect("read reached the embedder");
     tokio::time::timeout(Duration::from_millis(100), async {
         cancel_target(&mut client, 9, 7).await;
         let frame = cancellation_reply(&mut client, 7, Opcode::Error).await;

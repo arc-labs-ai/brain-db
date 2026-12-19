@@ -2253,6 +2253,23 @@ async fn txn_recall_write_hits_queue_deadline_while_pending() {
     );
 }
 
+/// Wait until `memory_id`'s vector is stored: its embedding follows the ack.
+async fn wait_vector_stored(client: &mut TcpStream, stream_id: u32, memory_id: u128) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let ResponseBody::MemoryInspect(memory) = inspect(client, stream_id, memory_id).await
+            {
+                if memory.artifact.vector.len() == brain_embed::VECTOR_DIM {
+                    return;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the memory's vector was stored");
+}
+
 async fn inspect(client: &mut TcpStream, stream_id: u32, memory_id: u128) -> ResponseBody {
     let request = MemoryInspectRequest {
         limit: None,
@@ -2591,6 +2608,7 @@ async fn default_recall_does_not_leak_other_spaces_memories() {
     // Space A stores private memories.
     let a1 = encode(&mut a, 1, "space A private: the launch code is hunter2").await;
     let a2 = encode(&mut a, 3, "space A private: meet Priya at noon").await;
+    wait_vector_stored(&mut a, 21, a1).await;
     let a_inspected = inspect(&mut a, 5, a1).await;
     match a_inspected {
         ResponseBody::MemoryInspect(memory) => {
@@ -2612,6 +2630,7 @@ async fn default_recall_does_not_leak_other_spaces_memories() {
 
     // Space B stores its own, then recalls under the default scope.
     let b1 = encode(&mut b, 1, "space B note: review the design doc").await;
+    wait_vector_stored(&mut b, 21, b1).await;
     match inspect(&mut b, 3, b1).await {
         ResponseBody::MemoryInspect(memory) => {
             assert_eq!(memory.memory_id, b1);
@@ -2991,6 +3010,9 @@ async fn native_encode_restart() {
         ResponseBody::MemoryInspect(memory) => assert_eq!(memory.text, SIBLING_TEXT),
         other => panic!("sibling was not preserved: {other:?}"),
     }
+    // Each memory's vector frame is written once its embedding lands.
+    wait_vector_stored(&mut a, 5, target_id).await;
+    wait_vector_stored(&mut b, 5, sibling_id).await;
     first.stop().await;
     let (target_records, sibling_records) =
         generation_records_paths(data_dir.path(), space_a, space_b);

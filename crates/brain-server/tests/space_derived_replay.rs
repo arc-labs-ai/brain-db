@@ -64,6 +64,9 @@ fn keyword_dispatcher() -> Arc<KeywordDispatcher> {
 enum Crash {
     /// ENCODE the second memory into the target, extraction undrained.
     Encode,
+    /// Nothing: the memory embedder embeds the queued memories, extraction
+    /// undrained.
+    MemoryVectors,
     /// Nothing: the link worker links the queued memories, extraction
     /// undrained.
     Links,
@@ -72,11 +75,17 @@ enum Crash {
 }
 
 impl Crash {
-    const ALL: [Self; 3] = [Self::Encode, Self::Links, Self::EntityVectors];
+    const ALL: [Self; 4] = [
+        Self::Encode,
+        Self::MemoryVectors,
+        Self::Links,
+        Self::EntityVectors,
+    ];
 
     fn name(self) -> &'static str {
         match self {
             Self::Encode => "encode",
+            Self::MemoryVectors => "memory-vectors",
             Self::Links => "links",
             Self::EntityVectors => "entity-vectors",
         }
@@ -84,7 +93,9 @@ impl Crash {
 
     fn configure(self) -> fn(ShardSpawnConfig) -> ShardSpawnConfig {
         match self {
-            Self::Encode | Self::Links => ShardSpawnConfig::with_fixture_extractor_drain_disabled,
+            Self::Encode | Self::MemoryVectors | Self::Links => {
+                ShardSpawnConfig::with_fixture_extractor_drain_disabled
+            }
             Self::EntityVectors => |config| config,
         }
     }
@@ -217,13 +228,19 @@ async fn a_link_record_synced_before_a_crash_replays_once() {
         1
     );
 
-    // The second memory's encode syncs and the process dies: its link waits
-    // under a hint that survived the crash.
+    // The second memory's encode syncs and the process dies: its embedding,
+    // which queues its link, waits under a hint that survived the crash.
     crash_after_sync(data_dir.path(), Crash::Encode).await;
-    assert!(hint_is_pending(data_dir.path(), SpaceWork::Links));
+    assert!(hint_is_pending(data_dir.path(), SpaceWork::MemoryVectors));
 
     // The next process replays the encode, finds the space by its hint, and
-    // dies once the link record syncs.
+    // dies once the memory's vector record syncs: its link waits under a hint
+    // marked before that record.
+    crash_after_sync(data_dir.path(), Crash::MemoryVectors).await;
+    assert!(hint_is_pending(data_dir.path(), SpaceWork::Links));
+
+    // The next process replays the vector record, finds the space by its
+    // hint, and dies once the link record syncs.
     crash_after_sync(data_dir.path(), Crash::Links).await;
     let batches = wal_batches(data_dir.path(), WalRecordKind::SpaceLink);
     assert_eq!(batches.len(), 2, "the second memory's link record synced");

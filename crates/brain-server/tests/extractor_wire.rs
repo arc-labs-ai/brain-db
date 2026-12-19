@@ -182,6 +182,7 @@ async fn encode(client: &mut TcpStream, stream_id: &mut u32, text: &str) {
         (_, ResponseBody::Encode(response)) => assert_eq!(
             response.pending_stages,
             [
+                StageKind::Embedding,
                 StageKind::AutoEdge,
                 StageKind::TemporalEdge,
                 StageKind::Extractor

@@ -8224,6 +8224,18 @@ mod native_encode_owner {
             }
         }
 
+        /// Wait until the operator embedder has embedded `text`: a memory's
+        /// embedding follows its acknowledgement.
+        async fn embedded(&self, text: &str) {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !self.operator.embedded().iter().any(|done| done == text) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{text:?} was not embedded"));
+        }
+
         async fn begin(&self) {
             assert!(matches!(
                 self.call(RequestBody::TxnBegin(TxnBeginRequest {
@@ -8498,6 +8510,7 @@ mod native_encode_owner {
             .await
             .unwrap();
         assert_eq!(first.embedding_model_fp, MODEL);
+        owner.embedded("operator memory").await;
         owner.register(
             CredentialPurpose::Embedding,
             "invalid-embedding-endpoint",
@@ -8538,6 +8551,7 @@ mod native_encode_owner {
         assert_eq!(first.embedding_model_fp, MODEL);
         assert!(first.lsn > 0);
         assert_eq!(owner.encode(original.clone()).await.unwrap(), first);
+        owner.embedded("deduplicated memory").await;
         owner.operator.set_fingerprint(ROTATED);
         assert!(matches!(
             owner.encode(original.clone()).await,
