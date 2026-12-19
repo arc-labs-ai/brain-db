@@ -1097,17 +1097,23 @@ fn apply_space_link_batch(
                     && timeline_key(&predecessor) < timeline_key(&source)
             }) {
                 let edges = txn.open_table(EDGES_TABLE)?;
-                !edge_exists(
+                // The same edge derived from the pair's assertions becomes
+                // this stage's link, so withdrawing those assertions keeps
+                // it; any other existing edge is left as it is.
+                match memory_edge(
                     &edges,
                     followed.predecessor,
                     EdgeKind::FollowedBy,
                     planned.source,
-                )? && !at_cap(
-                    &edges,
-                    followed.predecessor,
-                    EdgeKind::FollowedBy,
-                    MAX_FOLLOWED_BY_OUT,
-                )?
+                )? {
+                    Some(existing) => is_assertion_link(&existing),
+                    None => !at_cap(
+                        &edges,
+                        followed.predecessor,
+                        EdgeKind::FollowedBy,
+                        MAX_FOLLOWED_BY_OUT,
+                    )?,
+                }
             } else {
                 false
             };
@@ -1305,13 +1311,28 @@ fn edge_exists(
     kind: EdgeKind,
     to: MemoryId,
 ) -> Result<bool, SpaceLinkError> {
+    Ok(memory_edge(edges, from, kind, to)?.is_some())
+}
+
+/// The builtin `kind` edge from one memory to another, when it exists.
+fn memory_edge(
+    edges: &Table<'_, &[u8], EdgeData>,
+    from: MemoryId,
+    kind: EdgeKind,
+    to: MemoryId,
+) -> Result<Option<EdgeData>, SpaceLinkError> {
     let key = EdgeKey {
         from: NodeRef::Memory(from),
         kind: EdgeKindRef::Builtin(kind),
         to: NodeRef::Memory(to),
         disambiguator: zero_disambiguator(),
     };
-    Ok(edges.get(key.encode().as_slice())?.is_some())
+    Ok(edges.get(key.encode().as_slice())?.map(|data| data.value()))
+}
+
+/// An edge a memory's published assertion set derived.
+fn is_assertion_link(data: &EdgeData) -> bool {
+    data.origin == edge_origin::AUTO_DERIVED && data.derived_by == derived_by::ASSERTION_LINKS
 }
 
 /// Whether `from` already holds `cap` outgoing `kind` edges. Reads at most
@@ -2742,6 +2763,65 @@ mod tests {
         )
         .unwrap();
         (counts.links_in(), counts.links_out())
+    }
+
+    fn derived_link(db: &crate::MetadataDb, from: u64, to: u64, derived: u8) {
+        let txn = db.write_txn().unwrap();
+        scoped_writer(&txn)
+            .link(
+                NodeRef::Memory(mem(from)),
+                EdgeKindRef::Builtin(EdgeKind::FollowedBy),
+                NodeRef::Memory(mem(to)),
+                zero_disambiguator(),
+                &EdgeData::new(1.0, edge_origin::AUTO_DERIVED, derived, AT),
+            )
+            .unwrap();
+        txn.commit().unwrap();
+    }
+
+    #[test]
+    fn a_temporal_link_takes_over_the_succession_its_pairs_assertions_derived_first() {
+        let (_dir, db) = fixture(&[seed(1), seed(2), seed(3), seed(4)]);
+        derived_link(&db, 1, 2, derived_by::ASSERTION_LINKS);
+        explicit_link(&db, 3, 4);
+        let applied = commit(
+            &db,
+            &batch(
+                0xB3,
+                vec![
+                    source(2, &[], Some((1, 0.8))),
+                    source(4, &[], Some((3, 0.7))),
+                ],
+            ),
+            40,
+        );
+        assert_eq!(
+            applied
+                .settlements()
+                .iter()
+                .map(|settled| (settled.temporal, settled.followed_written))
+                .collect::<Vec<_>>(),
+            [(LinkStageOutcome::Linked, 1), (LinkStageOutcome::Empty, 0)],
+            "the derived succession becomes the stage's link; a client's edge stays the client's"
+        );
+        assert_eq!(
+            edge(&db, 1, EdgeKind::FollowedBy, 2).unwrap(),
+            EdgeData::new(
+                0.8,
+                edge_origin::AUTO_DERIVED,
+                derived_by::TEMPORAL_WORKER,
+                DERIVED_AT
+            )
+        );
+        assert_eq!(
+            edge(&db, 3, EdgeKind::FollowedBy, 4).unwrap().origin,
+            edge_origin::EXPLICIT
+        );
+        assert_eq!(
+            link_counts(&db, 1),
+            (0, 1),
+            "the taken-over edge counts once"
+        );
     }
 
     #[test]

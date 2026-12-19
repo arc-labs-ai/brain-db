@@ -108,6 +108,7 @@ async fn link_stages_settle_in_their_space_and_edges_stay_there() {
     let mut target_events = Subscription::open(&server, TARGET).await;
     let mut extraction_events = Subscription::open(&server, TARGET).await;
     let mut sibling_events = Subscription::open(&server, SIBLING).await;
+    let mut namesake_events = Subscription::open(&server, NAMESAKE).await;
 
     let first = svc.encode(TARGET, SUBJECT, INVOICE).await;
     assert_eq!(
@@ -142,10 +143,10 @@ async fn link_stages_settle_in_their_space_and_edges_stay_there() {
         matches!(pair, (0, 1) | (1, 0) | (1, 1)),
         "{pair:?} {events:?}"
     );
-    assert_eq!(temporal(a), 0, "A has no predecessor");
-    assert_eq!(temporal(b), 1, "A precedes B on one topic");
-    assert_eq!(auto(c), 0, "nothing else is about lunch");
-    assert_eq!(temporal(c), 0, "B precedes C on another topic");
+    assert_eq!(temporal(a), 0, "A has no predecessor: {events:?}");
+    assert_eq!(temporal(b), 1, "A precedes B on one topic: {events:?}");
+    assert_eq!(auto(c), 0, "nothing else is about lunch: {events:?}");
+    assert_eq!(temporal(c), 0, "B precedes C on another topic: {events:?}");
     assert_eq!(
         (auto(d), temporal(d)),
         (0, 0),
@@ -157,6 +158,12 @@ async fn link_stages_settle_in_their_space_and_edges_stay_there() {
     let e = svc.encode(SIBLING, SUBJECT, INVOICE).await.memory_id;
     let f = svc.encode(NAMESAKE, SUBJECT, INVOICE).await.memory_id;
     let sibling = sibling_events.link_events(&[e]).await;
+    // The namesake settles its own link stages before its records are read.
+    let namesake = namesake_events.link_events(&[f]).await;
+    assert!(
+        namesake.iter().all(|event| event.memory == f),
+        "the namesake's subscribers hear none of the target's memories: {namesake:?}"
+    );
     assert!(
         sibling.iter().all(|event| event.memory == e),
         "the sibling's subscribers hear none of the target's memories: {sibling:?}"

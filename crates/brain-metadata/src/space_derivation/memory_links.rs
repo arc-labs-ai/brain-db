@@ -126,7 +126,22 @@ pub fn publish_memory_links(
     let writer = ScopedEdgeWriter::new(txn, scope, identity)?;
     withdraw_memory_links(txn, &writer, memory)?;
     let data = EdgeData::new(1.0, origin::AUTO_DERIVED, derived_by::ASSERTION_LINKS, at);
+    // An edge a client or another derivation already holds stays theirs: the
+    // assertions imply it too, but withdrawing them must not remove it.
     let link = |from: MemoryId, kind: EdgeKind, to: MemoryId| {
+        let key = EdgeKey {
+            from: NodeRef::Memory(from),
+            kind: EdgeKindRef::Builtin(kind),
+            to: NodeRef::Memory(to),
+            disambiguator: zero_disambiguator(),
+        };
+        if txn
+            .open_table(EDGES_TABLE)?
+            .get(key.encode().as_slice())?
+            .is_some()
+        {
+            return Ok(());
+        }
         writer
             .link(
                 NodeRef::Memory(from),
