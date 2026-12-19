@@ -200,12 +200,15 @@ embedded leaves the queue with its obligation skipped. Replay applies the same
 rule, so a record applied twice changes nothing the second time.
 
 Until its embedding lands a memory is found by text but not by meaning, and
-has no similarity or temporal edges. Extraction does not wait for it.
+has no similarity or temporal edges. Extraction does not wait for it. The
+embedding reports its progress through the lifecycle journal (stage
+`embedding`), not through a `StageCompleted` event: a client counting
+`StageCompleted` events against `pending_stages` leaves `embedding` out.
 
 ### 3b. Flow control by processing lag
 
-A space's processing lag is the number of its acknowledged memories still queued
-for embedding or extraction, measured after every commit. Its budget comes from
+A space's processing lag is the number of entries in its embedding and
+extraction queues (a fresh memory sits in both), measured after every commit. Its budget comes from
 the disk that holds the queues: the free bytes of the data volume divided by
 64 KiB per queued write, within 1 024 ..= 1 000 000.
 
@@ -508,12 +511,12 @@ it is observable live on SUBSCRIBE keyed by the write's `lsn`.
 | Phase | What it does | Stage output (`artifact`) |
 |---|---|---|
 | `validate` | Input validation + router policy (kind, salience); idempotency peek. | — |
-| `embed` | BGE-small → the 384-dim vector (the memory's semantic key). | the embedding `vector` |
 | `reserve` | Allocates the arena slot + mints the version-stamped `MemoryId`. | (id in `detail`) |
-| `persist` | Syncs the source WAL, inserts the memory HNSW point and commits the sealed source record and work in redb. | the redb `record` (id, kind, salience, recorded-at, optional said-at, vector dim, text length, lsn) |
+| `persist` | Syncs the source WAL and commits the sealed source record, its lexical posting and its queued work in redb. | the redb `record` (id, kind, salience, recorded-at, optional said-at, vector dim 0, text length, lsn) |
 
-**Asynchronous stages** (post-ack; the three first-class `StageKind`s that emit
-`StageCompleted` events):
+**Asynchronous stages** (post-ack): the embedding (§3a, reported through the
+lifecycle journal), then the three `StageKind`s that emit `StageCompleted`
+events:
 
 | Stage | `StageKind` | What it does | Stage output (`artifact`) |
 |---|---|---|---|

@@ -31,9 +31,9 @@ Each of these announces itself. A client that needs to act when a derivation lan
 
 The three stages do **not** complete in a fixed order — they are independent
 background workers — so a client counts down its `pending_stages` checklist
-rather than assuming a sequence. The whole write is eight stations split by the
-WAL-fsync barrier: the four synchronous phases before the ack
-(`validate`, `embed`, `reserve`, `persist`) and these four after it.
+rather than assuming a sequence. The whole write is seven stations split by the
+WAL-fsync barrier: the three synchronous phases before the ack
+(`validate`, `reserve`, `persist`) and the embedding plus these three after it.
 
 ## 4. The "per-shard" qualifier
 
