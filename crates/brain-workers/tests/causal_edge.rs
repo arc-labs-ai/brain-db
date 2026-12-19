@@ -114,7 +114,7 @@ async fn seed_memory(fixture: &Fixture, slot: u64) -> MemoryId {
         source_context: None,
         id,
         text: format!("mem-{slot}"),
-        vector: Box::new([0.0_f32; VECTOR_DIM]),
+        vector: Some(Box::new([0.0_f32; VECTOR_DIM])),
         kind: MemoryKind::Episodic,
         salience: Salience::default(),
         session_id: SessionId(1),

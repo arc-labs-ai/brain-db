@@ -127,7 +127,7 @@ async fn seed_memory_with_vec_space(
         source_context: None,
         id,
         text: format!("seed-{slot}"),
-        vector: Box::new(vector),
+        vector: Some(Box::new(vector)),
         kind: MemoryKind::Episodic,
         salience: Salience::default(),
         session_id: SessionId(1),

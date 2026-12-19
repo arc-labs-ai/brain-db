@@ -880,7 +880,7 @@ mod tests {
             source_context: None,
             id: MemoryId::pack(0, n, 0),
             text: format!("memory {n}"),
-            vector: Box::new([n as f32 / 16.0; VECTOR_DIM]),
+            vector: Some(Box::new([n as f32 / 16.0; VECTOR_DIM])),
             kind: MemoryKind::Episodic,
             salience: brain_core::Salience::default(),
             session_id: SessionId::DEFAULT,
