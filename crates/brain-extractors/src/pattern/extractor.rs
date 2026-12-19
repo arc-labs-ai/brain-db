@@ -1,8 +1,7 @@
 //! Pattern extractor.
 //!
-//! Compiles a list of regex sources once, runs them over memory
-//! text on every dispatch, projects matches to typed mentions per
-//! the extractor's `target`.
+//! Projects schema-authored regex matches over the utterance to the configured
+//! extractor's target.
 
 use brain_core::{ExtractorId, Memory};
 use brain_core::{ExtractorKind, StatementKind};
@@ -45,7 +44,6 @@ pub struct PatternExtractor {
     id: ExtractorId,
     name: String,
     target: ExtractorTarget,
-    extractor_version: u32,
     patterns: Vec<CompiledRegex>,
     confidence: f32,
 }
@@ -58,7 +56,6 @@ impl PatternExtractor {
         id: ExtractorId,
         name: String,
         target: ExtractorTarget,
-        extractor_version: u32,
         patterns: &[String],
         confidence: f32,
     ) -> Result<Self, ExtractorError> {
@@ -81,7 +78,6 @@ impl PatternExtractor {
             id,
             name,
             target,
-            extractor_version,
             patterns: compiled,
             confidence,
         })
@@ -104,16 +100,6 @@ impl PatternExtractor {
 
     fn project(&self, text: String, start: usize, end: usize) -> Option<ExtractedItem> {
         let id_raw = self.id.raw();
-        // A pure date / relative-time span ("Last Friday", "yesterday") names
-        // no entity — drop it before it mints a phantom node. Statement /
-        // relation targets are unaffected (a temporal object stays text).
-        if matches!(
-            self.target,
-            ExtractorTarget::Entity { .. } | ExtractorTarget::EntityOrStatement
-        ) && crate::resolver::is_temporal_expression_surface(&text)
-        {
-            return None;
-        }
         match &self.target {
             ExtractorTarget::Entity { entity_type } => {
                 Some(ExtractedItem::EntityMention(EntityMention {
@@ -123,19 +109,17 @@ impl PatternExtractor {
                     end,
                     confidence: self.confidence,
                     extractor_id: id_raw,
-                    extractor_version: self.extractor_version,
                 }))
             }
             ExtractorTarget::Statement { kind } => {
                 Some(ExtractedItem::StatementMention(StatementMention {
                     kind: statement_kind_byte(*kind),
                     subject_text: None,
-                    // Predicate qname inference is out of v1 scope.
+                    // Pattern statements leave the predicate qname unset.
                     predicate_qname: String::new(),
                     object_text: Some(text),
                     confidence: self.confidence,
                     extractor_id: id_raw,
-                    extractor_version: self.extractor_version,
                     // Pattern extractor can't infer statefulness — schemaless
                     // pattern matches default to cumulative.
                     is_stateful: false,
@@ -161,7 +145,6 @@ impl PatternExtractor {
                     end,
                     confidence: self.confidence,
                     extractor_id: id_raw,
-                    extractor_version: self.extractor_version,
                 }))
             }
         }
@@ -179,10 +162,6 @@ impl Extractor for PatternExtractor {
 
     fn name(&self) -> &str {
         &self.name
-    }
-
-    fn extractor_version(&self) -> u32 {
-        self.extractor_version
     }
 
     fn run<'a>(&'a self, ctx: &'a ExtractionContext<'a>, mem: &'a Memory) -> ExtractionFuture<'a> {
@@ -205,7 +184,6 @@ impl Extractor for PatternExtractor {
                             object_text: g2.as_str().to_string(),
                             confidence: self.confidence,
                             extractor_id: self.id.raw(),
-                            extractor_version: self.extractor_version,
                         }));
                         continue;
                     }
@@ -275,7 +253,6 @@ mod tests {
             ExtractorId::from(7),
             "test:pat".into(),
             target,
-            1,
             &raw,
             confidence,
         )
@@ -284,15 +261,15 @@ mod tests {
 
     fn memory(text: &str) -> Memory {
         Memory {
+            source_context: None,
             id: MemoryId::pack(0, 1, 0),
             space: SpaceId::new(),
             session_id: SessionId(0),
             kind: MemoryKind::Episodic,
             salience: Salience::default(),
             text: Some(text.to_string()),
-            created_at_unix_ms: 0,
+            ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
             last_accessed_at_unix_ms: 0,
-            occurred_at_unix_nanos: None,
         }
     }
 
@@ -303,6 +280,7 @@ mod tests {
             candidate_predicates: None,
             declared_kinds: None,
             entity_type_labels: None,
+            llm_cache: None,
             schema_version: 1,
             now_unix_nanos: 0,
             registry: reg,
@@ -313,7 +291,7 @@ mod tests {
 
     fn entity_target() -> ExtractorTarget {
         ExtractorTarget::Entity {
-            entity_type: "brain:Person".into(),
+            entity_type: "fixture:Person".into(),
         }
     }
 
@@ -330,7 +308,6 @@ mod tests {
             ExtractorId::from(1),
             "bad".into(),
             entity_target(),
-            1,
             &[r"[a-".into()],
             0.5,
         )
@@ -361,7 +338,6 @@ mod tests {
             ExtractorId::from(1),
             "empty".into(),
             entity_target(),
-            1,
             &[],
             0.5,
         )
@@ -381,7 +357,7 @@ mod tests {
                 panic!("expected EntityMention");
             };
             assert_eq!(m.text, "Alice");
-            assert_eq!(m.entity_type_qname, "brain:Person");
+            assert_eq!(m.entity_type_qname, "fixture:Person");
             assert!((m.confidence - 0.7).abs() < 1e-6);
         }
         // First Alice at byte 0..5; second at byte 10..15.
@@ -429,7 +405,7 @@ mod tests {
     fn run_for_relation_target_requires_two_groups() {
         let reg = ExtractorRegistry::new();
         let target = ExtractorTarget::Relation {
-            relation_type: "brain:reports_to".into(),
+            relation_type: "example:managed_by".into(),
         };
         // Only one capture group → no items emitted.
         let ext = build(target, &[r"(\w+) reports"], 0.7);
@@ -445,7 +421,7 @@ mod tests {
     fn run_for_relation_target_emits_subject_object_from_groups() {
         let reg = ExtractorRegistry::new();
         let target = ExtractorTarget::Relation {
-            relation_type: "brain:reports_to".into(),
+            relation_type: "example:managed_by".into(),
         };
         let ext = build(target, &[r"(\w+) reports to (\w+)"], 0.9);
         let mem = memory("Bob reports to Priya");
@@ -456,7 +432,7 @@ mod tests {
         };
         assert_eq!(m.subject_text, "Bob");
         assert_eq!(m.object_text, "Priya");
-        assert_eq!(m.relation_type_qname, "brain:reports_to");
+        assert_eq!(m.relation_type_qname, "example:managed_by");
         assert!((m.confidence - 0.9).abs() < 1e-6);
     }
 
@@ -481,7 +457,6 @@ mod tests {
             panic!()
         };
         assert_eq!(m.extractor_id, 7);
-        assert_eq!(m.extractor_version, 1);
     }
 
     #[test]

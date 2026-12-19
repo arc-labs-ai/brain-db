@@ -155,17 +155,14 @@ pub fn mmr_reorder(items: &mut Vec<FusedItem>, token_sets: &[HashSet<String>], l
     let mut remaining: Vec<usize> = (0..window).collect();
 
     // First pick = argmax relevance — a lone strong answer is never
-    // displaced by diversity.
-    let first_pos = remaining
-        .iter()
-        .copied()
-        .enumerate()
-        .max_by(|(_, a), (_, b)| {
-            rel[*a]
-                .partial_cmp(&rel[*b])
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
-        .map_or(0, |(pos, _)| pos);
+    // displaced by diversity. Among tied relevances the earliest incoming
+    // item wins, so the incoming tie order is kept.
+    let mut first_pos = 0;
+    for (pos, &cand) in remaining.iter().enumerate() {
+        if rel[cand] > rel[remaining[first_pos]] {
+            first_pos = pos;
+        }
+    }
     selected.push(remaining.remove(first_pos));
 
     while !remaining.is_empty() {

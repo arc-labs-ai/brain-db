@@ -1,34 +1,89 @@
 //! Executor side of the planner.
 //!
-//! Read-only and non-write paths: recall, plan, reason, path. Plus
+//! Read-only and non-write paths: plan, reason, path. Plus
 //! the WriterHandle trait + WriterError + EdgeOutcome /
 //! ForgetOutcome that wire handlers use for outcome classification.
 //! Writes are owned by `brain_ops::RealWriterHandle::submit(Write)`.
 
 pub mod analogical;
+pub mod claim_text;
 pub mod context;
 pub mod error;
-pub mod path;
+mod evidence;
+mod path;
+mod query_context;
 pub mod reason;
-pub mod recall;
+mod reasoning_read;
+mod recall_trace;
+mod resident_event_operators;
+mod resident_hype_scorer;
+mod resident_question_subject_scorer;
+mod resident_space_links;
+mod resident_space_records;
+mod resident_space_vectors;
+mod resident_statement_vector_scorer;
 pub mod result;
+mod space_access;
+mod space_store_budget;
 pub mod stance;
+mod statement_vector_codec;
 pub mod writer;
 
 pub use context::{
     BackfillControl, ExecutorContext, PendingMemorySnapshot, SharedMetadataDb, TxnSnapshot,
 };
 pub use error::ExecError;
-pub use path::{execute_path, execute_path_stream};
-pub use reason::{execute_reason, execute_reason_stream};
-pub use recall::execute_recall;
+pub use path::{execute_path, execute_path_stream, path_stream};
+pub use query_context::{ExecutionContext, QueryDeadline, QueryExecutionError, QueryInterrupted};
+pub use reason::{execute_reason, execute_reason_stream, infer, infer_stream, reason_stream};
+pub use reasoning_read::{ReasoningContext, ReasoningRead, ResidentReasoning};
+pub use recall_trace::{RecallTraceSink, RecallTraceStage, TraceBudget, TraceLimits, TraceRow};
+pub use resident_event_operators::{
+    execute_event_operator, EventDistinctProjection, EventIncompleteReason, EventOperand,
+    EventOperation, EventOperator, EventOperatorError, EventOperatorOutcome, EventPageValue,
+};
+pub use resident_hype_scorer::ResidentHypeScorer;
+pub use resident_question_subject_scorer::{QuestionSubjectScorer, QUESTION_SUBJECT_LANE};
+pub use resident_space_links::{
+    plan_space_links, propose_space_links, PlannedSpaceLinks, SpaceLinkPlan, TEMPORAL_PROBE_ROWS,
+};
+pub use resident_space_records::statement_lanes;
+pub use resident_space_records::{
+    ClaimOutcome, ClosedSpaceRecords, DrainingSpaceRecords, ExactRecallInputs, ExactRecallMetrics,
+    ExactRecallOutput, HitRowSource, PinnedRecordsSnapshot, ProcessLexicalAnalyzer,
+    RecallLaneMetrics, RecallReadPolicy, RecordsFrontier, RecordsPhaseSnapshot,
+    ResidentMemoryLifecycle, ResidentMemorySnapshot, ResidentRecallRead, ResidentSpaceRead,
+    ResidentSpaceRecords, ResidentSpaceRecordsError, ResidentSpaceUse, ResidentSpaceWrite,
+    StampedEncode, WeighingAccount,
+};
+pub use resident_space_vectors::{
+    with_vector_snapshot, EntityHits, HypeAdmission, HypeHit, HypeRow, MemoryChange,
+    MemoryRevision, ResidentHypeVectors, ResidentSpaceVectors, ResidentStatementVectors,
+    SpaceVectorSnapshot, SpaceVectorsError, StatementSetState, StatementVectorAdmission,
+    StatementVectorHits, StatementVectorRow, StatementWarmStep, VectorFootprint, WarmState,
+    WarmStep, WarmVector, WARM_ROWS_PER_STEP,
+};
+pub use resident_statement_vector_scorer::{statement_vector_cue, ResidentStatementVectorScorer};
 pub use result::{
     DerivedInference, EncodeResult, EvidenceItem, ForgetResult, InferenceKind, InferenceStep,
     InferenceStream, InferenceStreamTerminal, Path, PathFrame, PathResult, PathStream,
     PathStreamTerminal, PlanExecutionMetadata, PlanStatus, PlanTraceDirection,
     PlanTraceMeetingPoint, PlanTraceNode, ReasonResult, ReasonStatus, ReasonTrace, ReasonTraceBase,
     ReasonTraceCandidate, ReasonTraceCentroid, ReasonTraceEdgeCandidate, ReasonTraceScoreBreakdown,
-    ReasonTraceTrim, ReasonTraceWalk, RecallHit, RecallResult,
+    ReasonTraceTrim, ReasonTraceWalk,
+};
+pub use space_access::{
+    SpaceAccessAdmission, SpaceAccessDrain, SpaceAccessDrained, SpaceAccessError, SpaceAccessGate,
+    SpaceAccessState, SpaceReadCapacity, SpaceReadPermit, SpaceWritePermit,
+};
+pub use space_store_budget::{
+    SpaceStoreAdmission, SpaceStoreAdmissionClass, SpaceStoreBudget, SpaceStoreBudgetError,
+    SpaceStoreCapacity, SpaceStoreCharge, SpaceStoreCloseAttempt, SpaceStoreOpenAttempt,
+    SpaceStoreResource,
+};
+pub use statement_vector_codec::{
+    quantize, reduce, score as statement_vector_score, QuantizedVector, ReducedVector,
+    StatementVectorWidth, StatementVectorWidthError,
 };
 pub use writer::{
     EdgeOutcome, EncodeOp, EncodeOpEdge, ForgetOp, ForgetOutcome, LinkOp, UnlinkOp, WriterError,

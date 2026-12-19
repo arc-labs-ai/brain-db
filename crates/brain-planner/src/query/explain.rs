@@ -1,0 +1,236 @@
+use std::fmt::{self, Write};
+use std::num::NonZeroUsize;
+
+use super::budget::Estimate;
+use super::logical::LogicalPlan;
+use super::physical::{AccessStrategy, ExactRecallPlan, PhysicalPlan, UnaryOperator};
+use super::scope::{QueryScope, RowPredicateSummary};
+use super::stats::SpaceStats;
+
+impl LogicalPlan {
+    /// Render the scoped operator tree using only plan metadata.
+    #[must_use]
+    pub fn explain(&self) -> String {
+        let mut output = scope_header("LogicalPlan", self.scope());
+        render_logical(&mut output, self, 1).expect("writing to a String cannot fail");
+        output
+    }
+}
+
+impl ExactRecallPlan {
+    /// Render the known plan and the physical outcome contingent on an embedding,
+    /// each with its estimated cost against the space's statistics. The embedding is
+    /// charged as a cache miss, since EXPLAIN does not embed.
+    /// A claim lane is rendered beside the ranked pipeline, never inside it.
+    #[must_use]
+    pub fn explain(
+        &self,
+        limit: NonZeroUsize,
+        if_embedded: Option<&Self>,
+        stats: &SpaceStats,
+    ) -> String {
+        let mut output = scope_header("PhysicalPlan", self.scope());
+        write!(output, "  effective_limit={limit} ").expect("writing to a String cannot fail");
+        write_cost(&mut output, self, stats).expect("writing to a String cannot fail");
+        output.push('\n');
+        match self.pipeline() {
+            None => output.push_str("  Empty estimate=exact(0)\n"),
+            Some(plan) => render_physical(&mut output, plan, 1, false)
+                .expect("writing to a String cannot fail"),
+        }
+        if let Some(claim) = self.claim() {
+            output.push_str("  ClaimLookup beside=ranked\n");
+            render_physical(&mut output, claim.leaf(), 2, false)
+                .expect("writing to a String cannot fail");
+        }
+        if let Some(embedded) = if_embedded {
+            if let Some(plan) = embedded.pipeline() {
+                output.push_str("  If embedding is available choice=estimated/deferred ");
+                write_cost(&mut output, embedded, stats).expect("writing to a String cannot fail");
+                output.push('\n');
+                render_physical(&mut output, plan, 2, true)
+                    .expect("writing to a String cannot fail");
+            }
+        }
+        output
+    }
+}
+
+fn write_cost(output: &mut String, plan: &ExactRecallPlan, stats: &SpaceStats) -> fmt::Result {
+    write!(output, "cost={:.3}ms", plan.estimated_cost_ms(stats, false))
+}
+
+fn scope_header(kind: &str, scope: QueryScope) -> String {
+    let identity = scope.identity();
+    format!(
+        "{kind} namespace={} space={} generation={}\n",
+        identity.namespace(),
+        identity.space().0,
+        identity.generation(),
+    )
+}
+
+fn predicate_name(predicate: RowPredicateSummary) -> &'static str {
+    match predicate {
+        RowPredicateSummary::Unfiltered => "unfiltered",
+        RowPredicateSummary::Filtered => "filtered",
+        RowPredicateSummary::Contradictory => "contradictory",
+    }
+}
+
+fn render_logical(output: &mut String, plan: &LogicalPlan, level: usize) -> fmt::Result {
+    let indent = level * 2;
+    write!(output, "{:indent$}", "")?;
+    let inputs: &[LogicalPlan] = match plan {
+        LogicalPlan::Empty(_) => {
+            return writeln!(output, "Empty estimate=exact(0)");
+        }
+        LogicalPlan::ScopeScan(_) => {
+            write!(output, "ScopeScan")?;
+            &[]
+        }
+        LogicalPlan::Filter(node) => {
+            write!(
+                output,
+                "Filter predicate={}",
+                predicate_name(node.predicate())
+            )?;
+            std::slice::from_ref(node.input())
+        }
+        LogicalPlan::AnnTopK(node) => {
+            write!(
+                output,
+                "AnnTopK k={} vector_dimension={}",
+                node.k(),
+                node.vector_dimension(),
+            )?;
+            &[]
+        }
+        LogicalPlan::LexicalTopK(node) => {
+            write!(output, "LexicalTopK k={}", node.k())?;
+            &[]
+        }
+        LogicalPlan::GraphExpand(_) => {
+            write!(output, "GraphExpand")?;
+            &[]
+        }
+        LogicalPlan::ClaimLookup(_) => {
+            write!(output, "ClaimLookup")?;
+            &[]
+        }
+        LogicalPlan::Fuse(node) => {
+            write!(output, "Fuse")?;
+            node.inputs()
+        }
+        LogicalPlan::TxnOverlay(_) => {
+            write!(output, "TxnOverlay")?;
+            &[]
+        }
+        LogicalPlan::Rerank(_) => {
+            write!(output, "Rerank")?;
+            &[]
+        }
+        LogicalPlan::Diversify(_) => {
+            write!(output, "Diversify")?;
+            &[]
+        }
+        LogicalPlan::Hydrate(node) => {
+            write!(output, "Hydrate include_edges={}", node.include_edges())?;
+            std::slice::from_ref(node.input())
+        }
+        LogicalPlan::Limit(node) => {
+            write!(output, "Limit limit={}", node.limit())?;
+            std::slice::from_ref(node.input())
+        }
+    };
+    writeln!(output, " estimate=unknown")?;
+    for input in inputs {
+        render_logical(output, input, level + 1)?;
+    }
+    Ok(())
+}
+
+fn render_physical(
+    output: &mut String,
+    plan: &PhysicalPlan,
+    level: usize,
+    embedding_deferred: bool,
+) -> fmt::Result {
+    let indent = level * 2;
+    write!(output, "{:indent$}", "")?;
+    match plan {
+        PhysicalPlan::Access(node) => render_access(output, node.strategy())?,
+        PhysicalPlan::Unary(node) => match node.operator() {
+            UnaryOperator::Filter(predicate) => {
+                write!(output, "Filter predicate={}", predicate_name(predicate))?;
+            }
+            UnaryOperator::SingleLaneRrf { rrf_k } => {
+                write!(output, "SingleLaneRrf rrf_k={rrf_k}")?;
+            }
+            UnaryOperator::Limit(limit) => write!(output, "Limit limit={limit}")?,
+            UnaryOperator::Hydrate { include_edges } => {
+                write!(output, "Hydrate include_edges={include_edges}")?;
+            }
+            UnaryOperator::TxnOverlay => write!(output, "TxnOverlay")?,
+        },
+        PhysicalPlan::Fuse(node) => write!(output, "Fuse rrf_k={}", node.rrf_k())?,
+    }
+
+    if embedding_deferred
+        && (matches!(plan, PhysicalPlan::Fuse(_))
+            || matches!(plan, PhysicalPlan::Access(node)
+                if matches!(node.strategy(), AccessStrategy::ExactVectorScan { .. })))
+    {
+        write!(output, " choice=estimated/deferred")?;
+    }
+
+    let budget = plan.budget();
+    write!(output, " budget(rows=")?;
+    if budget.rows() == u64::MAX {
+        write!(output, "uncapped")?;
+    } else {
+        write!(output, "{}", budget.rows())?;
+    }
+    write!(
+        output,
+        ", candidates={}, bytes={}, fanout={}) estimate=",
+        budget.candidates(),
+        budget.bytes(),
+        budget.fanout(),
+    )?;
+    match plan.estimate() {
+        Estimate::Exact(value) => writeln!(output, "exact({value})")?,
+        Estimate::Estimated(value) => writeln!(output, "estimated({value})")?,
+        Estimate::Unknown => writeln!(output, "unknown")?,
+    }
+
+    match plan {
+        PhysicalPlan::Access(_) => {}
+        PhysicalPlan::Unary(node) => {
+            render_physical(output, node.input(), level + 1, embedding_deferred)?;
+        }
+        PhysicalPlan::Fuse(node) => {
+            for input in node.inputs() {
+                render_physical(output, input, level + 1, embedding_deferred)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn render_access(output: &mut String, strategy: AccessStrategy) -> fmt::Result {
+    match strategy {
+        AccessStrategy::ExactVectorScan { row_cap } => {
+            write!(output, "Access strategy=ExactVectorScan row_cap={row_cap}")
+        }
+        AccessStrategy::GenerationPostings => write!(output, "Access strategy=GenerationPostings"),
+        AccessStrategy::StatementPostings => write!(output, "Access strategy=StatementPostings"),
+        AccessStrategy::Ann => write!(output, "Access strategy=Ann"),
+        AccessStrategy::Graph => write!(output, "Access strategy=Graph"),
+        AccessStrategy::Claim => write!(output, "Access strategy=Claim"),
+    }
+}
+
+#[cfg(test)]
+#[path = "explain_tests.rs"]
+mod tests;

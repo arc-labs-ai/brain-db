@@ -1,0 +1,479 @@
+{
+  "type": "object",
+  "properties": {
+    "assertions": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/assertion"
+      }
+    },
+    "questions": {
+      "type": "array",
+      "description": "Up to three short questions this memory answers, each with a verbatim quote of the source span that answers it.",
+      "items": {
+        "$ref": "#/$defs/question"
+      }
+    },
+    "names": {
+      "type": "array",
+      "description": "Every proper name the memory mentions: a named person, organisation or group, place, or named thing or product, including a name inside a longer phrase or a role's quote; never a time, date or amount. name is the name exactly as written; kind is one of name_kinds.",
+      "items": {
+        "$ref": "#/$defs/name"
+      }
+    }
+  },
+  "required": [
+    "assertions",
+    "questions",
+    "names"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "question": {
+      "type": "object",
+      "properties": {
+        "question": {
+          "type": "string"
+        },
+        "answer": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "question",
+        "answer"
+      ],
+      "additionalProperties": false
+    },
+    "name": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "kind"
+      ],
+      "additionalProperties": false
+    },
+    "assertion": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "quote": {
+          "type": "string"
+        },
+        "predicate": {
+          "type": "object",
+          "properties": {
+            "base_form": {
+              "type": "string"
+            },
+            "definition": {
+              "type": "string"
+            },
+            "symmetric": {
+              "type": "boolean",
+              "description": "True when the relation holds the same with its two participants swapped (friend, married to, met, sibling of, collaborated with); false otherwise (parent of, reports to, owns, sister of)."
+            }
+          },
+          "required": [
+            "base_form",
+            "definition",
+            "symmetric"
+          ],
+          "additionalProperties": false
+        },
+        "roles": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/role"
+          }
+        },
+        "circumstances": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/circumstance"
+          }
+        },
+        "polarity": {
+          "type": "string",
+          "enum": [
+            "positive",
+            "negative"
+          ],
+          "description": "negative when the text denies this fact, including a value it rules out or replaces; the value that holds is its own positive fact. A replaced or ruled-out value keeps the subject, predicate and property of the value that replaces it, and that value links to it with corrects or instead_of."
+        },
+        "modality": {
+          "type": "string",
+          "enum": [
+            "actual",
+            "possible",
+            "expected",
+            "intended",
+            "scheduled",
+            "recommended",
+            "desired",
+            "required",
+            "permitted",
+            "counterfactual"
+          ]
+        },
+        "recurrence": {
+          "type": "string",
+          "enum": [
+            "single",
+            "recurring"
+          ]
+        },
+        "property": {
+          "description": "The property of the subject whose value the object states, or null when the fact states no property value.",
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "description": "The plainest generic noun phrase for the property, without the subject, the value, the time or the verb."
+                },
+                "values": {
+                  "type": "string",
+                  "enum": [
+                    "one",
+                    "many"
+                  ],
+                  "description": "one when the subject holds a single value of the property at a time, so a new value replaces the earlier one; many when values accumulate."
+                },
+                "known": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "The id of the known property this fact states a new value of, when the fact's subject is that known property's holder and the property is the same, whatever words the memory uses for either; null otherwise."
+                }
+              },
+              "required": [
+                "name",
+                "values",
+                "known"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "time": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "precision": {
+              "type": "string",
+              "description": "Precision of the value. Use unknown_within_range for bounding intervals and unknown for unresolved times."
+            },
+            "anchor": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "quote": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "value",
+            "precision",
+            "anchor",
+            "quote"
+          ],
+          "additionalProperties": false
+        },
+        "source": {
+          "type": "object",
+          "properties": {
+            "who": {
+              "description": "Who states the fact: the creator's name for the creator's own statement, or the reported speaker. Use null when the creator states it and the creator is unknown; never write a placeholder.",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "relayed_by": {
+              "description": "Ordered relays after who, ending with the creator. Use a name for one relay or null for none.",
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "who",
+            "relayed_by"
+          ],
+          "additionalProperties": false
+        },
+        "basis": {
+          "type": "string",
+          "enum": [
+            "stated",
+            "inferred"
+          ]
+        },
+        "links": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/link"
+          }
+        },
+        "value_time": {
+          "description": "The value the fact states for its subject when that value is itself a time (a scheduled time, deadline, due date, opening hour); null otherwise. time stays when the fact holds.",
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "value": {
+                  "type": "string"
+                },
+                "precision": {
+                  "type": "string"
+                },
+                "quote": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "value",
+                "precision",
+                "quote"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "quote",
+        "predicate",
+        "roles",
+        "circumstances",
+        "polarity",
+        "modality",
+        "recurrence",
+        "property",
+        "time",
+        "source",
+        "basis",
+        "links",
+        "value_time"
+      ],
+      "additionalProperties": false
+    },
+    "role": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "role": {
+              "type": "string"
+            },
+            "quote": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string",
+              "description": "The one identifiable referent the quoted words denote, written as its own name without the words around it, in the source language: the most specific proper name the memory gives that referent anywhere; otherwise, for a definite description of one particular individual the memory is about — a person, group, place, thing, document or recurring occasion known by its role or kind — the plainest noun phrase for that individual, without determiners or possessives, spelled the same way whenever it recurs. Omit it for an event or change (a deploy, a renewal, a move), for generic or abstract descriptions (a discount, a delay) and for properties and values. Examples: chat “Our team standup is at 9:30” → quote “Our team standup”, name “team standup”; clinical note “Patient's lisinopril was stopped” → quote “Patient's lisinopril”, name “lisinopril”; log “service auth-gateway restarted” → quote “service auth-gateway”, name “auth-gateway”; legal filing “Defendant Northwind Holdings filed” → quote “Defendant Northwind Holdings”, name “Northwind Holdings”; court record “The defendant appealed” → quote “The defendant”, name “defendant”; ops note “this primary database failed over” → quote “this primary database”, name “primary database”."
+            },
+            "kind": {
+              "type": "string",
+              "description": "The kind of the referent the name names, from name_kinds, judged against the whole memory: a recurring meeting, a document or a device is a thing, not an organization. Empty when no kind fits."
+            }
+          },
+          "required": [
+            "role",
+            "quote",
+            "name",
+            "kind"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "role": {
+              "type": "string"
+            },
+            "quote": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "role",
+            "quote"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "role": {
+              "type": "string"
+            },
+            "value": {
+              "type": "string",
+              "description": "A filler the text implies but does not quote. For a participant, the name the memory itself uses for that referent; leave the role out when the memory names no one, and never write a placeholder or a note such as unknown, unspecified or inferred."
+            }
+          },
+          "required": [
+            "role",
+            "value"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "circumstance": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string"
+            },
+            "quote": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "quote"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "link": {
+      "type": "object",
+      "properties": {
+        "relation": {
+          "type": "string",
+          "enum": [
+            "corrects",
+            "exception_to",
+            "instead_of",
+            "part_of",
+            "supports",
+            "subset_of",
+            "content",
+            "content_of",
+            "condition",
+            "reason",
+            "whether",
+            "which_subject",
+            "which_object",
+            "which_recipient",
+            "which_participant",
+            "which_content",
+            "which_origin",
+            "which_destination",
+            "which_location",
+            "which_time",
+            "which_reason",
+            "which_manner",
+            "which_condition",
+            "which_quantity"
+          ],
+          "description": "Point to the linked fact's id. This fact corrects the target, is an exception to it, replaces it, is part of it, or supplies evidence for it (corrects, exception_to, instead_of, part_of, supports). With corrects and instead_of this fact is the one that holds and the target is the corrected or replaced value, which has polarity negative. Use subset_of from a measured subset to its total. Use content for a proposition this fact conveys, believes, wants, asks or commits to and condition for when this fact applies; those propositions are nested under this fact, except content this fact commits to with an intended, scheduled, required or permitted modality. Use reason for why this fact holds; a reason the speaker states remains its own fact. Use content_of from the nested content to its parent. Use whether for a yes/no question or which_<slot> for a question asking for that slot's value in the target proposition."
+        },
+        "target": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "relation",
+        "target"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

@@ -1,0 +1,263 @@
+//! Exact-space entity binding during assertion admission and historical recall
+//! after an explicit statement retraction.
+
+use std::time::Instant;
+
+use brain_core::nodes::statement::TombstoneReason;
+use brain_core::SubjectId;
+use brain_index::{
+    LexicalQuery, LexicalRetriever, LexicalRetrieverConfig, LexicalScope, RankedItemId,
+    TantivyLexicalRetriever,
+};
+use brain_metadata::tables::statement::OpenStatementRows;
+use brain_ops::index::text_indexer::{
+    lexical_indexes, spawn_statement_text_indexer_local, CommitPolicy, LexicalUpdates,
+    StatementTextDispatcher,
+};
+use brain_protocol::RetrieverNameWire;
+use brain_workers::workers::DerivationMemberOutcome;
+use redb::ReadableTable;
+
+use super::derivation::{encode, target};
+use super::*;
+
+const SUBJECT: [u8; 16] = [9; 16];
+
+/// Commit one member's settlement at `lsn` and return its outcome.
+async fn commit(
+    owner: &Arc<SpaceOperations>,
+    drain: &flume::Receiver<WalAppendMessage>,
+    target: SpaceDerivationTarget,
+    memory: MemoryId,
+    lsn: u64,
+) -> DerivationMemberOutcome {
+    let member = AssertionFixture::PERSON.load(owner, target, memory).await;
+    let commit = glommio::spawn_local(owner.clone().commit_derivations(target, vec![member]));
+    let message = drain.recv_async().await.unwrap();
+    deliver(message, owner, Lsn(lsn));
+    let mut outcomes = commit.await.unwrap();
+    assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+    outcomes.remove(0)
+}
+
+/// Repeated cited names resolve to one entity in the publishing space.
+#[test]
+fn candidates_attach_to_the_spaces_own_entity() {
+    let fixture = Fixture::with_assertion_schema();
+    run_on_shard(move || async move {
+        let (owner, drain) = fixture.owner();
+        let first = target(&fixture, fixture.first);
+        for slot in 1..=2 {
+            encode(&fixture, &owner, &drain, slot, slot * 2).await;
+            let outcome = commit(&owner, &drain, first, fixture.memory(slot), slot * 2 + 1).await;
+            let DerivationMemberOutcome::Committed(committed) = outcome else {
+                panic!("named assertion must commit");
+            };
+            assert_eq!(committed.fact_documents()[0].subject_name, "Priya Nair");
+        }
+
+        let read_entities = |read: super::super::registry::SlotRead| {
+            read.records()
+                .with_scoped_snapshot(unavailable, |txn, scope| {
+                    brain_metadata::entity::ops::entity_resolve_canonical_all_types(
+                        txn,
+                        read.keys(),
+                        scope,
+                        "Priya Nair",
+                    )
+                    .map_err(unavailable)
+                })
+                .unwrap()
+        };
+        let first_key = SlotKey::new(first.namespace(), first.space()).unwrap();
+        let sibling_key = SlotKey::new(fixture.namespace, fixture.sibling.space()).unwrap();
+        assert_eq!(
+            read_entities(
+                owner
+                    .published(first_key, None)
+                    .await
+                    .unwrap()
+                    .read()
+                    .unwrap()
+            )
+            .len(),
+            1
+        );
+        assert!(read_entities(
+            owner
+                .published(sibling_key, None)
+                .await
+                .unwrap()
+                .read()
+                .unwrap()
+        )
+        .is_empty());
+        assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
+        owner.close().await;
+    });
+}
+
+#[test]
+fn retraction_keeps_the_posting_and_withdraws_its_evidence_from_recall() {
+    let fixture = Fixture::with_assertion_schema();
+    run_on_shard(move || async move {
+        let space = fixture.first.space();
+        let generation_lexical = Arc::new(crate::shard::tantivy_recovery::GenerationLexical::new(
+            fixture.stores.clone(),
+            Arc::new(CustodyCache::new(Some(fixture.keys.clone()))),
+            brain_core::bounds::SlotStoreBounds::for_machine(brain_core::bounds::active()),
+        ));
+        let indexes = lexical_indexes(generation_lexical.dirs());
+        let (dispatcher, documents) = StatementTextDispatcher::channel(16);
+        let (shutdown, stopping) = flume::bounded(1);
+        let (_control, controls) = flume::bounded(1);
+        let indexer = spawn_statement_text_indexer_local(
+            Arc::clone(&indexes),
+            documents,
+            CommitPolicy::new(1, Duration::from_secs(60)),
+            stopping,
+            controls,
+        );
+        let lexical = LexicalUpdates::new(None, Some(Arc::new(dispatcher)));
+        let (wal, drain) = channel_wal_sink();
+        let owner = Arc::new(
+            SpaceOperations::new(
+                fixture.stores.clone(),
+                Some(Arc::clone(&fixture.keys)),
+                wal,
+                RedbCommittedWatermark::new(),
+            )
+            .unwrap()
+            .with_lexical_updates(lexical),
+        );
+        encode(&fixture, &owner, &drain, 1, 2).await;
+        encode(&fixture, &owner, &drain, 2, 3).await;
+        let first = target(&fixture, fixture.first);
+
+        let DerivationMemberOutcome::Committed(stated) =
+            commit(&owner, &drain, first, fixture.memory(1), 4).await
+        else {
+            panic!("the stating member commits");
+        };
+        assert_eq!(stated.counts().statements, 1);
+        let [document] = stated
+            .into_documents()
+            .try_into()
+            .expect("one statement document");
+        let claim = document.id;
+
+        let caller = fixture.caller(fixture.first, Some(SubjectId::from_bytes(SUBJECT)));
+        let mut editor = caller.clone().with_operation_key([0xA2; 16]);
+        editor.permissions |= brain_metadata::api_keys::bits::RESOLVE;
+        let retract = glommio::spawn_local(owner.clone().edit(
+            editor,
+            brain_protocol::envelope::request::RequestBody::StatementRetract(
+                brain_protocol::StatementRetractRequest {
+                    statement_id: claim.to_bytes(),
+                    reason: TombstoneReason::UserRequest.as_u8(),
+                    reason_message: "the source claim was withdrawn".into(),
+                    act_as: None,
+                },
+            ),
+        ));
+        deliver(drain.recv_async().await.unwrap(), &owner, Lsn(5));
+        assert!(matches!(
+            retract.await.unwrap(),
+            brain_protocol::envelope::response::ResponseBody::StatementRetract(_)
+        ));
+
+        let retriever = Arc::new(TantivyLexicalRetriever::new(indexes));
+        let postings = retriever
+            .retrieve(
+                fixture.namespace,
+                &[space],
+                &LexicalQuery {
+                    terms: vec!["Google".into()],
+                    ..Default::default()
+                },
+                LexicalScope::StatementText,
+                &LexicalRetrieverConfig::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            postings.len(),
+            1,
+            "retraction retains the statement posting"
+        );
+        assert_eq!(postings[0].id, RankedItemId::Statement(claim));
+        shutdown.send(()).unwrap();
+        indexer.await;
+
+        let key = SlotKey::new(fixture.namespace, space).unwrap();
+        let read = owner.published(key, None).await.unwrap().read().unwrap();
+        let invalidated_at = read
+            .records()
+            .with_scoped_snapshot(unavailable, |txn, _| {
+                let table = txn.open_statement_rows().unwrap();
+                let row = table.get(&claim.to_bytes()).unwrap().unwrap().value();
+                assert!(row.canonical_citations().next().is_none());
+                Ok(row.record_invalidated_at_unix_nanos.unwrap())
+            })
+            .unwrap();
+        drop(read);
+
+        let (index, writer) =
+            brain_index::SharedHnsw::new(brain_index::IndexParams::default()).unwrap();
+        let writer = Arc::new(brain_ops::RealWriterHandle::new(
+            fixture.stores.clone(),
+            writer,
+        ));
+        let executor = brain_planner::ExecutorContext::new(
+            Arc::new(NativeFixtureEmbedder::default()),
+            index,
+            fixture.stores.clone(),
+            writer,
+        );
+        let ctx = brain_ops::test_support::ops_context_for_tests(executor, fixture._root.path())
+            .with_lexical_retriever(retriever);
+        let mut request = super::isolation::recall_request(None);
+        request.cue_text = "affect Google".into();
+        request.subject_name = AssertionFixture::PERSON.referent.into();
+        request.as_of_record_time_unix_nanos = Some(invalidated_at - 1);
+        let historical = Box::pin(owner.clone().recall(
+            caller.clone(),
+            request.clone(),
+            brain_protocol::envelope::ServerRequestId(1),
+            &ctx,
+            Instant::now() + Duration::from_secs(3),
+            &brain_telemetry::StageClock::start(),
+            None,
+        ))
+        .await
+        .unwrap();
+        let hit = historical
+            .memories
+            .iter()
+            .find(|hit| hit.memory_id == fixture.memory(1).raw())
+            .expect("historical statement recall finds the source memory");
+        assert!(!hit
+            .contributing_retrievers
+            .contains(&RetrieverNameWire::Statement));
+        assert!(hit.matched_statements.is_empty());
+
+        request.as_of_record_time_unix_nanos = Some(invalidated_at);
+        let current = Box::pin(owner.clone().recall(
+            caller,
+            request,
+            brain_protocol::envelope::ServerRequestId(1),
+            &ctx,
+            Instant::now() + Duration::from_secs(3),
+            &brain_telemetry::StageClock::start(),
+            None,
+        ))
+        .await
+        .unwrap();
+        assert!(current.memories.iter().all(|hit| {
+            hit.matched_statements.is_empty()
+                && !hit
+                    .contributing_retrievers
+                    .contains(&RetrieverNameWire::Statement)
+        }));
+        owner.close().await;
+    });
+}

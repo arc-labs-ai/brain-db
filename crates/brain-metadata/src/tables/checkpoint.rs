@@ -14,7 +14,7 @@
 //! ## What lives here
 //!
 //! - [`CHECKPOINTS_TABLE`] — `checkpoint_id: u64` → [`CheckpointMeta`].
-//! - [`CheckpointMeta`] — rkyv-derived row with the six u64 fields.
+//! - [`CheckpointMeta`] — rkyv-derived row with the five u64 fields.
 //! - [`latest`] — read-only "most recent checkpoint" query; the
 //!   recovery target.
 //!
@@ -22,18 +22,23 @@
 //!
 //! - **Composition with `brain_storage::wal::checkpoint::write_checkpoint`**
 //!   — `MetadataSink` owns the conversion from `CheckpointReport` to
-//!   [`CheckpointMeta`], filling `metadata_version_at_checkpoint` from
-//!   [`crate::storage_version::CURRENT_SCHEMA_VERSION`].
-//! - **Retention sweep** (delete old checkpoints); maintenance worker.
+//!   [`CheckpointMeta`].
+//! - **Retention sweep**; maintenance worker.
 //! - **Recovery handshake** (read [`latest`], replay WAL after its
 //!   `durable_lsn`).
 
 use redb::{ReadOnlyTable, ReadableTable, TableDefinition};
 
+use super::ArchiveBytes;
+use crate::MetadataDbError;
+
 /// The `checkpoints` table. Key is the monotonic `checkpoint_id`
 /// ("Monotonic counter"); value is the durable
 /// checkpoint record.
 pub const CHECKPOINTS_TABLE: TableDefinition<'static, u64, CheckpointMeta> =
+    TableDefinition::new("checkpoints");
+
+const RAW_CHECKPOINTS: TableDefinition<'static, u64, ArchiveBytes<CheckpointMeta>> =
     TableDefinition::new("checkpoints");
 
 /// Persisted checkpoint record.
@@ -62,13 +67,8 @@ pub struct CheckpointMeta {
     /// this to detect arena truncation between checkpoint and crash.
     pub arena_capacity_at_checkpoint: u64,
 
-    /// The metadata store's schema version at the moment of the
-    /// checkpoint. Persisted so a substrate upgrade (newer schema)
-    /// can recognise stale checkpoints from older versions.
-    pub metadata_version_at_checkpoint: u64,
-
     /// Unix nanoseconds at the moment the checkpoint worker began
-    /// step 1 of (the `CHECKPOINT_BEGIN` write).
+    /// step 1 (the `CHECKPOINT_BEGIN` write).
     pub started_at_unix_nanos: u64,
 
     /// Unix nanoseconds at the moment the checkpoint worker finished
@@ -83,7 +83,6 @@ impl CheckpointMeta {
         checkpoint_id: u64,
         durable_lsn: u64,
         arena_capacity_at_checkpoint: u64,
-        metadata_version_at_checkpoint: u64,
         started_at_unix_nanos: u64,
         completed_at_unix_nanos: u64,
     ) -> Self {
@@ -91,7 +90,6 @@ impl CheckpointMeta {
             checkpoint_id,
             durable_lsn,
             arena_capacity_at_checkpoint,
-            metadata_version_at_checkpoint,
             started_at_unix_nanos,
             completed_at_unix_nanos,
         }
@@ -103,18 +101,19 @@ impl redb::Value for CheckpointMeta {
     type AsBytes<'a> = Vec<u8>;
 
     fn fixed_width() -> Option<usize> {
-        None
+        Some(std::mem::size_of::<ArchivedCheckpointMeta>())
     }
 
     fn from_bytes<'a>(data: &'a [u8]) -> Self::SelfType<'a>
     where
         Self: 'a,
     {
-        // rkyv 0.7's validation includes alignment; redb returns bytes
-        // at arbitrary alignment, so copy into an AlignedVec first.
-        let mut buf = rkyv::util::AlignedVec::<16>::with_capacity(data.len());
-        buf.extend_from_slice(data);
-        rkyv::from_bytes::<CheckpointMeta, rkyv::rancor::Error>(&buf)
+        assert_eq!(
+            data.len(),
+            std::mem::size_of::<ArchivedCheckpointMeta>(),
+            "invalid checkpoint record length"
+        );
+        decode_checkpoint(data)
             .expect("CheckpointMeta bytes failed rkyv validation; redb file is corrupt")
     }
 
@@ -151,6 +150,29 @@ pub fn latest(
     }
 }
 
+fn decode_checkpoint(data: &[u8]) -> Result<CheckpointMeta, rkyv::rancor::Error> {
+    let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(data.len());
+    aligned.extend_from_slice(data);
+    rkyv::from_bytes::<CheckpointMeta, rkyv::rancor::Error>(&aligned)
+}
+
+/// The highest `durable_lsn` any recorded checkpoint promises, or 0 when no
+/// checkpoint has completed. This is the point recovery resumes from: it
+/// never regresses while rows survive, whatever order checkpoint ids were
+/// assigned in.
+pub fn max_durable_lsn(txn: &redb::ReadTransaction) -> Result<u64, MetadataDbError> {
+    let table = txn.open_table(RAW_CHECKPOINTS)?;
+    let mut highest = 0u64;
+    for entry in table.iter()? {
+        let (id, value) = entry?;
+        let row = decode_checkpoint(value.value()).map_err(|source| {
+            super::StoredRowDecodeError::new("checkpoints", &id.value().to_be_bytes(), source)
+        })?;
+        highest = highest.max(row.durable_lsn);
+    }
+    Ok(highest)
+}
+
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
@@ -165,7 +187,6 @@ mod tests {
             id,
             id * 1000,   // durable_lsn
             1024 * 1024, // arena_capacity
-            1,           // metadata_version
             1_700_000_000_000_000_000 + id * 1_000_000,
             1_700_000_000_000_000_000 + id * 1_000_000 + 12_000,
         )
@@ -179,7 +200,6 @@ mod tests {
             7,
             12_345_678,
             64 * 1024 * 1024,
-            42,
             1_700_000_000_000_000_000,
             1_700_000_000_001_500_000,
         );
@@ -200,9 +220,17 @@ mod tests {
         assert_eq!(got.checkpoint_id, 7);
         assert_eq!(got.durable_lsn, 12_345_678);
         assert_eq!(got.arena_capacity_at_checkpoint, 64 * 1024 * 1024);
-        assert_eq!(got.metadata_version_at_checkpoint, 42);
         assert_eq!(got.started_at_unix_nanos, 1_700_000_000_000_000_000);
         assert_eq!(got.completed_at_unix_nanos, 1_700_000_000_001_500_000);
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid checkpoint record length")]
+    fn truncated_checkpoint_is_refused() {
+        use redb::Value;
+        let mut bytes = CheckpointMeta::as_bytes(&sample(1));
+        bytes.truncate(bytes.len() - 1);
+        CheckpointMeta::from_bytes(&bytes);
     }
 
     #[test]
@@ -243,6 +271,40 @@ mod tests {
         let rtxn = db.begin_read().unwrap();
         let t = rtxn.open_table(CHECKPOINTS_TABLE).unwrap();
         assert!(latest(&t).unwrap().is_none());
+    }
+
+    #[test]
+    fn max_durable_lsn_on_empty_table_is_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = fresh_db(&dir);
+        let wtxn = db.begin_write().unwrap();
+        {
+            let _t = wtxn.open_table(CHECKPOINTS_TABLE).unwrap();
+        }
+        wtxn.commit().unwrap();
+        let rtxn = db.begin_read().unwrap();
+        assert_eq!(max_durable_lsn(&rtxn).unwrap(), 0);
+    }
+
+    #[test]
+    fn max_durable_lsn_ignores_id_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = fresh_db(&dir);
+        let mut id_five = sample(5);
+        id_five.durable_lsn = 500;
+        let mut id_one = sample(1);
+        id_one.durable_lsn = 900;
+        let wtxn = db.begin_write().unwrap();
+        {
+            let mut t = wtxn.open_table(CHECKPOINTS_TABLE).unwrap();
+            t.insert(&5u64, &id_five).unwrap();
+            t.insert(&1u64, &id_one).unwrap();
+        }
+        wtxn.commit().unwrap();
+        let rtxn = db.begin_read().unwrap();
+        let t = rtxn.open_table(CHECKPOINTS_TABLE).unwrap();
+        assert_eq!(latest(&t).unwrap().unwrap().checkpoint_id, 5);
+        assert_eq!(max_durable_lsn(&rtxn).unwrap(), 900);
     }
 
     #[test]

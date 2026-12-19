@@ -15,8 +15,7 @@
 //!    `(memory_id, space_id, session_id, created_at_unix_nanos)`
 //!    into a per-shard `flume::Sender` after redb commit. Non-blocking;
 //!    full channel drops with a counter bump.
-//! 2. The worker drains the receiver in bounded batches every
-//!    `interval_ms`. For each enqueue it walks
+//! 2. The worker drains the receiver in bounded batches when work arrives. For each enqueue it walks
 //!    `MEMORIES_BY_SPACE_TIMELINE_TABLE` backwards from the new
 //!    memory's timestamp to find the predecessor in the same space +
 //!    context, computes a linear-decay weight from the gap, and writes
@@ -37,17 +36,21 @@
 //! - Backfilling existing memories. Migration is for the timeline
 //!   index itself; this worker only writes from live enqueues.
 
+use redb::ReadableTable;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use brain_core::{EdgeKind, EdgeKindRef, MemoryId, MemoryKind, NodeRef, SessionId, SpaceId};
+use brain_core::{
+    EdgeKind, EdgeKindRef, MemoryId, MemoryKind, NamespaceId, NodeRef, SessionId, SpaceId,
+};
 use brain_metadata::tables::edge::{derived_by, origin, zero_disambiguator, EdgeKey};
 use brain_metadata::tables::memory::{
-    space_timeline_prefix_space, space_timeline_prefix_space_time,
-    MEMORIES_BY_SPACE_TIMELINE_TABLE, MEMORIES_TABLE, SPACE_TIMELINE_KEY_LEN,
+    space_timeline_created_at, space_timeline_memory_id, space_timeline_prefix_space,
+    space_timeline_prefix_space_time, space_timeline_session_id, MEMORIES_BY_SPACE_TIMELINE_TABLE,
+    MEMORIES_TABLE, SPACE_TIMELINE_KEY_LEN,
 };
 use brain_ops::{
     EventEnvelope, Phase, RealWriterHandle, TemporalEdgeEnqueue, TemporalEdgeMetrics,
@@ -56,10 +59,9 @@ use brain_ops::{
 use brain_protocol::shared::enums::{
     EventType, StageKind, StageOutcome, StagePayload, StageTemporalEdgePayload,
 };
-use futures_lite::FutureExt;
-use glommio::timer::sleep;
 use tracing::{trace, warn};
 
+use super::{load_memory_scope, Scope};
 use crate::config::{WorkerConfig, WorkerKind};
 use crate::context::WorkerContext;
 use crate::error::WorkerError;
@@ -150,7 +152,7 @@ fn cosine_similarity(a: &[f32], b: &[f32]) -> Option<f32> {
 pub struct TemporalEdgeWorker {
     config: WorkerConfig,
     knobs: TemporalEdgeKnobs,
-    queue: flume::Receiver<TemporalEdgeEnqueue>,
+    queue: crate::worker::ReadyQueue<TemporalEdgeEnqueue>,
     metrics: Arc<TemporalEdgeMetrics>,
 }
 
@@ -160,7 +162,7 @@ impl TemporalEdgeWorker {
         Self {
             config: WorkerConfig::defaults_for(WorkerKind::TemporalEdge),
             knobs: TemporalEdgeKnobs::default(),
-            queue,
+            queue: crate::worker::ReadyQueue::new(queue),
             metrics: Arc::new(TemporalEdgeMetrics::new()),
         }
     }
@@ -204,6 +206,18 @@ impl Worker for TemporalEdgeWorker {
     fn config(&self) -> WorkerConfig {
         self.config.clone()
     }
+    fn skip_first_tick(&self) -> bool {
+        true
+    }
+    fn safety_interval(&self) -> Option<std::time::Duration> {
+        Some(self.config.interval.max(std::time::Duration::from_secs(60)))
+    }
+    fn wait_for_work(&self) -> Pin<Box<dyn Future<Output = ()> + '_>> {
+        if self.config.batch_size == 0 || self.config.max_runtime.is_zero() {
+            return Box::pin(std::future::pending());
+        }
+        Box::pin(self.queue.wait())
+    }
     fn run_cycle<'a>(
         &'a self,
         ctx: &'a WorkerContext,
@@ -246,26 +260,8 @@ async fn do_temporal_edge_cycle(
         if ctx.is_shutdown() {
             break;
         }
-        // First iteration blocks on the queue (raced against the
-        // tick interval). The queue's wake fires on every writer
-        // enqueue, so the encode→edge derivation path has no
-        // per-interval latency floor. Subsequent iterations drain
-        // without blocking so a burst batches into one cycle.
-        let item = if processed == 0 {
-            let recv = async { worker.queue.recv_async().await.ok() };
-            let tick = async {
-                sleep(cfg.interval).await;
-                None
-            };
-            match recv.or(tick).await {
-                Some(item) => item,
-                None => break,
-            }
-        } else {
-            match worker.queue.try_recv() {
-                Ok(item) => item,
-                Err(_) => break,
-            }
+        let Some(item) = worker.queue.pop() else {
+            break;
         };
         let (new_memory_id, space_id, session_id, new_ts, new_vector) = item;
         processed += 1;
@@ -397,10 +393,22 @@ async fn do_temporal_edge_cycle(
         // Memory endpoint whose row is not in `write.space_id`, so stamping
         // `SpaceId::default()` here silently discarded every FollowedBy
         // edge for real (non-default-space) tenants.
-        let mut by_space: HashMap<SpaceId, Vec<(MemoryId, MemoryId, f32)>> = HashMap::new();
+        //
+        // The namespace is the other half of that same scope key, and the
+        // enqueue payload does not carry it, so it is read from the source
+        // memory's own row. A write that names no namespace is stamped with
+        // the system one and becomes unreachable to the tenant that owns
+        // the memories the edge was derived from.
+        let mut by_space: HashMap<Scope, Vec<(MemoryId, MemoryId, f32)>> = HashMap::new();
+        let mut scope_cache: HashMap<MemoryId, Option<Scope>> = HashMap::new();
         for link in &to_link {
-            let space = source_spaces.get(&link.1).copied().unwrap_or_default();
-            by_space.entry(space).or_default().push(*link);
+            let Some(scope) = *scope_cache
+                .entry(link.1)
+                .or_insert_with(|| load_memory_scope(ctx, link.1))
+            else {
+                continue;
+            };
+            by_space.entry(scope).or_default().push(*link);
         }
         let real_writer = ctx
             .ops
@@ -411,7 +419,10 @@ async fn do_temporal_edge_cycle(
             .ok_or_else(|| {
                 WorkerError::Ops("temporal_edge: unified path requires RealWriterHandle".into())
             })?;
-        for (space, links) in by_space {
+        for (scope, links) in by_space {
+            let (namespace_id, space_id_bytes) = scope;
+            let space = SpaceId::from(space_id_bytes);
+            let namespace = NamespaceId::from(namespace_id);
             let phases: Vec<Phase> = links
                 .iter()
                 .map(|(from, to, weight)| Phase::Link {
@@ -426,8 +437,9 @@ async fn do_temporal_edge_cycle(
                 })
                 .collect();
             let request_hash = hash_temporal_batch(&links);
-            let write =
-                Write::from_phases(WriteId::new(), space, phases).with_request_hash(request_hash);
+            let write = Write::from_phases(WriteId::new(), space, phases)
+                .with_namespace(namespace)
+                .with_request_hash(request_hash);
             real_writer
                 .submit(write)
                 .await
@@ -439,14 +451,12 @@ async fn do_temporal_edge_cycle(
     // Merge the real per-edge detail (predecessor memory id + real decay
     // weight, not just the count) into the successor's durable
     // write-artifact bundle, so `MEMORY_INSPECT` can show it later —
-    // mirroring `extractor`'s `merge_graph_from_committed` and `hype`'s
-    // `merge_hype_questions`. Keyed by successor (`new_memory_id`, the
+    // mirroring `extractor`'s `merge_graph_from_committed`. Keyed by successor (`new_memory_id`, the
     // second tuple element) to match `per_source_edges`'s / the
     // `StageCompleted` publish's grouping below. Best-effort: a merge
     // failure is logged and never blocks the cycle — the edges themselves
     // already committed via `submit(Write)` above.
     if written > 0 {
-        let metadata = ctx.ops.executor.metadata.as_ref();
         let mut by_successor: HashMap<MemoryId, Vec<(MemoryId, MemoryId, f32)>> = HashMap::new();
         for (prev_id, new_memory_id, weight) in &to_link {
             by_successor.entry(*new_memory_id).or_default().push((
@@ -456,16 +466,25 @@ async fn do_temporal_edge_cycle(
             ));
         }
         for (successor, links) in by_successor {
-            if let Err(e) = brain_ops::memory_artifact::merge_edge_links(
-                metadata,
-                successor,
-                "followed_by",
-                &links,
-            ) {
+            let merged = ctx
+                .ops
+                .executor
+                .stores
+                .sweep_targets()
+                .into_iter()
+                .any(|store| {
+                    brain_ops::memory_artifact::merge_edge_links(
+                        &store,
+                        successor,
+                        "followed_by",
+                        &links,
+                    )
+                    .is_ok()
+                });
+            if !merged {
                 warn!(
                     target: "brain_workers::temporal_edge",
                     memory_id = ?successor,
-                    error = %e,
                     "artifact edge merge failed (durable edges are committed; bundle detail deferred)",
                 );
             }
@@ -533,7 +552,7 @@ fn hash_temporal_batch(pairs: &[(MemoryId, MemoryId, f32)]) -> [u8; 32] {
     let mut sorted: Vec<(MemoryId, MemoryId)> = pairs.iter().map(|(s, t, _)| (*s, *t)).collect();
     sorted.sort();
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"temporal_edge:followed_by:v1");
+    hasher.update(b"temporal_edge:followed_by");
     for (s, t) in &sorted {
         hasher.update(&s.to_be_bytes());
         hasher.update(&t.to_be_bytes());
@@ -557,9 +576,32 @@ fn lookup_predecessor(
     new_memory_id: MemoryId,
     cross_session: bool,
 ) -> PredecessorOutcome {
+    for store in ctx.ops.executor.stores.sweep_targets() {
+        let outcome = lookup_predecessor_in_store(
+            &store,
+            space_id,
+            session_id,
+            new_ts,
+            new_memory_id,
+            cross_session,
+        );
+        if matches!(&outcome, PredecessorOutcome::Found(_, _)) {
+            return outcome;
+        }
+    }
+    PredecessorOutcome::Skip(TemporalSkipReason::NoPrev)
+}
+
+fn lookup_predecessor_in_store(
+    db: &brain_metadata::MetadataDb,
+    space_id: SpaceId,
+    session_id: SessionId,
+    new_ts: u64,
+    new_memory_id: MemoryId,
+    cross_session: bool,
+) -> PredecessorOutcome {
     use brain_metadata::tables::memory::flags as memory_flags;
 
-    let db = ctx.ops.executor.metadata.as_ref();
     let rtxn = match db.read_txn() {
         Ok(t) => t,
         Err(_) => return PredecessorOutcome::Skip(TemporalSkipReason::NoPrev),
@@ -579,24 +621,21 @@ fn lookup_predecessor(
             Ok(t) => t,
             Err(_) => return PredecessorOutcome::Skip(TemporalSkipReason::NoPrev),
         };
-        match memories_t.get(&new_memory_id.to_be_bytes()) {
+        let row = memories_t.get(&new_memory_id.to_be_bytes());
+        match row {
             Ok(Some(g)) => g.value().namespace_id,
             _ => brain_core::NamespaceId::SYSTEM.raw(),
         }
     };
 
-    // Range scan: from the start of this (namespace, space)'s rows up to
-    // (but not including) the new memory's key. The last entry in that
-    // range is the most recent predecessor. The timeline key is:
-    //   [namespace(4)] [space(16)] [created_at_be(8)] [session(8)] [memory_id(16)]
-    // so a prefix `[namespace(4)] [space(16)] [new_ts_be(8)]` and a `..`
-    // exclusive upper bound is exactly what we want.
+    // Exclude all rows at the new memory's timestamp by ending the scan
+    // at the exclusive time prefix for this namespace and space.
     let lower = space_timeline_prefix_space(namespace_id, space_id.0.into_bytes());
     let upper_24 = space_timeline_prefix_space_time(namespace_id, space_id.0.into_bytes(), new_ts);
 
     let lower_slice = lower.as_slice();
     let upper_slice = upper_24.as_slice();
-    let iter = match timeline_t.range::<&[u8]>(lower_slice..upper_slice) {
+    let iter = match timeline_t.range(lower_slice..upper_slice) {
         Ok(it) => it,
         Err(_) => return PredecessorOutcome::Skip(TemporalSkipReason::NoPrev),
     };
@@ -615,17 +654,13 @@ fn lookup_predecessor(
     let Some(last_key_bytes) = last_key else {
         return PredecessorOutcome::Skip(TemporalSkipReason::NoPrev);
     };
-    if last_key_bytes.len() != SPACE_TIMELINE_KEY_LEN {
-        // Corrupt key length — treat as no predecessor.
+    let Ok(last_key) = <&[u8; SPACE_TIMELINE_KEY_LEN]>::try_from(last_key_bytes.as_slice()) else {
         return PredecessorOutcome::Skip(TemporalSkipReason::NoPrev);
-    }
+    };
 
-    // Decode the key (namespace-prefixed layout: ns(4) space(16)
-    // ts(8) session(8) memory_id(16)).
-    let prev_ts = u64::from_be_bytes(last_key_bytes[20..28].try_into().unwrap_or([0; 8]));
-    let prev_session = u64::from_be_bytes(last_key_bytes[28..36].try_into().unwrap_or([0; 8]));
-    let mut prev_mem_bytes = [0u8; 16];
-    prev_mem_bytes.copy_from_slice(&last_key_bytes[36..52]);
+    let prev_ts = space_timeline_created_at(last_key);
+    let prev_session = space_timeline_session_id(last_key);
+    let prev_mem_bytes = space_timeline_memory_id(last_key);
     let prev_id = MemoryId::from_be_bytes(prev_mem_bytes);
 
     // Order check — the range scan is upper-exclusive on the
@@ -668,6 +703,79 @@ fn lookup_predecessor(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memories_temporal_predecessor_same_nanos() {
+        use brain_metadata::tables::memory::{space_timeline_key, MemoryMetadata};
+        use brain_metadata::MetadataDb;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(dir.path().join("metadata.redb")).unwrap();
+        let namespace = NamespaceId::SYSTEM;
+        let space = SpaceId::new();
+        let session = SessionId(9);
+        let created_at = 17_000_000_001;
+        let probe_at = created_at + 2;
+
+        let wtxn = db.write_txn().unwrap();
+        {
+            let mut memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
+            let mut timeline = wtxn.open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE).unwrap();
+            for slot in [2u64, 1] {
+                let id = MemoryId::from_raw(u128::from(slot));
+                let row = MemoryMetadata::new_active(
+                    id,
+                    namespace,
+                    space,
+                    session,
+                    slot,
+                    1,
+                    None,
+                    brain_core::TrustTier::Observed,
+                    MemoryKind::Episodic,
+                    [0; 16],
+                    1.0,
+                    16,
+                    created_at,
+                );
+                memories.insert(id.to_be_bytes(), row).unwrap();
+                let key = space_timeline_key(
+                    namespace.raw(),
+                    space.0.into_bytes(),
+                    created_at,
+                    session.0,
+                    id.to_be_bytes(),
+                );
+                timeline.insert(key.as_slice(), ()).unwrap();
+            }
+        }
+        wtxn.commit().unwrap();
+
+        let probe = || {
+            lookup_predecessor_in_store(&db, space, session, probe_at, MemoryId::from_raw(3), false)
+        };
+        let PredecessorOutcome::Found(id, timestamp) = probe() else {
+            panic!("expected a predecessor from the two tied memories");
+        };
+        assert_eq!(id, MemoryId::from_raw(2));
+        assert_eq!(timestamp, created_at);
+
+        let wtxn = db.write_txn().unwrap();
+        {
+            let mut timeline = wtxn.open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE).unwrap();
+            let malformed = space_timeline_prefix_space_time(
+                namespace.raw(),
+                space.0.into_bytes(),
+                probe_at - 1,
+            );
+            timeline.insert(malformed.as_slice(), ()).unwrap();
+        }
+        wtxn.commit().unwrap();
+        assert!(matches!(
+            probe(),
+            PredecessorOutcome::Skip(TemporalSkipReason::NoPrev)
+        ));
+    }
 
     #[test]
     fn default_knobs_match_constants() {

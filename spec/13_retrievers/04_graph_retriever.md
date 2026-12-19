@@ -9,6 +9,21 @@ graph laid out in §02 (entities, statements, relations) and
 stored per §10 (table layout). It walks the redb tables for
 entities, statements, and relations.
 
+Default expansion follows only `affirmed` relations whose modality is
+`actual` or `habitual`. Forward and reverse recall graph votes use the
+same `Relation::is_default_traversable` rule. An ineligible relation cannot
+form a hop or contribute a graph vote to recall fusion.
+
+Direct `RELATION_GET`, `RELATION_LIST_FROM`, `RELATION_LIST_TO`, and
+relation-backed `GRAPH_FETCH` rows can expose every qualifier pair under
+their existing scope, filters, and lifecycle rules. Each returned relation
+carries its stored `polarity` and `modality`. A `denied` / `scheduled`
+relation or an `affirmed` / `permitted` relation can therefore appear in
+these reads while contributing zero hops and zero graph votes. See the
+[relation model](../02_data_model/08_relation.md) for admission and the
+[typed graph frames](../04_wire_protocol/08_typed_graph_frames.md#relation-qualification)
+for response fields.
+
 ## 1. Surface
 
 Trait shape:
@@ -23,7 +38,7 @@ pub trait GraphRetriever: Send + Sync {
 }
 
 pub enum GraphQuery {
-    /// BFS from `anchor` outward up to `depth`. Three knobs:
+    /// BFS over eligible relations from `anchor` up to `depth`. Three knobs:
     /// direction of relation traversal, optional whitelist of
     /// relation types, and whether to emit statements about
     /// the visited entities alongside the entities + relations.
@@ -43,7 +58,7 @@ pub enum GraphQuery {
         max_depth: u8,
     },
     /// Closed neighbourhood: every entity / relation /
-    /// statement reachable within `depth` hops of `anchor`.
+    /// statement reachable by eligible hops within `depth` of `anchor`.
     Subgraph {
         anchor: EntityId,
         depth: u8,
@@ -60,24 +75,29 @@ pub struct GraphRetrieverConfig {
     pub top_k: usize,         // default 64
     pub max_depth: u8,        // default 3; hard cap 5 (§4)
     pub max_branching: u32,   // default 200 (per-node child cap, §4)
-    pub timeout_ms: u32,      // default 50
+    pub timeout_ms: u32,      // config default 50; the plan sets 1 s (§8)
 }
 ```
 
 `retrieve()` is **read-only**. No side effects.
 
-The return type's `RankedItem.id` uses three new
-`RankedItemId` variants relative to §13/02 §6 (declared here,
-implemented in 23.2 alongside §13/02 §6's amendment):
+`RankedItem.id` is the shared `RankedItemId` of §13/02 §6. The graph
+retriever is the only one that emits the `Entity` and `Relation`
+variants — the semantic and lexical lanes can only produce the two
+corpus variants:
 
 ```rust
 pub enum RankedItemId {
-    Memory(MemoryId),         // existing — §13/02
-    Statement(StatementId),   // existing — §13/02
-    Entity(EntityId),         // NEW — §13/04
-    Relation(RelationId),     // NEW — §13/04
+    Memory(MemoryId),         // semantic, lexical, graph
+    Statement(StatementId),   // semantic, lexical, graph
+    Entity(EntityId),         // graph only
+    Relation(RelationId),     // graph only
 }
 ```
+
+Fusion is therefore mixed-type by construction: a single fused list can
+carry a memory, a statement and an entity, and RRF compares them only
+by rank within their producing lane.
 
 ## 2. Proximity scoring
 
@@ -102,7 +122,7 @@ rank, not score (§13/01).
 
 ### Star
 
-BFS from `anchor` along relations matching the optional
+BFS from `anchor` along eligible relations matching the optional
 `relation_types` whitelist in `direction`. At each hop:
 
 1. Expand the current frontier of entities by following
@@ -119,7 +139,7 @@ Loops are broken via a visited-set keyed by `EntityId`.
 
 ### Path
 
-Find paths from `from` to `to` up to `max_depth`. Algorithm:
+Find paths along eligible relations from `from` to `to` up to `max_depth`. Algorithm:
 single-source BFS from `from` with early termination when `to`
 is dequeued; if multiple paths of the same length exist, all
 are emitted (up to `top_k`).
@@ -142,8 +162,8 @@ in §13/05.
 
 ### Subgraph
 
-Closed neighbourhood of `anchor` within `depth` hops. Emits
-every entity, relation, and statement reachable. No
+Closed neighbourhood of `anchor` within `depth` eligible hops. Emits
+reachable entities and statements, and the eligible relations traversed. No
 `relation_types` filter (it's the whole subgraph by
 definition); to filter, use `Star`.
 
@@ -157,12 +177,22 @@ definition); to filter, use `Star`.
 
 `max_branching`:
 
-- Per-node children cap, default 200.
+- Per-node children cap, default 200
+  (`crates/brain-index/src/graph_retriever.rs:21`).
 - When a node has more than `max_branching` children, the BFS
-  truncates the excess and emits a `metrics::counter!("brain_graph_branching_truncated_total", 1)`.
+  truncates the excess.
 - Truncation is deterministic — children are sorted by
   `RelationId` ascending and the first `max_branching` are
   followed.
+- **Truncation is silent.** This retriever emits no metric and no
+  warning when it drops a super-node's excess children, so an
+  operator cannot tell from the scrape surface that a result was
+  truncated rather than complete. The wider `RELATION_TRAVERSE` path
+  does warn on its own cap (see
+  [`./06_post_processing.md`](./06_post_processing.md)
+  §"Branching-factor diagnostics"); the two caps are separate
+  mechanisms with separate defaults, and only one of them is
+  observable.
 
 Total result cap is `config.top_k`. Once `top_k` results are
 collected, BFS terminates early (best-effort: BFS rings closer
@@ -174,6 +204,7 @@ Per §13/05 §"Filter as retriever vs filter":
 
 | Filter | Push-down |
 |---|---|
+| Polarity and modality | Apply default eligibility before a relation enters the frontier or earns a graph vote. |
 | `relation_types` | Pushed into BFS expansion — relations not matching the whitelist are not followed. |
 | `direction` | Same. |
 | `include_statements` | Same — skips the statement table read entirely when false. |
@@ -204,9 +235,14 @@ outputs between commits.
 | `Timeout` | Traversal exceeded `config.timeout_ms`. | Yes — degraded. |
 | `Internal(String)` | Anything else. Logged at error level. | Yes — opaque. |
 
+As with the other two lanes, the planned budget is a soft 1 s: the
+traversal is recorded as `Timeout` and warned about, not cancelled, and
+a late result still reaches fusion
+(`crates/brain-planner/src/retrieval/planner/logic.rs:55-65`).
+
 ## 8. Performance
 
-Pinned in §19 (perf targets):
+**Targets, not measurements.** The figures below are pinned in §19 as acceptance criteria a release is held against. No percentile of this retriever has been measured, so none of these numbers may be quoted as something Brain has been observed to do.
 
 | Operation | p50 | p99 |
 |---|---|---|

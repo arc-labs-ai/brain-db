@@ -29,12 +29,16 @@
 //! events.
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use brain_core::StatementId;
 use hnsw_rs::prelude::{DistCosine, Hnsw, Neighbour};
 use thiserror::Error;
 
 use crate::params::{IndexParamsError, MAX_LAYER, VECTOR_DIM};
+use crate::persistence::{
+    load_derived_snapshot, save_derived_snapshot, ParamsFingerprint, SnapshotError,
+};
 use crate::tombstones::TombstoneBitmap;
 
 /// Over-fetch multiplier used to amortise post-hoc tombstone
@@ -47,7 +51,7 @@ const OVER_FACTOR: usize = 2;
 // ---------------------------------------------------------------------------
 
 /// HNSW knobs for the statement index. Defaults from
-/// [`Self::default_v1`]: `M=32, ef_construction=200, ef_search=128`,
+/// [`Self::default`]: `M=32, ef_construction=200, ef_search=128`,
 /// capacity hint 1024.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StatementHnswParams {
@@ -68,18 +72,6 @@ pub struct StatementHnswParams {
 }
 
 impl StatementHnswParams {
-    /// Differences vs entity HNSW are commented inline.
-    #[must_use]
-    pub const fn default_v1() -> Self {
-        Self {
-            m: 32,                // ← vs entity's 16
-            ef_construction: 200, // ← vs entity's 100
-            ef_search: 128,       // ← vs entity's 64
-            ef_search_max: 500,
-            capacity_hint: 1024,
-        }
-    }
-
     /// Validate fields lie in the ranges.
     pub fn validate(&self) -> Result<(), IndexParamsError> {
         if !(4..=64).contains(&self.m) {
@@ -105,7 +97,13 @@ impl StatementHnswParams {
 
 impl Default for StatementHnswParams {
     fn default() -> Self {
-        Self::default_v1()
+        Self {
+            m: 32,                // ← vs entity's 16
+            ef_construction: 200, // ← vs entity's 100
+            ef_search: 128,       // ← vs entity's 64
+            ef_search_max: 500,
+            capacity_hint: 1024,
+        }
     }
 }
 
@@ -133,6 +131,9 @@ pub enum StatementHnswError {
     /// `ef_search` override exceeded `ef_search_max`.
     #[error("ef_search {ef} above ef_search_max {max}")]
     EfSearchTooLarge { ef: usize, max: usize },
+
+    #[error("snapshot: {0}")]
+    Snapshot(#[from] SnapshotError),
 }
 
 // ---------------------------------------------------------------------------
@@ -153,7 +154,7 @@ pub struct RebuildReport {
 // StatementHnswIndex.
 // ---------------------------------------------------------------------------
 
-/// Per-shard HNSW over statement embeddings (384-dim, BGE-small).
+/// Per-shard HNSW over statement embeddings (1024-dim stored vectors).
 ///
 /// **Single-writer** by `&mut self` discipline.
 pub struct StatementHnswIndex {
@@ -168,6 +169,121 @@ pub struct StatementHnswIndex {
 }
 
 impl StatementHnswIndex {
+    /// Captures the graph parameters checked when loading a snapshot.
+    fn fingerprint(params: StatementHnswParams) -> ParamsFingerprint {
+        ParamsFingerprint {
+            m: u32::try_from(params.m).expect("invariant: m fits in u32"),
+            ef_construction: u32::try_from(params.ef_construction)
+                .expect("invariant: ef_construction fits in u32"),
+            ef_search: u32::try_from(params.ef_search).expect("invariant: ef_search fits in u32"),
+            ef_search_max: u32::try_from(params.ef_search_max)
+                .expect("invariant: ef_search_max fits in u32"),
+            vector_dim: u32::try_from(VECTOR_DIM).expect("invariant: vector dim fits in u32"),
+        }
+    }
+
+    /// Saves the non-empty index and returns whether a snapshot was written.
+    /// `Ok(false)` means the index was empty and nothing was written. The
+    /// `<basename>.brain` wrapper is written last, so a crash mid-save leaves a
+    /// snapshot that cannot load.
+    pub fn save_snapshot(
+        &self,
+        dir: &Path,
+        basename: &str,
+        taken_at_lsn: u64,
+        shard_uuid: [u8; 16],
+        source_digest: &[u8; 32],
+    ) -> Result<bool, StatementHnswError> {
+        if self.is_empty() {
+            return Ok(false);
+        }
+        let keys: Vec<[u8; 16]> = self
+            .forward
+            .iter()
+            .map(|id| {
+                id.map(StatementId::to_bytes).ok_or_else(|| {
+                    StatementHnswError::Snapshot(SnapshotError::Corrupt(
+                        "statement forward mapping is missing".into(),
+                    ))
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        let refs: Vec<&[u8]> = keys.iter().map(|key| key.as_slice()).collect();
+        let header = Self::fingerprint(self.params).header(
+            shard_uuid,
+            taken_at_lsn,
+            u64::try_from(self.forward.len()).expect("invariant: node count fits in u64"),
+        );
+        save_derived_snapshot(
+            &self.inner,
+            dir,
+            basename,
+            header,
+            &refs,
+            &self.tombstones,
+            source_digest,
+        )?;
+        Ok(true)
+    }
+
+    /// Loads an index only when its source digest, shard, parameters, and files validate.
+    pub fn load_snapshot(
+        dir: &Path,
+        basename: &str,
+        shard_uuid: [u8; 16],
+        params: StatementHnswParams,
+        source_digest: &[u8; 32],
+    ) -> Result<(Self, u64), StatementHnswError> {
+        params.validate()?;
+        let loaded = load_derived_snapshot(
+            dir,
+            basename,
+            16,
+            shard_uuid,
+            source_digest,
+            Self::fingerprint(params),
+        )?;
+        let mut forward = Vec::with_capacity(loaded.forward_keys.len());
+        let mut reverse = HashMap::with_capacity(loaded.forward_keys.len());
+        for (internal, key) in loaded.forward_keys.into_iter().enumerate() {
+            let id = StatementId::from_bytes(
+                key.try_into()
+                    .expect("invariant: parsed statement key width"),
+            );
+            let internal_id = u32::try_from(internal).expect("invariant: node count fits in u32");
+            forward.push(Some(id));
+            reverse.insert(id, internal_id);
+        }
+        Ok((
+            Self {
+                inner: loaded.inner,
+                params,
+                forward,
+                reverse,
+                tombstones: loaded.tombstones,
+            },
+            loaded.taken_at_lsn,
+        ))
+    }
+
+    /// Returns sorted live statement keys for comparison with authoritative
+    /// redb rows before a snapshot is persisted.
+    #[must_use]
+    pub fn live_keys(&self) -> Vec<[u8; 16]> {
+        let mut keys: Vec<[u8; 16]> = self
+            .forward
+            .iter()
+            .enumerate()
+            .filter_map(|(i, id)| {
+                let internal = u32::try_from(i).expect("invariant: node count fits in u32");
+                id.filter(|_| !self.tombstones.is_set(internal))
+                    .map(StatementId::to_bytes)
+            })
+            .collect();
+        keys.sort();
+        keys
+    }
+
     /// Construct an empty index with the given parameters.
     pub fn new(params: StatementHnswParams) -> Result<Self, StatementHnswError> {
         params.validate()?;
@@ -420,13 +536,186 @@ mod tests {
         [0.0; VECTOR_DIM]
     }
 
-    /// Build a normalized 384-dim vector with a single "1.0" peak at
+    /// Build a normalized 1024-dim vector with a single "1.0" peak at
     /// index `seed % VECTOR_DIM` for deterministic, well-spaced
     /// fixtures.
     fn one_hot(seed: usize) -> [f32; VECTOR_DIM] {
         let mut v = zeros();
         v[seed % VECTOR_DIM] = 1.0;
         v
+    }
+
+    #[test]
+    fn snapshot_round_trips_and_search_survives() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = StatementHnswIndex::new(StatementHnswParams::default()).unwrap();
+        let ids = [StatementId::new(), StatementId::new(), StatementId::new()];
+        for (i, id) in ids.iter().enumerate() {
+            idx.insert(*id, &one_hot(i)).unwrap();
+        }
+        idx.mark_tombstoned(ids[1]).unwrap();
+        let before = idx.search(&one_hot(0), 1).unwrap();
+        assert!(idx
+            .save_snapshot(dir.path(), "statement", 5, [1; 16], &[8; 32])
+            .unwrap());
+        let (loaded, _) = StatementHnswIndex::load_snapshot(
+            dir.path(),
+            "statement",
+            [1; 16],
+            StatementHnswParams::default(),
+            &[8; 32],
+        )
+        .unwrap();
+        assert_eq!(loaded.len(), 3);
+        assert_eq!(loaded.tombstone_count(), 1);
+        assert_eq!(loaded.search(&one_hot(0), 1).unwrap()[0].0, before[0].0);
+    }
+
+    #[test]
+    fn snapshot_of_an_empty_index_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let idx = StatementHnswIndex::new(StatementHnswParams::default()).unwrap();
+        assert!(!idx
+            .save_snapshot(dir.path(), "empty", 0, [0; 16], &[0; 32])
+            .unwrap());
+        assert!(!dir.path().join("empty.brain").exists());
+    }
+
+    #[test]
+    fn load_refuses_a_stale_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = StatementHnswIndex::new(StatementHnswParams::default()).unwrap();
+        idx.insert(StatementId::new(), &one_hot(0)).unwrap();
+        idx.save_snapshot(dir.path(), "statement", 0, [1; 16], &[1; 32])
+            .unwrap();
+        assert!(matches!(
+            StatementHnswIndex::load_snapshot(
+                dir.path(),
+                "statement",
+                [1; 16],
+                StatementHnswParams::default(),
+                &[2; 32]
+            ),
+            Err(StatementHnswError::Snapshot(SnapshotError::Stale))
+        ));
+    }
+
+    #[test]
+    fn load_refuses_a_foreign_shard_uuid() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = StatementHnswIndex::new(StatementHnswParams::default()).unwrap();
+        idx.insert(StatementId::new(), &one_hot(0)).unwrap();
+        idx.save_snapshot(dir.path(), "statement", 0, [1; 16], &[1; 32])
+            .unwrap();
+        assert!(matches!(
+            StatementHnswIndex::load_snapshot(
+                dir.path(),
+                "statement",
+                [2; 16],
+                StatementHnswParams::default(),
+                &[1; 32]
+            ),
+            Err(StatementHnswError::Snapshot(SnapshotError::Corrupt(_)))
+        ));
+    }
+
+    #[test]
+    fn load_refuses_changed_params() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = StatementHnswIndex::new(StatementHnswParams::default()).unwrap();
+        idx.insert(StatementId::new(), &one_hot(0)).unwrap();
+        idx.save_snapshot(dir.path(), "statement", 0, [1; 16], &[1; 32])
+            .unwrap();
+        let mut changed = StatementHnswParams::default();
+        changed.ef_construction += 1;
+        assert!(matches!(
+            StatementHnswIndex::load_snapshot(dir.path(), "statement", [1; 16], changed, &[1; 32]),
+            Err(StatementHnswError::Snapshot(SnapshotError::Corrupt(_)))
+        ));
+    }
+
+    #[test]
+    fn load_refuses_a_corrupt_wrapper() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = StatementHnswIndex::new(StatementHnswParams::default()).unwrap();
+        idx.insert(StatementId::new(), &one_hot(0)).unwrap();
+        idx.save_snapshot(dir.path(), "statement", 0, [1; 16], &[1; 32])
+            .unwrap();
+        let path = dir.path().join("statement.brain");
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[70] ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+        assert!(matches!(
+            StatementHnswIndex::load_snapshot(
+                dir.path(),
+                "statement",
+                [1; 16],
+                StatementHnswParams::default(),
+                &[1; 32]
+            ),
+            Err(StatementHnswError::Snapshot(SnapshotError::Corrupt(_)))
+        ));
+    }
+
+    #[test]
+    fn load_refuses_a_corrupt_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = StatementHnswIndex::new(StatementHnswParams::default()).unwrap();
+        idx.insert(StatementId::new(), &one_hot(0)).unwrap();
+        idx.save_snapshot(dir.path(), "statement", 0, [1; 16], &[1; 32])
+            .unwrap();
+        let path = dir.path().join("statement.hnsw.data");
+        let mut bytes = std::fs::read(&path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+        let error = StatementHnswIndex::load_snapshot(
+            dir.path(),
+            "statement",
+            [1; 16],
+            StatementHnswParams::default(),
+            &[1; 32],
+        )
+        .err()
+        .expect("corrupt sibling must be rejected");
+        assert!(error.to_string().contains("data"));
+        assert!(matches!(
+            error,
+            StatementHnswError::Snapshot(SnapshotError::Corrupt(_))
+        ));
+    }
+
+    #[test]
+    fn load_without_a_wrapper_is_an_io_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = StatementHnswIndex::new(StatementHnswParams::default()).unwrap();
+        idx.insert(StatementId::new(), &one_hot(0)).unwrap();
+        idx.save_snapshot(dir.path(), "statement", 0, [1; 16], &[1; 32])
+            .unwrap();
+        std::fs::remove_file(dir.path().join("statement.brain")).unwrap();
+        assert!(matches!(
+            StatementHnswIndex::load_snapshot(
+                dir.path(),
+                "statement",
+                [1; 16],
+                StatementHnswParams::default(),
+                &[1; 32]
+            ),
+            Err(StatementHnswError::Snapshot(SnapshotError::Io(_)))
+        ));
+    }
+
+    #[test]
+    fn live_keys_excludes_tombstoned_points_and_is_sorted() {
+        let mut idx = StatementHnswIndex::new(StatementHnswParams::default()).unwrap();
+        let a = StatementId::new();
+        let b = StatementId::new();
+        idx.insert(a, &one_hot(0)).unwrap();
+        idx.insert(b, &one_hot(1)).unwrap();
+        idx.mark_tombstoned(a).unwrap();
+        let keys = idx.live_keys();
+        assert_eq!(keys, vec![b.to_bytes()]);
+        assert!(keys.windows(2).all(|w| w[0] <= w[1]));
     }
 
     /// The query / anchor vector the widening tests probe with.
@@ -453,7 +742,7 @@ mod tests {
 
     #[test]
     fn params_default_matches_spec() {
-        let p = StatementHnswParams::default_v1();
+        let p = StatementHnswParams::default();
         assert_eq!(p.m, 32, "— higher than entity");
         assert_eq!(p.ef_construction, 200);
         assert_eq!(p.ef_search, 128, "— higher than entity");
@@ -463,21 +752,23 @@ mod tests {
 
     #[test]
     fn params_validate_rejects_out_of_range() {
-        let mut p = StatementHnswParams::default_v1();
-        p.m = 3;
+        let mut p = StatementHnswParams {
+            m: 3,
+            ..StatementHnswParams::default()
+        };
         assert!(matches!(
             p.validate(),
             Err(IndexParamsError::MOutOfRange(3))
         ));
 
-        p = StatementHnswParams::default_v1();
+        p = StatementHnswParams::default();
         p.ef_construction = 49;
         assert!(matches!(
             p.validate(),
             Err(IndexParamsError::EfConstructionOutOfRange(49))
         ));
 
-        p = StatementHnswParams::default_v1();
+        p = StatementHnswParams::default();
         p.ef_search = 501;
         assert!(matches!(
             p.validate(),
@@ -501,7 +792,7 @@ mod tests {
 
     #[test]
     fn insert_then_contains() {
-        let mut idx = StatementHnswIndex::new(StatementHnswParams::default_v1()).unwrap();
+        let mut idx = StatementHnswIndex::new(StatementHnswParams::default()).unwrap();
         let id = StatementId::new();
         let other = StatementId::new();
         assert!(!idx.contains(id));
@@ -514,7 +805,7 @@ mod tests {
 
     #[test]
     fn insert_rejects_duplicate() {
-        let mut idx = StatementHnswIndex::new(StatementHnswParams::default_v1()).unwrap();
+        let mut idx = StatementHnswIndex::new(StatementHnswParams::default()).unwrap();
         let id = StatementId::new();
         idx.insert(id, &one_hot(0)).unwrap();
         let err = idx.insert(id, &one_hot(1)).expect_err("dup");
@@ -526,14 +817,14 @@ mod tests {
 
     #[test]
     fn search_empty_returns_empty() {
-        let idx = StatementHnswIndex::new(StatementHnswParams::default_v1()).unwrap();
+        let idx = StatementHnswIndex::new(StatementHnswParams::default()).unwrap();
         let r = idx.search(&one_hot(0), 5).unwrap();
         assert!(r.is_empty());
     }
 
     #[test]
     fn search_returns_inserted_with_high_similarity() {
-        let mut idx = StatementHnswIndex::new(StatementHnswParams::default_v1()).unwrap();
+        let mut idx = StatementHnswIndex::new(StatementHnswParams::default()).unwrap();
         let id = StatementId::new();
         let v = one_hot(7);
         idx.insert(id, &v).unwrap();
@@ -550,7 +841,7 @@ mod tests {
 
     #[test]
     fn search_topk_bounded_by_k() {
-        let mut idx = StatementHnswIndex::new(StatementHnswParams::default_v1()).unwrap();
+        let mut idx = StatementHnswIndex::new(StatementHnswParams::default()).unwrap();
         for i in 0..10 {
             idx.insert(StatementId::new(), &one_hot(i)).unwrap();
         }
@@ -560,7 +851,7 @@ mod tests {
 
     #[test]
     fn search_orders_by_similarity_descending() {
-        let mut idx = StatementHnswIndex::new(StatementHnswParams::default_v1()).unwrap();
+        let mut idx = StatementHnswIndex::new(StatementHnswParams::default()).unwrap();
         for i in 0..8 {
             idx.insert(StatementId::new(), &one_hot(i)).unwrap();
         }
@@ -579,7 +870,7 @@ mod tests {
     fn search_with_ef_above_max_errors() {
         // Must be non-empty for the ef check to fire; empty index
         // short-circuits to `Ok(vec![])` before validating `ef`.
-        let mut idx = StatementHnswIndex::new(StatementHnswParams::default_v1()).unwrap();
+        let mut idx = StatementHnswIndex::new(StatementHnswParams::default()).unwrap();
         idx.insert(StatementId::new(), &one_hot(0)).unwrap();
         let err = idx
             .search_with_ef(&one_hot(0), 5, Some(1000))
@@ -594,7 +885,7 @@ mod tests {
 
     #[test]
     fn mark_tombstoned_excludes_from_search() {
-        let mut idx = StatementHnswIndex::new(StatementHnswParams::default_v1()).unwrap();
+        let mut idx = StatementHnswIndex::new(StatementHnswParams::default()).unwrap();
         let a = StatementId::new();
         let b = StatementId::new();
         let c = StatementId::new();
@@ -628,7 +919,7 @@ mod tests {
         // reliable statement-question widening test) lets the widened search
         // reach the live ring; a sparse handful of points can leave the far
         // ring unreachable on the approximate graph.
-        let mut idx = StatementHnswIndex::new(StatementHnswParams::default_v1()).unwrap();
+        let mut idx = StatementHnswIndex::new(StatementHnswParams::default()).unwrap();
         let tombstoned: Vec<StatementId> = (0..24).map(|_| StatementId::new()).collect();
         for (i, id) in tombstoned.iter().enumerate() {
             idx.insert(*id, &near_at(i, 0.01)).unwrap();
@@ -672,7 +963,7 @@ mod tests {
         // recall property of the index itself (even ef widened to its maximum
         // occasionally drops one node on a near-degenerate graph), not of the
         // exhaustion/termination logic this test exists to pin down.
-        let mut idx = StatementHnswIndex::new(StatementHnswParams::default_v1()).unwrap();
+        let mut idx = StatementHnswIndex::new(StatementHnswParams::default()).unwrap();
         let live: Vec<StatementId> = (0..3).map(|_| StatementId::new()).collect();
         for (i, id) in live.iter().enumerate() {
             idx.insert(*id, &near_at(i, 0.01)).unwrap();
@@ -704,7 +995,7 @@ mod tests {
 
     #[test]
     fn mark_tombstoned_idempotent() {
-        let mut idx = StatementHnswIndex::new(StatementHnswParams::default_v1()).unwrap();
+        let mut idx = StatementHnswIndex::new(StatementHnswParams::default()).unwrap();
         let id = StatementId::new();
         idx.insert(id, &one_hot(0)).unwrap();
         idx.mark_tombstoned(id).unwrap();
@@ -715,7 +1006,7 @@ mod tests {
 
     #[test]
     fn mark_tombstoned_unknown_errors() {
-        let mut idx = StatementHnswIndex::new(StatementHnswParams::default_v1()).unwrap();
+        let mut idx = StatementHnswIndex::new(StatementHnswParams::default()).unwrap();
         let id = StatementId::new();
         let err = idx.mark_tombstoned(id).expect_err("unknown");
         assert!(matches!(err, StatementHnswError::UnknownStatement(x) if x == id));
@@ -725,7 +1016,7 @@ mod tests {
 
     #[test]
     fn rebuild_drops_tombstones_and_resets_state() {
-        let mut idx = StatementHnswIndex::new(StatementHnswParams::default_v1()).unwrap();
+        let mut idx = StatementHnswIndex::new(StatementHnswParams::default()).unwrap();
         let ids: Vec<StatementId> = (0..5).map(|_| StatementId::new()).collect();
         for (i, id) in ids.iter().enumerate() {
             idx.insert(*id, &one_hot(i)).unwrap();
@@ -754,7 +1045,7 @@ mod tests {
 
     #[test]
     fn rebuild_skips_duplicates() {
-        let mut idx = StatementHnswIndex::new(StatementHnswParams::default_v1()).unwrap();
+        let mut idx = StatementHnswIndex::new(StatementHnswParams::default()).unwrap();
         let id = StatementId::new();
         let other = StatementId::new();
         let report = idx

@@ -1,11 +1,15 @@
 //! Caller-facing dispatcher surface.
 //!
-//! - [`cpu`] — the `Dispatcher` trait + `CpuDispatcher` (runs the
-//!   model on the calling thread / Glommio executor).
-//! - [`cache`] — `CachingDispatcher` decorator (LRU over text hash).
+//! - [`surface`] — the `Dispatcher` trait every embedder implements, and the
+//!   retrieval prefix the `bge` model family asks for on the query side.
+//! - [`cache`] — the process's `CueCache`: one byte-bounded, striped store
+//!   whose rows are keyed per namespace, credential, model, role and text.
 
 pub mod cache;
-pub mod cpu;
+pub mod surface;
 
-pub use cache::{CacheStats, CachingDispatcher, DEFAULT_CACHE_SIZE};
-pub use cpu::{CpuDispatcher, Dispatcher, BGE_QUERY_PREFIX};
+pub use cache::{
+    entries_for_bytes, stripes_for_shards, CueBilling, CueCache, CueCacheError, CueCounts,
+    CueStats, ENTRY_BYTES,
+};
+pub use surface::{Dispatcher, EmbedBatchFuture, EmbedFuture, BGE_QUERY_PREFIX};

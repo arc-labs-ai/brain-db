@@ -1,55 +1,14 @@
-//! Connection-layer SUBSCRIBE infrastructure.
-//!
-//! Implements this topology:
-//!
-//! ```text
-//!   Shard 0 Glommio                  Connection layer Tokio
-//!   ┌─────────────────────┐          ┌────────────────────────────────┐
-//!   │ writer.publish(env) │          │ ShardEventHub (per-listener)   │
-//!   │       │             │ flume    │   per_shard_bus: Vec<broadcast>│
-//!   │       ▼             │ bounded  │       ▲                        │
-//!   │ EventBus (broadcast)├─►        │       │  bridge_task (×shards) │
-//!   │ → fanout_task       │          │       │  drains flume → bcast  │
-//!   └─────────────────────┘          │                                │
-//!                                     │ SubscriptionRegistry (per-conn)│
-//!                                     │   HashMap<StreamId, State>     │
-//!                                     │       │                        │
-//!                                     │   per-sub tokio task           │
-//!                                     │   drains broadcast →           │
-//!                                     │   filters → frames →           │
-//!                                     │   outgoing queue               │
-//!                                     └────────────────────────────────┘
-//! ```
-//!
-//! - **`ShardEventHub`**: built once per listener at bind time.
-//!   Spawns N `bridge_task`s (one per shard) that drain the shard's
-//!   per-process flume Receiver (from `ShardHandle::events()`) and
-//!   republish into a `tokio::sync::broadcast::Sender<EventEnvelope>`.
-//!   Per-connection subscriptions clone receivers off these senders.
-//! - **`SubscriptionRegistry`**: per-connection. Owns the
-//!   `HashMap<StreamId, SubscriptionState>`. Each entry has a cancel
-//!   watch + a final-LSN counter.
-//! - **per-subscription task**: spawned on SUBSCRIBE_REQ. Drains
-//!   broadcast receivers (one per relevant shard — typically the
-//!   space's bound shard) and pushes filtered events to the per-conn
-//!   outgoing-frame queue.
+//! Exact-space journal delivery and live business change-feed fan-out.
 
 #![cfg(target_os = "linux")]
 // `num_shards` + `active_count` are diagnostic / test-only surfaces;
 // production code paths don't call them yet (admin endpoints
 // will). Avoid churning the surface for now.
-#![allow(dead_code)]
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-
-// ---------------------------------------------------------------------------
-// SubscriptionMetrics — lightweight per-process counters surfaced via
-// the admin exposition path. Bumped from `run_subscription_task` when
-// the broadcast channel returns `Lagged`, and from `start` when a new
-// subscription registers.
-// ---------------------------------------------------------------------------
+use std::time::Duration;
 
 /// Process-wide subscription counters. Cheap to clone (Arc inside).
 #[derive(Default, Clone)]
@@ -61,14 +20,9 @@ pub struct SubscriptionMetrics {
 struct SubscriptionMetricsInner {
     /// Subscriptions started since process boot.
     started: AtomicU64,
-    /// Subscriptions terminated because the broadcast Receiver fell
-    /// behind the per-shard capacity. A sustained non-zero rate
-    /// means operators should raise `subscription_broadcast_capacity`
-    /// (or look at why subscribers are slow).
+    /// Journal lag notices delivered to subscribers.
     dropped_due_to_lag: AtomicU64,
-    /// Per-shard "skipped events at the moment of lag" — sum of all
-    /// `Lagged(n).0` reported by tokio broadcast. Useful for sizing
-    /// the buffer ("we lost N events across M lag events").
+    /// Positions skipped across delivered journal lag notices.
     skipped_events_on_lag: AtomicU64,
 }
 
@@ -99,7 +53,10 @@ impl SubscriptionMetrics {
     }
 }
 
-use brain_core::{MemoryId, ShardId};
+use brain_core::{MemoryId, ShardId, SpaceId};
+use brain_metadata::{
+    FailureCause, HistoryForgetMode, JournalItem, Obligation, ReportedStage, WriteEvent,
+};
 use brain_ops::{parse_filter, EventEnvelope, ParsedFilter};
 use brain_protocol::codec::opcode::Opcode;
 use brain_protocol::envelope::request::{
@@ -107,139 +64,78 @@ use brain_protocol::envelope::request::{
 };
 use brain_protocol::envelope::response::{
     CancelStreamAck, ErrorCategoryWire, ErrorCodeWire, ErrorResponse, ResponseBody,
-    SubscriptionEvent, UnsubscribeResponse,
+    UnsubscribeResponse,
 };
-use brain_protocol::error::ErrorCode;
+use brain_protocol::error::{ErrorCode, ProtocolError};
+use brain_protocol::ops::subscribe::{
+    ForgottenEvent, LaggedEvent, LifecycleEvent, LifecycleObligation, LifecycleState,
+    RestoredEvent, SubscriptionCursor, SubscriptionEvent, SubscriptionJournalEvent,
+    SupersededEvent,
+};
+use brain_protocol::shared::enums::{LifecycleFailureCause, LifecycleStage};
+use brain_protocol::ForgetMode;
 use brain_protocol::Frame;
 use parking_lot::Mutex;
 use tokio::sync::{broadcast, watch};
-use tracing::{debug, warn};
+use tracing::{debug, warn, Instrument as _};
 
+use crate::connection::{OutgoingFrame, SubscriptionOwnerLease};
 use crate::shard::ShardHandle;
 
-/// Default per-shard broadcast buffer size. Holds ~100 ms of events
-/// at a 10K-events/sec write rate; subscribers that can't drain that
-/// fast are dropped with `Overloaded`. Operators override via
-/// [`ShardEventHub::spawn_with_capacity`] / the matching server
-/// config knob.
+/// Capacity of the separate, live business change feed.
 pub const DEFAULT_SUBSCRIPTION_BROADCAST_CAPACITY: usize = 1024;
-
-/// Default cap on concurrent WAL replays across all subscribers on
-/// this hub. A reconnect storm (every client subscribes from_lsn=1
-/// at the same time) queues at this limit instead of saturating the
-/// tokio blocking pool — keeping the rest of the server responsive
-/// while replays drain in waves. Tunable via
-/// [`ShardEventHub::spawn_with_capacity_and_replay_limit`].
-pub const DEFAULT_REPLAY_CONCURRENCY: usize = 64;
 const FLAG_EOS: u8 = 1 << 7;
+const PAGE_LIMIT: usize = 32;
+const JOURNAL_REFRESH: Duration = Duration::from_millis(250);
+const OUTPUT_RETRY: Duration = Duration::from_millis(2);
 
-// ---------------------------------------------------------------------------
-// ShardEventHub
-// ---------------------------------------------------------------------------
-
-/// Per-shard WAL locator captured at hub-construction time. Lets the
-/// connection-layer subscribe-replay open a `WalReader` without
-/// round-tripping through the shard executor for every record.
-#[derive(Clone, Debug)]
-struct WalLocator {
-    dir: std::path::PathBuf,
-    shard_uuid: [u8; 16],
-}
-
-/// One bridge per shard: drains the shard's flume event Receiver and
-/// republishes into a `broadcast::Sender`. Built at listener startup
-/// and shared across all connections.
+/// One bridge per shard for live business events and coalescible journal hints.
 #[derive(Clone)]
 pub struct ShardEventHub {
     per_shard_bus: Arc<Vec<broadcast::Sender<EventEnvelope>>>,
-    /// Same length + ordering as `per_shard_bus`. `wal_locators[i]`
-    /// gives the WAL directory + UUID for shard `i`.
-    wal_locators: Arc<Vec<WalLocator>>,
-    /// Capacity used when constructing each shard's broadcast
-    /// channel. Stored for admin/metrics exposition.
+    journal_hints: Arc<Vec<watch::Sender<()>>>,
     broadcast_capacity: usize,
-    /// Global cap on concurrent WAL replays. Each
-    /// `run_subscription_task` acquires a permit BEFORE spawning the
-    /// blocking WAL scan; a reconnect storm queues here instead of
-    /// thundering against the tokio blocking pool.
-    replay_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 impl ShardEventHub {
-    /// Construct the hub from a slice of `ShardHandle`s and spawn one
-    /// `bridge_task` per shard. The returned handles can be discarded;
-    /// the bridges shut down when the shard's flume Receiver returns
-    /// `Err` (which happens when every shard sender drops — i.e., on
-    /// shard shutdown).
-    ///
-    /// Uses [`DEFAULT_SUBSCRIPTION_BROADCAST_CAPACITY`] for the
-    /// per-shard broadcast channel. Call
-    /// [`Self::spawn_with_capacity`] to override (e.g., for a
-    /// write-heavy deployment with many subscribers).
     pub fn spawn(shards: &[ShardHandle]) -> Self {
         Self::spawn_with_capacity(shards, DEFAULT_SUBSCRIPTION_BROADCAST_CAPACITY)
     }
 
-    /// Same as [`Self::spawn`] with an explicit per-shard broadcast
-    /// buffer size. Larger capacity = more tolerance for slow
-    /// subscribers; cost is memory (capacity × per-event size,
-    /// shared via Arc internally so the multiplier is small).
     pub fn spawn_with_capacity(shards: &[ShardHandle], capacity: usize) -> Self {
-        Self::spawn_with_capacity_and_replay_limit(shards, capacity, DEFAULT_REPLAY_CONCURRENCY)
-    }
-
-    /// Full constructor — both broadcast capacity AND the replay
-    /// concurrency cap are explicit. Use this when you know your
-    /// expected reconnect-storm size and want to size the
-    /// blocking-pool budget accordingly.
-    pub fn spawn_with_capacity_and_replay_limit(
-        shards: &[ShardHandle],
-        capacity: usize,
-        replay_concurrency: usize,
-    ) -> Self {
         let mut per_shard_bus = Vec::with_capacity(shards.len());
-        let mut wal_locators = Vec::with_capacity(shards.len());
+        let mut journal_hints = Vec::with_capacity(shards.len());
         for shard in shards {
-            let (tx, _rx) = broadcast::channel::<EventEnvelope>(capacity);
+            let (tx, _) = broadcast::channel(capacity);
+            let (hint, _) = watch::channel(());
+            let task_tx = tx.clone();
+            let task_hint = hint.clone();
             let events_rx = shard.events();
-            let tx_for_task = tx.clone();
             let shard_id = shard.shard_id();
-            tokio::spawn(async move {
-                bridge_task(shard_id, events_rx, tx_for_task).await;
-            });
+            tokio::spawn(
+                async move {
+                    bridge_task(shard_id, events_rx, task_tx, task_hint).await;
+                }
+                .in_current_span(),
+            );
             per_shard_bus.push(tx);
-            wal_locators.push(WalLocator {
-                dir: shard.wal_dir(),
-                shard_uuid: shard.shard_uuid(),
-            });
+            journal_hints.push(hint);
         }
         Self {
             per_shard_bus: Arc::new(per_shard_bus),
-            wal_locators: Arc::new(wal_locators),
+            journal_hints: Arc::new(journal_hints),
             broadcast_capacity: capacity,
-            replay_semaphore: Arc::new(tokio::sync::Semaphore::new(replay_concurrency.max(1))),
         }
     }
 
-    fn replay_semaphore(&self) -> Arc<tokio::sync::Semaphore> {
-        self.replay_semaphore.clone()
-    }
-
-    /// Per-shard broadcast buffer size in effect for this hub.
-    /// Exposed for admin/metrics views.
     pub fn broadcast_capacity(&self) -> usize {
         self.broadcast_capacity
     }
 
-    /// Subscribe to one shard's event stream.
-    pub fn subscribe_shard(&self, shard_id: ShardId) -> Option<broadcast::Receiver<EventEnvelope>> {
+    fn subscribe_shard(&self, shard_id: ShardId) -> Option<broadcast::Receiver<EventEnvelope>> {
         self.per_shard_bus
-            .get(shard_id as usize)
+            .get(usize::from(shard_id))
             .map(|tx| tx.subscribe())
-    }
-
-    fn wal_locator(&self, shard_id: ShardId) -> Option<WalLocator> {
-        self.wal_locators.get(shard_id as usize).cloned()
     }
 
     pub fn num_shards(&self) -> usize {
@@ -251,20 +147,18 @@ async fn bridge_task(
     shard_id: ShardId,
     events_rx: flume::Receiver<EventEnvelope>,
     bcast_tx: broadcast::Sender<EventEnvelope>,
+    hint: watch::Sender<()>,
 ) {
-    loop {
-        match events_rx.recv_async().await {
-            Ok(env) => {
-                // `send` returns Err only when no receivers exist;
-                // that's fine — drop on the floor.
-                let _ = bcast_tx.send(env);
-            }
-            Err(_) => {
-                debug!(shard_id, "event bridge exiting (shard disconnected)");
-                break;
-            }
+    while let Ok(env) = events_rx.recv_async().await {
+        hint.send_replace(());
+        if bcast_tx.receiver_count() != 0 && bcast_tx.send(env).is_err() {
+            debug!(
+                shard_id,
+                "business feed receivers disconnected during publication"
+            );
         }
     }
+    debug!(shard_id, "event bridge exiting (shard disconnected)");
 }
 
 // ---------------------------------------------------------------------------
@@ -274,13 +168,16 @@ async fn bridge_task(
 pub struct SubscriptionRegistry {
     hub: ShardEventHub,
     inner: Arc<Mutex<RegistryInner>>,
-    next_stream_id: AtomicU32,
     metrics: SubscriptionMetrics,
-    /// Per-connection cap on concurrently-active subscriptions — the
-    /// advertised `max_concurrent_streams`. Over the cap, `start` returns
-    /// `StreamLimitExceeded` rather than registering an unbounded number of
-    /// per-subscription tasks + broadcast receivers on one connection.
+    /// Per-connection cap on pending and active subscriptions.
     max_streams: usize,
+}
+
+/// Outcome of setting up event delivery on a reserved stream.
+pub enum SubscriptionSetup {
+    Started,
+    Cancelled,
+    Closed,
 }
 
 struct RegistryInner {
@@ -288,34 +185,39 @@ struct RegistryInner {
 }
 
 struct SubscriptionState {
-    final_lsn: Arc<AtomicU64>,
+    space: SpaceId,
+    final_cursor: Option<SubscriptionCursor>,
     cancel: watch::Sender<bool>,
 }
 
-/// RAII slot reclaimer for a per-connection subscription entry.
-///
-/// Held by the per-subscription task; its `Drop` removes the
-/// `stream_id` entry from `RegistryInner::streams` when the task
-/// returns by *any* path — natural end, broadcast `Closed`, lag
-/// `Overloaded`, WAL-replay error, or client disconnect. Without it,
-/// only the explicit `cancel()` path frees the slot, so a churning
-/// connection would leak entries until it hit `StreamLimitExceeded`
-/// with zero live subscriptions.
-///
-/// The reference is a [`Weak`](std::sync::Weak) so a task that outlives its
-/// (per-connection) registry does not resurrect the freed map: if the
-/// registry is gone, the whole `streams` map is gone and the drop is a
-/// no-op. Removing an already-absent key (the `cancel()` raced ahead)
-/// is likewise a harmless no-op.
-struct StreamSlotGuard {
+/// Owns one pending or active stream reservation until the task exits.
+pub struct SubscriptionSlot {
     inner: std::sync::Weak<Mutex<RegistryInner>>,
     stream_id: u32,
+    cancel_rx: watch::Receiver<bool>,
 }
 
-impl Drop for StreamSlotGuard {
+impl SubscriptionSlot {
+    /// Return a receiver that wakes when this reservation is cancelled or invalidated.
+    pub fn cancellation(&self) -> watch::Receiver<bool> {
+        self.cancel_rx.clone()
+    }
+
+    fn owns_entry(&self, inner: &RegistryInner) -> bool {
+        inner
+            .streams
+            .get(&self.stream_id)
+            .is_some_and(|entry| entry.cancel.subscribe().same_channel(&self.cancel_rx))
+    }
+}
+
+impl Drop for SubscriptionSlot {
     fn drop(&mut self) {
         if let Some(inner) = self.inner.upgrade() {
-            inner.lock().streams.remove(&self.stream_id);
+            let mut inner = inner.lock();
+            if self.owns_entry(&inner) {
+                inner.streams.remove(&self.stream_id);
+            }
         }
     }
 }
@@ -325,9 +227,7 @@ impl SubscriptionRegistry {
         Self::with_metrics(hub, SubscriptionMetrics::default(), max_streams)
     }
 
-    /// Construct with an externally-owned `SubscriptionMetrics` so
-    /// the admin exposition path can read the same counters the
-    /// registry bumps from `start` / `run_subscription_task`.
+    /// Share subscription counters with the admin exposition path.
     pub fn with_metrics(
         hub: ShardEventHub,
         metrics: SubscriptionMetrics,
@@ -338,7 +238,6 @@ impl SubscriptionRegistry {
             inner: Arc::new(Mutex::new(RegistryInner {
                 streams: HashMap::new(),
             })),
-            next_stream_id: AtomicU32::new(0),
             max_streams: max_streams.max(1),
             metrics,
         }
@@ -350,159 +249,131 @@ impl SubscriptionRegistry {
         self.metrics.clone()
     }
 
-    /// Start a subscription. Spawns the per-sub task that drains one
-    /// shard's broadcast Receiver, filters events, and pushes
-    /// SUBSCRIPTION_EVENT frames to `frame_tx`.
-    ///
-    /// Returns the stream id the client should observe events on. We
-    /// use the client's request `stream_id` directly (so the
-    /// returned id == `client_stream_id`); future per-listener stream
-    /// allocation may reuse the internal `next_stream_id`.
-    pub fn start(
+    /// Reserve capacity and the client stream ID for setup and delivery.
+    pub fn reserve(&self, stream_id: u32, space: SpaceId) -> Result<SubscriptionSlot, OpError> {
+        let mut inner = self.inner.lock();
+        if inner.streams.contains_key(&stream_id) {
+            return Err(OpError::StreamIdInUse);
+        }
+        if inner.streams.len() >= self.max_streams {
+            return Err(OpError::StreamLimitExceeded);
+        }
+        let (cancel, cancel_rx) = watch::channel(false);
+        inner.streams.insert(
+            stream_id,
+            SubscriptionState {
+                space,
+                final_cursor: None,
+                cancel,
+            },
+        );
+        Ok(SubscriptionSlot {
+            inner: Arc::downgrade(&self.inner),
+            stream_id,
+            cancel_rx,
+        })
+    }
+
+    /// Invalidate all reservations and wake their cancellation receivers.
+    pub fn close(&self) {
+        self.inner.lock().streams.clear();
+    }
+
+    /// Validate the cursor before emitting the metadata-only opening frame.
+    #[allow(clippy::too_many_arguments, clippy::unused_async)]
+    pub async fn start_authorized(
         &self,
-        client_stream_id: u32,
+        slot: SubscriptionSlot,
+        owner: SubscriptionOwnerLease,
         target_shard: ShardId,
         req: &SubscribeRequest,
-        frame_tx: flume::Sender<crate::connection::OutgoingFrame>,
+        frame_tx: flume::Sender<OutgoingFrame>,
         similarity_reference: Option<[f32; brain_embed::VECTOR_DIM]>,
-    ) -> Result<u32, OpError> {
-        let mut filter = parse_filter(req).map_err(OpError::Ops)?;
-        // Inject the reference vector resolved by the caller
-        // (`handle_subscribe_start`) via the one-time shard round-trip.
-        // The threshold was already validated by `parse_filter`. A
-        // similarity filter with no resolved reference cannot match
-        // meaningfully, so treat it as a hard rejection rather than a
-        // silent all-pass.
-        if let Some(sim) = req.filter.similar_to {
-            match similarity_reference {
-                Some(reference) => filter.set_similarity_reference(reference, sim.threshold),
-                None => {
-                    return Err(OpError::Ops(brain_ops::OpError::InvalidRequest(
-                        "subscribe: similar_to reference vector was not resolved".into(),
-                    )))
-                }
-            }
+        opening: Option<Frame>,
+    ) -> Result<SubscriptionSetup, OpError> {
+        if req.max_inflight == 0 {
+            return Err(brain_ops::OpError::InvalidRequest(
+                "subscribe: max_inflight must be positive".into(),
+            )
+            .into());
         }
-        // Subscribe live FIRST, then replay the WAL — this is the
-        // cutover discipline:
-        // taking the broadcast Receiver before we read the WAL
-        // guarantees no event in `[from_lsn, current_tail)` slips
-        // through the gap between "WAL tail snapshot" and "live
-        // drain start." Duplicate events between replay + live are
-        // filtered by LSN inside `run_subscription_task`.
-        let rx = self
+        let identity = owner.identity();
+        let generation = *identity.generation().as_bytes();
+        let position = match req.from_cursor {
+            Some(cursor) if cursor.generation == generation
+                && cursor.position <= owner.opening_tail() => cursor.position,
+            Some(_) => return Err(OpError::Ops(brain_ops::OpError::InvalidRequest(
+                "subscribe: cursor must belong to the current generation and be at or below the journal tail".into(),
+            ))),
+            None if req.include_history => 0,
+            None => owner.opening_tail(),
+        };
+        let mut filter = parse_filter(req)?;
+        if let Some(similarity) = req.filter.similar_to {
+            let reference = similarity_reference.ok_or_else(|| {
+                brain_ops::OpError::InvalidRequest(
+                    "subscribe: similar_to reference vector was not resolved".into(),
+                )
+            })?;
+            filter.set_similarity_reference(reference, similarity.threshold);
+        }
+        let business = self
             .hub
             .subscribe_shard(target_shard)
             .ok_or(OpError::ShardOutOfRange(target_shard))?;
+        let hints = self
+            .hub
+            .journal_hints
+            .get(usize::from(target_shard))
+            .ok_or(OpError::ShardOutOfRange(target_shard))?
+            .subscribe();
 
-        // `from_lsn` is the precise resume mechanism ("continue from
-        // where I left off"); `include_history` is the coarse "replay
-        // the history still retained, then go live" flag. An explicit
-        // `from_lsn` always wins; when the client only asked for
-        // `include_history` (no `from_lsn`), replay everything still in
-        // the WAL by anchoring at LSN 0 — the retained-history-then-live
-        // cutover the WAL-tail semantic already implements. Without this
-        // mapping `include_history` would be silently ignored.
-        let effective_from_lsn = req.from_lsn.or({
-            if req.include_history {
-                Some(0)
-            } else {
-                None
-            }
-        });
-        // Optional replay info — `None` when the client subscribed
-        // to the live tail only.
-        let replay = if let Some(from_lsn) = effective_from_lsn {
-            let locator = self
-                .hub
-                .wal_locator(target_shard)
-                .ok_or(OpError::ShardOutOfRange(target_shard))?;
-            // Validate `from_lsn` against the oldest available
-            // segment up front so we surface `LsnTooOld` in the
-            // SUBSCRIBE_RESP-equivalent path instead of after the
-            // task has started streaming.
-            //
-            // `from_lsn == 0` means "everything still in the WAL" —
-            // not an error.
-            let reader =
-                brain_storage::wal::reader::WalReader::open(&locator.dir, locator.shard_uuid)
-                    .map_err(|e| OpError::WalOpen(format!("{e}")))?;
-            let oldest = reader.segments().first().map_or(1, |s| s.starting_lsn);
-            if from_lsn > 0 && from_lsn < oldest {
-                return Err(OpError::LsnTooOld { oldest });
-            }
-            Some(ReplayParams { from_lsn, locator })
-        } else {
-            None
-        };
-
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-        let final_lsn = Arc::new(AtomicU64::new(0));
-
-        {
-            let mut inner = self.inner.lock();
-            if inner.streams.contains_key(&client_stream_id) {
-                return Err(OpError::StreamIdInUse);
-            }
-            if inner.streams.len() >= self.max_streams {
-                return Err(OpError::StreamLimitExceeded);
-            }
-            inner.streams.insert(
-                client_stream_id,
-                SubscriptionState {
-                    final_lsn: final_lsn.clone(),
-                    cancel: cancel_tx,
-                },
-            );
+        let inner = self.inner.lock();
+        if !slot.owns_entry(&inner) {
+            return Ok(SubscriptionSetup::Closed);
         }
-        let _ = self
-            .next_stream_id
-            .fetch_max(client_stream_id, Ordering::SeqCst);
-
+        if *slot.cancel_rx.borrow() {
+            return Ok(SubscriptionSetup::Cancelled);
+        }
         self.metrics.record_start();
-        let stream_id = client_stream_id;
-        let final_lsn_for_task = final_lsn;
-        let frame_tx_for_task = frame_tx;
-        let metrics_for_task = self.metrics.clone();
-        let replay_semaphore = self.hub.replay_semaphore();
-        // Free the registry slot on EVERY task exit, not just explicit
-        // cancel(). The guard is moved into the task and drops when
-        // `run_subscription_task` returns by any path.
-        let slot_guard = StreamSlotGuard {
-            inner: Arc::downgrade(&self.inner),
-            stream_id,
+        let delivery = Delivery {
+            owner,
+            slot,
+            frame_tx,
+            filter,
+            business,
+            hints,
+            position,
+            generation,
+            page_limit: (req.max_inflight as usize).min(PAGE_LIMIT),
+            metrics: self.metrics.clone(),
         };
-        tokio::spawn(async move {
-            let _slot_guard = slot_guard;
-            run_subscription_task(
-                stream_id,
-                target_shard,
-                filter,
-                rx,
-                cancel_rx,
-                final_lsn_for_task,
-                frame_tx_for_task,
-                replay,
-                metrics_for_task,
-                replay_semaphore,
-            )
-            .await;
-        });
-
-        Ok(stream_id)
+        tokio::spawn(delivery.run(opening).in_current_span());
+        Ok(SubscriptionSetup::Started)
     }
 
-    /// Cancel a subscription (UNSUBSCRIBE_REQ or CANCEL_STREAM path).
-    /// Returns the last-delivered LSN, or None if the stream id isn't
-    /// registered.
-    pub fn cancel(&self, stream_id: u32) -> Option<u64> {
-        let entry = {
-            let mut inner = self.inner.lock();
-            inner.streams.remove(&stream_id)?
-        };
-        let lsn = entry.final_lsn.load(Ordering::SeqCst);
-        let _ = entry.cancel.send(true);
-        Some(lsn)
+    /// Cancel a subscription using the connection or target's effective space.
+    pub fn unsubscribe(
+        &self,
+        stream_id: u32,
+        bound_space: SpaceId,
+    ) -> Result<Option<SubscriptionCursor>, brain_ops::OpError> {
+        let inner = self.inner.lock();
+        match inner.streams.get(&stream_id) {
+            Some(entry) if bound_space != SpaceId::NIL || entry.space != SpaceId::NIL => {
+                entry.cancel.send_replace(true);
+                Ok(entry.final_cursor)
+            }
+            _ if bound_space == SpaceId::NIL => Err(brain_ops::OpError::SpaceRequired),
+            _ => Ok(None),
+        }
+    }
+
+    /// Cancel a subscription by its connection-local stream ID.
+    pub fn cancel(&self, stream_id: u32) {
+        if let Some(entry) = self.inner.lock().streams.get(&stream_id) {
+            entry.cancel.send_replace(true);
+        }
     }
 
     pub fn active_count(&self) -> usize {
@@ -512,34 +383,32 @@ impl SubscriptionRegistry {
 
 #[derive(Debug, thiserror::Error)]
 pub enum OpError {
-    #[error("subscribe: from_lsn below oldest available LSN {oldest}")]
-    LsnTooOld { oldest: u64 },
     #[error("subscribe: stream_id already in use")]
     StreamIdInUse,
     #[error("subscribe: per-connection concurrent stream limit reached")]
     StreamLimitExceeded,
     #[error("subscribe: target shard {0} out of range")]
     ShardOutOfRange(u16),
-    #[error("subscribe: WAL open: {0}")]
-    WalOpen(String),
-    #[error("subscribe: filter parse: {0}")]
+    #[error("subscription event exceeds the frame limit")]
+    OversizeEvent,
+    #[error(transparent)]
     Ops(#[from] brain_ops::OpError),
 }
 
 impl OpError {
     pub fn to_error_frame(&self, stream_id: u32) -> Frame {
         let (code, message) = match self {
-            Self::LsnTooOld { oldest } => (
-                ErrorCode::SubscriptionLsnTooOld,
-                format!(
-                    "from_lsn is below the oldest available LSN ({oldest}); WAL retention has GC'd that range"
-                ),
-            ),
             Self::StreamIdInUse => (ErrorCode::StreamIdInUse, self.to_string()),
             Self::StreamLimitExceeded => (ErrorCode::StreamLimitExceeded, self.to_string()),
             Self::ShardOutOfRange(_) => (ErrorCode::ShardUnavailable, self.to_string()),
-            Self::WalOpen(_) => (ErrorCode::Internal, self.to_string()),
-            Self::Ops(e) => (ErrorCode::InvalidArgument, format!("subscribe filter: {e}")),
+            Self::OversizeEvent => (ErrorCode::OversizePayload, self.to_string()),
+            Self::Ops(e) => {
+                return super::dispatch::error_frame_from_op_error(
+                    Opcode::SubscribeReq,
+                    stream_id,
+                    e,
+                )
+            }
         };
         let body = ResponseBody::Error(ErrorResponse {
             code: ErrorCodeWire::from(code),
@@ -552,248 +421,415 @@ impl OpError {
     }
 }
 
-/// Replay state captured at SUBSCRIBE-time and handed to the per-sub
-/// task. The locator + from_lsn are everything the prologue needs to
-/// stream historical events before the live tail kicks in.
-struct ReplayParams {
-    from_lsn: u64,
-    locator: WalLocator,
-}
-
-// ---------------------------------------------------------------------------
-// Per-subscription task
-// ---------------------------------------------------------------------------
-
-// Subscription task argument list mirrors the per-subscription owned
-// state. Bundling into a struct would just shadow the same fields.
-#[allow(clippy::too_many_arguments)]
-async fn run_subscription_task(
-    stream_id: u32,
-    target_shard: ShardId,
+struct Delivery {
+    owner: SubscriptionOwnerLease,
+    slot: SubscriptionSlot,
+    frame_tx: flume::Sender<OutgoingFrame>,
     filter: ParsedFilter,
-    mut rx: broadcast::Receiver<EventEnvelope>,
-    mut cancel_rx: watch::Receiver<bool>,
-    final_lsn: Arc<AtomicU64>,
-    frame_tx: flume::Sender<crate::connection::OutgoingFrame>,
-    replay: Option<ReplayParams>,
+    business: broadcast::Receiver<EventEnvelope>,
+    hints: watch::Receiver<()>,
+    position: u64,
+    generation: [u8; 16],
+    page_limit: usize,
     metrics: SubscriptionMetrics,
-    replay_semaphore: Arc<tokio::sync::Semaphore>,
-) {
-    // ── Replay prologue: history-then-live with no
-    // gap and no dupes. Walk the WAL from `from_lsn` to the first
-    // LSN we observe on the live channel, emitting matching events.
-    // The cutover key is `replay_high_water`: any live event with
-    // `lsn <= replay_high_water` is a dupe — we already emitted it
-    // from the WAL — and is suppressed. ────────────────────────────
-    let mut replay_high_water: u64 = 0;
-    if let Some(params) = replay {
-        // Acquire a replay permit — bounds concurrent WAL scans
-        // process-wide so a 10K-subscriber reconnect storm queues
-        // here instead of thrashing the tokio blocking pool. The
-        // permit is dropped at the end of this scope, AFTER the
-        // blocking scan completes.
-        let _replay_permit = match replay_semaphore.acquire_owned().await {
-            Ok(p) => p,
-            Err(_) => {
-                // Semaphore closed — server is shutting down.
-                return;
-            }
-        };
-        match replay_wal_segment(
-            stream_id,
-            &params.locator,
-            params.from_lsn,
-            &filter,
-            &final_lsn,
-            &frame_tx,
-        )
-        .await
-        {
-            Ok(last_lsn) => {
-                replay_high_water = last_lsn;
-            }
-            Err(e) => {
-                tracing::warn!(stream_id, target_shard, error = %e, "WAL replay failed mid-stream");
-                let f = error_frame(
-                    stream_id,
-                    ErrorCode::Internal,
-                    &format!("subscribe replay error: {e}"),
-                );
-                let _ = frame_tx
-                    .send_async(crate::connection::OutgoingFrame {
-                        bytes: f.encode(),
-                        close_after: false,
-                    })
-                    .await;
-                return;
-            }
-        }
-    }
+}
 
-    loop {
-        tokio::select! {
+impl Delivery {
+    async fn run(mut self, opening: Option<Frame>) {
+        let mut cancel = self.slot.cancellation();
+        let result = tokio::select! {
             biased;
-            res = cancel_rx.changed() => {
-                if res.is_err() || *cancel_rx.borrow() {
-                    break;
+            cancelled = cancel.wait_for(|cancelled| *cancelled) => {
+                if cancelled.is_err() {
+                    return;
+                }
+                Ok(())
+            }
+            result = self.deliver(opening) => result,
+        };
+        let cancelled = *cancel.borrow();
+        let terminal = match result {
+            _ if cancelled => empty_subscription_event_frame(self.slot.stream_id),
+            Err(error) => error.to_error_frame(self.slot.stream_id),
+            Ok(()) => return,
+        };
+        let Self { slot, frame_tx, .. } = self;
+        if !slot.enqueue(&frame_tx, terminal, None, true).await {
+            debug!(
+                stream_id = slot.stream_id,
+                "subscription closed without an outgoing stream"
+            );
+        }
+    }
+
+    async fn deliver(&mut self, opening: Option<Frame>) -> Result<(), OpError> {
+        if let Some(frame) = opening {
+            if !self.slot.enqueue(&self.frame_tx, frame, None, false).await {
+                return Ok(());
+            }
+        }
+
+        let space = self.owner.identity().space();
+        // Journal commits can occur without a business-feed notification.
+        let mut refresh = tokio::time::interval_at(
+            tokio::time::Instant::now() + JOURNAL_REFRESH,
+            JOURNAL_REFRESH,
+        );
+        refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut read_journal = true;
+        loop {
+            if self.frame_tx.is_disconnected() {
+                return Ok(());
+            }
+            if read_journal {
+                let page = self
+                    .owner
+                    .read_events(self.position, self.page_limit)
+                    .await?;
+                read_journal = page.missed().is_some() || !page.events().is_empty();
+                if let Some(missed) = page.missed() {
+                    let first_missed = missed.first_missed();
+                    let last_missed = missed.last_missed();
+                    if !self
+                        .send_journal(
+                            last_missed,
+                            journal_frame(
+                                self.slot.stream_id,
+                                SubscriptionJournalEvent::Lagged(LaggedEvent {
+                                    cursor: self.cursor(last_missed),
+                                    first_missed,
+                                    last_missed,
+                                }),
+                            ),
+                        )
+                        .await?
+                    {
+                        return Ok(());
+                    }
+                    self.metrics.record_lag(last_missed - first_missed + 1);
+                }
+                for &(item, memory_id) in page.events() {
+                    let cursor = self.cursor(item.position());
+                    let delivered = self
+                        .slot
+                        .deliver_journal_entry(
+                            &self.frame_tx,
+                            &self.filter,
+                            cursor,
+                            item,
+                            memory_id,
+                        )
+                        .await;
+                    if !delivered {
+                        return Ok(());
+                    }
+                    self.position = cursor.position;
                 }
             }
-            res = rx.recv() => {
-                match res {
-                    Ok(env) => {
-                        if env.lsn != 0 && env.lsn <= replay_high_water {
-                            // Already delivered via WAL replay.
-                            continue;
-                        }
-                        if !filter.matches(&env) {
-                            continue;
-                        }
-                        let frame = build_subscription_event_frame(stream_id, &env);
-                        final_lsn.store(env.lsn, Ordering::SeqCst);
-                        if frame_tx
-                            .send_async(crate::connection::OutgoingFrame {
-                                bytes: frame.encode(),
-                                close_after: false,
-                            })
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
+
+            tokio::select! {
+                hint = self.hints.changed() => {
+                    if hint.is_err() {
+                        return Ok(());
                     }
-                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                        // Slow subscriber — drop the subscription with
-                        // an ERROR(Overloaded).
-                        metrics.record_lag(skipped);
-                        warn!(stream_id, target_shard, skipped, "subscription lagged");
-                        let f = error_frame(
-                            stream_id,
-                            ErrorCode::Overloaded,
-                            "subscription lagged; reconnect with a fresh from_lsn",
-                        );
-                        let _ = frame_tx
-                            .send_async(crate::connection::OutgoingFrame {
-                                bytes: f.encode(),
-                                close_after: false,
-                            })
-                            .await;
-                        return;
-                    }
-                    Err(broadcast::error::RecvError::Closed) => break,
+                    read_journal = true;
                 }
+                _ = refresh.tick() => read_journal = true,
+                _ = tokio::task::yield_now(), if read_journal => {}
+                event = self.business.recv() => match event {
+                    Ok(event) if self.filter.matches_business_event(space, &event) => {
+                        let frame = event_frame(self.slot.stream_id, event.to_wire())
+                            .map_err(|_| OpError::OversizeEvent)?;
+                        if !self.slot.enqueue(&self.frame_tx, frame, None, false).await {
+                            return Ok(());
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        warn!(stream_id = self.slot.stream_id, skipped, "live business feed lagged");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                },
             }
         }
     }
-    // Final EOS frame on this subscription's stream.
-    let eos = empty_subscription_event_frame(stream_id, final_lsn.load(Ordering::SeqCst));
-    let _ = frame_tx
-        .send_async(crate::connection::OutgoingFrame {
-            bytes: eos.encode(),
-            close_after: false,
-        })
-        .await;
+
+    fn cursor(&self, position: u64) -> SubscriptionCursor {
+        SubscriptionCursor {
+            generation: self.generation,
+            position,
+        }
+    }
+
+    async fn send_journal(
+        &mut self,
+        position: u64,
+        frame: Result<Frame, OpError>,
+    ) -> Result<bool, OpError> {
+        let frame = frame?;
+        if !self
+            .slot
+            .enqueue(&self.frame_tx, frame, Some(self.cursor(position)), false)
+            .await
+        {
+            return Ok(false);
+        }
+        self.position = position;
+        Ok(true)
+    }
 }
 
-/// Walk the WAL from `from_lsn` to its current tail, projecting each
-/// record into an `EventEnvelope` via [`EventEnvelope::from_wal_record`]
-/// and writing matching events as SUBSCRIBE_EVENT frames. Returns the
-/// highest LSN written (or 0 if nothing matched). Synchronous WAL
-/// reads happen on a spawn_blocking pool to keep the tokio runtime
-/// healthy.
-async fn replay_wal_segment(
-    stream_id: u32,
-    locator: &WalLocator,
-    from_lsn: u64,
-    filter: &ParsedFilter,
-    final_lsn: &Arc<AtomicU64>,
-    frame_tx: &flume::Sender<crate::connection::OutgoingFrame>,
-) -> Result<u64, String> {
-    let locator_dir = locator.dir.clone();
-    let locator_uuid = locator.shard_uuid;
-    let filter = filter.clone();
-    let final_lsn = final_lsn.clone();
-    let frame_tx = frame_tx.clone();
-    // Run the WAL scan + frame emission on a blocking thread so the
-    // tokio runtime doesn't stall on synchronous fs reads. The WAL
-    // reader is sync; the only async edge is the frame send.
-    let last_lsn = tokio::task::spawn_blocking(move || -> Result<u64, String> {
-        let iter =
-            brain_storage::wal::reader::WalReader::iter_from(&locator_dir, locator_uuid, from_lsn)
-                .map_err(|e| format!("WalReader::iter_from: {e}"))?;
-        let mut last = 0u64;
-        for item in iter {
-            let record = item.map_err(|e| format!("WAL read: {e}"))?;
-            let lsn = record.lsn.raw();
-            // One WAL record may surface multiple envelopes (e.g. an
-            // ENCODE with N edges emits Encoded + N EdgeAdded events).
-            for env in EventEnvelope::from_wal_record(&record) {
-                if !filter.matches(&env) {
-                    continue;
-                }
-                let frame = build_subscription_event_frame(stream_id, &env);
-                final_lsn.store(lsn, Ordering::SeqCst);
-                // Blocking send into the frame_tx; we're on a blocking
-                // pool, so this is fine. The async send variant
-                // requires a tokio context.
-                frame_tx
-                    .send(crate::connection::OutgoingFrame {
-                        bytes: frame.encode(),
-                        close_after: false,
-                    })
-                    .map_err(|_| "frame_tx dropped".to_string())?;
-                last = lsn;
+impl SubscriptionSlot {
+    async fn deliver_journal_entry(
+        &self,
+        frame_tx: &flume::Sender<OutgoingFrame>,
+        filter: &ParsedFilter,
+        cursor: SubscriptionCursor,
+        item: JournalItem,
+        memory_id: Option<MemoryId>,
+    ) -> bool {
+        if filter
+            .memory_ids
+            .as_ref()
+            .is_some_and(|ids| !memory_id.is_some_and(|id| ids.contains(&id)))
+        {
+            return self.advance_cursor(cursor);
+        }
+        match lifecycle_frame(self.stream_id, cursor, item, memory_id) {
+            Ok(Some(frame)) => self.enqueue(frame_tx, frame, Some(cursor), false).await,
+            Ok(None) => self.advance_cursor(cursor),
+            Err(error) => {
+                warn!(position = cursor.position, error = %error, "skipped oversized journal event");
+                self.advance_cursor(cursor)
             }
         }
-        Ok(last)
-    })
-    .await
-    .map_err(|e| format!("spawn_blocking: {e}"))??;
-    Ok(last_lsn)
+    }
+
+    /// Record a consumed journal position that produced no frame.
+    fn advance_cursor(&self, cursor: SubscriptionCursor) -> bool {
+        let Some(inner) = self.inner.upgrade() else {
+            return false;
+        };
+        let mut inner = inner.lock();
+        let Some(entry) = inner.streams.get_mut(&self.stream_id) else {
+            return false;
+        };
+        if *entry.cancel.borrow() {
+            return false;
+        }
+        entry.final_cursor = Some(cursor);
+        true
+    }
+
+    /// Publish the frame and its resume position under the same registration lock.
+    async fn enqueue(
+        &self,
+        frame_tx: &flume::Sender<OutgoingFrame>,
+        frame: Frame,
+        cursor: Option<SubscriptionCursor>,
+        terminal: bool,
+    ) -> bool {
+        let mut frame = OutgoingFrame::new(frame.encode());
+        loop {
+            {
+                let Some(inner) = self.inner.upgrade() else {
+                    return false;
+                };
+                let mut inner = inner.lock();
+                let Some(entry) = inner.streams.get_mut(&self.stream_id) else {
+                    return false;
+                };
+                if !terminal && *entry.cancel.borrow() {
+                    return false;
+                }
+                match frame_tx.try_send(frame) {
+                    Ok(()) => {
+                        if let Some(cursor) = cursor {
+                            entry.final_cursor = Some(cursor);
+                        }
+                        return true;
+                    }
+                    Err(flume::TrySendError::Disconnected(_)) => return false,
+                    Err(flume::TrySendError::Full(pending)) => frame = pending,
+                }
+            }
+            tokio::time::sleep(OUTPUT_RETRY).await;
+        }
+    }
 }
 
-fn build_subscription_event_frame(stream_id: u32, env: &EventEnvelope) -> Frame {
-    let payload = ResponseBody::SubscribeEvent(env.to_wire()).encode();
-    // Intermediate frames in an open-ended subscription don't carry
-    // EOS.
-    Frame::new(Opcode::SubscribeEvent.as_u16(), 0, stream_id, payload)
+fn project_stage(stage: ReportedStage) -> LifecycleStage {
+    match stage {
+        ReportedStage::Embedding => LifecycleStage::Embedding,
+        ReportedStage::Extraction => LifecycleStage::Extraction,
+        ReportedStage::EntityResolution => LifecycleStage::EntityResolution,
+        ReportedStage::StatementIndexing => LifecycleStage::StatementIndexing,
+        ReportedStage::LexicalPublication => LifecycleStage::LexicalPublication,
+        ReportedStage::StatementVectors => LifecycleStage::StatementVectors,
+        ReportedStage::AutoEdges => LifecycleStage::AutoEdges,
+        ReportedStage::TemporalEdges => LifecycleStage::TemporalEdges,
+    }
 }
 
-fn empty_subscription_event_frame(stream_id: u32, last_lsn: u64) -> Frame {
-    // Terminal EOS frame for a cancelled / lagged subscription. The
-    // body carries the last-delivered LSN so the client can resume.
-    let payload = ResponseBody::SubscribeEvent(SubscriptionEvent {
-        event_type: brain_protocol::envelope::response::EventType::Forgotten,
-        memory_id: MemoryId::NULL.raw(),
-        session_id: 0,
-        text: String::new(),
-        kind: brain_protocol::envelope::request::MemoryKindWire::Episodic,
-        salience: 0.0,
-        timestamp_unix_nanos: 0,
-        lsn: last_lsn,
-        graph_payload: None,
-        edge_payload: None,
-        stage_kind: None,
-        stage_outcome: None,
-        stage_payload: None,
-    })
-    .encode();
+fn project_obligation(work: Obligation) -> LifecycleObligation {
+    LifecycleObligation {
+        stage: project_stage(work.stage().reported()),
+        item: work.item(),
+        token: work.token(),
+    }
+}
+
+fn project_yield(extracted: brain_metadata::ExtractionYield) -> brain_protocol::ExtractionYield {
+    brain_protocol::ExtractionYield {
+        entities: extracted.entities,
+        statements: extracted.statements,
+        relations: extracted.relations,
+        dropped: extracted.dropped,
+        usage: extracted
+            .usage
+            .map(|usage| brain_protocol::DerivationUsage {
+                prompt_tokens: usage.prompt_tokens,
+                cached_tokens: usage.cached_tokens,
+                completion_tokens: usage.completion_tokens,
+                reasoning_tokens: usage.reasoning_tokens,
+            }),
+    }
+}
+
+fn lifecycle_frame(
+    stream_id: u32,
+    cursor: SubscriptionCursor,
+    item: JournalItem,
+    memory_id: Option<MemoryId>,
+) -> Result<Option<Frame>, OpError> {
+    let state = match item.event() {
+        WriteEvent::Accepted => LifecycleState::Accepted,
+        WriteEvent::RepairStarted => LifecycleState::RepairStarted,
+        WriteEvent::Queued(work) => LifecycleState::Queued {
+            obligation: project_obligation(work),
+        },
+        WriteEvent::Started(work) => LifecycleState::Started {
+            obligation: project_obligation(work),
+        },
+        WriteEvent::Retrying(work) => LifecycleState::Retrying {
+            obligation: project_obligation(work),
+        },
+        WriteEvent::Completed {
+            obligation,
+            count,
+            extracted,
+        } => LifecycleState::Completed {
+            obligation: project_obligation(obligation),
+            count,
+            extracted: extracted.map(project_yield),
+        },
+        WriteEvent::Skipped(work) => LifecycleState::Skipped {
+            obligation: project_obligation(work),
+        },
+        WriteEvent::Replaced {
+            obligation,
+            replacement,
+        } => LifecycleState::Replaced {
+            obligation: project_obligation(obligation),
+            replacement: project_obligation(replacement),
+        },
+        WriteEvent::Failed(failure) => LifecycleState::Failed {
+            stage: project_stage(failure.stage()),
+            cause: match failure.cause() {
+                FailureCause::PermanentProviderFailure => {
+                    LifecycleFailureCause::PermanentProviderFailure
+                }
+                FailureCause::RetryExhausted => LifecycleFailureCause::RetryExhausted,
+                FailureCause::PublicationFailed => LifecycleFailureCause::PublicationFailed,
+                FailureCause::InvalidData => LifecycleFailureCause::InvalidData,
+            },
+        },
+        WriteEvent::Settled => LifecycleState::Settled,
+        WriteEvent::Superseded {
+            memory_id,
+            by_memory,
+            ..
+        } => {
+            let Some(superseded_by) = by_memory.map(u128::from_be_bytes) else {
+                debug!(
+                    position = cursor.position,
+                    "skipped superseded journal notice without replacement"
+                );
+                return Ok(None);
+            };
+            return journal_frame(
+                stream_id,
+                SubscriptionJournalEvent::Superseded(SupersededEvent {
+                    cursor,
+                    memory_id: u128::from_be_bytes(memory_id),
+                    superseded_by,
+                }),
+            )
+            .map(Some);
+        }
+        WriteEvent::Forgotten {
+            memory_id, mode, ..
+        } => {
+            return journal_frame(
+                stream_id,
+                SubscriptionJournalEvent::Forgotten(ForgottenEvent {
+                    cursor,
+                    memory_id: u128::from_be_bytes(memory_id),
+                    mode: match mode {
+                        HistoryForgetMode::Soft => ForgetMode::Soft,
+                        HistoryForgetMode::Hard => ForgetMode::Hard,
+                    },
+                }),
+            )
+            .map(Some);
+        }
+        WriteEvent::Restored { memory_id, .. } => {
+            return journal_frame(
+                stream_id,
+                SubscriptionJournalEvent::Restored(RestoredEvent {
+                    cursor,
+                    memory_id: u128::from_be_bytes(memory_id),
+                }),
+            )
+            .map(Some);
+        }
+        WriteEvent::HistoryChanged { ordinal, .. } => LifecycleState::HistoryChanged { ordinal },
+    };
+    journal_frame(
+        stream_id,
+        SubscriptionJournalEvent::Lifecycle(LifecycleEvent {
+            cursor,
+            memory_id: memory_id.map(MemoryId::raw),
+            write_lsn: item.write().lsn(),
+            member: item.write().member(),
+            attempt: item.attempt(),
+            state,
+        }),
+    )
+    .map(Some)
+}
+
+fn journal_frame(stream_id: u32, journal: SubscriptionJournalEvent) -> Result<Frame, OpError> {
+    event_frame(stream_id, SubscriptionEvent::from_journal(journal))
+        .map_err(|_| OpError::OversizeEvent)
+}
+
+fn event_frame(stream_id: u32, event: SubscriptionEvent) -> Result<Frame, ProtocolError> {
+    Frame::try_new(
+        Opcode::SubscribeEvent.as_u16(),
+        0,
+        stream_id,
+        ResponseBody::SubscribeEvent(event).encode(),
+    )
+}
+
+pub fn empty_subscription_event_frame(stream_id: u32) -> Frame {
     Frame::new(
         Opcode::SubscribeEvent.as_u16(),
         FLAG_EOS,
         stream_id,
-        payload,
+        Vec::new(),
     )
-}
-
-fn error_frame(stream_id: u32, code: ErrorCode, message: &str) -> Frame {
-    let body = ResponseBody::Error(ErrorResponse {
-        code: ErrorCodeWire::from(code),
-        category: ErrorCategoryWire::from(code.category()),
-        message: message.to_owned(),
-        details: None,
-        retry_after_ms: None,
-    });
-    Frame::new(Opcode::Error.as_u16(), FLAG_EOS, stream_id, body.encode())
 }
 
 // ---------------------------------------------------------------------------
@@ -803,11 +839,11 @@ fn error_frame(stream_id: u32, code: ErrorCode, message: &str) -> Frame {
 pub fn build_unsubscribe_response_frame(
     request_stream_id: u32,
     req: &UnsubscribeRequest,
-    final_lsn: u64,
+    final_cursor: Option<SubscriptionCursor>,
 ) -> Frame {
     let body = ResponseBody::Unsubscribe(UnsubscribeResponse {
         target_stream_id: req.target_stream_id,
-        final_lsn,
+        final_cursor,
     });
     Frame::new(
         Opcode::UnsubscribeResp.as_u16(),
@@ -837,7 +873,8 @@ pub fn build_cancel_stream_ack_frame(
 #[cfg(test)]
 mod slot_reclaim_tests {
     use super::*;
-    use brain_core::{MemoryKind, SessionId, SpaceId};
+    use brain_core::{MemoryId, MemoryKind, SessionId, SpaceId};
+    use brain_metadata::Stage;
     use brain_protocol::envelope::response::EventType;
     use std::time::Duration;
 
@@ -848,31 +885,300 @@ mod slot_reclaim_tests {
         let (tx, _keep) = broadcast::channel::<EventEnvelope>(16);
         let hub = ShardEventHub {
             per_shard_bus: Arc::new(vec![tx.clone()]),
-            wal_locators: Arc::new(vec![WalLocator {
-                dir: std::path::PathBuf::from("/nonexistent"),
-                shard_uuid: [0u8; 16],
-            }]),
+            journal_hints: Arc::new(vec![watch::channel(()).0]),
             broadcast_capacity: 16,
-            replay_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         };
         (hub, tx)
     }
 
-    /// An all-pass live-tail subscribe request (no filter, no replay).
-    fn all_pass_request() -> SubscribeRequest {
-        SubscribeRequest {
-            filter: brain_protocol::envelope::request::SubscriptionFilter {
-                session_filter: None,
-                kinds: None,
-                similar_to: None,
-                spaces: None,
-                memory_ids: None,
+    #[test]
+    fn memories_settlement_skip_encodes_skipped_lifecycle_state() {
+        use brain_metadata::{
+            apply_transition, initialize_settlement, read_events, ProgressChange,
+        };
+        use brain_metadata::{Transition, WriteKey};
+        use redb::ReadableDatabase;
+
+        let db = redb::Database::builder()
+            .create_with_backend(redb::backends::InMemoryBackend::new())
+            .unwrap();
+        let write = WriteKey::new(1, 3);
+        let work = Obligation::new(Stage::Extraction, [2; 16], 5);
+        let txn = db.begin_write().unwrap();
+        initialize_settlement(&txn).unwrap();
+        apply_transition(
+            &txn,
+            Transition::new(
+                write,
+                write,
+                ProgressChange::Accept {
+                    obligations: vec![work],
+                },
+            ),
+        )
+        .unwrap();
+        apply_transition(
+            &txn,
+            Transition::new(WriteKey::new(2, 0), write, ProgressChange::Skip(work)),
+        )
+        .unwrap();
+        txn.commit().unwrap();
+
+        let (_, events) = read_events(&db.begin_read().unwrap(), 0, 8)
+            .unwrap()
+            .into_parts();
+        let skipped = events
+            .into_iter()
+            .find(|item| item.event() == WriteEvent::Skipped(work))
+            .unwrap();
+        let cursor = SubscriptionCursor {
+            generation: [4; 16],
+            position: skipped.position(),
+        };
+        let memory_id = MemoryId::from(42u128);
+        let frame = lifecycle_frame(7, cursor, skipped, Some(memory_id))
+            .unwrap()
+            .unwrap();
+        let event =
+            ciborium::from_reader::<SubscriptionEvent, _>(frame.payload.as_slice()).unwrap();
+        assert_eq!(event.event_type, EventType::Lifecycle);
+        let Some(SubscriptionJournalEvent::Lifecycle(lifecycle)) = event.journal.as_deref() else {
+            panic!("expected a lifecycle journal event");
+        };
+        assert_eq!(lifecycle.cursor, cursor);
+        assert_eq!(lifecycle.memory_id, Some(memory_id.raw()));
+        assert_eq!(lifecycle.write_lsn, 1);
+        assert_eq!(lifecycle.member, 3);
+        assert_eq!(lifecycle.attempt, 0);
+        assert_eq!(
+            lifecycle.state,
+            LifecycleState::Skipped {
+                obligation: LifecycleObligation {
+                    stage: LifecycleStage::Extraction,
+                    item: [2; 16],
+                    token: 5,
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn memories_extraction_completed_once() {
+        use brain_metadata::{
+            apply_transition, initialize_settlement, read_events, ProgressChange, Transition,
+            WriteKey,
+        };
+        use redb::ReadableDatabase;
+
+        let write = WriteKey::new(1, 0);
+        let extraction = Obligation::new(Stage::Extraction, [2; 16], 5);
+        let extraction_wire = LifecycleObligation {
+            stage: LifecycleStage::Extraction,
+            item: [2; 16],
+            token: 5,
+        };
+
+        let db = redb::Database::builder()
+            .create_with_backend(redb::backends::InMemoryBackend::new())
+            .unwrap();
+        let txn = db.begin_write().unwrap();
+        initialize_settlement(&txn).unwrap();
+        let changes = vec![
+            ProgressChange::Accept {
+                obligations: vec![extraction],
             },
-            include_history: false,
-            from_lsn: None,
-            max_inflight: 0,
-            act_as: None,
+            ProgressChange::Start(extraction),
+            ProgressChange::Complete {
+                obligation: extraction,
+                count: 1,
+                extracted: None,
+                successors: vec![],
+            },
+        ];
+        for (i, change) in changes.into_iter().enumerate() {
+            let transition = Transition::new(WriteKey::new(i as u64 + 1, 0), write, change);
+            apply_transition(&txn, transition).unwrap();
         }
+        txn.commit().unwrap();
+
+        let (_, events) = read_events(&db.begin_read().unwrap(), 0, 16)
+            .unwrap()
+            .into_parts();
+        let memory_id = MemoryId::from(42u128);
+        let mut states = Vec::new();
+        for item in events.iter().copied() {
+            let cursor = SubscriptionCursor {
+                generation: [4; 16],
+                position: item.position(),
+            };
+            if let Some(frame) = lifecycle_frame(7, cursor, item, Some(memory_id)).unwrap() {
+                let event: SubscriptionEvent =
+                    ciborium::from_reader(frame.payload.as_slice()).unwrap();
+                let Some(SubscriptionJournalEvent::Lifecycle(lifecycle)) = event.journal.as_deref()
+                else {
+                    panic!("expected a lifecycle journal event");
+                };
+                assert_eq!(lifecycle.cursor, cursor);
+                assert_eq!(lifecycle.memory_id, Some(memory_id.raw()));
+                if !matches!(
+                    lifecycle.state,
+                    LifecycleState::Accepted | LifecycleState::Settled
+                ) {
+                    states.push(lifecycle.state);
+                }
+            }
+        }
+        assert_eq!(
+            states,
+            vec![
+                LifecycleState::Queued {
+                    obligation: extraction_wire,
+                },
+                LifecycleState::Started {
+                    obligation: extraction_wire,
+                },
+                LifecycleState::Completed {
+                    obligation: extraction_wire,
+                    count: 1,
+                    extracted: None,
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn memories_subscribe_delivery_edges() {
+        use brain_metadata::{
+            append_history, apply_transition, initialize_settlement, read_events, HistoryChange,
+            HistoryEvent, HistoryRetention, ProgressChange, Transition, WriteKey,
+        };
+        use redb::ReadableDatabase;
+
+        let db = redb::Database::builder()
+            .create_with_backend(redb::backends::InMemoryBackend::new())
+            .unwrap();
+        let txn = db.begin_write().unwrap();
+        initialize_settlement(&txn).unwrap();
+        let write = WriteKey::new(1, 0);
+        apply_transition(
+            &txn,
+            Transition::new(
+                write,
+                write,
+                ProgressChange::Accept {
+                    obligations: vec![Obligation::new(Stage::Extraction, [2; 16], 5)],
+                },
+            ),
+        )
+        .unwrap();
+        let memory_id = MemoryId::from(42u128);
+        append_history(
+            &txn,
+            memory_id,
+            1,
+            2,
+            &[
+                HistoryEvent {
+                    change: HistoryChange::Superseded,
+                    by_memory: None,
+                    actor: None,
+                },
+                HistoryEvent {
+                    change: HistoryChange::Restored,
+                    by_memory: None,
+                    actor: None,
+                },
+            ],
+            HistoryRetention::DEFAULT,
+        )
+        .unwrap();
+        txn.commit().unwrap();
+        let (_, events) = read_events(&db.begin_read().unwrap(), 0, 8)
+            .unwrap()
+            .into_parts();
+        let accepted = events
+            .iter()
+            .copied()
+            .find(|item| item.event() == WriteEvent::Accepted)
+            .unwrap();
+        let [superseded, restored] = events[events.len() - 2..] else {
+            panic!("expected two history notices");
+        };
+        let (hub, _) = test_hub();
+        let registry = SubscriptionRegistry::new(hub, 1);
+        let mut filter = ParsedFilter::default();
+        let cursor = |item: JournalItem| SubscriptionCursor {
+            generation: [4; 16],
+            position: item.position(),
+        };
+        let frame = lifecycle_frame(7, cursor(accepted), accepted, None)
+            .unwrap()
+            .unwrap();
+        let event: SubscriptionEvent = ciborium::from_reader(frame.payload.as_slice()).unwrap();
+        assert!(matches!(
+            event.journal.as_deref(),
+            Some(SubscriptionJournalEvent::Lifecycle(LifecycleEvent {
+                memory_id: None,
+                state: LifecycleState::Accepted,
+                ..
+            }))
+        ));
+
+        for filtered in [false, true] {
+            if filtered {
+                filter.memory_ids = Some([memory_id].into_iter().collect());
+            }
+            let slot = registry.reserve(7, SpaceId::NIL).unwrap();
+            let (tx, rx) = flume::unbounded();
+            for (item, id, should_send) in [
+                (accepted, None, !filtered),
+                (superseded, Some(memory_id), false),
+                (restored, Some(memory_id), true),
+            ] {
+                assert!(
+                    slot.deliver_journal_entry(&tx, &filter, cursor(item), item, id)
+                        .await
+                );
+                assert_eq!(rx.len(), usize::from(should_send));
+                if should_send {
+                    rx.try_recv().unwrap();
+                }
+                assert_eq!(
+                    registry.inner.lock().streams[&7].final_cursor,
+                    Some(cursor(item))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn terminator_carries_no_event() {
+        let frame = empty_subscription_event_frame(7);
+        assert!(frame.payload.is_empty());
+        assert_eq!(frame.header.flags_u8() & FLAG_EOS, FLAG_EOS);
+    }
+
+    fn start_test_feed(
+        registry: &SubscriptionRegistry,
+        stream_id: u32,
+        frame_tx: flume::Sender<OutgoingFrame>,
+    ) {
+        let slot = registry
+            .reserve(stream_id, SpaceId::NIL)
+            .expect("reserve stream");
+        let mut business = registry.hub.subscribe_shard(0).expect("test feed");
+        let mut cancel = slot.cancellation();
+        tokio::spawn(
+            async move {
+                let event = tokio::select! {
+                    _ = cancel.wait_for(|cancelled| *cancelled) => return,
+                    event = business.recv() => event.expect("event"),
+                };
+                let frame = event_frame(stream_id, event.to_wire()).expect("event frame");
+                assert!(!slot.enqueue(&frame_tx, frame, None, false).await);
+            }
+            .in_current_span(),
+        );
     }
 
     fn synthetic_event(lsn: u64) -> EventEnvelope {
@@ -908,11 +1214,29 @@ mod slot_reclaim_tests {
         );
     }
 
+    #[test]
+    fn subscription_space_refusal_leaves_an_unscoped_reservation_intact() {
+        let (hub, _event_tx) = test_hub();
+        let registry = SubscriptionRegistry::new(hub, 1);
+        let slot = registry.reserve(7, SpaceId::NIL).expect("reserve stream");
+        let cancellation = slot.cancellation();
+
+        assert!(matches!(
+            registry.unsubscribe(7, SpaceId::NIL),
+            Err(brain_ops::OpError::SpaceRequired)
+        ));
+        assert_eq!(registry.active_count(), 1);
+        assert!(!*cancellation.borrow());
+
+        registry.cancel(7);
+        assert!(*cancellation.borrow());
+    }
+
     /// A subscription that exits *naturally* (client gone — the
     /// outgoing frame channel's receiver is dropped, so the task's
     /// frame send fails and it returns) must free its registry slot.
     /// Before the RAII guard, only `cancel()` freed the slot, so this
-    /// path leaked one of `max_concurrent_streams` forever.
+    /// path leaked one subscription slot forever.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn natural_exit_frees_slot() {
         let (hub, event_tx) = test_hub();
@@ -923,11 +1247,8 @@ mod slot_reclaim_tests {
         // and the sender sees the channel as closed.
         drop(frame_rx);
 
-        let req = all_pass_request();
-        registry
-            .start(1, 0, &req, frame_tx, None)
-            .expect("start ok");
-        // Entry is registered synchronously on `start`.
+        start_test_feed(&registry, 1, frame_tx);
+        // The active subscription keeps the reserved slot.
         assert_eq!(registry.active_count(), 1);
 
         // Publish an event; the task wakes, tries to forward it, the
@@ -950,21 +1271,17 @@ mod slot_reclaim_tests {
 
         let (frame_tx, frame_rx) = flume::bounded(16);
         drop(frame_rx);
-        registry
-            .start(7, 0, &all_pass_request(), frame_tx, None)
-            .expect("first start ok");
+        start_test_feed(&registry, 7, frame_tx);
         event_tx.send(synthetic_event(1)).expect("broadcast send");
         wait_for_count(&registry, 0).await;
 
         // Same stream_id, fresh live receiver — must not be
         // StreamIdInUse.
         let (frame_tx2, _frame_rx2) = flume::bounded(16);
-        registry
-            .start(7, 0, &all_pass_request(), frame_tx2, None)
-            .expect("reuse of freed stream_id must succeed");
+        start_test_feed(&registry, 7, frame_tx2);
         assert_eq!(registry.active_count(), 1);
         // Clean shutdown of the live subscription.
-        assert!(registry.cancel(7).is_some());
+        registry.cancel(7);
     }
 
     /// Churn `max_streams` subscriptions to natural exit, one at a
@@ -981,18 +1298,14 @@ mod slot_reclaim_tests {
         for id in 0..(max as u32 * 3) {
             let (frame_tx, frame_rx) = flume::bounded(16);
             drop(frame_rx);
-            registry
-                .start(id, 0, &all_pass_request(), frame_tx, None)
-                .expect("start within reclaimed cap");
+            start_test_feed(&registry, id, frame_tx);
             event_tx.send(synthetic_event(1)).expect("broadcast send");
             wait_for_count(&registry, 0).await;
         }
 
         // Cap is fully reclaimed: a live subscription still fits.
         let (frame_tx, _frame_rx) = flume::bounded(16);
-        registry
-            .start(999, 0, &all_pass_request(), frame_tx, None)
-            .expect("fresh subscribe after churn must succeed");
+        start_test_feed(&registry, 999, frame_tx);
         assert_eq!(registry.active_count(), 1);
     }
 }

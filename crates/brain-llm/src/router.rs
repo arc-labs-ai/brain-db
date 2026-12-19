@@ -13,10 +13,10 @@ use crate::client::LlmClient;
 /// Canonical wire name for OpenAI.
 ///
 /// A named constant, not a literal at each use: this string is the provider
-/// field in stored BYOK credentials, a segment in the broker's URL path, and
-/// part of the AEAD binding those credentials are sealed under. A typo in any
-/// one of those places produces a decrypt failure at runtime rather than a
-/// compile error, so there is exactly one spelling.
+/// field in a stored BYOK credential and part of the AEAD binding that
+/// credential is sealed under. A typo in either place produces a decrypt
+/// failure at runtime rather than a compile error, so there is exactly one
+/// spelling.
 pub const PROVIDER_OPENAI: &str = "openai";
 
 /// Canonical wire name for Anthropic. See [`PROVIDER_OPENAI`].
@@ -62,10 +62,8 @@ impl Provider {
     /// Parse a canonical provider name back into a [`Provider`].
     ///
     /// The inverse of [`Self::name`], so a provider that round-trips through
-    /// storage or a URL comes back as the same variant. Unknown names map to
-    /// [`Provider::Unknown`] rather than erroring: a newer edge may name a
-    /// provider this build cannot serve, which is version skew to degrade on,
-    /// not a malformed input to reject.
+    /// storage or a URL comes back as the same variant. Unsupported provider
+    /// names map to [`Provider::Unknown`].
     #[must_use]
     pub fn from_name(name: &str) -> Self {
         match name {
@@ -78,11 +76,11 @@ impl Provider {
 
 /// Routes a `model` field to one of the configured clients.
 ///
-/// Built at shard startup from the single resolved credential
-/// (`[llm] api_key` / `BRAIN__LLM__API_KEY`); the provider is derived
-/// from the model id, so exactly one client slot is populated and a
-/// missing key produces all-`None` slots. The extractor materializer
-/// asks the router for a client at `materialize_llm_extractor` time.
+/// No production call site: production resolves a client per namespace
+/// through [`crate::LlmCredentialResolver`], and the only thing that
+/// builds a router is [`crate::RouterResolver`] in tests and in an
+/// embedder's hand-built wiring. One slot per provider, derived from the
+/// model id, so an unconfigured provider resolves to `None`.
 #[derive(Default)]
 pub struct ModelRouter {
     anthropic: Option<Arc<dyn LlmClient>>,
@@ -165,6 +163,7 @@ mod tests {
     #[test]
     fn router_routes_to_configured_anthropic() {
         let client: Arc<dyn LlmClient> = Arc::new(crate::AnthropicClient::with_endpoint(
+            Arc::new(crate::TenantGate::new(1, 1 << 20)),
             "claude-haiku-4-5",
             "test-key",
             "http://localhost",

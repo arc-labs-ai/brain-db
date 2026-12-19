@@ -9,3 +9,9 @@ pub mod convert;
 pub mod error;
 pub mod request;
 pub mod response;
+
+mod meta;
+
+pub use meta::{
+    carries_envelope, RequestEnvelope, ResponseEnvelope, ServerRequestId, TraceContext,
+};

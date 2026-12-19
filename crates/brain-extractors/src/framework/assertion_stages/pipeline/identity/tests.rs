@@ -1,0 +1,1113 @@
+use brain_core::nodes::assertion_derivation::{
+    DetectionLabel, DetectionLabelGroup, DetectionLabelId, SchemaViewLimits,
+};
+use serde_json::{json, Value};
+
+use super::*;
+use crate::framework::item::composition;
+
+/// The system schema's referent labels, in their declared order.
+const KINDS: [&str; 4] = ["person", "organization", "place", "thing"];
+
+fn schema() -> AssertionSchema {
+    AssertionSchema::new(
+        SchemaGenerationId::from_bytes([9; 32]),
+        Box::new([DetectionLabelGroup {
+            key: "referents".into(),
+            kind: LabelGroupKind::Entity,
+            labels: KINDS
+                .iter()
+                .zip(0u16..)
+                .map(|(key, id)| DetectionLabel {
+                    id: DetectionLabelId(id),
+                    key: (*key).into(),
+                    prompt: format!("named {key}").into(),
+                    entity_type: None,
+                })
+                .collect(),
+        }]),
+        Box::default(),
+        SchemaViewLimits {
+            max_entries: 8,
+            max_text_bytes: 1024,
+        },
+    )
+    .unwrap()
+}
+
+/// One composed fact quoting `quote`, with `roles` and an optional property.
+fn fact(quote: &str, base_form: &str, roles: Value, property: Option<&str>) -> Value {
+    json!({
+        "id": null, "quote": quote,
+        "predicate": {"base_form": base_form, "definition": "fixture sense", "symmetric": false},
+        "roles": roles, "circumstances": [], "polarity": "positive",
+        "modality": "actual", "recurrence": "single",
+        "property": property.map(|name| json!({"name": name, "values": "one", "known": null})),
+        "basis": "stated", "links": [], "value_time": null,
+        "source": {"who": "unknown creator", "relayed_by": null},
+        "time": {"value": null, "precision": "unknown", "anchor": "unstated", "quote": null},
+    })
+}
+
+/// A role quoting `quote` whose referent the composer names `name`.
+fn role(role: &str, quote: &str, name: &str) -> Value {
+    json!({"role": role, "quote": quote, "name": name, "kind": ""})
+}
+
+/// A detection of the `nth` occurrence of `surface` under the label `kind`.
+struct Detected {
+    surface: &'static str,
+    nth: usize,
+    kind: &'static str,
+    score: f32,
+}
+
+const fn detected(surface: &'static str, nth: usize, kind: &'static str, score: f32) -> Detected {
+    Detected {
+        surface,
+        nth,
+        kind,
+        score,
+    }
+}
+
+/// One entity slot after grounding: the words it cites, the name it
+/// resolves by and the referent label it carries.
+#[derive(Debug, PartialEq, Eq, Hash, Clone)]
+struct Slot {
+    cited: String,
+    name: String,
+    kind: Option<&'static str>,
+}
+
+/// Composes `facts` and `names` over `text`, grounds them against
+/// `detections`, and returns every entity slot of every fact.
+fn ground(text: &str, detections: &[Detected], facts: Vec<Value>, names: Value) -> Vec<Slot> {
+    let schema = schema();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let label =
+        |kind: &str| DetectionLabelId(KINDS.iter().position(|key| *key == kind).unwrap() as u16);
+    let findings = DetectInput {
+        memory_id: MemoryId::NULL,
+        text,
+        schema: &schema,
+        deadline,
+        limits: DetectLimits {
+            max_group_windows: 1,
+            max_findings: 8,
+        },
+    }
+    .complete(
+        detections
+            .iter()
+            .map(|found| {
+                let (start, _) = text.match_indices(found.surface).nth(found.nth).unwrap();
+                DetectedMatch {
+                    label: label(found.kind),
+                    span: Span::new(start as u32, (start + found.surface.len()) as u32).unwrap(),
+                    score: found.score,
+                }
+            })
+            .collect(),
+    )
+    .unwrap();
+    let input = ComposeInput::new(
+        text,
+        MemoryOrigin {
+            source: None,
+            ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
+            known: brain_core::nodes::KnownProperties::none(),
+        },
+        &findings,
+        &schema,
+        deadline,
+        ComposeStageLimits {
+            max_document_bytes: 16384,
+            candidates: ComposeLimits {
+                max_candidates: 16,
+                max_roles: 32,
+            },
+        },
+    )
+    .unwrap();
+    let composed = composition::decode(
+        input,
+        &json!({"assertions": facts, "names": names}).to_string(),
+    )
+    .unwrap()
+    .into_value();
+    let mut names = composed.names().to_vec();
+    names.sort_unstable_by_key(|name| (name.span.start(), name.span.end(), name.label));
+    let mut rows = composed.into_candidates().into_vec();
+    ground::bind(&input, findings.value(), &names, &mut rows, 32);
+    let kind_of = |label: Option<DetectionLabelId>| label.map(|label| KINDS[label.0 as usize]);
+    let mut slots = Vec::new();
+    for row in &rows {
+        let CandidateOutcome::Decoded(candidate) = &row.outcome else {
+            panic!("{text}: {row:?}");
+        };
+        for field in candidate.fields() {
+            let CandidateSlot::Entity(entity) = field.value() else {
+                continue;
+            };
+            let (span, name, label) = match entity.reference {
+                CandidateEntityRef::Finding(id) => {
+                    let hit = findings.value().get(id).unwrap();
+                    (hit.span, None, Some(hit.label))
+                }
+                CandidateEntityRef::Named(named) => {
+                    (named.span, entity.resolved_name(), named.label)
+                }
+                CandidateEntityRef::Source(_) => continue,
+            };
+            let cited = span.slice(text).unwrap().to_owned();
+            slots.push(Slot {
+                name: name.map_or_else(|| cited.clone(), Into::into),
+                cited,
+                kind: kind_of(label),
+            });
+        }
+    }
+    slots
+}
+
+/// The distinct names and kinds the slots citing words of `referent` carry.
+fn identities(slots: &[Slot], cites: impl Fn(&str) -> bool) -> Vec<(String, Option<&'static str>)> {
+    let mut identities: Vec<_> = slots
+        .iter()
+        .filter(|slot| cites(&slot.cited))
+        .map(|slot| (slot.name.clone(), slot.kind))
+        .collect();
+    identities.sort_unstable();
+    identities.dedup();
+    identities
+}
+
+#[test]
+fn a_name_written_with_and_without_its_type_word_is_one_referent_named_without_it() {
+    // Sensor reading, service log and legal filing: the detector spans the
+    // type word, the composer names the referent without it.
+    let cases = [
+        (
+            "Sensor T-12 in warehouse B read 37.5 C. T-12 was recalibrated on Friday.",
+            vec![
+                detected("Sensor T-12", 0, "thing", 0.861),
+                detected("warehouse B", 0, "place", 0.995),
+                detected("T-12", 1, "thing", 0.9),
+            ],
+            vec![
+                fact(
+                    "Sensor T-12 in warehouse B read 37.5 C",
+                    "read",
+                    json!([role("subject", "Sensor T-12", "T-12")]),
+                    None,
+                ),
+                fact(
+                    "T-12 was recalibrated",
+                    "recalibrate",
+                    json!([role("subject", "T-12", "T-12")]),
+                    None,
+                ),
+            ],
+            "T-12",
+            "thing",
+        ),
+        (
+            "service auth-gateway restarted at 03:12; auth-gateway is healthy again.",
+            vec![detected("service auth-gateway", 0, "thing", 0.8)],
+            vec![
+                fact(
+                    "service auth-gateway restarted",
+                    "restart",
+                    json!([role("subject", "service auth-gateway", "auth-gateway")]),
+                    None,
+                ),
+                fact(
+                    "auth-gateway is healthy again",
+                    "be healthy",
+                    json!([role("subject", "auth-gateway", "auth-gateway")]),
+                    None,
+                ),
+            ],
+            "auth-gateway",
+            "thing",
+        ),
+        (
+            "Defendant Northwind Holdings filed a motion; Northwind Holdings later withdrew it.",
+            vec![detected(
+                "Defendant Northwind Holdings",
+                0,
+                "organization",
+                0.8,
+            )],
+            vec![
+                fact(
+                    "Defendant Northwind Holdings filed a motion",
+                    "file",
+                    json!([role(
+                        "subject",
+                        "Defendant Northwind Holdings",
+                        "Northwind Holdings"
+                    )]),
+                    None,
+                ),
+                fact(
+                    "Northwind Holdings later withdrew it",
+                    "withdraw",
+                    json!([role("subject", "Northwind Holdings", "Northwind Holdings")]),
+                    None,
+                ),
+            ],
+            "Northwind Holdings",
+            "organization",
+        ),
+    ];
+    for (text, detections, facts, name, kind) in cases {
+        let slots = ground(text, &detections, facts, json!([]));
+        assert_eq!(
+            identities(&slots, |cited| cited.contains(name)),
+            [(name.to_owned(), Some(kind))],
+            "{text}: {slots:#?}"
+        );
+        assert!(
+            slots
+                .iter()
+                .filter(|slot| slot.cited.contains(name))
+                .count()
+                >= 3,
+            "{text}: every spelling stays cited: {slots:#?}"
+        );
+    }
+    // The other referent of the sensor reading keeps its own identity.
+    let slots = ground(
+        "Sensor T-12 in warehouse B read 37.5 C.",
+        &[
+            detected("Sensor T-12", 0, "thing", 0.861),
+            detected("warehouse B", 0, "place", 0.995),
+        ],
+        vec![fact(
+            "Sensor T-12 in warehouse B read 37.5 C",
+            "read",
+            json!([role("subject", "Sensor T-12", "T-12")]),
+            None,
+        )],
+        json!([]),
+    );
+    assert_eq!(
+        identities(&slots, |cited| cited == "warehouse B"),
+        [("warehouse B".to_owned(), Some("place"))]
+    );
+}
+
+#[test]
+fn a_title_and_a_name_are_one_person() {
+    // Clinical note and chat: a title before the name the composer gives.
+    for (text, first, title, name, later) in [
+        (
+            "Dr. Imani reviewed the scan. Imani ordered an MRI.",
+            "Dr. Imani reviewed the scan",
+            "Dr. Imani",
+            "Imani",
+            "Imani ordered an MRI",
+        ),
+        (
+            "Coach Rivera moved practice to 6. Rivera will bring the cones.",
+            "Coach Rivera moved practice to 6",
+            "Coach Rivera",
+            "Rivera",
+            "Rivera will bring the cones",
+        ),
+    ] {
+        let slots = ground(
+            text,
+            &[
+                detected(title, 0, "person", 0.95),
+                detected(name, 1, "person", 0.97),
+            ],
+            vec![
+                fact(first, "act", json!([role("subject", title, name)]), None),
+                fact(later, "act", json!([role("subject", name, name)]), None),
+            ],
+            json!([]),
+        );
+        assert_eq!(
+            identities(&slots, |cited| cited.contains(name)),
+            [(name.to_owned(), Some("person"))],
+            "{text}: {slots:#?}"
+        );
+    }
+}
+
+#[test]
+fn a_referent_a_fact_names_takes_that_proper_name_over_its_description() {
+    // A business and a pet: the composer resolves the description and the
+    // name it is given to one referent it names by the description.
+    let bakery =
+        "Leah's bakery in Denver is called Rise and Crumb; she works there with her friend Tom.";
+    let bakery_facts = || {
+        vec![
+            fact(
+                "Leah's bakery in Denver is called Rise and Crumb",
+                "call",
+                json!([
+                    role("subject", "Leah's bakery in Denver", "bakery"),
+                    role("object", "Rise and Crumb", "bakery"),
+                ]),
+                Some("name"),
+            ),
+            fact(
+                "she works there with her friend Tom",
+                "work",
+                json!([
+                    role("subject", "she", "Leah"),
+                    role("object", "there", "bakery")
+                ]),
+                None,
+            ),
+        ]
+    };
+    let bakery_detections = [
+        detected("Leah", 0, "person", 0.937),
+        detected("Denver", 0, "place", 0.99),
+        detected("Tom", 0, "person", 0.98),
+    ];
+    let bakery_slot =
+        |cited: &str| ["Leah's bakery in Denver", "Rise and Crumb", "there"].contains(&cited);
+    let slots = ground(
+        bakery,
+        &bakery_detections,
+        bakery_facts(),
+        json!([{"name": "Rise and Crumb", "kind": "organization"}]),
+    );
+    assert_eq!(
+        identities(&slots, bakery_slot),
+        [("Rise and Crumb".to_owned(), Some("organization"))],
+        "{slots:#?}"
+    );
+    assert_eq!(
+        identities(&slots, |cited| cited == "Leah" || cited == "she"),
+        [("Leah".to_owned(), Some("person"))],
+        "{slots:#?}"
+    );
+    // Without a listed kind the name still wins; no evidence gives no kind.
+    let slots = ground(bakery, &bakery_detections, bakery_facts(), json!([]));
+    assert_eq!(
+        identities(&slots, bakery_slot),
+        [("Rise and Crumb".to_owned(), None)],
+        "{slots:#?}"
+    );
+
+    let pet = "Our new cat is named Miso; the cat sleeps all day.";
+    let slots = ground(
+        pet,
+        &[],
+        vec![
+            fact(
+                "Our new cat is named Miso",
+                "name",
+                json!([
+                    role("subject", "Our new cat", "cat"),
+                    role("object", "Miso", "cat"),
+                ]),
+                Some("name"),
+            ),
+            fact(
+                "the cat sleeps all day",
+                "sleep",
+                json!([role("subject", "the cat", "cat")]),
+                None,
+            ),
+        ],
+        json!([{"name": "Miso", "kind": "thing"}]),
+    );
+    assert_eq!(
+        identities(&slots, |_| true),
+        [("Miso".to_owned(), Some("thing"))],
+        "{slots:#?}"
+    );
+}
+
+#[test]
+fn the_composers_kind_for_a_name_outranks_the_detector_label() {
+    // A service in an incident ticket and a meeting in a chat, each labelled
+    // an organization by the detector and listed as a thing by the composer.
+    for (text, quote, name, score) in [
+        (
+            "INC-2041: payments-api returned 502 errors.",
+            "payments-api",
+            "payments-api",
+            0.855,
+        ),
+        (
+            "Our team standup is at 9:30.",
+            "Our team standup",
+            "team standup",
+            0.785,
+        ),
+    ] {
+        let slots = ground(
+            text,
+            &[detected(name, 0, "organization", score)],
+            vec![fact(
+                text.trim_end_matches('.'),
+                "be",
+                json!([role("subject", quote, name)]),
+                None,
+            )],
+            json!([{"name": name, "kind": "thing"}]),
+        );
+        assert_eq!(
+            identities(&slots, |cited| cited.contains(name)),
+            [(name.to_owned(), Some("thing"))],
+            "{text}: {slots:#?}"
+        );
+    }
+    // With no listed kind the detector label stands.
+    let text = "Acme Corp agreed to renew the contract.";
+    let slots = ground(
+        text,
+        &[detected("Acme Corp", 0, "organization", 0.98)],
+        vec![fact(
+            "Acme Corp agreed to renew the contract",
+            "agree",
+            json!([role("subject", "Acme Corp", "Acme Corp")]),
+            None,
+        )],
+        json!([]),
+    );
+    assert_eq!(
+        identities(&slots, |_| true),
+        [("Acme Corp".to_owned(), Some("organization"))]
+    );
+}
+
+#[test]
+fn a_longer_name_holding_another_referent_stays_a_referent_of_its_own() {
+    // "Acme" names a second referent inside the detected span, so "flight 12"
+    // is not that span without a classifier.
+    let text = "Acme flight 12 landed at noon.";
+    let slots = ground(
+        text,
+        &[detected("Acme flight 12", 0, "thing", 0.9)],
+        vec![fact(
+            "Acme flight 12 landed",
+            "land",
+            json!([role("subject", "Acme flight 12", "flight 12")]),
+            None,
+        )],
+        json!([{"name": "Acme", "kind": "organization"}]),
+    );
+    let mut names: Vec<_> = slots.iter().map(|slot| slot.name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["Acme", "Acme flight 12", "flight 12"], "{slots:#?}");
+}
+
+/// A role quoting `quote` whose referent the composer names `name` and
+/// classifies as `kind`.
+fn kinded(role: &str, quote: &str, name: &str, kind: &str) -> Value {
+    json!({"role": role, "quote": quote, "name": name, "kind": kind})
+}
+
+#[test]
+fn a_described_referent_with_no_kind_from_the_composer_or_detector_has_none_in_each_domain() {
+    // Contract, deployment log and retail note: the composer names an event, a
+    // change or an abstract noun but gives it no kind, and the detector spans
+    // nothing there. A described individual the detector spans keeps its kind.
+    let cases = [
+        (
+            "Acme Corp later reduced the renewal to $45,000 per year.",
+            vec![detected("Acme Corp", 0, "organization", 0.98)],
+            ("the renewal", "renewal"),
+            kinded("object", "the renewal", "renewal", ""),
+        ),
+        (
+            "Priya rolled back the 10:05 deploy.",
+            vec![detected("Priya", 0, "person", 0.99)],
+            ("the 10:05 deploy", "deploy"),
+            kinded("object", "the 10:05 deploy", "deploy", ""),
+        ),
+        (
+            "Maria Chen negotiated a discount.",
+            vec![detected("Maria Chen", 0, "person", 1.0)],
+            ("a discount", "discount"),
+            role("object", "a discount", "discount"),
+        ),
+    ];
+    for (text, detections, (_, name), object) in cases {
+        let subject_quote = detections[0].surface;
+        let facts = vec![fact(
+            text.trim_end_matches('.'),
+            "change",
+            json!([role("subject", subject_quote, subject_quote), object]),
+            None,
+        )];
+        let slots = ground(text, &detections, facts, json!([]));
+        assert_eq!(
+            identities(&slots, |cited| cited.contains(name)),
+            [(name.to_owned(), None)],
+            "{text}"
+        );
+        assert_eq!(
+            identities(&slots, |cited| cited == subject_quote)
+                .into_iter()
+                .map(|(_, kind)| kind.is_some())
+                .collect::<Vec<_>>(),
+            [true],
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn the_composers_kind_for_a_described_referent_outranks_the_detector_label_in_each_domain() {
+    // Chat, hospital roster and lab schedule: the detector labels a recurring
+    // occasion an organization; the composer, reading the whole memory,
+    // classifies it as a thing. Without a composer kind the detector's stands.
+    let cases = [
+        (
+            "Our team standup is at 9:30.",
+            "Our team standup",
+            "team standup",
+        ),
+        (
+            "The night shift starts at 22:00.",
+            "The night shift",
+            "night shift",
+        ),
+        (
+            "The weekly assay run moved to Friday.",
+            "The weekly assay run",
+            "weekly assay run",
+        ),
+    ];
+    for (text, quote, name) in cases {
+        let detections = [detected(name, 0, "organization", 0.78)];
+        let classified = ground(
+            text,
+            &detections,
+            vec![fact(
+                text.trim_end_matches('.'),
+                "be at",
+                json!([kinded("subject", quote, name, "thing")]),
+                Some("start time"),
+            )],
+            json!([]),
+        );
+        assert_eq!(
+            identities(&classified, |cited| cited.contains(name)),
+            [(name.to_owned(), Some("thing"))],
+            "{text}"
+        );
+        let unclassified = ground(
+            text,
+            &detections,
+            vec![fact(
+                text.trim_end_matches('.'),
+                "be at",
+                json!([role("subject", quote, name)]),
+                Some("start time"),
+            )],
+            json!([]),
+        );
+        assert_eq!(
+            identities(&unclassified, |cited| cited.contains(name)),
+            [(name.to_owned(), Some("organization"))],
+            "{text}"
+        );
+    }
+}
+
+/// Live shape: the composer quotes only the code ("T-12") inside the longer
+/// name the detector found ("Sensor T-12"). Equipment, aviation and pharmacy:
+/// the code and the longer name are one referent, not a role plus a separate
+/// referent qualifier. Words that are not a code never bind to a longer name
+/// around them ("Leah" inside "Leah's bakery").
+#[test]
+fn a_code_quoted_inside_a_longer_detected_name_is_that_referent() {
+    let cases = [
+        (
+            "Sensor T-12 in warehouse B read 37.5 C.",
+            "Sensor T-12",
+            "T-12",
+            "read",
+            "thing",
+        ),
+        (
+            "Flight UA-917 to Denver landed late.",
+            "Flight UA-917",
+            "UA-917",
+            "landed",
+            "thing",
+        ),
+        (
+            "Lot B12-7 of amlodipine passed release.",
+            "Lot B12-7",
+            "B12-7",
+            "passed",
+            "thing",
+        ),
+    ];
+    for (text, longer, code, verb, kind) in cases {
+        let quote = &text[..text.find(verb).unwrap() + verb.len()];
+        let slots = ground(
+            text,
+            &[detected(longer, 0, kind, 0.86)],
+            vec![fact(
+                quote,
+                verb,
+                json!([role("subject", code, code)]),
+                None,
+            )],
+            json!([]),
+        );
+        assert_eq!(
+            identities(&slots, |cited| cited.contains(code)),
+            vec![(longer.to_owned(), Some(kind))],
+            "{text}: {slots:?}"
+        );
+    }
+
+    let text = "Leah's bakery opened downtown.";
+    let slots = ground(
+        text,
+        &[detected("Leah's bakery", 0, "organization", 0.9)],
+        vec![fact(
+            "Leah's bakery opened",
+            "open",
+            json!([role("subject", "Leah", "Leah")]),
+            None,
+        )],
+        json!([]),
+    );
+    assert!(
+        slots.iter().any(|slot| slot.name == "Leah"),
+        "a name that is no code stays its own referent: {slots:?}"
+    );
+}
+
+/// The kinds the slots citing exactly `cited` carry.
+fn kinds_of(slots: &[Slot], cited: &str) -> Vec<Option<&'static str>> {
+    let mut kinds: Vec<_> = slots
+        .iter()
+        .filter(|slot| slot.cited == cited)
+        .map(|slot| slot.kind)
+        .collect();
+    kinds.dedup();
+    kinds
+}
+
+#[test]
+fn a_common_noun_the_composer_describes_carries_no_kind() {
+    // Legal, clinical and household notes: the composer names a definite or
+    // indefinite description by its bare common noun. Nothing in the memory
+    // marks that noun as a name, so it carries no kind and creates no entity.
+    let cases = [
+        (
+            "Acme Corp signed the contract on Monday.",
+            kinded("object", "the contract", "contract", "thing"),
+            "the contract",
+        ),
+        (
+            "Dr. Imani ordered the MRI for Thursday.",
+            kinded("object", "the MRI", "MRI", "thing"),
+            "the MRI",
+        ),
+        (
+            "Ana borrowed a ladder from her neighbour.",
+            kinded("object", "a ladder", "ladder", "thing"),
+            "a ladder",
+        ),
+    ];
+    for (text, object, cited) in cases {
+        let quote = text.trim_end_matches('.');
+        let slots = ground(
+            text,
+            &[],
+            vec![fact(quote, "act", json!([object]), None)],
+            json!([]),
+        );
+        assert_eq!(kinds_of(&slots, cited), [None], "{text}: {slots:#?}");
+    }
+}
+
+#[test]
+fn a_bare_numbered_cased_or_personal_referent_keeps_its_kind() {
+    // Pharmacy, logistics, code review and lease notes.
+    let cases = [
+        (
+            "The nurse gave amlodipine at noon.",
+            kinded("object", "amlodipine", "amlodipine", "thing"),
+            "amlodipine",
+            Some("thing"),
+        ),
+        (
+            "Pallets wait in the warehouse C bay.",
+            kinded("location", "the warehouse C", "warehouse C", "place"),
+            "the warehouse C",
+            Some("place"),
+        ),
+        (
+            "Lena merged the PR #4471 today.",
+            kinded("object", "the PR #4471", "PR #4471", "thing"),
+            "the PR #4471",
+            Some("thing"),
+        ),
+        (
+            "Rent is due and the tenant paid it.",
+            kinded("subject", "the tenant", "tenant", "person"),
+            "the tenant",
+            Some("person"),
+        ),
+        (
+            "Our weekly ops review moved to Friday.",
+            kinded(
+                "subject",
+                "Our weekly ops review",
+                "weekly ops review",
+                "thing",
+            ),
+            "Our weekly ops review",
+            Some("thing"),
+        ),
+    ];
+    for (text, role, cited, kind) in cases {
+        let quote = text.trim_end_matches('.');
+        let slots = ground(
+            text,
+            &[],
+            vec![fact(quote, "act", json!([role]), None)],
+            json!([]),
+        );
+        assert_eq!(kinds_of(&slots, cited), [kind], "{text}: {slots:#?}");
+    }
+}
+
+#[test]
+fn a_detected_head_of_a_description_left_unnamed_carries_no_kind() {
+    // Release note: the composer keeps "The deploy freeze" a literal; the
+    // detector spans its head noun. Without name evidence the head carries no
+    // kind. A cased head ("the Atlas rollout") keeps the detector's kind.
+    let slots = ground(
+        "The deploy freeze starts on Friday.",
+        &[detected("deploy freeze", 0, "thing", 0.8)],
+        vec![fact(
+            "The deploy freeze starts on Friday",
+            "start",
+            json!([{"role": "subject", "quote": "The deploy freeze"}]),
+            None,
+        )],
+        json!([]),
+    );
+    assert_eq!(kinds_of(&slots, "deploy freeze"), [None], "{slots:#?}");
+    let slots = ground(
+        "We paused the Atlas rollout yesterday.",
+        &[detected("Atlas rollout", 0, "thing", 0.8)],
+        vec![fact(
+            "We paused the Atlas rollout",
+            "pause",
+            json!([{"role": "object", "quote": "the Atlas rollout"}]),
+            None,
+        )],
+        json!([]),
+    );
+    assert_eq!(
+        kinds_of(&slots, "Atlas rollout"),
+        [Some("thing")],
+        "{slots:#?}"
+    );
+}
+
+#[test]
+fn an_identifier_no_fact_cites_is_a_mention_of_the_memory() {
+    // Ops ticket header, order note and flight change: the composer cites the
+    // service, the customer and the gate, never the code.
+    let cases = [
+        (
+            "INC-2041: payments-api returned 502 after the 10:05 deploy.",
+            fact(
+                "payments-api returned 502",
+                "return",
+                json!([role("subject", "payments-api", "payments-api")]),
+                None,
+            ),
+            "INC-2041",
+        ),
+        (
+            "Order SO-5531 shipped late, Priya said.",
+            fact(
+                "Priya said",
+                "say",
+                json!([role("subject", "Priya", "Priya")]),
+                None,
+            ),
+            "SO-5531",
+        ),
+        (
+            "Gate B22 changed again; UA917 now boards at noon.",
+            fact(
+                "Gate B22 changed again",
+                "change",
+                json!([role("subject", "Gate B22", "Gate B22")]),
+                None,
+            ),
+            "UA917",
+        ),
+    ];
+    for (text, composed, code) in cases {
+        let slots = ground(text, &[], vec![composed], json!([]));
+        assert_eq!(
+            kinds_of(&slots, code),
+            [Some("thing")],
+            "{text}: {slots:#?}"
+        );
+        for value in ["502", "10:05", "05", "10"] {
+            assert!(kinds_of(&slots, value).is_empty(), "{text}: {slots:#?}");
+        }
+    }
+}
+
+#[test]
+fn a_number_with_a_unit_or_a_measured_property_name_is_no_identifier() {
+    // Clinical reading, media spec, schedule and model size: each mixes
+    // letters and digits but is a value or the name of what is measured.
+    let cases = [
+        (
+            "The patient's SpO2 was 91% this morning.",
+            fact(
+                "The patient's SpO2 was 91%",
+                "be",
+                json!([role("subject", "The patient", "patient"), {"role": "object", "quote": "91%"}]),
+                Some("oxygen saturation"),
+            ),
+            "SpO2",
+        ),
+        (
+            "Ravi bought a 4K monitor.",
+            fact(
+                "Ravi bought a 4K monitor",
+                "buy",
+                json!([role("subject", "Ravi", "Ravi"), {"role": "object", "quote": "a 4K monitor"}]),
+                None,
+            ),
+            "4K",
+        ),
+        (
+            "Standup moved to 10am, Lena wrote.",
+            fact(
+                "Lena wrote",
+                "write",
+                json!([role("subject", "Lena", "Lena")]),
+                None,
+            ),
+            "10am",
+        ),
+        (
+            "The 3B model beat the baseline, Ivo said.",
+            fact(
+                "Ivo said",
+                "say",
+                json!([role("subject", "Ivo", "Ivo")]),
+                None,
+            ),
+            "3B",
+        ),
+    ];
+    for (text, composed, word) in cases {
+        let slots = ground(text, &[], vec![composed], json!([]));
+        assert!(kinds_of(&slots, word).is_empty(), "{text}: {slots:#?}");
+    }
+}
+
+#[test]
+fn a_code_cited_as_a_value_is_a_mention_while_a_unit_shaped_value_stays_a_quantity() {
+    // Parcel, vehicle and hotel records: the composer cites each code as the
+    // value of a property fact. A code mixing letters and digits after its
+    // leading number is no amount, so the identifier floor makes it a mention.
+    // A room "3B" has the shape of a number with a unit ("3B" parameters, "85C"):
+    // it stays a quantity and is no identifier.
+    let codes = [
+        (
+            "The parcel's tracking number is 1Z999AA10123456784.",
+            "The parcel's tracking number is 1Z999AA10123456784",
+            "The parcel",
+            "parcel",
+            "1Z999AA10123456784",
+        ),
+        (
+            "The van's VIN is 1HGCM82633A004352.",
+            "The van's VIN is 1HGCM82633A004352",
+            "The van",
+            "van",
+            "1HGCM82633A004352",
+        ),
+    ];
+    for (text, quote, holder, name, code) in codes {
+        let slots = ground(
+            text,
+            &[],
+            vec![fact(
+                quote,
+                "be",
+                json!([role("subject", holder, name), {"role": "object", "quote": code}]),
+                Some("identifier"),
+            )],
+            json!([]),
+        );
+        assert_eq!(
+            kinds_of(&slots, code),
+            [Some("thing")],
+            "{text}: {slots:#?}"
+        );
+    }
+    let text = "Mira's hotel room is 3B.";
+    let slots = ground(
+        text,
+        &[],
+        vec![fact(
+            "Mira's hotel room is 3B",
+            "be",
+            json!([role("subject", "Mira", "Mira"), {"role": "object", "quote": "3B"}]),
+            Some("room"),
+        )],
+        json!([]),
+    );
+    assert!(kinds_of(&slots, "3B").is_empty(), "{text}: {slots:#?}");
+}
+
+#[test]
+fn a_person_and_a_place_spelled_alike_in_one_memory_stay_two_referents() {
+    // Travel diary, as composed live: the composer lists the name once as a
+    // person, the detector labels both spans a place, and the roles give the
+    // traveller person and the destination place.
+    let text = "Paris spent the summer in Paris working at a bookshop.";
+    let facts = vec![fact(
+        "Paris spent the summer in Paris",
+        "spend",
+        json!([
+            {"role": "subject", "quote": "Paris", "name": "Paris", "kind": "person"},
+            {"role": "location", "quote": "Paris", "name": "Paris", "kind": "place"}
+        ]),
+        None,
+    )];
+    let slots = ground(
+        text,
+        &[
+            detected("Paris", 0, "place", 1.0),
+            detected("Paris", 1, "place", 1.0),
+        ],
+        facts,
+        json!([{"name": "Paris", "kind": "person"}]),
+    );
+    let kinds: Vec<_> = slots
+        .iter()
+        .filter(|slot| slot.cited == "Paris")
+        .map(|slot| slot.kind)
+        .collect();
+    assert_eq!(kinds, vec![Some("person"), Some("place")], "{slots:?}");
+}
+
+#[test]
+fn a_spelling_the_roles_give_one_kind_stays_one_referent() {
+    // Chat: the detector labels the second span a place, but no role gives
+    // the name another kind, so both spans are the one person.
+    let text = "Jordan called Sam, and later Jordan wrote back.";
+    let facts = vec![
+        fact(
+            "Jordan called Sam",
+            "call",
+            json!([
+                {"role": "subject", "quote": "Jordan", "name": "Jordan", "kind": "person"},
+                {"role": "object", "quote": "Sam", "name": "Sam", "kind": "person"}
+            ]),
+            None,
+        ),
+        fact(
+            "later Jordan wrote back",
+            "write",
+            json!([{"role": "subject", "quote": "Jordan", "name": "Jordan", "kind": "person"}]),
+            None,
+        ),
+    ];
+    let slots = ground(
+        text,
+        &[
+            detected("Jordan", 0, "person", 0.9),
+            detected("Jordan", 1, "place", 0.6),
+        ],
+        facts,
+        json!([{"name": "Jordan", "kind": "person"}, {"name": "Sam", "kind": "person"}]),
+    );
+    assert_eq!(
+        identities(&slots, |cited| cited == "Jordan"),
+        vec![("Jordan".to_owned(), Some("person"))],
+        "{slots:?}"
+    );
+}
+
+#[test]
+fn a_destination_the_composer_calls_a_place_stays_apart_from_a_listed_person_of_its_name() {
+    // Personal note, as composed live with no detector span: the name is
+    // listed once as a person, so both of its spans carry that label, and
+    // only the destination role says place.
+    let text = "Georgia moved to Georgia last spring.";
+    let facts = vec![fact(
+        "Georgia moved to Georgia",
+        "move",
+        json!([
+            {"role": "subject", "quote": "Georgia", "name": "Georgia", "kind": "person"},
+            {"role": "destination", "quote": "Georgia", "name": "Georgia", "kind": "place"}
+        ]),
+        None,
+    )];
+    let slots = ground(
+        text,
+        &[],
+        facts,
+        json!([{"name": "Georgia", "kind": "person"}]),
+    );
+    let kinds: Vec<_> = slots
+        .iter()
+        .filter(|slot| slot.cited == "Georgia")
+        .map(|slot| slot.kind)
+        .collect();
+    assert_eq!(kinds, vec![Some("person"), Some("place")], "{slots:?}");
+}
+
+#[test]
+fn a_detected_name_the_composer_names_as_another_referent_is_that_referents_spelling() {
+    // Sports club roster: the nickname is detected and listed, and the
+    // composer names the quoted nickname by the person's full name.
+    let text = "Robert Mensah, whom everyone calls Bobby, coaches the swim team.";
+    let facts = vec![
+        fact(
+            "whom everyone calls Bobby",
+            "call",
+            json!([
+                {"role": "object", "quote": "Bobby", "name": "Robert Mensah", "kind": "person"}
+            ]),
+            None,
+        ),
+        fact(
+            "Robert Mensah, whom everyone calls Bobby, coaches the swim team",
+            "coach",
+            json!([
+                {"role": "subject", "quote": "Robert Mensah", "name": "Robert Mensah", "kind": "person"}
+            ]),
+            None,
+        ),
+    ];
+    let slots = ground(
+        text,
+        &[
+            detected("Robert Mensah", 0, "person", 0.99),
+            detected("Bobby", 0, "person", 0.88),
+        ],
+        facts,
+        json!([{"name": "Robert Mensah", "kind": "person"}, {"name": "Bobby", "kind": "person"}]),
+    );
+    assert_eq!(
+        identities(&slots, |cited| cited == "Bobby" || cited == "Robert Mensah"),
+        vec![("Robert Mensah".to_owned(), Some("person"))],
+        "{slots:?}"
+    );
+}

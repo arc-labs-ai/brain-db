@@ -1,22 +1,47 @@
-//! Nouns Brain stores: memories, entities, statements, and relations —
-//! plus the kind discriminators that classify them.
+//! Domain records for memories, assertions, entities, statements, events, and relations.
 //!
 //! These are pure value types. Storage, resolution, and extraction live
 //! elsewhere in the workspace; this module just defines the data shapes.
 
+pub mod assertion;
+pub mod assertion_derivation;
+mod default_assertion;
 pub mod entity;
+mod event;
 pub mod kinds;
 pub mod memory;
 pub mod relation;
+pub mod source_context;
 pub mod statement;
 
-pub use entity::{Entity, EntityAttributes, EntityType};
+pub use default_assertion::{weekday_from_reference, year_from_reference};
+pub use default_assertion::{
+    Alias, AnchorOffset, AnchorRelation, Assertion, AssertionError, AssertionKind, AssertionParts,
+    AssertionTime, AssertionTimeBound, AssertionTimeBounds, AssertionTimeError, Attachment,
+    Attribution, AttributionAgent, AttributionBasis, AudienceMember, Circumstance, Citation,
+    CitedValue, CreatedAt, Entity as AssertionEntity, EntityType as AssertionEntityType,
+    EntityTypeResolution, Fallback, IngestedAt, KnownProperties, KnownProperty, Link, LinkKind,
+    Modality, Polarity, Predicate as AssertionPredicate, PredicateResolution, PropertyError,
+    PropertyValues, Quantity, QuantityOf, QuantityParts, QuantityRef, QuantitySpans, QuantityUnit,
+    QuantityValue, Question, Recurrence, ReferenceBasis, ReferenceTime, Role, SegmentSource,
+    Source, SourceContext, SourceContextError, SourceContextParts, StateProperty, StructuralSlot,
+    TimeAnchor, TimeExplanationRef, Value, ValueError, YearSide, Zone, STATED_TIME_VALUE,
+    UNNAMED_QUANTITY_KINDS,
+};
+pub use entity::{Entity, EntityAttributes, EntityKind, EntityType};
+pub use event::{
+    EpisodeId, EventContribution, EventDistinctKey, EventId, EventIdentity, EventInterval,
+    EventParticipant, EventRecord, EventRole, EventSourceKey, EventTime, EventTimeAnchor,
+    EventTimeBasis, EventTimePrecision, EventTimes, EventValidationError,
+    UnresolvedEventTimeReason,
+};
 pub use kinds::{
     Cardinality, ExtractorKind, KindBehavior, KindCardinality, StatementKind, TemporalModel,
 };
 pub use memory::{Memory, MemoryKind, Salience};
 pub use relation::{canonical_pair, Relation, RelationType};
+pub use source_context::SourceIdentity;
 pub use statement::{
-    EvidenceEntry, EvidenceRef, Predicate, Slot, Statement, StatementObject, StatementValue,
-    SubjectRef, TombstoneReason, INLINE_EVIDENCE_CAP,
+    EvidenceEntry, EvidenceRef, Predicate, Slot, StatedTime, Statement, StatementObject,
+    StatementValue, SubjectRef, TombstoneReason, INLINE_EVIDENCE_CAP,
 };

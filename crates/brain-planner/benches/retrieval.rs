@@ -14,7 +14,7 @@
 //!
 //! Mocked retrievers return a fixed list of `RankedItem` so the
 //! bench measures planner + executor + RRF fusion + filter chain +
-//! result projection. Production-scale (real BGE embedder + 100K
+//! result projection. Production-scale (the embedding endpoint + 100K
 //! HNSW + tantivy + redb-backed graph) is validated in end-to-end
 //! acceptance.
 //!
@@ -31,7 +31,8 @@ use brain_core::{EntityId, MemoryId};
 use brain_index::{
     GraphError, GraphQuery, GraphRetriever, GraphRetrieverConfig, LexicalError, LexicalQuery,
     LexicalRetriever, LexicalRetrieverConfig, LexicalScope, RankedItem, RankedItemId,
-    SemanticError, SemanticQuery, SemanticRetriever, SemanticRetrieverConfig, SemanticScope,
+    SemanticError, SemanticQuery, SemanticRetrieval, SemanticRetriever, SemanticRetrieverConfig,
+    SemanticScope,
 };
 use brain_metadata::MetadataDb;
 use brain_planner::retrieval::executor::{execute, RetrievalExecutorContext};
@@ -57,8 +58,11 @@ impl SemanticRetriever for CannedSemanticRetriever {
         _scope: SemanticScope,
         _config: &SemanticRetrieverConfig,
         _arena: Option<&dyn brain_index::SpaceVectorSource>,
-    ) -> Result<Vec<RankedItem>, SemanticError> {
-        Ok(self.items.clone())
+    ) -> Result<SemanticRetrieval, SemanticError> {
+        Ok(SemanticRetrieval::new(
+            self.items.clone(),
+            Default::default(),
+        ))
     }
 }
 
@@ -69,6 +73,8 @@ struct CannedLexicalRetriever {
 impl LexicalRetriever for CannedLexicalRetriever {
     fn retrieve(
         &self,
+        _namespace: brain_core::NamespaceId,
+        _spaces: &[brain_core::SpaceId],
         _query: &LexicalQuery,
         _scope: LexicalScope,
         _config: &LexicalRetrieverConfig,
@@ -143,8 +149,10 @@ fn build_fixture(
         caller_namespace: brain_core::NamespaceId::SYSTEM.raw(),
         caller_space: brain_core::SpaceId::default(),
         scope_mode: brain_metadata::ScopeMode::Space,
+        #[cfg(feature = "rerank")]
         cross_encoder: None,
         space_vectors: None,
+        semantic_query: Some(brain_index::SemanticQuery::Text("bench query".into())),
     };
 
     Fixture { _dir: dir, ctx }

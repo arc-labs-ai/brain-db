@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 37863b58e4ee4f744983c0f26a628b82ba9ef25f79f376c03f0d3feba56ddea8 # shrinks to n_mem = 2, extra = []
+cc e4fdd4208545ecf19dd97d95ed4b2dec47f8f16226c31aa1330bd0a26af17866 # shrinks to spec = GraphSpec { n_mem: 2, stmts: [[false, false]], rels: [], forget: 0 }
+cc b52315e90c41c16ee5329676010a621df7b6cb77f75d991675ef5fc45b4b9b0d # shrinks to spec = GraphSpec { n_mem: 2, stmts: [[false, false]], rels: [], forget: 0 }

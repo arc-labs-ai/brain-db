@@ -1,167 +1,154 @@
-# 07.04 Batching and GPU
+# 07.04 Batching
 
-The optional GPU inference path. This file specifies how Brain batches multiple inference requests onto a GPU when one is available.
+How Brain gets more than one text into one embedding request, and what that buys.
 
-## 1. When GPU helps
+> **The shipped mechanism is §3's per-shard batch window**, which every `ENCODE` goes through. §8 is the ceiling it works under, which is the provider's and not this engine's.
 
-GPU embedding makes sense when:
+## 1. When batching helps
 
-- The workload sustains a meaningful inference rate (≥ 500/s).
-- The cost of a GPU is justified by the throughput gains.
-- The deployment can manage GPU drivers and monitoring.
+An embedding endpoint takes an array of inputs and answers them in one response. *n* texts in one request therefore cost one round trip where *n* requests cost *n*, and the saving is the whole of what batching buys here.
 
-For lower-rate workloads, CPU-only is simpler and has acceptable latency.
+What it does **not** buy is compute. One request of ten rows and ten requests of one row cost the provider the same tokens and cost the deployment the same money. The latency saving is real; the bill is unchanged.
 
-## 2. The trade-off
+The cost is coupling. One request is one fate (§3.3): a fault, a throttle or a row-count disagreement fails every text in it, where ten separate requests would have failed one.
 
-Per-item:
+## 2. The trade-off, per path
 
-| Path | Latency | Throughput |
+| Path | Shipped | What it amortises |
 |---|---|---|
-| CPU, single | 5–10 ms | ~200/s/core |
-| GPU, single (no batching) | ~5 ms | ~200/s |
-| GPU, batched (32) | ~10 ms wall, 0.3 ms amortized | ~3,000/s |
-| GPU, batched (128) | ~30 ms wall, 0.25 ms amortized | ~10,000/s |
+| Single text | yes | nothing |
+| Caller-supplied batch | yes | one round trip across the rows the caller already holds |
+| Request-path window | yes | one round trip across the writes a shard had waiting (§3) |
+| Several requests open at once | yes | nothing per request; it raises throughput by overlapping waits (§8) |
 
-GPU shines with batching. Single-item GPU inference is comparable to CPU but worse — kernel launch overhead matters for small workloads.
+Whole-process throughput and the levers that move it are in [`02_inference_pipeline.md`](02_inference_pipeline.md) §19.
 
-Brain batches automatically when GPU is enabled. The batching happens at the embedding layer; clients are unaware.
+## 3. The request-path batch window
 
-## 3. The batching window
+`ENCODE` does not call the dispatcher directly. It calls `embed_batched_reactor_safe` (`crates/brain-ops/src/embedding.rs:267-300`), which assembles a batch out of whatever that shard already has waiting.
 
-Brain gathers in-flight inference requests over a small time window (default: **2 ms**). At the end of the window, all gathered requests are submitted as a single batch.
+The mechanism, per shard:
 
-The trade-off:
+1. The request pushes its text onto the shard's embed queue together with a one-shot channel to be answered on.
+2. It reads the count of batches currently in flight. If that count is below the limit, it raises the count and becomes the **collector**; otherwise it just waits, because a collector already running will drain its text when the request it is inside returns.
+3. A collector loops: drain up to 32 texts off the queue, send them as one request, answer every requester it drained — itself included — then go round again. It returns when the queue is empty.
 
-- **Larger window** = bigger batches = better throughput, worse latency.
-- **Smaller window** = smaller batches = worse throughput, better latency.
+The queue and the in-flight count are thread-locals. One shard is one Glommio `LocalExecutor` is one thread, so a thread-local queue *is* a per-shard queue: nothing in it is `Send` and nothing crosses a shard boundary, and no handle has to be threaded through `OpsContext`.
 
-2 ms is the sweet spot for Brain's target workloads. It's:
+Reading the count and raising it with no await in between is what makes the bound exact. A shard runs one task at a time, so no other request can observe room inside that gap.
 
-- Short enough that p50 latency isn't dominated by the wait.
-- Long enough to gather meaningful batches at high QPS.
+### 3.1 The window has no timer
 
-A workload at 5,000 RPS averages 10 requests per 2 ms window — a useful batch. A workload at 100 RPS averages 0.2 requests per window — usually a single-item batch.
+A batch is **exactly what arrived during the previous request**. There is no deadline, no sleep and no configured window:
 
-## 4. The batching strategy
+- Under no load, a lone request finds room, collects a batch of one, and waits on nothing. It pays no latency for the window's existence.
+- Under load, each round trip returns to a queue holding everything that arrived while it was open, and that is the next batch. The window widens itself with offered load and narrows itself without.
 
-```
-loop {
-    let mut batch = Vec::new();
-    let deadline = Instant::now() + batching_window;
+There is no configuration for a window Brain does not keep. A time-based window would add latency at low load to buy a round trip the shard does not need, and at high load the round trip itself is already the window.
 
-    // Always include at least one item
-    batch.push(receive_request().await);
+### 3.2 The two bounds
 
-    // Gather more until window expires or batch is full
-    while batch.len() < max_batch_size && Instant::now() < deadline {
-        match receive_request_with_timeout(deadline - Instant::now()).await {
-            Some(req) => batch.push(req),
-            None => break,  // Timeout
-        }
-    }
+**`MAX_BATCH_TEXTS = 32`** caps one batch's rows. What decides a window's width is the shard's request admission, which follows the WAL group-commit batch budget ([`../08_storage/02_wal.md`](../08_storage/02_wal.md) §8): only requests already admitted and sitting at the embed step can be collected into one request, and under the default budget that ceiling is the lower of the two, so a default deployment never reaches this cap. The cap binds only where the budget is configured to admit more, and what it refuses there is coupling rather than round trips — past the first few rows one request has no latency left to give back, while a wider batch puts more writes behind one fate (§3.3).
 
-    // Submit batch
-    let vectors = gpu_inference(batch.iter().map(|r| &r.text)).await?;
+**The embedder's own `max_concurrent_passes`** caps how many of a shard's batches may be open at once (`crates/brain-ops/src/embedding.rs:216`). What binds it is a property of the provider, so the provider answers it: a model run on the calling thread is bound by the blocking lanes it occupies, and one reached over the network occupies none and is bound instead by how many round trips are worth holding open. Refusing a request the right to open its own round trip is the only reason a queue ever forms, and that is what makes the window collect: a request that finds no room is drained by a collector already running rather than opening a request of one row.
 
-    // Distribute results to requesters
-    for (req, vec) in batch.into_iter().zip(vectors.into_iter()) {
-        req.respond(vec).await;
-    }
-}
-```
+A shard at a hosted provider's bound therefore runs that many collectors on its reactor at once, each holding one slot and draining whatever is queued when its own request returns.
 
-`max_batch_size` is configurable; default 64.
+Neither bound is configurable: the row cap is compiled in, and the in-flight bound is derived from the machine by the provider.
 
-## 5. Per-shard batchers
+**A provider's own array limit is a third bound and lives below this one.** `ApiDispatcher::embed_batch` splits a batch wider than `EmbeddingProvider::max_inputs` into several requests, in input order, rather than refusing it: the caller's rows are already durable work, and the width a provider accepts is not something the caller can be expected to know. `OpenAiEmbeddings` reports 2048, so the 32-row cap above is the binding one on the shipped configurations.
 
-Each shard has its own batcher. This:
+### 3.3 One batch is one fate
 
-- Avoids cross-shard coordination.
-- Keeps the batch's items tied to one shard's executor.
-- Trades batch size for parallelism — multiple smaller batches running simultaneously rather than one giant batch.
+A request either produces one row per text or the batch fails as a whole:
 
-For workloads with many shards, this means GPU utilization is shared across shards. Brain may also support a "global batcher" that pools requests from all shards onto a shared GPU; this is configuration option for deployments that want maximum GPU efficiency.
+- **The request fails.** Every requester receives `EmbedError::BatchFailed` carrying the original error's message. The specific variant is lost for every request after the first, because the error cannot be cloned; the message reaches the client either way.
+- **The row count disagrees with the text count.** No row can be matched to a requester with any confidence, so the whole batch fails rather than pairing them up by position. That pairing is precisely the silent corruption this path must never produce ([`02_inference_pipeline.md`](02_inference_pipeline.md) §5).
+- **A requester went away.** Its row is dropped and the rest of the batch is unaffected.
+- **A collector is dropped mid-request.** A `Drop` guard returns its in-flight slot, so a dropped collector cannot wedge every later write on a count nobody will lower. Texts still queued behind it are picked up by the next request to arrive. Production request tasks are detached and run to completion, so this is a safety net rather than a path.
 
-## 6. GPU memory management
+The collector also asserts that every entry it drained carries the same model fingerprint. A shard owns one embedder, so they always do — but answering a request with a vector from a different model is invisible at the call site and would silently poison the index, so the invariant is checked rather than trusted.
 
-The model's weights live in GPU memory permanently after load. ~130 MiB at FP32, less at FP16/INT8.
+### 3.4 What the window produced
 
-Activations are allocated per batch. For a batch of 64 with 512-token sequences:
+`embed_window_stats()` returns `(batches, texts)` for the calling shard since process start. The ratio is the mean window that shard's load actually produced: at one text per batch the requests never overlapped and the window bought nothing.
 
-- Token embeddings: 64 × 512 × 384 × 4 = ~50 MiB.
-- Per-layer activations: ~50 MiB × 6 layers = ~300 MiB.
-- Total per batch: ~350 MiB.
+These are per-shard thread-locals. **No metric series carries them** and no admin surface reads them, so the ratio — and therefore the round trips the window saved — is not observable on a running deployment.
 
-A 16 GiB GPU comfortably hosts the model and several concurrent batches. A 4 GiB GPU is tight; reduce `max_batch_size` to fit.
+### 3.5 Where the request runs
 
-## 7. GPU selection
+Every helper in `brain-ops::embedding` guarantees the same thing: the shard's
+reactor keeps turning for the length of the embed. *How* is the embedder's
+answer, read from `Dispatcher::occupies_calling_thread`.
 
-For multi-GPU systems, Brain uses GPU 0 by default. Configuration can pin to a specific device:
+- **`false`** — the shipped answer, and `ApiDispatcher`'s. The pass is a wait
+  and not work: the helper awaits it on the shard's own reactor, no blocking
+  lane is taken, and achieved concurrency is the provider's own
+  `max_concurrent_passes`.
+- **`true`** — the default, and the shape of a pass that runs a model on the
+  thread that polls it. The helper hands it to Glommio's blocking pool, and the
+  lanes are then what bound the passes.
 
-```
-[embedding.gpu]
-device_id = 0          # or 1, 2, etc.
-```
+The default is `true`. A provider that waits but is treated as blocking is
+merely slower than it could be; one that occupies the thread but is treated as
+waiting stalls the shard's whole reactor for every pass — every request, read
+and worker tick on that executor, not only its embeds.
 
-Multi-GPU inference (sharding the model across GPUs) is not supported. The model is small enough to fit on a single GPU; multi-GPU is unnecessary complexity.
+## 4. The caller-supplied batch
 
-## 8. Mixed CPU/GPU operation
+`Dispatcher::embed_batch` honours a batch its caller already holds and never waits for one to form. The dispatcher does no windowing at all; the window of §3 is assembled a layer above, in `brain-ops`, because judging which requests are worth waiting for needs the shard's own view of what is in flight.
 
-A failure on the GPU (CUDA error, OOM, driver issue) can fall back to CPU:
+Two callers use it directly rather than through the window:
 
-- Configuration: `gpu_fallback_cpu = true` (default false).
-- On GPU failure: log the error, route subsequent inferences to CPU.
-- Periodically retry GPU; if it recovers, resume.
+- The **statement embed worker**, which has a page of statements in hand.
+- The **batch helper** `embed_batch_reactor_safe`, which is what the window's collector calls.
 
-The fallback is operational insurance for transient GPU issues. Persistent GPU failures (driver crashes, hardware faults) are escalated to operators rather than silently absorbed.
+`CachingDispatcher::embed_batch` is a pure pass-through: the batch path neither reads nor writes the cue cache ([`03_caching.md`](03_caching.md) §11).
 
-## 9. Latency under batching
+## 5. Per-shard, not global
 
-With batching, single-item latency increases:
+Every piece of the window is per-shard: the queue, the in-flight count and the stats. Nothing coordinates across shards.
 
-- Pre-batch wait: 0–2 ms (the batching window).
-- Inference: 5–30 ms (depending on batch size).
-- Post-batch dispatch: < 1 ms.
+- No cross-shard synchronization on the hot path.
+- A batch's rows are tied to one shard's executor, and its answers go back through channels local to that executor.
 
-For p50, expect ~10 ms with GPU batched (compared to 7 ms CPU). For p99 under load, GPU batched is much better — CPU saturates at ~200/core/s, GPU stays in the same ballpark up to 10K/s.
+There is no global batcher that pools requests from every shard. Pooling them would be possible against an endpoint in a way it was not against a per-core model — the requests all go to one host — but it would put every shard's writes behind one fate (§3.3) and add a cross-executor hop to the write path to save round trips the provider charges nothing extra for.
 
-## 10. Fairness within a batch
+What *is* process-wide is the cue cache ([`03_caching.md`](03_caching.md) §5), which is the sharing that pays: a cue embedded on one shard is a hit on every other.
 
-All items in a batch finish at the same wall time. An item that arrived just before the deadline waits the same as one that arrived just after the previous batch closed.
+## 6. Fairness within a batch
 
-This means latency within a batch isn't strictly fair — early arrivals wait longer than late ones — but the unfairness is bounded by the batching window (2 ms). Over many requests, this averages out.
+Every row of a batch finishes at the same wall time. A text that arrived just before the collector drained the queue waits the same as one that arrived just after the previous request returned.
 
-## 11. Backpressure
+The unfairness is bounded by the duration of one round trip, because that is the whole of the wait — there is no window on top of it (§3.1).
 
-If the GPU can't keep up with the inference rate (e.g., due to QPS spikes or GPU contention), the batcher's queue fills up. When the queue exceeds a threshold:
+## 7. Batch heterogeneity
 
-- New requests are queued briefly.
-- If the queue exceeds a higher threshold, new requests are rejected with `EmbeddingOverloaded`.
+Rows in a batch can be any length. How each input is tokenized and how the endpoint pads or packs them is the endpoint's business ([`02_inference_pipeline.md`](02_inference_pipeline.md) §4): nothing here sorts or buckets rows by length, and nothing needs to, because a long row in the batch does not make the short ones cost more on this side.
 
-Clients receiving `EmbeddingOverloaded` should back off and retry. Clients should do this with exponential backoff.
+What a long row does cost is the endpoint's latency for the whole request, which every row in it then waits for ([`07_failure_modes.md`](07_failure_modes.md) §3). An input the endpoint refuses outright fails the batch (§3.3), so one over-long memory takes the writes batched with it down — which is the argument for the 32-row cap rather than a wider one (§3.2).
 
-## 12. Batch heterogeneity
+## 8. The ceiling is the provider's
 
-Texts in a batch can have different lengths (different token counts). The model handles batched inputs of varying length via attention masking — shorter sequences are padded; the mask tells the model to ignore padding.
+What a deployment can embed per second is not a property of this engine. It is the endpoint's rate limit, its concurrency allowance and the latency of the path to it, against the engine's three levers:
 
-The padding cost: for a batch where one item is 512 tokens and others are 50, the batch runs at the speed of the longest item. This is wasteful if the batch's items have very different lengths.
+- **How many round trips one shard holds open**, which `ApiDispatcher` answers from the width of the provider runtime those requests run on, floored at one and ceilinged by that runtime's cap (`crates/brain-llm/src/embedding/dispatcher.rs:231-233`). No provider publishes its tolerance as a number Brain could read, so this is a figure sized against the machine rather than negotiated.
+- **How many shards there are**, each with its own window and its own open requests.
+- **The cue cache and the dedup check**, which remove calls entirely ([`02_inference_pipeline.md`](02_inference_pipeline.md) §19).
 
-Brain doesn't currently sort items by length within a batch (a "sequence bucketing" optimization). It's a possible future-version improvement; for now, Brain accepts the inefficiency.
+A throttled endpoint answers `ProviderRateLimit` carrying whatever `retry_after_ms` it asked for, and the embed fails rather than being retried here ([`02_inference_pipeline.md`](02_inference_pipeline.md) §11). Nothing in the engine backs off, paces itself to a published limit, or sheds load to stay under one: a deployment sizes its endpoint's limit against its own write rate ([`01_model_choice.md`](01_model_choice.md) §2.4).
 
-## 13. Determinism
+Pieces that would have to be designed if the engine were to manage that ceiling itself:
 
-GPU inference may produce slightly different results than CPU (different floating-point order, different libraries). For Brain's purposes, this is acceptable — cosine similarity is robust to small perturbations.
+- Whether a throttle paces later requests, and on what signal, given that the only one it gets is per-request.
+- Whether a throttled write is retried after its ack or fails before it, which is a durability question and not a latency one.
+- Whether the bound on open requests becomes per-endpoint rather than per-shard, which needs cross-shard coordination the write path does not have.
 
-Cross-run determinism: the GPU's output is deterministic for a given input on the same hardware and driver. Different GPUs (same model, same drivers) produce bit-identical output for the same inputs.
+## 9. The device is the endpoint's
 
-The cache treats GPU and CPU outputs as equivalent — a vector cached from CPU inference is returned for a query that would have been GPU-inferred, and vice versa.
+There is no device selection here, no fallback policy and no device memory accounting, because no model runs in this process on an embed's behalf. Whether the endpoint serves its model from a CPU, a GPU or an accelerator nobody has named is invisible — and deliberately so: a precision or kernel change at the endpoint keeps the deployment's fingerprint as long as its rows still measure into the same vector space ([`05_fingerprinting.md`](05_fingerprinting.md) §4).
 
-## 14. The CPU-only deployment
-
-If GPU is not available or not configured, Brain runs CPU-only. There is no batching on the CPU path; each request goes through the model independently. CPU inference scales by adding cores.
-
-A CPU-only deployment is simpler to operate (no drivers, no GPU monitoring). For typical agent workloads (≤ 500 inferences/s), CPU-only is sufficient.
+A deployment that wants its embeddings on a GPU provisions one behind `base_url`. Nothing about that reaches this configuration, and there is **no configuration key for a device**: `[embedder]` accepts exactly the keys of [`01_model_choice.md`](01_model_choice.md) §7, and the section is `deny_unknown_fields`, so inventing one is a boot failure rather than a no-op.
 
 ---
 

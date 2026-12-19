@@ -25,7 +25,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
-use tracing::{info, warn, Instrument};
+use tracing::{debug, warn, Instrument};
 
 use crate::body::ResponseBody;
 use crate::router::Router;
@@ -55,7 +55,7 @@ pub async fn run(
 ) -> crate::Result<()> {
     let mut tasks: JoinSet<()> = JoinSet::new();
     let local_addr: SocketAddr = listener.local_addr()?;
-    info!(addr = %local_addr, "brain-http accepting");
+    debug!(addr = %local_addr, "brain-http accepting");
 
     loop {
         // Reap finished tasks opportunistically so the JoinSet doesn't
@@ -71,7 +71,7 @@ pub async fn run(
         tokio::select! {
             biased;
             () = shutdown.wait() => {
-                info!(addr = %local_addr, "brain-http shutdown signalled");
+                debug!(addr = %local_addr, "brain-http shutdown signalled");
                 break;
             }
             accepted = listener.accept() => {
@@ -135,7 +135,7 @@ pub async fn run(
     // connections to finish naturally, then abort any stragglers.
     let drain = async { while tasks.join_next().await.is_some() {} };
     match tokio::time::timeout(DEFAULT_DRAIN_TIMEOUT, drain).await {
-        Ok(()) => info!(addr = %local_addr, "brain-http drained cleanly"),
+        Ok(()) => debug!(addr = %local_addr, "brain-http drained cleanly"),
         Err(_) => {
             warn!(addr = %local_addr, "brain-http drain timed out; aborting stragglers");
             tasks.shutdown().await;

@@ -1,20 +1,25 @@
 //! # brain-rerank
 //!
 //! Cross-encoder reranker for Brain's retrieval. Loads
-//! `BAAI/bge-reranker-base` (a `BertForSequenceClassification`
-//! with `num_labels=1`) via candle and scores `(query, candidate)`
-//! pairs.
+//! `BAAI/bge-reranker-base` — an `XLMRobertaForSequenceClassification`
+//! with `num_labels = 1`, not a BERT model — via candle and scores
+//! `(query, candidate)` pairs.
 //!
-//! The substrate calls [`CrossEncoder::score_pairs`] after RRF
-//! fusion picks the top-N candidates: each pair's score is the
-//! raw logit from the classification head — higher is more
-//! relevant. The caller re-sorts the fused list by these scores
-//! and truncates to `final_top_k`.
+//! The substrate calls [`CrossEncoder::score_pairs`] on the top 50
+//! candidates RRF fusion produced: each pair's score is the raw logit
+//! from the classification head — higher is more relevant. The planner
+//! does not sort on that logit alone; it re-sorts on
+//! `normalize(fused_score) + 0.5 · normalize(logit)`, so fusion leads
+//! and the cross-encoder refines, then trims to the requested `top_k`.
 //!
-//! The reranker is **optional**. When the model is unavailable
-//! (no on-disk weights, unsupported device, etc.) the retrieval
-//! pipeline gracefully falls back to RRF-only ranking and logs
-//! the skip at `info` level.
+//! **Running the reranker takes more than a config switch.** It needs
+//! both `[rerank] enabled = true` and the `bge-reranker-base` weights on
+//! disk, and the published image carries no such weights. Enabling it
+//! without them is not a degradation to RRF-only ranking: the shard
+//! fails to spawn with `CrossEncoderInitFailed`. Left disabled — the
+//! default — every recall orders by RRF alone and no request is
+//! refused, and `GET_CAPABILITIES` reports `rerank: false` so a client
+//! knows whether the results it holds were reranked.
 
 #![allow(clippy::missing_errors_doc, clippy::missing_panics_doc)]
 #![forbid(unsafe_code)]
@@ -35,9 +40,9 @@ const MODEL_DIR_NAME: &str = "bge-reranker-base";
 /// Environment override; when set, used verbatim.
 const ENV_VAR: &str = "BRAIN_RERANK_MODEL_DIR";
 
-/// Resolve the cross-encoder model directory using the same
-/// strategy `brain-embed` uses for BGE-small and `brain-extractors`
-/// uses for GLiNER: explicit env var → `$XDG_DATA_HOME` →
+/// Resolve the cross-encoder model directory using the discovery
+/// strategy `brain-extractors` uses for local classifier inference:
+/// explicit env var → `$XDG_DATA_HOME` →
 /// `$HOME/.local/share/brain/models/`.
 ///
 /// Returns `None` only when neither env var nor `$HOME` is set
@@ -69,13 +74,16 @@ pub fn auto_discover_model_dir() -> Option<PathBuf> {
     None
 }
 
-/// Best-effort load: returns `Ok(None)` (rather than an error) when
-/// auto-discovery succeeds but the directory is empty / missing.
-/// The retrieval pipeline treats `Ok(None)` as "reranker not
-/// configured; fall back to RRF" and logs at `info`.
+/// Load the discovered cross-encoder, returning `Ok(None)` rather than
+/// an error when auto-discovery yields a path that is not a directory.
 ///
-/// Hard errors (corrupt weights, unsupported device on an
-/// existing directory) still propagate so operators see the cause.
+/// `Ok(None)` is not a fallback: the shard spawn path only calls this
+/// when the operator set `[rerank] enabled = true`, and turns `None`
+/// into `ShardError::CrossEncoderInitFailed` so an enabled-but-missing
+/// reranker stops the server instead of quietly changing result order.
+///
+/// Hard errors (corrupt weights, unsupported device on an existing
+/// directory) propagate so operators see the cause.
 pub fn try_load() -> Result<Option<CrossEncoder>, RerankError> {
     let Some(dir) = auto_discover_model_dir() else {
         return Ok(None);

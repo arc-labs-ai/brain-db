@@ -1,328 +1,859 @@
-# Brain system schema. Loaded at MetadataDb::open via include_str!.
-#
-# Defines the built-in entity types, predicates, relation types, and
-# extractors the substrate uses for bootstrapping. Users CANNOT
-# redefine anything under the `brain:` namespace — the user-facing
-# `validate()` rejects it; this seed path uses
-# `validate_system_schema()` instead.
-#
-# Order matters: each intern path allocates ids monotonically, so
-# source order in this file pins the seed ids. On a fresh DB:
-#   EntityTypeId(1)  = Person
-#   EntityTypeId(2)  = Organization
-#   EntityTypeId(3)  = Project
-#   EntityTypeId(4)  = Event
-#   EntityTypeId(5)  = Place
-#   EntityTypeId(6)  = Concept
-#   PredicateId(1)   = brain:behavior_tone
-#   PredicateId(2)   = brain:behavior_style
-#   PredicateId(3)   = brain:behavior_avoids
-#   PredicateId(4)   = brain:behavior_prefers
-#   PredicateId(5)   = brain:behavior_constraint
-#   RelationTypeId(1) = brain:related_to
-#   RelationTypeId(2) = brain:reports_to
-#   RelationTypeId(3) = brain:co_authored
-#   RelationTypeId(4) = brain:family_of
-#   ExtractorId(1) = brain:entity_mentions
-#   ExtractorId(2) = brain:gliner
-#   ExtractorId(3) = brain:llm_predicate
-#
-# NOTE — predicates are an OPEN vocabulary. The seed declares ONLY the five
-# `behavior_*` predicates, because `MATERIALIZE_PROCEDURAL` resolves those by
-# qname. Every other predicate (works_at, lives_in, knows, donated, …) is
-# coined on the fly by `predicate_intern_or_get` at write time; semantics and
-# supersession come from the statement's KIND, not from a pre-seeded predicate
-# list. Seeding a fixed domain vocabulary would be unbounded and is exactly
-# what the kinds model replaced — so domain predicates are deliberately NOT
-# seeded here.
+# Assertions have a fixed structure and open entity and predicate vocabulary.
+# Detection labels locate evidence spans. Composition proposes open entity types, and
+# matching user declarations take precedence within the fixed structure.
+# No source content is dropped when a declaration cannot be applied. Open assertions
+# retain their supported structure, and unstructured fragments retain cited text.
 
+# namespace reserves the names of Brain's built-in declarations.
+# Chat "Mira is here." → detector=brain:classifier, label_group=brain:referents.
+# Sensor "Pressure: 7 kPa." → detector=brain:classifier, label_group=brain:measurements.
 namespace brain
 
-# --- Entity types -------------------------------------------------
-#
-# The six built-in nouns are passed verbatim (as `brain:<Name>`) to
-# the zero-shot GLiNER classifier as its label set, so the classifier
-# tracks the active schema's vocabulary without any per-schema
-# retraining. Optional attributes are advisory hints the extractors /
-# user code can populate but never required by the substrate.
-
-define entity_type Person {
-    attributes {
-        email:    text optional unique
-        role:     text optional
-        team:     text optional
-        timezone: text optional
-    }
-}
-
-define entity_type Organization {
-    attributes {
-        domain:   text optional
-        industry: text optional
-    }
-}
-
-define entity_type Project {
-    attributes {
-        status:      text optional
-        owner_qname: text optional
-    }
-}
-
-define entity_type Event {
-    attributes {
-        occurred_at_unix_nanos: number optional
-        location_qname:         text optional
-    }
-}
-
-define entity_type Place {
-    attributes {
-        country: text optional
-        kind:    text optional
-    }
-}
-
-define entity_type Concept {
-    attributes {
-        description: text optional
-    }
-}
-
-# --- Predicates (procedural memory only) --------------------------
-#
-# Behaviors an agent learns about itself over prior sessions. All five
-# are Preference (stateful) — a fresh observation supersedes the prior
-# one for the same `(subject, predicate)` pair. The object is always a
-# free-text prompt fragment because procedural memory is consumed by
-# an LLM, not the typed-graph retriever. `MATERIALIZE_PROCEDURAL` walks
-# these predicates and renders them as a system block.
-
-define predicate behavior_tone {
-    kind: Preference
-    object: Value<text>
-    stateful: true
-    description: "How the agent should phrase responses (e.g. 'concise', 'verbose', 'formal'). Single value at a time."
-}
-
-define predicate behavior_style {
-    kind: Preference
-    object: Value<text>
-    stateful: true
-    description: "Stylistic conventions the agent has learned to follow."
-}
-
-define predicate behavior_avoids {
-    kind: Preference
-    object: Value<text>
-    stateful: true
-    description: "Actions or topics the agent has learned to avoid."
-}
-
-define predicate behavior_prefers {
-    kind: Preference
-    object: Value<text>
-    stateful: true
-    description: "Approaches the agent has learned to favor."
-}
-
-define predicate behavior_constraint {
-    kind: Preference
-    object: Value<text>
-    stateful: true
-    description: "Hard rules the agent must follow across all sessions."
-}
-
-# --- Relation types -----------------------------------------------
-#
-# Typed edges between entities. Distinct from predicates — relations
-# carry no object value, only a from / to entity pair.
-
-define relation_type related_to {
-    from: Any
-    to: Any
-    cardinality: many-to-many
-    symmetric: true
-    description: "Generic relation between entities when no more specific type fits."
-}
-
-define relation_type reports_to {
-    from: Any
-    to: Any
-    cardinality: many-to-one
-    description: "Organizational reporting line. Second create on same `from` auto-supersedes."
-}
-
-define relation_type co_authored {
-    from: Any
-    to: Any
-    cardinality: many-to-many
-    symmetric: true
-    description: "Symmetric co-authorship of a memory or artifact; canonicalises from / to byte-wise."
-}
-
-define relation_type family_of {
-    from: Person
-    to: Person
-    cardinality: many-to-many
-    symmetric: true
-    description: "Kinship between two people (schema parent/child/sibling/spouse); the specific role is carried in the statement detail, not the relation type."
-}
-
-# --- Built-in extractors -----------------------------------------
-#
-# Three tiers register at MetadataDb::open via the system-schema
-# bootstrap → schema_apply → extractor_intern path. brain-server's
-# shard spawn materialises them into the runtime `ExtractorRegistry`
-# so they fire on every ENCODE.
-#
-# Extractor IDs are stable across reopens because intern allocates
-# `max(existing) + 1`; on a fresh DB:
-#   entity_mentions → ExtractorId(1)
-#   gliner          → ExtractorId(2)
-#   llm_predicate   → ExtractorId(3)
-#
-# Targets use `entity_or_statement` because each tier emits across
-# the full six-entity-type label space (Person / Organization /
-# Project / Event / Place / Concept) plus statements; the runtime
-# kind-routing in brain-extractors fans out per emitted item.
-
-define extractor entity_mentions {
-    kind: pattern
-    target: entity_or_statement
-    patterns [
-        /\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+)+)\b/,
-        /\b([A-Z]\.\s*[A-Z][a-z]+)\b/
+# referents identifies spans that may name an entity.
+# Email "Ask Arun." → referents.person="Arun".
+# Transaction "Paid Novum Ltd." → referents.organization="Novum Ltd".
+define label_group referents {
+    # kind groups entity evidence independently of the type assigned to a referent.
+    # Ticket "Assigned to Tessa." → kind=Entity, label=person.
+    # Legal filing "Venue is Porto." → kind=Entity, label=place.
+    kind: Entity
+    # labels are named span hints for identifiable referents.
+    # Research note "River Otter Foundation funded the assay." → labels.organization="River Otter Foundation".
+    # System event "Pump P-7 restarted." → labels.thing="Pump P-7".
+    labels: [
+        # person identifies a span naming an individual.
+        # Chat "Tessa arrived." → person="Tessa".
+        # Clinical note "Dr. Imani reviewed the scan." → person="Dr. Imani".
+        person: "named person",
+        # organization identifies a named organization or group.
+        # Email "Novum Ltd approved the quote." → organization="Novum Ltd".
+        # Legal filing "Filed by the Northside Tenants Union." → organization="Northside Tenants Union".
+        organization: "named organisation or group",
+        # place identifies a named physical or logical place.
+        # Chat "We met in Porto." → place="Porto".
+        # Research note "Samples came from Lake Kivu." → place="Lake Kivu".
+        place: "named place",
+        # thing identifies a named thing or product.
+        # Sensor "Pump P-7 pressure 7 kPa." → thing="Pump P-7".
+        # Transaction "Purchased a Lumina L2." → thing="Lumina L2".
+        thing: "named thing or product"
     ]
-    confidence: 0.7
 }
 
-define extractor gliner {
+# temporal identifies spans that express when or for how long.
+# Chat "I left yesterday." → temporal.time_expression="yesterday".
+# Ticket "Retry after 10 minutes." → temporal.time_expression="after 10 minutes".
+define label_group temporal {
+    # kind marks findings that can supply a time citation.
+    # Email "The review is next Tuesday." → kind=TimeExpression, label=time_expression.
+    # System event "Restart at 09:00 UTC." → kind=TimeExpression, label=time_expression.
+    kind: TimeExpression
+    # labels supply date and time span hints.
+    # Clinical note "Afebrile since Monday." → labels.time_expression="since Monday".
+    # Legal filing "Effective 2026-03-01." → labels.time_expression="2026-03-01".
+    labels: [
+        # time_expression identifies an absolute or relative time expression.
+        # Sensor "Checked at 14:05 UTC." → time_expression="14:05 UTC".
+        # Research note "Measured one day after exposure." → time_expression="one day after exposure".
+        time_expression: "date or time expression"
+    ]
+}
+
+# measurements identifies spans that express a count or measurement.
+# Sensor "Pressure: 7 kPa." → measurements.quantity="7 kPa".
+# Transaction "A fee of USD 4 applied." → measurements.quantity="USD 4".
+define label_group measurements {
+    # kind marks findings that can supply a quantity citation.
+    # Clinical note "Dose 5 mg." → kind=Quantity, label=quantity.
+    # Research note "Collected 12 samples." → kind=Quantity, label=quantity.
+    kind: Quantity
+    # labels supply quantity span hints.
+    # Ticket "Limit is 20 requests." → labels.quantity="20 requests".
+    # Legal filing "Notice period is 30 days." → labels.quantity="30 days".
+    labels: [
+        # quantity identifies a stated amount, including any adjoining unit.
+        # Sensor "Temperature 21 °C." → quantity="21 °C".
+        # Transaction "Transferred EUR 50." → quantity="EUR 50".
+        quantity: "quantity"
+    ]
+}
+
+# related_to records an explicit association.
+# Ticket "Link INC-17 to BUG-42 as related." → relation_type=related_to, from=INC-17, to=BUG-42.
+# Research note "Mark assay A as related to experiment B." → relation_type=related_to, from=assay A, to=experiment B.
+define relation_type related_to {
+    # from accepts an entity of any type as the first endpoint.
+    # Ticket "Link INC-17 to BUG-42 as related." → from=INC-17.
+    # Research note "Mark assay A as related to experiment B." → from=assay A.
+    from: Any
+    # to accepts an entity of any type as the second endpoint.
+    # Ticket "Link INC-17 to BUG-42 as related." → to=BUG-42.
+    # Research note "Mark assay A as related to experiment B." → to=experiment B.
+    to: Any
+    # cardinality allows several associations at either endpoint.
+    # Ticket "Mark INC-17 related to BUG-42 and BUG-43." → cardinality=many-to-many, from=INC-17, to=[BUG-42, BUG-43].
+    # Research note "Assays A and B both relate to experiment C." → cardinality=many-to-many, from=[assay A, assay B], to=experiment C.
+    cardinality: many-to-many
+    # symmetric makes the association readable in both directions.
+    # Ticket "Mark A related to B." → symmetric=true, A↔B.
+    # Research note "Mark assay A related to trial R." → symmetric=true, assay A↔trial R.
+    symmetric: true
+    # description states which relation the declaration means.
+    # Ticket "Link A and B as related." → description="Explicit general association."
+    # Research note "Mark assay A related to trial R." → description="Explicit general association."
+    description: "Explicit general association."
+}
+
+# classifier detects cited spans that provide evidence for composition.
+# Email "Ask Arun tomorrow." → extractor=classifier, person="Arun", time_expression="tomorrow".
+# Sensor "Pump P-7 pressure 7 kPa." → extractor=classifier, thing="Pump P-7", quantity="7 kPa".
+define extractor classifier {
+    # kind scores source spans against active detection labels.
+    # Email "Ask Arun." → kind=classifier, person="Arun".
+    # Sensor "Pressure 7 kPa." → kind=classifier, quantity="7 kPa".
     kind: classifier
+    # target allows findings about referents and claims.
+    # Research note "Lake Kivu samples arrived." → target=entity_or_statement, place="Lake Kivu".
+    # Transaction "Fee USD 4." → target=entity_or_statement, quantity="USD 4".
     target: entity_or_statement
-    model: "gliner-small-v2.1"
+    # model identifies the configured span detector.
+    # Chat "Meet in Porto." → model=gliner2.5-multi-v1, place="Porto".
+    # Clinical note "Follow up on Friday." → model=gliner2.5-multi-v1, time_expression="on Friday".
+    model: "gliner2.5-multi-v1"
+    # feature_extraction uses the classifier's built-in input features.
+    # Ticket "Assign to Tessa." → feature_extraction=builtin, person="Tessa".
+    # Sensor "Pressure 7 kPa." → feature_extraction=builtin, quantity="7 kPa".
     feature_extraction: builtin
-    confidence_threshold: 0.5
+    # confidence_threshold sets the minimum configured score for a finding.
+    # Email "Ask Arun." with person score 0.91 → confidence_threshold=0.75, person="Arun".
+    # Transaction "Fee USD 4." with quantity score 0.62 → confidence_threshold=0.75, quantity finding omitted.
+    confidence_threshold: 0.75
+    # trigger selects detection on memory encode.
+    # Chat "Tessa arrived." → trigger=on encode.
+    # Research note "Collected 12 samples." → trigger=on encode.
     trigger: on encode
 }
 
+# Assertion is one source-grounded event, state, or unstructured fragment.
+# Ticket "Build B12 completed." → kind=event, text="Build B12 completed."
+# Clinical note "No fever." → kind=state, polarity=negative.
+# Assertion.id identifies one assertion in the memory's settled set.
+# Chat "Mira arrived. Jin left." → first assertion id=1, second assertion id=2.
+# Transaction "Paid $5. Refunded $2." → payment id=1, refund id=2.
+# Assertion.text is the stand-alone wording used to retrieve the fact.
+# Email "Mira got here." → text="Mira arrived."
+# Sensor "P-7: 7 kPa." → text="Pump P-7 pressure was 7 kPa."
+# Assertion.span cites the supporting text by half-open UTF-8 byte offsets.
+# Chat "OK. Mira left." → span={start:4,end:14}.
+# System event "INFO Valve shut" → span={start:5,end:15}.
+# Span.start is the first cited byte in the memory text.
+# Email "FYI: Gate open." → span.start=5.
+# Sensor "T1 21 C" → amount span.start=3.
+# Span.end is the first byte past the citation.
+# Email "FYI: Gate open." → span.end=15.
+# Sensor "T1 21 C" → amount span.end=5.
+# Assertion.kind distinguishes a happening from a condition that holds.
+# Ticket "Build B12 completed." → kind=event.
+# Clinical note "Patient is afebrile." → kind=state.
+# kind.event marks an occurrence.
+# Chat "Mira arrived." → kind=event.
+# Transaction "Paid USD 5." → kind=event.
+# kind.state marks a condition, property or relationship.
+# Legal filing "The license is valid through April." → kind=state.
+# Sensor "Valve V1 is open." → kind=state.
+# Assertion.predicate describes the sense of a structured claim.
+# Chat "Mira arrived." → predicate.base_form="arrive".
+# Sensor "Valve V1 is open." → predicate.base_form="be open".
+# Predicate.base_form names the sense in the source language.
+# Ticket "The build failed." → predicate.base_form="fail".
+# Email "Llegó Marta." → predicate.base_form="llegar".
+# Predicate.definition states the specific sense.
+# Ticket "The patch landed." → predicate.definition="be integrated into the codebase".
+# Chat "The plane landed." → predicate.definition="come down to the ground".
+# Predicate.text is the exact stated predicate surface when present.
+# Email "Mira spoke." → predicate.text="spoke".
+# Transaction "Fee waived." → predicate.text="waived".
+# Predicate.span cites the stated surface.
+# Chat "Mira spoke." → predicate.span={start:5,end:10}.
+# Transaction "Fee waived." → predicate.span={start:4,end:10}.
+# Predicate.lang identifies the language of the base form.
+# Email "Llegó Marta." → predicate.lang="es".
+# System event "Valve opened." → predicate.lang="en".
+# Predicate.resolution records a match to the active schema or an open sense.
+# Clinical note "Dr Toma referred Ana to Ward 2." with a matching clinic declaration → predicate.resolution=declared(clinic:refer).
+# Sensor "Valve V1 is open." with system defaults → predicate.resolution=open.
+# predicate.resolution.declared carries the matching active predicate ID.
+# Clinical note "Dr Toma referred Ana to Ward 2." with clinic:refer active → predicate.resolution=declared(clinic:refer).
+# Transaction "Account A paid EUR 50." with ledger:payment active → predicate.resolution=declared(ledger:payment).
+# predicate.resolution.open keeps an unmatched, cited sense.
+# Chat "Mira arrived." with system defaults → predicate.resolution=open, predicate.base_form="arrive".
+# Sensor "The pressure rose." with system defaults → predicate.resolution=open, predicate.base_form="rise".
+
+# Assertion.roles contains the cited participants, content, and other fillers.
+# Chat "Mira gave Jin a scarf." → roles.subject=Mira, roles.recipient=Jin, roles.object="a scarf".
+# Transaction "Moved USD 5 from A7 to B8." → roles.origin=A7, roles.destination=B8.
+# roles.subject is the actor, experiencer, or holder of the fact.
+# Chat "Mira closed the gate." → subject=Mira.
+# Sensor "Valve V1 is open." → subject=Valve V1.
+# roles.object is the affected, moved, possessed or described argument.
+# Ticket "Mira closed BUG-42." → object=BUG-42.
+# Transaction "Paid a late fee." → object="a late fee".
+# roles.recipient is the addressee, beneficiary or endpoint of a transfer.
+# Email "Mira sent the report to Jin." → recipient=Jin.
+# Clinical note "Toma administered oxygen to Ana." → recipient=Ana.
+# roles.participant accompanies or opposes another participant.
+# Chat "I traveled with Jin." → participant=Jin.
+# Legal filing "Arden competed against Novum." → participant=Novum.
+# roles.content holds a conveyed, considered or queried proposition.
+# Email "Jin said the gate failed." → content.value=assertion(gate failure).
+# Ticket "Mira asked whether the build passed." → content.question=whether.
+# content.value is a cited literal or an assertion reference.
+# Email "Jin said the gate failed." → content.value=assertion(gate failure).
+# Chat "She only said 'ouch'." → content.value=literal("ouch").
+# content.question records the form of a question embedded in a fact.
+# Ticket "Mira asked whether the build passed." → content.question=whether.
+# Email "Jin asked where we met." → content.question=which(location).
+# question.whether marks a question about whether a proposition holds.
+# Ticket "Mira asked whether the build passed." → question=whether.
+# Clinical note "Ana asked if she could leave." → question=whether.
+# question.which identifies the structural slot asked about.
+# Email "Jin asked where we met." → question.which=location.
+# Ticket "Mira asked when the build finished." → question.which=time.
+# roles.origin marks the source of a movement or the initial value of a change.
+# Transaction "Moved funds from A7." → origin=A7.
+# Sensor "Pressure rose from 4 kPa." → origin=quantity(4 kPa).
+# roles.destination marks an endpoint or the resulting value of a change.
+# Transaction "Moved funds to B8." → destination=B8.
+# Sensor "Pressure rose to 7 kPa." → destination=quantity(7 kPa).
+# roles.qualifiers holds labeled fillers without a named structural role.
+# Clinical note "Dose 5 mg, route oral." with an unbound route role → qualifiers=[{label:route,value:"oral"}].
+# Transaction "Paid USD 5, reference INV-77." → qualifiers=[{label:reference,value:"INV-77"}].
+# qualifiers.label names the role of the filler.
+# Clinical note "Dose 5 mg, route oral." → qualifiers.label="route".
+# Transaction "Paid USD 5, reference INV-77." → qualifiers.label="reference".
+# qualifiers.value is the cited filler for that label.
+# Clinical note "Dose 5 mg, route oral." → qualifiers.value=literal("oral").
+# Transaction "Paid USD 5, reference INV-77." → qualifiers.value=literal("INV-77").
+# roles.about lists grounded topic mentions in unstructured text.
+# Chat "Mira!" → about=[Mira].
+# Email "Subject: Project Iris" → about=[Project Iris].
+
+# Assertion.circumstances contains the cited conditions and details of a fact.
+# Chat "Met Jin in Porto on Monday." → circumstances.location=Porto, circumstances.time.text="on Monday".
+# Transaction "Refunded USD 5 due to damage." → circumstances.quantity.value=5, circumstances.reason="damage".
+# circumstances.location is where an event happens or a state holds.
+# Chat "We met in Porto." → location=Porto.
+# System event "The service restarted in region west-2." → location=west-2.
+# circumstances.time is when a fact happens or holds.
+# Ticket "Deploy on 2026-04-02." → time.value="2026-04-02".
+# Clinical note "No fever in May 2026." → time.value="2026-05".
+# circumstances.reason is a cause, motive or purpose.
+# Chat "I left because of the rain." → reason.value=literal("the rain"), reason.purpose=false.
+# Ticket "Reboot to clear the queue." → reason.value=literal("clear the queue"), reason.purpose=true.
+# reason.value cites the cause, motive or purpose.
+# Chat "I left because of the rain." → reason.value=literal("the rain").
+# Legal filing "Terminated because the lessee breached the lease." → reason.value=assertion(lease breach).
+# reason.purpose marks a stated purpose when true and a cause or motive when false.
+# Ticket "Reboot to clear the queue." → reason.purpose=true.
+# Transaction "Refunded EUR 5 because the goods were damaged." → reason.purpose=false.
+# circumstances.manner says how the fact happened or holds.
+# Chat "We went by train." → manner=literal("by train").
+# Legal filing "The form was served by mail." → manner=literal("by mail").
+# circumstances.condition states when a claim applies.
+# Clinical note "Give oxygen if saturation falls below 88%." → condition=assertion(saturation below 88%).
+# Legal filing "Pay the balance on delivery." → condition=assertion(delivery).
+# circumstances.quantity attaches a measured property to the assertion.
+# Sensor "Pump P-7 pressure 7 kPa." → quantity.property="pressure", quantity.value=7.
+# Transaction "Service fee USD 4." → quantity.property="service fee", quantity.value=4.
+
+# CitedValue pairs a slot value with source evidence and any matched role.
+# Chat "I arrived." with creator Mira → value=entity(Mira), citation=creator.
+# Ticket "Status is flaky." → value=literal("flaky"), citation={start:10,end:15}.
+# CitedValue.value holds an entity, literal, quantity, time or assertion reference.
+# Clinical note "Ana is drowsy." → value=literal("drowsy").
+# Sensor "Valve V1 is open." → value=entity(Valve V1).
+# CitedValue.citation identifies the evidence for the filler.
+# Chat "I arrived." with creator Mira → citation=creator.
+# Transaction "Paid USD 5." → amount citation={start:5,end:10}.
+# CitedValue.schema_role stores the matched role name from a user predicate.
+# Clinical note "Dr Toma referred Ana." with a clinic declaration → subject.schema_role="referrer".
+# Transaction "A7 paid B8." with a ledger declaration → recipient.schema_role="payee".
+# value.entity refers to a grounded identifiable entity.
+# Email "Mira accepted." → value=entity(Mira).
+# Transaction "Novum Ltd refunded A7." → value=entity(Novum Ltd).
+# value.entity.id points to the resolved entity in the space.
+# Chat "Mira arrived." with Mira indexed as E7 → entity.id=E7.
+# Ticket "BUG-42 reopened." with BUG-42 indexed as E19 → entity.id=E19.
+# value.entity.text preserves the cited mention.
+# Email "M. Chen signed." → entity.text="M. Chen".
+# System event "Node N7 restarted." → entity.text="Node N7".
+# value.literal holds cited text without an entity identity.
+# Chat "It feels peaceful." → value=literal("peaceful").
+# Ticket "Status is flaky." → value=literal("flaky").
+# value.quantity holds a measurement or count with its cited parts.
+# Sensor "Flow 2 L/s." → value.quantity.value=2, value.quantity.unit.text="L/s".
+# Transaction "Fee USD 5." → value.quantity.value=5, value.quantity.unit.text="USD".
+# value.time holds the cited normalized or anchored time.
+# Clinical note "Admitted April 2, 2026." → value.time.value="2026-04-02".
+# Email "Rehearsal is at 14:00." → value.time.text="at 14:00", value.time.precision=minute.
+# value.assertion refers to another assertion in the applicable scope.
+# Chat "Jin said Mira left." → content.value=assertion(Mira left).
+# Ticket "Rebooted because the queue stalled." → reason.value=assertion(queue stalled).
+# value.assertion.id is the referenced assertion identifier.
+# Chat "Jin said Mira left." with embedded departure id 2 → content.value.assertion.id=2.
+# Ticket "Rebooted because the queue stalled." with stall id 2 → reason.value.assertion.id=2.
+# Citation.span points to bytes in the memory text.
+# Email "Ask Mira." → citation.span={start:4,end:8}.
+# Sensor "Flow 2 L/s." → amount citation.span={start:5,end:6}.
+# Citation.creator uses the known source creator to ground a filler.
+# Chat "I arrived." with creator Mira → subject=Mira, citation=creator.
+# Email "I approve." with creator Jin → subject=Jin, citation=creator.
+# Citation.primary_audience uses the known primary addressee to ground a filler.
+# Email "You received the invoice." addressed to Jin → subject=Jin, citation=primary_audience.
+# Chat "I sent it to you." addressed to Mira → recipient=Mira, citation=primary_audience.
+# Citation.inferred marks a filler implied by the source.
+# Chat "The two of us arrived." → participant count=2, citation=inferred.
+# Transaction "Net equals USD 20 less USD 5." → net value=15, citation=inferred.
+
+# Entity stores an identifiable referent and its open or declared type.
+# Clinical note "Ana was admitted." → entity.label="Ana".
+# System event "Node N7 restarted." → entity.label="Node N7".
+# Entity.id is the resolved scoped identity.
+# Email "Ana replied." with Ana indexed as E7 → entity.id=E7.
+# Sensor "Valve V1 is open." with Valve V1 indexed as E4 → entity.id=E4.
+# Entity.label is the display name of the referent.
+# Ticket "BUG-42 reopened." → entity.label="BUG-42".
+# Transaction "Paid Novum Ltd." → entity.label="Novum Ltd".
+# Entity.lang is the language of the display label when known.
+# Email "Lycée Victor Hugo a répondu." → entity.label="Lycée Victor Hugo", entity.lang="fr".
+# Legal filing "Compareció la Universidad de Lima." → entity.label="Universidad de Lima", entity.lang="es".
+# Entity.aliases preserves cited alternative names.
+# Clinical note "Alexander Chen (Alex) signed." → entity.aliases=[{text:"Alex"}].
+# Research note "Probe Delta (PD) was calibrated." → entity.aliases=[{text:"PD"}].
+# Alias.text gives the exact alternate name.
+# Clinical note "Alexander Chen (Alex) signed." → alias.text="Alex".
+# Research note "Probe Delta (PD) was calibrated." → alias.text="PD".
+# Alias.span cites the alternate name.
+# Clinical note "Ana Silva (AS) signed." → alias.span={start:11,end:13}.
+# Research note "Probe Delta (PD) passed." → alias.span={start:13,end:15}.
+# Entity.entity_type records the referent's active declared or open type.
+# Ticket "BUG-42 reopened." → entity_type.base_form="issue".
+# Sensor "Valve V1 is open." → entity_type.base_form="valve".
+# Entity.unnamed marks a grounded referent without a stated name.
+# Clinical note "Patient reports pain." with the patient identified by the record → unnamed=true.
+# Ticket "BUG-42 reopened." → unnamed=false.
+# EntityType.base_form identifies the class of referent.
+# Research note "Probe Delta was calibrated." → entity_type.base_form="probe".
+# Transaction "Account A7 paid a fee." → entity_type.base_form="account".
+# EntityType.definition describes the class meaning.
+# Research note "Probe Delta was calibrated." → entity_type.definition="instrument that measures a sample".
+# Transaction "Account A7 paid a fee." → entity_type.definition="record holding a financial balance".
+# EntityType.resolution records whether the class matched a declared type.
+# Clinical note "Ana took Cetira." with clinic:Medication active → entity_type.resolution=declared(clinic:Medication).
+# Sensor "Valve V1 is open." with system defaults → entity_type.resolution=open.
+# entity_type.resolution.declared stores the matched entity type ID.
+# Clinical note "Ana took Cetira." with clinic:Medication active → entity_type.resolution=declared(clinic:Medication).
+# Transaction "Account A7 paid a fee." with ledger:Account active → entity_type.resolution=declared(ledger:Account).
+# entity_type.resolution.open keeps a grounded proposed type without a matching declaration.
+# Sensor "Valve V1 is open." → entity_type.resolution=open, entity_type.base_form="valve".
+# Research note "Probe Delta was calibrated." → entity_type.resolution=open, entity_type.base_form="probe".
+
+# Assertion.polarity records affirmation or negation of the qualified fact.
+# Chat "Mira came." → polarity=positive.
+# Clinical note "No fever." → polarity=negative.
+# polarity.positive affirms the qualified fact.
+# Ticket "The build passed." → polarity=positive.
+# Legal filing "The court denied the motion." → polarity=positive for the denial event.
+# polarity.negative negates the qualified fact.
+# Chat "Mira did not leave." → polarity=negative.
+# Sensor "No leak detected." → polarity=negative.
+# Assertion.modality records how the source presents the fact relative to reality.
+# System event "The service restarted." → modality=actual.
+# Email "We plan to renew the contract." → modality=intended.
+# modality.actual marks a fact presented as occurring or holding.
+# Sensor "Valve V1 opened." → modality=actual.
+# Clinical note "Ana has a fever." → modality=actual.
+# modality.possible marks an uncertain or contingent possibility.
+# Ticket "A retry may succeed." → modality=possible.
+# Clinical note "This could be a viral infection." → modality=possible.
+# modality.expected marks a prediction.
+# Email "We expect the courier to arrive at noon." → modality=expected.
+# Research note "We expect flow to rise." → modality=expected.
+# modality.intended marks an actor's plan or intention.
+# Chat "I intend to call Mira." → modality=intended.
+# Ticket "We plan to upgrade the proxy." → modality=intended.
+# modality.scheduled marks an arrangement tied to a schedule.
+# Email "The review is booked for Tuesday at 10." → modality=scheduled.
+# Clinical note "Surgery is scheduled for April 2." → modality=scheduled.
+# modality.desired marks a wish or desired outcome.
+# Chat "I wish we had a larger room." → modality=desired.
+# Research note "We hope to reproduce the result." → modality=desired.
+# modality.required marks an obligation or requirement.
+# Legal filing "The tenant must pay by May 1." → modality=required.
+# Ticket "The build must pass before release." → modality=required.
+# modality.permitted marks an authorization.
+# Legal filing "The permit allows discharge at outlet 3." → modality=permitted.
+# Clinical note "Ana may resume light exercise." → modality=permitted.
+# modality.counterfactual marks a fact considered under a contrary-to-fact premise.
+# Chat "If Mira had stayed, she would have heard the news." → modality=counterfactual for hearing the news.
+# Research note "Without insulation, the sample would have frozen." → modality=counterfactual for freezing.
+# Assertion.recurrence records whether the fact is single or recurring.
+# Ticket "We ran the migration once." → recurrence=single.
+# Clinical note "Ana coughs each morning." → recurrence=recurring.
+# recurrence.single describes one instance or a state without a stated repeating pattern.
+# Transaction "Paid invoice A7." → recurrence=single.
+# Sensor "Valve V1 is open." → recurrence=single.
+# recurrence.recurring marks repeated or habitual instances.
+# Chat "We play tennis every Sunday." → recurrence=recurring.
+# System event "Runs a backup nightly." → recurrence=recurring.
+
+# Assertion.attribution lists the holders of a claim from its origin toward the memory creator.
+# Email "Jin relayed Mira's report that the gate was shut." → attribution.agents=[Mira,Jin].
+# Clinical note "Ana reports pain." → attribution.agents=[Ana], attribution.basis=reported.
+# Attribution.agent identifies the holder at one step.
+# Email "Jin says the gate is shut." → attribution.agent=entity(Jin).
+# Research note "The register lists 12 samples." → attribution.agent=literal("The register").
+# Attribution.basis says how the holder knows the claim.
+# Clinical note "I measured a temperature of 38 °C." → basis=observed.
+# Legal filing "The register lists Parcel 4." → basis=recorded.
+# Attribution.span cites the language establishing the attribution when present.
+# Chat "Mira says it rained." → attribution.span={start:0,end:9}.
+# Ticket "Per QA, build passed." → attribution.span={start:0,end:6}.
+# attribution.agent.entity identifies a grounded holder.
+# Email "Jin reported a delay." → attribution.agent=entity(Jin).
+# Clinical note "Ana reports pain." → attribution.agent=entity(Ana).
+# attribution.agent.literal cites a holder expressed as text.
+# Clinical note "An onlooker reported a fall." → attribution.agent=literal("An onlooker").
+# Legal filing "An unnamed witness reported the incident." → attribution.agent=literal("An unnamed witness").
+# attribution.agent.creator identifies the creator through source context.
+# Chat "I saw the gate close." with creator Mira → attribution.agent=creator.
+# Research note "I measured the sample." with creator Jin → attribution.agent=creator.
+# attribution.agent.audience identifies the primary addressee through source context.
+# Chat "You said the gate was closed." with primary audience Jin → attribution.agent=audience.
+# Email "You reported the delay." with primary audience Mira → attribution.agent=audience.
+# attribution.agent.source identifies the memory's source record.
+# Clinical note "Per this chart, the fever resolved." with source Chart 7 → attribution.agent=source.
+# Legal filing "This report records delivery on Monday." with source Report A → attribution.agent=source.
+# attribution.agent.segment_creator identifies the creator of the cited source segment.
+# Email "I saw it close." in a forwarded segment by Mira → attribution.agent=segment_creator.
+# Research note "I measured pH 7." in a quoted segment by Jin → attribution.agent=segment_creator.
+# attribution.basis.observed marks a direct witness or measurement.
+# Chat "I watched the gate close." → attribution.basis=observed.
+# Research note "I measured pH 7." → attribution.basis=observed.
+# attribution.basis.reported marks a claim conveyed by another holder.
+# Email "Jin says the gate is shut." → attribution.basis=reported.
+# Clinical note "Ana reports dizziness." → attribution.basis=reported.
+# attribution.basis.recorded marks a claim taken from a record.
+# Legal filing "The register lists Parcel 4." → attribution.basis=recorded.
+# System event "The audit log records a restart." → attribution.basis=recorded.
+# attribution.basis.inferred marks a conclusion drawn from evidence.
+# Ticket "The reset probably caused the outage." → attribution.basis=inferred.
+# Research note "The residue suggests oxidation." → attribution.basis=inferred.
+
+# Assertion.links records directional relationships with other assertions.
+# Email "Mira reported 12 attendees, then corrected it to 11." → links=[{kind:corrects,target:initial count}].
+# Legal filing "Fees apply except to late renewals." → links=[{kind:exception_to,target:fee rule}].
+# Link.kind names the relationship to the target.
+# Ticket "The patch replaced the restart." → link.kind=instead_of.
+# Research note "The assay supports the contamination finding." → link.kind=supports.
+# Link.target identifies the assertion the link points to.
+# Email "Counted 12, actually 11." with count 12 at id 1 → link.target=1.
+# Legal filing "Notify all tenants except new tenants." with general rule at id 1 → link.target=1.
+# link.kind.corrects points from the corrected statement to the statement it repairs.
+# Chat "We met Tuesday. Correction: Wednesday." → Wednesday assertion link={kind:corrects,target:Tuesday assertion}.
+# Transaction "Charged USD 50. Correction: USD 5." → USD 5 assertion link={kind:corrects,target:USD 50 assertion}.
+# link.kind.exception_to identifies the general claim qualified by the exception.
+# Legal filing "Fees apply except to exempt filers." → exemption link={kind:exception_to,target:fee rule}.
+# Ticket "Retry on failure except after cancellation." → cancellation restriction link={kind:exception_to,target:retry rule}.
+# link.kind.instead_of points from a substitute to the displaced action or state.
+# Ticket "Patched the service instead of restarting it." → patch link={kind:instead_of,target:restart}.
+# Transaction "Credited the account instead of paying cash." → credit link={kind:instead_of,target:cash payment}.
+# link.kind.part_of points from a constituent assertion to a larger assertion.
+# System event "Index rebuild included a segment merge." → merge link={kind:part_of,target:rebuild}.
+# Research note "The assay included a blank measurement." → measurement link={kind:part_of,target:assay}.
+# link.kind.supports points from evidence to the claim it supports.
+# Clinical note "The culture supports the infection diagnosis." → culture link={kind:supports,target:diagnosis}.
+# Legal filing "The receipt supports the claim of timely payment." → receipt link={kind:supports,target:timely payment}.
+# Assertion.nested marks content whose force depends on its enclosing assertion.
+# Email "Jin believes the gate failed." → gate failure nested=true, belief nested=false.
+# Ticket "Restart if the queue stalls." → queue stall nested=true, restart instruction nested=false.
+# Assertion.schema_generation identifies the effective schema pinned for admission.
+# Clinical note "Dr Toma referred Ana." under clinic generation G1 → schema_generation=G1.
+# Transaction "A7 paid EUR 50." under ledger generation G2 → schema_generation=G2.
+# Assertion.fallback records the level of structure the source could support.
+# Sensor "Valve V1 opened." with system defaults → fallback=open.
+# Chat "Mira!" → fallback=unstructured.
+# fallback.declared records a fact that satisfied a matching active declaration.
+# Clinical note "Dr Toma referred Ana." with a compatible declaration → fallback=declared.
+# Transaction "A7 paid B8." with a compatible declaration → fallback=declared.
+# fallback.open keeps the sense and supported slots when no matching declaration applies.
+# Ticket "The build failed." with system defaults → fallback=open, predicate.base_form="fail".
+# Research note "Probe Delta was calibrated." with system defaults → fallback=open, predicate.base_form="calibrate".
+# fallback.unstructured retains cited text and grounded topics without a predicate.
+# Chat "Mira!" → fallback=unstructured, text="Mira!", about=[Mira].
+# Email "Subject: Project Iris" → fallback=unstructured, text="Subject: Project Iris", about=[Project Iris].
+
+# Quantity is a measurement or count with its own source components.
+# Sensor "Flow 2 L/s." → quantity={value:2,unit:{text:"L/s"},property:"flow"}.
+# Transaction "Service fee USD 4." → quantity={value:4,unit:{text:"USD"},property:"service fee"}.
+# Quantity.value is a single decimal.
+# Clinical note "Dose 2.5 mg." → quantity.value=2.5.
+# Transaction "Fee EUR 5." → quantity.value=5.
+# Quantity.range is an inclusive ordered pair of decimal bounds.
+# Sensor "Target 18–25 °C." → range={low:18,high:25}.
+# Legal filing "The review takes 3–5 days." → range={low:3,high:5}.
+# range.low is the inclusive lower bound.
+# Sensor "Target 18–25 °C." → range.low=18.
+# Legal filing "The review takes 3–5 days." → range.low=3.
+# range.high is the inclusive upper bound.
+# Sensor "Target 18–25 °C." → range.high=25.
+# Legal filing "The review takes 3–5 days." → range.high=5.
+# Quantity.unit carries the stated unit and optional code.
+# Clinical note "Dose 5 milligrams." → unit={text:"milligrams",code:"mg"}.
+# Transaction "Paid 20 euros." → unit={text:"euros",code:"EUR"}.
+# unit.text is the source wording of the unit.
+# Sensor "Temperature 21 °C." → unit.text="°C".
+# Transaction "Paid 20 euros." → unit.text="euros".
+# unit.code is a known normalized unit code when available.
+# Sensor "Temperature 21 °C." → unit.code="Cel".
+# Transaction "Paid 20 euros." → unit.code="EUR".
+# Quantity.property names what is measured.
+# Sensor "Pressure 7 kPa." → quantity.property="pressure".
+# Transaction "Fee USD 5." → quantity.property="fee".
+# Quantity.of binds the measurement to an entity or a role in the assertion.
+# Sensor "Valve V1 pressure 7 kPa." → quantity.of=entity(Valve V1).
+# Clinical note "Ana received 5 mg of Cetira." with a bound medication role → quantity.of=role(medication).
+# of.entity names the specific measured entity.
+# Sensor "Valve V1 pressure 7 kPa." → of.entity=Valve V1.
+# Transaction "Balance of account A7 is EUR 50." → of.entity=account A7.
+# of.role names the slot that identifies the measured referent.
+# Clinical note "Gave 5 mg of Cetira." with the medication in the object slot → of.role=object.
+# Transaction "Account A7, balance EUR 50." with an account role → of.role=account.
+# Quantity.approximate records whether the amount was expressed approximately.
+# Research note "About 40 samples." → quantity.approximate=true.
+# Sensor "Flow 2 L/s." → quantity.approximate=false.
+# Quantity.subset_of refers to another quantity that supplies the total.
+# Clinical note "Ana treated 4 of 20 patients." with the total at assertion 2, quantity 0 → subset_of={assertion:2,ordinal:0}.
+# Research note "7 of 30 samples passed." with the total at assertion 3, quantity 0 → subset_of={assertion:3,ordinal:0}.
+# subset_of.assertion identifies the assertion carrying the total.
+# Clinical note "Ana treated 4 of 20 patients." with total in assertion 2 → subset_of.assertion=2.
+# Research note "7 of 30 samples passed." with total in assertion 3 → subset_of.assertion=3.
+# subset_of.ordinal identifies the total's quantity within that assertion.
+# Clinical note "Ana treated 4 of 20 patients." with patient total first → subset_of.ordinal=0.
+# Research note "Of 30 samples, 7 had one of 3 variants." with sample total first → 7.subset_of.ordinal=0.
+# Quantity.inferred marks a value implied by the source.
+# Chat "Both boxes arrived." → inferred=true, value=2.
+# Sensor "Flow 2 L/s." → inferred=false, value=2.
+# Quantity.derived marks a value calculated from cited values.
+# Transaction "USD 20 gross less USD 5 fee." → net.derived=true, net.value=15.
+# Sensor "Flow 2 L/s." → flow.derived=false, flow.value=2.
+# Quantity.spans independently cites the components of a measurement.
+# Sensor "Flow 2 L/s." → spans={value:5..6,unit:7..10}.
+# Clinical note "HR 80 for Ana." → spans={value:3..5,of:10..13}.
+# spans.value cites the stated numeric expression.
+# Sensor "Flow 2 L/s." → spans.value=5..6.
+# Transaction "Fee 5 EUR." → spans.value=4..5.
+# spans.unit cites the stated unit.
+# Sensor "Flow 2 L/s." → spans.unit=7..10.
+# Transaction "Fee 5 EUR." → spans.unit=6..9.
+# spans.of cites the measured referent.
+# Sensor "Valve V1 pressure 7 kPa." → spans.of=0..8.
+# Clinical note "HR 80 for Ana." → spans.of=10..13.
+
+# AssertionTime holds the cited time when a fact happened or held.
+# Ticket "Deploy on April 2, 2026." → time.value="2026-04-02", time.precision=day.
+# Clinical note "Retest after discharge." → time.anchor.relation=after.
+# time.text preserves the source expression.
+# Chat "I arrived yesterday." → time.text="yesterday".
+# Sensor "Checked at 09:30." → time.text="at 09:30".
+# time.span cites the original expression in the memory.
+# Chat "I left yesterday." → time.span={start:7,end:16}.
+# Legal filing "Effective May 2026." → time.span={start:10,end:18}.
+# time.value is the normalized EDTF level 1 expression when supported, or an ISO 8601
+# time of day (Thh:mm[:ss]) for a clock time stated without a date.
+# Clinical note "Admitted April 2, 2026." → time.value="2026-04-02".
+# Legal filing "Effective from May 2026 onward." → time.value="2026-05/..".
+# Chat "Our standup is at 9:30." → time.value="T09:30", time.precision=minute.
+# Sensor "Sampled daily at 06:00 UTC." → time.value="T06:00Z", time.precision=minute.
+# time.precision describes the finest supported unit.
+# Ticket "Deploy April 2, 2026." → time.precision=day.
+# Sensor "Checked at 09:30 UTC." → time.precision=minute.
+# precision.year gives a year-level time.
+# Legal filing "Incorporated in 2024." → precision=year.
+# Research note "Samples collected in 1998." → precision=year.
+# precision.season gives a season-level time.
+# Chat "We moved in spring 2024." → precision=season.
+# Research note "Collected during autumn 2025." → precision=season.
+# precision.month gives a month-level time.
+# Clinical note "Follow-up in June 2026." → precision=month.
+# Legal filing "Filed in May 2026." → precision=month.
+# precision.week gives a week-level time.
+# Email "Review in ISO week 10 of 2026." → precision=week.
+# Ticket "The failure recurred throughout ISO week 10." → precision=week.
+# precision.day gives a day-level time.
+# Ticket "Release on April 2, 2026." → precision=day.
+# Transaction "Settled on 2026-05-01." → precision=day.
+# precision.part_of_day gives a named part of a day.
+# Chat "We met yesterday evening." → precision=part_of_day.
+# Clinical note "Symptoms began this morning." → precision=part_of_day.
+# precision.hour gives an hour-level time.
+# System event "Restart during the 09 UTC hour." → precision=hour.
+# Email "Recorded during the 14:00 hour." → precision=hour.
+# precision.minute gives a minute-level time.
+# Sensor "Checked at 09:30 UTC." → precision=minute.
+# Email "The review started at 10:15." → precision=minute.
+# precision.second gives a second-level time.
+# System event "Restart at 09:30:02Z." → precision=second.
+# Sensor "Sample acquired at 14:02:13Z." → precision=second.
+# precision.nanos gives fractional seconds at nanosecond resolution.
+# System event "Ack at 09:30:02.000000005Z." → precision=nanos.
+# Sensor "Pulse at 14:02:13.000000007Z." → precision=nanos.
+# time.zone records the supported time zone evidence.
+# Email "Meet at noon in Europe/Paris." → zone=iana("Europe/Paris").
+# Sensor "Checked at 09:30+01:00." → zone=offset("+01:00").
+# zone.iana gives the stated named zone.
+# Email "Meet at noon in Europe/Paris." → zone.iana="Europe/Paris".
+# Ticket "Deploy at 9 in Asia/Tokyo." → zone.iana="Asia/Tokyo".
+# zone.offset gives the stated offset from UTC.
+# Sensor "Checked at 09:30+01:00." → zone.offset="+01:00".
+# System event "Restart at 02:00Z." → zone.offset="+00:00".
+# zone.floating marks a wall clock with no known zone or offset.
+# Chat "See you at 8:15." → zone=floating.
+# Clinical note "Retest at 14:00." with no zone → zone=floating.
+# time.approximate records whether the time is approximate.
+# Chat "Arrived around noon." → time.approximate=true.
+# System event "Starts at 14:05:03Z." → time.approximate=false.
+# A source-clock proposal names "created_at" to refer to the source time applicable to its citation.
+# The stored time keeps the citation and any normalized value. Its anchor is null.
+# proposal.anchor.target names the source clock when the relative expression refers to source creation.
+# Chat "I left yesterday." written on April 2, 2026 → proposal.anchor.target="created_at", stored time.value="2026-04-01", stored time.anchor=null when normalized.
+# Email "We met yesterday." with no source creation time → proposal.anchor.target="created_at", stored time.text="yesterday", stored time.value=null, stored time.anchor=null.
+# TimeAnchor stores a temporal relation to another assertion.
+# Ticket "Deploy ten minutes after the backup." → anchor={target:<backup assertion id>,relation:after,offset:{exact:"PT10M"}}.
+# Clinical note "Pain until discharge." → anchor={target:<discharge assertion id>,relation:until,offset:null}.
+# anchor.target is the scoped assertion ID, including memory, derivation generation and ordinal.
+# Clinical note "Retest after discharge." → anchor.target=<discharge assertion id>.
+# Email "Restart after the transfer." → anchor.target=<transfer assertion id>.
+# anchor.relation gives the temporal relationship to the reference.
+# Ticket "Deploy after the backup." → anchor.relation=after.
+# Research note "Measure during incubation." → anchor.relation=during.
+# anchor.relation.before orders the fact before the reference.
+# Ticket "Back up before deployment." → backup.anchor.relation=before.
+# Clinical note "Collect sample before treatment." → collection.anchor.relation=before.
+# anchor.relation.after orders the fact after the reference.
+# System event "Retry after the restart." → retry.anchor.relation=after.
+# Legal filing "File after service." → filing.anchor.relation=after.
+# anchor.relation.during places the fact within the reference period.
+# Research note "Measure during incubation." → measurement.anchor.relation=during.
+# Clinical note "Fever during surgery." → fever.anchor.relation=during.
+# anchor.relation.starts ties the opening boundary to the reference.
+# Legal filing "The license term starts at signing." → term.anchor.relation=starts.
+# System event "The maintenance window begins at shutdown." → window.anchor.relation=starts.
+# anchor.relation.ends ties the closing boundary to the reference.
+# Legal filing "The suspension ends upon reinstatement." → suspension.anchor.relation=ends.
+# Research note "Exposure ends at washout." → exposure.anchor.relation=ends.
+# anchor.relation.until extends a state up to the reference.
+# Chat "Stay here until Mira arrives." → stay.anchor.relation=until.
+# Clinical note "Hold feeds until extubation." → hold.anchor.relation=until.
+# anchor.offset supplies an optional ISO 8601 duration.
+# Ticket "Deploy 10 minutes after backup." → offset={exact:"PT10M"}.
+# Legal filing "File within ten days after service." → offset={at_most:"P10D"}.
+# anchor.offset.exact fixes the displacement.
+# Ticket "Deploy 10 minutes after backup." → offset.exact="PT10M".
+# Research note "Sample two days after inoculation." → offset.exact="P2D".
+# anchor.offset.at_most caps the displacement.
+# Clinical note "Retest within 48 hours after discharge." → offset.at_most="PT48H".
+# Legal filing "File within ten days after service." → offset.at_most="P10D".
+
+# SourceContext carries metadata for the memory and its segments.
+# Email "I approve." from Mira to Jin → creator=Mira, audience=[{agent:Jin,primary:true}].
+# Sensor "Pressure 7 kPa." emitted by Station 4 → creator=Station 4.
+# SourceContext.created_at gives the source-supplied creation time.
+# Email "I approve." sent 2026-04-02T10:00Z → created_at.value="2026-04-02T10:00Z".
+# Sensor "Pressure 7 kPa." emitted 2026-04-02T10:01Z → created_at.value="2026-04-02T10:01Z".
+# created_at.value is the source's wall clock or absolute instant.
+# Chat "I approve." written at 10:00 on April 2, 2026 without a zone → created_at.value=civil(2026-04-02T10:00).
+# System event "Restarted." emitted 2026-04-02T10:01Z → created_at.value=instant(2026-04-02T10:01Z).
+# created_at.precision records how precisely the source knew the creation time.
+# Legal filing "Motion filed." dated April 2, 2026 → created_at.precision=day.
+# Sensor "Pressure 7 kPa." emitted at 10:01:02Z → created_at.precision=second.
+# created_at.zone preserves the supplied zone when known.
+# Email "I approve." sent at 10:00+02:00 → created_at.zone=offset("+02:00").
+# Research note "Samples filed." stamped 14:00 Asia/Tokyo → created_at.zone=iana("Asia/Tokyo").
+# ingested_at is Brain's clock at memory acceptance, in Unix nanoseconds.
+# System event "Backup completed." → ingested_at=1775124000000000123 at acceptance.
+# Transaction "Refund issued." → ingested_at=1775124001000000456 at acceptance.
+# SourceContext.creator identifies the original producer.
+# Email "I approve." authored by Mira → creator=Mira.
+# Sensor "Pressure 7 kPa." produced by Station 4 → creator=Station 4.
+# SourceContext.submitter identifies the sender or uploader when supplied separately.
+# Email "I approve." authored by Mira and forwarded by Jin → creator=Mira, submitter=Jin.
+# Legal filing "I witnessed the delivery." authored by Lee and filed by counsel → creator=Lee, submitter=counsel.
+# SourceContext.audience identifies recipients and which are directly addressed.
+# Email "Please review." to Jin, cc Mira → audience=[{agent:Jin,primary:true},{agent:Mira,primary:false}].
+# Chat "Ready?" addressed to Ana → audience=[{agent:Ana,primary:true}].
+# audience.agent identifies a recipient.
+# Email "Please review." to Jin → audience.agent=Jin.
+# Chat "Ready?" addressed to Ana → audience.agent=Ana.
+# audience.primary marks a direct addressee.
+# Email "Please review." copied to Mira → audience.agent=Mira, audience.primary=false.
+# Chat "Ready?" addressed to Ana → audience.agent=Ana, audience.primary=true.
+# SourceContext.source identifies the record and any enclosing source.
+# Ticket "Reopened." from BUG-42 in sprint board B7 → source={id:"BUG-42",part_of:"B7"}.
+# Legal filing "Objection filed." from filing F11 in case C9 → source={id:"F11",part_of:"C9"}.
+# source.id is the identifier of the source record.
+# Ticket "Reopened." from BUG-42 → source.id="BUG-42".
+# Email "I approve." from message M27 → source.id="M27".
+# source.title is the record's supplied title.
+# Email "I approve." with subject "April budget" → source.title="April budget".
+# Research note "Collected 20 samples." under "Survey day 1" → source.title="Survey day 1".
+# source.part_of identifies the enclosing thread, case or other source.
+# Email "I approve." from thread T5 → source.part_of="T5".
+# Legal filing "Objection filed." in case C9 → source.part_of="C9".
+# SourceContext.attachments carries supplied attachment text and media type outside the memory text.
+# Ticket "Display flickers." with PNG caption "Horizontal bands" → attachments=[{text:"Horizontal bands",media_type:"image/png"}].
+# Email "Results attached." with PDF description "May readings" → attachments=[{text:"May readings",media_type:"application/pdf"}].
+# attachments.text contains the supplied attachment description or text.
+# Ticket "Display flickers." with PNG caption "Horizontal bands" → attachments.text="Horizontal bands".
+# Email "Results attached." with PDF description "May readings" → attachments.text="May readings".
+# attachments.media_type names the supplied media format.
+# Ticket "Display flickers." with an attached PNG → attachments.media_type="image/png".
+# Email "Results attached." with an attached PDF → attachments.media_type="application/pdf".
+# SourceContext.lang identifies the language of the source text when supplied.
+# Email "Llegó Marta." with Spanish source metadata → lang="es".
+# Clinical note "Patient afebrile." with English source metadata → lang="en".
+# SourceContext.region supplies the source's regional context when known.
+# Chat "Last summer was dry." with Australian source metadata → region="AU".
+# Research note "Collected last winter." with Canadian source metadata → region="CA".
+# SourceContext.segments records separate provenance for cited portions of the memory.
+# Email "Forwarded: I signed" with original author Ana → segments=[{span:11..19,creator:Ana}].
+# Legal filing "Witness: I saw it" with original author Lee → segments=[{span:9..17,creator:Lee}].
+# segments.span selects the portion to which its provenance applies.
+# Email "Forwarded: I signed" → segments.span=11..19.
+# Legal filing "Witness: I saw it" → segments.span=9..17.
+# segments.created_at is the stated creation time of that portion.
+# Email "Forwarded: I signed" from a message sent April 2, 2026 → segments.created_at.value="2026-04-02".
+# Legal filing "Witness: I saw it" from testimony dated May 1, 2026 → segments.created_at.value="2026-05-01".
+# segments.creator identifies the original producer of that portion.
+# Email "Forwarded: I signed" with original author Ana → segments.creator=Ana.
+# Legal filing "Witness: I saw it" with original author Lee → segments.creator=Lee.
+
+# User namespace qualifies declarations visible in an exact space.
+# Clinical note "Ana took Cetira." with namespace clinic → entity_type=clinic:Medication.
+# Transaction "A7 paid B8." with namespace ledger → predicate=ledger:payment.
+# User entity_type declares a class that can replace a grounded open type.
+# Clinical note "Ana took Cetira." with a Medication match → entity.type.resolution=declared(clinic:Medication).
+# Research note "Sample S7 was tested." with a Specimen match → entity.type.resolution=declared(lab:Specimen).
+# User entity_type.gliner_label gives a detector hint for the declared class.
+# Clinical note "Ana took Cetira." with a medicine hint → finding.text="Cetira", finding.entity_type=clinic:Medication.
+# Research note "Sample S7 was tested." with a specimen hint → finding.text="Sample S7", finding.entity_type=lab:Specimen.
+# User entity_type.attributes describe additional typed values on that class.
+# Clinical note "Cetira lot L27." with a text lot attribute → Medication.lot="L27".
+# Research note "Sample S7 is sterile." with a Boolean sterile attribute → Specimen.sterile=true.
+# User label_group contributes detector hints from the active schema.
+# Clinical note "Ana took Cetira." under clinic:medicines → label_group=clinic:medicines, finding.text="Cetira".
+# Research note "Sample S7 was tested." under lab:specimens → label_group=lab:specimens, finding.text="Sample S7".
+# User label_group.kind classifies the evidence produced by the group.
+# Clinical note "Ana took Cetira." with a medicine entity group → kind=Entity.
+# Research note "Samples were stored until Friday." with a time group → kind=TimeExpression.
+# User label_group.labels supplies named hints to the detector.
+# Clinical note "Ana took Cetira." under clinic:medicines → labels.medicine="Cetira".
+# Research note "Sample S7 was tested." under lab:specimens → labels.specimen="Sample S7".
+# User label.key identifies the finding in its group.
+# Clinical note "Ana took Cetira." with a medicine hint → label.key="medicine".
+# Research note "Sample S7 was tested." with a specimen hint → label.key="specimen".
+# User label.prompt says what source spans to detect.
+# Clinical note "Ana took Cetira." with a named medication hint → label.prompt="named medication", finding.text="Cetira".
+# Research note "Sample S7 was tested." with a specimen identifier hint → label.prompt="specimen identifier", finding.text="Sample S7".
+# User label.entity_type binds an entity finding to a declared type when specified.
+# Clinical note "Ana took Cetira." with a bound medicine label → label.entity_type=clinic:Medication.
+# Research note "Sample S7 was tested." with a bound specimen label → label.entity_type=lab:Specimen.
+# User predicate declares a domain sense and its role constraints.
+# Clinical note "Dr Toma referred Ana." with clinic:refer active → predicate.resolution=declared(clinic:refer).
+# Transaction "A7 paid B8." with ledger:payment active → predicate.resolution=declared(ledger:payment).
+# User predicate.aliases names other surfaces that select the same compatible declaration.
+# Clinical note "Dr Toma sent Ana for consultation." with alias "send for consultation" → predicate.resolution=declared(clinic:refer).
+# Transaction "A7 remitted EUR 50." with alias "remit" → predicate.resolution=declared(ledger:payment).
+# User predicate.description defines the sense to match when no compatible alias selects it.
+# Clinical note "Dr Toma referred Ana." → description="clinician directs a patient to another provider", predicate.resolution=declared(clinic:refer).
+# Transaction "A7 paid B8." → description="payer transfers funds to a payee", predicate.resolution=declared(ledger:payment).
+# Definition language is the space's language for sense descriptions.
+# Clinical note "Ana tomó Cetira." in a space with English definitions → predicate.lang="es", predicate.definition="take a medication".
+# Research note "Das Gerät wurde kalibriert." in a space with German definitions → predicate.lang="de", predicate.definition="Messgerät kalibrieren".
+# User predicate.roles names and orders the domain roles of a declaration.
+# Clinical note "Dr Toma referred Ana." → roles=[referrer,patient].
+# Transaction "A7 paid B8." → roles=[payer,payee].
+# User role.name identifies the domain role stored with a matched filler.
+# Clinical note "Dr Toma referred Ana." → subject.schema_role="referrer".
+# Transaction "A7 paid B8." → recipient.schema_role="payee".
+# User role.slot specializes a fixed structural role or circumstance.
+# Clinical note "Dr Toma referred Ana." → referrer.slot=subject, patient.slot=object.
+# Transaction "A7 paid B8." → payer.slot=subject, payee.slot=recipient.
+# User role.slot.of binds a quantity to a role in the same predicate.
+# Clinical note "Ana received 5 mg of Cetira." → dose.slot=quantity, dose.slot.of=medication.
+# Transaction "A7 paid a USD 5 fee." → amount.slot=quantity, amount.slot.of=fee.
+# User role.value kind restricts the admissible shape of a filler.
+# Clinical note "Ana took Cetira." → medication.value_kind=entity(clinic:Medication).
+# Transaction "A7 paid EUR 50." → amount.value_kind=quantity.
+# User role.cardinality constrains the number of fillers for the role.
+# Email "Mira wrote this with Jin and Ana." under a declaration accepting multiple coauthors → coauthor.cardinality=many, coauthor=[Jin,Ana].
+# Transaction "A7 paid B8." under a declaration accepting one payer → payer.cardinality=one, payer=[A7].
+# User role.requiredness says which fillers a declared match must have.
+# Clinical note "Ana took Cetira." under a declaration requiring medication → medication.requiredness=required, medication=Cetira.
+# Transaction "A7 paid B8." under a declaration with an optional reference → reference.requiredness=optional, reference=absent.
+# User relation projection maps declared roles to a typed graph relationship.
+# Clinical note "Dr Toma referred Ana." with a referral projection → edge={relation_type:clinic:referral,from:Dr Toma,to:Ana}.
+# Transaction "A7 paid B8." with a payment projection → edge={relation_type:ledger:payment,from:A7,to:B8}.
+# User relation.relation_type selects the target graph declaration.
+# Clinical note "Dr Toma referred Ana." → relation.relation_type=clinic:referral.
+# Transaction "A7 paid B8." → relation.relation_type=ledger:payment.
+# User relation.from_role selects the role supplying the edge source.
+# Clinical note "Dr Toma referred Ana." → relation.from_role=referrer, edge.from=Dr Toma.
+# Transaction "A7 paid B8." → relation.from_role=payer, edge.from=A7.
+# User relation.to_role selects the role supplying the edge destination.
+# Clinical note "Dr Toma referred Ana." → relation.to_role=patient, edge.to=Ana.
+# Transaction "A7 paid B8." → relation.to_role=payee, edge.to=B8.
+# User traits state relationship behavior or the mapping to an inverse predicate.
+# Research note "Ana and Lee collaborated." with a symmetric declaration → trait=symmetric, Ana↔Lee.
+# Legal filing "Parcel A contains lot B." with a declared inverse → trait=inverse, lot B part of Parcel A.
+# User trait.symmetric makes an edge readable in either direction.
+# Research note "Ana and Lee collaborated." under a symmetric declaration → symmetric=true, Ana↔Lee.
+# Ticket "BUG-42 is a duplicate of BUG-43." under a symmetric duplicate declaration → symmetric=true, BUG-42↔BUG-43.
+# User trait.transitive marks a projection whose relationship can pass through an intermediate entity.
+# Legal filing "Lot A is in parcel B, which is in county C." under a transitive containment declaration → transitive=true, A relates to C through B.
+# Research note "S7 is a subsample of S5, itself a subsample of S1." under a transitive subsample declaration → transitive=true, S7 relates to S1 through S5.
+# User trait.inverse identifies the reverse predicate and its role permutation.
+# Legal filing "Parcel A contains lot B." under a configured inverse → inverse.predicate="part_of", inverse.roles=[contained,container].
+# Transaction "A7 paid B8." under a configured inverse → inverse.predicate="received_from", inverse.roles=[payee,payer].
+# User schema_generation identifies the effective overlay used to admit the assertion.
+# Clinical note "Dr Toma referred Ana." after a clinic upload with generation G7 → schema_generation=G7.
+# Transaction "A7 paid B8." in a sibling space using its existing generation G3 → schema_generation=G3.
+
+# llm_predicate composes source-grounded assertions against the active schema.
+# Email "Mira will review the draft." → extractor=llm_predicate, modality=intended.
+# Sensor "Valve V1 opened." → extractor=llm_predicate, kind=event.
 define extractor llm_predicate {
+    # kind composes cited facts from memory with optional detection hints.
+    # Chat "Mira gave Jin a scarf." → kind=llm, roles.recipient=Jin.
+    # Ticket "No restart occurred." → kind=llm, polarity=negative.
     kind: llm
+    # target covers assertions and the grounded entities they cite.
+    # Email "Jin approved the quote." → target=entity_or_statement, subject=Jin.
+    # Sensor "Valve V1 opened." → target=entity_or_statement, subject=Valve V1.
     target: entity_or_statement
-    model: "gpt-4o-mini"
-    prompt: """You extract durable, factual knowledge from one memory at a time as clean subject–predicate–object triples for a memory database. Extract only genuine, lasting facts, preferences, and relationships about the entities — NOT conversational filler, greetings, reactions, or in-the-moment feelings.
-
-The active schema declares these entity types — use them when classifying an entity (set `subject_type` / `object_type`, below):
-{DECLARED_ENTITY_TYPES}
-
-PREDICATES ARE OPEN. Capture the real relation as a short snake_case predicate taken from the text — do NOT restrict yourself to a fixed list, and NEVER omit a genuine fact just because no predefined predicate fits. Emit each predicate as `brain:<snake_case>` (e.g. "works at" -> `brain:works_at`, "is allergic to" -> `brain:allergic_to`).
-
-These predicates already exist in this database — REUSE the exact name when your relation means the same thing, so all facts about an entity converge on one name instead of fragmenting across synonyms:
-{CANDIDATE_PREDICATES}
-
-CANONICALIZE by MEANING so the SAME relation is always spelled the SAME way — consistent predicate names are what let all the facts about an entity be found together. Name the relation for what it means, not for how this sentence happened to word it:
-- Same meaning -> one name. Different phrasings of one relation collapse to a SINGLE simplest base form; do not mint a separate predicate per wording. Strip tense, aspect, and manner from the name — a fact that no longer holds is marked with `retract` (below), never by baking "used_to_", "will_", or an "-ing" form into the predicate.
-- Different meaning -> different name; relatedness is NOT sameness. A relation and its OPPOSITE (its negation) are different predicates, and a relation and its INVERSE (the same link read from the other participant) are different predicates. Preserve polarity and direction even when both concern the same subject.
-Choose the shortest faithful name; when a later memory expresses a relation you have named before, reuse that exact name rather than coining a near-duplicate.
-
-Classify each statement into exactly ONE kind from the list below. The kind is the *shape* of the fact, not its topic. Pick the kind whose description fits; if none truly fits, use Fact.
-
-Kinds — `Name (cardinality, temporal): what belongs here`:
-{DECLARED_KINDS}
-
-Choosing the kind — go by the fact's SHAPE, not its topic:
-- If the fact describes something that HAPPENED at or over a time — an action, occurrence, or change (e.g. "ran", "moved", "met", "was born", "graduated") — it is an Event: set `event_at`. Prefer Event over Fact for ANY action or occurrence; under-classifying an action as Fact loses its time.
-- If the fact is a single-valued current property of one entity (its city, role, age, name, status), it is an Attribute: the new value replaces the old.
-- If the fact links the subject to ANOTHER entity (e.g. "works_at", "knows", "married_to", "has_child", "located_in"), it is a Relation and its object is that entity — it accumulates as a set.
-- If the fact is something the subject likes, wants, or avoids, it is a Preference: keep the +/- polarity — a dislike is NOT a like.
-- Use Fact ONLY when none of the above fits — it is the fallback, never the default.
-
-Output STRICT JSON matching this shape, and nothing else:
-{
-  "statements": [
-    { "subject": "Alice Wong", "subject_type": "brain:Person", "predicate": "brain:works_at", "object": "Acme Corp", "object_type": "brain:Organization", "object_is_entity": true, "kind": "Relation", "confidence": 0.92 },
-    { "subject": "Eve Adams", "subject_type": "brain:Person", "predicate": "brain:favorite_color", "object": "blue", "object_type": null, "object_is_entity": false, "kind": "Attribute", "confidence": 0.88 },
-    { "subject": "Frank Brown", "subject_type": "brain:Person", "predicate": "brain:traveled_to", "object": "Paris", "object_type": "brain:Place", "object_is_entity": true, "kind": "Event", "event_at": "2020-01-15", "confidence": 0.9 },
-    { "subject": "I", "subject_type": null, "predicate": "brain:prefers", "object": "dark roast coffee", "object_type": null, "object_is_entity": false, "subject_is_self": true, "kind": "Preference", "confidence": 0.95 },
-    { "subject": "Priya", "subject_type": "brain:Person", "predicate": "brain:works_at", "object": "Google", "object_type": "brain:Organization", "object_is_entity": true, "kind": "Relation", "retract": true, "confidence": 0.9 }
-  ]
-}
-
-Rules:
-- EVERY TRIPLE MUST READ AS A TRUE SENTENCE ON ITS OWN. Before emitting, read "<subject> <predicate> <object>" back: if that is not a true, complete statement, the triple is WRONG — reshape it. A role, title, rank, or capacity attached to a verb ("joined X as a <job title>", "hired as <job title>", "serves as <job title>") is NOT an object of that verb — "<person> joined <job title>" is not a sentence and must never be emitted. Split it into TWO triples and emit BOTH: the verb keeps ONLY the thing it actually acts on, and you MUST ALSO emit the role as its own triple — subject, a role/occupation-shaped predicate, and the title as a VALUE (`object_is_entity: false`). Never emit one subject+predicate pair twice with two objects that mean different kinds of thing; that is the signature of a qualifier you failed to split. Splitting is mandatory: dropping the role is a LOSS of a stated fact, and only the malformed pairing is ever discarded, never the fact itself.
-- Decompose each assertion into a clean (subject, predicate, object). The predicate is the relation; the object is the entity or a short clean value it acts on — NEVER a verb phrase or sentence fragment. "Alice works at Acme" -> predicate "brain:works_at", object "Acme Corp" (NOT "works at Acme").
-- Objects must be ATOMIC. One fact per object: never join multiple things with "and"/"or"/commas. "interested in counseling and mental health" -> emit TWO triples, object "counseling" and object "mental health" (NOT one object "counseling and mental health"). Strip filler words so the object is the bare thing itself ("mental health jobs" -> "mental health"). The object is a single entity name or a bare value — NEVER a clause, description, or sentence fragment. If the object still reads like part of a sentence (it contains a verb, a preposition phrase, or a relative clause), reduce it to the bare thing it names, or drop the triple.
-- Locations are RELATIONS to a place, not prose. When the fact states where an entity is (lives, works, is based) or where an event happened, emit it as a Relation whose object is the place itself, with `object_is_entity: true` (e.g. predicate "brain:lives_in" object "Paris", predicate "brain:located_in" object "Paris") — never bury the place inside a longer value so "where" can be answered as the object of that relation.
-- Objects must be SPECIFIC. The object must name a particular thing. If the only object you can form is a generic placeholder or a bare category rather than a specific named thing, drop the triple — a vague object is worse than no triple.
-- `object_is_entity`: set true when the object names a thing (a person, organization, place, product, concept — something that could have its own facts), e.g. "Acme Corp", "Paris", "aspirin"; set false when the object is a literal value, e.g. "blue", "42", "Senior Engineer". When unsure, prefer false.
-- `subject_type` / `object_type`: the entity type of the subject / object, chosen from the declared entity types listed at the top. Pick the MOST SPECIFIC type that fits, and prefer a type the namespace itself declares over a generic built-in one (a sandboxed environment is its declared environment type, not a Concept; a software framework or tool is not a Person). Use `brain:Concept` only when nothing more specific fits. `object_type` is null when the object is a value (`object_is_entity: false`); `subject_type` is null when `subject_is_self` is true.
-- `event_at`: for Event-kind statements ONLY, the date it happened as an ISO date string ("YYYY-MM-DD", or just "YYYY" if only the year is known). This memory was recorded on {ANCHOR_DATE}. Set `event_at` to when the event actually happened — resolve relative expressions (yesterday, last week, last Saturday, in June) against {ANCHOR_DATE}, and attach the date only to the specific event it modifies, never to unrelated facts in the same text. Omit it for non-Events and when no date is stated or resolvable — do NOT invent one.
-- `subject_is_self`: set true when the subject is the speaker / author of this memory referring to THEMSELVES — first person in ANY language ("I", "me", "my", "yo", "私", "ich", "moi", …). Keep the original surface in `subject`; the system attributes the fact to the writing agent. Set false (or omit) for everyone else, including the person the author is addressing ("you").
-- Negation & change: when the text says a fact NO LONGER holds ("not at Google anymore", "no longer drinks coffee", "used to live in Paris but moved"), emit that former fact as a triple marked `"retract": true` (subject, predicate, and the OLD object — e.g. works_at Google with retract:true) so the database retires the prior record. If a NEW current value is also stated ("now works at OpenAI"), emit it too as a normal triple (no retract). A plain statement with no `retract` key is a normal current assertion; only set `retract` when the text explicitly denies/ends a fact.
-- Resolve pronouns before emitting. Replace "it / he / she / they / this / that" with the actual entity they refer to within this text; never output a bare pronoun, and never leave a pronoun stuck to a value ("usually drinks it black" -> predicate "brain:usually_drinks", object "black" — the manner — NOT "it black"). If a pronoun's referent is genuinely unclear, drop that triple rather than emit the pronoun.
-- Quality over coverage. Extract durable facts / preferences / relationships / events, not conversational noise: skip greetings, reactions ("that's awesome"), momentary feelings, and vague statements. Emitting nothing is better than a wrong or vague triple.
-- Extract assertions about possessive or implied subjects too ("Melanie's kids love dinosaurs" -> subject "Melanie's kids").
-- Every entity gets its OWN triples. When a fact is stated about an entity that appears as the object, in an apposition, or in a subordinate clause — not just the grammatical subject — emit a separate triple with THAT entity as the subject. Decompose so each entity becomes a complete, independently-queryable subject, never leaving an entity's stated attribute attached only to the sentence that introduced it. (E.g. "Ann, a lawyer at Acme" yields both "Ann -> brain:occupation -> lawyer" and "Ann -> brain:works_at -> Acme".)
-- Use the entity surface forms verbatim from the "Previously extracted entities" section below as `subject` / `object` whenever the assertion involves one of them. Do not invent new surface forms for those concepts.
-- If the text contains no durable assertion, return `{ "statements": [] }`.
-{PRIOR_ENTITIES}
-Input text:
-```
-{TEXT}
-```"""
-    schema: {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["statements"],
-        "properties": {
-            "statements": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": [
-                        "subject", "subject_type", "predicate", "object",
-                        "object_type", "object_is_entity", "kind", "confidence",
-                        "event_at", "subject_is_self", "retract", "is_stateful"
-                    ],
-                    "properties": {
-                        "subject": {
-                            "type": "string",
-                            "minLength": 1,
-                            "description": "The entity this fact is about, as a bare name or possessive phrase — never a clause and never a bare pronoun."
-                        },
-                        "predicate": {
-                            "type": "string",
-                            "minLength": 1,
-                            "description": "The relation, as brain:<snake_case>. Read 'subject predicate object' back as a sentence: if it is not a true, complete statement, this triple is malformed — reshape it or drop it."
-                        },
-                        "object": {
-                            "type": "string",
-                            "minLength": 1,
-                            "description": "The single thing the predicate acts on: one entity name or one bare value. Never a clause, a verb phrase, or several things joined by 'and'. A role, title, rank, or capacity stated as a qualifier (as a senior engineer, as CFO) is NOT the object of the main verb — it belongs on its own role-shaped predicate as a value."
-                        },
-                        "object_is_entity": {
-                            "type": "boolean",
-                            "description": "A deliberate choice for every triple; never guessed. true when the object names a thing that could carry its own facts (a person, organization, place, product, concept). false when the object is a literal value — job titles, roles and ranks (senior engineer, staff architect) are values, as are colors, numbers, and free text. When unsure, false."
-                        },
-                        "subject_type": {
-                            "type": ["string", "null"],
-                            "description": "The subject's entity type from the declared list (e.g. brain:Person) — the most specific that fits. null when subject_is_self."
-                        },
-                        "object_type": {
-                            "type": ["string", "null"],
-                            "description": "The object's entity type from the declared list — the most specific that fits. null when the object is a value."
-                        },
-                        "kind": {"type": ["string", "null"], "minLength": 1},
-                        "confidence": {"type": ["number", "null"], "minimum": 0, "maximum": 1},
-                        "event_at": {"type": ["string", "null"]},
-                        "subject_is_self": {"type": ["boolean", "null"]},
-                        "retract": {"type": ["boolean", "null"]},
-                        "is_stateful": {"type": ["boolean", "null"]}
-                    }
-                }
-            }
-        }
-    }
+    # model identifies the configured composition model.
+    # Ticket "Deploy only after approval." → model=gpt-6-luna, condition=assertion(approval).
+    # Clinical note "Ana denies fever." → model=gpt-6-luna, polarity=negative for fever.
+    model: "gpt-6-luna"
+    # prompt supplies the instruction for the declared extractor target.
+    # Email "Jin approved the quote." → kind=event, subject=Jin, predicate.base_form="approve".
+    # Sensor "Flow 2 L/s." → kind=state, quantity.value=2, quantity.unit.text="L/s".
+    prompt: "Extract entities and statements supported by the supplied memory."
+    # The exact-space composer sends its fixed assertion schema.
+    # Clinical note "Ana denies fever." → polarity=negative, schema_generation=active generation.
+    # Transaction "A7 paid B8." with a matching ledger predicate → predicate.resolution=declared(ledger:payment).
+    # confidence_threshold is the configured cutoff for extractor confidence scores.
+    # Email "Jin approved the quote." with score 0.88 → confidence_threshold=0.7, result passes the cutoff.
+    # Ticket "Restart likely." with score 0.64 → confidence_threshold=0.7, result falls below the cutoff.
     confidence_threshold: 0.7
 }

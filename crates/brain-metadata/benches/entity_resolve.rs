@@ -15,11 +15,12 @@
 
 use brain_core::{Entity, EntityId, EntityType, EntityTypeId};
 use brain_metadata::entity::ops::{
-    entity_lookup_by_alias, entity_lookup_by_canonical_name, entity_put, normalize_name,
+    entity_lookup_by_alias, entity_lookup_by_name_tag, entity_put_named, normalize_name,
 };
 use brain_metadata::entity::trigram::{
-    candidates_for_query, extract_trigrams, jaccard, trigrams_of_components,
+    candidates_for_query, extract_trigrams, jaccard, trigrams_of_entity,
 };
+use brain_metadata::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
 use brain_metadata::MetadataDb;
 use brain_metadata::RowScope;
 
@@ -64,11 +65,15 @@ fn build_fixture(n: usize) -> Fixture {
         let normalized = normalize_name(&name);
         let mut entity = Entity::new_active(id, PERSON, name, normalized, now);
         entity.aliases = vec![format!("alias_{i}")];
-        entity_put(
+        entity_put_named(
             &wtxn,
+            &fixture_entity_keys(),
             bench_scope(),
-            brain_core::SessionId::DEFAULT,
             &entity,
+            Some(FIXTURE_SUBJECT),
+            brain_core::SessionId::DEFAULT,
+            brain_core::MemoryId::from_raw(1),
+            now,
         )
         .expect("entity_put");
         ids.push(id);
@@ -94,9 +99,14 @@ fn bench_tier1_exact_lookup(c: &mut Criterion) {
             let rtxn = fixture.db.read_txn().expect("read_txn");
             let q = &queries[idx % queries.len()];
             idx = idx.wrapping_add(1);
-            let result =
-                entity_lookup_by_canonical_name(&rtxn, bench_scope(), PERSON, black_box(q))
-                    .expect("lookup");
+            let result = entity_lookup_by_name_tag(
+                &rtxn,
+                &fixture_entity_keys(),
+                bench_scope(),
+                PERSON,
+                black_box(q),
+            )
+            .expect("lookup");
             black_box(result);
         });
     });
@@ -118,8 +128,14 @@ fn bench_tier1_alias_lookup(c: &mut Criterion) {
             let rtxn = fixture.db.read_txn().expect("read_txn");
             let q = &queries[idx % queries.len()];
             idx = idx.wrapping_add(1);
-            let result =
-                entity_lookup_by_alias(&rtxn, bench_scope(), PERSON, black_box(q)).expect("lookup");
+            let result = entity_lookup_by_alias(
+                &rtxn,
+                &fixture_entity_keys(),
+                bench_scope(),
+                PERSON,
+                black_box(q),
+            )
+            .expect("lookup");
             black_box(result);
         });
     });
@@ -178,9 +194,10 @@ fn bench_tier2_full_resolve(c: &mut Criterion) {
             for cand in candidates {
                 // Re-fetch the candidate's name to compute its trigram set.
                 let cand_entity =
-                    brain_metadata::entity::ops::entity_get(&rtxn, cand).expect("entity_get");
+                    brain_metadata::entity::ops::entity_get(&rtxn, &fixture_entity_keys(), cand)
+                        .expect("entity_get");
                 if let Some(e) = cand_entity {
-                    let cand_trigrams = trigrams_of_components(&e.canonical_name, &e.aliases);
+                    let cand_trigrams = trigrams_of_entity(&e);
                     let score = jaccard(&q_trigrams, &cand_trigrams);
                     if score >= FUZZY_THRESHOLD {
                         scored.push((cand, score));
@@ -201,11 +218,19 @@ fn print_corpus_summary() {
     let fixture = build_fixture(1024); // tiny sample for the sanity print
     let rtxn = fixture.db.read_txn().expect("read_txn");
     let probe = "person_42";
-    let exact = entity_lookup_by_canonical_name(&rtxn, bench_scope(), PERSON, probe)
-        .expect("exact")
-        .is_some();
+    let exact =
+        entity_lookup_by_name_tag(&rtxn, &fixture_entity_keys(), bench_scope(), PERSON, probe)
+            .expect("exact")
+            .is_some();
     let probe_alias = "alias_42";
-    let alias = entity_lookup_by_alias(&rtxn, bench_scope(), PERSON, probe_alias).expect("alias");
+    let alias = entity_lookup_by_alias(
+        &rtxn,
+        &fixture_entity_keys(),
+        bench_scope(),
+        PERSON,
+        probe_alias,
+    )
+    .expect("alias");
     let probe_fuzzy = "persoon_42";
     let candidates =
         candidates_for_query(&rtxn, bench_scope(), PERSON, &normalize_name(probe_fuzzy))

@@ -2,9 +2,10 @@
 //!
 //! Three layers, in order of generality:
 //!
-//! - [`ErrorCategory`] — nine broad classes that drive client retry
+//! - [`ErrorCategory`] — ten broad classes that drive client retry
 //!   behavior (Protocol, Authentication, Authorization, Validation,
-//!   NotFound, Conflict, ResourceExhausted, Internal, Unavailable).
+//!   NotFound, Conflict, ResourceExhausted, Internal, Unavailable,
+//!   OperatorIntervention).
 //! - [`ErrorCode`] — one variant per named code in the wire-error table.
 //!   Used both for ERROR-frame encoding/decoding and as a stable mapping
 //!   target for [`ProtocolError`].
@@ -28,7 +29,7 @@ use thiserror::Error;
 /// (see [`ErrorCategory::is_retryable`]).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum ErrorCategory {
-    /// Bad frame, version mismatch, malformed message — client bug.
+    /// Bad frame, malformed message — client bug.
     Protocol,
     /// Authentication failed; refresh credentials may help.
     Authentication,
@@ -46,6 +47,12 @@ pub enum ErrorCategory {
     Internal,
     /// Server temporarily unavailable; retry per `retry_after_ms`.
     Unavailable,
+    /// Server-side fault that no retry can clear: the deployment itself is
+    /// broken and must be repaired by an operator before the request can
+    /// succeed. Distinct from `Internal` (a bug that may not recur) and from
+    /// `Unavailable` (a condition expected to pass on its own) — both of those
+    /// are retryable, and this one never is.
+    OperatorIntervention,
 }
 
 impl ErrorCategory {
@@ -78,16 +85,12 @@ pub enum ErrorCode {
     BadHeaderCrc,
     BadPayloadCrc,
     BadOpcode,
-    BadVersion,
     BadFrame,
     OversizePayload,
     ReservedFieldNonZero,
-    BadFlagCombination,
     MalformedPayload,
-    MalformedVector,
 
     // Connection / handshake
-    VersionNotSupported,
     NoSuchAuthMethod,
     Unauthenticated,
     NotAuthenticated,
@@ -109,16 +112,9 @@ pub enum ErrorCode {
 
     // Validation
     InvalidArgument,
-    MissingRequiredField,
-    TextTooLarge,
-    TextEmpty,
+    InvalidInspectCursor,
+    InspectRowTooLarge,
     BadSessionId,
-    BadMemoryKind,
-    BadEdgeKind,
-    BadStrategyHint,
-    TopKOutOfRange,
-    BudgetTooLarge,
-    BadModelFingerprint,
     /// Schema-strict mode rejected a STATEMENT_CREATE / QUERY because
     /// the requested predicate qname is not declared in the namespace's
     /// active schema version. In schemaless mode this never fires —
@@ -128,6 +124,10 @@ pub enum ErrorCode {
     /// requested relation type qname is not declared. Same shape as
     /// `PredicateNotInSchema` for the relation registry.
     RelationTypeNotInSchema,
+    /// A memory request does not specify a space.
+    SpaceRequired,
+    /// The command is unsupported on an exact space.
+    ExactSpaceUnsupported,
 
     // Not found
     MemoryNotFound,
@@ -138,6 +138,7 @@ pub enum ErrorCode {
 
     // Conflict
     IdempotencyConflict,
+    StaleInspectCursor,
     TransactionConflict,
     TransactionTimeout,
     StreamIdInUse,
@@ -154,9 +155,12 @@ pub enum ErrorCode {
     /// namespace's configuration state that cannot satisfy it.
     ///
     /// Distinct from [`Self::LlmCredentialUnavailable`], which is transient.
-    /// Collapsing the two would make a credential-broker blip look like a
-    /// permanently unconfigured tenant and reject writes that should retry.
+    /// Collapsing the two would make an unreadable credential store look like
+    /// a permanently unconfigured tenant and reject writes that should retry.
     LlmCredentialMissing,
+    /// Updating the stored provider identity or URL, or first registration,
+    /// requires a fresh key in the request.
+    LlmCredentialBaseUrlKeyRequired,
 
     // Resource exhausted
     OutOfSlots,
@@ -164,7 +168,6 @@ pub enum ErrorCode {
     OutOfMemory,
     RateLimited,
     StreamLimitExceeded,
-    ConnectionLimitExceeded,
     TransactionLimitExceeded,
     /// Transaction buffer exceeded the per-transaction op cap (1000 ops).
     /// Surfaced both at append-time (so the space
@@ -190,24 +193,31 @@ pub enum ErrorCode {
     Overloaded,
     Restarting,
     Maintenance,
-    /// Reserved for admin / diagnostic surfaces (`/health`, `ADMIN_STATUS`)
+    /// Reserved for admin / diagnostic surfaces (`/health`)
     /// when a shard reports a degraded retriever set — e.g. tantivy
     /// segment corruption or a graph-store `pwritev2` failure observed
     /// after spawn. Never returned to a normal RECALL: shards refuse to
     /// spawn if a required retriever is unwired.
     RetrieverDegraded,
     /// The namespace's LLM credential could not be resolved right now — the
-    /// credential broker is unreachable, timed out, or returned a transient
-    /// error. **Retryable.** See [`Self::LlmCredentialMissing`] for the
-    /// terminal counterpart.
+    /// credential store could not be read, or opening the sealed secret
+    /// failed transiently. **Retryable.** See [`Self::LlmCredentialMissing`]
+    /// for the terminal counterpart.
     LlmCredentialUnavailable,
+
+    // Operator intervention
+    /// This shard's write-ahead log has entered its terminal broken state
+    /// after a durability failure. The state is held for the life of the
+    /// process and nothing clears it, so every subsequent write on this shard
+    /// fails identically until an operator restarts it. Classified
+    /// `OperatorIntervention` so clients stop instead of retrying a dead disk.
+    ShardStorageFaulted,
+    /// Engine state is permanently inconsistent; retrying or restarting does
+    /// not change the stored fault and the operator must investigate it.
+    UnrecoverableInternal,
 
     // Typed-graph error codes (`0x01xx` namespace). Low-byte family
     // mirrors the typed-graph opcode ranges.
-    /// Schema upload failed validation (syntax, type-ref, attribute rule, etc.).
-    SchemaInvalid,
-    /// Schema upload requires a migration plan that hasn't been executed.
-    SchemaMigrationRequired,
     /// `ENTITY_GET` / `ENTITY_RESOLVE` / dependent ops referenced a
     /// nonexistent entity.
     EntityNotFound,
@@ -255,17 +265,12 @@ impl ErrorCode {
             | Self::BadHeaderCrc
             | Self::BadPayloadCrc
             | Self::BadOpcode
-            | Self::BadVersion
             | Self::BadFrame
             | Self::OversizePayload
             | Self::ReservedFieldNonZero
-            | Self::BadFlagCombination
-            | Self::MalformedPayload
-            | Self::MalformedVector => ErrorCategory::Protocol,
+            | Self::MalformedPayload => ErrorCategory::Protocol,
 
-            // Connection / handshake — version + auth-method failures are
-            // Protocol; credential failures are Authentication.
-            Self::VersionNotSupported | Self::NoSuchAuthMethod => ErrorCategory::Protocol,
+            Self::NoSuchAuthMethod => ErrorCategory::Protocol,
             Self::Unauthenticated
             | Self::NotAuthenticated
             | Self::AuthBackendUnavailable
@@ -279,18 +284,13 @@ impl ErrorCode {
 
             // Validation codes.
             Self::InvalidArgument
-            | Self::MissingRequiredField
-            | Self::TextTooLarge
-            | Self::TextEmpty
+            | Self::InvalidInspectCursor
+            | Self::InspectRowTooLarge
             | Self::BadSessionId
-            | Self::BadMemoryKind
-            | Self::BadEdgeKind
-            | Self::BadStrategyHint
-            | Self::TopKOutOfRange
-            | Self::BudgetTooLarge
-            | Self::BadModelFingerprint
             | Self::PredicateNotInSchema
-            | Self::RelationTypeNotInSchema => ErrorCategory::Validation,
+            | Self::RelationTypeNotInSchema
+            | Self::SpaceRequired
+            | Self::ExactSpaceUnsupported => ErrorCategory::Validation,
 
             // Not-found codes.
             Self::MemoryNotFound
@@ -301,12 +301,14 @@ impl ErrorCode {
 
             // Conflict codes.
             Self::IdempotencyConflict
+            | Self::StaleInspectCursor
             | Self::TransactionConflict
             | Self::TransactionTimeout
             | Self::StreamIdInUse
             | Self::SubscriptionLsnTooOld
             | Self::CardinalityViolation
-            | Self::LlmCredentialMissing => ErrorCategory::Conflict,
+            | Self::LlmCredentialMissing
+            | Self::LlmCredentialBaseUrlKeyRequired => ErrorCategory::Conflict,
 
             // Resource-exhausted codes.
             Self::OutOfSlots
@@ -314,7 +316,6 @@ impl ErrorCode {
             | Self::OutOfMemory
             | Self::RateLimited
             | Self::StreamLimitExceeded
-            | Self::ConnectionLimitExceeded
             | Self::TransactionLimitExceeded
             | Self::TransactionTooLarge => ErrorCategory::ResourceExhausted,
 
@@ -336,8 +337,13 @@ impl ErrorCode {
             | Self::LlmCredentialUnavailable
             | Self::QueryTimeout => ErrorCategory::Unavailable,
 
+            // Operator-intervention codes.
+            Self::ShardStorageFaulted | Self::UnrecoverableInternal => {
+                ErrorCategory::OperatorIntervention
+            }
+
             // Typed-graph validation codes.
-            Self::SchemaInvalid | Self::EntityTypeMismatch | Self::StatementObjectTypeMismatch => {
+            Self::EntityTypeMismatch | Self::StatementObjectTypeMismatch => {
                 ErrorCategory::Validation
             }
 
@@ -345,8 +351,7 @@ impl ErrorCode {
             Self::EntityNotFound | Self::StatementNotFound => ErrorCategory::NotFound,
 
             // Typed-graph conflict codes.
-            Self::SchemaMigrationRequired
-            | Self::EntityAmbiguous
+            Self::EntityAmbiguous
             | Self::EntityMergeConflict
             | Self::StatementContradictsExisting
             | Self::ExtractorDisabled => ErrorCategory::Conflict,
@@ -359,6 +364,16 @@ impl ErrorCode {
     }
 }
 
+/// Machine-readable reason for a memory lifecycle conflict in the request's scope.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryLifecycleReason {
+    AlreadySuperseded,
+    Forgotten,
+    HardForgotten,
+    RestoreWindowClosed,
+}
+
 // ---------------------------------------------------------------------------
 // ProtocolError — codec-level failures.
 // ---------------------------------------------------------------------------
@@ -369,12 +384,9 @@ impl ErrorCode {
 /// corresponding [`ErrorCategory`] is reachable via [`ProtocolError::category`].
 #[derive(Debug, Error, Clone, Eq, PartialEq)]
 pub enum ProtocolError {
-    /// Frame's magic bytes aren't `b"BRN0"`.
-    #[error("bad magic: expected b\"BRN0\"")]
+    /// Frame's magic bytes aren't `b"BRNF"`.
+    #[error("bad magic: expected b\"BRNF\"")]
     BadMagic,
-    /// Frame's version doesn't match the negotiated/supported version.
-    #[error("bad version: got {got}, expected {expected}")]
-    BadVersion { got: u8, expected: u8 },
     /// Stored header CRC32C doesn't match the recomputed value.
     #[error("bad header crc32c")]
     BadHeaderCrc,
@@ -398,9 +410,6 @@ pub enum ProtocolError {
     /// specific variant (maps to `BadFrame` in the wire error table).
     #[error("bad frame: {0}")]
     BadFrame(String),
-    /// Frame flags are mutually inconsistent.
-    #[error("bad flag combination: {0}")]
-    BadFlagCombination(String),
     /// Payload failed structural validation (CBOR / vector layout).
     #[error("malformed payload: {0}")]
     MalformedPayload(String),
@@ -412,7 +421,6 @@ impl ProtocolError {
     pub fn code(&self) -> ErrorCode {
         match self {
             Self::BadMagic => ErrorCode::BadMagic,
-            Self::BadVersion { .. } => ErrorCode::BadVersion,
             Self::BadHeaderCrc => ErrorCode::BadHeaderCrc,
             Self::BadPayloadCrc => ErrorCode::BadPayloadCrc,
             Self::OversizePayload { .. } => ErrorCode::OversizePayload,
@@ -420,7 +428,6 @@ impl ProtocolError {
             Self::UnknownOpcode(_) => ErrorCode::BadOpcode,
             Self::Truncated { .. } => ErrorCode::BadFrame,
             Self::BadFrame(_) => ErrorCode::BadFrame,
-            Self::BadFlagCombination(_) => ErrorCode::BadFlagCombination,
             Self::MalformedPayload(_) => ErrorCode::MalformedPayload,
         }
     }
@@ -458,10 +465,6 @@ mod tests {
     #[test]
     fn error_code_categories_match_spec() {
         assert_eq!(ErrorCode::BadMagic.category(), ErrorCategory::Protocol);
-        assert_eq!(
-            ErrorCode::VersionNotSupported.category(),
-            ErrorCategory::Protocol
-        );
         assert_eq!(
             ErrorCode::Unauthenticated.category(),
             ErrorCategory::Authentication
@@ -507,6 +510,7 @@ mod tests {
             ErrorCategory::Validation,
             ErrorCategory::NotFound,
             ErrorCategory::Conflict,
+            ErrorCategory::OperatorIntervention,
         ] {
             assert!(!cat.is_retryable(), "{cat:?} must not be retryable");
         }
@@ -516,10 +520,6 @@ mod tests {
     fn protocol_error_codes_are_in_protocol_category() {
         let samples = [
             ProtocolError::BadMagic,
-            ProtocolError::BadVersion {
-                got: 9,
-                expected: 1,
-            },
             ProtocolError::BadHeaderCrc,
             ProtocolError::BadPayloadCrc,
             ProtocolError::OversizePayload { len: 100, max: 50 },
@@ -527,7 +527,6 @@ mod tests {
             ProtocolError::UnknownOpcode(0x0077),
             ProtocolError::Truncated { have: 0, need: 32 },
             ProtocolError::BadFrame("x".into()),
-            ProtocolError::BadFlagCombination("EOS+MPL".into()),
             ProtocolError::MalformedPayload("CBOR decode failed".into()),
         ];
         for e in samples {
@@ -542,14 +541,6 @@ mod tests {
     #[test]
     fn protocol_error_code_mapping_is_stable() {
         assert_eq!(ProtocolError::BadMagic.code(), ErrorCode::BadMagic);
-        assert_eq!(
-            ProtocolError::BadVersion {
-                got: 9,
-                expected: 1,
-            }
-            .code(),
-            ErrorCode::BadVersion
-        );
         assert_eq!(ProtocolError::BadHeaderCrc.code(), ErrorCode::BadHeaderCrc);
         assert_eq!(
             ProtocolError::BadPayloadCrc.code(),
@@ -576,10 +567,6 @@ mod tests {
             ErrorCode::BadFrame
         );
         assert_eq!(
-            ProtocolError::BadFlagCombination("y".into()).code(),
-            ErrorCode::BadFlagCombination
-        );
-        assert_eq!(
             ProtocolError::MalformedPayload("z".into()).code(),
             ErrorCode::MalformedPayload
         );
@@ -601,14 +588,6 @@ mod tests {
         );
 
         // Typed-graph codes.
-        assert_eq!(
-            ErrorCode::SchemaInvalid.category(),
-            ErrorCategory::Validation
-        );
-        assert_eq!(
-            ErrorCode::SchemaMigrationRequired.category(),
-            ErrorCategory::Conflict
-        );
         assert_eq!(
             ErrorCode::EntityNotFound.category(),
             ErrorCategory::NotFound

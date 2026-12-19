@@ -1,0 +1,16 @@
+apiVersion: 1
+
+providers:
+  - name: brain
+    folder: Brain
+    type: file
+    allowUiUpdates: false
+    options:
+      path: /var/lib/grafana/dashboards/brain
+
+  - name: infrastructure
+    folder: Infrastructure
+    type: file
+    allowUiUpdates: false
+    options:
+      path: /var/lib/grafana/dashboards/infrastructure

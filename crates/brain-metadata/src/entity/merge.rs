@@ -12,45 +12,71 @@
 //! single redb commit covers:
 //!
 //! - `entities` row updates for survivor + merged.
-//! - `entity_by_canonical_name` / `entity_aliases` index teardowns
-//!   for merged.
-//! - `entity_aliases` insertions for survivor's newly-folded aliases.
-//! - `entity_trigrams` deltas (survivor gains, merged loses).
+//! - the survivor's `entity_merged_from` row for the merged entity.
+//! - the rerouted statements, relations and contests, and the currency of
+//!   every claim the re-resolution of a re-keyed cell moved.
+//! - generation-local distinct-entity counts for memories citing both sides.
 //! - `merge_log` audit row.
+//!
+//! ## Bounds
+//!
+//! A survivor holds at most [`MERGE_FAN_IN_MAX`] merged entities, at most
+//! [`MERGE_REDIRECT_MAX_HOPS`] levels deep, and one merge reroutes at most
+//! [`MERGE_REROUTE_MAX_STATEMENTS`] statements. A merge above any of them is
+//! refused with [`EntityMergeOpError::BoundExceeded`] and writes nothing.
+//!
+//! ## A merge is a redirect, not a rewrite
+//!
+//! An entity's names live on its mentions, each sealed under the
+//! writing subject's data key. A merge therefore folds no name: it sets
+//! `merged_into` and re-routes the graph rows, and a read of the
+//! survivor renders it from its own mentions **and** from those of
+//! everything merged into it. Nothing is copied, no subject's key is
+//! needed, and an unmerge is the removal of the redirect.
+//!
+//! The merged entity's resolver index rows are left in place for the
+//! same reason: its name still resolves — to its own id, which redirects
+//! to the survivor. Tearing them down would make the old name
+//! unresolvable, which is a different operation from merging.
 //!
 //! Callers MUST call `wtxn.commit()` after `merge_entity` /
 //! `unmerge_entity` returns `Ok(_)`.
 
-use std::collections::{BTreeMap, HashSet};
+use crate::space_stats::GraphRowTable;
+use crate::StatementWriteTransaction;
+use std::collections::BTreeMap;
 
 use brain_core::{
-    canonical_pair, EdgeKindRef, EntityId, EntityTypeId, MergeId, NodeRef, RelationId,
-    RelationTypeId, StatementKind, StatementObject,
+    canonical_pair, EdgeKindRef, EntityId, EntityTypeId, MemoryId, MergeId, NodeRef, RelationId,
+    RelationTypeId, StatementId, StatementKind, StatementObject,
 };
 use redb::{ReadableTable, WriteTransaction};
 
-use super::ops::{normalize_name, EntityOpError};
-use super::trigram::{
-    extract_trigrams, index_entity_trigrams, remove_entity_trigrams, trigrams_of_components,
-    TrigramOpError,
+use super::ops::{
+    entity_merged_from_inside_wtxn, EntityOpError, MERGE_FAN_IN_MAX, MERGE_REDIRECT_MAX_HOPS,
 };
-use crate::tables::edge::{
-    self, derived_by, origin, EdgeData, EdgeOpError, EDGES_REVERSE_TABLE, EDGES_TABLE,
+use super::trigram::TrigramOpError;
+use super::wtxn_rows::mention_records_identity;
+use crate::tables::edge::{self, EdgeData, EdgeKey, EdgeOpError, EDGES_REVERSE_TABLE, EDGES_TABLE};
+use crate::tables::entity::{flags, EntityMetadata, ENTITIES_TABLE, ENTITY_MERGED_FROM_TABLE};
+use crate::tables::entity_mention::{
+    citations_of_entity_bounds, mentions_of_memory_bounds, MentionStorageError,
+    ENTITY_MENTIONS_BY_MEMORY_TABLE, ENTITY_MENTION_CITATIONS_TABLE,
 };
-use crate::tables::entity::{
-    flags, EntityMetadata, ENTITIES_TABLE, ENTITY_ALIASES_TABLE, ENTITY_BY_CANONICAL_NAME_TABLE,
-};
+use crate::tables::memory::MEMORIES_TABLE;
 use crate::tables::merge::{
-    actor_kind, conflict_outcome, conflict_policy, AttributeConflictRecord, MergeRecord,
-    RelationReroute, StatementReroute, MERGE_LOG_TABLE,
+    actor_kind, CellResettle, ContestReroute, MergeRecord, RelationReroute, StatementReroute,
+    MERGE_LOG_TABLE,
 };
 use crate::tables::relation::{RelationMetadata, RELATION_METADATA_TABLE};
 use crate::tables::scope::RowScope;
 use crate::tables::statement::{
-    encode_object, StatementMetadata, STATEMENTS_BY_EVENT_TIME_TABLE,
+    encode_object, OpenStatementRows, StatementMetadata, STATEMENTS_BY_EVENT_TIME_TABLE,
     STATEMENTS_BY_OBJECT_ENTITY_TABLE, STATEMENTS_BY_SUBJECT_ID_TABLE, STATEMENTS_BY_SUBJECT_TABLE,
-    STATEMENTS_TABLE, STATEMENT_CHAIN_TABLE,
+    STATEMENT_CHAIN_TABLE,
 };
+
+use crate::tables::{apply_memory_count_delta, MemoryCountDelta};
 
 // ---------------------------------------------------------------------------
 // Public types.
@@ -104,6 +130,12 @@ pub enum EntityMergeOpError {
     #[error("entity_ops: {0}")]
     EntityOp(#[from] EntityOpError),
 
+    /// A rerouted claim's cell-index row could not be moved. A merge that
+    /// reported success here would leave the survivor's cell short the
+    /// claims it absorbed, so the whole merge fails instead.
+    #[error("statement op: {0}")]
+    StatementOp(#[from] crate::statement::StatementOpError),
+
     #[error("entity {0:?} not found")]
     EntityNotFound(EntityId),
 
@@ -135,7 +167,39 @@ pub enum EntityMergeOpError {
     /// No `MergeRecord` row found for the supplied merged entity.
     #[error("no active merge audit found for entity {0:?}")]
     AuditMissing(EntityId),
+
+    /// The merge would exceed a bound on what one merge may do. It wrote
+    /// nothing.
+    #[error("merge refused: {0}")]
+    BoundExceeded(MergeBound),
 }
+
+/// A bound one merge may not exceed.
+#[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeBound {
+    /// The survivor's merged-from set would hold `merged_from` entities,
+    /// above [`MERGE_FAN_IN_MAX`].
+    #[error(
+        "the survivor would have {merged_from} entities merged into it (max {MERGE_FAN_IN_MAX})"
+    )]
+    FanIn { merged_from: usize },
+    /// A redirect chain into the survivor would be `hops` long, above
+    /// [`MERGE_REDIRECT_MAX_HOPS`].
+    #[error(
+        "a merge chain into the survivor would be {hops} hops long (max {MERGE_REDIRECT_MAX_HOPS})"
+    )]
+    Depth { hops: usize },
+    /// The merge would reroute `statements` statements, above
+    /// [`MERGE_REROUTE_MAX_STATEMENTS`].
+    #[error(
+        "the merge would reroute {statements} statements (max {MERGE_REROUTE_MAX_STATEMENTS})"
+    )]
+    Statements { statements: usize },
+}
+
+/// Most statements one merge reroutes; a merge whose merged entity is the
+/// subject or object of more is refused.
+pub const MERGE_REROUTE_MAX_STATEMENTS: usize = 4096;
 
 /// Minimum confidence for a wire-initiated merge to apply.
 pub const MIN_MERGE_CONFIDENCE: f32 = 0.7;
@@ -154,6 +218,67 @@ pub struct MergeOutcome {
 }
 
 // ---------------------------------------------------------------------------
+// The merge audit id.
+// ---------------------------------------------------------------------------
+
+/// The audit id of the merge of `merged` into `survivor`, in `scope`, at
+/// `at_unix_nanos`.
+///
+/// **Derived, not minted.** The id is returned to the caller as the merge
+/// response's audit id and is therefore a handle a caller may pass back
+/// (**I1**), so it has to survive a restore. Replay re-executes the merge
+/// from a record that pins source, target, scope and instant — so deriving
+/// the id from exactly those four reproduces it, while minting one makes a
+/// restored corpus answer to a different id and leaves the operator holding
+/// one that names nothing.
+///
+/// Derived rather than pinned as a field for the reason the conflict id was:
+/// a pinned id would be a second source of truth for a value the record
+/// already determines, and the two could disagree.
+///
+/// The value is UUIDv7-shaped because the merge-log key is time-ordered: the
+/// 48-bit millisecond prefix is `at_unix_nanos`, so audit rows still sort by
+/// merge time, and the remaining bits come from a domain-separated digest
+/// that keeps the merge id out of every other handle's space.
+///
+/// **Two merges of the same pair in the same scope at the same nanosecond
+/// derive one id** and so collide on the merge-log key
+/// `(ns, space, at, merge_id)`, overwriting rather than appending. The
+/// collision is accepted rather than engineered around: a merge requires
+/// both entities unmerged, so the second of two such merges is refused by
+/// `AlreadyMerged` before it reaches the log, and a merge and a later
+/// re-merge of the same pair cannot share an instant because the unmerge
+/// between them consumed one. The minted id hid this by making every merge
+/// distinct, including the replay that is meant to reproduce one.
+#[must_use]
+pub fn merge_audit_id(
+    survivor: EntityId,
+    merged: EntityId,
+    scope: RowScope,
+    at_unix_nanos: u64,
+) -> MergeId {
+    let mut h = blake3::Hasher::new();
+    h.update(b"brain.entity.merge.audit_id");
+    h.update(&scope.namespace_id.to_be_bytes());
+    h.update(&scope.space_id_bytes);
+    h.update(&survivor.to_bytes());
+    h.update(&merged.to_bytes());
+    h.update(&at_unix_nanos.to_be_bytes());
+    let digest = h.finalize();
+    let d = digest.as_bytes();
+
+    let mut b = [0u8; 16];
+    let millis = at_unix_nanos / 1_000_000;
+    b[..6].copy_from_slice(&millis.to_be_bytes()[2..]);
+    b[6..].copy_from_slice(&d[..10]);
+    // UUID version 7 in the high nibble of octet 6, RFC 4122 variant in the
+    // top two bits of octet 8.
+    b[6] = 0x70 | (b[6] & 0x0f);
+    b[8] = 0x80 | (b[8] & 0x3f);
+    MergeId::from_bytes(b)
+}
+
+// ---------------------------------------------------------------------------
 // merge_entity.
 // ---------------------------------------------------------------------------
 
@@ -163,7 +288,7 @@ pub struct MergeOutcome {
 /// and relations re-routed onto the survivor.
 #[allow(clippy::too_many_arguments)]
 pub fn merge_entity(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     survivor: EntityId,
     merged: EntityId,
     confidence: f32,
@@ -212,180 +337,55 @@ pub fn merge_entity(
         });
     }
     let scope = survivor_row.scope();
+    require_fan_in_bound(wtxn, scope, survivor, merged)?;
 
-    let type_id = EntityTypeId(survivor_row.entity_type_id);
-
-    // Build the diff against survivor.
-    let pre_survivor_alias_norms: HashSet<String> = survivor_row
-        .aliases
-        .iter()
-        .map(|a| normalize_name(a))
-        .collect();
-    let pre_survivor_canonical_norm = normalize_name(&survivor_row.canonical_name);
-
-    // Aliases merged contributes: merged.canonical_name + merged.aliases,
-    // minus anything survivor already has (by normalized form).
-    let mut aliases_added: Vec<String> = Vec::new();
-    let mut already_in_survivor = pre_survivor_alias_norms.clone();
-    already_in_survivor.insert(pre_survivor_canonical_norm.clone());
-
-    let merged_canonical_norm = normalize_name(&merged_row.canonical_name);
-    if !already_in_survivor.contains(&merged_canonical_norm) {
-        aliases_added.push(merged_row.canonical_name.clone());
-        already_in_survivor.insert(merged_canonical_norm.clone());
-    }
-    for a in &merged_row.aliases {
-        let a_norm = normalize_name(a);
-        if !already_in_survivor.contains(&a_norm) {
-            aliases_added.push(a.clone());
-            already_in_survivor.insert(a_norm);
-        }
-    }
-
-    // Trigrams survivor gains. The "added" set is trigrams in merged's
-    // full trigram set that aren't already in survivor's set.
-    let survivor_pre_trigrams =
-        trigrams_of_components(&survivor_row.canonical_name, &survivor_row.aliases);
-    let merged_full_trigrams = {
-        let mut s = extract_trigrams(&normalize_name(&merged_row.canonical_name));
-        for a in &merged_row.aliases {
-            s.extend(extract_trigrams(&normalize_name(a)));
-        }
-        s
-    };
-    let trigrams_added: Vec<[u8; 3]> = merged_full_trigrams
-        .difference(&survivor_pre_trigrams)
-        .copied()
-        .collect();
-    let trigrams_added_set: HashSet<[u8; 3]> = trigrams_added.iter().copied().collect();
-
-    let mention_count_added = merged_row.mention_count;
-
-    // Step 6 — attribute fold (survivor_wins).
-    //
-    // Entity attributes are an opaque `attributes_blob` (a future
-    // rkyv `BTreeMap<String, Value>` — no keyed codec has landed), so a
-    // per-key union is not yet possible. The fold therefore operates at
-    // whole-blob granularity, which is the faithful degenerate case of
-    // survivor_wins: the survivor keeps its own blob unconditionally; a
-    // survivor that carried no attributes adopts merged's blob (the only
-    // "add what only merged holds" move available without keys). When
-    // both blobs are non-empty and differ, one conflict record is stamped
-    // so the decision is auditable and reversible.
-    let survivor_attributes_before = survivor_row.attributes_blob.clone();
-    let mut attribute_conflicts: Vec<AttributeConflictRecord> = Vec::new();
-    let adopt_merged_attributes =
-        survivor_row.attributes_blob.is_empty() && !merged_row.attributes_blob.is_empty();
-    if !survivor_row.attributes_blob.is_empty()
-        && !merged_row.attributes_blob.is_empty()
-        && survivor_row.attributes_blob != merged_row.attributes_blob
-    {
-        attribute_conflicts.push(AttributeConflictRecord {
-            // Whole-blob sentinel until the keyed attribute codec lands.
-            attribute_key: "*".to_string(),
-            survivor_value_blob: survivor_row.attributes_blob.clone(),
-            merged_value_blob: merged_row.attributes_blob.clone(),
-            policy: conflict_policy::SURVIVOR_WINS,
-            outcome: conflict_outcome::KEPT_SURVIVOR,
-        });
-    }
+    // No name diff. The survivor's name is rendered from the union of
+    // its own mentions and the merged entity's, so the merge copies
+    // nothing and the merged row keeps its own mentions where they are.
 
     // Steps 8 + 9 — re-route statements and relations onto the survivor.
     // Both run in this same write transaction, so the whole merge is
     // atomic. Scope-bounded: the enumerations range only within the
     // merge's `(namespace, space)`.
-    let rerouted_statements =
-        reroute_statements(wtxn, scope, merged, survivor, survivor_row.entity_id_bytes)?;
-    let rerouted_relations = reroute_relations(
+    let StatementReroutes {
+        statements: rerouted_statements,
+        contests: rerouted_contests,
+        resettled: resettled_cells,
+    } = reroute_statements(
         wtxn,
         scope,
         merged,
+        survivor,
         survivor_row.entity_id_bytes,
         now_unix_nanos,
     )?;
+    let rerouted_relations = reroute_relations(wtxn, scope, merged, survivor_row.entity_id_bytes)?;
     let statements_rerouted = u32::try_from(rerouted_statements.len()).unwrap_or(u32::MAX);
     let relations_rerouted = u32::try_from(rerouted_relations.len()).unwrap_or(u32::MAX);
 
-    // 1. Tear down merged's secondary indexes (canonical_name + aliases).
-    {
-        let mut t = wtxn.open_table(ENTITY_BY_CANONICAL_NAME_TABLE)?;
-        t.remove(&(
-            scope.namespace_id,
-            scope.space_id_bytes,
-            merged_row.entity_type_id,
-            merged_canonical_norm.as_str(),
-        ))?;
-    }
-    {
-        let mut t = wtxn.open_table(ENTITY_ALIASES_TABLE)?;
-        for a in &merged_row.aliases {
-            let n = normalize_name(a);
-            t.remove(&(
-                scope.namespace_id,
-                scope.space_id_bytes,
-                merged_row.entity_type_id,
-                n.as_str(),
-                merged_row.entity_id_bytes,
-            ))?;
-        }
-    }
+    adjust_merged_memory_entity_counts(wtxn, scope, survivor, merged, -1)?;
 
-    // 2. Tear down merged's trigrams.
-    remove_entity_trigrams(wtxn, scope, type_id, merged, &merged_full_trigrams)?;
-
-    // 3. Update survivor's secondary indexes for the new aliases.
-    if !aliases_added.is_empty() {
-        let mut t = wtxn.open_table(ENTITY_ALIASES_TABLE)?;
-        for a in &aliases_added {
-            let n = normalize_name(a);
-            t.insert(
-                &(
-                    scope.namespace_id,
-                    scope.space_id_bytes,
-                    survivor_row.entity_type_id,
-                    n.as_str(),
-                    survivor_row.entity_id_bytes,
-                ),
-                &(),
-            )?;
-        }
-    }
-
-    // 4. Update survivor's trigrams for the additions.
-    index_entity_trigrams(wtxn, scope, type_id, survivor, &trigrams_added_set)?;
-
-    // 5. Mutate survivor row in memory: extend aliases, fold mention_count,
-    //    fold attributes (survivor_wins; adopt merged's blob only when the
-    //    survivor carried none).
-    let mut survivor_next = survivor_row.clone();
-    for a in &aliases_added {
-        survivor_next.aliases.push(a.clone());
-    }
-    survivor_next.mention_count = survivor_next
-        .mention_count
-        .saturating_add(mention_count_added);
-    if adopt_merged_attributes {
-        survivor_next.attributes_blob = merged_row.attributes_blob.clone();
-    }
-    survivor_next.updated_at_unix_nanos = now_unix_nanos;
-
-    // 6. Mutate merged row: set merged_into, MERGED flag, updated_at.
-    //    Keep merged.aliases populated so unmerge can re-add them to
-    //    the secondary indexes from this row directly.
+    // 1. Set the redirect. The survivor row is untouched: it gains no
+    //    alias, no counter and no attribute, because a read already
+    //    unions the merged entity's mentions into it.
+    let survivor_next = survivor_row.clone();
     let mut merged_next = merged_row.clone();
     merged_next.merged_into_bytes = Some(survivor_row.entity_id_bytes);
     merged_next.flags |= flags::MERGED;
-    merged_next.updated_at_unix_nanos = now_unix_nanos;
 
     // 7. Write both rows back.
     {
         let mut t = wtxn.open_table(ENTITIES_TABLE)?;
-        t.insert(&survivor_next.entity_id_bytes, &survivor_next)?;
-        t.insert(&merged_next.entity_id_bytes, &merged_next)?;
+        t.put_graph_row(wtxn, &survivor_next.entity_id_bytes, &survivor_next)?;
+        t.put_graph_row(wtxn, &merged_next.entity_id_bytes, &merged_next)?;
+    }
+    {
+        let mut t = wtxn.open_table(ENTITY_MERGED_FROM_TABLE)?;
+        t.insert(&merged_from_key(scope, survivor, merged), &now_unix_nanos)?;
     }
 
     // 8. Write merge audit row.
-    let merge_id = MergeId::new();
+    let merge_id = merge_audit_id(survivor, merged, scope, now_unix_nanos);
     let mut audit = MergeRecord::new(
         merge_id,
         survivor,
@@ -397,18 +397,23 @@ pub fn merge_entity(
         actor.kind_byte(),
         actor.space_bytes(),
     );
-    audit.aliases_added = aliases_added;
-    audit.trigrams_added = trigrams_added;
-    audit.attribute_conflicts = attribute_conflicts;
-    audit.mention_count_added = mention_count_added;
     audit.statements_rerouted = statements_rerouted;
     audit.relations_rerouted = relations_rerouted;
     audit.rerouted_statements = rerouted_statements;
     audit.rerouted_relations = rerouted_relations;
-    audit.survivor_attributes_before = survivor_attributes_before;
+    audit.rerouted_contests = rerouted_contests;
+    audit.resettled_cells = resettled_cells;
     {
         let mut t = wtxn.open_table(MERGE_LOG_TABLE)?;
-        t.insert(&(now_unix_nanos, audit.merge_id_bytes), &audit)?;
+        t.insert(
+            &(
+                scope.namespace_id,
+                scope.space_id_bytes,
+                now_unix_nanos,
+                audit.merge_id_bytes,
+            ),
+            &audit,
+        )?;
     }
 
     Ok(MergeOutcome {
@@ -424,14 +429,15 @@ pub fn merge_entity(
 
 /// Reverse a recent merge identified by the `merged` entity.
 ///
-/// Restores the merged entity, strips the survivor of everything the
-/// merge contributed (aliases, mention_count, attributes), and re-points
-/// every re-routed statement / relation back to the merged entity using
-/// the audit's recorded diff.
+/// Restores the merged entity, removes it from the survivor's merged-from
+/// set (so the survivor renders, and counts mentions, from its own
+/// mentions again), returns every claim the merge's re-resolution moved to
+/// the currency it had, and re-points every re-routed statement / relation
+/// back to the merged entity using the audit's recorded diff.
 ///
 /// Returns the survivor's `EntityId` for caller convenience.
 pub fn unmerge_entity(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     merged: EntityId,
     actor: MergeActor,
     now_unix_nanos: u64,
@@ -442,9 +448,11 @@ pub fn unmerge_entity(
         .ok_or(EntityMergeOpError::NotMerged(merged))?;
     let survivor: EntityId = survivor_id_bytes.into();
     let survivor_row = load_entity(wtxn, survivor)?;
+    // Both rows share the owning scope (a merge never crosses tenants).
+    let scope = merged_row.scope();
 
     // Find the most recent active audit row for this merged entity.
-    let audit_key = find_active_audit(wtxn, merged)?;
+    let audit_key = find_active_audit(wtxn, scope, merged)?;
     let mut audit = {
         let t = wtxn.open_table(MERGE_LOG_TABLE)?;
         let row: Option<MergeRecord> = t.get(&audit_key)?.map(|g| g.value());
@@ -458,100 +466,36 @@ pub fn unmerge_entity(
         return Err(EntityMergeOpError::OutOfGracePeriod);
     }
 
-    let type_id = EntityTypeId(merged_row.entity_type_id);
-    // Both rows share the owning scope (a merge never crosses tenants).
-    let scope = merged_row.scope();
-
-    // Unmerge mechanics.
-
-    // 1. Strip survivor of merged's contribution.
-    let aliases_added_set: HashSet<String> = audit
-        .aliases_added
-        .iter()
-        .map(|a| normalize_name(a))
-        .collect();
-    let mut survivor_next = survivor_row.clone();
-    survivor_next
-        .aliases
-        .retain(|a| !aliases_added_set.contains(&normalize_name(a)));
-    survivor_next.mention_count = survivor_next
-        .mention_count
-        .saturating_sub(audit.mention_count_added);
-    // Restore the survivor's pre-merge attribute blob (survivor_wins fold
-    // either left it untouched or, if the survivor had none, adopted
-    // merged's — either way the recorded snapshot is the exact reversal).
-    survivor_next.attributes_blob = audit.survivor_attributes_before.clone();
-    survivor_next.updated_at_unix_nanos = now_unix_nanos;
-
-    // 2. Strip survivor's secondary indexes of merged's contribution.
-    {
-        let mut t = wtxn.open_table(ENTITY_ALIASES_TABLE)?;
-        for a in &audit.aliases_added {
-            let n = normalize_name(a);
-            t.remove(&(
-                scope.namespace_id,
-                scope.space_id_bytes,
-                survivor_row.entity_type_id,
-                n.as_str(),
-                survivor_row.entity_id_bytes,
-            ))?;
-        }
-    }
-    let trigrams_added_set: HashSet<[u8; 3]> = audit.trigrams_added.iter().copied().collect();
-    remove_entity_trigrams(wtxn, scope, type_id, survivor, &trigrams_added_set)?;
-
-    // 3. Restore merged entity.
+    // Remove the redirect to restore the merged entity as a separate entity.
+    let survivor_next = survivor_row.clone();
     let mut merged_next = merged_row.clone();
     merged_next.merged_into_bytes = None;
     merged_next.flags &= !flags::MERGED;
-    merged_next.updated_at_unix_nanos = now_unix_nanos;
 
-    // 4. Re-add merged to secondary indexes (canonical_name + aliases).
-    {
-        let mut t = wtxn.open_table(ENTITY_BY_CANONICAL_NAME_TABLE)?;
-        t.insert(
-            &(
-                scope.namespace_id,
-                scope.space_id_bytes,
-                merged_row.entity_type_id,
-                normalize_name(&merged_row.canonical_name).as_str(),
-            ),
-            &merged_row.entity_id_bytes,
-        )?;
+    // 5a. Return every claim the merge's re-resolution moved, while the
+    //     claims still sit in the survivor's cells.
+    for cell in audit.resettled_cells.iter().rev() {
+        crate::statement::cell_resettle_revert(wtxn, scope, survivor, cell)?;
     }
-    {
-        let mut t = wtxn.open_table(ENTITY_ALIASES_TABLE)?;
-        for a in &merged_row.aliases {
-            let n = normalize_name(a);
-            t.insert(
-                &(
-                    scope.namespace_id,
-                    scope.space_id_bytes,
-                    merged_row.entity_type_id,
-                    n.as_str(),
-                    merged_row.entity_id_bytes,
-                ),
-                &(),
-            )?;
-        }
-    }
-
-    // 5. Re-add merged's trigrams.
-    let merged_full_trigrams =
-        trigrams_of_components(&merged_row.canonical_name, &merged_row.aliases);
-    index_entity_trigrams(wtxn, scope, type_id, merged, &merged_full_trigrams)?;
 
     // 5b. Re-point every re-routed statement / relation back to the merged
     //     entity (exact reversal driven by the audit's recorded diff).
     reverse_statement_reroutes(wtxn, scope, &audit.rerouted_statements, merged, survivor)?;
-    reverse_relation_reroutes(wtxn, &audit.rerouted_relations, now_unix_nanos)?;
+    reverse_relation_reroutes(wtxn, &audit.rerouted_relations)?;
+    reverse_contest_reroutes(wtxn, scope, &audit.rerouted_contests, merged, survivor)?;
 
     // 6. Write both rows back.
     {
         let mut t = wtxn.open_table(ENTITIES_TABLE)?;
-        t.insert(&survivor_next.entity_id_bytes, &survivor_next)?;
-        t.insert(&merged_next.entity_id_bytes, &merged_next)?;
+        t.put_graph_row(wtxn, &survivor_next.entity_id_bytes, &survivor_next)?;
+        t.put_graph_row(wtxn, &merged_next.entity_id_bytes, &merged_next)?;
     }
+    {
+        let mut t = wtxn.open_table(ENTITY_MERGED_FROM_TABLE)?;
+        t.remove(&merged_from_key(scope, survivor, merged))?;
+    }
+
+    adjust_merged_memory_entity_counts(wtxn, scope, survivor, merged, 1)?;
 
     // 7. Mark the audit row as unmerged + finalized.
     audit.unmerged_at_unix_nanos = now_unix_nanos;
@@ -583,13 +527,23 @@ pub fn unmerge_entity(
 /// member by `+1` would collide in the version-keyed chain table, so the
 /// chain is shifted by a uniform delta (its current max version) — this
 /// preserves ordering AND leaves every version unique.
+///
+/// Every re-keyed cell is then re-resolved
+/// ([`crate::statement::cell_resettle`]), so a single-valued cell that now
+/// holds a claim of each entity keeps one current value or opens a contest,
+/// and a multi-valued cell keeps every distinct object current, ordering by
+/// tier only two claims naming one object.
+///
+/// Refuses with [`MergeBound::Statements`], before writing anything, when
+/// more than [`MERGE_REROUTE_MAX_STATEMENTS`] statements reference `merged`.
 fn reroute_statements(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     scope: RowScope,
     merged: EntityId,
     survivor: EntityId,
     survivor_bytes: [u8; 16],
-) -> Result<Vec<StatementReroute>, EntityMergeOpError> {
+    now_unix_nanos: u64,
+) -> Result<StatementReroutes, EntityMergeOpError> {
     let ns = scope.namespace_id;
     let ag = scope.space_id_bytes;
     let merged_b = merged.to_bytes();
@@ -623,10 +577,16 @@ fn reroute_statements(
         }
     }
 
+    if sides.len() > MERGE_REROUTE_MAX_STATEMENTS {
+        return Err(EntityMergeOpError::BoundExceeded(MergeBound::Statements {
+            statements: sides.len(),
+        }));
+    }
+
     // Phase B — load the affected rows.
     let mut rows: Vec<(bool, bool, StatementMetadata)> = Vec::with_capacity(sides.len());
     {
-        let t = wtxn.open_table(STATEMENTS_TABLE)?;
+        let t = wtxn.open_statement_rows()?;
         for (sid, (subj, obj)) in &sides {
             let Some(m) = t.get(sid)?.map(|g| g.value()) else {
                 continue;
@@ -665,7 +625,11 @@ fn reroute_statements(
 
     // Phase D — apply mutations with one handle per table.
     let mut records: Vec<StatementReroute> = Vec::with_capacity(rows.len());
-    let mut st = wtxn.open_table(STATEMENTS_TABLE)?;
+    // Every cell a subject-side reroute re-keys. The contest index is keyed
+    // on the same cell, so each of these may carry a contest row that has to
+    // move with the claims.
+    let mut recelled: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+    let mut st = wtxn.open_statement_rows_mut()?;
     let mut bys = wtxn.open_table(STATEMENTS_BY_SUBJECT_TABLE)?;
     let mut bysi = wtxn.open_table(STATEMENTS_BY_SUBJECT_ID_TABLE)?;
     let mut byo = wtxn.open_table(STATEMENTS_BY_OBJECT_ENTITY_TABLE)?;
@@ -714,6 +678,23 @@ fn reroute_statements(
             bysi.remove(&(ns, ag, merged_b, m.statement_id_bytes))?;
             bysi.insert(&(ns, ag, survivor_bytes, m.statement_id_bytes), &())?;
 
+            // The claim's cell is `(subject, predicate)`, so re-pointing the
+            // subject re-keys it: the claim leaves the merged entity's cell
+            // and joins the survivor's. §5b resolves a cell from this index
+            // and never from the candidate set, so a reroute that skipped it
+            // would leave the survivor's cell answering as though every
+            // absorbed claim did not exist.
+            crate::statement::cell_index_resubject(
+                wtxn,
+                scope,
+                merged_b,
+                survivor_bytes,
+                m.predicate_id,
+                m.is_current,
+                &m.statement_id_bytes,
+            )?;
+            recelled.insert(m.predicate_id);
+
             if m.kind == StatementKind::Event.as_u8() {
                 if let Some(event_at) = m.event_at_unix_nanos {
                     byt.remove(&(ns, ag, event_at, merged_b, m.statement_id_bytes))?;
@@ -736,7 +717,7 @@ fn reroute_statements(
             m.version = new_version;
         }
 
-        st.insert(&m.statement_id_bytes, &m)?;
+        st.put_graph_row(&m.statement_id_bytes, &m)?;
         records.push(StatementReroute {
             statement_id_bytes: m.statement_id_bytes,
             subject_changed: u8::from(subj),
@@ -746,14 +727,210 @@ fn reroute_statements(
             chain_root_bytes: m.chain_root_bytes,
         });
     }
-    Ok(records)
+
+    // The contest over a cell moves with the cell. §6c keeps a durable row
+    // naming the contesting claims and §5b reads it to tell a contested cell
+    // from an emptied one; a merge that re-keyed the claims and left the
+    // contest on the merged-away subject makes `statements_contesting` answer
+    // nothing for the survivor while its rows read `Contested`, so the cell
+    // read answers `EMPTY` for a contested cell.
+    drop((st, bys, bysi, byo, byt, cht));
+    let mut contests: Vec<ContestReroute> = Vec::new();
+    for predicate_id in &recelled {
+        let Some(moved) = crate::statement::contest_resubject(
+            wtxn,
+            scope,
+            merged,
+            survivor,
+            brain_core::PredicateId(*predicate_id),
+        )?
+        else {
+            continue;
+        };
+        contests.push(ContestReroute {
+            predicate_id: moved.predicate_id,
+            audit_id_bytes: moved.audit_id_bytes,
+            detected_at_unix_nanos: moved.detected_at_unix_nanos,
+            claim_ids: moved.claim_ids,
+            unioned: u8::from(moved.unioned),
+        });
+    }
+
+    // A re-keyed cell now holds the claims of both entities, which the write
+    // path never resolved against each other.
+    let arrived: Vec<StatementId> = records
+        .iter()
+        .filter(|r| r.subject_changed != 0)
+        .map(|r| StatementId::from_bytes(r.statement_id_bytes))
+        .collect();
+    let mut resettled: Vec<CellResettle> = Vec::new();
+    for predicate_id in recelled {
+        if let Some(cell) = crate::statement::cell_resettle(
+            wtxn,
+            scope,
+            survivor,
+            brain_core::PredicateId(predicate_id),
+            &arrived,
+            now_unix_nanos,
+        )? {
+            resettled.push(cell);
+        }
+    }
+
+    Ok(StatementReroutes {
+        statements: records,
+        contests,
+        resettled,
+    })
+}
+
+/// What [`reroute_statements`] changed, as the merge audit records it.
+struct StatementReroutes {
+    statements: Vec<StatementReroute>,
+    contests: Vec<ContestReroute>,
+    resettled: Vec<CellResettle>,
+}
+
+/// Refuse a merge whose survivor would exceed [`MERGE_FAN_IN_MAX`] merged
+/// entities or [`MERGE_REDIRECT_MAX_HOPS`] redirect levels. Both entities are
+/// unmerged, so each is the root of its own merged-from set, and the merge
+/// hangs the merged entity's set one level under the survivor.
+fn require_fan_in_bound(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    survivor: EntityId,
+    merged: EntityId,
+) -> Result<(), EntityMergeOpError> {
+    let into_survivor = entity_merged_from_inside_wtxn(wtxn, scope, survivor)?;
+    let into_merged = entity_merged_from_inside_wtxn(wtxn, scope, merged)?;
+    let merged_from = into_survivor.entities.len() + 1 + into_merged.entities.len();
+    if merged_from > MERGE_FAN_IN_MAX {
+        return Err(EntityMergeOpError::BoundExceeded(MergeBound::FanIn {
+            merged_from,
+        }));
+    }
+    let hops = into_merged.depth + 1;
+    if hops > MERGE_REDIRECT_MAX_HOPS {
+        return Err(EntityMergeOpError::BoundExceeded(MergeBound::Depth {
+            hops,
+        }));
+    }
+    Ok(())
+}
+
+/// Adjust each memory that cites the transitioning redirect tree once.
+fn adjust_merged_memory_entity_counts(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    mut survivor: EntityId,
+    merged: EntityId,
+    delta: i64,
+) -> Result<(), EntityMergeOpError> {
+    // A store without a records owner keeps no per-memory counts.
+    let Some(identity) = mention_records_identity(wtxn, scope).map_err(EntityOpError::from)? else {
+        return Ok(());
+    };
+    // The direct survivor may itself have been merged before this unmerge.
+    let direct_survivor = survivor;
+    let mut hops = 0;
+    let survivor_is_person = loop {
+        let row = load_entity(wtxn, survivor)?;
+        let Some(next) = row.merged_into() else {
+            break row.is_person();
+        };
+        if hops == MERGE_REDIRECT_MAX_HOPS {
+            return Err(EntityOpError::MergeRedirectCycle(direct_survivor).into());
+        }
+        survivor = next;
+        hops += 1;
+    };
+    let merged_is_person = load_entity(wtxn, merged)?.is_person();
+    let survivor_tree = entity_merged_from_inside_wtxn(wtxn, scope, survivor)?;
+    let merged_tree = entity_merged_from_inside_wtxn(wtxn, scope, merged)?;
+    let merged_entities: Vec<_> = std::iter::once(merged)
+        .chain(merged_tree.entities)
+        .collect();
+    let citations = wtxn.open_table(ENTITY_MENTION_CITATIONS_TABLE)?;
+    let by_memory = wtxn.open_table(ENTITY_MENTIONS_BY_MEMORY_TABLE)?;
+    let memories = wtxn.open_table(MEMORIES_TABLE)?;
+    let first_citation = |memory, entity: EntityId| {
+        let (mut low, mut high) = mentions_of_memory_bounds(scope, memory);
+        low.3 = entity.to_bytes();
+        high.3 = low.3;
+        Ok::<_, EntityMergeOpError>(
+            by_memory
+                .range(low..=high)?
+                .next()
+                .transpose()?
+                .map(|(key, _)| (key.value().4, key.value().5)),
+        )
+    };
+
+    for (index, entity) in merged_entities.iter().enumerate() {
+        let (low, high) = citations_of_entity_bounds(scope, *entity);
+        'citation: for entry in citations.range(low..=high)? {
+            let (key, _) = entry?;
+            let (_, _, _, time, sequence, memory_bytes) = key.value();
+            let memory = MemoryId::from_be_bytes(memory_bytes);
+            // Only the first spelling of the first cited entity in this tree contributes.
+            if first_citation(memory, *entity)? != Some((time, sequence)) {
+                continue;
+            }
+            for previous in &merged_entities[..index] {
+                if first_citation(memory, *previous)?.is_some() {
+                    continue 'citation;
+                }
+            }
+            if !memories.get(memory_bytes)?.is_some_and(|row| {
+                let row = row.value();
+                scope.owns(row.namespace_id, row.space_id_bytes)
+            }) {
+                continue;
+            }
+            let mut shared = false;
+            for other in std::iter::once(survivor).chain(survivor_tree.entities.iter().copied()) {
+                if first_citation(memory, other)?.is_some() {
+                    shared = true;
+                    break;
+                }
+            }
+            let entities = i64::from(shared) * delta;
+            let people =
+                (i64::from(merged_is_person) - i64::from(!shared && survivor_is_person)) * delta;
+            if entities != 0 || people != 0 {
+                apply_memory_count_delta(
+                    wtxn,
+                    scope,
+                    identity,
+                    memory,
+                    MemoryCountDelta::entity_change(entities, people),
+                )
+                .map_err(MentionStorageError::from)
+                .map_err(EntityOpError::from)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn merged_from_key(
+    scope: RowScope,
+    survivor: EntityId,
+    merged: EntityId,
+) -> crate::tables::entity::MergedFromKey {
+    (
+        scope.namespace_id,
+        scope.space_id_bytes,
+        survivor.to_bytes(),
+        merged.to_bytes(),
+    )
 }
 
 /// Reverse [`reroute_statements`] using the recorded diff: re-point each
 /// statement's subject / object back to `merged` and restore the version
 /// + chain-table key.
 fn reverse_statement_reroutes(
-    wtxn: &WriteTransaction,
+    wtxn: &StatementWriteTransaction,
     scope: RowScope,
     records: &[StatementReroute],
     merged: EntityId,
@@ -767,14 +944,14 @@ fn reverse_statement_reroutes(
     let merged_b = merged.to_bytes();
     let survivor_b = survivor.to_bytes();
 
-    let mut st = wtxn.open_table(STATEMENTS_TABLE)?;
+    let mut st = wtxn.open_statement_rows_mut()?;
     let mut bys = wtxn.open_table(STATEMENTS_BY_SUBJECT_TABLE)?;
     let mut bysi = wtxn.open_table(STATEMENTS_BY_SUBJECT_ID_TABLE)?;
     let mut byo = wtxn.open_table(STATEMENTS_BY_OBJECT_ENTITY_TABLE)?;
     let mut byt = wtxn.open_table(STATEMENTS_BY_EVENT_TIME_TABLE)?;
     let mut cht = wtxn.open_table(STATEMENT_CHAIN_TABLE)?;
     for r in records {
-        let Some(mut m) = st.get(&r.statement_id_bytes)?.map(|g| g.value()) else {
+        let Some(mut m) = st.get(r.statement_id_bytes)?.map(|g| g.value()) else {
             continue;
         };
 
@@ -813,6 +990,19 @@ fn reverse_statement_reroutes(
             bysi.remove(&(ns, ag, survivor_b, m.statement_id_bytes))?;
             bysi.insert(&(ns, ag, merged_b, m.statement_id_bytes), &())?;
 
+            // And return the claim's cell row with it: an unmerge that left
+            // the row in the survivor's cell would leave the survivor
+            // answering with the un-merged entity's value.
+            crate::statement::cell_index_resubject(
+                wtxn,
+                scope,
+                survivor_b,
+                merged_b,
+                m.predicate_id,
+                m.is_current,
+                &m.statement_id_bytes,
+            )?;
+
             if m.kind == StatementKind::Event.as_u8() {
                 if let Some(event_at) = m.event_at_unix_nanos {
                     byt.remove(&(ns, ag, event_at, survivor_b, m.statement_id_bytes))?;
@@ -835,7 +1025,37 @@ fn reverse_statement_reroutes(
             m.version = r.old_version;
         }
 
-        st.insert(&m.statement_id_bytes, &m)?;
+        st.put_graph_row(&m.statement_id_bytes, &m)?;
+    }
+    Ok(())
+}
+
+/// Put each moved contest row back on the merged entity's cell.
+///
+/// A contest the operator resolved between the merge and the unmerge is left
+/// alone: leaving `Contested` is an operation (§6c), so re-opening it from a
+/// recorded diff would be this layer inferring a contest.
+fn reverse_contest_reroutes(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    records: &[ContestReroute],
+    merged: EntityId,
+    survivor: EntityId,
+) -> Result<(), EntityMergeOpError> {
+    for r in records {
+        crate::statement::contest_restore(
+            wtxn,
+            scope,
+            merged,
+            survivor,
+            &crate::statement::ContestMoved {
+                predicate_id: r.predicate_id,
+                audit_id_bytes: r.audit_id_bytes,
+                detected_at_unix_nanos: r.detected_at_unix_nanos,
+                claim_ids: r.claim_ids.clone(),
+                unioned: r.unioned != 0,
+            },
+        )?;
     }
     Ok(())
 }
@@ -854,7 +1074,6 @@ fn reroute_relations(
     scope: RowScope,
     merged: EntityId,
     survivor_bytes: [u8; 16],
-    now_unix_nanos: u64,
 ) -> Result<Vec<RelationReroute>, EntityMergeOpError> {
     let merged_b = merged.to_bytes();
     let entity_tag = NodeRef::Entity(merged).tag();
@@ -882,7 +1101,7 @@ fn reroute_relations(
     let mut edges = wtxn.open_table(EDGES_TABLE)?;
     let mut reverse = wtxn.open_table(EDGES_REVERSE_TABLE)?;
     let mut sidecar = wtxn.open_table(RELATION_METADATA_TABLE)?;
-    for (rel_id, m) in affected {
+    for (rel_id, mut m) in affected {
         let from_changed = m.from_tag == entity_tag && m.from_bytes == merged_b;
         let to_changed = m.to_tag == entity_tag && m.to_bytes == merged_b;
         let old_from = m.from_bytes;
@@ -909,28 +1128,19 @@ fn reroute_relations(
             old_to,
             new_from,
             new_to,
-            now_unix_nanos,
         )?;
 
-        let mut nm = m.clone();
-        nm.from_bytes = new_from;
-        nm.to_bytes = new_to;
-        sidecar.insert(&rel_id.to_bytes(), &nm)?;
+        m.from_bytes = new_from;
+        m.to_bytes = new_to;
+        sidecar.put_graph_row(wtxn, &rel_id.to_bytes(), &m)?;
 
-        // A reroute can collide with an existing current relation of the
-        // same (from, type, to). Edge rows never clash (the disambiguator
-        // is the unique RelationId), so no data is lost, but two current
-        // relations may now violate a One* cardinality. v1 keeps both
-        // pointing at the survivor and logs the collision rather than
-        // tombstoning (which would complicate reversal); a cardinality
-        // sweep is the place to reconcile.
-        if let Some(dupe) = find_current_duplicate(&sidecar, scope, &nm, rel_id)? {
-            tracing::warn!(
+        // Reversible merges retain both relation IDs when a qualified tuple collides.
+        if let Some(dupe) = find_current_duplicate(&edges, &sidecar, &m, rel_id)? {
+            tracing::debug!(
                 target: "brain_metadata::merge",
-                relation = ?rel_id,
-                duplicate = ?dupe,
-                "entity merge re-routed a relation onto an endpoint that already has a \
-                 current relation of the same type; both retained"
+                relation = %rel_id.0.simple(),
+                duplicate = %dupe.0.simple(),
+                "entity merge retained a qualified relation collision"
             );
         }
 
@@ -953,7 +1163,6 @@ fn reroute_relations(
 fn reverse_relation_reroutes(
     wtxn: &WriteTransaction,
     records: &[RelationReroute],
-    now_unix_nanos: u64,
 ) -> Result<(), EntityMergeOpError> {
     if records.is_empty() {
         return Ok(());
@@ -962,7 +1171,7 @@ fn reverse_relation_reroutes(
     let mut reverse = wtxn.open_table(EDGES_REVERSE_TABLE)?;
     let mut sidecar = wtxn.open_table(RELATION_METADATA_TABLE)?;
     for r in records {
-        let Some(m) = sidecar.get(&r.relation_id_bytes)?.map(|g| g.value()) else {
+        let Some(mut m) = sidecar.get(&r.relation_id_bytes)?.map(|g| g.value()) else {
             continue;
         };
         let rel_id = RelationId::from(r.relation_id_bytes);
@@ -977,12 +1186,10 @@ fn reverse_relation_reroutes(
             r.new_to_bytes,
             r.old_from_bytes,
             r.old_to_bytes,
-            now_unix_nanos,
         )?;
-        let mut nm = m.clone();
-        nm.from_bytes = r.old_from_bytes;
-        nm.to_bytes = r.old_to_bytes;
-        sidecar.insert(&r.relation_id_bytes, &nm)?;
+        m.from_bytes = r.old_from_bytes;
+        m.to_bytes = r.old_to_bytes;
+        sidecar.put_graph_row(wtxn, &r.relation_id_bytes, &m)?;
     }
     Ok(())
 }
@@ -1001,33 +1208,21 @@ fn rewrite_relation_edges(
     old_to: [u8; 16],
     new_from: [u8; 16],
     new_to: [u8; 16],
-    now_unix_nanos: u64,
 ) -> Result<(), EntityMergeOpError> {
+    // Typed entity edges have no memory link count contribution.
     let kind = EdgeKindRef::Typed(RelationTypeId::from(m.relation_type_id));
     let disamb = rel_id.to_bytes();
     let old_from_n = NodeRef::Entity(EntityId::from(old_from));
     let old_to_n = NodeRef::Entity(EntityId::from(old_to));
 
-    // Preserve the existing edge weight/provenance if present. `Table`
-    // (write handle) supports point reads, so no separate read txn.
-    let existing_key = edge::EdgeKey {
+    let existing_key = EdgeKey {
         from: old_from_n,
         kind,
         to: old_to_n,
         disambiguator: disamb,
     }
     .encode();
-    let data = edges
-        .get(existing_key.as_slice())?
-        .map(|g| g.value())
-        .unwrap_or_else(|| {
-            EdgeData::new(
-                1.0,
-                origin::AUTO_DERIVED,
-                derived_by::CLIENT,
-                now_unix_nanos,
-            )
-        });
+    let data = edges.get(existing_key.as_slice())?.map(|g| g.value());
 
     let symmetric = m.is_symmetric();
     edge::unlink(edges, reverse, old_from_n, kind, old_to_n, disamb)?;
@@ -1035,6 +1230,10 @@ fn rewrite_relation_edges(
         edge::unlink(edges, reverse, old_to_n, kind, old_from_n, disamb)?;
     }
 
+    // Forgotten relations have no direction postings until their evidence is restored.
+    let Some(data) = data else {
+        return Ok(());
+    };
     let new_from_n = NodeRef::Entity(EntityId::from(new_from));
     let new_to_n = NodeRef::Entity(EntityId::from(new_to));
     edge::link(edges, reverse, new_from_n, kind, new_to_n, disamb, &data)?;
@@ -1044,32 +1243,42 @@ fn rewrite_relation_edges(
     Ok(())
 }
 
-/// Return a current relation that shares `(from, type, to)` with `nm`
-/// but is a different relation id, if one exists — used only to flag a
-/// cardinality collision after a merge reroute.
+/// A merge collision matches the ordered endpoints, type, qualifications and open label.
 fn find_current_duplicate(
+    edges: &redb::Table<'_, &[u8], EdgeData>,
     sidecar: &redb::Table<'_, [u8; 16], RelationMetadata>,
-    scope: RowScope,
-    nm: &RelationMetadata,
+    row: &RelationMetadata,
     rel_id: RelationId,
 ) -> Result<Option<RelationId>, EntityMergeOpError> {
-    if nm.is_current == 0 {
+    if !row.is_current() {
         return Ok(None);
     }
-    for entry in sidecar.iter()? {
-        let (k, v) = entry?;
-        let other_id = RelationId::from(k.value());
+    let mut key = EdgeKey {
+        from: NodeRef::Entity(EntityId::from(row.from_bytes)),
+        kind: EdgeKindRef::Typed(RelationTypeId::from(row.relation_type_id)),
+        to: NodeRef::Entity(EntityId::from(row.to_bytes)),
+        disambiguator: [0; 16],
+    };
+    let lo = key.encode();
+    key.disambiguator = [u8::MAX; 16];
+    let hi = key.encode();
+    for entry in edges.range(lo.as_slice()..=hi.as_slice())? {
+        let (key, _) = entry?;
+        let bytes = EdgeKey::decode(key.value())
+            .map_err(EdgeOpError::from)?
+            .disambiguator;
+        let other_id = RelationId::from(bytes);
         if other_id == rel_id {
             continue;
         }
-        let o = v.value();
-        if o.namespace_id != scope.namespace_id || o.space_id_bytes != scope.space_id_bytes {
+        let Some(other) = sidecar.get(&bytes)?.map(|guard| guard.value()) else {
             continue;
-        }
-        if o.is_current != 0
-            && o.relation_type_id == nm.relation_type_id
-            && o.from_bytes == nm.from_bytes
-            && o.to_bytes == nm.to_bytes
+        };
+        if other.scope() == row.scope()
+            && other.is_current()
+            && other.polarity() == row.polarity()
+            && other.modality() == row.modality()
+            && row.same_open_label(&other)
         {
             return Ok(Some(other_id));
         }
@@ -1097,11 +1306,20 @@ fn load_entity(
 /// would fail the `merged.merged_into.is_none()` pre-condition).
 fn find_active_audit(
     wtxn: &WriteTransaction,
+    scope: crate::tables::scope::RowScope,
     merged: EntityId,
-) -> Result<(u64, [u8; 16]), EntityMergeOpError> {
+) -> Result<(u32, [u8; 16], u64, [u8; 16]), EntityMergeOpError> {
     let merged_bytes = merged.to_bytes();
     let t = wtxn.open_table(MERGE_LOG_TABLE)?;
-    for entry in t.iter()? {
+    for entry in t.range(
+        (scope.namespace_id, scope.space_id_bytes, 0u64, [0u8; 16])
+            ..=(
+                scope.namespace_id,
+                scope.space_id_bytes,
+                u64::MAX,
+                [0xFFu8; 16],
+            ),
+    )? {
         let (k, v) = entry?;
         let row = v.value();
         if row.merged_bytes == merged_bytes && !row.is_unmerged() && !row.is_finalized() {
@@ -1119,8 +1337,8 @@ fn find_active_audit(
 mod tests {
     use super::*;
     use crate::entity::ops::{
-        entity_get, entity_get_resolved, entity_lookup_by_alias, entity_lookup_by_canonical_name,
-        entity_put,
+        entity_get, entity_get_resolved, entity_lookup_by_name_tag, entity_put_named,
+        normalize_name,
     };
     use crate::relation::ops::{
         relation_create, relation_get, relation_list_from, relation_list_to, RelationListFilter,
@@ -1128,7 +1346,9 @@ mod tests {
     use crate::relation::types::relation_type_intern;
     use crate::schema::predicate::predicate_intern;
     use crate::statement::crud::statement_create;
-    use crate::statement::list::{statement_list, StatementListFilter};
+    use crate::statement::list::{statement_cell_read, statement_list, StatementListFilter};
+    use crate::tables::entity_mention::{InMemoryEntityKeys, SubjectId};
+    use crate::tables::relation::RelationAttribution;
     use crate::tables::statement::STATEMENTS_BY_OBJECT_ENTITY_TABLE;
     use crate::MetadataDb;
     use brain_core::{
@@ -1136,7 +1356,6 @@ mod tests {
         RelationId, RelationTypeId, Statement, StatementId, StatementKind, StatementObject,
         SubjectRef,
     };
-    use redb::ReadableTable;
     use std::path::PathBuf;
     use tempfile::TempDir;
 
@@ -1153,7 +1372,11 @@ mod tests {
     }
 
     fn fresh_db(dir: &TempDir) -> MetadataDb {
-        MetadataDb::open(db_path(dir)).expect("open")
+        let db = MetadataDb::open(db_path(dir)).expect("open");
+        let txn = db.write_txn().unwrap();
+        crate::test_support::fixture_entity_type(&txn, test_scope().namespace_id, "Person");
+        txn.commit().unwrap();
+        db
     }
 
     fn person(canonical: &str) -> Entity {
@@ -1166,9 +1389,31 @@ mod tests {
         )
     }
 
+    /// The subject every fixture entity here is named by.
+    const SUBJECT: SubjectId = SubjectId::from_bytes([0x11; 16]);
+
+    /// Fixture key source: a fixed name-tag key plus the fixture
+    /// subject's data key. The tag key is injected because the key tree
+    /// has no space level to take one from yet.
+    fn keys() -> InMemoryEntityKeys {
+        let mut k = InMemoryEntityKeys::new([0x5A; 32]);
+        k.admit_subject(SUBJECT, [0x11; 32]);
+        k
+    }
+
     fn put(db: &mut MetadataDb, e: &Entity) {
         let wtxn = db.write_txn().unwrap();
-        entity_put(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, e).unwrap();
+        entity_put_named(
+            &wtxn,
+            &keys(),
+            test_scope(),
+            e,
+            Some(SUBJECT),
+            brain_core::SessionId::DEFAULT,
+            brain_core::MemoryId::from_raw(1),
+            NOW,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
     }
 
@@ -1176,11 +1421,8 @@ mod tests {
     fn merge_happy_path_redirects_and_writes_audit() {
         let dir = TempDir::new().unwrap();
         let mut db = fresh_db(&dir);
-        let mut alice = person("Alice");
-        alice.aliases = vec!["A.".into()];
-        let mut alyss = person("Alyss");
-        alyss.aliases = vec!["AL".into()];
-        alyss.mention_count = 3;
+        let alice = person("Alice");
+        let alyss = person("Alyss");
         put(&mut db, &alice);
         put(&mut db, &alyss);
 
@@ -1188,8 +1430,9 @@ mod tests {
         {
             let rtxn = db.read_txn().unwrap();
             assert_eq!(
-                entity_lookup_by_canonical_name(
+                entity_lookup_by_name_tag(
                     &rtxn,
+                    &keys(),
                     test_scope(),
                     EntityType::PERSON_ID,
                     "Alice"
@@ -1198,8 +1441,9 @@ mod tests {
                 Some(alice.id)
             );
             assert_eq!(
-                entity_lookup_by_canonical_name(
+                entity_lookup_by_name_tag(
                     &rtxn,
+                    &keys(),
                     test_scope(),
                     EntityType::PERSON_ID,
                     "Alyss"
@@ -1211,7 +1455,7 @@ mod tests {
 
         // Merge Alyss → Alice.
         let merge_id = {
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             let mid = merge_entity(
                 &wtxn,
                 alice.id,
@@ -1227,25 +1471,37 @@ mod tests {
             mid
         };
 
-        // Alyss's canonical_name no longer resolves; Alice picks it up
-        // via the alias index.
+        // Alyss's name still resolves — to Alyss's own id, which now
+        // redirects. A merge is a redirect, not a rewrite: it moves no
+        // mention, so it takes nothing out of the resolver either.
         let rtxn = db.read_txn().unwrap();
         assert_eq!(
-            entity_lookup_by_canonical_name(&rtxn, test_scope(), EntityType::PERSON_ID, "Alyss")
+            entity_lookup_by_name_tag(&rtxn, &keys(), test_scope(), EntityType::PERSON_ID, "Alyss")
                 .unwrap(),
-            None
+            Some(alyss.id)
         );
-        let by_alias =
-            entity_lookup_by_alias(&rtxn, test_scope(), EntityType::PERSON_ID, "Alyss").unwrap();
-        assert_eq!(by_alias, vec![alice.id]);
+        assert_eq!(
+            entity_get_resolved(&rtxn, &keys(), alyss.id)
+                .unwrap()
+                .unwrap()
+                .id,
+            alice.id,
+            "and resolving through it lands on the survivor"
+        );
 
-        let alice_after = entity_get(&rtxn, alice.id).unwrap().unwrap();
-        let alyss_after = entity_get(&rtxn, alyss.id).unwrap().unwrap();
+        let alice_after = entity_get(&rtxn, &keys(), alice.id).unwrap().unwrap();
+        let alyss_after = entity_get(&rtxn, &keys(), alyss.id).unwrap().unwrap();
 
-        // Alice gained Alyss's name + aliases.
-        assert!(alice_after.aliases.contains(&"Alyss".into()));
-        assert!(alice_after.aliases.contains(&"AL".into()));
-        assert_eq!(alice_after.mention_count, 3);
+        // The survivor's row gained nothing: a read of it unions the
+        // merged entity's mentions instead.
+        assert_eq!(alice_after.canonical_name.as_deref(), Some("Alice"));
+        let resolved = entity_get_resolved(&rtxn, &keys(), alyss.id)
+            .unwrap()
+            .unwrap();
+        assert!(
+            resolved.aliases.contains(&"Alyss".into()),
+            "the merged entity's spelling is rendered as an alias of the survivor"
+        );
         // Alyss redirected.
         assert!(alyss_after.is_merged());
         assert_eq!(alyss_after.merged_into, Some(alice.id));
@@ -1260,7 +1516,7 @@ mod tests {
         let mut db = fresh_db(&dir);
         let alice = person("Alice");
         put(&mut db, &alice);
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let err = merge_entity(
             &wtxn,
             alice.id,
@@ -1283,7 +1539,7 @@ mod tests {
         let bob = person("Bob");
         put(&mut db, &alice);
         put(&mut db, &bob);
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let err = merge_entity(
             &wtxn,
             alice.id,
@@ -1311,7 +1567,7 @@ mod tests {
 
         // First merge Bob into Alice.
         {
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             merge_entity(
                 &wtxn,
                 alice.id,
@@ -1327,7 +1583,7 @@ mod tests {
         }
 
         // Now try to merge Bob into Carol — rejected.
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let err = merge_entity(
             &wtxn,
             carol.id,
@@ -1346,17 +1602,14 @@ mod tests {
     fn merge_unmerge_round_trip_restores_state() {
         let dir = TempDir::new().unwrap();
         let mut db = fresh_db(&dir);
-        let mut alice = person("Alice");
-        alice.aliases = vec!["A.".into()];
-        let mut alyss = person("Alyss");
-        alyss.aliases = vec!["AL".into()];
-        alyss.mention_count = 5;
+        let alice = person("Alice");
+        let alyss = person("Alyss");
         put(&mut db, &alice);
         put(&mut db, &alyss);
 
         let merge_at = LATER;
         {
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             merge_entity(
                 &wtxn,
                 alice.id,
@@ -1373,7 +1626,7 @@ mod tests {
 
         // Unmerge inside the grace period.
         {
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             let restored = unmerge_entity(
                 &wtxn,
                 alyss.id,
@@ -1387,19 +1640,24 @@ mod tests {
 
         // Both entities are independently queryable again.
         let rtxn = db.read_txn().unwrap();
-        let alice_after = entity_get(&rtxn, alice.id).unwrap().unwrap();
-        let alyss_after = entity_get(&rtxn, alyss.id).unwrap().unwrap();
+        let alice_after = entity_get(&rtxn, &keys(), alice.id).unwrap().unwrap();
+        let alyss_after = entity_get(&rtxn, &keys(), alyss.id).unwrap().unwrap();
 
         assert!(!alyss_after.is_merged());
         assert_eq!(alyss_after.merged_into, None);
-        assert!(!alice_after.aliases.iter().any(|a| a == "Alyss"));
-        assert!(!alice_after.aliases.iter().any(|a| a == "AL"));
-        assert!(alice_after.aliases.contains(&"A.".into()));
-        assert_eq!(alice_after.mention_count, 0);
+        // The survivor renders from its own mentions alone again: it
+        // never folded anything, so there is nothing to have been
+        // stripped and nothing left behind either.
+        assert_eq!(alice_after.canonical_name.as_deref(), Some("Alice"));
+        assert!(
+            !alice_after.aliases.iter().any(|a| a == "Alyss"),
+            "the merged entity's spelling is no longer unioned into the survivor"
+        );
+        assert_eq!(alyss_after.canonical_name.as_deref(), Some("Alyss"));
 
-        // Alyss is reachable by canonical_name again.
+        // Alyss is reachable by its own name again.
         assert_eq!(
-            entity_lookup_by_canonical_name(&rtxn, test_scope(), EntityType::PERSON_ID, "Alyss")
+            entity_lookup_by_name_tag(&rtxn, &keys(), test_scope(), EntityType::PERSON_ID, "Alyss")
                 .unwrap(),
             Some(alyss.id)
         );
@@ -1417,7 +1675,7 @@ mod tests {
         let merge_at = NOW;
         let grace = 1u64; // 1 second
         {
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             merge_entity(
                 &wtxn,
                 alice.id,
@@ -1433,7 +1691,7 @@ mod tests {
         }
 
         // Unmerge after grace expired.
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let err = unmerge_entity(
             &wtxn,
             alyss.id,
@@ -1451,7 +1709,7 @@ mod tests {
         let alice = person("Alice");
         put(&mut db, &alice);
 
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let err = unmerge_entity(&wtxn, alice.id, MergeActor::Space([1; 16]), LATER).unwrap_err();
         assert!(matches!(err, EntityMergeOpError::NotMerged(_)));
     }
@@ -1468,11 +1726,11 @@ mod tests {
 
         {
             let wtxn = db.write_txn().unwrap();
-            entity_tombstone(&wtxn, bob.id, NOW).unwrap();
+            entity_tombstone(&wtxn, &keys(), bob.id).unwrap();
             wtxn.commit().unwrap();
         }
 
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let err = merge_entity(
             &wtxn,
             alice.id,
@@ -1493,7 +1751,7 @@ mod tests {
         let wtxn = db.write_txn().unwrap();
         let id = predicate_intern(
             &wtxn,
-            "test",
+            crate::tables::scope::DeclScope::base("test"),
             name,
             Some(StatementKind::Fact),
             /* object: Entity */ 1,
@@ -1519,13 +1777,16 @@ mod tests {
             SubjectRef::Entity(subject),
             predicate,
             StatementObject::Entity(object),
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Observed,
+            brain_core::WriterChannel::first_party(1),
             0.9,
             EvidenceRef::default(),
             ExtractorId::from(0),
             NOW,
             1,
         );
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let id =
             statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &s, NOW).unwrap();
         wtxn.commit().unwrap();
@@ -1536,7 +1797,7 @@ mod tests {
         let wtxn = db.write_txn().unwrap();
         let id = relation_type_intern(
             &wtxn,
-            "test",
+            crate::tables::scope::DeclScope::base("test"),
             name,
             None,
             None,
@@ -1570,14 +1831,21 @@ mod tests {
             symmetric,
         );
         let wtxn = db.write_txn().unwrap();
-        let id =
-            relation_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &r, NOW).unwrap();
+        let id = relation_create(
+            &wtxn,
+            test_scope(),
+            &RelationAttribution::Unattributed,
+            brain_core::SessionId::DEFAULT,
+            &r,
+            NOW,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
         id
     }
 
     fn do_merge(db: &MetadataDb, survivor: EntityId, merged: EntityId) -> MergeOutcome {
-        let wtxn = db.write_txn().unwrap();
+        let wtxn = db.statement_write_txn().unwrap();
         let out = merge_entity(
             &wtxn,
             survivor,
@@ -1591,6 +1859,211 @@ mod tests {
         .unwrap();
         wtxn.commit().unwrap();
         out
+    }
+
+    #[test]
+    fn statement_index_maintainer_sees_every_path() {
+        const WRITES: redb::TableDefinition<'static, [u8; 16], (u64, u64)> =
+            redb::TableDefinition::new("statement_maintenance_test_writes");
+
+        struct CountWrites;
+
+        impl crate::StatementIndexMaintainer for CountWrites {
+            fn maintain(
+                &self,
+                txn: &WriteTransaction,
+                change: &crate::StatementChange,
+            ) -> Result<(), redb::StorageError> {
+                let image = change.after().or(change.before()).unwrap();
+                let id = image.statement_id_bytes;
+                let mut writes = txn
+                    .open_table(WRITES)
+                    .map_err(|error| redb::StorageError::Io(std::io::Error::other(error)))?;
+                let (puts, removes) = writes.get(id)?.map(|row| row.value()).unwrap_or_default();
+                writes.insert(
+                    id,
+                    (
+                        puts + u64::from(change.after().is_some()),
+                        removes + u64::from(change.after().is_none()),
+                    ),
+                )?;
+                Ok(())
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        let mut db = fresh_db(&dir).with_statement_maintainers(std::sync::Arc::new(
+            crate::StatementMaintainers::new(vec![std::sync::Arc::new(CountWrites)], Vec::new(), 0),
+        ));
+        let space_keys = crate::registry::keys::InMemorySpaceKeys::new();
+        let scope = test_scope();
+        let txn = db.write_txn().unwrap();
+        crate::registry::space_create(
+            &txn,
+            &space_keys,
+            scope.namespace_id,
+            scope.space_id_bytes,
+            "maintenance".into(),
+            NOW,
+            None,
+        )
+        .unwrap();
+        txn.commit().unwrap();
+
+        let survivor = person("Survivor");
+        let merged = person("Merged");
+        let other = person("Other");
+        put(&mut db, &survivor);
+        put(&mut db, &merged);
+        put(&mut db, &other);
+        let predicate = intern_fact_entity_pred(&db, "knows");
+        let source = brain_core::MemoryId::from_raw(1);
+        seed_memory(&db, source.raw());
+        let id = StatementId::new();
+        let claim = Statement::new_root(
+            id,
+            StatementKind::Fact,
+            SubjectRef::Entity(merged.id),
+            predicate,
+            StatementObject::Entity(other.id),
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Observed,
+            brain_core::WriterChannel::first_party(1),
+            0.9,
+            EvidenceRef::inline_from_slice(&[brain_core::EvidenceEntry::from_parts(
+                source,
+                brain_core::SourceGroup::from_group_id(1),
+                0.9,
+                NOW,
+                ExtractorId::from(0),
+            )]),
+            ExtractorId::from(0),
+            NOW,
+            1,
+        );
+        let txn = db.statement_write_txn().unwrap();
+        statement_create(
+            &txn,
+            test_scope(),
+            brain_core::SessionId::DEFAULT,
+            &claim,
+            NOW,
+        )
+        .unwrap();
+        txn.commit().unwrap();
+        let counts = |txn: &WriteTransaction, id: StatementId| {
+            let writes = txn.open_table(WRITES).unwrap();
+            let counts = writes.get(id.to_bytes()).unwrap().unwrap().value();
+            counts
+        };
+
+        let txn = db.statement_write_txn().unwrap();
+        assert_eq!(counts(&txn, id), (1, 0));
+        let merge = merge_entity(
+            &txn,
+            survivor.id,
+            merged.id,
+            0.99,
+            "duplicate".into(),
+            MergeActor::Space([1; 16]),
+            GRACE_SECS,
+            LATER,
+        )
+        .unwrap();
+        assert_eq!(merge.statements_rerouted, 1);
+        assert_eq!(counts(&txn, id), (2, 0));
+        txn.commit().unwrap();
+
+        let txn = db.statement_write_txn().unwrap();
+        unmerge_entity(&txn, merged.id, MergeActor::Space([2; 16]), LATER + 1).unwrap();
+        assert_eq!(counts(&txn, id), (3, 0));
+        let forgotten = crate::cascade::cascade_forget_to_cited_statements(
+            &txn,
+            test_scope(),
+            source,
+            0.0,
+            LATER + 2,
+            Some(crate::cascade::UndoWriteCtx {
+                grace_expiry_unix_nanos: LATER + 100,
+            }),
+        )
+        .unwrap();
+        assert_eq!(forgotten.kept_stale, 1);
+        assert_eq!(counts(&txn, id), (4, 0));
+        crate::cascade::cascade_revert_forget(&txn, test_scope(), source, LATER + 3, 1).unwrap();
+        assert_eq!(counts(&txn, id), (5, 0));
+        crate::statement::statement_retract(
+            &txn,
+            id,
+            brain_core::TombstoneReason::Retract,
+            LATER + 4,
+        )
+        .unwrap();
+        assert_eq!(counts(&txn, id), (6, 0));
+        crate::extractor::sweep::reclaim_retracted_statements(&txn, 1, LATER + 5, 1, false)
+            .unwrap();
+        assert_eq!(counts(&txn, id), (6, 1));
+        txn.commit().unwrap();
+
+        let original = make_fact(&db, merged.id, predicate, other.id);
+        let replacement_id = StatementId::new();
+        let mut replacement = claim;
+        replacement.id = replacement_id;
+        replacement.extracted_at_unix_nanos = LATER;
+        replacement.asserted_by = Some(SUBJECT);
+        let txn = db.statement_write_txn().unwrap();
+        crate::statement::statement_supersede(
+            &txn,
+            scope,
+            brain_core::SessionId::DEFAULT,
+            original,
+            &replacement,
+            LATER,
+        )
+        .unwrap();
+        assert_eq!(counts(&txn, original), (2, 0));
+        assert_eq!(counts(&txn, replacement_id), (1, 0));
+        crate::extractor::sweep::sweep_superseded_statements(
+            &txn,
+            1,
+            LATER + 2_000_000_000,
+            1,
+            false,
+        )
+        .unwrap();
+        assert_eq!(counts(&txn, original), (2, 1));
+
+        let mut erased_keys = keys();
+        assert!(erased_keys.destroy_subject(SUBJECT));
+        let erased = crate::entity::erasure::subject_erase_phase1_live_store(
+            &txn,
+            None,
+            &erased_keys,
+            scope,
+            SUBJECT,
+        )
+        .unwrap();
+        assert_eq!(erased.statements_unnamed, 1);
+        assert_eq!(counts(&txn, replacement_id), (2, 0));
+
+        let purge = crate::space::purge::space_purge(
+            &txn,
+            None,
+            &space_keys,
+            None,
+            scope.namespace_id,
+            crate::DeclScope::space("test", scope.space_id_bytes),
+            LATER / 1_000_000,
+        )
+        .unwrap();
+        assert_eq!(purge.statements, 1);
+        assert_eq!(counts(&txn, replacement_id), (2, 1));
+        txn.commit().unwrap();
+
+        let snapshot = db.read_txn().unwrap();
+        assert!(crate::statement::statement_get(&snapshot, id)
+            .unwrap()
+            .is_none());
     }
 
     #[test]
@@ -1679,6 +2152,87 @@ mod tests {
         );
     }
 
+    /// After a merge the survivor's `(subject, predicate)` CELL holds every
+    /// rerouted claim, and a resolution over that cell sees them.
+    ///
+    /// §5b resolves a cell from the cell index and never from the candidate
+    /// set, so the statement rows being rerouted is not the property that
+    /// matters: a merge that re-points the rows and leaves the cell index
+    /// behind produces a survivor whose cell answers as though the absorbed
+    /// claims do not exist, while every by-subject listing looks correct. The
+    /// resolution half is asserted by re-asserting one of the rerouted claims
+    /// against the survivor: a fold is reachable only by the ladder meeting
+    /// the claim in the cell, so a cell short a claim mints a second row
+    /// instead.
+    #[test]
+    fn a_merged_cell_holds_every_rerouted_claim_and_resolves_over_them() {
+        let dir = TempDir::new().unwrap();
+        let mut db = fresh_db(&dir);
+        let survivor = person("CellSurvivor");
+        let merged = person("CellMerged");
+        let kept = person("CellKept");
+        let acme = person("Acme");
+        let globex = person("Globex");
+        for e in [&survivor, &merged, &kept, &acme, &globex] {
+            put(&mut db, e);
+        }
+        let pred = intern_fact_entity_pred(&db, "cell_works_at");
+
+        // Two claims in the merged entity's cell, one in the survivor's own.
+        let from_merged_a = make_fact(&db, merged.id, pred, acme.id);
+        let from_merged_b = make_fact(&db, merged.id, pred, globex.id);
+        let own = make_fact(&db, survivor.id, pred, kept.id);
+
+        {
+            let rtxn = db.read_txn().unwrap();
+            let before = statement_cell_read(&rtxn, test_scope(), survivor.id, pred, 0).unwrap();
+            assert_eq!(
+                before.claims.iter().map(|s| s.id).collect::<Vec<_>>(),
+                vec![own],
+                "the survivor's cell starts with its own claim only"
+            );
+        }
+
+        let out = do_merge(&db, survivor.id, merged.id);
+        assert_eq!(out.statements_rerouted, 2);
+
+        let rtxn = db.read_txn().unwrap();
+
+        let cell = statement_cell_read(&rtxn, test_scope(), survivor.id, pred, 0).unwrap();
+        let mut got: Vec<StatementId> = cell.claims.iter().map(|s| s.id).collect();
+        got.sort_by_key(|id| id.to_bytes());
+        let mut want = vec![own, from_merged_a, from_merged_b];
+        want.sort_by_key(|id| id.to_bytes());
+        assert_eq!(
+            got, want,
+            "the survivor's CELL must hold every rerouted claim, not only its \
+             by-subject index"
+        );
+        assert_eq!(
+            cell.current(LATER).count(),
+            3,
+            "and every one of them must be reportable from that cell"
+        );
+
+        let emptied = statement_cell_read(&rtxn, test_scope(), merged.id, pred, 0).unwrap();
+        assert!(
+            !emptied.exists(),
+            "and the merged entity's cell must be emptied, not left pointing \
+             at claims whose rows name the survivor"
+        );
+        drop(rtxn);
+
+        // Resolution over the survivor's cell: re-asserting a rerouted claim
+        // folds into it. Only the ladder meeting that claim IN THE CELL can
+        // produce the folded-into id.
+        let refold = make_fact(&db, survivor.id, pred, acme.id);
+        assert_eq!(
+            refold, from_merged_a,
+            "a re-assertion must fold into the rerouted claim, which is only \
+             possible if resolution read it out of the survivor's cell"
+        );
+    }
+
     #[test]
     fn merge_reroutes_relations_from_and_to() {
         let dir = TempDir::new().unwrap();
@@ -1689,7 +2243,7 @@ mod tests {
         put(&mut db, &survivor);
         put(&mut db, &merged);
         put(&mut db, &other);
-        let rt = intern_rel_type(&db, "reports_to", false);
+        let rt = intern_rel_type(&db, "managed_by", false);
 
         // merged -> other (from side), other -> merged (to side).
         let from_rel = make_relation(&db, rt, merged.id, other.id, false);
@@ -1747,13 +2301,34 @@ mod tests {
         let rtxn = db.read_txn().unwrap();
         // Raw get on A returns the redirect row.
         assert_eq!(
-            entity_get(&rtxn, a.id).unwrap().unwrap().merged_into,
+            entity_get(&rtxn, &keys(), a.id)
+                .unwrap()
+                .unwrap()
+                .merged_into,
             Some(b.id)
         );
         // Resolved get on A collapses the chain to C.
-        assert_eq!(entity_get_resolved(&rtxn, a.id).unwrap().unwrap().id, c.id);
-        assert_eq!(entity_get_resolved(&rtxn, b.id).unwrap().unwrap().id, c.id);
-        assert_eq!(entity_get_resolved(&rtxn, c.id).unwrap().unwrap().id, c.id);
+        assert_eq!(
+            entity_get_resolved(&rtxn, &keys(), a.id)
+                .unwrap()
+                .unwrap()
+                .id,
+            c.id
+        );
+        assert_eq!(
+            entity_get_resolved(&rtxn, &keys(), b.id)
+                .unwrap()
+                .unwrap()
+                .id,
+            c.id
+        );
+        assert_eq!(
+            entity_get_resolved(&rtxn, &keys(), c.id)
+                .unwrap()
+                .unwrap()
+                .id,
+            c.id
+        );
     }
 
     #[test]
@@ -1767,7 +2342,7 @@ mod tests {
         put(&mut db, &merged);
         put(&mut db, &other);
         let pred = intern_fact_entity_pred(&db, "knows");
-        let rt = intern_rel_type(&db, "reports_to", false);
+        let rt = intern_rel_type(&db, "managed_by", false);
 
         let subj_fact = make_fact(&db, merged.id, pred, other.id);
         let obj_fact = make_fact(&db, other.id, pred, merged.id);
@@ -1778,7 +2353,7 @@ mod tests {
 
         // Unmerge within grace.
         {
-            let wtxn = db.write_txn().unwrap();
+            let wtxn = db.statement_write_txn().unwrap();
             let restored = unmerge_entity(
                 &wtxn,
                 merged.id,
@@ -1792,9 +2367,15 @@ mod tests {
 
         let rtxn = db.read_txn().unwrap();
         // Merged resolves again (redirect cleared).
-        assert!(!entity_get(&rtxn, merged.id).unwrap().unwrap().is_merged());
+        assert!(!entity_get(&rtxn, &keys(), merged.id)
+            .unwrap()
+            .unwrap()
+            .is_merged());
         assert_eq!(
-            entity_get_resolved(&rtxn, merged.id).unwrap().unwrap().id,
+            entity_get_resolved(&rtxn, &keys(), merged.id)
+                .unwrap()
+                .unwrap()
+                .id,
             merged.id
         );
 
@@ -1813,6 +2394,25 @@ mod tests {
         )
         .unwrap();
         assert!(on_merged.iter().any(|s| s.id == subj_fact));
+        // The CELL follows the row back. A reversal that moved the row and
+        // left the cell row on the survivor would leave the survivor
+        // answering with the un-merged entity's value.
+        assert_eq!(
+            statement_cell_read(&rtxn, test_scope(), merged.id, pred, 0)
+                .unwrap()
+                .claims
+                .iter()
+                .map(|s| s.id)
+                .collect::<Vec<_>>(),
+            vec![subj_fact],
+            "the un-merged entity's cell must hold its claim again"
+        );
+        assert!(
+            !statement_cell_read(&rtxn, test_scope(), survivor.id, pred, 0)
+                .unwrap()
+                .exists(),
+            "and the survivor's cell must not keep it"
+        );
         // And no longer on the survivor.
         let on_survivor = statement_list(
             &rtxn,
@@ -1857,81 +2457,795 @@ mod tests {
             .is_empty());
     }
 
-    #[test]
-    fn attribute_fold_survivor_wins_records_conflict() {
-        let dir = TempDir::new().unwrap();
-        let mut db = fresh_db(&dir);
-        let mut survivor = person("AttrSurvivor");
-        survivor.attributes = brain_core::EntityAttributes::from(vec![1, 2, 3]);
-        let mut merged = person("AttrMerged");
-        merged.attributes = brain_core::EntityAttributes::from(vec![9, 9, 9]);
-        put(&mut db, &survivor);
-        put(&mut db, &merged);
+    // ----- Survivor reads, cell re-resolution and bounds ---------------
 
-        let out = do_merge(&db, survivor.id, merged.id);
-        let merge_id = out.merge_id;
-
-        let rtxn = db.read_txn().unwrap();
-        // Survivor keeps its own blob (survivor_wins).
-        let sv = entity_get(&rtxn, survivor.id).unwrap().unwrap();
-        assert_eq!(sv.attributes.as_bytes(), &[1, 2, 3]);
-
-        // The audit records exactly one conflict, KeptSurvivor.
-        let t = rtxn.open_table(MERGE_LOG_TABLE).unwrap();
-        let mut rec = None;
-        for e in t.iter().unwrap() {
-            let (_, v) = e.unwrap();
-            let r = v.value();
-            if r.merge_id() == merge_id {
-                rec = Some(r);
-            }
-        }
-        let rec = rec.unwrap();
-        assert_eq!(rec.attribute_conflicts.len(), 1);
-        assert_eq!(
-            rec.attribute_conflicts[0].outcome,
-            crate::tables::merge::conflict_outcome::KEPT_SURVIVOR
+    /// An active memory row for `memory` in the test scope, so the entity
+    /// mentions citing it count.
+    fn seed_memory(db: &MetadataDb, memory: u128) {
+        let scope = test_scope();
+        let id = brain_core::MemoryId::from_raw(memory);
+        let row = crate::tables::memory::MemoryMetadata::new_active(
+            id,
+            brain_core::NamespaceId::from(scope.namespace_id),
+            brain_core::SpaceId::from(scope.space_id_bytes),
+            brain_core::SessionId::DEFAULT,
+            0,
+            0,
+            None,
+            brain_core::TrustTier::Observed,
+            brain_core::MemoryKind::Episodic,
+            [0; 16],
+            0.5,
+            0,
+            NOW,
         );
+        let wtxn = db.write_txn().unwrap();
+        wtxn.open_table(crate::tables::memory::MEMORIES_TABLE)
+            .unwrap()
+            .insert(&id.to_be_bytes(), row)
+            .unwrap();
+        wtxn.commit().unwrap();
     }
 
-    #[test]
-    fn attribute_fold_empty_survivor_adopts_merged_and_unmerge_restores_empty() {
-        let dir = TempDir::new().unwrap();
-        let mut db = fresh_db(&dir);
-        let survivor = person("EmptyAttrSurvivor"); // no attributes
-        let mut merged = person("HasAttrMerged");
-        merged.attributes = brain_core::EntityAttributes::from(vec![7, 7]);
-        put(&mut db, &survivor);
-        put(&mut db, &merged);
-
-        do_merge(&db, survivor.id, merged.id);
-        {
-            let rtxn = db.read_txn().unwrap();
-            let sv = entity_get(&rtxn, survivor.id).unwrap().unwrap();
-            assert_eq!(
-                sv.attributes.as_bytes(),
-                &[7, 7],
-                "empty survivor adopts merged blob"
-            );
-        }
-
-        // Unmerge restores the survivor to its empty attributes.
-        {
-            let wtxn = db.write_txn().unwrap();
-            unmerge_entity(
+    /// A person named `canonical` by memory `memories[0]`, and cited again
+    /// by every other memory in `memories`.
+    fn cited_person(db: &MetadataDb, canonical: &str, memories: &[u128]) -> EntityId {
+        let e = person(canonical);
+        let wtxn = db.write_txn().unwrap();
+        entity_put_named(
+            &wtxn,
+            &keys(),
+            test_scope(),
+            &e,
+            Some(SUBJECT),
+            brain_core::SessionId::DEFAULT,
+            brain_core::MemoryId::from_raw(memories[0]),
+            NOW,
+        )
+        .unwrap();
+        for (i, memory) in memories.iter().enumerate().skip(1) {
+            crate::entity::ops::entity_mention_record(
                 &wtxn,
-                merged.id,
-                MergeActor::Space([2; 16]),
-                LATER + 1_000_000_000,
+                &keys(),
+                e.id,
+                &crate::entity::ops::MentionWrite::named(
+                    SUBJECT,
+                    brain_core::SessionId::DEFAULT,
+                    brain_core::MemoryId::from_raw(*memory),
+                    NOW + i as u64,
+                    canonical,
+                ),
             )
             .unwrap();
-            wtxn.commit().unwrap();
         }
+        wtxn.commit().unwrap();
+        e.id
+    }
+
+    #[cfg(target_os = "linux")]
+    mod memory_entity_counts {
+        use super::*;
+        use crate::tables::space::{space_key, SpaceMetadata, SPACES_TABLE};
+        use crate::tables::{read_memory_counts, recount_memory_counts, MemoryCounts};
+        use brain_storage::{NamespaceUuid, SpaceIdentity};
+
+        fn install_records(db: &MetadataDb) -> SpaceIdentity {
+            let scope = test_scope();
+            let namespace = [2; 16];
+            let generation = [3; 16];
+            let identity = SpaceIdentity::new(
+                NamespaceUuid::from_bytes(namespace),
+                scope.space(),
+                uuid::Uuid::from_bytes(generation),
+            )
+            .unwrap();
+            let mut owner = [4; 64];
+            owner[..16].copy_from_slice(&namespace);
+            owner[16..32].copy_from_slice(&scope.space_id_bytes);
+            owner[32..48].copy_from_slice(&generation);
+            let txn = db.write_txn().unwrap();
+            txn.open_table(crate::db::SPACE_RECORDS_OWNER_TABLE)
+                .unwrap()
+                .insert("generation", owner.as_slice())
+                .unwrap();
+            txn.open_table(SPACES_TABLE)
+                .unwrap()
+                .insert(
+                    space_key(scope.namespace_id, scope.space_id_bytes),
+                    SpaceMetadata::new(1, String::new(), None),
+                )
+                .unwrap();
+            txn.commit().unwrap();
+            for memory in 1..=10 {
+                seed_memory(db, memory);
+            }
+            identity
+        }
+
+        fn assert_counts(db: &MetadataDb, identity: SpaceIdentity, expected: [u64; 10]) {
+            let txn = db.read_txn().unwrap();
+            let dirty = MemoryCounts::dirty_memories(&txn, test_scope(), 25).unwrap();
+            assert!(
+                dirty.is_empty(),
+                "unexpected dirty memory counts: {dirty:?}"
+            );
+            for (index, expected) in expected.into_iter().enumerate() {
+                let memory = MemoryId::from_raw(index as u128 + 1);
+                let stored = read_memory_counts(&txn, test_scope(), identity, identity, memory)
+                    .unwrap()
+                    .entities();
+                assert_eq!(stored, expected, "memory {}", index + 1);
+                assert_eq!(
+                    stored,
+                    recount_memory_counts(&txn, test_scope(), memory)
+                        .unwrap()
+                        .entities(),
+                    "recount for memory {}",
+                    index + 1,
+                );
+            }
+        }
+
+        #[test]
+        fn memories_count_entities_merge() {
+            let dir = TempDir::new().unwrap();
+            let db = fresh_db(&dir);
+            let identity = install_records(&db);
+            let alice = cited_person(&db, "Alice", &[1, 2, 4, 5, 6]);
+            let alyss = cited_person(&db, "Alyss", &[1, 3, 7, 8, 9]);
+            let before = [2, 1, 1, 1, 1, 1, 1, 1, 1, 0];
+            assert_counts(&db, identity, before);
+
+            do_merge(&db, alice, alyss);
+            assert_counts(&db, identity, [1, 1, 1, 1, 1, 1, 1, 1, 1, 0]);
+
+            unmerge(&db, alyss);
+            assert_counts(&db, identity, before);
+        }
+
+        #[test]
+        fn memories_count_entities_merge_chain() {
+            let dir = TempDir::new().unwrap();
+            let db = fresh_db(&dir);
+            let identity = install_records(&db);
+            let a = cited_person(&db, "Alice", &[1, 2, 4, 5]);
+            let b = cited_person(&db, "Alyss", &[2, 6, 7]);
+            let c = cited_person(&db, "Alix", &[1, 2, 3, 8, 9, 10]);
+            assert_counts(&db, identity, [2, 3, 1, 1, 1, 1, 1, 1, 1, 1]);
+
+            do_merge(&db, b, a);
+            assert_counts(&db, identity, [2, 2, 1, 1, 1, 1, 1, 1, 1, 1]);
+
+            do_merge(&db, c, b);
+            assert_counts(&db, identity, [1; 10]);
+
+            unmerge(&db, a);
+            assert_counts(&db, identity, [2, 2, 1, 1, 1, 1, 1, 1, 1, 1]);
+
+            unmerge(&db, b);
+            assert_counts(&db, identity, [2, 3, 1, 1, 1, 1, 1, 1, 1, 1]);
+        }
+
+        #[test]
+        fn memories_count_entities_merge_into_tree() {
+            let dir = TempDir::new().unwrap();
+            let db = fresh_db(&dir);
+            let identity = install_records(&db);
+            let a = cited_person(&db, "Alice", &[1, 2]);
+            let b = cited_person(&db, "Alyss", &[1, 2]);
+            let c = cited_person(&db, "Alix", &[2]);
+            assert_counts(&db, identity, [2, 3, 0, 0, 0, 0, 0, 0, 0, 0]);
+
+            do_merge(&db, c, a);
+            let after_first_merge = [2, 2, 0, 0, 0, 0, 0, 0, 0, 0];
+            assert_counts(&db, identity, after_first_merge);
+
+            do_merge(&db, c, b);
+            assert_counts(&db, identity, [1, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
+
+            unmerge(&db, b);
+            assert_counts(&db, identity, after_first_merge);
+        }
+
+        #[test]
+        fn memories_count_entities_merge_two_spellings() {
+            let dir = TempDir::new().unwrap();
+            let db = fresh_db(&dir);
+            let identity = install_records(&db);
+            let alice = cited_person(&db, "Alice", &[1]);
+            let alyss = cited_person(&db, "Alyss", &[1]);
+            let txn = db.write_txn().unwrap();
+            crate::entity::ops::entity_mention_record(
+                &txn,
+                &keys(),
+                alyss,
+                &crate::entity::ops::MentionWrite::named(
+                    SUBJECT,
+                    brain_core::SessionId::DEFAULT,
+                    MemoryId::from_raw(1),
+                    NOW + 1,
+                    "Aly",
+                ),
+            )
+            .unwrap();
+            txn.commit().unwrap();
+            let before = [2, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            assert_counts(&db, identity, before);
+
+            do_merge(&db, alice, alyss);
+            assert_counts(&db, identity, [1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+
+            unmerge(&db, alyss);
+            assert_counts(&db, identity, before);
+        }
+
+        #[test]
+        fn memories_count_entities_merge_unscoped_memory() {
+            let dir = TempDir::new().unwrap();
+            let db = fresh_db(&dir);
+            let identity = install_records(&db);
+            let alice = cited_person(&db, "Alice", &[1, 2, 4, 5, 6, 11]);
+            let alyss = cited_person(&db, "Alyss", &[1, 3, 7, 8, 9, 11]);
+            let assert_unscoped_count = || {
+                let txn = db.read_txn().unwrap();
+                let memory = MemoryId::from_raw(11);
+                assert_eq!(
+                    read_memory_counts(&txn, test_scope(), identity, identity, memory)
+                        .unwrap()
+                        .entities(),
+                    0,
+                    "memory 11"
+                );
+            };
+            let before = [2, 1, 1, 1, 1, 1, 1, 1, 1, 0];
+            assert_counts(&db, identity, before);
+            assert_unscoped_count();
+
+            do_merge(&db, alice, alyss);
+            assert_counts(&db, identity, [1, 1, 1, 1, 1, 1, 1, 1, 1, 0]);
+            assert_unscoped_count();
+
+            unmerge(&db, alyss);
+            assert_counts(&db, identity, before);
+            assert_unscoped_count();
+        }
+    }
+
+    fn resolved_count(db: &MetadataDb, id: EntityId) -> u32 {
+        entity_get_resolved(&db.read_txn().unwrap(), &keys(), id)
+            .unwrap()
+            .unwrap()
+            .mention_count
+    }
+
+    fn unmerge(db: &MetadataDb, merged: EntityId) {
+        let wtxn = db.statement_write_txn().unwrap();
+        unmerge_entity(&wtxn, merged, MergeActor::Space([2; 16]), LATER + 1).unwrap();
+        wtxn.commit().unwrap();
+    }
+
+    /// A single-valued Fact predicate over text values.
+    fn intern_single_text_pred(db: &MetadataDb, name: &str) -> PredicateId {
+        let wtxn = db.write_txn().unwrap();
+        let id = predicate_intern(
+            &wtxn,
+            crate::tables::scope::DeclScope::base("test"),
+            name,
+            Some(StatementKind::Fact),
+            /* object: Value */ 2,
+            1,
+            "",
+            true,
+            NOW,
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+        id
+    }
+
+    fn make_text_claim(
+        db: &MetadataDb,
+        subject: EntityId,
+        predicate: PredicateId,
+        value: &str,
+        tier: brain_core::TrustTier,
+    ) -> StatementId {
+        let s = Statement::new_root(
+            StatementId::new(),
+            StatementKind::Fact,
+            SubjectRef::Entity(subject),
+            predicate,
+            StatementObject::Value(brain_core::StatementValue::Text(value.into())),
+            brain_core::Polarity::Affirmed,
+            tier,
+            brain_core::WriterChannel::first_party(1),
+            0.9,
+            EvidenceRef::default(),
+            ExtractorId::from(0),
+            NOW,
+            1,
+        );
+        let wtxn = db.statement_write_txn().unwrap();
+        let id =
+            statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &s, NOW).unwrap();
+        wtxn.commit().unwrap();
+        id
+    }
+
+    fn load_claim(db: &MetadataDb, id: StatementId) -> Statement {
+        crate::statement::crud::statement_get(&db.read_txn().unwrap(), id)
+            .unwrap()
+            .unwrap()
+    }
+
+    /// After a merge, a read of the survivor — by its own id or through the
+    /// merged one — counts the distinct memories citing either entity: a
+    /// memory citing both counts once. Before the merge each counts its own.
+    #[test]
+    fn survivor_mention_count_is_union_of_distinct_citations() {
+        let dir = TempDir::new().unwrap();
+        let db = fresh_db(&dir);
+        for memory in 1..=3 {
+            seed_memory(&db, memory);
+        }
+        let alice = cited_person(&db, "Alice", &[1, 2]);
+        let alyss = cited_person(&db, "Alyss", &[2, 3]);
+        assert_eq!(resolved_count(&db, alice), 2);
+        assert_eq!(resolved_count(&db, alyss), 2);
+
+        do_merge(&db, alice, alyss);
+
+        assert_eq!(
+            resolved_count(&db, alice),
+            3,
+            "the survivor counts memories 1, 2 and 3, memory 2 once"
+        );
+        assert_eq!(
+            resolved_count(&db, alyss),
+            3,
+            "a read through the merged id renders the same survivor"
+        );
         let rtxn = db.read_txn().unwrap();
-        let sv = entity_get(&rtxn, survivor.id).unwrap().unwrap();
-        assert!(
-            sv.attributes.as_bytes().is_empty(),
-            "attributes restored to empty"
+        let survivor = entity_get_resolved(&rtxn, &keys(), alice).unwrap().unwrap();
+        assert_eq!(survivor.canonical_name.as_deref(), Some("Alice"));
+        assert!(survivor.aliases.iter().any(|a| a == "Alyss"));
+    }
+
+    fn make_dated_text_claim(
+        db: &MetadataDb,
+        subject: EntityId,
+        predicate: PredicateId,
+        value: &str,
+        valid_from: u64,
+    ) -> StatementId {
+        let mut s = Statement::new_root(
+            StatementId::new(),
+            StatementKind::Fact,
+            SubjectRef::Entity(subject),
+            predicate,
+            StatementObject::Value(brain_core::StatementValue::Text(value.into())),
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Observed,
+            brain_core::WriterChannel::first_party(1),
+            0.9,
+            EvidenceRef::default(),
+            ExtractorId::from(0),
+            NOW,
+            1,
+        );
+        s.valid_from_unix_nanos = Some(valid_from);
+        let wtxn = db.statement_write_txn().unwrap();
+        let id =
+            statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &s, NOW).unwrap();
+        wtxn.commit().unwrap();
+        id
+    }
+
+    /// A dated plan stated about one name ("the Pier 4 ferry leaves at 7:15
+    /// from Monday") and the value in force stated about another ("the harbor
+    /// ferry leaves at 7:00"): merging the two names hands the cell over at
+    /// the plan's start, as a fresh write would. Both stay current, the
+    /// present value ends at the start, and unmerge reopens it. The same for
+    /// a standup time and a dose, from either side of the merge.
+    #[test]
+    fn a_merge_hands_a_single_valued_cell_to_a_dated_plan_at_its_start() {
+        const DAY: u64 = 86_400_000_000_000;
+        for (present_on_survivor, (now_value, planned_value)) in [
+            (true, ("T07:00", "T07:15")),
+            (false, ("T09:30", "T10:00")),
+            (true, ("10 mg", "5 mg")),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let mut db = fresh_db(&dir);
+            let survivor = person("PlanSurvivor");
+            let merged = person("PlanMerged");
+            put(&mut db, &survivor);
+            put(&mut db, &merged);
+            let pred = intern_single_text_pred(&db, "departure_time");
+            let (here, later) = if present_on_survivor {
+                (survivor.id, merged.id)
+            } else {
+                (merged.id, survivor.id)
+            };
+            let start = LATER + 4 * DAY;
+            let present = make_dated_text_claim(&db, here, pred, now_value, NOW - DAY);
+            let plan = make_dated_text_claim(&db, later, pred, planned_value, start);
+
+            do_merge(&db, survivor.id, merged.id);
+
+            let (present_row, plan_row) = (load_claim(&db, present), load_claim(&db, plan));
+            assert_eq!(
+                present_row.currency,
+                brain_core::Currency::Current,
+                "{now_value}"
+            );
+            assert_eq!(
+                plan_row.currency,
+                brain_core::Currency::Current,
+                "{planned_value}"
+            );
+            assert_eq!(present_row.valid_to_unix_nanos, Some(start), "{now_value}");
+            for (at, present_holds) in [
+                (LATER, true),
+                (start - 1, true),
+                (start, false),
+                (start + 30 * DAY, false),
+            ] {
+                assert_eq!(
+                    present_row.is_current(at),
+                    present_holds,
+                    "{now_value} at {at}"
+                );
+                assert_eq!(
+                    plan_row.is_current(at),
+                    !present_holds,
+                    "{planned_value} at {at}"
+                );
+            }
+
+            unmerge(&db, merged.id);
+            assert_eq!(
+                load_claim(&db, present).valid_to_unix_nanos,
+                None,
+                "unmerge reopens the value the merge closed"
+            );
+        }
+    }
+
+    /// A single-valued cell that a merge fills with one claim from each
+    /// entity keeps one current value when the ladder can order the pair,
+    /// and opens a contest naming both when it cannot.
+    #[test]
+    fn merge_reresolves_single_valued_cell() {
+        let dir = TempDir::new().unwrap();
+        let mut db = fresh_db(&dir);
+        let survivor = person("Survivor");
+        let merged = person("Merged");
+        put(&mut db, &survivor);
+        put(&mut db, &merged);
+        let city = intern_single_text_pred(&db, "home_city");
+        let employer = intern_single_text_pred(&db, "employer");
+
+        let asserted = make_text_claim(
+            &db,
+            survivor.id,
+            city,
+            "berlin",
+            brain_core::TrustTier::Asserted,
+        );
+        let observed = make_text_claim(
+            &db,
+            merged.id,
+            city,
+            "lisbon",
+            brain_core::TrustTier::Observed,
+        );
+        let acme = make_text_claim(
+            &db,
+            survivor.id,
+            employer,
+            "acme",
+            brain_core::TrustTier::Observed,
+        );
+        let globex = make_text_claim(
+            &db,
+            merged.id,
+            employer,
+            "globex",
+            brain_core::TrustTier::Observed,
+        );
+
+        do_merge(&db, survivor.id, merged.id);
+
+        let rtxn = db.read_txn().unwrap();
+        let cell = statement_cell_read(&rtxn, test_scope(), survivor.id, city, 0).unwrap();
+        assert_eq!(
+            cell.current(LATER).map(|s| s.id).collect::<Vec<_>>(),
+            vec![asserted],
+            "the higher tier holds the merged cell alone"
+        );
+        drop(rtxn);
+        let lost = load_claim(&db, observed);
+        assert_eq!(lost.currency, brain_core::Currency::Superseded);
+        assert_eq!(lost.superseded_by, Some(asserted));
+        assert_eq!(lost.state_since_unix_nanos, LATER);
+
+        for id in [acme, globex] {
+            assert_eq!(
+                load_claim(&db, id).currency,
+                brain_core::Currency::Contested,
+                "two equal-tier values of a single-valued cell contest"
+            );
+        }
+        let wtxn = db.write_txn().unwrap();
+        let mut contest: Vec<StatementId> =
+            crate::statement::contest_claims(&wtxn, test_scope(), survivor.id, employer)
+                .unwrap()
+                .iter()
+                .map(|s| s.id)
+                .collect();
+        drop(wtxn);
+        contest.sort_by_key(|id| id.to_bytes());
+        let mut want = vec![acme, globex];
+        want.sort_by_key(|id| id.to_bytes());
+        assert_eq!(contest, want, "the survivor's contest row names both");
+    }
+
+    /// Unmerge returns both entities' mention counts and every claim the
+    /// merge's re-resolution moved, field for field, and closes the contest
+    /// it opened.
+    #[test]
+    fn unmerge_restores_counts_and_currency() {
+        let dir = TempDir::new().unwrap();
+        let db = fresh_db(&dir);
+        for memory in 1..=3 {
+            seed_memory(&db, memory);
+        }
+        let alice = cited_person(&db, "Alice", &[1, 2]);
+        let alyss = cited_person(&db, "Alyss", &[2, 3]);
+        let city = intern_single_text_pred(&db, "home_city");
+        let employer = intern_single_text_pred(&db, "employer");
+        let claims = [
+            make_text_claim(&db, alice, city, "berlin", brain_core::TrustTier::Asserted),
+            make_text_claim(&db, alyss, city, "lisbon", brain_core::TrustTier::Observed),
+            make_text_claim(
+                &db,
+                alice,
+                employer,
+                "acme",
+                brain_core::TrustTier::Observed,
+            ),
+            make_text_claim(
+                &db,
+                alyss,
+                employer,
+                "globex",
+                brain_core::TrustTier::Observed,
+            ),
+        ];
+        let before: Vec<Statement> = claims.iter().map(|id| load_claim(&db, *id)).collect();
+
+        do_merge(&db, alice, alyss);
+        assert_eq!(resolved_count(&db, alice), 3);
+        assert_ne!(
+            load_claim(&db, claims[1]).currency,
+            brain_core::Currency::Current
+        );
+
+        unmerge(&db, alyss);
+
+        assert_eq!(resolved_count(&db, alice), 2);
+        assert_eq!(resolved_count(&db, alyss), 2);
+        let after: Vec<Statement> = claims.iter().map(|id| load_claim(&db, *id)).collect();
+        assert_eq!(after, before, "every claim returns exactly as it was");
+        let wtxn = db.write_txn().unwrap();
+        for subject in [alice, alyss] {
+            assert!(
+                crate::statement::contest_claims(&wtxn, test_scope(), subject, employer)
+                    .unwrap()
+                    .is_empty(),
+                "the contest the merge opened is gone"
+            );
+        }
+        drop(wtxn);
+        let rtxn = db.read_txn().unwrap();
+        for (subject, claim) in [(alice, claims[2]), (alyss, claims[3])] {
+            let cell = statement_cell_read(&rtxn, test_scope(), subject, employer, 0).unwrap();
+            assert_eq!(
+                cell.current(LATER).map(|s| s.id).collect::<Vec<_>>(),
+                vec![claim]
+            );
+        }
+    }
+
+    /// A survivor holds at most `MERGE_FAN_IN_MAX` merged entities; the next
+    /// merge is refused and writes nothing.
+    #[test]
+    fn fan_in_cap_refuses() {
+        let dir = TempDir::new().unwrap();
+        let mut db = fresh_db(&dir);
+        let survivor = person("Hub");
+        put(&mut db, &survivor);
+        for i in 0..MERGE_FAN_IN_MAX {
+            let spoke = person(&format!("Spoke{i}"));
+            put(&mut db, &spoke);
+            do_merge(&db, survivor.id, spoke.id);
+        }
+        let extra = person("SpokeExtra");
+        put(&mut db, &extra);
+
+        let wtxn = db.statement_write_txn().unwrap();
+        let err = merge_entity(
+            &wtxn,
+            survivor.id,
+            extra.id,
+            0.99,
+            "dup".into(),
+            MergeActor::Space([1; 16]),
+            GRACE_SECS,
+            LATER,
+        )
+        .unwrap_err();
+        drop(wtxn);
+        assert!(matches!(
+            err,
+            EntityMergeOpError::BoundExceeded(MergeBound::FanIn { merged_from })
+                if merged_from == MERGE_FAN_IN_MAX + 1
+        ));
+        let rtxn = db.read_txn().unwrap();
+        assert!(!entity_get(&rtxn, &keys(), extra.id)
+            .unwrap()
+            .unwrap()
+            .is_merged());
+        assert_eq!(
+            crate::entity::ops::entity_merged_from(&rtxn, test_scope(), survivor.id)
+                .unwrap()
+                .entities
+                .len(),
+            MERGE_FAN_IN_MAX
         );
     }
+
+    /// A merge chain into a survivor is at most `MERGE_REDIRECT_MAX_HOPS`
+    /// long, so every merged id still redirects to its survivor.
+    #[test]
+    fn redirect_depth_cap_refuses() {
+        let dir = TempDir::new().unwrap();
+        let mut db = fresh_db(&dir);
+        let mut tip = person("Link0");
+        put(&mut db, &tip);
+        for i in 1..=MERGE_REDIRECT_MAX_HOPS {
+            let next = person(&format!("Link{i}"));
+            put(&mut db, &next);
+            do_merge(&db, next.id, tip.id);
+            tip = next;
+        }
+        let head = person("LinkHead");
+        put(&mut db, &head);
+        let wtxn = db.statement_write_txn().unwrap();
+        let err = merge_entity(
+            &wtxn,
+            head.id,
+            tip.id,
+            0.99,
+            "dup".into(),
+            MergeActor::Space([1; 16]),
+            GRACE_SECS,
+            LATER,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            EntityMergeOpError::BoundExceeded(MergeBound::Depth { hops })
+                if hops == MERGE_REDIRECT_MAX_HOPS + 1
+        ));
+    }
+
+    /// One merge reroutes at most `MERGE_REROUTE_MAX_STATEMENTS` statements;
+    /// above that it is refused before any row moves.
+    #[test]
+    fn statement_reroute_cap_refuses() {
+        let dir = TempDir::new().unwrap();
+        let mut db = fresh_db(&dir);
+        let survivor = person("BigSurvivor");
+        let merged = person("BigMerged");
+        let other = person("BigOther");
+        for e in [&survivor, &merged, &other] {
+            put(&mut db, e);
+        }
+        let pred = intern_fact_entity_pred(&db, "knows_many");
+        let wtxn = db.statement_write_txn().unwrap();
+        for i in 0..=MERGE_REROUTE_MAX_STATEMENTS {
+            let mut s = Statement::new_root(
+                StatementId::new(),
+                StatementKind::Fact,
+                SubjectRef::Entity(merged.id),
+                pred,
+                StatementObject::Entity(other.id),
+                brain_core::Polarity::Affirmed,
+                brain_core::TrustTier::Observed,
+                brain_core::WriterChannel::first_party(1),
+                0.9,
+                EvidenceRef::default(),
+                ExtractorId::from(0),
+                NOW,
+                1,
+            );
+            s.valid_from_unix_nanos = Some(i as u64);
+            crate::statement::write_statement_rows(
+                &wtxn,
+                test_scope(),
+                brain_core::SessionId::DEFAULT,
+                &s,
+            )
+            .unwrap();
+        }
+        wtxn.commit().unwrap();
+
+        let wtxn = db.statement_write_txn().unwrap();
+        let err = merge_entity(
+            &wtxn,
+            survivor.id,
+            merged.id,
+            0.99,
+            "dup".into(),
+            MergeActor::Space([1; 16]),
+            GRACE_SECS,
+            LATER,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            EntityMergeOpError::BoundExceeded(MergeBound::Statements { statements })
+                if statements == MERGE_REROUTE_MAX_STATEMENTS + 1
+        ));
+    }
+
+    /// Collection keeps an unnamed, uncited merge survivor: the merged id
+    /// still redirects to its row and its merged-from row names it.
+    #[test]
+    fn collection_keeps_an_unnamed_survivor_and_its_merged_from_row() {
+        use crate::entity::lifecycle::{try_collect, Collected};
+
+        let dir = TempDir::new().unwrap();
+        let mut db = fresh_db(&dir);
+        let survivor = person("Kept");
+        let merged = person("Folded");
+        put(&mut db, &survivor);
+        put(&mut db, &merged);
+        do_merge(&db, survivor.id, merged.id);
+
+        let mut erased = keys();
+        erased.destroy_subject(SUBJECT);
+        let wtxn = db.write_txn().unwrap();
+        assert_eq!(
+            try_collect(&wtxn, &erased, test_scope(), survivor.id).unwrap(),
+            Collected::KeptUnnamed
+        );
+        assert_eq!(
+            try_collect(&wtxn, &erased, test_scope(), merged.id).unwrap(),
+            Collected::KeptUnnamed
+        );
+        wtxn.commit().unwrap();
+
+        let rtxn = db.read_txn().unwrap();
+        assert!(rtxn
+            .open_table(ENTITIES_TABLE)
+            .unwrap()
+            .get(&survivor.id.to_bytes())
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            crate::entity::ops::entity_merged_from(&rtxn, test_scope(), survivor.id)
+                .unwrap()
+                .entities,
+            vec![merged.id]
+        );
+    }
+
+    // The attribute-fold tests are gone with the fold. Entity
+    // attributes ride the mention that supplied them, so a merge
+    // neither unions them nor has a conflict to record — the survivor
+    // renders from its own mentions and the merged entity's, and the
+    // earliest surviving mention supplies the attributes.
 }

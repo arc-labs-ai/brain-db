@@ -7,6 +7,7 @@
 
 use crate::envelope::request::WireUuid;
 use crate::ops::memory::ActAs;
+use crate::shared::enums::ClaimStateWire;
 
 // ---------------------------------------------------------------------------
 // Shared types (used by requests + StatementView in statement_resp.rs).
@@ -42,7 +43,8 @@ impl StatementKindWire {
 
 /// Wire counterpart to `brain_core::StatementValue`.
 ///
-/// `Blob` is capped at 64 KiB by the handler.
+/// `Text` and `Blob` are capped at 64 KiB by the handler because both values
+/// occupy the same single-row response and WAL exposure.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum StatementValueWire {
     Text(String),
@@ -51,6 +53,10 @@ pub enum StatementValueWire {
     Bool(bool),
     UnixNanos(u64),
     Blob(Vec<u8>),
+    /// A stated time in its single ISO 8601 / EDTF form (`"T09:30"`,
+    /// `"2026-12-21"`, `"T10:05/T10:19"`); any other string is refused on
+    /// decode.
+    Time(brain_core::StatedTime),
 }
 
 // `From` impls for ergonomic `.object_value(...)` setters on the client
@@ -122,10 +128,17 @@ impl StatementObjectWire {
 /// wire — the handler supplies them server-side from the request
 /// context. Add-evidence ops carry the metadata explicitly via a
 /// follow-up structured payload.
+///
+/// **A list is the only form.** `brain_core::EvidenceRef` also has an
+/// `Overflow` pointer into the `evidence_overflow` id space, and that id has
+/// no wire form: **I1** forbids a tenant surface emitting an engine id, and
+/// nothing opaque-encodes this one. Both directions are already closed by it —
+/// a write naming an overflow id is refused, and a read dereferences the
+/// pointer before projecting — so the variant had no reachable use and is
+/// gone rather than kept as a shape a client could construct.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum EvidenceRefWire {
-    Inline(#[serde(with = "crate::codec::cbor::vec_byte_array16")] Vec<[u8; 16]>),
-    Overflow(#[serde(with = "serde_bytes")] WireUuid),
+    Inline(#[serde(with = "crate::cbor::vec_byte_array16")] Vec<[u8; 16]>),
 }
 
 // ---------------------------------------------------------------------------
@@ -163,8 +176,6 @@ pub struct StatementCreateRequest {
     /// this statement alongside its session's memories.
     #[serde(default)]
     pub session_id: u64,
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
     /// Effective identity this statement-create runs as, on behalf of the
     /// authenticated connection principal. `None` (the common case, and
     /// omitted on the wire) means the op runs as the connection's own
@@ -200,8 +211,17 @@ pub struct StatementSupersedeRequest {
     #[serde(with = "serde_bytes")]
     pub old_statement_id: WireUuid,
     pub new_statement: StatementCreateRequest,
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
+    /// Effective identity this supersede runs as, on behalf of the
+    /// authenticated connection principal. `None` (the common case, and
+    /// omitted on the wire) means the op runs as the connection's own
+    /// key-bound identity.
+    ///
+    /// This is the one that counts: `new_statement` carries its own `act_as`
+    /// field because it is a standalone request type, but the server reads
+    /// the selector off the outer request, so setting it on the inner one
+    /// has no effect.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub act_as: Option<ActAs>,
 }
 
 /// `STATEMENT_TOMBSTONE` (`0x0143`).
@@ -215,8 +235,12 @@ pub struct StatementTombstoneRequest {
     pub statement_id: WireUuid,
     pub reason: u8,
     pub reason_message: String,
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
+    /// Effective identity this tombstone runs as, on behalf of the
+    /// authenticated connection principal. `None` (the common case, and
+    /// omitted on the wire) means the op runs as the connection's own
+    /// key-bound identity.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub act_as: Option<ActAs>,
 }
 
 /// `STATEMENT_RETRACT` (`0x0144`).
@@ -230,8 +254,96 @@ pub struct StatementRetractRequest {
     pub statement_id: WireUuid,
     pub reason: u8,
     pub reason_message: String,
+    /// Effective identity this retraction runs as, on behalf of the
+    /// authenticated connection principal. `None` (the common case, and
+    /// omitted on the wire) means the op runs as the connection's own
+    /// key-bound identity.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub act_as: Option<ActAs>,
+}
+
+/// `STATEMENT_RESOLVE_CONFLICT` (`0x0147`).
+///
+/// Names the surviving claim in a contested cell. Every other contesting
+/// claim is superseded by the survivor, the survivor returns to `Current`,
+/// and the conflict row records who closed it and when. Leaving `CONTESTED`
+/// is an operation and never an inference.
+///
+/// The survivor's id identifies the contest: the cell is the survivor's own
+/// `(subject, predicate)`, so a caller cannot resolve one cell while naming a
+/// claim from another.
+///
+/// Requires `RESOLVE` and a trust tier at least the highest present in the
+/// contest. Defeating a `CURATED` claim therefore needs `CURATED`, whichever
+/// side of the contest that claim is on.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StatementResolveConflictRequest {
     #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
+    pub survivor_statement_id: WireUuid,
+    /// Audit note recorded with the resolution. Capped at 4 KiB.
+    pub reason_message: String,
+    /// Effective identity this resolution runs as, on behalf of the
+    /// authenticated connection principal. `None` (the common case, and
+    /// omitted on the wire) means the op runs as the connection's own
+    /// key-bound identity.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub act_as: Option<ActAs>,
+}
+
+/// `STATEMENT_VOID` (`0x0148`) — retroactive invalidation.
+///
+/// "Was never true", which is a different end from "stopped being true".
+/// The named claim's interval is **excluded** from world-time reads rather
+/// than superseded, and the row carries its own reason code saying the
+/// interval was never valid.
+///
+/// A void also reverts every `valid_to` the voided claim caused: §7 sets a
+/// beaten row's `valid_to` from the winner's `valid_from`, so voiding the
+/// winner without that revert leaves the loser truncated by an interval that
+/// never existed and both ends of the cell read as not current.
+///
+/// Excluding a claim is strictly more destructive than superseding one — a
+/// voided interval is gone from every world-time read — so this carries the
+/// same gate as the other three currency-moving operations: `RESOLVE` plus
+/// the highest trust tier present in the affected cell.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StatementVoidRequest {
+    #[serde(with = "serde_bytes")]
+    pub statement_id: WireUuid,
+    /// Why the interval was never valid. Audit-only; capped at 4 KiB.
+    pub reason_message: String,
+    /// Effective identity this void runs as, on behalf of the authenticated
+    /// connection principal. `None` (the common case, and omitted on the
+    /// wire) means the op runs as the connection's own key-bound identity.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub act_as: Option<ActAs>,
+}
+
+/// `STATEMENT_RETIER` (`0x0149`).
+///
+/// A tier is immutable after write, so changing one is an explicit, audited
+/// operation rather than a later write — otherwise a later write becomes an
+/// upgrade path. `new_tier` is a `brain_core::TrustTier` discriminant
+/// (`0 = Reported, 1 = Observed, 2 = Asserted, 3 = Curated`).
+///
+/// Gated on `RESOLVE` and the highest tier present in the contest, not on
+/// `ADMIN`: a key that mints keys is not the same authority as one that may
+/// defeat a curated claim, and the tier a re-tier moves is exactly what the
+/// other three operations are gated against.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StatementRetierRequest {
+    #[serde(with = "serde_bytes")]
+    pub statement_id: WireUuid,
+    /// Target tier as a `TrustTier` discriminant.
+    pub new_tier: u8,
+    /// Audit note recorded with the change. Capped at 4 KiB.
+    pub reason_message: String,
+    /// Effective identity this re-tier runs as, on behalf of the
+    /// authenticated connection principal. `None` (the common case, and
+    /// omitted on the wire) means the op runs as the connection's own
+    /// key-bound identity.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub act_as: Option<ActAs>,
 }
 
 /// `STATEMENT_HISTORY` (`0x0145`).
@@ -249,9 +361,18 @@ pub struct StatementHistoryRequest {
     pub include_tombstoned: bool,
     pub limit: u32,
     pub cursor: Vec<u8>,
+    /// Effective identity this history read runs as, on behalf of the
+    /// authenticated connection principal. `None` (the common case, and
+    /// omitted on the wire) means the op runs as the connection's own
+    /// key-bound identity.
+    /// Scoped to the effective `(namespace, space)`, so the returned revisions
+    /// are the target identity's, never the connection principal's.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub act_as: Option<ActAs>,
 }
 
-/// `STATEMENT_LIST` (`0x0146`).
+/// `STATEMENT_LIST` (`0x0146`). Lists canonical entity-subject facts with a
+/// live cited source in the effective namespace and space.
 ///
 /// Empty fields:
 /// - `subject == [0;16]` → no subject filter.
@@ -259,8 +380,8 @@ pub struct StatementHistoryRequest {
 /// - `kind == 0` → no kind filter; otherwise matches `StatementKindWire`.
 /// - `time_range_*_unix_nanos == 0` → no time bound.
 ///
-/// `limit` must be in `1..=1000`. `cursor` is opaque (reserved for a
-/// later streaming cut).
+/// `limit` must be in `1..=1000`. Use an empty `cursor` for the first page
+/// and echo `next_cursor` with the same filters to continue.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StatementListRequest {
     #[serde(with = "serde_bytes")]
@@ -277,8 +398,7 @@ pub struct StatementListRequest {
     /// Effective identity this list runs as, on behalf of the authenticated
     /// connection principal. `None` (the common case, and omitted on the wire)
     /// means the op runs as the connection's own key-bound identity. The list
-    /// is scoped to the effective `(namespace, space)`, so it enumerates only
-    /// that tenant's statements.
+    /// is scoped to the effective `(namespace, space)`.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub act_as: Option<ActAs>,
 }
@@ -314,7 +434,6 @@ mod tests_req {
             event_at_unix_nanos: 0,
             schema_version: 1,
             session_id: 0,
-            request_id: sample_uuid(2),
             act_as: None,
         }
     }
@@ -338,19 +457,18 @@ mod tests_req {
             StatementObjectWire::Value(StatementValueWire::Bool(true)),
             StatementObjectWire::Value(StatementValueWire::UnixNanos(42)),
             StatementObjectWire::Value(StatementValueWire::Blob(vec![0xDE, 0xAD])),
+            StatementObjectWire::Value(StatementValueWire::Time(
+                brain_core::StatedTime::parse("T09:30").unwrap(),
+            )),
+            StatementObjectWire::Value(StatementValueWire::Time(
+                brain_core::StatedTime::parse("T10:05/T10:19").unwrap(),
+            )),
             StatementObjectWire::MemoryRef([3u8; 16]),
             StatementObjectWire::StatementRef(sample_uuid(11)),
         ];
         for o in cases {
             req_round_trip(RequestBody::StatementCreate(sample_create_request(o)));
         }
-    }
-
-    #[test]
-    fn statement_create_request_overflow_evidence() {
-        let mut req = sample_create_request(StatementObjectWire::EntityRef(sample_uuid(12)));
-        req.evidence = EvidenceRefWire::Overflow(sample_uuid(13));
-        req_round_trip(RequestBody::StatementCreate(req));
     }
 
     #[test]
@@ -391,9 +509,9 @@ mod tests_req {
 // ============================================================
 
 use brain_core::{
-    EntityId, EvidenceEntry, EvidenceOverflowId, EvidenceRef, ExtractorId, MemoryId, PredicateId,
-    Statement, StatementId, StatementKind, StatementObject, StatementValue, SubjectRef,
-    TombstoneReason, INLINE_EVIDENCE_CAP,
+    EntityId, EvidenceEntry, EvidenceRef, ExtractorId, MemoryId, PredicateId, Statement,
+    StatementId, StatementKind, StatementObject, StatementValue, SubjectRef, TombstoneReason,
+    INLINE_EVIDENCE_CAP,
 };
 use smallvec::SmallVec;
 
@@ -412,6 +530,12 @@ use smallvec::SmallVec;
 /// `subject` is the resolved `EntityId` for resolved subjects; for
 /// pending subjects, `subject == [0;16]` and `subject_pending_audit_id`
 /// carries the audit row id. `flags & 1 != 0` ⇔ subject is pending.
+///
+/// `flags` is the subject discriminator and nothing else — bit 0 pending,
+/// bit 1 memory-subject, neither set entity. A claim's currency is
+/// [`StatementView::state`], never a flag bit: the two are set from
+/// different columns and a reader that conflates them reports a pending
+/// subject as a contested claim.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StatementView {
     #[serde(with = "serde_bytes")]
@@ -423,6 +547,16 @@ pub struct StatementView {
     pub subject_pending_audit_id: WireUuid,
     pub predicate: String,
     pub object: StatementObjectWire,
+    /// The entity subject's name and kind, read in the snapshot that read
+    /// the claim; empty for a pending or memory subject.
+    pub subject_caption: crate::ops::relation::EntityCaptionWire,
+    /// The entity object's name and kind, read in the snapshot that read the
+    /// claim; empty for an object that is not an entity.
+    pub object_caption: crate::ops::relation::EntityCaptionWire,
+    /// Whether the claim affirms its object (`positive`) or denies it
+    /// (`negative`): a denied value is one the subject does not hold.
+    #[serde(with = "crate::ops::assertion_read::PolarityCodec")]
+    pub polarity: brain_core::nodes::Polarity,
     pub confidence: f32,
     pub evidence: EvidenceRefWire,
     pub extractor_id: u32,
@@ -431,6 +565,11 @@ pub struct StatementView {
     pub valid_from_unix_nanos: u64,
     pub valid_to_unix_nanos: u64,
     pub event_at_unix_nanos: u64,
+    /// When an event happened as its source states it (`"T10:05"`,
+    /// `"T10:05/T10:19"`, `"2026-12-21"`), whether or not it names an
+    /// instant; absent for a claim that is no event or states no time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_time: Option<brain_core::StatedTime>,
     pub version: u32,
     #[serde(with = "serde_bytes")]
     pub superseded_by: WireUuid,
@@ -444,6 +583,18 @@ pub struct StatementView {
     pub flags: u32,
     /// `true` iff this statement is stateful (per-statement signal).
     pub is_stateful: bool,
+    /// The claim's stored state.
+    ///
+    /// `Contested` is the marker that makes a disagreement addressable: no
+    /// claim in the cell is current, every contesting claim carries it, and
+    /// `STATEMENT_RESOLVE_CONFLICT` names the survivor by the
+    /// `statement_id` of one of them. A caller must not read `Unspecified`
+    /// — what a peer that carries no state decodes to — as `Current`.
+    ///
+    /// Distinct from [`Self::flags`], which discriminates the subject's kind
+    /// and carries no currency.
+    #[serde(default)]
+    pub state: ClaimStateWire,
 }
 
 // ---------------------------------------------------------------------------
@@ -477,6 +628,7 @@ pub fn statement_value_to_wire(v: &StatementValue) -> StatementValueWire {
         StatementValue::Bool(b) => StatementValueWire::Bool(*b),
         StatementValue::UnixNanos(n) => StatementValueWire::UnixNanos(*n),
         StatementValue::Blob(b) => StatementValueWire::Blob(b.clone()),
+        StatementValue::Time(t) => StatementValueWire::Time(t.clone()),
     }
 }
 
@@ -489,6 +641,7 @@ pub fn statement_value_from_wire(w: &StatementValueWire) -> StatementValue {
         StatementValueWire::Bool(b) => StatementValue::Bool(*b),
         StatementValueWire::UnixNanos(n) => StatementValue::UnixNanos(*n),
         StatementValueWire::Blob(b) => StatementValue::Blob(b.clone()),
+        StatementValueWire::Time(t) => StatementValue::Time(t.clone()),
     }
 }
 
@@ -520,21 +673,54 @@ pub fn statement_object_from_wire(w: &StatementObjectWire) -> StatementObject {
 
 /// Convert brain-core's evidence list to the wire shape. Note that the
 /// per-entry confidence/timestamp/extractor metadata that brain-core
-/// carries is **dropped** in the wire encoding — the wire variant
+/// carries is **dropped** in the wire encoding — the wire form
 /// carries only `MemoryId`s. Server-side projections that need the
 /// metadata should call `evidence_overflow_load` for overflow lists
 /// and read inline metadata from the storage layer directly.
+///
+/// An overflow pointer has no wire form (**I1**), so a projector dereferences
+/// it with `evidence_overflow_load` before calling this. One that did not
+/// projects the claim with no citations — the same degrade an overflow row
+/// that is gone already produces, which the read path logs and counts. The
+/// claim, its subject, its predicate and its history are still true and worth
+/// returning, so this does not fail the row.
 #[must_use]
 pub fn evidence_ref_to_wire(e: &EvidenceRef) -> EvidenceRefWire {
-    match e {
-        EvidenceRef::Inline(entries) => {
-            let memory_ids = entries
+    let memory_ids = match e {
+        EvidenceRef::Inline(entries) => entries
+            .iter()
+            .map(|e| e.memory_id.to_be_bytes())
+            .collect::<Vec<[u8; 16]>>(),
+        EvidenceRef::Overflow(_) => Vec::new(),
+    };
+    EvidenceRefWire::Inline(memory_ids)
+}
+
+/// The memory ids a wire evidence list cites, with no entry built.
+///
+/// For a caller whose evidence is a bare id list — a relation's is — so it
+/// never has to name a writer for entries it would discard.
+///
+/// # Errors
+///
+/// [`WireToStatementError::EvidenceInlineTooLarge`] when the list exceeds
+/// [`INLINE_EVIDENCE_CAP`], the same bound the entry-building decode applies.
+pub fn evidence_memory_ids_from_wire(
+    w: &EvidenceRefWire,
+) -> Result<Vec<MemoryId>, WireToStatementError> {
+    match w {
+        EvidenceRefWire::Inline(memory_ids) => {
+            if memory_ids.len() > INLINE_EVIDENCE_CAP {
+                return Err(WireToStatementError::EvidenceInlineTooLarge {
+                    len: memory_ids.len(),
+                    cap: INLINE_EVIDENCE_CAP,
+                });
+            }
+            Ok(memory_ids
                 .iter()
-                .map(|e| e.memory_id.to_be_bytes())
-                .collect::<Vec<[u8; 16]>>();
-            EvidenceRefWire::Inline(memory_ids)
+                .map(|m| MemoryId::from_be_bytes(*m))
+                .collect())
         }
-        EvidenceRef::Overflow(id) => EvidenceRefWire::Overflow(id.to_bytes()),
     }
 }
 
@@ -543,7 +729,13 @@ pub fn evidence_ref_to_wire(e: &EvidenceRef) -> EvidenceRefWire {
 /// callers that need the per-entry metadata read it from the storage
 /// layer's overflow row (or from a future add-evidence payload that
 /// carries the metadata explicitly).
-pub fn evidence_ref_from_wire(w: &EvidenceRefWire) -> Result<EvidenceRef, WireToStatementError> {
+///
+/// `source_group` comes from the authenticated credential, never the wire.
+/// A credential contributes once per memory regardless of its delegated subject.
+pub fn evidence_ref_from_wire(
+    w: &EvidenceRefWire,
+    source_group: brain_core::SourceGroup,
+) -> Result<EvidenceRef, WireToStatementError> {
     match w {
         EvidenceRefWire::Inline(memory_ids) => {
             if memory_ids.len() > INLINE_EVIDENCE_CAP {
@@ -557,6 +749,7 @@ pub fn evidence_ref_from_wire(w: &EvidenceRefWire) -> Result<EvidenceRef, WireTo
             for mid in memory_ids {
                 entries.push(EvidenceEntry {
                     memory_id: MemoryId::from_be_bytes(*mid),
+                    source_group,
                     confidence_milli: 0,
                     timestamp_unix_nanos: 0,
                     extractor_id: ExtractorId::from(0),
@@ -564,7 +757,6 @@ pub fn evidence_ref_from_wire(w: &EvidenceRefWire) -> Result<EvidenceRef, WireTo
             }
             Ok(EvidenceRef::inline(entries))
         }
-        EvidenceRefWire::Overflow(id) => Ok(EvidenceRef::Overflow(EvidenceOverflowId::from(*id))),
     }
 }
 
@@ -602,10 +794,29 @@ pub fn statement_kind_from_wire(w: StatementKindWire) -> StatementKind {
 // StatementView ↔ Statement.
 // ---------------------------------------------------------------------------
 
+/// The wire polarity of a stored claim: an affirmed claim is `positive`, a
+/// denied one `negative`.
+#[must_use]
+pub const fn polarity_to_wire(polarity: brain_core::Polarity) -> brain_core::nodes::Polarity {
+    match polarity {
+        brain_core::Polarity::Affirmed => brain_core::nodes::Polarity::Positive,
+        brain_core::Polarity::Denied => brain_core::nodes::Polarity::Negative,
+    }
+}
+
+/// The stored claim polarity a wire polarity names.
+#[must_use]
+pub const fn polarity_from_wire(polarity: brain_core::nodes::Polarity) -> brain_core::Polarity {
+    match polarity {
+        brain_core::nodes::Polarity::Positive => brain_core::Polarity::Affirmed,
+        brain_core::nodes::Polarity::Negative => brain_core::Polarity::Denied,
+    }
+}
+
 impl StatementView {
-    /// Build a wire view from a brain-core `Statement`. The handler
-    /// resolves `predicate_qname` via the registry (string form
-    /// `"namespace:name"`).
+    /// Build a wire view from a brain-core `Statement` with uncaptioned
+    /// endpoints. The handler resolves `predicate_qname` via the registry
+    /// (string form `"namespace:name"`).
     #[must_use]
     pub fn from_statement(s: &Statement, predicate_qname: String) -> Self {
         // `flags` bit 0 = pending subject, bit 1 = memory subject; neither
@@ -625,6 +836,9 @@ impl StatementView {
             subject_pending_audit_id,
             predicate: predicate_qname,
             object: statement_object_to_wire(&s.object),
+            subject_caption: crate::ops::relation::EntityCaptionWire::default(),
+            object_caption: crate::ops::relation::EntityCaptionWire::default(),
+            polarity: polarity_to_wire(s.polarity),
             confidence: s.confidence,
             evidence: evidence_ref_to_wire(&s.evidence),
             extractor_id: s.extractor_id.raw(),
@@ -633,6 +847,7 @@ impl StatementView {
             valid_from_unix_nanos: s.valid_from_unix_nanos.unwrap_or(0),
             valid_to_unix_nanos: s.valid_to_unix_nanos.unwrap_or(0),
             event_at_unix_nanos: s.event_at_unix_nanos.unwrap_or(0),
+            event_time: s.event_time.clone(),
             version: s.version,
             superseded_by: s
                 .superseded_by
@@ -645,7 +860,37 @@ impl StatementView {
             tombstone_reason: s.tombstone_reason.map(TombstoneReason::as_u8).unwrap_or(0),
             flags,
             is_stateful: s.is_stateful,
+            state: ClaimStateWire::from(s.currency),
         }
+    }
+
+    /// This view with its entity subject and entity object captioned.
+    #[must_use]
+    pub fn with_captions(
+        self,
+        subject_caption: crate::ops::relation::EntityCaptionWire,
+        object_caption: crate::ops::relation::EntityCaptionWire,
+    ) -> Self {
+        Self {
+            subject_caption,
+            object_caption,
+            ..self
+        }
+    }
+
+    /// Whether this claim is one of a contested cell's disputing claims, and
+    /// therefore a candidate survivor for `STATEMENT_RESOLVE_CONFLICT`.
+    #[must_use]
+    pub const fn is_contested(&self) -> bool {
+        self.state.is_contested()
+    }
+
+    /// Whether the subject of this claim is still pending resolution, in
+    /// which case `subject_pending_audit_id` names the audit row and
+    /// `subject` is zero.
+    #[must_use]
+    pub const fn is_subject_pending(&self) -> bool {
+        self.flags & 1 != 0
     }
 
     /// Project a wire view back to a brain-core `Statement`. The
@@ -653,6 +898,9 @@ impl StatementView {
     /// carries the canonical string and not the interned u32 id.
     pub fn to_statement(&self, predicate: PredicateId) -> Result<Statement, WireToStatementError> {
         let kind = statement_kind_from_wire(self.kind);
+        // A wire view carries no provenance. Its projected writer and evidence
+        // group share the view's placeholder channel.
+        let writer = brain_core::WriterChannel::first_party(0);
         let subject = if self.flags & 1 != 0 {
             SubjectRef::Pending(brain_core::AuditId::from_bytes(
                 self.subject_pending_audit_id,
@@ -689,13 +937,14 @@ impl StatementView {
             predicate,
             object: statement_object_from_wire(&self.object),
             confidence: self.confidence,
-            evidence: evidence_ref_from_wire(&self.evidence)?,
+            evidence: evidence_ref_from_wire(&self.evidence, writer.source_group())?,
             extractor_id: ExtractorId::from(self.extractor_id),
             extracted_at_unix_nanos: self.extracted_at_unix_nanos,
             schema_version: self.schema_version,
             valid_from_unix_nanos: opt_nz(self.valid_from_unix_nanos),
             valid_to_unix_nanos: opt_nz(self.valid_to_unix_nanos),
             event_at_unix_nanos: opt_nz(self.event_at_unix_nanos),
+            event_time: self.event_time.clone(),
             version: self.version,
             superseded_by: opt_id(self.superseded_by),
             supersedes: opt_id(self.supersedes),
@@ -709,6 +958,25 @@ impl StatementView {
             // the value through here. Until then the wire-decoded
             // statement is treated as "still active in record-time".
             record_invalidated_at_unix_nanos: None,
+            polarity: polarity_from_wire(self.polarity),
+            // Truth-state fields the wire struct does not carry yet. A
+            // decoded statement is observed rather than asserted, carries
+            // no delegated channel, and is current as of the instant it
+            // was extracted.
+            tier: brain_core::TrustTier::Observed,
+            writer,
+            // The view names no end user, so none is recoverable here, and
+            // nothing writes this projection back.
+            asserted_by: None,
+            // A peer that carries no state is read as current, which is the
+            // only reading available: the wire says nothing and a decoded
+            // claim must be in some state. A peer that does carry one is
+            // believed.
+            currency: self
+                .state
+                .to_currency()
+                .unwrap_or(brain_core::Currency::Current),
+            state_since_unix_nanos: self.extracted_at_unix_nanos,
         })
     }
 }
@@ -759,14 +1027,37 @@ pub struct StatementTombstoneResponse {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StatementRetractResponse {
     pub retracted_at_unix_nanos: u64,
-    /// When the GC sweep will physically reclaim the row. In v1 this
-    /// is "tombstoned_at + 30 days".
+    /// When the GC sweep will physically reclaim the row.
     pub will_zero_at_unix_nanos: u64,
 }
 
+/// Reply to `STATEMENT_RESOLVE_CONFLICT` (`0x01C7`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StatementResolveConflictResponse {
+    pub resolved_at_unix_nanos: u64,
+    /// How many contesting claims the survivor displaced.
+    pub superseded_count: u32,
+}
+
+/// Reply to `STATEMENT_VOID` (`0x01C8`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StatementVoidResponse {
+    pub voided_at_unix_nanos: u64,
+    /// How many rows had a `valid_to` the voided claim had set, and got it
+    /// back. Zero is the normal case for a claim that beat nobody.
+    pub reverted_valid_to_count: u32,
+}
+
+/// Reply to `STATEMENT_RETIER` (`0x01C9`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StatementRetierResponse {
+    pub retiered_at_unix_nanos: u64,
+    /// The tier the row carried before the change, as a `TrustTier`
+    /// discriminant.
+    pub previous_tier: u8,
+}
+
 /// Single-frame snapshot reply for `STATEMENT_HISTORY` (`0x01C5`).
-/// v1 collapses the per-item + tail shapes into one frame; a later
-/// cut splits when it streams.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StatementHistoryResponseFrame {
     /// Chain entries in `version` ascending order (one page).
@@ -789,18 +1080,28 @@ impl StatementHistoryResponseFrame {
     }
 }
 
-/// Single-frame snapshot reply for `STATEMENT_LIST` (`0x01C6`).
-/// Mirrors `EntityListResponseFrame`. A later cut splits into
-/// per-batch streaming + cursor pagination.
+/// Single-frame page of canonical facts for `STATEMENT_LIST` (`0x01C6`).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StatementListResponseFrame {
     pub items: Vec<StatementView>,
+    /// Opaque continuation. Empty when no further fact matches the filters.
     pub next_cursor: Vec<u8>,
+    /// Number of facts carried in this frame.
     pub cumulative_count: u32,
     pub is_final: bool,
 }
 
 impl StatementListResponseFrame {
+    #[must_use]
+    pub fn from_page(items: Vec<StatementView>, next_cursor: Vec<u8>) -> Self {
+        Self {
+            cumulative_count: items.len() as u32,
+            items,
+            next_cursor,
+            is_final: true,
+        }
+    }
+
     #[must_use]
     pub fn is_final(&self) -> bool {
         self.is_final
@@ -822,7 +1123,7 @@ mod tests_resp {
     use smallvec::SmallVec;
 
     fn mem(byte: u16) -> MemoryId {
-        MemoryId::pack(byte, SessionId::DEFAULT.into(), 0)
+        MemoryId::pack(byte.into(), SessionId::DEFAULT.into(), 0)
     }
 
     fn sample_statement(object: StatementObject) -> Statement {
@@ -834,11 +1135,15 @@ mod tests_resp {
             SubjectRef::Entity(subject),
             PredicateId::from(7),
             object,
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Observed,
+            brain_core::WriterChannel::first_party(0),
             0.9,
             EvidenceRef::inline({
                 let mut sv = SmallVec::<[EvidenceEntry; INLINE_EVIDENCE_CAP]>::new();
                 sv.push(EvidenceEntry::from_parts(
                     mem(1),
+                    brain_core::SourceGroup::from_group_id(1),
                     0.8,
                     1_700_000_000_000_000_000,
                     ExtractorId::from(0),
@@ -879,6 +1184,34 @@ mod tests_resp {
     }
 
     #[test]
+    fn a_time_value_reads_in_its_single_form_and_refuses_any_other_string() {
+        let decode = |text: &str| {
+            let mut bytes = Vec::new();
+            ciborium::into_writer(
+                &std::collections::BTreeMap::from([("Time", text)]),
+                &mut bytes,
+            )
+            .unwrap();
+            ciborium::from_reader::<StatementValueWire, _>(bytes.as_slice())
+        };
+        // Ops schedule, legal deadline, outage window.
+        for (written, stated) in [
+            ("T09:30:00", "T09:30"),
+            ("XXXX-03-03", "XXXX-03-03"),
+            ("T10:05/T10:19", "T10:05/T10:19"),
+        ] {
+            assert_eq!(
+                decode(written).unwrap(),
+                StatementValueWire::Time(brain_core::StatedTime::parse(stated).unwrap()),
+                "{written}"
+            );
+        }
+        for words in ["half past nine", "next Monday", ""] {
+            assert!(decode(words).is_err(), "{words}");
+        }
+    }
+
+    #[test]
     fn view_round_trip_value_variants() {
         let cases = [
             StatementObject::Value(StatementValue::Text("hi".into())),
@@ -887,6 +1220,9 @@ mod tests_resp {
             StatementObject::Value(StatementValue::Bool(true)),
             StatementObject::Value(StatementValue::UnixNanos(42)),
             StatementObject::Value(StatementValue::Blob(vec![1, 2, 3])),
+            StatementObject::Value(StatementValue::Time(
+                brain_core::StatedTime::parse("XXXX-03-03").unwrap(),
+            )),
             StatementObject::Memory(mem(9)),
             StatementObject::Statement(StatementId::new()),
         ];
@@ -932,9 +1268,33 @@ mod tests_resp {
     }
 
     #[test]
+    fn wire_evidence_uses_the_authenticated_source_group() {
+        let memory = MemoryId::pack(1, SessionId::DEFAULT.into(), 7);
+        let wire = EvidenceRefWire::Inline(vec![memory.to_be_bytes()]);
+        let alice =
+            brain_core::WriterChannel::delegated(7, 70, SubjectRef::Entity(EntityId::new()));
+        let bob = brain_core::WriterChannel::delegated(7, 71, SubjectRef::Entity(EntityId::new()));
+        let alice_evidence = evidence_ref_from_wire(&wire, alice.source_group()).unwrap();
+        let bob_evidence = evidence_ref_from_wire(&wire, bob.source_group()).unwrap();
+
+        assert_ne!(alice.identity(), bob.identity());
+        assert_eq!(alice_evidence, bob_evidence);
+        match alice_evidence {
+            EvidenceRef::Inline(entries) => {
+                assert_eq!(entries[0].key(), (alice.source_group(), memory));
+            }
+            other => panic!("expected inline evidence, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn evidence_inline_too_large_rejected() {
         let big = vec![[0u8; 16]; INLINE_EVIDENCE_CAP + 1];
-        let err = evidence_ref_from_wire(&EvidenceRefWire::Inline(big)).unwrap_err();
+        let err = evidence_ref_from_wire(
+            &EvidenceRefWire::Inline(big),
+            brain_core::SourceGroup::from_group_id(1),
+        )
+        .unwrap_err();
         matches!(
             err,
             WireToStatementError::EvidenceInlineTooLarge { cap: 8, .. }
@@ -943,14 +1303,21 @@ mod tests_resp {
         .expect("expected EvidenceInlineTooLarge");
     }
 
+    /// An overflow pointer is an engine id space, so it has no wire form
+    /// (**I1**). A projector that reaches the wire still holding one has not
+    /// dereferenced it, and the claim projects with no citations rather than
+    /// carrying the id out to a caller that could pass it back.
     #[test]
-    fn evidence_overflow_round_trip() {
-        let id = EvidenceOverflowId::new();
-        let wire = EvidenceRefWire::Overflow(id.to_bytes());
-        let back = evidence_ref_from_wire(&wire).unwrap();
+    fn an_overflow_pointer_has_no_wire_form_and_projects_no_citations() {
+        let wire = evidence_ref_to_wire(&EvidenceRef::Overflow(EvidenceOverflowId::new()));
+        assert_eq!(wire, EvidenceRefWire::Inline(Vec::new()));
+        // And the one wire form decodes to an inline list, never to a pointer:
+        // there is no shape a client can send that names an engine id.
+        let back = evidence_ref_from_wire(&wire, brain_core::SourceGroup::from_group_id(1))
+            .expect("the inline form decodes");
         match back {
-            EvidenceRef::Overflow(got) => assert_eq!(got, id),
-            _ => panic!("expected Overflow"),
+            EvidenceRef::Inline(entries) => assert!(entries.is_empty()),
+            other => panic!("expected an inline list, got {other:?}"),
         }
     }
 

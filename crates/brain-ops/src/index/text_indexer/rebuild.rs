@@ -1,47 +1,74 @@
-//! Index rebuild worker.
-//!
-//! Recovers the per-shard tantivy indexes from the authoritative
-//! redb tables when `TantivyShard::open` reports
-//! `IndexStatus::NeedsRebuild` (corrupt segments, missing files,
-//! schema-version mismatch).
-//!
-//! ## v1 simplifications
-//!
-//! - **Memory text rebuild is content-complete.** The memory text
-//!   lives in `TEXTS_TABLE` (keyed by memory id); space / kind /
-//!   created_at come from `MEMORIES_TABLE`. Rebuild reconstructs
-//!   every active memory's lexical doc from authoritative storage,
-//!   so the lexical lane survives a restart without re-ingestion.
-//! - **Statement text rebuild is content-complete** because
-//!   `StatementMetadata.object_blob` carries the encoded
-//!   `StatementObject`, and `subject_name` / `predicate_name`
-//!   are reconstructible via the entity + predicate tables.
-//! - **Startup-only.** Rebuild assumes the live writer is not
-//!   running (i.e. the shard hasn't reached the
-//!   `spawn_*_text_indexer_local` step yet). Hot rebuild is
-//!   post-v1.
+//! Rebuilds a quiesced lexical scope from its owning generation's records.
 
+use std::fs::{self, File};
+use std::io;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use brain_core::{StatementKind, StatementObject, StatementValue, SubjectRef};
+use brain_index::tantivy_shard::{create_fresh, EncryptedDirectory, LexicalCoverage};
 use brain_index::{
-    build_analyzer, memory_text_schema, schema_payload_json, statements_schema, LexicalScope,
-    BRAIN_TOKENIZER_NAME, TANTIVY_OLD_SUFFIX, TANTIVY_REBUILD_SUFFIX,
+    build_analyzer, memory_text_schema, statements_schema, IndexStatus, LexicalDirs,
+    LexicalGenerationIdentity, LexicalOpenError, LexicalScope, SpaceAddress, SpaceLexical,
+    BRAIN_TOKENIZER_NAME, TANTIVY_BACKUP_SUFFIX,
 };
-use brain_metadata::tables::entity::ENTITIES_TABLE;
-use brain_metadata::tables::memory::MEMORIES_TABLE;
-use brain_metadata::tables::predicate::PREDICATES_TABLE;
-use brain_metadata::tables::statement::{decode_object, STATEMENTS_TABLE};
-use brain_metadata::tables::text::TEXTS_TABLE;
-use brain_metadata::MetadataDb;
-use redb::ReadableTable;
-use tantivy::{Index, IndexWriter, TantivyDocument, TantivyError};
+use brain_metadata::tables::memory::{decode_memory_row, RAW_MEMORIES_TABLE};
+use brain_metadata::tables::next_lsn::NEXT_LSN_TABLE;
+use brain_metadata::{GenerationReadKeys, RowScope, TextReader};
+use redb::{ReadTransaction, ReadableTable};
+use tantivy::{Directory, Index, IndexWriter, TantivyError};
 use thiserror::Error;
 
-const REBUILD_SUFFIX: &str = TANTIVY_REBUILD_SUFFIX;
-const OLD_SUFFIX: &str = TANTIVY_OLD_SUFFIX;
+use super::memory::{IndexerError, MemoryDocument, MemoryDocumentFields, ReindexError};
+use super::statement::{self, StatementFields, StatementPublicationError};
+
 const COMMIT_CHUNK: usize = 1024;
+
+/// The owning shard repairs this exact generation and acknowledges its committed memory frontier.
+#[cfg(target_os = "linux")]
+pub struct MemoryRepairRequest {
+    space: SpaceAddress,
+    identity: LexicalGenerationIdentity,
+    reply: flume::Sender<MemoryRepairAck>,
+}
+
+#[cfg(target_os = "linux")]
+impl MemoryRepairRequest {
+    pub fn new(
+        space: SpaceAddress,
+        identity: LexicalGenerationIdentity,
+    ) -> (Self, flume::Receiver<MemoryRepairAck>) {
+        let (reply, ack) = flume::bounded(1);
+        (
+            Self {
+                space,
+                identity,
+                reply,
+            },
+            ack,
+        )
+    }
+
+    pub fn space(&self) -> SpaceAddress {
+        self.space
+    }
+
+    pub fn identity(&self) -> LexicalGenerationIdentity {
+        self.identity
+    }
+
+    pub fn acknowledge(self, ack: MemoryRepairAck) {
+        let _ = self.reply.try_send(ack);
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub enum MemoryRepairAck {
+    Committed(u64),
+    Obsolete,
+    Retry,
+}
 
 #[derive(Debug, Clone)]
 pub struct RebuildReport {
@@ -53,69 +80,151 @@ pub struct RebuildReport {
 #[derive(Debug, Error)]
 pub enum RebuildError {
     #[error("io: {0}")]
-    Io(#[from] std::io::Error),
+    Io(#[from] io::Error),
     #[error("tantivy: {0}")]
     Tantivy(#[from] TantivyError),
     #[error("metadata: {0}")]
     Metadata(String),
+    #[error(transparent)]
+    StoredRow(#[from] brain_metadata::tables::StoredRowDecodeError),
+    #[error("lexical directory: {0}")]
+    Directory(#[from] LexicalOpenError),
+    #[error("the pinned records no longer own the lexical directory")]
+    WrongGeneration,
+    #[cfg(target_os = "linux")]
+    #[error("could not read the generation owner stamp: {0}")]
+    OwnerStamp(#[source] Box<dyn std::error::Error + Send + Sync>),
+    #[error("lexical swap candidate still occupies {0}")]
+    UnresolvedSwap(PathBuf),
+    #[error("the published rebuild is incomplete")]
+    Incomplete,
+    #[error("active memory {0:?} has no text in the rebuild snapshot")]
+    MissingMemoryText(brain_core::MemoryId),
+    #[error(transparent)]
+    StatementProjection(#[from] StatementPublicationError),
+    #[error(transparent)]
+    MemoryProjection(#[from] ReindexError),
+    #[error(transparent)]
+    MemorySchema(#[from] IndexerError),
 }
 
-/// Rebuild `memory_text.tantivy/` under `shard_dir`. Iterates
-/// `MEMORIES_TABLE` (active rows only) and joins against
-/// `TEXTS_TABLE` for the text body, projecting each to the
-/// memory-text lexical schema.
+/// One snapshot from the verified records owner, with that owner's read keys.
+pub struct RebuildSnapshot<'a> {
+    identity: LexicalGenerationIdentity,
+    scope: RowScope,
+    txn: &'a ReadTransaction,
+    keys: &'a GenerationReadKeys,
+}
+
+impl<'a> RebuildSnapshot<'a> {
+    pub fn new(
+        identity: brain_storage::SpaceIdentity,
+        scope: RowScope,
+        txn: &'a ReadTransaction,
+        keys: &'a GenerationReadKeys,
+    ) -> Result<Self, RebuildError> {
+        if identity != keys.identity() || identity.space() != scope.space() {
+            return Err(RebuildError::WrongGeneration);
+        }
+        #[cfg(target_os = "linux")]
+        require_records_owner(txn, keys)?;
+        let identity = LexicalGenerationIdentity::new(
+            *identity.namespace().as_bytes(),
+            *identity.space().0.as_bytes(),
+            *identity.generation().as_bytes(),
+        )
+        .map_err(|_| RebuildError::WrongGeneration)?;
+        Ok(Self {
+            identity,
+            scope,
+            txn,
+            keys,
+        })
+    }
+
+    fn address(&self) -> SpaceAddress {
+        SpaceAddress::new(self.scope.namespace(), self.scope.space())
+    }
+
+    fn coverage(&self, indexed_rows: u64) -> Result<LexicalCoverage, RebuildError> {
+        // The generation writer advances NEXT_LSN in the transaction that applies its records.
+        let table = self
+            .txn
+            .open_table(NEXT_LSN_TABLE)
+            .map_err(ReindexError::from)?;
+        let next = table
+            .get(())
+            .map_err(ReindexError::from)?
+            .map(|entry| entry.value());
+        Ok(match next {
+            Some(next) if next > 0 => LexicalCoverage::Complete(next - 1),
+            None if indexed_rows == 0 => LexicalCoverage::Complete(0),
+            _ => LexicalCoverage::Unavailable,
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn require_records_owner(
+    txn: &ReadTransaction,
+    keys: &GenerationReadKeys,
+) -> Result<(), RebuildError> {
+    let owners = txn
+        .open_table(brain_metadata::db::SPACE_RECORDS_OWNER_TABLE)
+        .map_err(|error| RebuildError::OwnerStamp(Box::new(error)))?;
+    let owner = owners
+        .get("generation")
+        .map_err(|error| RebuildError::OwnerStamp(Box::new(error)))?
+        .ok_or(RebuildError::WrongGeneration)?;
+    let (fields, remainder) = owner.value().as_chunks::<16>();
+    let ([namespace, space, generation, binding], []) = (fields, remainder) else {
+        return Err(RebuildError::WrongGeneration);
+    };
+    let identity = keys.identity();
+    if namespace != identity.namespace().as_bytes()
+        || space != identity.space().0.as_bytes()
+        || generation != identity.generation().as_bytes()
+        || binding != keys.binding().as_bytes()
+    {
+        return Err(RebuildError::WrongGeneration);
+    }
+    Ok(())
+}
+
+/// Rebuild the memory text of one admitted generation.
 pub fn rebuild_memory_text(
-    shard_dir: &Path,
-    metadata: &MetadataDb,
+    dirs: &dyn LexicalDirs,
+    source: &RebuildSnapshot<'_>,
 ) -> Result<RebuildReport, RebuildError> {
-    let live = shard_dir.join("memory_text.tantivy");
     rebuild_with(
-        &live,
+        dirs,
+        source,
         memory_text_schema(),
         LexicalScope::MemoryText,
-        |writer, rebuild_index| iterate_memories(writer, rebuild_index, metadata),
+        |writer, index| {
+            let rows = iterate_memories(writer, index, source)?;
+            Ok((
+                rows,
+                source
+                    .coverage(rows)?
+                    .payload(source.identity, LexicalScope::MemoryText),
+            ))
+        },
     )
 }
 
-/// Iterate `MEMORIES_TABLE`, join `TEXTS_TABLE`, and index every
-/// active memory's lexical doc. Doc shape mirrors the live indexer
-/// (`text_indexer::memory`): `memory_id` (key bytes), `text`,
-/// `space_id` (bytes), `kind` (u64), `created_at` (unix ms).
 fn iterate_memories(
     writer: &mut IndexWriter,
     index: &Index,
-    metadata: &MetadataDb,
+    source: &RebuildSnapshot<'_>,
 ) -> Result<u64, RebuildError> {
-    let schema = index.schema();
-    let memory_id_field = schema
-        .get_field("memory_id")
-        .map_err(|e| RebuildError::Metadata(format!("memory_id: {e}")))?;
-    let text_field = schema
-        .get_field("text")
-        .map_err(|e| RebuildError::Metadata(format!("text: {e}")))?;
-    let space_id_field = schema
-        .get_field("space_id")
-        .map_err(|e| RebuildError::Metadata(format!("space_id: {e}")))?;
-    let kind_field = schema
-        .get_field("kind")
-        .map_err(|e| RebuildError::Metadata(format!("kind: {e}")))?;
-    let created_at_field = schema
-        .get_field("created_at")
-        .map_err(|e| RebuildError::Metadata(format!("created_at: {e}")))?;
-    let session_field = schema
-        .get_field("session")
-        .map_err(|e| RebuildError::Metadata(format!("session: {e}")))?;
-
-    let rtxn = metadata
-        .read_txn()
-        .map_err(|e| RebuildError::Metadata(format!("read_txn: {e}")))?;
+    let fields = MemoryDocumentFields::resolve(index)?;
+    let rtxn = source.txn;
     let memories = rtxn
-        .open_table(MEMORIES_TABLE)
+        .open_table(RAW_MEMORIES_TABLE)
         .map_err(|e| RebuildError::Metadata(format!("open MEMORIES_TABLE: {e}")))?;
-    let texts = rtxn
-        .open_table(TEXTS_TABLE)
-        .map_err(|e| RebuildError::Metadata(format!("open TEXTS_TABLE: {e}")))?;
-
+    let texts =
+        TextReader::open(rtxn, Some(source.keys), source.scope).map_err(ReindexError::from)?;
     let mut count: u64 = 0;
     let mut chunk: usize = 0;
     for entry in memories
@@ -123,29 +232,25 @@ fn iterate_memories(
         .map_err(|e| RebuildError::Metadata(format!("memories iter: {e}")))?
     {
         let (key, value) = entry.map_err(|e| RebuildError::Metadata(format!("row read: {e}")))?;
-        let meta = value.value();
-        if !meta.is_active() {
+        let key_bytes = key.value();
+        let meta = decode_memory_row(key_bytes, value.value())?;
+        if !meta.is_active() || !source.scope.owns(meta.namespace_id, meta.space_id_bytes) {
             continue;
         }
-        let key_bytes = key.value();
-        let text_guard = texts
-            .get(&key_bytes)
-            .map_err(|e| RebuildError::Metadata(format!("text get: {e}")))?;
-        let Some(text_guard) = text_guard else {
-            // Active memory with no text row — shouldn't happen, but
-            // skip rather than fail the whole rebuild.
-            continue;
+        if meta.memory_id().to_be_bytes() != key_bytes {
+            return Err(ReindexError::MemoryScope.into());
+        }
+        let Some(memory) = MemoryDocument::from_records(
+            rtxn,
+            &texts,
+            Some(source.keys),
+            Some(source.keys),
+            &meta,
+        )?
+        else {
+            return Err(RebuildError::MissingMemoryText(meta.memory_id()));
         };
-        let text = String::from_utf8_lossy(text_guard.value()).into_owned();
-
-        let mut doc = TantivyDocument::default();
-        doc.add_bytes(memory_id_field, &key_bytes);
-        doc.add_text(text_field, &text);
-        doc.add_bytes(space_id_field, &meta.space_id_bytes);
-        doc.add_u64(kind_field, u64::from(meta.kind));
-        doc.add_u64(created_at_field, meta.created_at_unix_nanos / 1_000_000);
-        doc.add_u64(session_field, meta.session_id);
-        writer.add_document(doc)?;
+        writer.add_document(fields.document(&memory))?;
 
         count += 1;
         chunk += 1;
@@ -158,69 +263,115 @@ fn iterate_memories(
     Ok(count)
 }
 
-/// Rebuild `statements.tantivy/` under `shard_dir`. Iterates
-/// `STATEMENTS_TABLE` and joins against `ENTITIES_TABLE` (subject
-/// canonical_name) + `PREDICATES_TABLE` (predicate name), then
-/// projects the row to the lexical-index schema.
+/// Rebuild canonical fact and derived document text of one admitted generation.
 pub fn rebuild_statements(
-    shard_dir: &Path,
-    metadata: &MetadataDb,
+    dirs: &dyn LexicalDirs,
+    source: &RebuildSnapshot<'_>,
 ) -> Result<RebuildReport, RebuildError> {
-    let live = shard_dir.join("statements.tantivy");
     rebuild_with(
-        &live,
+        dirs,
+        source,
         statements_schema(),
         LexicalScope::StatementText,
-        |writer, rebuild_index| iterate_statements(writer, rebuild_index, metadata),
+        |writer, index| {
+            let fields = StatementFields::for_index(index, source.identity)
+                .map_err(|error| RebuildError::Metadata(error.to_string()))?;
+            let mut rows = 0_u64;
+            statement::visit_statement_documents(
+                source.txn,
+                source.keys.identity(),
+                source.scope,
+                source.keys,
+                |op| {
+                    statement::apply_op(writer, &fields, &op)
+                        .map_err(StatementPublicationError::Write)?;
+                    rows += 1;
+                    if rows.is_multiple_of(COMMIT_CHUNK as u64) {
+                        writer.commit().map_err(StatementPublicationError::Write)?;
+                    }
+                    Ok(())
+                },
+            )?;
+            Ok((
+                rows,
+                source
+                    .coverage(rows)?
+                    .payload(source.identity, LexicalScope::StatementText),
+            ))
+        },
     )
 }
 
-fn rebuild_with<F>(
-    live: &Path,
+fn rebuild_with(
+    dirs: &dyn LexicalDirs,
+    source: &RebuildSnapshot<'_>,
     schema: tantivy::schema::Schema,
     scope: LexicalScope,
-    iterate_and_index: F,
-) -> Result<RebuildReport, RebuildError>
-where
-    F: FnOnce(&mut IndexWriter, &Index) -> Result<u64, RebuildError>,
-{
+    populate: impl FnOnce(&mut IndexWriter, &Index) -> Result<(u64, String), RebuildError>,
+) -> Result<RebuildReport, RebuildError> {
     let started = Instant::now();
-    let rebuild_dir = path_with_suffix(live, REBUILD_SUFFIX);
-    let old_dir = path_with_suffix(live, OLD_SUFFIX);
+    let space = source.address();
+    let identity = source.identity;
+    drop(SpaceLexical::open_generation(dirs, space, identity)?);
+    let live = dirs.admit(space, identity, scope)?;
+    let staged = live.rebuild();
+    let backup = path_with_suffix(live.path(), TANTIVY_BACKUP_SUFFIX);
+    require_absent(staged.path())?;
+    require_absent(&backup)?;
 
-    // Step 1: truncate stale rebuild dir.
-    if rebuild_dir.exists() {
-        std::fs::remove_dir_all(&rebuild_dir)?;
-    }
-    std::fs::create_dir_all(&rebuild_dir)?;
-
-    // Steps 2-3: open + register tokenizer.
-    let index = Index::create_in_dir(&rebuild_dir, schema)?;
+    fs::create_dir(staged.path())?;
+    let index = create_fresh(staged.clone(), schema)?;
     index
         .tokenizers()
         .register(BRAIN_TOKENIZER_NAME, build_analyzer());
-
-    // Steps 4-6: iterate, write, final commit + stamp payload.
-    let mut writer = index.writer_with_num_threads(1, 50_000_000)?;
-    let rows = iterate_and_index(&mut writer, &index)?;
+    let mut writer = index.writer_with_num_threads(1, super::writer_heap::bytes())?;
+    let (rows, payload) = populate(&mut writer, &index)?;
     let mut prepared = writer.prepare_commit()?;
-    prepared.set_payload(&schema_payload_json());
+    prepared.set_payload(&payload);
     prepared.commit()?;
-    drop(writer);
+    writer.wait_merging_threads()?;
+    index.directory().sync_directory()?;
     drop(index);
 
-    // Steps 7-8: atomic swap.
-    if live.exists() {
-        if old_dir.exists() {
-            std::fs::remove_dir_all(&old_dir)?;
-        }
-        std::fs::rename(live, &old_dir)?;
-    }
-    std::fs::rename(&rebuild_dir, live)?;
-    if old_dir.exists() {
-        std::fs::remove_dir_all(&old_dir)?;
-    }
+    #[cfg(unix)]
+    let committed_dir = fs::metadata(staged.path())?;
+    let replacement = Index::open(EncryptedDirectory::open(staged.clone())?)?;
+    let reader = replacement.reader()?;
+    reader.reload()?;
+    drop(reader);
+    drop(replacement);
 
+    let current = dirs.admit(space, identity, scope)?;
+    if current.path() != live.path() {
+        return Err(RebuildError::WrongGeneration);
+    }
+    let parent = File::open(live.path().parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "lexical directory has no parent",
+        )
+    })?)?;
+    fs::rename(live.path(), &backup)?;
+    parent.sync_all()?;
+    fs::rename(staged.path(), live.path())?;
+    parent.sync_all()?;
+
+    let reopened = SpaceLexical::open_generation(dirs, space, identity)?;
+    #[cfg(unix)]
+    {
+        let published_dir = fs::metadata(live.path())?;
+        if (committed_dir.dev(), committed_dir.ino()) != (published_dir.dev(), published_dir.ino())
+        {
+            return Err(RebuildError::Incomplete);
+        }
+    }
+    let status = match scope {
+        LexicalScope::MemoryText => reopened.memory_status,
+        LexicalScope::StatementText => reopened.statements_status,
+    };
+    if !matches!(status, IndexStatus::Ready) {
+        return Err(RebuildError::Incomplete);
+    }
     Ok(RebuildReport {
         scope,
         rows_processed: rows,
@@ -228,178 +379,18 @@ where
     })
 }
 
-fn path_with_suffix(p: &Path, suffix: &str) -> PathBuf {
-    let mut buf = p.as_os_str().to_owned();
-    buf.push(suffix);
-    PathBuf::from(buf)
-}
-
-// ---------------------------------------------------------------------------
-// Statement iteration with entity + predicate joins.
-// ---------------------------------------------------------------------------
-
-fn iterate_statements(
-    writer: &mut IndexWriter,
-    index: &Index,
-    metadata: &MetadataDb,
-) -> Result<u64, RebuildError> {
-    let schema = index.schema();
-    let statement_id_field = schema
-        .get_field("statement_id")
-        .map_err(|e| RebuildError::Metadata(format!("statement_id: {e}")))?;
-    let subject_name_field = schema
-        .get_field("subject_name")
-        .map_err(|e| RebuildError::Metadata(format!("subject_name: {e}")))?;
-    let predicate_name_field = schema
-        .get_field("predicate_name")
-        .map_err(|e| RebuildError::Metadata(format!("predicate_name: {e}")))?;
-    let predicate_id_field = schema
-        .get_field("predicate_id")
-        .map_err(|e| RebuildError::Metadata(format!("predicate_id: {e}")))?;
-    let object_text_field = schema
-        .get_field("object_text")
-        .map_err(|e| RebuildError::Metadata(format!("object_text: {e}")))?;
-    let kind_field = schema
-        .get_field("kind")
-        .map_err(|e| RebuildError::Metadata(format!("kind: {e}")))?;
-    let bucket_field = schema
-        .get_field("confidence_bucket")
-        .map_err(|e| RebuildError::Metadata(format!("bucket: {e}")))?;
-    let extracted_at_field = schema
-        .get_field("extracted_at")
-        .map_err(|e| RebuildError::Metadata(format!("extracted_at: {e}")))?;
-    let space_id_field = schema
-        .get_field("space_id")
-        .map_err(|e| RebuildError::Metadata(format!("space_id: {e}")))?;
-
-    let rtxn = metadata
-        .read_txn()
-        .map_err(|e| RebuildError::Metadata(format!("read_txn: {e}")))?;
-    let stmts = rtxn
-        .open_table(STATEMENTS_TABLE)
-        .map_err(|e| RebuildError::Metadata(format!("open STATEMENTS_TABLE: {e}")))?;
-    let entities = rtxn
-        .open_table(ENTITIES_TABLE)
-        .map_err(|e| RebuildError::Metadata(format!("open ENTITIES_TABLE: {e}")))?;
-    let predicates = rtxn
-        .open_table(PREDICATES_TABLE)
-        .map_err(|e| RebuildError::Metadata(format!("open PREDICATES_TABLE: {e}")))?;
-
-    let mut count: u64 = 0;
-    let mut chunk: usize = 0;
-
-    for entry in stmts
-        .iter()
-        .map_err(|e| RebuildError::Metadata(format!("stmts iter: {e}")))?
-    {
-        let row = entry.map_err(|e| RebuildError::Metadata(format!("row read: {e}")))?;
-        let (_key, value) = row;
-        let stmt = value.value();
-
-        // Skip tombstoned statements — lexical layer carries only
-        // live rows.
-        if stmt.tombstoned != 0 {
-            continue;
-        }
-
-        // Subject canonical_name: only for resolved Entity subjects.
-        // SubjectRef::Pending statements are skipped (no canonical
-        // name to index against).
-        let subject_canonical_name = match decode_subject(&stmt) {
-            SubjectRef::Entity(_) => {
-                let key = stmt.subject_entity_bytes;
-                let ent = entities
-                    .get(&key)
-                    .map_err(|e| RebuildError::Metadata(format!("entity get: {e}")))?;
-                let Some(ent_guard) = ent else {
-                    continue;
-                };
-                ent_guard.value().canonical_name.clone()
-            }
-            // Memory + Pending subjects have no entity canonical name to
-            // index against — skip them from the statement text index.
-            SubjectRef::Memory(_) | SubjectRef::Pending(_) => continue,
-        };
-
-        let predicate_record = predicates
-            .get(&stmt.predicate_id)
-            .map_err(|e| RebuildError::Metadata(format!("predicate get: {e}")))?;
-        let Some(pred_guard) = predicate_record else {
-            // Orphan statement — skip rather than fail the rebuild.
-            tracing::warn!(
-                target: "brain_ops::text_indexer::rebuild",
-                predicate_id = stmt.predicate_id,
-                "predicate row missing during statement rebuild; skipping",
-            );
-            continue;
-        };
-        let predicate = pred_guard.value();
-        let predicate_name = predicate.name.clone();
-
-        let object_text = object_text_from_blob(&stmt.object_blob, &entities);
-
-        let kind = StatementKind::from_u8(stmt.kind);
-
-        let mut doc = TantivyDocument::default();
-        doc.add_bytes(statement_id_field, &stmt.statement_id_bytes);
-        doc.add_text(subject_name_field, &subject_canonical_name);
-        doc.add_text(predicate_name_field, &predicate_name);
-        doc.add_u64(predicate_id_field, u64::from(stmt.predicate_id));
-        doc.add_text(object_text_field, &object_text);
-        doc.add_u64(kind_field, u64::from(kind.as_u8()));
-        doc.add_u64(
-            bucket_field,
-            u64::from(brain_metadata::tables::statement::confidence_bucket(
-                stmt.confidence,
-            )),
-        );
-        doc.add_u64(extracted_at_field, stmt.extracted_at_unix_nanos / 1_000_000);
-        doc.add_bytes(space_id_field, &stmt.space_id_bytes);
-        writer.add_document(doc)?;
-
-        count += 1;
-        chunk += 1;
-        if chunk >= COMMIT_CHUNK {
-            writer.commit()?;
-            chunk = 0;
-        }
-    }
-
-    Ok(count)
-}
-
-fn decode_subject(row: &brain_metadata::tables::statement::StatementMetadata) -> SubjectRef {
-    match row.subject_kind {
-        0 => SubjectRef::Entity(brain_core::EntityId::from(row.subject_entity_bytes)),
-        2 => SubjectRef::Memory(brain_core::MemoryId::from_raw(u128::from_be_bytes(
-            row.subject_entity_bytes,
-        ))),
-        _ => SubjectRef::Pending(brain_core::AuditId::from(row.subject_entity_bytes)),
+fn require_absent(path: &Path) -> Result<(), RebuildError> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+        Ok(_) => Err(RebuildError::UnresolvedSwap(path.to_path_buf())),
     }
 }
 
-fn object_text_from_blob(
-    blob: &[u8],
-    entities: &redb::ReadOnlyTable<[u8; 16], brain_metadata::tables::entity::EntityMetadata>,
-) -> String {
-    let Some(object) = decode_object(blob) else {
-        return String::new();
-    };
-    match object {
-        StatementObject::Value(StatementValue::Text(s)) => s,
-        StatementObject::Value(StatementValue::Integer(n)) => n.to_string(),
-        StatementObject::Value(StatementValue::Float(f)) => f.to_string(),
-        StatementObject::Value(StatementValue::Bool(b)) => b.to_string(),
-        StatementObject::Value(StatementValue::UnixNanos(n)) => n.to_string(),
-        StatementObject::Value(StatementValue::Blob(_)) => String::new(),
-        StatementObject::Entity(id) => entities
-            .get(&id.to_bytes())
-            .ok()
-            .flatten()
-            .map(|g| g.value().canonical_name.clone())
-            .unwrap_or_default(),
-        StatementObject::Memory(_) | StatementObject::Statement(_) => String::new(),
-    }
+fn path_with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
 }
 
 #[cfg(test)]

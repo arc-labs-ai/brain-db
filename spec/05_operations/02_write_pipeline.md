@@ -1,87 +1,156 @@
 # 05.02 Write Pipeline
 
-The write-side cognitive primitives: ENCODE (store), FORGET (delete), and LINK / UNLINK (relate). These share the single write path: validate → WAL fsync → metadata + index updates → ack. MATERIALIZE_PROCEDURAL (render an agent's procedural memory) is documented at the end of this file: it is a structured read — no WAL record — but conceptually belongs with the per-primitive surface and is grouped here for that reason.
+The write-side cognitive primitives are ENCODE (store), FORGET (delete), and
+LINK / UNLINK (relate). ENCODE's synchronous phases are `validate` → `reserve`
+→ `persist`. The ack follows WAL sync and owner apply; no embedder or model call
+precedes it. The memory's embedding is the first post-ack stage (§3a).
+MATERIALIZE_PROCEDURAL is a structured read documented below.
+
+Every latency number in this file is a **design target**. No percentile in this
+chapter has been measured; the only measured figures are the reference embedding
+timings in §11, which are labelled as such.
 
 ## ENCODE
 
 The ENCODE primitive: store a memory.
 
+Delegated ENCODE requires a non-empty `act_as.subject` naming the contributing
+end user. A missing subject returns `InvalidArgument` (0x0040) with
+`details.field = "act_as.subject"`. Direct ENCODE uses the credential identity
+as the contributor.
+
 ### 1. Semantic contract
 
 ```
-ENCODE(text, agent_id, context, kind, metadata, edges, request_id)
-  → MemoryId
+ENCODE(text, session_id, request_id, source_context?, wait?, allow_duplicates?, act_as?)
+  → EncodeResponse
 ```
 
-Brain:
+The request expresses **intent only**: what to remember, which session it
+belongs to, and any known context of the utterance. The write router decides everything
+mechanical — the memory's kind, its salience, whether the write deduplicates,
+which edges get wired. A client cannot dictate that machinery, and there is no
+request field through which to try.
 
-1. Embeds the text into a vector.
-2. Allocates a slot in the arena.
-3. Writes a WAL record (durability barrier).
-4. Updates metadata, HNSW, and edge tables.
-5. Returns a stable MemoryId.
+Brain, in order:
 
-After the response, the memory is durable, searchable, and connected.
+1. **`validate`** checks the text, source context and session, applies router policy (kind, salience), and peeks the idempotency table.
+2. **`reserve`** — mints the version-stamped `MemoryId` from the shard's slot counter.
+3. **`persist`** appends the WAL record (group-committed with the other writes in flight), and once it is synced commits the memory row, its sealed text, its lexical posting, its settlement obligations and its queue rows in the owner transaction.
+
+After the response, the memory is durable and readable by text. Its meaning
+(vector), similarity and temporal links and its facts are derived after the
+ack: the embedding stage (§3a), then the link and extraction stages. The space's
+settled watermark stays below the write until every one of them has settled;
+see §6 and §17a.
 
 ### 2. The arguments
 
 #### text
 
-The content to encode. UTF-8. 1 byte to ~1 MB (configurable upper bound).
+The content to encode. UTF-8. Must contain at least one non-whitespace
+character — the check is `trim().is_empty()`, so a lone space, a non-breaking
+space and an ideographic space are all refused — and at most `MAX_TEXT_BYTES`
+= 1 MiB (`crates/brain-planner/src/planner/encode.rs:31,115-131`).
 
-The text is what's embedded; it determines the vector and thus where the memory sits in the similarity space.
+The utterance supplies the stored text, embedding input, keyword input and
+byte offsets for citations.
 
-For very long text (> the model's context, typically ~2000 chars), the embedder truncates. The full text is still stored; only the embedding is truncated.
+For text longer than the model's input window, the embedder truncates. The full
+text is still stored; only the embedding is truncated.
 
-#### agent_id
+#### source_context
 
-The owning agent. Authentication ensures the caller can encode under this agent_id.
+Optional for both `ENCODE` and `ENCODE_VECTOR_DIRECT`. It carries optional
+`said_at`, speaker, listener, document, attachments and BCP-47 locale. Validate
+it before embedding or reserving storage. The owner seals it beside the
+utterance with the memory's exact-space and subject scope and restores it from
+the WAL on replay. Headers, speaker names supplied as context and attachment
+captions stay outside the utterance and its lexical input.
 
-#### context
+`said_at` preserves a civil date-time or an absolute instant at its supplied
+precision, with the zone when known. A zone-free wall clock stays civil and
+missing said-at stays absent. The server's recorded-at clock is for auditing.
+Assertion event time and validity come from structured, cited evidence.
+A state holds from the start of the period its time places it in, a start
+whose year the time inferred included ("as of March 1" → the coming March 1),
+unless the calendar unit that start names holds the reference instant ("as of
+today", "from today until Friday"), when it holds from the reference instant.
+An open period's start stands ("since Monday" said on Thursday holds from
+Monday). The period's end closes the state, a stated property value included,
+only when the time states an end (an interval with a dated end, or an anchor
+that bounds it from above such as "until" or "before"); a state dated to a day
+("as of today") stays open past that day, and a range that only bounds when a
+value held (`unknown_within_range`) ends nothing. An `actual` time is degraded
+only when its start lies after the memory's creation time; a period that has
+started and runs on keeps its stated end. A value holding from the reference
+instant with no end ends where a piece of the memory stating the same value of
+the same property of the same subject, with the same polarity, continues it:
+one starting no later than a day after it ("until Friday", composed as today
+and a scheduled piece to Friday). A fact whose cited time is the value its
+statement states ("the deadline is March 3") is never dated by that time: it
+holds from the earliest dated start the memory's other facts give the same
+subject, else from the reference instant.
+The active schema can bind typed source identities for the reporter or an
+assertion role. The reporter and the actors described by the utterance are
+separate roles.
 
-A `ContextRef` — either a name (resolved to a ContextId) or an explicit ContextId.
+#### session_id
 
-If unspecified: the agent's default context is used.
+The session the memory is filed under, as a resolved `SessionId`. There is no
+name-resolution step and no auto-create on this field: a caller that wants a
+named session calls `SESSION_CREATE` (idempotent, `act_as`-aware, carries an
+optional `title`) and passes the id it gets back.
 
-If a name doesn't exist: Brain creates the context.
+#### wait
 
-#### kind
+`ack` (the default) or `derived`. The one completion knob for writes. §17.
 
-One of `Episodic` or `Semantic`. (`Consolidated` is worker-only — clients can't directly create Consolidated memories; they're produced by the consolidation worker.)
+#### allow_duplicates
 
-If unspecified: defaults to `Episodic`.
+Default `false`. Opt **out** of content dedup — see §4a.
 
-#### metadata
+#### act_as
 
-Key-value pairs of extra fields, agent-specific. Limited to a few KB total.
-
-These are stored verbatim and available in the metadata-include responses. Brain doesn't index them; they're just blobs.
-
-#### edges
-
-A list of `EdgeSpec` — edges to create alongside this memory. Each edge has:
-
-- target: another MemoryId.
-- kind: `EdgeKind`.
-- weight: f32 in [0, 1] (default 1.0).
-
-If a target memory doesn't exist, that edge is rejected (logged); the encode itself proceeds.
-
-Up to 64 edges per encode (configurable).
+Optional effective identity. Under `act_as` both the idempotency key and the
+shard-routing key are the effective `(namespace, space_id)`; see §4.
 
 #### request_id
 
 Required. A `RequestId` for idempotency. The same RequestId returns the original response for retries.
 
+#### The space is not a request field
+
+A memory's owning space comes from the connection's AUTH-time identity (or the
+`act_as` target), never from the request body. `EncodeResponse.space_id` echoes
+what the row was attributed to so a client can verify routing.
+
+#### Kind, salience and edges are not request fields either
+
+The router stamps the kind and the salience; the auto-edge and temporal-edge
+stages wire the edges. `EncodeResponse` reports all three back
+(`kind`, `salience`, `auto_edges_added` / `edges_out_count`).
+
+`ENCODE_VECTOR_DIRECT` — the raw-vector variant for bulk import, where the
+caller already owns the mechanical decisions — is the one write that *does*
+carry `kind`, `salience_hint` and an inline `edges` list (at most
+`max_edges_per_encode` = 64, each weight finite). It refuses
+`kind: Consolidated` with an invalid-argument error, because only the
+consolidation worker writes that kind.
+
 #### Content deduplication (text ENCODE)
 
-Text `ENCODE` deduplicates by content as a **DB policy — always on**, not a client flag. Before allocating a slot, Brain consults a per-`(shard, agent_id, context_id)` fingerprint index keyed on `BLAKE3(text)` (see [`../10_metadata/03_substrate_tables.md`](../10_metadata/03_substrate_tables.md) §"Fingerprint deduplication"). On a hit, the existing `MemoryId` is returned and no new slot, WAL record, or HNSW node is created; `EncodeResponse.was_deduplicated = true`. So re-saving byte-identical text under the same identity and context yields one memory, never a pile of identical rows.
+Text `ENCODE` deduplicates by default. Before allocating a slot, Brain consults the scoped session fingerprint index. The fingerprint covers the text and the normalized speaker when supplied. On a hit the existing `MemoryId` is returned and no new slot or WAL record is created.
 
-This is distinct from `request_id` idempotency (§4), which dedupes exact *replays* by request identity; content dedup dedupes by *content identity*. Genuine near-duplicates that are **not** byte-identical (paraphrases, the same fact re-stated) are not collapsed here — they are reconciled asynchronously by the near-dup consolidation worker. `ENCODE_VECTOR_DIRECT` keeps an explicit opt-in `deduplicate` field (default `false`) because a caller supplying raw vectors owns the "is this a duplicate" decision.
+This is distinct from `request_id` idempotency (§4), which dedupes exact *replays* by request identity; content dedup dedupes by *content identity*. Genuine near-duplicates that are **not** byte-identical (paraphrases, the same fact re-stated) are not collapsed here.
 
-#### occurred_at_unix_nanos
-
-Optional, default `None`. The client's **event time** — when the memory's content actually happened — distinct from `created_at` (the server write time stamped during commit). Stored verbatim on the memory row, carried durably through the WAL so it survives recovery, and echoed back on `RECALL` as `MemoryResult.occurred_at_unix_nanos`. It does not affect dedup, slot allocation, or ranking in this slice; it is a recorded fact about the memory's timeline. See [`../02_data_model/02_memory.md`](../02_data_model/02_memory.md) §2 (`created_at` vs `occurred_at`). `ENCODE_VECTOR_DIRECT` has no such field.
+Two fields, opposite polarity, because the two paths have opposite defaults.
+Text `ENCODE` carries `allow_duplicates: bool` (default `false`, so dedup is
+**on**): set it when the same text is a genuinely distinct observation that must
+coexist, such as identical utterances with different source times.
+`ENCODE_VECTOR_DIRECT` carries `deduplicate: bool` (default `false`, so dedup is
+**off**), because a caller supplying raw vectors owns the "is this a duplicate"
+decision.
 
 ### 3. The response
 
@@ -90,16 +159,78 @@ struct EncodeResponse {
     memory_id: MemoryId,
     was_deduplicated: bool,           // Fingerprint dedup hit (§4a)
     salience: f32,                    // Server-stamped salience
-    auto_edges_added: u32,            // Count of edge_results.Inserted
-    edge_results: Vec<EdgeResult>,    // Per-edge success/error
-    persisted_at: u64,                // Brain's timestamp
-    fingerprint: ModelFingerprint,    // The model that produced this vector
+    auto_edges_added: u32,            // Derived edges that landed
+    lsn: u64,                         // WAL position; chain `subscribe --start-lsn lsn+1`
+    space_id: SpaceId,                // The space the row was attributed to
+    session_id: SessionId,            // Echoes the request
+    kind: MemoryKind,                 // What the router stamped
+    created_at_unix_nanos: u64,       // Server write time
+    edges_out_count: u32,             // Outgoing edges that survived
+    embedding_model_fp: [u8; 16],     // The model that produced this vector
+    pending_stages: Vec<StageKind>,   // The background stages this write queued, `Embedding` first
+    has_active_schema: bool,          // Whether a user schema is declared for this write's scope
+    trace: Option<EncodeTrace>,       // Populated only under `wait: derived` (§17)
+    processing_lag: u64,              // Memories of the space queued for embedding and extraction at the ack
 }
 ```
 
 The MemoryId is the agent's primary handle. Stable. Use it to refer to this memory in all future operations.
 
+`lsn` plus `pending_stages` is the pair a client follows the write's derivation
+with: the LSN says where to resume a subscription, the stage list says how many
+`StageCompleted` events to expect. `has_active_schema` separates the two reasons
+an extractor stage can report zero statements — no schema declares a matching
+predicate (a deployment story) versus a schema is declared and this text had
+nothing matching (a per-memory story).
+
 `was_deduplicated` is `true` when Brain found a matching content fingerprint — always-on for text `ENCODE`, opt-in (`deduplicate = true`) for `ENCODE_VECTOR_DIRECT` (see §4a and [`../10_metadata/03_substrate_tables.md`](../10_metadata/03_substrate_tables.md) §"Fingerprint deduplication"). Idempotency-replay does not set this flag — replay is transparent to the caller and returns whatever the original response carried.
+
+### 3a. Embedding after the acknowledgement
+
+The ENCODE record carries no vector, and its effects promise the `Embedding`
+stage. The owner commits the memory into the generation's embedding queue in
+the same transaction as its row, and opens the write's `Embedding` obligation.
+One embedding task per shard drains the queues of the spaces that hold work in
+batches of at most 32 memories: one embedder call per batch, one derived-vector
+WAL record per batch (a memory-vector body of the derived-vector record kind).
+Applying that record stores each still-queued, still-active memory's vector as
+its frame, completes its `Embedding` obligation and queues its link work, since
+similarity edges read the vector. A memory that left the space before it was
+embedded leaves the queue with its obligation skipped. Replay applies the same
+rule, so a record applied twice changes nothing the second time.
+
+Until its embedding lands a memory is found by text but not by meaning, and
+has no similarity or temporal edges. Extraction does not wait for it. The
+embedding reports its progress through the lifecycle journal (stage
+`embedding`), not through a `StageCompleted` event: a client counting
+`StageCompleted` events against `pending_stages` leaves `embedding` out.
+
+### 3b. Flow control by processing lag
+
+A space's processing lag is the number of entries in its embedding and
+extraction queues (a fresh memory sits in both), measured after every commit. Its budget comes from
+the disk that holds the queues: the free bytes of the data volume divided by
+64 KiB per queued write, within 1 024 ..= 1 000 000.
+
+- Lag within budget is not an error: the write is admitted at once.
+- Above the budget the write waits for the space to drain, up to its deadline
+  (30 s when the request names none).
+- At the deadline the write is refused `Overloaded` with cause
+  `processing_lag` and a `retry_after_ms` estimated from how fast the space has
+  been draining (100 ms ..= 60 s). Nothing was read or written.
+
+Each ack reports `processing_lag`; SPACE_STATUS reports `processing_lag`,
+`processing_lag_budget` and `embedding_pending`.
+
+### 3c. Derived commits and client writes
+
+Writes to one space apply in admission order through one pipeline: ENCODEs
+are staged, their records submitted together and group-synced, and applied in
+LSN order. A derivation batch or a memory-vector batch enters the same pipeline
+behind the ENCODEs in flight without draining them, because it reads only
+memories applied before it was asked for. Two derived commits never stage
+together: the second stages after the first applied, so a member that re-reads
+its offered cells sees every earlier member's commit ([offered cells](../02_data_model/07_statement.md)).
 
 ### 4. Idempotency
 
@@ -111,19 +242,19 @@ If the same RequestId is sent twice (e.g., due to network retry):
 
 This is Brain's commitment: at-most-once execution per RequestId, with replay-safe responses. Idempotency replay is **transparent** — `was_deduplicated` reports whatever the original response carried, not whether the wire-level replay occurred.
 
-**Under `act_as` the key is the effective identity, not the connection principal.** When a request carries the `act_as` field (a trusted service principal running the op on behalf of a tenant agent; defined in [`../04_wire_protocol/04_handshake.md`](../04_wire_protocol/04_handshake.md) §"Per-request identity (`act_as`)"), both the idempotency key **and** the shard-routing key MUST be scoped by the **effective** `(namespace, agent_id)` — the identity named in `act_as` — never by the connection principal. This is a load-bearing safety rule, not an optimization. The idempotency key is otherwise the bare 16-byte RequestId: a single service principal issuing ops for many tenants over one shared connection could reuse a RequestId across distinct effective identities, and a bare-RequestId key would then **collide across tenants** — serving one tenant's cached acknowledgement to another. Because the idempotency pool and the connection are shared, the leak is invisible at the wire. Keying on the effective `(namespace_id, agent_id)` + RequestId, and routing to the shard by the effective agent, makes the collision impossible: two tenants reusing one RequestId land on disjoint keys.
+**Under `act_as` the key is the effective identity, not the connection principal.** When a request carries the `act_as` field (a trusted service principal running the op on behalf of a tenant agent; defined in [`../04_wire_protocol/04_handshake.md`](../04_wire_protocol/04_handshake.md) §"Per-request identity (`act_as`)"), both the idempotency key **and** the shard-routing key MUST be scoped by the **effective** `(namespace, space_id)` — the identity named in `act_as` — never by the connection principal. This is a load-bearing safety rule, not an optimization. The idempotency key is otherwise the bare 16-byte RequestId: a single service principal issuing ops for many tenants over one shared connection could reuse a RequestId across distinct effective identities, and a bare-RequestId key would then **collide across tenants** — serving one tenant's cached acknowledgement to another. Because the idempotency pool and the connection are shared, the leak is invisible at the wire. Keying on the effective `(namespace_id, space_id)` + RequestId, and routing to the shard by the effective agent, makes the collision impossible: two tenants reusing one RequestId land on disjoint keys.
 
 ### 4a. Fingerprint deduplication
 
-A distinct mechanism from §4 idempotency. Idempotency dedupes by *request identity* (same `RequestId`); fingerprint dedup dedupes by *content identity* (same `BLAKE3(text)` under the same `agent_id` + `context_id`).
+A distinct mechanism from §4 idempotency. Idempotency dedupes by *request identity* (same `RequestId`); fingerprint dedup dedupes by *content identity* (same `BLAKE3(text)` under the same `space_id` + `session_id`).
 
-Opt-in via `EncodeRequest.deduplicate = true`. On a hit:
+On for every text `ENCODE` unless the request sets `allow_duplicates = true`. On a hit:
 
 - Brain returns the existing `MemoryId` for the matched memory.
 - No new slot is allocated, no WAL record is written, no HNSW node is inserted.
 - `EncodeResponse.was_deduplicated = true`.
 
-On a miss (or `deduplicate = false`): the normal allocation path runs, the new memory's fingerprint is inserted into the per-`(shard, agent_id, context_id)` index, and `was_deduplicated = false`.
+On a miss (or with `allow_duplicates = true`): the normal allocation path runs, the new memory's fingerprint is inserted into the per-`(shard, space_id, session_id)` index, and `was_deduplicated = false`.
 
 Only **Active** memories can dedup. Tombstoned and reclaimed memories are evicted from the fingerprint index in the same write transaction as the FORGET / reclamation, so a dedup lookup never returns a memory that RECALL would not find.
 
@@ -133,82 +264,151 @@ Full design: [`../10_metadata/03_substrate_tables.md`](../10_metadata/03_substra
 
 After ENCODE, Brain has:
 
-- The vector (in the arena).
+- The sealed vector row in redb.
 - The text (in the `texts` table).
-- The metadata (in the `memories` table).
+- The memory metadata, sealed source context and pending derivation work.
 - Edges (in the edge tables).
 - A WAL record describing the encode.
 
 The text and vector together let Brain serve future queries. The metadata describes what the memory is.
 
+#### Session exchange publication
+
+Applying a new explicitly sessioned memory advances the generation's session
+ordinal, creates its exchange when an eligible previous turn exists, and
+completes the previous turn's exchange. Applying the same WAL in order
+reproduces the ordinals and membership. Exchange membership and reverse
+postings commit with the memory in redb. FORGET invalidates every exchange
+containing the forgotten source in its own write transaction. An affected
+anchor can retain its other immediate neighbour, if present. Exchange
+materialization uses stored metadata and makes no model calls.
+
 ### 6. The "what gets searched" question
 
-After ENCODE, RECALL finds the new memory if its vector is close to a cue's vector. Brain's HNSW publishes the new node typically within 10 ms after the ENCODE response.
+After ENCODE, the new memory's vector is **in the semantic index before the ack
+returns**. The HNSW insert runs inside the write submission, before the metadata
+commit and before the ack
+(`crates/brain-ops/src/writer/submit.rs:339-349`), and the index serves the fresh
+vector out of a pending buffer at exact cosine until a later flush folds it into
+the main graph. There is no publication lag and nothing to opt into.
 
-For read-after-write: a recall with `consistency=ReadAfterWrite` waits until the new memory is in the searchable HNSW.
+**That is not the same as "the next RECALL returns it."** RECALL fuses three
+lanes, and the lexical lane's entry for the new memory rides a group commit —
+whichever of `[index] tantivy_commit_n` (256 writes) or `tantivy_commit_ms`
+(1 s) trips first. Until it lands, the lane contributes nothing for this memory,
+and when it lands it changes how RRF ranks the whole pool. Measured against a
+single ENCODE followed immediately by a RECALL, the fresh memory comes back on
+the **first** call **47 times out of 57**. State that figure; do not promise
+immediate recall visibility.
+
+What is also not yet visible is the rest of what the write **derives**: the
+auto-edge / temporal-edge / extractor stages. Those announce themselves —
+see §17e and [`07_consistency.md`](07_consistency.md) §3.
 
 ### 7. Failure modes
 
-#### EmbeddingFailed
+#### `InvalidArgument` (0x0040)
 
-The embedder couldn't process the text (invalid UTF-8, too long, embedder unavailable).
+Whitespace-only text, text over 1 MiB, a malformed session reference, or
+invalid source context. The request fails before the memory is created.
 
-The encode fails; no memory is created.
+#### `EmbeddingError` (0x0083)
 
-#### QuotaExceeded
+The embedder couldn't produce a vector (model unavailable, inference fault). The
+encode fails; no memory is created.
 
-The agent has too many memories or contexts.
+#### `LlmCredentialMissing` (0x0066)
 
-The encode fails; no memory is created.
+The owning namespace has no usable LLM provider credential. The extractor's LLM
+tier needs one, so the write is refused **at admission** rather than storing a
+memory that can never be grounded. Category `Conflict`; terminal, not
+retryable. A credential that could not be *resolved* is the other case: the
+write lands, and the extractor stage reports `Failed` with a reason.
 
-#### ContextLimitReached
+#### `IdempotencyConflict` (0x0060)
 
-The context has too many memories (configurable per-context limit).
+The same `RequestId` arrived with a different request body. §4.
 
-The encode fails.
+#### `OutOfSlots` (0x0070) / `OutOfDisk` (0x0071)
 
-#### InvalidEdge
+The shard cannot allocate. Category `ResourceExhausted`.
 
-An edge specifies a non-existent target, an invalid kind, or violates other constraints.
+#### `RateLimited` (0x0073)
 
-The encode succeeds; the bad edge is logged but not created. The response indicates which edges were created.
+The shard is shedding. Brain enforces no per-space quota of its own — the
+engine's internal quota condition maps to this wire code, and a deployment's own
+limits are applied in front of it (06_admin §10).
 
-#### TooManyEdges
+#### What is *not* a failure mode
 
-The encode specifies more than 64 edges.
+There is no per-session memory cap, so no `ContextLimitReached`. There is no
+edge list on a text `ENCODE`, so neither a bad-target nor a too-many-edges
+refusal is reachable from this op; both belong to `ENCODE_VECTOR_DIRECT`, where
+an edge whose target is missing is dropped silently and the surviving count is
+reported in `edges_out_count`.
 
-The encode fails entirely; the agent should split into multiple operations.
+### 8. Sessions carry no write defaults
 
-### 8. The "context-derived inheritance"
+A session is a grouping, not a template. It holds an optional `title` and
+nothing a write inherits: no default kind, no default salience, no metadata
+defaults. Two memories in the same session can be stamped different kinds,
+because the router reads the text, not the session.
 
-A context can have default settings (kind, metadata defaults). When ENCODE doesn't specify these, they're inherited from the context.
+There is nothing for a write to inherit *and* nothing for it to override — the
+request has no `kind` field to put an override in.
 
-This isn't currently implemented. Each ENCODE specifies its own kind explicitly (or uses the global default of Episodic).
+### 9. Sessions are created explicitly
 
-### 9. The "create new context" semantic
+`ENCODE` takes a resolved `SessionId`, so there is no name for it to create a
+session from. `SESSION_CREATE` is the op that makes one: a tenant-facing wire
+op, `act_as`-aware, idempotent, and carrying an optional `title`. A client
+creates the session once and reuses the id.
 
-If the context name doesn't exist, ENCODE creates it. The new context inherits default settings.
-
-This makes the agent's first ENCODE in a new context "just work" — no separate context-creation step.
-
-If the agent wants to ensure a context's settings (kind defaults, etc.) before encoding, it can use `ADMIN_CONTEXT_CREATE` first.
+Session 0 is the space's default session and always exists, so a client with no
+session structure of its own has an id to pass without calling anything.
 
 ### 10. The "small text" case
 
 For very short texts (a few words), the embedding is still meaningful but less informative. RECALL on short cues is also less precise.
 
-Brain doesn't have a minimum text length; even a single character is encodable. The agent decides what's worth encoding.
+The minimum is one non-whitespace character: a lone space is refused, a lone
+letter is accepted. Above that the agent decides what's worth encoding.
 
-### 11. The latency promise
+### 11. Reference latency measurements
 
-For typical workloads:
+There is no hardware-independent latency promise for text ENCODE. The latency
+is dominated by CPU embedding, whose cost depends on the model and on the
+machine. As a reference measurement, `bge-small-en-v1.5` (BERT, 33M parameters,
+f32, 127 MB, 384 dimensions) took 16.8 ms for a 9-word text at an intra-op
+width of one, and about 51 ms for the same text at a width of 10, on aarch64
+Linux in the devcontainer with 10 CPUs exposed. A roughly 500-token text took
+about 652 ms.
 
-- p50: ~5-10 ms.
-- p99: ~25 ms.
+The forward pass is offloaded off the shard's reactor through
+`glommio::executor().spawn_blocking`. That executor's blocking pool is a single
+thread pinned to the shard's own CPU, so the reactor is free to run other tasks
+while the model runs, but the embed and the reactor share one core. The offload
+buys a thread, not a core.
 
-The latency is dominated by the embedder. With cache hits (~10% of cues), latency drops to ~2-3 ms.
+Shards are the unit of parallelism, so widening the intra-op split inside one
+embed only steals cores from other shards. Measured in isolation on a 10-CPU
+box, 4 shards sustained 266, 258, 235 and 203 embeds per second at intra-op
+widths of 1, 2, 4 and 8; 9 shards sustained 586, 573 and 551 at widths of 1, 2
+and 4 — throughput falls as the width rises. The width is derived from the
+machine; it is not an operator knob.
 
-For batched encodes, throughput is much higher; per-encode latency rises slightly due to batching delay but throughput goes up to ~10K/sec/shard.
+The offload keeps the shard responsive while an embed runs: a probe measured
+alongside a saturating embed load showed a p95 inflation of 1.00-1.02 across
+every arm.
+
+These are reference measurements, not SLOs; measure the deployment hardware
+when setting operational expectations. Cache hits avoid inference and have a
+different, local cost.
+
+There is **no batch-encode opcode**: one `ENCODE` carries one text. What is
+batched is the WAL fsync — concurrent writes fold into one `fdatasync` through
+group commit — so throughput rises with concurrency, not with batch size, and
+the embedding cost above is paid per memory either way.
 
 ### 12. The "encode-and-recall" loop
 
@@ -217,26 +417,38 @@ A common pattern:
 ```
 brain.encode("first thing", request_id=1)
 brain.encode("second thing", request_id=2)
-results = brain.recall("things", consistency=ReadAfterWrite)
+results = brain.recall("things")
 ```
 
-Without `consistency=ReadAfterWrite`, the recall might miss the just-encoded memories (HNSW publication lag). With it, the recall waits.
+There is no consistency argument to pass and no window in which a write is
+lost: both memories are committed and both vectors are in the index. Whether the
+recall *returns* them on its first call is a ranking question, not a durability
+one — the lexical lane's entries may not have group-committed yet, which is why
+the measured figure is 47 of 57 rather than 57 of 57 (§6). A loop that must see
+its own write either retries the recall or waits for the write's stages.
 
-Most workloads don't need this; Brain's eventual consistency is fine for typical agent behaviors.
+If the recall depends on what those writes *derived* — the entities extracted from them, or the edges between them — wait for the stages instead: `wait: derived` on the encode, or a `memory_ids`-scoped SUBSCRIBE (§17e).
 
-### 13. The "agent's context" semantics
+### 13. Space and session ownership
 
-A memory belongs to exactly one agent and one context. Cross-agent or cross-context relationships need explicit edges (which can span contexts within an agent, but not across agents).
+A memory belongs to exactly one space and one session. Cross-space relationships are not expressible at all — a space is a hard wall. Cross-session relationships within one space need explicit edges, which may span sessions freely.
 
-This means a memory can't be "shared" between agents — each agent has its own memory store. If a single piece of text is relevant to multiple agents, each encodes its own copy.
+This means a memory can't be "shared" between spaces — each agent has its own memory store. If a single piece of text is relevant to multiple agents, each encodes its own copy.
 
 This is a deliberate design. Cross-agent memory sharing has complex semantics (who can update what, who can forget) and isn't a use case Brain optimizes for.
 
-### 14. The "consolidated" cannot-be-encoded rule
+### 14. `Consolidated` is not reachable from a client write
 
-A client can encode `Episodic` or `Semantic` memories. Not `Consolidated` — those are worker-only.
+The three memory kinds are a closed set: `Episodic`, `Semantic`, `Consolidated`.
+The router stamps one of the first two on every text `ENCODE`; `Consolidated` is
+the consolidation worker's kind and nothing else writes it. A client cannot ask
+for it, because `ENCODE` carries no `kind` field at all —
+`ENCODE_VECTOR_DIRECT`, which does, refuses it with an invalid-argument error.
 
-If a client tries `kind: Consolidated`, ENCODE returns `InvalidRequest`. To create a consolidated-like memory directly, the client uses `Semantic`.
+In the shipped image nothing produces it either:
+`[summarizer] backend = "disabled"`, and a backend needs a `summarizer-llm` or
+`summarizer-ollama` build. A client that wants a summary memory writes it as an
+ordinary memory and links it.
 
 ### 15. The encode is a "single-write commit"
 
@@ -265,16 +477,15 @@ ENCODE completion is governed by a single argument, `EncodeRequest.wait`
 ([`WaitMode`]) — the one write knob (see the API convention below). It has two
 values:
 
-- **`ack`** (the default, omitted from the wire map): the handler returns as
-  soon as the WAL record is durable — the synchronous ack. The async derivation
+- **`ack`** (the default, omitted from the wire map): the handler returns after
+  the source WAL record is durable and the owner commits it. The async derivation
   runs in the background and flows through SUBSCRIBE; the response carries `lsn`
   + `pending_stages` and `trace` is `None`. The hot path pays nothing: no
   timestamps, no bus receiver, no drain wait.
 - **`derived`**: the handler blocks until the async derivation completes, then
   returns a populated `EncodeTrace` — the full per-stage timeline **plus the
   concrete output each stage produced** (embedding vector, stored record,
-  analyzed keyword terms, write-time HyPE questions, entities / statements /
-  relations / graph), so a caller inspects *what was built* at every step, not
+  analyzed keyword terms, entities / statements / relations / graph), so a caller inspects *what was built* at every step, not
   just how long it took. Bounded by the shard's trace drain window; a stalled
   worker can't hang the call (stragglers → `Timeout`, still land in
   `MEMORY_INSPECT`).
@@ -289,7 +500,7 @@ op carries both.
 
 #### 17a. The pipeline the trace describes — synchronous then asynchronous
 
-The write is two phases split by the **acknowledgement barrier** (WAL fsync).
+The write has two phases separated by the durable source commit.
 Everything up to and including `persist` is synchronous — the handler blocks and
 the client's `EncodeResponse` is not sent until it completes. Everything after is
 asynchronous derivation, enqueued post-commit and settled by per-shard workers;
@@ -300,31 +511,60 @@ it is observable live on SUBSCRIBE keyed by the write's `lsn`.
 | Phase | What it does | Stage output (`artifact`) |
 |---|---|---|
 | `validate` | Input validation + router policy (kind, salience); idempotency peek. | — |
-| `embed` | BGE-small → the 384-dim vector (the memory's semantic key). | the embedding `vector` |
 | `reserve` | Allocates the arena slot + mints the version-stamped `MemoryId`. | (id in `detail`) |
-| `persist` | Writes the vector to the arena, **fsyncs the WAL** (the ack barrier), commits the redb metadata row, inserts the memory HNSW point. | the redb `record` (id, kind, salience, created/occurred time, vector dim, text length, lsn) |
+| `persist` | Syncs the source WAL and commits the sealed source record, its lexical posting and its queued work in redb. | the redb `record` (id, kind, salience, recorded-at, optional said-at, vector dim 0, text length, lsn) |
 
-**Asynchronous stages** (post-ack; the four first-class `StageKind`s that emit
-`StageCompleted` events):
+**Asynchronous stages** (post-ack): the embedding (§3a, reported through the
+lifecycle journal), then the three `StageKind`s that emit `StageCompleted`
+events:
 
 | Stage | `StageKind` | What it does | Stage output (`artifact`) |
 |---|---|---|---|
 | `auto_edge` | `AutoEdge` | HNSW k-NN of the new vector → `SimilarTo` edges. | edges (in `graph`) |
 | `temporal_edge` | `TemporalEdge` | Session adjacency → `FollowedBy` edges. | edges (in `graph`) |
-| `extractor` | `Extractor` | Three-tier pipeline (pattern → classifier → LLM): entities, statements, relations → the typed graph; statement-text indexing. | the knowledge `graph` (nodes + edges), plus the `keyword_fields` (analyzed text-index terms) |
-| `hype` | `Hype` | Write-time HyPE: hypothetical questions generated for the new memory, embedded, and inserted into the memory HNSW index. | `hype_questions` (the generated question text) |
+| `extractor` | `Extractor` | Detect, compose and admit a canonical assertion set. The exact-space owner commits it with receipts, projections and settlement. | the knowledge `graph` (nodes + qualified relation edges), plus the `keyword_fields` (analyzed text-index terms) |
+
+Compose locates each fact's quote in its compose window. For its role,
+circumstance and time quotes, Brain searches the fact span, then the compose
+window, then the memory. It searches exact matches across those scopes first
+and repeats the search with normalized text if needed. The first matching
+scope must contain exactly one occurrence. Otherwise the fact receives
+`quote_ambiguous` at the authored quote field.
+
+Admission evaluates a fact on its own evidence and required fields. If a fact
+link has a missing, rejected or invalid target, Brain keeps an independently
+valid fact and discards the link. The admission receipt records
+`invalid_fact_link` at the authored link field. The same rule applies when
+proposition links are authored child-to-parent with `content_of`. Admission
+nests a successfully linked proposition that fills its parent's content or
+condition, and a proposition that fills the reason of a nested parent. A
+proposition that fills the reason of an asserted parent stays asserted, with
+its own statement and occurrence. When the last nesting link is lost, an
+independently valid composed proposition is published on its own. Explicitly
+nested native candidates retain their nesting, and their reasons are nested
+with them.
+Multiple cited propositions may fill content alongside a literal content
+filler. A required reference, such as an assertion time anchor, still has to
+resolve for its fact to be admitted.
 
 One derivation runs asynchronously but is **not** a `StageKind` (it does not
 emit `StageCompleted`): the `memory_text` tantivy index upsert. Its output
 isn't captured as a stage artifact.
 
-Note the question *text* in `hype_questions` is not otherwise persisted (only
-its embedding is), so it is available only through the trace or
-`MEMORY_INSPECT` (§17d) — the live `StageCompleted` event for `Hype` carries
-only a compact summary (`questions_written`, `cost_micro_usd`), not the text
-itself. See [04. Wire Protocol](../04_wire_protocol/05_frame_layouts.md)
-§32.2 for the wire payload shapes and §17e below for the live-progress
+See [04. Wire Protocol](../04_wire_protocol/05_frame_layouts.md) §43.2 for
+the `StageCompleted` payload shapes and §17e below for the live-progress
 pattern built on top of them.
+
+**Every stage reports an outcome, and `Empty` is not `Failed`.** A stage that
+ran and found nothing to write, and a stage that could not run at all, both
+produce zero counts; the counts alone cannot tell them apart, and the
+difference is the whole story — the first is a property of this memory's
+content, the second is a broken or unconfigured deployment. Each
+`StageCompleted` therefore carries a `StageOutcome` (`Ok` / `Empty` /
+`Failed`) alongside its payload, and a failed stage carries the reason in
+`error_message`. This is how a client learns that extraction was skipped
+because the namespace's LLM credential could not be resolved rather than
+because the text yielded nothing.
 
 #### 17b. The per-stage artifact contract
 
@@ -336,14 +576,13 @@ generated:
 struct EncodeStageArtifact {
     vector: Vec<f32>,                       // embed → the full embedding
     record: Option<EncodeStageRecord>,      // persist → the redb row
-    hype_questions: Vec<String>,            // HyPE → generated question variations
     keyword_fields: Vec<EncodeStageKeywordField>, // text index → analyzed terms per field
     graph: Option<EncodeStageGraph>,        // extractor → nodes + edges (renderable graph)
 }
 
 struct EncodeStageRecord {                  // the durable metadata row
     memory_id: [u8; 16], kind: u8, salience: f32,
-    created_at_unix_nanos: u64, occurred_at_unix_nanos: u64,
+    created_at_unix_nanos: u64, said_at: Option<SourceTime>,
     vector_dim: u32, text_len: u32, lsn: u64,
 }
 struct EncodeStageKeywordField { field: String, terms: Vec<String> }
@@ -352,43 +591,47 @@ struct EncodeGraphNode { id: [u8;16], name: String, kind: String, type_qname: St
 struct EncodeGraphEdge { source: [u8;16], target: [u8;16], predicate: String, kind: String, confidence: f32 }
 ```
 
-The top-level `EncodeTrace.artifacts` still carries the resolved
-entities/statements/relations/indexes/dedup summary (unchanged); the per-stage
-`artifact` is the finer-grained "what this step emitted" view layered on top.
+Relation entries in the trace graph retain polarity and modality. The
+top-level `EncodeTrace.artifacts` summarizes the resolved entities,
+statements, relations, indexes and deduplication result.
 
 #### 17c. The synchronous drain window
 
-With `trace = true` the handler, after the durable ack, waits up to a bounded
-`encode_trace_drain_window` for this write's async stages to publish their
-`StageCompleted` events, then resolves the artifacts they produced and returns
-the whole timeline in one response. A stage that does not finish inside the
-window is recorded with status `Timeout` (its `StageCompleted` still arrives on
-SUBSCRIBE later). The wait is additive convenience for the opted-in caller; the
-async stages run identically whether or not anyone traced them.
+With `wait: derived` the handler, after the durable ack, waits up to the shard's
+`encode_trace_drain_window` (an `OpsContext` field, 35 s by default — not a TOML
+key) for this write's async stages to publish their `StageCompleted` events,
+then resolves the artifacts they produced and returns the whole timeline in one
+response. A stage that does not finish inside the window is recorded with status
+`Timeout` (its `StageCompleted` still arrives on SUBSCRIBE later). The wait is
+additive convenience for the opted-in caller; the async stages run identically
+whether or not anyone asked for the timeline.
 
 #### 17d. Durable per-memory inspection (`MEMORY_INSPECT`)
 
-The live trace is a one-shot view of a *fresh* write, bounded by the drain
-window. The same `EncodeStageArtifact` shape is *also* persisted per memory in
-the `memory_artifacts` table (§10.9a), so **any** memory — not just the one just
-written — can be inspected later via `MEMORY_INSPECT` (§04, `0x0028`). The
-bundle is written by the same producers that emit the trace stages, but as
-durable state rather than a transient event:
+Inspection assembles the durable Record, Keywords, Graph and Questions
+sections from `memory_artifact_sections` (`ARTIFACT_SECTIONS_TABLE`). The
+17-byte key is the memory ID followed by a section byte. Sections are
+independently sealed and can be published separately: Record and Keywords
+commit on this write's ack transaction, the owner publishes the Graph section
+with the extractor's assertion set, and the edge workers publish their
+memory-edge artifacts separately. Inspection re-tokenizes text for its
+returned keywords and reads the stored embedding separately when requested.
+([Section writer](../../crates/brain-metadata/src/tables/memory_payload.rs#L1265),
+[inspect projection](../../crates/brain-ops/src/handlers/memory_inspect.rs#L312).)
 
-- **sync**, on this write's ack txn (`apply_upsert_memory`): `vector`, `record`,
-  and `keyword_fields` — committed atomically with the memory row, no extra
-  transaction on the ack path.
-- **async**, off the ack path: the extractor worker merges `graph` after its
-  typed-graph commit; the HyPE worker merges `hype_questions`.
+Traced `MEMORY_INSPECT` reads a page of canonical assertion rows and a page
+of each sealed receipt collection from the authorized owner snapshot. Each
+page carries the collection total and a continuation when more rows are
+available. A completed empty set has a generation and receipt. Pending work
+with no published assertion set or terminal failure has no assertion view.
 
-Each producer merges its own portion via a read-modify-write inside a single
-redb write txn, so a later stage never clobbers an earlier stage's fields. This
-is why `MEMORY_INSPECT` on a just-written memory can return the sync fields
-immediately while the graph / HyPE fields are still empty — the durable analogue
-of a `Timeout` stage in the live trace. The one intentional divergence:
-`record.lsn` is `0` in the durable bundle (the WAL position isn't known at apply
-time), whereas the live trace's `persist` stage carries the real LSN from the
-ack.
+Recent source revisions can expose live derivation timing in traced
+inspection. Queue wait starts at the durable extraction enqueue time.
+End-to-end starts when the owner returns the write acknowledgement and ends
+when the write's last settlement obligation commits or the ledger marks the
+write failed. Consolidation has its own queue and timing. The live timings are
+bounded by the shard's diagnostic retention and may overlap when work runs
+concurrently.
 
 #### 17e. The recommended live-progress pattern (`wait: ack` + scoped SUBSCRIBE)
 
@@ -396,21 +639,20 @@ A client wanting genuine per-stage progress on a write — not the batched,
 post-hoc view `wait: derived` gives, and without paying its blocking cost —
 combines two calls instead of leaning on `wait` alone:
 
-1. `ENCODE` with `wait: ack` (the default). The handler returns as soon as
-   the WAL record is durable, with `memory_id` and `lsn` in hand, before any
-   async stage has even started.
+1. `ENCODE` with `wait: ack` (the default). After durable owner apply the
+   handler returns `memory_id`, `lsn` and `pending_stages`.
 2. Immediately `SUBSCRIBE` with `filter.memory_ids: [that memory_id]` (no
    other filter dimension is needed — the stream only ever concerns this one
-   write). Each of the four async stages (`auto_edge`, `temporal_edge`,
-   `extractor`, `hype`) publishes its own `StageCompleted` event (§32.2 of
+   write). Each of the three async stages (`auto_edge`, `temporal_edge`,
+   `extractor`) publishes its own `StageCompleted` event (§43.2 of
    [04. Wire Protocol](../04_wire_protocol/05_frame_layouts.md)) onto the
    same event bus the instant it commits; the client renders each as it
-   arrives instead of waiting for all of them. Because the four stages are
+   arrives instead of waiting for all of them. Because the three stages are
    independent background workers, they do **not** complete in a fixed
    order — a client MUST NOT assume `auto_edge` → `temporal_edge` →
-   `extractor` → `hype` sequencing.
+   `extractor` sequencing.
 3. The client considers the write's derivation complete once it has received
-   a `StageCompleted` for all four `StageKind`s, or applies its own bounded
+   a `StageCompleted` for every `StageKind` in `pending_stages`, or applies its own bounded
    timeout as a safety cap. A stage that doesn't report within the timeout
    should be surfaced honestly as "unknown" / "timed out" — never silently
    marked complete.
@@ -419,7 +661,7 @@ If the connection is a shared service-principal pool (one credential, many
 tenants), scope the SUBSCRIBE the same way any other op does: pass `act_as`
 (see [04. Wire Protocol](../04_wire_protocol/04_handshake.md) §10a and
 [05_subscribe.md](05_subscribe.md) §22) naming the effective
-`(namespace, agent_id)` the subscription should observe.
+`(namespace, space_id)` the subscription should observe.
 
 This is a general-purpose pattern, not tied to any particular client — any
 caller that wants live write-pipeline observability without the blocking
@@ -432,28 +674,30 @@ The FORGET primitive: delete a memory.
 ### 1. Semantic contract
 
 ```
-FORGET(target, agent_id, mode, request_id) → ForgetResponse
+FORGET(memory_id, mode, request_id, txn_id?, act_as?) → ForgetResponse
 ```
+
+**One memory per call.** `FORGET` names a single `MemoryId`; there is no id
+list, no filter form and no bulk mode. A caller forgetting many memories issues
+many calls. The two bulk teardowns that do exist are different operations:
+`SESSION_DELETE` (cascades one session's memories and their graph rows) and
+`SPACE_DELETE` (cascades a whole space).
 
 Brain:
 
-1. Marks the memory(ies) as tombstoned.
-2. Optionally zeroes the vector and text (hard mode).
-3. After a grace period, reclaims the slot.
+1. Marks the memory as tombstoned, and marks its id in the index's tombstone set so the very next search filters it.
+2. In `Hard` mode, deletes the text row, the write-artifact bundle and the durable embedding row, and marks matching arena metadata.
+3. After the grace window, the slot-reclamation worker deletes the row, its adjacent edges, its text and its write-artifact bundle, and retires the slot.
 
 After FORGET succeeds, the memory is invisible to future RECALL, PLAN, and REASON.
 
 ### 2. The arguments
 
-#### target
+#### memory_id
 
-What to forget. Either:
-
-- `Memory(MemoryId)` — single memory.
-- `Memories(Vec<MemoryId>)` — list.
-- `Filter(ForgetFilter)` — declarative criteria.
-
-The filter form is for bulk operations (e.g., "forget all memories in this context with salience < 0.1").
+The one memory to forget, as a `MemoryId`. A memory owned by another tenant, and
+a memory that never existed, are the same observation: an id never leaks
+cross-tenant.
 
 #### mode
 
@@ -474,50 +718,57 @@ Required. Provides idempotency.
 
 ```rust
 struct ForgetResponse {
-    forgotten: Vec<MemoryId>,        // Successfully forgotten
-    not_found: Vec<MemoryId>,        // Already-gone IDs (silent no-op)
-    failed: Vec<(MemoryId, Error)>,  // Per-memory errors
-    grace_until: Option<u64>,        // For Soft, when reclaim happens
+    memory_id: MemoryId,
+    was_already_forgotten: bool,     // The memory was tombstoned before this call
+    edges_removed: u32,              // Adjacent edges torn down
+    restore_until: Option<u64>,      // Unix nanoseconds, null for hard forget
 }
 ```
 
-Per-memory errors mean some IDs failed but others succeeded. The agent can retry the failures.
+A soft FORGET returns the server-computed `restore_until`. The same
+restore deadline governs the forgotten row, census, cascade, reclamation
+and RESTORE admission.
 
 ### 4. Idempotency
 
 If the same RequestId is sent twice, Brain replays the original response. No double-forget.
 
-Forgetting an already-forgotten memory is a no-op (returned in `not_found`); not an error.
+Forgetting an already-forgotten memory is a no-op, reported as
+`was_already_forgotten = true`; not an error.
 
 ### 5. The "soft forget" lifecycle
 
 ```
 soft FORGET → tombstoned (active = false)
-              ↓ (grace period, default 7 days)
-              reclaimed (slot available for reuse)
+              ↓ (grace window, 7 days by default)
+              reclaimed — row, text, adjacent edges and artifact bundle deleted
               ↓
-              MemoryId no longer valid (slot version incremented)
+              slot retired: its id is never minted again
 ```
 
 During the grace period:
 - The memory doesn't appear in search results.
 - The memory's MemoryId returns "not found" if queried directly (or returns the tombstoned record with `active=false`, depending on the operation).
-- Operators can recover the memory via `ADMIN_RESTORE_FORGOTTEN` (if configured to allow).
+- An authorized caller can recover the memory with native RESTORE before `restore_until`.
 
 After grace:
-- The vector slot is zeroed and made available.
-- The metadata row is deleted.
-- The MemoryId is permanently invalid.
+- The metadata row, the stored text, the adjacent edges and the write-artifact bundle are deleted.
+- The slot is **retired, not freed.** Slot ids are minted from a monotonic counter and never reused; reclamation records the slot's next version in `SLOT_VERSIONS` so that even after a restart re-seeds the counter from the surviving high-water mark, the reclaimed id cannot be handed out again.
+- The MemoryId is permanently invalid, and no future memory can collide with it.
+- The memory's HNSW node is already excluded (it was tombstoned when the FORGET committed); the node itself is dropped from the graph at the next HNSW maintenance rebuild. Reclamation does not touch the index.
 
 ### 6. The "hard forget" lifecycle
 
 ```
-hard FORGET → tombstoned + vector zeroed + text zeroed
-              ↓ (grace period, default 7 days)
-              reclaimed
+hard FORGET → tombstoned
+            + text row, artifact bundle and memory_vectors row deleted
+            + arena slot's 384 floats zeroed
+              ↓ (grace window, 7 days by default)
+              reclaimed — remaining row and adjacent edges deleted, slot retired
 ```
 
-The data is gone immediately. The grace period is just for slot management; there's nothing to recover.
+The data is gone immediately. The grace window controls row teardown,
+and RESTORE returns `hard_forgotten` while the hard tombstone is retained.
 
 Hard forget is irreversible. Use carefully.
 
@@ -546,124 +797,144 @@ Brain considered cascading FORGET (also forget memories DERIVED_FROM the target)
 
 Consolidated memories aren't auto-forgotten when their sources are. The Consolidated stands as its own memory.
 
-### 8. The "filter forget" path
+### 8. There is no filter forget
 
-```rust
-brain.forget(
-    target = Filter(ForgetFilter {
-        context: Some(ctx_id),
-        max_salience: Some(0.1),
-    })
-)
-```
+`FORGET` takes one id. There is no `ForgetFilter`, no salience predicate and no
+session predicate on this op, so "forget everything below salience 0.1" is not
+expressible as a single call — and salience decays on a schedule the caller does
+not control, which is why it is not a deletion criterion.
 
-Brain:
+A caller that wants a salience-shaped sweep enumerates with `MEMORY_LIST`
+(which does carry a salience range filter) and forgets the ids it chooses, one
+call each.
 
-1. Discovers matching memories (a query-like step).
-2. Forgets them in batch.
+### 9. The "session delete" pattern
 
-Limited to 100,000 memories per call. For larger bulk operations, the agent splits into multiple calls.
+To delete an entire session, use `SESSION_DELETE`. It is the only op that does
+this: it cascades the session's memories and their graph rows, soft by default
+with the usual grace (`hard = true` zeroes immediately), reports
+`memories_forgotten`, and refuses the default session 0.
 
-### 9. The "context delete" pattern
-
-To delete an entire context:
-
-```
-brain.forget(target = Filter(ForgetFilter { context: Some(ctx_id) }))
-brain.admin_context_delete(ctx_id)
-```
-
-Or use `ADMIN_CONTEXT_DELETE` directly (which combines the steps and handles paging for very large contexts).
+There is nothing to pair it with — no per-session `FORGET` sweep to run first,
+and nothing on the admin plane that deletes a session.
 
 ### 10. The "agent delete" pattern
 
-To delete all memories for an agent:
+Deleting a space is the wire op `SPACE_DELETE` (0x0072), not an admin HTTP
+route; the admin plane registers no `/v1/spaces` route and answers 404.
 
 ```
-brain.admin_agent_delete(agent_id)
+SPACE_DELETE(request_id, act_as?) → { space, existed, memories_forgotten }
 ```
 
-This is heavy — potentially millions of forgets. Brain processes in batches, may take minutes for large agents.
+The request carries no space name: it erases the caller's own space, resolved
+from the API key or from `act_as`. The key needs the `FORGET` permission; no
+admin secret is involved. The erase is hard and is committed through the shard's
+writer, with the WAL record durable before the ack. The response echoes the
+space string, `existed` (false when the space had no registry row to remove)
+and the number of memories forgotten. The response is sent after the erase is
+committed, and the request has only `request_id` and `act_as`, so there is no
+`force` flag. `SPACE_CREATE` refuses to re-create a
+deleted space name with `StateConflict`.
 
 ### 11. Latency
 
-For a single FORGET:
+Design targets, not measurements — no FORGET percentile has been measured:
 
-- p50: ~1 ms.
-- p99: ~5 ms.
+- p50 target: ~1 ms.
+- p99 target: ~5 ms.
 
-For batch (100 IDs in one FORGET): ~5-10 ms total.
-
-For filter-based with large match set (10K memories): ~100-500 ms.
+Cost is dominated by the WAL fsync, so it does not scale with the memory's size.
+`FORGET` takes one id per call, so there is no batch figure to quote: forgetting
+*n* memories costs *n* calls, each paying its own round trip and sharing the
+shard's group commit.
 
 ### 12. The "dangling reference" semantic
 
 After FORGET, an agent that holds the MemoryId externally:
 
-- Can't RECALL it (it's tombstoned).
-- Can't UPDATE_KIND it.
-- Can't LINK to it (it's not a valid target).
+- Can't RECALL it (it's tombstoned, and the index filters the id from the very next search).
+- Can't LINK to or from it (it's not a valid endpoint).
+- Receives `MemoryNotFound` from `MEMORY_INSPECT`.
 
-The agent should treat held MemoryIds as potentially-stale; check via RECALL or a direct lookup before using.
+There is no client op that changes a memory's kind: `KindChanged` is a
+background-worker event, and the matching WAL record has no wire opcode behind
+it. The agent should treat held MemoryIds as potentially-stale and check with
+`MEMORY_INSPECT` before using one.
 
 ### 13. The "undo" facility
 
-For Soft FORGET, an admin operation `ADMIN_RESTORE_FORGOTTEN` can undo the forget within the grace period:
+Native RESTORE requires FORGET on the memory's exact (namespace, space)
+and the original subject. A soft tombstone before its deadline can be
+restored by undoing the soft-forget cascade. A successful transition
+returns `restored` and publishes a restored notice. An active memory returns
+`already_active`. A retained tombstone returns `hard_forgotten` after a
+hard forget or `restore_window_closed` when its soft deadline has been
+reached, even if reclaim has yet to run. An absent or foreign row returns
+`MemoryNotFound`.
 
-```
-brain.admin_restore_forgotten(memory_id)
-```
-
-This is admin-only (not exposed to typical agents) and works only during the grace period.
-
-After grace, restoration is impossible — the slot is gone.
+See [keyed RESTORE and REEXTRACT retries](#keyed-restore-and-reextract-retries)
+for replay. See the [restore handler](../../crates/brain-server/src/shard/space_operations/admin.rs#L135)
+and [native restore coverage](../../crates/brain-server/tests/memories_restore.rs#L61).
 
 ### 14. Failure modes
 
-#### MemoryNotFound
+#### `MemoryNotFound` (0x0050)
 
-The MemoryId doesn't exist (never did, or was already reclaimed past grace). Returned in `not_found`; not an error.
+The MemoryId doesn't exist on this shard — it never did, it belongs to another
+tenant, or it was reclaimed past grace. The three are deliberately
+indistinguishable, so an id cannot be used to probe for another tenant's data.
 
-#### NotOwned
+#### `IdempotencyConflict` (0x0060)
 
-The memory belongs to a different agent. Error.
+The same `RequestId` arrived with a different `(memory_id, mode)` pair.
 
-#### TooManyMemories
+#### `InvalidArgument` (0x0040)
 
-Filter-based forget exceeds the per-call cap. Error.
+A malformed id or an out-of-range mode.
 
-#### Conflict
+#### What is *not* a failure mode
 
-The memory is in a transaction held by another client. The forget waits briefly; if the transaction doesn't commit, returns `Conflict`.
+A memory already tombstoned is not an error — the response reports
+`was_already_forgotten = true`. There is no cross-client lock to conflict on
+either: a transaction's buffered writes are private until its commit, and
+commits serialize structurally on the shard's executor (see
+[`04_transactions.md`](04_transactions.md) §8), so a FORGET never waits on
+another client's transaction.
 
 ### 15. The privacy guarantee
 
-Hard FORGET zeros the vector (in the arena file) and text (in the metadata file). After the OS flushes, the bytes are no longer recoverable from the file.
+Hard FORGET deletes the sealed TEXTS, artifact and MEMORY_VECTORS rows in
+the same transaction as its hard tombstone. Soft FORGET retains those rows
+during grace. After commit, a matching occupied arena slot is marked
+TOMBSTONED and HARD_FORGOTTEN; the arena holds metadata only.
 
-Filesystem-level recovery (e.g., undelete tools) might find fragments in unallocated blocks. For paranoid deployments, Brain can also call `FALLOC_FL_PUNCH_HOLE` to encourage block release.
-
-For full privacy guarantees, encrypt the underlying disk and rotate keys after FORGET. Brain doesn't manage encryption keys — that's deployment-level.
+Row deletion is not an in-place overwrite or a guarantee of physical erasure
+from old snapshots, WAL segments or database pages. Encryption-key erasure
+and snapshot retention have their own contracts. Replay copies or removes
+sealed payloads and never writes a plaintext embedding into the arena.
 
 ### 16. The reclamation timing
 
-The grace period is configurable (default 7 days). After grace, a maintenance worker reclaims:
+The `memory.forget_grace` setting is in whole seconds and defaults to
+seven days. The server resolves it at startup and reports it in the memory
+configuration summary. A periodic reclaim can remove eligible rows after
+the deadline. Restore is refused at or after the instant of soft forget plus the
+configured grace, including when reclamation has yet to run.
 
-- Wakes periodically (every 5 min default).
-- Identifies memories with `forgot_at + grace < now`.
-- Reclaims in batches.
+See the [memory configuration](../../crates/brain-server/src/config/mod.rs#L207)
+and [restore deadline fixture](../../crates/brain-server/tests/memories_restore.rs#L157).
 
-So the actual reclamation may be a few minutes after the grace expires. This isn't a problem — the memory is already invisible during grace.
+### 17. A stale MemoryId cannot point at someone else's memory
 
-### 17. The "FORGET while encoding" race
+A held id never comes to mean a different memory, because slot ids are retired
+rather than recycled: an `ENCODE` mints a fresh slot from a monotonic counter,
+and reclamation writes a `SLOT_VERSIONS` high-water row above the slot it just
+freed so that a restart re-seeding the counter cannot hand the id out again.
 
-A subtle race: an ENCODE in flight while FORGET targets the same MemoryId. Possible only if:
-
-- The agent has a stale MemoryId from a previous query.
-- A new ENCODE happens to reuse the slot (after reclamation).
-
-The slot version field prevents confusion: the old MemoryId has version N; the new memory has version N+1. The FORGET targeting version N hits the `not_found` path.
-
-Practically, this race is rare (requires the agent to hold a stale ID across reclamation; the grace period makes this very unlikely).
+A FORGET against a reclaimed id is therefore `MemoryNotFound`, permanently — not
+a hit on whatever memory inherited the slot. The version field in the id is what
+makes that true even in the one case the row itself is gone.
 
 ### 18. The audit trail
 
@@ -686,11 +957,75 @@ Brain's hard forget zeros the bytes; the audit log preserves the forget event it
 
 ### 20. Limits and caps
 
-- Single FORGET: up to 1000 memories per request.
-- Filter FORGET: up to 100,000 memories per request.
-- Per-agent rate limit: 100 FORGETs per second.
+`FORGET` carries one id, so the per-request cap is one memory. Brain enforces no
+per-space rate limit of its own — a deployment's own limiter sits in front of it,
+and the engine's shed condition surfaces as `RateLimited` (0x0073).
 
-These prevent runaway deletion. For bulk operations beyond the caps, the agent paginates.
+What bounds a bulk deletion is therefore the caller's own call rate, plus the two
+cascade ops that delete a whole session (`SESSION_DELETE`) or a whole space
+(`SPACE_DELETE`) in one request.
+
+## MEMORY_SUPERSEDE and REEXTRACT
+
+MEMORY_SUPERSEDE requires ENCODE and FORGET and writes the replacement,
+marks the predecessor superseded, and records the two chain directions in
+one durable transaction. RECALL's default `state: current` excludes the
+superseded predecessor, and `state: superseded` returns it. A
+committed replacement publishes the normal encoded event and a superseded
+journal notice. Replay with the same idempotency key returns the committed
+result. Concurrent requests with distinct keys compete for the predecessor.
+Only one can replace it, and the loser receives `already_superseded`.
+A forgotten predecessor returns `forgotten`.
+
+ENCODE and MEMORY_SUPERSEDE record the authenticated connection principal's
+key ID and optional opaque `client_request_id` from the request envelope.
+The ID is 1–128 UTF-8 bytes. The memory detail source carries those values
+when present, plus the session ID and ordinal.
+
+See the [supersede handler](../../crates/brain-server/src/shard/space_operations/encode.rs#L330),
+[source attribution](../../crates/brain-server/src/shard/space_operations/encode.rs#L916),
+[ENCODE request fixture](../../crates/brain-protocol/tests/conformance/corpus/req_encode.json),
+[supersede request fixture](../../crates/brain-protocol/tests/conformance/corpus/req_memory_supersede.json),
+and [native race and replay case](../../crates/brain-server/tests/memories_lifecycle.rs#L216).
+
+REEXTRACT requires ENCODE and the memory's subject in the effective space. A failed
+or skipped extraction can return `queued` and the durable write LSN for
+the retry. A memory with committed extraction returns `already_extracted`
+and its write LSN. An already queued retry returns `queued` with its existing
+write LSN. A forgotten memory returns `forgotten`. Queue admission
+and the retry's durable state commit together. Follow the retry on
+[SUBSCRIBE](05_subscribe.md#3-lifecycle-events). Backfill classifies candidates
+per memory, so an already-extracted or forgotten candidate can be skipped
+while other candidates are queued.
+
+See the [re-extract handler](../../crates/brain-server/src/shard/space_operations/admin.rs#L185),
+[response fixture](../../crates/brain-protocol/tests/conformance/corpus/resp_memory_reextract.json)
+and [backfill abort and retry case](../../crates/brain-workers/tests/backfill.rs#L236).
+
+### Keyed RESTORE and REEXTRACT retries
+
+The operation key is the request identity: the envelope's
+`idempotency_key`, or the server request ID when the key is absent. The
+request is the memory ID and the effective subject in the exact
+(namespace, space).
+
+- The same key with the same request returns the recorded response with
+  `replayed=true` in the receipt and changes nothing.
+- The same key with a different request is refused with
+  `IdempotencyConflict`. A key whose recorded response is no longer held is
+  refused the same way.
+- No-effect answers are recorded too: `already_active`,
+  `already_extracted` and an already queued `queued` replay as first
+  answered.
+- The recorded response commits in the same durable transaction as the
+  effect, and expires with that transaction's receipt. The space retains
+  at most 4096 transaction receipts, lowest LSN evicted first.
+- Bulk re-extract selectors and an operator restore without a caller
+  record no response. Each run classifies the memories again.
+
+See the [replay check](../../crates/brain-server/src/shard/space_operations/admin.rs#L128),
+[response store](../../crates/brain-metadata/src/space_txn_receipt.rs#L111)
+and [native replay case](../../crates/brain-server/src/shard/space_operations/admin.rs#L981).
 
 ## LINK and UNLINK
 
@@ -699,17 +1034,19 @@ LINK creates an edge between two memories. UNLINK removes one.
 ### 1. LINK semantic contract
 
 ```
-LINK(source, target, kind, weight, metadata, request_id) → LinkResponse
+LINK(source, target, kind, weight, request_id, txn_id?, act_as?) → LinkResponse
 ```
 
 Brain:
 
-1. Validates that source and target exist.
-2. Inserts the edge into `edges_out` and `edges_in`.
-3. Updates edge counts on both endpoints.
-4. Writes a WAL record.
+1. Validates that source and target exist and belong to the caller's space.
+2. Inserts the edge into `edges` and `edges_reverse`.
+3. Updates the denormalised edge counts on both endpoints.
+4. Writes a WAL record and fsyncs it.
 
-After LINK, the edge is visible to PLAN, REASON, and direct edge-listing operations.
+After LINK the edge row is committed. PLAN and REASON traverse committed rows,
+but the graph retriever's view of a brand-new edge lags its commit — see
+[`07_consistency.md`](07_consistency.md) §8.
 
 ### 2. The arguments
 
@@ -723,7 +1060,7 @@ The MemoryId at the target of the edge.
 
 #### kind
 
-One of the eight edge kinds:
+One of the nine edge kinds:
 
 - `CAUSED` — source led to target (causal precedence).
 - `FOLLOWED_BY` — source then target (temporal sequence).
@@ -733,35 +1070,42 @@ One of the eight edge kinds:
 - `SUPPORTS` — source supports target's claim.
 - `REFERENCES` — source mentions target.
 - `PART_OF` — source is part of target.
+- `SUPERSEDES` — source states a newer value of a fact target stated.
 
 #### weight
 
-f32 in [0, 1] (or [-1, 1] for some kinds like CONTRADICTS where negative makes sense). Default 1.0.
+f32 in [0, 1] for every kind except `Contradicts`, whose range is [-1, 1].
 
 Higher weight = higher confidence in the relationship.
-
-#### metadata
-
-Optional small key-values for the edge. Stored verbatim. For things like edge annotations.
 
 #### request_id
 
 Required. Idempotency.
 
+#### An edge carries no metadata
+
+`LinkRequest` has no metadata map, and neither does the stored edge. An edge is
+exactly `(source, kind, target, weight)` plus its origin. Annotations about a
+relationship belong on the typed graph — a `Statement` or a typed `Relation`,
+which do carry structured attributes and are queryable — not on a memory edge.
+
 ### 3. The response
 
 ```rust
 struct LinkResponse {
-    edge_id: EdgeId,             // Stable identifier
     source: MemoryId,
     target: MemoryId,
     kind: EdgeKind,
     weight: f32,
-    created_at: u64,
+    created_at_unix_nanos: u64,
+    already_existed: bool,       // true when LINK overwrote an existing edge's weight
 }
 ```
 
-Note: `edge_id` is computed deterministically as `(source, kind, target)` rather than being an independent ID. Two edges with the same (source, kind, target) collide; the second LINK updates the first.
+There is **no edge id**. An edge is identified by its `(source, kind, target)`
+triple and nothing else — that triple is the storage key — so the response
+echoes the triple rather than minting a handle. A second LINK on the same triple
+overwrites the first's weight and reports `already_existed = true`.
 
 ### 4. UNLINK semantic contract
 
@@ -771,9 +1115,9 @@ UNLINK(source, target, kind, request_id) → UnlinkResponse
 
 Brain:
 
-1. Removes the edge from `edges_out` and `edges_in`.
-2. Decrements edge counts.
-3. Writes a WAL record.
+1. Removes the edge from `edges` and `edges_reverse`.
+2. Decrements the denormalised edge counts.
+3. Writes a WAL record and fsyncs it.
 
 ### 5. UNLINK arguments
 
@@ -799,7 +1143,11 @@ brain.link(A, B, CAUSED, weight=0.5)    // creates
 brain.link(A, B, CAUSED, weight=0.8)    // updates weight to 0.8
 ```
 
-For applications wanting multiple edges of the same kind, use different kinds (e.g., `REFERENCES_v1`, `REFERENCES_v2`) or external versioning.
+`EdgeKind` is a **closed set of eight** — there is no way to coin a ninth, so
+"use a different kind" only works while one of the eight is still unused between
+that pair. An application that genuinely needs several parallel relationships
+between the same two things models them on the typed graph, where relation types
+are an open, tenant-declared vocabulary.
 
 ### 7. Edge direction
 
@@ -829,53 +1177,58 @@ The weight is opaque to Brain beyond these uses. Agents are free to use it as th
 
 ### 9. Edge-creation patterns
 
-#### Inline at ENCODE
+#### Derived by the write
 
-```
-brain.encode(text, edges=[
-    EdgeSpec(target=parent_id, kind=DERIVED_FROM),
-    EdgeSpec(target=topic_id, kind=PART_OF),
-])
-```
-
-Up to 64 edges in one ENCODE. Atomic with the encode.
+The usual case needs no call at all: the `AutoEdge` and `TemporalEdge` stages
+wire `SimilarTo` and `FollowedBy` on every write, and the extractor stage builds
+the typed graph. `EncodeResponse.auto_edges_added` reports how many landed.
 
 #### Post-encode LINK
 
 ```
 memory_id = brain.encode(text)
-brain.link(memory_id, related_id, kind=SIMILAR_TO)
+brain.link(memory_id, related_id, kind=SimilarTo)
 ```
 
-Two operations. The LINK can be at any time after both memories exist.
+Two operations, and the only way for a client to assert a memory edge. The LINK
+can be at any time after both memories exist.
 
-The inline form is preferred when edges are known at encode time. Post-encode LINK is for edges discovered later (e.g., after analyzing the memory).
+#### Inline, on the raw-vector path only
+
+```
+brain.encode_vector_direct(text, vector, kind=Semantic, salience_hint=0.5, edges=[
+    (parent_id, DerivedFrom, 1.0),
+    (topic_id,  PartOf,      1.0),
+])
+```
+
+Up to `max_edges_per_encode` = 64, atomic with that encode, each weight finite.
+A text `ENCODE` has no `edges` field, so this form is not available to it (§2).
 
 ### 10. Failure modes
 
-#### MemoryNotFound
+#### `MemoryNotFound` (0x0050)
 
-Source or target doesn't exist (or is tombstoned). Error.
+Source or target doesn't exist, is tombstoned, or belongs to another tenant. The
+three are indistinguishable by design. Because a memory belongs to exactly one
+space and a space is a hard wall, this is also the answer when the two endpoints
+would straddle a space boundary — there is no separate cross-space code, because
+there is no way to name a memory outside your own space in the first place.
 
-#### InvalidKind
+#### `InvalidArgument` (0x0040)
 
-Kind isn't one of the 8 enumerated values. Error.
+A `kind` outside the eight enumerated values, or a `weight` outside its range
+for that kind.
 
-#### InvalidWeight
+#### `IdempotencyConflict` (0x0060)
 
-Weight is outside the allowed range. Error.
+The same `RequestId` arrived with a different triple or weight.
 
-#### TooManyEdges
+#### There is no per-memory edge cap
 
-The source has reached the max-edges-per-memory limit (default 10K soft, 100K hard). Soft: warning + creation. Hard: error.
-
-#### NotOwned
-
-Either memory belongs to a different agent. Error.
-
-#### CrossAgent
-
-Source and target belong to different agents. Error — edges are agent-scoped.
+Nothing refuses a LINK for the source already having many edges. A hub with a
+large fan-out is a performance property — `include_edges` and the graph lane both
+scale with it — not a refusal.
 
 ### 11. Edge counts and observability
 
@@ -893,52 +1246,68 @@ The counts may temporarily drift due to crash-recovery edge cases. Periodic main
 
 ### 12. Auto-derived edges
 
-Some edges are created by Brain, not the agent:
+Some edges are created by Brain, not the agent. Both of the post-ack edge stages
+run on **every** write — there is no flag to disable either:
 
-- `DERIVED_FROM`: from Consolidated memories to their Episodic sources.
-- `SIMILAR_TO` (optional, off by default): between memories with cosine > 0.9.
+- `SimilarTo`, from a k-NN probe of the new memory's vector (`StageCompleted(AutoEdge)`).
+- `FollowedBy`, from session adjacency (`StageCompleted(TemporalEdge)`).
 
-These have `origin: AutoDerived` to distinguish from agent-created.
+`DerivedFrom` links a `Consolidated` memory to its sources. The consolidation
+worker is its only producer, and the shipped image disables the summarizer
+backend, so a default deployment writes none.
 
-UNLINK can remove auto-derived edges. The maintenance worker may recreate them on its next pass (e.g., if the same condition still applies).
+Every derived edge carries `origin: AutoDerived`; an agent's own LINK carries
+`origin: Explicit`. The origin is the only thing that distinguishes them —
+`EdgeOrigin` has exactly those two values.
+
+UNLINK removes a derived edge like any other. The stage may write it again on a
+later write whose k-NN probe or session adjacency still finds the same pair.
 
 ### 13. Latency
 
-LINK / UNLINK latency:
+Design targets, not measurements:
 
-- p50: ~1-2 ms.
-- p99: ~5-10 ms.
+- p50 target: ~1-2 ms.
+- p99 target: ~5-10 ms.
 
-Mostly the WAL fsync. Bulk LINK (many edges in one ENCODE) is more efficient.
+Cost is dominated by the WAL fsync. There is no way to batch edges into a text
+`ENCODE` — that field exists only on `ENCODE_VECTOR_DIRECT` — so a run of LINKs
+is a run of calls, amortised by the shard's group commit rather than by one
+request carrying many edges.
 
 ### 14. Throughput
 
-Per shard: ~5K-10K LINK/UNLINKs per second. Limited by the writer task's group commit.
+Target, not a measurement: ~5K-10K LINK/UNLINKs per second per shard, bounded by
+the WAL group commit that folds concurrent writes into one `fdatasync`.
 
-For high-edge-volume agents (e.g., building a knowledge graph), batching via inline-ENCODE-edges is the throughput path.
+Because the group commit is what amortises the fsync, concurrency is the
+throughput lever: many LINKs in flight at once cost close to one fsync between
+them. Serialising them — one call, wait, next call — pays a full fsync each
+time.
 
-### 15. Edge metadata semantics
+An application building a knowledge graph should be writing the **typed** graph
+(`RELATION_CREATE`, `STATEMENT_CREATE`) rather than memory edges; the extractor
+stage builds most of it from the text already.
 
-The `metadata` field on edges is for agent annotations:
+### 15. Where an edge annotation goes instead
+
+A memory edge holds no annotation — there is no metadata field on the request or
+on the stored row (§2). An application that wants to say *why* two memories are
+related, or to carry structured attributes on the relationship, writes it on the
+typed graph:
 
 ```
-brain.link(A, B, REFERENCES, metadata={
-    "page": "42",
-    "passage": "the quick brown fox",
-})
+STATEMENT_CREATE   subject=<entity>  predicate=<qname>  object=<value|entity>
+RELATION_CREATE    from=<entity>     type=<qname>       to=<entity>
 ```
 
-These are stored in the edge value. Available when the edge is read back. Not indexed; Brain doesn't query on edge metadata.
+Those rows are queryable, carry confidence and bi-temporal validity, and are
+what `include_graph` returns beside a recalled memory. A memory edge stays what
+it is: a weighted, kinded pointer between two memories.
 
-### 16. The "edge versioning" question
+### 16. Edge weight updates
 
-Brain considered making edges versioned (so the history of relationships is preserved). Rejected:
-
-- Storage cost grows.
-- Most agents don't need history.
-- Agents that do can encode "edge versions" as separate edges with different kinds.
-
-Currently, edges are last-write-wins. Updating an edge's weight overwrites the previous value.
+Edges are last-write-wins. Updating an edge's weight overwrites its stored value.
 
 ### 17. The "transaction-bracketed" LINK pattern
 
@@ -968,143 +1337,269 @@ The first is recommended.
 
 LINK with the same (source, kind, target) and same RequestId:
 
-- First call: creates the edge.
-- Retry with same RequestId: replays original response.
-- Manual re-LINK with different RequestId but same triple: overwrites (creates if not exists).
+- First call: creates the edge, `already_existed = false`.
+- Retry with same RequestId: replays the original response.
+- Re-LINK with a different RequestId but the same triple: overwrites the weight, `already_existed = true`.
 
-The third case is common for "ensure this edge exists" patterns. The agent doesn't need to check first.
+The third case is the "ensure this edge exists" pattern, and
+`already_existed` is how the caller learns which of the two happened without
+reading first.
 
 ### 20. The "edges as first-class memories" question
 
 Should edges be queryable like memories? E.g., "find all CAUSED edges with weight > 0.8".
 
-Currently, edges are not first-class queryables. They're attributes of memories. Listing edges from a memory is supported (via direct edge enumeration); cross-cutting edge queries aren't.
+Memory edges are not first-class queryables. A memory's own edges come back
+through `RECALL`'s `include_edges` (one range scan per result, both directions)
+or `MEMORY_INSPECT`; `MemoryResult` also carries `edges_out_count` and
+`edges_in_count` unconditionally, so connectivity is readable without asking for
+the edges themselves. There is no cross-cutting "find all CAUSED edges with
+weight > 0.8" query and no edge-query opcode.
 
-For agents that need this, they iterate memories and inspect edges in the agent layer. Future enhancement: an edge-query primitive.
+The typed graph is where cross-cutting relationship queries live:
+`RELATION_LIST_FROM` / `RELATION_LIST_TO`, `RELATION_TRAVERSE`, `STATEMENT_LIST`
+and `GRAPH_FETCH` all query relationships
+directly.
 
 ## MATERIALIZE_PROCEDURAL
 
-The MATERIALIZE_PROCEDURAL primitive: render an agent's procedural memory into a single system-prompt block.
+Write a procedure with `STATEMENT_CREATE` using kind `Preference`, an entity
+subject, a text object, and evidence from the calling space. The exact-space
+owner resolves the predicate against the active user schema. An undeclared
+user-qualified name with a nonempty text object is stored as an open
+preference with its cited evidence. User-declared kinds and constraints
+govern matching declarations.
 
-### 1. Semantic contract
+`MATERIALIZE_PROCEDURAL` renders the subject's current textual preferences
+from the calling space in a single Markdown block. A zero `space_id` uses the
+calling space ID as the subject. A nonzero value selects a subject entity in
+the same scope.
 
-```
-MATERIALIZE_PROCEDURAL(agent_id, target_predicates, request_id)
-  → ProceduralBlock {
-      block_text: String,            // rendered system prompt
-      sourced_statements: u32,       // count of Preferences materialised
-      generated_at_unix_nanos: u64,
-      fingerprint: BLAKE3,           // stable hash of (statements, ordering)
-    }
-```
+| Argument | Semantics |
+|---|---|
+| `categories` | Local or qualified predicate names compared with ASCII case folding, for example `formatting` or `writing:formatting`. Empty selects every category. At most 32 nonempty entries within the category byte limit. |
+| `top_k` | Maximum rows rendered. Zero defaults to 20. Values above 100 are refused. |
+| `min_confidence` | Inclusive floor in [0, 1]. |
+| `session_filter` | Omit or send null. A supplied list is refused because sessions belong to evidence memories. |
 
-Procedural memory in Brain is not a separate data type — it is the set of `Statement{kind: Preference}` rows whose `subject` is the agent itself and whose `predicate` is one of the `brain:behavior_*` family (see [`../03_schema/06_system_schema.md`](../03_schema/06_system_schema.md) §"behavior_*"). MATERIALIZE_PROCEDURAL is the read path that turns those statements into a system-prompt-shaped block the agent re-injects at conversation start.
+The block lists matching preferences by descending confidence, followed by
+descending extraction time and statement ID for ties. A `Procedures` section
+contains each text and its confidence. The footer names up to five contributing
+statement IDs. `statement_ids` contains every rendered ID in order.
+`total_candidates` counts matching textual preferences before the cap.
+`trimmed_by_budget` is true when that count exceeds the effective cap.
+An empty result returns the standard empty heading and an empty ID list.
 
-### 2. The arguments
-
-#### agent_id
-
-The agent whose procedural memory is being materialised. The op reads only Preferences with `subject = agent_id` and a `behavior_*` predicate.
-
-#### target_predicates
-
-Optional. A subset of the `behavior_*` predicates to include. Empty means "all behavior predicates the agent has Preferences for".
-
-Use cases:
-- A coding agent might materialise only `behavior_tone` + `behavior_style` for a code-generation flow.
-- A scheduling agent might materialise only `behavior_avoids` + `behavior_constraint`.
-
-#### request_id
-
-Required. Standard idempotency key — the same RequestId returns the same `ProceduralBlock` for the configured TTL.
-
-### 3. The response
-
-`ProceduralBlock.block_text` is a single rendered string ready to inject as a system message. The renderer concatenates each Preference's surface in a stable order, prefixed by the predicate family:
-
-```
-You prefer:
-- async-first communication (behavior_tone)
-- terse explanations over verbose ones (behavior_style)
-
-You avoid:
-- speculation about user motives (behavior_avoids)
-
-Hard constraints:
-- never modify .env files without confirmation (behavior_constraint)
-```
-
-`sourced_statements` is the count of distinct Preferences that contributed to the block. Useful for the agent's instrumentation — a drop suggests the agent forgot about its preferences and may want to re-encode.
-
-`fingerprint` is BLAKE3 over the canonical statement set + ordering. Stable across identical materialisations, changes when any sourced Preference is superseded or tombstoned.
-
-### 4. Code path
-
-1. Validate agent_id; check the connection has read scope for this agent.
-2. Load active Preferences for `(subject = agent_id, predicate in behavior_*)` via `STATEMENTS_BY_SUBJECT_TABLE`.
-3. Apply `target_predicates` filter if non-empty.
-4. Sort by predicate then by `extracted_at_unix_nanos` ascending.
-5. Render the canonical block.
-6. Compute fingerprint.
-7. Return.
-
-The op is a structured read — no WAL record, no idempotency-table write. The `request_id` is used only for response-cache hits; the cache is in-memory per-shard.
-
-### 5. Why this is a separate primitive
-
-A client could do this themselves by issuing a `STATEMENT_LIST` with the right filters and rendering the result. MATERIALIZE_PROCEDURAL exists because:
-
-1. **The renderer is opinionated.** Brain's renderer encodes the canonical phrasing for each `behavior_*` predicate, so the system block is consistent across agents and across clients.
-2. **The fingerprint is stable.** Clients that build their own renderer get a different hash on every re-render; the server-side renderer pins canonical ordering.
-3. **Future evolution.** A future version may add learning hooks (e.g., "agent updates its own preferences after a failed task") that go through the same op for auditability.
-
-### 6. Latency promise
-
-This is a read against a typically-small statement set (few dozen preferences per agent). p99 target: ~5 ms.
-
-### 7. Consistency
-
-Returns whatever the current statement set says at op time. No `ReadAfterWrite` mode — procedural memory is the agent's standing context and tolerates eventual consistency.
-
-If an ENCODE that produces a new `behavior_*` Preference is in flight, the materialised block may not include it until the next call. This is acceptable; procedural memory is consulted at conversation start, not on every turn.
-
-### 8. Worked example
-
-```
-agent-001 ENCODE "I prefer short answers"
-  → extractor produces Statement{
-      kind: Preference, subject: agent-001,
-      predicate: brain:behavior_style, object: "short answers"
-    }
-
-agent-001 MATERIALIZE_PROCEDURAL
-  → ProceduralBlock {
-      block_text: "You prefer:\n- short answers (behavior_style)\n",
-      sourced_statements: 1,
-      ...
-    }
-```
-
-The agent re-injects `block_text` at the start of its next conversation; the model now knows the preference without the agent re-fetching individual statements.
-
-### 9. Failure modes
-
-#### AgentNotFound
-
-`agent_id` doesn't exist on this shard. Returns `AgentNotFound`.
-
-#### SchemaNotDeclared
-
-The agent's namespace has no schema; `behavior_*` predicates aren't available. Returns `SchemaNotDeclared`.
-
-#### EmptyResult
-
-No matching preferences. Returns a `ProceduralBlock` with `block_text` set to a minimal placeholder and `sourced_statements = 0` — not an error.
-
-### 10. Wire shape
-
-Opcode `0x0164` (request) / `0x01E4` (response). Typed-graph namespace. See [`../04_wire_protocol/03_opcodes.md`](../04_wire_protocol/03_opcodes.md) for the opcode table and [`../04_wire_protocol/08_typed_graph_frames.md`](../04_wire_protocol/08_typed_graph_frames.md) for the request/response shape.
+Each request reads one exact-space snapshot. The operation uses opcode
+`0x0164` for the request and `0x01E4` for the response.
 
 ---
 
 *Continue to [`03_read_pipeline.md`](03_read_pipeline.md) for RECALL, PLAN, and REASON.*
+
+## Exact-space source organization
+
+### Write-time extraction stages
+
+An extraction attempt captures one source revision and the exact-space active
+schema, which composes the system declarations with the space's uploaded schema.
+Each stage uses that snapshot.
+
+1. **Segment** finds sentence boundaries and presents offsets in Unicode code
+   points. A memory within `extractors.llm.compose_window_tokens` is one compose
+   unit. Larger memories use sentence-aligned units and keep the full memory
+   as context.
+2. **Detect** runs the classifier off the owner executor alongside compose.
+   Referent, temporal and measurement findings have checked spans, labels and
+   scores. A span lying wholly inside a temporal or measurement finding is a
+   value: a referent finding it covers is discarded, whatever the scores, so
+   a clock time, date, duration, amount or reading never becomes an entity.
+   Ready findings can be supplied as optional hints. A classifier
+   failure, capacity refusal or unfinished job is recorded in the detect receipt.
+3. **Compose** streams one schema-constrained reply per unit. The system prompt
+   and response schema form the stable prefix, followed by the source envelope and
+   full memory. The task, window and optional hints follow the memory. Facts carry
+   source quotes, predicate senses, roles, circumstances, time, attribution, basis
+   and links. A role filler quoting words that denote one identifiable referent
+   also carries the composer's `name` for that referent, without the
+   surrounding words ("Our team standup" → `team standup`, "Patient's
+   lisinopril" → `lisinopril`), in any language. A definite description of
+   one particular individual the memory is about is named by its plainest
+   noun phrase, spelled the same way whenever it recurs ("The defendant" →
+   `defendant`), so later memories that only describe the individual reach
+   the same entity. A participant the text implies without quoting carries
+   the name the memory uses for it; a participant the memory does not name
+   is left out, never filled with a placeholder or a note. `source.who` is
+   null for the creator's own statement when the creator is unknown. The same reply proposes up to
+   three questions the memory answers, each with a verbatim answer quote
+   (HyPE), and lists the proper names the memory mentions, each spelled exactly
+   as written with a kind from the active referent labels (`name_kinds` in the
+   task). Every whole-word occurrence of a listed name inside the unit is a
+   marked name; a name not found is dropped and never refuses the facts. A
+   role's `name` says which referent the role holds; the `names` list carries
+   the kind of each proper name and every name the roles do not hold.
+4. **Locate and validate** resolves exact quotes first and Unicode-normalized
+   equivalents second. Missing or ambiguous quotes produce typed rejections.
+   Schema, calendar, duration and modality checks run per fact. A repair of a
+   JSON-encoded field is recorded. A participant value given without a quote
+   (subject, object, recipient, participant, origin, destination or location)
+   stays uncited only when it names a source agent (creator, segment creator
+   or primary audience) or resolves a role the fact also quotes; one the
+   memory spells is cited at its first whole-word occurrence (inside the
+   fact's quote first, letter case aside); anything else names nothing the
+   source says and is left out with the repair `ungrounded_value` at
+   `facts[i].roles[j].value` ("Patient (inferred)", "unknown tenant"). A fact
+   with no relay is the creator's own statement: a null `who`, or one that is
+   no source agent and that the memory never spells, is attributed to the
+   creator whether or not the source context names the creator. A fact an
+   affirmed fact of the memory links to with `corrects` or `instead_of` is the
+   value it rules out or replaces: it is kept with polarity `negative`, and
+   one composed `positive` carries the repair `replaced_value_denied` at
+   `facts[i].polarity` ("Give 5 ml instead of 10 ml" never stores 10 ml as
+   given). A time that arrives in ISO weekday form (`XXXX-WXX-D`) is dated by the
+   fact's modality, as a yearless date is (the compose contract does not ask for it): an
+   `actual` fact takes the latest such day before the reference day, a plan, rule or
+   forecast the next one after it — never the reference day itself ("was serviced on
+   Friday", written on a Friday → the Friday before). A fact whose value is itself a time (a scheduled time, a deadline,
+   an opening hour) gives it in `value_time` (`{value, precision, quote}`,
+   required and nullable), and `time` says when the fact holds: "starting
+   Monday the pharmacy opens at 08:00" → `value_time` `T08:00`, `time` the
+   coming Monday. It is validated as an `actual` time without a reference, so a
+   yearless date keeps no year (`XXXX-03-03`), and is stored as the `value`
+   time qualifier, which is the statement's value. A time of day reads in one
+   form (`Thh:mm`, seconds only when not zero), so "7:30", "07:30" and
+   "10 Uhr"/"10:00" compare equal.
+5. **Recover uncovered mentions** makes one additional request when detections
+   remain outside the evidence of the accepted facts. Results use the same
+   validation and merge by evidence, predicate sense and fact fields.
+6. **Ground entities** links quoted and resolved participant values to
+   referent findings and to marked names that no finding covers, and keeps
+   every other referent inside a fact's evidence as a `referent` qualifier.
+   A named role links to the referent (finding or marked name) inside its
+   quote that spells the name, taking its label, or to the source identity of
+   that name; otherwise it stays a named referent cited by its quote, which the
+   owner resolves by name in the space and creates when the name is new.
+   Referents inside a quote that do not spell its referent stay the fact's
+   referent qualifiers and never replace it. A role or qualifier that repeats
+   the fact's own time expression, or its `value_time` quote, is stored as
+   that typed time, and one whose
+   text is an amount with a unit, in a slot that holds quantities, is stored as
+   a typed quantity; neither is grounded nor named.
+   The owner resolves grounded names and types against the space; a marked
+   name that names no entity creates one. It records a distinct resolved
+   spelling as a bounded alias mention with the source memory and cited span.
+   A conflicting spelling enters the existing entity merge review.
+   At admission the owner also reaches entities the space already knows: a
+   participant, place or qualifier value whose cited text is the name or an
+   alias of exactly one live entity (or one this admission resolved) becomes
+   that entity; a role whose finding or name did not resolve is bound the
+   same way by its cited text or its composer's name. Inside each fact's
+   quote the longest span of at most
+   eight letter-or-digit runs that names such an entity, and that no filler
+   of the fact already links, becomes a `referent` qualifier. Known-name
+   matching never creates an entity.
+   Every word of the memory that mixes letters and digits ("INC-2041",
+   "QX7PLM") and that no entity slot cites becomes a `referent` qualifier of
+   the fact whose quote holds it, else of the nearest stand-alone fact, with
+   the composer's listed kind for it or `thing`, within the role budget and
+   once per distinct identifier. A word is no identifier when the memory makes
+   it a value: digits followed by letters only ("4K", "10am", "5mg"), a word
+   inside a cited or detected quantity or time, a word of a property name, or
+   a word a property or quantity fact quotes outside its fillers ("Patient's
+   SpO2 was 91%"); nor when it is already cited or resolved as an entity name.
+   A referent known only by descriptions (every role naming it quotes more
+   words than the name, and no listed name, naming fact, bare quote or
+   detected span spells it; or a detected span heading a description the
+   composer left unnamed, whose quote holds no other referent) needs name
+   evidence to carry a kind: a person; a digit in the name; a word of the name
+   written away from a sentence start with an uppercase letter beside
+   lowercase ones or as a single capital (an all-capital acronym is none);
+   another referent's name inside it; or, for a name the composer gave, two or
+   more words. Without evidence the slot carries no kind (a declared type is
+   kept), so it binds an entity the space already holds by that name and
+   creates none ("the contract", "the ladder").
+   An entity created from labelled evidence (a finding, a marked name, or a
+   source agent whose referent findings agree on one label) carries the
+   label key as its open kind (`person`, `organization`, `place`, `thing` or
+   a user label). The kind is not a declared type and is fixed when the
+   entity is created. It takes part in identity only to keep a person apart
+   from a non-person spelled alike: within one memory a spelling whose cited
+   spans the composer (or, on an uncited span, every detector label) gives a
+   person and a non-person kind is two referents ("Georgia moved to
+   Georgia"); across memories a mention of one side never binds an entity of
+   the other. The second entity's identity tag is its spelling qualified by
+   its kind, and the plain spelling is an alias of both, so a mention with no
+   kind that names both stays unresolved. Other kinds never split a name (an
+   organization and its premises stay one entity).
+   A person's or an organization's name no entity holds binds the one
+   entity of the same kind whose name holds it as a part: any of a person's
+   name words in order ("Margaret" for "Margaret Okonkwo"), an
+   organization's leading words ("Brightline" for "Brightline Logistics"),
+   searched over a bounded trigram candidate set. When several entities hold
+   it, a new entity is created and each is recorded as its merge proposal.
+   A detected name that the composer names by another referent's name
+   ("Robert Mensah, whom everyone calls Bobby": the quote "Bobby" named
+   Robert Mensah) is a spelling of that referent's entity.
+   Unlinked values can remain literals.
+7. **Admit and store** checks assertion and reference invariants, binds declared
+   predicates when the role shapes match, stamps the pinned schema generation
+   and publishes facts and their receipts through the owner transaction.
+
+An answered question whose answer quote is not found in its window, that is
+not a bounded question, or that repeats an earlier question is dropped; it
+never refuses the facts. Before the batch commits, the owner's port embeds the
+members' questions in one call with the space's read embedder, and the owner
+reduces and quantizes each vector at the statement-vector width. The derivation
+record carries each question, its answer span and its vector. Applying it
+replaces the memory's prior questions: each question becomes a
+generated-question search document and one row of the generation's
+answered-question table, sealed like the document and keyed by source memory.
+A failed embedding call leaves the questions lexical only. Without a
+statement-vector deployment, questions carry no vector.
+
+Each question is also resolved to the in-space entities it names before the
+record is written, the way a recall cue's subjects are: the longest spans of
+at most four words that name exactly one live entity visible to the memory's
+subject, checking the entity mentions the memory's own facts cite first (an
+entity those facts create is not yet in the space). At most eight entities per
+question. The record carries them, so replay never resolves again. Applying
+the record links each question into the generation's answered-question graph:
+`question —asks_about→ entity` edges keyed by source memory, an inverted index
+entity → (source memory, question) bounded at 1024 questions per entity (a
+question past the bound keeps its document and vector), and the implicit
+`question —answered_by→ memory` edge of the question's key. Replacing or hard
+forgetting the memory's questions removes its edges and postings in the same
+transaction; a retired generation drops them with its file. The graph is
+internal: question nodes never appear in the public relation or edge model.
+
+The bounded receipt retains detection status, compose candidate dispositions and
+admission outcomes. Each compose refusal and field repair names its location
+within the provider response, such as `facts[3].time.value`. Repeated repairs
+produce separate diagnostics. The owner writes the receipt with the assertion
+set and projects it into traced `MEMORY_INSPECT` and derived `ENCODE` responses. A completed compose and admission can accompany unavailable
+detection. Every proposed ordinal that reaches admission has a typed disposition.
+
+### Projection and settlement
+
+One committed assertion owns each admitted fact. The exact-space owner
+publishes the generation's assertions, receipts, statements, occurrences,
+qualified relations, postings and documents in the same transaction after
+the derivation WAL barrier. Search and embedding workers consume the committed
+projection inputs. Work settlement belongs to the owner and commits with the
+set. A repeat of the committed generation returns its recorded result.
+Interrupted attempts leave the previous complete set available. Background
+schema rebuild progress is reported separately from write settlement.
+
+FORGET and supersession withdraw source contributions using the same
+generation-scoped links. Independently supported occurrence reports can
+retain their own source-local identities when the canonical source is
+withdrawn. See [owner publication and replay](../08_storage/03_write_path.md#assertion-set-publication-and-replay).
+
+In the D29:6 proof case, one source write keeps the civil minute
+`2022-11-11T00:06` and the speaker and listener in context. E1, S1 and R1 are
+separate assertions tied to that memory and its utterance spans. E1's relative
+time resolves to the civil day `[2022-11-10, 2022-11-11)`. S1 preserves its
+habitual modality, and R1 preserves schema role order and qualification.
+Their IDs identify the source of their projections, and the receipt records
+the disposition that produced each ID. This is the expected fixture shape
+for source-linked publication.

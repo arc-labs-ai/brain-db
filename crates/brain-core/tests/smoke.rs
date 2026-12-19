@@ -1,8 +1,8 @@
 //! Integration tests for `brain-core`'s public API.
 //!
-//! As foundational types stabilise, these tests will grow. For now: a smoke
-//! test that the public surface is reachable and behaves sanely.
+//! A smoke test that the public surface is reachable and behaves sanely.
 
+use brain_core::nodes::{SourceContext, SourceContextParts};
 use brain_core::{
     Edge, EdgeKind, EdgeOrigin, Error, Memory, MemoryId, MemoryKind, RequestId, Salience,
     SessionId, SpaceId, TxnId,
@@ -19,14 +19,31 @@ fn public_types_construct() {
     let _ = MemoryKind::Episodic;
     let _ = EdgeKind::Caused;
     let _ = EdgeOrigin::Explicit;
+    assert!(SourceContext::new(
+        SourceContextParts {
+            created_at: None,
+            creator: None,
+            submitter: None,
+            audience: Vec::new(),
+            source: None,
+            attachments: Vec::new(),
+            lang: None,
+            region: None,
+            segments: Vec::new(),
+        },
+        "hello",
+    )
+    .is_ok());
 }
 
 #[test]
 fn memory_id_is_routable_after_packing() {
     let id = MemoryId::pack(3, 1234, 7);
-    assert_eq!(id.shard(), 3);
-    assert_eq!(id.slot(), 1234);
-    assert_eq!(id.version(), 7);
+    let decoded = MemoryId::from_be_bytes(id.to_be_bytes());
+    assert_eq!(decoded, id);
+    assert_eq!(decoded.namespace(), brain_core::NamespaceId::from(3));
+    assert_eq!(decoded.slot(), 1234);
+    assert_eq!(decoded.version(), 7);
 }
 
 #[test]
@@ -38,12 +55,13 @@ fn memory_can_be_constructed() {
         kind: MemoryKind::Episodic,
         salience: Salience::default(),
         text: Some("hello".into()),
-        created_at_unix_ms: 0,
+        ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
         last_accessed_at_unix_ms: 0,
-        occurred_at_unix_nanos: None,
+        source_context: None,
     };
     assert_eq!(m.salience.raw(), 0.5);
     assert_eq!(m.text.as_deref(), Some("hello"));
+    assert!(m.source_context.is_none());
 }
 
 #[test]

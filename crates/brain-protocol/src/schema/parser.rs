@@ -4,18 +4,22 @@
 //! schema document and produces the value-typed [`Schema`] from
 //! [`super::ast`]. The original input text is preserved in
 //! `Schema.source`.
-//!
-//! Pest 2.7. Grammar lives in `grammar.pest`.
 
+use std::collections::HashSet;
+
+use brain_core::nodes::StructuralSlot;
 use pest::iterators::Pair;
 use pest::Parser as _;
 
 use crate::schema::ast::{
-    AttrType, AttributeDecl, CacheConfig, CardinalityAst, ConditionExpr, ConditionOp,
-    ConditionValue, CostExpr, CostUnit, DurationAst, DurationUnit, EntityTypeDef, ExtractorDef,
-    ExtractorField, ExtractorKindAst, ExtractorTarget, KindCardinalityAst, KindDef, LiteralValue,
-    ObjectKindAst, ObjectTypeDecl, PredicateDef, RelationTypeDef, ResolverConfig, Schema,
-    SchemaItem, StatementKindAst, SubjectTypeDecl, TemporalModelAst, TriggerExpr,
+    structural_slot_from_name, AttrType, AttributeDecl, CacheConfig, CardinalityAst, ConditionExpr,
+    ConditionOp, ConditionValue, CostExpr, CostUnit, DetectionLabelDef, DetectionLabelGroup,
+    DurationAst, DurationUnit, EntityTypeDef, ExtractorDef, ExtractorField, ExtractorKindAst,
+    ExtractorTarget, FactTypeAst, HierarchyTierAst, KindCardinalityAst, KindDef, LabelGroupKind,
+    LiteralValue, ObjectKindAst, ObjectTypeDecl, PredicateDef, PredicateInverseDef,
+    PredicateRelationDef, PredicateRoleDef, RelationTypeDef, ResolverConfig, RoleMultiplicity,
+    RoleValueShape, Schema, SchemaItem, StatementKindAst, SubjectTypeDecl, TemporalModelAst,
+    TriggerExpr,
 };
 use crate::schema::parse_error::ParseError;
 
@@ -41,49 +45,100 @@ struct SchemaParser;
 /// blocks never accumulate across items — yet far below the tens of
 /// thousands of frames that would overflow the 8 MiB stack.
 const MAX_NESTING_DEPTH: usize = 64;
+const MAX_PARSE_WORK: usize = 1 << 18;
+const MAX_CONDITION_OPERATORS: usize = 64;
+
+/// Structural ceilings shared by embedded and uploaded schema documents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SchemaParseLimits {
+    pub max_bytes: usize,
+    pub max_nesting_depth: usize,
+    pub max_work: usize,
+}
+
+impl Default for SchemaParseLimits {
+    fn default() -> Self {
+        Self {
+            max_bytes: crate::MAX_PAYLOAD_BYTES,
+            max_nesting_depth: MAX_NESTING_DEPTH,
+            max_work: MAX_PARSE_WORK,
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Entry point.
 // ---------------------------------------------------------------------------
 
-/// Reject documents whose bracket nesting exceeds [`MAX_NESTING_DEPTH`]
-/// before they reach the recursive-descent pest parser.
-///
-/// A cheap single-pass byte scan that tracks the current `(`/`[`/`{`
-/// nesting depth. Brackets inside string literals, triple-quoted
-/// heredocs, and line comments do not count — they are opaque to the
-/// recursive grammar rules, so counting them would falsely reject
-/// legitimate documents (e.g. a prompt heredoc containing many unbalanced
-/// parens). Brackets inside a *closed* regex literal (`/.../` on a single
-/// line) are likewise skipped, because pest parses the literal as one
-/// atomic token. A lone `/` that does not close before the line ends is
-/// treated as an ordinary byte so that JSON-body brackets following it
-/// are still counted — see the `b'/'` arm. Byte scanning is sound because
-/// every relevant delimiter is ASCII and UTF-8 continuation bytes never
-/// collide with ASCII.
-fn check_nesting_depth(input: &str) -> Result<(), ParseError> {
+/// Comments, regexes and heredocs are opaque outside JSON captures.
+fn check_structure(input: &str, limits: SchemaParseLimits) -> Result<(), ParseError> {
+    let max_bytes = limits.max_bytes.min(crate::MAX_PAYLOAD_BYTES);
+    if input.len() > max_bytes {
+        return Err(budget_error((1, 1), "document bytes", max_bytes));
+    }
+    let max_depth = limits.max_nesting_depth.min(MAX_NESTING_DEPTH);
+    let max_work = limits.max_work.min(MAX_PARSE_WORK);
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut i = 0;
     let mut line = 1usize;
     let mut col = 1usize;
     let mut depth = 0usize;
+    let mut json_depth = None;
+    let mut json_opener = None;
+    let mut significant_end = 0;
+    let mut failed_regex_end = 0;
+    let mut work = 0;
 
     while i < len {
-        match bytes[i] {
+        let byte = bytes[i];
+        match byte {
             b'\n' => {
                 line += 1;
                 col = 1;
                 i += 1;
+                continue;
             }
-            b'#' => {
-                // Line comment: skip to (but not past) the newline.
+            b' ' | b'\t' | b'\r' => {
+                col += 1;
+                i += 1;
+                continue;
+            }
+            b'#' if json_depth.is_none() => {
                 while i < len && bytes[i] != b'\n' {
                     i += 1;
                 }
+                continue;
+            }
+            _ => {}
+        }
+
+        let within_word =
+            is_word_byte(byte) && i == significant_end && i > 0 && is_word_byte(bytes[i - 1]);
+        if !within_word {
+            work += 1;
+            if work > max_work {
+                return Err(budget_error((line, col), "parser work", max_work));
+            }
+        }
+
+        let opens_json = json_opener.take() == Some(byte);
+        match byte {
+            b':' if json_depth.is_none() => {
+                // Extractor fields may immediately follow a preceding value.
+                let preceding = &bytes[..significant_end];
+                json_opener = if preceding.ends_with(b"schema") {
+                    Some(b'{')
+                } else if preceding.ends_with(b"examples") {
+                    Some(b'[')
+                } else {
+                    None
+                };
+                col += 1;
+                i += 1;
             }
             b'"' => {
-                if i + 2 < len && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' {
+                if json_depth.is_none() && bytes[i..].starts_with(b"\"\"\"") {
                     // Triple-quoted heredoc: opaque until the next `"""`.
                     i += 3;
                     col += 3;
@@ -133,67 +188,64 @@ fn check_nesting_depth(input: &str) -> Result<(), ParseError> {
                     }
                 }
             }
-            b'/' => {
-                // A `/` may open a regex literal (`/.../`) in a trigger/where
-                // clause, where pest parses the whole literal as one atomic
-                // token and never recurses into its brackets — so its
-                // contents are legitimately opaque to the depth cap. But `/`
-                // is also an ordinary byte inside a JSON `schema:`/`examples:`
-                // body, where the grammar *does* recurse once per `{`/`[`. We
-                // may only leave a span uncounted when pest treats it
-                // atomically — i.e. a genuine regex that closes with a
-                // matching `/` before the line ends. If no closing `/` appears
-                // before the next newline or EOF, this `/` is not a regex; the
-                // brackets that follow are real nesting and must be counted, or
-                // a payload like `schema: {/{{{...` would hide unbounded `{`
-                // from the cap and overflow pest's recursive descent.
-                //
-                // The look-ahead never re-scans a span it consumes (a closed
-                // regex is skipped whole; a non-regex `/` advances a single
-                // byte and the main loop counts the rest), so the scan stays
-                // linear overall.
+            b'/' if json_depth.is_none() && i >= failed_regex_end => {
                 let mut j = i + 1;
-                let mut closed = false;
+                let mut regex_line = line;
+                let mut regex_col = col + 1;
                 while j < len {
                     match bytes[j] {
-                        b'\\' => j += 2,
-                        b'/' => {
-                            closed = true;
-                            break;
+                        b'\\' if bytes.get(j + 1) == Some(&b'\n') => {
+                            j += 2;
+                            regex_line += 1;
+                            regex_col = 1;
                         }
-                        b'\n' => break,
-                        _ => j += 1,
+                        b'\\' => {
+                            j += 2;
+                            regex_col += 2;
+                        }
+                        b'/' | b'\n' => break,
+                        _ => {
+                            j += 1;
+                            regex_col += 1;
+                        }
                     }
                 }
-                if closed {
-                    // Genuine regex literal — atomic to pest. Skip it whole;
-                    // `j` indexes the closing `/`, and a closed regex cannot
-                    // contain a newline, so column advance is the byte count.
-                    col += j - i + 1;
+                if bytes.get(j) == Some(&b'/') {
+                    line = regex_line;
+                    col = regex_col + 1;
                     i = j + 1;
                 } else {
-                    // Not a regex — treat `/` as an ordinary byte and let the
-                    // main loop count any brackets that follow.
+                    // Each slash passed by this search is escaped and has
+                    // the same closing-delimiter search suffix.
+                    failed_regex_end = j;
                     col += 1;
                     i += 1;
                 }
             }
+            b'(' | b')' if json_depth.is_some() => {
+                col += 1;
+                i += 1;
+            }
             b'(' | b'[' | b'{' => {
+                if opens_json {
+                    json_depth = Some(depth);
+                }
                 depth += 1;
-                if depth > MAX_NESTING_DEPTH {
-                    return Err(ParseError::Syntax {
-                        line,
-                        col,
-                        message: format!(
-                            "bracket nesting depth exceeds maximum of {MAX_NESTING_DEPTH}"
-                        ),
-                    });
+                if depth > max_depth {
+                    return Err(budget_error(
+                        (line, col),
+                        "bracket nesting depth",
+                        max_depth,
+                    ));
                 }
                 col += 1;
                 i += 1;
             }
             b')' | b']' | b'}' => {
                 depth = depth.saturating_sub(1);
+                if json_depth == Some(depth) {
+                    json_depth = None;
+                }
                 col += 1;
                 i += 1;
             }
@@ -202,21 +254,43 @@ fn check_nesting_depth(input: &str) -> Result<(), ParseError> {
                 i += 1;
             }
         }
+        significant_end = i.min(len);
     }
 
     Ok(())
+}
+
+fn is_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+fn budget_error((line, col): (usize, usize), subject: &str, limit: usize) -> ParseError {
+    ParseError::BudgetExceeded {
+        line,
+        col,
+        message: format!("{subject} exceeds maximum of {limit}"),
+    }
 }
 
 /// Parse a schema document into an AST. Source text is preserved in
 /// `Schema.source`. Returns a structured [`ParseError`] with 1-based
 /// line/col on failure.
 pub fn parse_schema(input: &str) -> Result<Schema, ParseError> {
-    // Bound recursion before handing untrusted input to pest, which parses
-    // by recursive descent and would otherwise overflow the stack on deeply
-    // nested brackets.
-    check_nesting_depth(input)?;
+    parse_schema_with_limits(input, SchemaParseLimits::default())
+}
+
+/// Parse with caller-supplied ceilings no greater than the protocol ceilings.
+pub fn parse_schema_with_limits(
+    input: &str,
+    limits: SchemaParseLimits,
+) -> Result<Schema, ParseError> {
+    check_structure(input, limits)?;
 
     let mut pairs = SchemaParser::parse(Rule::schema, input).map_err(map_pest_error)?;
+    let max_work = limits.max_work.min(MAX_PARSE_WORK);
+    if let Some(pair) = pairs.clone().flatten().nth(max_work) {
+        return Err(budget_error(pair.line_col(), "parser work", max_work));
+    }
     let schema_pair = pairs
         .next()
         .expect("Rule::schema always yields exactly one pair");
@@ -225,21 +299,32 @@ pub fn parse_schema(input: &str) -> Result<Schema, ParseError> {
         source: Some(input.to_string()),
         ..Schema::default()
     };
+    let mut saw_namespace = false;
 
     for inner in schema_pair.into_inner() {
         match inner.as_rule() {
             Rule::namespace_decl => {
+                if saw_namespace {
+                    return Err(duplicate_field(&inner, "namespace"));
+                }
+                saw_namespace = true;
                 schema.namespace = parse_namespace_decl(inner);
             }
             Rule::use_decl => {
-                // The grammar admits the token; v1 has no multi-document
-                // support — accept-and-discard.
+                // The parser accepts and discards the import declaration.
                 let _ = inner;
             }
             Rule::entity_type_def => {
                 schema
                     .items
                     .push(SchemaItem::EntityType(parse_entity_type_def(inner)?));
+            }
+            Rule::label_group_def => {
+                schema
+                    .items
+                    .push(SchemaItem::DetectionLabelGroup(parse_label_group_def(
+                        inner,
+                    )?));
             }
             Rule::kind_def => {
                 schema.items.push(SchemaItem::Kind(parse_kind_def(inner)?));
@@ -272,18 +357,25 @@ pub fn parse_schema(input: &str) -> Result<Schema, ParseError> {
 // ---------------------------------------------------------------------------
 
 fn parse_namespace_decl(pair: Pair<'_, Rule>) -> String {
-    let ident = pair
+    let name = pair
         .into_inner()
         .next()
-        .expect("namespace_decl always has an identifier child");
-    ident.as_str().to_string()
+        .expect("namespace_decl always has a namespace_name child");
+    name.as_str().to_string()
 }
 
 fn parse_entity_type_def(pair: Pair<'_, Rule>) -> Result<EntityTypeDef, ParseError> {
     let mut def = EntityTypeDef::default();
+    let mut seen = HashSet::new();
     for inner in pair.into_inner() {
+        if !seen.insert(inner.as_rule()) {
+            return Err(duplicate_field(&inner, field_name(&inner)));
+        }
         match inner.as_rule() {
             Rule::identifier => def.name = inner.as_str().to_string(),
+            Rule::gliner_label_field => {
+                def.gliner_label = Some(unquote_string(field_value(inner)));
+            }
             Rule::attributes_block => {
                 for attr in inner.into_inner() {
                     if attr.as_rule() == Rule::attribute_decl {
@@ -295,6 +387,74 @@ fn parse_entity_type_def(pair: Pair<'_, Rule>) -> Result<EntityTypeDef, ParseErr
         }
     }
     Ok(def)
+}
+
+fn field_value(pair: Pair<'_, Rule>) -> Pair<'_, Rule> {
+    pair.into_inner()
+        .next()
+        .expect("field value is required by grammar")
+}
+
+fn field_name<'a>(pair: &Pair<'a, Rule>) -> &'a str {
+    pair.as_str()
+        .split([':', '{'])
+        .next()
+        .expect("field begins with its name")
+        .trim()
+}
+
+fn duplicate_field(pair: &Pair<'_, Rule>, field: &str) -> ParseError {
+    let (line, col) = pair.line_col();
+    ParseError::Syntax {
+        line,
+        col,
+        message: format!("duplicate field {field:?}"),
+    }
+}
+
+fn parse_label_group_def(pair: Pair<'_, Rule>) -> Result<DetectionLabelGroup, ParseError> {
+    let (line, col) = pair.line_col();
+    let mut fields = pair.into_inner();
+    let name = fields.next().expect("label group name").as_str().to_owned();
+    let mut kind = None;
+    let mut labels = None;
+    for field in fields {
+        match field.as_rule() {
+            Rule::label_group_kind_field if kind.is_none() => {
+                kind = Some(match field_value(field).as_str() {
+                    "Entity" => LabelGroupKind::Entity,
+                    "TimeExpression" => LabelGroupKind::TimeExpression,
+                    "Quantity" => LabelGroupKind::Quantity,
+                    "ActionState" => LabelGroupKind::ActionState,
+                    "Qualifier" => LabelGroupKind::Qualifier,
+                    other => unreachable!("label_group_kind produced {other:?}"),
+                });
+            }
+            Rule::label_group_labels_field if labels.is_none() => {
+                labels = Some(field.into_inner().map(parse_detection_label).collect());
+            }
+            _ => return Err(duplicate_field(&field, field_name(&field))),
+        }
+    }
+    let missing = |field: &str| ParseError::MissingField {
+        line,
+        col,
+        field: field.to_owned(),
+    };
+    Ok(DetectionLabelGroup {
+        name,
+        kind: kind.ok_or_else(|| missing("kind"))?,
+        labels: labels.ok_or_else(|| missing("labels"))?,
+    })
+}
+
+fn parse_detection_label(pair: Pair<'_, Rule>) -> DetectionLabelDef {
+    let mut fields = pair.into_inner();
+    DetectionLabelDef {
+        key: fields.next().expect("label key").as_str().to_owned(),
+        prompt: unquote_string(fields.next().expect("label prompt")),
+        entity_type: fields.next().map(|target| target.as_str().to_owned()),
+    }
 }
 
 fn parse_attribute_decl(pair: Pair<'_, Rule>) -> Result<AttributeDecl, ParseError> {
@@ -369,11 +529,7 @@ fn parse_attr_type(pair: Pair<'_, Rule>) -> AttrType {
             AttrType::Enum { variants }
         }
         Rule::attr_type_ref => {
-            let target = inner
-                .into_inner()
-                .find(|p| p.as_rule() == Rule::identifier)
-                .map(|p| p.as_str().to_string())
-                .unwrap_or_default();
+            let target = field_value(inner).as_str().to_owned();
             AttrType::Ref { target }
         }
         other => unreachable!("attr_type produced {other:?}"),
@@ -422,10 +578,20 @@ fn parse_predicate_def(pair: Pair<'_, Rule>) -> Result<PredicateDef, ParseError>
     let mut subject: Option<SubjectTypeDecl> = None;
     let mut object: Option<ObjectTypeDecl> = None;
     let mut stateful: Option<bool> = None;
+    let mut volatile = false;
     let mut description: Option<String> = None;
     let mut retention: Option<DurationAst> = None;
+    let mut roles = Vec::new();
+    let mut aliases = Vec::new();
+    let mut inverse = None;
+    let mut relation = None;
+    let mut fact_types = Vec::new();
+    let mut seen = HashSet::new();
 
     for child in pair.into_inner() {
+        if !seen.insert(child.as_rule()) {
+            return Err(duplicate_field(&child, field_name(&child)));
+        }
         match child.as_rule() {
             Rule::identifier => name = child.as_str().to_string(),
             Rule::predicate_kind_field => {
@@ -456,6 +622,13 @@ fn parse_predicate_def(pair: Pair<'_, Rule>) -> Result<PredicateDef, ParseError>
                     .expect("stateful field always has bool_literal child");
                 stateful = Some(b.as_str() == "true");
             }
+            Rule::predicate_volatile_field => {
+                let b = child
+                    .into_inner()
+                    .find(|p| p.as_rule() == Rule::bool_literal)
+                    .expect("volatile field always has bool_literal child");
+                volatile = b.as_str() == "true";
+            }
             Rule::predicate_description_field => {
                 let s = child
                     .into_inner()
@@ -469,6 +642,31 @@ fn parse_predicate_def(pair: Pair<'_, Rule>) -> Result<PredicateDef, ParseError>
                     .find(|p| p.as_rule() == Rule::duration_literal)
                     .expect("retention field always has duration_literal child");
                 retention = Some(parse_duration_literal(d)?);
+            }
+            Rule::predicate_roles_field => {
+                roles = child
+                    .into_inner()
+                    .map(parse_predicate_role)
+                    .collect::<Result<_, _>>()?;
+            }
+            Rule::predicate_aliases_field => {
+                aliases = child.into_inner().map(unquote_string).collect();
+            }
+            Rule::predicate_inverse_field => inverse = Some(parse_predicate_inverse(child)),
+            Rule::predicate_relation_field => relation = Some(parse_predicate_relation(child)),
+            Rule::predicate_fact_types_field => {
+                fact_types = child
+                    .into_inner()
+                    .map(|fact| match fact.as_str() {
+                        "Event" => FactTypeAst::Event,
+                        "State" => FactTypeAst::State,
+                        "Preference" => FactTypeAst::Preference,
+                        "Attribute" => FactTypeAst::Attribute,
+                        "Relationship" => FactTypeAst::Relationship,
+                        "Rule" => FactTypeAst::Rule,
+                        other => unreachable!("predicate_fact_type produced {other:?}"),
+                    })
+                    .collect();
             }
             _ => {}
         }
@@ -490,10 +688,105 @@ fn parse_predicate_def(pair: Pair<'_, Rule>) -> Result<PredicateDef, ParseError>
         kind,
         subject,
         object,
+        roles,
+        aliases,
+        inverse,
+        relation,
+        fact_types,
         stateful,
+        volatile,
         description,
         retention,
     })
+}
+
+fn parse_predicate_role(pair: Pair<'_, Rule>) -> Result<PredicateRoleDef, ParseError> {
+    let mut fields = pair.into_inner().peekable();
+    let name = fields.next().expect("role name").as_str().to_owned();
+    let multiplicity = match fields.next().expect("role multiplicity").as_str() {
+        "required" => RoleMultiplicity::Required,
+        "optional" => RoleMultiplicity::Optional,
+        other => unreachable!("role_multiplicity produced {other:?}"),
+    };
+    let mut shapes =
+        fields
+            .next()
+            .expect("role shape")
+            .into_inner()
+            .map(|atom| match atom.as_rule() {
+                Rule::role_entity_shape => {
+                    RoleValueShape::Entity(field_value(atom).as_str().to_owned())
+                }
+                Rule::role_quantity_shape => RoleValueShape::Quantity,
+                Rule::attr_type => RoleValueShape::Scalar(parse_attr_type(atom)),
+                other => unreachable!("role_value_atom produced {other:?}"),
+            });
+    let first = shapes.next().expect("role shape has at least one atom");
+    let shape = match shapes.next() {
+        Some(second) => RoleValueShape::Union([first, second].into_iter().chain(shapes).collect()),
+        None => first,
+    };
+    let slot = fields
+        .next_if(|field| field.as_rule() == Rule::role_slot)
+        .map(|field| {
+            let token = field.into_inner().nth(1).expect("slot name");
+            let name = token.as_str();
+            structural_slot_from_name(name).ok_or_else(|| {
+                let (line, col) = token.line_col();
+                ParseError::InvalidStructuralSlot {
+                    line,
+                    col,
+                    field: "slot",
+                    value: name.to_owned(),
+                }
+            })
+        })
+        .transpose()?;
+    let quantity_of = if let Some(field) = fields.next() {
+        if slot != Some(StructuralSlot::Quantity) {
+            let (line, col) = field.line_col();
+            return Err(ParseError::Syntax {
+                line,
+                col,
+                message: "`of` requires `slot quantity`".into(),
+            });
+        }
+        let target = field.into_inner().nth(1).expect("quantity role reference");
+        Some(target.as_str().to_owned())
+    } else {
+        None
+    };
+    Ok(PredicateRoleDef {
+        name,
+        multiplicity,
+        shape,
+        slot,
+        quantity_of,
+    })
+}
+
+fn parse_predicate_inverse(pair: Pair<'_, Rule>) -> PredicateInverseDef {
+    let mut fields = pair.into_inner();
+    PredicateInverseDef {
+        predicate: fields.next().expect("inverse target").as_str().to_owned(),
+        roles: parse_identifier_list(fields.next().expect("inverse role order")),
+    }
+}
+
+fn parse_predicate_relation(pair: Pair<'_, Rule>) -> PredicateRelationDef {
+    let mut fields = pair.into_inner();
+    let mut name = || {
+        fields
+            .next()
+            .expect("relation binding field")
+            .as_str()
+            .to_owned()
+    };
+    PredicateRelationDef {
+        relation_type: name(),
+        from_role: name(),
+        to_role: name(),
+    }
 }
 
 fn parse_statement_kind(s: &str) -> StatementKindAst {
@@ -614,11 +907,7 @@ fn parse_subject_type(pair: Pair<'_, Rule>) -> SubjectTypeDecl {
         .expect("subject_type always has one child");
     match inner.as_rule() {
         Rule::subject_type_entity => {
-            let entity_type = inner
-                .into_inner()
-                .find(|p| p.as_rule() == Rule::identifier)
-                .map(|p| p.as_str().to_string())
-                .expect("Entity<...> always carries an identifier");
+            let entity_type = field_value(inner).as_str().to_owned();
             SubjectTypeDecl::Entity { entity_type }
         }
         Rule::subject_type_any => SubjectTypeDecl::Any,
@@ -641,11 +930,7 @@ fn parse_object_type(pair: Pair<'_, Rule>) -> ObjectTypeDecl {
             ObjectTypeDecl::Value { value_type }
         }
         Rule::object_type_entity => {
-            let entity_type = inner
-                .into_inner()
-                .find(|p| p.as_rule() == Rule::identifier)
-                .map(|p| p.as_str().to_string())
-                .expect("Entity<...> always carries an identifier");
+            let entity_type = field_value(inner).as_str().to_owned();
             ObjectTypeDecl::Entity { entity_type }
         }
         Rule::object_type_memory => ObjectTypeDecl::Memory,
@@ -667,30 +952,27 @@ fn parse_relation_type_def(pair: Pair<'_, Rule>) -> Result<RelationTypeDef, Pars
         to_type: String::new(),
         cardinality: CardinalityAst::ManyToMany,
         symmetric: false,
+        hierarchy: None,
         properties: Vec::new(),
         description: None,
     };
     let mut saw_cardinality = false;
     let mut saw_from = false;
     let mut saw_to = false;
+    let mut seen = HashSet::new();
 
     for child in pair.into_inner() {
+        if !seen.insert(child.as_rule()) {
+            return Err(duplicate_field(&child, field_name(&child)));
+        }
         match child.as_rule() {
             Rule::identifier => def.name = child.as_str().to_string(),
             Rule::relation_from_field => {
-                let ident = child
-                    .into_inner()
-                    .find(|p| p.as_rule() == Rule::identifier)
-                    .expect("from field has identifier");
-                def.from_type = ident.as_str().to_string();
+                def.from_type = field_value(child).as_str().to_owned();
                 saw_from = true;
             }
             Rule::relation_to_field => {
-                let ident = child
-                    .into_inner()
-                    .find(|p| p.as_rule() == Rule::identifier)
-                    .expect("to field has identifier");
-                def.to_type = ident.as_str().to_string();
+                def.to_type = field_value(child).as_str().to_owned();
                 saw_to = true;
             }
             Rule::relation_cardinality_field => {
@@ -707,6 +989,13 @@ fn parse_relation_type_def(pair: Pair<'_, Rule>) -> Result<RelationTypeDef, Pars
                     .find(|p| p.as_rule() == Rule::bool_literal)
                     .expect("symmetric field has bool_literal");
                 def.symmetric = b.as_str() == "true";
+            }
+            Rule::relation_hierarchy_field => {
+                let d = child
+                    .into_inner()
+                    .find(|p| p.as_rule() == Rule::hierarchy_decl)
+                    .expect("hierarchy field has hierarchy_decl");
+                def.hierarchy = parse_hierarchy_decl(d.as_str());
             }
             Rule::relation_properties_block => {
                 for attr in child.into_inner() {
@@ -753,6 +1042,20 @@ fn parse_cardinality(s: &str) -> CardinalityAst {
         "many-to-one" => CardinalityAst::ManyToOne,
         "many-to-many" => CardinalityAst::ManyToMany,
         other => unreachable!("cardinality produced {other:?}"),
+    }
+}
+
+/// `hierarchy: false` is the explicit spelling of "not a hierarchy" and
+/// yields `None`. The two tiers the architecture forbids parse to `Some` so
+/// the validator refuses them by name.
+fn parse_hierarchy_decl(s: &str) -> Option<HierarchyTierAst> {
+    match s {
+        "false" => None,
+        "reported" => Some(HierarchyTierAst::Reported),
+        "observed" => Some(HierarchyTierAst::Observed),
+        "asserted" => Some(HierarchyTierAst::Asserted),
+        "curated" => Some(HierarchyTierAst::Curated),
+        other => unreachable!("hierarchy_decl produced {other:?}"),
     }
 }
 
@@ -896,8 +1199,7 @@ fn parse_extractor_def(pair: Pair<'_, Rule>) -> Result<ExtractorDef, ParseError>
                 fields.push(ExtractorField::DependsOn(parse_identifier_list(list)));
             }
             Rule::extractor_resolver_field => {
-                // Body content is intentionally discarded — the resolver
-                // schema isn't defined yet; v1 ships an empty placeholder.
+                // Resolver clauses produce an empty configuration.
                 fields.push(ExtractorField::Resolver(ResolverConfig::default()));
             }
             _ => {}
@@ -976,6 +1278,19 @@ fn parse_trigger_expr(pair: Pair<'_, Rule>) -> Result<TriggerExpr, ParseError> {
                 .into_inner()
                 .find(|p| p.as_rule() == Rule::condition_expr)
                 .expect("on encode where carries a condition_expr");
+            if let Some(operator) = cond
+                .clone()
+                .into_inner()
+                .flatten()
+                .filter(|pair| pair.as_rule() == Rule::condition_binop)
+                .nth(MAX_CONDITION_OPERATORS)
+            {
+                return Err(budget_error(
+                    operator.line_col(),
+                    "condition operators",
+                    MAX_CONDITION_OPERATORS,
+                ));
+            }
             Ok(TriggerExpr::OnEncodeWhere(parse_condition_expr(cond)?))
         }
         Rule::trigger_periodic => {
@@ -1262,6 +1577,10 @@ fn map_pest_error(e: pest::error::Error<Rule>) -> ParseError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn check_nesting_depth(src: &str) -> Result<(), ParseError> {
+        check_structure(src, SchemaParseLimits::default())
+    }
 
     fn parse_ok(src: &str) -> Schema {
         parse_schema(src).expect("expected schema to parse")
@@ -1595,7 +1914,7 @@ mod tests {
             namespace t
             define extractor x {
                 kind: classifier
-                target: relation reports_to
+                target: relation managed_by
                 trigger: on encode where memory.text matches /report.*to/ and confidence >= 0.5
                 model: "m"
             }
@@ -1626,7 +1945,7 @@ mod tests {
 
     #[test]
     fn syntax_error_carries_line_col() {
-        let err = parse_schema("namespace 123\n").unwrap_err();
+        let err = parse_schema("namespace -x\n").unwrap_err();
         match err {
             ParseError::Syntax { line, col, .. } => {
                 assert!(line >= 1);
@@ -1644,13 +1963,13 @@ mod tests {
         let src = "(".repeat(100_000);
         let err = parse_schema(&src).unwrap_err();
         match err {
-            ParseError::Syntax { message, .. } => {
+            ParseError::BudgetExceeded { message, .. } => {
                 assert!(
                     message.contains("nesting depth"),
                     "expected depth error, got {message:?}"
                 );
             }
-            other => panic!("expected Syntax depth error, got {other:?}"),
+            other => panic!("expected budget depth error, got {other:?}"),
         }
     }
 
@@ -1659,7 +1978,7 @@ mod tests {
         // At the limit the guard passes; one deeper is rejected.
         assert!(check_nesting_depth(&"(".repeat(MAX_NESTING_DEPTH)).is_ok());
         let err = check_nesting_depth(&"(".repeat(MAX_NESTING_DEPTH + 1)).unwrap_err();
-        assert!(matches!(err, ParseError::Syntax { .. }));
+        assert!(matches!(err, ParseError::BudgetExceeded { .. }));
     }
 
     #[test]
@@ -1681,7 +2000,7 @@ mod tests {
             namespace t
             define extractor x {
                 kind: classifier
-                target: relation reports_to
+                target: relation managed_by
                 trigger: on encode where ((memory.text matches /a/) and (confidence >= 0.5))
                 model: "m"
             }
@@ -1702,13 +2021,13 @@ mod tests {
         src.push_str(&"{".repeat(300));
         let err = parse_schema(&src).unwrap_err();
         match err {
-            ParseError::Syntax { message, .. } => {
+            ParseError::BudgetExceeded { message, .. } => {
                 assert!(
                     message.contains("nesting depth"),
                     "expected depth error, got {message:?}"
                 );
             }
-            other => panic!("expected Syntax depth error, got {other:?}"),
+            other => panic!("expected budget depth error, got {other:?}"),
         }
     }
 
@@ -1719,7 +2038,7 @@ mod tests {
         let mut src = String::from("/\n");
         src.push_str(&"(".repeat(MAX_NESTING_DEPTH + 1));
         let err = check_nesting_depth(&src).unwrap_err();
-        assert!(matches!(err, ParseError::Syntax { .. }));
+        assert!(matches!(err, ParseError::BudgetExceeded { .. }));
     }
 
     #[test]
@@ -1740,7 +2059,7 @@ mod tests {
             namespace t
             define extractor x {
                 kind: classifier
-                target: relation reports_to
+                target: relation managed_by
                 trigger: on encode where memory.text matches /[A-Z]{2,4}/
                 model: "m"
             }

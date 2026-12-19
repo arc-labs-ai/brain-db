@@ -22,7 +22,9 @@
 //! still ENCODE under each tenant to prove the write path is *accepted* under a
 //! real namespace (the fail-closed dispatch path would otherwise reject it).
 //!
-//! A single shard (`start(1)`) collocates everything so what's proven is the
+//! Each tenant creates its own space before writing, as every memory operation
+//! requires. A single shard on real key material
+//! (`start_with_real_keystore`) collocates everything so what's proven is the
 //! logical namespace filter, not incidental physical separation.
 
 #![cfg(target_os = "linux")]
@@ -31,7 +33,7 @@ use brain_protocol::codec::opcode::Opcode;
 use brain_protocol::connection::handshake::{
     AuthCredentials, AuthMethod, AuthOkPayload, AuthPayload, HelloCapabilities, HelloPayload,
 };
-use brain_protocol::envelope::request::{EncodeRequest, RequestBody};
+use brain_protocol::envelope::request::{EncodeRequest, RequestBody, SpaceCreateRequest};
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::Frame;
 use brain_protocol::{
@@ -40,42 +42,18 @@ use brain_protocol::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-#[allow(dead_code)]
-#[path = "../src/admin/mod.rs"]
-mod admin;
-#[allow(dead_code)]
-#[path = "../src/network/auth.rs"]
-mod auth;
-#[allow(dead_code)]
-#[path = "../src/config/mod.rs"]
-mod config;
-#[allow(dead_code)]
-#[path = "../src/network/connection.rs"]
-mod connection;
-#[path = "../src/network/dispatch.rs"]
-mod dispatch;
-#[path = "../src/metrics/mod.rs"]
-mod metrics;
-#[allow(dead_code)]
-#[path = "../src/network/routing.rs"]
-mod routing;
-#[allow(dead_code)]
-#[path = "../src/shard/mod.rs"]
-mod shard;
-#[path = "../src/network/subscribe.rs"]
-mod subscribe;
-#[allow(dead_code)]
-#[path = "../src/bootstrap/tls.rs"]
-mod tls;
+use brain_server::config;
 
 mod support_harness;
 
-use support_harness::start;
+use support_harness::start_with_real_keystore;
+use tempfile::TempDir;
 
 const FLAG_EOS: u8 = 1 << 7;
-/// The seeded `brain:Person` entity type. A user namespace with no uploaded
-/// schema interns entity creates open-vocab, so any type id is accepted.
-const PERSON_TYPE_ID: u32 = 1;
+const OWNER_BUSY_MAX_RETRIES: u32 = 400;
+const OWNER_BUSY_BACKOFF_CAP: std::time::Duration = std::time::Duration::from_millis(100);
+/// Even, so a resent request keeps an odd (client-initiated) stream id.
+const OWNER_BUSY_STREAM_STEP: u32 = 1_000_000;
 
 // ---------------------------------------------------------------------------
 // Wire helpers
@@ -87,7 +65,9 @@ where
 {
     let mut header = [0u8; brain_protocol::HEADER_SIZE];
     stream.read_exact(&mut header).await.expect("header read");
-    let payload_len = u32::from_be_bytes([0, header[16], header[17], header[18]]) as usize;
+    let payload_len = brain_protocol::Header::decode(&header)
+        .expect("frame header")
+        .payload_len_u32() as usize;
     let mut buf = Vec::with_capacity(brain_protocol::HEADER_SIZE + payload_len);
     buf.extend_from_slice(&header);
     if payload_len > 0 {
@@ -108,7 +88,7 @@ async fn send_frame(client: &mut TcpStream, frame: Frame) {
     client.flush().await.expect("flush");
 }
 
-async fn round_trip(
+async fn round_trip_once(
     client: &mut TcpStream,
     stream_id: u32,
     req: RequestBody,
@@ -116,17 +96,54 @@ async fn round_trip(
     let opcode = req.opcode().as_u16();
     send_frame(
         client,
-        Frame::new(opcode, FLAG_EOS, stream_id, req.encode()),
+        Frame::new(
+            opcode,
+            FLAG_EOS,
+            stream_id,
+            support_harness::operation_payload(
+                &req,
+                match req {
+                    RequestBody::SchemaUpload(_) => Some(*uuid::Uuid::now_v7().as_bytes()),
+                    _ => None,
+                },
+            ),
+        ),
     )
     .await;
     let resp = read_one_frame(client).await;
     let resp_opcode = resp.header.opcode_u16();
     let body = ResponseBody::decode(
         Opcode::from_u16(resp_opcode).expect("known opcode"),
-        &resp.payload,
+        support_harness::operation_response(&resp.payload),
     )
     .expect("decode resp");
     (resp_opcode, body)
+}
+
+/// One request, resent while the space owner answers Overloaded: the owner
+/// serves one operation at a time and asks the client to retry. Each resend
+/// takes a fresh odd stream id above every id these tests assign.
+async fn round_trip(
+    client: &mut TcpStream,
+    stream_id: u32,
+    req: RequestBody,
+) -> (u16, ResponseBody) {
+    let mut attempt_stream_id = stream_id;
+    for _ in 0..OWNER_BUSY_MAX_RETRIES {
+        match round_trip_once(client, attempt_stream_id, req.clone()).await {
+            (opcode, ResponseBody::Error(error))
+                if opcode == Opcode::Error.as_u16()
+                    && error.code == brain_protocol::shared::enums::ErrorCodeWire::Overloaded =>
+            {
+                let hint =
+                    std::time::Duration::from_millis(error.retry_after_ms.unwrap_or(50).into());
+                tokio::time::sleep(hint.min(OWNER_BUSY_BACKOFF_CAP)).await;
+                attempt_stream_id += OWNER_BUSY_STREAM_STEP;
+            }
+            answer => return answer,
+        }
+    }
+    panic!("the space owner stayed busy through {OWNER_BUSY_MAX_RETRIES} retries");
 }
 
 /// Handshake presenting `token` and return the server-derived `AuthOkPayload`
@@ -134,13 +151,8 @@ async fn round_trip(
 async fn handshake_authok(client: &mut TcpStream, token: &[u8]) -> AuthOkPayload {
     let hello = HelloPayload {
         client_id: "ns-isolation-tester".into(),
-        supported_versions: vec![brain_protocol::VERSION],
-        capabilities: HelloCapabilities {
-            streaming: true,
-            compression_zstd: false,
-            server_push: false,
-        },
-        client_connection_token: None,
+        protocol_version: brain_protocol::PROTOCOL_VERSION,
+        capabilities: HelloCapabilities { streaming: true },
     };
     send_frame(
         client,
@@ -179,6 +191,56 @@ async fn handshake_authok(client: &mut TcpStream, token: &[u8]) -> AuthOkPayload
     AuthOkPayload::decode(&auth_ok.payload).expect("decode AuthOk")
 }
 
+/// Create the space this connection's key is bound to, in the key's
+/// namespace, declare the fixture vocabulary there and answer the id of its
+/// `Person` type. Brain refuses every memory read and write in a space it has
+/// not created. Entity-type ids are store-wide, so each namespace's `Person`
+/// has its own id.
+async fn create_space(client: &mut TcpStream, stream_id: u32, namespace: &str) -> u32 {
+    let response = round_trip(
+        client,
+        stream_id,
+        RequestBody::SpaceCreate(SpaceCreateRequest {
+            metadata: None,
+            act_as: None,
+            extraction: brain_protocol::ExtractionMode::Enabled,
+        }),
+    )
+    .await;
+    assert!(
+        matches!(&response, (opcode, ResponseBody::SpaceCreate(created))
+            if *opcode == Opcode::SpaceCreateResp.as_u16() && created.created),
+        "SPACE_CREATE failed: {response:?}"
+    );
+    let (_, response) = round_trip(
+        client,
+        stream_id + 2,
+        support_harness::fixture_vocabulary_upload(
+            namespace,
+            brain_protocol::SchemaScope::Space,
+            None,
+        ),
+    )
+    .await;
+    support_harness::assert_vocabulary_declared(&response);
+    let (_, response) = round_trip(
+        client,
+        stream_id + 4,
+        RequestBody::EntityTypeList(brain_protocol::EntityTypeListRequest { act_as: None }),
+    )
+    .await;
+    let ResponseBody::EntityTypeList(types) = response else {
+        panic!("ENTITY_TYPE_LIST failed: {response:?}");
+    };
+    let person = format!("{namespace}:Person");
+    types
+        .items
+        .iter()
+        .find(|item| item.type_qname == person)
+        .unwrap_or_else(|| panic!("{person} is declared: {types:?}"))
+        .entity_type_id
+}
+
 /// Encode `text`; returns the assigned `memory_id`. Proves the write path is
 /// *accepted* under the caller's tenant (the fail-closed dispatch path rejects
 /// a namespace-less or SYSTEM-resolving caller before any write happens).
@@ -186,9 +248,8 @@ async fn encode(client: &mut TcpStream, stream_id: u32, text: &str) -> u128 {
     let req = EncodeRequest {
         text: text.into(),
         session_id: 0,
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
         txn_id: None,
-        occurred_at_unix_nanos: None,
+        source_context: None,
         act_as: None,
         wait: brain_protocol::WaitMode::Ack,
         allow_duplicates: false,
@@ -201,17 +262,21 @@ async fn encode(client: &mut TcpStream, stream_id: u32, text: &str) -> u128 {
 }
 
 /// Create an entity by canonical name; returns its `entity_id`.
-async fn create_entity(client: &mut TcpStream, stream_id: u32, name: &str) -> [u8; 16] {
+async fn create_entity(
+    client: &mut TcpStream,
+    stream_id: u32,
+    person: u32,
+    name: &str,
+) -> [u8; 16] {
     let (opcode, body) = round_trip(
         client,
         stream_id,
         RequestBody::EntityCreate(EntityCreateRequest {
-            entity_type_id: PERSON_TYPE_ID,
+            entity_type_id: person,
             canonical_name: name.into(),
             aliases: vec![],
             attributes_blob: Vec::new(),
             session_id: 0,
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
             act_as: None,
         }),
     )
@@ -241,7 +306,6 @@ async fn resolve_entity(
             resolution_context: String::new(),
             entity_type_hint: 0,
             allow_create: false,
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
             act_as: None,
         }),
     )
@@ -284,7 +348,9 @@ async fn entity_get_visible(client: &mut TcpStream, stream_id: u32, entity_id: [
 /// which both keys share one (SYSTEM, space) bucket and these all leak).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn distinct_namespaces_are_isolated_end_to_end() {
-    let server = start(1).await; // one shard → both tenants collocated
+    let data_dir = TempDir::new().expect("data dir");
+    // One shard: both tenants collocated.
+    let server = start_with_real_keystore(data_dir.path()).await;
 
     // Same space under both tenants, so only the namespace can separate them.
     let space = [0xCCu8; 16];
@@ -310,14 +376,19 @@ async fn distinct_namespaces_are_isolated_end_to_end() {
         "globex connection must bind to its own tenant"
     );
 
+    // Each tenant creates the same space id in its own namespace: two
+    // distinct (namespace, space) units.
+    let acme_person = create_space(&mut acme, 9, "acme").await;
+    let globex_person = create_space(&mut globex, 9, "globex").await;
+
     // The write path is accepted under a real (non-SYSTEM) namespace; a
     // namespace-less or SYSTEM-resolving caller is rejected before this point.
     let _acme_mem = encode(&mut acme, 1, "acme secret: the vault code is alpha").await;
     let _globex_mem = encode(&mut globex, 1, "globex secret: the vault code is omega").await;
 
     // Same canonical name under each tenant mints distinct entities.
-    let acme_co = create_entity(&mut acme, 3, "Shared Co").await;
-    let globex_co = create_entity(&mut globex, 3, "Shared Co").await;
+    let acme_co = create_entity(&mut acme, 3, acme_person, "Shared Co").await;
+    let globex_co = create_entity(&mut globex, 3, globex_person, "Shared Co").await;
     assert_ne!(
         acme_co, globex_co,
         "same name under distinct namespaces must mint distinct entities"
@@ -360,7 +431,8 @@ async fn distinct_namespaces_are_isolated_end_to_end() {
 /// stable per-shard tenant bucket, not a fresh fallback per connection.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn same_tenant_is_reachable_by_a_second_key() {
-    let server = start(1).await;
+    let data_dir = TempDir::new().expect("data dir");
+    let server = start_with_real_keystore(data_dir.path()).await;
 
     let space = [0xDDu8; 16];
     let key1 = server.mint("acme", space, brain_metadata::api_keys::bits::FULL);
@@ -371,7 +443,9 @@ async fn same_tenant_is_reachable_by_a_second_key() {
         .expect("connect 1");
     let authok1 = handshake_authok(&mut conn1, &key1).await;
     assert_eq!(authok1.namespace, "acme");
-    let entity = create_entity(&mut conn1, 1, "Acme Vault").await;
+    // Only the first key creates the space; the second key must reach it.
+    let person = create_space(&mut conn1, 9, "acme").await;
+    let entity = create_entity(&mut conn1, 1, person, "Acme Vault").await;
 
     // A fresh connection with a DIFFERENT key for the SAME (namespace, space).
     let mut conn2 = TcpStream::connect(server.data_plane_addr)

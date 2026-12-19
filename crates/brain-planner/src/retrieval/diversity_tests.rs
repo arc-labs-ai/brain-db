@@ -53,6 +53,20 @@ fn first_pick_is_always_argmax_relevance() {
 }
 
 #[test]
+fn a_tied_first_pick_keeps_the_incoming_order() {
+    // Items 7 and 3 tie on relevance; the incoming order put 7 first, so 7
+    // stays at rank 0.
+    let mut items = vec![item(7, 0.9), item(3, 0.9), item(5, 0.1)];
+    let toks = vec![
+        tokenize("alpha bravo charlie"),
+        tokenize("delta echo foxtrot"),
+        tokenize("golf hotel india"),
+    ];
+    mmr_reorder(&mut items, &toks, MMR_LAMBDA_LIST);
+    assert_eq!(ids(&items)[0], 7, "the earliest tied item stays at rank 0");
+}
+
+#[test]
 fn first_pick_follows_the_blended_key_not_the_raw_logit() {
     // The bug: MMR used the raw cross-encoder logit as relevance, so its
     // first pick became argmax(raw_logit) — flipping the order the rerank

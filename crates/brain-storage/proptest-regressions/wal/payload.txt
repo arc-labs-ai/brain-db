@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc eed2863271c1ab70319b714461884732bddb2315698c77108859dd7ebcefcc8c # shrinks to from = Memory(MemoryId(0)), to = Memory(MemoryId(364711200372463690025112988796)), confidence = 2.0275736e29, valid_from = None, valid_to = None, evidence_ids = [5256391269117201619, 3957457982000102523, 720699959740759175], extractor_id = 2521023648, is_symmetric = true, properties_blob = [30, 5, 84, 9, 19, 193, 85, 15, 225, 65, 65, 188, 2, 58, 74], relation_type_id = 1133287534
+cc b341cc09c759b24f4c916a29d65668b0d8114bdea6f1f0092b4f87cdf5a32701 # shrinks to from = Memory(MemoryId(0)), to = Entity(EntityId(00000000-0347-18f5-22d2-309da721a40c)), evidence_ids = [], properties_blob = [251, 133, 205, 158, 169, 193, 184], old_rid_byte = 227, new_rid_byte = 216

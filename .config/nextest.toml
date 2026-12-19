@@ -10,7 +10,7 @@
 fail-fast = false
 # Flag genuinely-slow tests (heavy server / storage integration) so they're
 # visible, but never kill them — some integration tests legitimately run long.
-slow-timeout = "120s"
+slow-timeout = { period = "120s", terminate-after = 10 }
 
 # brain-server integration tests each mmap an arena, open redb, and spawn
 # shards; under nextest's process-per-test parallelism they can exhaust a
@@ -28,7 +28,7 @@ test-group = 'heavy-server'
 # `cargo nextest run --profile ci`.
 [profile.ci]
 fail-fast = false
-slow-timeout = "120s"
+slow-timeout = { period = "120s", terminate-after = 10 }
 retries = 1
 
 [[profile.ci.overrides]]

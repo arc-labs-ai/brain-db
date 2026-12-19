@@ -1,17 +1,18 @@
 //! Cross-encoder rerank pass over RRF-fused candidates.
 //!
-//! Sits between the RRF fusion stage and the post-fusion filter
-//! chain. Rerank is first-class and always-on: whenever the
-//! cross-encoder is loaded on the shard, the executor pulls the top
-//! fused candidates' text from the per-shard `texts` table, calls
-//! `CrossEncoder::score_pairs`, and re-sorts by relevance. The
-//! filter chain then runs over the reranked list as usual. There is
-//! no per-request toggle — the only control is the deploy-time
-//! `config.rerank.enabled` load gate.
+//! Sits between the RRF fusion stage and the post-fusion filter chain.
+//! Whenever the cross-encoder is loaded on the shard, the executor
+//! pulls the top fused candidates' text from the per-shard `texts`
+//! table, calls `CrossEncoder::score_pairs`, and re-sorts by relevance.
+//! The filter chain then runs over the reranked list as usual.
 //!
-//! When no cross-encoder is available (operator opted out, or the
-//! model isn't bootstrapped on disk), the executor never reaches
-//! this module and the RRF-only ordering is preserved.
+//! There is no per-request toggle. Rerank runs only when the shard
+//! loaded a cross-encoder, which needs **both** `config.rerank.enabled`
+//! — off by default — **and** the bge-reranker-base weights present on
+//! disk, discovered from `BRAIN_RERANK_MODEL_DIR` or the XDG model
+//! path. Either one missing means no cross-encoder, the executor never
+//! reaches this module, and the RRF-only ordering is what the caller
+//! gets.
 
 use brain_index::RankedItemId;
 
@@ -166,7 +167,7 @@ pub fn rerank_top_n(
             (key, item)
         })
         .collect();
-    combined.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    combined.sort_by(|a, b| a.1.recall_rank(a.0).best_first(&b.1.recall_rank(b.0)));
     combined.into_iter().map(|(_, item)| item).collect()
 }
 
@@ -297,5 +298,33 @@ mod tests {
         // bounded rerank term (≤ RERANK_ALPHA = 0.5).
         assert_eq!(out[0].id, RankedItemId::Memory(MemoryId::pack(0, 1, 0)));
         assert_eq!(out[1].id, RankedItemId::Memory(MemoryId::pack(0, 2, 0)));
+    }
+
+    fn with_cosine(slot: u64, score: f64, cosine: f32) -> FusedItem {
+        let mut item = fused_item(slot, score);
+        item.contributing[0].raw_score = cosine;
+        item
+    }
+
+    /// The blended key decides the order; the cosine only breaks a tie on
+    /// that key.
+    #[test]
+    fn the_blend_decides_and_cosine_breaks_only_its_ties() {
+        // keys: slot1 1.0, slot2 0.0 + 0.5 = 0.5, slot3 0.0 + 0.5 = 0.5.
+        let fused = vec![
+            with_cosine(1, 0.040, 0.10),
+            with_cosine(2, 0.030, 0.84),
+            with_cosine(3, 0.030, 0.97),
+        ];
+        let candidates = [candidate(1), candidate(2), candidate(3)];
+        let scores = [0.0_f32, 1.0, 1.0];
+
+        let out = rerank_top_n(&scores, fused, &candidates);
+
+        let slots: Vec<_> = out.iter().map(|item| item.id).collect();
+        assert_eq!(
+            slots,
+            [1, 3, 2].map(|slot| RankedItemId::Memory(MemoryId::pack(0, slot, 0)))
+        );
     }
 }

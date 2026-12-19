@@ -1,0 +1,216 @@
+use std::{fmt, str::FromStr};
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use thiserror::Error;
+
+use super::{ComposeReason, MAX_DERIVATION_CANDIDATES};
+
+macro_rules! fields {
+    ($($variant:ident => $name:literal),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+        pub enum FactField { $($variant),+ }
+
+        impl FactField {
+            pub fn from_name(name: &str) -> Option<Self> {
+                match name {
+                    $($name => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+
+            const fn name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name,)+
+                }
+            }
+        }
+    };
+}
+
+fields! {
+    Id => "id", Quote => "quote", Predicate => "predicate", BaseForm => "base_form",
+    Definition => "definition", Roles => "roles", Role => "role",
+    Circumstances => "circumstances", Kind => "kind", Polarity => "polarity",
+    Modality => "modality", Recurrence => "recurrence", Time => "time",
+    Value => "value", Precision => "precision", Anchor => "anchor",
+    Source => "source", Who => "who", RelayedBy => "relayed_by", Basis => "basis",
+    Links => "links", Relation => "relation", Target => "target",
+    Property => "property", Name => "name", Values => "values", Known => "known", Symmetric => "symmetric",
+    ValueTime => "value_time",
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum FactPathSegment {
+    Field(FactField),
+    Index(u16),
+}
+
+/// A bounded location in one compose response, indexed from zero.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct FactFieldPath {
+    fact: u16,
+    segments: [Option<FactPathSegment>; 3],
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
+#[error("invalid compose fact field path")]
+pub struct InvalidFactFieldPath;
+
+impl FactFieldPath {
+    pub fn depth(self) -> usize {
+        self.segments.iter().flatten().count()
+    }
+
+    pub fn child(self, segment: FactPathSegment) -> Result<Self, InvalidFactFieldPath> {
+        let count = self.depth();
+        let mut segments = [segment; 3];
+        for (index, parent) in self.segments.iter().flatten().enumerate() {
+            segments[index] = *parent;
+        }
+        Self::new(
+            u32::from(self.fact),
+            segments.get(..=count).ok_or(InvalidFactFieldPath)?,
+        )
+    }
+
+    pub fn new(fact: u32, segments: &[FactPathSegment]) -> Result<Self, InvalidFactFieldPath> {
+        use FactField::{
+            Anchor, BaseForm, Basis, Circumstances, Definition, Id, Kind, Known, Links, Modality,
+            Name, Polarity, Precision, Predicate, Property, Quote, Recurrence, Relation, RelayedBy,
+            Role, Roles, Source, Symmetric, Target, Time, Value, ValueTime, Values, Who,
+        };
+        use FactPathSegment::{Field, Index};
+        let valid = matches!(
+            segments,
+            [] | [Field(
+                Id | Quote
+                    | Predicate
+                    | Roles
+                    | Circumstances
+                    | Polarity
+                    | Modality
+                    | Recurrence
+                    | Property
+                    | Time
+                    | Source
+                    | Basis
+                    | Links
+                    | ValueTime
+            )] | [Field(Predicate), Field(BaseForm | Definition | Symmetric)]
+                | [Field(Property), Field(Name | Values | Known)]
+                | [Field(Time), Field(Value | Precision | Anchor | Quote)]
+                | [Field(ValueTime), Field(Value | Precision | Quote)]
+                | [Field(Source), Field(Who | RelayedBy)]
+                | [Field(Roles | Circumstances | Links), Index(_)]
+                | [
+                    Field(Roles),
+                    Index(_),
+                    Field(Role | Quote | Value | Name | Kind)
+                ]
+                | [Field(Circumstances), Index(_), Field(Kind | Quote | Value)]
+                | [Field(Links), Index(_), Field(Relation | Target)]
+        );
+        if !valid || fact as usize >= MAX_DERIVATION_CANDIDATES {
+            return Err(InvalidFactFieldPath);
+        }
+        let mut path = Self {
+            fact: fact as u16,
+            segments: [None; 3],
+        };
+        for (slot, segment) in path.segments.iter_mut().zip(segments) {
+            *slot = Some(*segment);
+        }
+        Ok(path)
+    }
+}
+
+impl fmt::Display for FactFieldPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "facts[{}]", self.fact)?;
+        for segment in self.segments.iter().flatten() {
+            match segment {
+                FactPathSegment::Field(field) => write!(f, ".{}", field.name())?,
+                FactPathSegment::Index(index) => write!(f, "[{index}]")?,
+            }
+        }
+        Ok(())
+    }
+}
+
+impl FromStr for FactFieldPath {
+    type Err = InvalidFactFieldPath;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let (fact, mut tail) = text
+            .strip_prefix("facts[")
+            .and_then(|text| text.split_once(']'))
+            .ok_or(InvalidFactFieldPath)?;
+        let fact = path_index(fact)?;
+        let mut segments = [FactPathSegment::Index(0); 3];
+        let mut count = 0;
+        while !tail.is_empty() {
+            let segment = segments.get_mut(count).ok_or(InvalidFactFieldPath)?;
+            if let Some(field) = tail.strip_prefix('.') {
+                let end = field.find(['.', '[']).unwrap_or(field.len());
+                *segment = FactPathSegment::Field(
+                    FactField::from_name(&field[..end]).ok_or(InvalidFactFieldPath)?,
+                );
+                tail = &field[end..];
+            } else {
+                let (index, rest) = tail
+                    .strip_prefix('[')
+                    .and_then(|text| text.split_once(']'))
+                    .ok_or(InvalidFactFieldPath)?;
+                *segment = FactPathSegment::Index(path_index(index)?);
+                tail = rest;
+            }
+            count += 1;
+        }
+        Self::new(u32::from(fact), &segments[..count])
+    }
+}
+
+fn path_index(text: &str) -> Result<u16, InvalidFactFieldPath> {
+    if (text.len() > 1 && text.starts_with('0')) || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(InvalidFactFieldPath);
+    }
+    text.parse().map_err(|_| InvalidFactFieldPath)
+}
+
+impl Serialize for FactFieldPath {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for FactFieldPath {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        text.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
+#[error("{reason} at {path}")]
+pub struct ComposeRefusal {
+    reason: ComposeReason,
+    path: FactFieldPath,
+}
+
+impl ComposeRefusal {
+    pub const fn new(reason: ComposeReason, path: FactFieldPath) -> Self {
+        let reason = match reason {
+            ComposeReason::MalformedTimeAt(_) => ComposeReason::MalformedTime,
+            reason => reason,
+        };
+        Self { reason, path }
+    }
+
+    pub const fn reason(&self) -> ComposeReason {
+        self.reason
+    }
+
+    pub const fn path(&self) -> FactFieldPath {
+        self.path
+    }
+}

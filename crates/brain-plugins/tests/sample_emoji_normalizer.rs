@@ -85,13 +85,12 @@ impl EnricherPlugin for AlwaysFails {
 
 fn rocket_mention() -> ExtractedItem {
     ExtractedItem::EntityMention(EntityMention {
-        entity_type_qname: "brain:Project".into(),
+        entity_type_qname: "fixture:Project".into(),
         text: "Project \u{1F680} Launch".into(),
         start: 0,
         end: 17,
         confidence: 0.8,
         extractor_id: 1,
-        extractor_version: 1,
     })
 }
 

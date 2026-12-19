@@ -15,6 +15,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::histograms::{WorkerHistogram, WorkerHistogramSnapshot};
+use crate::query_hedge::{HedgeOutcome, HEDGE_OUTCOME_LABELS};
 
 /// Bucket bounds (milliseconds) for the end-to-end recall latency
 /// histogram. Covers the ~1 ms in-memory hit through a multi-second
@@ -25,8 +26,7 @@ pub const QUERY_LATENCY_MS_BUCKETS: &[f64] = &[
 ];
 
 /// Bucket bounds (unitless) for the effective-fusion-`k` histogram.
-/// RRF `adaptive_k` scales with the candidate-pool size; these buckets
-/// span the small-store default through a large-pool deepening pass.
+/// Records the configured smoothing constant `k` that fusion ran at.
 pub const QUERY_FUSION_K_BUCKETS: &[f64] = &[
     10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 80.0, 100.0, 150.0, 200.0,
 ];
@@ -67,6 +67,8 @@ pub struct QueryMetrics {
     rerank_invoked_total: AtomicU64,
     /// Indexed by [`QueryOutcome`].
     outcome_total: Vec<AtomicU64>,
+    /// Query-cue embeds by what their hedge did, indexed by [`HedgeOutcome`].
+    embed_hedge_total: [AtomicU64; HEDGE_OUTCOME_LABELS.len()],
 }
 
 impl QueryMetrics {
@@ -82,7 +84,13 @@ impl QueryMetrics {
             fusion_k: WorkerHistogram::new(QUERY_FUSION_K_BUCKETS),
             rerank_invoked_total: AtomicU64::new(0),
             outcome_total,
+            embed_hedge_total: std::array::from_fn(|_| AtomicU64::new(0)),
         }
+    }
+
+    /// Record what one recall's query-cue embed hedge did.
+    pub fn record_embed_hedge(&self, outcome: HedgeOutcome) {
+        self.embed_hedge_total[outcome.index()].fetch_add(1, Ordering::Relaxed);
     }
 
     /// Record one served recall. `latency_ms` is the handler-measured
@@ -120,6 +128,11 @@ impl QueryMetrics {
             fusion_k: self.fusion_k.snapshot(),
             rerank_invoked_total: self.rerank_invoked_total.load(Ordering::Relaxed),
             outcome_total,
+            embed_hedge_total: self
+                .embed_hedge_total
+                .iter()
+                .map(|c| c.load(Ordering::Relaxed))
+                .collect(),
         }
     }
 }
@@ -139,6 +152,8 @@ pub struct QueryMetricsSnapshot {
     pub fusion_k: WorkerHistogramSnapshot,
     pub rerank_invoked_total: u64,
     pub outcome_total: Vec<u64>,
+    /// Indexed in [`HEDGE_OUTCOME_LABELS`] order.
+    pub embed_hedge_total: Vec<u64>,
 }
 
 #[cfg(test)]
@@ -160,6 +175,16 @@ mod tests {
         assert_eq!(s.outcome_total[QueryOutcome::None as usize], 2);
         assert_eq!(s.latency_ms.count, 4);
         assert_eq!(s.fusion_k.count, 4);
+    }
+
+    #[test]
+    fn embed_hedge_counters_round_trip() {
+        let m = QueryMetrics::new();
+        m.record_embed_hedge(HedgeOutcome::NotSent);
+        m.record_embed_hedge(HedgeOutcome::NotSent);
+        m.record_embed_hedge(HedgeOutcome::HedgeWon);
+        let s = m.snapshot();
+        assert_eq!(s.embed_hedge_total, vec![2, 0, 1, 0]);
     }
 
     #[test]

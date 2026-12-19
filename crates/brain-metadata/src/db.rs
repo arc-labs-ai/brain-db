@@ -1,19 +1,15 @@
-//! `MetadataDb` — the public composition layer over the 13 tables in
-//! `crate::tables`.
+//! `MetadataDb` — the public composition layer over the main metadata
+//! database's tables in `crate::tables`.
 //!
 //! ## Surface
 //!
-//! - [`MetadataDb::open`] — opens or creates the redb file at the given
-//!   path, then runs [`crate::storage_version::open_or_init_schema`] to either
-//!   initialise a fresh DB at the current schema version or verify an
-//!   existing file's version is compatible.
+//! - [`MetadataDb::open`] — opens or creates the redb file and materializes the metadata tables.
 //! - [`MetadataDb::read_txn`] — `&self`; many can coexist (redb MVCC).
 //! - [`MetadataDb::write_txn`] — `&self`; redb itself serialises writes
 //!   per database. The single-writer-per-shard discipline lives at the
 //!   shard's writer task, not in the borrow checker — Brain wraps
 //!   `MetadataDb` in `Arc` so readers and the writer task share one
 //!   handle without a mutex blocking reads against reads.
-//! - [`MetadataDb::schema_version`] — cached at open; cheap.
 //! - [`MetadataDb::path`], [`MetadataDb::db`] — diagnostics and an
 //!   escape hatch for operations the wrapper doesn't surface.
 //!
@@ -31,16 +27,76 @@
 //! - **Write-transaction timeout** — writer-task concern; `MetadataDb`
 //!   doesn't auto-abort.
 
-use std::collections::HashMap;
+use std::fs::OpenOptions;
+use std::num::NonZeroUsize;
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
-use parking_lot::Mutex;
-use redb::{Database, ReadTransaction, ReadableDatabase, TransactionError, WriteTransaction};
+use brain_core::{CacheGrant, CacheRefusal, MemoryId, SessionId};
+use redb::backends::FileBackend;
+use redb::{
+    BackendError, Database, ReadTransaction, ReadableDatabase, StorageBackend, TransactionError,
+    WriteTransaction,
+};
 
-use crate::storage_version::{open_or_init_schema, SchemaError};
+use crate::cascade::ForgetGrace;
+use crate::checkpoint_progress::{CheckpointProgress, CheckpointState};
+use crate::entity::ops::EntityOpError;
+use crate::registry::keys::{RefuseSpaceKeys, SpaceKeys};
+use crate::space_session_index::SessionIndexRead;
 use crate::system_schema::{seed_system_schema, SystemSchemaError};
-use crate::tables::checkpoint::{latest as latest_checkpoint, CHECKPOINTS_TABLE};
+use crate::tables::checkpoint::max_durable_lsn;
+#[cfg(test)]
+use crate::tables::checkpoint::CHECKPOINTS_TABLE;
+use crate::tables::entity_mention::{EntityKeys, MentionKeyError};
+use crate::HistoryRetention;
+
+impl Default for HistoryRetention {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[path = "space_records.rs"]
+mod space_records;
+#[cfg(target_os = "linux")]
+pub use space_records::OWNER_TABLE as SPACE_RECORDS_OWNER_TABLE;
+
+#[cfg(target_os = "linux")]
+#[path = "space_registration.rs"]
+mod space_registration;
+
+#[cfg(target_os = "linux")]
+#[path = "space_provisioning.rs"]
+mod space_provisioning;
+
+#[cfg(target_os = "linux")]
+pub use space_provisioning::{
+    ActiveSpaceProvision, ActiveSpaceRequest, SpaceProvisionOutcome, SpacePublicationContinuation,
+    SpacePublicationError,
+};
+
+#[cfg(target_os = "linux")]
+pub use space_records::{
+    LexicalAnalyzer, LexicalIndexing, PublishedSpaceRecords, SpaceRecordsError,
+};
+#[cfg(target_os = "linux")]
+pub use space_registration::{
+    verify_staged_registration, SpaceCreateReceipt, SpaceRegistrationError, StagedGeneration,
+    StagedSpaceRegistration, VerifiedStagedRegistration,
+};
+
+/// A storage fault that requires reopening the metadata database.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum MetadataReopenCause {
+    #[error("redb reported a previous I/O failure")]
+    PreviousIo,
+    #[error("redb reported a closed database")]
+    DatabaseClosed,
+}
 
 /// Public type wrapping the redb metadata file.
 ///
@@ -52,32 +108,356 @@ use crate::tables::checkpoint::{latest as latest_checkpoint, CHECKPOINTS_TABLE};
 /// adding any actual safety. The single-writer-per-shard invariant is
 /// enforced architecturally — one dedicated writer task per shard
 /// drives `write_txn` — not by the borrow checker.
-#[derive(Debug)]
 pub struct MetadataDb {
-    pub(crate) db: Database,
-    schema_version: u32,
+    db: Arc<Database>,
+    forget_grace: ForgetGrace,
+    history_retention: HistoryRetention,
+    lifecycle: Option<StoreLifecycle>,
+    statement_maintainers: Option<Arc<crate::StatementMaintainers>>,
     path: PathBuf,
+    namespace_write_fault: std::sync::OnceLock<MetadataReopenCause>,
 
-    /// Cached recovery target. Loaded at [`MetadataDb::open`] from the
-    /// `checkpoints` table's most-recent row; advanced by
-    /// [`crate::sink::MetadataSink::apply`] on `CheckpointEnd`.
-    ///
-    /// Stored atomically so reader callers (snapshot durability lookups,
-    /// retention workers) can observe the watermark through
-    /// `Arc<MetadataDb>` without taking a mutex.
-    pub(crate) durable_lsn: AtomicU64,
+    /// The recovery target and the checkpoints still awaiting their
+    /// `CheckpointEnd`. The recovery target is loaded at
+    /// [`MetadataDb::open`] from the `checkpoints` table and advanced on
+    /// `CheckpointEnd`.
+    checkpoints: CheckpointProgress,
 
-    /// In-flight checkpoints seen but not yet `CheckpointEnd`-paired.
-    /// Maps `checkpoint_id → started_at_unix_nanos`. Transient: any
-    /// entry surviving across a restart is implicitly discarded
-    /// (incomplete checkpoint is ignored).
+    /// The key source the entity graph reads: the MAC key its name tags
+    /// are computed under, and the per-subject data keys its mentions
+    /// are sealed under.
     ///
-    /// Mutated only by the per-shard recovery / checkpoint apply path,
-    /// which runs single-threaded inside the writer task. The mutex is
-    /// here purely so the field is reachable through `&self` for the
-    /// trait-required `MetadataSink::apply(&mut self)` impl while
-    /// production code holds the DB through `Arc<MetadataDb>`.
-    pub(crate) pending_checkpoints: Mutex<HashMap<u64, u64>>,
+    /// Injected rather than derived, and `None` until it is. Key
+    /// material never lives in the space directory, so an open cannot
+    /// find it there — and nothing may invent one, because a name tag is
+    /// only an index key for as long as every write in the space
+    /// computes the same one. An entity operation that needs a name
+    /// while this is `None` refuses rather than guessing.
+    entity_keys: Option<Arc<dyn EntityKeys + Send + Sync>>,
+
+    /// The space-key half of the key tree: what mints a space's key when
+    /// the space comes into being and destroys it first on a purge.
+    ///
+    /// Injected rather than derived, and `None` until it is — in which
+    /// case [`MetadataDb::space_keys`] answers
+    /// [`RefuseSpaceKeys`], so **no space is provisioned and no write
+    /// lands**. That is the fail-closed state a store with no key
+    /// material is in, stated as a refusal at the moment a space would
+    /// be created rather than as a surprise at the first entity write.
+    space_keys: Option<Arc<dyn SpaceKeys + Send + Sync>>,
+
+    /// The retrieval aids that belong to this store, in their own file
+    /// ([`crate::aids`]).
+    ///
+    /// `None` is a COLD CACHE, not a missing dependency: an aid read finds
+    /// nothing, an aid write is dropped, and every answer is unchanged
+    /// because no answer depends on an aid existing (§4a). Attached by
+    /// whoever opened the store, because the cache is a sibling file and the
+    /// opener is the one that knows the directory.
+    aids: Option<Arc<crate::AidsCache>>,
+}
+
+/// The key source a store with no keystore attached uses: every mint is
+/// refused, so no space exists to write into.
+static REFUSE_SPACE_KEYS: RefuseSpaceKeys = RefuseSpaceKeys;
+
+/// Prints shape only — a key source has no `Debug`, and one that did
+/// would put key material in any log line that formats the handle.
+impl std::fmt::Debug for MetadataDb {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MetadataDb")
+            .field("path", &self.path)
+            .field("entity_keys", &self.entity_keys.is_some())
+            .field("space_keys", &self.space_keys.is_some())
+            .field("aids", &self.aids.is_some())
+            .finish()
+    }
+}
+
+/// Receives lease transitions and the final backend close outcome.
+pub trait StoreObserver: Send + Sync {
+    fn on_active(&self);
+    fn on_quiet(&self);
+    fn on_released(&self);
+    /// Retains the failed backend's grant for the owning registry lifetime.
+    fn on_close_failed(&self, grant: CacheGrant, cause: &'static str);
+}
+
+struct LeaseState {
+    observer: Box<dyn StoreObserver>,
+    live: AtomicUsize,
+    fail_close: AtomicBool,
+}
+
+/// Lease accounting for one budgeted backend. Concurrent callbacks can
+/// overlap. An observer updating an eviction index can consult
+/// [`Self::is_active`] while updating that index.
+#[derive(Clone)]
+pub struct StoreLifecycle(Arc<LeaseState>);
+
+impl StoreLifecycle {
+    pub fn new(observer: impl StoreObserver + 'static) -> Self {
+        Self(Arc::new(LeaseState {
+            observer: Box::new(observer),
+            live: AtomicUsize::new(0),
+            fail_close: AtomicBool::new(false),
+        }))
+    }
+
+    #[doc(hidden)]
+    pub fn inject_close_failure(&self) {
+        self.0.fail_close.store(true, Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.0.live.load(Ordering::Acquire) != 0
+    }
+
+    #[must_use]
+    pub fn lease(&self) -> StoreLease {
+        let lease = StoreLease {
+            lifecycle: self.clone(),
+        };
+        if self.0.live.fetch_add(1, Ordering::AcqRel) == 0 {
+            self.0.observer.on_active();
+        }
+        lease
+    }
+}
+
+/// Keeps the store active until the lease is dropped.
+pub struct StoreLease {
+    lifecycle: StoreLifecycle,
+}
+
+impl Drop for StoreLease {
+    fn drop(&mut self) {
+        if self.lifecycle.0.live.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.lifecycle.0.observer.on_quiet();
+        }
+    }
+}
+
+/// A read snapshot. On a budgeted store the transaction drops before the
+/// lease, and the lease drops before the retained database handle.
+///
+/// redb 5.0.1 (`src/db.rs:888-918`) closes reads when the database drops,
+/// returning `StorageError::DatabaseClosed`. A budgeted read keeps the
+/// database alive and takes a lease to exclude it from eviction. Writes take
+/// no lease. redb defers their database close until they end, and the backend
+/// keeps the grant until it can signal release.
+#[derive(Debug)]
+pub struct StoreRead {
+    txn: ReadTransaction,
+    _retained: Option<ReadRetention>,
+}
+
+struct ReadRetention {
+    _lease: StoreLease,
+    _db: Arc<Database>,
+}
+
+impl std::fmt::Debug for ReadRetention {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadRetention").finish_non_exhaustive()
+    }
+}
+
+impl StoreRead {
+    #[doc(hidden)]
+    pub fn begin(
+        db: &Arc<Database>,
+        lifecycle: Option<&StoreLifecycle>,
+    ) -> Result<Self, TransactionError> {
+        let retained = lifecycle.map(|lifecycle| ReadRetention {
+            _lease: lifecycle.lease(),
+            _db: Arc::clone(db),
+        });
+        Ok(Self {
+            txn: db.begin_read()?,
+            _retained: retained,
+        })
+    }
+}
+
+impl std::ops::Deref for StoreRead {
+    type Target = ReadTransaction;
+
+    fn deref(&self) -> &Self::Target {
+        &self.txn
+    }
+}
+
+impl SessionIndexRead for StoreRead {
+    fn session_memories_first_n(
+        &self,
+        session: SessionId,
+        limit: usize,
+    ) -> Result<Vec<MemoryId>, redb::Error> {
+        self.txn.session_memories_first_n(session, limit)
+    }
+}
+
+/// Keeps the grant available for the duration of an open, including any
+/// cold-cache replacement, and transfers its lifetime to the live backend.
+#[doc(hidden)]
+pub struct BudgetedOpen(Arc<StoreCharge>);
+
+struct StoreCharge {
+    grant: Option<CacheGrant>,
+    lifecycle: StoreLifecycle,
+    published: AtomicBool,
+    close_failure: OnceLock<&'static str>,
+}
+
+impl Drop for StoreCharge {
+    fn drop(&mut self) {
+        if *self.published.get_mut() {
+            let grant = self.grant.take().expect("live store owns its grant");
+            let observer = &self.lifecycle.0.observer;
+            if let Some(&cause) = self.close_failure.get() {
+                observer.on_close_failed(grant, cause);
+            } else {
+                drop(grant);
+                observer.on_released();
+            }
+        }
+    }
+}
+
+impl BudgetedOpen {
+    pub fn new(grant: CacheGrant, lifecycle: StoreLifecycle) -> Self {
+        Self(Arc::new(StoreCharge {
+            grant: Some(grant),
+            lifecycle,
+            published: AtomicBool::new(false),
+            close_failure: OnceLock::new(),
+        }))
+    }
+
+    pub fn open(
+        &self,
+        path: &Path,
+        cache_bytes: usize,
+        create: bool,
+    ) -> Result<Database, redb::DatabaseError> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(create)
+            .truncate(false)
+            .open(path)?;
+        Database::builder()
+            .set_cache_size(cache_bytes)
+            .create_with_backend(BudgetedFile {
+                file: FileBackend::new(file),
+                charge: Arc::clone(&self.0),
+            })
+    }
+
+    #[must_use]
+    pub fn publish(self) -> StoreLifecycle {
+        self.0.published.store(true, Ordering::Release);
+        self.0.lifecycle.clone()
+    }
+}
+
+/// A published backend returns its grant only after a successful close.
+struct BudgetedFile {
+    file: FileBackend,
+    charge: Arc<StoreCharge>,
+}
+
+impl std::fmt::Debug for BudgetedFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BudgetedFile").finish_non_exhaustive()
+    }
+}
+
+impl StorageBackend for BudgetedFile {
+    fn len(&self) -> Result<u64, BackendError> {
+        self.file.len()
+    }
+
+    fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
+        self.file.read(offset, out)
+    }
+
+    fn set_len(&self, len: u64) -> Result<(), BackendError> {
+        self.file.set_len(len)
+    }
+
+    fn sync_data(&self) -> Result<(), BackendError> {
+        self.file.sync_data()
+    }
+
+    fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
+        self.file.write(offset, data)
+    }
+
+    fn close(&self) -> Result<(), BackendError> {
+        let outcome = if self
+            .charge
+            .lifecycle
+            .0
+            .fail_close
+            .swap(false, Ordering::AcqRel)
+        {
+            Err(BackendError::Io(
+                std::io::ErrorKind::PermissionDenied.into(),
+            ))
+        } else {
+            self.file.close()
+        };
+        if let Err(error) = &outcome {
+            if self.charge.published.load(Ordering::Acquire) {
+                self.charge.close_failure.get_or_init(|| match error {
+                    BackendError::Io(_) => "io",
+                    BackendError::Unsupported => "unsupported",
+                    _ => "backend",
+                });
+            }
+        }
+        outcome
+    }
+
+    fn try_lock_range(&self, start: Bound<u64>, end: Bound<u64>) -> Result<bool, BackendError> {
+        self.file.try_lock_range(start, end)
+    }
+
+    fn try_lock_shared_range(
+        &self,
+        start: Bound<u64>,
+        end: Bound<u64>,
+    ) -> Result<bool, BackendError> {
+        self.file.try_lock_shared_range(start, end)
+    }
+
+    fn lock_range(&self, start: Bound<u64>, end: Bound<u64>) -> Result<(), BackendError> {
+        self.file.lock_range(start, end)
+    }
+
+    fn lock_shared_range(&self, start: Bound<u64>, end: Bound<u64>) -> Result<(), BackendError> {
+        self.file.lock_shared_range(start, end)
+    }
+
+    fn unlock_range(&self, start: Bound<u64>, end: Bound<u64>) -> Result<(), BackendError> {
+        self.file.unlock_range(start, end)
+    }
+
+    fn query_lock_range(&self, start: Bound<u64>, end: Bound<u64>) -> Result<bool, BackendError> {
+        self.file.query_lock_range(start, end)
+    }
+}
+
+/// A namespace store could not be admitted under the configured limits.
+#[derive(thiserror::Error, Debug)]
+pub enum StoreAdmission {
+    #[error("namespace store capacity of {capacity} is saturated")]
+    Saturated { capacity: NonZeroUsize },
+    #[error(transparent)]
+    Budget(#[from] CacheRefusal),
 }
 
 /// Errors returned by [`MetadataDb::open`].
@@ -88,65 +468,303 @@ pub struct MetadataDb {
 /// site.
 #[derive(thiserror::Error, Debug)]
 pub enum MetadataDbError {
+    #[error(transparent)]
+    StoredRow(#[from] crate::tables::StoredRowDecodeError),
+
+    #[error(transparent)]
+    Admission(#[from] StoreAdmission),
+
+    #[error("metadata cache size {requested} bytes exceeds its grant of {granted} bytes")]
+    CacheGrantTooSmall { requested: usize, granted: u64 },
+
     #[error("redb database error: {0}")]
     Database(#[from] redb::DatabaseError),
 
     #[error("redb transaction error: {0}")]
     Transaction(#[from] redb::TransactionError),
 
-    #[error("schema: {0}")]
-    Schema(#[from] SchemaError),
+    #[error("redb metadata table: {0}")]
+    Table(#[from] redb::TableError),
+
+    #[error("redb metadata storage: {0}")]
+    Storage(#[from] redb::StorageError),
+
+    #[error("redb metadata commit: {0}")]
+    Commit(#[from] redb::CommitError),
 
     /// System-schema seed failed at `MetadataDb::open`.
     #[error("system schema seed: {0}")]
     SystemSchemaSeed(#[from] SystemSchemaError),
+
+    /// The namespace's storage address could not be read from the shard's
+    /// `namespaces.catalog`. A namespace whose address is unknown has no
+    /// directory, so there is no file to open its store in — and naming one by
+    /// the interned id would put two shards' first tenants in one place.
+    #[error("namespace storage address: {0}")]
+    NamespaceAddress(#[from] brain_storage::NamespaceCatalogError),
+
+    /// The namespace's keystore exists and one of its destruction-log replicas
+    /// is gone. The store stays closed until an operator re-anchors the replica.
+    #[error("namespace {namespace}: key custody is lost: {detail}")]
+    KeyCustodyLost { namespace: String, detail: String },
+
+    /// Reclaiming the store's free pages failed. The store is unchanged.
+    #[error("redb compaction error: {0}")]
+    Compaction(#[from] redb::CompactionError),
+}
+
+fn load_durable_lsn(db: &impl ReadableDatabase) -> Result<u64, MetadataDbError> {
+    let txn = db.begin_read()?;
+    max_durable_lsn(&txn)
 }
 
 impl MetadataDb {
     /// Open or create the metadata file at `path`.
     ///
-    /// On a fresh file, writes the current schema version. On an
-    /// existing file, verifies the schema version is compatible (≤
-    /// [`crate::storage_version::CURRENT_SCHEMA_VERSION`]) and reads it back.
-    /// Refuses to open files written by a newer binary.
+    /// Materializes the typed metadata tables in a single transaction.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, MetadataDbError> {
         let path = path.as_ref().to_path_buf();
-        let db = Database::create(&path)?;
-        let schema_version = open_or_init_schema(&db)?;
+        let db = Database::builder()
+            .set_cache_size(crate::page_cache::metadata_bytes())
+            .create(&path)?;
+        Self::finish_open(db, path)
+    }
 
-        // Seed `durable_lsn` from the latest checkpoint, if any. Empty
-        // checkpoints table → 0 (fresh shard or no checkpoint has
-        // completed yet): "the substrate keeps the most recent one as
-        // the recovery target."
-        let durable_lsn = {
-            let rtxn = db.begin_read()?;
-            let t = rtxn
-                .open_table(CHECKPOINTS_TABLE)
-                .map_err(|e| MetadataDbError::Schema(SchemaError::from(e)))?;
-            latest_checkpoint(&t)
-                .map_err(|e| MetadataDbError::Schema(SchemaError::Storage(e)))?
-                .map_or(0, |c| c.durable_lsn)
-        };
+    /// Open or create shard metadata and attribute backend traffic to its owner.
+    pub fn open_counted(
+        path: impl AsRef<Path>,
+        counters: Arc<crate::counting_backend::IoCounters>,
+    ) -> Result<Self, MetadataDbError> {
+        let path = path.as_ref().to_path_buf();
+        let mut builder = Database::builder();
+        builder.set_cache_size(crate::page_cache::metadata_bytes());
+        let db = crate::counting_backend::create_counted(&builder, &path, counters)?;
+        Self::finish_open(db, path)
+    }
 
-        // Single parse-validate-apply over the embedded
-        // `system_schema/schema.brain` source. Idempotent — re-opens
-        // are no-ops because `schema_active("brain")` returns `Some(1)`
-        // on a previously-seeded DB.
+    /// Open or create a metadata file with an admitted page cache.
+    ///
+    /// The cache must fit within the grant. The database and its outstanding
+    /// transactions retain the charge until the backend is dropped.
+    pub fn open_budgeted(
+        path: impl AsRef<Path>,
+        cache_bytes: NonZeroUsize,
+        grant: CacheGrant,
+        lifecycle: StoreLifecycle,
+    ) -> Result<Self, MetadataDbError> {
+        if cache_bytes.get() as u64 > grant.bytes() {
+            return Err(MetadataDbError::CacheGrantTooSmall {
+                requested: cache_bytes.get(),
+                granted: grant.bytes(),
+            });
+        }
+
+        let path = path.as_ref().to_path_buf();
+        let open = BudgetedOpen::new(grant, lifecycle);
+        let db = open.open(&path, cache_bytes.get(), true)?;
+        let mut store = Self::finish_open(db, path)?;
+        store.lifecycle = Some(open.publish());
+        Ok(store)
+    }
+
+    fn finish_open(db: Database, path: PathBuf) -> Result<Self, MetadataDbError> {
+        let txn = db.begin_write()?;
+        crate::tables::materialize_all_tables(&txn)?;
+        txn.commit()?;
+
+        let durable_lsn = load_durable_lsn(&db)?;
         seed_system_schema(&db)?;
 
-        Ok(Self {
-            db,
-            schema_version,
+        Ok(Self::from_opened(db, path, durable_lsn))
+    }
+
+    fn from_opened(db: Database, path: PathBuf, durable_lsn: u64) -> Self {
+        Self {
+            db: Arc::new(db),
+            forget_grace: ForgetGrace::DEFAULT,
+            history_retention: HistoryRetention::default(),
+            lifecycle: None,
             path,
-            durable_lsn: AtomicU64::new(durable_lsn),
-            pending_checkpoints: Mutex::new(HashMap::new()),
-        })
+            namespace_write_fault: std::sync::OnceLock::new(),
+            statement_maintainers: None,
+            checkpoints: CheckpointProgress::new(durable_lsn),
+            entity_keys: None,
+            space_keys: None,
+            aids: None,
+        }
+    }
+
+    pub fn namespace_write_fault(&self) -> Option<MetadataReopenCause> {
+        self.namespace_write_fault.get().copied()
+    }
+
+    pub fn latch_namespace_write_fault(&self, cause: MetadataReopenCause) -> MetadataReopenCause {
+        if self.namespace_write_fault.set(cause).is_ok() {
+            tracing::warn!(error = %cause, "namespace metadata store requires reopen");
+        }
+        *self
+            .namespace_write_fault
+            .get()
+            .expect("a namespace write fault is latched")
+    }
+
+    /// Reclaim the pages this store's committed writes left behind.
+    ///
+    /// redb is a copy-on-write B-tree: a committed write allocates new pages
+    /// and the pages it replaced are reusable only once every read
+    /// transaction that could still reference them has ended. A store written
+    /// in many small transactions therefore holds pages no row needs, and
+    /// this is what returns them to the file.
+    ///
+    /// Answers whether anything moved. Exclusive for the whole call: no
+    /// transaction on this store may be open, and none can be opened until it
+    /// returns, so a caller runs it where the shard is not serving reads.
+    ///
+    /// # Errors
+    /// Any redb compaction failure. The store is unchanged when it fails.
+    pub fn compact(&mut self) -> Result<bool, MetadataDbError> {
+        let db = Arc::get_mut(&mut self.db).ok_or(redb::CompactionError::TransactionInProgress)?;
+        Ok(db.compact(redb::CompactionMode::Balanced)?)
+    }
+
+    /// Attach the retrieval-aid cache that sits beside this store.
+    ///
+    /// Opened by the caller, not here: a store's path is this type's business
+    /// but a sibling file's lifetime is the opener's, and `MetadataDb::open`
+    /// is called on throwaway paths all over the test suite where creating a
+    /// second file would be a surprise.
+    #[must_use]
+    pub fn with_aids(mut self, aids: Arc<crate::AidsCache>) -> Self {
+        self.aids = Some(aids);
+        self
+    }
+
+    /// Attach the retrieval-aid cache in place.
+    pub fn set_aids(&mut self, aids: Arc<crate::AidsCache>) {
+        self.aids = Some(aids);
+    }
+
+    /// This store's retrieval aids, or `None` for a cold cache.
+    ///
+    /// Every caller treats `None` as "no aid for this row", which is the same
+    /// answer an evicted entry gives. Nothing refuses on a missing aid cache:
+    /// §4a's aids are never authoritative, so a store without one answers
+    /// every read, slightly worse ordered.
+    #[must_use]
+    pub fn aids(&self) -> Option<&crate::AidsCache> {
+        self.aids.as_deref()
+    }
+
+    /// Attach the configured forget grace period before sharing the store.
+    #[must_use]
+    pub fn with_forget_grace(mut self, forget_grace: ForgetGrace) -> Self {
+        self.set_forget_grace(forget_grace);
+        self
+    }
+
+    /// Set the forget grace period in place.
+    pub fn set_forget_grace(&mut self, forget_grace: ForgetGrace) {
+        self.forget_grace = forget_grace;
+    }
+
+    /// The grace period for restoring forgotten memories.
+    #[must_use]
+    pub fn forget_grace(&self) -> ForgetGrace {
+        self.forget_grace
+    }
+
+    /// Attach the configured history retention before sharing the store.
+    #[must_use]
+    pub fn with_history_retention(mut self, history_retention: HistoryRetention) -> Self {
+        self.set_history_retention(history_retention);
+        self
+    }
+
+    /// Set the retention policy for subsequent history writes in this store.
+    /// Existing history is untouched by this call.
+    pub fn set_history_retention(&mut self, history_retention: HistoryRetention) {
+        self.history_retention = history_retention;
+    }
+
+    /// Return the current retention policy supplied to new statement writers.
+    #[must_use]
+    pub fn history_retention(&self) -> HistoryRetention {
+        self.history_retention
+    }
+
+    /// Attach the entity graph's key source. Called once, by whoever
+    /// activated the space and therefore holds its keys.
+    #[must_use]
+    pub fn with_entity_keys(mut self, keys: Arc<dyn EntityKeys + Send + Sync>) -> Self {
+        self.entity_keys = Some(keys);
+        self
+    }
+
+    /// Attach the entity graph's key source in place.
+    pub fn set_entity_keys(&mut self, keys: Arc<dyn EntityKeys + Send + Sync>) {
+        self.entity_keys = Some(keys);
+    }
+
+    /// The entity graph's key source.
+    ///
+    /// # Errors
+    /// [`MentionKeyError::NoSpaceKey`] when no key source has been
+    /// attached: without one no tag is computable and no mention is
+    /// readable, which is the same state a purged space is in.
+    pub fn entity_keys(&self) -> Result<&(dyn EntityKeys + Send + Sync), EntityOpError> {
+        self.entity_keys
+            .as_deref()
+            .ok_or(EntityOpError::Key(MentionKeyError::NoSpaceKey))
+    }
+
+    /// The keys this store's sealed payloads open under, or `None` when no
+    /// key source has been attached.
+    ///
+    /// Every per-memory payload class is sealed, so `None` means this store
+    /// writes none and reads none — which is the state to be in rather than
+    /// one to discover later. A payload refuses under `None` exactly as it
+    /// refuses under a destroyed key, which is the coarseness **I5** asks
+    /// for, so handing this straight to a payload reader is not a fail-open:
+    /// it moves the refusal from the table open to the payload.
+    #[must_use]
+    pub fn subject_keys(&self) -> Option<&dyn crate::SubjectDataKeys> {
+        self.entity_keys
+            .as_deref()
+            .map(|k| k as &dyn crate::SubjectDataKeys)
+    }
+
+    /// Attach the key source space provisioning mints from. Called once,
+    /// by whoever holds the keystore — the same keystore the entity
+    /// graph's key source reads, so a space's key and its subjects' keys
+    /// are one tree.
+    #[must_use]
+    pub fn with_space_keys(mut self, keys: Arc<dyn SpaceKeys + Send + Sync>) -> Self {
+        self.space_keys = Some(keys);
+        self
+    }
+
+    /// Attach the space-key source in place.
+    pub fn set_space_keys(&mut self, keys: Arc<dyn SpaceKeys + Send + Sync>) {
+        self.space_keys = Some(keys);
+    }
+
+    /// The key source space provisioning mints from.
+    ///
+    /// Infallible on purpose: with nothing attached this is
+    /// [`RefuseSpaceKeys`], whose every mint refuses. A store with no
+    /// key material therefore provisions no space and admits no write,
+    /// which is the state to be in rather than one to discover later.
+    #[must_use]
+    pub fn space_keys(&self) -> &(dyn SpaceKeys + Send + Sync) {
+        self.space_keys
+            .as_deref()
+            .unwrap_or(&REFUSE_SPACE_KEYS as &(dyn SpaceKeys + Send + Sync))
     }
 
     /// Begin a read transaction. `&self` — many can coexist (redb
     /// uses MVCC). Reads never block writes; writes never block reads.
-    pub fn read_txn(&self) -> Result<ReadTransaction, TransactionError> {
-        self.db.begin_read()
+    pub fn read_txn(&self) -> Result<StoreRead, TransactionError> {
+        StoreRead::begin(&self.db, self.lifecycle.as_ref())
     }
 
     /// Begin a write transaction. Takes `&self` so a shared
@@ -163,11 +781,26 @@ impl MetadataDb {
         self.db.begin_write()
     }
 
-    /// The schema version this file was opened at. Cached; reading
-    /// is O(1).
-    #[must_use]
-    pub fn schema_version(&self) -> u32 {
-        self.schema_version
+    pub fn with_statement_maintainers(
+        mut self,
+        maintainers: Arc<crate::StatementMaintainers>,
+    ) -> Self {
+        self.statement_maintainers = (!maintainers.is_empty()).then_some(maintainers);
+        self
+    }
+
+    pub fn statement_maintainers(&self) -> Option<&Arc<crate::StatementMaintainers>> {
+        self.statement_maintainers.as_ref()
+    }
+
+    pub fn statement_write_txn(
+        &self,
+    ) -> Result<crate::StatementWriteTransaction, TransactionError> {
+        crate::StatementWriteTransaction::begin_with_history_retention(
+            &self.db,
+            self.statement_maintainers.as_ref(),
+            self.history_retention(),
+        )
     }
 
     /// The path the DB was opened from. Useful for diagnostics
@@ -192,124 +825,408 @@ impl MetadataDb {
     }
 }
 
+impl CheckpointState for MetadataDb {
+    fn checkpoints(&self) -> &CheckpointProgress {
+        &self.checkpoints
+    }
+}
+
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
-    use crate::storage_version::{CURRENT_SCHEMA_VERSION, SCHEMA_META_TABLE, SCHEMA_VERSION_KEY};
     use crate::tables::entity_type::{EntityTypeDefinition, ENTITY_TYPES_TABLE};
-    use brain_core::EntityType;
-    use redb::ReadableTable;
+    use crate::tables::scope::DeclScope;
+    use redb::{ReadableTable, ReadableTableMetadata};
 
     fn db_path(dir: &tempfile::TempDir) -> PathBuf {
         dir.path().join("metadata.redb")
     }
 
     #[test]
-    fn open_fresh_creates_schema_v1() {
+    fn memories_metadata_db_carries_forget_grace() {
         let dir = tempfile::tempdir().unwrap();
-        let path = db_path(&dir);
-        let db = MetadataDb::open(&path).unwrap();
-        assert_eq!(db.schema_version(), CURRENT_SCHEMA_VERSION);
-        assert_eq!(db.path(), path.as_path());
-    }
+        let one_day = ForgetGrace::new(std::time::Duration::from_secs(24 * 60 * 60)).unwrap();
+        let default = MetadataDb::open(db_path(&dir)).unwrap();
+        assert_eq!(default.forget_grace(), ForgetGrace::DEFAULT);
 
-    #[test]
-    fn open_existing_reads_schema() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = db_path(&dir);
-        {
-            let _db = MetadataDb::open(&path).unwrap();
-        }
-        // Reopen: same file, same schema version, no error.
-        let db = MetadataDb::open(&path).unwrap();
-        assert_eq!(db.schema_version(), CURRENT_SCHEMA_VERSION);
-    }
-
-    #[test]
-    fn open_too_new_schema_refuses() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = db_path(&dir);
-
-        // Pre-seed a redb file with a schema version newer than this
-        // binary supports.
-        {
-            let raw = Database::create(&path).unwrap();
-            let wtxn = raw.begin_write().unwrap();
-            {
-                let mut t = wtxn.open_table(SCHEMA_META_TABLE).unwrap();
-                t.insert(SCHEMA_VERSION_KEY, &(CURRENT_SCHEMA_VERSION + 99))
-                    .unwrap();
-            }
-            wtxn.commit().unwrap();
-        }
-
-        let err = MetadataDb::open(&path).expect_err("should refuse newer schema");
-        match err {
-            MetadataDbError::Schema(SchemaError::SchemaVersionTooNew { found, supported }) => {
-                assert_eq!(found, CURRENT_SCHEMA_VERSION + 99);
-                assert_eq!(supported, CURRENT_SCHEMA_VERSION);
-            }
-            other => panic!("expected SchemaVersionTooNew, got {other:?}"),
-        }
-    }
-
-    // -----------------------------------------------------------------
-    // Person bootstrap.
-    // -----------------------------------------------------------------
-
-    /// The system schema seeds the six built-in entity types in
-    /// declaration order: Person, Organization, Project, Event,
-    /// Place, Concept. Person stays at id 1 (`EntityType::PERSON_ID`)
-    /// for back-compat with the original single-entity seed.
-    const SEEDED_ENTITY_TYPES: &[(u32, &str)] = &[
-        (1, "Person"),
-        (2, "Organization"),
-        (3, "Project"),
-        (4, "Event"),
-        (5, "Place"),
-        (6, "Concept"),
-    ];
-
-    #[test]
-    fn builtin_entity_types_seeded_on_fresh_open() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = MetadataDb::open(db_path(&dir)).unwrap();
-
-        let rtxn = db.read_txn().unwrap();
-        let t = rtxn.open_table(ENTITY_TYPES_TABLE).unwrap();
-        let mut got: Vec<(u32, String)> = t
-            .iter()
+        let configured = MetadataDb::open(dir.path().join("configured.redb"))
             .unwrap()
-            .map(|e| {
-                let (k, v) = e.unwrap();
-                (k.value(), v.value().name)
-            })
-            .collect();
-        got.sort_by_key(|(id, _)| *id);
-        let expected: Vec<(u32, String)> = SEEDED_ENTITY_TYPES
-            .iter()
-            .map(|(id, n)| (*id, (*n).to_string()))
-            .collect();
-        assert_eq!(got, expected, "fresh open seeds the built-in noun set");
-        assert_eq!(EntityType::PERSON_ID.raw(), 1);
-        assert_eq!(EntityType::PERSON_NAME, "Person");
+            .with_forget_grace(one_day);
+        assert_eq!(configured.forget_grace(), one_day);
+    }
+
+    const CACHE_BYTES: NonZeroUsize = NonZeroUsize::new(1024 * 1024).unwrap();
+
+    use brain_core::{CacheConsumer, MemoryBudget};
+    use std::sync::Mutex;
+
+    #[derive(Clone, Default)]
+    struct Events {
+        observed: Arc<Mutex<Vec<&'static str>>>,
+        retained: Arc<Mutex<Option<CacheGrant>>>,
+    }
+
+    impl Events {
+        fn assert(&self, expected: &[&str]) {
+            let observed = self.observed.lock().unwrap().clone();
+            assert_eq!(observed, expected);
+        }
+    }
+
+    impl StoreObserver for Events {
+        fn on_active(&self) {
+            self.observed.lock().unwrap().push("active");
+        }
+
+        fn on_quiet(&self) {
+            self.observed.lock().unwrap().push("quiet");
+        }
+
+        fn on_released(&self) {
+            self.observed.lock().unwrap().push("released");
+        }
+
+        fn on_close_failed(&self, grant: CacheGrant, cause: &'static str) {
+            assert_eq!(cause, "io");
+            self.observed.lock().unwrap().push("failed");
+            *self.retained.lock().unwrap() = Some(grant);
+        }
+    }
+
+    fn lifecycle_fixture() -> (StoreLifecycle, Events) {
+        let events = Events::default();
+        (StoreLifecycle::new(events.clone()), events)
     }
 
     #[test]
-    fn builtin_entity_types_seed_is_idempotent() {
+    fn store_lifecycle_read_txn_outlives_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = CACHE_BYTES.get() as u64;
+        for (name, consumer) in [
+            ("metadata", CacheConsumer::NamespaceMetadataPageCaches),
+            ("aid", CacheConsumer::AidsPageCaches),
+        ] {
+            let path = dir.path().join(name);
+            let budget = MemoryBudget::from_sensed(Some(bytes));
+            let grant = budget.reserve(consumer, bytes).unwrap();
+            let (lifecycle, events) = lifecycle_fixture();
+
+            let check = |read: &ReadTransaction, second: &ReadTransaction| {
+                events.assert(&["active"]);
+                assert!(lifecycle.is_active());
+                assert_eq!(budget.reserved_bytes(), bytes);
+                assert!(read.list_tables().unwrap().next().is_some());
+                assert!(second.list_tables().unwrap().next().is_some());
+            };
+
+            if name == "metadata" {
+                let store = MetadataDb::open_budgeted(&path, CACHE_BYTES, grant, lifecycle.clone())
+                    .unwrap();
+                let read = store.read_txn().unwrap();
+                let second = store.read_txn().unwrap();
+                drop(store);
+                check(&read, &second);
+                drop(read);
+                events.assert(&["active"]);
+                drop(second);
+            } else {
+                let store =
+                    crate::AidsCache::open_budgeted(&path, CACHE_BYTES, grant, lifecycle.clone())
+                        .unwrap();
+                let read = store.read_txn().unwrap();
+                let second = store.read_txn().unwrap();
+                drop(store);
+                check(read.inner(), second.inner());
+                drop(read);
+                events.assert(&["active"]);
+                drop(second);
+            }
+            assert!(!lifecycle.is_active());
+            events.assert(&["active", "quiet", "released"]);
+            assert_eq!(budget.reserved_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn store_lifecycle_write_txn_defers_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = CACHE_BYTES.get() as u64;
+        for (name, consumer) in [
+            ("metadata", CacheConsumer::NamespaceMetadataPageCaches),
+            ("aid", CacheConsumer::AidsPageCaches),
+        ] {
+            let path = dir.path().join(name);
+            let budget = MemoryBudget::from_sensed(Some(bytes));
+            let grant = budget.reserve(consumer, bytes).unwrap();
+            let (lifecycle, events) = lifecycle_fixture();
+            let check = || {
+                assert_eq!(budget.reserved_bytes(), bytes);
+                assert!(!lifecycle.is_active());
+                events.assert(&[]);
+            };
+            if name == "metadata" {
+                let store = MetadataDb::open_budgeted(&path, CACHE_BYTES, grant, lifecycle.clone())
+                    .unwrap();
+                let write = store.write_txn().unwrap();
+                check();
+                drop(store);
+                check();
+                write.commit().unwrap();
+            } else {
+                let store =
+                    crate::AidsCache::open_budgeted(&path, CACHE_BYTES, grant, lifecycle.clone())
+                        .unwrap();
+                let write = store.write_txn().unwrap();
+                check();
+                drop(store);
+                check();
+                write.commit().unwrap();
+            }
+            events.assert(&["released"]);
+            assert_eq!(budget.reserved_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn store_lifecycle_failed_close_never_notifies_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = CACHE_BYTES.get() as u64;
+        let budget = MemoryBudget::from_sensed(Some(bytes));
+        let grant = budget
+            .reserve(CacheConsumer::NamespaceMetadataPageCaches, bytes)
+            .unwrap();
+        let (lifecycle, events) = lifecycle_fixture();
+        let store = MetadataDb::open_budgeted(db_path(&dir), CACHE_BYTES, grant, lifecycle.clone())
+            .unwrap();
+
+        lifecycle.inject_close_failure();
+        drop(store);
+        events.assert(&["failed"]);
+        assert_eq!(budget.reserved_bytes(), bytes);
+        drop((events, lifecycle));
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn store_lifecycle_unpublished_close_failure_does_not_poison_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = CACHE_BYTES.get() as u64;
+        let budget = MemoryBudget::from_sensed(Some(bytes));
+        let grant = budget
+            .reserve(CacheConsumer::AidsPageCaches, bytes)
+            .unwrap();
+        let (lifecycle, events) = lifecycle_fixture();
+        let open = BudgetedOpen::new(grant, lifecycle.clone());
+
+        let discarded = open
+            .open(&dir.path().join("discarded"), CACHE_BYTES.get(), true)
+            .unwrap();
+        lifecycle.inject_close_failure();
+        assert!(discarded.close().is_err());
+        events.assert(&[]);
+        assert_eq!(budget.reserved_bytes(), bytes);
+
+        let replacement = open
+            .open(&dir.path().join("replacement"), CACHE_BYTES.get(), true)
+            .unwrap();
+        let _lifecycle = open.publish();
+        replacement.close().unwrap();
+        events.assert(&["released"]);
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn store_lifecycle_aid_open_failure_returns_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("parent-is-file");
+        std::fs::write(&path, b"file").unwrap();
+        let bytes = CACHE_BYTES.get() as u64;
+        let budget = MemoryBudget::from_sensed(Some(2 * bytes));
+        let _existing = budget
+            .reserve(CacheConsumer::AidsPageCaches, bytes)
+            .unwrap();
+        let grant = budget
+            .reserve(CacheConsumer::AidsPageCaches, bytes)
+            .unwrap();
+        let (lifecycle, events) = lifecycle_fixture();
+        let error =
+            crate::AidsCache::open_budgeted(path.join("aids.cache"), CACHE_BYTES, grant, lifecycle)
+                .unwrap_err();
+        assert!(matches!(error, crate::aids::AidsCacheError::Io { .. }));
+        events.assert(&[]);
+        assert_eq!(budget.reserved_bytes(), bytes);
+    }
+
+    #[test]
+    fn store_lifecycle_aid_grant_too_small() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing").join("aids.cache");
+        let bytes = CACHE_BYTES.get() as u64;
+        let budget = MemoryBudget::from_sensed(Some(bytes));
+        let grant = budget
+            .reserve(CacheConsumer::AidsPageCaches, bytes - 1)
+            .unwrap();
+        let (lifecycle, events) = lifecycle_fixture();
+        let error =
+            crate::AidsCache::open_budgeted(&path, CACHE_BYTES, grant, lifecycle).unwrap_err();
+        assert!(
+            matches!(error, crate::aids::AidsCacheError::CacheGrantTooSmall { requested, granted }
+            if requested == CACHE_BYTES.get() && granted == bytes - 1)
+        );
+        assert!(!path.parent().unwrap().exists());
+        events.assert(&[]);
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn store_lifecycle_admission_formats_limits() {
+        let saturated = MetadataDbError::Admission(StoreAdmission::Saturated {
+            capacity: NonZeroUsize::new(17).unwrap(),
+        });
+        assert_eq!(
+            saturated.to_string(),
+            "namespace store capacity of 17 is saturated"
+        );
+        let budget = MemoryBudget::from_sensed(Some(23));
+        let refusal = budget
+            .reserve(CacheConsumer::AidsPageCaches, 41)
+            .unwrap_err();
+        let err = MetadataDbError::Admission(StoreAdmission::Budget(refusal));
+        assert_eq!(
+            err.to_string(),
+            "aids_page_caches asked for 41 bytes and the memory budget has 23 left"
+        );
+    }
+
+    #[test]
+    fn budgeted_open_retains_charge_through_transaction() {
         let dir = tempfile::tempdir().unwrap();
         let path = db_path(&dir);
+        let bytes = CACHE_BYTES.get() as u64;
+        let budget = MemoryBudget::from_sensed(Some(bytes));
+        let consumer = CacheConsumer::NamespaceMetadataPageCaches;
+        let grant = budget.reserve(consumer, bytes).unwrap();
+        let db =
+            MetadataDb::open_budgeted(&path, CACHE_BYTES, grant, lifecycle_fixture().0).unwrap();
+        assert_eq!(budget.reserved_bytes(), bytes);
 
-        drop(MetadataDb::open(&path).unwrap());
+        let read = db.read_txn().unwrap();
+        let write = db.write_txn().unwrap();
+        drop(db);
+        assert_eq!(budget.reserved_bytes(), bytes);
+        assert!(matches!(
+            MetadataDb::open(&path),
+            Err(MetadataDbError::Database(
+                redb::DatabaseError::DatabaseAlreadyOpen
+            ))
+        ));
+        write.commit().unwrap();
+        assert_eq!(budget.reserved_bytes(), bytes);
+        drop(read);
+        assert_eq!(budget.reserved_bytes(), 0);
+        MetadataDb::open(&path).unwrap();
+    }
+
+    #[test]
+    fn budgeted_open_failure_returns_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing").join("metadata.redb");
+        let bytes = CACHE_BYTES.get() as u64;
+        let budget = MemoryBudget::from_sensed(Some(2 * bytes));
+        let consumer = CacheConsumer::NamespaceMetadataPageCaches;
+        let _existing = budget.reserve(consumer, bytes).unwrap();
+
+        let grant = budget.reserve(consumer, bytes).unwrap();
+        assert_eq!(budget.reserved_bytes(), 2 * bytes);
+        let err = MetadataDb::open_budgeted(&path, CACHE_BYTES, grant, lifecycle_fixture().0)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            MetadataDbError::Database(redb::DatabaseError::Storage(
+                redb::StorageError::Io(error)
+            )) if error.kind() == std::io::ErrorKind::NotFound
+        ));
+        assert_eq!(budget.reserved_bytes(), bytes);
+
+        let grant = budget.reserve(consumer, bytes - 1).unwrap();
+        let path = db_path(&dir);
+        assert!(matches!(
+            MetadataDb::open_budgeted(&path, CACHE_BYTES, grant, lifecycle_fixture().0),
+            Err(MetadataDbError::CacheGrantTooSmall { .. })
+        ));
+        assert_eq!(budget.reserved_bytes(), bytes);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn namespace_write_fault_is_scoped_to_the_open_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_path(&dir);
         let db = MetadataDb::open(&path).unwrap();
-        let rtxn = db.read_txn().unwrap();
-        let t = rtxn.open_table(ENTITY_TYPES_TABLE).unwrap();
-        let rows: usize = t.iter().unwrap().count();
+        let first = MetadataReopenCause::PreviousIo;
+
+        assert_eq!(db.namespace_write_fault(), None);
+        assert_eq!(db.latch_namespace_write_fault(first), first);
         assert_eq!(
-            rows,
-            SEEDED_ENTITY_TYPES.len(),
-            "re-open must not duplicate the built-in entity-type seeds",
+            db.latch_namespace_write_fault(MetadataReopenCause::DatabaseClosed),
+            first
         );
+        assert_eq!(db.namespace_write_fault(), Some(first));
+
+        drop(db);
+        let reopened = MetadataDb::open(&path).unwrap();
+        assert_eq!(reopened.namespace_write_fault(), None);
+    }
+
+    #[test]
+    fn open_materializes_metadata_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_path(&dir);
+        for _ in 0..2 {
+            let db = MetadataDb::open(&path).unwrap();
+            assert_eq!(db.path(), path.as_path());
+            db.read_txn()
+                .unwrap()
+                .open_table(CHECKPOINTS_TABLE)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn open_refuses_a_foreign_checkpoint_table() {
+        const FOREIGN: redb::TableDefinition<u64, &[u8]> =
+            redb::TableDefinition::new("checkpoints");
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_path(&dir);
+        {
+            let db = Database::create(&path).unwrap();
+            let txn = db.begin_write().unwrap();
+            txn.open_table(FOREIGN).unwrap();
+            txn.commit().unwrap();
+        }
+        assert!(matches!(
+            MetadataDb::open(&path),
+            Err(MetadataDbError::Table(_))
+        ));
+    }
+
+    // -----------------------------------------------------------------
+    // System schema bootstrap.
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn system_schema_open_and_reopen_have_no_declared_entity_types() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_path(&dir);
+        for _ in 0..2 {
+            let db = MetadataDb::open(&path).unwrap();
+            let txn = db.read_txn().unwrap();
+            assert!(txn
+                .open_table(ENTITY_TYPES_TABLE)
+                .unwrap()
+                .is_empty()
+                .unwrap());
+        }
     }
 
     #[test]
@@ -320,12 +1237,6 @@ mod tests {
         // First open seeds the system schema → schema_active("brain") = Some(1).
         drop(MetadataDb::open(&path).unwrap());
 
-        // Inject a fresh user-namespace entity type with id=42 between
-        // opens. The injected name doesn't collide with any built-in,
-        // so a hypothetical re-seed would surface as either a
-        // duplicate-name error or an extra Person row at the next id.
-        // Because schema_active("brain") is already set, the next open
-        // must NOT re-run the system schema seed.
         {
             let db = redb::Database::create(&path).unwrap();
             let wtxn = db.begin_write().unwrap();
@@ -333,7 +1244,7 @@ mod tests {
                 let mut t = wtxn.open_table(ENTITY_TYPES_TABLE).unwrap();
                 let row = EntityTypeDefinition::new(
                     brain_core::EntityTypeId(42),
-                    brain_core::NamespaceId::SYSTEM.raw(),
+                    7,
                     "UserCustomNoun".into(),
                     Vec::new(),
                     1_700_000_000_000_000_000,
@@ -350,13 +1261,7 @@ mod tests {
         let t = rtxn.open_table(ENTITY_TYPES_TABLE).unwrap();
         let mut rows: Vec<u32> = t.iter().unwrap().map(|e| e.unwrap().0.value()).collect();
         rows.sort_unstable();
-        // The six built-in nouns (ids 1..=6) from the first seed plus
-        // the injected user row at id 42. No re-registration.
-        assert_eq!(
-            rows,
-            vec![1, 2, 3, 4, 5, 6, 42],
-            "second open must not re-seed",
-        );
+        assert_eq!(rows, [42], "reopen preserves the user declaration");
     }
 
     // -----------------------------------------------------------------
@@ -369,10 +1274,13 @@ mod tests {
         let db = MetadataDb::open(db_path(&dir)).unwrap();
 
         let rtxn = db.read_txn().unwrap();
-        let got =
-            crate::relation::types::relation_type_lookup_by_qname(&rtxn, "brain", "related_to")
-                .unwrap()
-                .expect("brain:related_to seeded");
+        let got = crate::relation::types::relation_type_lookup_by_qname(
+            &rtxn,
+            DeclScope::base("brain"),
+            "related_to",
+        )
+        .unwrap()
+        .expect("brain:related_to seeded");
         assert_eq!(got.canonical(), "brain:related_to");
         assert_eq!(got.cardinality, brain_core::Cardinality::ManyToMany);
         assert!(got.is_symmetric);
@@ -389,9 +1297,10 @@ mod tests {
 
         let rtxn = db.read_txn().unwrap();
         let all = crate::relation::types::relation_type_list(&rtxn, Some("brain")).unwrap();
-        // The system schema seeds 4 brain relation types
-        // (`related_to`, `reports_to`, `co_authored`, `family_of`).
-        // Idempotent on reopen — count stays at 4, not 8.
-        assert_eq!(all.len(), 4, "re-open must not duplicate built-in seeds");
+        assert_eq!(
+            all.len(),
+            1,
+            "re-open must not duplicate the generic relation type"
+        );
     }
 }

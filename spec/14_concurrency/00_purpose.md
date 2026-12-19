@@ -1,6 +1,6 @@
-# 14. Concurrency + Epoch Model
+# 14. Concurrency + Publication Model
 
-> **TL;DR.** Brain eliminates contention rather than synchronizing it. Single-writer-per-shard removes writer-vs-writer locks; readers pin to an epoch and run lock-free against an `ArcSwap`-published snapshot; `crossbeam-epoch` reclaims old state once no readers hold references. Each shard pins to one CPU core under Glommio's cooperative-async executor. No mutex on the read path, no global locks anywhere, no shared mutable state — the writer mutates its own copies and atomically publishes.
+> **TL;DR.** Brain eliminates contention rather than synchronizing it. One writer per shard removes writer-vs-writer locks; readers run lock-free against an `ArcSwap`-published, immutable snapshot and hold it by `Arc`, which also reclaims the old one once the last reader lets go — there is no epoch protocol and no reader pin. Each shard is one Glommio executor on one thread under a cooperative-async model — **schedulable on any core, not pinned to one** — where a bounded number of requests are in flight at once and the redb write transaction, which contains no await, serializes them structurally. No mutex on the read path, no global locks anywhere, no shared mutable state: the writer mutates its own copies and atomically publishes.
 
 ## Status
 
@@ -10,18 +10,18 @@
 | Audience | Storage-layer authors; engine implementers |
 | Voice | Third-person factual + RFC2119 normative |
 | Depends on | [08. Storage](../08_storage/00_purpose.md), [09. Indexing](../09_indexing/00_purpose.md), [10. Metadata + Graph Store](../10_metadata/00_purpose.md), [12. Query Optimizer](../12_query_optimizer/00_purpose.md) |
-| Referenced by | [15. Background Workers](../15_background_workers/00_purpose.md), [16. Sharding & Clustering](../16_sharding/00_purpose.md) |
+| Referenced by | [15. Background Workers](../15_background_workers/00_purpose.md), [16. Sharding](../16_sharding/00_purpose.md) |
 
 ## What this spec defines
 
-How Brain manages concurrent operations on shared state — the epoch-based reclamation protocol, the single-writer-per-shard discipline, the publication mechanism, and how readers and writers stay out of each other's way.
+How Brain manages concurrent operations on shared state — the one-writer-per-shard discipline, the publication mechanism, how old state is reclaimed, and how readers and writers stay out of each other's way.
 
 This is Brain's "concurrency contract" — the rules every layer follows to ensure correctness and performance under concurrency.
 
 Most concurrent systems suffer from one of two problems: too much locking (slow) or too little (incorrect). Brain's strategy is to **eliminate** sources of contention rather than synchronize them, by using:
 
-- **Single-writer-per-shard** — within a shard, there's only one writer, so writer-vs-writer contention doesn't exist.
-- **Epoch-based reclamation** — readers don't lock; they pin to an epoch and the writer ensures their view stays valid.
+- **One writer per shard** — within a shard, mutations go through one writer handle and one transaction at a time, so writer-vs-writer contention doesn't exist.
+- **Immutable publication** — readers don't lock and don't pin; they take an `Arc` to a snapshot that cannot change underneath them.
 - **Atomic publication** — writers prepare changes, then atomically swap them in.
 
 These mechanisms together let readers run lock-free against a stable snapshot while writers proceed independently.
@@ -29,56 +29,67 @@ These mechanisms together let readers run lock-free against a stable snapshot wh
 ## What this document covers
 
 - The core concurrency principles.
-- The single-writer-per-shard discipline and its rationale.
-- Epoch-based reclamation: why and how.
+- The one-writer-per-shard discipline and its rationale.
+- Reclamation by refcount: why no epoch protocol is needed.
 - The atomic publication protocol.
-- The role of `ArcSwap` and `crossbeam-epoch`.
+- The role of `ArcSwap` and `Arc`.
 - Cooperative yielding for fairness.
 - Failure modes specific to concurrency.
 
 ## What this document does not cover
 
-- **Cross-shard coordination.** Defined in [16. Sharding & Clustering](../16_sharding/00_purpose.md).
+- **Cross-shard coordination.** Defined in [16. Sharding](../16_sharding/00_purpose.md).
 - **Background workers' specific concurrency.** Defined in [15. Background Workers](../15_background_workers/00_purpose.md).
 - **Storage-layer transactions.** Defined in [08. Storage](../08_storage/00_purpose.md) and [10. Metadata + Graph Store](../10_metadata/00_purpose.md).
 
 ## 1. The big picture
 
-Each shard runs on a dedicated OS thread, pinned to a CPU core. On that thread, Glommio runs a cooperative-async executor that schedules many tasks:
+Each shard runs on a dedicated OS thread with `Placement::Unbound` — **the thread is schedulable on any core; Brain does not pin it**. `Placement::Fixed` is not reachable from configuration: no key feeds it and the spawn path never sets it. On that thread, Glommio runs a cooperative-async executor over two task queues:
 
-- Connection handlers.
-- Request executors.
-- The single writer task.
-- Background workers.
+| Task queue | Shares | Contents |
+|---|---|---|
+| default | 1 000 | Connection handlers, request executors, the write path, both text indexers |
+| `brain-workers` | 250 | Every registered background worker |
+
+Glommio splits CPU between queues by share, so background work is scheduled behind request work without being starved: shares bind only when something else wants to run.
 
 Tasks share the shard's data structures: the arena, the metadata, the HNSW. Concurrency is between these tasks; they all run on the same thread (no preemption between them; cooperative yields).
 
-The single-writer-per-shard discipline means:
+The shard's receive loop does not run one request to completion before taking the next. Each dispatch takes an admission permit and is detached onto the same executor, so the loop returns to its receive immediately and a bounded number of requests are in flight at once. The one-writer-per-shard discipline means:
 
-- Mutations to shard state happen in one task (the writer).
+- Mutations to shard state go through one writer handle, reached by every in-flight request.
+- Only one redb write transaction is open at a time, because the block that opens, applies and commits it contains no await point and therefore cannot be interleaved on a single-threaded executor.
 - Many tasks read concurrently.
 - Readers don't lock; they pin to a stable view.
 - The writer publishes new views atomically.
 
 ## 2. The decisions and consequences
 
-### Decision: single-writer per shard.
+### Decision: one writer per shard.
 
 Consequence: no writer-vs-writer locks; no two-phase commit; simple control flow.
 
-Trade-off: write throughput is bounded by single-writer speed (~10K writes/sec sustained). Scaling is by adding more shards.
+Trade-off: write throughput is bounded by how fast one shard can commit. The design target is on the order of 10K writes/sec sustained — **a target, not a measurement**. Scaling is by adding more shards.
+
+### Decision: concurrent dispatch, structurally serialized commits.
+
+Consequence: a request that is waiting on its WAL fsync does not block the next request from reaching the log, so the group-commit window has more than one record to fold.
+
+Trade-off: a bound is required, and the dispatch path must keep the redb transaction await-free or the serialization guarantee is lost.
 
 ### Decision: lock-free reads via atomic publication.
 
 Consequence: readers never block on writers; reads have predictable latency.
 
-Trade-off: brief delay between write and visibility (~10 ms publication interval).
+Trade-off: **not a visibility delay.** Publication is not a visibility gate — a fresh vector is in the index's pending tier and found by search before any publish folds it into the main graph, and the HNSW insert itself lands synchronously before the write's ack. There is no publication interval to wait out and no `consistency` request parameter.
 
-### Decision: epoch-based reclamation.
+The real trade-off is in the lexical lane: a memory's tantivy entry waits on a group commit (`[index] tantivy_commit_ms`, 1 s), and its arrival shifts RRF fusion. A memory written and immediately recalled is returned on the first call 47 times in 57 — the measured visibility guarantee, and the one to state rather than "immediately visible".
 
-Consequence: writers can free memory safely when no readers hold references.
+### Decision: reclaim whole published generations by refcount.
 
-Trade-off: complexity of epoch tracking; brief delay before reclaim.
+Consequence: a writer frees old state safely with no protocol to run — the last reader to drop its `Arc` drops the structure.
+
+Trade-off: the superseded generation stays resident until that last reader lets go, so memory peaks across a publish. Reclamation is all-or-nothing per generation; individual nodes are never freed.
 
 ### Decision: cooperative yielding.
 
@@ -102,9 +113,10 @@ Each has costs:
 
 The Brain approach avoids the issues by:
 
-- Pinning writes to one task per shard (no writer contention).
+- Routing every mutation on a shard through one writer handle (no writer contention).
 - Letting readers run on a snapshot (no read-vs-write contention).
-- Using well-understood primitives (`ArcSwap`, epoch-based reclamation) where coordination is needed.
+- Using well-understood primitives (`ArcSwap`, `Arc`) where coordination is needed.
+- Serializing the commit structurally — an await-free transaction body on a single-threaded executor — rather than with a lock.
 
 ## 4. The "shared-nothing within a shard" claim
 
@@ -112,7 +124,7 @@ Within a shard, tasks share data via:
 
 - The shard's data structures (arena, metadata, HNSW), accessed via reference.
 - Channels (writer's input queue).
-- Atomic primitives (publication, epoch counters).
+- Atomic primitives (publication, the published-generation counter, the durable watermark).
 
 There's no traditional shared mutable state — everything is immutable from a reader's perspective; the writer mutates only its own copies before publishing.
 
@@ -133,27 +145,29 @@ The latency of these reads is dominated by the actual work (search, lookup), not
 
 ## 6. The writer's path
 
-The writer's hot path:
+The write hot path, per request:
 
 ```
-1. Receive operation from the queue.
-2. (Optionally) batch with other operations.
-3. Acquire write transaction (uncontended on this shard).
-4. Apply changes.
-5. fsync WAL.
-6. Commit transaction.
-7. Update in-memory derived state (HNSW, etc.).
-8. Periodically: advance epoch, publish new ANN snapshot.
-9. Send ack back to executor.
+1. Take an admission permit; the shard's receive loop moves on.
+2. Append the operation's WAL records; await the group-commit fsync.
+3. Apply in-memory derived state (HNSW).
+4. Open the redb write transaction, apply every phase, stamp
+   idempotency, commit — all synchronous, no await inside.
+5. Publish the committed LSN range to the shard's durable watermark.
+6. Send the ack; release the permit.
 ```
 
-There's no lock acquisition. The writer is the only mutator; serialization is implicit.
+There's no lock acquisition. Steps 1–3 of two requests may overlap; step 4 cannot. The transaction body contains no await point, so once a request enters it the executor has nowhere else to go until `commit()` returns — serialization is structural, not enforced.
 
-## 7. The epoch protocol's role
+The admission bound is derived from the WAL group-commit batch budget rather than configured on its own: `max_batch_bytes / 4 KiB`, floored at two. Two is the smallest bound that means anything — one would reproduce serial dispatch, zero would wedge the shard. At the default 60 KiB batch, the bound is 15. Widening the commit window and its batch budget widens the concurrency to match.
 
-For derived state (HNSW), the writer mutates in place and periodically publishes via ArcSwap. Old versions of the state may still be in use by in-flight readers; they're freed via the epoch protocol.
+When every permit is out, the shard parks on its receive. It does not shed: the request stays in the channel and is served in arrival order. Parking the receive also parks the shard's cheap requests, which is deliberate — in-order service of a saturated shard is preferable to a second scheduling lane with unreasoned starvation behavior.
 
-Without epochs, freeing too early would crash readers; freeing too late would leak memory. The epoch protocol gives the writer a clear signal for when it's safe to free.
+## 7. How old state is reclaimed
+
+For derived state (HNSW), the writer builds a new immutable index and publishes it via `ArcSwap`. Old versions may still be in use by in-flight readers, so they are freed when the last `Arc` to them is dropped.
+
+Freeing too early would leave readers holding a dangling view; freeing too late would leak. `Arc`'s refcount answers exactly that question, and it can be relied on here because the published structure is replaced wholesale rather than edited under readers. Brain therefore runs no reclamation protocol of its own: no pins, no grace periods, no deferred-destroy queue. See [`02_writer_model.md`](02_writer_model.md) under Reclamation.
 
 ## 8. Concurrency control by component
 
@@ -161,24 +175,26 @@ Each component has its own discipline:
 
 | Component | Concurrency control |
 |---|---|
-| Storage (arena, WAL) | Single-writer; lock-free reads via mmap |
-| Metadata (redb) | redb's MVCC |
-| ANN (HNSW) | ArcSwap publication + epoch-based reclamation |
+| Storage (arena, WAL) | One group committer per shard; the arena is read in production exactly once per restart, to rebuild the HNSW |
+| Metadata (redb) | redb's MVCC. Reads are deserialize-on-read, **not** zero-copy — rkyv is the on-disk encoding, and the read decodes it |
+| Vector index (HNSW) | `ArcSwap` publication of immutable generations + `Arc` refcount reclamation; recent inserts answered from a brute-forced pending tier behind an `RwLock` |
+| Lexical index (tantivy) | Per-shard writer behind its own `ArcSwap`, fed by a backpressuring post-commit drain task, group-committing on `tantivy_commit_n` / `tantivy_commit_ms` |
 
 Each is well-suited to its component's access pattern. Together they form a coherent system.
 
 ## 9. The "no global locks" principle
 
-There's no global lock that any operation must take. Even shard-wide events (like a snapshot) don't take global locks — they coordinate per-shard.
+There's no global lock that any operation must take. Even a snapshot takes none: it `load`s the published index generation and does not pause writes, because the durable watermark already tells it what it may claim.
 
-This means a misbehaving operation on one shard doesn't affect other shards. Failure modes are contained.
+This means a misbehaving operation on one shard doesn't affect other shards. Failure modes are contained — within a shard, though, every task shares one executor, so a task that never yields blocks that shard entirely.
 
 ## 10. The compositional reasoning
 
 For correctness reasoning:
 
 - A reader sees a consistent view of one shard's state at one point in time.
-- A writer's changes are atomic per operation (per-WAL-record).
+- A write's changes are atomic per operation: every phase of one write, plus its idempotency row, commits in a single redb transaction or none of it does.
+- Writes on one shard commit one at a time, but not necessarily in LSN order — two concurrent requests may reach the transaction in the opposite order to the one in which they reached the log. Durability bookkeeping therefore tracks a contiguous committed prefix rather than a maximum; see [`02_writer_model.md`](02_writer_model.md).
 - Cross-shard operations are not atomic; each shard is independent.
 
 These rules compose: a complex operation across multiple shards is "consistent per shard, eventually consistent globally". Agents that need stronger semantics across shards must coordinate at the application layer.

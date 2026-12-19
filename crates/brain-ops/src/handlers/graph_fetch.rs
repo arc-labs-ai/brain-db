@@ -4,116 +4,169 @@
 //! caller's `(namespace, space)` typed-graph state and returns a page of
 //! nodes + edges plus an opaque keyset cursor.
 //!
-//! ## Pagination spine
+//! ## One ordered sequence of rows
 //!
-//! The one typed-graph index that is `(namespace, space)`-prefixed is
-//! `STATEMENTS_BY_SUBJECT_TABLE`, so that is the pagination spine: each page
-//! ranges it forward from the cursor and takes up to `limit` statements. The
-//! entity set is *derived from traversal* — subjects and entity-objects of
-//! the statements on the page, plus the relation/mention neighbours of those
-//! entities — rather than a dedicated entity index. A purely-relational
-//! entity that is never a statement subject/object surfaces only if a
-//! neighbouring statemented entity pulls it in; a fully-isolated entity does
-//! not surface at all (it has nothing to render).
+//! The export is a single sequence of rows — a row is one node or one edge —
+//! walked over the space's own `(namespace, space)`-prefixed indexes, in four
+//! phases:
 //!
-//! ## Completeness, not disjointness
+//! 1. **Entities** — one node per live entity, in `ENTITY_BY_TYPE` order.
+//! 2. **Relations** — for each entity in the same order, one edge per current
+//!    relation it is the stored source of (a symmetric relation once, from its
+//!    stored source), in edge-key order.
+//! 3. **Statements** — `STATEMENTS_BY_SUBJECT` order. A statement whose object
+//!    is another entity is one `Fact` edge; a statement with a value object,
+//!    or whose object is its own subject, is a statement node plus its
+//!    `HasStatement` edge (with `include_statements`). Current and contested
+//!    claims are exported with their state.
+//! 4. **Memories** (with `include_memories`) — `MEMORIES_BY_SCOPE` order: the
+//!    memory node, then its `Mentions` edges, then (with
+//!    `include_memory_edges`) its memory↔memory edges, symmetric kinds once
+//!    per pair.
 //!
-//! An entity can be reached on more than one page, so its relation/mention
-//! edges may be emitted on more than one page. Every node and edge carries a
-//! stable id; the client accumulates them into a set and dedups by id. The
-//! server guarantees each node/edge appears in *at least one* page, not that
-//! pages are disjoint — this is what lets the cursor stay a single keyset
-//! position instead of a growing "seen" set.
-//!
-//! ## Memory edges
-//!
-//! `include_memory_edges` adds the stored memory↔memory links (`SimilarTo`,
-//! `FollowedBy`, …). Those hang off *memories*, which sit two hops off the
-//! statement spine: page statements → subject/object entities → mentioning
-//! memories. So the flag requires `include_memories` — that is the layer
-//! that puts memory nodes on the page at all — and is rejected without it.
-//!
-//! An edge may point at a memory that mentions no entity on this page. Rather
-//! than drop it (a lost edge violates completeness) or emit it dangling (the
-//! client cannot render an unknown endpoint), the far memory is emitted as a
-//! node too. That is exactly the completeness-not-disjointness contract: the
-//! node set widens, the client dedups by id. The walk is one hop — far
-//! memories are endpoints, not new seeds — so the page stays bounded.
+//! A page holds at most `limit` rows and its cursor is the position of its
+//! last row, so each row appears on exactly one page. An edge may name a node
+//! delivered on another page; the client joins them by id.
 
-use std::collections::HashSet;
+use redb::ReadableTable;
+use std::collections::BTreeMap;
 
+use brain_core::nodes::relation::ValidityFilter;
 use brain_core::{
-    EdgeKind, EdgeKindRef, EntityId, MemoryId, NodeRef, StatementId, StatementObject,
-    StatementValue, SubjectRef,
+    Currency, EdgeKind, EdgeKindRef, EntityId, MemoryId, NodeRef, Statement, StatementId,
+    StatementObject, StatementValue, SubjectRef,
 };
+use brain_metadata::relation::filter::RelationFilter;
 use brain_metadata::relation::types::relation_type_get;
-use brain_metadata::schema::predicate::predicate_get;
+use brain_metadata::schema::predicate::{predicate_get, predicate_surface};
 use brain_metadata::statement::statement_get;
 use brain_metadata::tables::edge::{walk_incoming, walk_outgoing};
-use brain_metadata::tables::entity::ENTITIES_TABLE;
-use brain_metadata::tables::entity_type::ENTITY_TYPES_TABLE;
-use brain_metadata::tables::memory::MEMORIES_TABLE;
+use brain_metadata::tables::entity::{ByTypeKey, ENTITIES_TABLE, ENTITY_BY_TYPE_TABLE};
+use brain_metadata::tables::entity_mention::EntityKeys;
+use brain_metadata::tables::memory::{MEMORIES_BY_SCOPE_TABLE, MEMORIES_TABLE};
+use brain_metadata::tables::relation::relation_from_metadata;
 use brain_metadata::tables::relation::RELATION_METADATA_TABLE;
 use brain_metadata::tables::statement::STATEMENTS_BY_SUBJECT_TABLE;
-use brain_metadata::tables::text::TEXTS_TABLE;
 use brain_metadata::RowScope;
+use brain_metadata::TextReader;
+use brain_protocol::ops::relation::{
+    typed_relation_qualification, RelationIdentity, ValidityFilterWire,
+};
+use brain_protocol::shared::enums::ClaimStateWire;
 use brain_protocol::{
     GraphEdge, GraphEdgeKindWire, GraphFetchRequest, GraphFetchResponseFrame, GraphNode,
+    GraphNodeKindWire, GraphStatementRef,
 };
 
-use crate::context::OpsContext;
 use crate::error::OpError;
 
-/// Cursor wire-format version. A mismatch means the client echoed a cursor
-/// minted by an incompatible server build → treat as stale.
-const CURSOR_VERSION: u8 = 1;
-
-/// Serialized `STATEMENTS_BY_SUBJECT` key: `ns(4) + space(16) + subject(16)
-/// + kind(1) + predicate(4) + is_current(1) + statement_id(16)`.
-const STMT_KEY_LEN: usize = 4 + 16 + 16 + 1 + 4 + 1 + 16;
-
-/// `[version(1)][flags(1)][stmt_key(58)]`.
-const CURSOR_LEN: usize = 1 + 1 + STMT_KEY_LEN;
-
-/// Max statements consumed off the spine per page. The wire caps `limit` at
-/// this too; nodes/edges per page are bounded by it via the traversal.
+/// Most rows one page may hold.
 const MAX_LIMIT: u32 = 500;
-
-/// Per-entity cap on relation + mention edges walked in one page, so a single
-/// hub entity (thousands of relations) can't explode a page. A hub whose
-/// edges exceed this is truncated on the page it's reached; the rest surface
-/// on later pages that re-reach it (completeness-not-disjointness).
-const MAX_EDGES_PER_ENTITY: usize = 512;
-
-/// Per-memory cap on builtin memory↔memory edges walked in one page — the
-/// memory-side counterpart of [`MAX_EDGES_PER_ENTITY`], and deliberately the
-/// same number so one hub memory can't outweigh a hub entity. Truncation is
-/// safe for the same reason: a later page that re-reaches the memory emits
-/// the rest.
-const MAX_EDGES_PER_MEMORY: usize = MAX_EDGES_PER_ENTITY;
-
-/// Node kind bytes (mirror `GraphNodeKindWire`).
-const NODE_ENTITY: u8 = 0;
-const NODE_STATEMENT: u8 = 1;
-const NODE_MEMORY: u8 = 2;
-
-/// Edge kind bytes (mirror `GraphEdgeKindWire`). The memory↔memory kinds are
-/// derived from `EdgeKind` via `GraphEdgeKindWire::from`, not spelled here.
-const EDGE_RELATION: u8 = 0;
-const EDGE_FACT: u8 = 1;
-const EDGE_HAS_STATEMENT: u8 = 2;
-const EDGE_MENTIONS: u8 = 3;
 
 const FLAG_STATEMENTS: u8 = 0b0001;
 const FLAG_MEMORIES: u8 = 0b0010;
 const FLAG_TOMBSTONED: u8 = 0b0100;
 const FLAG_MEMORY_EDGES: u8 = 0b1000;
 
+/// `STATEMENTS_BY_SUBJECT` key: `(ns, space, subject, kind, predicate,
+/// is_current, statement_id)`.
 type StmtKey = (u32, [u8; 16], [u8; 16], u8, u32, u8, [u8; 16]);
+/// `MEMORIES_BY_SCOPE` key: `(ns, space, memory_id)`.
+type MemoryKey = (u32, [u8; 16], [u8; 16]);
+/// A relation edge under its source entity: `(relation type, target, relation id)`.
+type RelationEdgeKey = (u32, [u8; 16], [u8; 16]);
+/// A memory's edge: `(wire edge kind, other endpoint, disambiguator)`.
+type MemoryEdgeKey = (u8, [u8; 16], [u8; 16]);
 
-pub fn handle_graph_fetch(
+/// What of a statement a page has delivered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StatementPart {
+    /// Every row of the statement.
+    Done,
+    /// The statement node, not yet its `HasStatement` edge.
+    Node,
+}
+
+/// What of a memory a page has delivered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MemoryPart {
+    /// The node, none of its edges.
+    Node,
+    /// The node and its edges up to and including this one.
+    Edge(MemoryEdgeKey),
+}
+
+/// The position of one row in the export: a page resumes strictly after it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Position {
+    Entities(ByTypeKey),
+    Relations(ByTypeKey, RelationEdgeKey),
+    Statements(StmtKey, StatementPart),
+    Memories(MemoryKey, MemoryPart),
+}
+
+const PHASE_ENTITIES: u8 = 0;
+const PHASE_RELATIONS: u8 = 1;
+const PHASE_STATEMENTS: u8 = 2;
+const PHASE_MEMORIES: u8 = 3;
+
+impl Position {
+    const fn phase(&self) -> u8 {
+        match self {
+            Self::Entities(_) => PHASE_ENTITIES,
+            Self::Relations(..) => PHASE_RELATIONS,
+            Self::Statements(..) => PHASE_STATEMENTS,
+            Self::Memories(..) => PHASE_MEMORIES,
+        }
+    }
+}
+
+/// One node or edge and the position after which the next page resumes.
+enum Row {
+    Node(GraphNode),
+    Edge(GraphEdge),
+}
+
+/// The rows of one page. It gathers one row past `limit` so the page knows
+/// whether another follows without a second walk.
+struct Page<'k> {
+    keys: &'k dyn EntityKeys,
+    scope: RowScope,
+    include_statements: bool,
+    include_memories: bool,
+    include_memory_edges: bool,
+    include_tombstoned: bool,
+    filter: RelationFilter,
+    validity: ValidityFilter,
+    capacity: usize,
+    rows: Vec<(Row, Position)>,
+    qnames: brain_metadata::EntityTypeQnames,
+}
+
+impl Page<'_> {
+    fn full(&self) -> bool {
+        self.rows.len() >= self.capacity
+    }
+
+    fn push(&mut self, row: Row, at: Position) {
+        self.rows.push((row, at));
+    }
+}
+
+/// GRAPH_FETCH of one store's read transaction: one page of `scope`'s typed
+/// graph and the cursor that resumes it. `keys` names entities and opens the
+/// text of every memory node on the page.
+///
+/// # Errors
+/// InvalidRequest for a limit outside `1..=MAX_LIMIT`, memory edges without
+/// memories, an empty or unbounded validity window, or a cursor that is stale
+/// or minted for another scope; Internal for a row that does not read or a
+/// memory text that does not open.
+pub fn graph_fetch_in(
+    rtxn: &redb::ReadTransaction,
+    scope: RowScope,
+    keys: &dyn EntityKeys,
     req: GraphFetchRequest,
-    ctx: &OpsContext,
 ) -> Result<GraphFetchResponseFrame, OpError> {
     if req.limit == 0 || req.limit > MAX_LIMIT {
         return Err(OpError::InvalidRequest(format!(
@@ -128,517 +181,746 @@ pub fn handle_graph_fetch(
             "include_memory_edges requires include_memories".into(),
         ));
     }
+    let validity = req
+        .validity
+        .to_filter()
+        .map_err(|e| OpError::InvalidRequest(format!("validity: {e}")))?;
 
-    let scope = RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space);
-
-    let flags = req_flags(&req);
-    let after_key: Option<StmtKey> = if req.cursor.is_empty() {
+    let shape = CursorShape {
+        flags: req_flags(&req),
+        validity: req.validity,
+    };
+    let resume = if req.cursor.is_empty() {
         None
     } else {
-        Some(decode_cursor(&req.cursor, flags, scope)?)
+        Some(decode_cursor(&req.cursor, &shape, scope)?)
     };
 
-    let rtxn = ctx
-        .executor
-        .metadata
-        .read_txn()
-        .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
+    let mut page = Page {
+        keys,
+        scope,
+        include_statements: req.include_statements,
+        include_memories: req.include_memories,
+        include_memory_edges: req.include_memory_edges,
+        include_tombstoned: req.include_tombstoned,
+        filter: RelationFilter::new::<&str>(validity, &[]),
+        validity,
+        capacity: req.limit as usize + 1,
+        rows: Vec::new(),
+        qnames: brain_metadata::EntityTypeQnames::new(),
+    };
+    let from_phase = resume.as_ref().map_or(PHASE_ENTITIES, Position::phase);
 
+    if from_phase == PHASE_ENTITIES {
+        let after = match resume {
+            Some(Position::Entities(k)) => Some(k),
+            _ => None,
+        };
+        entity_phase(rtxn, &mut page, after)?;
+    }
+    if from_phase <= PHASE_RELATIONS && !page.full() {
+        let after = match resume {
+            Some(Position::Relations(anchor, edge)) => Some((anchor, edge)),
+            _ => None,
+        };
+        relation_phase(rtxn, &mut page, after)?;
+    }
+    if from_phase <= PHASE_STATEMENTS && !page.full() {
+        let after = match resume {
+            Some(Position::Statements(k, part)) => Some((k, part)),
+            _ => None,
+        };
+        statement_phase(rtxn, &mut page, after)?;
+    }
+    if page.include_memories && !page.full() {
+        let after = match resume {
+            Some(Position::Memories(k, part)) => Some((k, part)),
+            _ => None,
+        };
+        memory_phase(rtxn, &mut page, after)?;
+    }
+
+    let has_more = page.rows.len() > req.limit as usize;
+    page.rows.truncate(req.limit as usize);
+    let next_cursor = match (has_more, page.rows.last()) {
+        (true, Some((_, at))) => encode_cursor(&shape, at),
+        _ => Vec::new(),
+    };
+    let mut nodes = Vec::new();
+    let mut edges = Vec::new();
+    for (row, _) in page.rows {
+        match row {
+            Row::Node(node) => nodes.push(node),
+            Row::Edge(edge) => edges.push(edge),
+        }
+    }
+    Ok(GraphFetchResponseFrame {
+        nodes,
+        edges,
+        next_cursor,
+        is_final: true,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Phases.
+// ---------------------------------------------------------------------------
+
+fn scope_entity_range(scope: RowScope) -> (ByTypeKey, ByTypeKey) {
+    let (ns, space) = (scope.namespace_id, scope.space_id_bytes);
+    (
+        (ns, space, 0, [0u8; 16]),
+        (ns, space, u32::MAX, [0xffu8; 16]),
+    )
+}
+
+/// Ascending keys of `scope`'s entities strictly after `after`.
+fn entity_keys_after(
+    rtxn: &redb::ReadTransaction,
+    scope: RowScope,
+    after: Option<ByTypeKey>,
+    mut visit: impl FnMut(ByTypeKey) -> Result<bool, OpError>,
+) -> Result<(), OpError> {
+    let by_type = rtxn
+        .open_table(ENTITY_BY_TYPE_TABLE)
+        .map_err(|e| OpError::Internal(format!("open entity_by_type: {e}")))?;
+    let (lo, hi) = scope_entity_range(scope);
+    let lower = match after {
+        Some(k) if k >= lo => std::ops::Bound::Excluded(k),
+        _ => std::ops::Bound::Included(lo),
+    };
+    for entry in by_type
+        .range((lower, std::ops::Bound::Included(hi)))
+        .map_err(|e| OpError::Internal(format!("entity range: {e}")))?
+    {
+        let (k, _) = entry.map_err(|e| OpError::Internal(format!("entity row: {e}")))?;
+        let key = k.value();
+        // Tenant wall: never trust a row's scope because the range was built from it.
+        if key.0 != scope.namespace_id || key.1 != scope.space_id_bytes {
+            continue;
+        }
+        if !visit(key)? {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn entity_phase(
+    rtxn: &redb::ReadTransaction,
+    page: &mut Page<'_>,
+    after: Option<ByTypeKey>,
+) -> Result<(), OpError> {
+    let scope = page.scope;
+    entity_keys_after(rtxn, scope, after, |key| {
+        if let Some(node) = entity_node(rtxn, page, EntityId::from_bytes(key.3))? {
+            page.push(Row::Node(node), Position::Entities(key));
+        }
+        Ok(!page.full())
+    })
+}
+
+fn relation_phase(
+    rtxn: &redb::ReadTransaction,
+    page: &mut Page<'_>,
+    after: Option<(ByTypeKey, RelationEdgeKey)>,
+) -> Result<(), OpError> {
+    let scope = page.scope;
+    // The anchor a cursor stopped inside resumes past its last edge.
+    if let Some((anchor, edge)) = after {
+        relation_edges(rtxn, page, anchor, Some(edge))?;
+        if page.full() {
+            return Ok(());
+        }
+    }
+    entity_keys_after(rtxn, scope, after.map(|(anchor, _)| anchor), |anchor| {
+        relation_edges(rtxn, page, anchor, None)?;
+        Ok(!page.full())
+    })
+}
+
+/// The current relations `anchor` is the stored source of, after `after`.
+fn relation_edges(
+    rtxn: &redb::ReadTransaction,
+    page: &mut Page<'_>,
+    anchor: ByTypeKey,
+    after: Option<RelationEdgeKey>,
+) -> Result<(), OpError> {
+    let source = EntityId::from_bytes(anchor.3);
+    if !entity_is_exported(rtxn, page, source)? {
+        return Ok(());
+    }
+    let sidecar = rtxn
+        .open_table(RELATION_METADATA_TABLE)
+        .map_err(|e| OpError::Internal(format!("open relation metadata: {e}")))?;
+    let mut edges: BTreeMap<RelationEdgeKey, ()> = BTreeMap::new();
+    for (kind, other, disamb, _) in walk_outgoing(rtxn, NodeRef::Entity(source), None)
+        .map_err(|e| OpError::Internal(format!("walk relation: {e}")))?
+    {
+        let (EdgeKindRef::Typed(rt), NodeRef::Entity(target)) = (kind, other) else {
+            continue;
+        };
+        edges.insert((rt.raw(), target.to_bytes(), disamb), ());
+    }
+    let lower = match after {
+        Some(k) => std::ops::Bound::Excluded(k),
+        None => std::ops::Bound::Unbounded,
+    };
+    for (&(rt_raw, target_bytes, disamb), ()) in edges.range((lower, std::ops::Bound::Unbounded)) {
+        // Tenant wall: the shared edge table is not scope-keyed; the sidecar
+        // carries the owning scope and is the authority.
+        let Some(meta) = sidecar
+            .get(&disamb)
+            .map_err(|e| OpError::Internal(format!("relation sidecar: {e}")))?
+            .map(|g| g.value())
+        else {
+            continue;
+        };
+        if meta.namespace_id != page.scope.namespace_id
+            || meta.space_id_bytes != page.scope.space_id_bytes
+        {
+            continue;
+        }
+        if meta.superseded_by_bytes.is_some() {
+            continue;
+        }
+        if meta.is_tombstoned() && !page.include_tombstoned {
+            continue;
+        }
+        let relation = relation_from_metadata(brain_core::RelationId::from(disamb), &meta);
+        // A symmetric relation is indexed under both endpoints; it is
+        // exported once, from its stored source.
+        if relation.from_entity != source || !page.filter.admits(&relation) {
+            continue;
+        }
+        let target = EntityId::from_bytes(target_bytes);
+        if !entity_is_exported(rtxn, page, target)? {
+            continue;
+        }
+        let Some(rt) = relation_type_get(rtxn, brain_core::RelationTypeId::from(rt_raw))
+            .map_err(|e| OpError::Internal(format!("relation_type_get: {e}")))?
+        else {
+            continue;
+        };
+        let qname = rt.canonical();
+        let open_label = meta.open_label();
+        let label = open_label
+            .as_ref()
+            .map_or_else(|| qname.clone(), |l| l.text.clone());
+        let qualification = typed_relation_qualification(meta.polarity(), meta.modality());
+        let evidence = super::relation::relation_evidence(rtxn, &relation)?;
+        page.push(
+            Row::Edge(GraphEdge {
+                from_id: source.to_bytes(),
+                to_id: target_bytes,
+                kind: GraphEdgeKindWire::Relation as u8,
+                label,
+                statement: None,
+                relation: Some(RelationIdentity::of(&relation, qname, evidence)),
+                polarity: Some(qualification.polarity),
+                modality: Some(qualification.modality),
+                recurrence: Some(qualification.recurrence),
+            }),
+            Position::Relations(anchor, (rt_raw, target_bytes, disamb)),
+        );
+        if page.full() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn statement_phase(
+    rtxn: &redb::ReadTransaction,
+    page: &mut Page<'_>,
+    after: Option<(StmtKey, StatementPart)>,
+) -> Result<(), OpError> {
     let by_subject = rtxn
         .open_table(STATEMENTS_BY_SUBJECT_TABLE)
         .map_err(|e| OpError::Internal(format!("open statements_by_subject: {e}")))?;
-
-    let ns = scope.namespace_id;
-    let ag = scope.space_id_bytes;
-    // Whole-space range over the subject-anchored index.
-    let lo_key: StmtKey = (ns, ag, [0u8; 16], 0, 0, 0, [0u8; 16]);
-    let hi_key: StmtKey = (
+    let (ns, space) = (page.scope.namespace_id, page.scope.space_id_bytes);
+    let lo: StmtKey = (ns, space, [0u8; 16], 0, 0, 0, [0u8; 16]);
+    let hi: StmtKey = (
         ns,
-        ag,
+        space,
         [0xffu8; 16],
         u8::MAX,
         u32::MAX,
         u8::MAX,
         [0xffu8; 16],
     );
-    let lower = match &after_key {
-        // Resume strictly after the last key returned — but never below the
-        // caller's own floor. `decode_cursor` already rejects an out-of-tenant
-        // cursor; clamping the effective lower bound to `max(decoded, lo_key)`
-        // is defence in depth so a decoded key that somehow sorts below the
-        // caller's scope can never widen the scan onto a neighbour's rows.
-        Some(k) if *k > lo_key => std::ops::Bound::Excluded(*k),
-        _ => std::ops::Bound::Included(lo_key),
-    };
-    let range = by_subject
-        .range((lower, std::ops::Bound::Included(hi_key)))
-        .map_err(|e| OpError::Internal(format!("statement range: {e}")))?;
-
-    let mut builder = GraphBuilder::new(
-        scope,
-        req.include_statements,
-        req.include_memories,
-        req.include_memory_edges,
-    );
-    let mut consumed = 0u32;
-    let mut last_key: Option<StmtKey> = None;
-    let mut has_more = false;
-
-    for entry in range {
-        if consumed == req.limit {
-            has_more = true;
-            break;
-        }
-        let (k, v) = entry.map_err(|e| OpError::Internal(format!("statement row: {e}")))?;
-        let key = k.value();
-        let (row_ns, row_ag, _subj, _kind, _pred, is_current, _sid_bytes) = key;
-        // Tenant wall (defence in depth): the range is already bounded to the
-        // caller's `(ns, space)`, but never trust a row's scope implicitly — a
-        // forged cursor that widened the lower bound must not leak a neighbour's
-        // statement text/values here. Skip any row outside the caller's scope.
-        if row_ns != ns || row_ag != ag {
-            continue;
-        }
-        // Only current (non-superseded) statements form the live graph.
-        if is_current == 0 {
-            continue;
-        }
-        let sid = StatementId::from_bytes(v.value());
-        let Some(stmt) = statement_get(&rtxn, sid)
-            .map_err(|e| OpError::Internal(format!("statement_get: {e}")))?
-        else {
-            continue;
-        };
-        if stmt.tombstoned && !req.include_tombstoned {
-            continue;
-        }
-        last_key = Some(key);
-        consumed += 1;
-
-        // Subject must be a concrete entity to place it on the graph.
-        let SubjectRef::Entity(subject_id) = stmt.subject else {
-            continue;
-        };
-        builder.emit_entity(&rtxn, subject_id)?;
-
-        let predicate = predicate_get(&rtxn, stmt.predicate)
-            .ok()
-            .flatten()
-            .map(|p| p.canonical())
-            .unwrap_or_default();
-
-        match &stmt.object {
-            StatementObject::Entity(object_id) => {
-                builder.emit_entity(&rtxn, *object_id)?;
-                builder.emit_edge(
-                    subject_id.to_bytes(),
-                    object_id.to_bytes(),
-                    EDGE_FACT,
-                    predicate,
+    // A statement whose node a page delivered resumes with its edge.
+    if let Some((key, StatementPart::Node)) = after {
+        if let Some(rows) = statement_rows(rtxn, page, StatementId::from_bytes(key.6))? {
+            if let Some(edge) = rows.edge {
+                page.push(
+                    Row::Edge(edge),
+                    Position::Statements(key, StatementPart::Done),
                 );
             }
-            StatementObject::Value(value) => {
-                if builder.include_statements {
-                    let label = format!("{predicate}: {}", render_value(value));
-                    builder.emit_node(GraphNode {
-                        id: sid.to_bytes(),
-                        kind: NODE_STATEMENT,
-                        label,
-                        type_qname: String::new(),
-                    });
-                    builder.emit_edge(
-                        subject_id.to_bytes(),
-                        sid.to_bytes(),
-                        EDGE_HAS_STATEMENT,
-                        predicate,
+        }
+        if page.full() {
+            return Ok(());
+        }
+    }
+    let lower = match after {
+        Some((k, _)) if k >= lo => std::ops::Bound::Excluded(k),
+        _ => std::ops::Bound::Included(lo),
+    };
+    for entry in by_subject
+        .range((lower, std::ops::Bound::Included(hi)))
+        .map_err(|e| OpError::Internal(format!("statement range: {e}")))?
+    {
+        let (k, v) = entry.map_err(|e| OpError::Internal(format!("statement row: {e}")))?;
+        let key = k.value();
+        // Tenant wall (defence in depth).
+        if key.0 != ns || key.1 != space {
+            continue;
+        }
+        let Some(rows) = statement_rows(rtxn, page, StatementId::from_bytes(v.value()))? else {
+            continue;
+        };
+        match (rows.node, rows.edge) {
+            (Some(node), Some(edge)) => {
+                page.push(
+                    Row::Node(node),
+                    Position::Statements(key, StatementPart::Node),
+                );
+                if page.full() {
+                    break;
+                }
+                page.push(
+                    Row::Edge(edge),
+                    Position::Statements(key, StatementPart::Done),
+                );
+            }
+            (None, Some(edge)) => {
+                page.push(
+                    Row::Edge(edge),
+                    Position::Statements(key, StatementPart::Done),
+                );
+            }
+            _ => {}
+        }
+        if page.full() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// The rows one statement exports: a `Fact` edge, or a statement node and its
+/// `HasStatement` edge. `None` when the statement is not exported.
+struct StatementRows {
+    node: Option<GraphNode>,
+    edge: Option<GraphEdge>,
+}
+
+fn statement_rows(
+    rtxn: &redb::ReadTransaction,
+    page: &mut Page<'_>,
+    id: StatementId,
+) -> Result<Option<StatementRows>, OpError> {
+    let Some(stmt) =
+        statement_get(rtxn, id).map_err(|e| OpError::Internal(format!("statement_get: {e}")))?
+    else {
+        return Ok(None);
+    };
+    if !statement_is_exported(&stmt, page) {
+        return Ok(None);
+    }
+    let SubjectRef::Entity(subject) = stmt.subject else {
+        return Ok(None);
+    };
+    if !entity_is_exported(rtxn, page, subject)? {
+        return Ok(None);
+    }
+    let predicate = predicate_get(rtxn, stmt.predicate)
+        .map_err(|e| OpError::Internal(format!("predicate_get: {e}")))?;
+    let (qname, readable) = predicate.map_or_else(
+        || (String::new(), String::new()),
+        |p| {
+            let readable = predicate_surface(&p.name).to_owned();
+            (p.canonical(), readable)
+        },
+    );
+    let state = ClaimStateWire::from(stmt.currency);
+    let reference = GraphStatementRef {
+        statement_id: id.to_bytes(),
+        predicate: qname,
+        state,
+        polarity: brain_protocol::ops::statement::polarity_to_wire(stmt.polarity),
+    };
+    // An entity object other than the subject is an edge between two
+    // entities. An object that is the subject itself joins nothing, so it is
+    // exported like a value: a statement node naming the object.
+    let value = match &stmt.object {
+        StatementObject::Entity(object) if *object != subject => {
+            if !entity_is_exported(rtxn, page, *object)? {
+                return Ok(None);
+            }
+            return Ok(Some(StatementRows {
+                node: None,
+                edge: Some(statement_edge(
+                    subject,
+                    object.to_bytes(),
+                    GraphEdgeKindWire::Fact,
+                    readable,
+                    reference,
+                )),
+            }));
+        }
+        StatementObject::Entity(object) => entity_label(rtxn, page.keys, *object)?,
+        StatementObject::Value(value) => render_value(value),
+        // Statement/Memory-referencing objects are provenance plumbing,
+        // not entity-graph nodes.
+        StatementObject::Statement(_) | StatementObject::Memory(_) => return Ok(None),
+    };
+    if !page.include_statements {
+        return Ok(None);
+    }
+    Ok(Some(StatementRows {
+        node: Some(GraphNode {
+            id: id.to_bytes(),
+            kind: GraphNodeKindWire::Statement as u8,
+            label: format!("{readable}: {value}"),
+            type_qname: None,
+            entity_kind: None,
+            state: Some(state),
+        }),
+        edge: Some(statement_edge(
+            subject,
+            id.to_bytes(),
+            GraphEdgeKindWire::HasStatement,
+            readable,
+            reference,
+        )),
+    }))
+}
+
+/// Current and contested claims are the graph a reader sees; a tombstoned
+/// claim joins them when asked for. Every exported claim passes the validity
+/// filter.
+fn statement_is_exported(stmt: &Statement, page: &Page<'_>) -> bool {
+    if stmt.tombstoned && !page.include_tombstoned {
+        return false;
+    }
+    matches!(stmt.currency, Currency::Current | Currency::Contested)
+        && page
+            .validity
+            .admits(stmt.valid_from_unix_nanos, stmt.valid_to_unix_nanos)
+}
+
+fn statement_edge(
+    subject: EntityId,
+    to: [u8; 16],
+    kind: GraphEdgeKindWire,
+    label: String,
+    reference: GraphStatementRef,
+) -> GraphEdge {
+    GraphEdge {
+        from_id: subject.to_bytes(),
+        to_id: to,
+        kind: kind as u8,
+        label,
+        statement: Some(reference),
+        relation: None,
+        polarity: None,
+        modality: None,
+        recurrence: None,
+    }
+}
+
+fn memory_phase(
+    rtxn: &redb::ReadTransaction,
+    page: &mut Page<'_>,
+    after: Option<(MemoryKey, MemoryPart)>,
+) -> Result<(), OpError> {
+    let texts = TextReader::open(rtxn, Some(page.keys), page.scope)
+        .map_err(|e| OpError::Internal(format!("open texts: {e}")))?;
+    // A memory a cursor stopped inside resumes past its last delivered row.
+    if let Some((key, part)) = after {
+        let memory = MemoryId::from_be_bytes(key.2);
+        if memory_is_exported(rtxn, page, memory)? {
+            let edge_after = match part {
+                MemoryPart::Node => None,
+                MemoryPart::Edge(edge) => Some(edge),
+            };
+            memory_edges(rtxn, page, key, edge_after)?;
+        }
+        if page.full() {
+            return Ok(());
+        }
+    }
+    let members = rtxn
+        .open_table(MEMORIES_BY_SCOPE_TABLE)
+        .map_err(|e| OpError::Internal(format!("open memories_by_scope: {e}")))?;
+    let (ns, space) = (page.scope.namespace_id, page.scope.space_id_bytes);
+    let lo: MemoryKey = (ns, space, [0u8; 16]);
+    let hi: MemoryKey = (ns, space, [0xffu8; 16]);
+    let lower = match after {
+        Some((k, _)) if k >= lo => std::ops::Bound::Excluded(k),
+        _ => std::ops::Bound::Included(lo),
+    };
+    for entry in members
+        .range((lower, std::ops::Bound::Included(hi)))
+        .map_err(|e| OpError::Internal(format!("memory range: {e}")))?
+    {
+        let (k, _) = entry.map_err(|e| OpError::Internal(format!("memory row: {e}")))?;
+        let key = k.value();
+        if key.0 != ns || key.1 != space {
+            continue;
+        }
+        let memory = MemoryId::from_be_bytes(key.2);
+        if !memory_is_exported(rtxn, page, memory)? {
+            continue;
+        }
+        // A memory with no text gets an empty label. A text that exists and
+        // does not open refuses: a destroyed subject key must not read as a
+        // memory without text.
+        let label = texts
+            .get_string(memory)
+            .map_err(|e| OpError::Internal(format!("memory text: {e}")))?
+            .map(|s| snippet(&s))
+            .unwrap_or_default();
+        page.push(
+            Row::Node(GraphNode {
+                id: key.2,
+                kind: GraphNodeKindWire::Memory as u8,
+                label,
+                type_qname: None,
+                entity_kind: None,
+                state: None,
+            }),
+            Position::Memories(key, MemoryPart::Node),
+        );
+        if page.full() {
+            break;
+        }
+        memory_edges(rtxn, page, key, None)?;
+        if page.full() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// The edges a memory exports after `after`: `Mentions` of live entities,
+/// then (with `include_memory_edges`) memory↔memory edges. An asymmetric
+/// edge belongs to its stored source; a symmetric one to the lower id of its
+/// pair.
+fn memory_edges(
+    rtxn: &redb::ReadTransaction,
+    page: &mut Page<'_>,
+    key: MemoryKey,
+    after: Option<MemoryEdgeKey>,
+) -> Result<(), OpError> {
+    let memory = MemoryId::from_be_bytes(key.2);
+    let mut edges: BTreeMap<MemoryEdgeKey, (EdgeKindRef, NodeRef)> = BTreeMap::new();
+    for (kind, other, disamb, _) in walk_outgoing(rtxn, NodeRef::Memory(memory), None)
+        .map_err(|e| OpError::Internal(format!("walk memory edges: {e}")))?
+    {
+        match (kind, other) {
+            (EdgeKindRef::Mentions, NodeRef::Entity(entity)) => {
+                edges.insert(
+                    (GraphEdgeKindWire::Mentions as u8, entity.to_bytes(), disamb),
+                    (kind, other),
+                );
+            }
+            (EdgeKindRef::Builtin(edge_kind), NodeRef::Memory(far))
+                if page.include_memory_edges =>
+            {
+                if edge_kind.is_symmetric() && far.to_be_bytes() < key.2 {
+                    continue;
+                }
+                edges.insert(
+                    (
+                        GraphEdgeKindWire::from(edge_kind) as u8,
+                        far.to_be_bytes(),
+                        [0u8; 16],
+                    ),
+                    (kind, other),
+                );
+            }
+            _ => {}
+        }
+    }
+    if page.include_memory_edges {
+        // A symmetric edge may be stored from the higher id only.
+        for (kind, other, _, _) in walk_incoming(rtxn, NodeRef::Memory(memory), None)
+            .map_err(|e| OpError::Internal(format!("walk memory edges: {e}")))?
+        {
+            if let (EdgeKindRef::Builtin(edge_kind), NodeRef::Memory(far)) = (kind, other) {
+                if edge_kind.is_symmetric() && far.to_be_bytes() > key.2 {
+                    edges.insert(
+                        (
+                            GraphEdgeKindWire::from(edge_kind) as u8,
+                            far.to_be_bytes(),
+                            [0u8; 16],
+                        ),
+                        (kind, other),
                     );
                 }
             }
-            // Statement/Memory-referencing objects are provenance plumbing,
-            // not entity-graph nodes; skip in the export.
-            StatementObject::Statement(_) | StatementObject::Memory(_) => {}
         }
     }
-
-    // Relation + mention edges for every entity discovered on this page.
-    let page_entities: Vec<EntityId> = builder.entities_this_page.clone();
-    for eid in page_entities {
-        builder.emit_relations(&rtxn, eid)?;
-        if builder.include_memories {
-            builder.emit_mentions(&rtxn, eid)?;
-        }
-    }
-
-    // Builtin memory↔memory edges for every memory the mention walk put on
-    // the page. One hop only: `emit_memory_edges` may add far-endpoint memory
-    // nodes, and those are not themselves walked.
-    if builder.include_memory_edges {
-        let page_memories: Vec<MemoryId> = builder.memories_this_page.clone();
-        for mid in page_memories {
-            builder.emit_memory_edges(&rtxn, mid)?;
-        }
-    }
-
-    let next_cursor = if has_more {
-        match last_key {
-            Some(k) => encode_cursor(flags, &k),
-            None => Vec::new(),
-        }
-    } else {
-        Vec::new()
+    let lower = match after {
+        Some(k) => std::ops::Bound::Excluded(k),
+        None => std::ops::Bound::Unbounded,
     };
-
-    Ok(GraphFetchResponseFrame {
-        nodes: builder.nodes,
-        edges: builder.edges,
-        next_cursor,
-        is_final: true,
-    })
-}
-
-/// Accumulates the page's nodes + edges with per-page dedup so a node/edge
-/// reached twice within one page is emitted once.
-struct GraphBuilder {
-    /// The caller's tenant scope. Every node/edge emitted must belong to
-    /// it: the shared entity / relation-sidecar / memory tables are flat
-    /// keyspaces, so a write in another tenant can attach a relation or
-    /// mention to one of the caller's ids. This scope is the wall that
-    /// keeps the foreign endpoint out of the export.
-    scope: RowScope,
-    include_statements: bool,
-    include_memories: bool,
-    include_memory_edges: bool,
-    nodes: Vec<GraphNode>,
-    edges: Vec<GraphEdge>,
-    seen_nodes: HashSet<[u8; 16]>,
-    seen_edges: HashSet<([u8; 16], [u8; 16], u8)>,
-    /// Entities emitted from the statement spine — the seeds for the
-    /// relation/mention walk.
-    entities_this_page: Vec<EntityId>,
-    seen_entity_seeds: HashSet<[u8; 16]>,
-    /// Memories emitted by the mention walk — the seeds for the memory-edge
-    /// walk. Far endpoints pulled in *by* that walk are deliberately not
-    /// added here, so the traversal stays one hop.
-    memories_this_page: Vec<MemoryId>,
-    seen_memory_seeds: HashSet<[u8; 16]>,
-}
-
-impl GraphBuilder {
-    fn new(
-        scope: RowScope,
-        include_statements: bool,
-        include_memories: bool,
-        include_memory_edges: bool,
-    ) -> Self {
-        Self {
-            scope,
-            include_statements,
-            include_memories,
-            include_memory_edges,
-            nodes: Vec::new(),
-            edges: Vec::new(),
-            seen_nodes: HashSet::new(),
-            seen_edges: HashSet::new(),
-            entities_this_page: Vec::new(),
-            seen_entity_seeds: HashSet::new(),
-            memories_this_page: Vec::new(),
-            seen_memory_seeds: HashSet::new(),
-        }
-    }
-
-    fn emit_node(&mut self, node: GraphNode) {
-        if self.seen_nodes.insert(node.id) {
-            self.nodes.push(node);
-        }
-    }
-
-    fn emit_edge(&mut self, from: [u8; 16], to: [u8; 16], kind: u8, label: String) {
-        if self.seen_edges.insert((from, to, kind)) {
-            self.edges.push(GraphEdge {
-                from_id: from,
-                to_id: to,
-                kind,
-                label,
-            });
-        }
-    }
-
-    /// Emit an entity node (deduped) and record it as a walk seed.
-    ///
-    /// Tenant wall: the primary entity table is a flat keyspace shared
-    /// across tenants, and an entity can be reached as a statement object
-    /// or relation far-endpoint written by another tenant. Load the
-    /// primary row and skip the id entirely — no seed, no node — unless its
-    /// owning `(namespace, space)` is the caller's.
-    fn emit_entity(&mut self, rtxn: &redb::ReadTransaction, eid: EntityId) -> Result<(), OpError> {
-        let entities = rtxn
-            .open_table(ENTITIES_TABLE)
-            .map_err(|e| OpError::Internal(format!("open entities: {e}")))?;
-        let Some(meta) = entities
-            .get(&eid.to_bytes())
-            .map_err(|e| OpError::Internal(format!("entity_get: {e}")))?
-            .map(|g| g.value())
-        else {
-            return Ok(());
+    for (&edge_key, &(kind, other)) in edges.range((lower, std::ops::Bound::Unbounded)) {
+        let edge = match (kind, other) {
+            (EdgeKindRef::Mentions, NodeRef::Entity(entity)) => {
+                if !entity_is_exported(rtxn, page, entity)? {
+                    continue;
+                }
+                mention_edge(memory, entity)
+            }
+            (EdgeKindRef::Builtin(edge_kind), NodeRef::Memory(far)) => {
+                // Tenant wall: the far memory may be another tenant's.
+                if !memory_is_exported(rtxn, page, far)? {
+                    continue;
+                }
+                memory_edge(edge_kind, memory, far)
+            }
+            _ => continue,
         };
-        if meta.namespace_id != self.scope.namespace_id
-            || meta.space_id_bytes != self.scope.space_id_bytes
-        {
-            return Ok(());
+        page.push(
+            Row::Edge(edge),
+            Position::Memories(key, MemoryPart::Edge(edge_key)),
+        );
+        if page.full() {
+            break;
         }
-        if self.seen_entity_seeds.insert(eid.to_bytes()) {
-            self.entities_this_page.push(eid);
-        }
-        if self.seen_nodes.contains(&eid.to_bytes()) {
-            return Ok(());
-        }
-        let type_qname = rtxn
-            .open_table(ENTITY_TYPES_TABLE)
-            .ok()
-            .and_then(|t| t.get(&meta.entity_type_id).ok().flatten())
-            .map(|g| g.value().name)
-            .unwrap_or_default();
-        self.emit_node(GraphNode {
-            id: eid.to_bytes(),
-            kind: NODE_ENTITY,
-            label: meta.canonical_name,
-            type_qname,
-        });
-        Ok(())
     }
+    Ok(())
+}
 
-    /// Whether `mem_id` belongs to the caller's tenant. The mention /
-    /// memory-edge tables are shared keyspaces, so a foreign tenant can
-    /// attach a `Mentions` or memory↔memory edge onto one of the caller's
-    /// ids; the primary memory row carries the owning scope and is the
-    /// authority. A missing row is treated as out-of-scope (nothing to
-    /// emit).
-    fn memory_in_scope(
-        &self,
-        rtxn: &redb::ReadTransaction,
-        mem_id: MemoryId,
-    ) -> Result<bool, OpError> {
-        let t = rtxn
-            .open_table(MEMORIES_TABLE)
-            .map_err(|e| OpError::Internal(format!("open memories: {e}")))?;
-        let Some(meta) = t
-            .get(&mem_id.to_be_bytes())
-            .map_err(|e| OpError::Internal(format!("memory_get: {e}")))?
-            .map(|g| g.value())
-        else {
-            return Ok(false);
-        };
-        Ok(meta.namespace_id == self.scope.namespace_id
-            && meta.space_id_bytes == self.scope.space_id_bytes)
-    }
-
-    /// Walk the typed relations incident to `eid` (both directions), emitting
-    /// a `Relation` edge and both endpoint entity nodes for each, deduped on
-    /// the edge identity `(from, type, to)`. Bounded by
-    /// [`MAX_EDGES_PER_ENTITY`].
-    fn emit_relations(
-        &mut self,
-        rtxn: &redb::ReadTransaction,
-        eid: EntityId,
-    ) -> Result<(), OpError> {
-        let sidecar = rtxn
-            .open_table(RELATION_METADATA_TABLE)
-            .map_err(|e| OpError::Internal(format!("open relation metadata: {e}")))?;
-        let mut walked = 0usize;
-        for outgoing in [true, false] {
-            let rows = if outgoing {
-                walk_outgoing(rtxn, NodeRef::Entity(eid), None)
-            } else {
-                walk_incoming(rtxn, NodeRef::Entity(eid), None)
-            }
-            .map_err(|e| OpError::Internal(format!("walk relation: {e}")))?;
-            for (kind, other, disamb, _data) in rows {
-                if walked >= MAX_EDGES_PER_ENTITY {
-                    return Ok(());
-                }
-                let EdgeKindRef::Typed(rt_id) = kind else {
-                    continue;
-                };
-                let NodeRef::Entity(other_id) = other else {
-                    continue;
-                };
-                // Tenant wall: the shared edge table is not scope-keyed, so
-                // the walk can surface a relation another tenant created
-                // incident to this entity. The sidecar (keyed by the
-                // relation's disambiguator) carries the owning scope and is
-                // the authority that filters it out.
-                let Some(meta) = sidecar
-                    .get(&disamb)
-                    .map_err(|e| OpError::Internal(format!("relation sidecar: {e}")))?
-                    .map(|g| g.value())
-                else {
-                    continue;
-                };
-                if meta.namespace_id != self.scope.namespace_id
-                    || meta.space_id_bytes != self.scope.space_id_bytes
-                {
-                    continue;
-                }
-                let Some(rt) = relation_type_get(rtxn, rt_id)
-                    .map_err(|e| OpError::Internal(format!("relation_type_get: {e}")))?
-                else {
-                    continue;
-                };
-                let (from_id, to_id) = if outgoing {
-                    (eid, other_id)
-                } else {
-                    (other_id, eid)
-                };
-                walked += 1;
-                // The far endpoint may be an entity we haven't emitted yet.
-                self.emit_entity(rtxn, other_id)?;
-                self.emit_edge(
-                    from_id.to_bytes(),
-                    to_id.to_bytes(),
-                    EDGE_RELATION,
-                    rt.canonical(),
-                );
-            }
-        }
-        Ok(())
-    }
-
-    /// Emit memory nodes for the memories that mention `eid`, plus a
-    /// `Mentions` edge each. Bounded by [`MAX_EDGES_PER_ENTITY`].
-    fn emit_mentions(
-        &mut self,
-        rtxn: &redb::ReadTransaction,
-        eid: EntityId,
-    ) -> Result<(), OpError> {
-        let rows = walk_incoming(rtxn, NodeRef::Entity(eid), Some(EdgeKindRef::Mentions))
-            .map_err(|e| OpError::Internal(format!("walk mentions: {e}")))?;
-        let texts = rtxn.open_table(TEXTS_TABLE).ok();
-        for (idx, (_kind, from, _disamb, _data)) in rows.into_iter().enumerate() {
-            if idx >= MAX_EDGES_PER_ENTITY {
-                break;
-            }
-            let NodeRef::Memory(mem_id) = from else {
-                continue;
-            };
-            // Tenant wall: a foreign tenant can mention one of the caller's
-            // entities. Skip the memory (node, seed, and edge) unless it
-            // belongs to the caller's scope.
-            if !self.memory_in_scope(rtxn, mem_id)? {
-                continue;
-            }
-            let mem_bytes = mem_id.to_be_bytes();
-            self.emit_memory_node(texts.as_ref(), mem_id);
-            // Only mentioned memories seed the memory-edge walk.
-            if self.seen_memory_seeds.insert(mem_bytes) {
-                self.memories_this_page.push(mem_id);
-            }
-            self.emit_edge(mem_bytes, eid.to_bytes(), EDGE_MENTIONS, String::new());
-        }
-        Ok(())
-    }
-
-    /// Emit a memory node (deduped), labelled with a snippet of its stored
-    /// text when the `texts` table is readable.
-    fn emit_memory_node(&mut self, texts: Option<&MemoryTexts>, mem_id: MemoryId) {
-        let mem_bytes = mem_id.to_be_bytes();
-        if self.seen_nodes.contains(&mem_bytes) {
-            return;
-        }
-        let label = texts
-            .and_then(|t| t.get(&mem_bytes).ok().flatten())
-            .and_then(|g| String::from_utf8(g.value().to_vec()).ok())
-            .map(|s| snippet(&s))
-            .unwrap_or_default();
-        self.emit_node(GraphNode {
-            id: mem_bytes,
-            kind: NODE_MEMORY,
-            label,
-            type_qname: String::new(),
-        });
-    }
-
-    /// Emit the stored memory↔memory edges incident to `mem_id` (both
-    /// directions), plus the far-endpoint memory node for each so no edge
-    /// dangles. Symmetric kinds are canonicalised to one direction per pair —
-    /// the edge table stores those twice by design, and emitting both rows
-    /// would render as a spurious bidirectional pair. Bounded by
-    /// [`MAX_EDGES_PER_MEMORY`].
-    fn emit_memory_edges(
-        &mut self,
-        rtxn: &redb::ReadTransaction,
-        mem_id: MemoryId,
-    ) -> Result<(), OpError> {
-        let texts = rtxn.open_table(TEXTS_TABLE).ok();
-        let mut walked = 0usize;
-        for outgoing in [true, false] {
-            let rows = if outgoing {
-                walk_outgoing(rtxn, NodeRef::Memory(mem_id), None)
-            } else {
-                walk_incoming(rtxn, NodeRef::Memory(mem_id), None)
-            }
-            .map_err(|e| OpError::Internal(format!("walk memory edges: {e}")))?;
-            for (kind, other, _disamb, _data) in rows {
-                if walked >= MAX_EDGES_PER_MEMORY {
-                    return Ok(());
-                }
-                // Builtin kinds are memory↔memory by construction; Mentions
-                // and Typed rows on this anchor belong to other layers.
-                let EdgeKindRef::Builtin(edge_kind) = kind else {
-                    continue;
-                };
-                let NodeRef::Memory(other_id) = other else {
-                    continue;
-                };
-                // Tenant wall: the far endpoint may be a memory another
-                // tenant linked to this one. Skip it (node and edge) unless
-                // it belongs to the caller's scope.
-                if !self.memory_in_scope(rtxn, other_id)? {
-                    continue;
-                }
-                let (from, to) = memory_edge_endpoints(edge_kind, mem_id, other_id, outgoing);
-                walked += 1;
-                self.emit_memory_node(texts.as_ref(), other_id);
-                self.emit_edge(
-                    from.to_be_bytes(),
-                    to.to_be_bytes(),
-                    GraphEdgeKindWire::from(edge_kind) as u8,
-                    builtin_edge_label(edge_kind).to_string(),
-                );
-            }
-        }
-        Ok(())
+fn mention_edge(memory: MemoryId, entity: EntityId) -> GraphEdge {
+    GraphEdge {
+        from_id: memory.to_be_bytes(),
+        to_id: entity.to_bytes(),
+        kind: GraphEdgeKindWire::Mentions as u8,
+        label: String::new(),
+        statement: None,
+        relation: None,
+        polarity: None,
+        modality: None,
+        recurrence: None,
     }
 }
 
-/// The `texts` table as opened for label lookups.
-type MemoryTexts = redb::ReadOnlyTable<[u8; 16], &'static [u8]>;
-
-/// Orient one memory edge for the wire. Asymmetric kinds keep the stored
-/// direction; symmetric kinds (`SimilarTo`, `Contradicts`) are collapsed onto
-/// a single id-ordered representative so the pair yields one edge regardless
-/// of which endpoint the page reached first.
-fn memory_edge_endpoints(
-    kind: EdgeKind,
-    anchor: MemoryId,
-    other: MemoryId,
-    outgoing: bool,
-) -> (MemoryId, MemoryId) {
-    if kind.is_symmetric() {
-        if anchor.to_be_bytes() <= other.to_be_bytes() {
-            (anchor, other)
-        } else {
-            (other, anchor)
-        }
-    } else if outgoing {
-        (anchor, other)
-    } else {
-        (other, anchor)
+/// A memory↔memory edge from `anchor`, which owns it: its stored source, or
+/// the lower id of a symmetric pair.
+fn memory_edge(kind: EdgeKind, anchor: MemoryId, far: MemoryId) -> GraphEdge {
+    GraphEdge {
+        from_id: anchor.to_be_bytes(),
+        to_id: far.to_be_bytes(),
+        kind: GraphEdgeKindWire::from(kind) as u8,
+        label: builtin_edge_label(kind).to_owned(),
+        statement: None,
+        relation: None,
+        polarity: None,
+        modality: None,
+        recurrence: None,
     }
 }
 
-/// Human-facing label for a builtin memory edge. The `kind` byte is already
-/// authoritative; the label spares a generic renderer a mapping table, the
-/// same way `Relation` / `Fact` edges carry their predicate name.
+// ---------------------------------------------------------------------------
+// Rows of the caller's scope.
+// ---------------------------------------------------------------------------
+
+/// Whether `id` is a live entity of the caller's scope: present, owned by the
+/// scope, not merged away, and not tombstoned unless the request asked.
+fn entity_is_exported(
+    rtxn: &redb::ReadTransaction,
+    page: &Page<'_>,
+    id: EntityId,
+) -> Result<bool, OpError> {
+    let entities = rtxn
+        .open_table(ENTITIES_TABLE)
+        .map_err(|e| OpError::Internal(format!("open entities: {e}")))?;
+    let Some(meta) = entities
+        .get(&id.to_bytes())
+        .map_err(|e| OpError::Internal(format!("entity_get: {e}")))?
+        .map(|g| g.value())
+    else {
+        return Ok(false);
+    };
+    Ok(meta.namespace_id == page.scope.namespace_id
+        && meta.space_id_bytes == page.scope.space_id_bytes
+        && meta.merged_into_bytes.is_none()
+        && (!meta.is_tombstoned() || page.include_tombstoned))
+}
+
+/// The node of an exported entity: its readable name, open kind and declared
+/// type. `None` for an entity the export leaves out.
+fn entity_node(
+    rtxn: &redb::ReadTransaction,
+    page: &mut Page<'_>,
+    id: EntityId,
+) -> Result<Option<GraphNode>, OpError> {
+    if !entity_is_exported(rtxn, page, id)? {
+        return Ok(None);
+    }
+    let entities = rtxn
+        .open_table(ENTITIES_TABLE)
+        .map_err(|e| OpError::Internal(format!("open entities: {e}")))?;
+    let Some(meta) = entities
+        .get(&id.to_bytes())
+        .map_err(|e| OpError::Internal(format!("entity_get: {e}")))?
+        .map(|g| g.value())
+    else {
+        return Ok(None);
+    };
+    let type_qname = page.qnames.resolve(rtxn, meta.entity_type_id);
+    Ok(Some(GraphNode {
+        id: id.to_bytes(),
+        kind: GraphNodeKindWire::Entity as u8,
+        label: entity_label(rtxn, page.keys, id)?,
+        type_qname: (!type_qname.is_empty()).then_some(type_qname),
+        entity_kind: meta.kind().map(|kind| kind.as_str().to_owned()),
+        state: None,
+    }))
+}
+
+/// What the entity's earliest surviving mention spells it; empty when no
+/// readable mention names it.
+fn entity_label(
+    rtxn: &redb::ReadTransaction,
+    keys: &dyn EntityKeys,
+    id: EntityId,
+) -> Result<String, OpError> {
+    Ok(
+        brain_metadata::entity::ops::entity_rendered_name(rtxn, keys, id)
+            .map_err(|e| OpError::Internal(format!("entity_rendered_name: {e}")))?
+            .map_or_else(String::new, |n| n.canonical_name),
+    )
+}
+
+/// Whether `id` is a memory of the caller's scope, tombstoned only when the
+/// request asked.
+fn memory_is_exported(
+    rtxn: &redb::ReadTransaction,
+    page: &Page<'_>,
+    id: MemoryId,
+) -> Result<bool, OpError> {
+    let t = rtxn
+        .open_table(MEMORIES_TABLE)
+        .map_err(|e| OpError::Internal(format!("open memories: {e}")))?;
+    let Some(meta) = t
+        .get(&id.to_be_bytes())
+        .map_err(|e| OpError::Internal(format!("memory_get: {e}")))?
+        .map(|g| g.value())
+    else {
+        return Ok(false);
+    };
+    Ok(meta.namespace_id == page.scope.namespace_id
+        && meta.space_id_bytes == page.scope.space_id_bytes
+        && (!meta.is_tombstoned() || page.include_tombstoned))
+}
+
+/// Human-facing label for a builtin memory edge.
 fn builtin_edge_label(kind: EdgeKind) -> &'static str {
     match kind {
         EdgeKind::Caused => "caused",
@@ -649,6 +931,7 @@ fn builtin_edge_label(kind: EdgeKind) -> &'static str {
         EdgeKind::Supports => "supports",
         EdgeKind::References => "references",
         EdgeKind::PartOf => "part_of",
+        EdgeKind::Supersedes => "supersedes",
     }
 }
 
@@ -661,6 +944,7 @@ fn render_value(v: &StatementValue) -> String {
         StatementValue::Bool(b) => b.to_string(),
         StatementValue::UnixNanos(t) => t.to_string(),
         StatementValue::Blob(b) => format!("<{} bytes>", b.len()),
+        StatementValue::Time(time) => time.to_string(),
     }
 }
 
@@ -675,6 +959,26 @@ fn snippet(text: &str) -> String {
     out
 }
 
+// ---------------------------------------------------------------------------
+// Cursor.
+// ---------------------------------------------------------------------------
+
+/// What a cursor binds besides its position: the layer toggles and the
+/// validity filter. A cursor resumed under another shape is stale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CursorShape {
+    flags: u8,
+    validity: ValidityFilterWire,
+}
+
+/// `[flags(1)][validity(17)][phase(1)][position]`.
+const SHAPE_LEN: usize = 1 + 17;
+const ENTITY_KEY_LEN: usize = 4 + 16 + 4 + 16;
+const STMT_KEY_LEN: usize = 4 + 16 + 16 + 1 + 4 + 1 + 16;
+const MEMORY_KEY_LEN: usize = 4 + 16 + 16;
+const EDGE_KEY_LEN: usize = 1 + 16 + 16;
+const RELATION_EDGE_KEY_LEN: usize = 4 + 16 + 16;
+
 fn req_flags(req: &GraphFetchRequest) -> u8 {
     (u8::from(req.include_statements) * FLAG_STATEMENTS)
         | (u8::from(req.include_memories) * FLAG_MEMORIES)
@@ -682,263 +986,284 @@ fn req_flags(req: &GraphFetchRequest) -> u8 {
         | (u8::from(req.include_memory_edges) * FLAG_MEMORY_EDGES)
 }
 
-fn key_to_bytes(k: &StmtKey) -> [u8; STMT_KEY_LEN] {
-    let (ns, ag, subj, kind, pred, is_current, sid) = k;
-    let mut out = [0u8; STMT_KEY_LEN];
-    out[0..4].copy_from_slice(&ns.to_be_bytes());
-    out[4..20].copy_from_slice(ag);
-    out[20..36].copy_from_slice(subj);
-    out[36] = *kind;
-    out[37..41].copy_from_slice(&pred.to_be_bytes());
-    out[41] = *is_current;
-    out[42..58].copy_from_slice(sid);
+fn shape_bytes(shape: &CursorShape) -> [u8; SHAPE_LEN] {
+    let mut out = [0u8; SHAPE_LEN];
+    out[0] = shape.flags;
+    let (tag, a, b) = match shape.validity {
+        ValidityFilterWire::Any => (0u8, 0, 0),
+        ValidityFilterWire::AsOf { at_unix_nanos } => (1, at_unix_nanos, 0),
+        ValidityFilterWire::Window {
+            from_unix_nanos,
+            to_unix_nanos,
+        } => (
+            2 | u8::from(from_unix_nanos.is_some()) << 2 | u8::from(to_unix_nanos.is_some()) << 3,
+            from_unix_nanos.unwrap_or(0),
+            to_unix_nanos.unwrap_or(0),
+        ),
+    };
+    out[1] = tag;
+    out[2..10].copy_from_slice(&a.to_be_bytes());
+    out[10..18].copy_from_slice(&b.to_be_bytes());
     out
 }
 
-fn bytes_to_key(b: &[u8]) -> Option<StmtKey> {
-    if b.len() != STMT_KEY_LEN {
-        return None;
+fn put_entity_key(out: &mut Vec<u8>, (ns, space, type_id, eid): &ByTypeKey) {
+    out.extend_from_slice(&ns.to_be_bytes());
+    out.extend_from_slice(space);
+    out.extend_from_slice(&type_id.to_be_bytes());
+    out.extend_from_slice(eid);
+}
+
+fn put_stmt_key(out: &mut Vec<u8>, (ns, space, subj, kind, pred, is_current, sid): &StmtKey) {
+    out.extend_from_slice(&ns.to_be_bytes());
+    out.extend_from_slice(space);
+    out.extend_from_slice(subj);
+    out.push(*kind);
+    out.extend_from_slice(&pred.to_be_bytes());
+    out.push(*is_current);
+    out.extend_from_slice(sid);
+}
+
+fn encode_cursor(shape: &CursorShape, at: &Position) -> Vec<u8> {
+    let mut out = shape_bytes(shape).to_vec();
+    out.push(at.phase());
+    match at {
+        Position::Entities(key) => put_entity_key(&mut out, key),
+        Position::Relations(anchor, (rt, target, id)) => {
+            put_entity_key(&mut out, anchor);
+            out.extend_from_slice(&rt.to_be_bytes());
+            out.extend_from_slice(target);
+            out.extend_from_slice(id);
+        }
+        Position::Statements(key, part) => {
+            put_stmt_key(&mut out, key);
+            out.push(u8::from(*part == StatementPart::Node));
+        }
+        Position::Memories((ns, space, mid), part) => {
+            out.extend_from_slice(&ns.to_be_bytes());
+            out.extend_from_slice(space);
+            out.extend_from_slice(mid);
+            if let MemoryPart::Edge((kind, other, disamb)) = part {
+                out.push(*kind);
+                out.extend_from_slice(other);
+                out.extend_from_slice(disamb);
+            }
+        }
     }
-    let ns = u32::from_be_bytes(b[0..4].try_into().ok()?);
-    let mut ag = [0u8; 16];
-    ag.copy_from_slice(&b[4..20]);
-    let mut subj = [0u8; 16];
-    subj.copy_from_slice(&b[20..36]);
-    let kind = b[36];
-    let pred = u32::from_be_bytes(b[37..41].try_into().ok()?);
-    let is_current = b[41];
-    let mut sid = [0u8; 16];
-    sid.copy_from_slice(&b[42..58]);
-    Some((ns, ag, subj, kind, pred, is_current, sid))
-}
-
-fn encode_cursor(flags: u8, key: &StmtKey) -> Vec<u8> {
-    let mut out = Vec::with_capacity(CURSOR_LEN);
-    out.push(CURSOR_VERSION);
-    out.push(flags);
-    out.extend_from_slice(&key_to_bytes(key));
     out
 }
 
-/// Decode a continuation token minted by [`encode_cursor`], verifying it names
-/// the caller's own `scope`. The `StmtKey` embeds `(namespace, space)` as its
-/// leading fields, so a cursor is bound to a tenant: one whose scope differs
-/// from the caller's is rejected rather than used as the scan lower bound.
-///
-/// Without this a forged cursor carrying `ns=0/space=0` would set the scan
-/// floor below the caller's range and walk statements belonging to tenants
-/// sorting beneath it — a cross-tenant read. The version/flags checks stay:
-/// a cursor that survives them but points at another tenant is rejected as
-/// out-of-tenant, not silently honoured.
-fn decode_cursor(cursor: &[u8], flags: u8, scope: RowScope) -> Result<StmtKey, OpError> {
-    let stale = || OpError::InvalidRequest("stale_cursor: layer toggles changed".into());
-    if cursor.len() != CURSOR_LEN || cursor[0] != CURSOR_VERSION || cursor[1] != flags {
+/// Reads fixed-width fields off a cursor body.
+struct Reader<'a>(&'a [u8]);
+
+impl Reader<'_> {
+    fn take<const N: usize>(&mut self) -> Option<[u8; N]> {
+        let (head, rest) = self.0.split_at_checked(N)?;
+        self.0 = rest;
+        head.try_into().ok()
+    }
+    fn u32(&mut self) -> Option<u32> {
+        self.take::<4>().map(u32::from_be_bytes)
+    }
+    fn u8(&mut self) -> Option<u8> {
+        self.take::<1>().map(|[b]| b)
+    }
+    fn entity_key(&mut self) -> Option<ByTypeKey> {
+        Some((self.u32()?, self.take()?, self.u32()?, self.take()?))
+    }
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// Decode a continuation token minted by [`encode_cursor`] for `shape`,
+/// verifying it names the caller's own `scope`. Every position leads with the
+/// `(namespace, space)` of the index it ranges, so a cursor naming another
+/// tenant is refused rather than used as a scan floor.
+fn decode_cursor(cursor: &[u8], shape: &CursorShape, scope: RowScope) -> Result<Position, OpError> {
+    let stale =
+        || OpError::InvalidRequest("stale_cursor: layer toggles or validity changed".into());
+    let malformed = || OpError::InvalidRequest("malformed cursor".into());
+    let (head, body) = cursor.split_at_checked(SHAPE_LEN).ok_or_else(malformed)?;
+    if head != shape_bytes(shape) {
         return Err(stale());
     }
-    let key = bytes_to_key(&cursor[2..]).ok_or_else(stale)?;
-    let (ns, ag, ..) = key;
-    if ns != scope.namespace_id || ag != scope.space_id_bytes {
+    let (&phase, body) = body.split_first().ok_or_else(malformed)?;
+    let mut r = Reader(body);
+    let (position, (ns, space)) = match phase {
+        PHASE_ENTITIES if body.len() == ENTITY_KEY_LEN => {
+            let key = r.entity_key().ok_or_else(malformed)?;
+            (Position::Entities(key), (key.0, key.1))
+        }
+        PHASE_RELATIONS if body.len() == ENTITY_KEY_LEN + RELATION_EDGE_KEY_LEN => {
+            let key = r.entity_key().ok_or_else(malformed)?;
+            let edge = (
+                r.u32().ok_or_else(malformed)?,
+                r.take().ok_or_else(malformed)?,
+                r.take().ok_or_else(malformed)?,
+            );
+            (Position::Relations(key, edge), (key.0, key.1))
+        }
+        PHASE_STATEMENTS if body.len() == STMT_KEY_LEN + 1 => {
+            let key: StmtKey = (
+                r.u32().ok_or_else(malformed)?,
+                r.take().ok_or_else(malformed)?,
+                r.take().ok_or_else(malformed)?,
+                r.u8().ok_or_else(malformed)?,
+                r.u32().ok_or_else(malformed)?,
+                r.u8().ok_or_else(malformed)?,
+                r.take().ok_or_else(malformed)?,
+            );
+            let part = match r.u8().ok_or_else(malformed)? {
+                0 => StatementPart::Done,
+                1 => StatementPart::Node,
+                _ => return Err(malformed()),
+            };
+            (Position::Statements(key, part), (key.0, key.1))
+        }
+        PHASE_MEMORIES
+            if body.len() == MEMORY_KEY_LEN || body.len() == MEMORY_KEY_LEN + EDGE_KEY_LEN =>
+        {
+            let key: MemoryKey = (
+                r.u32().ok_or_else(malformed)?,
+                r.take().ok_or_else(malformed)?,
+                r.take().ok_or_else(malformed)?,
+            );
+            let part = if r.is_empty() {
+                MemoryPart::Node
+            } else {
+                MemoryPart::Edge((
+                    r.u8().ok_or_else(malformed)?,
+                    r.take().ok_or_else(malformed)?,
+                    r.take().ok_or_else(malformed)?,
+                ))
+            };
+            (Position::Memories(key, part), (key.0, key.1))
+        }
+        _ => return Err(malformed()),
+    };
+    if ns != scope.namespace_id || space != scope.space_id_bytes {
         return Err(OpError::InvalidRequest(
             "cursor does not belong to the caller's tenant".into(),
         ));
     }
-    Ok(key)
+    if matches!(position, Position::Memories(..)) && shape.flags & FLAG_MEMORIES == 0 {
+        return Err(stale());
+    }
+    Ok(position)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use brain_protocol::GraphFetchRequest;
 
-    fn key() -> StmtKey {
-        (7, [1u8; 16], [0xABu8; 16], 3, 0x00C0_FFEE, 1, [0x42u8; 16])
-    }
-
-    /// The scope whose `(namespace, space)` matches [`key`], so a cursor built
-    /// from `key()` is in-tenant for this caller.
     fn caller_scope() -> RowScope {
         RowScope::from_bytes(7, [1u8; 16])
     }
 
-    #[test]
-    fn key_bytes_round_trip() {
-        let k = key();
-        let bytes = key_to_bytes(&k);
-        assert_eq!(bytes.len(), STMT_KEY_LEN);
-        assert_eq!(bytes_to_key(&bytes), Some(k));
+    fn shape(flags: u8) -> CursorShape {
+        CursorShape {
+            flags,
+            validity: ValidityFilterWire::Any,
+        }
+    }
+
+    fn positions() -> Vec<Position> {
+        let entity: ByTypeKey = (7, [1u8; 16], 3, [0xAB; 16]);
+        let stmt: StmtKey = (7, [1u8; 16], [0xAB; 16], 3, 0x00C0_FFEE, 1, [0x42; 16]);
+        let memory: MemoryKey = (7, [1u8; 16], [0x55; 16]);
+        vec![
+            Position::Entities(entity),
+            Position::Relations(entity, (9, [2; 16], [3; 16])),
+            Position::Statements(stmt, StatementPart::Done),
+            Position::Statements(stmt, StatementPart::Node),
+            Position::Memories(memory, MemoryPart::Node),
+            Position::Memories(memory, MemoryPart::Edge((3, [4; 16], [5; 16]))),
+        ]
     }
 
     #[test]
-    fn cursor_round_trips_and_binds_flags() {
-        let flags = FLAG_STATEMENTS | FLAG_MEMORIES;
-        let cur = encode_cursor(flags, &key());
-        assert_eq!(cur.len(), CURSOR_LEN);
-        assert_eq!(decode_cursor(&cur, flags, caller_scope()).unwrap(), key());
+    fn every_cursor_position_round_trips() {
+        let shape = shape(FLAG_MEMORIES | FLAG_STATEMENTS);
+        for at in positions() {
+            let cursor = encode_cursor(&shape, &at);
+            assert_eq!(decode_cursor(&cursor, &shape, caller_scope()).unwrap(), at);
+        }
     }
 
     #[test]
-    fn cursor_rejects_changed_flags() {
-        // A cursor minted with statements+memories must not resume a request
-        // that dropped a layer — the derived result set would differ.
-        let cur = encode_cursor(FLAG_STATEMENTS | FLAG_MEMORIES, &key());
-        assert!(decode_cursor(&cur, FLAG_STATEMENTS, caller_scope()).is_err());
-        assert!(decode_cursor(&cur, 0, caller_scope()).is_err());
+    fn a_cursor_resumed_under_another_shape_is_stale() {
+        let minted = shape(FLAG_MEMORIES);
+        let cursor = encode_cursor(&minted, &positions()[0]);
+        for other in [
+            shape(FLAG_MEMORIES | FLAG_MEMORY_EDGES),
+            CursorShape {
+                flags: FLAG_MEMORIES,
+                validity: ValidityFilterWire::AsOf { at_unix_nanos: 5 },
+            },
+        ] {
+            let err = decode_cursor(&cursor, &other, caller_scope()).unwrap_err();
+            assert!(matches!(err, OpError::InvalidRequest(m) if m.contains("stale")));
+        }
     }
 
     #[test]
-    fn cursor_rejects_wrong_version_and_length() {
-        let mut cur = encode_cursor(0, &key());
-        assert!(decode_cursor(&cur[..CURSOR_LEN - 1], 0, caller_scope()).is_err());
-        cur[0] = CURSOR_VERSION.wrapping_add(1);
-        assert!(decode_cursor(&cur, 0, caller_scope()).is_err());
-    }
-
-    /// A cursor is bound to the tenant that minted it. Replaying one against a
-    /// different caller — a different namespace, or a different space in the
-    /// same namespace — must be rejected, not honoured as a scan lower bound.
-    #[test]
-    fn cursor_rejects_wrong_tenant() {
-        let cur = encode_cursor(0, &key());
-        // Same layout, in-tenant → accepted.
-        assert_eq!(decode_cursor(&cur, 0, caller_scope()).unwrap(), key());
-        // Foreign namespace.
-        let other_ns = RowScope::from_bytes(8, [1u8; 16]);
-        assert!(decode_cursor(&cur, 0, other_ns).is_err());
-        // Same namespace, foreign space.
-        let other_space = RowScope::from_bytes(7, [2u8; 16]);
-        assert!(decode_cursor(&cur, 0, other_space).is_err());
-    }
-
-    /// The specific leak path: a forged cursor claiming the reserved
-    /// `ns=0/space=0` scope (which sorts below every real tenant) must be
-    /// rejected for any real caller, so it can never become a scan floor that
-    /// walks a neighbour's statements. This is the failure branch the
-    /// length/version/flags checks let through before the tenant bind.
-    #[test]
-    fn forged_zero_scope_cursor_rejected_for_real_caller() {
-        // A well-formed cursor (correct len, version, flags) whose embedded
-        // key names the reserved zero scope rather than the caller's.
-        let forged_key: StmtKey = (0, [0u8; 16], [0u8; 16], 0, 0, 1, [0u8; 16]);
-        let cur = encode_cursor(0, &forged_key);
-        assert_eq!(cur.len(), CURSOR_LEN);
-        assert_eq!(cur[0], CURSOR_VERSION);
-        assert_eq!(cur[1], 0);
-        // Rejected loudly for a real tenant rather than used as the floor.
-        let err = decode_cursor(&cur, 0, caller_scope()).unwrap_err();
-        assert!(matches!(err, OpError::InvalidRequest(_)));
+    fn a_cursor_naming_another_tenant_is_refused() {
+        let shape = shape(FLAG_MEMORIES);
+        for at in positions() {
+            let cursor = encode_cursor(&shape, &at);
+            for scope in [
+                RowScope::from_bytes(8, [1u8; 16]),
+                RowScope::from_bytes(0, [0u8; 16]),
+            ] {
+                let err = decode_cursor(&cursor, &shape, scope).unwrap_err();
+                assert!(matches!(err, OpError::InvalidRequest(m) if m.contains("tenant")));
+            }
+        }
     }
 
     #[test]
-    fn req_flags_maps_each_toggle() {
-        let base = GraphFetchRequest {
-            limit: 10,
-            cursor: Vec::new(),
-            include_statements: false,
-            include_memories: false,
-            include_memory_edges: false,
-            include_tombstoned: false,
-            act_as: None,
-        };
-        assert_eq!(req_flags(&base), 0);
-        assert_eq!(
-            req_flags(&GraphFetchRequest {
-                include_statements: true,
-                ..base.clone()
-            }),
-            FLAG_STATEMENTS
-        );
-        assert_eq!(
-            req_flags(&GraphFetchRequest {
-                include_memories: true,
-                include_tombstoned: true,
-                ..base.clone()
-            }),
-            FLAG_MEMORIES | FLAG_TOMBSTONED
-        );
-        assert_eq!(
-            req_flags(&GraphFetchRequest {
-                include_memories: true,
-                include_memory_edges: true,
-                ..base
-            }),
-            FLAG_MEMORIES | FLAG_MEMORY_EDGES
-        );
+    fn a_truncated_or_unknown_phase_cursor_is_malformed() {
+        let shape = shape(0);
+        let cursor = encode_cursor(&shape, &positions()[0]);
+        assert!(decode_cursor(&cursor[..cursor.len() - 1], &shape, caller_scope()).is_err());
+        let mut unknown = cursor.clone();
+        unknown[SHAPE_LEN] = 9;
+        assert!(decode_cursor(&unknown, &shape, caller_scope()).is_err());
     }
 
-    /// Toggling the memory-edge layer mid-scroll must invalidate the cursor
-    /// for the same reason the other layers do: the resumed page would
-    /// belong to a differently-shaped export.
-    #[test]
-    fn cursor_rejects_memory_edge_toggle_mid_scroll() {
-        let with = FLAG_MEMORIES | FLAG_MEMORY_EDGES;
-        let cur = encode_cursor(with, &key());
-        assert_eq!(decode_cursor(&cur, with, caller_scope()).unwrap(), key());
-        assert!(decode_cursor(&cur, FLAG_MEMORIES, caller_scope()).is_err());
-
-        let without = encode_cursor(FLAG_MEMORIES, &key());
-        assert!(decode_cursor(&without, with, caller_scope()).is_err());
-    }
-
-    /// Every builtin kind must map to its own wire byte, and none may
-    /// collide with the four typed-graph edge bytes emitted by the same
-    /// export. Without this a client could not tell `SimilarTo` from
-    /// `FollowedBy` — the whole point of the layer.
     #[test]
     fn builtin_edge_kinds_have_distinct_non_colliding_wire_bytes() {
+        let typed = [
+            GraphEdgeKindWire::Relation as u8,
+            GraphEdgeKindWire::Fact as u8,
+            GraphEdgeKindWire::HasStatement as u8,
+            GraphEdgeKindWire::Mentions as u8,
+        ];
         let mut seen = std::collections::HashSet::new();
-        for k in ALL_EDGE_KINDS {
+        for k in [
+            EdgeKind::Caused,
+            EdgeKind::FollowedBy,
+            EdgeKind::DerivedFrom,
+            EdgeKind::SimilarTo,
+            EdgeKind::Contradicts,
+            EdgeKind::Supports,
+            EdgeKind::References,
+            EdgeKind::PartOf,
+            EdgeKind::Supersedes,
+        ] {
             let byte = GraphEdgeKindWire::from(k) as u8;
             assert!(seen.insert(byte), "{k:?} duplicate wire byte {byte}");
-            assert!(
-                ![EDGE_RELATION, EDGE_FACT, EDGE_HAS_STATEMENT, EDGE_MENTIONS].contains(&byte),
-                "{k:?} collides with a typed-graph edge byte"
-            );
+            assert!(!typed.contains(&byte), "{k:?} collides with a typed edge");
             assert!(!builtin_edge_label(k).is_empty());
         }
-        assert_eq!(seen.len(), 8);
     }
-
-    /// Symmetric kinds collapse onto one id-ordered representative, so the
-    /// pair yields a single edge whichever endpoint the page reached first.
-    /// Asymmetric kinds keep the stored direction.
-    #[test]
-    fn memory_edge_endpoints_canonicalise_only_symmetric_kinds() {
-        let lo = MemoryId::pack(0, 1, 1);
-        let hi = MemoryId::pack(0, 2, 1);
-        assert!(lo.to_be_bytes() < hi.to_be_bytes());
-
-        for k in [EdgeKind::SimilarTo, EdgeKind::Contradicts] {
-            assert_eq!(memory_edge_endpoints(k, lo, hi, true), (lo, hi));
-            assert_eq!(memory_edge_endpoints(k, lo, hi, false), (lo, hi));
-            assert_eq!(memory_edge_endpoints(k, hi, lo, true), (lo, hi));
-            assert_eq!(memory_edge_endpoints(k, hi, lo, false), (lo, hi));
-        }
-        for k in ALL_EDGE_KINDS.into_iter().filter(|k| !k.is_symmetric()) {
-            // Anchor is the source when the row came from the forward table,
-            // the target when it came from the reverse one.
-            assert_eq!(memory_edge_endpoints(k, hi, lo, true), (hi, lo));
-            assert_eq!(memory_edge_endpoints(k, hi, lo, false), (lo, hi));
-        }
-    }
-
-    const ALL_EDGE_KINDS: [EdgeKind; 8] = [
-        EdgeKind::Caused,
-        EdgeKind::FollowedBy,
-        EdgeKind::DerivedFrom,
-        EdgeKind::SimilarTo,
-        EdgeKind::Contradicts,
-        EdgeKind::Supports,
-        EdgeKind::References,
-        EdgeKind::PartOf,
-    ];
 
     #[test]
     fn snippet_truncates_long_text() {
-        let short = "Sarah Chen";
-        assert_eq!(snippet(short), short);
-        let long: String = "x".repeat(200);
-        let s = snippet(&long);
-        assert!(s.chars().count() <= 81); // 80 + ellipsis
+        assert_eq!(snippet("Sarah Chen"), "Sarah Chen");
+        let s = snippet(&"x".repeat(200));
+        assert!(s.chars().count() <= 81);
         assert!(s.ends_with('…'));
     }
 }

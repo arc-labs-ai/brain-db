@@ -2,13 +2,17 @@
 
 use crate::envelope::request::{WireMemoryId, WireSessionId, WireUuid};
 use crate::ops::memory::ActAs;
-use crate::shared::primitives::MemoryKindWire;
+use crate::shared::primitives::{ForgetMode, MemoryKindWire};
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SubscribeRequest {
     pub filter: SubscriptionFilter,
+    /// Start at the beginning of the journal unless an explicit cursor is supplied.
     pub include_history: bool,
-    pub from_lsn: Option<u64>,
+    /// Resume after the supplied exact-generation position.
+    pub from_cursor: Option<SubscriptionCursor>,
+    /// Positive upper bound on the number of journal entries read in one page.
     pub max_inflight: u32,
     /// Effective identity this subscription runs as, on behalf of the
     /// authenticated connection principal. `None` (the common case, and
@@ -23,19 +27,15 @@ pub struct SubscriptionFilter {
     pub session_filter: Option<Vec<WireSessionId>>,
     pub kinds: Option<Vec<MemoryKindWire>>,
     pub similar_to: Option<SimilarityFilter>,
-    /// Subset of space ids whose events the subscriber wants. `None`
-    /// or empty = all spaces (server-wide / shard-wide). The single
-    /// most useful filter on a multi-tenant shard — without it, a
-    /// subscriber sees every other space's events that happen to
-    /// route to the same shard. Server-side matching is a
-    /// `HashSet::contains` per event.
-    #[serde(with = "crate::codec::cbor::opt_vec_byte_array16")]
+    /// The space whose events the subscriber wants, named by its resolved
+    /// id. The server accepts only the caller's effective space (the
+    /// `act_as` target when the subscription carries one) and refuses
+    /// `None`, an empty list, or any other id: a shard is multi-tenant, so
+    /// an unfiltered feed would carry other tenants' events.
+    #[serde(with = "crate::cbor::opt_vec_byte_array16")]
     pub spaces: Option<Vec<WireUuid>>,
-    /// Subset of memory ids whose events the subscriber wants. `None`
-    /// or empty = all memories. Lets a client scope a subscription to
-    /// a single in-flight write (e.g. to watch that write's async
-    /// derivation stages complete) without seeing unrelated traffic
-    /// on a busy shard.
+    /// Restrict business and memory-scoped journal events to these memories.
+    /// Journal lag notifications still cover the authorized space.
     pub memory_ids: Option<Vec<WireMemoryId>>,
 }
 
@@ -54,20 +54,22 @@ pub struct UnsubscribeRequest {
 // Response payloads
 // ============================================================
 
-use crate::shared::enums::{EventType, StageKind, StageOutcome, StagePayload};
+use crate::shared::enums::{
+    EventType, LifecycleFailureCause, LifecycleStage, StageKind, StageOutcome, StagePayload,
+};
 
 /// Push event for a subscription.
 ///
 /// Body carries `graph_payload`, an optional typed sidecar with
 /// typed-graph event data. For cognitive events (`Encoded`,
 /// `Forgotten`, `Reclaimed`, `KindChanged`) the field is `None`. For
-/// typed-graph events the cognitive fields (`memory_id`, `session_id`,
-/// `kind`, `salience`, `text`) are zero-filled and `graph_payload`
-/// carries the data.
+/// typed-graph events, `graph_payload` carries the data.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SubscriptionEvent {
     pub event_type: EventType,
-    pub memory_id: WireMemoryId,
+    /// Omitted when the event has no associated memory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_id: Option<WireMemoryId>,
     pub session_id: WireSessionId,
     pub text: String,
     pub kind: MemoryKindWire,
@@ -89,6 +91,178 @@ pub struct SubscriptionEvent {
     pub stage_kind: Option<StageKind>,
     pub stage_outcome: Option<StageOutcome>,
     pub stage_payload: Option<StagePayload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal: Option<Box<SubscriptionJournalEvent>>,
+}
+
+impl SubscriptionEvent {
+    pub fn from_journal(journal: SubscriptionJournalEvent) -> Self {
+        let (event_type, memory_id) = match &journal {
+            SubscriptionJournalEvent::Lifecycle(event) => (EventType::Lifecycle, event.memory_id),
+            SubscriptionJournalEvent::Lagged(_) => (EventType::Lagged, None),
+            SubscriptionJournalEvent::Superseded(event) => {
+                (EventType::Superseded, Some(event.memory_id))
+            }
+            SubscriptionJournalEvent::Forgotten(event) => {
+                (EventType::Forgotten, Some(event.memory_id))
+            }
+            SubscriptionJournalEvent::Restored(event) => {
+                (EventType::Restored, Some(event.memory_id))
+            }
+        };
+        Self {
+            event_type,
+            memory_id,
+            session_id: 0,
+            text: String::new(),
+            kind: MemoryKindWire::Episodic,
+            salience: 0.0,
+            timestamp_unix_nanos: 0,
+            lsn: 0,
+            graph_payload: None,
+            edge_payload: None,
+            stage_kind: None,
+            stage_outcome: None,
+            stage_payload: None,
+            journal: Some(Box::new(journal)),
+        }
+    }
+}
+
+/// An exclusive resume position in one exact space generation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SubscriptionCursor {
+    #[serde(with = "serde_bytes")]
+    pub generation: WireUuid,
+    pub position: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum SubscriptionJournalEvent {
+    Lifecycle(LifecycleEvent),
+    Lagged(LaggedEvent),
+    Superseded(SupersededEvent),
+    Forgotten(ForgottenEvent),
+    Restored(RestoredEvent),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LifecycleEvent {
+    pub cursor: SubscriptionCursor,
+    /// Omitted when the journal entry has no known memory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_id: Option<WireMemoryId>,
+    /// WAL position of the pipeline write or history change.
+    pub write_lsn: u64,
+    pub member: u32,
+    pub attempt: u64,
+    pub state: LifecycleState,
+}
+
+/// Records a memory being superseded by another memory.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SupersededEvent {
+    pub cursor: SubscriptionCursor,
+    pub memory_id: WireMemoryId,
+    /// The memory that replaces the superseded memory.
+    pub superseded_by: WireMemoryId,
+}
+
+/// Records a memory being forgotten, once per committed forget.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ForgottenEvent {
+    pub cursor: SubscriptionCursor,
+    pub memory_id: WireMemoryId,
+    /// `Soft` stays restorable within the grace window; `Hard` is final.
+    pub mode: ForgetMode,
+}
+
+/// Records a forgotten memory being restored.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RestoredEvent {
+    pub cursor: SubscriptionCursor,
+    pub memory_id: WireMemoryId,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum LifecycleState {
+    Accepted,
+    RepairStarted,
+    Queued {
+        obligation: LifecycleObligation,
+    },
+    Started {
+        obligation: LifecycleObligation,
+    },
+    Retrying {
+        obligation: LifecycleObligation,
+    },
+    Completed {
+        obligation: LifecycleObligation,
+        count: u64,
+        /// What an extraction verdict derived. Present only on an extraction
+        /// completion; `count` stays the obligation's own count.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        extracted: Option<ExtractionYield>,
+    },
+    Skipped {
+        obligation: LifecycleObligation,
+    },
+    Replaced {
+        obligation: LifecycleObligation,
+        replacement: LifecycleObligation,
+    },
+    Failed {
+        stage: LifecycleStage,
+        cause: LifecycleFailureCause,
+    },
+    Settled,
+    /// A durable history change for the memory.
+    HistoryChanged {
+        ordinal: u16,
+    },
+}
+
+/// What one extraction verdict derived from its memory.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ExtractionYield {
+    pub entities: u32,
+    pub statements: u32,
+    pub relations: u32,
+    /// Extracted statements and relations the space's schema or merges left out.
+    pub dropped: u32,
+    /// Model tokens the verdict's compose attempt spent. Absent when no model
+    /// call was made or the provider reported no usage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<DerivationUsage>,
+}
+
+/// Model tokens one derivation attempt spent, as its provider reported them.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DerivationUsage {
+    /// Every input token, cached ones included.
+    pub prompt_tokens: u64,
+    /// The input tokens served from the provider's prompt cache.
+    pub cached_tokens: u64,
+    pub completion_tokens: u64,
+    pub reasoning_tokens: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LifecycleObligation {
+    pub stage: LifecycleStage,
+    #[serde(with = "serde_bytes")]
+    pub item: WireUuid,
+    pub token: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LaggedEvent {
+    pub cursor: SubscriptionCursor,
+    pub first_missed: u64,
+    pub last_missed: u64,
 }
 
 /// Side-channel payload carried on an `EdgeAdded` / `EdgeRemoved` /
@@ -121,11 +295,11 @@ pub struct EdgeEventPayload {
     pub weight: f32,
     /// `Some(_)` for typed-relation events — the per-relation
     /// disambiguator id. `None` for memory-graph / mentions edges.
-    #[serde(with = "crate::codec::cbor::opt_byte_array16")]
+    #[serde(with = "crate::cbor::opt_byte_array16")]
     pub relation_id: Option<WireUuid>,
     /// Only populated for `EdgeSuperseded` — the prior relation that
     /// got replaced.
-    #[serde(with = "crate::codec::cbor::opt_byte_array16")]
+    #[serde(with = "crate::cbor::opt_byte_array16")]
     pub superseded_relation_id: Option<WireUuid>,
     /// Origin discriminator copied from
     /// `brain_metadata::tables::edge::origin::*`:
@@ -140,7 +314,7 @@ pub struct EdgeEventPayload {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct UnsubscribeResponse {
     pub target_stream_id: u32,
-    pub final_lsn: u64,
+    pub final_cursor: Option<SubscriptionCursor>,
 }
 
 // ============================================================
@@ -219,7 +393,8 @@ pub struct EntityUpdatedEvent {
     #[serde(with = "serde_bytes")]
     pub entity_id: WireUuid,
     pub entity_type_id: u32,
-    pub canonical_name: String,
+    /// `None` when the entity renders unnamed.
+    pub canonical_name: Option<String>,
     pub embedding_version_changed: bool,
 }
 
@@ -227,8 +402,10 @@ pub struct EntityUpdatedEvent {
 pub struct EntityRenamedEvent {
     #[serde(with = "serde_bytes")]
     pub entity_id: WireUuid,
-    pub old_canonical_name: String,
-    pub new_canonical_name: String,
+    /// The name a read rendered before and after the rename; `None` where
+    /// the entity rendered unnamed.
+    pub old_canonical_name: Option<String>,
+    pub new_canonical_name: Option<String>,
     pub old_moved_to_alias: bool,
 }
 
@@ -276,6 +453,9 @@ pub struct StatementCreatedEvent {
     pub subject: WireUuid,
     pub predicate: String,
     pub confidence: f32,
+    /// Whether the source affirms the statement or denies it.
+    #[serde(with = "crate::ops::assertion_read::PolarityCodec")]
+    pub polarity: brain_core::nodes::Polarity,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -330,13 +510,12 @@ pub struct RelationTombstonedEvent {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SchemaUpdatedEvent {
-    /// Namespace the new version belongs to.
+    /// Namespace whose active schema changed.
     pub namespace: String,
     pub from_version: u32,
     pub to_version: u32,
-    /// Always `true` in v1 — no diff computed.
-    pub backward_compatible: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -346,7 +525,161 @@ pub struct SchemaUpdatedEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codec::cbor::{from_cbor_bytes, to_cbor_bytes};
+    use crate::cbor::{from_cbor_bytes, to_cbor_bytes};
+    use crate::error::ProtocolError;
+    use ciborium::value::Value;
+
+    #[test]
+    fn memories_lifecycle_event() {
+        let cursor = SubscriptionCursor {
+            generation: uuid(1),
+            position: u64::MAX,
+        };
+        let memory_id = u128::MAX - 1;
+        let events = [
+            (
+                EventType::Lifecycle,
+                34,
+                SubscriptionJournalEvent::Lifecycle(LifecycleEvent {
+                    cursor,
+                    memory_id: Some(memory_id),
+                    write_lsn: 1,
+                    member: 0,
+                    attempt: 0,
+                    state: LifecycleState::HistoryChanged { ordinal: 2 },
+                }),
+            ),
+            (
+                EventType::Superseded,
+                36,
+                SubscriptionJournalEvent::Superseded(SupersededEvent {
+                    cursor,
+                    memory_id,
+                    superseded_by: u128::MAX,
+                }),
+            ),
+            (
+                EventType::Restored,
+                37,
+                SubscriptionJournalEvent::Restored(RestoredEvent { cursor, memory_id }),
+            ),
+        ];
+        for (event_type, code, journal) in events {
+            let event = SubscriptionEvent::from_journal(journal);
+            assert_eq!(event.event_type, event_type);
+            assert_eq!(to_cbor_bytes(&event.event_type), [0x18, code]);
+            assert_eq!(event.memory_id, Some(memory_id));
+            let bytes = to_cbor_bytes(&event);
+            let decoded: SubscriptionEvent = from_cbor_bytes(&bytes).unwrap();
+            assert_eq!(decoded, event);
+
+            if event_type != EventType::Lifecycle {
+                assert_missing_journal_field(&event, "memory_id");
+            }
+            if event_type == EventType::Superseded {
+                assert_missing_journal_field(&event, "superseded_by");
+            }
+        }
+    }
+
+    #[test]
+    fn memories_lifecycle_event_omits_unknown_memory() {
+        let lifecycle = LifecycleEvent {
+            cursor: SubscriptionCursor {
+                generation: uuid(1),
+                position: 3,
+            },
+            memory_id: None,
+            write_lsn: 1,
+            member: 0,
+            attempt: 0,
+            state: LifecycleState::Accepted,
+        };
+
+        for memory_id in [None, Some(u128::MAX - 1)] {
+            let expected = LifecycleEvent {
+                memory_id,
+                ..lifecycle
+            };
+            let bytes = to_cbor_bytes(&expected);
+            let Value::Map(fields) = from_cbor_bytes(&bytes).unwrap() else {
+                panic!("expected lifecycle data map");
+            };
+            assert_eq!(
+                fields
+                    .iter()
+                    .any(|(key, _)| key.as_text() == Some("memory_id")),
+                memory_id.is_some()
+            );
+            assert_eq!(from_cbor_bytes::<LifecycleEvent>(&bytes).unwrap(), expected);
+            assert_subscription_memory_id(SubscriptionJournalEvent::Lifecycle(expected), memory_id);
+        }
+    }
+
+    #[test]
+    fn memories_lifecycle_event_lagged_omits_memory_id() {
+        assert_subscription_memory_id(
+            SubscriptionJournalEvent::Lagged(LaggedEvent {
+                cursor: SubscriptionCursor {
+                    generation: uuid(1),
+                    position: 3,
+                },
+                first_missed: 1,
+                last_missed: 2,
+            }),
+            None,
+        );
+    }
+
+    fn assert_subscription_memory_id(
+        journal: SubscriptionJournalEvent,
+        memory_id: Option<WireMemoryId>,
+    ) {
+        let event = SubscriptionEvent::from_journal(journal);
+        assert_eq!(event.memory_id, memory_id);
+        let bytes = to_cbor_bytes(&event);
+        let Value::Map(fields) = from_cbor_bytes(&bytes).unwrap() else {
+            panic!("expected subscription event map");
+        };
+        assert_eq!(
+            fields
+                .iter()
+                .any(|(key, _)| key.as_text() == Some("memory_id")),
+            memory_id.is_some()
+        );
+        assert_eq!(from_cbor_bytes::<SubscriptionEvent>(&bytes).unwrap(), event);
+    }
+
+    fn assert_missing_journal_field(event: &SubscriptionEvent, field: &str) {
+        let mut envelope: Value = from_cbor_bytes(&to_cbor_bytes(event)).unwrap();
+        let journal = map_field(&mut envelope, "journal");
+        let Value::Map(data) = map_field(journal, "data") else {
+            panic!("expected journal event data map");
+        };
+        let index = data
+            .iter()
+            .position(|(key, _)| key.as_text() == Some(field))
+            .expect("required journal field");
+        data.remove(index);
+        assert!(
+            matches!(
+                from_cbor_bytes::<SubscriptionEvent>(&to_cbor_bytes(&envelope)),
+                Err(ProtocolError::MalformedPayload(_)),
+            ),
+            "missing {field} must be refused"
+        );
+    }
+
+    fn map_field<'a>(value: &'a mut Value, name: &str) -> &'a mut Value {
+        let Value::Map(fields) = value else {
+            panic!("expected CBOR map");
+        };
+        let (_, value) = fields
+            .iter_mut()
+            .find(|(key, _)| key.as_text() == Some(name))
+            .expect("CBOR map field");
+        value
+    }
 
     fn uuid(seed: u8) -> WireUuid {
         let mut u = [0u8; 16];
@@ -408,6 +741,7 @@ mod tests {
             subject: uuid(11),
             predicate: "brain:has_role".into(),
             confidence: 0.85,
+            polarity: brain_core::nodes::Polarity::Negative,
         }));
     }
 
@@ -427,7 +761,19 @@ mod tests {
             namespace: "acme".into(),
             from_version: 1,
             to_version: 2,
-            backward_compatible: true,
         }));
+    }
+
+    #[test]
+    fn schema_event_refuses_foreign_fields() {
+        use ciborium::value::Value;
+
+        let event = Value::Map(vec![
+            (Value::Text("namespace".into()), Value::Text("acme".into())),
+            (Value::Text("from_version".into()), Value::Integer(1.into())),
+            (Value::Text("to_version".into()), Value::Integer(2.into())),
+            (Value::Text("unexpected".into()), Value::Bool(true)),
+        ]);
+        assert!(from_cbor_bytes::<SchemaUpdatedEvent>(&to_cbor_bytes(&event)).is_err());
     }
 }

@@ -6,23 +6,22 @@
 //! backup tooling disable it via `[workers.snapshot].enabled = false`
 //! (or leave the source `DisabledSnapshotSource`).
 //!
-//! ## v1 status
+//! ## What a snapshot covers
 //!
-//! Partial: the memory-HNSW graph is persisted (`SharedHnsw::save_snapshot`,
-//! driven by the real `ShardSnapshotSource` in brain-server), giving a
-//! fast memory-index cold-start. What is NOT yet wired is full-shard
-//! snapshot orchestration — the arena + metadata-redb + WAL-tail reflink
-//! bundle and its `manifest.json`,
-//! and therefore the checkpoint-then-copy sequencing.
+//! The memory-HNSW graph, and only that. `ShardSnapshotSource` in
+//! brain-server drives `SharedHnsw::save_snapshot`, which gives a fast
+//! memory-index cold-start. A snapshot is **not** a full-shard backup:
+//! it bundles neither the arena, nor metadata-redb, nor the WAL tail,
+//! and writes no manifest, so there is no checkpoint-then-copy
+//! sequencing to depend on. A deployment that needs a restorable backup
+//! must take one with external tooling.
 //!
-//! The worker ships the **shape + retention policy** as a pluggable seam
-//! (same pattern as the HNSW / WAL-retention / cache-evict workers);
-//! [`DisabledSnapshotSource`] is the default for deployments that prefer
-//! external backup tooling, and `ShardSnapshotSource` is the live source.
+//! [`DisabledSnapshotSource`] is the default for deployments that
+//! prefer exactly that; `ShardSnapshotSource` is the live source.
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use thiserror::Error;
@@ -167,12 +166,12 @@ impl SnapshotSource for DisabledSnapshotSource {
 pub struct SnapshotWorker {
     config: WorkerConfig,
     retention: RetentionPolicy,
-    source: Arc<dyn SnapshotSource>,
+    source: Rc<dyn SnapshotSource>,
 }
 
 impl SnapshotWorker {
     #[must_use]
-    pub fn new(source: Arc<dyn SnapshotSource>) -> Self {
+    pub fn new(source: Rc<dyn SnapshotSource>) -> Self {
         Self {
             // WorkerKind::Snapshot defaults enabled=true (hourly).
             config: WorkerConfig::defaults_for(WorkerKind::Snapshot),

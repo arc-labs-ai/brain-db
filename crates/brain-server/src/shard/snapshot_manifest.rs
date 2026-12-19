@@ -14,6 +14,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use super::snapshot_bundle::NewSnapshotManifest;
+
 /// Filename of the manifest inside a snapshot directory.
 pub const MANIFEST_FILE: &str = "manifest.json";
 
@@ -49,9 +51,35 @@ pub struct SnapshotManifest {
     /// Per-bundle-file size + BLAKE3 digest, keyed by path relative to
     /// the snapshot directory.
     pub files: BTreeMap<String, FileDigest>,
+    memory_graph_present: bool,
+}
+
+impl NewSnapshotManifest for SnapshotManifest {
+    fn new(
+        snapshot_lsn: u64,
+        checkpoint_id: u64,
+        shard_uuid: String,
+        taken_at_unix_nanos: u64,
+        files: BTreeMap<String, FileDigest>,
+        memory_graph_present: bool,
+    ) -> Self {
+        Self {
+            snapshot_lsn,
+            checkpoint_id,
+            shard_uuid,
+            taken_at_unix_nanos,
+            files,
+            memory_graph_present,
+        }
+    }
 }
 
 impl SnapshotManifest {
+    /// Whether the bundle contains a published memory HNSW graph.
+    pub fn memory_graph_present(&self) -> bool {
+        self.memory_graph_present
+    }
+
     /// Serialize to pretty JSON and write to `path`.
     ///
     /// # Errors
@@ -125,6 +153,7 @@ mod tests {
             shard_uuid: "ff".repeat(16),
             taken_at_unix_nanos: 1_700_000_000_000_000_000,
             files,
+            memory_graph_present: true,
         };
 
         m.write_to(&path).expect("write_to");

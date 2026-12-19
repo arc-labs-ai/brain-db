@@ -14,8 +14,8 @@ use bytes::{Bytes, BytesMut};
 use http_body::Body;
 use http_body_util::BodyExt;
 
-/// 16 MiB. Matches the existing admin server's implicit ceiling. The
-/// limit can be overridden per call.
+/// 16 MiB. Default inbound body ceiling; [`read_to_bytes`] takes the
+/// limit per call, so a caller may pass a tighter one.
 pub const MAX_BODY_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Collect a body into a contiguous [`Bytes`], rejecting bodies that

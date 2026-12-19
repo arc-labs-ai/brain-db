@@ -1,151 +1,157 @@
-//! SESSION_CREATE / SESSION_LIST / SESSION_DELETE handlers.
-//!
-//! Scoped to the caller's effective `(namespace, space)`. CREATE/DELETE ride
-//! the single `submit(Write)` path; LIST is a read that returns one space's
-//! sessions newest-first. The default session (`session_id = 0`) is
-//! non-deletable.
+//! Session reads for exact spaces.
 
 use brain_core::SessionId;
-use brain_protocol::envelope::request::{
-    SessionCreateRequest, SessionDeleteRequest, SessionListRequest,
-};
-use brain_protocol::envelope::response::{
-    SessionCreateResponse, SessionDeleteResponse, SessionListResponse, SessionView,
-};
+use brain_metadata::tables::session::SessionMetadata;
+use brain_protocol::envelope::request::SessionListRequest;
+use brain_protocol::envelope::response::{SessionListResponse, SessionView};
 
-use crate::context::OpsContext;
 use crate::error::OpError;
-use crate::handlers::link::downcast_writer_pub;
-use crate::write::{Phase, PhaseAck, Write, WriteId};
+use crate::handlers::limits::SESSION_LIST_MAX_LIMIT;
 
-use super::registry_cascade::{tombstone_space_memories, writer_err};
-
-pub async fn handle_session_create(
-    req: SessionCreateRequest,
-    ctx: &OpsContext,
-) -> Result<SessionCreateResponse, OpError> {
-    let ns = ctx.executor.caller_namespace;
-    let space = ctx.executor.caller_space;
-    let now = crate::clock::now_unix_nanos();
-
-    let phase = Phase::SessionCreate {
-        session_id: SessionId(req.session_id),
-        title: req.title.clone(),
-        created_at_unix_nanos: now,
-    };
-    let write = build_write(&req.request_id, ctx, phase, b"session_create");
-    let writer = downcast_writer_pub(ctx)?;
-    let ack = writer.submit(write).await.map_err(writer_err)?;
-    let created = matches!(
-        ack.single_phase(),
-        PhaseAck::SessionCreated { created: true }
-    );
-
-    let rtxn = ctx
-        .executor
-        .metadata
-        .read_txn()
-        .map_err(|e| OpError::Internal(format!("session_create read: {e}")))?;
-    let meta = brain_metadata::session_get(&rtxn, ns.raw(), space.into(), req.session_id)
-        .map_err(|e| OpError::Internal(format!("session_get: {e}")))?;
-    let (created_at, last_active, memory_count) = meta
-        .map(|m| {
-            (
-                m.created_at_unix_nanos,
-                m.last_active_unix_nanos,
-                m.memory_count,
-            )
-        })
-        .unwrap_or((now, now, 0));
-
-    Ok(SessionCreateResponse {
-        space_id: space.into(),
-        session_id: req.session_id,
-        created,
-        created_at_unix_nanos: created_at,
-        last_active_unix_nanos: last_active,
-        memory_count,
-    })
+/// Read one session in the caller's exact scope by its registry key.
+///
+/// # Errors
+/// Returns `NotFound` if the key is absent in this scope, or `Internal` if
+/// the registry cannot be read.
+pub fn session_get_in(
+    rtxn: &redb::ReadTransaction,
+    scope: brain_metadata::RowScope,
+    session: SessionId,
+) -> Result<SessionView, OpError> {
+    let session_id = session.raw();
+    let row =
+        brain_metadata::session_get(rtxn, scope.namespace_id, scope.space_id_bytes, session_id)
+            .map_err(|e| OpError::Internal(format!("session_get: {e}")))?
+            .ok_or_else(|| OpError::NotFound {
+                what: "session",
+                detail: format!("session {session_id} does not exist"),
+            })?;
+    Ok(session_view(session_id, row))
 }
 
-pub async fn handle_session_list(
+/// List `scope`'s sessions newest-first from one read transaction. A limit of
+/// 0 or above [`SESSION_LIST_MAX_LIMIT`] returns at most that many; rows of
+/// any other scope are never read.
+///
+/// # Errors
+/// `Internal` when the session registry cannot be read.
+pub fn session_list_in(
+    rtxn: &redb::ReadTransaction,
+    scope: brain_metadata::RowScope,
     req: SessionListRequest,
-    ctx: &OpsContext,
 ) -> Result<SessionListResponse, OpError> {
-    let ns = ctx.executor.caller_namespace;
-    let space = ctx.executor.caller_space;
-    let rtxn = ctx
-        .executor
-        .metadata
-        .read_txn()
-        .map_err(|e| OpError::Internal(format!("session_list read: {e}")))?;
-    let rows = brain_metadata::session_list(&rtxn, ns.raw(), space.into(), req.limit as usize)
-        .map_err(|e| OpError::Internal(format!("session_list: {e}")))?;
-    let sessions = rows
-        .into_iter()
-        .map(|e| SessionView {
-            session_id: e.session_id,
-            created_at_unix_nanos: e.meta.created_at_unix_nanos,
-            last_active_unix_nanos: e.meta.last_active_unix_nanos,
-            title: e.meta.title,
-            memory_count: e.meta.memory_count,
-        })
-        .collect();
-    Ok(SessionListResponse {
-        space_id: space.into(),
-        sessions,
-    })
-}
-
-pub async fn handle_session_delete(
-    req: SessionDeleteRequest,
-    ctx: &OpsContext,
-) -> Result<SessionDeleteResponse, OpError> {
-    let space = ctx.executor.caller_space;
-    let now = crate::clock::now_unix_nanos();
-
-    // The default session is a structural invariant — memories encoded without
-    // an explicit session land there — so it can never be deleted.
-    if req.session_id == SessionId::DEFAULT.raw() {
-        return Err(OpError::InvalidRequest(
-            "the default session (session_id = 0) is non-deletable".into(),
-        ));
-    }
-
-    // Cascade the session's memories (default soft/tombstone like FORGET),
-    // then drop the registry row.
-    let memories_forgotten = tombstone_space_memories(ctx, req.hard, Some(req.session_id)).await?;
-
-    let phase = Phase::SessionDelete {
-        session_id: SessionId(req.session_id),
-        hard: req.hard,
-        at_unix_nanos: now,
+    let limit = match req.limit as usize {
+        0 => SESSION_LIST_MAX_LIMIT,
+        limit => limit.min(SESSION_LIST_MAX_LIMIT),
     };
-    let write = build_write(&req.request_id, ctx, phase, b"session_delete");
-    let writer = downcast_writer_pub(ctx)?;
-    let ack = writer.submit(write).await.map_err(writer_err)?;
-    let existed = matches!(
-        ack.single_phase(),
-        PhaseAck::SessionDeleted { existed: true }
-    );
-
-    Ok(SessionDeleteResponse {
-        space_id: space.into(),
-        session_id: req.session_id,
-        existed,
-        memories_forgotten,
-    })
+    let rows = brain_metadata::session_list(rtxn, scope.namespace_id, scope.space_id_bytes, limit)
+        .map_err(|e| OpError::Internal(format!("session_list: {e}")))?;
+    Ok(session_list_response(scope.space_id_bytes, rows))
 }
 
-fn build_write(request_id: &[u8; 16], ctx: &OpsContext, phase: Phase, domain: &[u8]) -> Write {
-    let space = ctx.executor.caller_space;
-    let write_id = WriteId::from_request(brain_core::RequestId::from(*request_id), space);
-    let mut h = blake3::Hasher::new();
-    h.update(domain);
-    h.update(request_id);
-    h.update(&<[u8; 16]>::from(space));
-    let hash: [u8; 32] = *h.finalize().as_bytes();
-    Write::single(write_id, space, phase)
-        .with_namespace(ctx.executor.caller_namespace)
-        .with_request_hash(hash)
+fn session_list_response(
+    space_id: [u8; 16],
+    rows: Vec<brain_metadata::SessionListEntry>,
+) -> SessionListResponse {
+    SessionListResponse {
+        space_id,
+        sessions: rows
+            .into_iter()
+            .map(|entry| session_view(entry.session_id, entry.meta))
+            .collect(),
+    }
+}
+
+fn session_view(session_id: u64, row: SessionMetadata) -> SessionView {
+    SessionView {
+        session_id,
+        created_at_unix_nanos: row.created_at_unix_nanos,
+        last_active_unix_nanos: row.last_active_unix_nanos,
+        title: row.title,
+        memory_count: row.memory_count,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use brain_metadata::tables::session::{session_key, SESSIONS_TABLE};
+    use brain_metadata::RowScope;
+    use redb::ReadableDatabase;
+
+    #[test]
+    fn memories_session_point_read_is_scoped() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = redb::Database::create(dir.path().join("sessions.redb")).unwrap();
+        let space = [1; 16];
+        let scope = RowScope::from_bytes(4, space);
+        let session_id = 17;
+
+        {
+            let rtxn = db.begin_read().unwrap();
+            assert!(matches!(
+                session_get_in(&rtxn, scope, SessionId(session_id)),
+                Err(OpError::Internal(_))
+            ));
+        }
+
+        let wtxn = db.begin_write().unwrap();
+        {
+            let mut sessions = wtxn.open_table(SESSIONS_TABLE).unwrap();
+            let key = session_key(4, space, session_id);
+            let row = SessionMetadata {
+                created_at_unix_nanos: 100,
+                last_active_unix_nanos: 200,
+                title: Some("Planning".into()),
+                memory_count: 12,
+            };
+            sessions.insert(&key, &row).unwrap();
+        }
+        wtxn.commit().unwrap();
+
+        let rtxn = db.begin_read().unwrap();
+        assert_eq!(
+            session_get_in(&rtxn, scope, SessionId(session_id)).unwrap(),
+            SessionView {
+                session_id,
+                created_at_unix_nanos: 100,
+                last_active_unix_nanos: 200,
+                title: Some("Planning".into()),
+                memory_count: 12,
+            }
+        );
+
+        let mut errors = Vec::new();
+        for lookup_scope in [
+            RowScope::from_bytes(4, [2; 16]),
+            RowScope::from_bytes(5, space),
+        ] {
+            let error = session_get_in(&rtxn, lookup_scope, SessionId(session_id)).unwrap_err();
+            assert!(matches!(
+                error,
+                OpError::NotFound {
+                    what: "session",
+                    ..
+                }
+            ));
+            errors.push(error.to_string());
+        }
+
+        let wtxn = db.begin_write().unwrap();
+        {
+            let mut sessions = wtxn.open_table(SESSIONS_TABLE).unwrap();
+            sessions.remove(&session_key(4, space, session_id)).unwrap();
+        }
+        wtxn.commit().unwrap();
+        let rtxn = db.begin_read().unwrap();
+        let absent = session_get_in(&rtxn, scope, SessionId(session_id)).unwrap_err();
+        assert!(matches!(
+            absent,
+            OpError::NotFound {
+                what: "session",
+                ..
+            }
+        ));
+        assert!(errors.iter().all(|error| error == &absent.to_string()));
+    }
 }

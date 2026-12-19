@@ -3,7 +3,9 @@
 //! Drives a *running* brain-server over the §04 wire protocol using the
 //! canonical `brain-protocol` codec on a blocking `std::net::TcpStream`:
 //! handshake (HELLO/AUTH) → ENCODE → RECALL, and asserts the encoded memory
-//! comes back. Connects to `$BRAIN_SMOKE_ADDR` (default `127.0.0.1:9090`).
+//! comes back. Connects to `$BRAIN_SMOKE_ADDR` (default `127.0.0.1:9090`) and
+//! authenticates with `$BRAIN_SMOKE_TOKEN`, an API-key secret minted through
+//! `POST /v1/api-keys` on the admin listener.
 //!
 //! This is dev tooling, not a client SDK — it exists to prove the data plane
 //! end-to-end without pulling in a sibling repo. Run:
@@ -15,18 +17,19 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 
 use brain_protocol::connection::handshake::{
-    AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload,
+    AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload, PROTOCOL_VERSION,
 };
 use brain_protocol::error::ProtocolError;
 use brain_protocol::{
-    EncodeRequest, Frame, Opcode, RecallRequest, RequestBody, ResponseBody, VERSION,
+    carries_envelope, EncodeRequest, Frame, Opcode, RecallRequest, RequestBody, RequestEnvelope,
+    ResponseBody, ResponseEnvelope,
 };
 
 // EOS marks a complete single-frame message (high bit of the flags byte).
 const FLAG_EOS: u8 = 0x80;
 
 fn main() {
-    let addr = std::env::var("BRAIN_SMOKE_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_string());
+    let addr = std::env::var("BRAIN_SMOKE_ADDR").unwrap_or_else(|_| "127.0.0.1:9090".to_string());
     eprintln!("wire_smoke: connecting to {addr}");
     let mut stream = TcpStream::connect(&addr).expect("connect to brain-server");
     let mut buf: Vec<u8> = Vec::new();
@@ -34,39 +37,27 @@ fn main() {
     // ---- Handshake (stream 0) ----
     let hello = HelloPayload {
         client_id: "wire-smoke".into(),
-        supported_versions: vec![VERSION],
-        capabilities: HelloCapabilities {
-            streaming: true,
-            compression_zstd: false,
-            server_push: false,
-        },
-        client_connection_token: None,
+        protocol_version: PROTOCOL_VERSION,
+        capabilities: HelloCapabilities { streaming: true },
     };
-    send(
-        &mut stream,
-        Opcode::Hello,
-        0,
-        RequestBody::Hello(hello).encode(),
-    );
+    send(&mut stream, 0, RequestBody::Hello(hello));
     let welcome = read_response(&mut stream, &mut buf, Opcode::Welcome);
     let ResponseBody::Welcome(w) = welcome else {
         panic!("expected WELCOME, got {welcome:?}");
     };
-    eprintln!(
-        "wire_smoke: WELCOME server={} version={}",
-        w.server_id, w.chosen_version
-    );
+    eprintln!("wire_smoke: WELCOME server={}", w.server_id);
 
+    // The secret is minted server-side by `POST /v1/api-keys`, so there is no
+    // literal that can authenticate; the caller supplies the one they minted.
+    let token = std::env::var("BRAIN_SMOKE_TOKEN").expect(
+        "set BRAIN_SMOKE_TOKEN to an API-key secret minted via POST /v1/api-keys \
+         (needs at least the ENCODE and RECALL permission bits)",
+    );
     let auth = AuthPayload {
         method: AuthMethod::Token,
-        credentials: AuthCredentials::Token(b"smoke-token".to_vec()),
+        credentials: AuthCredentials::Token(token.into_bytes()),
     };
-    send(
-        &mut stream,
-        Opcode::Auth,
-        0,
-        RequestBody::Auth(auth).encode(),
-    );
+    send(&mut stream, 0, RequestBody::Auth(auth));
     let auth_ok = read_response(&mut stream, &mut buf, Opcode::AuthOk);
     let ResponseBody::AuthOk(_) = auth_ok else {
         panic!("expected AUTH_OK, got {auth_ok:?}");
@@ -76,21 +67,15 @@ fn main() {
     // ---- ENCODE (client stream ids MUST be odd) ----
     let text = "the devcontainer wire smoke memory: the evening sky turned teal";
     let encode = EncodeRequest {
+        source_context: None,
         text: text.into(),
         session_id: 1,
-        request_id: [0x11u8; 16],
         txn_id: None,
-        occurred_at_unix_nanos: None,
         act_as: None,
         wait: brain_protocol::WaitMode::Ack,
         allow_duplicates: false,
     };
-    send(
-        &mut stream,
-        Opcode::EncodeReq,
-        1,
-        RequestBody::Encode(encode).encode(),
-    );
+    send(&mut stream, 1, RequestBody::Encode(encode));
     let encode_resp = read_response(&mut stream, &mut buf, Opcode::EncodeResp);
     let ResponseBody::Encode(er) = encode_resp else {
         panic!("expected ENCODE_RESP, got {encode_resp:?}");
@@ -111,21 +96,22 @@ fn main() {
         session_filter: None,
         age_bound_unix_nanos: None,
         as_of_record_time_unix_nanos: None,
-        kind_filter: None,
+        kinds: Vec::new(),
+        speaker: None,
+        entity: None,
+        state: brain_protocol::ops::memory::MemoryListStateWire::Current,
         salience_floor: 0.0,
         include_edges: false,
         include_graph: false,
         include_text: true,
-        request_id: Some([0x22u8; 16]),
         txn_id: None,
         act_as: None,
+        want: None,
+        resolved_cell: None,
+        claims_cursor: Vec::new(),
+        event_operator: None,
     };
-    send(
-        &mut stream,
-        Opcode::RecallReq,
-        3,
-        RequestBody::Recall(recall).encode(),
-    );
+    send(&mut stream, 3, RequestBody::Recall(recall));
     let recall_resp = read_response(&mut stream, &mut buf, Opcode::RecallResp);
     let ResponseBody::Recall(rr) = recall_resp else {
         panic!("expected RECALL_RESP, got {recall_resp:?}");
@@ -144,7 +130,15 @@ fn main() {
 }
 
 /// Write one EOS-terminated frame.
-fn send(stream: &mut TcpStream, opcode: Opcode, stream_id: u32, payload: Vec<u8>) {
+fn send(stream: &mut TcpStream, stream_id: u32, body: RequestBody) {
+    let opcode = body.opcode();
+    let mut payload = Vec::new();
+    if carries_envelope(opcode) {
+        RequestEnvelope::default()
+            .encode_into(&mut payload)
+            .expect("encode request metadata");
+    }
+    body.encode_into(&mut payload);
     let frame = Frame::new(opcode.as_u16(), FLAG_EOS, stream_id, payload);
     stream.write_all(&frame.encode()).expect("write frame");
     stream.flush().expect("flush");
@@ -154,20 +148,21 @@ fn send(stream: &mut TcpStream, opcode: Opcode, stream_id: u32, payload: Vec<u8>
 /// server ERROR frame as a panic.
 fn read_response(stream: &mut TcpStream, buf: &mut Vec<u8>, expected: Opcode) -> ResponseBody {
     let frame = read_frame(stream, buf);
-    // The header stores the opcode as raw big-endian bytes.
-    let opcode = u16::from_be_bytes(frame.header.opcode);
-    if opcode == Opcode::Error.as_u16() {
-        let err = ResponseBody::decode(Opcode::Error, &frame.payload);
-        panic!("server returned ERROR frame: {err:?}");
-    }
-    if opcode != expected.as_u16() {
-        panic!(
-            "expected opcode {:#06x}, got {:#06x}",
-            expected.as_u16(),
-            opcode
+    let opcode = Opcode::from_u16(frame.header.opcode_u16()).expect("response opcode");
+    let body = if frame.header.stream_id_u32() != 0 && carries_envelope(opcode) {
+        let (envelope, body) =
+            ResponseEnvelope::decode_prefix(&frame.payload).expect("decode response metadata");
+        eprintln!(
+            "wire_smoke: server_request_id={}",
+            envelope.server_request_id
         );
-    }
-    ResponseBody::decode(expected, &frame.payload).expect("decode response body")
+        body
+    } else {
+        &frame.payload
+    };
+    let response = ResponseBody::decode(opcode, body).expect("decode response body");
+    assert_eq!(opcode, expected, "unexpected response: {response:?}");
+    response
 }
 
 /// Block until a complete frame is buffered, returning it and consuming its

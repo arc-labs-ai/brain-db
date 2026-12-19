@@ -13,23 +13,23 @@ use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 
-#[allow(dead_code)]
-#[path = "../src/shard/mod.rs"]
-mod shard;
-#[path = "../src/bootstrap/shutdown.rs"]
-mod shutdown;
+use brain_server::bootstrap::shutdown;
+use brain_server::shard;
 
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
+use brain_embed::{Dispatcher, VECTOR_DIM};
 use shard::{spawn_shard, ShardHandle, ShardJoiner, ShardSpawnConfig};
 use shutdown::{graceful_shutdown_shards, DEFAULT_SHARD_DRAIN_BUDGET};
 
 struct TestStubDispatcher;
 impl Dispatcher for TestStubDispatcher {
-    fn embed(&self, _: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        Ok([0.0; VECTOR_DIM])
+    fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
     }
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        Ok(vec![[0.0; VECTOR_DIM]; texts.len()])
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move { Ok(vec![[0.0; VECTOR_DIM]; texts.len()]) })
+    }
+    fn query_prefix(&self) -> &str {
+        ""
     }
     fn fingerprint(&self) -> [u8; 16] {
         [0; 16]
@@ -44,7 +44,7 @@ fn fixture(n_shards: usize) -> (Arc<Vec<ShardHandle>>, Vec<ShardJoiner>, TempDir
     let mut handles = Vec::with_capacity(n_shards);
     let mut joiners = Vec::with_capacity(n_shards);
     for shard_id in 0..n_shards {
-        let cfg = ShardSpawnConfig::new(dir.path(), stub_dispatcher());
+        let cfg = ShardSpawnConfig::new(dir.path(), stub_dispatcher()).with_fixture_key_sources();
         let (h, j) = spawn_shard(shard_id as u16, cfg).expect("spawn shard");
         handles.push(h);
         joiners.push(j);

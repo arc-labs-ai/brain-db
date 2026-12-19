@@ -1,0 +1,1673 @@
+use brain_core::nodes::assertion_derivation::{
+    AdmissionDiagnostic, AdmissionDiagnosticKind, AdmissionDisposition, AdmissionReason,
+    AdmitFailure, AdmitReceiptRow, AdmitRows, AssertionId, AssertionSetRows, ComposeDisposition,
+    ComposeFailure, ComposeReason, ComposeReceiptRow, ComposeRefusal, ComposeRows,
+    ComposeWindowFailure, DerivationError, DerivationGeneration, DerivationKey, DerivationReceipt,
+    DetectFailure, DetectFindings, DetectReceipt, DetectedSpan, DetectionLabelId, DowngradeReason,
+    FactFieldPath, SchemaGenerationId, SlotDowngrade, SpanId, StageState, MAX_COMPOSE_WINDOWS,
+    MAX_DERIVATION_CANDIDATES, MAX_DETECTED_SPANS, MAX_SLOT_DOWNGRADES,
+};
+use brain_core::nodes::{
+    Assertion, AssertionError, AssertionTimeError, SourceContextError, StructuralSlot, Value,
+    ValueError,
+};
+use brain_core::time::{Span, SpanError};
+
+use super::{is_tenant_memory, Reader, WalPayloadError, MAX_DERIVATION_RECORD_BYTES};
+
+const ASSERTION_SET_FORMAT: &[u8] = b"canonical-assertion-set\0";
+
+const MAX_RECEIPT_ROWS: usize = 2 * MAX_DETECTED_SPANS
+    + 2 * MAX_DERIVATION_CANDIDATES
+    + 2 * MAX_SLOT_DOWNGRADES
+    + MAX_COMPOSE_WINDOWS
+    + 1;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AssertionSetCodecLimits {
+    pub max_assertions: usize,
+    pub max_receipt_rows: usize,
+    pub max_bytes: usize,
+}
+
+impl AssertionSetCodecLimits {
+    fn capped(self) -> Self {
+        Self {
+            max_assertions: self.max_assertions.min(MAX_DERIVATION_CANDIDATES),
+            max_receipt_rows: self.max_receipt_rows.min(MAX_RECEIPT_ROWS),
+            max_bytes: self.max_bytes.min(MAX_DERIVATION_RECORD_BYTES),
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum AssertionSetCodecError {
+    #[error("invalid compose fact field path")]
+    FactPath,
+    #[error("unsupported assertion set format")]
+    Format,
+    #[error("assertion set exceeds its {0}-byte limit")]
+    ByteLimit(usize),
+    #[error("{section} count {count} exceeds its limit of {limit}")]
+    Count {
+        section: &'static str,
+        count: usize,
+        limit: usize,
+    },
+    #[error("assertion set requires a tenant memory")]
+    Scope,
+    #[error("assertion set {0} are unordered or duplicated")]
+    Order(&'static str),
+    #[error("invalid {section} tag {tag} in assertion set")]
+    Tag { section: &'static str, tag: u8 },
+    #[error("trailing bytes in assertion set {0}")]
+    TrailingBytes(&'static str),
+    #[error("invalid assertion set bytes: {0}")]
+    Read(#[from] WalPayloadError),
+    #[error("invalid source span: {0}")]
+    Span(#[from] SpanError),
+    #[error("invalid assertion set domain data: {0}")]
+    Domain(#[from] DerivationError),
+    #[error("assertion {ordinal} references invalid assertion {target:?}")]
+    Reference { ordinal: u32, target: AssertionId },
+    #[error("invalid assertion row: {0}")]
+    Row(#[from] AssertionError),
+    #[error("invalid assertion value: {0}")]
+    Value(#[from] ValueError),
+    #[error("invalid assertion time: {0}")]
+    Time(#[from] AssertionTimeError),
+    #[error("invalid assertion source time: {0}")]
+    CreatedAt(#[from] SourceContextError),
+    #[error("invalid temporal value: {0}")]
+    Temporal(#[from] brain_core::time::TimeError),
+    #[error("assertion field is not valid UTF-8: {0}")]
+    Text(#[from] std::str::Utf8Error),
+    #[error("invalid {0} in assertion row")]
+    InvalidField(&'static str),
+}
+
+type CodecResult<T> = Result<T, AssertionSetCodecError>;
+
+pub fn encode_assertion_set_rows(
+    rows: &AssertionSetRows,
+    limits: AssertionSetCodecLimits,
+) -> Result<Vec<u8>, AssertionSetCodecError> {
+    let limits = limits.capped();
+    let key = rows.key();
+    if !is_tenant_memory(key.memory_id()) {
+        return Err(AssertionSetCodecError::Scope);
+    }
+    let assertions = rows.assertions();
+    check_count("assertions", assertions.len(), limits.max_assertions)?;
+    check_references(key, assertions)?;
+    let receipt = ReceiptRows::new(rows.receipt(), limits.max_receipt_rows)?;
+
+    let mut out = Writer {
+        bytes: Vec::new(),
+        max: limits.max_bytes,
+    };
+    out.put(ASSERTION_SET_FORMAT)?;
+    out.put(&key.memory_id().to_be_bytes())?;
+    out.put(&key.generation().get().to_le_bytes())?;
+    out.put(&rows.source_revision().to_le_bytes())?;
+    out.put(rows.schema_generation_id().as_bytes())?;
+    out.count(assertions.len())?;
+    for assertion in assertions {
+        out.section(|out| row::encode(assertion, out))?;
+    }
+    out.section(|out| receipt.encode(out))?;
+    Ok(out.bytes)
+}
+
+/// Decode rows against the utterance for the recorded source revision.
+pub fn decode_assertion_set_rows(
+    bytes: &[u8],
+    limits: AssertionSetCodecLimits,
+    memory_text: &str,
+) -> Result<AssertionSetRows, AssertionSetCodecError> {
+    let limits = limits.capped();
+    if bytes.len() > limits.max_bytes {
+        return Err(AssertionSetCodecError::ByteLimit(limits.max_bytes));
+    }
+    let mut r = Reader::new(bytes);
+    if r.take(ASSERTION_SET_FORMAT.len())? != ASSERTION_SET_FORMAT {
+        return Err(AssertionSetCodecError::Format);
+    }
+    let memory_id = r.memory_id()?;
+    if !is_tenant_memory(memory_id) {
+        return Err(AssertionSetCodecError::Scope);
+    }
+    let generation = DerivationGeneration::new(r.u64_le()?)?;
+    let key = DerivationKey::new(memory_id, generation)?;
+    let source_revision = r.u64_le()?;
+    if source_revision == 0 {
+        return Err(DerivationError::ZeroSourceRevision.into());
+    }
+    let schema = SchemaGenerationId::from_bytes(r.array32()?);
+    let assertions = read_rows(&mut r, "assertions", limits.max_assertions, 4, |r| {
+        row::decode(read_section(r)?, memory_text)
+    })?;
+    check_order("assertions", &assertions, Assertion::id)?;
+    check_references(key, &assertions)?;
+    let receipt = decode_receipt(read_section(&mut r)?, key, limits.max_receipt_rows)?;
+    if let StageState::Completed(findings) = receipt.detect() {
+        for finding in findings.as_slice() {
+            finding.span.slice(memory_text)?;
+        }
+    }
+    for failure in receipt.compose_window_failures() {
+        failure.span.slice(memory_text)?;
+    }
+    if !r.is_at_end() {
+        return Err(AssertionSetCodecError::TrailingBytes("body"));
+    }
+    Ok(AssertionSetRows::new(
+        key,
+        source_revision,
+        schema,
+        assertions,
+        receipt,
+    )?)
+}
+
+fn check_references(key: DerivationKey, assertions: &[Assertion]) -> CodecResult<()> {
+    for assertion in assertions {
+        let fillers = assertion
+            .roles()
+            .iter()
+            .map(|role| role.filler())
+            .chain(assertion.circumstances().iter().map(|row| row.filler()));
+        let targets = fillers.filter_map(|filler| match &filler.value {
+            Value::Assertion(target) => Some(*target),
+            Value::Time(time) => time.anchor().map(|anchor| anchor.target()),
+            Value::Quantity(quantity) => quantity.subset_of().map(|reference| reference.assertion),
+            _ => None,
+        });
+        for target in targets.chain(assertion.links().iter().map(|link| link.target)) {
+            if target.key() != key
+                || target.ordinal() == assertion.id()
+                || assertions
+                    .binary_search_by_key(&target.ordinal(), Assertion::id)
+                    .is_err()
+            {
+                return Err(AssertionSetCodecError::Reference {
+                    ordinal: assertion.id(),
+                    target,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+struct Writer {
+    bytes: Vec<u8>,
+    max: usize,
+}
+
+impl Writer {
+    fn put(&mut self, bytes: &[u8]) -> CodecResult<()> {
+        if bytes.len() > self.max - self.bytes.len() {
+            return Err(AssertionSetCodecError::ByteLimit(self.max));
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn byte(&mut self, byte: u8) -> CodecResult<()> {
+        self.put(&[byte])
+    }
+
+    fn count(&mut self, count: usize) -> CodecResult<()> {
+        let count =
+            u32::try_from(count).map_err(|_| AssertionSetCodecError::ByteLimit(self.max))?;
+        self.put(&count.to_le_bytes())
+    }
+
+    fn section(&mut self, encode: impl FnOnce(&mut Self) -> CodecResult<()>) -> CodecResult<()> {
+        let at = self.bytes.len();
+        self.put(&[0; 4])?;
+        encode(self)?;
+        let len = (self.bytes.len() - at - 4) as u32;
+        self.bytes[at..at + 4].copy_from_slice(&len.to_le_bytes());
+        Ok(())
+    }
+}
+
+fn read_section<'a>(r: &mut Reader<'a>) -> CodecResult<&'a [u8]> {
+    let len = r.u32_le()? as usize;
+    Ok(r.take(len)?)
+}
+
+fn check_count(section: &'static str, count: usize, limit: usize) -> CodecResult<()> {
+    if count > limit {
+        return Err(AssertionSetCodecError::Count {
+            section,
+            count,
+            limit,
+        });
+    }
+    Ok(())
+}
+
+fn check_order<T, K: Ord>(
+    section: &'static str,
+    rows: &[T],
+    key: impl Fn(&T) -> K,
+) -> CodecResult<()> {
+    if rows.windows(2).any(|pair| key(&pair[0]) >= key(&pair[1])) {
+        return Err(AssertionSetCodecError::Order(section));
+    }
+    Ok(())
+}
+
+fn read_rows<T>(
+    r: &mut Reader<'_>,
+    section: &'static str,
+    limit: usize,
+    min_width: usize,
+    mut read: impl FnMut(&mut Reader<'_>) -> CodecResult<T>,
+) -> CodecResult<Vec<T>> {
+    let count = r.u32_le()? as usize;
+    check_count(section, count, limit.min(r.remaining() / min_width))?;
+    (0..count).map(|_| read(r)).collect()
+}
+
+struct ReceiptRows<'a> {
+    detect: &'a DetectReceipt,
+    compose: &'a ComposeRows,
+    admit: &'a AdmitRows,
+}
+
+impl<'a> ReceiptRows<'a> {
+    fn new(receipt: &'a DerivationReceipt, limit: usize) -> CodecResult<Self> {
+        let (StageState::Completed(compose), StageState::Completed(admit)) =
+            (receipt.compose(), receipt.admit())
+        else {
+            return Err(DerivationError::IncompleteReceipt.into());
+        };
+        let detect = receipt.detect();
+        let count = finding_count(detect)
+            + compose.used().len()
+            + compose.unused().len()
+            + compose.outcomes().len()
+            + compose.window_failures().len()
+            + admit.outcomes().len()
+            + admit.downgrades().len()
+            + admit.diagnostics().len();
+        check_count("receipt rows", count, limit)?;
+        Ok(Self {
+            detect,
+            compose,
+            admit,
+        })
+    }
+
+    fn encode(&self, out: &mut Writer) -> CodecResult<()> {
+        encode_detection(self.detect, out)?;
+        encode_compose(self.compose, out)?;
+        out.count(self.admit.outcomes().len())?;
+        for row in self.admit.outcomes() {
+            out.put(&row.ordinal.to_le_bytes())?;
+            match row.disposition {
+                // Admitted IDs are the set key and the candidate ordinal.
+                AdmissionDisposition::Admitted(_) => out.byte(0)?,
+                AdmissionDisposition::Dropped(reason) => {
+                    out.put(&[1, admission_tag(reason)])?;
+                    if let AdmissionReason::ComposeRejected(reason) = reason {
+                        write_compose_reason(out, reason)?;
+                    }
+                }
+            }
+        }
+        out.count(self.admit.downgrades().len())?;
+        for row in self.admit.downgrades() {
+            out.put(&row.ordinal.to_le_bytes())?;
+            out.byte(slot_tag(row.slot))?;
+            out.put(&row.filler.to_le_bytes())?;
+            out.byte(downgrade_tag(row.reason))?;
+        }
+        out.count(self.admit.diagnostics().len())?;
+        for row in self.admit.diagnostics() {
+            out.put(&row.ordinal.to_le_bytes())?;
+            out.byte(diagnostic_tag(row.kind))?;
+            match row.path {
+                Some(path) => write_fact_path(out, path)?,
+                None => out.byte(0)?,
+            }
+        }
+        encode_window_failures(self.compose.window_failures(), out)
+    }
+}
+
+fn finding_count(detect: &DetectReceipt) -> usize {
+    match detect {
+        StageState::Completed(findings) => findings.as_slice().len(),
+        _ => 0,
+    }
+}
+
+fn encode_detection(detect: &DetectReceipt, out: &mut Writer) -> CodecResult<()> {
+    match detect {
+        StageState::NotRun => out.byte(0),
+        StageState::Failed(reason) => out.put(&[1, detect_failure_tag(*reason)]),
+        StageState::Completed(findings) => {
+            out.byte(2)?;
+            encode_findings(findings.as_slice(), out)
+        }
+    }
+}
+
+fn decode_detection(reader: &mut ReceiptReader<'_>) -> CodecResult<DetectReceipt> {
+    match reader.bytes.u8()? {
+        0 => Ok(StageState::NotRun),
+        1 => Ok(StageState::Failed(read_detect_failure(&mut reader.bytes)?)),
+        2 => decode_findings(reader).map(StageState::Completed),
+        tag => Err(AssertionSetCodecError::Tag {
+            section: "detection disposition",
+            tag,
+        }),
+    }
+}
+
+fn encode_findings(findings: &[DetectedSpan], out: &mut Writer) -> CodecResult<()> {
+    out.count(findings.len())?;
+    for finding in findings {
+        // Finding IDs are their positions in the ordered findings.
+        out.put(&finding.label.0.to_le_bytes())?;
+        out.put(&finding.span.start().to_le_bytes())?;
+        out.put(&finding.span.end().to_le_bytes())?;
+        out.put(&finding.score.to_le_bytes())?;
+    }
+    Ok(())
+}
+
+fn encode_compose(compose: &ComposeRows, out: &mut Writer) -> CodecResult<()> {
+    for ids in [compose.used(), compose.unused()] {
+        out.count(ids.len())?;
+        for id in ids {
+            out.put(&id.0.to_le_bytes())?;
+        }
+    }
+    out.count(compose.outcomes().len())?;
+    for row in compose.outcomes() {
+        out.put(&row.ordinal.to_le_bytes())?;
+        match row.outcome {
+            ComposeDisposition::Decoded => out.byte(0)?,
+            ComposeDisposition::Refused(refusal) => {
+                out.byte(1)?;
+                write_compose_reason(out, refusal.reason())?;
+                write_fact_path(out, refusal.path())?;
+            }
+            ComposeDisposition::Rejected(_) => return Err(AssertionSetCodecError::FactPath),
+        }
+    }
+    Ok(())
+}
+
+fn write_fact_path(out: &mut Writer, path: FactFieldPath) -> CodecResult<()> {
+    let rendered = path.to_string();
+    out.byte(u8::try_from(rendered.len()).expect("bounded fact path"))?;
+    out.put(rendered.as_bytes())
+}
+
+fn read_fact_path(reader: &mut Reader<'_>) -> CodecResult<Option<FactFieldPath>> {
+    let length = reader.u8()? as usize;
+    if length == 0 {
+        return Ok(None);
+    }
+    let text =
+        std::str::from_utf8(reader.take(length)?).map_err(|_| AssertionSetCodecError::FactPath)?;
+    text.parse()
+        .map(Some)
+        .map_err(|_| AssertionSetCodecError::FactPath)
+}
+
+fn encode_window_failures(failures: &[ComposeWindowFailure], out: &mut Writer) -> CodecResult<()> {
+    out.count(failures.len())?;
+    for failure in failures {
+        out.put(&failure.window.to_le_bytes())?;
+        out.put(&failure.span.start().to_le_bytes())?;
+        out.put(&failure.span.end().to_le_bytes())?;
+        out.byte(compose_failure_tag(failure.reason))?;
+    }
+    Ok(())
+}
+
+struct ReceiptReader<'a> {
+    bytes: Reader<'a>,
+    remaining_rows: usize,
+}
+
+impl ReceiptReader<'_> {
+    fn window_failures(&mut self) -> CodecResult<Box<[ComposeWindowFailure]>> {
+        let failures = self.rows(
+            "compose window failures",
+            MAX_COMPOSE_WINDOWS + 1,
+            13,
+            |r| {
+                Ok(ComposeWindowFailure {
+                    window: r.u32_le()?,
+                    span: Span::new(r.u32_le()?, r.u32_le()?)?,
+                    reason: read_compose_failure(r)?,
+                })
+            },
+        )?;
+        Ok(failures.into_boxed_slice())
+    }
+
+    fn rows<T>(
+        &mut self,
+        section: &'static str,
+        max_rows: usize,
+        min_width: usize,
+        read: impl FnMut(&mut Reader<'_>) -> CodecResult<T>,
+    ) -> CodecResult<Vec<T>> {
+        let rows = read_rows(
+            &mut self.bytes,
+            section,
+            max_rows.min(self.remaining_rows),
+            min_width,
+            read,
+        )?;
+        self.remaining_rows -= rows.len();
+        Ok(rows)
+    }
+}
+
+fn decode_receipt(
+    bytes: &[u8],
+    key: DerivationKey,
+    limit: usize,
+) -> CodecResult<DerivationReceipt> {
+    let mut r = ReceiptReader {
+        bytes: Reader::new(bytes),
+        remaining_rows: limit,
+    };
+    let detect = decode_detection(&mut r)?;
+    let compose = decode_compose(&mut r, finding_count(&detect))?;
+    let admitted = r.rows("admit outcomes", compose.outcomes().len(), 5, |r| {
+        let ordinal = r.u32_le()?;
+        let disposition = match r.u8()? {
+            0 => AdmissionDisposition::Admitted(key.assertion_id(ordinal)),
+            1 => AdmissionDisposition::Dropped(read_admission_reason(r)?),
+            tag => {
+                return Err(AssertionSetCodecError::Tag {
+                    section: "admit disposition",
+                    tag,
+                })
+            }
+        };
+        Ok(AdmitReceiptRow {
+            ordinal,
+            disposition,
+        })
+    })?;
+    let downgrades = r.rows("slot downgrades", MAX_SLOT_DOWNGRADES, 8, |r| {
+        Ok(SlotDowngrade {
+            ordinal: r.u32_le()?,
+            slot: read_slot(r)?,
+            filler: r.u16_le()?,
+            reason: read_downgrade_reason(r)?,
+        })
+    })?;
+    let diagnostics = r.rows("admission diagnostics", MAX_SLOT_DOWNGRADES, 6, |r| {
+        Ok(AdmissionDiagnostic {
+            ordinal: r.u32_le()?,
+            kind: read_diagnostic(r)?,
+            path: read_fact_path(r)?,
+        })
+    })?;
+    let compose = compose.with_window_failures(r.window_failures()?)?;
+    if !r.bytes.is_at_end() {
+        return Err(AssertionSetCodecError::TrailingBytes("receipt"));
+    }
+    check_order("admit outcomes", &admitted, |row| row.ordinal)?;
+    check_order("slot downgrades", &downgrades, |row| {
+        (row.ordinal, row.filler)
+    })?;
+    let diagnostic_key = |row: &AdmissionDiagnostic| (row.ordinal, row.kind, row.path);
+    if diagnostics
+        .windows(2)
+        .any(|pair| diagnostic_key(&pair[0]) > diagnostic_key(&pair[1]))
+    {
+        return Err(AssertionSetCodecError::Order("admission diagnostics"));
+    }
+    Ok(DerivationReceipt::new(
+        detect,
+        StageState::Completed(compose),
+        StageState::Completed(AdmitRows::new(admitted, downgrades, diagnostics)?),
+    )?)
+}
+
+fn decode_findings(reader: &mut ReceiptReader<'_>) -> CodecResult<DetectFindings> {
+    let mut ids = (0..).map(SpanId);
+    let findings = reader.rows("findings", MAX_DETECTED_SPANS, 14, |r| {
+        Ok(DetectedSpan {
+            id: ids.next().expect("bounded finding count"),
+            label: DetectionLabelId(r.u16_le()?),
+            span: Span::new(r.u32_le()?, r.u32_le()?)?,
+            score: r.f32_le()?,
+        })
+    })?;
+    Ok(DetectFindings::new(findings)?)
+}
+
+fn decode_compose(
+    reader: &mut ReceiptReader<'_>,
+    finding_count: usize,
+) -> CodecResult<ComposeRows> {
+    let used = reader.rows("used finding IDs", finding_count, 4, |r| {
+        Ok(SpanId(r.u32_le()?))
+    })?;
+    let unused = reader.rows("unused finding IDs", finding_count - used.len(), 4, |r| {
+        Ok(SpanId(r.u32_le()?))
+    })?;
+    let composed = reader.rows("compose outcomes", MAX_DERIVATION_CANDIDATES, 5, |r| {
+        let ordinal = r.u32_le()?;
+        let outcome = match r.u8()? {
+            0 => ComposeDisposition::Decoded,
+            1 => ComposeDisposition::Refused(ComposeRefusal::new(
+                read_compose_reason(r)?,
+                read_fact_path(r)?.ok_or(AssertionSetCodecError::FactPath)?,
+            )),
+            tag => {
+                return Err(AssertionSetCodecError::Tag {
+                    section: "compose disposition",
+                    tag,
+                })
+            }
+        };
+        Ok(ComposeReceiptRow { ordinal, outcome })
+    })?;
+    check_order("used finding IDs", &used, |id| *id)?;
+    check_order("unused finding IDs", &unused, |id| *id)?;
+    check_order("compose outcomes", &composed, |row| row.ordinal)?;
+    Ok(ComposeRows::new(used, unused, composed)?)
+}
+
+/// Encode a terminal stage receipt and its completed prerequisites.
+pub fn encode_failed_derivation_receipt(
+    receipt: &DerivationReceipt,
+    limits: AssertionSetCodecLimits,
+) -> CodecResult<Vec<u8>> {
+    let limits = limits.capped();
+    let mut out = Writer {
+        bytes: Vec::new(),
+        max: limits.max_bytes,
+    };
+    match (receipt.detect(), receipt.compose(), receipt.admit()) {
+        (StageState::Failed(reason), StageState::NotRun, StageState::NotRun) => {
+            out.put(&[0, detect_failure_tag(*reason)])?;
+        }
+        (detect, StageState::Failed(reason), StageState::NotRun) => {
+            let failures = receipt.compose_window_failures();
+            check_count(
+                "receipt rows",
+                finding_count(detect) + failures.len(),
+                limits.max_receipt_rows,
+            )?;
+            out.put(&[1, compose_failure_tag(*reason)])?;
+            encode_detection(detect, &mut out)?;
+            encode_window_failures(failures, &mut out)?;
+        }
+        (detect, StageState::Completed(compose), StageState::Failed(reason)) => {
+            let count = finding_count(detect)
+                + compose.used().len()
+                + compose.unused().len()
+                + compose.outcomes().len()
+                + compose.window_failures().len();
+            check_count("receipt rows", count, limits.max_receipt_rows)?;
+            out.put(&[2, admit_failure_tag(*reason)])?;
+            encode_detection(detect, &mut out)?;
+            encode_compose(compose, &mut out)?;
+            encode_window_failures(compose.window_failures(), &mut out)?;
+        }
+        _ => return Err(DerivationError::StageOrder.into()),
+    }
+    Ok(out.bytes)
+}
+
+pub fn decode_failed_derivation_receipt(
+    bytes: &[u8],
+    limits: AssertionSetCodecLimits,
+) -> CodecResult<DerivationReceipt> {
+    let limits = limits.capped();
+    if bytes.len() > limits.max_bytes {
+        return Err(AssertionSetCodecError::ByteLimit(limits.max_bytes));
+    }
+    let mut r = ReceiptReader {
+        bytes: Reader::new(bytes),
+        remaining_rows: limits.max_receipt_rows,
+    };
+    let receipt = match r.bytes.u8()? {
+        0 => DerivationReceipt::new(
+            StageState::Failed(read_detect_failure(&mut r.bytes)?),
+            StageState::NotRun,
+            StageState::NotRun,
+        ),
+        1 => {
+            let reason = read_compose_failure(&mut r.bytes)?;
+            let detect = decode_detection(&mut r)?;
+            DerivationReceipt::new(detect, StageState::Failed(reason), StageState::NotRun)?
+                .with_failed_compose_windows(r.window_failures()?)
+        }
+        2 => {
+            let reason = read_admit_failure(&mut r.bytes)?;
+            let detect = decode_detection(&mut r)?;
+            let compose = decode_compose(&mut r, finding_count(&detect))?;
+            let compose = compose.with_window_failures(r.window_failures()?)?;
+            DerivationReceipt::new(
+                detect,
+                StageState::Completed(compose),
+                StageState::Failed(reason),
+            )
+        }
+        tag => {
+            return Err(AssertionSetCodecError::Tag {
+                section: "failed stage",
+                tag,
+            })
+        }
+    }?;
+    if !r.bytes.is_at_end() {
+        return Err(AssertionSetCodecError::TrailingBytes("failure receipt"));
+    }
+    Ok(receipt)
+}
+
+macro_rules! reason_tags {
+    ($encode:ident, $decode:ident, $reason:ident, $section:literal;
+     $( $tag:literal => $variant:ident ),+ $(,)?) => {
+        fn $encode(reason: $reason) -> u8 {
+            match reason {
+                $( $reason::$variant => $tag, )+
+            }
+        }
+
+        fn $decode(r: &mut Reader<'_>) -> CodecResult<$reason> {
+            match r.u8()? {
+                $( $tag => Ok($reason::$variant), )+
+                tag => Err(AssertionSetCodecError::Tag { section: $section, tag }),
+            }
+        }
+    };
+}
+
+reason_tags!(detect_failure_tag, read_detect_failure, DetectFailure, "detect failure";
+    0 => Deferred, 1 => Deadline, 2 => Provider, 3 => InvalidOutput, 4 => LimitExceeded,
+);
+reason_tags!(compose_failure_tag, read_compose_failure, ComposeFailure, "compose failure";
+    0 => Deferred, 1 => Deadline, 2 => Provider, 3 => InvalidOutput, 4 => LimitExceeded,
+    5 => Unavailable,
+);
+reason_tags!(admit_failure_tag, read_admit_failure, AdmitFailure, "admit failure";
+    0 => Deferred, 1 => Deadline, 2 => StaleAttempt, 3 => OwnerRefused,
+);
+reason_tags!(slot_tag, read_slot, StructuralSlot, "structural slot";
+    0 => Subject, 1 => Object, 2 => Recipient, 3 => Participant, 4 => Content,
+    5 => Origin, 6 => Destination, 7 => Qualifiers, 8 => About, 9 => Location,
+    10 => Time, 11 => Reason, 12 => Manner, 13 => Condition, 14 => Quantity,
+);
+reason_tags!(diagnostic_tag, read_diagnostic, AdmissionDiagnosticKind, "admission diagnostic";
+    0 => DeclaredRoleMismatch, 1 => DeclaredValueMismatch, 2 => MissingTimeAnchor,
+    3 => UnresolvedTimeAnchor,
+    4 => StringifiedFieldRepaired, 5 => QuoteNormalized, 6 => MissingFactLink,
+    7 => AmbiguousFactLink, 8 => SelfFactLink, 9 => InvalidFactLink,
+    10 => SlotQuoteNotFound, 11 => SlotQuoteAmbiguous, 12 => TimeInvalidEdtf,
+    13 => TimePrecisionMismatch, 14 => TimeDurationMismatch, 15 => TimeActualAfterCreatedAt,
+    16 => TimeUnsplitRange, 17 => TimeYearFromReference, 18 => UngroundedValue,
+    19 => ReplacedValueDenied,
+);
+
+/// Compose reason tags are dense from 0; `MalformedTimeAt` carries a fact
+/// path and is never stored.
+fn write_compose_reason(out: &mut Writer, reason: ComposeReason) -> CodecResult<()> {
+    let tag = match reason {
+        ComposeReason::MalformedCandidate => 0,
+        ComposeReason::MalformedCitation => 1,
+        ComposeReason::MalformedTime => 2,
+        ComposeReason::MalformedQuantity => 3,
+        ComposeReason::LimitExceeded => 4,
+        ComposeReason::MalformedTimeAt(_) => return Err(AssertionSetCodecError::FactPath),
+        ComposeReason::SchemaMismatch => 5,
+        ComposeReason::InvalidSlot => 6,
+        ComposeReason::InvalidReference => 7,
+        ComposeReason::DuplicateIdentity => 8,
+        ComposeReason::QuoteNotFound => 9,
+        ComposeReason::QuoteAmbiguous => 10,
+        ComposeReason::InvalidPredicate => 11,
+        ComposeReason::InvalidSource => 12,
+        ComposeReason::InvalidSchema => 13,
+        ComposeReason::NounPhraseDecomposition => 14,
+        ComposeReason::UnsourcedDenial => 15,
+    };
+    out.byte(tag)
+}
+
+fn read_compose_reason(r: &mut Reader<'_>) -> CodecResult<ComposeReason> {
+    let reason = match r.u8()? {
+        0 => ComposeReason::MalformedCandidate,
+        1 => ComposeReason::MalformedCitation,
+        2 => ComposeReason::MalformedTime,
+        3 => ComposeReason::MalformedQuantity,
+        4 => ComposeReason::LimitExceeded,
+        5 => ComposeReason::SchemaMismatch,
+        6 => ComposeReason::InvalidSlot,
+        7 => ComposeReason::InvalidReference,
+        8 => ComposeReason::DuplicateIdentity,
+        9 => ComposeReason::QuoteNotFound,
+        10 => ComposeReason::QuoteAmbiguous,
+        11 => ComposeReason::InvalidPredicate,
+        12 => ComposeReason::InvalidSource,
+        13 => ComposeReason::InvalidSchema,
+        14 => ComposeReason::NounPhraseDecomposition,
+        15 => ComposeReason::UnsourcedDenial,
+        tag => {
+            return Err(AssertionSetCodecError::Tag {
+                section: "compose reason",
+                tag,
+            })
+        }
+    };
+    Ok(reason)
+}
+
+reason_tags!(downgrade_tag, read_downgrade_reason, DowngradeReason, "downgrade reason";
+    0 => MissingEntityEvidence,
+    1 => IncompatibleEntityEvidence,
+    2 => UnresolvedEntity,
+);
+
+fn admission_tag(reason: AdmissionReason) -> u8 {
+    match reason {
+        AdmissionReason::ComposeRejected(_) => 0,
+        AdmissionReason::InvalidCitation => 1,
+        AdmissionReason::InvalidReference => 2,
+        AdmissionReason::CyclicReference => 3,
+        AdmissionReason::InvalidRoleShape => 4,
+        AdmissionReason::IncompatibleValue => 5,
+        AdmissionReason::InvalidAssertion => 6,
+        AdmissionReason::DuplicateIdentity => 7,
+        AdmissionReason::OutOfScopeReference => 8,
+        AdmissionReason::StaleReference => 9,
+        AdmissionReason::InvalidLink => 10,
+        AdmissionReason::InvalidTimeAnchor => 11,
+        AdmissionReason::InvalidQuantityReference => 12,
+    }
+}
+
+fn read_admission_reason(r: &mut Reader<'_>) -> CodecResult<AdmissionReason> {
+    match r.u8()? {
+        0 => Ok(AdmissionReason::ComposeRejected(read_compose_reason(r)?)),
+        1 => Ok(AdmissionReason::InvalidCitation),
+        2 => Ok(AdmissionReason::InvalidReference),
+        3 => Ok(AdmissionReason::CyclicReference),
+        4 => Ok(AdmissionReason::InvalidRoleShape),
+        5 => Ok(AdmissionReason::IncompatibleValue),
+        6 => Ok(AdmissionReason::InvalidAssertion),
+        7 => Ok(AdmissionReason::DuplicateIdentity),
+        8 => Ok(AdmissionReason::OutOfScopeReference),
+        9 => Ok(AdmissionReason::StaleReference),
+        10 => Ok(AdmissionReason::InvalidLink),
+        11 => Ok(AdmissionReason::InvalidTimeAnchor),
+        12 => Ok(AdmissionReason::InvalidQuantityReference),
+        tag => Err(AssertionSetCodecError::Tag {
+            section: "admit reason",
+            tag,
+        }),
+    }
+}
+
+mod row {
+    use brain_core::ids::EntityId;
+    use brain_core::nodes::assertion::{
+        MAX_PREDICATE_GLOSS_BYTES, MAX_PREDICATE_LEMMA_BYTES, MAX_PREDICATE_SPAN_BYTES,
+        MAX_PROPERTY_NAME_BYTES, MAX_QUANTITY_UNIT_BYTES, MAX_SLOT_SPAN_BYTES,
+    };
+    use brain_core::nodes::{
+        AnchorOffset, AnchorRelation, AssertionEntityType, AssertionKind, AssertionParts,
+        AssertionPredicate, AssertionTime, Attribution, AttributionAgent, AttributionBasis,
+        Circumstance, Citation, CitedValue, CreatedAt, EntityTypeResolution, Fallback, Link,
+        LinkKind, Modality, Polarity, PredicateResolution, PropertyValues, Quantity, QuantityOf,
+        QuantityParts, QuantityRef, QuantitySpans, QuantityUnit, QuantityValue, Question,
+        Recurrence, ReferenceBasis, Role, StateProperty, TimeAnchor, Zone,
+    };
+    use brain_core::time::{CivilDateTime, TimePoint, TimePrecision, ZoneOffset};
+
+    use super::{
+        check_count, read_slot, slot_tag, Assertion, AssertionId, AssertionSetCodecError,
+        CodecResult, DerivationGeneration, DerivationKey, Reader, SchemaGenerationId, Span,
+        StructuralSlot, Value, Writer,
+    };
+
+    const MAX_FILLERS: usize = 4096;
+    const MAX_ATTRIBUTION: usize = 16;
+    const MAX_LINKS: usize = 32;
+    const MAX_ZONE_BYTES: usize = 255;
+
+    reason_tags!(kind_tag, read_kind, AssertionKind, "assertion kind";
+        0 => Event, 1 => State,
+    );
+    reason_tags!(polarity_tag, read_polarity, Polarity, "polarity";
+        0 => Positive, 1 => Negative,
+    );
+    reason_tags!(modality_tag, read_modality, Modality, "modality";
+        0 => Actual, 1 => Possible, 2 => Expected, 3 => Intended, 4 => Scheduled,
+        5 => Desired, 6 => Required, 7 => Permitted, 8 => Counterfactual, 9 => Recommended,
+    );
+    reason_tags!(recurrence_tag, read_recurrence, Recurrence, "recurrence";
+        0 => Single, 1 => Recurring,
+    );
+    reason_tags!(values_tag, read_values, PropertyValues, "property values";
+        0 => One, 1 => Many,
+    );
+    reason_tags!(link_tag, read_link_kind, LinkKind, "assertion link";
+        0 => Corrects, 1 => ExceptionTo, 2 => InsteadOf, 3 => PartOf, 4 => Supports,
+    );
+    reason_tags!(basis_tag, read_basis, AttributionBasis, "attribution basis";
+        0 => Observed, 1 => Reported, 2 => Recorded, 3 => Inferred, 4 => Stated,
+    );
+    reason_tags!(precision_tag, read_precision, TimePrecision, "time precision";
+        0 => Year, 1 => Season, 2 => Month, 3 => Week, 4 => Day, 5 => PartOfDay,
+        6 => Hour, 7 => Minute, 8 => Second, 9 => Nanos, 10 => Unknown, 11 => UnknownWithinRange,
+    );
+    reason_tags!(anchor_tag, read_anchor_relation, AnchorRelation, "time anchor relation";
+        0 => Before, 1 => After, 2 => During, 3 => Starts, 4 => Ends, 5 => Until,
+    );
+    reason_tags!(reference_tag, read_reference, ReferenceBasis, "time reference basis";
+        0 => SaidAt, 1 => IngestedAt,
+    );
+
+    pub fn encode(row: &Assertion, out: &mut Writer) -> CodecResult<()> {
+        out.put(&row.id().to_le_bytes())?;
+        out.text(row.text())?;
+        out.span(row.span())?;
+        out.byte(kind_tag(row.kind()))?;
+        out.optional(row.predicate(), write_predicate)?;
+        out.count(row.roles().len())?;
+        for role in row.roles() {
+            out.byte(slot_tag(role.slot()))?;
+            out.filler(role.filler())?;
+            match role {
+                Role::Content { question, .. } => out.optional(*question, write_question)?,
+                Role::Qualifier { label, .. } => out.text(label)?,
+                _ => {}
+            }
+        }
+        out.count(row.circumstances().len())?;
+        for circumstance in row.circumstances() {
+            out.byte(slot_tag(circumstance.slot()))?;
+            out.filler(circumstance.filler())?;
+            if let Circumstance::Reason { purpose, .. } = circumstance {
+                out.optional(*purpose, Writer::boolean)?;
+            }
+        }
+        out.byte(polarity_tag(row.polarity()))?;
+        out.byte(modality_tag(row.modality()))?;
+        out.byte(recurrence_tag(row.recurrence()))?;
+        out.optional(row.property(), |out, property| {
+            out.text(property.name())?;
+            out.byte(values_tag(property.values()))
+        })?;
+        out.count(row.attribution().len())?;
+        for attribution in row.attribution() {
+            write_attribution(out, attribution)?;
+        }
+        out.count(row.links().len())?;
+        for link in row.links() {
+            out.byte(link_tag(link.kind))?;
+            out.assertion_id(link.target)?;
+        }
+        out.boolean(row.nested())?;
+        out.put(row.schema_generation().as_bytes())?;
+        match row.fallback() {
+            Fallback::Declared => out.byte(0),
+            Fallback::Open => out.byte(1),
+            Fallback::Unstructured { created_at } => {
+                out.byte(2)?;
+                out.optional(created_at.as_ref(), write_created_at)
+            }
+        }
+    }
+
+    pub fn decode(bytes: &[u8], memory_text: &str) -> CodecResult<Assertion> {
+        let mut input = Decoder {
+            bytes: Reader::new(bytes),
+            memory_text,
+        };
+        let id = input.bytes.u32_le()?;
+        let text = input.text(4096)?;
+        let span = input.span()?;
+        let kind = read_kind(&mut input.bytes)?;
+        let predicate = input.optional(Decoder::predicate)?;
+        let roles = input.rows("roles", MAX_FILLERS, 3, Decoder::role)?;
+        let circumstances = input.rows(
+            "circumstances",
+            MAX_FILLERS - roles.len(),
+            3,
+            Decoder::circumstance,
+        )?;
+        let polarity = read_polarity(&mut input.bytes)?;
+        let modality = read_modality(&mut input.bytes)?;
+        let recurrence = read_recurrence(&mut input.bytes)?;
+        let property = input.optional(|input| {
+            let name = input.text(MAX_PROPERTY_NAME_BYTES)?;
+            let values = read_values(&mut input.bytes)?;
+            let property = StateProperty::new(&name, values)
+                .map_err(|_| AssertionSetCodecError::InvalidField("property"))?;
+            if property.name() != &*name {
+                return Err(AssertionSetCodecError::InvalidField("property"));
+            }
+            Ok(property)
+        })?;
+        let attribution = input.rows("attribution", MAX_ATTRIBUTION, 3, Decoder::attribution)?;
+        let links = input.rows("links", MAX_LINKS, 29, |input| {
+            Ok(Link {
+                kind: read_link_kind(&mut input.bytes)?,
+                target: input.assertion_id()?,
+            })
+        })?;
+        let nested = input.boolean()?;
+        let schema_generation = SchemaGenerationId::from_bytes(input.bytes.array32()?);
+        let fallback = match input.bytes.u8()? {
+            0 => Fallback::Declared,
+            1 => Fallback::Open,
+            2 => Fallback::Unstructured {
+                created_at: input.optional(Decoder::created_at)?,
+            },
+            tag => return Err(invalid_tag("fallback", tag)),
+        };
+        if !input.bytes.is_at_end() {
+            return Err(AssertionSetCodecError::TrailingBytes("row"));
+        }
+        Ok(Assertion::new(
+            AssertionParts {
+                id,
+                text,
+                span,
+                kind,
+                predicate,
+                roles,
+                circumstances,
+                polarity,
+                modality,
+                recurrence,
+                property,
+                attribution,
+                links,
+                nested,
+                schema_generation,
+                fallback,
+            },
+            memory_text,
+        )?)
+    }
+
+    impl Writer {
+        fn boolean(&mut self, value: bool) -> CodecResult<()> {
+            self.byte(u8::from(value))
+        }
+
+        fn text(&mut self, text: &str) -> CodecResult<()> {
+            self.count(text.len())?;
+            self.put(text.as_bytes())
+        }
+
+        fn span(&mut self, span: Span) -> CodecResult<()> {
+            self.put(&span.start().to_le_bytes())?;
+            self.put(&span.end().to_le_bytes())
+        }
+
+        fn assertion_id(&mut self, id: AssertionId) -> CodecResult<()> {
+            self.put(&id.memory_id().to_be_bytes())?;
+            self.put(&id.generation().get().to_le_bytes())?;
+            self.put(&id.ordinal().to_le_bytes())
+        }
+
+        fn optional<T>(
+            &mut self,
+            value: Option<T>,
+            encode: impl FnOnce(&mut Self, T) -> CodecResult<()>,
+        ) -> CodecResult<()> {
+            self.boolean(value.is_some())?;
+            if let Some(value) = value {
+                encode(self, value)?;
+            }
+            Ok(())
+        }
+
+        fn filler(&mut self, filler: &CitedValue) -> CodecResult<()> {
+            match filler.citation {
+                Citation::Span(span) => {
+                    self.byte(0)?;
+                    self.span(span)?;
+                }
+                Citation::Creator => self.byte(1)?,
+                Citation::PrimaryAudience => self.byte(2)?,
+                Citation::Inferred => self.byte(3)?,
+            }
+            self.optional(filler.schema_role.as_deref(), Self::text)?;
+            match &filler.value {
+                Value::Entity {
+                    id,
+                    text,
+                    open_type,
+                } => {
+                    self.byte(if open_type.is_some() { 5 } else { 0 })?;
+                    self.put(&id.to_bytes())?;
+                    self.optional(text.as_deref(), Self::text)?;
+                    if let Some(kind) = open_type {
+                        self.text(kind.base_form())?;
+                        self.text(kind.definition())?;
+                    }
+                    Ok(())
+                }
+                Value::Literal(text) => {
+                    self.byte(1)?;
+                    self.text(text)
+                }
+                Value::Quantity(quantity) => {
+                    self.byte(2)?;
+                    write_quantity(self, quantity)
+                }
+                Value::Time(time) => {
+                    self.byte(3)?;
+                    write_time(self, time)
+                }
+                Value::Assertion(id) => {
+                    self.byte(4)?;
+                    self.assertion_id(*id)
+                }
+            }
+        }
+    }
+
+    fn write_predicate(out: &mut Writer, predicate: &AssertionPredicate) -> CodecResult<()> {
+        out.text(predicate.base_form())?;
+        out.text(predicate.definition())?;
+        out.optional(predicate.text(), Writer::text)?;
+        out.optional(predicate.span(), Writer::span)?;
+        out.text(predicate.lang())?;
+        match predicate.resolution() {
+            PredicateResolution::Open => out.byte(0)?,
+            PredicateResolution::Declared(id) => {
+                out.byte(1)?;
+                out.put(&id.raw().to_le_bytes())?;
+            }
+        }
+        out.boolean(predicate.is_symmetric())
+    }
+
+    fn write_question(out: &mut Writer, question: Question) -> CodecResult<()> {
+        match question {
+            Question::Whether => out.byte(0),
+            Question::Which(slot) => out.put(&[1, slot_tag(slot)]),
+        }
+    }
+
+    fn write_attribution(out: &mut Writer, attribution: &Attribution) -> CodecResult<()> {
+        match &attribution.agent {
+            AttributionAgent::Entity(id) => {
+                out.byte(0)?;
+                out.put(&id.to_bytes())?;
+            }
+            AttributionAgent::Literal(text) => {
+                out.byte(1)?;
+                out.text(text)?;
+            }
+            AttributionAgent::Creator => out.byte(2)?,
+            AttributionAgent::Audience => out.byte(3)?,
+            AttributionAgent::Source => out.byte(4)?,
+            AttributionAgent::SegmentCreator => out.byte(5)?,
+        }
+        out.byte(basis_tag(attribution.basis))?;
+        out.optional(attribution.span, Writer::span)
+    }
+
+    fn write_quantity(out: &mut Writer, quantity: &Quantity) -> CodecResult<()> {
+        match quantity.value() {
+            QuantityValue::Value(value) => {
+                out.byte(0)?;
+                out.text(value)?;
+            }
+            QuantityValue::Range { low, high } => {
+                out.byte(1)?;
+                out.text(low)?;
+                out.text(high)?;
+            }
+        }
+        out.text(&quantity.unit().text)?;
+        out.optional(quantity.unit().code.as_deref(), Writer::text)?;
+        out.text(quantity.property())?;
+        out.optional(quantity.of(), |out, of| match of {
+            QuantityOf::Entity(id) => {
+                out.byte(0)?;
+                out.put(&id.to_bytes())
+            }
+            QuantityOf::Role(role) => {
+                out.byte(1)?;
+                out.text(role)
+            }
+        })?;
+        out.boolean(quantity.approximate())?;
+        out.optional(quantity.subset_of(), |out, reference| {
+            out.assertion_id(reference.assertion)?;
+            out.put(&reference.ordinal.to_le_bytes())
+        })?;
+        out.boolean(quantity.inferred())?;
+        out.boolean(quantity.derived())?;
+        let spans = quantity.spans();
+        out.optional(spans.value, Writer::span)?;
+        out.optional(spans.unit, Writer::span)?;
+        out.optional(spans.of, Writer::span)
+    }
+
+    fn write_time(out: &mut Writer, time: &AssertionTime) -> CodecResult<()> {
+        out.optional(time.text(), Writer::text)?;
+        out.optional(time.span(), Writer::span)?;
+        out.optional(time.value(), Writer::text)?;
+        out.byte(precision_tag(time.precision()))?;
+        write_zone(out, time.zone())?;
+        out.boolean(time.approximate())?;
+        out.optional(time.explanation(), |out, explanation| {
+            out.text(explanation.precision)?;
+            out.optional(explanation.anchor, Writer::text)?;
+            out.optional(explanation.reference, |out, basis| {
+                out.byte(reference_tag(basis))
+            })
+        })?;
+        out.optional(time.anchor(), |out, anchor| {
+            out.assertion_id(anchor.target())?;
+            out.byte(anchor_tag(anchor.relation()))?;
+            out.optional(anchor.offset(), |out, offset| match offset {
+                AnchorOffset::Exact(duration) => {
+                    out.byte(0)?;
+                    out.text(duration)
+                }
+                AnchorOffset::AtMost(duration) => {
+                    out.byte(1)?;
+                    out.text(duration)
+                }
+            })
+        })
+    }
+
+    fn write_zone(out: &mut Writer, zone: &Zone) -> CodecResult<()> {
+        match zone {
+            Zone::Floating => out.byte(0),
+            Zone::Iana(name) => {
+                out.byte(1)?;
+                out.text(name)
+            }
+            Zone::Offset(offset) => {
+                out.byte(2)?;
+                out.put(&offset.seconds_east().to_le_bytes())
+            }
+        }
+    }
+
+    fn write_created_at(out: &mut Writer, created_at: &CreatedAt) -> CodecResult<()> {
+        match created_at.value() {
+            TimePoint::Instant(nanos) => {
+                out.byte(0)?;
+                out.put(&nanos.to_le_bytes())?;
+            }
+            TimePoint::Civil(civil) => {
+                out.byte(1)?;
+                let (year, month, day) = civil.date();
+                let (hour, minute, second, nanos) = civil.clock();
+                out.put(&year.to_le_bytes())?;
+                out.put(&[month, day, hour, minute, second])?;
+                out.put(&nanos.to_le_bytes())?;
+            }
+        }
+        out.byte(precision_tag(created_at.precision()))?;
+        out.optional(created_at.zone(), write_zone)
+    }
+
+    struct Decoder<'a, 'text> {
+        bytes: Reader<'a>,
+        memory_text: &'text str,
+    }
+
+    impl Decoder<'_, '_> {
+        fn optional<T>(
+            &mut self,
+            decode: impl FnOnce(&mut Self) -> CodecResult<T>,
+        ) -> CodecResult<Option<T>> {
+            if self.boolean()? {
+                Ok(Some(decode(self)?))
+            } else {
+                Ok(None)
+            }
+        }
+
+        fn rows<T>(
+            &mut self,
+            section: &'static str,
+            limit: usize,
+            min_width: usize,
+            mut read: impl FnMut(&mut Self) -> CodecResult<T>,
+        ) -> CodecResult<Vec<T>> {
+            let count = self.bytes.u32_le()? as usize;
+            check_count(
+                section,
+                count,
+                limit.min(self.bytes.remaining() / min_width),
+            )?;
+            (0..count).map(|_| read(self)).collect()
+        }
+
+        fn boolean(&mut self) -> CodecResult<bool> {
+            match self.bytes.u8()? {
+                0 => Ok(false),
+                1 => Ok(true),
+                tag => Err(invalid_tag("boolean", tag)),
+            }
+        }
+
+        fn text(&mut self, limit: usize) -> CodecResult<Box<str>> {
+            let count = self.bytes.u32_le()? as usize;
+            check_count("text bytes", count, limit)?;
+            Ok(std::str::from_utf8(self.bytes.take(count)?)?.into())
+        }
+
+        fn span(&mut self) -> CodecResult<Span> {
+            Ok(Span::new(self.bytes.u32_le()?, self.bytes.u32_le()?)?)
+        }
+
+        fn assertion_id(&mut self) -> CodecResult<AssertionId> {
+            let memory = self.bytes.memory_id()?;
+            let generation = DerivationGeneration::new(self.bytes.u64_le()?)?;
+            Ok(DerivationKey::new(memory, generation)?.assertion_id(self.bytes.u32_le()?))
+        }
+
+        fn predicate(&mut self) -> CodecResult<AssertionPredicate> {
+            let base_form = self.text(MAX_PREDICATE_LEMMA_BYTES)?;
+            let definition = self.text(MAX_PREDICATE_GLOSS_BYTES)?;
+            let text = self.optional(|input| input.text(MAX_PREDICATE_SPAN_BYTES))?;
+            let span = self.optional(Self::span)?;
+            let lang = self.text(256)?;
+            let resolution = match self.bytes.u8()? {
+                0 => PredicateResolution::Open,
+                1 => PredicateResolution::Declared(self.bytes.u32_le()?.into()),
+                tag => return Err(invalid_tag("predicate resolution", tag)),
+            };
+            let symmetric = self.boolean()?;
+            Ok(AssertionPredicate::new(
+                base_form,
+                definition,
+                text,
+                span,
+                lang,
+                resolution,
+                self.memory_text,
+            )?
+            .with_symmetric(symmetric))
+        }
+
+        fn role(&mut self) -> CodecResult<Role> {
+            let slot = read_slot(&mut self.bytes)?;
+            let value = self.filler()?;
+            Ok(match slot {
+                StructuralSlot::Subject => Role::Subject(value),
+                StructuralSlot::Object => Role::Object(value),
+                StructuralSlot::Recipient => Role::Recipient(value),
+                StructuralSlot::Participant => Role::Participant(value),
+                StructuralSlot::Content => Role::Content {
+                    value,
+                    question: self.optional(Self::question)?,
+                },
+                StructuralSlot::Origin => Role::Origin(value),
+                StructuralSlot::Destination => Role::Destination(value),
+                StructuralSlot::Qualifiers => Role::Qualifier {
+                    label: self.text(256)?,
+                    value,
+                },
+                StructuralSlot::About => Role::About(value),
+                _ => return Err(AssertionSetCodecError::InvalidField("role slot")),
+            })
+        }
+
+        fn circumstance(&mut self) -> CodecResult<Circumstance> {
+            let slot = read_slot(&mut self.bytes)?;
+            let value = self.filler()?;
+            Ok(match slot {
+                StructuralSlot::Location => Circumstance::Location(value),
+                StructuralSlot::Time => Circumstance::Time(value),
+                StructuralSlot::Reason => Circumstance::Reason {
+                    value,
+                    purpose: self.optional(Self::boolean)?,
+                },
+                StructuralSlot::Manner => Circumstance::Manner(value),
+                StructuralSlot::Condition => Circumstance::Condition(value),
+                StructuralSlot::Quantity => Circumstance::Quantity(value),
+                _ => return Err(AssertionSetCodecError::InvalidField("circumstance slot")),
+            })
+        }
+
+        fn question(&mut self) -> CodecResult<Question> {
+            match self.bytes.u8()? {
+                0 => Ok(Question::Whether),
+                1 => Ok(Question::Which(read_slot(&mut self.bytes)?)),
+                tag => Err(invalid_tag("question", tag)),
+            }
+        }
+
+        fn filler(&mut self) -> CodecResult<CitedValue> {
+            let citation = match self.bytes.u8()? {
+                0 => Citation::Span(self.span()?),
+                1 => Citation::Creator,
+                2 => Citation::PrimaryAudience,
+                3 => Citation::Inferred,
+                tag => return Err(invalid_tag("citation", tag)),
+            };
+            let schema_role = self.optional(|input| input.text(MAX_PREDICATE_LEMMA_BYTES))?;
+            let value = match self.bytes.u8()? {
+                tag @ (0 | 5) => Value::Entity {
+                    id: EntityId::from_bytes(self.bytes.array16()?),
+                    text: self.optional(|input| input.text(MAX_SLOT_SPAN_BYTES))?,
+                    open_type: if tag == 5 {
+                        Some(Box::new(AssertionEntityType::new(
+                            self.text(MAX_PREDICATE_LEMMA_BYTES)?,
+                            self.text(MAX_PREDICATE_GLOSS_BYTES)?,
+                            EntityTypeResolution::Open,
+                        )?))
+                    } else {
+                        None
+                    },
+                },
+                1 => Value::Literal(self.text(MAX_SLOT_SPAN_BYTES)?),
+                2 => Value::Quantity(Box::new(self.quantity()?)),
+                3 => Value::Time(Box::new(self.time()?)),
+                4 => Value::Assertion(self.assertion_id()?),
+                tag => return Err(invalid_tag("filler value", tag)),
+            };
+            Ok(CitedValue {
+                value,
+                citation,
+                schema_role,
+            })
+        }
+
+        fn attribution(&mut self) -> CodecResult<Attribution> {
+            let agent = match self.bytes.u8()? {
+                0 => AttributionAgent::Entity(EntityId::from_bytes(self.bytes.array16()?)),
+                1 => AttributionAgent::Literal(self.text(4096)?),
+                2 => AttributionAgent::Creator,
+                3 => AttributionAgent::Audience,
+                4 => AttributionAgent::Source,
+                5 => AttributionAgent::SegmentCreator,
+                tag => return Err(invalid_tag("attribution agent", tag)),
+            };
+            Ok(Attribution {
+                agent,
+                basis: read_basis(&mut self.bytes)?,
+                span: self.optional(Self::span)?,
+            })
+        }
+
+        fn quantity(&mut self) -> CodecResult<Quantity> {
+            let value = match self.bytes.u8()? {
+                0 => QuantityValue::Value(self.text(64)?),
+                1 => QuantityValue::Range {
+                    low: self.text(64)?,
+                    high: self.text(64)?,
+                },
+                tag => return Err(invalid_tag("quantity value", tag)),
+            };
+            let parts = QuantityParts {
+                value,
+                unit: QuantityUnit {
+                    text: self.text(MAX_QUANTITY_UNIT_BYTES)?,
+                    code: self.optional(|input| input.text(MAX_QUANTITY_UNIT_BYTES))?,
+                },
+                property: self.text(MAX_SLOT_SPAN_BYTES)?,
+                of: self.optional(|input| match input.bytes.u8()? {
+                    0 => Ok(QuantityOf::Entity(EntityId::from_bytes(
+                        input.bytes.array16()?,
+                    ))),
+                    1 => Ok(QuantityOf::Role(input.text(MAX_PREDICATE_LEMMA_BYTES)?)),
+                    tag => Err(invalid_tag("quantity referent", tag)),
+                })?,
+                approximate: self.boolean()?,
+                subset_of: self.optional(|input| {
+                    Ok(QuantityRef {
+                        assertion: input.assertion_id()?,
+                        ordinal: input.bytes.u16_le()?,
+                    })
+                })?,
+                inferred: self.boolean()?,
+                derived: self.boolean()?,
+                spans: QuantitySpans {
+                    value: self.optional(Self::span)?,
+                    unit: self.optional(Self::span)?,
+                    of: self.optional(Self::span)?,
+                },
+            };
+            Ok(Quantity::new(parts, self.memory_text)?)
+        }
+
+        fn time(&mut self) -> CodecResult<AssertionTime> {
+            let text = self.optional(|input| input.text(MAX_SLOT_SPAN_BYTES))?;
+            let span = self.optional(Self::span)?;
+            let value = self.optional(|input| input.text(MAX_SLOT_SPAN_BYTES))?;
+            let precision = read_precision(&mut self.bytes)?;
+            let zone = self.zone()?;
+            let approximate = self.boolean()?;
+            let explanation = self.optional(|input| {
+                let precision = input.text(MAX_SLOT_SPAN_BYTES)?;
+                let anchor = input.optional(|input| input.text(MAX_SLOT_SPAN_BYTES))?;
+                let reference = input.optional(|input| read_reference(&mut input.bytes))?;
+                Ok((precision, anchor, reference))
+            })?;
+            let anchor = self.optional(Self::time_anchor)?;
+            let time = AssertionTime::new(text, span, value, precision, zone, approximate, anchor)?;
+            let time = if let Some((precision, anchor, reference)) = explanation {
+                time.with_explanation(precision, anchor, reference)?
+            } else {
+                time
+            };
+            if time.approximate() != approximate {
+                return Err(AssertionSetCodecError::InvalidField("time approximation"));
+            }
+            Ok(time)
+        }
+
+        fn time_anchor(&mut self) -> CodecResult<TimeAnchor> {
+            let target = self.assertion_id()?;
+            let relation = read_anchor_relation(&mut self.bytes)?;
+            let offset = self.optional(|input| match input.bytes.u8()? {
+                0 => Ok(AnchorOffset::Exact(input.text(MAX_SLOT_SPAN_BYTES)?)),
+                1 => Ok(AnchorOffset::AtMost(input.text(MAX_SLOT_SPAN_BYTES)?)),
+                tag => Err(invalid_tag("anchor offset", tag)),
+            })?;
+            Ok(TimeAnchor::new(target, relation, offset)?)
+        }
+
+        fn zone(&mut self) -> CodecResult<Zone> {
+            match self.bytes.u8()? {
+                0 => Ok(Zone::Floating),
+                1 => Ok(Zone::Iana(self.text(MAX_ZONE_BYTES)?)),
+                2 => Ok(Zone::Offset(ZoneOffset::from_seconds(
+                    self.bytes.u32_le()? as i32,
+                )?)),
+                tag => Err(invalid_tag("zone", tag)),
+            }
+        }
+
+        fn created_at(&mut self) -> CodecResult<CreatedAt> {
+            let value = match self.bytes.u8()? {
+                0 => TimePoint::Instant(i128::from_le_bytes(
+                    self.bytes
+                        .take(16)?
+                        .try_into()
+                        .expect("instant width checked"),
+                )),
+                1 => TimePoint::Civil(CivilDateTime::new(
+                    self.bytes.u32_le()? as i32,
+                    self.bytes.u8()?,
+                    self.bytes.u8()?,
+                    self.bytes.u8()?,
+                    self.bytes.u8()?,
+                    self.bytes.u8()?,
+                    self.bytes.u32_le()?,
+                )?),
+                tag => return Err(invalid_tag("created_at value", tag)),
+            };
+            let precision = read_precision(&mut self.bytes)?;
+            let zone = self.optional(Self::zone)?;
+            Ok(CreatedAt::new(value, precision, zone)?)
+        }
+    }
+
+    fn invalid_tag(section: &'static str, tag: u8) -> AssertionSetCodecError {
+        AssertionSetCodecError::Tag { section, tag }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stored_compose_reasons_and_admission_diagnostics_use_dense_unique_tags() {
+        let reasons = [
+            ComposeReason::MalformedCandidate,
+            ComposeReason::MalformedCitation,
+            ComposeReason::MalformedTime,
+            ComposeReason::MalformedQuantity,
+            ComposeReason::LimitExceeded,
+            ComposeReason::SchemaMismatch,
+            ComposeReason::InvalidSlot,
+            ComposeReason::InvalidReference,
+            ComposeReason::DuplicateIdentity,
+            ComposeReason::QuoteNotFound,
+            ComposeReason::QuoteAmbiguous,
+            ComposeReason::InvalidPredicate,
+            ComposeReason::InvalidSource,
+            ComposeReason::InvalidSchema,
+            ComposeReason::NounPhraseDecomposition,
+            ComposeReason::UnsourcedDenial,
+        ];
+        for (tag, reason) in reasons.into_iter().enumerate() {
+            let mut out = Writer {
+                bytes: Vec::new(),
+                max: 1,
+            };
+            write_compose_reason(&mut out, reason).unwrap();
+            assert_eq!(out.bytes, [tag as u8], "{reason:?}");
+            assert_eq!(
+                read_compose_reason(&mut Reader::new(&out.bytes)).unwrap(),
+                reason
+            );
+        }
+        assert!(read_compose_reason(&mut Reader::new(&[reasons.len() as u8])).is_err());
+
+        let diagnostics = [
+            AdmissionDiagnosticKind::DeclaredRoleMismatch,
+            AdmissionDiagnosticKind::DeclaredValueMismatch,
+            AdmissionDiagnosticKind::MissingTimeAnchor,
+            AdmissionDiagnosticKind::UnresolvedTimeAnchor,
+            AdmissionDiagnosticKind::StringifiedFieldRepaired,
+            AdmissionDiagnosticKind::QuoteNormalized,
+            AdmissionDiagnosticKind::MissingFactLink,
+            AdmissionDiagnosticKind::AmbiguousFactLink,
+            AdmissionDiagnosticKind::SelfFactLink,
+            AdmissionDiagnosticKind::InvalidFactLink,
+            AdmissionDiagnosticKind::SlotQuoteNotFound,
+            AdmissionDiagnosticKind::SlotQuoteAmbiguous,
+            AdmissionDiagnosticKind::TimeInvalidEdtf,
+            AdmissionDiagnosticKind::TimePrecisionMismatch,
+            AdmissionDiagnosticKind::TimeDurationMismatch,
+            AdmissionDiagnosticKind::TimeActualAfterCreatedAt,
+            AdmissionDiagnosticKind::TimeUnsplitRange,
+            AdmissionDiagnosticKind::TimeYearFromReference,
+            AdmissionDiagnosticKind::UngroundedValue,
+            AdmissionDiagnosticKind::ReplacedValueDenied,
+        ];
+        for (tag, kind) in diagnostics.into_iter().enumerate() {
+            assert_eq!(diagnostic_tag(kind), tag as u8, "{kind:?}");
+            assert_eq!(
+                read_diagnostic(&mut Reader::new(&[tag as u8])).unwrap(),
+                kind
+            );
+        }
+        assert!(read_diagnostic(&mut Reader::new(&[diagnostics.len() as u8])).is_err());
+    }
+
+    #[test]
+    fn assertion_set_wal_preserves_refusal_paths_and_repair_multiplicity() {
+        let memory = brain_core::MemoryId::pack(1, 1, 1);
+        let key = DerivationKey::new(memory, DerivationGeneration::new(1).unwrap()).unwrap();
+        let refusal = ComposeRefusal::new(
+            ComposeReason::QuoteNotFound,
+            "facts[0].quote".parse().unwrap(),
+        );
+        let compose = ComposeRows::new(
+            vec![],
+            vec![],
+            vec![ComposeReceiptRow {
+                ordinal: 1,
+                outcome: ComposeDisposition::Refused(refusal),
+            }],
+        )
+        .unwrap();
+        let diagnostic = AdmissionDiagnostic {
+            ordinal: 1,
+            kind: AdmissionDiagnosticKind::StringifiedFieldRepaired,
+            path: Some("facts[0].time".parse().unwrap()),
+        };
+        let admitted = AdmitRows::new(
+            vec![AdmitReceiptRow {
+                ordinal: 1,
+                disposition: AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(
+                    refusal.reason(),
+                )),
+            }],
+            vec![],
+            vec![
+                diagnostic,
+                diagnostic,
+                AdmissionDiagnostic {
+                    ordinal: 1,
+                    kind: AdmissionDiagnosticKind::SlotQuoteAmbiguous,
+                    path: Some("facts[0].roles[0].quote".parse().unwrap()),
+                },
+                AdmissionDiagnostic {
+                    ordinal: 1,
+                    kind: AdmissionDiagnosticKind::SlotQuoteNotFound,
+                    path: Some("facts[0].roles[1].quote".parse().unwrap()),
+                },
+                AdmissionDiagnostic {
+                    ordinal: 1,
+                    kind: AdmissionDiagnosticKind::TimeInvalidEdtf,
+                    path: Some("facts[0].time.value".parse().unwrap()),
+                },
+                AdmissionDiagnostic {
+                    ordinal: 1,
+                    kind: AdmissionDiagnosticKind::TimeYearFromReference,
+                    path: Some("facts[0].time.value".parse().unwrap()),
+                },
+            ],
+        )
+        .unwrap();
+        let receipt = DerivationReceipt::new(
+            StageState::NotRun,
+            StageState::Completed(compose),
+            StageState::Completed(admitted),
+        )
+        .unwrap();
+        let schema = SchemaGenerationId::from_bytes([2; 32]);
+        let rows = AssertionSetRows::new(key, 1, schema, vec![], receipt).unwrap();
+        let limits = AssertionSetCodecLimits {
+            max_assertions: 1,
+            max_receipt_rows: 32,
+            max_bytes: 4096,
+        };
+        let bytes = encode_assertion_set_rows(&rows, limits).unwrap();
+        let decoded = decode_assertion_set_rows(&bytes, limits, "Ana arrived").unwrap();
+        assert_eq!(decoded, rows);
+    }
+}

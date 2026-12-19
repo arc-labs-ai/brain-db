@@ -1,29 +1,96 @@
 {
-  "space_id": [
-    34,
-    34,
-    34,
-    34,
-    34,
-    34,
-    34,
-    34,
-    34,
-    34,
-    34,
-    34,
-    34,
-    34,
-    34,
-    34
-  ],
-  "sessions": [
-    {
-      "session_id": 7,
-      "created_at_unix_nanos": 1700000000000000000,
-      "last_active_unix_nanos": 1700000000900000000,
-      "title": "project alpha",
-      "memory_count": 12
-    }
-  ]
+  "envelope": {
+    "server_request_id": [
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17
+    ],
+    "receipt": {
+      "op": 116,
+      "server_request_id": [
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17
+      ],
+      "replayed": false,
+      "stages_us": {},
+      "total_us": 0,
+      "outcome": {
+        "kind": "ok"
+      }
+    },
+    "trace_id": [
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17
+    ]
+  },
+  "body": {
+    "space_id": [
+      34,
+      34,
+      34,
+      34,
+      34,
+      34,
+      34,
+      34,
+      34,
+      34,
+      34,
+      34,
+      34,
+      34,
+      34,
+      34
+    ],
+    "sessions": [
+      {
+        "session_id": 7,
+        "created_at_unix_nanos": 1700000000000000000,
+        "last_active_unix_nanos": 1700000000900000000,
+        "title": "project alpha",
+        "memory_count": 12
+      }
+    ]
+  }
 }

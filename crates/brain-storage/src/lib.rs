@@ -3,11 +3,17 @@
 //! The durable storage layer: a memory-mapped vector arena and a
 //! write-ahead log (WAL).
 //!
-//! - **Arena**: 1600-byte slots (1536 vector + 64 metadata), 64-byte aligned.
-//!   Per-slot CRC32C. Allocator uses a per-shard free list with version
-//!   bumping on reclamation.
-//! - **WAL**: per-shard, O_DIRECT, 256 MiB segments, group commit via
-//!   `pwritev2(RWF_DSYNC)`. Records have CRC32C and an LSN.
+//! - **Arena**: 64-byte metadata-only slots, 64-byte
+//!   aligned, behind a 4096-byte header. Per-slot CRC32C, refreshed on
+//!   every write and never verified on read. The arena is populated only
+//!   by WAL recovery — the live write path keeps a memory's vector in the
+//!   metadata store — and is read once per restart to rebuild the index.
+//!   A hard FORGET is the one live arena write: it zeroes the slot.
+//!   The allocator keeps a per-shard free list and bumps a slot's version
+//!   at allocation, not at free.
+//! - **WAL**: per-shard, 256 MiB segments over `glommio::io::BufferedFile`
+//!   (io_uring, buffered — not `O_DIRECT`), group commit via `write_at` +
+//!   `fdatasync`. Records carry CRC32C and an LSN.
 //!
 //! This crate is the only place in the workspace allowed to use `unsafe`,
 //! and only for memory-mapping operations.
@@ -15,8 +21,8 @@
 //! # Platform
 //!
 //! This crate targets Linux exclusively. The runtime relies on
-//! `mmap`/`mremap`, `O_DIRECT`, `pwritev2(RWF_DSYNC)`, and `io_uring` —
-//! none of which have a sane cross-platform substitute. Building on
+//! `mmap`/`mremap`, `fallocate`, `FICLONE`, and `io_uring` — none of
+//! which have a sane cross-platform substitute. Building on
 //! macOS, Windows, or BSD intentionally fails at compile time so the
 //! breakage is loud, not a silent fallback.
 //!
@@ -43,29 +49,62 @@ compile_error!(
 );
 
 pub mod arena;
+pub mod frames;
 pub mod layout;
+pub mod namespace_catalog;
 pub mod recovery;
 pub mod reflink;
+mod space_catalog;
+mod space_generation_io;
+mod space_stage;
 pub mod wal;
 
-pub use layout::{ensure_dirs, wal_segment_stats, ShardPaths};
+pub use layout::{
+    ensure_dirs, ensure_namespace_dirs_at, wal_segment_stats, NamespacePaths, ShardPaths,
+    SpaceGenerationPaths, SpaceIdentity, SpaceLayoutError, NAMESPACE_CATALOG_FILE, NS_DIR,
+};
+pub use namespace_catalog::{
+    load_catalog, NamespaceCatalog, NamespaceCatalogEntry, NamespaceCatalogError, NamespaceUuid,
+};
 pub use reflink::reflink_or_copy;
+pub use space_catalog::{SpaceCatalogError, SpacePublication, SpacePublicationRecord};
+pub use space_generation_io::{
+    publish_space_generation, remove_retired_generation, GenerationFileIdentity, GenerationIoError,
+    GenerationPublication, PinnedSpaceGeneration, RemovedGeneration,
+};
+pub use space_stage::{NewSpaceRecords, NewSpaceStage, SpaceStage};
 
-/// Slot size in bytes.
-pub const SLOT_SIZE_BYTES: usize = 1600;
-
-/// Slot alignment in bytes.
-pub const SLOT_ALIGN_BYTES: usize = 64;
+/// Slot size in bytes: one vector at the width this build addresses,
+/// followed by the slot's metadata block.
+pub const SLOT_SIZE_BYTES: usize = arena::slot::SLOT_SIZE;
 
 /// Default WAL segment size (256 MiB).
+///
+/// The rollover threshold: a segment at or past this is full and the next
+/// append opens a new one. It is not what a new segment reserves on disk —
+/// see [`WAL_SEGMENT_PREALLOCATE_BYTES`].
 pub const WAL_SEGMENT_SIZE_BYTES: usize = 256 * 1024 * 1024;
+
+/// Blocks a new WAL segment reserves on disk up front (4 MiB).
+///
+/// A shard holding a few megabytes of records occupies a few megabytes,
+/// whatever the rollover threshold is: reserving the whole threshold charges
+/// every store for records it has not written, and charges a shard holding
+/// none of a tenant's data the same as the shard holding all of it. Later
+/// appends past this reservation extend the file's extents as they go, which
+/// is the same path a filesystem that cannot pre-allocate at all already
+/// takes.
+pub const WAL_SEGMENT_PREALLOCATE_BYTES: usize = 4 * 1024 * 1024;
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// The reported slot size is the layout the arena actually writes, and is
+    /// the stride an on-disk arena file is laid out at.
     #[test]
-    fn slot_size_is_1600() {
-        assert_eq!(SLOT_SIZE_BYTES, 1600);
+    fn reported_slot_size_is_the_arena_layout() {
+        assert_eq!(SLOT_SIZE_BYTES, crate::arena::slot::SLOT_SIZE);
+        assert_eq!(SLOT_SIZE_BYTES, 64);
     }
 }

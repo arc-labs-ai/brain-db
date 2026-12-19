@@ -1,6 +1,5 @@
 {
   "server_id": "brain-server/conformance",
-  "chosen_version": 1,
   "connection_id": [
     85,
     85,
@@ -20,9 +19,7 @@
     85
   ],
   "capabilities": {
-    "streaming": true,
-    "compression_zstd": false,
-    "server_push": false
+    "streaming": true
   },
   "server_features": {
     "max_payload_size": 16777215,

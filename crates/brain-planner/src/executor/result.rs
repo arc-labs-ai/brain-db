@@ -2,50 +2,9 @@
 //! these into the wire `ResponseBody` variants; for now they're the
 //! integration-test assertion targets.
 
-use brain_core::{EdgeKind, MemoryId, MemoryKind, SessionId};
+use brain_core::{EdgeKind, MemoryId};
 
 use super::writer::{EdgeOutcome, ForgetOutcome};
-
-#[derive(Debug, Clone)]
-pub struct RecallResult {
-    pub hits: Vec<RecallHit>,
-}
-
-#[derive(Debug, Clone)]
-pub struct RecallHit {
-    pub memory_id: MemoryId,
-    /// Similarity score (higher = better). For unit-norm vectors this
-    /// equals the dot product / cosine similarity.
-    pub score: f32,
-    pub kind: MemoryKind,
-    pub session_id: SessionId,
-    pub salience: f32,
-    pub created_at_unix_nanos: u64,
-    /// `None` until a wire-level `include_text` flag lands and the
-    /// planner builds a `TextFetchStep`.
-    pub text: Option<String>,
-    // ── Provenance + decay signals (v1 expansion) ──
-    /// Salience the row was first written with.
-    pub salience_initial: f32,
-    /// RECALL hit + explicit-get accumulator.
-    pub access_count: u32,
-    /// MemoryMetadata flags (ACTIVE / DEDUP_BACKREF / etc.).
-    pub flags: u32,
-    /// `Some(t)` for consolidation-worker-produced rows.
-    pub consolidated_at_unix_nanos: Option<u64>,
-    /// Denormalised outgoing edge count from the source row.
-    pub edges_out_count: u32,
-    /// Denormalised incoming edge count.
-    pub edges_in_count: u32,
-    /// Last-access timestamp (separate from `created_at`).
-    pub last_accessed_at_unix_nanos: u64,
-    /// WAL LSN this memory was encoded at — copied from
-    /// `MemoryMetadata.encoded_at_lsn`. `0` when unknown (test
-    /// fixtures, no-schema deployments without a WAL sink).
-    /// Surfaced as `MemoryResult.lsn` so clients can chain
-    /// `recall → subscribe --start-lsn lsn+1`.
-    pub encoded_at_lsn: u64,
-}
 
 #[derive(Debug, Clone)]
 pub struct EncodeResult {
@@ -78,9 +37,7 @@ pub struct ForgetResult {
     pub replayed: bool,
 }
 
-/// Outcome of `execute_path` — multiple paths are
-/// computable, but the v1 wire frame carries only the top-1; this
-/// type preserves the full result for the streaming chunker.
+/// Ranked paths and terminal metadata from `execute_path`.
 #[derive(Debug, Clone)]
 pub struct PathResult {
     pub paths: Vec<Path>,
@@ -242,10 +199,7 @@ pub struct ReasonResult {
     /// Which inference pattern drove this result. `AnalogicalInference`
     /// when the VSA structural-fit nudge (see `executor::analogical`)
     /// moved the aggregate confidence materially away from its
-    /// evidence-only baseline; `EvidenceAccumulation` otherwise — the
-    /// v1 default and today's only other reachable value.
-    /// `CausalExplanation` is reserved for a future causal-chain
-    /// executor path that doesn't exist yet.
+    /// evidence-only baseline, and `EvidenceAccumulation` otherwise.
     pub inference_kind: InferenceKind,
     /// The claim the aggregate step evaluates: the observation text for
     /// a `ByText` observation, `None` for `ByMemoryId` (the handler then
@@ -285,7 +239,7 @@ pub enum InferenceKind {
     /// Reserved for a future causal-chain executor path — not
     /// produced by `execute_reason` today.
     CausalExplanation,
-    /// The v1 evidence-traversal walk (`walk_outward` over
+    /// The evidence-traversal walk (`walk_outward` over
     /// Supports/Contradicts edges), unmodified or only mildly nudged
     /// by the analogical-fit term.
     EvidenceAccumulation,
@@ -351,10 +305,29 @@ pub struct ReasonTrace {
     pub centroid: ReasonTraceCentroid,
 }
 
-/// The full `resolve_base` candidate set.
+/// The full `resolve_base` candidate set, and how the base-set stance
+/// pass classified the hits that count towards neither side of the
+/// aggregate.
 #[derive(Debug, Clone, Default)]
 pub struct ReasonTraceBase {
     pub candidates: Vec<ReasonTraceCandidate>,
+    /// Base hits on the observation's topic whose agreement with it could
+    /// not be established, in ANN-rank order. Evidence about the topic
+    /// exists and a caller may conclude only that; an aggregate
+    /// confidence of `0.0` alongside a non-empty list means the stance
+    /// could not be read, not that the topic is unknown here.
+    ///
+    /// Every id is one of `candidates`, which carries its text and score.
+    /// Empty for a `ByMemoryId` observation: a resolved seed is the
+    /// observation, so no stance is classified against it.
+    pub undetermined: Vec<MemoryId>,
+    /// Base hits that are not about the observation's topic, in ANN-rank
+    /// order. They bear on nothing the observation claims, so a base set
+    /// that is entirely off-topic means the space holds no evidence on
+    /// the topic either way.
+    ///
+    /// Shares `undetermined`'s id and `ByMemoryId` rules.
+    pub unrelated: Vec<MemoryId>,
 }
 
 /// One `resolve_base` candidate: the memory id, its stored text (when
@@ -453,12 +426,7 @@ pub enum ReasonStatus {
     Cancelled,
 }
 
-/// One inference step emitted as REASON streams. In v1 the executor
-/// always produces exactly one step (the aggregate of all supporting
-/// and contradicting evidence), so the stream is length-1. The shape
-/// is kept multi-frame-ready: future iterations that walk supporting
-/// and contradicting passes independently can emit one step per pass
-/// without changing the framing.
+/// One inference step in the REASON stream.
 #[derive(Debug, Clone)]
 pub struct InferenceStep {
     /// Position in the emission order; first emitted step is 0.
@@ -482,9 +450,7 @@ pub struct InferenceStep {
 #[derive(Debug, Clone)]
 pub struct InferenceStreamTerminal {
     pub status: ReasonStatus,
-    /// Aggregate confidence across the whole stream. Equals the lone
-    /// step's confidence in v1; future multi-step iterations will
-    /// average / combine here.
+    /// Aggregate confidence across the whole stream.
     pub confidence: f32,
     pub steps_emitted: u32,
     /// Full per-stage trace, populated only when `execute_reason_stream`

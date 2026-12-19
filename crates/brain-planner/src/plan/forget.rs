@@ -48,8 +48,6 @@ pub struct ForgetApplyStep {
 #[derive(Debug, Clone, Copy)]
 pub struct ForgetResponseStep {
     /// The response indicates which memories were processed and how.
-    /// Always `true` for v1's single-memory shape;
-    /// the field exists so a future batch variant can carry richer
-    /// per-id outcomes.
+    /// Always `true` for the single-memory request.
     pub include_outcome: bool,
 }

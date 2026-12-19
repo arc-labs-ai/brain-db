@@ -23,17 +23,17 @@ pub const DEFAULT_CYCLE_BUCKETS_SECONDS: &[f64] = &[
 ];
 
 /// Bucket bounds (counts) for the AutoEdge "neighbours found per
-/// cycle" histogram. Caps out around the worker's `batch_size` (256)
-/// times an aggressive `top_k` (5) → 1280; `+Inf` catches anything
-/// extreme.
+/// cycle" histogram. The worker's default `batch_size` is 256, so a
+/// cycle's neighbour count sits in the hundreds; the top bound is 1000
+/// and `+Inf` catches anything beyond it.
 pub const DEFAULT_NEIGHBOURS_BUCKETS: &[f64] =
     &[1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0];
 
 /// Tier label values published by the extractor `tier_runs_total` and
 /// `resolver_outcome_total` counter families on
-/// [`super::extractor::ExtractorMetrics`]. The resolver labels are a
-/// superset because the resolver outcome family carries
-/// `exact / alias / fuzzy / create` rather than tier kinds.
+/// [`super::extractor::ExtractorMetrics`]. The resolver outcome family
+/// carries its own label set — which resolver rung answered, not which
+/// extractor tier ran.
 pub const TIER_LABELS: &[&str] = &["pattern", "classifier", "llm"];
 pub const TIER_STATUS_LABELS: &[&str] = &["ran", "skipped", "failed"];
 pub const RESOLVER_OUTCOME_LABELS: &[&str] = &[
@@ -47,7 +47,7 @@ pub const RESOLVER_OUTCOME_LABELS: &[&str] = &[
 
 /// Item kinds published by the `items_written_total` counter family
 /// on [`super::extractor::ExtractorMetrics`].
-pub const ITEM_KIND_LABELS: &[&str] = &["entity", "statement", "relation", "mention", "hype"];
+pub const ITEM_KIND_LABELS: &[&str] = &["entity", "statement", "relation", "mention"];
 
 // ---------------------------------------------------------------------
 // Fixed-bucket histogram (worker-local, allocation-free per observe).

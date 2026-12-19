@@ -25,7 +25,7 @@ use serde::Deserialize;
 use tracing::{info, warn};
 
 use crate::admin::query;
-use crate::admin::util::{json_response, text_response};
+use crate::admin::util::{error_response, json_response};
 use crate::admin::AdminState;
 use crate::shard::restore::{restore_snapshot, verify_snapshot, RestoreError};
 
@@ -44,11 +44,11 @@ pub async fn handle(
     state: &Arc<AdminState>,
 ) -> Response<ResponseBody> {
     let Ok(snapshot_id) = id_str.parse::<u64>() else {
-        return text_response(StatusCode::BAD_REQUEST, "snapshot id must be a u64\n");
+        return error_response(StatusCode::BAD_REQUEST, "snapshot id must be a u64\n");
     };
     let shard_id = match query::shard_required(query_str) {
         Ok(id) => id,
-        Err(msg) => return text_response(StatusCode::BAD_REQUEST, &format!("{msg}\n")),
+        Err(msg) => return error_response(StatusCode::BAD_REQUEST, &format!("{msg}\n")),
     };
 
     // Confirmation gate — destructive op.
@@ -58,7 +58,7 @@ pub async fn handle(
         match serde_json::from_slice(&body) {
             Ok(r) => r,
             Err(e) => {
-                return text_response(
+                return error_response(
                     StatusCode::BAD_REQUEST,
                     &format!("invalid JSON body: {e}\n"),
                 )
@@ -66,21 +66,21 @@ pub async fn handle(
         }
     };
     if !req.confirm {
-        return text_response(
+        return error_response(
             StatusCode::BAD_REQUEST,
             "restore is destructive; send {\"confirm\":true} to proceed\n",
         );
     }
 
     let Some(shard) = state.shards.get(shard_id) else {
-        return text_response(StatusCode::NOT_FOUND, "shard out of range\n");
+        return error_response(StatusCode::NOT_FOUND, "shard out of range\n");
     };
 
     // Derive the shard's data root + snapshot dir from the handle. The
     // shard root is the WAL directory's parent; snapshots live under
     // `<root>/snapshots/<id:020>`.
     let Some(shard_root) = shard.wal_dir().parent().map(PathBuf::from) else {
-        return text_response(
+        return error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "cannot derive shard root from wal dir\n",
         );
@@ -89,7 +89,7 @@ pub async fn handle(
         .join("snapshots")
         .join(format!("{snapshot_id:020}"));
     if !snapshot_dir.is_dir() {
-        return text_response(
+        return error_response(
             StatusCode::NOT_FOUND,
             &format!("snapshot {snapshot_id} not found for shard {shard_id}\n"),
         );
@@ -105,7 +105,7 @@ pub async fn handle(
         Ok(Err(e)) => return restore_error_response(e),
         Err(join_err) => {
             warn!(error = %join_err, "restore verify task panicked");
-            return text_response(
+            return error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "restore verification task failed\n",
             );
@@ -158,7 +158,7 @@ pub async fn handle(
         Ok(Err(e)) => restore_error_response(e),
         Err(join_err) => {
             warn!(error = %join_err, "restore task panicked");
-            text_response(StatusCode::INTERNAL_SERVER_ERROR, "restore task failed\n")
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "restore task failed\n")
         }
     }
 }
@@ -186,7 +186,7 @@ fn restore_error_response(e: RestoreError) -> Response<ResponseBody> {
         ),
     };
     warn!(error = %e, "snapshot restore failed");
-    text_response(status, &format!("{client_msg}\n"))
+    error_response(status, &format!("{client_msg}\n"))
 }
 
 #[cfg(test)]

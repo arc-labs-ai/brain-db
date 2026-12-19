@@ -6,7 +6,8 @@
 
 use crate::envelope::request::WireMemoryId;
 
-/// — three durable kinds.
+/// The durable memory kinds. The set is closed: a wire value outside
+/// `0..=2` is a decode error.
 #[derive(
     Clone,
     Copy,
@@ -24,7 +25,9 @@ pub enum MemoryKindWire {
     Consolidated = 2,
 }
 
-/// — eight built-in edge kinds.
+/// The built-in memory-to-memory edge kinds. The set is closed: a
+/// client cannot coin an edge kind, and a wire value outside `0..=8` is
+/// a decode error.
 #[derive(
     Clone, Copy, Debug, Eq, PartialEq, serde_repr::Serialize_repr, serde_repr::Deserialize_repr,
 )]
@@ -38,6 +41,7 @@ pub enum EdgeKindWire {
     Supports = 5,
     References = 6,
     PartOf = 7,
+    Supersedes = 8,
 }
 
 /// — plan-strategy hint.
@@ -86,24 +90,4 @@ pub enum CancellationReason {
     ClientUnneeded,
     Timeout,
     Other(String),
-}
-
-/// — admin stats verbosity.
-#[derive(
-    Clone, Copy, Debug, Eq, PartialEq, serde_repr::Serialize_repr, serde_repr::Deserialize_repr,
-)]
-#[repr(u8)]
-pub enum StatsDetail {
-    Summary = 0,
-    PerShard = 1,
-    PerContext = 2,
-    Full = 3,
-}
-
-/// — integrity-check scope.
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-pub enum CheckScope {
-    QuickSample,
-    PerShard(Vec<u8>),
-    Full,
 }

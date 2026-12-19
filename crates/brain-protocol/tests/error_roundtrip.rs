@@ -27,7 +27,7 @@ fn round_trip_error(body: ErrorResponse) -> ErrorResponse {
 }
 
 // ---------------------------------------------------------------------------
-// New schema-strictness error variants round-trip.
+// Schema-strictness error variants round-trip.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -35,11 +35,12 @@ fn predicate_not_in_schema_round_trips() {
     let original = ErrorResponse {
         code: ErrorCodeWire::PredicateNotInSchema,
         category: ErrorCategoryWire::Validation,
-        message: "predicate 'acme:ghost' not in active schema v3".into(),
+        message: "predicate 'acme:ghost' not in active schema".into(),
         details: Some(ErrorDetails {
             field: Some("predicate".into()),
             expected: Some("acme:prefers | acme:dislikes".into()),
             actual: Some("acme:ghost".into()),
+            lifecycle_reason: None,
         }),
         retry_after_ms: None,
     };
@@ -57,7 +58,7 @@ fn relation_type_not_in_schema_round_trips() {
     let original = ErrorResponse {
         code: ErrorCodeWire::RelationTypeNotInSchema,
         category: ErrorCategoryWire::Validation,
-        message: "relation type 'acme:rivals' not in active schema v1".into(),
+        message: "relation type 'acme:rivals' not in active schema".into(),
         details: None,
         retry_after_ms: None,
     };
@@ -66,6 +67,42 @@ fn relation_type_not_in_schema_round_trips() {
     let code: ErrorCode = decoded.code.into();
     assert_eq!(code, ErrorCode::RelationTypeNotInSchema);
     assert_eq!(code.category(), ErrorCategory::Validation);
+}
+
+#[test]
+fn space_validation_codes() {
+    for (number, wire, code) in [
+        (
+            0x004D,
+            ErrorCodeWire::SpaceRequired,
+            ErrorCode::SpaceRequired,
+        ),
+        (
+            0x004E,
+            ErrorCodeWire::ExactSpaceUnsupported,
+            ErrorCode::ExactSpaceUnsupported,
+        ),
+    ] {
+        let category = code.category();
+        assert_eq!(category, ErrorCategory::Validation);
+        let encoded = ErrorResponse {
+            code: ErrorCodeWire::from(code),
+            category: ErrorCategoryWire::from(category),
+            message: format!("{code:?}"),
+            details: None,
+            retry_after_ms: None,
+        };
+        let decoded = round_trip_error(encoded);
+        assert_eq!(decoded.code as u16, number);
+        assert_eq!(decoded.category, ErrorCategoryWire::Validation);
+        let decoded_wire = decoded.code;
+        assert_eq!(decoded_wire, wire);
+        assert_eq!(ErrorCode::from(decoded_wire), code);
+    }
+    assert_eq!(
+        ErrorCodeWire::try_from(0x004F),
+        Ok(ErrorCodeWire::InvalidInspectCursor)
+    );
 }
 
 #[test]
@@ -78,6 +115,7 @@ fn cardinality_violation_round_trips() {
             field: Some("relation_type".into()),
             expected: Some("0 or 1".into()),
             actual: Some("2".into()),
+            lifecycle_reason: None,
         }),
         retry_after_ms: None,
     };
@@ -101,11 +139,11 @@ fn schema_strict_wire_codes_have_stable_reprs() {
 }
 
 // ---------------------------------------------------------------------------
-// Code ↔ wire bridge is a bijection for the three new variants.
+// Code ↔ wire bridge is a bijection for schema errors.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn code_to_wire_and_back_is_identity_for_new_variants() {
+fn code_to_wire_and_back_is_identity_for_schema_errors() {
     for code in [
         ErrorCode::PredicateNotInSchema,
         ErrorCode::RelationTypeNotInSchema,
@@ -149,9 +187,7 @@ fn random_bytes_to_error_response_returns_malformed_not_panic() {
 fn bytes_with_corrupt_middle_return_malformed_not_panic() {
     // Build a real ErrorResponse, encode, then corrupt the middle of
     // the buffer. The CBOR decoder must reject this without
-    // panicking. Resolution-in-force: `UnknownErrorCode` doesn't
-    // panic — the decoder rejects invalid u16 discriminants and
-    // surfaces them as MalformedPayload.
+    // panicking.
     let resp = ResponseBody::Error(ErrorResponse {
         code: ErrorCodeWire::InvalidArgument,
         category: ErrorCategoryWire::Validation,
@@ -219,6 +255,7 @@ fn baseline_invalid_argument_round_trip_still_works() {
             field: Some("top_k".into()),
             expected: Some("[1, 1000]".into()),
             actual: Some("5000".into()),
+            lifecycle_reason: None,
         }),
         retry_after_ms: None,
     };

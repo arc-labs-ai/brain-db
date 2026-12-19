@@ -1,9 +1,21 @@
 //! Typed configuration for `brain-server`.
 //!
-//! Round-trips `config/dev.toml`. Env overrides follow the
-//! `BRAIN__SECTION__FIELD=value` pattern (double underscore separates nesting).
+//! # Precedence
 //!
-//! — config is restart-only for v1 (no hot reload).
+//! From lowest to highest: compiled defaults < TOML file < `BRAIN__`
+//! process environment overrides. Blank override values are ignored.
+//! The TOML path is selected in this order: `--config`, nonblank
+//! `BRAIN_CONFIG`, then `config/dev.toml` relative to the working directory.
+//! Env overrides follow the `BRAIN__SECTION__FIELD=value` pattern
+//! (double underscore separates nesting). The binary never reads a `.env` file.
+//!
+//! The admin controller can update the logging level and format and the
+//! statistics and embedder-cache eviction cadences on a running server.
+
+#[cfg(target_os = "linux")]
+mod live;
+#[cfg(target_os = "linux")]
+pub use live::{LiveConfig, LiveConfigEdit, LiveConfigError, ReloadReport};
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -11,37 +23,71 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Deserializer, Serialize};
 
+use brain_core::bounds::MAX_STATEMENT_VECTORS_PER_RECORD;
+#[cfg(target_os = "linux")]
+use brain_core::bounds::{MachineBounds, StatementVectorBounds};
+use brain_core::{DEFAULT_HISTORY_MAX_AGE_NANOS, DEFAULT_HISTORY_MAX_ENTRIES_PER_MEMORY};
+#[cfg(target_os = "linux")]
+use brain_metadata::{cascade::ForgetGrace, HistoryRetention};
+#[cfg(target_os = "linux")]
+use brain_planner::executor::StatementVectorWidth;
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
+
+// The built-in cadence table and the worker kinds it is keyed on. Linux-only
+// for the same reason as `worker_defaults` below: the worker crate runs on
+// Glommio.
+#[cfg(target_os = "linux")]
+use brain_workers::{WorkerConfig, WorkerKind};
+
 // The worker implementation is Linux-only because it runs on Glommio. Keep
 // the configuration defaults available on other hosts so the portable config
 // parser and CLI can still be checked and used there.
 #[cfg(target_os = "linux")]
 mod worker_defaults {
-    pub use brain_extractors::classifier::DEFAULT_GLINER_THRESHOLD as GLINER_THRESHOLD;
+    pub const FRAME_RECLAIM_ENABLED: bool = true;
+    pub const FRAME_RECLAIM_PERIOD_SECONDS: u64 = 86_400;
+    pub const FRAME_RECLAIM_BATCH_SIZE: usize = 16;
     pub use brain_extractors::resolver::EMBED_RESOLVE_THRESHOLD;
+    use brain_metadata::tables::extractor_audit::TransientRetryBudget;
     pub use brain_ops::index::text_indexer::DEFAULT_COMMIT_MS as TEXT_INDEX_COMMIT_MS;
     pub use brain_ops::index::text_indexer::DEFAULT_COMMIT_N as TEXT_INDEX_COMMIT_N;
     pub use brain_workers::workers::ambiguity_resolver::DEFAULT_INTERVAL_SECS as AMBIGUITY_RESOLVER_INTERVAL_SECS;
     pub use brain_workers::workers::confidence_sweep::DEFAULT_INTERVAL_SECS as CONFIDENCE_SWEEP_INTERVAL_SECS;
+    use brain_workers::workers::extractor::ExtractorRetryPolicy;
     pub use brain_workers::workers::llm_cache_sweeper::DEFAULT_INTERVAL_SECS as LLM_CACHE_SWEEP_INTERVAL_SECS;
     pub use brain_workers::workers::statement_reclaim::{
         DEFAULT_GRACE_SECONDS as STATEMENT_RECLAIM_GRACE_SECONDS,
         DEFAULT_PERIOD_SECONDS as STATEMENT_RECLAIM_PERIOD_SECONDS,
     };
     pub use brain_workers::workers::supersession_sweeper::DEFAULT_PERIOD_SECONDS as SUPERSESSION_PERIOD_SECONDS;
+
+    pub fn extractor_max_apply_attempts_per_memory() -> u32 {
+        ExtractorRetryPolicy::default().max_apply_attempts_per_memory
+    }
+    pub fn extractor_provider_reachable_window_ms() -> u64 {
+        ExtractorRetryPolicy::default().provider_reachable_window_nanos / 1_000_000
+    }
+    pub fn extractor_max_item_attributable_failures() -> u8 {
+        TransientRetryBudget::default().max_item_attributable_failures
+    }
+    pub fn extractor_max_transient_attempts() -> u8 {
+        TransientRetryBudget::default().max_attempts
+    }
+
     pub use brain_workers::{
         DEFAULT_AUTO_EDGE_SIMILARITY_THRESHOLD as AUTO_EDGE_SIMILARITY_THRESHOLD,
-        DEFAULT_EXTRACTOR_BATCH_SIZE as EXTRACTOR_BATCH_SIZE,
         DEFAULT_MAX_CAUSE_MEMORIES as MAX_CAUSE_MEMORIES,
         DEFAULT_MAX_EFFECT_MEMORIES as MAX_EFFECT_MEMORIES,
         DEFAULT_MAX_RELATED_STATEMENTS as MAX_RELATED_STATEMENTS,
         DEFAULT_TEMPORAL_EDGE_TOPICAL_THRESHOLD as TEMPORAL_EDGE_TOPICAL_THRESHOLD,
-        DEFAULT_WHITELIST_QNAMES as WHITELIST_QNAMES,
     };
 }
 
 #[cfg(not(target_os = "linux"))]
 mod worker_defaults {
-    pub const GLINER_THRESHOLD: f32 = 0.5;
+    pub const FRAME_RECLAIM_ENABLED: bool = true;
+    pub const FRAME_RECLAIM_PERIOD_SECONDS: u64 = 86_400;
+    pub const FRAME_RECLAIM_BATCH_SIZE: usize = 16;
     pub const EMBED_RESOLVE_THRESHOLD: f32 = 0.78;
     pub const TEXT_INDEX_COMMIT_MS: u64 = 1000;
     pub const TEXT_INDEX_COMMIT_N: usize = 256;
@@ -52,18 +98,25 @@ mod worker_defaults {
     pub const STATEMENT_RECLAIM_PERIOD_SECONDS: u64 = 86_400;
     pub const SUPERSESSION_PERIOD_SECONDS: u64 = 86_400;
     pub const AUTO_EDGE_SIMILARITY_THRESHOLD: f32 = 0.85;
-    pub const EXTRACTOR_BATCH_SIZE: usize = 8;
     pub const MAX_CAUSE_MEMORIES: usize = 3;
     pub const MAX_EFFECT_MEMORIES: usize = 3;
     pub const MAX_RELATED_STATEMENTS: usize = 5;
     pub const TEMPORAL_EDGE_TOPICAL_THRESHOLD: f32 = 0.4;
-    pub const WHITELIST_QNAMES: &[(&str, &str)] = &[
-        ("brain", "caused_by"),
-        ("brain", "triggered"),
-        ("brain", "led_to"),
-        ("brain", "resulted_in"),
-        ("brain", "because_of"),
-    ];
+    // Stand-ins for the extraction retry policy, which lives in the worker
+    // crate and so is unreachable here. A host without the workers never runs
+    // the pipeline these bound; it only parses and prints the config.
+    pub fn extractor_max_apply_attempts_per_memory() -> u32 {
+        3
+    }
+    pub fn extractor_provider_reachable_window_ms() -> u64 {
+        900_000
+    }
+    pub fn extractor_max_item_attributable_failures() -> u8 {
+        5
+    }
+    pub fn extractor_max_transient_attempts() -> u8 {
+        48
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -76,160 +129,381 @@ pub struct Config {
     pub server: ServerConfig,
     pub storage: StorageConfig,
     pub shard: ShardConfig,
+    #[serde(default)]
+    pub bounds: BoundsConfig,
     pub hnsw: HnswConfig,
     pub embedder: EmbedderConfig,
     /// Cross-encoder rerank capability. **Defaults to disabled**
     /// (`default_rerank_enabled() == false`).
     ///
-    /// While disabled, an opt-in rerank request hard-fails with
-    /// `CapabilityNotEnabled` rather than silently falling back to RRF, so a
-    /// caller is told the capability is off instead of quietly getting
-    /// different results. `GET /v1/capabilities` reports `rerank: false`.
+    /// While disabled, every recall orders by RRF alone and no request is
+    /// refused — rerank has no per-request toggle. `GET_CAPABILITIES`
+    /// reports `rerank: false`, which is how a caller knows whether the
+    /// results it holds were reranked.
     ///
-    /// Not part of the current release. The published image carries no
-    /// cross-encoder model, and `enabled = true` without one is a fatal
-    /// `ShardError::CrossEncoderInitFailed` at boot rather than a degradation —
-    /// so turning it on in the stock image stops the server starting.
+    /// Enabling rerank requires a build with the `rerank` feature and a
+    /// cross-encoder model. Otherwise shard startup refuses the configuration.
     #[serde(default)]
     pub rerank: RerankConfig,
-    /// Extractor-pipeline tuning. Extraction itself is always-on and
-    /// non-configurable — the three tiers (pattern, classifier, LLM)
-    /// populate the typed graph that reads fuse, so there is no per-tier
-    /// on/off gate. This section only carries per-tier tuning (classifier
-    /// model path / threshold, resolver threshold, HyPE question count).
+    /// Extractor pipeline tuning.
     #[serde(default)]
     pub extractors: ExtractorsConfig,
     #[serde(default)]
+    pub extraction: ExtractionConfig,
+    #[serde(default)]
     pub workers: WorkersConfig,
+    #[serde(default)]
+    pub memory: MemoryConfig,
     /// Index-pipeline tuning (tantivy commit cadence). Section may be
     /// omitted; every field defaults.
     #[serde(default)]
     pub index: IndexConfig,
     #[serde(default)]
     pub retrieval: RetrievalConfig,
-    /// Deploy-time precision-decision tuning (calibrated selective shaping of
-    /// the RECALL answer). Every field defaults to a no-op, so the section may
-    /// be omitted and an uncalibrated deploy behaves as before.
-    #[serde(default)]
-    pub precision: PrecisionConfig,
+    #[serde(default, skip_serializing)]
+    pub statement_vectors: StatementVectorsConfig,
     #[serde(default)]
     pub monitoring: MonitoringConfig,
-    /// Operator admin-plane config. The admin HTTP listener (key mint /
-    /// revoke / stats) is gated on `token`; without it the listener refuses
-    /// to start (fail-closed).
+    /// Operator admin-plane config. Boot preflight requires a nonblank token.
     #[serde(default)]
     pub admin: AdminConfig,
-    /// Defaulted so existing `dev.toml` files keep
-    /// working (consolidation remains disabled until an LLM backend
-    /// is wired).
+    /// Section may be omitted; consolidation stays disabled until a
+    /// backend is configured.
     #[serde(default)]
     pub summarizer: SummarizerConfig,
-    /// Single provider credential + model id for every LLM consumer
-    /// (write-time HyPE, the extractor's LLM tier, the entity
-    /// disambiguator, the summarizer). Section may be omitted; the
-    /// generic env override `BRAIN__LLM__API_KEY` / `BRAIN__LLM__MODEL`
-    /// folds into these fields before validation, so a deployment's
-    /// env-provided secret wins over a committed config.
+    /// Default model id for every LLM consumer (the
+    /// extractor's LLM tier, the entity disambiguator, the summarizer),
+    /// plus how stored tenant credentials are sealed. It holds no
+    /// provider credential: each namespace registers its own. Section
+    /// may be omitted; `BRAIN__LLM__MODEL` overrides the model id.
     #[serde(default)]
     pub llm: LlmConfig,
+    /// Where a tenant's registered provider endpoint may be reached. Section
+    /// may be omitted; omitted, no private range is reachable and the
+    /// loopback is.
+    #[serde(default)]
+    pub egress: EgressConfig,
+    /// Where the key material under this deployment's key-encryption key
+    /// lives: every space key, every subject data key, every row-key
+    /// wrapping, and the signed destruction log they are opened against.
+    ///
+    /// Section may be omitted, and omitted the deployment holds **no key
+    /// material**: it provisions no space, mints no key and refuses the
+    /// entity graph, naming that cause. Nothing is generated to stand in for
+    /// it — a deletion guarantee that cannot be honoured must not be offered.
+    #[serde(default)]
+    pub keystore: KeystoreConfig,
 }
 
-/// `[llm]` TOML section. The single credential + model for every LLM
-/// consumer in the server. Provider-agnostic by design: one key and one
-/// model id. The provider (OpenAI / Anthropic) is derived from the model
-/// id prefix, so adding a provider is a routing-table entry, not a new
-/// config key. Both fields are optional; the generic env override
-/// (`BRAIN__LLM__API_KEY` / `BRAIN__LLM__MODEL`) wins when present.
-/// Prefer the environment for production secrets — values committed to
-/// TOML leak into version control.
+/// Startup ceilings for machine-sized resources.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BoundsConfig {
+    /// Overrides the measured default for prepared memories per shard.
+    pub inflight_memories_ceiling: Option<usize>,
+    /// Lowers the bytes one shard's exact-space derivations may hold in
+    /// flight below the share sensed from the machine's memory.
+    pub derivation_preparation_bytes: Option<u64>,
+}
+
+/// Startup settings for memory lifecycle and listing.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct MemoryConfig {
+    /// Maximum listing candidates visited per page.
+    #[serde(deserialize_with = "deserialize_list_visit_budget")]
+    list_visit_budget: NonZeroUsize,
+    /// Soft-forget retention in whole seconds.
+    #[serde(
+        deserialize_with = "deserialize_forget_grace",
+        serialize_with = "serialize_forget_grace"
+    )]
+    forget_grace: ConfigForgetGrace,
+    #[serde(deserialize_with = "deserialize_history_max_entries")]
+    max_entries_per_memory: NonZeroU32,
+    /// Maximum history age in whole seconds on the configuration surface.
+    #[serde(
+        rename = "max_age",
+        deserialize_with = "deserialize_history_max_age",
+        serialize_with = "serialize_history_max_age"
+    )]
+    max_age_nanos: NonZeroU64,
+}
+
+#[cfg(target_os = "linux")]
+type ConfigForgetGrace = ForgetGrace;
+#[cfg(not(target_os = "linux"))]
+type ConfigForgetGrace = std::time::Duration;
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        #[cfg(target_os = "linux")]
+        let forget_grace = ForgetGrace::DEFAULT;
+        #[cfg(not(target_os = "linux"))]
+        let forget_grace = std::time::Duration::from_secs(7 * 24 * 3600);
+        Self {
+            list_visit_budget: NonZeroUsize::new(4_096).unwrap(),
+            forget_grace,
+            max_entries_per_memory: DEFAULT_HISTORY_MAX_ENTRIES_PER_MEMORY,
+            max_age_nanos: DEFAULT_HISTORY_MAX_AGE_NANOS,
+        }
+    }
+}
+
+impl MemoryConfig {
+    #[must_use]
+    pub const fn list_visit_budget(&self) -> NonZeroUsize {
+        self.list_visit_budget
+    }
+
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub const fn forget_grace(&self) -> ForgetGrace {
+        self.forget_grace
+    }
+
+    #[cfg(target_os = "linux")]
+    pub const fn history_retention(&self) -> HistoryRetention {
+        HistoryRetention::new(self.max_entries_per_memory, self.max_age_nanos)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn log_boot(&self) {
+        tracing::info!(
+            max_entries_per_memory = self.max_entries_per_memory.get(),
+            max_age_secs = history_age_seconds(self.max_age_nanos),
+            forget_grace_secs = self.forget_grace.duration().as_secs(),
+            list_visit_budget = self.list_visit_budget().get(),
+            "memory lifecycle configured"
+        );
+    }
+}
+
+const NANOS_PER_SECOND: u64 = 1_000_000_000;
+
+fn deserialize_list_visit_budget<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<NonZeroUsize, D::Error> {
+    NonZeroUsize::deserialize(deserializer).map_err(|_| {
+        serde::de::Error::custom("memory.list_visit_budget must be a positive integer")
+    })
+}
+
+fn deserialize_history_max_entries<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<NonZeroU32, D::Error> {
+    NonZeroU32::deserialize(deserializer).map_err(|_| {
+        serde::de::Error::custom(
+            "memory.max_entries_per_memory must be an integer in 1..=4294967295",
+        )
+    })
+}
+
+fn deserialize_history_max_age<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<NonZeroU64, D::Error> {
+    let seconds = NonZeroU64::deserialize(deserializer).map_err(|_| {
+        serde::de::Error::custom("memory.max_age must be a positive integer in seconds")
+    })?;
+    seconds
+        .checked_mul(NonZeroU64::new(NANOS_PER_SECOND).unwrap())
+        .ok_or_else(|| {
+            serde::de::Error::custom("memory.max_age exceeds the Unix timestamp nanosecond range")
+        })
+}
+
+const fn history_age_seconds(age: NonZeroU64) -> u64 {
+    age.get() / NANOS_PER_SECOND
+}
+
+fn serialize_history_max_age<S: serde::Serializer>(
+    age: &NonZeroU64,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_u64(history_age_seconds(*age))
+}
+
+fn deserialize_forget_grace<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<ConfigForgetGrace, D::Error> {
+    let seconds = u64::deserialize(deserializer).map_err(|_| {
+        <D::Error as serde::de::Error>::custom(
+            "memory.forget_grace must be a nonnegative integer in seconds",
+        )
+    })?;
+    let duration = std::time::Duration::from_secs(seconds);
+    #[cfg(target_os = "linux")]
+    let resolved = ForgetGrace::new(duration);
+    #[cfg(not(target_os = "linux"))]
+    let resolved = u64::try_from(duration.as_nanos()).map(|_| duration);
+    resolved.map_err(|_| {
+        serde::de::Error::custom("memory.forget_grace exceeds the Unix timestamp nanosecond range")
+    })
+}
+
+fn serialize_forget_grace<S: serde::Serializer>(
+    grace: &ConfigForgetGrace,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    #[cfg(target_os = "linux")]
+    let duration = grace.duration();
+    #[cfg(not(target_os = "linux"))]
+    let duration = grace;
+    serializer.serialize_u64(duration.as_secs())
+}
+
+/// `[keystore]` TOML section — where the key tree below the deployment KEK
+/// lives, and where a destruction is recorded before it becomes an absence.
+///
+/// Three things are configured, in the shape `kek_file` already uses: the
+/// keystore directory, the write-once replica the destruction log is
+/// replicated to, and the Ed25519 seed the engine signs destruction records
+/// with.
+///
+/// **The key-encryption key is the deployment's existing one**, not a fourth
+/// knob: `[llm.credentials] kek` when set, else the key file `kek_file`
+/// creates in the data directory. One deployment has one KEK, and a second
+/// one would mean two roots of trust where the design names a single key
+/// above the space keys. The knob's name predates this use and reads as
+/// though it covered only provider credentials; it does not, and an operator
+/// who rotates it rotates what wraps every space key.
+///
+/// `dir` unset is the no-key-material state, and it is a refusal rather than
+/// a default: the entity graph is unavailable and every space provisioning
+/// is refused, loudly, at startup. `dir` set with `replica_dir` unset is a
+/// configuration error, not a weaker mode — a destruction is a record in
+/// write-once storage before it is an absence in the keystore, so a keystore
+/// with nowhere to replicate to could not honour an erasure.
 #[derive(Clone, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub struct LlmConfig {
-    /// How a namespace's credential is resolved. See [`LlmMode`].
-    #[serde(default)]
-    pub mode: LlmMode,
-    /// API key for the configured model's provider. Override with
-    /// `BRAIN__LLM__API_KEY`. Required in [`LlmMode::Static`]; ignored in
-    /// [`LlmMode::Broker`], where credentials are per namespace.
-    #[serde(default)]
-    pub api_key: Option<String>,
-    /// Model id (e.g. `gpt-4o-mini`, `claude-haiku-4-5`). The provider
-    /// is derived from this id. Override with `BRAIN__LLM__MODEL`;
-    /// falls back to the built-in default when unset.
-    #[serde(default)]
-    pub model: Option<String>,
-    /// `[llm.broker]` — required when `mode = "broker"`.
-    #[serde(default)]
-    pub broker: Option<LlmBrokerConfig>,
-}
-
-/// How Brain resolves the LLM credential for a namespace.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum LlmMode {
-    /// One credential, every namespace — pre-BYOK behaviour, and the
-    /// self-host default. `[llm] api_key` is mandatory: a keyless server
-    /// cannot run, because HyPE is mandatory and always-on.
-    #[default]
-    Static,
-    /// Per-namespace credentials resolved from an Arc Labs LLM broker.
+pub struct KeystoreConfig {
+    /// Directory holding this deployment's keystore files, one per
+    /// namespace. Override with `BRAIN__KEYSTORE__DIR`.
     ///
-    /// Brain holds a namespace-scoped **grant**, never the tenant's provider
-    /// key: the broker swaps the grant for the real key on the way upstream.
-    /// That keeps customer OpenAI/Anthropic keys out of Brain's WAL, snapshots
-    /// and backups.
-    ///
-    /// A keyless boot is legal here — and only here — because the credential
-    /// is not known until a write names its namespace.
-    Broker,
-}
-
-/// `[llm.broker]` — where Brain resolves per-namespace credentials.
-#[derive(Clone, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct LlmBrokerConfig {
-    /// Base URL of the LLM broker.
-    pub url: String,
-    /// Brain's own identity to the broker. This is NOT a provider key — it
-    /// authenticates Brain so the broker will mint namespace grants for it.
-    /// Override with `BRAIN__LLM__BROKER__SERVICE_KEY`.
+    /// Unset: the deployment holds no key material.
     #[serde(default)]
-    pub service_key: Option<String>,
-    /// How long a resolved namespace credential stays cached before being
-    /// re-fetched. Bounds how long a revoked key keeps working.
-    #[serde(default = "default_broker_ttl_secs")]
-    pub ttl_secs: u64,
+    pub dir: Option<PathBuf>,
+
+    /// Directory the destruction log is replicated to, under custody the
+    /// engine does not hold. Append-only: a record there cannot be deleted
+    /// by the party the proof is against.
+    ///
+    /// A local directory is as much as a filesystem can enforce against the
+    /// operator who owns it; separate custody in a deployment is an
+    /// immutable bucket with a retention lock, and reaching one is an
+    /// operator's mount, not a dependency of this process.
+    #[serde(default)]
+    pub replica_dir: Option<PathBuf>,
+
+    /// The destruction log's Ed25519 signing seed, as 64 hex characters.
+    /// Override with `BRAIN__KEYSTORE__SIGNING_SEED`.
+    ///
+    /// Unset, the seed is loaded from — or created in — `dir`, exactly as
+    /// the key-encryption key is loaded from or created in the data
+    /// directory. The signature is what separates a destruction record from
+    /// the operator's own note about their own conduct, so a seed that
+    /// changed between restarts would make every earlier receipt
+    /// unverifiable.
+    #[serde(default)]
+    pub signing_seed: Option<String>,
 }
 
-const fn default_broker_ttl_secs() -> u64 {
-    300
-}
-
-/// Redact the broker service key, same rule as the provider key.
-impl std::fmt::Debug for LlmBrokerConfig {
+/// Redact the signing seed: it is what lets anything sign a destruction
+/// record in this engine's name.
+impl std::fmt::Debug for KeystoreConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LlmBrokerConfig")
-            .field("url", &self.url)
+        f.debug_struct("KeystoreConfig")
+            .field("dir", &self.dir)
+            .field("replica_dir", &self.replica_dir)
             .field(
-                "service_key",
-                &self.service_key.as_ref().map(|_| "[redacted]"),
+                "signing_seed",
+                &self.signing_seed.as_ref().map(|_| "[redacted]"),
             )
-            .field("ttl_secs", &self.ttl_secs)
             .finish()
     }
 }
 
-// Redact the provider key from `Debug` output. A future `debug!(?cfg)` must
-// never leak the LLM credential; the model id is safe to show. `Serialize`
-// (GET /v1/config) redacts separately and is left untouched.
-impl std::fmt::Debug for LlmConfig {
+/// `[llm]` TOML section. The default model id for every LLM consumer in
+/// the server, and the sealing key for stored tenant credentials. No
+/// provider key lives here. The provider is derived from the model id
+/// prefix, so adding one is a routing-table entry, not a new config key.
+/// Both fields are optional; `BRAIN__LLM__MODEL` wins when present.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct LlmConfig {
+    /// Model id a tenant's extraction runs on when their registered
+    /// credential does not name one. Override with `BRAIN__LLM__MODEL`.
+    ///
+    /// There is deliberately no key here. A deployment holds no provider
+    /// credential of its own: each namespace registers one and Brain's
+    /// model-backed stages bill to it.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// `[llm.credentials]` — how stored tenant credentials are sealed.
+    #[serde(default)]
+    pub credentials: LlmCredentialsConfig,
+    /// Idle keep-alive lifetime for connections to provider origins.
+    pub pool_idle_timeout_secs: std::num::NonZeroU32,
+}
+
+impl Default for LlmConfig {
+    fn default() -> Self {
+        Self {
+            model: None,
+            credentials: LlmCredentialsConfig::default(),
+            pool_idle_timeout_secs: std::num::NonZeroU32::new(
+                brain_llm::egress::DEFAULT_POOL_IDLE_TIMEOUT_SECS,
+            )
+            .expect("positive provider idle timeout"),
+        }
+    }
+}
+
+/// `[llm.credentials]` — where the key that seals stored tenant credentials
+/// comes from.
+#[derive(Clone, Default, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct LlmCredentialsConfig {
+    /// The sealing key, as 64 hex characters. Override with
+    /// `BRAIN__LLM__CREDENTIALS__KEK`.
+    ///
+    /// Unset, Brain generates one into the data directory on first boot, so a
+    /// fresh install seals tenant keys with no operator configuration. That
+    /// protects a copied volume or a backup archive, because neither carries
+    /// the key file; it does not protect against someone holding the whole
+    /// data directory. Supplying a key here is what keeps the sealing key
+    /// somewhere Brain's disk is not.
+    #[serde(default)]
+    pub kek: Option<String>,
+}
+
+/// Redact the sealing key from `Debug` output: it is what makes every stored
+/// tenant credential readable.
+impl std::fmt::Debug for LlmCredentialsConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LlmConfig")
-            .field("mode", &self.mode)
-            .field("api_key", &self.api_key.as_ref().map(|_| "[redacted]"))
-            .field("model", &self.model)
-            .field("broker", &self.broker)
+        f.debug_struct("LlmCredentialsConfig")
+            .field("kek", &self.kek.as_ref().map(|_| "[redacted]"))
             .finish()
+    }
+}
+
+/// Egress policy for tenant provider destinations.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct EgressConfig {
+    /// Permit HTTP, loopback and private destinations for local development.
+    #[serde(default)]
+    pub allow_local_base_url: bool,
+}
+
+impl EgressConfig {
+    #[must_use]
+    pub fn policy(&self) -> brain_llm::EgressPolicy {
+        if self.allow_local_base_url {
+            brain_llm::EgressPolicy::Development
+        } else {
+            brain_llm::EgressPolicy::Hosted
+        }
     }
 }
 
@@ -241,6 +515,20 @@ pub struct ServerConfig {
     pub admin_addr: SocketAddr,
     #[serde(default)]
     pub tls: TlsConfig,
+    /// Whether a loopback peer on the cleartext data-plane port counts as a
+    /// confidential transport for registering a provider key.
+    ///
+    /// Off by default: a loopback peer is not confidential, and a provider
+    /// key is accepted over TLS only. A same-host forwarder (socat,
+    /// `kubectl port-forward`, a plain TCP proxy) makes every remote client
+    /// appear as a loopback peer, so its key would cross the network in
+    /// cleartext. Turn it on only when nothing forwards to the port.
+    #[serde(default = "default_loopback_confidential")]
+    pub loopback_confidential: bool,
+}
+
+fn default_loopback_confidential() -> bool {
+    false
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
@@ -258,7 +546,45 @@ pub struct TlsConfig {
 #[serde(deny_unknown_fields)]
 pub struct StorageConfig {
     pub data_dir: PathBuf,
-    pub shard_count: usize,
+    /// Shards to run, as the OPERATOR asked for it.
+    ///
+    /// `None` means they did not ask, and the server sizes itself to the
+    /// machine. Kept as intent rather than a resolved number because the two
+    /// are treated differently on an existing data directory: a pinned count
+    /// that disagrees with what the directory holds is an error, while an
+    /// unpinned one simply yields to the record. `main` overwrites this with
+    /// the resolved value once `storage_layout::admit_space_layout` has decided, so
+    /// everything downstream reads one agreed number.
+    #[serde(default)]
+    pub shard_count: Option<usize>,
+}
+
+/// How many shards to run when the operator has not pinned a count.
+///
+/// One per available core less one, floored at one: a shard owns a glommio
+/// executor and that executor owns a core, and the core held back is for the
+/// network and admin runtimes, which do not run on a shard executor and
+/// would otherwise contend with one. `available_parallelism` reads the
+/// cgroup quota on Linux, so a container limited to two CPUs gets one shard
+/// rather than a count sized to the host.
+#[must_use]
+pub fn shards_for_this_machine() -> usize {
+    std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .saturating_sub(1)
+        .max(1)
+}
+
+impl StorageConfig {
+    /// The shard count to use — the operator's, or one sized to this machine.
+    ///
+    /// Only meaningful before `storage_layout::admit_space_layout` has run; afterwards
+    /// `shard_count` is `Some` and this just unwraps it.
+    #[must_use]
+    pub fn shards(&self) -> usize {
+        self.shard_count.unwrap_or_else(shards_for_this_machine)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -268,7 +594,37 @@ pub struct ShardConfig {
     pub arena_capacity_bytes: u64,
     #[serde(deserialize_with = "deserialize_human_bytes")]
     pub wal_segment_size_bytes: u64,
-    pub wal_retention_segments: u32,
+    /// Bytes the WAL group-commit batch accumulates before it flushes, and
+    /// with it how many requests one shard admits and dispatches at once
+    /// (`wal_batch_bytes / 4 KiB`, never below two).
+    ///
+    /// Unset takes the shipped budget of 60 KiB, which is fifteen requests.
+    /// Raising it amortises an fsync over more records and admits more
+    /// concurrency; lowering it commits sooner. A value admitting fewer than
+    /// two requests is clamped, because one reproduces serial dispatch and
+    /// zero wedges the shard — the resolved figure is reported at boot and at
+    /// `GET /v1/bounds`.
+    #[serde(default, deserialize_with = "deserialize_optional_human_bytes")]
+    pub wal_batch_bytes: Option<u64>,
+    /// The share of write embedding passes, in percent, that may send one
+    /// hedge when a pass is still open past the delay the shard observed
+    /// for passes of its size. `0` sends no hedge. Refused above
+    /// [`brain_ops::MAX_WRITE_EMBED_HEDGE_PERCENT`]. Default
+    /// [`brain_ops::DEFAULT_WRITE_EMBED_HEDGE_PERCENT`].
+    #[serde(default = "default_write_embed_hedge_percent")]
+    pub write_embed_hedge_percent: u8,
+}
+
+fn default_write_embed_hedge_percent() -> u8 {
+    brain_ops::DEFAULT_WRITE_EMBED_HEDGE_PERCENT
+}
+
+impl ShardConfig {
+    /// When a write window's embedding pass sends its hedge.
+    pub fn write_embed_hedge(&self) -> Result<brain_ops::WriteEmbedHedge, ConfigError> {
+        brain_ops::WriteEmbedHedge::from_percent(self.write_embed_hedge_percent)
+            .map_err(|e| ConfigError::Invariant(format!("shard.write_embed_hedge_percent: {e}")))
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -282,16 +638,16 @@ pub struct HnswConfig {
     /// ef_factor)`. Range `1..=16`, validated in
     /// [`brain_index::IndexParams::validate`].
     ///
-    /// Defaults to `1`, which reproduces the behaviour of every release
-    /// before this field existed — `ef_search` alone decides the beam. It is
-    /// exposed so the recall/latency trade-off can be measured on real
-    /// corpora before anyone proposes moving the default; raising it costs
-    /// read work in proportion to `k`.
+    /// Defaults to `1`: `ef_search` alone decides the beam. Raising it
+    /// costs read work in proportion to `k`.
     #[serde(default = "default_ef_factor")]
     pub ef_factor: usize,
+    /// Maximum number of occupied or reserved pending slots per shard.
+    #[serde(default)]
+    pub pending_capacity: brain_index::PendingCapacity,
 }
 
-/// `1` — the pre-existing behaviour. See [`HnswConfig::ef_factor`].
+/// `1`. See [`HnswConfig::ef_factor`].
 fn default_ef_factor() -> usize {
     1
 }
@@ -303,10 +659,10 @@ impl HnswConfig {
     /// The bug this guards against is a field that exists in `[hnsw]` and
     /// never arrives at the index: that was true of EVERY field here until
     /// the shard started carrying `index_params`, and it was invisible
-    /// because the config defaults match `IndexParams::default_v1()`.
+    /// because the config defaults match `IndexParams::default()`.
     ///
     /// `ef_search_max` is deliberately not configurable — it is the clamp on
-    /// per-query `ef` overrides, so taking it from `default_v1()` keeps the
+    /// per-query `ef` overrides, so taking it from `IndexParams::default()` keeps the
     /// ceiling a property of the build rather than something a config can
     /// raise.
     #[must_use]
@@ -315,75 +671,210 @@ impl HnswConfig {
             m: self.m,
             ef_construction: self.ef_construction,
             ef_search: self.ef_search,
-            ef_search_max: brain_index::IndexParams::default_v1().ef_search_max,
+            ef_search_max: brain_index::IndexParams::default().ef_search_max,
             ef_factor: self.ef_factor,
         }
     }
 }
 
+/// The hosted OpenAI-compatible embedder configuration.
+///
+/// Holds **no credential**: the key's source is named here and read at
+/// startup, so no provider key is ever written to a committed TOML and none
+/// appears in `GET /v1/config`, which serialises this struct.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub struct EmbedderConfig {
+pub struct OpenaiEmbedderConfig {
+    /// Everything a request path is appended to, e.g.
+    /// `https://api.openai.com/v1` or
+    /// `https://api.betterrate.staging.scalerailabs.com/v1`. Whatever answers
+    /// there must answer the OpenAI embeddings shape.
+    ///
+    /// `https` is required, except against `localhost`, `127.0.0.1`, `[::1]`
+    /// or a `.localhost` name, where a local vLLM or Ollama is reached without
+    /// a certificate. A credential is never sent over cleartext to anything
+    /// else, private address or not.
+    pub base_url: String,
+
+    /// Model id as this endpoint spells it, e.g. `text-embedding-3-small`. A
+    /// proxy may expose the same model under another name. The name does not
+    /// identify a vector space; the rows the endpoint returns do.
     pub model: String,
-    pub cache_size: usize,
-    pub batch_size: usize,
-    pub batch_window_ms: u32,
+
+    /// Lanes this endpoint is asked to answer in.
+    ///
+    /// Must be [`brain_embed::VECTOR_DIM`]. Vector frames,
+    /// the HNSW graph and the `ENCODE_VECTOR_DIRECT` wire contract are all
+    /// built for that width, so another value is refused at load rather than
+    /// failing every write. A width the named model does not answer in is
+    /// refused at load too, naming the set it does. Whether the endpoint
+    /// honours it is not taken on trust: it is measured by the startup probe.
+    #[serde(default = "default_embedder_dimensions")]
+    pub dimensions: u32,
+
+    /// Environment variable holding this endpoint's key.
+    ///
+    /// Exactly one of this and `key_file` must be set. Neither names a secret:
+    /// one is a variable name, the other a path, so a leaked config file
+    /// leaks neither.
+    #[serde(default)]
+    pub key_env: Option<String>,
+
+    /// File whose entire contents are this endpoint's key, trailing
+    /// whitespace trimmed. The shape a container secret arrives in.
+    #[serde(default)]
+    pub key_file: Option<PathBuf>,
 }
 
-impl EmbedderConfig {
-    /// Resolve the on-disk directory containing the embedding model
-    /// files (`config.json`, `tokenizer.json`, `model.safetensors`).
+fn default_embedder_dimensions() -> u32 {
+    brain_embed::VECTOR_DIM as u32
+}
+
+/// Where an endpoint's key is read from, once the config has been validated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmbedderKeySource<'a> {
+    Env(&'a str),
+    File(&'a std::path::Path),
+}
+
+impl OpenaiEmbedderConfig {
+    /// Which of the two sources this entry names.
     ///
-    /// Priority cascade:
-    ///   1. `BRAIN_EMBED_MODEL_DIR` env var if set (must be absolute).
-    ///   2. `self.model` if it starts with `/` (absolute path literal).
-    ///   3. `$XDG_DATA_HOME/brain/models/<self.model>` (XDG default).
-    ///   4. `~/.local/share/brain/models/<self.model>` (fallback).
-    ///
-    /// Path resolution only; existence checks belong to the loader. The
-    /// env-override slot lets devs point at any local checkout without
-    /// editing TOML; the XDG default keeps the no-config first-run
-    /// experience clean.
-    #[allow(dead_code)] // consumed by main.rs on Linux; unused on non-Linux stub builds.
-    pub fn resolve_model_dir(&self) -> Result<PathBuf, ConfigError> {
-        self.resolve_model_dir_with(&|k| std::env::var(k).ok())
+    /// Returns `None` when the entry does not name exactly one source.
+    #[must_use]
+    pub fn key_source(&self) -> Option<EmbedderKeySource<'_>> {
+        match (self.key_env.as_deref(), self.key_file.as_deref()) {
+            (Some(var), None) => Some(EmbedderKeySource::Env(var)),
+            (None, Some(path)) => Some(EmbedderKeySource::File(path)),
+            _ => None,
+        }
     }
 
-    /// Same as [`Self::resolve_model_dir`] but reads env via the supplied
-    /// closure so tests can drive the cascade without touching the
-    /// global process environment.
-    pub fn resolve_model_dir_with<F>(&self, env: &F) -> Result<PathBuf, ConfigError>
+    /// This entry as a checked endpoint: where to POST and what to ask for.
+    ///
+    /// The one step from a declared entry to something a credential may be
+    /// sent to, so the scheme and host rules cannot be bypassed.
+    pub fn endpoint(
+        &self,
+        egress: brain_llm::EgressPolicy,
+    ) -> Result<brain_llm::EmbedEndpoint, ConfigError> {
+        brain_llm::EmbedEndpoint::over(
+            egress,
+            "openai",
+            &self.base_url,
+            &self.model,
+            self.dimensions,
+        )
+        .map_err(|e| ConfigError::Invariant(e.to_string()))
+    }
+
+    /// Read this entry's key from the source it names.
+    ///
+    /// The key is returned and never stored on the config, logged, or
+    /// rendered: every error below names the entry and the variable or the
+    /// path, and nothing that was read from either.
+    pub fn resolve_key(&self) -> Result<String, ConfigError> {
+        self.resolve_key_with(&|k| std::env::var(k).ok())
+    }
+
+    /// Same as [`Self::resolve_key`] but reads env through the supplied
+    /// closure, so a test drives the cascade without touching the global
+    /// process environment.
+    pub fn resolve_key_with<F>(&self, env: &F) -> Result<String, ConfigError>
     where
         F: Fn(&str) -> Option<String>,
     {
-        if let Some(env_path) = env("BRAIN_EMBED_MODEL_DIR") {
-            let p = PathBuf::from(env_path);
-            if !p.is_absolute() {
-                return Err(ConfigError::Invariant(format!(
-                    "BRAIN_EMBED_MODEL_DIR must be an absolute path; got {}",
-                    p.display()
-                )));
+        let key = match self.key_source() {
+            Some(EmbedderKeySource::Env(var)) => env(var).unwrap_or_default(),
+            Some(EmbedderKeySource::File(path)) => std::fs::read_to_string(path).map_err(|e| {
+                ConfigError::Invariant(format!(
+                    "`[embedder] key_file` could not be read at {}: {e}",
+                    path.display()
+                ))
+            })?,
+            None => {
+                return Err(ConfigError::Invariant(
+                    "`[embedder]` names no key source; set exactly one of `key_env` \
+                     or `key_file`"
+                        .to_owned(),
+                ))
             }
-            return Ok(p);
+        };
+        let key = key.trim().to_owned();
+        if key.is_empty() {
+            return Err(ConfigError::Invariant(match self.key_source() {
+                Some(EmbedderKeySource::Env(var)) => {
+                    format!("`[embedder] key_env` names {var}, which is unset or empty")
+                }
+                Some(EmbedderKeySource::File(path)) => {
+                    format!("`[embedder] key_file` at {} is empty", path.display())
+                }
+                None => unreachable!("a key was read, so a source was named"),
+            }));
         }
-        let model = &self.model;
-        if model.starts_with('/') {
-            return Ok(PathBuf::from(model));
+        Ok(key)
+    }
+}
+
+/// `[embedder]` TOML section. The one endpoint this deployment embeds
+/// through, selected by `kind`.
+///
+#[derive(Clone, Debug, Serialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum EmbedderConfig {
+    /// The one OpenAI-compatible endpoint this deployment embeds through.
+    ///
+    /// **Declaring one on a deployment that already holds data refuses every
+    /// write and fails every semantic query**, unless the endpoint is measured
+    /// into the vector space the arena already bound. An arena binds
+    /// its embedding model on first boot: a vector-bearing write whose
+    /// fingerprint differs is refused ahead of the WAL append, and a query
+    /// embedded by another model fails the semantic lane while the other lanes
+    /// still fuse. Switching otherwise needs a fresh data directory or a
+    /// re-embed.
+    Openai(OpenaiEmbedderConfig),
+}
+
+/// The only `kind` this engine serves.
+pub const EMBEDDER_KIND: &str = "openai";
+
+impl<'de> Deserialize<'de> for EmbedderConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        use serde::de::Error as _;
+
+        let mut table = toml::Table::deserialize(deserializer)?;
+        let kind = table
+            .remove("kind")
+            .ok_or_else(|| {
+                D::Error::custom(format!(
+                    "`[embedder]` names no `kind`; set `kind = \"{EMBEDDER_KIND}\"` and \
+                     declare the endpoint it embeds through"
+                ))
+            })?
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| D::Error::custom("`[embedder] kind` must be a string"))?;
+        if kind != EMBEDDER_KIND {
+            return Err(D::Error::custom(format!(
+                "`[embedder] kind` must be \"{EMBEDDER_KIND}\", got \"{kind}\""
+            )));
         }
-        if let Some(xdg) = env("XDG_DATA_HOME") {
-            return Ok(PathBuf::from(xdg).join("brain").join("models").join(model));
+        OpenaiEmbedderConfig::deserialize(toml::Value::Table(table))
+            .map(Self::Openai)
+            .map_err(D::Error::custom)
+    }
+}
+
+impl EmbedderConfig {
+    /// The endpoint's model id, as that endpoint spells it.
+    #[must_use]
+    pub fn model(&self) -> &str {
+        match self {
+            Self::Openai(cfg) => &cfg.model,
         }
-        if let Some(home) = env("HOME") {
-            return Ok(PathBuf::from(home)
-                .join(".local")
-                .join("share")
-                .join("brain")
-                .join("models")
-                .join(model));
-        }
-        Err(ConfigError::Invariant(format!(
-            "cannot resolve model directory for '{model}': set BRAIN_EMBED_MODEL_DIR or HOME",
-        )))
     }
 }
 
@@ -419,87 +910,122 @@ fn default_rerank_enabled() -> bool {
 }
 
 /// `[extractors]` TOML section. Per-tier tuning for the extractor
-/// pipeline. Extraction is always-on and non-configurable — there is no
-/// per-tier on/off gate; the pattern / classifier / LLM tiers always run.
+/// pipeline.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ExtractorsConfig {
-    #[serde(default)]
-    pub classifier: ClassifierExtractorConfig,
     /// Entity-resolution embedding tier tuning.
     #[serde(default)]
     pub resolver: ResolverExtractorConfig,
-    /// Write-time HyPE (hypothetical-question) generation tuning.
-    #[serde(default)]
-    pub hype: HypeExtractorConfig,
     /// LLM tier tuning.
     #[serde(default)]
     pub llm: LlmExtractorConfig,
 }
 
-/// `[extractors.llm]` TOML sub-section. The LLM tier's tuning. The tier
-/// is always-on (no gate) — this only sizes its calls.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
+/// `[extractors.llm]` TOML sub-section. Provider settings for extraction.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
 pub struct LlmExtractorConfig {
-    /// Output-token ceiling for one extraction call.
-    ///
-    /// The tier asks for the whole typed graph of a memory as a single
-    /// JSON document, so the ceiling scales with how much the memory
-    /// says, not how long it is. Hitting it truncates the JSON mid-token,
-    /// which reads downstream as malformed output rather than as a budget
-    /// problem — the provider's `finish_reason` is what tells the two
-    /// apart, and the extractor now reports truncation by name.
-    ///
-    /// Was 1024, which a single dense paragraph could exceed: eight
-    /// entities with their statements and relations runs past it, and the
-    /// memory then landed with entities but zero statements and zero
-    /// relations. 4096 fits the dense case with headroom; raise it if
-    /// `response truncated at max_tokens` appears in the extractor log.
-    #[serde(default = "default_llm_max_tokens")]
-    pub max_tokens: u32,
+    /// Output ceiling for declared LLM extractors.
+    max_tokens: Option<NonZeroU32>,
+    /// Source token threshold for sentence-aligned compose units.
+    compose_window_tokens: Option<NonZeroU32>,
+    /// Effort overrides keyed by registered model ID. Extraction defaults
+    /// to high on both providers where the model supports it.
+    models: brain_llm::providers::pool::ExtractionProviderSettings,
 }
 
-impl Default for LlmExtractorConfig {
-    fn default() -> Self {
-        Self {
-            max_tokens: default_llm_max_tokens(),
+impl LlmExtractorConfig {
+    pub fn max_tokens(&self) -> Option<u32> {
+        self.max_tokens.map(NonZeroU32::get)
+    }
+
+    pub fn compose_window_tokens(&self) -> Option<NonZeroU32> {
+        self.compose_window_tokens
+    }
+
+    pub fn provider_settings(&self) -> &brain_llm::providers::pool::ExtractionProviderSettings {
+        &self.models
+    }
+
+    /// Log the provider policy before any shard serves tenant credentials.
+    #[cfg(target_os = "linux")]
+    pub fn log_provider_summary(&self) {
+        use brain_llm::providers::{anthropic::AnthropicEffort, openai::OpenAiReasoningEffort};
+
+        tracing::info!(
+            compose_budget = "model",
+            compose_window_tokens = self.compose_window_tokens().map(NonZeroU32::get).unwrap_or(
+                brain_extractors::framework::assertion_stages::DEFAULT_COMPOSE_WINDOW_TOKENS
+            ),
+            declared_max_tokens = self.max_tokens(),
+            anthropic_default_effort = AnthropicEffort::default().as_str(),
+            openai_default_reasoning_effort = OpenAiReasoningEffort::default().as_str(),
+            "LLM provider settings resolved"
+        );
+        for (model, effort) in self.models.anthropic_overrides() {
+            tracing::info!(
+                provider = "anthropic",
+                model,
+                effort = effort.as_str(),
+                "LLM extraction model override"
+            );
+        }
+        for (model, effort) in self.models.openai_overrides() {
+            tracing::info!(
+                provider = "openai",
+                model,
+                reasoning_effort = effort.as_str(),
+                "LLM extraction model override"
+            );
         }
     }
 }
 
-fn default_llm_max_tokens() -> u32 {
-    4096
+/// `[extraction]` settings.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ExtractionConfig {
+    pub worker: ExtractionWorkerConfig,
 }
 
-/// `[extractors.classifier]` TOML sub-section. The classifier tier's
-/// tuning: an explicit NER model override and confidence threshold. The
-/// tier is always-on (no gate); the model path defaults to XDG
-/// auto-discovery at shard spawn — the field is an explicit override only.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct ClassifierExtractorConfig {
-    /// Explicit NER model directory. `None` (default) falls back to the
-    /// XDG-cascade auto-discovery the bootstrap script writes to.
-    #[serde(default)]
-    pub model_path: Option<String>,
-    /// Post-sigmoid acceptance threshold. Defaults to 0.5; tune up for
-    /// noisy domains, down for short / unusual surface forms.
-    #[serde(default = "default_classifier_threshold")]
-    pub threshold: f32,
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtractionWorkerMode {
+    #[default]
+    Worker,
+    Disabled,
 }
 
-impl Default for ClassifierExtractorConfig {
+/// Settings for the separately managed classification process.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ExtractionWorkerConfig {
+    pub mode: ExtractionWorkerMode,
+    pub model: String,
+    pub idle_timeout_sec: std::num::NonZeroU64,
+    pub progress_stall_sec: std::num::NonZeroU32,
+    pub batch_item_budget_sec: std::num::NonZeroU32,
+    pub threads: usize,
+    pub batch_max: std::num::NonZeroUsize,
+    pub max_inflight_batches: std::num::NonZeroUsize,
+    pub memory_limit_mb: Option<std::num::NonZeroU64>,
+}
+
+impl Default for ExtractionWorkerConfig {
     fn default() -> Self {
         Self {
-            model_path: None,
-            threshold: default_classifier_threshold(),
+            mode: ExtractionWorkerMode::Worker,
+            model: brain_extractors::NER_MODEL_DIR_NAME.into(),
+            idle_timeout_sec: 300.try_into().unwrap(),
+            progress_stall_sec: 30.try_into().unwrap(),
+            batch_item_budget_sec: 60.try_into().unwrap(),
+            threads: 0,
+            batch_max: 16.try_into().unwrap(),
+            max_inflight_batches: 2.try_into().unwrap(),
+            memory_limit_mb: None,
         }
     }
-}
-
-fn default_classifier_threshold() -> f32 {
-    worker_defaults::GLINER_THRESHOLD
 }
 
 /// `[extractors.resolver]` TOML sub-section. Entity-resolution
@@ -526,43 +1052,22 @@ fn default_resolver_embed_threshold() -> f32 {
     worker_defaults::EMBED_RESOLVE_THRESHOLD
 }
 
-/// `[extractors.hype]` TOML sub-section. Write-time hypothetical-
-/// question generation tuning. HyPE is **mandatory and always-on** —
-/// there is no flag to disable it, and the LLM it depends on is a hard
-/// startup requirement (see `Config::validate_llm_provider`). The only
-/// tunable is the question count.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct HypeExtractorConfig {
-    /// Hypothetical questions generated per memory. Defaults to 6.
-    #[serde(default = "default_hype_num_questions")]
-    pub num_questions: usize,
-}
-
-impl Default for HypeExtractorConfig {
-    fn default() -> Self {
-        Self {
-            num_questions: default_hype_num_questions(),
-        }
-    }
-}
-
-fn default_hype_num_questions() -> usize {
-    6
-}
-
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct WorkersConfig {
     pub decay_interval_sec: Option<u64>,
-    pub consolidation_interval_sec: Option<u64>,
     pub hnsw_maintenance_interval_sec: Option<u64>,
+    /// Cadence of the per-space HNSW graph build. A marked space waits at
+    /// most this long for its own graph, so it is the degraded window a cold
+    /// large tenant sees — separate from the rebuild decision's cadence
+    /// because construction is bursty and finite where a rebuild decision is
+    /// periodic.
+    pub space_graph_warm_interval_sec: Option<u64>,
     pub idempotency_cleanup_interval_sec: Option<u64>,
     pub slot_reclamation_interval_sec: Option<u64>,
     pub wal_retention_interval_sec: Option<u64>,
     pub edge_scrub_interval_sec: Option<u64>,
     pub counter_reconciliation_interval_sec: Option<u64>,
-    pub statistics_update_interval_sec: Option<u64>,
     pub embedder_cache_eviction_interval_sec: Option<u64>,
     pub snapshot_interval_sec: Option<u64>,
     /// Substrate auto-derived `SimilarTo` edges. Defaults
@@ -592,6 +1097,9 @@ pub struct WorkersConfig {
     /// retract grace window. Off by default. Section may be omitted.
     #[serde(default)]
     pub statement_reclaim: StatementReclaimWorkerConfig,
+    /// Physical reclamation of dead memory-frame bytes. On by default.
+    #[serde(default)]
+    pub frame_reclaim: FrameReclaimWorkerConfig,
     #[serde(default)]
     pub predicate_gc: PredicateGcWorkerConfig,
     /// Entity merge-review-queue sweeper cadence. Section may be
@@ -612,6 +1120,111 @@ pub struct WorkersConfig {
     /// Section may be omitted.
     #[serde(default)]
     pub supersession_sweeper: SupersessionSweeperWorkerConfig,
+}
+
+impl WorkersConfig {
+    /// The exact-space link policy of `[workers.auto_edge]` and
+    /// `[workers.temporal_edge]`. A section with `enabled = false` disables
+    /// its stage, which then settles every queued memory `Empty`.
+    ///
+    /// # Errors
+    /// Refuses an enabled `auto_edge` whose `top_k` is outside
+    /// `1..=MAX_SIMILAR_PER_SOURCE` or whose `similarity_threshold` is not in
+    /// `(0, 1]`, and an enabled `temporal_edge` whose `window_seconds` is zero,
+    /// whose `weight_min` is not in `(0, 1)` or whose `topical_threshold` is
+    /// not in `[0, 1]`.
+    pub fn space_link_policy(&self) -> Result<brain_metadata::SpaceLinkPolicy, ConfigError> {
+        let invalid = |section: &str, error: brain_metadata::SpaceLinkInvalid| {
+            ConfigError::Invariant(format!("workers.{section}: {error}"))
+        };
+        let auto = self
+            .auto_edge
+            .enabled
+            .then(|| {
+                brain_metadata::AutoEdgePolicy::new(
+                    self.auto_edge.top_k,
+                    self.auto_edge.similarity_threshold,
+                )
+                .map_err(|error| invalid("auto_edge", error))
+            })
+            .transpose()?;
+        let temporal = self
+            .temporal_edge
+            .enabled
+            .then(|| {
+                brain_metadata::TemporalEdgePolicy::new(
+                    self.temporal_edge.window_seconds,
+                    self.temporal_edge.weight_min,
+                    self.temporal_edge.topical_threshold,
+                    self.temporal_edge.cross_session,
+                )
+                .map_err(|error| invalid("temporal_edge", error))
+            })
+            .transpose()?;
+        Ok(brain_metadata::SpaceLinkPolicy::new(auto, temporal))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl WorkersConfig {
+    /// The maintenance cadences this section declares, each resolved against
+    /// the built-in cadence table and paired with the worker kind it governs.
+    ///
+    /// Lives here, not inline at the registration site, so it is reachable
+    /// from a test. The defect this guards against is a cadence that exists in
+    /// `[workers]` and never arrives at a scheduler: an operator who edits the
+    /// value sees no error and no change, because the scheduler reads a
+    /// worker's config once at registration and nothing ever compares it back
+    /// to the file.
+    ///
+    /// An omitted key leaves its worker on the built-in cadence, so a config
+    /// that names none of them runs exactly as a build with no config at all.
+    /// The array is fixed-width: a key cannot drop out of the inventory
+    /// without a compile error.
+    ///
+    /// `access_boost` is deliberately absent. It is a registered maintenance
+    /// worker with no cadence key — twelve workers, eleven keys — and its
+    /// tick is a property of the build.
+    #[must_use]
+    pub fn maintenance_worker_configs(&self) -> [(WorkerKind, WorkerConfig); 10] {
+        let resolve = |kind: WorkerKind, declared: Option<u64>| {
+            let mut cfg = WorkerConfig::defaults_for(kind);
+            if let Some(secs) = declared {
+                cfg.interval = std::time::Duration::from_secs(secs);
+            }
+            (kind, cfg)
+        };
+        [
+            resolve(WorkerKind::Decay, self.decay_interval_sec),
+            resolve(
+                WorkerKind::HnswMaintenance,
+                self.hnsw_maintenance_interval_sec,
+            ),
+            resolve(
+                WorkerKind::SpaceGraphWarm,
+                self.space_graph_warm_interval_sec,
+            ),
+            resolve(
+                WorkerKind::IdempotencyCleanup,
+                self.idempotency_cleanup_interval_sec,
+            ),
+            resolve(
+                WorkerKind::SlotReclamation,
+                self.slot_reclamation_interval_sec,
+            ),
+            resolve(WorkerKind::WalRetention, self.wal_retention_interval_sec),
+            resolve(WorkerKind::EdgeScrub, self.edge_scrub_interval_sec),
+            resolve(
+                WorkerKind::CounterReconcile,
+                self.counter_reconciliation_interval_sec,
+            ),
+            resolve(
+                WorkerKind::EmbedderCacheEvict,
+                self.embedder_cache_eviction_interval_sec,
+            ),
+            resolve(WorkerKind::Snapshot, self.snapshot_interval_sec),
+        ]
+    }
 }
 
 /// `[workers.supersession_sweeper]` TOML section. Controls physical
@@ -752,6 +1365,75 @@ fn default_statement_reclaim_period_seconds() -> u64 {
     worker_defaults::STATEMENT_RECLAIM_PERIOD_SECONDS
 }
 
+/// `[workers.frame_reclaim]` TOML section. Reclaims dead memory-frame bytes.
+/// A pass rewrites a space's frame segment, excludes writes to that space for
+/// its duration, and leaves the segment it superseded on disk until a later
+/// pass retires it. Section may be omitted; reclamation defaults to enabled.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct FrameReclaimWorkerConfig {
+    /// Enables scheduled memory-frame reclamation. Defaults to true.
+    #[serde(default = "default_frame_reclaim_enabled")]
+    pub enabled: bool,
+    /// Seconds between reclamation cycles. Defaults to 86,400.
+    #[serde(default = "default_frame_reclaim_period_seconds")]
+    pub period_seconds: u64,
+    /// Maximum discovery slots per cycle. Each space and each namespace with
+    /// no eligible space consumes one slot. Defaults to 16.
+    #[serde(default = "default_frame_reclaim_batch_size")]
+    pub batch_size: usize,
+    /// Maximum source frames inspected per space per pass. Defaults to 64.
+    #[serde(default = "default_frame_reclaim_frame_ceiling")]
+    pub frame_ceiling: usize,
+}
+
+impl Default for FrameReclaimWorkerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_frame_reclaim_enabled(),
+            period_seconds: default_frame_reclaim_period_seconds(),
+            batch_size: default_frame_reclaim_batch_size(),
+            frame_ceiling: default_frame_reclaim_frame_ceiling(),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl FrameReclaimWorkerConfig {
+    /// Scheduler settings passed through `ShardSpawnConfig` to the worker builder.
+    #[must_use]
+    pub fn worker_config(&self) -> WorkerConfig {
+        WorkerConfig {
+            enabled: self.enabled,
+            interval: std::time::Duration::from_secs(self.period_seconds),
+            batch_size: self.batch_size,
+            ..WorkerConfig::defaults_for(WorkerKind::FrameReclaim)
+        }
+    }
+
+    /// Frame-work limit passed through `ShardSpawnConfig` to the worker builder.
+    #[must_use]
+    pub fn knobs(&self) -> brain_workers::workers::frame_reclaim::FrameReclaimKnobs {
+        brain_workers::workers::frame_reclaim::FrameReclaimKnobs {
+            frame_ceiling: self.frame_ceiling,
+        }
+    }
+}
+
+fn default_frame_reclaim_enabled() -> bool {
+    worker_defaults::FRAME_RECLAIM_ENABLED
+}
+fn default_frame_reclaim_period_seconds() -> u64 {
+    worker_defaults::FRAME_RECLAIM_PERIOD_SECONDS
+}
+fn default_frame_reclaim_batch_size() -> usize {
+    worker_defaults::FRAME_RECLAIM_BATCH_SIZE
+}
+
+fn default_frame_reclaim_frame_ceiling() -> usize {
+    64
+}
+
 /// `[workers.ambiguity_resolver]` TOML section. Controls the entity
 /// merge-review-queue sweeper cadence.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -873,67 +1555,146 @@ fn default_tantivy_commit_ms() -> u64 {
     worker_defaults::TEXT_INDEX_COMMIT_MS
 }
 
-/// `[retrieval]` TOML section. Deploy-time read-path tuning that was
-/// previously read via bespoke `BRAIN_*` env vars deep in the planner /
-/// retriever / RECALL handler. Every field defaults to the historical
-/// env-unset behaviour, so the section may be omitted entirely. The generic
-/// `BRAIN__RETRIEVAL__FIELD` override applies like any other section.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct StatementVectorsConfig {
+    #[serde(default = "default_statement_vector_width")]
+    pub width: u16,
+    #[serde(default = "default_statement_vector_batch_size")]
+    pub batch_size: usize,
+}
+
+fn default_statement_vector_width() -> u16 {
+    256
+}
+
+fn default_statement_vector_batch_size() -> usize {
+    MAX_STATEMENT_VECTORS_PER_RECORD
+}
+
+impl Default for StatementVectorsConfig {
+    fn default() -> Self {
+        Self {
+            width: default_statement_vector_width(),
+            batch_size: default_statement_vector_batch_size(),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub struct StatementVectorDeployment {
+    width: StatementVectorWidth,
+    batch_size: NonZeroUsize,
+    permits: NonZeroUsize,
+}
+
+#[cfg(target_os = "linux")]
+impl StatementVectorDeployment {
+    /// Resolve the deployment from config that has passed load validation.
+    #[must_use]
+    pub fn resolve(config: &StatementVectorsConfig, machine: &MachineBounds) -> Self {
+        Self {
+            width: StatementVectorWidth::new(config.width)
+                .expect("validated statement vector width"),
+            batch_size: NonZeroUsize::new(config.batch_size)
+                .expect("validated statement vector batch size"),
+            permits: StatementVectorBounds::for_machine(machine).permits(),
+        }
+    }
+
+    #[must_use]
+    pub fn width(&self) -> StatementVectorWidth {
+        self.width
+    }
+
+    #[must_use]
+    pub fn batch_size(&self) -> NonZeroUsize {
+        self.batch_size
+    }
+
+    #[must_use]
+    pub fn permits(&self) -> NonZeroUsize {
+        self.permits
+    }
+
+    pub fn log_boot(&self) {
+        tracing::info!(
+            width = self.width.get(),
+            batch_size = self.batch_size.get(),
+            permits = self.permits.get(),
+            "statement vector lane"
+        );
+    }
+}
+
+/// `[retrieval]` TOML section. Deploy-time read-path tuning for the planner /
+/// retriever / RECALL handler, declared in one place rather than read deep
+/// inside each of them. Every field has a default, so the section may be
+/// omitted entirely. The generic `BRAIN__RETRIEVAL__FIELD` override applies
+/// like any other section.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct RetrievalConfig {
-    /// Rank-fusion strategy: `"rrf"` (default), `"relative"`, or `"zscore"`.
-    #[serde(default = "default_fusion_method")]
-    pub fusion_method: String,
-    /// HyPE joins the semantic lane as its own RRF rank list rather than a
-    /// non-displacing append. Default false.
-    #[serde(default)]
-    pub hype_rrf: bool,
     /// Scale the memory probe's `ef_search` by index occupancy. Default false.
     #[serde(default)]
     pub ef_occupancy_scaling: bool,
-    /// Relative-drop autocut of the ranked result tail. Default false.
+    /// Stemming language for the lexical lane's word tokens, by Snowball
+    /// language name (`"english"`, `"french"`, `"russian"`, …), or `"none"` to
+    /// index words in their lowercased surface form. Applied identically on
+    /// the index and the query side. Unsegmented scripts (Han, Kana, Hangul,
+    /// Thai, Lao, Khmer, Myanmar) are tokenised as character bigrams and are
+    /// never stemmed, whatever this is set to. Changing it invalidates every
+    /// existing lexical index: the shard reports `NeedsRebuild` on open and
+    /// the text indexer rebuilds it. Default `"english"`.
+    #[serde(default = "default_lexical_language")]
+    pub lexical_language: String,
+    /// Memory lexical ranking parameters under `[retrieval.bm25]`.
     #[serde(default)]
-    pub autocut: bool,
+    pub bm25: brain_core::Bm25Config,
+    /// How long a recall's query-cue embed may stay open before one identical
+    /// request is sent through the same embedder, and whichever answers first
+    /// is used. `0` sends no hedge. Write-path passes are hedged by
+    /// `[shard] write_embed_hedge_percent`.
+    /// Refused above [`brain_ops::MAX_QUERY_EMBED_HEDGE_MS`]. Default
+    /// [`brain_ops::DEFAULT_QUERY_EMBED_HEDGE_MS`].
+    #[serde(default = "default_query_embed_hedge_ms")]
+    pub query_embed_hedge_ms: u64,
+    /// Per-collection row maximum for traced MEMORY_INSPECT.
+    #[serde(default)]
+    pub memory_inspect_max_rows: brain_ops::memory_artifact::InspectPageLimit,
 }
 
 impl Default for RetrievalConfig {
     fn default() -> Self {
         Self {
-            fusion_method: default_fusion_method(),
-            hype_rrf: false,
             ef_occupancy_scaling: false,
-            autocut: false,
+            lexical_language: default_lexical_language(),
+            bm25: brain_core::Bm25Config::default(),
+            query_embed_hedge_ms: default_query_embed_hedge_ms(),
+            memory_inspect_max_rows: Default::default(),
         }
     }
 }
 
-fn default_fusion_method() -> String {
-    "rrf".to_string()
+impl RetrievalConfig {
+    /// When a recall's query-cue embed sends its hedge.
+    pub fn query_embed_hedge(&self) -> Result<brain_ops::QueryEmbedHedge, ConfigError> {
+        brain_ops::QueryEmbedHedge::from_millis(self.query_embed_hedge_ms)
+            .map_err(|e| ConfigError::Invariant(format!("retrieval.query_embed_hedge_ms: {e}")))
+    }
 }
 
-/// `[precision]` TOML section. Deploy-time tuning for the read path's calibrated
-/// precision decision (RECALL membership → answer shape / abstention). Both
-/// fields default to `0`, a no-op that reproduces the pre-precision behaviour, so
-/// the section may be omitted. The generic `BRAIN__PRECISION__FIELD` override
-/// applies like any other section. See `spec/13_retrievers/07_precision_engine.md`.
-/// The derived `Default` is all-zero — the no-op that reproduces the
-/// pre-precision behaviour, so the whole section may be omitted.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Default)]
-#[serde(deny_unknown_fields)]
-pub struct PrecisionConfig {
-    /// Minimum cross-lane `support` (0..=5) the uncommitted lead must carry to
-    /// commit rather than abstain with `None`. `0` never abstains on this signal.
-    #[serde(default)]
-    pub commit_min_support: u8,
-    /// Minimum `support` a member needs to join a `Many` answer's committed set
-    /// (vs. retained context). `0` keeps every band member (no trim).
-    #[serde(default)]
-    pub many_min_support: u8,
+fn default_lexical_language() -> String {
+    "english".to_string()
+}
+
+fn default_query_embed_hedge_ms() -> u64 {
+    brain_ops::DEFAULT_QUERY_EMBED_HEDGE_MS
 }
 
 /// `[workers.auto_edge]` TOML section. Controls the substrate
-/// SimilarTo derivation worker. Every field defaults so an
-/// existing `dev.toml` keeps working without edits.
+/// SimilarTo derivation worker. Every field defaults, so the section
+/// may be omitted.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct AutoEdgeWorkerConfig {
@@ -1109,11 +1870,10 @@ pub struct CausalEdgeWorkerConfig {
     /// signal.
     #[serde(default = "default_causal_edge_min_confidence")]
     pub min_confidence: f32,
-    /// Predicate qnames whose presence triggers causal derivation.
-    /// Each entry is `"namespace:name"`. No-schema deployments
-    /// inherit the brain defaults but resolve to an empty set against
-    /// their predicate table.
-    #[serde(default = "default_causal_edge_whitelist")]
+    /// Explicitly configured predicate qnames eligible for causal
+    /// derivation. Each entry is `"namespace:name"` and must resolve
+    /// against the schema. The list defaults to empty.
+    #[serde(default)]
     pub whitelist_qnames: Vec<String>,
     /// Per-statement cap on effect-side memories drawn from the
     /// causal statement's own evidence.
@@ -1140,7 +1900,7 @@ impl Default for CausalEdgeWorkerConfig {
             interval_ms: default_causal_edge_interval_ms(),
             batch_size: default_causal_edge_batch_size(),
             min_confidence: default_causal_edge_min_confidence(),
-            whitelist_qnames: default_causal_edge_whitelist(),
+            whitelist_qnames: Vec::new(),
             max_effect_memories_per_statement: default_causal_edge_max_effect_memories(),
             max_cause_memories_per_statement: default_causal_edge_max_cause_memories(),
             max_related_statements_per_entity: default_causal_edge_max_related_statements(),
@@ -1161,12 +1921,6 @@ fn default_causal_edge_batch_size() -> usize {
 fn default_causal_edge_min_confidence() -> f32 {
     0.6
 }
-fn default_causal_edge_whitelist() -> Vec<String> {
-    worker_defaults::WHITELIST_QNAMES
-        .iter()
-        .map(|(ns, name)| format!("{ns}:{name}"))
-        .collect()
-}
 fn default_causal_edge_max_effect_memories() -> usize {
     worker_defaults::MAX_EFFECT_MEMORIES
 }
@@ -1183,8 +1937,7 @@ fn default_causal_edge_channel_capacity() -> usize {
 /// `[workers.extractor]` TOML section — TUNING for the extraction-pipeline
 /// worker. The worker is NOT enabled/disabled here: extraction is always-on
 /// and non-configurable, so the worker is always provisioned. This section
-/// only carries per-worker tuning (interval, drain-per-cycle, budget, queue
-/// depth).
+/// only carries per-worker tuning (interval, drain-per-cycle, queue depth).
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ExtractorWorkerConfig {
@@ -1193,11 +1946,13 @@ pub struct ExtractorWorkerConfig {
     pub interval_ms: u64,
     /// Max memories drained per cycle (caps pattern / classifier /
     /// LLM work per scheduler tick).
+    ///
+    /// This is a CEILING ON `batch_size`, not an independent knob: a
+    /// micro-batch is `min(batch_size, remaining cycle budget)`, so raising
+    /// `batch_size` above this changes nothing at all. Raise both together or
+    /// the wider fan-out you asked for never happens.
     #[serde(default = "default_extractor_drain_per_cycle")]
     pub drain_per_cycle: usize,
-    /// Per-cycle LLM cost ceiling in dollar-micro-units (1e-6 USD).
-    #[serde(default = "default_extractor_llm_budget_micro_usd")]
-    pub llm_budget_per_cycle_micro_usd: u64,
     /// Writer → worker queue depth. Overflow drops the enqueue with
     /// a warn (encode itself never fails).
     #[serde(default = "default_extractor_channel_capacity")]
@@ -1206,32 +1961,42 @@ pub struct ExtractorWorkerConfig {
     /// `false` only for re-extraction backfill scenarios.
     #[serde(default = "default_extractor_skip_audited")]
     pub skip_already_extracted: bool,
-    /// Memories the extractor worker bundles into one classifier
-    /// forward pass per cycle iteration. The GLiNER backbone GEMM
-    /// dominates per-encode latency; batching 8 memories pulls
-    /// per-memory cost down by ~4-5x on a CPU host.
-    #[serde(default = "default_extractor_batch_size")]
-    pub batch_size: usize,
-    /// Re-extract a namespace's already-committed memories when a new
-    /// schema version is uploaded for it.
+    /// Provider calls one derivation micro-batch issues at once, which is
+    /// also the micro-batch's width.
     ///
-    /// **Default `false`, and that default is deliberate.** Re-extraction
-    /// costs one LLM call per affected memory, so a single `SCHEMA_UPLOAD`
-    /// on a large corpus can turn into thousands of paid calls with no
-    /// operator in the loop. With this off, the schema-migration worker
-    /// still does its flag sweep and now REPORTS how many memories fell
-    /// outside the new schema, so the operator can trigger the same work
-    /// deliberately via `POST /v1/extract/backfill`.
+    /// Unset is resolved from the shard's request lane, which is the resource
+    /// a wider fan-out was measured to saturate. A set value is still held to
+    /// that lane and to the residency the write path tolerates, so the figure
+    /// in force is the one reported at `GET /v1/bounds`, not necessarily the
+    /// one written here.
     ///
-    /// Turning it on makes a namespace self-healing: upload a schema and
-    /// its corpus re-aligns to the new vocabulary without a second step.
-    /// Choose it when schema churn is rare and the corpus is small.
-    ///
-    /// Either way, re-extraction is bounded by the extractor's own
-    /// `channel_capacity` and per-cycle `llm_budget_per_cycle_micro_usd` —
-    /// enabling this cannot outrun those ceilings, it only fills them.
-    #[serde(default = "default_reextract_on_schema_change")]
-    pub reextract_on_schema_change: bool,
+    /// This is not the classifier's forward-pass width: that follows the
+    /// cores one shard may claim and is reported as `classifier_batch`.
+    #[serde(default)]
+    pub batch_size: Option<usize>,
+    /// Apply/gate infra-failure attempts one memory gets before its extraction
+    /// is abandoned. Policy: the shard keeps draining the rest of the queue
+    /// while a memory that cannot be applied stops costing a pipeline pass, and
+    /// on the LLM-bearing path a provider round-trip, every cycle.
+    #[serde(default = "default_extractor_max_apply_attempts_per_memory")]
+    pub max_apply_attempts_per_memory: u32,
+    /// How recently the LLM tier must have succeeded for a transient failure to
+    /// be charged to the memory rather than to the provider. Policy: wide enough
+    /// that a shard extracting normally keeps the evidence alive across a
+    /// backing-off memory's retries, narrow enough to expire inside an outage.
+    #[serde(default = "default_extractor_provider_reachable_window_ms")]
+    pub provider_reachable_window_ms: u64,
+    /// Transient failures a memory may accrue while the provider is reachable
+    /// before its extraction is abandoned. Policy: a failure that lands while
+    /// other memories' calls succeed is the memory's own, and the same text
+    /// fails the same way next time.
+    #[serde(default = "default_extractor_max_item_attributable_failures")]
+    pub max_item_attributable_failures: u8,
+    /// Absolute ceiling on extraction attempts for one memory, whatever the
+    /// cause. The default is the provider-outage window the deployment commits
+    /// to surviving divided by the capped retry interval.
+    #[serde(default = "default_extractor_max_transient_attempts")]
+    pub max_transient_attempts: u8,
 }
 
 impl Default for ExtractorWorkerConfig {
@@ -1239,11 +2004,13 @@ impl Default for ExtractorWorkerConfig {
         Self {
             interval_ms: default_extractor_interval_ms(),
             drain_per_cycle: default_extractor_drain_per_cycle(),
-            llm_budget_per_cycle_micro_usd: default_extractor_llm_budget_micro_usd(),
             channel_capacity: default_extractor_channel_capacity(),
             skip_already_extracted: default_extractor_skip_audited(),
-            batch_size: default_extractor_batch_size(),
-            reextract_on_schema_change: default_reextract_on_schema_change(),
+            batch_size: None,
+            max_apply_attempts_per_memory: default_extractor_max_apply_attempts_per_memory(),
+            provider_reachable_window_ms: default_extractor_provider_reachable_window_ms(),
+            max_item_attributable_failures: default_extractor_max_item_attributable_failures(),
+            max_transient_attempts: default_extractor_max_transient_attempts(),
         }
     }
 }
@@ -1254,23 +2021,24 @@ fn default_extractor_interval_ms() -> u64 {
 fn default_extractor_drain_per_cycle() -> usize {
     32
 }
-fn default_extractor_llm_budget_micro_usd() -> u64 {
-    50_000
-}
 fn default_extractor_channel_capacity() -> usize {
     1024
 }
 fn default_extractor_skip_audited() -> bool {
     true
 }
-fn default_extractor_batch_size() -> usize {
-    worker_defaults::EXTRACTOR_BATCH_SIZE
+fn default_extractor_max_apply_attempts_per_memory() -> u32 {
+    worker_defaults::extractor_max_apply_attempts_per_memory()
 }
-/// Off. Spending money on the operator's behalf is not a default.
-fn default_reextract_on_schema_change() -> bool {
-    false
+fn default_extractor_provider_reachable_window_ms() -> u64 {
+    worker_defaults::extractor_provider_reachable_window_ms()
 }
-
+fn default_extractor_max_item_attributable_failures() -> u8 {
+    worker_defaults::extractor_max_item_attributable_failures()
+}
+fn default_extractor_max_transient_attempts() -> u8 {
+    worker_defaults::extractor_max_transient_attempts()
+}
 /// `[monitoring]` TOML section. Groups logging and distributed-tracing
 /// configuration. All sub-sections default so existing configs that
 /// omit the block entirely still load.
@@ -1281,10 +2049,28 @@ pub struct MonitoringConfig {
     pub logging: LoggingConfig,
     #[serde(default)]
     pub tracing: TracingConfig,
+    #[serde(default)]
+    pub receipts: ReceiptConfig,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
+pub struct ReceiptConfig {
+    pub capacity: std::num::NonZeroU64,
+    pub ttl_secs: std::num::NonZeroU64,
+}
+
+impl Default for ReceiptConfig {
+    fn default() -> Self {
+        Self {
+            capacity: std::num::NonZeroU64::new(1_000_000).expect("capacity is nonzero"),
+            ttl_secs: std::num::NonZeroU64::new(86_400).expect("TTL is nonzero"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
 pub struct LoggingConfig {
     pub level: String,
     pub output: String,
@@ -1304,9 +2090,9 @@ impl Default for LoggingConfig {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct TracingConfig {
-    /// Master switch. When false, no spans are exported regardless of
-    /// other fields. Default `false` so "no-trace
-    /// fallback" is honoured out of the box.
+    /// Master switch. When false no tracer is installed at all, so no
+    /// spans are exported regardless of the other fields. Default
+    /// `false`.
     #[serde(default)]
     pub enabled: bool,
     /// Sampler name: `always_on`, `always_off`, `ratio`, `parent_based`.
@@ -1316,9 +2102,10 @@ pub struct TracingConfig {
     /// Used only when `sampler == "ratio"`. Clamped to `[0.0, 1.0]`.
     #[serde(default)]
     pub sample_ratio: f64,
-    /// OTLP/HTTP endpoint of the upstream collector. Empty means
-    /// "no endpoint configured" — tracing degrades to a stdout
-    /// exporter if `enabled = true` and this is empty.
+    /// OTLP/HTTP endpoint of the upstream collector. Empty falls back
+    /// to `http://localhost:4318/v1/traces`; it does not disable
+    /// tracing. Only `enabled = false` or an `always_off` sampler
+    /// does that.
     #[serde(default)]
     pub endpoint: String,
     /// Service-name attribute attached to every span (OTel
@@ -1338,19 +2125,16 @@ fn default_service_name() -> String {
 #[derive(Clone, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct AdminConfig {
-    /// Operator admin secret. Every admin HTTP request must present it as
-    /// `Authorization: Bearer <token>`. When unset the admin listener
-    /// refuses to start (fail-closed) — there is no unauthenticated mint
-    /// channel.
+    /// Required operator secret. Every admin HTTP request must present it as
+    /// `Authorization: Bearer <token>`. Startup preflight rejects a missing
+    /// or blank token.
     #[serde(default)]
     pub token: Option<String>,
 }
 
 impl AdminConfig {
     /// Whether a usable admin secret is configured. A token that is unset
-    /// or whitespace-only is treated as absent: the admin listener mints
-    /// data-plane API keys, so a blank secret is no secret at all. The
-    /// boot gate in `main.rs` fails closed on `!has_token()`.
+    /// or whitespace-only is treated as absent by startup preflight.
     pub fn has_token(&self) -> bool {
         self.token.as_deref().is_some_and(|t| !t.trim().is_empty())
     }
@@ -1376,14 +2160,16 @@ impl std::fmt::Debug for AdminConfig {
 pub enum SummarizerBackend {
     /// default: consolidation worker is a no-op.
     Disabled,
-    /// Chat Completions over HTTPS. Requires `summarizer-openai` feature.
-    Openai,
+    /// Summarize through the namespace's own registered LLM credential, so a
+    /// consolidation run is paid for by the tenant whose memories it
+    /// consolidates. Requires the `summarizer-llm` feature.
+    Llm,
     /// Ollama's `/api/generate` over plain HTTP. Requires
     /// `summarizer-ollama` feature.
     Ollama,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct SummarizerConfig {
     /// Which backend to use. Defaults to `disabled`.
@@ -1398,16 +2184,13 @@ pub struct SummarizerConfig {
     #[serde(default = "default_max_summary_chars")]
     pub max_summary_chars: u32,
 
-    // OpenAI-specific knobs. Read only when `backend == Openai`. The
-    // credential is NOT here — the summarizer shares the single
-    // `[llm] api_key` (override `BRAIN__LLM__API_KEY`) like every other
-    // LLM consumer.
-    #[serde(default = "default_openai_api_base")]
-    pub openai_api_base: String,
-    #[serde(default = "default_openai_model")]
-    pub openai_model: String,
+    // Sampling temperature for the summary. Read by both backends.
+    //
+    // There is no credential and no model id here: the LLM backend resolves
+    // the namespace's own registered credential, and the model is the one
+    // that credential can pay for.
     #[serde(default = "default_temperature")]
-    pub openai_temperature: f32,
+    pub temperature: f32,
 
     // Ollama-specific knobs.
     #[serde(default = "default_ollama_base")]
@@ -1416,15 +2199,24 @@ pub struct SummarizerConfig {
     pub ollama_model: String,
 }
 
+/// Hand-written only to keep the rendering short; this section holds no
+/// secret now that the summarizer resolves a tenant's credential.
+impl std::fmt::Debug for SummarizerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SummarizerConfig")
+            .field("backend", &self.backend)
+            .field("temperature", &self.temperature)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Default for SummarizerConfig {
     fn default() -> Self {
         Self {
             backend: default_backend(),
             request_timeout_sec: default_request_timeout_sec(),
             max_summary_chars: default_max_summary_chars(),
-            openai_api_base: default_openai_api_base(),
-            openai_model: default_openai_model(),
-            openai_temperature: default_temperature(),
+            temperature: default_temperature(),
             ollama_base: default_ollama_base(),
             ollama_model: default_ollama_model(),
         }
@@ -1439,12 +2231,6 @@ fn default_request_timeout_sec() -> u32 {
 }
 fn default_max_summary_chars() -> u32 {
     4096
-}
-fn default_openai_api_base() -> String {
-    "https://api.openai.com/v1".to_owned()
-}
-fn default_openai_model() -> String {
-    "gpt-4o-mini".to_owned()
 }
 fn default_temperature() -> f32 {
     0.3
@@ -1469,11 +2255,11 @@ pub enum ConfigError {
         source: std::io::Error,
     },
 
-    #[error("config TOML parse error at {path}: {source}")]
+    #[error("config TOML parse error at {path}, line {line}: {message}")]
     Parse {
         path: PathBuf,
-        #[source]
-        source: toml::de::Error,
+        line: usize,
+        message: String,
     },
 
     #[error("config validation error at {path}: {source}")]
@@ -1482,6 +2268,12 @@ pub enum ConfigError {
         #[source]
         source: toml::de::Error,
     },
+
+    #[error("{0} does not name a config field")]
+    UnknownEnvKey(String),
+
+    #[error("{} required settings are missing", .0.len())]
+    MissingRequired(Vec<String>),
 
     #[error("bad byte suffix: '{0}' (expected one of: KiB, MiB, GiB, TiB, KB, MB, GB, B, or bare digits)")]
     BadByteSuffix(String),
@@ -1518,6 +2310,20 @@ where
     parse_human_bytes(&s).map_err(serde::de::Error::custom)
 }
 
+/// Byte size for a knob the operator may leave unset, in the same spelling the
+/// required ones take.
+fn deserialize_optional_human_bytes<'de, D>(d: D) -> Result<Option<u64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match Option::<String>::deserialize(d)? {
+        None => Ok(None),
+        Some(s) => parse_human_bytes(&s)
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+    }
+}
+
 /// Parse a byte size like "1GiB", "256MiB", "1024", "1MB".
 pub fn parse_human_bytes(s: &str) -> Result<u64, ConfigError> {
     let s = s.trim();
@@ -1550,67 +2356,107 @@ pub fn parse_human_bytes(s: &str) -> Result<u64, ConfigError> {
 // Env overrides
 // ----------------------------------------------------------------------------
 
-/// Apply env-style overrides to a parsed TOML value.
-///
-/// Each `(key, value)` whose key starts with `BRAIN__` is interpreted as a
-/// double-underscore-separated path into the TOML tree. Each path component
-/// is lowercased to match TOML field names. The leaf string is heuristically
-/// re-typed (bool / integer / float / string) so the subsequent `serde`
-/// deserialize sees a value of the expected primitive type.
-fn apply_env_overrides(value: &mut toml::Value, env: &HashMap<String, String>) {
-    // Type oracle: a fully-typed reference tree of the target `Config`, used
-    // to decide whether an env leaf is a genuine numeric/bool field (coerce)
-    // or a string field — secrets, model ids, paths — that must stay a string
-    // even when its value looks numeric or boolean (e.g. a pure-digit API
-    // key, or an admin token of "48291057").
-    let reference = coercion_reference();
-    for (key, val) in env {
-        let Some(suffix) = key.strip_prefix("BRAIN__") else {
-            continue;
-        };
-        let path: Vec<String> = suffix.split("__").map(|s| s.to_ascii_lowercase()).collect();
-        if path.is_empty() || path.iter().any(String::is_empty) {
-            continue;
-        }
-        set_path(value, &path, val, &reference);
-    }
+/// Names of environment overrides encountered while loading a config.
+#[derive(Debug, Default)]
+pub struct EnvOverrides {
+    pub override_keys: Vec<String>,
+    pub ignored_empty_keys: Vec<String>,
 }
 
-/// A fully-typed reference `toml::Value` for the target [`Config`]. Every
-/// string-typed leaf (including `Option<String>` / `Option<PathBuf>` fields
-/// that default to `None`, and `SocketAddr` / byte-size fields serialized as
-/// strings) is populated so [`reference_leaf_is_string`] can distinguish a
-/// string target from a numeric/bool one. Absent leaves (genuinely numeric
-/// `Option<u64>` worker cadences, or fields added in the future) fall through
-/// to the numeric heuristic, which is the correct default for them.
+/// Apply overrides to scalar fields, preserving TOML values for blank inputs.
+fn apply_env_overrides(
+    value: &mut toml::Value,
+    env: &HashMap<String, String>,
+) -> Result<EnvOverrides, ConfigError> {
+    let reference = coercion_reference();
+    let mut keys: Vec<_> = env
+        .keys()
+        .filter(|key| key.starts_with("BRAIN__"))
+        .collect();
+    keys.sort_unstable();
+
+    let mut overrides = EnvOverrides::default();
+    for key in keys {
+        let path: Vec<_> = key["BRAIN__".len()..]
+            .split("__")
+            .map(str::to_ascii_lowercase)
+            .collect();
+        if !reference_leaf(&reference, &path).is_some_and(|leaf| !leaf.is_table()) {
+            return Err(ConfigError::UnknownEnvKey(key.clone()));
+        }
+
+        let val = &env[key];
+        if val.trim().is_empty() {
+            overrides.ignored_empty_keys.push(key.clone());
+        } else {
+            set_path(value, &path, val, &reference);
+            overrides.override_keys.push(key.clone());
+        }
+    }
+    Ok(overrides)
+}
+
+/// Reference tree containing every scalar override target and its TOML type.
 fn coercion_reference() -> toml::Value {
     let mut cfg = Config::for_tests();
-    // Populate the `None`-by-default string-typed options so their `String`
-    // type is visible in the serialized oracle.
-    cfg.llm.api_key = Some(String::new());
     cfg.llm.model = Some(String::new());
-    cfg.extractors.classifier.model_path = Some(String::new());
-    cfg.server.tls.cert = Some(PathBuf::from("x"));
-    cfg.server.tls.key = Some(PathBuf::from("x"));
-    // admin.token is already `Some(..)` in `for_tests`.
-    toml::Value::try_from(cfg).expect("invariant: Config serializes to TOML")
+    cfg.llm.credentials.kek = Some(String::new());
+    cfg.server.tls.cert = Some(PathBuf::new());
+    cfg.server.tls.key = Some(PathBuf::new());
+    cfg.keystore.dir = Some(PathBuf::new());
+    cfg.keystore.replica_dir = Some(PathBuf::new());
+    cfg.keystore.signing_seed = Some(String::new());
+    let EmbedderConfig::Openai(embedder) = &mut cfg.embedder;
+    embedder.key_env = Some(String::new());
+    embedder.key_file = Some(PathBuf::new());
+    let mut reference = toml::Value::try_from(&cfg).expect("invariant: Config serializes to TOML");
+    let schema = serde_json::to_value(&cfg).expect("invariant: Config serializes to JSON");
+    admit_unset_optionals(&mut reference, &schema);
+    reference.as_table_mut().expect("config table").insert(
+        "statement_vectors".into(),
+        toml::Value::try_from(&cfg.statement_vectors)
+            .expect("invariant: StatementVectorsConfig serializes to TOML"),
+    );
+    let shard = reference["shard"].as_table_mut().expect("shard table");
+    for field in [
+        "arena_capacity_bytes",
+        "wal_segment_size_bytes",
+        "wal_batch_bytes",
+    ] {
+        shard.insert(field.to_owned(), toml::Value::String(String::new()));
+    }
+    reference
 }
 
-/// Whether the reference tree marks the leaf at `path` as a `String`.
-/// A missing leaf returns `false` so the caller applies the numeric
-/// heuristic (correct for numeric `Option` cadences and unknown fields).
-fn reference_leaf_is_string(reference: &toml::Value, path: &[String]) -> bool {
-    let mut cursor = reference;
-    for segment in path {
-        let toml::Value::Table(table) = cursor else {
-            return false;
-        };
-        match table.get(segment) {
-            Some(next) => cursor = next,
-            None => return false,
+/// Every optional field is an override target even when its default is unset.
+/// An unset field's override value is coerced from its text alone; a string
+/// field whose value can look numeric must be set in `coercion_reference`.
+fn admit_unset_optionals(reference: &mut toml::Value, schema: &serde_json::Value) {
+    let (Some(table), serde_json::Value::Object(fields)) = (reference.as_table_mut(), schema)
+    else {
+        return;
+    };
+    for (name, field) in fields {
+        match table.get_mut(name) {
+            Some(child) => admit_unset_optionals(child, field),
+            None if field.is_null() => {
+                table.insert(name.clone(), toml::Value::Boolean(false));
+            }
+            None => {}
         }
     }
-    matches!(cursor, toml::Value::String(_))
+}
+
+fn reference_leaf<'a>(reference: &'a toml::Value, path: &[String]) -> Option<&'a toml::Value> {
+    path.iter()
+        .try_fold(reference, |cursor, segment| cursor.as_table()?.get(segment))
+}
+
+fn reference_leaf_is_string(reference: &toml::Value, path: &[String]) -> bool {
+    matches!(
+        reference_leaf(reference, path),
+        Some(toml::Value::String(_))
+    )
 }
 
 /// Coerce a raw env-var string to the most specific TOML scalar that fits.
@@ -1671,8 +2517,7 @@ fn set_path(value: &mut toml::Value, path: &[String], leaf: &str, reference: &to
 
 impl Config {
     /// Read config from disk and apply env overrides from the live process env.
-    #[allow(dead_code)] // used by main.rs; tests use load_with_env to avoid global env mutation.
-    pub fn load(path: impl AsRef<Path>) -> Result<Config, ConfigError> {
+    pub fn load(path: impl AsRef<Path>) -> Result<(Config, EnvOverrides), ConfigError> {
         let env: HashMap<String, String> = std::env::vars().collect();
         Self::load_with_env(path, &env)
     }
@@ -1682,31 +2527,109 @@ impl Config {
     pub fn load_with_env(
         path: impl AsRef<Path>,
         env: &HashMap<String, String>,
-    ) -> Result<Config, ConfigError> {
+    ) -> Result<(Config, EnvOverrides), ConfigError> {
         let path = path.as_ref();
         let raw = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
             path: path.to_owned(),
             source,
         })?;
-        let mut value: toml::Value = toml::from_str(&raw).map_err(|source| ConfigError::Parse {
-            path: path.to_owned(),
-            source,
+        let mut value: toml::Value = toml::from_str(&raw).map_err(|error| {
+            let offset = error.span().map_or(0, |span| span.start);
+            let line = raw.bytes().take(offset).filter(|&b| b == b'\n').count() + 1;
+            ConfigError::Parse {
+                path: path.to_owned(),
+                line,
+                message: error.message().to_owned(),
+            }
         })?;
-        apply_env_overrides(&mut value, env);
+        let overrides = apply_env_overrides(&mut value, env)?;
+        for (name, field) in [
+            (
+                "admin.token",
+                value.get("admin").and_then(|table| table.get("token")),
+            ),
+            (
+                "llm.credentials.kek",
+                value
+                    .get("llm")
+                    .and_then(|table| table.get("credentials"))
+                    .and_then(|table| table.get("kek")),
+            ),
+            (
+                "keystore.signing_seed",
+                value
+                    .get("keystore")
+                    .and_then(|table| table.get("signing_seed")),
+            ),
+        ] {
+            if field.is_some_and(|value| !value.is_str()) {
+                return Err(ConfigError::Invariant(format!("{name} must be a string")));
+            }
+        }
         let cfg: Config = value.try_into().map_err(|source| ConfigError::Validate {
             path: path.to_owned(),
             source,
         })?;
         cfg.validate_post()?;
-        cfg.validate_llm_provider()?;
-        Ok(cfg)
+        Ok((cfg, overrides))
+    }
+
+    /// Check all credentials required to start serving requests.
+    pub fn check_required(&self, env: &impl Fn(&str) -> Option<String>) -> Result<(), ConfigError> {
+        let mut missing = Vec::new();
+        if !self.admin.has_token() {
+            missing.push(
+                "\n  [admin] token\n      the operator secret every admin request presents\n      \
+                 set BRAIN__ADMIN__TOKEN, or token under [admin] in the config file"
+                    .to_owned(),
+            );
+        }
+
+        let EmbedderConfig::Openai(embedder) = &self.embedder;
+        if embedder.resolve_key_with(env).is_err() {
+            let (setting, hint) = match embedder.key_source() {
+                Some(EmbedderKeySource::Env(var)) => {
+                    (format!("key_env = {var:?}"), format!("set {var}"))
+                }
+                Some(EmbedderKeySource::File(path)) => (
+                    format!("key_file = {path:?}"),
+                    "make the named file readable and give it a nonblank key".to_owned(),
+                ),
+                None => (
+                    "key_env or key_file".to_owned(),
+                    "set key_env to the name of a variable holding the key, or key_file to a \
+                     readable file holding the key"
+                        .to_owned(),
+                ),
+            };
+            missing.push(format!(
+                "\n  [embedder] {setting}\n      the embedding endpoint's API key\n      {hint}"
+            ));
+        }
+
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            Err(ConfigError::MissingRequired(missing))
+        }
+    }
+
+    pub fn bounds_overrides(&self) -> brain_core::bounds::Overrides {
+        brain_core::bounds::Overrides {
+            wal_batch_bytes: self
+                .shard
+                .wal_batch_bytes
+                .map(|bytes| usize::try_from(bytes).unwrap_or(usize::MAX)),
+            llm_fanout: self.workers.extractor.batch_size,
+            inflight_memories_ceiling: self.bounds.inflight_memories_ceiling,
+            derivation_preparation_bytes: self.bounds.derivation_preparation_bytes,
+        }
     }
 
     /// Minimal valid `Config` used by integration tests that need to
     /// construct an [`AdminState`](crate::admin::AdminState) without
     /// reading a TOML file. Numeric defaults mirror `config/dev.toml`.
     #[doc(hidden)]
-    #[allow(dead_code)] // referenced by integration tests via #[path] mounts.
     pub fn for_tests() -> Self {
         Self {
             server: ServerConfig {
@@ -1714,34 +2637,41 @@ impl Config {
                 metrics_addr: "127.0.0.1:0".parse().expect("addr"),
                 admin_addr: "127.0.0.1:0".parse().expect("addr"),
                 tls: TlsConfig::default(),
+                loopback_confidential: default_loopback_confidential(),
             },
             storage: StorageConfig {
                 data_dir: PathBuf::from("/tmp/brain-test"),
-                shard_count: 1,
+                shard_count: Some(1),
             },
             shard: ShardConfig {
                 arena_capacity_bytes: 1u64 << 20,
                 wal_segment_size_bytes: 1u64 << 20,
-                wal_retention_segments: 4,
+                wal_batch_bytes: None,
+                write_embed_hedge_percent: default_write_embed_hedge_percent(),
             },
+            bounds: BoundsConfig::default(),
             hnsw: HnswConfig {
                 m: 16,
                 ef_construction: 64,
                 ef_search: 64,
                 ef_factor: 1,
+                pending_capacity: brain_index::PendingCapacity::default(),
             },
-            embedder: EmbedderConfig {
-                model: "test".into(),
-                cache_size: 1,
-                batch_size: 1,
-                batch_window_ms: 1,
-            },
+            embedder: EmbedderConfig::Openai(OpenaiEmbedderConfig {
+                base_url: "https://api.openai.com/v1".into(),
+                model: "text-embedding-3-small".into(),
+                dimensions: default_embedder_dimensions(),
+                key_env: Some("BRAIN_EMBED_OPENAI_KEY".into()),
+                key_file: None,
+            }),
             rerank: RerankConfig::default(),
             extractors: ExtractorsConfig::default(),
+            extraction: ExtractionConfig::default(),
             workers: WorkersConfig::default(),
+            memory: MemoryConfig::default(),
             index: IndexConfig::default(),
             retrieval: RetrievalConfig::default(),
-            precision: PrecisionConfig::default(),
+            statement_vectors: StatementVectorsConfig::default(),
             monitoring: MonitoringConfig::default(),
             admin: AdminConfig {
                 // Non-empty so the admin listener boots in tests; admin
@@ -1750,24 +2680,35 @@ impl Config {
             },
             summarizer: SummarizerConfig::default(),
             llm: LlmConfig::default(),
+            egress: EgressConfig::default(),
+            keystore: KeystoreConfig::default(),
         }
     }
 
     #[allow(clippy::too_many_lines)]
     fn validate_post(&self) -> Result<(), ConfigError> {
-        if self.storage.shard_count == 0 {
+        self.retrieval.query_embed_hedge()?;
+        self.shard.write_embed_hedge()?;
+        let width = self.statement_vectors.width;
+        #[cfg(target_os = "linux")]
+        let width_valid = StatementVectorWidth::new(width).is_ok();
+        #[cfg(not(target_os = "linux"))]
+        let width_valid =
+            (64..=brain_core::VECTOR_DIM as u16).contains(&width) && width.is_multiple_of(8);
+        if !width_valid {
+            return Err(ConfigError::Invariant(format!(
+                "statement_vectors.width must be in 64..=1024 in steps of 8, got {width}"
+            )));
+        }
+        let batch_size = self.statement_vectors.batch_size;
+        if !(1..=MAX_STATEMENT_VECTORS_PER_RECORD).contains(&batch_size) {
+            return Err(ConfigError::Invariant(format!(
+                "statement_vectors.batch_size must be in 1..=16, got {batch_size}"
+            )));
+        }
+        if self.storage.shard_count == Some(0) {
             return Err(ConfigError::Invariant(
                 "storage.shard_count must be >= 1".into(),
-            ));
-        }
-        if self.embedder.batch_size == 0 {
-            return Err(ConfigError::Invariant(
-                "embedder.batch_size must be >= 1".into(),
-            ));
-        }
-        if self.embedder.cache_size == 0 {
-            return Err(ConfigError::Invariant(
-                "embedder.cache_size must be >= 1".into(),
             ));
         }
         if self.hnsw.m < 2 {
@@ -1781,6 +2722,12 @@ impl Config {
         if self.hnsw.ef_search == 0 {
             return Err(ConfigError::Invariant("hnsw.ef_search must be >= 1".into()));
         }
+        let max_txn_ops = brain_ops::handlers::txn::MAX_TXN_OPS;
+        if self.hnsw.pending_capacity.get() < max_txn_ops as usize {
+            return Err(ConfigError::Invariant(format!(
+                "hnsw.pending_capacity must be >= {max_txn_ops}"
+            )));
+        }
         if self.shard.arena_capacity_bytes == 0 {
             return Err(ConfigError::Invariant(
                 "shard.arena_capacity_bytes must be > 0".into(),
@@ -1791,11 +2738,6 @@ impl Config {
                 "shard.wal_segment_size_bytes must be > 0".into(),
             ));
         }
-        if self.shard.wal_retention_segments == 0 {
-            return Err(ConfigError::Invariant(
-                "shard.wal_retention_segments must be >= 1".into(),
-            ));
-        }
         if self.server.tls.enabled
             && (self.server.tls.cert.is_none() || self.server.tls.key.is_none())
         {
@@ -1804,12 +2746,32 @@ impl Config {
             ));
         }
 
-        // A zero embedder batch window would flush every embed immediately —
-        // defeating batching without disabling it — so reject it explicitly.
-        require_nonzero(
-            "embedder.batch_window_ms",
-            u64::from(self.embedder.batch_window_ms),
-        )?;
+        // The one declared endpoint, checked at load: the day an operator
+        // first points a deployment at it is the wrong day to find out its
+        // URL sends a key in cleartext.
+        {
+            let EmbedderConfig::Openai(openai) = &self.embedder;
+            // Every layer below the dispatcher is built for this width, so a
+            // deployment asking for another one is refused here rather than
+            // having its every write refused by the arena.
+            let stored = brain_embed::VECTOR_DIM as u32;
+            if openai.dimensions != stored {
+                return Err(ConfigError::Invariant(format!(
+                    "`[embedder] dimensions` must be {stored}: vector frames, the HNSW graph \
+                     and the ENCODE_VECTOR_DIRECT contract are built for that width; got {}",
+                    openai.dimensions
+                )));
+            }
+            if openai.key_env.is_some() && openai.key_file.is_some() {
+                return Err(ConfigError::Invariant(
+                    "`[embedder]` must name exactly one of `key_env` or `key_file`; \
+                     a provider key is never a value in this file"
+                        .to_owned(),
+                ));
+            }
+            // The scheme and host rules a credential may be sent under.
+            openai.endpoint(self.egress.policy())?;
+        }
 
         // Worker cadences and queue depths. A zero interval busy-spins a shard
         // core (the scheduler sleeps for the interval each tick); a zero
@@ -1822,12 +2784,12 @@ impl Config {
         for (name, v) in [
             ("workers.decay_interval_sec", w.decay_interval_sec),
             (
-                "workers.consolidation_interval_sec",
-                w.consolidation_interval_sec,
-            ),
-            (
                 "workers.hnsw_maintenance_interval_sec",
                 w.hnsw_maintenance_interval_sec,
+            ),
+            (
+                "workers.space_graph_warm_interval_sec",
+                w.space_graph_warm_interval_sec,
             ),
             (
                 "workers.idempotency_cleanup_interval_sec",
@@ -1845,10 +2807,6 @@ impl Config {
             (
                 "workers.counter_reconciliation_interval_sec",
                 w.counter_reconciliation_interval_sec,
-            ),
-            (
-                "workers.statistics_update_interval_sec",
-                w.statistics_update_interval_sec,
             ),
             (
                 "workers.embedder_cache_eviction_interval_sec",
@@ -1883,6 +2841,7 @@ impl Config {
             "workers.temporal_edge.batch_size",
             w.temporal_edge.batch_size as u64,
         )?;
+        w.space_link_policy()?;
 
         require_nonzero("workers.causal_edge.interval_ms", w.causal_edge.interval_ms)?;
         require_nonzero(
@@ -1903,9 +2862,26 @@ impl Config {
             "workers.extractor.drain_per_cycle",
             w.extractor.drain_per_cycle as u64,
         )?;
+        // An explicitly configured fan-out of zero issues no provider call and
+        // derives nothing. Unset is not zero: it means the machine decides.
+        if let Some(batch_size) = w.extractor.batch_size {
+            require_nonzero("workers.extractor.batch_size", batch_size as u64)?;
+        }
         require_nonzero(
-            "workers.extractor.batch_size",
-            w.extractor.batch_size as u64,
+            "workers.extractor.max_apply_attempts_per_memory",
+            w.extractor.max_apply_attempts_per_memory as u64,
+        )?;
+        require_nonzero(
+            "workers.extractor.provider_reachable_window_ms",
+            w.extractor.provider_reachable_window_ms,
+        )?;
+        require_nonzero(
+            "workers.extractor.max_item_attributable_failures",
+            w.extractor.max_item_attributable_failures as u64,
+        )?;
+        require_nonzero(
+            "workers.extractor.max_transient_attempts",
+            w.extractor.max_transient_attempts as u64,
         )?;
 
         require_nonzero(
@@ -1928,6 +2904,19 @@ impl Config {
             "workers.statement_reclaim.period_seconds",
             w.statement_reclaim.period_seconds,
         )?;
+        require_nonzero(
+            "workers.frame_reclaim.period_seconds",
+            w.frame_reclaim.period_seconds,
+        )?;
+        require_nonzero(
+            "workers.frame_reclaim.batch_size",
+            w.frame_reclaim.batch_size as u64,
+        )?;
+
+        require_nonzero(
+            "workers.frame_reclaim.frame_ceiling",
+            w.frame_reclaim.frame_ceiling as u64,
+        )?;
 
         // Every LLM round-trip is bounded by this; a zero timeout would fail
         // instantly, hanging the consolidation worker on retries.
@@ -1937,71 +2926,6 @@ impl Config {
         )?;
 
         Ok(())
-    }
-
-    /// Hard, unconditional startup gate on the LLM provider key. An LLM
-    /// is a mandatory dependency of every Brain shard — it is not a tier
-    /// the operator can opt out of. Write-time HyPE hypothetical-question
-    /// generation is always-on (there is no flag to disable it), and HyPE
-    /// has no fallback path: without an LLM there are no question vectors,
-    /// no entity/statement/relation extraction, and the read-side
-    /// question-vector bridge is empty. So the server refuses to boot
-    /// without a provider key, period — there is no substrate-only mode.
-    ///
-    /// The key is read from the single `[llm] api_key` field — which the
-    /// generic `BRAIN__LLM__API_KEY` env override has already folded into
-    /// `self.llm` by this point, so there is exactly one source to check.
-    ///
-    /// There is no `[extractors.llm]` on/off gate — extraction is always-on
-    /// — so nothing can lift this requirement: the LLM is mandatory and a
-    /// missing key is always a hard startup error.
-    fn validate_llm_provider(&self) -> Result<(), ConfigError> {
-        match self.llm.mode {
-            // Per-namespace credentials: the serving key is not known until a
-            // write names its namespace, so there is nothing to check here
-            // beyond the broker being addressable. A keyless boot is correct
-            // in this mode — and only in this mode.
-            LlmMode::Broker => {
-                let Some(broker) = self.llm.broker.as_ref() else {
-                    return Err(ConfigError::Invariant(
-                        "`[llm] mode = \"broker\"` requires an `[llm.broker]` section with a \
-                         `url`. Without it no namespace can resolve a credential and every \
-                         write would fail at derivation time."
-                            .into(),
-                    ));
-                };
-                if broker.url.trim().is_empty() {
-                    return Err(ConfigError::Invariant(
-                        "`[llm.broker] url` is empty.".into(),
-                    ));
-                }
-                Ok(())
-            }
-            // One credential for every namespace. Unchanged from pre-BYOK: a
-            // missing key is a hard startup error, because HyPE is mandatory
-            // and always-on and there is nothing to fall back to.
-            LlmMode::Static => {
-                let have_provider = self
-                    .llm
-                    .api_key
-                    .as_deref()
-                    .is_some_and(|v| !v.trim().is_empty());
-                if !have_provider {
-                    return Err(ConfigError::Invariant(
-                        "no LLM provider key configured. Brain requires an LLM: write-time HyPE \
-                         hypothetical-question generation is mandatory and always-on, and the \
-                         write path (entity / statement / relation extraction) depends on it. \
-                         There is no way to disable HyPE or run without an LLM. \
-                         Set BRAIN__LLM__API_KEY in the environment, or `[llm] api_key` in the \
-                         config, and ensure `[llm] model` names a provider you hold a key for. \
-                         To resolve credentials per namespace instead (BYOK), set \
-                         `[llm] mode = \"broker\"` and configure `[llm.broker]`."
-                            .into(),
-                    ));
-                }
-                Ok(())
-            }
-        }
     }
 }
 
@@ -2014,28 +2938,600 @@ impl Config {
 mod tests {
     use super::*;
 
-    /// Every `[hnsw]` field must arrive at the index. This is the regression
-    /// guard for the original defect: the section was parsed, validated and
-    /// then read only by a metrics label, so `ef_search = 500` in config ran
-    /// an index with `ef_search = 64` and nothing said otherwise.
-    ///
-    /// Asserted with NON-default values on purpose — equal-to-default values
-    /// are exactly what hid the bug.
+    #[test]
+    fn preparation_ceiling_accepts_toml_and_environment_overrides() {
+        let mut value: toml::Value =
+            toml::from_str(include_str!("../../../../config/dev.toml")).unwrap();
+        value.as_table_mut().unwrap().insert(
+            "bounds".into(),
+            toml::from_str("inflight_memories_ceiling = 4").unwrap(),
+        );
+        let config: Config = value.clone().try_into().unwrap();
+        assert_eq!(config.bounds_overrides().inflight_memories_ceiling, Some(4));
+        let key = "BRAIN__BOUNDS__INFLIGHT_MEMORIES_CEILING";
+        let overrides = apply_env_overrides(&mut value, &env_of(&[(key, "2")])).unwrap();
+        assert_eq!(overrides.override_keys, [key]);
+        let config: Config = value.try_into().unwrap();
+        assert_eq!(config.bounds_overrides().inflight_memories_ceiling, Some(2));
+    }
+
+    #[test]
+    fn the_provider_pool_idle_timeout_defaults_and_rejects_zero() {
+        let default: super::LlmConfig = toml::from_str("").unwrap();
+        assert_eq!(default.pool_idle_timeout_secs.get(), 90);
+        let configured: super::LlmConfig = toml::from_str("pool_idle_timeout_secs = 15").unwrap();
+        assert_eq!(configured.pool_idle_timeout_secs.get(), 15);
+        assert!(toml::from_str::<super::LlmConfig>("pool_idle_timeout_secs = 0").is_err());
+    }
+
+    #[test]
+    fn extraction_provider_config_uses_model_limits_and_high_effort_by_default() {
+        use brain_llm::providers::{anthropic::AnthropicEffort, openai::OpenAiReasoningEffort};
+
+        for config in [
+            LlmExtractorConfig::default(),
+            toml::from_str("").unwrap(),
+            toml::from_str::<Config>(include_str!("../../../../config/dev.toml"))
+                .unwrap()
+                .extractors
+                .llm,
+            toml::from_str::<Config>(include_str!("../../../../config/docker.toml"))
+                .unwrap()
+                .extractors
+                .llm,
+        ] {
+            assert_eq!(config.max_tokens, None);
+            assert_eq!(
+                config.models.anthropic_effort("claude-sonnet-5-5"),
+                Some(AnthropicEffort::High)
+            );
+            assert_eq!(config.models.anthropic_effort("claude-haiku-4-5"), None);
+            assert_eq!(
+                config.models.openai_reasoning_effort("gpt-6.2-sol"),
+                OpenAiReasoningEffort::High
+            );
+        }
+    }
+
+    #[test]
+    fn extraction_provider_config_applies_overrides_to_the_named_models() {
+        use brain_llm::providers::{anthropic::AnthropicEffort, openai::OpenAiReasoningEffort};
+
+        let config: LlmExtractorConfig = toml::from_str(
+            r#"
+            max_tokens = 32000
+            [models.anthropic_effort]
+            "claude-sonnet-5-5" = "medium"
+            [models.openai_reasoning_effort]
+            "gpt-6.2-sol" = "none"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.max_tokens.map(NonZeroU32::get), Some(32_000));
+        assert_eq!(
+            config.models.anthropic_effort("claude-sonnet-5-5"),
+            Some(AnthropicEffort::Medium)
+        );
+        assert_eq!(
+            config.models.anthropic_effort("claude-opus-5-5"),
+            Some(AnthropicEffort::High)
+        );
+        assert_eq!(
+            config.models.openai_reasoning_effort("gpt-6.2-sol"),
+            OpenAiReasoningEffort::None
+        );
+        assert_eq!(
+            config.models.openai_reasoning_effort("gpt-6-luna"),
+            OpenAiReasoningEffort::High
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            let events = crate::logging::capture_json(|| config.log_provider_summary());
+            assert_eq!(events.len(), 3);
+            assert_eq!(events[0]["fields"]["declared_max_tokens"], 32_000);
+            assert_eq!(events[1]["fields"]["effort"], "medium");
+            assert_eq!(events[2]["fields"]["reasoning_effort"], "none");
+        }
+    }
+
+    #[test]
+    fn extraction_provider_config_refuses_zero_budget_and_unknown_effort() {
+        for text in [
+            "max_tokens = 0",
+            "[models.anthropic_effort]\nclaude = 'minimal'",
+            "[models.openai_reasoning_effort]\ngpt = 'automatic'",
+        ] {
+            assert!(
+                toml::from_str::<LlmExtractorConfig>(text).is_err(),
+                "{text}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn memories_history_policy_reported_in_config_summary() {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for LogBuffer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        fn captured(emit: impl FnOnce()) -> Vec<serde_json::Value> {
+            let log = LogBuffer::default();
+            let subscriber = tracing_subscriber::fmt()
+                .json()
+                .with_max_level(tracing::Level::INFO)
+                .with_writer({
+                    let log = log.clone();
+                    move || log.clone()
+                })
+                .finish();
+            tracing::subscriber::with_default(subscriber, emit);
+            let bytes = log.0.lock().unwrap();
+            serde_json::Deserializer::from_slice(&bytes)
+                .into_iter()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        }
+
+        let memory: MemoryConfig =
+            toml::from_str("max_entries_per_memory = 7\nmax_age = 11\n").unwrap();
+        let events = captured(|| memory.log_boot());
+        let fields = events
+            .iter()
+            .map(|event| &event["fields"])
+            .find(|fields| fields["message"] == "memory lifecycle configured")
+            .expect("memory lifecycle summary");
+        assert_eq!(fields["max_entries_per_memory"], serde_json::json!(7));
+        assert_eq!(fields["max_age_secs"], serde_json::json!(11));
+    }
+
+    #[test]
+    fn memories_forget_grace_rejects_overflow() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/docker.toml");
+        for (value, detail) in [
+            ("18446744074", "exceeds the Unix timestamp nanosecond range"),
+            ("unparseable", "must be a nonnegative integer in seconds"),
+        ] {
+            let env = env_of(&[("BRAIN__MEMORY__FORGET_GRACE", value)]);
+            let error = Config::load_with_env(&path, &env).unwrap_err().to_string();
+            assert!(error.contains("memory.forget_grace"), "{error}");
+            assert!(error.contains(detail), "{error}");
+        }
+    }
+
+    fn parse_statement_vectors(section: &str) -> Result<Config, toml::de::Error> {
+        let base = r#"
+[server]
+listen_addr = "127.0.0.1:7070"
+metrics_addr = "127.0.0.1:9090"
+admin_addr = "127.0.0.1:9091"
+
+[storage]
+data_dir = "fixture"
+
+[shard]
+arena_capacity_bytes = "1MiB"
+wal_segment_size_bytes = "4MiB"
+
+[hnsw]
+m = 16
+ef_construction = 64
+ef_search = 64
+
+[embedder]
+kind = "openai"
+base_url = "https://api.openai.com/v1"
+model = "text-embedding-3-small"
+key_env = "BRAIN_TEST_EMBEDDER_KEY"
+"#;
+        toml::from_str(&format!("{base}\n{section}"))
+    }
+
+    fn parsed_statement_vectors(section: &str) -> Config {
+        parse_statement_vectors(section).unwrap()
+    }
+
+    #[test]
+    fn statement_vectors_width_outside_range_is_refused() {
+        for width in [63, 100, 1032] {
+            let config = parsed_statement_vectors(&format!("[statement_vectors]\nwidth = {width}"));
+            let error = config.validate_post().unwrap_err().to_string();
+            assert!(
+                error.contains(&format!(
+                    "statement_vectors.width must be in 64..=1024 in steps of 8, got {width}"
+                )),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn statement_vectors_batch_outside_range_is_refused() {
+        for batch in [0, 17] {
+            let config =
+                parsed_statement_vectors(&format!("[statement_vectors]\nbatch_size = {batch}"));
+            let error = config.validate_post().unwrap_err().to_string();
+            assert!(
+                error.contains(&format!(
+                    "statement_vectors.batch_size must be in 1..=16, got {batch}"
+                )),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn statement_vectors_defaults_load() {
+        for section in ["", "[statement_vectors]"] {
+            let config = parsed_statement_vectors(section);
+            config.validate_post().unwrap();
+            assert_eq!(config.statement_vectors.width, 256);
+            assert_eq!(config.statement_vectors.batch_size, 16);
+        }
+    }
+
+    #[test]
+    fn statement_vectors_refuse_removed_prefix_truncation_key() {
+        let error = parse_statement_vectors("prefix_truncation = true")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("unknown field `prefix_truncation`"),
+            "{error}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn statement_vectors_resolve_default_width_without_opt_in() {
+        let config = parsed_statement_vectors("");
+        config.validate_post().unwrap();
+        let deployment = StatementVectorDeployment::resolve(
+            &config.statement_vectors,
+            &MachineBounds::default(),
+        );
+        assert_eq!(deployment.width().get(), 256);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn docker_preset_resolves_256_wide_statement_vectors() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/docker.toml");
+        let (config, _) = Config::load_with_env(path, &HashMap::new()).expect("load Docker preset");
+        let deployment = StatementVectorDeployment::resolve(
+            &config.statement_vectors,
+            &MachineBounds::default(),
+        );
+
+        assert_eq!(deployment.width().get(), 256);
+    }
+
+    fn env_of(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    fn env_key(path: &[String]) -> String {
+        format!("BRAIN__{}", path.join("__").to_ascii_uppercase())
+    }
+
+    fn leaf_paths(value: &serde_json::Value, path: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
+        match value {
+            serde_json::Value::Object(fields) => {
+                for (name, field) in fields {
+                    path.push(name.clone());
+                    leaf_paths(field, path, out);
+                    path.pop();
+                }
+            }
+            _ => out.push(path.clone()),
+        }
+    }
+
+    #[test]
+    fn extraction_worker_memory_limit_env_override_loads() {
+        let mut value = toml::Value::try_from(Config::for_tests()).unwrap();
+        let env = env_of(&[("BRAIN__EXTRACTION__WORKER__MEMORY_LIMIT_MB", "1024")]);
+        let overrides = apply_env_overrides(&mut value, &env).expect("the key is accepted");
+        assert_eq!(
+            overrides.override_keys,
+            ["BRAIN__EXTRACTION__WORKER__MEMORY_LIMIT_MB"]
+        );
+        let extraction: ExtractionConfig = value["extraction"]
+            .clone()
+            .try_into()
+            .expect("the override deserializes");
+        assert_eq!(
+            extraction.worker.memory_limit_mb,
+            std::num::NonZeroU64::new(1024)
+        );
+    }
+
+    #[test]
+    fn unknown_env_key_is_refused() {
+        let mut value = toml::Value::try_from(Config::for_tests()).unwrap();
+        for key in [
+            "BRAIN__EXTRACTION__WORKER__NO_SUCH_FIELD",
+            "BRAIN__NO_SUCH_SECTION__FIELD",
+            "BRAIN__EXTRACTION__WORKER",
+        ] {
+            let failed = apply_env_overrides(&mut value, &env_of(&[(key, "1")]))
+                .expect_err("an unknown key is refused");
+            assert!(
+                matches!(&failed, ConfigError::UnknownEnvKey(refused) if refused == key),
+                "{key}: {failed}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_config_field_including_unset_optionals_accepts_env_override() {
+        let schema = serde_json::to_value(Config::for_tests()).unwrap();
+        let mut paths = Vec::new();
+        leaf_paths(&schema, &mut Vec::new(), &mut paths);
+        assert!(paths
+            .iter()
+            .any(|path| path.join(".") == "extraction.worker.memory_limit_mb"));
+        let base = toml::Value::try_from(Config::for_tests()).unwrap();
+        let refused: Vec<_> = paths
+            .iter()
+            .map(|path| env_key(path))
+            .filter(|key| apply_env_overrides(&mut base.clone(), &env_of(&[(key, "1")])).is_err())
+            .collect();
+        assert!(refused.is_empty(), "refused env keys: {refused:?}");
+    }
+
+    #[derive(Debug, Deserialize, Serialize)]
+    struct FrameReclaimTestConfig {
+        #[serde(default)]
+        workers: WorkersConfig,
+    }
+
+    #[test]
+    fn space_link_policy_resolves_both_edge_sections() {
+        let cfg: FrameReclaimTestConfig = toml::from_str(
+            "[workers.auto_edge]\ntop_k = 3\nsimilarity_threshold = 0.9\n\
+             [workers.temporal_edge]\nwindow_seconds = 60\nweight_min = 0.2\n\
+             topical_threshold = 0.5\ncross_session = true\n",
+        )
+        .unwrap();
+        let policy = cfg.workers.space_link_policy().unwrap();
+        let auto = policy.auto().expect("auto_edge is enabled");
+        assert_eq!((auto.top_k(), auto.threshold()), (3, 0.9));
+        let temporal = policy.temporal().expect("temporal_edge is enabled");
+        assert_eq!(temporal.window_nanos(), 60_000_000_000);
+        assert_eq!(temporal.weight_min(), 0.2);
+        assert_eq!(temporal.topical(), 0.5);
+        assert!(temporal.cross_session());
+
+        let defaults = WorkersConfig::default().space_link_policy().unwrap();
+        assert_eq!(defaults.auto().map(|a| a.top_k()), Some(5));
+        assert_eq!(
+            defaults.temporal().map(|t| t.window_nanos()),
+            Some(1_800_000_000_000)
+        );
+    }
+
+    #[test]
+    fn space_link_policy_disables_a_stage_and_ignores_its_knobs() {
+        let cfg: FrameReclaimTestConfig = toml::from_str(
+            "[workers.auto_edge]\nenabled = false\ntop_k = 0\n\
+             [workers.temporal_edge]\nenabled = false\nweight_min = 2.0\n",
+        )
+        .unwrap();
+        let policy = cfg.workers.space_link_policy().unwrap();
+        assert!(policy.auto().is_none());
+        assert!(policy.temporal().is_none());
+    }
+
+    #[test]
+    fn space_link_policy_refuses_an_enabled_stage_out_of_range() {
+        for (document, section) in [
+            ("[workers.auto_edge]\ntop_k = 9\n", "workers.auto_edge"),
+            (
+                "[workers.auto_edge]\nsimilarity_threshold = 0.0\n",
+                "workers.auto_edge",
+            ),
+            (
+                "[workers.temporal_edge]\nwindow_seconds = 0\n",
+                "workers.temporal_edge",
+            ),
+            (
+                "[workers.temporal_edge]\nweight_min = 1.0\n",
+                "workers.temporal_edge",
+            ),
+            (
+                "[workers.temporal_edge]\ntopical_threshold = 1.5\n",
+                "workers.temporal_edge",
+            ),
+        ] {
+            let cfg: FrameReclaimTestConfig = toml::from_str(document).unwrap();
+            let error = cfg.workers.space_link_policy().unwrap_err().to_string();
+            assert!(error.contains(section), "{document}: {error}");
+        }
+    }
+
+    #[test]
+    fn omitted_frame_reclaim_section_defaults_to_enabled() {
+        for document in ["", "[workers]\n"] {
+            let cfg: FrameReclaimTestConfig = toml::from_str(document).unwrap();
+            assert!(cfg.workers.frame_reclaim.enabled);
+            assert_eq!(cfg.workers.frame_reclaim.period_seconds, 86_400);
+            assert_eq!(cfg.workers.frame_reclaim.batch_size, 16);
+            assert_eq!(cfg.workers.frame_reclaim.frame_ceiling, 64);
+            assert_eq!(
+                cfg.workers.frame_reclaim,
+                FrameReclaimWorkerConfig::default()
+            );
+        }
+    }
+
+    #[test]
+    fn frame_reclaim_fields_override_defaults_and_round_trip() {
+        for (field, value) in [
+            ("enabled", "false"),
+            ("period_seconds", "172800"),
+            ("batch_size", "3"),
+            ("frame_ceiling", "7"),
+        ] {
+            let cfg: FrameReclaimTestConfig =
+                toml::from_str(&format!("[workers.frame_reclaim]\n{field} = {value}\n")).unwrap();
+            let expected = match field {
+                "enabled" => FrameReclaimWorkerConfig {
+                    enabled: false,
+                    ..FrameReclaimWorkerConfig::default()
+                },
+                "period_seconds" => FrameReclaimWorkerConfig {
+                    period_seconds: 172_800,
+                    ..FrameReclaimWorkerConfig::default()
+                },
+                "batch_size" => FrameReclaimWorkerConfig {
+                    batch_size: 3,
+                    ..FrameReclaimWorkerConfig::default()
+                },
+                "frame_ceiling" => FrameReclaimWorkerConfig {
+                    frame_ceiling: 7,
+                    ..FrameReclaimWorkerConfig::default()
+                },
+                _ => unreachable!(),
+            };
+            assert_eq!(cfg.workers.frame_reclaim, expected);
+            let encoded = toml::to_string(&cfg).unwrap();
+            let decoded: FrameReclaimTestConfig = toml::from_str(&encoded).unwrap();
+            assert_eq!(decoded.workers.frame_reclaim, expected);
+        }
+    }
+
+    #[test]
+    fn frame_reclaim_rejects_zero_frame_ceiling() {
+        let parsed: FrameReclaimTestConfig =
+            toml::from_str("[workers.frame_reclaim]\nframe_ceiling = 0\n").unwrap();
+        let mut cfg = Config::for_tests();
+        cfg.workers.frame_reclaim = parsed.workers.frame_reclaim;
+        let error = cfg.validate_post().unwrap_err().to_string();
+        assert!(
+            error.contains("workers.frame_reclaim.frame_ceiling"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn frame_reclaim_rejects_unknown_fields() {
+        let error =
+            toml::from_str::<FrameReclaimTestConfig>("[workers.frame_reclaim]\nunknown = 1\n")
+                .unwrap_err();
+        assert!(error.to_string().contains("unknown field `unknown`"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn frame_reclaim_configuration_reaches_worker_builder() {
+        use brain_workers::Worker;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        struct UnusedDispatcher;
+        impl brain_embed::Dispatcher for UnusedDispatcher {
+            fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+                panic!("frame reclaim does not embed")
+            }
+            fn embed_batch<'a>(&'a self, _: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+                panic!("frame reclaim does not embed")
+            }
+            fn query_prefix(&self) -> &str {
+                ""
+            }
+            fn fingerprint(&self) -> [u8; 16] {
+                [0; 16]
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let parts = brain_workers::test_support::shard_parts(dir.path());
+        let writer = Arc::new(brain_ops::RealWriterHandle::new(
+            parts.stores,
+            parts.hnsw_writer,
+        ));
+        for enabled in [true, false] {
+            let cfg: FrameReclaimTestConfig = toml::from_str(&format!(
+                "[workers.frame_reclaim]\nenabled = {enabled}\nperiod_seconds = 172800\nbatch_size = 3\nframe_ceiling = 7\n"
+            ))
+            .unwrap();
+            let spawn = crate::shard::ShardSpawnConfig::new(dir.path(), Arc::new(UnusedDispatcher))
+                .with_frame_reclaim(
+                    cfg.workers.frame_reclaim.worker_config(),
+                    cfg.workers.frame_reclaim.knobs(),
+                );
+            let worker = brain_workers::FrameReclaimWorker::new(writer.clone())
+                .with_config(spawn.frame_reclaim().clone())
+                .with_knobs(spawn.frame_reclaim_knobs());
+            let received = worker.config();
+            assert_eq!(received.enabled, enabled);
+            assert_eq!(received.interval, Duration::from_secs(172_800));
+            assert_eq!(received.batch_size, 3);
+            assert_eq!(worker.knobs().frame_ceiling, 7);
+        }
+    }
+
+    /// The index uses the configured graph parameters and pending slot limit.
     #[test]
     fn every_hnsw_config_field_reaches_the_index() {
-        let cfg = HnswConfig {
-            m: 32,
-            ef_construction: 300,
-            ef_search: 128,
-            ef_factor: 4,
+        let graph = "m = 32\nef_construction = 300\nef_search = 128\nef_factor = 4\n";
+        let parse = |capacity| {
+            toml::from_str::<HnswConfig>(&format!("{graph}pending_capacity = {capacity}\n"))
         };
-        let p = cfg.index_params();
+        assert!(parse(0).is_err());
+        let default: HnswConfig = toml::from_str(graph).expect("default pending capacity");
+        assert_eq!(default.pending_capacity.get(), 1_024);
+
+        let mut cfg = Config::for_tests();
+        assert_eq!(cfg.hnsw.pending_capacity, default.pending_capacity);
+        cfg.hnsw = default;
+        cfg.validate_post().expect("default capacity validates");
+        cfg.hnsw = parse(999).expect("nonzero capacity parses");
+        let err = cfg
+            .validate_post()
+            .expect_err("capacity below transaction limit");
+        assert!(matches!(
+            err,
+            ConfigError::Invariant(message) if message == "hnsw.pending_capacity must be >= 1000"
+        ));
+        cfg.hnsw = parse(1_000).expect("transaction-sized capacity parses");
+        cfg.validate_post()
+            .expect("transaction-sized capacity validates");
+        let (index, writer) = brain_index::SharedHnsw::new_with_pending_capacity(
+            cfg.hnsw.index_params(),
+            cfg.hnsw.pending_capacity,
+        )
+        .expect("config-derived index settings must validate");
+        let p = index.params();
         assert_eq!(p.m, 32, "m must be carried");
         assert_eq!(p.ef_construction, 300, "ef_construction must be carried");
         assert_eq!(p.ef_search, 128, "ef_search must be carried");
         assert_eq!(p.ef_factor, 4, "ef_factor must be carried");
-        // And the result must be a legal set, or the shard panics at spawn.
-        assert!(p.validate().is_ok(), "config-derived params must validate");
+        assert!(writer.try_reserve(1_000).is_ok());
+        assert!(matches!(
+            writer.try_reserve(1_001),
+            Err(brain_index::PendingAdmissionError::BatchTooLarge {
+                requested: 1_001,
+                capacity: 1_000,
+            })
+        ));
     }
 
     /// `ef_factor` is absent from every config written before it existed, so
@@ -2050,34 +3546,202 @@ mod tests {
         );
     }
 
+    /// Every field of `[workers]` must be accounted for, and every cadence
+    /// among them must arrive at the worker config the scheduler reads.
+    ///
+    /// The scheduler takes `worker.config()` once, before its loop, and sleeps
+    /// on `cfg.interval` for the life of the process. A cadence not applied
+    /// before registration is therefore a cadence that never runs at all —
+    /// parsed, validated for non-zero, and then ignored.
+    ///
+    /// Asserted with distinct, NON-default probes on purpose. A probe equal to
+    /// the built-in cadence cannot tell a carried field from an ignored one,
+    /// and distinct probes are what catch a key wired to another worker's
+    /// kind.
+    ///
+    /// The destructuring is exhaustive on purpose. A new field in
+    /// `WorkersConfig` stops this test compiling until its author says whether
+    /// it is a cadence that has to reach a worker, and dropping a name from
+    /// the inventory leaves its binding unused.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn every_workers_cadence_reaches_its_worker() {
+        let cfg = WorkersConfig {
+            decay_interval_sec: Some(1_001),
+            hnsw_maintenance_interval_sec: Some(1_003),
+            space_graph_warm_interval_sec: Some(1_012),
+            idempotency_cleanup_interval_sec: Some(1_004),
+            slot_reclamation_interval_sec: Some(1_005),
+            wal_retention_interval_sec: Some(1_006),
+            edge_scrub_interval_sec: Some(1_007),
+            counter_reconciliation_interval_sec: Some(1_008),
+            embedder_cache_eviction_interval_sec: Some(1_010),
+            snapshot_interval_sec: Some(1_011),
+            ..WorkersConfig::default()
+        };
+
+        let WorkersConfig {
+            decay_interval_sec,
+            hnsw_maintenance_interval_sec,
+            space_graph_warm_interval_sec,
+            idempotency_cleanup_interval_sec,
+            slot_reclamation_interval_sec,
+            wal_retention_interval_sec,
+            edge_scrub_interval_sec,
+            counter_reconciliation_interval_sec,
+            embedder_cache_eviction_interval_sec,
+            snapshot_interval_sec,
+            auto_edge: _,
+            extractor: _,
+            temporal_edge: _,
+            causal_edge: _,
+            statement_reclaim: _,
+            frame_reclaim: _,
+            predicate_gc: _,
+            ambiguity_resolver: _,
+            confidence_sweep: _,
+            llm_cache_sweep: _,
+            supersession_sweeper: _,
+        } = cfg.clone();
+
+        // Fully qualified, because these are the names an operator reads in a
+        // validation error and writes in a config file.
+        let inventory = [
+            (
+                "workers.decay_interval_sec",
+                WorkerKind::Decay,
+                decay_interval_sec,
+            ),
+            (
+                "workers.hnsw_maintenance_interval_sec",
+                WorkerKind::HnswMaintenance,
+                hnsw_maintenance_interval_sec,
+            ),
+            (
+                "workers.space_graph_warm_interval_sec",
+                WorkerKind::SpaceGraphWarm,
+                space_graph_warm_interval_sec,
+            ),
+            (
+                "workers.idempotency_cleanup_interval_sec",
+                WorkerKind::IdempotencyCleanup,
+                idempotency_cleanup_interval_sec,
+            ),
+            (
+                "workers.slot_reclamation_interval_sec",
+                WorkerKind::SlotReclamation,
+                slot_reclamation_interval_sec,
+            ),
+            (
+                "workers.wal_retention_interval_sec",
+                WorkerKind::WalRetention,
+                wal_retention_interval_sec,
+            ),
+            (
+                "workers.edge_scrub_interval_sec",
+                WorkerKind::EdgeScrub,
+                edge_scrub_interval_sec,
+            ),
+            (
+                "workers.counter_reconciliation_interval_sec",
+                WorkerKind::CounterReconcile,
+                counter_reconciliation_interval_sec,
+            ),
+            (
+                "workers.embedder_cache_eviction_interval_sec",
+                WorkerKind::EmbedderCacheEvict,
+                embedder_cache_eviction_interval_sec,
+            ),
+            (
+                "workers.snapshot_interval_sec",
+                WorkerKind::Snapshot,
+                snapshot_interval_sec,
+            ),
+        ];
+
+        let resolved = cfg.maintenance_worker_configs();
+        assert_eq!(
+            inventory.len(),
+            resolved.len(),
+            "the inventory of [workers] cadences changed size: carry the field \
+             to its worker and name it here"
+        );
+
+        for (name, kind, declared) in inventory {
+            let declared = declared.expect("every probe above is set");
+            let defaults = WorkerConfig::defaults_for(kind);
+            assert_ne!(
+                declared,
+                defaults.interval.as_secs(),
+                "{name}'s probe equals the built-in cadence, so the assertion \
+                 below would pass against unwired code: pick another probe"
+            );
+            let (_, got) = resolved
+                .iter()
+                .find(|(resolved_kind, _)| *resolved_kind == kind)
+                .unwrap_or_else(|| panic!("{name} reaches no worker config"));
+            assert_eq!(
+                got.interval,
+                std::time::Duration::from_secs(declared),
+                "{name} must reach the worker config the scheduler reads"
+            );
+            // The cadence is the only knob a `[workers]` interval may move.
+            assert_eq!(
+                got.enabled, defaults.enabled,
+                "{name} must not change whether its worker is enabled"
+            );
+            assert_eq!(
+                got.batch_size, defaults.batch_size,
+                "{name} must not change its worker's batch size"
+            );
+            assert_eq!(
+                got.max_runtime, defaults.max_runtime,
+                "{name} must not change its worker's max runtime"
+            );
+        }
+
+        // Pairwise distinct, so a key wired to the wrong kind fails the
+        // assertion above rather than coinciding with it.
+        let mut carried: Vec<u64> = resolved
+            .iter()
+            .map(|(_, worker_cfg)| worker_cfg.interval.as_secs())
+            .collect();
+        carried.sort_unstable();
+        carried.dedup();
+        assert_eq!(
+            carried.len(),
+            resolved.len(),
+            "the probes must be pairwise distinct or a cross-wired key passes"
+        );
+
+        // An omitted cadence must leave the built-in one in place: a config
+        // naming none of these keys has to run exactly as no config at all.
+        for (kind, got) in WorkersConfig::default().maintenance_worker_configs() {
+            assert_eq!(
+                got.interval,
+                WorkerConfig::defaults_for(kind).interval,
+                "omitting a cadence must leave {} on its built-in interval",
+                kind.name()
+            );
+        }
+
+        // `access_boost` is a registered maintenance worker with no cadence
+        // key — twelve workers, eleven keys. It must not appear here, or
+        // registration would claim a cadence no config declares.
+        assert!(
+            !resolved
+                .iter()
+                .any(|(kind, _)| *kind == WorkerKind::AccessBoost),
+            "access_boost has no [workers] key and must resolve no cadence"
+        );
+    }
+
     #[test]
     fn human_bytes_binary_units() {
         assert_eq!(parse_human_bytes("1GiB").unwrap(), 1u64 << 30);
         assert_eq!(parse_human_bytes("256MiB").unwrap(), 256 * (1u64 << 20));
         assert_eq!(parse_human_bytes("4KiB").unwrap(), 4096);
         assert_eq!(parse_human_bytes("1TiB").unwrap(), 1u64 << 40);
-    }
-
-    #[test]
-    fn llm_provider_gate_requires_key_unconditionally() {
-        let mut cfg = Config::for_tests();
-
-        // No key → refuse to start.
-        cfg.llm.api_key = None;
-        assert!(
-            cfg.validate_llm_provider().is_err(),
-            "no provider key must fail startup — the LLM is mandatory"
-        );
-
-        // A key in `[llm] api_key` satisfies it. The generic
-        // `BRAIN__LLM__API_KEY` override folds into this same field before
-        // validation, so there is exactly one source to check.
-        cfg.llm.api_key = Some("sk-cfg".to_string());
-        assert!(cfg.validate_llm_provider().is_ok());
-
-        // Whitespace-only key does not count.
-        cfg.llm.api_key = Some("   ".to_string());
-        assert!(cfg.validate_llm_provider().is_err());
     }
 
     #[test]
@@ -2164,9 +3828,12 @@ mod tests {
             &reference,
             &["admin".into(), "token".into()]
         ));
+        // A hex sealing key is the strongest case for this guard: it can
+        // consist entirely of digits, and re-typing it to an integer would
+        // make the server refuse to boot on a valid key.
         assert!(reference_leaf_is_string(
             &reference,
-            &["llm".into(), "api_key".into()]
+            &["llm".into(), "credentials".into(), "kek".into()]
         ));
         assert!(reference_leaf_is_string(
             &reference,
@@ -2234,7 +3901,7 @@ mod tests {
     #[test]
     fn debug_redacts_secrets() {
         let mut cfg = Config::for_tests();
-        cfg.llm.api_key = Some("sk-supersecret-value".to_string());
+        cfg.llm.credentials.kek = Some("sk-supersecret-value".to_string());
         cfg.admin.token = Some("operator-token-value".to_string());
         let rendered = format!("{cfg:?}");
         assert!(
@@ -2251,81 +3918,332 @@ mod tests {
         );
     }
 
-    fn embedder(model: &str) -> EmbedderConfig {
-        EmbedderConfig {
-            model: model.to_owned(),
-            cache_size: 1,
-            batch_size: 1,
-            batch_window_ms: 1,
+    fn entry(base_url: &str) -> OpenaiEmbedderConfig {
+        OpenaiEmbedderConfig {
+            base_url: base_url.to_owned(),
+            model: "text-embedding-3-small".to_owned(),
+            dimensions: brain_embed::VECTOR_DIM as u32,
+            key_env: Some("BRAIN_EMBED_OPENAI_KEY".to_owned()),
+            key_file: None,
         }
     }
 
+    /// A config embedding through the explicit hosted variant.
+    fn hosted(api: OpenaiEmbedderConfig) -> Config {
+        let mut cfg = Config::for_tests();
+        cfg.embedder = EmbedderConfig::Openai(api);
+        cfg
+    }
+
+    /// The one embedder is the endpoint, and the section parses to it.
     #[test]
-    fn resolve_model_dir_honours_env() {
-        let cfg = embedder("bge-small-en-v1.5");
-        let env = |k: &str| match k {
-            "BRAIN_EMBED_MODEL_DIR" => Some("/var/lib/brain/models/x".to_owned()),
-            _ => None,
-        };
-        let p = cfg.resolve_model_dir_with(&env).unwrap();
-        assert_eq!(p, PathBuf::from("/var/lib/brain/models/x"));
+    fn the_embedder_is_the_configured_endpoint() {
+        let parsed: EmbedderConfig = toml::from_str(
+            "kind = \"openai\"\nbase_url = \"https://api.openai.com/v1\"\n\
+             model = \"text-embedding-3-small\"\nkey_env = \"K\"",
+        )
+        .expect("an endpoint section parses");
+        assert_eq!(parsed.model(), "text-embedding-3-small");
+        assert!(matches!(parsed, EmbedderConfig::Openai(_)));
     }
 
     #[test]
-    fn resolve_model_dir_honours_absolute_path() {
-        let cfg = embedder("/opt/models/bge");
-        let env = |_: &str| None;
-        let p = cfg.resolve_model_dir_with(&env).unwrap();
-        assert_eq!(p, PathBuf::from("/opt/models/bge"));
+    fn an_unknown_embedder_kind_is_refused() {
+        let err = toml::from_str::<EmbedderConfig>("kind = \"unsupported\"\nmodel = \"whatever\"")
+            .expect_err("only one kind is served")
+            .to_string();
+        assert!(err.contains("\"unsupported\""), "{err}");
+        assert!(err.contains("\"openai\""), "{err}");
+    }
+
+    /// An `[embedder]` section with no `kind` is refused naming the key, not
+    /// the fields of a variant the operator never selected.
+    #[test]
+    fn an_embedder_section_without_a_kind_is_refused_by_name() {
+        let err = toml::from_str::<EmbedderConfig>("model = \"text-embedding-3-small\"")
+            .expect_err("the kind is required")
+            .to_string();
+        assert!(err.contains("kind"), "{err}");
     }
 
     #[test]
-    fn resolve_model_dir_xdg_default() {
-        let cfg = embedder("bge-small-en-v1.5");
-        let env = |k: &str| match k {
-            "XDG_DATA_HOME" => Some("/home/dev/.local/share".to_owned()),
-            _ => None,
-        };
-        let p = cfg.resolve_model_dir_with(&env).unwrap();
+    fn a_provider_must_name_exactly_one_key_source() {
+        let mut api = entry("https://api.openai.com/v1");
+        api.key_env = None;
+        let mut cfg = hosted(api);
+        let err = cfg
+            .check_required(&|_| None)
+            .expect_err("neither source named");
+        assert!(
+            matches!(&err, ConfigError::MissingRequired(entries) if entries.iter().any(|entry| entry.contains("key_env"))),
+            "{err:?}"
+        );
+
+        let EmbedderConfig::Openai(api) = &mut cfg.embedder;
+        api.key_env = Some("BRAIN_EMBED_OPENAI_KEY".into());
+        assert!(cfg.validate_post().is_ok(), "one source is enough");
+
+        let EmbedderConfig::Openai(api) = &mut cfg.embedder;
+        api.key_file = Some(PathBuf::from("/run/secrets/embed"));
+        let err = cfg.validate_post().expect_err("both sources named");
+        assert!(err.to_string().contains("exactly one"), "{err}");
+    }
+
+    /// A width other than the stored one would have the arena refuse every
+    /// write. It is refused at load, where an operator can read why.
+    #[test]
+    fn a_provider_must_ask_for_the_stored_width() {
+        let mut api = entry("https://api.openai.com/v1");
+        api.dimensions = 1536;
+        let mut cfg = hosted(api);
+        let err = cfg.validate_post().expect_err("a foreign width");
+        assert!(
+            err.to_string()
+                .contains(&brain_embed::VECTOR_DIM.to_string()),
+            "{err}"
+        );
+        assert!(err.to_string().contains("1536"), "{err}");
+        let EmbedderConfig::Openai(api) = &mut cfg.embedder;
+        api.dimensions = brain_embed::VECTOR_DIM as u32;
+        assert!(cfg.validate_post().is_ok());
+    }
+
+    /// A key sent over plain http is readable by everything on the path. The
+    /// hosted egress policy admits only https, and the refusal happens at load.
+    #[test]
+    fn http_to_a_host_that_is_not_the_loopback_is_refused_at_load() {
+        for base in [
+            "http://api.openai.com/v1",
+            "http://10.0.0.7:8000/v1",
+            "http://embed.internal/v1",
+        ] {
+            let cfg = hosted(entry(base));
+            let err = cfg.validate_post().unwrap_err().to_string();
+            assert!(err.contains("allowed scheme"), "{base}: {err}");
+        }
+    }
+
+    /// Local vLLM and Ollama development is why the development egress
+    /// policy exists: under it a loopback engine may be reached over http.
+    #[test]
+    fn a_loopback_engine_may_be_reached_over_http() {
+        for base in [
+            "http://localhost:8000/v1",
+            "http://127.0.0.1:11434/v1",
+            "http://[::1]:8000/v1",
+        ] {
+            let mut cfg = hosted(entry(base));
+            cfg.egress.allow_local_base_url = true;
+            assert!(cfg.validate_post().is_ok(), "{base} is a local engine");
+        }
+    }
+
+    /// An entry holds a variable name and a path, never key material.
+    /// `GET /v1/config` serialises this struct, so a key placed here would be
+    /// readable by every admin-token holder.
+    #[test]
+    fn the_hosted_entry_has_no_field_a_key_could_be_written_into() {
+        let json = serde_json::to_value(entry("https://api.openai.com/v1")).expect("serialises");
+        let mut fields: Vec<&str> = json
+            .as_object()
+            .expect("an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        fields.sort_unstable();
         assert_eq!(
-            p,
-            PathBuf::from("/home/dev/.local/share/brain/models/bge-small-en-v1.5"),
+            fields,
+            vec!["base_url", "dimensions", "key_env", "key_file", "model"],
+            "a new field here must not be able to hold a credential",
+        );
+        // `deny_unknown_fields` is what stops a key being smuggled in under
+        // a name this struct does not have.
+        assert!(toml::from_str::<OpenaiEmbedderConfig>(
+            "base_url = \"https://api.openai.com/v1\"\nmodel = \"m\"\napi_key = \"sk-live\""
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn a_key_is_read_from_the_variable_the_entry_names() {
+        let mut api = entry("https://api.openai.com/v1");
+        api.key_env = Some("BRAIN_TEST_EMBED_KEY".into());
+        let env = |k: &str| match k {
+            "BRAIN_TEST_EMBED_KEY" => Some("  sk-from-env\n".to_owned()),
+            _ => None,
+        };
+        assert_eq!(api.resolve_key_with(&env).expect("a key"), "sk-from-env");
+    }
+
+    #[test]
+    fn a_key_is_read_from_the_file_the_entry_names() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join("embed.key");
+        std::fs::write(&path, "sk-from-file\n").expect("write the key");
+        let mut api = entry("https://api.openai.com/v1");
+        api.key_env = None;
+        api.key_file = Some(path);
+        assert_eq!(
+            api.resolve_key_with(&|_| None).expect("a key"),
+            "sk-from-file"
         );
     }
 
+    /// Every refusal names the entry and the variable or the path, and nothing
+    /// that was read from either: these messages reach a log and an operator's
+    /// terminal.
     #[test]
-    fn resolve_model_dir_home_fallback() {
-        let cfg = embedder("bge-small-en-v1.5");
-        let env = |k: &str| match k {
-            "HOME" => Some("/home/dev".to_owned()),
-            _ => None,
-        };
-        let p = cfg.resolve_model_dir_with(&env).unwrap();
-        assert_eq!(
-            p,
-            PathBuf::from("/home/dev/.local/share/brain/models/bge-small-en-v1.5"),
+    fn a_key_failure_never_quotes_what_it_read() {
+        let mut api = entry("https://api.openai.com/v1");
+        api.key_env = Some("BRAIN_TEST_EMBED_KEY".into());
+        let rendered = api
+            .resolve_key_with(&|_| Some("   ".to_owned()))
+            .expect_err("whitespace is not a key")
+            .to_string();
+        assert!(rendered.contains("BRAIN_TEST_EMBED_KEY"), "{rendered}");
+        assert!(
+            rendered.contains("BRAIN_TEST_EMBED_KEY"),
+            "the refusal must name the source whose key is missing: {rendered}",
         );
+
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join("embed.key");
+        std::fs::write(&path, "sk-leaky-value").expect("write the key");
+        let mut api = entry("https://api.openai.com/v1");
+        api.key_env = None;
+        api.key_file = Some(path.clone());
+        let key = api.resolve_key_with(&|_| None).expect("a key");
+        assert_eq!(key, "sk-leaky-value");
+        std::fs::write(&path, "").expect("empty the key");
+        let rendered = api
+            .resolve_key_with(&|_| None)
+            .expect_err("an empty file is not a key")
+            .to_string();
+        assert!(!rendered.contains("sk-leaky-value"), "{rendered}");
+        assert!(rendered.contains("embed.key"), "{rendered}");
+        assert!(rendered.contains("embed.key"), "{rendered}");
+
+        // A repeated read from the same file must still quote nothing.
+        std::fs::write(&path, "sk-leaky-value").expect("restore the key");
+        assert_eq!(
+            api.resolve_key_with(&|_| None).expect("a key"),
+            "sk-leaky-value"
+        );
+        std::fs::write(&path, "   ").expect("blank the key");
+        let rendered = api
+            .resolve_key_with(&|_| None)
+            .expect_err("blank is not a key")
+            .to_string();
+        assert!(!rendered.contains("sk-leaky-value"), "{rendered}");
+        assert!(rendered.contains("embed.key"), "{rendered}");
     }
 
+    /// A hosted embedder's key is never in the config, so nothing about it
+    /// can reach `Debug` output either.
     #[test]
-    fn resolve_model_dir_rejects_relative_env() {
-        let cfg = embedder("bge-small-en-v1.5");
+    fn debug_output_of_the_embedder_carries_no_key() {
+        let cfg = hosted(entry("https://api.openai.com/v1"));
+        let rendered = format!("{cfg:?}");
+        assert!(rendered.contains("BRAIN_EMBED_OPENAI_KEY"), "{rendered}");
+        assert!(!rendered.contains("sk-"), "{rendered}");
+    }
+
+    /// A declared endpoint is what the deployment embeds through, and it is
+    /// checked at load like every other key.
+    #[test]
+    fn a_declared_hosted_entry_makes_the_deployment_hosted() {
+        let cfg = hosted(entry("https://api.betterrate.staging.scalerailabs.com/v1"));
+        assert!(matches!(cfg.embedder, EmbedderConfig::Openai(_)));
+        assert!(cfg.validate_post().is_ok());
+    }
+
+    /// The entry resolves to where to POST and what to ask for under the
+    /// OpenAI-compatible transport name used by the binding.
+    #[test]
+    fn the_hosted_entry_resolves_to_its_endpoint() {
+        let endpoint = entry("https://api.betterrate.staging.scalerailabs.com/v1")
+            .endpoint(brain_llm::EgressPolicy::Hosted)
+            .expect("a well-formed endpoint");
+        assert_eq!(endpoint.name(), "openai");
+        assert_eq!(
+            endpoint.embeddings_url(),
+            "https://api.betterrate.staging.scalerailabs.com/v1/embeddings"
+        );
+        assert_eq!(endpoint.model(), "text-embedding-3-small");
+        assert_eq!(endpoint.dimensions(), brain_embed::VECTOR_DIM as u32);
+    }
+
+    /// There is no `provider` key. A deployment that still names one is a
+    /// parse error, not a deployment that quietly embeds somewhere else.
+    #[test]
+    fn the_embedder_section_has_no_provider_selector() {
+        let err = toml::from_str::<EmbedderConfig>(
+            "kind = \"openai\"\nbase_url = \"https://api.openai.com/v1\"\nmodel = \"m\"\n\
+             key_env = \"K\"\nprovider = \"betterrate\"",
+        )
+        .expect_err("`provider` is not a key")
+        .to_string();
+        assert!(err.contains("provider"), "{err}");
+    }
+
+    /// There is no registry. A deployment that still declares one is a parse
+    /// error rather than a deployment with endpoints nothing reads.
+    #[test]
+    fn the_embedder_section_has_no_provider_registry() {
+        let err = toml::from_str::<EmbedderConfig>(
+            "kind = \"openai\"\nbase_url = \"https://api.openai.com/v1\"\nmodel = \"m\"\n\
+             key_env = \"K\"\n\n[providers.openai]\nbase_url = \"https://api.openai.com/v1\"\nmodel = \"m\"",
+        )
+        .expect_err("`providers` is not a key")
+        .to_string();
+        assert!(err.contains("providers"), "{err}");
+    }
+
+    /// The vector space is measured from the endpoint's rows and is not
+    /// configurable. An operator asserting one is a parse error rather than
+    /// an assertion that silently corrupts the index.
+    #[test]
+    fn the_hosted_entry_cannot_declare_a_vector_space() {
+        let err = toml::from_str::<OpenaiEmbedderConfig>(
+            "base_url = \"https://api.openai.com/v1\"\nmodel = \"m\"\nvector_space = \"openai:m:384\"",
+        )
+        .expect_err("a declared space is not a field");
+        assert!(err.to_string().contains("vector_space"), "{err}");
+    }
+
+    /// The entry reads its own key from its own source, and the key is never
+    /// a value in the file.
+    #[test]
+    fn the_openai_entry_reads_its_key_from_its_own_source() {
+        let mut api = entry("https://api.openai.com/v1");
+        api.key_env = Some("BRAIN_EMBED_OPENAI_KEY".into());
         let env = |k: &str| match k {
-            "BRAIN_EMBED_MODEL_DIR" => Some("relative/path".to_owned()),
+            "BRAIN_EMBED_OPENAI_KEY" => Some("sk-openai".to_owned()),
             _ => None,
         };
-        let err = cfg.resolve_model_dir_with(&env).unwrap_err();
-        assert!(matches!(err, ConfigError::Invariant(ref m) if m.contains("absolute")));
+        assert_eq!(api.resolve_key_with(&env).expect("a key"), "sk-openai");
     }
 
+    /// The hosted variant is checked at load, because every declared variant
+    /// is the live one.
     #[test]
-    fn resolve_model_dir_errors_without_env_or_home() {
-        let cfg = embedder("bge-small-en-v1.5");
-        let env = |_: &str| None;
-        assert!(matches!(
-            cfg.resolve_model_dir_with(&env),
-            Err(ConfigError::Invariant(_))
-        ));
+    fn a_hosted_entry_is_checked_at_load() {
+        let cfg = hosted(entry("http://embed.internal/v1"));
+        let err = cfg
+            .validate_post()
+            .expect_err("a cleartext host is refused at load");
+        assert!(err.to_string().contains("allowed scheme"), "{err}");
+    }
+
+    /// `dimensions` defaults to the stored width, so an entry that omits it
+    /// is the width every storage layer is built for.
+    #[test]
+    fn an_omitted_width_is_the_stored_width() {
+        let parsed: OpenaiEmbedderConfig = toml::from_str(
+            "base_url = \"https://api.openai.com/v1\"\nmodel = \"m\"\nkey_env = \"K\"",
+        )
+        .expect("an entry parses");
+        assert_eq!(parsed.dimensions, brain_embed::VECTOR_DIM as u32);
     }
 
     #[test]
@@ -2340,5 +4258,19 @@ mod tests {
         );
         // "true" coerces to a Boolean (unknown path → numeric heuristic).
         assert!(value["c"]["d"]["e"].as_bool().unwrap());
+    }
+
+    #[test]
+    fn egress_defaults_to_hosted_and_accepts_explicit_development_mode() {
+        assert_eq!(
+            EgressConfig::default().policy(),
+            brain_llm::EgressPolicy::Hosted
+        );
+        let development: EgressConfig = toml::from_str("allow_local_base_url = true").unwrap();
+        assert_eq!(development.policy(), brain_llm::EgressPolicy::Development);
+        let mut local = hosted(entry("http://127.0.0.1:8000/v1"));
+        assert!(local.validate_post().is_err());
+        local.egress = development;
+        assert!(local.validate_post().is_ok());
     }
 }

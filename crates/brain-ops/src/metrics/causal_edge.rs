@@ -18,7 +18,7 @@ pub enum CausalSkipReason {
     /// Statement has no evidence memories to anchor the effect side.
     NoEvidence = 2,
     /// Statement object isn't an entity or memory ref — `Value(_)` and
-    /// `Statement(_)` variants don't produce a memory→memory edge in v1.
+    /// `Statement(_)` variants don't produce a memory→memory edge.
     ObjectNotEntity = 3,
     /// No related statement on the cause-side entity, so there's nothing
     /// to walk back from `object` to a cause-anchoring memory.

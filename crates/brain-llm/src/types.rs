@@ -14,6 +14,8 @@ pub struct LlmMessage {
 pub enum LlmRole {
     User,
     Assistant,
+    /// Stable user data immediately preceding a user task.
+    CachedUserContext,
 }
 
 /// A system content block that may be marked for server-side prompt
@@ -21,12 +23,13 @@ pub enum LlmRole {
 ///
 /// Anthropic caches blocks tagged `cache_control: ephemeral` for 5
 /// minutes (rolling) and returns `cache_creation_input_tokens` +
-/// `cache_read_input_tokens` on the response. Steady-state target
-/// for repeated extractor / judge calls is a read ratio ≥ 0.7.
+/// `cache_read_input_tokens` on the response.
 ///
-/// Up to 4 cache breakpoints per request — typically used for a
-/// stable role block + a stable schema block, leaving the per-call
-/// user message uncached.
+/// Anthropic permits at most 4 cache breakpoints per request; the
+/// Anthropic client enforces that bound when it builds the system array.
+///
+/// OpenAI ignores the flag: its client flattens every system block into
+/// one system message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SystemBlock {
     pub text: String,
@@ -75,14 +78,14 @@ pub struct LlmRequest {
     pub response_schema: Option<serde_json::Value>,
     /// Sampling temperature. Defaults to 0.0 for determinism.
     pub temperature: f32,
-    /// Hard cap on response tokens.
+    /// Hard cap on response tokens. Zero selects the provider default.
     pub max_tokens: u32,
     /// Per-call HTTP timeout.
     pub timeout: std::time::Duration,
 }
 
 impl LlmRequest {
-    /// New request with `temperature = 0.0`, `max_tokens = 1024`,
+    /// New request with the provider's default output budget and temperature,
     /// 30-second timeout. Override fields with field assignment.
     pub fn new(model: impl Into<String>, user_text: impl Into<String>) -> Self {
         Self {
@@ -94,8 +97,25 @@ impl LlmRequest {
             }],
             response_schema: None,
             temperature: 0.0,
-            max_tokens: 1024,
+            max_tokens: 0,
             timeout: std::time::Duration::from_secs(30),
+        }
+    }
+
+    /// A compose request leaves evidence and row validation to the extraction boundary.
+    pub fn has_cached_user_context(&self) -> bool {
+        self.messages
+            .iter()
+            .any(|message| message.role == LlmRole::CachedUserContext)
+    }
+
+    /// Use a provider-specific budget when the request leaves it implicit.
+    #[must_use]
+    pub fn output_budget(&self, default: u32) -> u32 {
+        if self.max_tokens == 0 {
+            default
+        } else {
+            self.max_tokens
         }
     }
 
@@ -108,7 +128,7 @@ impl LlmRequest {
     }
 
     /// Approximate input-token count for cost estimation.
-    /// `chars / 4` is a coarse proxy good enough for budget gating.
+    /// `chars / 4` is a coarse proxy suitable for projected-spend telemetry.
     #[must_use]
     pub fn approx_input_tokens(&self) -> u64 {
         let mut chars: usize = self
@@ -169,9 +189,9 @@ pub struct LlmResponse {
     /// from token counts via the operator's pricing config; the
     /// LLM extractor writes this to the audit row.
     pub cost_micro_usd: u64,
-    /// Concrete model version string from the provider (e.g.,
-    /// `"claude-haiku-4-5-20240307"`). Used downstream for drift
-    /// detection.
+    /// Concrete model version string the provider reported, which is
+    /// usually the requested model id plus a dated snapshot suffix. Used
+    /// downstream for drift detection.
     pub model_version: String,
     /// The provider stopped because the output hit `max_tokens`, not
     /// because the model finished (OpenAI `finish_reason == "length"`,

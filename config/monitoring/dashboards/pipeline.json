@@ -1,0 +1,220 @@
+{
+  "title": "Brain — Pipeline",
+  "uid": "brain-pipeline",
+  "schemaVersion": 39,
+  "tags": ["brain"],
+  "time": { "from": "now-6h", "to": "now" },
+  "refresh": "30s",
+  "templating": { "list": [] },
+  "annotations": { "list": [] },
+  "links": [
+    {
+      "title": "Brain — Drill-down",
+      "type": "link",
+      "url": "/d/brain-drilldown",
+      "keepTime": true,
+      "includeVars": true
+    },
+    {
+      "title": "Brain — Overview",
+      "type": "link",
+      "url": "/d/brain-overview",
+      "keepTime": true,
+      "includeVars": true
+    },
+    {
+      "title": "Brain — Attribution",
+      "type": "link",
+      "url": "/d/brain-attribution",
+      "keepTime": true,
+      "includeVars": true
+    },
+    {
+      "title": "Brain — Memory Growth",
+      "type": "link",
+      "url": "/d/brain-memory-growth",
+      "keepTime": true,
+      "includeVars": true
+    }
+  ],
+  "panels": [
+    {
+      "id": 1,
+      "title": "ENCODE Mean Time per Request by Stage",
+      "type": "timeseries",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 0},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "description": "Mean recorded stage time per shard-served request over five minutes.",
+      "fieldConfig": {"defaults": {"unit": "s", "custom": {"drawStyle": "bars", "fillOpacity": 85, "stacking": {"mode": "normal", "group": "A"}}}, "overrides": []},
+      "targets": [
+        {
+          "expr": "sum by (stage) (rate(brain_stage_duration_seconds_sum{op=\"encode\"}[5m])) / on () group_left sum(rate(brain_requests_total{op=\"encode\",shard!=\"none\"}[5m]))",
+          "legendFormat": "{{stage}}",
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "prometheus"}
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "RECALL Mean Time per Request by Stage",
+      "type": "timeseries",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 0},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "description": "Mean recorded stage time per shard-served request over five minutes.",
+      "fieldConfig": {"defaults": {"unit": "s", "custom": {"drawStyle": "bars", "fillOpacity": 85, "stacking": {"mode": "normal", "group": "A"}}}, "overrides": []},
+      "targets": [
+        {
+          "expr": "sum by (stage) (rate(brain_stage_duration_seconds_sum{op=\"recall\"}[5m])) / on () group_left sum(rate(brain_requests_total{op=\"recall\",shard!=\"none\"}[5m]))",
+          "legendFormat": "{{stage}}",
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "prometheus"}
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Refusals by Operation",
+      "type": "timeseries",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {"defaults": {"unit": "suffix: refusals/s"}, "overrides": []},
+      "targets": [
+        {
+          "expr": "sum by (op) (rate(brain_requests_total{outcome=\"refused\"}[5m]))",
+          "legendFormat": "{{op}}",
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "prometheus"}
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "title": "Write-lane backpressure by cause",
+      "type": "timeseries",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {"defaults": {"unit": "suffix: refusals/s"}, "overrides": []},
+      "targets": [
+        {
+          "expr": "sum by (shard, cause) (rate(brain_space_write_backpressure_total[5m]))",
+          "legendFormat": "shard {{shard}} · {{cause}}",
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "prometheus"}
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Maximum Space Write-lane Queue Depth",
+      "type": "timeseries",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 16},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
+      "targets": [
+        {
+          "expr": "brain_space_write_queue_depth_max",
+          "legendFormat": "{{instance}} · shard {{shard}}",
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "prometheus"}
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "title": "Space Write-lane Wait",
+      "type": "timeseries",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 16},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.5, sum by (instance, shard, le) (rate(brain_space_write_wait_seconds_bucket[5m]))) * 1000",
+          "legendFormat": "{{instance}} · shard {{shard}} · p50",
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "prometheus"}
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum by (instance, shard, le) (rate(brain_space_write_wait_seconds_bucket[5m]))) * 1000",
+          "legendFormat": "{{instance}} · shard {{shard}} · p99",
+          "refId": "B",
+          "datasource": {"type": "prometheus", "uid": "prometheus"}
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "title": "Space Write-lane Service",
+      "type": "timeseries",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 24},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.5, sum by (instance, shard, le) (rate(brain_space_write_service_seconds_bucket[5m]))) * 1000",
+          "legendFormat": "{{instance}} · shard {{shard}} · p50",
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "prometheus"}
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum by (instance, shard, le) (rate(brain_space_write_service_seconds_bucket[5m]))) * 1000",
+          "legendFormat": "{{instance}} · shard {{shard}} · p99",
+          "refId": "B",
+          "datasource": {"type": "prometheus", "uid": "prometheus"}
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "title": "Space Write-lane Append p99",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 32,
+        "w": 24,
+        "h": 8
+      },
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": { "defaults": { "unit": "ms" } },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.99, sum by (instance, shard, le) (rate(brain_space_write_append_seconds_bucket[5m]))) * 1000",
+          "legendFormat": "{{instance}} · shard {{shard}}",
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "prometheus"}
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "title": "Dispatch Queue and Admission Stage p99",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 40,
+        "w": 24,
+        "h": 8
+      },
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": { "defaults": { "unit": "ms" } },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.99, sum by (instance, op, stage, le) (rate(brain_stage_duration_seconds_bucket{stage=~\"queue|admit\"}[5m]))) * 1000",
+          "legendFormat": "{{instance}} · {{op}} · {{stage}}",
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "prometheus"}
+        }
+      ]
+    }
+  ]
+}

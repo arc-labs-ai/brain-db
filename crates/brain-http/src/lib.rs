@@ -11,12 +11,16 @@
 //!
 //! ## What this crate owns
 //!
-//! - **Routing** — small `match`-based [`Router`](router).
-//! - **Error mapping** — Brain-specific [`Error`] taxonomy.
-//! - **SSE flush discipline** — [`sse`] handlers flush after every
-//!   event (the bug frameworks get right and naive implementations
-//!   get wrong).
-//! - **WebSocket close handshake** — explicit tri-state close machine.
+//! - **Routing** — [`Router`](router), a linear scan over registered
+//!   exact and prefix specs.
+//! - **Error mapping** — Brain-specific [`Error`] taxonomy and its
+//!   status table.
+//! - **SSE flush discipline** — one event per [`http_body::Frame`], so
+//!   each event is its own chunk and its own flush.
+//! - **WebSocket upgrade** — request validation,
+//!   `Sec-WebSocket-Accept` derivation, the `101` response, and the
+//!   bridge from hyper's `Upgraded` to a `WebSocketStream`.
+//! - **Bounded body reads** and per-request / per-connection limits.
 //!
 //! ## What hyper owns (so we don't)
 //!
@@ -25,6 +29,11 @@
 //! - Chunked transfer encoding.
 //! - Body backpressure.
 //! - Body trait ([`http_body::Body`]) and standard combinators.
+//!
+//! ## What tokio-tungstenite owns
+//!
+//! Everything below the upgrade: frame parsing and masking, control
+//! frames, the close handshake, and per-message size limits.
 //!
 //! ## Feature flags
 //!
@@ -41,6 +50,7 @@
 pub mod body;
 pub mod error;
 pub mod observability;
+pub mod problem;
 pub mod service;
 
 #[cfg(feature = "server")]

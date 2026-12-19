@@ -1,4 +1,3 @@
-#![allow(clippy::arc_with_non_send_sync)] // OpsContext is !Send
 //! Counter reconciliation worker tests.
 //!
 //! Guards repair of drifted per-memory edge counters: the worker
@@ -7,19 +6,19 @@
 //! cycle. Pins the no-op case (already correct), per-cycle batch caps,
 //! and cursor advance across cycles so the full table is swept.
 
+use redb::ReadableTable;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use brain_core::{EdgeKind, MemoryId, MemoryKind, SessionId, SpaceId};
-use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
+use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_metadata::tables::edge::{
     derived_by, link, origin, zero_disambiguator, EdgeData, EDGES_REVERSE_TABLE, EDGES_TABLE,
 };
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
-use brain_metadata::MetadataDb;
-use brain_ops::{OpsContext, RealWriterHandle};
-use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
+use brain_ops::OpsContext;
+use brain_planner::SharedMetadataDb;
 use brain_workers::{CounterReconcileWorker, Worker, WorkerConfig, WorkerContext};
 use uuid::Uuid;
 
@@ -29,11 +28,14 @@ use uuid::Uuid;
 
 struct NopDispatcher;
 impl Dispatcher for NopDispatcher {
-    fn embed(&self, _: &str) -> Result<[f32; VECTOR_DIM], EmbedError> {
-        Ok([0.0; VECTOR_DIM])
+    fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
     }
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
-        Ok(vec![[0.0; VECTOR_DIM]; texts.len()])
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move { Ok(vec![[0.0; VECTOR_DIM]; texts.len()]) })
+    }
+    fn query_prefix(&self) -> &str {
+        ""
     }
     fn fingerprint(&self) -> [u8; 16] {
         [0; 16]
@@ -41,25 +43,26 @@ impl Dispatcher for NopDispatcher {
 }
 
 struct Fixture {
-    ctx: Arc<OpsContext>,
+    ctx: Rc<OpsContext>,
     metadata: SharedMetadataDb,
     _tempdir: tempfile::TempDir,
 }
 
 fn build_fixture() -> Fixture {
-    let tempdir = tempfile::tempdir().unwrap();
-    let db_path = tempdir.path().join("metadata.redb");
-    let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let writer = Arc::new(RealWriterHandle::new(metadata.clone(), hnsw_writer));
-    let executor = ExecutorContext::new(
+    open_fixture(tempfile::tempdir().unwrap())
+}
+
+fn open_fixture(tempdir: tempfile::TempDir) -> Fixture {
+    let fx = brain_workers::test_support::shard_fixture(
+        tempdir.path(),
         Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
-        shared,
-        metadata.clone(),
-        writer as Arc<dyn WriterHandle>,
     );
+    // The store the sweep reaches, not the shard store.
+    let metadata = fx.tenant.clone();
+    let executor = fx.executor;
+
     Fixture {
-        ctx: Arc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)),
+        ctx: Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)),
         metadata,
         _tempdir: tempdir,
     }
@@ -96,6 +99,8 @@ fn seed_memory_with_counts(
             SessionId(1),
             slot,
             1,
+            None,
+            brain_core::TrustTier::Observed,
             MemoryKind::Episodic,
             [0; 16],
             0.5,
@@ -142,7 +147,7 @@ fn read_counts(metadata: &SharedMetadataDb, id: MemoryId) -> (u32, u32) {
 
 async fn run_one(
     worker: &CounterReconcileWorker,
-    ops: Arc<OpsContext>,
+    ops: Rc<OpsContext>,
 ) -> Result<usize, brain_workers::WorkerError> {
     let shutdown_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let wctx = WorkerContext {
@@ -206,13 +211,15 @@ fn over_counted_in_is_fixed() {
     glommio_run(|| async {
         let fix = build_fixture();
         let a = seed_memory_with_counts(&fix.metadata, 1, 0, 0);
-        let b = seed_memory_with_counts(&fix.metadata, 2, 0, 5); // claims 5 in, has 1
+        let b = seed_memory_with_counts(&fix.metadata, 2, 0, 5);
+        let c = seed_memory_with_counts(&fix.metadata, 3, 0, 0);
         seed_edge_raw(&fix.metadata, a, EdgeKind::FollowedBy, b);
+        seed_edge_raw(&fix.metadata, c, EdgeKind::FollowedBy, b);
 
         let worker = CounterReconcileWorker::new().with_config(batchy_config(100));
         let fixed = run_one(&worker, fix.ctx).await.unwrap();
         assert!(fixed >= 1);
-        assert_eq!(read_counts(&fix.metadata, b).1, 1);
+        assert_eq!(read_counts(&fix.metadata, b).1, 2);
     });
 }
 
@@ -286,6 +293,32 @@ fn cursor_advances_across_cycles() {
         for slot in 1..=12u64 {
             assert_eq!(read_counts(&fix.metadata, make_id(slot)), (0, 0));
         }
+    });
+}
+
+#[test]
+fn edge_cursor_survives_store_reopen() {
+    glommio_run(|| async {
+        let (dir, first, second) = {
+            let fix = build_fixture();
+            let first = seed_memory_with_counts(&fix.metadata, 1, 0, 0);
+            let second = seed_memory_with_counts(&fix.metadata, 2, 7, 7);
+            let worker = CounterReconcileWorker::new().with_config(batchy_config(1));
+            assert_eq!(run_one(&worker, Rc::clone(&fix.ctx)).await.unwrap(), 0);
+            assert_eq!(read_counts(&fix.metadata, second), (7, 7));
+
+            seed_memory_with_counts(&fix.metadata, 1, 9, 9);
+            (fix._tempdir, first, second)
+        };
+
+        let fix = open_fixture(dir);
+        let worker = CounterReconcileWorker::new().with_config(batchy_config(1));
+        assert_eq!(run_one(&worker, Rc::clone(&fix.ctx)).await.unwrap(), 1);
+        assert_eq!(read_counts(&fix.metadata, first), (9, 9));
+        assert_eq!(read_counts(&fix.metadata, second), (0, 0));
+
+        assert_eq!(run_one(&worker, Rc::clone(&fix.ctx)).await.unwrap(), 1);
+        assert_eq!(read_counts(&fix.metadata, first), (0, 0));
     });
 }
 

@@ -8,8 +8,11 @@ use serde::{Deserialize, Serialize};
 
 /// The statement kinds — the *shape* of a fact, not its topic.
 ///
-/// A memory question is answered by the shape of the data, so we classify
-/// every statement into one of a small, closed set of behavioral kinds.
+/// A memory question is answered by the shape of the data, so every
+/// statement carries a behavioral kind. The set is open: six built-in
+/// kinds plus [`StatementKind::Custom`], a user-declared kind on any byte
+/// from `FIRST_CUSTOM_BYTE` (6) up.
+///
 /// The topic (the predicate, e.g. `works_at` / `donated_bone_marrow_to`) is
 /// an open, unbounded space and is NOT part of this enum — it is captured
 /// free-text and embedded. Storage and read-shape semantics derive from the
@@ -79,6 +82,17 @@ impl StatementKind {
     #[must_use]
     pub const fn is_builtin(self) -> bool {
         !matches!(self, Self::Custom(_))
+    }
+
+    /// True iff the kind is the one its byte decodes to. `Custom(0..=5)`
+    /// carries a built-in byte and is not canonical: it is stored and read
+    /// back as the built-in kind.
+    #[must_use]
+    pub const fn is_canonical(self) -> bool {
+        match self {
+            Self::Custom(b) => b >= Self::FIRST_CUSTOM_BYTE,
+            _ => true,
+        }
     }
 
     /// The behavioral semantics for a *built-in* kind. Returns `None` for
@@ -290,6 +304,18 @@ mod tests {
         assert_eq!(StatementKind::from_u8(255), StatementKind::Custom(255));
         assert!(StatementKind::Attribute.is_builtin());
         assert!(!StatementKind::Custom(7).is_builtin());
+    }
+
+    #[test]
+    fn statement_kind_is_canonical_iff_it_round_trips() {
+        for b in 0..=u8::MAX {
+            let custom = StatementKind::Custom(b);
+            assert_eq!(
+                custom.is_canonical(),
+                StatementKind::from_u8(custom.as_u8()) == custom
+            );
+            assert!(StatementKind::from_u8(b).is_canonical());
+        }
     }
 
     #[test]

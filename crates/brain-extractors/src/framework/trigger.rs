@@ -7,10 +7,12 @@
 //! out-of-band events (an explicit demand call, a cron tick, a schema
 //! migration) the encode worker doesn't own, so they must NOT run here.
 //!
-//! The where-clause evaluator is deliberately small. It covers the two
-//! documented field refs — `memory.text matches /re/` and
-//! `memory.kind = <value>` — plus `and` / `or` composition and the `in`
-//! membership test. Anything it can't resolve (an unknown field, an
+//! The where-clause evaluator is deliberately small. It resolves two
+//! memory fields — `memory.text` and `memory.kind`, each also accepted
+//! in its bare spelling — and supports `matches /re/` on the text,
+//! `=` / `!=` / `in` on either, and `and` / `or` composition. Ordered
+//! comparisons are not meaningful over these fields and never match.
+//! Anything it can't resolve (an unknown field, an
 //! unsupported operator, a bad regex) degrades to non-matching (the
 //! extractor is skipped for that memory) with a `trace!` — never a
 //! panic, and never a silent run over an out-of-scope memory.
@@ -34,7 +36,8 @@ pub enum TriggerDecision {
     NotOnEncode,
 }
 
-/// Decide whether `trigger` fires for `mem` on the ENCODE path.
+/// Decide whether a configured extractor runs on ENCODE. Text filters match
+/// the utterance alone.
 #[must_use]
 pub fn evaluate_trigger_on_encode(trigger: &TriggerExpr, mem: &Memory) -> TriggerDecision {
     match trigger {
@@ -163,19 +166,20 @@ fn memory_kind_str(kind: MemoryKind) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use brain_core::nodes::{Attachment, SourceContext, SourceContextParts};
     use brain_core::{MemoryId, Salience, SessionId, SpaceId};
 
     fn mem_with(text: &str, kind: MemoryKind) -> Memory {
         Memory {
+            source_context: None,
             id: MemoryId::pack(0, 1, 0),
             space: SpaceId::new(),
             session_id: SessionId(0),
             kind,
             salience: Salience::default(),
             text: Some(text.to_string()),
-            created_at_unix_ms: 0,
+            ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
             last_accessed_at_unix_ms: 0,
-            occurred_at_unix_nanos: None,
         }
     }
 
@@ -230,8 +234,32 @@ mod tests {
             ),
             TriggerDecision::Run
         );
+        let caption = Attachment {
+            media_type: "image/png".into(),
+            text: "Invoice".into(),
+        };
+        let memory = Memory {
+            source_context: Some(
+                SourceContext::new(
+                    SourceContextParts {
+                        created_at: None,
+                        creator: None,
+                        submitter: None,
+                        audience: Vec::new(),
+                        source: None,
+                        attachments: vec![caption],
+                        lang: None,
+                        region: None,
+                        segments: Vec::new(),
+                    },
+                    "nothing relevant",
+                )
+                .unwrap(),
+            ),
+            ..mem_with("nothing relevant", MemoryKind::Episodic)
+        };
         assert_eq!(
-            evaluate_trigger_on_encode(&t, &mem_with("nothing relevant", MemoryKind::Episodic)),
+            evaluate_trigger_on_encode(&t, &memory),
             TriggerDecision::SkipFilter
         );
     }

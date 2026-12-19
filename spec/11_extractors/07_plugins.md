@@ -1,139 +1,202 @@
 # 11.07 Plugin Surface
 
-Two compile-time plugin traits let third parties extend Brain's extraction pipeline without forking the workspace. Plugins run on the writer's executor under strict isolation rules.
+> **Nothing drives this surface.** `brain-plugins` defines three compile-time
+> traits and a registry to hold implementations of them. No crate in the
+> workspace depends on `brain-plugins`, no production code path constructs a
+> `PluginRegistry`, and the dispatch seam the write pipeline would call has no
+> production call site. No connector implementation exists at all. What follows
+> is the shape of the trait surface, not a description of a running subsystem.
 
-## 1. Why plugins exist
+## 1. What the surface is for
 
-The pattern → classifier → LLM pipeline is opinionated. Real deployments need entry points for behavior that doesn't fit neatly into any of the three tiers:
+The pattern → classifier → LLM pipeline is opinionated. The traits exist as
+entry points for behaviour that does not fit any of the three tiers — work that
+*shapes* the input to extraction, or feeds it, rather than producing structured
+Entities / Statements / Relations from text:
 
-- Surface normalization (emoji-to-text, casing, punctuation) that should happen before deduplication.
-- External-system lookups (a CRM, a directory service) that enrich a candidate before extraction continues.
+- Surface normalisation (emoji-to-text, casing, punctuation) applied to
+  candidate items before persistence.
+- Pulling raw memories from an external system (a drive, a repository, a chat
+  export) so they can be encoded.
 
-Both are out-of-scope for the core extractor traits — they don't produce structured Statements / Entities / Relations from text, they shape the input to those that do. Plugins are the right granularity.
+## 2. The three traits
 
-## 2. The two traits
+`RecallPlugin` is the lifecycle base; the two concrete kinds extend it. The
+name reflects that Brain's primitives are cognitive ops — every plugin
+participates in the recall pathway, even when its own hook is on the encode
+side.
 
 ```rust
-pub trait EnricherPlugin: Send + Sync {
-    /// Mutates extractor candidates before dedupe.
-    fn enrich(&self, candidates: &mut Vec<ExtractedItem>) -> Result<(), PluginError>;
-
-    /// Stable identifier; appears in audit rows.
-    fn id(&self) -> &'static str;
+pub trait RecallPlugin: Send + Sync {
+    /// `vendor:plugin-name`. The registry de-duplication key and the
+    /// audit-trail key.
+    fn plugin_id(&self) -> &'static str;
+    /// Human-readable, never a registry key.
+    fn plugin_name(&self) -> &'static str;
+    /// Called once at registry build time. An error blocks registration.
+    fn initialize(&self, config: &serde_json::Value) -> PluginResult<()>;
+    /// Optional; called on shard shutdown. Errors are logged, not fatal.
+    fn shutdown(&self) -> PluginResult<()> { Ok(()) }
 }
 
-pub trait ConnectorPlugin: Send + Sync {
-    /// Wraps the pre_filter / external fetch stage.
-    fn fetch(&self, query: &ConnectorQuery) -> Result<ConnectorResult, PluginError>;
+pub trait EnricherPlugin: RecallPlugin {
+    fn enrich(&self, input: EnricherInput<'_>) -> PluginResult<EnricherOutput>;
+}
 
-    fn id(&self) -> &'static str;
+pub trait ConnectorPlugin: RecallPlugin {
+    fn fetch(&self, req: ConnectorRequest) -> PluginResult<ConnectorResponse>;
 }
 ```
 
-**EnricherPlugin** slots between the extractor's output and the dedupe stage. It can rewrite text fields, attach metadata, or drop candidates the plugin's heuristics say are noise. It cannot create new candidates — that's the extractor's job.
+**EnricherPlugin** would sit between the extractor tiers' output and
+persistence. `items` is borrowed mutably, so a plugin adds by pushing, drops by
+retaining a filtered subset, and enriches by mutating in place:
 
-**ConnectorPlugin** wraps the pre-filter stage where Brain decides which memories to feed into the extractor on a given ENCODE. It can pull external context (a CRM record, a vector store lookup, a directory entry) that becomes part of the extractor's prompt.
+```rust
+pub struct EnricherInput<'a> {
+    pub space_id: SpaceId,
+    pub items: &'a mut Vec<ExtractedItem>,
+    pub source_text: &'a str,
+    pub now_unix_nanos: u64,
+}
+
+/// Counters for metrics and audit — not the items themselves.
+pub struct EnricherOutput {
+    pub items_added: u32,
+    pub items_mutated: u32,
+    pub items_dropped: u32,
+}
+```
+
+`now_unix_nanos` is passed in rather than read from the clock so every enricher
+in one batch sees the same timestamp.
+
+**ConnectorPlugin** is the trait only. Its request and response types are
+defined — `ConnectorRequest { query, since_unix_nanos, max_items }`,
+`ConnectorResponse { items, next_since_unix_nanos }`, and a `ConnectorItem`
+carrying `external_id`, `text`, `created_at_unix_nanos`, an optional
+`source_url` and `tags` — and `crates/brain-plugins/README.md:14` states
+plainly that no connectors ship. There is no Drive, GitHub or Slack connector
+in the tree.
 
 ## 3. Registration
 
-Plugins are **compile-time** registered. There is no dynamic load path; a deployment that wants new plugins builds a new binary with the plugin crate added.
+Registration is **compile-time**, through a registry value, not through free
+functions:
 
 ```rust
-// In the binary's main, before shard startup:
-brain_extractors::register_enricher(Box::new(EmojiNormalizer::new()));
-brain_extractors::register_connector(Box::new(DirectoryConnector::new(...)));
+let mut reg = PluginRegistry::new();
+reg.register_enricher(Arc::new(EmojiNormalizer), &serde_json::Value::Null)?;
+reg.register_connector(Arc::new(DirectoryConnector::new(..)), &config)?;
+// then wrap in an Arc and hand it to the writer
 ```
 
-The registration call is idempotent on plugin id — re-registering the same id is a no-op so test harnesses can re-register safely.
+Construction is two-phase: `new()` returns an empty registry, then each
+`register_*` call checks that `plugin_id` is unique and runs the plugin's
+`initialize` hook. Registration is **not** idempotent on id — a second
+registration of the same id is refused with `PluginError::DuplicateId`, because
+the id is the audit key and a collision makes an audit row ambiguous.
 
-Why compile-time only:
+Enrichers are kept in registration order and run in it. Connectors are keyed by
+`plugin_id` so a caller can route to a named one.
 
-1. Brain is a single-binary deployment. A dynamic-load path adds operational surface (versioning, ABI compatibility) without a use case to justify it.
-2. The single-writer-per-shard invariant relies on knowing which code paths the writer executes; dynamic plugins make that opaque.
+There is no dynamic-load path. Brain is a single-binary deployment, so a
+deployment that wants a plugin builds a binary with the plugin crate added.
 
 ## 4. Execution surface
 
-Plugins run on the **writer's executor only**. This is the per-shard single-writer thread that owns the redb / arena / HNSW for that shard.
+Plugins would run on the **writer's executor only** — the per-shard
+single-writer task that owns that shard's redb, arena and HNSW. They must
+therefore be synchronous and fast: a plugin must not spawn threads, block on a
+Tokio task, or perform synchronous IO beyond a few microseconds, because any of
+those stalls the shard's Glommio executor. Non-trivial work belongs in a
+plugin-side cache or a pre-built index.
 
-The implication: plugins are `!Send` from outside the shard's perspective. A plugin that holds external connections (HTTP client, etc.) is fine — the connection lives on the writer's executor — but plugins MUST NOT spawn work that would need to land on the connection-layer Tokio runtime.
-
-This is the same discipline every shard-local crate follows; the plugin trait inherits it.
+A plugin that holds an external connection is acceptable in principle — the
+connection lives on the writer's executor — but the latency rule above is what
+decides whether it is usable.
 
 ## 5. Panic-safe dispatch
 
-Every plugin invocation is wrapped in `std::panic::catch_unwind`. A panicking plugin:
+Every `enrich` and every `fetch` call is wrapped in
+`std::panic::catch_unwind`. A panicking plugin has its panic caught at the
+dispatch boundary, converted to `PluginError::Panicked { plugin_id, message }`,
+and logged at `warn`. The batch continues **fail-open**: the pipeline proceeds
+with the items as the plugin left them, un-enriched and with no rollback. The
+registry returns one `EnricherOutcome { plugin_id, result }` per registered
+enricher, successful or not, in registration order, so a caller can attribute
+metrics and audit rows without re-resolving the order.
 
-1. Has its panic caught at the dispatch boundary.
-2. Writes an audit row with `status = Failure` and `error = "plugin panic: <plugin_id>"`.
-3. Returns control to the surrounding extractor as if the plugin had returned `Err(PluginError::Internal)`.
+A returned `Err` is treated the same way as a panic: logged at `warn`, recorded
+in that plugin's outcome, and the batch carries on.
 
-The surrounding ENCODE / extractor flow does NOT fail. A panicking plugin is isolated to its own audit row; the rest of the pipeline continues with whatever input the plugin was about to mutate, unmutated.
+Plugins are third-party code; Brain's correctness guarantees do not extend to
+"a buggy third-party plugin will not crash a shard". Catching the panic keeps
+the shard's other work alive while making the failure visible.
 
-Why panic-safe and not panic-as-bug: plugins are third-party code. Brain's correctness guarantees don't extend to "a buggy third-party plugin won't crash a shard". Catching panics keeps the shard's other work alive while making the failure visible.
+Two ceilings bound a dispatch, both truncate-and-warn rather than refuse.
+`MAX_ENRICHER_BATCH_ITEMS = 10_000` caps the item vector an enricher may leave
+behind. On the connector side `req.max_items` is enforced by the **host**, not
+trusted to the plugin, so an over-eager or hostile connector cannot flood the
+encode pipeline with an unbounded `Vec<ConnectorItem>`.
 
 ## 6. Error surface
 
 ```rust
 pub enum PluginError {
-    Skip(String),         // not an error; skip this candidate
-    Internal(String),     // plugin failed; audit + continue
-    Fatal(String),        // plugin is misconfigured; halt the registration
+    /// `initialize` config is missing keys or has the wrong shape.
+    /// Returned during registration; the plugin never executes.
+    InvalidConfig { plugin_id: &'static str, message: String },
+    /// Two plugins registered under one id.
+    DuplicateId { plugin_id: &'static str },
+    /// A fetch named a connector id that was never registered.
+    ConnectorNotFound { id: String },
+    /// The plugin panicked; the host caught it.
+    Panicked { plugin_id: &'static str, message: String },
+    /// The plugin reported a logical failure (upstream timeout, schema
+    /// mismatch, budget exhausted).
+    Failed { plugin_id: &'static str, message: String },
 }
 ```
 
-`Skip` is the common case for ConnectorPlugin — "this candidate doesn't need enrichment from me". It does not write an audit row.
-
-`Internal` is the panic-catch's equivalent; the plugin's audit row records the message, the pipeline continues.
-
-`Fatal` is the registration-time check — a plugin that returns `Fatal` from `enrich` / `fetch` fails the shard's startup. Reserved for misconfiguration (missing env var, unreachable external service the plugin requires).
+Five variants. There is no "skip this candidate" variant — an enricher that
+wants to skip an item simply leaves it alone — and no variant that aborts shard
+startup from inside `enrich` or `fetch`. `InvalidConfig` and `DuplicateId` are
+the registration-time refusals; the other three arise at dispatch and are all
+fail-open.
 
 ## 7. Idempotency
 
-Plugins must be idempotent on their inputs. A re-run with the same input must produce the same mutation (for EnricherPlugin) or the same fetched result (for ConnectorPlugin). Brain uses this when WAL replay re-runs the extractor pipeline: the plugin output must match the original or the divergence is treated as supersession.
+A plugin is expected to be idempotent on its inputs: the same input produces
+the same mutation (enricher) or the same fetched result (connector). The trait
+does not enforce it, and nothing in Brain checks it — it is a contract the
+plugin author signs, and the plugin's own tests are where it is held.
 
-The plugin trait does not enforce idempotency — it's a contract the plugin author signs. Tests should cover it.
+## 8. Example
 
-## 8. Sample plugin: emoji-normalizer
-
-A simple EnricherPlugin that demonstrates the surface:
-
-```rust
-pub struct EmojiNormalizer;
-
-impl EnricherPlugin for EmojiNormalizer {
-    fn enrich(&self, candidates: &mut Vec<ExtractedItem>) -> Result<(), PluginError> {
-        for candidate in candidates.iter_mut() {
-            if let Some(text) = candidate.surface_text_mut() {
-                *text = replace_emoji_with_words(text);
-            }
-        }
-        Ok(())
-    }
-
-    fn id(&self) -> &'static str { "brain.builtin.emoji_normalizer" }
-}
-```
-
-The normalizer rewrites unicode emoji to their text equivalents (`👍` → `:thumbs_up:`) before the dedupe stage sees the candidate. Dedupe then compares the rewritten forms, catching duplicates that differ only by emoji rendering.
-
-This plugin ships in v1.0 as the canonical example. It is not registered by default.
+`crates/brain-plugins/tests/sample_emoji_normalizer.rs` carries an emoji
+normaliser as a **test fixture**. It demonstrates the trait surface; it is not
+a shipped plugin and nothing registers it.
 
 ## 9. Observability
 
-Per-plugin metrics:
+There are no plugin metrics. The registry logs registration at `info` and every
+failure and panic at `warn`, and `EnricherOutcome` carries the per-plugin
+counters a host *could* fold into metrics or audit rows — but no host does,
+because nothing dispatches enrichers in production.
 
-- `plugin_invocations_total{plugin_id, outcome}` — counter (outcome ∈ ok, skip, internal, fatal, panic).
-- `plugin_latency_seconds{plugin_id}` — histogram.
-- `plugin_audit_writes_total{plugin_id, status}` — counter.
+## 10. What would have to be wired
 
-A plugin whose `panic` or `internal` count rises is an operational signal — the plugin is breaking or its external dependency is degraded.
+For this surface to do anything, three things are missing:
 
-## 10. Open questions
+1. A production construction of `PluginRegistry` on the shard-spawn path.
+2. A call to the dispatch seam. `brain-extractors` exposes
+   `enricher_hook::run_pipeline_enrichers`, and `PluginRegistry` implements the
+   seam's `EnricherHook` trait, but `run_pipeline_enrichers`
+   (`crates/brain-extractors/src/enricher_hook.rs:71`) is reached only by its
+   own tests and the `lib.rs` re-export.
+3. At least one `ConnectorPlugin` implementation, and a caller for
+   `fetch_from_connector`.
 
-Future versions may add:
-
-- Dynamic plugin loading (currently compile-time only).
-- Plugin sandboxing (currently relies on Rust's memory safety + panic catching).
-- A plugin marketplace / discovery mechanism.
-
-None of these are blockers for v1.0; the compile-time surface is sufficient for the deployments that need plugins today.
+Dynamic loading, sandboxing beyond Rust's memory safety plus the panic catch,
+and any discovery mechanism are all out of scope.

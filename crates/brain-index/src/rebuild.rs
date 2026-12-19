@@ -10,11 +10,7 @@
 //! iterator the caller passes yields only active, valid memories.
 //! `rebuild` itself just iterates and inserts.
 //!
-//! ## Sequential in v1
-//!
-//! v1 ships sequential insertion — simpler, deterministic, fine for
-//! shard sizes ≤ 1M. A parallel variant is a small additive change
-//! later (hnsw_rs already exposes `parallel_insert_slice`).
+//! Rebuild inserts memories sequentially in iterator order.
 
 use std::time::{Duration, Instant};
 
@@ -74,7 +70,7 @@ mod tests {
         MemoryId::pack(1, slot, 1)
     }
 
-    /// Build a 384-dim unit vector with `value` in the first
+    /// Build a 1024-dim unit vector with `value` in the first
     /// component, zero elsewhere — normalised. Quick fixture for
     /// rebuild tests that don't need realistic distributions.
     fn unit_first(value: f32) -> [f32; VECTOR_DIM] {
@@ -86,7 +82,7 @@ mod tests {
     #[test]
     fn rebuild_empty_iterator() {
         let (idx, report) = rebuild_impl(
-            IndexParams::default_v1(),
+            IndexParams::default(),
             std::iter::empty::<(MemoryId, [f32; VECTOR_DIM])>(),
         )
         .unwrap();
@@ -102,7 +98,7 @@ mod tests {
             (mid(2), unit_first(-1.0)),
             (mid(3), unit_first(1.0)),
         ];
-        let (idx, report) = rebuild_impl(IndexParams::default_v1(), source).unwrap();
+        let (idx, report) = rebuild_impl(IndexParams::default(), source).unwrap();
         assert_eq!(idx.len(), 3);
         assert_eq!(report.memories_inserted, 3);
     }
@@ -124,7 +120,7 @@ mod tests {
     #[test]
     fn rebuild_rejects_duplicate_memory_id() {
         let source = vec![(mid(7), unit_first(1.0)), (mid(7), unit_first(-1.0))];
-        match rebuild_impl(IndexParams::default_v1(), source) {
+        match rebuild_impl(IndexParams::default(), source) {
             Err(HnswError::DuplicateMemoryId { memory_id_bytes }) => {
                 assert_eq!(memory_id_bytes, mid(7).to_be_bytes());
             }

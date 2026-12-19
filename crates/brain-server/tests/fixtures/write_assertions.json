@@ -1,0 +1,2626 @@
+{
+  "sha256": {
+    "frozen": "a2ddc5c1883eb258808b0baf531d7aa5f4c9cbe612a850b4cde964f3eebe4677",
+    "single": "bc42f97ee541ce8b7c09576cd14eee71fd5795832190acb09f3ad4ef58b8b248",
+    "sidecar": "9770460ae9b263f81a1aa2c8b486da97be35a5abc7f6680b222a03cf2ad73ace",
+    "historical": "d426b2cdf7e5ab1721ebbeb35ec9f3d4ed410244c21154de64ed45fe9ddef32f",
+    "f11_f12": "59267780a7045814e23a9bf26524175022b2fdf9e15a578e53629395a3d79773"
+  },
+  "oracles": {
+    "frozen": "{\n  \"about\": \"Write-time acceptance fixtures for task 321. Ten unrelated domains, difficulty easy/medium/hard/extreme. Expected records authored before any run. Predicates are written as a normalized verb meaning; the comparison maps them to whatever canonical vocabulary exists. Times are absolute (UTC unless stated). 'must_not_be_entities' are literals that must stay values inside slots.\",\n  \"fixtures\": [\n    {\n      \"id\": \"F01\",\n      \"domain\": \"personal fitness log\",\n      \"difficulty\": \"easy\",\n      \"said_at\": \"2025-03-04T08:15:00Z\",\n      \"speaker\": \"Priya Nair\",\n      \"listener\": null,\n      \"text\": \"Ran 5 km in 27 minutes this morning along the Charles River trail.\",\n      \"entities\": [\n        {\n          \"name\": \"Priya Nair\",\n          \"type\": \"person\"\n        },\n        {\n          \"name\": \"Charles River trail\",\n          \"type\": \"place\"\n        }\n      ],\n      \"must_not_be_entities\": [\n        \"5 km\",\n        \"27 minutes\",\n        \"morning\"\n      ],\n      \"assertions\": [\n        {\n          \"id\": \"A1\",\n          \"type\": \"event\",\n          \"predicate\": \"run\",\n          \"actor\": \"Priya Nair\",\n          \"place\": \"Charles River trail\",\n          \"quantity\": [\n            {\n              \"value\": 5,\n              \"unit\": \"km\",\n              \"of\": \"distance\"\n            },\n            {\n              \"value\": 27,\n              \"unit\": \"min\",\n              \"of\": \"duration\"\n            }\n          ],\n          \"time\": {\n            \"quoted\": \"this morning\",\n            \"resolved\": \"2025-03-04 (morning)\",\n            \"precision\": \"part_of_day\"\n          },\n          \"polarity\": \"affirmed\",\n          \"modality\": \"actual\"\n        }\n      ]\n    },\n    {\n      \"id\": \"F02\",\n      \"domain\": \"retail customer support\",\n      \"difficulty\": \"easy\",\n      \"said_at\": \"2024-11-20T14:02:00Z\",\n      \"speaker\": \"Tom Okafor\",\n      \"listener\": \"support agent\",\n      \"text\": \"My order #A-7731 arrived yesterday but the blender lid was cracked.\",\n      \"entities\": [\n        {\n          \"name\": \"Tom Okafor\",\n          \"type\": \"person\"\n        },\n        {\n          \"name\": \"order #A-7731\",\n          \"type\": \"order/identifier\",\n          \"owner\": \"Tom Okafor\"\n        }\n      ],\n      \"must_not_be_entities\": [\n        \"lid\",\n        \"cracked\"\n      ],\n      \"assertions\": [\n        {\n          \"id\": \"A1\",\n          \"type\": \"event\",\n          \"predicate\": \"arrive / be delivered\",\n          \"patient\": \"order #A-7731\",\n          \"recipient\": \"Tom Okafor\",\n          \"time\": {\n            \"quoted\": \"yesterday\",\n            \"resolved\": \"2024-11-19\",\n            \"precision\": \"day\"\n          },\n          \"polarity\": \"affirmed\",\n          \"modality\": \"actual\"\n        },\n        {\n          \"id\": \"A2\",\n          \"type\": \"state\",\n          \"predicate\": \"be damaged (cracked)\",\n          \"patient\": \"blender lid (part of the blender in order #A-7731)\",\n          \"time\": {\n            \"resolved\": \"observed by 2024-11-20\",\n            \"precision\": \"day\"\n          },\n          \"polarity\": \"affirmed\",\n          \"modality\": \"actual\"\n        }\n      ]\n    },\n    {\n      \"id\": \"F03\",\n      \"domain\": \"software operations incident\",\n      \"difficulty\": \"medium\",\n      \"said_at\": \"2025-06-12T09:40:00Z\",\n      \"speaker\": \"Lena Park\",\n      \"listener\": \"on-call channel\",\n      \"text\": \"The payments-api deploy at 02:10 UTC rolled out v4.2, and checkout error rates rose to 7% until Marco rolled it back about forty minutes later.\",\n      \"entities\": [\n        {\n          \"name\": \"Lena Park\",\n          \"type\": \"person\"\n        },\n        {\n          \"name\": \"Marco\",\n          \"type\": \"person\"\n        },\n        {\n          \"name\": \"payments-api\",\n          \"type\": \"software service\"\n        },\n        {\n          \"name\": \"checkout\",\n          \"type\": \"software feature/service\"\n        }\n      ],\n      \"must_not_be_entities\": [\n        \"v4.2\",\n        \"7%\",\n        \"error rates\",\n        \"forty minutes\"\n      ],\n      \"assertions\": [\n        {\n          \"id\": \"A1\",\n          \"type\": \"event\",\n          \"predicate\": \"deploy\",\n          \"patient\": \"payments-api\",\n          \"object_value\": \"version v4.2\",\n          \"time\": {\n            \"quoted\": \"at 02:10 UTC\",\n            \"resolved\": \"2025-06-12T02:10Z\",\n            \"precision\": \"minute\"\n          },\n          \"polarity\": \"affirmed\",\n          \"modality\": \"actual\"\n        },\n        {\n          \"id\": \"A2\",\n          \"type\": \"state\",\n          \"predicate\": \"error rate rose to\",\n          \"patient\": \"checkout\",\n          \"quantity\": [\n            {\n              \"value\": 7,\n              \"unit\": \"%\",\n              \"of\": \"error rate\"\n            }\n          ],\n          \"time\": {\n            \"resolved\": \"2025-06-12T02:10Z .. ~02:50Z\",\n            \"precision\": \"minute (approx end)\"\n          },\n          \"polarity\": \"affirmed\",\n          \"modality\": \"actual\"\n        },\n        {\n          \"id\": \"A3\",\n          \"type\": \"event\",\n          \"predicate\": \"roll back\",\n          \"actor\": \"Marco\",\n          \"patient\": \"payments-api deploy v4.2\",\n          \"time\": {\n            \"quoted\": \"about forty minutes later\",\n            \"resolved\": \"~2025-06-12T02:50Z\",\n            \"precision\": \"approx minutes\"\n          },\n          \"polarity\": \"affirmed\",\n          \"modality\": \"actual\"\n        }\n      ]\n    },\n    {\n      \"id\": \"F04\",\n      \"domain\": \"healthcare clinical note\",\n      \"difficulty\": \"medium\",\n      \"said_at\": \"2025-02-03T10:30:00Z\",\n      \"speaker\": \"Dr. Amal Haddad\",\n      \"listener\": null,\n      \"text\": \"Patient Jorge Ruiz reports chest tightness for the past two weeks, worse when climbing stairs; denies fever.\",\n      \"entities\": [\n        {\n          \"name\": \"Dr. Amal Haddad\",\n          \"type\": \"person\"\n        },\n        {\n          \"name\": \"Jorge Ruiz\",\n          \"type\": \"person\",\n          \"role\": \"patient\"\n        }\n      ],\n      \"must_not_be_entities\": [\n        \"chest tightness\",\n        \"fever\",\n        \"stairs\",\n        \"two weeks\"\n      ],\n      \"assertions\": [\n        {\n          \"id\": \"A1\",\n          \"type\": \"state\",\n          \"predicate\": \"have symptom\",\n          \"actor\": \"Jorge Ruiz\",\n          \"object_value\": \"chest tightness\",\n          \"condition\": \"worse when climbing stairs\",\n          \"source\": \"reported by Jorge Ruiz, recorded by Dr. Amal Haddad\",\n          \"time\": {\n            \"quoted\": \"for the past two weeks\",\n            \"resolved\": \"2025-01-20 .. 2025-02-03\",\n            \"precision\": \"day\"\n          },\n          \"polarity\": \"affirmed\",\n          \"modality\": \"actual\"\n        },\n        {\n          \"id\": \"A2\",\n          \"type\": \"state\",\n          \"predicate\": \"have symptom\",\n          \"actor\": \"Jorge Ruiz\",\n          \"object_value\": \"fever\",\n          \"time\": {\n            \"resolved\": \"as of 2025-02-03\",\n            \"precision\": \"day\"\n          },\n          \"polarity\": \"denied\",\n          \"modality\": \"actual\"\n        }\n      ]\n    },\n    {\n      \"id\": \"F05\",\n      \"domain\": \"property management\",\n      \"difficulty\": \"medium\",\n      \"said_at\": \"2024-08-30T17:00:00Z\",\n      \"speaker\": \"Greta Holm\",\n      \"listener\": \"tenant of unit 4B\",\n      \"text\": \"Rent for unit 4B goes up from $1,850 to $1,920 starting October 1st, and the parking spot is no longer included.\",\n      \"entities\": [\n        {\n          \"name\": \"Greta Holm\",\n          \"type\": \"person\",\n          \"role\": \"landlord\"\n        },\n        {\n          \"name\": \"unit 4B\",\n          \"type\": \"property/place\"\n        }\n      ],\n      \"must_not_be_entities\": [\n        \"rent\",\n        \"$1,850\",\n        \"$1,920\",\n        \"parking spot\"\n      ],\n      \"assertions\": [\n        {\n          \"id\": \"A1\",\n          \"type\": \"attribute\",\n          \"predicate\": \"rent changes\",\n          \"patient\": \"unit 4B\",\n          \"quantity\": [\n            {\n              \"value\": 1850,\n              \"unit\": \"USD\",\n              \"of\": \"rent before\"\n            },\n            {\n              \"value\": 1920,\n              \"unit\": \"USD\",\n              \"of\": \"rent after\"\n            }\n          ],\n          \"time\": {\n            \"quoted\": \"starting October 1st\",\n            \"resolved\": \"from 2024-10-01\",\n            \"precision\": \"day\"\n          },\n          \"polarity\": \"affirmed\",\n          \"modality\": \"scheduled\"\n        },\n        {\n          \"id\": \"A2\",\n          \"type\": \"attribute\",\n          \"predicate\": \"includes\",\n          \"patient\": \"unit 4B\",\n          \"object_value\": \"parking spot\",\n          \"time\": {\n            \"resolved\": \"from 2024-10-01\",\n            \"precision\": \"day\"\n          },\n          \"polarity\": \"denied\",\n          \"modality\": \"scheduled\"\n        }\n      ]\n    },\n    {\n      \"id\": \"F06\",\n      \"domain\": \"legal contract\",\n      \"difficulty\": \"hard\",\n      \"said_at\": \"2023-05-15T00:00:00Z\",\n      \"speaker\": null,\n      \"listener\": null,\n      \"document\": \"Supply Agreement\",\n      \"text\": \"Either party may terminate this Agreement on 60 days' written notice, except that Supplier may not terminate during the first contract year.\",\n      \"entities\": [\n        {\n          \"name\": \"Supply Agreement\",\n          \"type\": \"document/contract\"\n        },\n        {\n          \"name\": \"Supplier\",\n          \"type\": \"party/role\"\n        }\n      ],\n      \"must_not_be_entities\": [\n        \"60 days\",\n        \"written notice\",\n        \"first contract year\"\n      ],\n      \"assertions\": [\n        {\n          \"id\": \"A1\",\n          \"type\": \"rule\",\n          \"predicate\": \"terminate\",\n          \"actor\": \"either party\",\n          \"patient\": \"Supply Agreement\",\n          \"condition\": \"on 60 days' written notice\",\n          \"quantity\": [\n            {\n              \"value\": 60,\n              \"unit\": \"day\",\n              \"of\": \"notice period\"\n            }\n          ],\n          \"time\": {\n            \"resolved\": \"unknown (no effective date given)\",\n            \"precision\": \"unknown\"\n          },\n          \"polarity\": \"affirmed\",\n          \"modality\": \"permitted\"\n        },\n        {\n          \"id\": \"A2\",\n          \"type\": \"rule\",\n          \"predicate\": \"terminate\",\n          \"actor\": \"Supplier\",\n          \"patient\": \"Supply Agreement\",\n          \"condition\": \"during the first contract year (exception to A1)\",\n          \"time\": {\n            \"quoted\": \"during the first contract year\",\n            \"resolved\": \"relative to the agreement start; start unknown\",\n            \"precision\": \"unknown\"\n          },\n          \"polarity\": \"denied\",\n          \"modality\": \"permitted\"\n        }\n      ]\n    },\n    {\n      \"id\": \"F07\",\n      \"domain\": \"recruiting chat\",\n      \"difficulty\": \"hard\",\n      \"said_at\": \"2025-01-17T15:20:00Z\",\n      \"speaker\": \"Sam Ortiz\",\n      \"listener\": \"hiring team\",\n      \"note\": \"2025-01-17 is a Friday\",\n      \"text\": \"Ana turned down our offer last Friday — she's going with Stripe instead, but said she'd reconsider if we could match the remote policy.\",\n      \"entities\": [\n        {\n          \"name\": \"Sam Ortiz\",\n          \"type\": \"person\"\n        },\n        {\n          \"name\": \"Ana\",\n          \"type\": \"person\",\n          \"role\": \"candidate\"\n        },\n        {\n          \"name\": \"Stripe\",\n          \"type\": \"organisation\"\n        }\n      ],\n      \"must_not_be_entities\": [\n        \"offer\",\n        \"remote policy\"\n      ],\n      \"assertions\": [\n        {\n          \"id\": \"A1\",\n          \"type\": \"event\",\n          \"predicate\": \"decline\",\n          \"actor\": \"Ana\",\n          \"patient\": \"job offer from the speaker's organisation\",\n          \"time\": {\n            \"quoted\": \"last Friday\",\n            \"resolved\": \"2025-01-10\",\n            \"precision\": \"day\"\n          },\n          \"polarity\": \"affirmed\",\n          \"modality\": \"actual\"\n        },\n        {\n          \"id\": \"A2\",\n          \"type\": \"plan\",\n          \"predicate\": \"join / accept offer from\",\n          \"actor\": \"Ana\",\n          \"object\": \"Stripe\",\n          \"time\": {\n            \"resolved\": \"unknown (future)\",\n            \"precision\": \"unknown\"\n          },\n          \"polarity\": \"affirmed\",\n          \"modality\": \"planned\"\n        },\n        {\n          \"id\": \"A3\",\n          \"type\": \"plan\",\n          \"predicate\": \"reconsider\",\n          \"actor\": \"Ana\",\n          \"patient\": \"the speaker's organisation's offer\",\n          \"condition\": \"if the speaker's organisation matches the remote policy\",\n          \"source\": \"Ana, reported by Sam Ortiz\",\n          \"time\": {\n            \"resolved\": \"unknown\",\n            \"precision\": \"unknown\"\n          },\n          \"polarity\": \"affirmed\",\n          \"modality\": \"hypothetical\"\n        }\n      ]\n    },\n    {\n      \"id\": \"F08\",\n      \"domain\": \"logistics dispatch\",\n      \"difficulty\": \"hard\",\n      \"said_at\": \"2024-12-02T16:30:00Z\",\n      \"speaker\": \"dispatcher\",\n      \"listener\": null,\n      \"text\": \"Truck 12 left the Memphis depot at noon with 18 pallets; 3 of them were for Acme and will be dropped at their Dallas warehouse tomorrow.\",\n      \"entities\": [\n        {\n          \"name\": \"Truck 12\",\n          \"type\": \"vehicle\"\n        },\n        {\n          \"name\": \"Memphis depot\",\n          \"type\": \"place\",\n          \"part_of\": \"Memphis\"\n        },\n        {\n          \"name\": \"Memphis\",\n          \"type\": \"place\"\n        },\n        {\n          \"name\": \"Acme\",\n          \"type\": \"organisation\"\n        },\n        {\n          \"name\": \"Acme Dallas warehouse\",\n          \"type\": \"place\",\n          \"owner\": \"Acme\",\n          \"part_of\": \"Dallas\"\n        },\n        {\n          \"name\": \"Dallas\",\n          \"type\": \"place\"\n        }\n      ],\n      \"must_not_be_entities\": [\n        \"18 pallets\",\n        \"3 pallets\",\n        \"noon\"\n      ],\n      \"assertions\": [\n        {\n          \"id\": \"A1\",\n          \"type\": \"event\",\n          \"predicate\": \"depart\",\n          \"actor\": \"Truck 12\",\n          \"place\": \"Memphis depot\",\n          \"quantity\": [\n            {\n              \"value\": 18,\n              \"unit\": \"pallet\",\n              \"of\": \"load\"\n            }\n          ],\n          \"time\": {\n            \"quoted\": \"at noon\",\n            \"resolved\": \"2024-12-02T12:00 (zone as said)\",\n            \"precision\": \"hour\"\n          },\n          \"polarity\": \"affirmed\",\n          \"modality\": \"actual\"\n        },\n        {\n          \"id\": \"A2\",\n          \"type\": \"attribute\",\n          \"predicate\": \"destined for\",\n          \"patient\": \"3 of the 18 pallets on Truck 12\",\n          \"recipient\": \"Acme\",\n          \"quantity\": [\n            {\n              \"value\": 3,\n              \"unit\": \"pallet\",\n              \"of\": \"subset of A1 load\"\n            }\n          ],\n          \"polarity\": \"affirmed\",\n          \"modality\": \"actual\"\n        },\n        {\n          \"id\": \"A3\",\n          \"type\": \"plan\",\n          \"predicate\": \"deliver / drop off\",\n          \"actor\": \"Truck 12\",\n          \"patient\": \"3 pallets for Acme\",\n          \"place\": \"Acme Dallas warehouse\",\n          \"time\": {\n            \"quoted\": \"tomorrow\",\n            \"resolved\": \"2024-12-03\",\n            \"precision\": \"day\"\n          },\n          \"polarity\": \"affirmed\",\n          \"modality\": \"scheduled\"\n        }\n      ]\n    },\n    {\n      \"id\": \"F09\",\n      \"domain\": \"family conversation\",\n      \"difficulty\": \"extreme\",\n      \"said_at\": \"2023-09-09T19:45:00Z\",\n      \"speaker\": \"Mei Chen\",\n      \"listener\": \"friend\",\n      \"text\": \"My brother told me Dad didn't actually sell the cabin in Tahoe last spring like we thought — he only listed it, and pulled the listing after Mom's surgery in June.\",\n      \"entities\": [\n        {\n          \"name\": \"Mei Chen\",\n          \"type\": \"person\"\n        },\n        {\n          \"name\": \"Mei's brother\",\n          \"type\": \"person\",\n          \"relation\": \"sibling of Mei Chen\",\n          \"named\": false\n        },\n        {\n          \"name\": \"Dad\",\n          \"type\": \"person\",\n          \"relation\": \"father of Mei Chen\",\n          \"named\": false\n        },\n        {\n          \"name\": \"Mom\",\n          \"type\": \"person\",\n          \"relation\": \"mother of Mei Chen\",\n          \"named\": false\n        },\n        {\n          \"name\": \"cabin in Tahoe\",\n          \"type\": \"property/place\",\n          \"owner\": \"Dad\",\n          \"part_of\": \"Tahoe\"\n        },\n        {\n          \"name\": \"Tahoe\",\n          \"type\": \"place\"\n        }\n      ],\n      \"must_not_be_entities\": [\n        \"listing\",\n        \"surgery\",\n        \"spring\"\n      ],\n      \"assertions\": [\n        {\n          \"id\": \"A1\",\n          \"type\": \"event\",\n          \"predicate\": \"sell\",\n          \"actor\": \"Dad\",\n          \"patient\": \"cabin in Tahoe\",\n          \"source\": \"Mei's brother, reported by Mei Chen\",\n          \"time\": {\n            \"quoted\": \"last spring\",\n            \"resolved\": \"2023-03 .. 2023-05\",\n            \"precision\": \"season\"\n          },\n          \"polarity\": \"denied\",\n          \"modality\": \"actual\",\n          \"note\": \"corrects an earlier belief ('like we thought'); must NOT be stored as an affirmed sale\"\n        },\n        {\n          \"id\": \"A2\",\n          \"type\": \"event\",\n          \"predicate\": \"list for sale\",\n          \"actor\": \"Dad\",\n          \"patient\": \"cabin in Tahoe\",\n          \"time\": {\n            \"resolved\": \"2023 spring (implied)\",\n            \"precision\": \"season\"\n          },\n          \"polarity\": \"affirmed\",\n          \"modality\": \"actual\"\n        },\n        {\n          \"id\": \"A3\",\n          \"type\": \"event\",\n          \"predicate\": \"withdraw listing\",\n          \"actor\": \"Dad\",\n          \"patient\": \"listing of the cabin in Tahoe\",\n          \"time\": {\n            \"quoted\": \"after Mom's surgery in June\",\n            \"resolved\": \"after 2023-06 (ordered after A4)\",\n            \"precision\": \"relative\"\n          },\n          \"polarity\": \"affirmed\",\n          \"modality\": \"actual\"\n        },\n        {\n          \"id\": \"A4\",\n          \"type\": \"event\",\n          \"predicate\": \"have surgery\",\n          \"actor\": \"Mom\",\n          \"time\": {\n            \"quoted\": \"in June\",\n            \"resolved\": \"2023-06\",\n            \"precision\": \"month\"\n          },\n          \"polarity\": \"affirmed\",\n          \"modality\": \"actual\"\n        },\n        {\n          \"id\": \"A5\",\n          \"type\": \"relationship\",\n          \"predicate\": \"sibling of\",\n          \"actor\": \"Mei's brother\",\n          \"object\": \"Mei Chen\"\n        },\n        {\n          \"id\": \"A6\",\n          \"type\": \"relationship\",\n          \"predicate\": \"parent of\",\n          \"actor\": \"Dad\",\n          \"object\": \"Mei Chen\"\n        },\n        {\n          \"id\": \"A7\",\n          \"type\": \"relationship\",\n          \"predicate\": \"parent of\",\n          \"actor\": \"Mom\",\n          \"object\": \"Mei Chen\"\n        },\n        {\n          \"id\": \"A8\",\n          \"type\": \"relationship\",\n          \"predicate\": \"owns\",\n          \"actor\": \"Dad\",\n          \"object\": \"cabin in Tahoe\"\n        }\n      ]\n    },\n    {\n      \"id\": \"F10\",\n      \"domain\": \"lab notebook\",\n      \"difficulty\": \"extreme\",\n      \"said_at\": \"2025-04-22T13:05:00Z\",\n      \"speaker\": \"Dr. Kofi Mensah\",\n      \"listener\": null,\n      \"note\": \"2025-04-22 is a Tuesday\",\n      \"text\": \"Batch 7 of the catalyst lost about 40% activity after two freeze–thaw cycles, unlike batch 5, which held steady; if this holds for batch 8 we'll switch storage to −80 °C next week.\",\n      \"entities\": [\n        {\n          \"name\": \"Dr. Kofi Mensah\",\n          \"type\": \"person\"\n        },\n        {\n          \"name\": \"catalyst batch 7\",\n          \"type\": \"material/sample\"\n        },\n        {\n          \"name\": \"catalyst batch 5\",\n          \"type\": \"material/sample\"\n        },\n        {\n          \"name\": \"catalyst batch 8\",\n          \"type\": \"material/sample\"\n        }\n      ],\n      \"must_not_be_entities\": [\n        \"40%\",\n        \"activity\",\n        \"freeze–thaw cycles\",\n        \"−80 °C\",\n        \"storage\"\n      ],\n      \"assertions\": [\n        {\n          \"id\": \"A1\",\n          \"type\": \"state\",\n          \"predicate\": \"lose activity\",\n          \"patient\": \"catalyst batch 7\",\n          \"quantity\": [\n            {\n              \"value\": 40,\n              \"unit\": \"%\",\n              \"of\": \"activity lost\",\n              \"approximate\": true\n            },\n            {\n              \"value\": 2,\n              \"unit\": \"freeze–thaw cycle\",\n              \"of\": \"condition count\"\n            }\n          ],\n          \"condition\": \"after two freeze–thaw cycles\",\n          \"time\": {\n            \"resolved\": \"observed by 2025-04-22\",\n            \"precision\": \"day\"\n          },\n          \"polarity\": \"affirmed\",\n          \"modality\": \"actual\"\n        },\n        {\n          \"id\": \"A2\",\n          \"type\": \"state\",\n          \"predicate\": \"lose activity\",\n          \"patient\": \"catalyst batch 5\",\n          \"condition\": \"after two freeze–thaw cycles\",\n          \"time\": {\n            \"resolved\": \"observed by 2025-04-22\",\n            \"precision\": \"day\"\n          },\n          \"polarity\": \"denied\",\n          \"modality\": \"actual\",\n          \"note\": \"'held steady'\"\n        },\n        {\n          \"id\": \"A3\",\n          \"type\": \"plan\",\n          \"predicate\": \"change storage temperature\",\n          \"actor\": \"the speaker's lab (Dr. Kofi Mensah)\",\n          \"object_value\": \"−80 °C\",\n          \"quantity\": [\n            {\n              \"value\": -80,\n              \"unit\": \"°C\",\n              \"of\": \"storage temperature\"\n            }\n          ],\n          \"condition\": \"if catalyst batch 8 also loses activity after freeze–thaw\",\n          \"time\": {\n            \"quoted\": \"next week\",\n            \"resolved\": \"2025-04-28 .. 2025-05-04\",\n            \"precision\": \"week\"\n          },\n          \"polarity\": \"affirmed\",\n          \"modality\": \"hypothetical\"\n        }\n      ]\n    }\n  ]\n}",
+    "single": "{\n  \"source\": {\n    \"conversation\": \"conv-42\",\n    \"dia_id\": \"D29:6\",\n    \"session\": 29,\n    \"session_date_time\": \"12:06 am on 11 November, 2022\",\n    \"speaker\": \"Nate\",\n    \"listener\": \"Joanna\",\n    \"text\": \"Wow Joanna, that must have been so exciting! It's incredible when you get those moments of joy. Anyway, I took my turtles to the beach in Tampa yesterday! They always bring me peace in the craziness of life.\"\n  },\n  \"memory\": {\n    \"speaker\": \"Nate\",\n    \"said_at\": \"2022-11-11T00:06:00\",\n    \"session\": \"29\",\n    \"text_has_no_header\": true\n  },\n  \"entities\": [\n    {\n      \"name\": \"Nate\",\n      \"type\": \"person\"\n    },\n    {\n      \"name\": \"Joanna\",\n      \"type\": \"person\"\n    },\n    {\n      \"name\": \"turtles\",\n      \"type\": \"pet/animal\",\n      \"owner\": \"Nate\"\n    },\n    {\n      \"name\": \"Tampa\",\n      \"type\": \"place\"\n    },\n    {\n      \"name\": \"beach\",\n      \"type\": \"place\",\n      \"part_of\": \"Tampa\"\n    }\n  ],\n  \"must_not_be_entities\": [\n    \"joy\",\n    \"moments of joy\",\n    \"craziness of life\",\n    \"peace\",\n    \"life\"\n  ],\n  \"facts\": [\n    {\n      \"id\": \"E1\",\n      \"type\": \"event\",\n      \"who\": \"Nate\",\n      \"action\": \"take\",\n      \"object\": \"turtles (Nate's)\",\n      \"where\": \"beach in Tampa\",\n      \"when\": \"2022-11-10\",\n      \"when_source\": \"yesterday relative to said_at\",\n      \"polarity\": \"affirmed\"\n    },\n    {\n      \"id\": \"S1\",\n      \"type\": \"state\",\n      \"who\": \"turtles\",\n      \"action\": \"bring peace\",\n      \"recipient\": \"Nate\",\n      \"habitual\": true,\n      \"condition\": \"in the craziness of life\",\n      \"polarity\": \"affirmed\"\n    },\n    {\n      \"id\": \"R1\",\n      \"type\": \"relationship\",\n      \"who\": \"Nate\",\n      \"action\": \"owns\",\n      \"object\": \"turtles\"\n    },\n    {\n      \"id\": \"X1\",\n      \"type\": \"reaction\",\n      \"who\": \"Nate\",\n      \"action\": \"is excited for\",\n      \"object\": \"Joanna's news\",\n      \"optional\": true\n    }\n  ],\n  \"time_rules\": \"every structured row carries said_at 2022-11-11 or event time 2022-11-10; none carries the ingest clock or 0\"\n}",
+    "sidecar": "{\n  \"frozen_sha256\": {\n    \"fixtures/fixtures.json\": \"a2ddc5c1883eb258808b0baf531d7aa5f4c9cbe612a850b4cde964f3eebe4677\",\n    \"../319-stage-lab/single/expected.json\": \"bc42f97ee541ce8b7c09576cd14eee71fd5795832190acb09f3ad4ef58b8b248\"\n  },\n  \"frozen_source_defaults\": {\"said_at_precision\": \"Minute\"},\n  \"source_metadata\": {\n    \"F09\": {\n      \"locale\": \"en-US\",\n      \"locale_control\": {\n        \"assertion\": \"A1\",\n        \"citation\": {\"start\": 63, \"end\": 74},\n        \"event_time\": {\"unknown\": \"Ambiguous\"}\n      }\n    }\n  },\n  \"fixtures\": [\n    {\n      \"id\": \"F11\",\n      \"domain\": \"port directory\",\n      \"difficulty\": \"medium\",\n      \"text\": \"Harbor Terminal (HT) is in Halifax. HT is part of North Quay.\",\n      \"said_at\": \"2025-02-10T09:30\",\n      \"entities\": [\n        {\"name\": \"Harbor Terminal\", \"type\": \"brain:Place\", \"aliases\": [\"HT\"]},\n        {\"name\": \"Halifax\", \"type\": \"brain:Place\"},\n        {\"name\": \"North Quay\", \"type\": \"brain:Place\"}\n      ],\n      \"must_not_be_entities\": [],\n      \"alias_evidence\": {\n        \"entity\": \"Harbor Terminal\",\n        \"mentions\": [\n          {\"quote\": \"Harbor Terminal\", \"span\": {\"start\": 0, \"end\": 15}},\n          {\"quote\": \"HT\", \"span\": {\"start\": 36, \"end\": 38}}\n        ],\n        \"alias_definition\": {\"quote\": \"HT\", \"span\": {\"start\": 17, \"end\": 19}}\n      },\n      \"assertions\": [\n        {\n          \"id\": \"A1\", \"type\": \"relationship\", \"predicate\": \"brain:located_in\",\n          \"actor\": \"Harbor Terminal\", \"object\": \"Halifax\",\n          \"roles\": [\n            {\"role\": \"site\", \"kind\": \"entity\", \"type\": \"brain:Place\", \"quote\": \"Harbor Terminal\", \"span\": {\"start\": 0, \"end\": 15}},\n            {\"role\": \"enclosure\", \"kind\": \"entity\", \"type\": \"brain:Place\", \"quote\": \"Halifax\", \"span\": {\"start\": 27, \"end\": 34}}\n          ],\n          \"evidence\": {\"start\": 0, \"end\": 34},\n          \"polarity\": \"affirmed\", \"modality\": \"actual\"\n        },\n        {\n          \"id\": \"A2\", \"type\": \"relationship\", \"predicate\": \"brain:part_of\",\n          \"actor\": \"Harbor Terminal\", \"object\": \"North Quay\",\n          \"roles\": {\n            \"part\": {\"entity\": \"Harbor Terminal\", \"type\": \"brain:Place\", \"surface\": \"HT\", \"citation\": {\"span\": {\"start\": 36, \"end\": 38}}},\n            \"whole\": {\"entity\": \"North Quay\", \"type\": \"brain:Place\", \"surface\": \"North Quay\", \"citation\": {\"span\": {\"start\": 50, \"end\": 60}}}\n          },\n          \"evidence\": {\"start\": 36, \"end\": 60},\n          \"polarity\": \"affirmed\", \"modality\": \"actual\"\n        }\n      ]\n    },\n    {\n      \"id\": \"F12\",\n      \"domain\": \"personal log\",\n      \"difficulty\": \"medium\",\n      \"text\": \"My dog Juniper always brings me calm.\",\n      \"said_at\": null,\n      \"speaker\": \"Ellis Shaw\",\n      \"entities\": [\n        {\"name\": \"Juniper\", \"type\": \"brain:Animal\"},\n        {\"name\": \"Ellis Shaw\", \"type\": \"brain:Person\"}\n      ],\n      \"must_not_be_entities\": [\"calm\"],\n      \"assertions\": [\n        {\n          \"id\": \"A1\", \"type\": \"state\", \"predicate\": \"brain:affect\",\n          \"actor\": \"Juniper\", \"recipient\": \"Ellis Shaw\", \"object_value\": \"calm\",\n          \"roles\": {\n            \"cause\": {\"entity\": \"Juniper\", \"type\": \"brain:Animal\", \"surface\": \"Juniper\", \"citation\": {\"span\": {\"start\": 7, \"end\": 14}}},\n            \"effect\": {\"kind\": \"literal\", \"value\": \"calm\", \"citation\": {\"span\": {\"start\": 32, \"end\": 36}}},\n            \"experiencer\": {\"entity\": \"Ellis Shaw\", \"type\": \"brain:Person\", \"citation\": {\"source_role\": \"speaker\"}}\n          },\n          \"evidence\": {\"start\": 0, \"end\": 36},\n          \"time\": {\"resolved\": \"unknown (no expression)\", \"precision\": \"unknown\", \"event_time\": {\"unknown\": \"NoExpression\"}},\n          \"validity\": null,\n          \"polarity\": \"affirmed\", \"modality\": \"habitual\"\n        }\n      ]\n    },\n    {\n      \"id\": \"F13\",\n      \"domain\": \"clinic dossier\",\n      \"difficulty\": \"hard\",\n      \"text\": \"Dr. Ana Torres prescribes cetirizine 5 mg to Luis Vega for hives.\",\n      \"said_at\": \"2025-02-10T09:30Z\",\n      \"document\": {\"id\": \"clinic-fixture-13\", \"title\": \"Clinic dossier\"},\n      \"entities\": [\n        {\"name\": \"Dr. Ana Torres\", \"type\": \"clinic:Clinician\"},\n        {\"name\": \"Luis Vega\", \"type\": \"clinic:Patient\"},\n        {\"name\": \"cetirizine\", \"type\": \"clinic:Medication\"}\n      ],\n      \"must_not_be_entities\": [\"5 mg\"],\n      \"schema\": {\n        \"namespace\": \"clinic\",\n        \"dsl\": \"namespace clinic\\n\\ndefine entity_type Clinician { gliner_label: \\\"named prescribing clinician\\\" }\\ndefine entity_type Patient { gliner_label: \\\"named patient receiving treatment\\\" }\\ndefine entity_type Medication { gliner_label: \\\"named medication\\\" }\\ndefine entity_type Symptom { gliner_label: \\\"symptom or clinical sign\\\" }\\n\\ndefine label_group clinical_referents {\\n    kind: Entity\\n    labels: [\\n        clinician: \\\"named prescribing clinician\\\" -> Clinician,\\n        patient: \\\"named patient receiving treatment\\\" -> Patient,\\n        medication: \\\"named medication\\\" -> Medication,\\n        symptom: \\\"symptom or clinical sign\\\" -> Symptom\\n    ]\\n}\\n\\ndefine relation_type prescribes {\\n    from: Clinician\\n    to: Patient\\n    cardinality: many-to-many\\n}\\n\\ndefine predicate prescribes {\\n    kind: Relation\\n    subject: Entity<Clinician>\\n    object: Entity<Patient>\\n    fact_types: [Relationship]\\n    roles: [\\n        clinician: required Entity<Clinician>,\\n        patient: required Entity<Patient>,\\n        medication: required Entity<Medication>,\\n        dose: required text\\n    ]\\n    relation: { relation_type: prescribes from_role: clinician to_role: patient }\\n}\\n\",\n        \"control\": {\"schema\": \"system_only\", \"assertion\": \"A1\", \"predicate\": \"unresolved_or_absent\", \"findings\": [], \"relations\": []},\n        \"findings\": [\n          {\"label\": \"clinician\", \"type\": \"clinic:Clinician\", \"quote\": \"Dr. Ana Torres\", \"span\": {\"start\": 0, \"end\": 14}, \"used\": true},\n          {\"label\": \"medication\", \"type\": \"clinic:Medication\", \"quote\": \"cetirizine\", \"span\": {\"start\": 26, \"end\": 36}, \"used\": true},\n          {\"label\": \"patient\", \"type\": \"clinic:Patient\", \"quote\": \"Luis Vega\", \"span\": {\"start\": 45, \"end\": 54}, \"used\": true},\n          {\"label\": \"symptom\", \"type\": \"clinic:Symptom\", \"quote\": \"hives\", \"span\": {\"start\": 59, \"end\": 64}}\n        ],\n        \"relation\": {\"type\": \"clinic:prescribes\", \"from_role\": \"clinician\", \"to_role\": \"patient\", \"from\": \"Dr. Ana Torres\", \"to\": \"Luis Vega\"}\n      },\n      \"assertions\": [\n        {\n          \"id\": \"A1\", \"type\": \"relationship\", \"predicate\": \"clinic:prescribes\",\n          \"predicate_span\": {\"start\": 15, \"end\": 25},\n          \"evidence\": {\"start\": 0, \"end\": 64},\n          \"actor\": \"Dr. Ana Torres\", \"object\": \"Luis Vega\",\n          \"roles\": [\n            {\"role\": \"clinician\", \"kind\": \"entity\", \"type\": \"clinic:Clinician\", \"quote\": \"Dr. Ana Torres\", \"span\": {\"start\": 0, \"end\": 14}},\n            {\"role\": \"patient\", \"kind\": \"entity\", \"type\": \"clinic:Patient\", \"quote\": \"Luis Vega\", \"span\": {\"start\": 45, \"end\": 54}},\n            {\"role\": \"medication\", \"kind\": \"entity\", \"type\": \"clinic:Medication\", \"quote\": \"cetirizine\", \"span\": {\"start\": 26, \"end\": 36}},\n            {\"role\": \"dose\", \"kind\": \"literal\", \"quote\": \"5 mg\", \"span\": {\"start\": 37, \"end\": 41}}\n          ],\n          \"quantity\": [{\"value\": 5, \"unit\": \"mg\", \"of\": \"cetirizine\", \"amount_span\": {\"start\": 37, \"end\": 38}, \"unit_span\": {\"start\": 39, \"end\": 41}}],\n          \"polarity\": \"affirmed\", \"modality\": \"actual\"\n        }\n      ]\n    }\n  ]\n}\n",
+    "historical": "{\n  \"memory\": {\n    \"memory_id\": \"00000001000000000283000000010000\",\n    \"session_id\": \"29\",\n    \"speaker\": \"nate\",\n    \"speaker_source\": \"saved_native_exchange\",\n    \"text\": \"[12:06 am on 11 November, 2022] Nate: Wow Joanna, that must have been so exciting! It's incredible when you get those moments of joy. Anyway, I took my turtles to the beach in Tampa yesterday! They always bring me peace in the craziness of life. [shares an image: a photo of a turtle in a sink with a reflection of its head]\",\n    \"kind\": 0,\n    \"statement_count\": 0,\n    \"entity_count\": 5,\n    \"relation_count\": 2,\n    \"salience\": 0.5,\n    \"occurred_at\": \"2022-11-11T00:00:00+00:00\",\n    \"created_at\": \"2026-12-14T07:32:34.167045+00:00\"\n  },\n  \"entities_mentioned\": [\n    {\n      \"name\": \"Nate\",\n      \"type\": \"brain:Person\",\n      \"aliases\": [],\n      \"mention_count\": 469,\n      \"entity_id\": \"a26302cb039f2b92ecdc869401f6900f\"\n    },\n    {\n      \"name\": \"Tampa\",\n      \"type\": \"brain:Place\",\n      \"aliases\": [],\n      \"mention_count\": 1,\n      \"entity_id\": \"d0a37ef8ea03fa4028a5e2f55e7c4e37\"\n    },\n    {\n      \"name\": \"peace\",\n      \"type\": \"brain:Concept\",\n      \"aliases\": [],\n      \"mention_count\": 2,\n      \"entity_id\": \"8a05fddf873c50ae46da2f642e9d9944\"\n    },\n    {\n      \"name\": \"the beach\",\n      \"type\": \"brain:Concept\",\n      \"aliases\": [],\n      \"mention_count\": 1,\n      \"entity_id\": \"b4999f60443729dbf176cd4c171dac90\"\n    },\n    {\n      \"name\": \"Joanna\",\n      \"type\": \"brain:Person\",\n      \"aliases\": [],\n      \"mention_count\": 426,\n      \"entity_id\": \"407b363db8786dfd59010df05c672ccb\"\n    }\n  ],\n  \"relations_from_this_memory\": [\n    {\n      \"type\": \"brain:brings_me\",\n      \"from\": \"Nate\",\n      \"to\": \"peace\",\n      \"confidence\": 1.0,\n      \"valid_from\": null,\n      \"extracted_at\": \"2026-12-14T07:32:49.951805+00:00\"\n    },\n    {\n      \"type\": \"brain:located_in\",\n      \"from\": \"Tampa\",\n      \"to\": \"the beach\",\n      \"confidence\": 1.0,\n      \"valid_from\": null,\n      \"extracted_at\": \"2026-12-14T07:32:49.951805+00:00\"\n    }\n  ],\n  \"statements_from_this_memory\": [],\n  \"occurrences\": [],\n  \"events\": [],\n  \"derived_documents\": [\n    {\n      \"document_id\": \"404b5742ac867b530f9f52d30aade8de\",\n      \"citation\": {\n        \"memory_id\": 79228162514445326003568967680,\n        \"span\": {\n          \"start\": 163,\n          \"end\": 181\n        }\n      },\n      \"subject_id\": [\n        208,\n        163,\n        126,\n        248,\n        234,\n        3,\n        250,\n        64,\n        40,\n        165,\n        226,\n        245,\n        94,\n        124,\n        78,\n        55\n      ],\n      \"predicate_id\": 31,\n      \"object_id\": [\n        180,\n        153,\n        159,\n        96,\n        68,\n        55,\n        41,\n        219,\n        241,\n        118,\n        205,\n        76,\n        23,\n        29,\n        172,\n        144\n      ],\n      \"document_kind\": \"relationship\",\n      \"quoted\": \"the beach in Tampa\"\n    },\n    {\n      \"document_id\": \"de0cc4b4abf96b95dd9db967e9130879\",\n      \"citation\": {\n        \"memory_id\": 79228162514445326003568967680,\n        \"span\": {\n          \"start\": 32,\n          \"end\": 219\n        }\n      },\n      \"subject_id\": [\n        162,\n        99,\n        2,\n        203,\n        3,\n        159,\n        43,\n        146,\n        236,\n        220,\n        134,\n        148,\n        1,\n        246,\n        144,\n        15\n      ],\n      \"predicate_id\": 123,\n      \"object_id\": [\n        138,\n        5,\n        253,\n        223,\n        135,\n        60,\n        80,\n        174,\n        70,\n        218,\n        47,\n        100,\n        46,\n        157,\n        153,\n        68\n      ],\n      \"document_kind\": \"relationship\",\n      \"quoted\": \"Nate: Wow Joanna, that must have been so exciting! It's incredible when you get those moments of joy. Anyway, I took my turtles to the beach in Tampa yesterday! They always bring me peace\"\n    }\n  ],\n  \"generated_questions\": \"not readable natively (0 exported space-wide)\",\n  \"keyword_fields\": [\n    {\n      \"field\": \"memory_text\",\n      \"terms\": [\n        \"06\",\n        \"11\",\n        \"12\",\n        \"2022\",\n        \"a\",\n        \"alway\",\n        \"am\",\n        \"an\",\n        \"anyway\",\n        \"beach\",\n        \"been\",\n        \"bring\",\n        \"crazi\",\n        \"excit\",\n        \"get\",\n        \"have\",\n        \"head\",\n        \"i\",\n        \"imag\",\n        \"in\",\n        \"incred\",\n        \"it\",\n        \"joanna\",\n        \"joy\",\n        \"life\",\n        \"me\",\n        \"moment\",\n        \"must\",\n        \"my\",\n        \"nate\",\n        \"novemb\",\n        \"of\",\n        \"on\",\n        \"peac\",\n        \"photo\",\n        \"reflect\",\n        \"s\",\n        \"share\",\n        \"sink\",\n        \"so\",\n        \"tampa\",\n        \"that\",\n        \"the\",\n        \"they\",\n        \"those\",\n        \"to\",\n        \"took\",\n        \"turtl\",\n        \"when\",\n        \"with\",\n        \"wow\",\n        \"yesterday\",\n        \"you\"\n      ],\n      \"memory_id\": \"00000001000000000283000000010000\",\n      \"source\": \"native_postings\",\n      \"id\": \"[\\\"00000001000000000283000000010000\\\",\\\"native_postings\\\",\\\"memory_text\\\"]\"\n    }\n  ],\n  \"memory_edges\": [\n    {\n      \"from\": \"00000001000000000282000000010000\",\n      \"to\": \"00000001000000000283000000010000\",\n      \"label\": \"followed_by\",\n      \"weight\": 0.9997953772544861\n    },\n    {\n      \"from\": \"00000001000000000283000000010000\",\n      \"to\": \"00000001000000000284000000010000\",\n      \"label\": \"followed_by\",\n      \"weight\": 0.999796450138092\n    }\n  ],\n  \"graph_edges_touching_its_entities\": {\n    \"count\": 977,\n    \"sample\": [\n      {\n        \"from\": \"Joanna\",\n        \"label\": \"brain:had_a\",\n        \"to\": \"audition\"\n      },\n      {\n        \"from\": \"Joanna\",\n        \"label\": \"brain:shares_love_for\",\n        \"to\": \"dairy-free desserts\"\n      },\n      {\n        \"from\": \"Joanna\",\n        \"label\": \"brain:has_setback\",\n        \"to\": \"brain:has_setback: a bit of a setback recently\"\n      },\n      {\n        \"from\": \"Joanna\",\n        \"label\": \"brain:created_by\",\n        \"to\": \"drawings\"\n      },\n      {\n        \"from\": \"Joanna\",\n        \"label\": \"brain:bring\",\n        \"to\": \"brain:bring: some of my recipes\"\n      },\n      {\n        \"from\": \"Nate\",\n        \"label\": \"brain:likes\",\n        \"to\": \"brain:likes: next one\"\n      },\n      {\n        \"from\": \"Joanna\",\n        \"label\": \"brain:allergic_to\",\n        \"to\": \"pets\"\n      },\n      {\n        \"from\": \"Joanna\",\n        \"label\": \"brain:allergic_to\",\n        \"to\": \"animals\"\n      },\n      {\n        \"from\": \"Joanna\",\n        \"label\": \"brain:allergic_to\",\n        \"to\": \"reptiles\"\n      },\n      {\n        \"from\": \"Joanna\",\n        \"label\": \"brain:reached_out_to\",\n        \"to\": \"Nate\"\n      },\n      {\n        \"from\": \"Joanna\",\n        \"label\": \"brain:expressed_excitement_about\",\n        \"to\": \"crazy events\"\n      },\n      {\n        \"from\": \"Joanna\",\n        \"label\": \"brain:working_on\",\n        \"to\": \"Finding Home\"\n      },\n      {\n        \"from\": \"Joanna\",\n        \"label\": \"brain:working_on\",\n        \"to\": \"cool project\"\n      },\n      {\n        \"from\": \"Joanna\",\n        \"label\": \"brain:hopes_for\",\n        \"to\": \"big screen\"\n      },\n      {\n        \"from\": \"Joanna\",\n        \"label\": \"brain:feels\",\n        \"to\": \"worry\"\n      },\n      {\n        \"from\": \"Joanna\",\n        \"label\": \"brain:feels\",\n        \"to\": \"excitement\"\n      },\n      {\n        \"from\": \"Joanna\",\n        \"label\": \"brain:feels\",\n        \"to\": \"relief\"\n      },\n      {\n        \"from\": \"Joanna\",\n        \"label\": \"brain:has_been_on_mind\",\n        \"to\": \"screenplay\"\n      },\n      {\n        \"from\": \"Joanna\",\n        \"label\": \"brain:had_a\",\n        \"to\": \"audition\"\n      },\n      {\n        \"from\": \"Joanna\",\n        \"label\": \"brain:participates_in\",\n        \"to\": \"tournament\"\n      },\n      {\n        \"from\": \"Joanna\",\n        \"label\": \"brain:performed_on\",\n        \"to\": \"stage\"\n      },\n      {\n        \"from\": \"Joanna\",\n        \"label\": \"brain:first_passion\",\n        \"to\": \"acting\"\n      },\n      {\n        \"from\": \"Joanna\",\n        \"label\": \"brain:currently_shines_in\",\n        \"to\": \"Writing\"\n      },\n      {\n        \"from\": \"Joanna\",\n        \"label\": \"brain:watched\",\n        \"to\": \"The Lord of the Rings\"\n      },\n      {\n        \"from\": \"Joanna\",\n        \"label\": \"brain:received\",\n        \"to\": \"rejection letter\"\n      }\n    ]\n  },\n  \"vector\": {\n    \"dim\": 1024,\n    \"first4\": [\n      0.017066841945052147,\n      0.02057790942490101,\n      -0.016425691545009613,\n      0.030836334452033043\n    ]\n  },\n  \"inspect_raw\": {\n    \"memory_id\": \"00000001000000000283000000010000\",\n    \"artifact_record\": {\n      \"memory_id\": 79228162514445326003568967680,\n      \"kind\": 0,\n      \"salience\": 0.5,\n      \"created_at_unix_nanos\": 1797233554167045385,\n      \"occurred_at_unix_nanos\": 1668124800000000000,\n      \"vector_dim\": 1024,\n      \"text_len\": 324,\n      \"lsn\": 3335\n    },\n    \"graph\": null,\n    \"receipt\": {\n      \"status\": \"complete\",\n      \"stage_totals\": {\n        \"observed\": 5,\n        \"rows\": [\n          {\n            \"stage\": \"parse\",\n            \"examined\": 16,\n            \"dropped\": 2\n          },\n          {\n            \"stage\": \"resolve\",\n            \"examined\": 14,\n            \"dropped\": 2\n          },\n          {\n            \"stage\": \"normalize\",\n            \"examined\": 12,\n            \"dropped\": 0\n          },\n          {\n            \"stage\": \"dedup\",\n            \"examined\": 12,\n            \"dropped\": 3\n          },\n          {\n            \"stage\": \"apply\",\n            \"examined\": 9,\n            \"dropped\": 0\n          }\n        ],\n        \"truncated\": false\n      },\n      \"candidates\": {\n        \"observed\": 16,\n        \"rows\": [\n          {\n            \"candidate_id\": [\n              151,\n              2,\n              116,\n              200,\n              104,\n              111,\n              243,\n              175,\n              69,\n              119,\n              154,\n              138,\n              14,\n              187,\n              151,\n              158\n            ],\n            \"disposition\": {\n              \"status\": \"dropped\",\n              \"stage\": \"resolve\",\n              \"reason\": \"unknown_entity\"\n            }\n          },\n          {\n            \"candidate_id\": [\n              189,\n              30,\n              75,\n              63,\n              71,\n              9,\n              159,\n              107,\n              130,\n              224,\n              50,\n              18,\n              180,\n              173,\n              58,\n              176\n            ],\n            \"disposition\": {\n              \"status\": \"dropped\",\n              \"stage\": \"resolve\",\n              \"reason\": \"unknown_entity\"\n            }\n          },\n          {\n            \"candidate_id\": [\n              0,\n              65,\n              141,\n              202,\n              250,\n              115,\n              96,\n              199,\n              238,\n              75,\n              102,\n              133,\n              125,\n              231,\n              180,\n              246\n            ],\n            \"disposition\": {\n              \"status\": \"applied\"\n            }\n          },\n          {\n            \"candidate_id\": [\n              112,\n              100,\n              206,\n              105,\n              211,\n              28,\n              7,\n              38,\n              174,\n              129,\n              73,\n              141,\n              232,\n              71,\n              153,\n              248\n            ],\n            \"disposition\": {\n              \"status\": \"dropped\",\n              \"stage\": \"dedup\",\n              \"reason\": \"duplicate\"\n            }\n          },\n          {\n            \"candidate_id\": [\n              208,\n              163,\n              126,\n              248,\n              234,\n              3,\n              250,\n              64,\n              40,\n              165,\n              226,\n              245,\n              94,\n              124,\n              78,\n              55\n            ],\n            \"disposition\": {\n              \"status\": \"applied\"\n            }\n          },\n          {\n            \"candidate_id\": [\n              22,\n              128,\n              65,\n              88,\n              87,\n              25,\n              209,\n              22,\n              179,\n              51,\n              32,\n              190,\n              218,\n              134,\n              163,\n              209\n            ],\n            \"disposition\": {\n              \"status\": \"dropped\",\n              \"stage\": \"dedup\",\n              \"reason\": \"duplicate\"\n            }\n          },\n          {\n            \"candidate_id\": [\n              193,\n              39,\n              60,\n              66,\n              161,\n              254,\n              137,\n              236,\n              201,\n              54,\n              227,\n              141,\n              174,\n              225,\n              42,\n              157\n            ],\n            \"disposition\": {\n              \"status\": \"applied\"\n            }\n          },\n          {\n            \"candidate_id\": [\n              42,\n              29,\n              65,\n              93,\n              70,\n              122,\n              147,\n              41,\n              174,\n              109,\n              189,\n              144,\n              2,\n              146,\n              253,\n              236\n            ],\n            \"disposition\": {\n              \"status\": \"dropped\",\n              \"stage\": \"dedup\",\n              \"reason\": \"duplicate\"\n            }\n          },\n          {\n            \"candidate_id\": [\n              25,\n              11,\n              157,\n              85,\n              50,\n              101,\n              119,\n              239,\n              181,\n              60,\n              26,\n              201,\n              110,\n              236,\n              85,\n              100\n            ],\n            \"disposition\": {\n              \"status\": \"applied\"\n            }\n          },\n          {\n            \"candidate_id\": [\n              236,\n              172,\n              172,\n              246,\n              251,\n              218,\n              231,\n              74,\n              245,\n              50,\n              182,\n              63,\n              159,\n              205,\n              15,\n              200\n            ],\n            \"disposition\": {\n              \"status\": \"applied\"\n            }\n          },\n          {\n            \"candidate_id\": [\n              93,\n              135,\n              24,\n              20,\n              121,\n              56,\n              138,\n              170,\n              11,\n              4,\n              251,\n              220,\n              26,\n              46,\n              74,\n              21\n            ],\n            \"disposition\": {\n              \"status\": \"applied\"\n            }\n          },\n          {\n            \"candidate_id\": [\n              33,\n              215,\n              246,\n              8,\n              135,\n              129,\n              189,\n              17,\n              206,\n              205,\n              50,\n              26,\n              51,\n              165,\n              121,\n              229\n            ],\n            \"disposition\": {\n              \"status\": \"applied\"\n            }\n          },\n          {\n            \"candidate_id\": [\n              101,\n              15,\n              232,\n              62,\n              140,\n              205,\n              159,\n              37,\n              253,\n              253,\n              122,\n              71,\n              223,\n              185,\n              170,\n              248\n            ],\n            \"disposition\": {\n              \"status\": \"applied\"\n            }\n          },\n          {\n            \"candidate_id\": [\n              180,\n              153,\n              159,\n              96,\n              68,\n              55,\n              41,\n              219,\n              241,\n              118,\n              205,\n              76,\n              23,\n              29,\n              172,\n              144\n            ],\n            \"disposition\": {\n              \"status\": \"applied\"\n            }\n          },\n          {\n            \"candidate_id\": [\n              129,\n              0,\n              133,\n              190,\n              125,\n              106,\n              46,\n              227,\n              38,\n              203,\n              132,\n              189,\n              127,\n              24,\n              57,\n              173\n            ],\n            \"disposition\": {\n              \"status\": \"dropped\",\n              \"stage\": \"parse\",\n              \"reason\": \"quote_absent\"\n            }\n          },\n          {\n            \"candidate_id\": [\n              222,\n              208,\n              135,\n              141,\n              191,\n              138,\n              69,\n              7,\n              100,\n              201,\n              56,\n              90,\n              140,\n              192,\n              152,\n              84\n            ],\n            \"disposition\": {\n              \"status\": \"dropped\",\n              \"stage\": \"parse\",\n              \"reason\": \"quote_absent\"\n            }\n          }\n        ],\n        \"truncated\": false\n      }\n    },\n    \"diagnostics\": {\n      \"relationships\": {\n        \"observed\": 2,\n        \"rows\": [\n          {\n            \"document_id\": [\n              64,\n              75,\n              87,\n              66,\n              172,\n              134,\n              123,\n              83,\n              15,\n              159,\n              82,\n              211,\n              10,\n              173,\n              232,\n              222\n            ],\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 163,\n                \"end\": 181\n              }\n            },\n            \"subject_id\": [\n              208,\n              163,\n              126,\n              248,\n              234,\n              3,\n              250,\n              64,\n              40,\n              165,\n              226,\n              245,\n              94,\n              124,\n              78,\n              55\n            ],\n            \"predicate_id\": 31,\n            \"object_id\": [\n              180,\n              153,\n              159,\n              96,\n              68,\n              55,\n              41,\n              219,\n              241,\n              118,\n              205,\n              76,\n              23,\n              29,\n              172,\n              144\n            ]\n          },\n          {\n            \"document_id\": [\n              222,\n              12,\n              196,\n              180,\n              171,\n              249,\n              107,\n              149,\n              221,\n              157,\n              185,\n              103,\n              233,\n              19,\n              8,\n              121\n            ],\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 32,\n                \"end\": 219\n              }\n            },\n            \"subject_id\": [\n              162,\n              99,\n              2,\n              203,\n              3,\n              159,\n              43,\n              146,\n              236,\n              220,\n              134,\n              148,\n              1,\n              246,\n              144,\n              15\n            ],\n            \"predicate_id\": 123,\n            \"object_id\": [\n              138,\n              5,\n              253,\n              223,\n              135,\n              60,\n              80,\n              174,\n              70,\n              218,\n              47,\n              100,\n              46,\n              157,\n              153,\n              68\n            ]\n          }\n        ],\n        \"truncated\": false\n      },\n      \"sieve\": {\n        \"observed\": 0,\n        \"rows\": [],\n        \"truncated\": false\n      },\n      \"posting_membership\": {\n        \"observed\": 54,\n        \"rows\": [\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"speaker\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"06\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 1\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"11\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 1\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"12\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 1\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"2022\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 1\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"a\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 4\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"alway\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 1\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"am\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 1\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"an\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 1\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"anyway\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 1\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"beach\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 1\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"been\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 1\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"bring\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 1\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"crazi\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 1\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"excit\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 1\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"get\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 1\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"have\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 1\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"head\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 1\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"i\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 1\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"imag\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 1\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"in\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 3\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"incred\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 1\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"it\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 2\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"joanna\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 1\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"joy\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 1\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"life\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 1\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"me\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 1\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"moment\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 1\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"must\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 1\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"my\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 1\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"nate\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 1\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"novemb\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 1\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"of\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 4\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"on\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 1\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"peac\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 1\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"photo\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 1\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"reflect\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 1\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"s\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 1\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"share\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 1\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"sink\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 1\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"so\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 1\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"tampa\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 1\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"that\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 1\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"the\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 2\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"they\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 1\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"those\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 1\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"to\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 1\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"took\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 1\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"turtl\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 2\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"when\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 1\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"with\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 1\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"wow\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 1\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"yesterday\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 1\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"key\": {\n              \"kind\": \"term\",\n              \"field\": \"keyword\",\n              \"label\": \"you\"\n            },\n            \"citation\": {\n              \"memory_id\": 79228162514445326003568967680,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 324\n              }\n            },\n            \"present\": true,\n            \"term_frequency\": 1\n          }\n        ],\n        \"truncated\": false\n      },\n      \"reader_parity\": {\n        \"observed\": 4,\n        \"rows\": [\n          {\n            \"backend\": \"records\",\n            \"index\": \"memory_text\",\n            \"state\": \"visible\",\n            \"generation_id\": [\n              1,\n              162,\n              115,\n              107,\n              130,\n              237,\n              117,\n              129,\n              191,\n              212,\n              103,\n              189,\n              145,\n              55,\n              32,\n              237\n            ],\n            \"records_frontier\": 3553,\n            \"reader_generation_id\": [\n              1,\n              162,\n              115,\n              107,\n              130,\n              237,\n              117,\n              129,\n              191,\n              212,\n              103,\n              189,\n              145,\n              55,\n              32,\n              237\n            ],\n            \"reader_frontier\": 3553\n          },\n          {\n            \"backend\": \"native_postings\",\n            \"index\": \"memory_text\",\n            \"state\": \"visible\",\n            \"generation_id\": [\n              1,\n              162,\n              115,\n              107,\n              130,\n              237,\n              117,\n              129,\n              191,\n              212,\n              103,\n              189,\n              145,\n              55,\n              32,\n              237\n            ],\n            \"records_frontier\": 3553,\n            \"reader_generation_id\": [\n              1,\n              162,\n              115,\n              107,\n              130,\n              237,\n              117,\n              129,\n              191,\n              212,\n              103,\n              189,\n              145,\n              55,\n              32,\n              237\n            ],\n            \"reader_frontier\": 3553\n          },\n          {\n            \"backend\": \"tantivy\",\n            \"index\": \"memory_text\",\n            \"state\": \"visible\",\n            \"generation_id\": [\n              1,\n              162,\n              115,\n              107,\n              130,\n              237,\n              117,\n              129,\n              191,\n              212,\n              103,\n              189,\n              145,\n              55,\n              32,\n              237\n            ],\n            \"records_frontier\": 3553,\n            \"reader_generation_id\": [\n              1,\n              162,\n              115,\n              107,\n              130,\n              237,\n              117,\n              129,\n              191,\n              212,\n              103,\n              189,\n              145,\n              55,\n              32,\n              237\n            ],\n            \"reader_frontier\": 3377\n          },\n          {\n            \"backend\": \"tantivy\",\n            \"index\": \"statement_text\",\n            \"state\": \"visible\",\n            \"generation_id\": [\n              1,\n              162,\n              115,\n              107,\n              130,\n              237,\n              117,\n              129,\n              191,\n              212,\n              103,\n              189,\n              145,\n              55,\n              32,\n              237\n            ],\n            \"records_frontier\": 3553,\n            \"reader_generation_id\": [\n              1,\n              162,\n              115,\n              107,\n              130,\n              237,\n              117,\n              129,\n              191,\n              212,\n              103,\n              189,\n              145,\n              55,\n              32,\n              237\n            ]\n          }\n        ],\n        \"truncated\": false\n      },\n      \"neighbours\": {\n        \"observed\": 2,\n        \"rows\": [\n          {\n            \"direction\": \"previous\",\n            \"session_id\": 29,\n            \"citation\": {\n              \"memory_id\": 79228162514445044528592257024,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 170\n              }\n            }\n          },\n          {\n            \"direction\": \"next\",\n            \"session_id\": 29,\n            \"citation\": {\n              \"memory_id\": 79228162514445607478545678336,\n              \"span\": {\n                \"start\": 0,\n                \"end\": 168\n              }\n            }\n          }\n        ],\n        \"truncated\": false\n      }\n    },\n    \"edge_total_count\": 2,\n    \"edges_truncated\": false,\n    \"id\": \"00000001000000000283000000010000\"\n  }\n}"
+  },
+  "native": {
+    "D29:6": {
+      "findings": [
+        [
+          "named person",
+          "Joanna"
+        ],
+        [
+          "named thing or product",
+          "turtles"
+        ],
+        [
+          "named place",
+          "beach"
+        ],
+        [
+          "named place",
+          "Tampa"
+        ],
+        [
+          "date or time expression",
+          "yesterday"
+        ]
+      ],
+      "rows": [
+        {
+          "surface": "took",
+          "evidence": "I took my turtles to the beach in Tampa yesterday",
+          "outcome": "admitted",
+          "kind": "event",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "take",
+          "definition": "move something to a destination",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "source_role",
+                "creator",
+                {
+                  "base_form": "person",
+                  "definition": "human participant cited by the source"
+                }
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "entity",
+                "turtles"
+              ]
+            },
+            {
+              "slot": "destination",
+              "value": [
+                "entity",
+                "beach"
+              ]
+            }
+          ],
+          "circumstances": [
+            {
+              "slot": "manner",
+              "value": [
+                "literal",
+                "took"
+              ]
+            }
+          ],
+          "attribution": [
+            "source_role",
+            "creator",
+            {
+              "base_form": "person",
+              "definition": "human participant cited by the source"
+            }
+          ],
+          "time": {
+            "text": "yesterday",
+            "value": "2022-11-10/2022-11-11",
+            "precision": "day",
+            "zone": "floating",
+            "approximate": false,
+            "anchor": {
+              "target": "created_at",
+              "relation": "before",
+              "offset": {
+                "exact": "P1D"
+              }
+            }
+          }
+        },
+        {
+          "surface": "bring",
+          "evidence": "They always bring me peace in the craziness of life",
+          "outcome": "admitted",
+          "kind": "state",
+          "modality": "actual",
+          "polarity": "positive",
+          "recurrence": "recurring",
+          "base_form": "bring",
+          "definition": "cause someone to feel",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "turtles"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "literal",
+                "peace"
+              ]
+            },
+            {
+              "slot": "recipient",
+              "value": [
+                "source_role",
+                "creator",
+                {
+                  "base_form": "person",
+                  "definition": "human participant cited by the source"
+                }
+              ]
+            }
+          ],
+          "circumstances": [
+            {
+              "slot": "condition",
+              "value": [
+                "literal",
+                "in the craziness of life"
+              ]
+            }
+          ]
+        },
+        {
+          "surface": "my",
+          "evidence": "my turtles",
+          "outcome": "admitted",
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "own",
+          "definition": "have as a possession",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "source_role",
+                "creator",
+                {
+                  "base_form": "person",
+                  "definition": "human participant cited by the source"
+                }
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "entity",
+                "turtles"
+              ]
+            }
+          ],
+          "circumstances": []
+        },
+        {
+          "surface": "in",
+          "evidence": "beach in Tampa",
+          "outcome": "admitted",
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "be located in",
+          "definition": "lie within a place",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "beach"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "entity",
+                "Tampa"
+              ]
+            }
+          ],
+          "circumstances": []
+        },
+        {
+          "surface": "exciting",
+          "evidence": "Wow Joanna, that must have been so exciting",
+          "outcome": "admitted",
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "exciting",
+          "definition": "Wow Joanna, that must have been so exciting",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "source_role",
+                "creator",
+                {
+                  "base_form": "person",
+                  "definition": "human participant cited by the source"
+                }
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "entity",
+                "Joanna"
+              ]
+            },
+            {
+              "slot": "participant",
+              "value": [
+                "literal",
+                "exciting"
+              ]
+            }
+          ],
+          "circumstances": []
+        }
+      ],
+      "used": [
+        "Joanna",
+        "turtles",
+        "beach",
+        "Tampa",
+        "yesterday"
+      ],
+      "relations": [],
+      "alias": null,
+      "source_context": {
+        "created_at": "2022-11-11T00:06:00",
+        "creator": "Nate",
+        "audience": [
+          {
+            "agent": "Joanna",
+            "primary": true
+          }
+        ],
+        "attachments": [
+          {
+            "text": "a photo of a turtle in a sink with a reflection of its head",
+            "media_type": "image/png"
+          }
+        ]
+      }
+    },
+    "F01": {
+      "findings": [
+        [
+          "named place",
+          "Charles River trail"
+        ],
+        [
+          "date or time expression",
+          "this morning"
+        ]
+      ],
+      "rows": [
+        {
+          "surface": "Ran",
+          "evidence": "Ran 5 km in 27 minutes this morning along the Charles River trail",
+          "quantities": [
+            {
+              "quote": "5 km",
+              "amount": "5",
+              "decimal": "5",
+              "unit": "km",
+              "property": "quantity"
+            },
+            {
+              "quote": "27 minutes",
+              "amount": "27",
+              "decimal": "27",
+              "unit": "minutes",
+              "property": "quantity"
+            }
+          ],
+          "outcome": "admitted",
+          "kind": "event",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "run",
+          "definition": "travel on foot at a run",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "source_role",
+                "creator",
+                {
+                  "base_form": "person",
+                  "definition": "human participant cited by the source"
+                }
+              ]
+            }
+          ],
+          "circumstances": [
+            {
+              "slot": "manner",
+              "value": [
+                "literal",
+                "Ran"
+              ]
+            },
+            {
+              "slot": "location",
+              "value": [
+                "entity",
+                "Charles River trail"
+              ]
+            }
+          ],
+          "time": {
+            "text": "this morning",
+            "value": "2025-03-04T06:00Z/2025-03-04T12:00Z",
+            "precision": "unknown_within_range",
+            "zone": {
+              "offset": "+00:00"
+            },
+            "approximate": false,
+            "anchor": null
+          }
+        }
+      ],
+      "used": [
+        "Charles River trail",
+        "this morning"
+      ],
+      "relations": [],
+      "alias": null,
+      "source_context": {
+        "created_at": "2025-03-04T08:15:00Z",
+        "creator": "Priya Nair"
+      }
+    },
+    "F02": {
+      "findings": [
+        [
+          "named thing or product",
+          "order #A-7731"
+        ],
+        [
+          "date or time expression",
+          "yesterday"
+        ]
+      ],
+      "rows": [
+        {
+          "surface": "arrived",
+          "evidence": "My order #A-7731 arrived yesterday",
+          "outcome": "admitted",
+          "kind": "event",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "arrive",
+          "definition": "reach a destination",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "order #A-7731"
+              ]
+            },
+            {
+              "slot": "recipient",
+              "value": [
+                "source_role",
+                "creator",
+                {
+                  "base_form": "person",
+                  "definition": "human participant cited by the source"
+                }
+              ]
+            }
+          ],
+          "circumstances": [
+            {
+              "slot": "manner",
+              "value": [
+                "literal",
+                "arrived"
+              ]
+            }
+          ],
+          "time": {
+            "text": "yesterday",
+            "value": "2024-11-19T00:00Z/2024-11-20T00:00Z",
+            "precision": "day",
+            "zone": {
+              "offset": "+00:00"
+            },
+            "approximate": false,
+            "anchor": {
+              "target": "created_at",
+              "relation": "before",
+              "offset": {
+                "exact": "P1D"
+              }
+            }
+          }
+        },
+        {
+          "surface": "was cracked",
+          "evidence": "the blender lid was cracked",
+          "outcome": "admitted",
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "was cracked",
+          "definition": "the blender lid was cracked",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "literal",
+                "blender lid"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "literal",
+                "cracked"
+              ]
+            }
+          ],
+          "circumstances": [],
+          "attribution": [
+            "source_role",
+            "creator",
+            {
+              "base_form": "person",
+              "definition": "human participant cited by the source"
+            }
+          ]
+        },
+        {
+          "surface": "My",
+          "evidence": "My order #A-7731",
+          "outcome": "admitted",
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "own",
+          "definition": "have as a possession",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "source_role",
+                "creator",
+                {
+                  "base_form": "person",
+                  "definition": "human participant cited by the source"
+                }
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "entity",
+                "order #A-7731"
+              ]
+            }
+          ],
+          "circumstances": []
+        }
+      ],
+      "used": [
+        "order #A-7731",
+        "yesterday"
+      ],
+      "relations": [],
+      "alias": null,
+      "source_context": {
+        "created_at": "2024-11-20T14:02:00Z",
+        "creator": "Tom Okafor",
+        "audience": [
+          {
+            "agent": "support agent",
+            "primary": true
+          }
+        ]
+      }
+    },
+    "F03": {
+      "findings": [
+        [
+          "named thing or product",
+          "payments-api"
+        ],
+        [
+          "named thing or product",
+          "checkout"
+        ],
+        [
+          "named person",
+          "Marco"
+        ],
+        [
+          "date or time expression",
+          "at 02:10 UTC"
+        ],
+        [
+          "date or time expression",
+          "about forty minutes later"
+        ]
+      ],
+      "rows": [
+        {
+          "surface": "deploy",
+          "evidence": "The payments-api deploy at 02:10 UTC rolled out v4.2",
+          "outcome": "admitted",
+          "kind": "event",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "deploy",
+          "definition": "The payments-api deploy at 02:10 UTC rolled out v4.2",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "payments-api"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "literal",
+                "v4.2"
+              ]
+            }
+          ],
+          "circumstances": [],
+          "attribution": [
+            "source_role",
+            "creator",
+            {
+              "base_form": "person",
+              "definition": "human participant cited by the source"
+            }
+          ],
+          "time": {
+            "text": "at 02:10 UTC",
+            "value": "2025-06-12T02:10Z/2025-06-12T02:11Z",
+            "precision": "minute",
+            "zone": {
+              "offset": "+00:00"
+            },
+            "approximate": false,
+            "anchor": {
+              "target": "created_at",
+              "relation": "before",
+              "offset": {
+                "exact": "PT450M"
+              }
+            }
+          }
+        },
+        {
+          "surface": "rose",
+          "evidence": "checkout error rates rose to 7% until Marco rolled it back about forty minutes later",
+          "quantities": [
+            {
+              "quote": "7%",
+              "amount": "7",
+              "decimal": "7",
+              "unit": "%",
+              "property": "quantity"
+            }
+          ],
+          "outcome": "admitted",
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "rose",
+          "definition": "checkout error rates rose to 7% until Marco rolled it back about forty minutes later",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "checkout"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "literal",
+                "error rates"
+              ]
+            }
+          ],
+          "circumstances": [],
+          "time": {
+            "text": "until Marco rolled it back about forty minutes later",
+            "value": "2025-06-12T02:10Z/2025-06-12T02:50Z",
+            "precision": "minute",
+            "zone": {
+              "offset": "+00:00"
+            },
+            "approximate": true,
+            "anchor": null
+          }
+        },
+        {
+          "surface": "rolled it back",
+          "evidence": "Marco rolled it back about forty minutes later",
+          "outcome": "admitted",
+          "kind": "event",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "rolled it back",
+          "definition": "Marco rolled it back about forty minutes later",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "Marco"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "entity",
+                "payments-api"
+              ]
+            },
+            {
+              "slot": "participant",
+              "value": [
+                "literal",
+                "v4.2"
+              ]
+            }
+          ],
+          "circumstances": [],
+          "time": {
+            "text": "about forty minutes later",
+            "value": "2025-06-12T02:50Z/2025-06-12T02:51Z",
+            "precision": "minute",
+            "zone": {
+              "offset": "+00:00"
+            },
+            "approximate": true,
+            "anchor": {
+              "target": 1,
+              "relation": "after",
+              "offset": {
+                "exact": "PT40M"
+              }
+            }
+          }
+        }
+      ],
+      "used": [
+        "payments-api",
+        "checkout",
+        "Marco",
+        "at 02:10 UTC",
+        "about forty minutes later"
+      ],
+      "relations": [],
+      "alias": null,
+      "source_context": {
+        "created_at": "2025-06-12T09:40:00Z",
+        "creator": "Lena Park",
+        "audience": [
+          {
+            "agent": "on-call channel",
+            "primary": true
+          }
+        ]
+      }
+    },
+    "F04": {
+      "findings": [
+        [
+          "named person",
+          "Jorge Ruiz"
+        ],
+        [
+          "date or time expression",
+          "for the past two weeks"
+        ]
+      ],
+      "rows": [
+        {
+          "surface": "reports",
+          "evidence": "Patient Jorge Ruiz reports chest tightness for the past two weeks, worse when climbing stairs",
+          "outcome": "admitted",
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "reports",
+          "definition": "Patient Jorge Ruiz reports chest tightness for the past two weeks, worse when climbing stairs",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "Jorge Ruiz"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "literal",
+                "chest tightness"
+              ]
+            }
+          ],
+          "circumstances": [
+            {
+              "slot": "condition",
+              "value": [
+                "literal",
+                "worse when climbing stairs"
+              ]
+            }
+          ],
+          "attribution": [
+            "entity",
+            "Jorge Ruiz"
+          ],
+          "time": {
+            "text": "for the past two weeks",
+            "value": "2025-01-20T10:30Z/2025-02-03T10:30Z",
+            "precision": "day",
+            "zone": {
+              "offset": "+00:00"
+            },
+            "approximate": false,
+            "anchor": null
+          }
+        },
+        {
+          "surface": "denies",
+          "evidence": "denies fever",
+          "outcome": "admitted",
+          "kind": "state",
+          "polarity": "negative",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "denies",
+          "definition": "denies fever",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "Jorge Ruiz"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "literal",
+                "fever"
+              ]
+            }
+          ],
+          "circumstances": [],
+          "attribution": [
+            "source_role",
+            "creator",
+            {
+              "base_form": "person",
+              "definition": "human participant cited by the source"
+            }
+          ]
+        }
+      ],
+      "used": [
+        "Jorge Ruiz",
+        "for the past two weeks"
+      ],
+      "relations": [],
+      "alias": null,
+      "source_context": {
+        "created_at": "2025-02-03T10:30:00Z",
+        "creator": "Dr. Amal Haddad"
+      }
+    },
+    "F05": {
+      "findings": [
+        [
+          "named place",
+          "unit 4B"
+        ],
+        [
+          "date or time expression",
+          "starting October 1st"
+        ]
+      ],
+      "rows": [
+        {
+          "surface": "goes up",
+          "evidence": "Rent for unit 4B goes up from $1,850 to $1,920 starting October 1st",
+          "quantities": [
+            {
+              "quote": "$1,850",
+              "amount": "1,850",
+              "decimal": "1850",
+              "unit": "$",
+              "property": "quantity"
+            },
+            {
+              "quote": "$1,920",
+              "amount": "1,920",
+              "decimal": "1920",
+              "unit": "$",
+              "property": "quantity"
+            }
+          ],
+          "outcome": "admitted",
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "scheduled",
+          "recurrence": "single",
+          "base_form": "goes up",
+          "definition": "Rent for unit 4B goes up from $1,850 to $1,920 starting October 1st",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "unit 4B"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "literal",
+                "Rent"
+              ]
+            }
+          ],
+          "circumstances": [],
+          "time": {
+            "text": "starting October 1st",
+            "value": "2024-10-01T00:00Z/..",
+            "precision": "day",
+            "zone": {
+              "offset": "+00:00"
+            },
+            "approximate": false,
+            "anchor": null
+          }
+        },
+        {
+          "surface": "included",
+          "evidence": "and the parking spot is no longer included",
+          "outcome": "admitted",
+          "kind": "state",
+          "polarity": "negative",
+          "modality": "scheduled",
+          "recurrence": "single",
+          "base_form": "included",
+          "definition": "and the parking spot is no longer included",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "unit 4B"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "literal",
+                "parking spot"
+              ]
+            }
+          ],
+          "circumstances": [],
+          "time": {
+            "text": "starting October 1st",
+            "value": "2024-10-01T00:00Z/..",
+            "precision": "day",
+            "zone": {
+              "offset": "+00:00"
+            },
+            "approximate": false,
+            "anchor": null
+          }
+        }
+      ],
+      "used": [
+        "unit 4B",
+        "starting October 1st"
+      ],
+      "relations": [],
+      "alias": null,
+      "source_context": {
+        "created_at": "2024-08-30T17:00:00Z",
+        "creator": "Greta Holm",
+        "audience": [
+          {
+            "agent": "tenant of unit 4B",
+            "primary": true
+          }
+        ]
+      }
+    },
+    "F06": {
+      "findings": [
+        [
+          "date or time expression",
+          "during the first contract year"
+        ]
+      ],
+      "rows": [
+        {
+          "surface": "terminate",
+          "evidence": "Either party may terminate this Agreement on 60 days' written notice",
+          "quantities": [
+            {
+              "quote": "60 days' written notice",
+              "amount": "60",
+              "decimal": "60",
+              "unit": "days",
+              "property": "written notice"
+            }
+          ],
+          "outcome": "admitted",
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "permitted",
+          "recurrence": "single",
+          "base_form": "terminate",
+          "definition": "bring an agreement to an end",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "literal",
+                "this Agreement"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "literal",
+                "terminate"
+              ]
+            },
+            {
+              "slot": "participant",
+              "value": [
+                "literal",
+                "Either party"
+              ]
+            }
+          ],
+          "circumstances": [
+            {
+              "slot": "condition",
+              "value": [
+                "literal",
+                "on 60 days' written notice"
+              ]
+            }
+          ]
+        },
+        {
+          "surface": "terminate@2",
+          "evidence": "except that Supplier may not terminate during the first contract year",
+          "outcome": "admitted",
+          "kind": "state",
+          "polarity": "negative",
+          "modality": "permitted",
+          "recurrence": "single",
+          "base_form": "terminate",
+          "definition": "bring an agreement to an end",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "literal",
+                "Supplier"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "literal",
+                "terminate@2"
+              ]
+            },
+            {
+              "slot": "participant",
+              "value": [
+                "literal",
+                "Supplier"
+              ]
+            }
+          ],
+          "circumstances": [
+            {
+              "slot": "condition",
+              "value": [
+                "literal",
+                "during the first contract year"
+              ]
+            }
+          ],
+          "time": {
+            "text": "during the first contract year",
+            "value": null,
+            "precision": "day",
+            "zone": "floating",
+            "approximate": false,
+            "anchor": null
+          }
+        }
+      ],
+      "used": [
+        "during the first contract year"
+      ],
+      "relations": [],
+      "alias": null,
+      "source_context": {
+        "created_at": "2023-05-15T00:00:00Z",
+        "source": "Supply Agreement"
+      }
+    },
+    "F07": {
+      "findings": [
+        [
+          "named person",
+          "Ana"
+        ],
+        [
+          "named organisation or group",
+          "Stripe"
+        ],
+        [
+          "date or time expression",
+          "last Friday"
+        ]
+      ],
+      "rows": [
+        {
+          "surface": "turned down",
+          "evidence": "Ana turned down our offer last Friday",
+          "outcome": "admitted",
+          "kind": "event",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "turned down",
+          "definition": "Ana turned down our offer last Friday",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "Ana"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "literal",
+                "our offer"
+              ]
+            }
+          ],
+          "circumstances": [],
+          "time": {
+            "text": "last Friday",
+            "value": "2025-01-10T00:00Z/2025-01-11T00:00Z",
+            "precision": "day",
+            "zone": {
+              "offset": "+00:00"
+            },
+            "approximate": false,
+            "anchor": null
+          }
+        },
+        {
+          "surface": "going with",
+          "evidence": "she's going with Stripe instead",
+          "outcome": "admitted",
+          "kind": "event",
+          "polarity": "positive",
+          "modality": "intended",
+          "recurrence": "single",
+          "base_form": "going with",
+          "definition": "she's going with Stripe instead",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "Ana"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "entity",
+                "Stripe"
+              ]
+            }
+          ],
+          "circumstances": []
+        },
+        {
+          "surface": "reconsider",
+          "evidence": "said she'd reconsider if we could match the remote policy",
+          "outcome": "admitted",
+          "kind": "event",
+          "polarity": "positive",
+          "modality": "possible",
+          "recurrence": "single",
+          "base_form": "reconsider",
+          "definition": "said she'd reconsider if we could match the remote policy",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "Ana"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "literal",
+                "our offer"
+              ]
+            }
+          ],
+          "circumstances": [
+            {
+              "slot": "condition",
+              "value": [
+                "literal",
+                "if we could match the remote policy"
+              ]
+            }
+          ],
+          "attribution": [
+            "source_role",
+            "creator",
+            {
+              "base_form": "person",
+              "definition": "human participant cited by the source"
+            }
+          ]
+        }
+      ],
+      "used": [
+        "Ana",
+        "Stripe",
+        "last Friday"
+      ],
+      "relations": [],
+      "alias": null,
+      "source_context": {
+        "created_at": "2025-01-17T15:20:00Z",
+        "creator": "Sam Ortiz",
+        "audience": [
+          {
+            "agent": "hiring team",
+            "primary": true
+          }
+        ]
+      }
+    },
+    "F08": {
+      "findings": [
+        [
+          "named thing or product",
+          "Truck 12"
+        ],
+        [
+          "named place",
+          "Memphis depot"
+        ],
+        [
+          "named place",
+          "Memphis"
+        ],
+        [
+          "named organisation or group",
+          "Acme"
+        ],
+        [
+          "named place",
+          "Dallas warehouse"
+        ],
+        [
+          "named place",
+          "Dallas"
+        ],
+        [
+          "date or time expression",
+          "at noon"
+        ],
+        [
+          "date or time expression",
+          "tomorrow"
+        ]
+      ],
+      "rows": [
+        {
+          "surface": "left",
+          "evidence": "Truck 12 left the Memphis depot at noon with 18 pallets",
+          "quantities": [
+            {
+              "quote": "18 pallets",
+              "amount": "18",
+              "decimal": "18",
+              "unit": "pallets",
+              "property": "quantity"
+            }
+          ],
+          "outcome": "admitted",
+          "kind": "event",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "leave",
+          "definition": "depart from a place",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "Truck 12"
+              ]
+            },
+            {
+              "slot": "origin",
+              "value": [
+                "entity",
+                "Memphis depot"
+              ]
+            }
+          ],
+          "circumstances": [
+            {
+              "slot": "manner",
+              "value": [
+                "literal",
+                "left"
+              ]
+            }
+          ],
+          "time": {
+            "text": "at noon",
+            "value": "2024-12-02T12:00Z/2024-12-02T13:00Z",
+            "precision": "hour",
+            "zone": {
+              "offset": "+00:00"
+            },
+            "approximate": false,
+            "anchor": {
+              "target": "created_at",
+              "relation": "before",
+              "offset": {
+                "exact": "PT4H"
+              }
+            }
+          }
+        },
+        {
+          "surface": "were for",
+          "evidence": "3 of them were for Acme",
+          "quantities": [
+            {
+              "normalized": "3 pallets",
+              "decimal": "3",
+              "unit": "pallets",
+              "property": "quantity"
+            }
+          ],
+          "outcome": "admitted",
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "were for",
+          "definition": "3 of them were for Acme",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "literal",
+                "3 of them"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "entity",
+                "Acme"
+              ]
+            }
+          ],
+          "circumstances": []
+        },
+        {
+          "surface": "dropped",
+          "evidence": "will be dropped at their Dallas warehouse tomorrow",
+          "outcome": "admitted",
+          "kind": "event",
+          "polarity": "positive",
+          "modality": "scheduled",
+          "recurrence": "single",
+          "base_form": "drop off",
+          "definition": "deliver cargo at a destination",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "Truck 12"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "literal",
+                "3 of them"
+              ]
+            },
+            {
+              "slot": "destination",
+              "value": [
+                "entity",
+                "Dallas warehouse"
+              ]
+            },
+            {
+              "slot": "recipient",
+              "value": [
+                "entity",
+                "Acme"
+              ]
+            }
+          ],
+          "circumstances": [
+            {
+              "slot": "manner",
+              "value": [
+                "literal",
+                "dropped"
+              ]
+            }
+          ],
+          "time": {
+            "text": "tomorrow",
+            "value": "2024-12-03T00:00Z/2024-12-04T00:00Z",
+            "precision": "day",
+            "zone": {
+              "offset": "+00:00"
+            },
+            "approximate": false,
+            "anchor": null
+          }
+        },
+        {
+          "surface": "the",
+          "evidence": "the Memphis depot",
+          "outcome": "admitted",
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "be located in",
+          "definition": "lie within a place",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "Memphis depot"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "entity",
+                "Memphis"
+              ]
+            }
+          ],
+          "circumstances": []
+        },
+        {
+          "surface": "their",
+          "evidence": "their Dallas warehouse",
+          "outcome": "admitted",
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "own",
+          "definition": "have as a possession",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "Acme"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "entity",
+                "Dallas warehouse"
+              ]
+            }
+          ],
+          "circumstances": []
+        },
+        {
+          "surface": "at@2",
+          "evidence": "at their Dallas warehouse",
+          "outcome": "admitted",
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "be located in",
+          "definition": "lie within a place",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "Dallas warehouse"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "entity",
+                "Dallas"
+              ]
+            }
+          ],
+          "circumstances": []
+        }
+      ],
+      "used": [
+        "Truck 12",
+        "Memphis depot",
+        "Memphis",
+        "Acme",
+        "Dallas warehouse",
+        "Dallas",
+        "at noon",
+        "tomorrow"
+      ],
+      "relations": [],
+      "alias": null,
+      "source_context": {
+        "created_at": "2024-12-02T16:30:00Z",
+        "creator": "dispatcher"
+      }
+    },
+    "F09": {
+      "findings": [
+        [
+          "named place",
+          "cabin in Tahoe"
+        ],
+        [
+          "named place",
+          "Tahoe"
+        ],
+        [
+          "date or time expression",
+          "last spring"
+        ],
+        [
+          "date or time expression",
+          "in June"
+        ],
+        [
+          "date or time expression",
+          "after Mom's surgery in June"
+        ]
+      ],
+      "rows": [
+        {
+          "surface": "sell",
+          "evidence": "Dad didn't actually sell the cabin in Tahoe last spring",
+          "outcome": "admitted",
+          "kind": "event",
+          "polarity": "negative",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "sell",
+          "definition": "Dad didn't actually sell the cabin in Tahoe last spring",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "literal",
+                "Dad"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "entity",
+                "cabin in Tahoe"
+              ]
+            }
+          ],
+          "circumstances": [],
+          "attribution": [
+            "source_role",
+            "creator",
+            {
+              "base_form": "person",
+              "definition": "human participant cited by the source"
+            }
+          ],
+          "time": {
+            "text": "last spring",
+            "value": "2023-03-01T00:00Z/2023-06-01T00:00Z",
+            "precision": "season",
+            "zone": {
+              "offset": "+00:00"
+            },
+            "approximate": false,
+            "anchor": null,
+            "requires_region": true
+          }
+        },
+        {
+          "surface": "listed",
+          "evidence": "he only listed it",
+          "outcome": "admitted",
+          "kind": "event",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "listed",
+          "definition": "he only listed it",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "literal",
+                "Dad"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "entity",
+                "cabin in Tahoe"
+              ]
+            }
+          ],
+          "circumstances": [],
+          "time": {
+            "text": "last spring",
+            "value": "2023-03-01T00:00Z/2023-06-01T00:00Z",
+            "precision": "season",
+            "zone": {
+              "offset": "+00:00"
+            },
+            "approximate": false,
+            "anchor": null,
+            "requires_region": true
+          }
+        },
+        {
+          "surface": "pulled",
+          "evidence": "pulled the listing after Mom's surgery in June",
+          "outcome": "admitted",
+          "kind": "event",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "pulled",
+          "definition": "pulled the listing after Mom's surgery in June",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "literal",
+                "Dad"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "literal",
+                "listing"
+              ]
+            },
+            {
+              "slot": "participant",
+              "value": [
+                "entity",
+                "cabin in Tahoe"
+              ]
+            }
+          ],
+          "circumstances": [],
+          "time": {
+            "text": "after Mom's surgery in June",
+            "value": "2023-06-01T00:00Z/..",
+            "precision": "month",
+            "zone": {
+              "offset": "+00:00"
+            },
+            "approximate": false,
+            "anchor": {
+              "target": 4,
+              "relation": "after",
+              "offset": null
+            }
+          }
+        },
+        {
+          "surface": "surgery",
+          "evidence": "Mom's surgery in June",
+          "outcome": "admitted",
+          "kind": "event",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "surgery",
+          "definition": "Mom's surgery in June",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "literal",
+                "Mom"
+              ]
+            }
+          ],
+          "circumstances": [],
+          "time": {
+            "text": "in June",
+            "value": "2023-06-01T00:00Z/2023-07-01T00:00Z",
+            "precision": "month",
+            "zone": {
+              "offset": "+00:00"
+            },
+            "approximate": false,
+            "anchor": null
+          }
+        },
+        {
+          "surface": "My brother",
+          "evidence": "My brother told me",
+          "outcome": "admitted",
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "my brother",
+          "definition": "My brother told me",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "literal",
+                "My brother"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "source_role",
+                "creator",
+                {
+                  "base_form": "person",
+                  "definition": "human participant cited by the source"
+                }
+              ]
+            }
+          ],
+          "circumstances": []
+        },
+        {
+          "surface": "Dad",
+          "evidence": "Dad didn't actually sell",
+          "outcome": "admitted",
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "dad",
+          "definition": "Dad didn't actually sell",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "literal",
+                "Dad"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "source_role",
+                "creator",
+                {
+                  "base_form": "person",
+                  "definition": "human participant cited by the source"
+                }
+              ]
+            }
+          ],
+          "circumstances": []
+        },
+        {
+          "surface": "Mom",
+          "evidence": "Mom's surgery",
+          "outcome": "admitted",
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "mom",
+          "definition": "Mom's surgery",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "literal",
+                "Mom"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "source_role",
+                "creator",
+                {
+                  "base_form": "person",
+                  "definition": "human participant cited by the source"
+                }
+              ]
+            }
+          ],
+          "circumstances": []
+        },
+        {
+          "surface": "Dad",
+          "evidence": "Dad didn't actually sell the cabin in Tahoe",
+          "outcome": "admitted",
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "dad",
+          "definition": "Dad didn't actually sell the cabin in Tahoe",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "literal",
+                "Dad"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "entity",
+                "cabin in Tahoe"
+              ]
+            }
+          ],
+          "circumstances": []
+        },
+        {
+          "surface": "in",
+          "evidence": "cabin in Tahoe",
+          "outcome": "noun_phrase_decomposition",
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "be located in",
+          "definition": "lie within a place",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "cabin in Tahoe"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "entity",
+                "Tahoe"
+              ]
+            }
+          ],
+          "circumstances": []
+        }
+      ],
+      "used": [
+        "cabin in Tahoe",
+        "Tahoe",
+        "last spring",
+        "in June",
+        "after Mom's surgery in June"
+      ],
+      "relations": [],
+      "alias": null,
+      "source_context": {
+        "created_at": "2023-09-09T19:45:00Z",
+        "creator": "Mei Chen",
+        "audience": [
+          {
+            "agent": "friend",
+            "primary": true
+          }
+        ]
+      }
+    },
+    "F10": {
+      "findings": [
+        [
+          "named thing or product",
+          "Batch 7"
+        ],
+        [
+          "named thing or product",
+          "batch 5"
+        ],
+        [
+          "named thing or product",
+          "batch 8"
+        ],
+        [
+          "date or time expression",
+          "next week"
+        ]
+      ],
+      "rows": [
+        {
+          "surface": "lost",
+          "evidence": "Batch 7 of the catalyst lost about 40% activity after two freeze–thaw cycles",
+          "quantities": [
+            {
+              "quote": "about 40% activity",
+              "amount": "40",
+              "decimal": "40",
+              "unit": "%",
+              "property": "activity",
+              "approximate": true
+            },
+            {
+              "normalized": "2 cycles of freeze–thaw",
+              "decimal": "2",
+              "unit": "cycles",
+              "property": "freeze–thaw"
+            }
+          ],
+          "outcome": "admitted",
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "lost",
+          "definition": "Batch 7 of the catalyst lost about 40% activity after two freeze–thaw cycles",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "Batch 7"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "literal",
+                "activity"
+              ]
+            }
+          ],
+          "circumstances": [
+            {
+              "slot": "condition",
+              "value": [
+                "literal",
+                "after two freeze–thaw cycles"
+              ]
+            }
+          ]
+        },
+        {
+          "surface": "held steady",
+          "evidence": "unlike batch 5, which held steady",
+          "outcome": "admitted",
+          "kind": "state",
+          "polarity": "negative",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "held steady",
+          "definition": "unlike batch 5, which held steady",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "batch 5"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "literal",
+                "activity"
+              ]
+            }
+          ],
+          "circumstances": [
+            {
+              "slot": "condition",
+              "value": [
+                "literal",
+                "after two freeze–thaw cycles"
+              ]
+            }
+          ]
+        },
+        {
+          "surface": "switch",
+          "evidence": "if this holds for batch 8 we'll switch storage to −80 °C next week",
+          "quantities": [
+            {
+              "quote": "−80 °C",
+              "amount": "−80",
+              "decimal": "-80",
+              "unit": "°C",
+              "property": "quantity",
+              "role": [
+                "destination",
+                null
+              ]
+            },
+            {
+              "quote": "−80 °C",
+              "amount": "−80",
+              "decimal": "-80",
+              "unit": "°C",
+              "property": "quantity"
+            }
+          ],
+          "outcome": "admitted",
+          "kind": "event",
+          "polarity": "positive",
+          "modality": "possible",
+          "recurrence": "single",
+          "base_form": "switch",
+          "definition": "if this holds for batch 8 we'll switch storage to −80 °C next week",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "source_role",
+                "creator",
+                {
+                  "base_form": "person",
+                  "definition": "human participant cited by the source"
+                }
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "entity",
+                "batch 8"
+              ]
+            }
+          ],
+          "circumstances": [
+            {
+              "slot": "condition",
+              "value": [
+                "literal",
+                "if this holds for batch 8"
+              ]
+            }
+          ],
+          "time": {
+            "text": "next week",
+            "value": "2025-04-28T00:00Z/2025-05-05T00:00Z",
+            "precision": "week",
+            "zone": {
+              "offset": "+00:00"
+            },
+            "approximate": false,
+            "anchor": null
+          }
+        }
+      ],
+      "used": [
+        "Batch 7",
+        "batch 5",
+        "batch 8",
+        "next week"
+      ],
+      "relations": [],
+      "alias": null,
+      "source_context": {
+        "created_at": "2025-04-22T13:05:00Z",
+        "creator": "Dr. Kofi Mensah"
+      }
+    },
+    "F11": {
+      "findings": [
+        [
+          "named place",
+          "Harbor Terminal"
+        ],
+        [
+          "named place",
+          "Halifax"
+        ],
+        [
+          "named place",
+          "HT@2"
+        ],
+        [
+          "named place",
+          "North Quay"
+        ]
+      ],
+      "rows": [
+        {
+          "surface": "is in",
+          "evidence": "Harbor Terminal (HT) is in Halifax",
+          "outcome": "admitted",
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "be located in",
+          "definition": "lie within a place",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "Harbor Terminal"
+              ]
+            }
+          ],
+          "circumstances": [
+            {
+              "slot": "location",
+              "value": [
+                "entity",
+                "Halifax"
+              ]
+            }
+          ]
+        },
+        {
+          "surface": "is part of",
+          "evidence": "HT is part of North Quay",
+          "outcome": "admitted",
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "be part of",
+          "definition": "be a component of a larger place",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "HT@2"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "entity",
+                "North Quay"
+              ]
+            }
+          ],
+          "circumstances": []
+        }
+      ],
+      "used": [
+        "Harbor Terminal",
+        "Halifax",
+        "HT@2",
+        "North Quay"
+      ],
+      "relations": [],
+      "alias": [
+        "Harbor Terminal",
+        "HT",
+        "clinic:Place"
+      ],
+      "source_context": {
+        "created_at": "2025-02-10T09:30"
+      }
+    },
+    "F12": {
+      "findings": [
+        [
+          "named thing or product",
+          "Juniper"
+        ]
+      ],
+      "rows": [
+        {
+          "surface": "brings",
+          "evidence": "My dog Juniper always brings me calm",
+          "outcome": "admitted",
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "recurring",
+          "base_form": "bring",
+          "definition": "cause someone to feel",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "Juniper"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "literal",
+                "calm"
+              ]
+            },
+            {
+              "slot": "participant",
+              "value": [
+                "source_role",
+                "creator",
+                {
+                  "base_form": "person",
+                  "definition": "human participant cited by the source"
+                }
+              ]
+            }
+          ],
+          "circumstances": []
+        }
+      ],
+      "used": [
+        "Juniper"
+      ],
+      "relations": [],
+      "alias": null,
+      "source_context": {
+        "creator": "Ellis Shaw"
+      }
+    },
+    "F13": {
+      "findings": [
+        [
+          "named prescribing clinician",
+          "Dr. Ana Torres"
+        ],
+        [
+          "named patient receiving treatment",
+          "Luis Vega"
+        ],
+        [
+          "named medication",
+          "cetirizine"
+        ],
+        [
+          "symptom or clinical sign",
+          "hives"
+        ],
+        [
+          "named person",
+          "Dr. Ana Torres"
+        ],
+        [
+          "named person",
+          "Luis Vega"
+        ],
+        [
+          "named thing or product",
+          "cetirizine"
+        ]
+      ],
+      "rows": [
+        {
+          "surface": "prescribes",
+          "evidence": "Dr. Ana Torres prescribes cetirizine 5 mg to Luis Vega for hives",
+          "predicate": "clinic:prescribes",
+          "quantities": [
+            {
+              "quote": "cetirizine 5 mg",
+              "amount": "5",
+              "decimal": "5",
+              "unit": "mg",
+              "property": "cetirizine"
+            }
+          ],
+          "outcome": "admitted",
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "prescribe",
+          "definition": "order a medication for a patient",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "Dr. Ana Torres"
+              ]
+            },
+            {
+              "slot": "recipient",
+              "value": [
+                "entity",
+                "Luis Vega"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "entity",
+                "cetirizine"
+              ]
+            },
+            {
+              "slot": "qualifiers",
+              "value": [
+                "literal",
+                "5 mg"
+              ],
+              "label": "dose"
+            }
+          ],
+          "circumstances": []
+        }
+      ],
+      "used": [
+        "Dr. Ana Torres",
+        "Luis Vega",
+        "cetirizine"
+      ],
+      "relations": [
+        [
+          "clinic:prescribes",
+          "Dr. Ana Torres",
+          "Luis Vega"
+        ]
+      ],
+      "alias": null,
+      "source_context": {
+        "created_at": "2025-02-10T09:30Z",
+        "source": {
+          "id": "clinic-fixture-13",
+          "title": "Clinic dossier"
+        }
+      }
+    },
+    "F13-control": {
+      "findings": [
+        [
+          "named person",
+          "Dr. Ana Torres"
+        ],
+        [
+          "named person",
+          "Luis Vega"
+        ],
+        [
+          "named thing or product",
+          "cetirizine"
+        ]
+      ],
+      "rows": [
+        {
+          "surface": "prescribes",
+          "evidence": "Dr. Ana Torres prescribes cetirizine 5 mg to Luis Vega for hives",
+          "quantities": [
+            {
+              "quote": "5 mg",
+              "amount": "5",
+              "decimal": "5",
+              "unit": "mg",
+              "property": "dose",
+              "role": [
+                "qualifiers",
+                "dose"
+              ]
+            },
+            {
+              "quote": "cetirizine 5 mg",
+              "amount": "5",
+              "decimal": "5",
+              "unit": "mg",
+              "property": "cetirizine"
+            }
+          ],
+          "outcome": "admitted",
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "prescribe",
+          "definition": "order a medication for a patient",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "Dr. Ana Torres"
+              ]
+            },
+            {
+              "slot": "recipient",
+              "value": [
+                "entity",
+                "Luis Vega"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "entity",
+                "cetirizine"
+              ]
+            }
+          ],
+          "circumstances": []
+        }
+      ],
+      "used": [
+        "Dr. Ana Torres",
+        "Luis Vega",
+        "cetirizine"
+      ],
+      "relations": [],
+      "alias": null,
+      "source_context": {
+        "created_at": "2025-02-10T09:30Z",
+        "source": {
+          "id": "clinic-fixture-13",
+          "title": "Clinic dossier"
+        }
+      }
+    },
+    "stage-controls": {
+      "findings": [
+        [
+          "named place",
+          "7 Puerto de las Islas del Frente del Sur"
+        ],
+        [
+          "named place",
+          "Puerto Azul"
+        ],
+        [
+          "date or time expression",
+          "ayer"
+        ],
+        [
+          "date or time expression",
+          "etiqueta final"
+        ]
+      ],
+      "rows": [
+        {
+          "surface": "Llevé",
+          "evidence": "Llevé a 7 Puerto de las Islas del Frente del Sur a Puerto Azul ayer",
+          "outcome": "admitted",
+          "kind": "event",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "llevar",
+          "definition": "move something to a destination",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "source_role",
+                "creator",
+                {
+                  "base_form": "person",
+                  "definition": "human participant cited by the source"
+                }
+              ]
+            },
+            {
+              "slot": "destination",
+              "value": [
+                "entity",
+                "Puerto Azul"
+              ]
+            }
+          ],
+          "circumstances": [
+            {
+              "slot": "manner",
+              "value": [
+                "literal",
+                "Llevé"
+              ]
+            }
+          ],
+          "attribution": [
+            "source_role",
+            "creator",
+            {
+              "base_form": "person",
+              "definition": "human participant cited by the source"
+            }
+          ],
+          "time": {
+            "text": "ayer",
+            "value": "2025-03-03/2025-03-04",
+            "precision": "day",
+            "zone": "floating",
+            "approximate": false,
+            "anchor": null
+          }
+        },
+        {
+          "surface": "a",
+          "evidence": "7 Puerto de las Islas del Frente del Sur a Puerto Azul",
+          "outcome": "admitted",
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "estar en",
+          "definition": "lie within a place",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "7 Puerto de las Islas del Frente del Sur"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "entity",
+                "Puerto Azul"
+              ]
+            }
+          ],
+          "circumstances": []
+        },
+        {
+          "surface": "Omití",
+          "evidence": "Omití Isla Gris",
+          "outcome": "admitted",
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "omití",
+          "definition": "Omití Isla Gris",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "literal",
+                "Isla Gris"
+              ]
+            }
+          ],
+          "circumstances": []
+        },
+        {
+          "surface": "ayer",
+          "evidence": "Puerto Azul ayer",
+          "outcome": "admitted",
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "ayer",
+          "definition": "Puerto Azul ayer",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "Puerto Azul"
+              ]
+            },
+            {
+              "slot": "object",
+              "value": [
+                "literal",
+                "ayer"
+              ]
+            }
+          ],
+          "circumstances": []
+        },
+        {
+          "surface": "etiqueta",
+          "evidence": "etiqueta final",
+          "outcome": "time_degraded",
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "etiqueta",
+          "definition": "etiqueta final",
+          "roles": [],
+          "circumstances": [],
+          "time": {
+            "text": "etiqueta final",
+            "value": "invalid",
+            "precision": "day",
+            "zone": "floating",
+            "approximate": false,
+            "anchor": null
+          }
+        },
+        {
+          "surface": "Omití",
+          "evidence": "Omití Isla Gris",
+          "outcome": "quote_not_found",
+          "kind": "state",
+          "polarity": "positive",
+          "modality": "actual",
+          "recurrence": "single",
+          "base_form": "omití",
+          "definition": "Omití Isla Gris",
+          "roles": [
+            {
+              "slot": "subject",
+              "value": [
+                "entity",
+                "Puerto Azul"
+              ]
+            }
+          ],
+          "circumstances": []
+        }
+      ],
+      "used": [
+        "7 Puerto de las Islas del Frente del Sur",
+        "Puerto Azul",
+        "ayer"
+      ],
+      "relations": [],
+      "alias": null,
+      "text": "Llevé a 7 Puerto de las Islas del Frente del Sur a Puerto Azul ayer. Omití Isla Gris y la etiqueta final.",
+      "source_context": {
+        "created_at": "2025-03-04T09:15",
+        "creator": "Inés Torres"
+      }
+    }
+  },
+  "user_schema": "namespace clinic\n\ndefine entity_type Clinician { gliner_label: \"named prescribing clinician\" }\ndefine entity_type Patient { gliner_label: \"named patient receiving treatment\" }\ndefine entity_type Medication { gliner_label: \"named medication\" }\ndefine entity_type Symptom { gliner_label: \"symptom or clinical sign\" }\n\ndefine label_group clinical_referents {\n    kind: Entity\n    labels: [\n        clinician: \"named prescribing clinician\" -> Clinician,\n        patient: \"named patient receiving treatment\" -> Patient,\n        medication: \"named medication\" -> Medication,\n        symptom: \"symptom or clinical sign\" -> Symptom\n    ]\n}\n\ndefine relation_type prescribes {\n    from: Clinician\n    to: Patient\n    cardinality: many-to-many\n}\n\ndefine predicate prescribes {\n    kind: Relation\n    aliases: [\"prescribe\"]\n    subject: Entity<Clinician>\n    object: Entity<Patient>\n    fact_types: [Relationship]\n    roles: [\n        clinician: required Entity<Clinician> slot subject,\n        patient: required Entity<Patient> slot recipient,\n        medication: required Entity<Medication> slot object,\n        dose: required text\n    ]\n    relation: { relation_type: prescribes from_role: clinician to_role: patient }\n}\n"
+}

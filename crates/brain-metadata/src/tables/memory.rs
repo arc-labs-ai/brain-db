@@ -1,7 +1,5 @@
 //! `memories` table: per-memory metadata.
 //!
-//! Row layout is ~140 bytes/row.
-//!
 //! ## Storage representation
 //!
 //! `MemoryMetadata` derives `rkyv::Archive`/`Serialize`/`Deserialize`.
@@ -19,12 +17,26 @@
 //! page. We defer that until profiling identifies a hot read path;
 //! owned reads are simpler to reason about and test.
 
-use std::ops::Bound;
+use std::num::NonZeroUsize;
+use std::ops::{Bound, ControlFlow};
 
-use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId};
-use redb::{ReadTransaction, TableDefinition};
+use brain_core::nodes::SourceContext;
+use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId, TrustTier};
+use brain_storage::wal::payload::SEALED_PAYLOAD_MAX;
+use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 
+use crate::memory_kind_byte::{memory_kind_from_u8, memory_kind_to_u8};
+use crate::recovery::memory::decode_sealed_payload;
+use crate::tables::entity_mention::SubjectId;
+use crate::tables::memory_payload::{
+    open_source_context, MemoryKeying, MemoryPayload, MemoryPayloadError,
+};
 use crate::tables::scope::RowScope;
+
+/// The first Unix nanosecond at which the tombstone is no longer restorable.
+pub const fn restore_deadline(tombstoned_at_unix_nanos: u64, grace_nanos: u64) -> u64 {
+    tombstoned_at_unix_nanos.saturating_add(grace_nanos)
+}
 
 // ---------------------------------------------------------------------------
 // Table definition.
@@ -35,8 +47,9 @@ use crate::tables::scope::RowScope;
 pub const MEMORIES_TABLE: TableDefinition<'static, [u8; 16], MemoryMetadata> =
     TableDefinition::new("memories");
 
-/// Secondary timeline index keyed `(space_id_bytes, created_at_unix_nanos
-/// BE bytes, session_id BE bytes, memory_id BE bytes)` → `()`.
+/// Secondary timeline index keyed `(namespace_id BE bytes, space_id_bytes,
+/// ingested_at (unix nanos) BE bytes, memory_id BE bytes, session_id BE
+/// bytes)` → `()`.
 ///
 /// The TemporalEdgeWorker (`FollowedBy` auto-derivation) needs
 /// to answer "most-recent memory by space A within context C and
@@ -44,12 +57,9 @@ pub const MEMORIES_TABLE: TableDefinition<'static, [u8; 16], MemoryMetadata> =
 /// either full-scan `MEMORIES_TABLE` per encode or maintain an
 /// in-memory shadow that can't survive recovery.
 ///
-/// Key layout (48 bytes total) is chosen so a backward range scan
-/// from `(space, t_now, ctx, *)` yields rows in descending-time order;
-/// the worker stops at the first hit that satisfies its window. The
-/// trailing `memory_id` is purely a disambiguator so two memories
-/// committed at exactly the same nanos can both index without
-/// collision.
+/// Range scans order rows by creation time, then by memory ID within each
+/// timestamp. The trailing session ID identifies the context for temporal
+/// predecessor filtering.
 ///
 /// On encode commit the writer inserts a row here; on forget /
 /// tombstone the writer must delete it so a tombstoned memory never
@@ -58,35 +68,53 @@ pub const MEMORIES_BY_SPACE_TIMELINE_TABLE: TableDefinition<'static, &[u8], ()> 
     TableDefinition::new("memories_by_space_timeline");
 
 /// Encoded length:
-/// `namespace(4) + space(16) + created_at(8) + context(8) + memory_id(16)`.
+/// `namespace(4) + space(16) + ingested_at(8) + memory_id(16) + session(8)`.
 /// The leading `namespace_id` makes each tenant's timeline a contiguous
 /// keyspace, so a scan for one `(namespace, space)` never traverses
 /// another tenant's rows.
-pub const SPACE_TIMELINE_KEY_LEN: usize = 4 + 16 + 8 + 8 + 16;
+pub const SPACE_TIMELINE_KEY_LEN: usize = 4 + 16 + 8 + 16 + 8;
 
 /// Pack the discriminators into the canonical key bytes.
-/// `created_at_unix_nanos` is encoded big-endian so a redb range
+/// `ingested_at` is encoded big-endian so a redb range
 /// scan in lexicographic order yields chronological order.
 #[must_use]
 pub fn space_timeline_key(
     namespace_id: u32,
     space_id_bytes: [u8; 16],
-    created_at_unix_nanos: u64,
+    ingested_at: u64,
     session_id: u64,
     memory_id_bytes: [u8; 16],
 ) -> [u8; SPACE_TIMELINE_KEY_LEN] {
     let mut k = [0u8; SPACE_TIMELINE_KEY_LEN];
     k[0..4].copy_from_slice(&namespace_id.to_be_bytes());
     k[4..20].copy_from_slice(&space_id_bytes);
-    k[20..28].copy_from_slice(&created_at_unix_nanos.to_be_bytes());
-    k[28..36].copy_from_slice(&session_id.to_be_bytes());
-    k[36..52].copy_from_slice(&memory_id_bytes);
+    k[20..28].copy_from_slice(&ingested_at.to_be_bytes());
+    k[28..44].copy_from_slice(&memory_id_bytes);
+    k[44..52].copy_from_slice(&session_id.to_be_bytes());
     k
+}
+
+/// Decode the creation timestamp in Unix nanoseconds.
+#[must_use]
+pub fn space_timeline_created_at(key: &[u8; SPACE_TIMELINE_KEY_LEN]) -> u64 {
+    u64::from_be_bytes(key[20..28].try_into().expect("eight timestamp bytes"))
+}
+
+/// Decode the session identifier.
+#[must_use]
+pub fn space_timeline_session_id(key: &[u8; SPACE_TIMELINE_KEY_LEN]) -> u64 {
+    u64::from_be_bytes(key[44..52].try_into().expect("eight session bytes"))
+}
+
+/// Decode the memory identifier bytes.
+#[must_use]
+pub fn space_timeline_memory_id(key: &[u8; SPACE_TIMELINE_KEY_LEN]) -> [u8; 16] {
+    key[28..44].try_into().expect("sixteen memory ID bytes")
 }
 
 /// Prefix matching every row for a `(namespace, space)` — useful for
 /// cleanup and for the in-context worker scan that further narrows by
-/// `created_at`.
+/// `ingested_at`.
 #[must_use]
 pub fn space_timeline_prefix_space(namespace_id: u32, space_id_bytes: [u8; 16]) -> [u8; 20] {
     let mut p = [0u8; 20];
@@ -95,20 +123,93 @@ pub fn space_timeline_prefix_space(namespace_id: u32, space_id_bytes: [u8; 16]) 
     p
 }
 
-/// Prefix matching every row for (namespace, space, time) — useful for
+/// Prefix matching every row for (namespace, space, ingested_at) — useful for
 /// the worker's "what was the predecessor" probe (a backward range scan
 /// stops at the first key strictly less than the prefix).
 #[must_use]
 pub fn space_timeline_prefix_space_time(
     namespace_id: u32,
     space_id_bytes: [u8; 16],
-    created_at_unix_nanos: u64,
+    ingested_at: u64,
 ) -> [u8; 28] {
     let mut p = [0u8; 28];
     p[0..4].copy_from_slice(&namespace_id.to_be_bytes());
     p[4..20].copy_from_slice(&space_id_bytes);
-    p[20..28].copy_from_slice(&created_at_unix_nanos.to_be_bytes());
+    p[20..28].copy_from_slice(&ingested_at.to_be_bytes());
     p
+}
+
+/// Membership index keyed `(namespace_id, space_id_bytes, memory_id_bytes)`
+/// → `()`.
+///
+/// Names every memory the space holds, forgotten or not, from the moment the
+/// memory row is written until that row itself is deleted. A tombstone leaves
+/// the entry in place, so the space erase enumerates the space's memories in
+/// full whatever their forget state and reaches each one's metadata and
+/// plaintext. The leading `namespace_id` and `space_id` make one space's
+/// memories a contiguous keyspace, so the enumeration costs the space's own
+/// memories and never traverses another tenant's rows.
+pub const MEMORIES_BY_SCOPE_TABLE: TableDefinition<'static, (u32, [u8; 16], [u8; 16]), ()> =
+    TableDefinition::new("memories_by_scope");
+
+/// Highest memory key held by this exact scope in the current snapshot.
+pub fn memory_scope_upper(
+    txn: &ReadTransaction,
+    scope: RowScope,
+) -> Result<Option<MemoryId>, MemoryScopeIndexError> {
+    let members = txn.open_table(MEMORIES_BY_SCOPE_TABLE)?;
+    let first = (scope.namespace_id, scope.space_id_bytes, [0; 16]);
+    let last = (scope.namespace_id, scope.space_id_bytes, [u8::MAX; 16]);
+    let mut range = members.range(first..=last)?;
+    let last_member = range.next_back().transpose()?;
+    Ok(last_member.map(|(key, _)| MemoryId::from_be_bytes(key.value().2)))
+}
+
+/// Why a membership-index write could not complete.
+#[derive(thiserror::Error, Debug)]
+pub enum MemoryScopeIndexError {
+    #[error("redb storage error: {0}")]
+    Storage(#[from] redb::StorageError),
+    #[error("redb table error: {0}")]
+    Table(#[from] redb::TableError),
+}
+
+/// Record that `(namespace_id, space_id_bytes)` holds `memory_id_bytes`.
+///
+/// Every path that writes a memory row calls this in the same write
+/// transaction, so the row and its membership entry commit together.
+/// Idempotent: recording a memory the space already names changes nothing.
+///
+/// # Errors
+/// Returns the redb failure that stopped the write.
+pub fn memory_scope_index_put(
+    wtxn: &WriteTransaction,
+    namespace_id: u32,
+    space_id_bytes: [u8; 16],
+    memory_id_bytes: [u8; 16],
+) -> Result<(), MemoryScopeIndexError> {
+    let mut t = wtxn.open_table(MEMORIES_BY_SCOPE_TABLE)?;
+    t.insert(&(namespace_id, space_id_bytes, memory_id_bytes), &())?;
+    Ok(())
+}
+
+/// Drop the membership entry for `memory_id_bytes`.
+///
+/// Only a path that deletes the memory row itself calls this: a forgotten
+/// memory is still a memory the space holds, so a tombstone keeps the entry.
+/// No-op when the space does not name the memory.
+///
+/// # Errors
+/// Returns the redb failure that stopped the write.
+pub fn memory_scope_index_remove(
+    wtxn: &WriteTransaction,
+    namespace_id: u32,
+    space_id_bytes: [u8; 16],
+    memory_id_bytes: [u8; 16],
+) -> Result<(), MemoryScopeIndexError> {
+    let mut t = wtxn.open_table(MEMORIES_BY_SCOPE_TABLE)?;
+    t.remove(&(namespace_id, space_id_bytes, memory_id_bytes))?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -122,21 +223,24 @@ pub enum MemoryListError {
     Table(#[from] redb::TableError),
     #[error("redb storage: {0}")]
     Storage(#[from] redb::StorageError),
+    #[error("timeline cursor is outside the requested space")]
+    CursorOutsideScope,
+    #[error("invalid timeline index key length")]
+    InvalidTimelineKey,
 }
 
 /// Row-level predicates applied during a [`memory_timeline_page`] scan.
-/// Time bounds are on the `created_at` axis (the axis the timeline index
-/// orders by); the `occurred_at` axis has no memory index yet.
+/// Time bounds use the ingestion clock that orders the timeline index.
 #[derive(Clone, Debug, Default)]
 pub struct MemoryTimelineFilter {
     /// Empty = all kinds; otherwise only these raw kind bytes (0/1/2) pass.
     pub kinds: Vec<u8>,
     /// When false, tombstoned rows are skipped.
     pub include_tombstoned: bool,
-    /// Inclusive `created_at` lower bound (unix-nanos); `None` = no bound.
-    pub created_from: Option<u64>,
-    /// Inclusive `created_at` upper bound (unix-nanos); `None` = no bound.
-    pub created_to: Option<u64>,
+    /// Inclusive `ingested_at` lower bound (unix-nanos); `None` = no bound.
+    pub ingested_from: Option<u64>,
+    /// Inclusive `ingested_at` upper bound (unix-nanos); `None` = no bound.
+    pub ingested_to: Option<u64>,
     /// Inclusive salience floor.
     pub salience_min: f32,
     /// Inclusive salience ceiling.
@@ -152,38 +256,30 @@ impl MemoryTimelineFilter {
         if !self.kinds.is_empty() && !self.kinds.contains(&row.kind) {
             return false;
         }
-        if let Some(from) = self.created_from {
-            if row.created_at_unix_nanos < from {
+        if let Some(from) = self.ingested_from {
+            if row.ingested_at < from {
                 return false;
             }
         }
-        if let Some(to) = self.created_to {
-            if row.created_at_unix_nanos > to {
+        if let Some(to) = self.ingested_to {
+            if row.ingested_at > to {
                 return false;
             }
         }
-        if row.salience < self.salience_min || row.salience > self.salience_max {
-            return false;
-        }
-        true
+        // The salience band is the last predicate, written as a negation so
+        // that a score which compares to neither bound still belongs to the
+        // page rather than being dropped from it.
+        !(row.salience < self.salience_min || row.salience > self.salience_max)
     }
 }
 
 /// One page of the timeline enumeration: the matching rows plus a flag
 /// telling the caller whether more matching rows exist beyond this page.
 pub struct MemoryTimelinePage {
-    pub rows: Vec<MemoryMetadata>,
-    /// True when the scan found at least one more matching row after the
-    /// page limit — the caller should mint a resume cursor from
-    /// [`Self::last_key`].
+    /// Matching rows paired with their exact timeline-index keys in scan order.
+    pub rows: Vec<([u8; SPACE_TIMELINE_KEY_LEN], MemoryMetadata)>,
+    /// True when the scan found another matching row after the last pair.
     pub has_more: bool,
-    /// The exact timeline-index key bytes of the last returned row. The
-    /// resume cursor MUST be built from this, not reconstructed from the
-    /// row's fields: the index key and the row can disagree on
-    /// `created_at_unix_nanos` (they are stamped from separate reads at
-    /// write time), and a reconstructed key would land between real keys —
-    /// breaking the exclusive-resume boundary (descending re-emits it).
-    pub last_key: Option<[u8; SPACE_TIMELINE_KEY_LEN]>,
 }
 
 /// Lexicographic successor of `prefix`: the smallest byte string strictly
@@ -212,9 +308,8 @@ fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
 /// stable under concurrent writes.
 ///
 /// Returns up to `limit` rows in scan order and a `has_more` flag (the
-/// scan peeks one row past the limit to set it). The trailing
-/// `memory_id` in the timeline key disambiguates rows written at the
-/// same nanosecond, so pagination is exact even under created-time ties.
+/// scan peeks one row past the limit to set it). Equal ingestion times
+/// are ordered by memory ID in the scan direction.
 pub fn memory_timeline_page(
     rtxn: &ReadTransaction,
     scope: RowScope,
@@ -223,103 +318,158 @@ pub fn memory_timeline_page(
     limit: usize,
     filter: &MemoryTimelineFilter,
 ) -> Result<MemoryTimelinePage, MemoryListError> {
-    let timeline_t = rtxn.open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE)?;
-    let memories_t = rtxn.open_table(MEMORIES_TABLE)?;
-
-    let prefix = space_timeline_prefix_space(scope.namespace_id, scope.space_id_bytes).to_vec();
-    let upper = prefix_successor(&prefix);
-
-    // Build the range bounds. The scan is always confined to the tenant's
-    // 20-byte `(namespace, space)` prefix; `after_key` narrows one end so
-    // the resume is strictly exclusive of the previous page's last key.
-    let (lower_bound, upper_bound): (Bound<&[u8]>, Bound<&[u8]>) = if descending {
-        // Newest-first: keys below `after_key` (exclusive) down to the
-        // tenant prefix.
-        let lo = Bound::Included(prefix.as_slice());
-        let hi = match after_key {
-            Some(k) => Bound::Excluded(k),
-            None => match &upper {
-                Some(u) => Bound::Excluded(u.as_slice()),
-                None => Bound::Unbounded,
-            },
-        };
-        (lo, hi)
-    } else {
-        // Oldest-first: keys above `after_key` (exclusive) up to the
-        // tenant prefix successor.
-        let lo = match after_key {
-            Some(k) => Bound::Excluded(k),
-            None => Bound::Included(prefix.as_slice()),
-        };
-        let hi = match &upper {
-            Some(u) => Bound::Excluded(u.as_slice()),
-            None => Bound::Unbounded,
-        };
-        (lo, hi)
-    };
-
-    let range = timeline_t.range::<&[u8]>((lower_bound, upper_bound))?;
-
-    // Peek one past `limit` so `has_more` reflects a genuine next page,
-    // not merely a full page.
-    let mut rows: Vec<MemoryMetadata> = Vec::with_capacity(limit.min(128));
-    let mut has_more = false;
-    let mut last_key: Option<[u8; SPACE_TIMELINE_KEY_LEN]> = None;
-
-    // A closure over one timeline entry: load the row, tenant-check,
-    // filter, and either push or signal has_more. Returns true to stop.
-    let mut consume = |key: &[u8]| -> Result<bool, MemoryListError> {
-        if key.len() != SPACE_TIMELINE_KEY_LEN {
-            return Ok(false);
-        }
-        let mut id_bytes = [0u8; 16];
-        id_bytes.copy_from_slice(&key[36..52]);
-        let Some(row) = memories_t.get(&id_bytes)?.map(|g| g.value()) else {
-            return Ok(false);
-        };
-        // Tenant wall (defense-in-depth): the range prefix already
-        // isolates the scope, but re-check the row's own owner so a
-        // corrupt index key can never leak a foreign row.
-        if row.namespace_id != scope.namespace_id || row.space_id_bytes != scope.space_id_bytes {
-            return Ok(false);
-        }
-        if !filter.admits(&row) {
-            return Ok(false);
-        }
-        if rows.len() == limit {
-            has_more = true;
-            return Ok(true);
-        }
-        // Record the exact key bytes so the resume cursor is the real
-        // index key (see `MemoryTimelinePage::last_key`).
-        let mut kb = [0u8; SPACE_TIMELINE_KEY_LEN];
-        kb.copy_from_slice(key);
-        last_key = Some(kb);
-        rows.push(row);
-        Ok(false)
-    };
-
-    if descending {
-        for entry in range.rev() {
-            let (k, _) = entry?;
-            if consume(k.value())? {
-                break;
+    let mut rows = Vec::with_capacity(limit.min(128));
+    let progress = walk_timeline(rtxn, scope, descending, after_key, None, |key, row| {
+        if filter.admits(&row) {
+            if rows.len() == limit {
+                return Ok(ControlFlow::Break(()));
             }
+            rows.push((key, row));
         }
-    } else {
-        for entry in range {
-            let (k, _) = entry?;
-            if consume(k.value())? {
-                break;
-            }
-        }
-    }
-
+        Ok(ControlFlow::Continue(()))
+    })?;
     Ok(MemoryTimelinePage {
         rows,
-        has_more,
-        last_key,
+        has_more: progress.end == MemoryTimelineEnd::VisitorStopped,
     })
+}
+
+/// Why a timeline walk ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryTimelineEnd {
+    Exhausted,
+    VisitBudget,
+    VisitorStopped,
+}
+
+/// Progress in the timeline index, including rejected candidates.
+#[derive(Debug)]
+pub struct MemoryTimelineWalk {
+    visited: usize,
+    last_visited_key: Option<[u8; SPACE_TIMELINE_KEY_LEN]>,
+    last_processed_key: Option<[u8; SPACE_TIMELINE_KEY_LEN]>,
+    end: MemoryTimelineEnd,
+}
+
+impl MemoryTimelineWalk {
+    pub fn visited(&self) -> usize {
+        self.visited
+    }
+
+    /// Last index entry visited, including a row that stopped the visitor.
+    pub fn last_visited_key(&self) -> Option<&[u8; SPACE_TIMELINE_KEY_LEN]> {
+        self.last_visited_key.as_ref()
+    }
+
+    /// Exclusive resume key. A row that stopped the visitor remains eligible
+    /// for the next walk.
+    pub fn last_processed_key(&self) -> Option<&[u8; SPACE_TIMELINE_KEY_LEN]> {
+        self.last_processed_key.as_ref()
+    }
+
+    /// Creation time encoded in the last fully processed index key.
+    pub fn scanned_through(&self) -> Option<u64> {
+        self.last_processed_key
+            .as_ref()
+            .map(space_timeline_created_at)
+    }
+
+    pub fn end(&self) -> MemoryTimelineEnd {
+        self.end
+    }
+}
+
+/// Walk one exact space in the supplied read transaction's generation.
+/// Each index entry spends a visit, including rejected or absent rows.
+/// A visitor break leaves the current key unprocessed. The budget stops the
+/// walk without reading ahead to check for exhaustion.
+pub fn walk_memory_timeline(
+    rtxn: &ReadTransaction,
+    scope: RowScope,
+    descending: bool,
+    after_key: Option<&[u8; SPACE_TIMELINE_KEY_LEN]>,
+    budget: NonZeroUsize,
+    visit: impl FnMut(
+        [u8; SPACE_TIMELINE_KEY_LEN],
+        MemoryMetadata,
+    ) -> Result<ControlFlow<()>, MemoryListError>,
+) -> Result<MemoryTimelineWalk, MemoryListError> {
+    let prefix = space_timeline_prefix_space(scope.namespace_id, scope.space_id_bytes);
+    if after_key.is_some_and(|key| !key.starts_with(&prefix)) {
+        return Err(MemoryListError::CursorOutsideScope);
+    }
+    walk_timeline(
+        rtxn,
+        scope,
+        descending,
+        after_key.map(|key| key.as_slice()),
+        Some(budget),
+        visit,
+    )
+}
+
+fn walk_timeline(
+    rtxn: &ReadTransaction,
+    scope: RowScope,
+    descending: bool,
+    after_key: Option<&[u8]>,
+    budget: Option<NonZeroUsize>,
+    mut visit: impl FnMut(
+        [u8; SPACE_TIMELINE_KEY_LEN],
+        MemoryMetadata,
+    ) -> Result<ControlFlow<()>, MemoryListError>,
+) -> Result<MemoryTimelineWalk, MemoryListError> {
+    let timeline_t = rtxn.open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE)?;
+    let memories_t = rtxn.open_table(MEMORIES_TABLE)?;
+    let prefix = space_timeline_prefix_space(scope.namespace_id, scope.space_id_bytes);
+    let upper = prefix_successor(&prefix);
+    let lower = Bound::Included(prefix.as_slice());
+    let upper = upper.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+    let bounds = match (descending, after_key) {
+        (true, Some(key)) => (lower, Bound::Excluded(key)),
+        (false, Some(key)) => (Bound::Excluded(key), upper),
+        (_, None) => (lower, upper),
+    };
+    let mut range = timeline_t.range(bounds)?;
+    let mut progress = MemoryTimelineWalk {
+        visited: 0,
+        last_visited_key: None,
+        last_processed_key: None,
+        end: MemoryTimelineEnd::Exhausted,
+    };
+    loop {
+        if budget.is_some_and(|budget| progress.visited == budget.get()) {
+            progress.end = MemoryTimelineEnd::VisitBudget;
+            break;
+        }
+        let entry = if descending {
+            range.next_back()
+        } else {
+            range.next()
+        };
+        let Some(entry) = entry else { break };
+        let (key, _) = entry?;
+        progress.visited += 1;
+        let Ok(key) = <[u8; SPACE_TIMELINE_KEY_LEN]>::try_from(key.value()) else {
+            if budget.is_some() {
+                return Err(MemoryListError::InvalidTimelineKey);
+            }
+            continue;
+        };
+        progress.last_visited_key = Some(key);
+        let id = space_timeline_memory_id(&key);
+        if let Some(row) = memories_t.get(&id)?.map(|guard| guard.value()) {
+            if row.namespace_id == scope.namespace_id
+                && row.space_id_bytes == scope.space_id_bytes
+                && visit(key, row)?.is_break()
+            {
+                progress.end = MemoryTimelineEnd::VisitorStopped;
+                break;
+            }
+        }
+        progress.last_processed_key = Some(key);
+    }
+    Ok(progress)
 }
 
 // ---------------------------------------------------------------------------
@@ -331,42 +481,178 @@ pub mod flags {
     pub const ACTIVE: u32 = 1 << 0;
     /// Bit 1: vector was zeroed by hard-forget.
     pub const HARD_FORGOTTEN: u32 = 1 << 1;
-    /// Bit 2: memory is pinned (won't be auto-evicted).
+    /// Bit 2: memory is pinned. No production writer sets it; nothing in
+    /// the engine reads it.
     pub const PINNED: u32 = 1 << 2;
-    /// Bit 3: vector is stale (model fingerprint changed; not re-embedded).
+    /// Bit 3: the vector no longer matches the embedding model
+    /// fingerprint. No production writer sets it; `UPDATE_EMBEDDING`
+    /// clears it.
     pub const STALE: u32 = 1 << 3;
     /// Bits 4..=31 are reserved.
     pub const RESERVED_MASK: u32 = !(ACTIVE | HARD_FORGOTTEN | PINNED | STALE);
 }
 
-// ---------------------------------------------------------------------------
-// MemoryKind ↔ u8 mapping.
-// ---------------------------------------------------------------------------
-//
-// Duplicates `brain_storage::wal::payload::memory_kind_to_u8` (kept
-// private there). If a third caller appears, promote to brain-core.
-
-pub(crate) fn memory_kind_to_u8(k: MemoryKind) -> u8 {
-    match k {
-        MemoryKind::Episodic => 0,
-        MemoryKind::Semantic => 1,
-        MemoryKind::Consolidated => 2,
-    }
-}
-
-#[allow(dead_code)] // used by `crate::sink` and tests
-pub(crate) fn memory_kind_from_u8(b: u8) -> Result<MemoryKind, BadMemoryKind> {
-    Ok(match b {
-        0 => MemoryKind::Episodic,
-        1 => MemoryKind::Semantic,
-        2 => MemoryKind::Consolidated,
-        other => return Err(BadMemoryKind::Invalid(other)),
-    })
-}
-
 #[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BadMemoryKind {
     #[error("MemoryKind byte {0} is not in {{0, 1, 2}}")]
+    Invalid(u8),
+}
+
+// ---------------------------------------------------------------------------
+// The contributing subject of a memory row.
+// ---------------------------------------------------------------------------
+
+/// A subject a memory row may be filed under — an end user, agent or
+/// service account whose erasure reaches this row's derived mentions.
+///
+/// Distinct from [`SubjectId`] by what it refuses: the all-zero id is the
+/// knowledge-base subject, which has no contributing end user and which no
+/// erasure reaches, so a memory filed under it is content no erasure can
+/// destroy. It is refused here rather than accepted as "unset", because the
+/// two readings differ by exactly whether an erasure reaches the row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MemorySubject(SubjectId);
+
+/// Why a subject was refused for a memory row.
+#[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubjectRefused {
+    #[error(
+        "the all-zero subject names the knowledge base, which has no contributing end user and \
+         which no erasure reaches; it is refused rather than accepted as an unset subject"
+    )]
+    KnowledgeBase,
+}
+
+impl MemorySubject {
+    /// The subject a first-party write names for itself.
+    ///
+    /// Refuses the knowledge-base subject, so a caller that reached here with
+    /// an unbound credential identity cannot file its memory beyond the reach
+    /// of every erasure.
+    pub fn new(subject: SubjectId) -> Result<Self, SubjectRefused> {
+        if subject.is_knowledge_base() {
+            Err(SubjectRefused::KnowledgeBase)
+        } else {
+            Ok(Self(subject))
+        }
+    }
+
+    /// A memory in the namespace's knowledge space has no contributing
+    /// subject. Other spaces validate the optional effective subject.
+    pub fn for_scope(
+        namespace: NamespaceId,
+        space: SpaceId,
+        candidate: Option<SubjectId>,
+    ) -> Result<Option<Self>, SubjectRefused> {
+        if RowScope::new(namespace, space).is_knowledge_space() {
+            return Ok(None);
+        }
+        candidate.map(Self::new).transpose()
+    }
+
+    #[must_use]
+    pub const fn subject(self) -> SubjectId {
+        self.0
+    }
+
+    #[must_use]
+    pub const fn to_bytes(self) -> [u8; 16] {
+        self.0.to_bytes()
+    }
+}
+
+/// Why the tier of a derived claim could not be decided.
+#[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
+pub enum DerivedTierError {
+    #[error(
+        "a derived claim takes the MIN over its evidence and the evidence set is empty; there is \
+         no minimum over nothing"
+    )]
+    NoEvidence,
+    #[error(
+        "evidence memory {0:?} has no row, so its tier cannot bound the derived claim; dropping \
+         it would raise the claim's tier by removing a member of the minimum"
+    )]
+    MissingEvidence(MemoryId),
+    #[error("evidence memory {memory:?} carries an unnameable tier: {source}")]
+    BadTier {
+        memory: MemoryId,
+        source: BadTrustTier,
+    },
+    #[error("storage: {0}")]
+    Storage(String),
+}
+
+/// The tier a claim derived from `evidence` takes: the `MIN` over the tier of
+/// every memory it cites (§12a).
+///
+/// This is what closes the laundering path. A statement extracted from
+/// `REPORTED` text is `REPORTED`, and an abstraction over `OBSERVED`
+/// statements is `OBSERVED`, so a poisoned input cannot launder itself upward
+/// through extraction, consolidation or abstraction.
+///
+/// Every cited memory must be present and must carry a nameable tier. A
+/// missing or unreadable member is refused rather than skipped: the minimum
+/// over a set with its lowest member dropped is higher than the minimum over
+/// the set, which is a raise performed by omission.
+pub fn derived_tier_over_evidence(
+    wtxn: &WriteTransaction,
+    evidence: &[MemoryId],
+) -> Result<TrustTier, DerivedTierError> {
+    let t = wtxn
+        .open_table(MEMORIES_TABLE)
+        .map_err(|e| DerivedTierError::Storage(e.to_string()))?;
+    derived_tier_from_table(&t, evidence)
+}
+
+/// [`derived_tier_over_evidence`] against an already-open read transaction,
+/// for a worker that decides a derived row's tier before it submits the
+/// write that creates it.
+pub fn derived_tier_over_evidence_ro(
+    rtxn: &ReadTransaction,
+    evidence: &[MemoryId],
+) -> Result<TrustTier, DerivedTierError> {
+    let t = rtxn
+        .open_table(MEMORIES_TABLE)
+        .map_err(|e| DerivedTierError::Storage(e.to_string()))?;
+    derived_tier_from_table(&t, evidence)
+}
+
+fn derived_tier_from_table<T>(t: &T, evidence: &[MemoryId]) -> Result<TrustTier, DerivedTierError>
+where
+    T: ReadableTable<[u8; 16], MemoryMetadata>,
+{
+    if evidence.is_empty() {
+        return Err(DerivedTierError::NoEvidence);
+    }
+    let mut tiers = Vec::with_capacity(evidence.len());
+    for id in evidence {
+        let row = t
+            .get(&id.to_be_bytes())
+            .map_err(|e| DerivedTierError::Storage(e.to_string()))?
+            .ok_or(DerivedTierError::MissingEvidence(*id))?;
+        let tier = row
+            .value()
+            .tier()
+            .map_err(|source| DerivedTierError::BadTier {
+                memory: *id,
+                source,
+            })?;
+        tiers.push(tier);
+    }
+    // `TrustTier::derived` is the rule; this function supplies the set it
+    // folds. A non-empty set always yields a minimum.
+    TrustTier::derived(tiers).ok_or(DerivedTierError::NoEvidence)
+}
+
+/// A stored tier byte this build cannot name.
+///
+/// Never substituted with one it can: a tier decides resolutions (§12a), so
+/// a default in place of a corrupt byte would decide them wrongly rather
+/// than report the corruption.
+#[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BadTrustTier {
+    #[error("TrustTier byte {0} is not in {{0, 1, 2, 3}}")]
     Invalid(u8),
 }
 
@@ -391,24 +677,46 @@ pub struct MemoryMetadata {
     pub namespace_id: u32,
     pub space_id_bytes: [u8; 16],
     pub session_id: u64,
+    session_ordinal: Option<u64>,
+    exchange: Option<crate::space_exchange::Exchange>,
     pub slot_id: u64,
     pub slot_version: u32,
+    /// The subject whose content this memory is — the identity whose data
+    /// key its derived mentions are payload under, and the identity whose
+    /// erasure reaches them (§3c). Plaintext scope metadata, which **I2**
+    /// names alongside space, session and the timestamps.
+    ///
+    /// `None` names no contributing end user, and it is the state a write
+    /// whose `act_as` selector named none leaves: a delegation carries a
+    /// subject, and a delegation that names one files the row under that end
+    /// user. A `None` row's typed-graph half is refused rather than
+    /// attributed, because attributing every end user's mentions to the
+    /// delegating credential would put one identity on all of them. The
+    /// all-zero subject is not representable here — see [`MemorySubject`].
+    pub subject_bytes: Option<[u8; 16]>,
 
     // -- Type and content --
     pub kind: u8,
+    /// Provenance tier of this memory's content (§12a). Derived from the
+    /// writing credential and the path, never from a request field, because
+    /// a self-declared tier is the first thing an attacker would set.
+    ///
+    /// Every claim extracted from this memory takes the `MIN` over its
+    /// evidence, of which this row is a member, so a `REPORTED` memory
+    /// cannot yield an `OBSERVED` statement — the raise through extraction
+    /// §12a's inheritance rule exists to stop.
+    pub tier: u8,
     pub text_size: u32,
+    /// Sealed provenance, including any source or segment `created_at`.
+    sealed_source_context: Vec<u8>,
 
     // -- Temporal (unix nanoseconds) --
-    pub created_at_unix_nanos: u64,
+    /// Brain-owned ingestion instant of the accepted write.
+    pub ingested_at: u64,
     pub last_accessed_at_unix_nanos: u64,
     pub forgot_at_unix_nanos: Option<u64>,
     pub tombstoned_at_unix_nanos: Option<u64>,
     pub consolidated_at_unix_nanos: Option<u64>,
-    /// Client-supplied event time — when the memory's content actually
-    /// happened, distinct from `created_at_unix_nanos` (server write
-    /// time). `None` when the client didn't supply one. Echoed back on
-    /// recall via `MemoryResult.occurred_at_unix_nanos`.
-    pub occurred_at_unix_nanos: Option<u64>,
 
     // -- Salience --
     pub salience: f32,
@@ -426,29 +734,96 @@ pub struct MemoryMetadata {
     pub edges_in_count: u32,
 
     // -- Opt-in dedup index back-reference --
-    /// `Some(BLAKE3(text)[..32])` iff this row was written by an
-    /// ENCODE with `deduplicate = true` — used by `do_forget` /
-    /// slot reclamation to evict the matching `FINGERPRINTS` row
-    /// in the same write txn as the tombstone. `None` for the
-    /// dedup-off path so we don't pay 32 B per row in
-    /// no-schema deployments.
+    /// The row's dedup index digest — a keyed BLAKE3 of the content hash
+    /// under the `(space, subject)` partition's own MAC key (§4c r1), never
+    /// a bare content hash — iff this row was written by an ENCODE with
+    /// `deduplicate = true`. The forget, restore and slot-reclamation apply
+    /// paths read it back to address the matching `FINGERPRINTS` row in the
+    /// same write txn as the tombstone, and the digest rather than the hash
+    /// is what the row keeps for two reasons: the hash does not address the
+    /// entry, and a bare content hash beside the row in the clear would be
+    /// the membership oracle the keyed index exists not to be.
+    /// `None` for the dedup-off path.
     pub content_hash: Option<[u8; 32]>,
 
     // -- Provenance: WAL position of the ENCODE that wrote this row --
     /// LSN of the `WalPayload::Encode` record that created this
-    /// memory. `0` means "unknown" — either the writer has no WAL
-    /// sink wired (test path) or the row predates the field
-    /// (rkyv-schema break would surface that case differently;
-    /// not a concern in the hard-cut shipping model).
+    /// memory. `0` means "unknown".
     ///
-    /// Surfaced through `RecallHit.encoded_at_lsn` →
-    /// `MemoryResult.lsn`, letting a client chain
-    /// `recall → subscribe --start-lsn lsn+1` to "follow this
-    /// memory's downstream events from when it was written."
+    /// Exact-space commits and replay record the accepted source revision.
     pub encoded_at_lsn: u64,
+    supersedes: Option<[u8; 16]>,
+    superseded_by: Option<[u8; 16]>,
 }
 
 impl MemoryMetadata {
+    pub fn with_sealed_source_context(mut self, sealed: Vec<u8>) -> Self {
+        self.sealed_source_context = sealed;
+        self
+    }
+
+    pub fn sealed_source_context(&self) -> &[u8] {
+        &self.sealed_source_context
+    }
+
+    fn source_payload(&self) -> Result<Option<MemoryPayload>, MemoryPayloadError> {
+        if self.sealed_source_context.is_empty() {
+            return Ok(None);
+        }
+        decode_sealed_payload(&self.sealed_source_context).map(Some)
+    }
+
+    /// Open the source context against the utterance of an authorized row.
+    pub fn open_source_context(
+        &self,
+        keys: Option<&dyn super::entity_mention::SubjectDataKeys>,
+        text: &str,
+    ) -> Result<Option<SourceContext>, MemoryPayloadError> {
+        let Some(sealed) = self.source_payload()? else {
+            return Ok(None);
+        };
+        if text.len() != self.text_size as usize {
+            return Err(MemoryPayloadError::Unreadable);
+        }
+        let scope = RowScope::from_bytes(self.namespace_id, self.space_id_bytes);
+        let keying = MemoryKeying::of_row(scope, self)?;
+        open_source_context(keys, &keying, &sealed, text).map(Some)
+    }
+
+    pub fn open_creator(
+        &self,
+        keys: Option<&dyn super::entity_mention::SubjectDataKeys>,
+        text: &str,
+    ) -> Result<Option<String>, MemoryPayloadError> {
+        Ok(self
+            .open_source_context(keys, text)?
+            .as_ref()
+            .and_then(SourceContext::creator)
+            .map(|creator| creator.name().to_owned()))
+    }
+
+    #[must_use]
+    pub fn exchange_neighbours(&self) -> [Option<MemoryId>; 2] {
+        self.exchange
+            .map_or([None; 2], crate::space_exchange::Exchange::neighbours)
+    }
+
+    pub fn exchange(&self) -> Option<crate::space_exchange::Exchange> {
+        self.exchange
+    }
+
+    pub fn set_exchange(&mut self, exchange: Option<crate::space_exchange::Exchange>) {
+        self.exchange = exchange;
+    }
+
+    pub fn session_ordinal(&self) -> Option<u64> {
+        self.session_ordinal
+    }
+
+    pub fn set_session_ordinal(&mut self, ordinal: u64) {
+        self.session_ordinal = Some(ordinal);
+    }
+
     /// Construct a fresh active memory row.
     ///
     /// Sets `flags = ACTIVE`; all temporal optionals are `None`; salience
@@ -462,14 +837,22 @@ impl MemoryMetadata {
         session_id: SessionId,
         slot_id: u64,
         slot_version: u32,
+        subject: Option<MemorySubject>,
+        tier: TrustTier,
         kind: MemoryKind,
         embedding_model_fp: [u8; 16],
         salience_initial: f32,
         text_size: u32,
-        created_at_unix_nanos: u64,
+        ingested_at: u64,
     ) -> Self {
         Self {
             memory_id_bytes: memory_id.to_be_bytes(),
+            // Named, never defaulted. `None` is a decision the write path
+            // makes explicitly — a delegated write names no end user — and
+            // the all-zero knowledge-base subject cannot be spelled here at
+            // all, so no row reaches storage with a subject nobody chose.
+            subject_bytes: subject.map(MemorySubject::to_bytes),
+            tier: crate::statement::resolve::tier_to_byte(tier),
             // The owning tenant — required, never defaulted. The server
             // derives it from the authenticated connection's `(namespace,
             // space)` scope and threads it here; a row can never be built
@@ -477,16 +860,18 @@ impl MemoryMetadata {
             namespace_id: namespace_id.raw(),
             space_id_bytes: space_id.into(),
             session_id: session_id.raw(),
+            session_ordinal: None,
+            exchange: None,
             slot_id,
             slot_version,
             kind: memory_kind_to_u8(kind),
             text_size,
-            created_at_unix_nanos,
-            last_accessed_at_unix_nanos: created_at_unix_nanos,
+            sealed_source_context: Vec::new(),
+            ingested_at,
+            last_accessed_at_unix_nanos: ingested_at,
             forgot_at_unix_nanos: None,
             tombstoned_at_unix_nanos: None,
             consolidated_at_unix_nanos: None,
-            occurred_at_unix_nanos: None,
             salience: salience_initial,
             salience_initial,
             access_count: 0,
@@ -495,39 +880,24 @@ impl MemoryMetadata {
             edges_out_count: 0,
             edges_in_count: 0,
             content_hash: None,
-            // Default to 0 = "unknown LSN". Live writers stamp the
-            // real value via `with_encoded_at_lsn` after they get
-            // the LSN back from `wal_sink.append`. Test fixtures
-            // that bypass the WAL get 0, which is fine — they
-            // don't exercise the `RecallHit.encoded_at_lsn` flow.
             encoded_at_lsn: 0,
+            supersedes: None,
+            superseded_by: None,
         }
     }
 
-    /// Stamp the content hash on this row. Called by `do_encode`
-    /// when the ENCODE opted in to fingerprint dedup; the value is
-    /// later read by `do_forget` (and the slot-reclamation worker)
-    /// to evict the matching `FINGERPRINTS` entry.
+    /// Stamp the dedup index digest on this row. Set by the ENCODE apply
+    /// path when the request opted in to dedup; the forget, restore and
+    /// slot-reclamation apply paths read it back to address the matching
+    /// `FINGERPRINTS` entry.
     pub fn with_content_hash(mut self, content_hash: [u8; 32]) -> Self {
         self.content_hash = Some(content_hash);
         self
     }
 
-    /// Stamp the WAL LSN this memory was encoded at. Called by
-    /// `do_encode` after `wal_sink.append` returns. Builder-style so
-    /// the field defaults to `0` (unknown) and callers without WAL
-    /// access don't need to thread a value through.
+    /// Stamp the accepted WAL LSN of the memory's source revision.
     pub fn with_encoded_at_lsn(mut self, lsn: u64) -> Self {
         self.encoded_at_lsn = lsn;
-        self
-    }
-
-    /// Stamp the client-supplied event time on this row. Builder-style so
-    /// `new_active` defaults it to `None` and callers that don't have an
-    /// event time (the common case) need not thread a value through.
-    #[must_use]
-    pub fn with_occurred_at(mut self, occurred_at_unix_nanos: Option<u64>) -> Self {
-        self.occurred_at_unix_nanos = occurred_at_unix_nanos;
         self
     }
 
@@ -557,7 +927,57 @@ impl MemoryMetadata {
         memory_kind_from_u8(self.kind)
     }
 
+    /// The subject this memory is filed under, or `None` when the write
+    /// named no contributing end user (§3c).
+    ///
+    /// A stored all-zero subject is reported as `None` rather than as the
+    /// knowledge-base subject: [`MemorySubject`] refuses that id at every
+    /// construction site, so the bytes cannot have come from a write, and
+    /// treating them as a subject would hand an erasure a key to destroy
+    /// that nothing is sealed under.
+    #[must_use]
+    pub fn subject(&self) -> Option<SubjectId> {
+        self.subject_bytes
+            .map(SubjectId::from_bytes)
+            .filter(|s| !s.is_knowledge_base())
+    }
+
+    /// The provenance tier of this memory's content (§12a).
+    pub fn tier(&self) -> Result<TrustTier, BadTrustTier> {
+        crate::statement::resolve::tier_from_byte(self.tier).ok_or(BadTrustTier::Invalid(self.tier))
+    }
+
     // ---- Flag helpers ----
+
+    /// Immediate predecessor in this memory's replacement chain.
+    pub fn supersedes(&self) -> Option<MemoryId> {
+        self.supersedes.map(MemoryId::from_be_bytes)
+    }
+
+    /// Immediate replacement in this memory's replacement chain.
+    pub fn superseded_by(&self) -> Option<MemoryId> {
+        self.superseded_by.map(MemoryId::from_be_bytes)
+    }
+
+    /// Link two current rows in the same space before persisting both in one transaction.
+    pub fn link_replacement(&mut self, replacement: &mut Self) -> bool {
+        if self.namespace() != replacement.namespace()
+            || self.space_id() != replacement.space_id()
+            || self.memory_id() == replacement.memory_id()
+            || !self.is_active()
+            || !replacement.is_active()
+            || self.is_hard_forgotten()
+            || replacement.is_hard_forgotten()
+            || self.superseded_by.is_some()
+            || replacement.supersedes.is_some()
+            || replacement.superseded_by.is_some()
+        {
+            return false;
+        }
+        self.superseded_by = Some(replacement.memory_id_bytes);
+        replacement.supersedes = Some(self.memory_id_bytes);
+        true
+    }
 
     #[must_use]
     pub fn is_active(&self) -> bool {
@@ -584,6 +1004,9 @@ impl MemoryMetadata {
     pub fn set_flag(&mut self, mask: u32, on: bool) {
         if on {
             self.flags |= mask;
+            if mask & flags::HARD_FORGOTTEN != 0 {
+                self.sealed_source_context = Vec::new();
+            }
         } else {
             self.flags &= !mask;
         }
@@ -593,6 +1016,39 @@ impl MemoryMetadata {
 // ---------------------------------------------------------------------------
 // redb::Value impl (rkyv-backed; deserialize-on-read).
 // ---------------------------------------------------------------------------
+
+/// Raw archive access for readers that must report corrupt rows.
+pub const RAW_MEMORIES_TABLE: TableDefinition<
+    'static,
+    [u8; 16],
+    super::ArchiveBytes<MemoryMetadata>,
+> = TableDefinition::new("memories");
+
+/// Decode a stored memory with its durable row address.
+pub fn decode_memory_row(
+    key: [u8; 16],
+    bytes: &[u8],
+) -> Result<MemoryMetadata, super::StoredRowDecodeError> {
+    use rkyv::rancor::{Error, Source};
+
+    let at_row = |source| super::StoredRowDecodeError::new("memories", &key, source);
+    let row = decode_memory(bytes).map_err(at_row)?;
+    row.source_payload()
+        .map_err(|error| at_row(Error::new(error)))?;
+    Ok(row)
+}
+
+fn decode_memory(bytes: &[u8]) -> Result<MemoryMetadata, rkyv::rancor::Error> {
+    let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
+    aligned.extend_from_slice(bytes);
+    use rkyv::rancor::{Error, Source};
+
+    let archived = rkyv::access::<rkyv::Archived<MemoryMetadata>, Error>(&aligned)?;
+    if archived.sealed_source_context.len() > SEALED_PAYLOAD_MAX as usize {
+        return Err(Error::new(MemoryPayloadError::Unreadable));
+    }
+    rkyv::deserialize::<MemoryMetadata, Error>(archived)
+}
 
 impl redb::Value for MemoryMetadata {
     type SelfType<'a> = MemoryMetadata;
@@ -607,14 +1063,7 @@ impl redb::Value for MemoryMetadata {
     where
         Self: 'a,
     {
-        // rkyv validation (the `bytecheck` feature, auto-derived in 0.8)
-        // includes an alignment check; redb returns bytes at arbitrary
-        // alignment, so we copy into an AlignedVec first. Corrupt bytes here
-        // indicate a broken redb file (much bigger problem than a single
-        // row), so panic is the right failure mode.
-        let mut buf = rkyv::util::AlignedVec::<16>::with_capacity(data.len());
-        buf.extend_from_slice(data);
-        rkyv::from_bytes::<MemoryMetadata, rkyv::rancor::Error>(&buf)
+        decode_memory(data)
             .expect("MemoryMetadata bytes failed rkyv validation; redb file is corrupt")
     }
 
@@ -623,15 +1072,12 @@ impl redb::Value for MemoryMetadata {
         Self: 'a,
         Self: 'b,
     {
-        // 256-byte scratch is roomy for the ~140-byte struct; rkyv grows
-        // if needed.
         rkyv::to_bytes::<rkyv::rancor::Error>(value)
             .expect("MemoryMetadata is rkyv-serializable")
             .into_vec()
     }
 
     fn type_name() -> redb::TypeName {
-        // Embed schema version so type-confused mismatches surface early.
         redb::TypeName::new("brain_metadata::MemoryMetadata")
     }
 }
@@ -645,6 +1091,86 @@ mod tests {
     use super::*;
     use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId};
     use redb::{Database, ReadableDatabase};
+
+    #[test]
+    fn memories_timeline_key_fields() {
+        let created_at = 0x0102_0304_0506_0708;
+        let session_id = 0x1112_1314_1516_1718;
+        let memory_id = 0x2122_2324_2526_2728_292a_2b2c_2d2e_2f30u128;
+        for (created_at, session_id, memory_id) in [
+            (created_at + 1, session_id, memory_id),
+            (created_at, session_id + 1, memory_id),
+            (created_at, session_id, memory_id + 1),
+        ] {
+            let memory_id = memory_id.to_be_bytes();
+            let key = space_timeline_key(1, [2; 16], created_at, session_id, memory_id);
+            assert_eq!(space_timeline_created_at(&key), created_at);
+            assert_eq!(space_timeline_session_id(&key), session_id);
+            assert_eq!(space_timeline_memory_id(&key), memory_id);
+        }
+    }
+
+    #[test]
+    fn memories_restore_deadline_boundary() {
+        assert_eq!(restore_deadline(10, 20), 30);
+        assert_eq!(restore_deadline(10, 0), 10);
+        assert_eq!(restore_deadline(u64::MAX - 1, 2), u64::MAX);
+    }
+
+    #[test]
+    fn memories_table_refuses_a_foreign_value_type() {
+        const FOREIGN_MEMORIES: TableDefinition<[u8; 16], u64> = TableDefinition::new("memories");
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::create(dir.path().join("memories.redb")).unwrap();
+        let txn = db.begin_write().unwrap();
+        txn.open_table(FOREIGN_MEMORIES).unwrap();
+        txn.commit().unwrap();
+
+        assert!(matches!(
+            db.begin_read().unwrap().open_table(MEMORIES_TABLE),
+            Err(redb::TableError::TableTypeMismatch(_))
+        ));
+    }
+
+    #[test]
+    fn effective_memory_subject_uses_the_authoritative_knowledge_space() {
+        let namespace = NamespaceId::from(7);
+        let knowledge = SpaceId::from(crate::knowledge_space(namespace.raw()));
+        let other_knowledge = SpaceId::from(crate::knowledge_space(8));
+        let exact_subject = SubjectId::from_bytes([9; 16]);
+        let reserved_subject = SubjectId::from_bytes([0; 16]);
+
+        for candidate in [None, Some(exact_subject), Some(reserved_subject)] {
+            assert_eq!(
+                MemorySubject::for_scope(namespace, knowledge, candidate),
+                Ok(None)
+            );
+        }
+        assert_eq!(
+            MemorySubject::for_scope(namespace, other_knowledge, Some(exact_subject)),
+            Ok(Some(MemorySubject::new(exact_subject).unwrap()))
+        );
+    }
+
+    #[test]
+    fn effective_memory_subject_validates_ordinary_space_candidates() {
+        let namespace = NamespaceId::from(7);
+        let ordinary = SpaceId::from([8; 16]);
+        let subject = SubjectId::from_bytes([9; 16]);
+        assert_eq!(
+            MemorySubject::for_scope(namespace, ordinary, None),
+            Ok(None)
+        );
+        assert_eq!(
+            MemorySubject::for_scope(namespace, ordinary, Some(subject)),
+            Ok(Some(MemorySubject::new(subject).unwrap()))
+        );
+        assert_eq!(
+            MemorySubject::for_scope(namespace, ordinary, Some(SubjectId::from_bytes([0; 16]))),
+            Err(SubjectRefused::KnowledgeBase)
+        );
+    }
 
     fn aid(byte: u8) -> SpaceId {
         let mut b = [0u8; 16];
@@ -660,6 +1186,8 @@ mod tests {
             SessionId(0xCAFE),
             slot,
             1,
+            None,
+            brain_core::TrustTier::Observed,
             MemoryKind::Episodic,
             [0xAB; 16],
             0.5,
@@ -731,15 +1259,9 @@ mod tests {
             let mut mt = wtxn.open_table(MEMORIES_TABLE).unwrap();
             let mut tt = wtxn.open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE).unwrap();
             for i in 0..N {
-                // Reproduce the real write-path hazard: the timeline index key
-                // and the memory row are stamped from SEPARATE `created_at`
-                // reads a few nanos apart, so the key's created_at is NOT the
-                // row's created_at. A resume cursor reconstructed from the
-                // row's fields would then miss the real key and the descending
-                // page would re-emit its boundary row. The key is built with
-                // `key_created`; the row stores `row_created` (offset by +37).
-                let key_created = BASE + i * 1_000;
-                let row_created = key_created + 37;
+                // Pagination resumes from the stored index key even when its stamp differs.
+                let key_ingested = BASE + i * 1_000;
+                let row_ingested = key_ingested + 37;
                 let m = MemoryMetadata::new_active(
                     MemoryId::pack(1, i, 1),
                     ns,
@@ -747,17 +1269,19 @@ mod tests {
                     SessionId(0),
                     i,
                     1,
+                    None,
+                    brain_core::TrustTier::Observed,
                     MemoryKind::Episodic,
                     [0xAB; 16],
                     0.5,
                     42,
-                    row_created,
+                    row_ingested,
                 );
                 mt.insert(&m.memory_id_bytes, &m).unwrap();
                 let tk = space_timeline_key(
                     m.namespace_id,
                     m.space_id_bytes,
-                    key_created, // deliberately != m.created_at_unix_nanos
+                    key_ingested,
                     m.session_id,
                     m.memory_id_bytes,
                 );
@@ -774,9 +1298,7 @@ mod tests {
         };
 
         // A full keyset walk must return every row exactly once regardless of
-        // direction. The resume cursor is taken from `page.last_key` (the
-        // real index key) — not reconstructed from the row — so the
-        // key/row `created_at` divergence above does not corrupt the boundary.
+        // direction, even when the index key and row disagree on creation time.
         for descending in [false, true] {
             let mut ids: Vec<[u8; 16]> = Vec::new();
             let mut after: Option<[u8; SPACE_TIMELINE_KEY_LEN]> = None;
@@ -790,13 +1312,13 @@ mod tests {
                     &filter,
                 )
                 .unwrap();
-                for r in &page.rows {
-                    ids.push(r.memory_id_bytes);
+                for (_, row) in &page.rows {
+                    ids.push(row.memory_id_bytes);
                 }
                 if !page.has_more {
                     break;
                 }
-                after = page.last_key;
+                after = page.rows.last().map(|(key, _)| *key);
             }
             let unique: std::collections::HashSet<_> = ids.iter().collect();
             assert_eq!(
@@ -815,6 +1337,198 @@ mod tests {
     }
 
     #[test]
+    fn memories_timeline_id_tiebreak() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = fresh_db(&dir);
+        let scope = RowScope::new(NamespaceId::SYSTEM, aid(0x55));
+        let mut expected = Vec::new();
+
+        let wtxn = db.begin_write().unwrap();
+        {
+            let mut memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
+            let mut timeline = wtxn.open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE).unwrap();
+            for (slot, session) in [3, 1, 2, 3, 1, 2].into_iter().enumerate() {
+                let mut row = sample(slot as u64 + 1);
+                row.space_id_bytes = scope.space_id_bytes;
+                row.session_id = session;
+                let key = space_timeline_key(
+                    scope.namespace_id,
+                    scope.space_id_bytes,
+                    row.ingested_at,
+                    row.session_id,
+                    row.memory_id_bytes,
+                );
+                memories.insert(&row.memory_id_bytes, &row).unwrap();
+                timeline.insert(key.as_slice(), &()).unwrap();
+                expected.push(row.memory_id_bytes);
+            }
+        }
+        wtxn.commit().unwrap();
+
+        expected.sort_unstable();
+        let rtxn = db.begin_read().unwrap();
+        let budget = NonZeroUsize::new(3).unwrap();
+        for descending in [false, true] {
+            if descending {
+                expected.reverse();
+            }
+            let mut cursor = None;
+            for ids in expected.chunks(budget.get()) {
+                let mut seen = Vec::new();
+                let progress = walk_memory_timeline(
+                    &rtxn,
+                    scope,
+                    descending,
+                    cursor.as_ref(),
+                    budget,
+                    |_, row| {
+                        seen.push(row.memory_id_bytes);
+                        Ok(ControlFlow::Continue(()))
+                    },
+                )
+                .unwrap();
+                assert_eq!(seen, ids);
+                cursor = progress.last_processed_key().copied();
+            }
+            let end =
+                walk_memory_timeline(&rtxn, scope, descending, cursor.as_ref(), budget, |_, _| {
+                    panic!("resuming after the last memory must exhaust the timeline")
+                })
+                .unwrap();
+            assert_eq!(end.end(), MemoryTimelineEnd::Exhausted);
+        }
+    }
+
+    #[test]
+    fn memories_timeline_budget_and_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = fresh_db(&dir);
+        let scope = RowScope::new(NamespaceId::SYSTEM, aid(0x55));
+        let budget = NonZeroUsize::new(4).unwrap();
+        let mut keys = Vec::new();
+
+        for size in [12, 25] {
+            let wtxn = db.begin_write().unwrap();
+            {
+                let mut memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
+                let mut timeline = wtxn.open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE).unwrap();
+                for i in keys.len()..size {
+                    let mut row = sample(i as u64);
+                    row.space_id_bytes = scope.space_id_bytes;
+                    let key = space_timeline_key(
+                        scope.namespace_id,
+                        scope.space_id_bytes,
+                        i as u64,
+                        row.session_id,
+                        row.memory_id_bytes,
+                    );
+                    memories.insert(&row.memory_id_bytes, &row).unwrap();
+                    timeline.insert(key.as_slice(), &()).unwrap();
+                    keys.push(key);
+                }
+            }
+            wtxn.commit().unwrap();
+
+            let rtxn = db.begin_read().unwrap();
+            for descending in [false, true] {
+                let mut order = keys.clone();
+                if descending {
+                    order.reverse();
+                }
+                for matches in [&[][..], &[order[1], order[3], order[4]][..]] {
+                    let mut after = None;
+                    let mut emitted = Vec::new();
+                    for chunk in order.chunks(budget.get()) {
+                        let mut seen = Vec::new();
+                        let page = walk_memory_timeline(
+                            &rtxn,
+                            scope,
+                            descending,
+                            after.as_ref(),
+                            budget,
+                            |key, _| {
+                                seen.push(key);
+                                if matches.contains(&key) {
+                                    emitted.push(key);
+                                }
+                                Ok(ControlFlow::Continue(()))
+                            },
+                        )
+                        .unwrap();
+                        assert_eq!(page.visited(), chunk.len());
+                        assert_eq!(seen, chunk);
+                        assert_eq!(page.last_visited_key(), chunk.last());
+                        assert_eq!(page.last_processed_key(), chunk.last());
+                        let index = keys
+                            .iter()
+                            .position(|key| Some(key) == chunk.last())
+                            .unwrap();
+                        assert_eq!(page.scanned_through(), Some(index as u64));
+                        assert_eq!(
+                            page.end(),
+                            if chunk.len() == budget.get() {
+                                MemoryTimelineEnd::VisitBudget
+                            } else {
+                                MemoryTimelineEnd::Exhausted
+                            }
+                        );
+                        after = page.last_processed_key().copied();
+                    }
+                    assert_eq!(emitted, matches);
+                    let end = walk_memory_timeline(
+                        &rtxn,
+                        scope,
+                        descending,
+                        after.as_ref(),
+                        budget,
+                        |_, _| panic!("the final key is exclusive"),
+                    )
+                    .unwrap();
+                    assert_eq!(end.end(), MemoryTimelineEnd::Exhausted);
+                    assert_eq!(end.visited(), 0);
+                    assert_eq!(end.last_processed_key(), None);
+                    assert_eq!(end.scanned_through(), None);
+                }
+
+                let mut remaining_bytes = 42u32;
+                let mut emitted = Vec::new();
+                let byte_stop =
+                    walk_memory_timeline(&rtxn, scope, descending, None, budget, |key, row| {
+                        if key == order[1] || key == order[3] {
+                            let Some(remaining) = remaining_bytes.checked_sub(row.text_size) else {
+                                return Ok(ControlFlow::Break(()));
+                            };
+                            remaining_bytes = remaining;
+                            emitted.push(key);
+                        }
+                        Ok(ControlFlow::Continue(()))
+                    })
+                    .unwrap();
+                assert_eq!(byte_stop.end(), MemoryTimelineEnd::VisitorStopped);
+                assert_eq!(byte_stop.visited(), budget.get());
+                assert_eq!(byte_stop.last_visited_key(), Some(&order[3]));
+                assert_eq!(byte_stop.last_processed_key(), Some(&order[2]));
+                assert_eq!(emitted, [order[1]]);
+
+                let resumed = walk_memory_timeline(
+                    &rtxn,
+                    scope,
+                    descending,
+                    byte_stop.last_processed_key(),
+                    NonZeroUsize::MIN,
+                    |key, _| {
+                        emitted.push(key);
+                        Ok(ControlFlow::Continue(()))
+                    },
+                )
+                .unwrap();
+                assert_eq!(resumed.visited(), 1);
+                assert_eq!(emitted, [order[1], order[3]]);
+            }
+        }
+    }
+
+    #[test]
     fn brain_core_type_round_trip() {
         let memory_id = MemoryId::pack(7, 0x1234_5678, 42);
         let space_id = aid(0x33);
@@ -827,6 +1541,8 @@ mod tests {
             context,
             0x1234_5678,
             42,
+            None,
+            brain_core::TrustTier::Observed,
             MemoryKind::Semantic,
             [0; 16],
             0.5,

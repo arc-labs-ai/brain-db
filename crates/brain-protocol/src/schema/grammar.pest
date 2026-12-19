@@ -15,6 +15,7 @@ statement    = _{
       namespace_decl
     | use_decl
     | entity_type_def
+    | label_group_def
     | kind_def
     | predicate_def
     | relation_type_def
@@ -25,7 +26,7 @@ statement    = _{
 // Namespace + (parsed-and-discarded) `use`.
 // ────────────────────────────────────────────────────────────────────────
 
-namespace_decl = { "namespace" ~ identifier }
+namespace_decl = { "namespace" ~ namespace_name }
 
 use_decl       = { "use" ~ qualified_identifier }
 
@@ -34,10 +35,11 @@ use_decl       = { "use" ~ qualified_identifier }
 // ────────────────────────────────────────────────────────────────────────
 
 entity_type_def = {
-    "define" ~ "entity_type" ~ identifier ~ "{" ~
-        attributes_block? ~
-    "}"
+    "define" ~ "entity_type" ~ identifier ~ "{" ~ entity_type_field* ~ "}"
 }
+
+entity_type_field = _{ attributes_block | gliner_label_field }
+gliner_label_field = { "gliner_label" ~ ":" ~ string_literal }
 
 attributes_block = {
     "attributes" ~ "{" ~ attribute_decl* ~ "}"
@@ -57,7 +59,7 @@ attr_type_simple = @{ "text" | "number" | "bool" | "date" | "timestamp" }
 
 attr_type_enum = { "enum" ~ "[" ~ identifier_list ~ "]" }
 
-attr_type_ref  = { "ref" ~ "<" ~ identifier ~ ">" }
+attr_type_ref  = { "ref" ~ "<" ~ schema_reference ~ ">" }
 
 modifier = {
       mod_required
@@ -75,6 +77,14 @@ mod_default  = { "default" ~ literal }
 
 identifier_list = { identifier ~ ("," ~ identifier)* ~ ","? }
 
+label_group_def = { "define" ~ "label_group" ~ identifier ~ "{" ~ label_group_field+ ~ "}" }
+label_group_field = _{ label_group_kind_field | label_group_labels_field }
+label_group_kind_field = { "kind" ~ ":" ~ label_group_kind }
+label_group_kind = @{ "Entity" | "TimeExpression" | "Quantity" | "ActionState" | "Qualifier" }
+label_group_labels_field = { "labels" ~ ":" ~ "[" ~ detection_label_list? ~ "]" }
+detection_label_list = _{ detection_label ~ ("," ~ detection_label)* ~ ","? }
+detection_label = { identifier ~ ":" ~ string_literal ~ ("->" ~ schema_reference)? }
+
 // ────────────────────────────────────────────────────────────────────────
 // Predicate
 // ────────────────────────────────────────────────────────────────────────
@@ -90,21 +100,60 @@ predicate_field = _{
     | predicate_subject_field
     | predicate_object_field
     | predicate_stateful_field
+    | predicate_volatile_field
     | predicate_description_field
     | predicate_retention_field
+    | predicate_roles_field
+    | predicate_aliases_field
+    | predicate_inverse_field
+    | predicate_relation_field
+    | predicate_fact_types_field
 }
 
 predicate_kind_field        = { "kind" ~ ":" ~ statement_kind }
-// Which entity type may carry this predicate. Optional; omitted means
-// `Any`, which is how every pre-existing schema behaves. A predicate could
-// already constrain its OBJECT but not its SUBJECT, so a schema could say
-// "prefers_fidelity takes a text value" and not "…and it belongs to a
-// Builder" — nothing stopped it landing on a CloneEnv.
 predicate_subject_field     = { "subject" ~ ":" ~ subject_type }
 predicate_object_field      = { "object" ~ ":" ~ object_type }
 predicate_stateful_field    = { "stateful" ~ ":" ~ bool_literal }
+// Whether the predicate's value legitimately changes over time. A later
+// `valid_from` then supersedes the earlier claim; undeclared, two differing
+// claims from two writer channels contest. Omitted means `false`: an
+// undeclared predicate yields a conflict, never a silent overwrite.
+predicate_volatile_field    = { "volatile" ~ ":" ~ bool_literal }
 predicate_description_field = { "description" ~ ":" ~ string_literal }
 predicate_retention_field   = { "retention" ~ ":" ~ duration_literal }
+
+predicate_roles_field = { "roles" ~ ":" ~ "[" ~ predicate_role_list ~ "]" }
+predicate_role_list = _{ predicate_role ~ ("," ~ predicate_role)* ~ ","? }
+predicate_role = { identifier ~ ":" ~ role_multiplicity ~ role_value_shape ~ role_slot? ~ role_quantity_of? }
+role_multiplicity = @{ ("required" | "optional") ~ !(ASCII_ALPHANUMERIC | "_") }
+role_value_shape = { role_value_atom ~ ("|" ~ role_value_atom)* }
+role_value_atom = _{ role_entity_shape | role_quantity_shape | attr_type }
+role_entity_shape = { "Entity" ~ "<" ~ schema_reference ~ ">" }
+role_quantity_shape = @{ "quantity" ~ !(ASCII_ALPHANUMERIC | "_") }
+role_slot = { role_slot_keyword ~ identifier }
+role_slot_keyword = @{ "slot" ~ !(ASCII_ALPHANUMERIC | "_") }
+role_quantity_of = { role_of_keyword ~ identifier }
+role_of_keyword = @{ "of" ~ !(ASCII_ALPHANUMERIC | "_") }
+
+predicate_aliases_field = { "aliases" ~ ":" ~ "[" ~ predicate_alias_list? ~ "]" }
+predicate_alias_list = _{ string_literal ~ ("," ~ string_literal)* ~ ","? }
+
+predicate_inverse_field = {
+    "inverse" ~ ":" ~ "{" ~
+    "predicate" ~ ":" ~ schema_reference ~
+    "roles" ~ ":" ~ "[" ~ identifier_list ~ "]" ~ "}"
+}
+
+predicate_relation_field = {
+    "relation" ~ ":" ~ "{" ~
+    "relation_type" ~ ":" ~ schema_reference ~
+    "from_role" ~ ":" ~ identifier ~
+    "to_role" ~ ":" ~ identifier ~ "}"
+}
+
+predicate_fact_types_field = { "fact_types" ~ ":" ~ "[" ~ predicate_fact_type_list ~ "]" }
+predicate_fact_type_list = _{ predicate_fact_type ~ ("," ~ predicate_fact_type)* ~ ","? }
+predicate_fact_type = @{ "Event" | "State" | "Preference" | "Attribute" | "Relationship" | "Rule" }
 
 statement_kind = @{ "Fact" | "Preference" | "Event" | "Attribute" | "Relation" | "Directive" | "Any" }
 
@@ -152,11 +201,11 @@ subject_type = {
     | subject_type_any
 }
 
-subject_type_entity = { "Entity" ~ "<" ~ identifier ~ ">" }
+subject_type_entity = { "Entity" ~ "<" ~ schema_reference ~ ">" }
 subject_type_any    = @{ "Any" }
 
 object_type_value     = { "Value" ~ "<" ~ attr_type ~ ">" }
-object_type_entity    = { "Entity" ~ "<" ~ identifier ~ ">" }
+object_type_entity    = { "Entity" ~ "<" ~ schema_reference ~ ">" }
 object_type_memory    = @{ "Memory" }
 object_type_statement = @{ "Statement" }
 object_type_any       = @{ "Any" }
@@ -176,14 +225,24 @@ relation_field = _{
     | relation_to_field
     | relation_cardinality_field
     | relation_symmetric_field
+    | relation_hierarchy_field
     | relation_properties_block
     | relation_description_field
 }
 
-relation_from_field          = { "from" ~ ":" ~ identifier }
-relation_to_field            = { "to" ~ ":" ~ identifier }
+relation_from_field          = { "from" ~ ":" ~ schema_reference }
+relation_to_field            = { "to" ~ ":" ~ schema_reference }
 relation_cardinality_field   = { "cardinality" ~ ":" ~ cardinality }
 relation_symmetric_field     = { "symmetric" ~ ":" ~ bool_literal }
+// Marks this relation type as a refinement hierarchy: an edge `A → B` then
+// means A is finer than B, and the refinement walk reads it. The value is the
+// trust tier the declaration is made at, which must be `asserted` or
+// `curated` — a hierarchy edge changes how truth resolves, so an end user's
+// observation must not be able to alter contradiction semantics. The lower
+// tiers parse so the refusal is a validation error naming the tier rather
+// than a syntax error. `false` is the explicit spelling of "not a hierarchy".
+relation_hierarchy_field     = { "hierarchy" ~ ":" ~ hierarchy_decl }
+hierarchy_decl               = @{ "curated" | "asserted" | "observed" | "reported" | "false" }
 relation_properties_block    = { "properties" ~ "{" ~ attribute_decl* ~ "}" }
 relation_description_field   = { "description" ~ ":" ~ string_literal }
 
@@ -378,7 +437,9 @@ json_string_char   = {
 // ────────────────────────────────────────────────────────────────────────
 
 identifier            = @{ ASCII_ALPHA ~ (ASCII_ALPHANUMERIC | "_")* }
-qualified_identifier  = ${ identifier ~ ("." ~ identifier)* }
+namespace_name        = @{ (ASCII_ALPHA_LOWER | ASCII_DIGIT) ~ (ASCII_ALPHA_LOWER | ASCII_DIGIT | "_" | "-")* }
+qualified_identifier  = ${ namespace_name ~ ("." ~ identifier)* }
+schema_reference      = @{ (namespace_name ~ ":")? ~ identifier }
 
 // ────────────────────────────────────────────────────────────────────────
 // Implicit whitespace + comments

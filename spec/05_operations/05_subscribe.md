@@ -1,332 +1,169 @@
 # 05.05 SUBSCRIBE
 
-The SUBSCRIBE primitive: stream changes to memories.
-
-## 1. Semantic contract
-
-```
-SUBSCRIBE(filter, agent_id, start_lsn, options) → ChangeStream
-```
-
-Brain opens a long-lived stream that delivers change events as they happen.
-
-## 2. The arguments
-
-### filter
-
-What changes to deliver:
-
-```rust
-struct SubscribeFilter {
-    agent_id: AgentId,
-    contexts: Option<Vec<ContextId>>,    // Limit to specific contexts
-    kinds: Option<Vec<MemoryKind>>,      // Limit to specific kinds
-    event_types: Option<Vec<EventType>>, // Encode, forget, link, etc.
-    min_salience: Option<f32>,
-    memory_ids: Option<Vec<MemoryId>>,   // Limit to specific memories (e.g. watching one write's derivation)
-}
-
-enum EventType {
-    MemoryEncoded,
-    MemoryForgotten,
-    MemoryUpdated,         // Salience, kind change, etc.
-    EdgeAdded,
-    EdgeRemoved,
-    StageCompleted,        // one async ENCODE derivation stage finished (auto_edge / temporal_edge / extractor / hype)
-}
-```
-
-All conditions are AND-combined. If a filter is None, that dimension is unrestricted.
-
-`memory_ids` is the narrowest filter dimension: scoping a subscription to one
-or a handful of memory ids turns SUBSCRIBE into a point-observer for those
-specific writes, rather than a stream over an agent's whole activity. This is
-the mechanism behind the write-pipeline-progress pattern documented in
-[02_write_pipeline.md](02_write_pipeline.md) §17e: `ENCODE` with `wait: ack`,
-then `SUBSCRIBE` with `memory_ids: [that memory_id]`, to watch that one
-write's `StageCompleted` events arrive live. On the wire this field is named
-`memory_ids` on `SubscriptionFilter` — see
-[04. Wire Protocol](../04_wire_protocol/05_frame_layouts.md) §7.
-
-### start_lsn
-
-Where to start delivery:
-
-- `LatestOnly`: deliver new events only (ignore history).
-- `FromLsn(lsn)`: deliver events with LSN >= lsn.
-- `FromTimestamp(t)`: deliver events from time t (mapped to LSN).
-
-For `FromLsn`, Brain checks if the LSN is still in the WAL (not yet checkpointed-out). If too old, returns `LsnTooOld`.
-
-### options
-
-```rust
-struct SubscribeOptions {
-    batch_size: usize,            // How many events per delivery (default 100)
-    timeout_ms: u32,              // Idle timeout (default 30000)
-    include_text: bool,
-    include_metadata: bool,
-    ack_required: bool,           // Default false; true = client acks each batch
-}
-```
-
-## 3. The stream protocol
-
-Brain sends batches:
-
-```rust
-struct SubscribeBatch {
-    events: Vec<ChangeEvent>,
-    batch_lsn: u64,                // LSN at the end of this batch
-    has_more: bool,
-}
-
-enum ChangeEvent {
-    MemoryEncoded { memory_id, agent_id, context_id, kind, text?, metadata?, lsn },
-    MemoryForgotten { memory_id, lsn },
-    MemoryUpdated { memory_id, fields, lsn },
-    EdgeAdded { source, target, kind, weight, lsn },
-    EdgeRemoved { source, target, kind, lsn },
-}
-```
-
-The client reads batches as they arrive. Standard streaming-RPC pattern.
-
-## 4. Event delivery guarantees
-
-- Events are delivered in WAL order (per shard).
-- Each event is delivered at-least-once.
-- For at-most-once, clients can dedupe by LSN (each event has a unique LSN).
-- If Brain restarts mid-stream, the stream is broken; the client reconnects with `start_lsn` set to the last received batch_lsn.
-
-## 5. Cross-shard subscribers
-
-If `agent_id` spans multiple shards, Brain orchestrates:
-
-- Open one substream per shard.
-- Merge events into a single client-facing stream.
-- Order events by LSN within each shard; cross-shard order isn't strictly defined.
-
-For most agents (single shard), this is irrelevant.
-
-## 6. The "tail of the WAL" semantic
-
-SUBSCRIBE is essentially "tail the WAL with a filter applied". Brain:
-
-1. For `start_lsn` history: replays existing WAL records.
-2. For new events: pushes them as they're appended to the WAL.
-
-The boundary between historical and live is invisible to the client; the stream feels continuous.
-
-## 7. The ack protocol
-
-If `ack_required: true`:
-
-- The client must ack each batch.
-- Brain buffers up to N unacked batches (default 10).
-- When the buffer is full, Brain stops sending new batches until the client acks.
-
-This provides backpressure. The client can't be overwhelmed.
-
-If `ack_required: false`, Brain sends as fast as it can; the client must keep up. If it falls behind, the WAL may roll past (events lost).
-
-## 8. The disconnection / reconnection
-
-If the client disconnects:
-
-- Brain cleans up the subscription's state.
-- The client's filter and position are NOT remembered.
-- On reconnect, the client provides `start_lsn` again to resume.
-
-This is by design — server-side subscription state is expensive. Clients track their position.
-
-## 9. Latency
-
-Event-to-delivery latency:
-
-- p50: ~10 ms after the WAL fsync.
-- p99: ~50 ms.
-
-The latency is mostly batching delay (events accumulate up to `batch_size` before sending).
-
-For low-latency requirements, use small `batch_size` (e.g., 1). Each event is sent immediately; throughput is lower.
-
-## 10. Throughput
-
-A SUBSCRIBE stream can deliver:
-
-- ~10K events/sec to a single client (typical).
-- ~50K events/sec with large batches and large frames.
-
-Per-shard event generation is bounded by encode/forget rates (~5K/sec sustained per shard). So SUBSCRIBE keeps up easily.
-
-## 11. The "include_text" option
-
-If `include_text: true`, MemoryEncoded events include the full memory text. This is heavy:
-
-- Per-event size: text bytes.
-- For 1 KB texts: 1 MB per 1000 events.
-
-Useful for applications that need to mirror the data to another store. Most applications don't enable text.
-
-## 12. Filter selectivity
-
-If the filter is selective (e.g., min_salience=0.9), most events are filtered out. Brain still scans the WAL but discards non-matching events; the client only sees the matches.
-
-For very selective filters (< 1% pass rate), Brain logs a warning — the WAL scan is doing wasted work.
-
-## 13. The "live + replay" pattern
-
-A common pattern for a downstream consumer:
-
-1. Take a snapshot of the current state via `ADMIN_SNAPSHOT_CREATE`.
-2. Note the snapshot's LSN.
-3. SUBSCRIBE with `start_lsn = snapshot_lsn + 1`.
-
-The downstream consumer thus has the full state plus a live update stream.
-
-This is the recommended pattern for replication-like use cases.
-
-## 14. Use cases
-
-- **Live agent dashboards**: show the agent's recent activity in a UI.
-- **Audit logs**: stream every event to an external log.
-- **Replication**: keep a hot standby in sync.
-- **Reactive workflows**: trigger external systems on specific events.
-- **Data warehouse export**: ETL events to analytics systems.
-- **Live write-pipeline progress**: pair `ENCODE(wait: ack)` with a `memory_ids`-scoped subscription to watch one write's async derivation stages (`auto_edge`/`temporal_edge`/`extractor`/`hype`) complete in real time, without paying the blocking cost of `wait: derived`. See [02_write_pipeline.md](02_write_pipeline.md) §17e.
-
-## 15. The "no historical" mode
-
-For applications that just want live events (not history), use `start_lsn: LatestOnly`. Brain skips WAL replay and only delivers events from "now" onward.
-
-This is the common case for live dashboards.
-
-## 16. The "checkpointed out" issue
-
-WAL segments older than the checkpoint are eligible for deletion. If the client requests `start_lsn` from a deleted segment, Brain returns `LsnTooOld`.
-
-The client should:
-1. Use a snapshot to get the historical state.
-2. SUBSCRIBE from the snapshot's LSN forward.
-
-## 17. Failure modes
-
-### LsnTooOld
-
-The requested start_lsn is in a deleted WAL segment.
-
-### Unauthorized
-
-The client doesn't have permission for the requested agent's data.
-
-### ActAsDenied
-
-The request carried `act_as` but the connection principal lacks `can_act_as`, or `act_as.namespace` falls outside its `may_act` allowlist. See [04. Wire Protocol](../04_wire_protocol/04_handshake.md) §10a.3 (R1/R2) and [`07_error_handling.md`](../04_wire_protocol/07_error_handling.md) §3.3.
-
-### TooManySubscribers
-
-Brain has hit a max-subscriber limit (configurable, default 100 per shard).
-
-### FilterTooComplex
-
-The filter has too many conditions or too-complex expressions. (Reserved for future filter complexity; currently, all filters fit.)
-
-## 18. The streaming connection lifecycle
-
-The connection is one-way (substrate to client) after the SUBSCRIBE request. The client:
-
-- Sends SUBSCRIBE.
-- Receives batches.
-- (Optionally) sends acks.
-- Closes the connection when done.
-
-On Brain side: the connection task pulls events from the WAL tail, applies the filter, frames batches, and sends.
-
-## 19. Resource cost on Brain
-
-Each subscriber:
-
-- Holds a read transaction (or refreshes periodically).
-- Has buffered batches (~100 events × ~few KB each = ~MB).
-- Consumes some CPU for WAL scanning and filtering.
-
-For 100 subscribers per shard: ~100 MB of buffer state, ~10% CPU overhead. Acceptable.
-
-For many more subscribers: scale shards or limit the subscriber count.
-
-## 20. SUBSCRIBE vs polling
-
-SUBSCRIBE is more efficient than polling:
-
-- No "is there anything new?" queries.
-- Push-based delivery.
-- Latency near zero.
-
-For applications that need updates "now and then" (every few seconds), polling RECALL with a recency filter is fine. For applications that need every event, SUBSCRIBE is the right tool.
-
-## 21. Implementation status: the real streaming path vs. a dead-code poller
-
-§6's WAL-tail description is the actual behavior on the wire path clients use
-today, not a future item. `brain-server`'s connection layer
-(`SubscriptionRegistry` / `run_subscription_task`) bridges each shard's real
-event bus into a persistent per-connection stream: WAL-tail history replay
-cuts over to live delivery with the boundary invisible to the client, exactly
-as §6 describes, and `UNSUBSCRIBE` / stream cancellation are handled
-properly. This is the code path every real client connection goes through.
-
-A second SUBSCRIBE implementation exists inside the `brain-ops` crate
-(`handlers/subscribe.rs`) — a bounded, single-shot poll (default 5s) that
-registers with the same underlying registry, waits for one matching event,
-and returns. It shares the filter-parsing logic (`ParsedFilter`) with the
-real path, which is how filter additions like `memory_ids` (above) reach both
-implementations from one code change. But it is **not** reachable from a real
-client connection — `brain-server` bypasses it and calls the registry
-directly. Do not take this handler's shape, or its module doc, as a
-description of what a connected client experiences; §1–§20 above (and this
-section) are authoritative.
-
-## 22. Per-request identity (`act_as`)
-
-`SubscribeRequest` carries the same optional `act_as` field every other
-data-plane op does — see [04. Wire Protocol](../04_wire_protocol/04_handshake.md)
-§10a for the full mechanism (the connection-principal-vs-effective-identity
-model, the `can_act_as` grant, and invariants R1–R6). When present, the
-subscription observes the effective `(namespace, agent_id)` named by `act_as`
-rather than the connection principal's own identity, subject to the same R1
-(`can_act_as` gate) and R2 (`may_act` allowlist) checks as every other op.
-This is what lets a shared service-principal connection pool — one
-credential, `act_as` varying per request — subscribe on behalf of whichever
-tenant it's currently serving, the same pattern it already uses for ENCODE /
-RECALL / PLAN / REASON.
-
-### 22.1 Why this needed a dedicated fix
-
-Unlike those four primitives, SUBSCRIBE's dispatch was, until this fix,
-structurally separate from the normal `act_as`-aware dispatch path:
-`SUBSCRIBE`, `UNSUBSCRIBE`, and `CANCEL_STREAM` bypassed the shared
-op-dispatch / `act_as_of` resolution entirely, and the wire
-`SubscribeRequest` carried no `act_as` field at all — a genuine wire-schema
-gap, not just a server-logic one. The permission check that gates a
-subscription's agent scope hardcoded the caller's own raw connection
-identity, with no `act_as` concept reachable from that branch. This is why
-SUBSCRIBE needed a dedicated fix rather than "just working" the way a normal
-op picks up `act_as` support — the security machinery itself (the R1/R2
-checks, the effective-identity resolution) was already fully reusable; only
-the branch that reaches it needed to change.
-
-With `act_as` absent (the common case, and the only case before this fix),
-SUBSCRIBE's behavior is unchanged: it observes the connection's own identity
-exactly as before.
-
-### 22.2 Related gap, not fixed here
-
-`TXN_BEGIN` / `TXN_COMMIT` / `TXN_ABORT` (§8 in
-[03_primitives.md](../01_architecture/03_primitives.md)) have the same
-missing-`act_as`-field gap, but they go through normal op dispatch, not a
-structural bypass like SUBSCRIBE's. Out of scope for this fix; noted here as
-a known follow-up.
-
----
-
-*Continue to [`06_admin.md`](06_admin.md) for admin operations.*
+SUBSCRIBE streams the write lifecycle and live change events for one
+(namespace, space). Every authorized reader of that space can observe the
+lifecycle of writes accepted from any writer.
+
+## 1. Authorization and filters
+
+The authenticated key or an authorized `act_as` selector establishes the
+effective namespace and space. The effective caller needs RECALL on that
+exact space. Brain opens the stream against the current generation of an
+existing space. `filter.spaces` must be nonempty, with every entry equal
+to the effective space ID.
+
+Session, kind, similarity and memory-ID filters apply to ordinary live change
+events. The supplied predicates are combined with AND. Graph events stamped
+with session zero are exempt from the ordinary session filter. A similarity
+filter requires a finite threshold in [-1, 1] and a live reference memory with
+a vector in the effective space. Ordinary events without vectors do not
+match a similarity filter. Each filter list is limited to 1,024 entries.
+The journal applies the memory-ID filter to lifecycle, superseded and
+restored entries. It skips entries with an unknown or nonmatching memory
+ID under that filter and advances the cursor. Session, kind and similarity
+filters apply only to ordinary events. Lag notices still cover the authorized
+space. A superseded notice without a replacement ID is skipped and the
+cursor advances. See the
+[request layout](../04_wire_protocol/05_frame_layouts.md#7-subscribe_req-0x30).
+
+## 2. Starting, resuming and closing
+
+A cursor contains a 16-byte space generation and a uint64 journal position.
+Positions increase consecutively within that generation. A supplied
+`from_cursor` starts strictly after its position and takes precedence over
+`include_history`. With no cursor, `include_history: true` starts after
+position zero and can encounter a retention gap. With neither, the stream
+starts after the tail captured at admission. Ordinary change events are live
+only and carry no journal cursor.
+
+A stream reads at most `min(max_inflight, 32)` journal entries per page,
+with `max_inflight` a positive uint32. The space journal retains at most
+1,024 entries. If the next position has been evicted, the server emits a
+`lagged` record with inclusive uint64 bounds `first_missed` and
+`last_missed`. Its cursor is at `last_missed` and delivery resumes at
+`last_missed + 1`. A slow reader holds at most one journal page while waiting
+for output. An independent reader advances with its own cursor. The lag range
+covers journal positions. The ordinary live feed has separate retention and
+does not support cursor replay.
+
+The successful opening on the request stream carries only a response envelope
+with its receipt. Subsequent `SUBSCRIBE_EVENT` frames carry bare CBOR event
+maps. For an orderly unsubscribe, send `UNSUBSCRIBE` on a separate stream on
+the same connection and name the original stream ID. Its receipt precedes the
+response body. The returned `final_cursor` records the last position queued
+for delivery or consumed without emitting a frame. It is null if no journal
+entry was queued or consumed. The original stream ends with an empty EOS frame. Unsubscribe, cancellation and disconnect release
+the subscription. To resume after disconnect, use the last cursor the client
+processed. See the
+[opening and lag frame examples](../04_wire_protocol/05_frame_layouts.md#43-subscribe_event-0xb0).
+
+## 3. Lifecycle events
+
+The event map carries a `journal` sidecar with a text `type` tag and a
+`data` map.
+
+| `event_type` | `journal.type` | `journal.data` |
+|---|---|---|
+| 34 | `lifecycle` | `cursor`, optional `memory_id`, `write_lsn` (uint64), `member` (uint32), `attempt` (uint64), `state` |
+| 35 | `lagged` | `cursor`, `first_missed`, `last_missed` |
+| 36 | `superseded` | `cursor`, `memory_id`, `superseded_by` |
+| 37 | `restored` | `cursor`, `memory_id` |
+
+The event envelope and lifecycle data omit `memory_id` when the memory
+is unknown. Lag notices also omit the envelope memory ID. Refetch the
+affected state after a lag notice. The accepted WAL LSN and zero-based
+member ordinal identify the write. Multiple writes in one WAL record share
+an LSN. The cursor orders the journal independently of the write LSN.
+The initial attempt is zero.
+
+See the [journal delivery filter](../../crates/brain-server/src/network/subscribe.rs#L578),
+[notice projection](../../crates/brain-server/src/network/subscribe.rs#L721),
+[lifecycle fixture](../../crates/brain-protocol/tests/conformance/corpus/resp_memory_lifecycle_event.json),
+and [native resume and lag cases](../../crates/brain-server/tests/memories_events.rs#L192).
+
+The state map has a text `state` tag and the fields below. An obligation is
+a map with `stage` (uint8), `item` (16-byte CBOR byte string), and
+`token` (uint64).
+
+| State tag | Additional fields | Transition |
+|---|---|---|
+| `accepted` | — | Brain accepted the write |
+| `repair_started` | — | A new attempt began for the same write |
+| `queued` | `obligation` | Required work is pending |
+| `started` | `obligation` | Work was claimed |
+| `retrying` | `obligation` | Work returned to the queue |
+| `completed` | `obligation`, `count` (uint64), `extracted` (ExtractionYield, extraction only) | Work reached its completion boundary |
+| `skipped` | `obligation` | Work reached a terminal state without running. The frame has no count field |
+| `replaced` | `obligation`, `replacement` | Pending work transferred to a successor obligation |
+| `failed` | `stage`, `cause` (both uint8) | The attempt ended with an unrepaired failure |
+| `settled` | — | The attempt ended with all required work complete |
+| `history_changed` | `ordinal` | The durable memory history changed |
+
+An extraction completion carries `extracted`, a map of what the verdict
+derived: `entities`, `statements`, `relations` and `dropped` (uint32 each),
+and `usage` when the attempt's compose call reported model tokens:
+`prompt_tokens` (cached tokens included), `cached_tokens`,
+`completion_tokens` and `reasoning_tokens` (uint64 each). `usage` is absent
+when no model call was made, when the provider reported none, and when the
+derivation was applied from the WAL rather than by the attempt that ran it.
+`relations` counts distinct stored relations: two edges of one memory that
+fold into one stored relation count once. Every other completion omits
+`extracted`; its `count` is the obligation's own result count.
+
+Stage codes are 0 extraction, 1 entity resolution, 2 statement indexing,
+3 lexical publication, 4 statement vectors, 5 auto edges and 6 temporal
+edges. Failure cause codes are 0 permanent provider failure, 1 retry
+exhausted, 2 publication failed and 3 invalid data.
+
+Events are emitted in committed journal order. Independent stages can
+interleave. A stage with no scheduled work creates no obligation. Completed
+work that produced zero results reports a zero count. Lexical publication
+completes at search visibility. Statement-vector work remains in flight until
+the committed vector is available to retrieval or the work is durably
+withdrawn.
+
+## 4. Settlement and repair
+
+The lifecycle journal and SPACE_STATUS reflect the same committed
+transitions. A stage handoff installs successor obligations as it completes
+the predecessor. Each attempt has one terminal outcome, `settled` or
+`failed`. Repair starts a new attempt for the original write identity.
+The original failure remains outstanding until repair succeeds. A subsequent
+failure for that write updates the recorded failure without increasing the
+failed-write count.
+
+The snapshot's pending stage counts include queued and running obligations.
+Statement vectors expose queued and running counts separately.
+`accepted_write_lsn` is the greatest accepted root-write LSN in this
+generation, or zero in an empty space. `settled_through_lsn` equals that
+watermark when no write is outstanding. Otherwise it is capped at one less
+than the earliest write with outstanding (queued or running) work. A write
+whose processing ended in a terminal failure is settled with that failure: it
+never holds the watermark below later processed writes, it stays reported in
+`failed_writes`, `first_failure` and `latest_failure`, and it is not retried
+again unless an operator repairs it. A transient failure returns its work to
+the queue and holds the watermark until a retry succeeds or the failure turns
+terminal. Whole-space `settled` is true when no work is outstanding,
+whatever `failed_writes` reports. To wait for a particular accepted write,
+compare its accepted LSN to `settled_through_lsn`, then read its own outcome
+(MEMORY_GET pipeline or the lifecycle journal) to tell success from failure.
+A later write can keep whole-space `settled` false after the earlier
+watermark has settled.
+
+`first_failure` identifies the earliest unresolved failed write by
+(`write_lsn`, `member`). `latest_failure` identifies the most recently
+recorded unresolved failure. Both are null when no failed write remains.
+
+## 5. Refusals
+
+| Condition | Outcome |
+|---|---|
+| The authorized space has never been created | `InvalidArgument` (0x0040, decimal 64), with a message beginning `space not found` |
+| No effective space is selected | `SpaceRequired` (0x004D) |
+| The effective principal lacks RECALL or the space filter falls outside the permitted scope | `PermissionDenied` (0x0030) |
+| The delegation is invalid | `ActAsDenied` |
+| The cursor belongs to another generation or its position is ahead of the current tail | `InvalidArgument` (0x0040, decimal 64) before a successful opening |
+| The cursor encoding is malformed | `MalformedPayload` |
+| A limit is zero, a filter list is oversized, or a similarity selector is invalid | `InvalidArgument` (0x0040, decimal 64) |
+| The connection has reached its stream limit | `StreamLimitExceeded` (0x0074) |
+| The cursor is valid and its next position is older than retained history | `lagged` with the missing inclusive range, followed by resumed delivery |

@@ -1,11 +1,9 @@
 #!/usr/bin/env bash
 #
-# Download the models Brain refuses to start without:
+# Download the NER and reranker models:
 #
-#   1. Embedding model — BGE-small-en-v1.5
-#   2. NER model       — urchade/gliner_small-v2.1 (zero-shot NER,
-#                        DeBERTa-v3-small backbone)
-#   3. Reranker        — BAAI/bge-reranker-base (cross-encoder,
+#   1. NER model       — fastino/gliner2.5-multi-v1 (zero-shot boundary NER)
+#   2. Reranker        — BAAI/bge-reranker-base (cross-encoder,
 #                        BertForSequenceClassification, num_labels=1)
 #                        — drives the W2.2 rerank pass
 #
@@ -13,27 +11,19 @@
 # qnames, passed per `predict()` call. No per-schema retraining,
 # no OntoNotes relabel layer.
 #
-# brain-server refuses to start without all three on disk: the
-# embedder and NER are always required, and the reranker is required
-# whenever `[rerank] enabled = true` — which is the default. An
-# enabled-but-missing reranker is a hard spawn failure, so this script
-# fetches it by default. Operators who set `[rerank] enabled = false`
-# skip the ~1.1 GiB download with --no-rerank. This is the one-line
-# bootstrap for new operators and dev containers.
+# brain-server requires the NER model on disk. An enabled reranker
+# requires its model on disk or the shard refuses to start. This script
+# downloads both by default; --no-rerank downloads only NER for
+# configurations with `[rerank] enabled = false`.
 #
 # What it places where:
 #
-#   $XDG_DATA_HOME/brain/models/bge-small-en-v1.5/
-#                          ├── config.json
+#   $XDG_DATA_HOME/brain/models/gliner2.5-multi-v1/
+#                          ├── model.safetensors      (F16 encoder, F32 heads)
 #                          ├── tokenizer.json
-#                          └── model.safetensors      (~130 MiB)
-#
-#   $XDG_DATA_HOME/brain/models/gliner-small-v2.1/
-#                          ├── pytorch_model.bin      (~611 MiB, fp32 pickle; loaded by candle)
-#                          ├── tokenizer.json         (DeBERTa-v3 SPM; [ENT] added by brain at load)
-#                          ├── spm.model              (SentencePiece source for the tokenizer)
-#                          ├── config.json            (DeBERTa-v3-small backbone config)
-#                          └── gliner_config.json     (max_width / max_len / hidden_size)
+#                          ├── tokenizer_config.json
+#                          ├── config.json
+#                          └── encoder_config/config.json
 #
 #   $XDG_DATA_HOME/brain/models/bge-reranker-base/
 #                          ├── config.json
@@ -42,20 +32,16 @@
 #
 #   ($XDG_DATA_HOME defaults to $HOME/.local/share)
 #
-# Override destinations with $BRAIN_EMBED_MODEL_DIR,
-# $BRAIN_NER_MODEL_PATH, and $BRAIN_RERANK_MODEL_DIR respectively.
-# When set, brain-server uses the env value verbatim — no XDG
-# resolution. When unset (the common case) brain-server auto-
-# discovers each model at the XDG default location, so the typical
-# operator flow is: run this script once, then start the server
-# with no env vars at all.
+# Override destinations with $BRAIN_NER_MODEL_PATH and
+# $BRAIN_RERANK_MODEL_DIR respectively. When set, brain-server uses
+# the env value verbatim; otherwise it discovers these models at
+# their XDG default locations.
 #
 # Usage:
-#   ./.devcontainer/bootstrap-model.sh                  # embed + ner + reranker (default)
-#   ./.devcontainer/bootstrap-model.sh --only embed     # embedding only
+#   ./.devcontainer/bootstrap-model.sh                  # NER + reranker (default)
 #   ./.devcontainer/bootstrap-model.sh --only ner       # NER only
 #   ./.devcontainer/bootstrap-model.sh --only rerank    # reranker only
-#   ./.devcontainer/bootstrap-model.sh --no-rerank      # embed + ner; skip the ~1.1 GiB reranker
+#   ./.devcontainer/bootstrap-model.sh --no-rerank      # NER only; skip the ~1.1 GiB reranker
 #   ./.devcontainer/bootstrap-model.sh --force          # re-download even if files exist
 #   ./.devcontainer/bootstrap-model.sh --verify         # check existing files; no download
 
@@ -65,28 +51,6 @@ set -euo pipefail
 # Model configuration. Each model is a named scope; selecting which
 # scopes to process happens via --only.
 # ---------------------------------------------------------------------------
-
-configure_embed() {
-  MODEL_KEY="embed"
-  MODEL_REPO="BAAI/bge-small-en-v1.5"
-  MODEL_NAME="bge-small-en-v1.5"
-  HF_BASE="https://huggingface.co/${MODEL_REPO}/resolve/main"
-  FILES_REMOTE=(config.json tokenizer.json model.safetensors)
-  FILES_VERIFY=("${FILES_REMOTE[@]}")
-  WEIGHT_FLOOR=10000000
-
-  if [[ -n "${BRAIN_EMBED_MODEL_DIR:-}" ]]; then
-    DEST="${BRAIN_EMBED_MODEL_DIR}"
-  elif [[ -n "${XDG_DATA_HOME:-}" ]]; then
-    DEST="${XDG_DATA_HOME}/brain/models/${MODEL_NAME}"
-  else
-    DEST="${HOME}/.local/share/brain/models/${MODEL_NAME}"
-  fi
-
-  ENV_NAME="BRAIN_EMBED_MODEL_DIR"
-  ENV_VALUE="${BRAIN_EMBED_MODEL_DIR:-}"
-  POST_STEP=""
-}
 
 configure_rerank() {
   MODEL_KEY="rerank"
@@ -107,39 +71,14 @@ configure_rerank() {
 
   ENV_NAME="BRAIN_RERANK_MODEL_DIR"
   ENV_VALUE="${BRAIN_RERANK_MODEL_DIR:-}"
-  POST_STEP=""
 }
 
 configure_ner() {
   MODEL_KEY="ner"
-  MODEL_REPO="urchade/gliner_small-v2.1"
-  MODEL_NAME="gliner-small-v2.1"
-  HF_BASE="https://huggingface.co/${MODEL_REPO}/resolve/main"
-  # Tokenizer + backbone config come from DeBERTa-v3-small; GLiNER's
-  # repo only ships the pickle weights + gliner_config.json. We pull
-  # the fast (`tokenizer.json`) tokenizer from `onnx-community/deberta-v3-small`
-  # because the upstream `microsoft/deberta-v3-small` repo only ships
-  # `spm.model` + `tokenizer_config.json`, and the `tokenizers` crate
-  # needs a JSON tokenizer file.
-  TOKENIZER_REPO="onnx-community/deberta-v3-small"
-  TOKENIZER_HF_BASE="https://huggingface.co/${TOKENIZER_REPO}/resolve/main"
-  # Brain loads `pytorch_model.bin` directly via candle's PthTensors —
-  # no conversion step, no torch dependency.
-  FILES_REMOTE=(gliner_config.json pytorch_model.bin)
-  FILES_VERIFY=(pytorch_model.bin tokenizer.json config.json gliner_config.json spm.model)
-  WEIGHT_FLOOR=10000000
-
-  if [[ -n "${BRAIN_NER_MODEL_PATH:-}" ]]; then
-    DEST="${BRAIN_NER_MODEL_PATH}"
-  elif [[ -n "${XDG_DATA_HOME:-}" ]]; then
-    DEST="${XDG_DATA_HOME}/brain/models/${MODEL_NAME}"
-  else
-    DEST="${HOME}/.local/share/brain/models/${MODEL_NAME}"
-  fi
-
+  MODEL_NAME="gliner2.5-multi-v1"
+  DEST="${BRAIN_NER_MODEL_PATH:-${XDG_DATA_HOME:-${HOME}/.local/share}/brain/models/${MODEL_NAME}}"
   ENV_NAME="BRAIN_NER_MODEL_PATH"
   ENV_VALUE="${BRAIN_NER_MODEL_PATH:-}"
-  POST_STEP="finalise_gliner"
 }
 
 # ---------------------------------------------------------------------------
@@ -161,14 +100,14 @@ while [[ $i -lt $# ]]; do
     --only)
       i=$((i + 1))
       if [[ $i -ge $# ]]; then
-        echo "error: --only requires an argument (embed | ner | rerank)" >&2
+        echo "error: --only requires an argument (ner | rerank)" >&2
         exit 2
       fi
       ONLY="${args[$i]}"
       case "$ONLY" in
-        embed|ner|rerank) ;;
+        ner|rerank) ;;
         *)
-          echo "error: --only must be 'embed', 'ner', or 'rerank', got: $ONLY" >&2
+          echo "error: --only must be 'ner' or 'rerank', got: $ONLY" >&2
           exit 2
           ;;
       esac
@@ -187,12 +126,9 @@ while [[ $i -lt $# ]]; do
 done
 
 SCOPES=()
-if [[ -z "$ONLY" || "$ONLY" == "embed" ]];  then SCOPES+=(embed);  fi
 if [[ -z "$ONLY" || "$ONLY" == "ner" ]];    then SCOPES+=(ner);    fi
-# The reranker is on by default — the server's `[rerank]` section
-# defaults to enabled, and an enabled-but-missing reranker is a hard
-# spawn failure. --no-rerank skips the ~1.1 GiB download for operators
-# who set `[rerank] enabled = false`; --only rerank fetches just it.
+# Download the reranker by default. --no-rerank selects NER only;
+# --only rerank selects the reranker alone.
 if [[ "$ONLY" == "rerank" ]] || { [[ -z "$ONLY" ]] && [[ "$EXCLUDE_RERANK" -eq 0 ]]; }; then
   SCOPES+=(rerank)
 fi
@@ -223,112 +159,145 @@ file_size() {
   stat -c %s "$1" 2>/dev/null || stat -f %z "$1"
 }
 
-# After GLiNER's own files land, pull the DeBERTa-v3-small companion
-# files (tokenizer, backbone config, SentencePiece model). No torch,
-# no conversion. The tokenizer.json is then patched in place to inject
-# the two regular added tokens GLiNER v2.1 trained with:
-#
-#   <<ENT>> at id 128001   (label marker, pooled to build label vectors)
-#   <<SEP>> at id 128002   (terminates the label prompt before the words)
-#
-# Order is load-bearing: v2.1's TokenRepLayer calls
-# `tokenizer.add_tokens(["<<ENT>>", "<<SEP>>"])` against a flair-prepared
-# DeBERTa-v3-small (len=128001 — base 128000 plus `[MASK]` at 128000), so
-# the trained embedding matrix is sized 128004 and the two tokens land at
-# 128001 / 128002. (The third extra row, id 128003, is an artefact of
-# flair's slow-tokenizer init and is never indexed at inference.)
-finalise_gliner() {
-  local pickle_path="${DEST}/pytorch_model.bin"
+run_ner() {
+  require_tool python3
+  local script_dir
+  script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+  python3 - "${DEST}" "${VERIFY_ONLY}" "${FORCE}" "${script_dir}/pack-gliner-encoder-f16.py" <<'PYTHON'
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
 
-  for fname in tokenizer.json config.json spm.model; do
-    local target="${DEST}/${fname}"
-    if [[ -f "${target}" && "${FORCE}" -eq 0 ]]; then
-      echo "  ✓ ${fname} already present (use --force to re-download)"
-      continue
-    fi
-    local url="${TOKENIZER_HF_BASE}/${fname}"
-    echo "  → ${fname} (from ${TOKENIZER_REPO})"
-    if ! curl --fail --location --retry 3 --retry-delay 2 \
-              --progress-bar --output "${target}" "${url}"; then
-      echo "error: download failed for ${fname}" >&2
-      echo "  url: ${url}" >&2
-      rm -f "${target}"
-      exit 1
-    fi
-  done
-
-  for f in pytorch_model.bin tokenizer.json config.json gliner_config.json spm.model; do
-    if [[ ! -f "${DEST}/${f}" ]]; then
-      echo "error: post-finalise check: ${f} missing in ${DEST}" >&2
-      exit 1
-    fi
-  done
-
-  local weight_size
-  weight_size=$(file_size "${pickle_path}")
-  if [[ "${weight_size}" -lt "${WEIGHT_FLOOR}" ]]; then
-    echo "error: pytorch_model.bin only ${weight_size} bytes; download likely truncated" >&2
-    exit 1
-  fi
-
-  patch_gliner_tokenizer
+REPOSITORY = "fastino/gliner2.5-multi-v1"
+REVISION = "7b005274e82da37dcf1f5fd9d6a2ef413c6a004c"
+WEIGHTS = "model.safetensors"
+SOURCE_WEIGHTS_SHA256 = "c1ff4ec0bc00031c15530b8f3c33d3677f27949e6a0cb52e1247a6224b6c5395"
+FILES = {
+    "config.json": "3e4a96bf01da1094180f2d8998411c1a9fd6e2ae4b5b3e4bc6950318cee95bb7",
+    "encoder_config/config.json": "fa4f9ef2903b5369ab172333aae4574e6a476511d7465845cf59f8360ee18716",
+    "tokenizer.json": "c62446df87ae18ec98b133f8f84fc449a07cc89bbf8ef192a4cb5f9c53777a7a",
+    "tokenizer_config.json": "0bf3ea0873234bd9bfdd3853c440395009ac6365a925b91654daed5396d655e1",
+    "model.safetensors": "ae49c521c58e572d47eb724709af97cf9fa1adbc6f9352a47c78b322ae1bae3b"
 }
 
-# Idempotently insert <<ENT>> and <<SEP>> into tokenizer.json at the
-# exact IDs GLiNER v2.1 trained against. Re-running is safe: existing
-# entries with matching id+content are left untouched; a mismatch fails
-# loud so we never silently load a corrupt vocab.
-patch_gliner_tokenizer() {
-  local tok="${DEST}/tokenizer.json"
-  echo "  → patching ${tok##*/} with <<ENT>>@128001 / <<SEP>>@128002"
-  python3 - "$tok" <<'PY'
-import json, sys
-path = sys.argv[1]
-with open(path, "r", encoding="utf-8") as f:
-    tok = json.load(f)
 
-REQUIRED = [
-    (128001, "<<ENT>>"),
-    (128002, "<<SEP>>"),
-]
+def verify_bundle(directory, sync_files=False):
+    if (directory / "encoder_config").is_symlink():
+        raise ValueError(f"encoder_config must be a directory in {directory}")
+    for relative, expected in FILES.items():
+        file = directory / relative
+        if not file.is_file() or file.is_symlink():
+            raise ValueError(f"{relative} is missing or is not a regular model file in {directory}")
+        digest = hashlib.sha256()
+        with file.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+            if digest.hexdigest() != expected:
+                raise ValueError(f"{relative} has a SHA-256 mismatch in {directory}")
+            if sync_files:
+                os.fsync(stream.fileno())
 
-def added_token(tid: int, content: str) -> dict:
-    return {
-        "id": tid,
-        "content": content,
-        "single_word": False,
-        "lstrip": False,
-        "rstrip": False,
-        "normalized": True,
-        "special": False,
-    }
 
-added = tok.setdefault("added_tokens", [])
-by_id = {a["id"]: a for a in added}
-for tid, content in REQUIRED:
-    if tid in by_id:
-        existing = by_id[tid]
-        if existing["content"] != content:
-            sys.exit(
-                f"tokenizer.json id={tid} is already taken by "
-                f"{existing['content']!r}; refusing to clobber"
+def sync_directory(directory):
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def download_bundle(staging, source_weights):
+    base = f"https://huggingface.co/{REPOSITORY}/resolve/{REVISION}"
+    for relative in FILES:
+        target = source_weights if relative == WEIGHTS else staging / relative
+        target.parent.mkdir(exist_ok=True)
+        print(f"  → {relative}", flush=True)
+        try:
+            subprocess.run(
+                ["curl", "--disable", "--fail", "--location", "--retry", "3",
+                 "--retry-delay", "2", "--connect-timeout", "15", "--max-time", "300",
+                 "--proto", "=https", "--proto-redir", "=https", "--progress-bar",
+                 "--output", str(target), f"{base}/{relative}"],
+                check=True,
             )
-        continue
-    by_content = next((a for a in added if a["content"] == content), None)
-    if by_content is not None:
-        sys.exit(
-            f"tokenizer.json already has {content!r} at id={by_content['id']}, "
-            f"expected {tid}"
-        )
-    added.append(added_token(tid, content))
+        except subprocess.CalledProcessError as exc:
+            raise ValueError(f"download failed for {relative} (curl exit {exc.returncode})") from exc
 
-added.sort(key=lambda a: a["id"])
-tok["added_tokens"] = added
 
-with open(path, "w", encoding="utf-8") as f:
-    json.dump(tok, f, ensure_ascii=False)
-    f.write("\n")
-PY
+def publish_bundle(staging, destination):
+    previous = None
+    if os.path.lexists(destination):
+        # An existing valid bundle has the exact same bytes and is never moved.
+        backup = Path(tempfile.mkdtemp(prefix=f".{destination.name}.invalid-", dir=destination.parent))
+        previous = backup / destination.name
+        os.rename(destination, previous)
+    try:
+        os.rename(staging, destination)
+    except OSError:
+        if previous is not None:
+            os.rename(previous, destination)
+            previous.parent.rmdir()
+        raise
+    sync_directory(destination.parent)
+    if previous is not None:
+        print(f"  Previous invalid bundle preserved at: {previous}")
+
+
+def install_bundle(destination, force, packer):
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = destination.parent / f".{destination.name}.bootstrap.lock"
+    with lock_path.open("a") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        installed = False
+        try:
+            verify_bundle(destination)
+            installed = True
+        except ValueError as exc:
+            if os.path.lexists(destination):
+                print(f"  Existing model needs repair: {exc}", file=sys.stderr)
+        if installed and not force:
+            return
+
+        print(f"downloading {REPOSITORY}@{REVISION} → {destination}", flush=True)
+        with tempfile.TemporaryDirectory(prefix=f".{destination.name}.stage-",
+                                         dir=destination.parent) as scratch:
+            staging = Path(scratch) / "model"
+            staging.mkdir()
+            source_weights = Path(scratch) / "source.safetensors"
+            download_bundle(staging, source_weights)
+            try:
+                subprocess.run(
+                    [sys.executable, packer, str(source_weights), str(staging / WEIGHTS),
+                     "--source-sha256", SOURCE_WEIGHTS_SHA256,
+                     "--output-sha256", FILES[WEIGHTS]],
+                    check=True,
+                )
+            except subprocess.CalledProcessError as exc:
+                raise ValueError(f"deterministic encoder packing failed (exit {exc.returncode})") from exc
+            source_weights.unlink()
+            verify_bundle(staging, sync_files=not installed)
+            if not installed:
+                sync_directory(staging / "encoder_config")
+                sync_directory(staging)
+                publish_bundle(staging, destination)
+
+
+destination = Path(os.path.abspath(sys.argv[1]))
+if not destination.name:
+    sys.exit("error: GLiNER destination must be a model directory")
+try:
+    if sys.argv[2] == "1":
+        verify_bundle(destination)
+    else:
+        install_bundle(destination, force=sys.argv[3] == "1", packer=sys.argv[4])
+except (OSError, ValueError) as exc:
+    sys.exit(f"error: GLiNER2.5 artifact install/verification failed: {exc}")
+print(f"verified {REPOSITORY}@{REVISION} (F16 encoder): {destination}")
+PYTHON
 }
 
 verify_scope() {
@@ -390,23 +359,14 @@ download_scope() {
     fi
   done
 
-  # For embed + rerank scopes, sanity-check the safetensors file
-  # directly. For NER (GLiNER), the weight check happens after
-  # the finalise step (pulls a pickle + tokenizer).
-  if [[ "${MODEL_KEY}" == "embed" || "${MODEL_KEY}" == "rerank" ]]; then
-    local weight_size
-    weight_size=$(file_size "${DEST}/model.safetensors")
-    if [[ "${weight_size}" -lt "${WEIGHT_FLOOR}" ]]; then
-      echo
-      echo "warning: model.safetensors is only ${weight_size} bytes; expected > ${WEIGHT_FLOOR}." >&2
-      echo "the download likely failed silently. inspect ${DEST}/model.safetensors" >&2
-      echo "and re-run with --force." >&2
-      exit 1
-    fi
-  fi
-
-  if [[ -n "${POST_STEP}" ]]; then
-    "${POST_STEP}"
+  local weight_size
+  weight_size=$(file_size "${DEST}/model.safetensors")
+  if [[ "${weight_size}" -lt "${WEIGHT_FLOOR}" ]]; then
+    echo
+    echo "warning: model.safetensors is only ${weight_size} bytes; expected > ${WEIGHT_FLOOR}." >&2
+    echo "the download likely failed silently. inspect ${DEST}/model.safetensors" >&2
+    echo "and re-run with --force." >&2
+    exit 1
   fi
 }
 
@@ -427,7 +387,13 @@ print_start_hint() {
 ANY_MISSING=0
 for scope in "${SCOPES[@]}"; do
   "configure_${scope}"
-  if [[ "$VERIFY_ONLY" -eq 1 ]]; then
+  if [[ "$scope" == "ner" ]]; then
+    if [[ "$VERIFY_ONLY" -eq 1 ]]; then
+      run_ner || ANY_MISSING=1
+    else
+      run_ner
+    fi
+  elif [[ "$VERIFY_ONLY" -eq 1 ]]; then
     verify_scope || ANY_MISSING=1
   else
     download_scope

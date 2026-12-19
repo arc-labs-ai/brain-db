@@ -1,14 +1,81 @@
 {
-  "items": [
-    {
-      "extractor_id": 7,
-      "namespace": "org",
-      "name": "org.default",
-      "kind": 2,
-      "schema_version": 1,
-      "created_at_unix_nanos": 1700000000000000000
-    }
-  ],
-  "total": 1,
-  "is_final": true
+  "envelope": {
+    "server_request_id": [
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17
+    ],
+    "receipt": {
+      "op": 292,
+      "server_request_id": [
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17
+      ],
+      "replayed": false,
+      "stages_us": {},
+      "total_us": 0,
+      "outcome": {
+        "kind": "ok"
+      }
+    },
+    "trace_id": [
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17
+    ]
+  },
+  "body": {
+    "items": [
+      {
+        "extractor_id": 7,
+        "namespace": "org",
+        "name": "org.default",
+        "kind": 2,
+        "schema_version": 1,
+        "created_at_unix_nanos": 1700000000000000000
+      }
+    ],
+    "total": 1,
+    "is_final": true
+  }
 }

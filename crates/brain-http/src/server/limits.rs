@@ -6,8 +6,8 @@
 
 use std::time::Duration;
 
-/// Default per-request header block ceiling. 16 KiB matches the
-/// implicit limit in the existing `brain-server::admin` hand-roll.
+/// Default per-request header block ceiling: 16 KiB. Reaches hyper as
+/// `max_buf_size`.
 pub const DEFAULT_MAX_HEADER_BYTES: usize = 16 * 1024;
 
 /// Default per-request body ceiling. 16 MiB matches
@@ -49,7 +49,7 @@ impl Default for ServerLimits {
 }
 
 impl ServerLimits {
-    /// Spec defaults.
+    /// The documented defaults.
     #[must_use]
     pub fn new() -> Self {
         Self::default()

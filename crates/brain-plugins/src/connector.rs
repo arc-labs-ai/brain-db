@@ -1,10 +1,10 @@
 //! Connector plugins — pull from external sources before encode.
 //!
-//! A connector is a polled source of raw memories: it receives a
-//! `since` watermark, returns items newer than the watermark, and
-//! reports the next watermark to persist. The substrate's connector
-//! scheduler (not in this slice) drives a per-connector cadence and
-//! routes returned items through the encode pipeline.
+//! A connector would be a polled source of raw memories: it receives a
+//! `since` watermark, returns items newer than it, and reports the next
+//! watermark to persist. There is no connector scheduler anywhere in the
+//! tree, so nothing polls a connector and nothing persists a watermark.
+//! The trait below is the contract a scheduler would hold to.
 
 use crate::errors::PluginResult;
 use crate::recall::RecallPlugin;
@@ -19,18 +19,17 @@ pub struct ConnectorRequest {
     /// first call (the connector should choose a sensible default, e.g.
     /// "the past 24 hours").
     pub since_unix_nanos: Option<u64>,
-    /// Hard cap on items returned. The host treats more than this as a
-    /// contract violation and enforces it itself: `fetch_from_connector`
-    /// truncates any excess (fail-open) so an over-eager or hostile
-    /// connector cannot flood the encode pipeline.
+    /// Hard cap on items returned. More than this is a contract
+    /// violation: `fetch_from_connector` truncates the excess itself
+    /// (fail-open) rather than trusting the connector.
     pub max_items: u32,
 }
 
 /// One item returned by a connector.
 #[derive(Debug, Clone)]
 pub struct ConnectorItem {
-    /// Upstream-stable id (e.g. message id, file id). Used by the host
-    /// to deduplicate across fetches.
+    /// Upstream-stable id (e.g. message id, file id), for a caller to
+    /// deduplicate on across fetches.
     pub external_id: String,
     /// Raw text the encode pipeline will index and extract from.
     pub text: String,
@@ -47,11 +46,10 @@ pub struct ConnectorItem {
 #[derive(Debug, Clone, Default)]
 pub struct ConnectorResponse {
     /// Items pulled from upstream, ordered however the connector
-    /// chooses. The host preserves order through the encode pipeline.
+    /// chooses; the order is preserved as returned.
     pub items: Vec<ConnectorItem>,
-    /// New watermark to hand back on the next fetch. The connector
-    /// scheduler persists this verbatim and uses it as
-    /// `since_unix_nanos` on the next call.
+    /// New watermark to hand back on the next fetch, to be persisted
+    /// verbatim and passed as `since_unix_nanos` on the next call.
     pub next_since_unix_nanos: u64,
 }
 
@@ -62,13 +60,11 @@ pub struct ConnectorResponse {
 pub trait ConnectorPlugin: RecallPlugin {
     /// Fetch new items from the upstream source.
     ///
-    /// Called on a per-connector cadence by the substrate's connector
-    /// scheduler. The connector must respect `req.max_items` and emit
-    /// at least monotonically-non-decreasing `next_since_unix_nanos`
-    /// values so the scheduler's watermark never goes backward.
+    /// The connector must respect `req.max_items` and emit
+    /// monotonically non-decreasing `next_since_unix_nanos` values so a
+    /// caller's watermark never goes backward.
     ///
-    /// Errors propagate to the scheduler, which logs them and retries
-    /// on the next tick. Repeated failures are reported via the audit
-    /// trail; a connector that fails N times in a row may be paused.
+    /// Errors propagate to the caller. Nothing schedules, retries or
+    /// pauses a connector today.
     fn fetch(&self, req: ConnectorRequest) -> PluginResult<ConnectorResponse>;
 }

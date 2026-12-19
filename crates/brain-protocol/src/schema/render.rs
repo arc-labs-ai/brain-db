@@ -1,51 +1,77 @@
-//! Render a [`Schema`] back to its DSL source.
-//!
-//! `SCHEMA_GET` hands back a document clients re-upload, and since
-//! `SCHEMA_UPLOAD` became additive the authoritative schema is the merged AST
-//! — no single uploaded document describes it. Echoing the last document would
-//! return a fragment, so the response is rendered from the AST instead.
-//!
-//! The parser is the specification: the only thing that makes a rendering
-//! correct is that it parses back to the schema it came from. Rather than
-//! trust this module to be exhaustive, [`render_schema_verified`] re-parses
-//! its own output and compares, so a construct the renderer gets wrong (or
-//! that the grammar simply cannot express — a `Null` attribute default, a
-//! regex containing a newline) yields `None` and lets the caller fall back
-//! rather than hand out a document that does not reproduce the schema.
+//! Canonical DSL for schema documents. Declaration sets have a stable order.
+//! Ordinal-bearing sequences keep their declared order.
+
+use std::borrow::Cow;
 
 use super::ast::{
-    AttrType, AttributeDecl, CacheConfig, CardinalityAst, ConditionExpr, ConditionOp,
-    ConditionValue, CostExpr, CostUnit, DurationAst, DurationUnit, EntityTypeDef, ExtractorDef,
-    ExtractorField, ExtractorKindAst, ExtractorTarget, KindCardinalityAst, KindDef, LiteralValue,
-    ObjectKindAst, ObjectTypeDecl, PredicateDef, RelationTypeDef, Schema, SchemaItem,
-    StatementKindAst, SubjectTypeDecl, TemporalModelAst,
+    structural_slot_name, AttrType, AttributeDecl, CacheConfig, CardinalityAst, ConditionExpr,
+    ConditionOp, ConditionValue, CostExpr, CostUnit, DetectionLabelGroup, DurationAst,
+    DurationUnit, EntityTypeDef, ExtractorDef, ExtractorField, ExtractorKindAst, ExtractorTarget,
+    FactTypeAst, KindCardinalityAst, KindDef, LabelGroupKind, LiteralValue, ObjectKindAst,
+    ObjectTypeDecl, PredicateDef, RelationTypeDef, RoleMultiplicity, RoleValueShape, Schema,
+    SchemaItem, StatementKindAst, SubjectTypeDecl, TemporalModelAst,
 };
 
-/// Render `schema` to DSL, then prove the result parses back to it.
-///
-/// `None` means the schema holds something this renderer or the grammar
-/// cannot express; the caller should fall back to whatever source text it
-/// has rather than publish a lossy document.
+/// Render `schema` to DSL only if the parser recovers every declaration.
 #[must_use]
 pub fn render_schema_verified(schema: &Schema) -> Option<String> {
-    let text = render_schema(schema);
+    let items = canonical_items(schema);
+    let text = render_items(&schema.namespace, &items);
     let reparsed = super::parser::parse_schema(&text).ok()?;
-    // `source` is the document text itself, which naturally differs; the
-    // declarations are what must survive the round trip.
-    (reparsed.namespace == schema.namespace && reparsed.items == schema.items).then_some(text)
+    (reparsed.namespace == schema.namespace && items.iter().map(AsRef::as_ref).eq(&reparsed.items))
+        .then_some(text)
 }
 
-/// Render `schema` to DSL, best-effort. Prefer [`render_schema_verified`].
+/// Render `schema` to canonical DSL.
 #[must_use]
 pub fn render_schema(schema: &Schema) -> String {
+    render_items(&schema.namespace, &canonical_items(schema))
+}
+
+fn canonical_items(schema: &Schema) -> Vec<Cow<'_, SchemaItem>> {
+    let mut items: Vec<_> = schema.items.iter().map(canonical_item).collect();
+    items.sort_by(|left, right| declaration_key(left).cmp(&declaration_key(right)));
+    items
+}
+
+fn canonical_item(item: &SchemaItem) -> Cow<'_, SchemaItem> {
+    let SchemaItem::Predicate(predicate) = item else {
+        return Cow::Borrowed(item);
+    };
+    let mut predicate = predicate.clone();
+    predicate.aliases.sort_unstable();
+    predicate
+        .fact_types
+        .sort_unstable_by_key(|kind| fact_type(*kind));
+    for role in &mut predicate.roles {
+        if let RoleValueShape::Union(alternatives) = &mut role.shape {
+            alternatives.sort_by_cached_key(role_shape);
+        }
+    }
+    Cow::Owned(SchemaItem::Predicate(predicate))
+}
+
+fn declaration_key(item: &SchemaItem) -> (&'static str, &str) {
+    match item {
+        SchemaItem::EntityType(e) => ("entity_type", &e.name),
+        SchemaItem::DetectionLabelGroup(g) => ("label_group", &g.name),
+        SchemaItem::Predicate(p) => ("predicate", &p.name),
+        SchemaItem::RelationType(r) => ("relation_type", &r.name),
+        SchemaItem::Extractor(e) => ("extractor", &e.name),
+        SchemaItem::Kind(k) => ("kind", &k.name),
+    }
+}
+
+fn render_items(namespace: &str, items: &[Cow<'_, SchemaItem>]) -> String {
     let mut out = String::new();
     out.push_str("namespace ");
-    out.push_str(&schema.namespace);
+    out.push_str(namespace);
     out.push('\n');
-    for item in &schema.items {
+    for item in items {
         out.push('\n');
-        match item {
+        match item.as_ref() {
             SchemaItem::EntityType(e) => entity_type(&mut out, e),
+            SchemaItem::DetectionLabelGroup(g) => detection_label_group(&mut out, g),
             SchemaItem::Predicate(p) => predicate(&mut out, p),
             SchemaItem::RelationType(r) => relation_type(&mut out, r),
             SchemaItem::Extractor(x) => extractor(&mut out, x),
@@ -61,6 +87,9 @@ pub fn render_schema(schema: &Schema) -> String {
 
 fn entity_type(out: &mut String, e: &EntityTypeDef) {
     out.push_str(&format!("define entity_type {} {{\n", e.name));
+    if let Some(label) = &e.gliner_label {
+        out.push_str(&format!("    gliner_label: {}\n", string_lit(label)));
+    }
     out.push_str("    attributes {\n");
     for a in &e.attributes {
         out.push_str("        ");
@@ -70,6 +99,32 @@ fn entity_type(out: &mut String, e: &EntityTypeDef) {
     out.push_str("    }\n}\n");
 }
 
+fn detection_label_group(out: &mut String, group: &DetectionLabelGroup) {
+    let kind = match group.kind {
+        LabelGroupKind::Entity => "Entity",
+        LabelGroupKind::TimeExpression => "TimeExpression",
+        LabelGroupKind::Quantity => "Quantity",
+        LabelGroupKind::ActionState => "ActionState",
+        LabelGroupKind::Qualifier => "Qualifier",
+    };
+    out.push_str(&format!(
+        "define label_group {} {{\n    kind: {kind}\n    labels: [\n",
+        group.name,
+    ));
+    for label in &group.labels {
+        out.push_str(&format!(
+            "        {}: {}",
+            label.key,
+            string_lit(&label.prompt)
+        ));
+        if let Some(entity_type) = &label.entity_type {
+            out.push_str(&format!(" -> {entity_type}"));
+        }
+        out.push_str(",\n");
+    }
+    out.push_str("    ]\n}\n");
+}
+
 fn predicate(out: &mut String, p: &PredicateDef) {
     out.push_str(&format!("define predicate {} {{\n", p.name));
     out.push_str(&format!("    kind: {}\n", statement_kind(p.kind)));
@@ -77,8 +132,56 @@ fn predicate(out: &mut String, p: &PredicateDef) {
         out.push_str(&format!("    subject: {}\n", subject_type(s)));
     }
     out.push_str(&format!("    object: {}\n", object_type(&p.object)));
+    if !p.roles.is_empty() {
+        out.push_str("    roles: [\n");
+        for role in &p.roles {
+            let multiplicity = match role.multiplicity {
+                RoleMultiplicity::Required => "required",
+                RoleMultiplicity::Optional => "optional",
+            };
+            out.push_str(&format!(
+                "        {}: {multiplicity} {}",
+                role.name,
+                role_shape(&role.shape),
+            ));
+            if let Some(slot) = role.slot {
+                out.push_str(" slot ");
+                out.push_str(structural_slot_name(slot));
+            }
+            if let Some(target) = &role.quantity_of {
+                out.push_str(" of ");
+                out.push_str(target);
+            }
+            out.push_str(",\n");
+        }
+        out.push_str("    ]\n");
+    }
+    if !p.aliases.is_empty() {
+        let aliases: Vec<_> = p.aliases.iter().map(|alias| string_lit(alias)).collect();
+        out.push_str(&format!("    aliases: [{}]\n", aliases.join(", ")));
+    }
+    if let Some(inverse) = &p.inverse {
+        out.push_str(&format!(
+            "    inverse: {{ predicate: {} roles: [{}] }}\n",
+            inverse.predicate,
+            inverse.roles.join(", "),
+        ));
+    }
+    if let Some(relation) = &p.relation {
+        out.push_str(&format!(
+            "    relation: {{ relation_type: {} from_role: {} to_role: {} }}\n",
+            relation.relation_type, relation.from_role, relation.to_role,
+        ));
+    }
+    if !p.fact_types.is_empty() {
+        let types: Vec<_> = p.fact_types.iter().copied().map(fact_type).collect();
+        out.push_str(&format!("    fact_types: [{}]\n", types.join(", ")));
+    }
     if let Some(v) = p.stateful {
         out.push_str(&format!("    stateful: {v}\n"));
+    }
+    if p.volatile {
+        out.push_str("    volatile: true\n");
     }
     if let Some(d) = &p.description {
         out.push_str(&format!("    description: {}\n", string_lit(d)));
@@ -99,6 +202,9 @@ fn relation_type(out: &mut String, r: &RelationTypeDef) {
     ));
     if r.symmetric {
         out.push_str("    symmetric: true\n");
+    }
+    if let Some(tier) = r.hierarchy {
+        out.push_str(&format!("    hierarchy: {}\n", tier.as_str()));
     }
     if !r.properties.is_empty() {
         out.push_str("    properties {\n");
@@ -245,6 +351,30 @@ fn attr_type(t: &AttrType) -> String {
         AttrType::Timestamp => "timestamp".into(),
         AttrType::Enum { variants } => format!("enum [{}]", variants.join(", ")),
         AttrType::Ref { target } => format!("ref<{target}>"),
+    }
+}
+
+fn role_shape(shape: &RoleValueShape) -> String {
+    match shape {
+        RoleValueShape::Entity(entity_type) => format!("Entity<{entity_type}>"),
+        RoleValueShape::Scalar(scalar) => attr_type(scalar),
+        RoleValueShape::Quantity => "quantity".into(),
+        RoleValueShape::Union(alternatives) => alternatives
+            .iter()
+            .map(role_shape)
+            .collect::<Vec<_>>()
+            .join(" | "),
+    }
+}
+
+fn fact_type(kind: FactTypeAst) -> &'static str {
+    match kind {
+        FactTypeAst::Event => "Event",
+        FactTypeAst::State => "State",
+        FactTypeAst::Preference => "Preference",
+        FactTypeAst::Attribute => "Attribute",
+        FactTypeAst::Relationship => "Relationship",
+        FactTypeAst::Rule => "Rule",
     }
 }
 
@@ -418,6 +548,10 @@ fn string_lit(s: &str) -> String {
         match c {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
             _ => out.push(c),
         }
     }
@@ -477,8 +611,11 @@ mod tests {
             )
         });
         let reparsed = parse_schema(&rendered).expect("rendered output parses");
-        assert_eq!(
-            reparsed.items, original.items,
+        assert!(
+            canonical_items(&original)
+                .iter()
+                .map(AsRef::as_ref)
+                .eq(&reparsed.items),
             "round trip changed the declarations.\nrendered:\n{rendered}"
         );
         assert_eq!(reparsed.namespace, original.namespace);
@@ -530,6 +667,60 @@ mod tests {
             define predicate status { kind: Fact object: Value<enum [a, b]> }
             "#,
         );
+    }
+
+    #[test]
+    fn detection_labels_and_predicate_roles_keep_their_ordinals() {
+        let src = r#"
+            namespace acme
+            define predicate connects {
+                kind: Relation
+                subject: Entity<acme:Port>
+                object: Entity<acme:Port>
+                roles: [source: required Entity<acme:Port>, destination: required Entity<acme:Port>,
+                    weight: optional text | number]
+                aliases: ["joins", "connects to"]
+                inverse: { predicate: acme:connected_by roles: [destination, source, weight] }
+                relation: { relation_type: acme:links from_role: source to_role: destination }
+                fact_types: [State, Relationship]
+            }
+            define label_group terminal { kind: Entity labels: [
+                upstream: "port \"A\"\nentry" -> acme:Port,
+                downstream: "port \\ B" -> acme:Port,
+            ] }
+            define label_group weights { kind: Quantity labels: [weight: "weight"] }
+            define relation_type links { from: acme:Port to: acme:Port cardinality: many-to-many }
+            define entity_type Port { gliner_label: "terminal" attributes {} }
+        "#;
+        let mut schema = parse_schema(src).unwrap();
+        let canonical = render_schema_verified(&schema).unwrap();
+        let SchemaItem::Predicate(predicate) = &mut schema.items[0] else {
+            panic!("expected predicate");
+        };
+        predicate.aliases.reverse();
+        predicate.fact_types.reverse();
+        let RoleValueShape::Union(alternatives) = &mut predicate.roles[2].shape else {
+            panic!("expected union");
+        };
+        alternatives.reverse();
+        schema.items.reverse();
+        assert_eq!(render_schema_verified(&schema).unwrap(), canonical);
+
+        let SchemaItem::DetectionLabelGroup(group) = &mut schema.items[3] else {
+            panic!("expected detection label group");
+        };
+        group.labels.reverse();
+        assert_ne!(render_schema_verified(&schema).unwrap(), canonical);
+
+        let SchemaItem::DetectionLabelGroup(group) = &mut schema.items[3] else {
+            panic!("expected detection label group");
+        };
+        group.labels.reverse();
+        let SchemaItem::Predicate(predicate) = &mut schema.items[4] else {
+            panic!("expected predicate");
+        };
+        predicate.roles.reverse();
+        assert_ne!(render_schema_verified(&schema).unwrap(), canonical);
     }
 
     #[test]
@@ -587,7 +778,7 @@ mod tests {
             define extractor cls {
                 kind: classifier
                 target: entity_or_statement
-                model: "gliner"
+                model: "classifier"
                 feature_extraction: builtin
                 confidence_threshold: 0.5
                 trigger: on demand
