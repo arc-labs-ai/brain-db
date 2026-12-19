@@ -1214,7 +1214,9 @@ async fn exhausted_provider_work_is_visible_before_and_after_drainage() {
         .await;
     assert!(schema.validation_errors.is_empty(), "{schema:?}");
     wait_for_attempt(&mut client, &started).await;
-    let running = client.status(TARGET).await;
+    // The exhausted memory's failure is recorded on its own; the held memory
+    // stays pending until the composer is released.
+    let running = wait_status(&mut client, |status| status.failed() == 1).await;
     assert_eq!(running.state(), SchemaRederivationState::Running);
     assert_eq!(running.examined(), 2);
     assert_eq!(running.pending(), 1);
