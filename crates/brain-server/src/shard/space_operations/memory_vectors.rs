@@ -181,13 +181,11 @@ impl SpaceOperations {
                                     withdrawn.push(memory);
                                     continue;
                                 };
-                                let meaning = read
-                                    .keys()
-                                    .payload_key(row.subject())
-                                    .ok()
-                                    .and_then(|payload_key| {
+                                let meaning = read.keys().payload_key(row.subject()).ok().and_then(
+                                    |payload_key| {
                                         meaning_text(txn, scope, &row, payload_key.as_ref())
-                                    });
+                                    },
+                                );
                                 match meaning {
                                     Some(meaning) => jobs.push(MemoryEmbedJob::new(
                                         memory,

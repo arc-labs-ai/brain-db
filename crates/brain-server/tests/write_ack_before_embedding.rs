@@ -201,7 +201,9 @@ async fn a_memory_embedded_after_its_ack_pairs_its_speaker_with_its_text() {
 
     let embedded = dispatcher.embedded();
     assert!(
-        embedded.iter().any(|text| text == "Joanna: I keep the obsidian lighthouse lamp lit"),
+        embedded
+            .iter()
+            .any(|text| text == "Joanna: I keep the obsidian lighthouse lamp lit"),
         "the stored meaning pairs the speaker's name with the turn: {embedded:?}"
     );
     assert!(
