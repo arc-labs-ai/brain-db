@@ -337,6 +337,45 @@ impl Client {
         }
     }
 
+    /// The space's settlement status.
+    pub async fn space_status(
+        &mut self,
+        space: Space,
+        subject: &str,
+    ) -> brain_protocol::SpaceStatusResponse {
+        let request = RequestBody::SpaceStatus(brain_protocol::SpaceStatusRequest {
+            act_as: space.act_as(subject),
+        });
+        match self.call(request).await {
+            (_, ResponseBody::SpaceStatus(status)) => status,
+            (opcode, other) => panic!("SPACE_STATUS {space:?} failed: opcode={opcode} {other:?}"),
+        }
+    }
+
+    /// Wait until every acknowledged memory of `space` has its embedding:
+    /// meaning reads and similarity see a memory only from then on.
+    pub async fn wait_embedded(&mut self, space: Space, subject: &str) {
+        tokio::time::timeout(POLL_DEADLINE, async {
+            while self.space_status(space, subject).await.embedding_pending != 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{space:?} memories were not embedded"));
+    }
+
+    /// Wait until every accepted write of `space` has settled: its embedding,
+    /// links and extraction have landed or ended in a reported failure.
+    pub async fn wait_settled(&mut self, space: Space, subject: &str) {
+        tokio::time::timeout(POLL_DEADLINE, async {
+            while !self.space_status(space, subject).await.settled {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{space:?} writes did not settle"));
+    }
+
     pub async fn create_entity(
         &mut self,
         space: Space,

@@ -189,7 +189,7 @@ pub fn apply_upsert_memory(
             source_context
                 .as_ref()
                 .and_then(|source| source.created_at()),
-            vector.len() as u32,
+            vector.as_ref().map_or(0, |vector| vector.len() as u32),
             text.len() as u32,
         );
         let keyword_fields = crate::memory_artifact::analyze_memory_keywords(text);
@@ -396,7 +396,7 @@ mod tests {
             source_context: None,
             id,
             text: "hello world".into(),
-            vector: Box::new([0.0_f32; VECTOR_DIM]),
+            vector: Some(Box::new([0.0_f32; VECTOR_DIM])),
             kind: MemoryKind::Episodic,
             salience: brain_core::Salience::default(),
             session_id: SessionId(7),
@@ -700,7 +700,7 @@ mod tests {
             source_context: None,
             id: stats_id(slot),
             text: format!("stats memory {slot}"),
-            vector: Box::new([0.0_f32; VECTOR_DIM]),
+            vector: Some(Box::new([0.0_f32; VECTOR_DIM])),
             kind,
             salience: brain_core::Salience::default(),
             session_id: SessionId(session),

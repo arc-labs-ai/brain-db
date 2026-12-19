@@ -200,6 +200,9 @@ pub struct SpaceWorkHints {
     statement_vectors: KindHints,
     statement_vector_ready: flume::Sender<()>,
     statement_vector_input: flume::Receiver<()>,
+    memory_vectors: KindHints,
+    memory_vector_ready: flume::Sender<()>,
+    memory_vector_input: flume::Receiver<()>,
 }
 
 impl SpaceWorkHints {
@@ -215,6 +218,7 @@ impl SpaceWorkHints {
         let (extraction_ready, extraction_input) = flume::bounded(1);
         let (link_ready, link_input) = flume::bounded(1);
         let (statement_vector_ready, statement_vector_input) = flume::bounded(1);
+        let (memory_vector_ready, memory_vector_input) = flume::bounded(1);
         Self {
             capacity,
             extraction_ready,
@@ -228,6 +232,9 @@ impl SpaceWorkHints {
             statement_vectors: KindHints::new(),
             statement_vector_ready,
             statement_vector_input,
+            memory_vectors: KindHints::new(),
+            memory_vector_ready,
+            memory_vector_input,
         }
     }
 
@@ -270,6 +277,19 @@ impl SpaceWorkHints {
         }
     }
 
+    pub fn memory_vector_input(&self) -> flume::Receiver<()> {
+        self.memory_vector_input.clone()
+    }
+
+    pub fn signal_memory_vectors(&self) {
+        match self.memory_vector_ready.try_send(()) {
+            Ok(()) | Err(flume::TrySendError::Full(())) => {}
+            Err(flume::TrySendError::Disconnected(())) => {
+                unreachable!("work hints own a memory-vector receiver")
+            }
+        }
+    }
+
     fn kind(&self, kind: SpaceWork) -> &KindHints {
         match kind {
             SpaceWork::Derivation => &self.derivation,
@@ -277,6 +297,7 @@ impl SpaceWorkHints {
             SpaceWork::EntityVectors => &self.entity_vectors,
             SpaceWork::Consolidation => &self.consolidation,
             SpaceWork::StatementVectors => &self.statement_vectors,
+            SpaceWork::MemoryVectors => &self.memory_vectors,
         }
     }
 

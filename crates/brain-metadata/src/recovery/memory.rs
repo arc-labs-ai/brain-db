@@ -2051,8 +2051,15 @@ impl PublishedSpaceRecords {
             keys,
             EncodeSourceReplay::New,
         )?;
-        admit_memory_write(txn, body.memory_id, lsn, 0, body.created_at_unix_nanos)
-            .map_err(transient)?;
+        admit_memory_write(
+            txn,
+            body.memory_id,
+            lsn,
+            0,
+            body.created_at_unix_nanos,
+            body.sealed_vector.is_empty(),
+        )
+        .map_err(transient)?;
         db.apply_new_encode(
             txn,
             lsn.raw(),
@@ -2222,6 +2229,7 @@ impl PublishedSpaceRecords {
                                     lsn,
                                     ordinal,
                                     body.created_at_unix_nanos,
+                                    body.sealed_vector.is_empty(),
                                 )
                                 .map_err(transient)?;
                                 db.apply_new_encode(
@@ -3319,10 +3327,16 @@ impl MetadataDb {
                     .map_err(transient)?;
             }
         }
-        // A generation write's link promise is the same kind of keyed upsert,
-        // committed in this transaction so the ack never outlives its work row.
+        // A generation write's derived work is a keyed upsert committed in
+        // this transaction, so the ack never outlives its work row. A memory
+        // written without its vector waits for its embedding, whose record
+        // queues its links; one written with its vector queues them now.
         if target.derives_links() {
-            crate::link_queue_enqueue(wtxn, memory_id, timestamp_ns).map_err(transient)?;
+            if p.sealed_vector.is_empty() {
+                crate::memory_embed_enqueue(wtxn, memory_id, timestamp_ns).map_err(transient)?;
+            } else {
+                crate::link_queue_enqueue(wtxn, memory_id, timestamp_ns).map_err(transient)?;
+            }
         }
 
         // Registry rows are created on first sight, and counts rise only
@@ -4698,6 +4712,146 @@ mod tests {
             pin.commit_space_encode_with_keys(&db, NAMESPACE, active, Lsn(42), &replay, &keys)
                 .unwrap();
             assert_accepted_at(memory(9));
+        }
+
+        #[test]
+        fn a_memory_vector_record_settles_embedding_and_queues_links() {
+            use crate::space_settlement::{read_pipeline, PipelineStageState, Stage, WriteKey};
+            use crate::{
+                commit_space_memory_vectors, link_queue, memory_embed_queue, MemoryVectorEntry,
+                MemoryVectorSettlement, SpaceEntityVectorsOutcome, SpaceMemoryVectors,
+            };
+
+            const AT: u64 = 1_700_000_000_000_002_000;
+            let (_root, db, pin, active) = open_records(8);
+            let identity = pin.identity();
+            let scope = RowScope::new(NAMESPACE, identity.space());
+            let keys = InMemoryEntityKeys::new([9; 32]);
+            let encode = |slot, request| {
+                let id = memory(slot);
+                let sealed =
+                    seal_encode_payloads(Some(&keys), scope, id, None, "embedded later", &[])
+                        .unwrap();
+                let mut body =
+                    fingerprint_test_body(id, NAMESPACE, identity.space(), request, [0; 32]);
+                body.deduplicate = false;
+                body.content_hash = None;
+                body.sealed_text = sealed.sealed_text;
+                body.text_len = sealed.text_len;
+                body.created_at_unix_nanos = AT;
+                SpaceEncodePayload::new(identity, body.request_id, body).unwrap()
+            };
+            let embedding = |id| {
+                let read = db.read_txn().unwrap();
+                let write = WriteKey::for_memory(&read, id).unwrap().unwrap();
+                read_pipeline(&read, write)
+                    .unwrap()
+                    .unwrap()
+                    .stage(Stage::Embedding)
+                    .map(|stage| stage.state())
+            };
+
+            let payload = encode(9, 14);
+            assert!(payload.effects().embeds_later());
+            pin.commit_space_encode_with_keys(&db, NAMESPACE, active, Lsn(42), &payload, &keys)
+                .unwrap();
+            {
+                let read = db.read_txn().unwrap();
+                assert_eq!(memory_embed_queue(&read, 8).unwrap(), [memory(9)]);
+                assert!(
+                    link_queue(&read, 8).unwrap().is_empty(),
+                    "links wait for the vector"
+                );
+            }
+            assert_eq!(embedding(memory(9)), Some(PipelineStageState::Queued));
+
+            let record = SpaceMemoryVectors::new(
+                identity,
+                NAMESPACE,
+                [3; 16],
+                AT + 1,
+                vec![MemoryVectorEntry::new(
+                    memory(9),
+                    None,
+                    [5; 16],
+                    Box::new([0.5; brain_core::VECTOR_DIM]),
+                )
+                .unwrap()],
+            )
+            .unwrap();
+            let sealed = record.seal(&keys).unwrap();
+            let frames = pin.generation().frame_paths().unwrap();
+            let applied = commit_space_memory_vectors(
+                db.write_txn().unwrap(),
+                &sealed,
+                &keys,
+                &frames,
+                Lsn(43),
+            )
+            .unwrap();
+            assert_eq!(
+                applied.settlements(),
+                [(memory(9), MemoryVectorSettlement::Stored)]
+            );
+            assert_eq!(applied.queued_after(), 0);
+            {
+                let read = db.read_txn().unwrap();
+                assert!(memory_embed_queue(&read, 8).unwrap().is_empty());
+                assert_eq!(link_queue(&read, 8).unwrap(), [memory(9)]);
+                assert!(
+                    crate::tables::vector_pointer::memory_vector_pointer_get(&read, memory(9))
+                        .unwrap()
+                        .is_some(),
+                    "the vector is the memory's frame"
+                );
+            }
+            assert_eq!(embedding(memory(9)), Some(PipelineStageState::Completed));
+
+            // Replaying the same record changes nothing.
+            let repeat = commit_space_memory_vectors(
+                db.write_txn().unwrap(),
+                &sealed,
+                &keys,
+                &frames,
+                Lsn(43),
+            )
+            .unwrap();
+            assert!(matches!(
+                repeat.outcome(),
+                SpaceEntityVectorsOutcome::ExactRepeat(_)
+            ));
+            assert_eq!(embedding(memory(9)), Some(PipelineStageState::Completed));
+
+            // A later record for a memory already embedded leaves it untouched.
+            let late = SpaceMemoryVectors::new(
+                identity,
+                NAMESPACE,
+                [4; 16],
+                AT + 2,
+                vec![MemoryVectorEntry::new(
+                    memory(9),
+                    None,
+                    [5; 16],
+                    Box::new([0.25; brain_core::VECTOR_DIM]),
+                )
+                .unwrap()],
+            )
+            .unwrap()
+            .seal(&keys)
+            .unwrap();
+            let late = commit_space_memory_vectors(
+                db.write_txn().unwrap(),
+                &late,
+                &keys,
+                &frames,
+                Lsn(44),
+            )
+            .unwrap();
+            assert_eq!(
+                late.settlements(),
+                [(memory(9), MemoryVectorSettlement::NotQueued)]
+            );
+            assert_eq!(link_queue(&db.read_txn().unwrap(), 8).unwrap(), [memory(9)]);
         }
 
         #[test]

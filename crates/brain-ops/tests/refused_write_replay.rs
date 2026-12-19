@@ -1716,7 +1716,7 @@ fn upsert_memory_phase(id: brain_core::MemoryId) -> Phase {
         source_context: None,
         id,
         text: format!("memory-{}", id.slot()),
-        vector: Box::new([0.0f32; brain_core::VECTOR_DIM]),
+        vector: Some(Box::new([0.0f32; brain_core::VECTOR_DIM])),
         kind: brain_core::MemoryKind::Episodic,
         salience: brain_core::Salience::default(),
         session_id: SessionId::DEFAULT,

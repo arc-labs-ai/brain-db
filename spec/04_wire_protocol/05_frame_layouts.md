@@ -813,7 +813,7 @@ S → C  0x00E0  stream=5  EOS
        ResponseEnvelope with receipt.op=0x0060 and outcome.kind="ok"
        {
          "accepted_write_lsn": 0, "settled_through_lsn": 0, "settled": true,
-         "extraction_pending": 0, "entity_resolution_pending": 0,
+         "embedding_pending": 0, "extraction_pending": 0, "entity_resolution_pending": 0,
          "statement_indexing_pending": 0, "lexical_publication_pending": 0,
          "statement_vectors_queued": 0, "statement_vectors_in_flight": 0,
          "auto_edges_pending": 0, "temporal_edges_pending": 0, "failed_writes": 0,
@@ -821,7 +821,8 @@ S → C  0x00E0  stream=5  EOS
          "schema_rederivation": {
            "schema_generation_id": generation_bytes, "state": "idle", "scan_complete": false,
            "examined": 0, "replaced": 0, "skipped": 0, "pending": 0, "failed": 0
-         }
+         },
+         "processing_lag": 0, "processing_lag_budget": 1024
        }
 ```
 
@@ -1014,7 +1015,8 @@ Fields:
 - `space_id` — the space the row was attributed to, echoed so the client can verify routing (particularly under `act_as`).
 - `edges_out_count` — outgoing edges that actually landed. Edges whose targets are missing are dropped silently, so this counts the survivors.
 - `embedding_model_fp` — the embedding-model fingerprint stamped on the row. Identifies the vector space of the stored embedding.
-- `pending_stages` — the background stages this write queued. This list is empty when the write triggered no background work. The SUBSCRIBE lifecycle journal reports progress by `write_lsn`, `member` and `attempt`.
+- `pending_stages` — the background stages this write queued. A fresh memory always lists `embedding`: its vector is written after the ack, and meaning reads and similarity edges see it once that stage completes. This list is empty when the write triggered no background work.
+- `processing_lag` — the space's memories still queued for embedding and extraction when the write was acknowledged (uint64). Lag is not an error; see [Flow control by processing lag](../05_operations/02_write_pipeline.md#3b-flow-control-by-processing-lag). The SUBSCRIBE lifecycle journal reports progress by `write_lsn`, `member` and `attempt`.
 - `has_active_schema` — whether a user schema is declared for the scope the write landed in: the caller's own space when that space declares a document, otherwise its tenant namespace. This is what separates two structurally identical "0 statements, 0 relations" outcomes: *no schema declares matching predicates* (a deployment-configuration story the client can report up front) from *a schema is declared and the extractor found no matching sentence* (a per-memory content story). `true` is the positive claim — a vocabulary is declared and this write is extracted against it. A deployment that declared nothing reports `false`, as does one whose declarations the engine could not read; the reserved `brain` namespace declares built-ins rather than a user schema and reports `false`.
 - `trace` — the full synchronous write-analysis trace, populated only when the request set `wait: Derived`, and omitted from the wire map otherwise so the default path pays nothing. The SUBSCRIBE lifecycle journal reports durable progress separately.
 - `lsn` — the WAL log-sequence-number at which ENCODE committed. Match it to the journal's `write_lsn` to follow the write, or use it as a SPACE_STATUS watermark. Zero marks a response with no fresh WAL position, such as a fingerprint dedup hit or its idempotency replay.
@@ -1186,6 +1188,8 @@ struct RecallResponseFrame {
     estimated_remaining: Option<u32>,
     trace: Option<RecallTrace>,
     event_result: Option<EventResultWire>,
+    settled_through_lsn: u64,
+    accepted_write_lsn: u64,
 }
 
 struct ResolvedCell { subject: [u8; 16], predicate: String } // subject is a CBOR byte string
@@ -1216,6 +1220,8 @@ struct ClaimView {
 | `evidence_complete` | Whether all cited memories are present in `memories`. For Passages, dropping any candidate makes it false. For Scalar and Empty it is true. A gap in evidence leaves the answer shape intact. |
 | `relevance` | Unjudged=0, Matched=1, NoMatch=2. Whether a Passages answer found anything that answers the cue, judged per memory against the space's own statistics (§13.01 "Relevance: no match"). NoMatch returns no memories. Every other shape is Unjudged. |
 | `trace` | Omitted unless requested. |
+| `settled_through_lsn` | The space's settled watermark when the read started: every write at or below it finished processing (meaning, links, facts) and is visible to this read, or ended in a terminal failure that SPACE_STATUS reports. A memory found by text can be newer. |
+| `accepted_write_lsn` | The space's newest accepted write when the read started. |
 
 When omitted, `shape` decodes as Passages, `shape_disposition` as
 NotDeclared, `claims` and `claims_next_cursor` as empty arrays, and
@@ -1862,6 +1868,7 @@ enum StageKind {
     AutoEdge = 0,      // `SimilarTo` edges derived from HNSW k-NN of the new memory
     TemporalEdge = 1,  // `FollowedBy` edges derived from session adjacency
     Extractor = 2,     // detect, compose and admit assertions and publish their projections
+    Embedding = 3,     // the memory's vector, written after the ack
 }
 
 #[repr(u8)]

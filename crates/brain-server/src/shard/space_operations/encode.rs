@@ -2,12 +2,13 @@
 //! of each write against its space's generation, and the apply of a staged
 //! ENCODE once its WAL record syncs.
 
+#[cfg(test)]
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use brain_core::nodes::assertion_derivation::SchemaGenerationId;
-use brain_core::{MemoryId, NamespaceId, RequestId, SubjectId, TrustTier, VECTOR_DIM};
+use brain_core::{MemoryId, NamespaceId, RequestId, SubjectId, TrustTier};
 use brain_metadata::{
     tables::memory::MemorySubject, GenerationRootKeys, MetadataDb, SpaceEncodeReceipt,
     SpaceRecordsError,
@@ -49,12 +50,12 @@ use super::{require_scope, ContentHitQueryInput};
 /// An ENCODE with ACK that inserts one memory unless its request already
 /// has a receipt or its content binds to an existing memory.
 pub enum EncodeWrite {
-    /// A validated, embedded native ENCODE. Its memory slot is reserved from
-    /// `writer` only once staging decides to insert.
+    /// A validated native ENCODE; its memory is embedded after the ack.
+    /// Its memory slot is reserved from `writer` only once staging decides
+    /// to insert.
     Native {
         caller: RequestCaller,
         prepared: Box<PreparedNativeEncode>,
-        vector: Box<[f32; VECTOR_DIM]>,
         writer: Arc<RealWriterHandle>,
         predecessor: Option<MemoryId>,
     },
@@ -74,15 +75,10 @@ pub enum EncodeWrite {
 
 /// An ENCODE's probe: it answers the request's prior receipt or binds the
 /// request to a memory with the same content, and never inserts a memory.
+#[cfg(test)]
 pub enum ContentHitWrite {
-    /// The probe a native ENCODE runs before it embeds.
-    Native {
-        caller: RequestCaller,
-        facts: Box<EncodeFacts>,
-    },
     /// A content-hit query against a known generation, already authorized
     /// for its actor.
-    #[cfg(test)]
     Query(ContentHitQuery),
 }
 
@@ -400,24 +396,6 @@ impl SpaceOperations {
                 .await
                 .map(|response| (response, None, None));
         }
-        let probe = ContentHitWrite::Native {
-            caller: caller.clone(),
-            facts: Box::new(EncodeFacts::of(&prepared, predecessor)),
-        };
-        if let Some(receipt) = self.submit(key, probe, JobClass::Foreground, None).await? {
-            let mut response = AppliedEncode::Existing(receipt).response();
-            if wait == WaitMode::Derived {
-                self.finish_encode_derivation(
-                    key,
-                    identity,
-                    ctx.encode_trace_drain_window,
-                    started,
-                    &mut response.0,
-                )
-                .await?;
-            }
-            return Ok(response);
-        }
         if writer
             .embedding_model_fp_active()
             .is_some_and(|active| active != prepared.embedding_model_fp())
@@ -426,17 +404,19 @@ impl SpaceOperations {
                 "selected ENCODE embedding model does not match the shard's active model".into(),
             ));
         }
-        let vector = prepared.embed(ctx.write_embed_hedge()).await;
-        clock.mark(ReceiptStage::Embed);
+        let deadline = self.processing_flow().deadline();
+        self.await_processing_lag(key, deadline).await?;
         let write = EncodeWrite::Native {
             caller,
             prepared: Box::new(prepared),
-            vector: Box::new(vector?),
             writer,
             predecessor,
         };
-        let answer = self.submit(key, write, JobClass::Foreground, None).await?;
+        let answer = self
+            .submit(key, write, JobClass::Foreground, Some(deadline))
+            .await?;
         let mut response = answer.timed(clock)?.response();
+        response.0.processing_lag = self.processing_flow().lag(key);
         if wait == WaitMode::Derived {
             self.finish_encode_derivation(
                 key,
@@ -541,6 +521,7 @@ impl SpaceOperations {
                 StageKind::Extractor => ("extractor", super::Stage::Extraction),
                 StageKind::AutoEdge => ("auto_edge", super::Stage::AutoEdges),
                 StageKind::TemporalEdge => ("temporal_edge", super::Stage::TemporalEdges),
+                StageKind::Embedding => ("embedding", super::Stage::Embedding),
             };
             let status = match &settlement {
                 WriteSettlement::Complete => EncodeTraceStageStatus::Ok,
@@ -778,9 +759,9 @@ impl EncodeWrite {
                 prepared,
                 predecessor: None,
                 ..
-            } => Some(TurnFacts::new(
+            } => Some(TurnFacts::insert(
                 prepared.request_id(),
-                prepared.content_hash()?,
+                prepared.content_hash(),
             )),
             Self::Native { .. } => None,
             #[cfg(test)]
@@ -789,21 +770,19 @@ impl EncodeWrite {
                 pipelined,
                 predecessor,
                 ..
-            } => (*pipelined && predecessor.is_none())
-                .then(|| TurnFacts::new(intent.request_key().request_id(), *intent.request_hash())),
+            } => (*pipelined && predecessor.is_none()).then(|| {
+                TurnFacts::insert(
+                    intent.request_key().request_id(),
+                    Some(*intent.request_hash()),
+                )
+            }),
         }
     }
 
-    /// Bytes the ENCODE keeps in memory until it is answered: its vector and
-    /// one WAL record's budget for its text and metadata.
+    /// Bytes the ENCODE keeps in memory until it is answered: one WAL
+    /// record's budget for its text and metadata.
     pub fn admission_bytes(&self) -> u64 {
-        let record = brain_core::bounds::WAL_RECORD_BUDGET_BYTES;
-        let bytes = match self {
-            Self::Native { .. } => std::mem::size_of::<[f32; VECTOR_DIM]>() + record,
-            #[cfg(test)]
-            Self::Intent { .. } => record,
-        };
-        u64::try_from(bytes).unwrap_or(u64::MAX)
+        u64::try_from(brain_core::bounds::WAL_RECORD_BUDGET_BYTES).unwrap_or(u64::MAX)
     }
 
     /// Answer a prior receipt or a content hit, or admit the request's
@@ -820,7 +799,6 @@ impl EncodeWrite {
             Self::Native {
                 caller,
                 prepared,
-                vector,
                 writer,
                 predecessor,
             } => {
@@ -843,7 +821,7 @@ impl EncodeWrite {
                 let ingested_at = now_unix_nanos()?;
                 let digest = operation_digest(*prepared.request_digest(), predecessor);
                 let write = prepared
-                    .into_write(memory_id, *vector, ingested_at)?
+                    .into_write(memory_id, ingested_at)?
                     .with_request_hash(digest);
                 let intent = direct_encode_intent(
                     &caller,
@@ -888,17 +866,11 @@ impl EncodeWrite {
     }
 }
 
+#[cfg(test)]
 impl ContentHitWrite {
-    /// What decides whether this probe may share a lane turn: a native
-    /// probe that binds by content may; any other runs alone.
+    /// A content-hit query runs alone.
     pub fn turn_facts(&self) -> Option<TurnFacts> {
-        match self {
-            Self::Native { facts, .. } => facts
-                .query
-                .map(|query| TurnFacts::new(facts.request_id, query.content_hash)),
-            #[cfg(test)]
-            Self::Query(_) => None,
-        }
+        None
     }
 
     /// Answer the request's prior receipt or its content hit, or `None` when
@@ -913,11 +885,6 @@ impl ContentHitWrite {
         ctx: &mut LaneCtx<'_>,
     ) -> Result<Stage<Option<SpaceEncodeReceipt>, Infallible>, StageError> {
         let receipt = match self {
-            Self::Native { caller, facts } => match probe(ctx, &caller, &facts)? {
-                Probe::Receipt(receipt) => Some(receipt),
-                Probe::Insert(_) => None,
-            },
-            #[cfg(test)]
             Self::Query(query) => {
                 require_generation(ctx, query.identity)?;
                 match repeated_encode(ctx.records(), query.request_id, &query.request_digest)? {
@@ -1293,11 +1260,18 @@ fn stage_intent(
         }
         Err(error) => return Err(custody_refusal(error).into()),
     };
+    let embeds_later = matches!(
+        intent.write().phases.as_slice(),
+        [Phase::UpsertMemory { vector: None, .. }]
+    );
+    let effects = if embeds_later {
+        SpaceEncodeEffects::embedded_later(schema.has_user_declarations)
+    } else {
+        SpaceEncodeEffects::derivations(schema.has_user_declarations)
+    };
     let payload = space_encode_to_wal_payload(intent, &keys)
         .map_err(unavailable)?
-        .with_effects(SpaceEncodeEffects::derivations(
-            schema.has_user_declarations,
-        ));
+        .with_effects(effects);
     let event = encoded_event(intent.write())?;
     let mut lexical = LexicalChange::of_write(intent.write());
     let (record, payload) = match predecessor {
@@ -1322,7 +1296,11 @@ fn stage_intent(
         ),
     };
     ctx.mark_derivation()?;
-    ctx.mark_links()?;
+    if embeds_later {
+        ctx.mark_memory_vectors()?;
+    } else {
+        ctx.mark_links()?;
+    }
     Ok(Stage::Append {
         record,
         pending: PendingEncode {
@@ -1365,7 +1343,7 @@ fn encoded_event(write: &Write) -> Result<Box<brain_ops::EventEnvelope>, OpError
         stage_outcome: None,
         stage_payload: None,
         space_id: write.space_id,
-        vector: Some(Arc::from(vector.clone())),
+        vector: vector.as_ref().map(|vector| Arc::from(vector.clone())),
     }))
 }
 
@@ -1514,7 +1492,7 @@ mod tests {
                                 source_context: None,
                                 id: memory(slot),
                                 text: "identical replacement text".into(),
-                                vector: Box::new([0.25; VECTOR_DIM]),
+                                vector: Some(Box::new([0.25; brain_core::VECTOR_DIM])),
                                 kind: MemoryKind::Episodic,
                                 salience: Salience::default(),
                                 session_id: SessionId::DEFAULT,
@@ -1644,7 +1622,7 @@ mod tests {
                 source_context: None,
                 id: MemoryId::pack(17, 1, 1),
                 text: "quarterly garden plans".into(),
-                vector: Box::new([0.25; VECTOR_DIM]),
+                vector: Some(Box::new([0.25; brain_core::VECTOR_DIM])),
                 kind: MemoryKind::Episodic,
                 salience: Salience::default(),
                 session_id: SessionId::DEFAULT,

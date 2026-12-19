@@ -470,7 +470,7 @@ impl RealWriterHandle {
                 Phase::UpsertMemory {
                     id,
                     subject,
-                    vector,
+                    vector: Some(vector),
                     ..
                 } => Some(MemoryFrameRow {
                     id: *id,
@@ -973,7 +973,7 @@ impl RealWriterHandle {
             if let Phase::UpsertMemory {
                 id,
                 text,
-                vector,
+                vector: Some(vector),
                 session_id,
                 ingested_at,
                 ..
@@ -1242,9 +1242,11 @@ fn refuse_invalid_link_weight(write: &Write) -> Result<(), WriterError> {
 
 fn pending_index_mutation(phase: &Phase) -> Option<PendingMutation<'_>> {
     match phase {
-        Phase::UpsertMemory { id, vector, .. } => {
-            Some(PendingMutation::Upsert(*id, vector.as_ref()))
-        }
+        Phase::UpsertMemory {
+            id,
+            vector: Some(vector),
+            ..
+        } => Some(PendingMutation::Upsert(*id, vector.as_ref())),
         _ => None,
     }
 }
@@ -1364,7 +1366,7 @@ fn phase_to_envelope(
             // Carry the freshly-embedded vector so a `similar_to`
             // subscription can be evaluated network-side without a
             // per-event shard lookup.
-            vector: Some(Arc::from(vector.clone())),
+            vector: vector.as_ref().map(|vector| Arc::from(vector.clone())),
         }),
 
         Phase::Tombstone { target, .. } => match target {
@@ -2073,11 +2075,11 @@ mod tests {
         let space = SpaceId::new();
         let mut middle = upsert_phase(1);
         if let Phase::UpsertMemory { vector, .. } = &mut middle {
-            **vector = [0.5; VECTOR_DIM];
+            *vector = Some(Box::new([0.5; VECTOR_DIM]));
         }
         let mut last = upsert_phase(1);
         if let Phase::UpsertMemory { vector, .. } = &mut last {
-            **vector = [0.75; VECTOR_DIM];
+            *vector = Some(Box::new([0.75; VECTOR_DIM]));
         }
         writer
             .submit(Write::from_phases(
@@ -2182,7 +2184,7 @@ mod tests {
         let first = assert_frame_vector(&writer, space, id, None, [0.25; VECTOR_DIM]);
         let mut replacement = upsert_phase(1);
         if let Phase::UpsertMemory { vector, .. } = &mut replacement {
-            **vector = [0.75; VECTOR_DIM];
+            *vector = Some(Box::new([0.75; VECTOR_DIM]));
         }
         writer
             .submit(Write::single(WriteId::new(), space, replacement))
@@ -2925,7 +2927,7 @@ mod tests {
             source_context: None,
             id: MemoryId::pack(0, 1, 0),
             text: "hello".into(),
-            vector: Box::new([0.0_f32; VECTOR_DIM]),
+            vector: Some(Box::new([0.0_f32; VECTOR_DIM])),
             kind: MemoryKind::Episodic,
             salience: brain_core::Salience::default(),
             session_id: SessionId(0),
@@ -2999,7 +3001,7 @@ mod tests {
             source_context: None,
             id: MemoryId::pack(0, 1, 0),
             text: "hello".into(),
-            vector: Box::new([0.0_f32; VECTOR_DIM]),
+            vector: Some(Box::new([0.0_f32; VECTOR_DIM])),
             kind: MemoryKind::Episodic,
             salience: brain_core::Salience::default(),
             session_id: SessionId(0),
@@ -3032,7 +3034,7 @@ mod tests {
             source_context: None,
             id,
             text: "hello".into(),
-            vector: Box::new([0.5_f32; VECTOR_DIM]),
+            vector: Some(Box::new([0.5_f32; VECTOR_DIM])),
             kind: MemoryKind::Episodic,
             salience: brain_core::Salience::default(),
             session_id: SessionId(0),
@@ -3058,7 +3060,7 @@ mod tests {
             source_context: None,
             id,
             text: "hello".into(),
-            vector: Box::new([0.5_f32; VECTOR_DIM]),
+            vector: Some(Box::new([0.5_f32; VECTOR_DIM])),
             kind: MemoryKind::Episodic,
             salience: brain_core::Salience::default(),
             session_id: SessionId(0),
@@ -3379,7 +3381,7 @@ mod tests {
             source_context: None,
             id: MemoryId::pack(0, 1, 0),
             text: "hello".into(),
-            vector: Box::new([0.0_f32; VECTOR_DIM]),
+            vector: Some(Box::new([0.0_f32; VECTOR_DIM])),
             kind: MemoryKind::Episodic,
             salience: brain_core::Salience::default(),
             session_id: SessionId(0),
@@ -3482,7 +3484,7 @@ mod tests {
             source_context: None,
             id: MemoryId::pack(0, 1, 0),
             text: "hello".into(),
-            vector: Box::new([0.0_f32; VECTOR_DIM]),
+            vector: Some(Box::new([0.0_f32; VECTOR_DIM])),
             kind: MemoryKind::Episodic,
             salience: brain_core::Salience::default(),
             session_id: SessionId(0),
@@ -3834,7 +3836,7 @@ mod tests {
             source_context: None,
             id: MemoryId::pack(0, 7, 0),
             text: "the ack path pays for four stages".into(),
-            vector: Box::new([0.25_f32; VECTOR_DIM]),
+            vector: Some(Box::new([0.25_f32; VECTOR_DIM])),
             kind: MemoryKind::Episodic,
             salience: brain_core::Salience::default(),
             session_id: SessionId(3),
@@ -3924,7 +3926,7 @@ mod tests {
             source_context: None,
             id: MemoryId::pack(0, n, 0),
             text: format!("stage scenario {n}"),
-            vector: Box::new([0.25_f32; VECTOR_DIM]),
+            vector: Some(Box::new([0.25_f32; VECTOR_DIM])),
             kind: MemoryKind::Episodic,
             salience: brain_core::Salience::default(),
             session_id: SessionId(3),
@@ -4391,7 +4393,7 @@ mod tests {
                 source_context: None,
                 id: MemoryId::pack(0, slot, 0),
                 text: format!("ack path latency sample {i}"),
-                vector: Box::new([v; VECTOR_DIM]),
+                vector: Some(Box::new([v; VECTOR_DIM])),
                 kind: MemoryKind::Episodic,
                 salience: brain_core::Salience::default(),
                 session_id: SessionId(3),

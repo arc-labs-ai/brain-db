@@ -366,7 +366,7 @@ fn seal_memory(
         source_context,
         id: memory_id,
         text: summary.text,
-        vector: summary.vector,
+        vector: Some(summary.vector),
         kind: MemoryKind::Consolidated,
         salience: Salience::new(CONSOLIDATED_SALIENCE),
         session_id: SessionId::DEFAULT,

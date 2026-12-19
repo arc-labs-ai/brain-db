@@ -317,13 +317,10 @@ impl PreparedNativeEncode {
             .map_err(|error| OpError::ExecError(brain_planner::ExecError::EmbedFailed(error)))
     }
 
-    /// Assemble a single write using the ID reserved by the owning generation.
-    pub fn into_write(
-        self,
-        memory_id: MemoryId,
-        vector: [f32; VECTOR_DIM],
-        ingested_at: u64,
-    ) -> Result<Write, OpError> {
+    /// Assemble a single write using the ID reserved by the owning
+    /// generation. The write carries no vector: the memory waits in the
+    /// generation's embedding queue after its acknowledgement.
+    pub fn into_write(self, memory_id: MemoryId, ingested_at: u64) -> Result<Write, OpError> {
         if memory_id.namespace() != self.namespace
             || memory_id.version() == 0
             || memory_id.reserved() != 0
@@ -339,7 +336,7 @@ impl PreparedNativeEncode {
             source_context: self.source_context,
             id: memory_id,
             text: self.request.text,
-            vector: Box::new(vector),
+            vector: None,
             kind: DEFAULT_KIND,
             salience: Salience::new(DEFAULT_SALIENCE),
             session_id: SessionId::from(self.request.session_id),
@@ -436,10 +433,12 @@ pub fn encode_ack(receipt: &SpaceEncodeReceipt) -> EncodeResponse {
                 SpaceEncodeStage::Extractor => StageKind::Extractor,
                 SpaceEncodeStage::AutoEdge => StageKind::AutoEdge,
                 SpaceEncodeStage::TemporalEdge => StageKind::TemporalEdge,
+                SpaceEncodeStage::Embedding => StageKind::Embedding,
             })
             .collect(),
         has_active_schema: receipt.has_active_schema(),
         trace: None,
+        processing_lag: 0,
     }
 }
 
@@ -660,7 +659,7 @@ mod tests {
                 .prepare(namespace, identity, selected.clone())
                 .unwrap();
             assert!(matches!(
-                prepared.into_write(invalid, [0.0; VECTOR_DIM], 100),
+                prepared.into_write(invalid, 100),
                 Err(OpError::Internal(_))
             ));
         }
@@ -708,10 +707,13 @@ mod tests {
             assert!(prepared.deduplicate());
             assert_eq!(prepared.subject(), subject);
             let hit = prepared.content_hit_request().unwrap().unwrap();
-            let vector = prepared.embed(crate::WriteEmbedHedge::Off).await.unwrap();
-            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                calls.load(Ordering::Relaxed),
+                0,
+                "preparing a write embeds nothing"
+            );
             let memory = MemoryId::pack(namespace.raw(), 19, 7);
-            let write = prepared.into_write(memory, vector, 100).unwrap();
+            let write = prepared.into_write(memory, 100).unwrap();
             assert_eq!(write.namespace, namespace);
             assert_eq!(write.space_id, space);
             assert_eq!(write.write_id, WriteId::from_request(request_id, space));
@@ -749,7 +751,7 @@ mod tests {
             assert_eq!(*id, memory);
             assert_eq!(text, "écriture originale");
             assert_eq!(text.as_ptr() as usize, text_address);
-            assert_eq!(phase_vector.as_ref(), &vector);
+            assert_eq!(phase_vector, &None, "the memory is embedded after its ack");
             assert_eq!(*kind, DEFAULT_KIND);
             assert_eq!(*session_id, session);
             assert_eq!(*phase_subject, subject);
@@ -868,11 +870,7 @@ mod tests {
             assert!(!prepared.deduplicate());
             assert!(prepared.content_hit_request().unwrap().is_none());
             let write = prepared
-                .into_write(
-                    MemoryId::pack(namespace.raw(), 1, 1),
-                    [0.0; VECTOR_DIM],
-                    100,
-                )
+                .into_write(MemoryId::pack(namespace.raw(), 1, 1), 100)
                 .unwrap();
             assert!(matches!(
                 write.phases.as_slice(),

@@ -153,6 +153,8 @@ pub enum ResidentSpaceRecordsError {
     SpaceSchema(#[from] SpaceSchemaError),
     #[error(transparent)]
     Usage(#[from] SpaceUsageError),
+    #[error("memory embedding queue: {0}")]
+    MemoryVectors(Box<brain_metadata::SpaceEntityVectorsError>),
     #[error("slot {slot} is outside the 48-bit memory identifier range")]
     SlotOutOfRange { slot: SlotIndex },
     #[error("slot {slot} has a zero version in the resident records")]
@@ -1828,6 +1830,13 @@ impl ResidentSpaceUse {
         }
     }
 
+    /// Memories of this generation waiting for their embedding.
+    pub fn memory_embed_queue_len(&self) -> Result<u64, ResidentSpaceRecordsError> {
+        let txn = self.records.db.read_txn().map_err(MetadataDbError::from)?;
+        brain_metadata::memory_embed_queue_len(&txn)
+            .map_err(|error| ResidentSpaceRecordsError::MemoryVectors(Box::new(error)))
+    }
+
     /// Look up a terminal transaction response in this exact records store.
     pub fn transaction_receipt(
         &self,
@@ -2609,6 +2618,10 @@ impl ResidentSpaceRead {
 
     pub fn derivation_queue_len(&self) -> Result<u64, ResidentSpaceRecordsError> {
         self.resident.derivation_queue_len()
+    }
+
+    pub fn memory_embed_queue_len(&self) -> Result<u64, ResidentSpaceRecordsError> {
+        self.resident.memory_embed_queue_len()
     }
 
     /// The identifier an already reserved shard slot takes in this

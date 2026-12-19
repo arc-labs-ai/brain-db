@@ -2084,6 +2084,8 @@ fn recall_frame(
         estimated_remaining: None,
         trace,
         event_result: None,
+        settled_through_lsn: 0,
+        accepted_write_lsn: 0,
     }
 }
 

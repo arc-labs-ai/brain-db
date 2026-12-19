@@ -18,6 +18,9 @@ use brain_workers::workers::space_entity_index::{
     EntityEmbedLoad, EntityVector, SpaceEntityIndexPort,
 };
 use brain_workers::workers::space_link::LinkCommit;
+use brain_workers::workers::space_memory_vectors::{
+    EmbeddedMemory, MemoryEmbedLoad, SpaceMemoryVectorPort,
+};
 use brain_workers::workers::space_statement_vectors::{
     EmbeddedStatement, SpaceStatementVectorPort, StatementEmbedLoad,
 };
@@ -211,6 +214,46 @@ impl SpaceStatementVectorPort for SpaceStatementVectorAdapter {
     /// Warms the target's resident statement vectors.
     fn warm(&self, target: SpaceDerivationTarget) -> PortFuture<'_, ()> {
         Box::pin(Arc::clone(&self.owner).warm_statement_vectors(target))
+    }
+}
+
+/// The memory embedding task's port onto this shard's spaces.
+pub struct SpaceMemoryVectorAdapter {
+    owner: Arc<SpaceOperations>,
+}
+
+impl SpaceMemoryVectorAdapter {
+    /// Connects the memory embedding task to the shard's space operations.
+    pub fn new(owner: Arc<SpaceOperations>) -> Self {
+        Self { owner }
+    }
+}
+
+impl SpaceMemoryVectorPort for SpaceMemoryVectorAdapter {
+    /// Lists up to `limit` spaces with memories awaiting their embedding.
+    fn pending_spaces(&self, limit: NonZeroUsize) -> PortFuture<'_, Vec<SpaceDerivationTarget>> {
+        Box::pin(Arc::clone(&self.owner).memory_vector_targets(limit))
+    }
+
+    /// At most `limit` queued memories of the target with their texts.
+    fn load(
+        &self,
+        target: SpaceDerivationTarget,
+        limit: NonZeroUsize,
+    ) -> PortFuture<'_, MemoryEmbedLoad> {
+        Box::pin(Arc::clone(&self.owner).memory_embed_load(target, limit))
+    }
+
+    /// Commits the vectors and withdrawals as one record; answers how many
+    /// vectors were stored.
+    fn commit(
+        &self,
+        target: SpaceDerivationTarget,
+        model_fp: [u8; 16],
+        vectors: Vec<EmbeddedMemory>,
+        withdrawn: Vec<MemoryId>,
+    ) -> PortFuture<'_, usize> {
+        Box::pin(Arc::clone(&self.owner).store_memory_vectors(target, model_fp, vectors, withdrawn))
     }
 }
 

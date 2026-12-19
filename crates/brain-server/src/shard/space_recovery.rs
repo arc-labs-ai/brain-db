@@ -51,10 +51,11 @@ use brain_core::{MemoryId, NamespaceId, RequestId, SpaceId, SubjectId};
 use brain_crypto::GenerationBindingId;
 use brain_metadata::{
     abort_space_retirement, apply_space_derivation_in_txn, check_space_entity_vectors,
-    check_space_link, check_space_statement_vectors, commit_space_claim, commit_space_derivations,
-    commit_space_entity_vectors, commit_space_link, commit_space_statement_vectors,
-    open_derived_vectors, read_space_claim_receipt, read_space_derivation_receipt,
-    read_space_encode_receipt, read_space_txn_receipt,
+    check_space_link, check_space_memory_vectors, check_space_statement_vectors,
+    commit_space_claim, commit_space_derivations, commit_space_entity_vectors, commit_space_link,
+    commit_space_memory_vectors, commit_space_statement_vectors, open_derived_vectors,
+    read_space_claim_receipt, read_space_derivation_receipt, read_space_encode_receipt,
+    read_space_txn_receipt,
     recovery::memory::{SpaceRangeRefusal, SpaceTransactionEffects},
     select_active_space,
     space_edit::{commit_space_edit, read_space_edit_receipt, SpaceEditError},
@@ -1905,6 +1906,25 @@ impl ReplayGeneration {
                 commit_space_entity_vectors(txn, &sealed, keys, &frames, lsn).map_err(refused)?;
                 Ok(erased)
             }
+            DerivedVectorRecord::Memories(sealed) => {
+                if self.verify_through.is_some() {
+                    let txn = self.db.write_txn().map_err(unavailable)?;
+                    let checked = check_space_memory_vectors(&txn, &sealed).map_err(refused)?;
+                    drop(txn);
+                    return match checked.outcome() {
+                        SpaceEntityVectorsOutcome::ExactRepeat(receipt) if receipt.lsn() == lsn => {
+                            Ok(0)
+                        }
+                        _ => Err(unproven("memory vector", identity, lsn)),
+                    };
+                }
+                let frames = self.pin.generation().frame_paths().map_err(unavailable)?;
+                let txn = self.db.write_txn().map_err(unavailable)?;
+                self.pin
+                    .require_encode_owner(&self.db, &txn, self.namespace, self.placement)?;
+                commit_space_memory_vectors(txn, &sealed, keys, &frames, lsn).map_err(refused)?;
+                Ok(0)
+            }
             DerivedVectorRecord::Statements(sealed) => {
                 if self.verify_through.is_some() {
                     let txn = self.db.write_txn().map_err(unavailable)?;
@@ -2523,6 +2543,7 @@ fn entity_vectors_refusal(
         | SpaceEntityVectorsError::Storage(_)
         | SpaceEntityVectorsError::Commit(_)
         | SpaceEntityVectorsError::Frame(_)
+        | SpaceEntityVectorsError::LinkQueue(_)
         | SpaceEntityVectorsError::Entity(EntityOpError::Storage(_) | EntityOpError::Table(_)) => {
             MetadataSinkError::Transient(detail)
         }
@@ -2544,7 +2565,9 @@ fn entity_vectors_refusal(
         | SpaceEntityVectorsError::Segment(_)
         | SpaceEntityVectorsError::FrameBody(_)
         | SpaceEntityVectorsError::Pointer(_)
-        | SpaceEntityVectorsError::ReclaimWatch(_) => MetadataSinkError::Corruption(detail),
+        | SpaceEntityVectorsError::ReclaimWatch(_)
+        | SpaceEntityVectorsError::MemoryFrame(_)
+        | SpaceEntityVectorsError::Settlement(_) => MetadataSinkError::Corruption(detail),
     }
 }
 
@@ -2837,7 +2860,7 @@ mod tests {
                     source_context: None,
                     id: memory,
                     text: text.into(),
-                    vector: Box::new(vector),
+                    vector: Some(Box::new(vector)),
                     kind: MemoryKind::Episodic,
                     salience: Salience::default(),
                     session_id: SessionId(2),
@@ -3041,7 +3064,7 @@ mod tests {
                     source_context: None,
                     id: memory,
                     text: text.into(),
-                    vector: Box::new([0.25; brain_core::VECTOR_DIM]),
+                    vector: Some(Box::new([0.25; brain_core::VECTOR_DIM])),
                     kind: MemoryKind::Episodic,
                     salience: Salience::default(),
                     session_id: SessionId(2),

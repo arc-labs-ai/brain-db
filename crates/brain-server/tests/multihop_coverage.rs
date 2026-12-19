@@ -167,6 +167,8 @@ async fn coverage_prefers_new_evidence_to_repeated_exchange() {
         Some(EVENT_TIME - 1),
     )
     .await;
+    // Meaning reads see a memory once its embedding lands after the ack.
+    client.wait_embedded(SPACE, SUBJECT).await;
     let cutoff = inspect_memory(&mut client, neighbour, false)
         .await
         .artifact
@@ -429,6 +431,8 @@ async fn coverage_keeps_rank_order_over_larger_novel_windows() {
     for (id, (session, text)) in written.iter_mut().zip(turns) {
         *id = encode(&mut client, SPACE, SUBJECT, session, text, Some(EVENT_TIME)).await;
     }
+    // Meaning reads and exchange links see a memory once its embedding lands.
+    client.wait_embedded(SPACE, SUBJECT).await;
     let [short, neighbour, before, long, after, start, last, end, stock, ledger, stock_repeat, ledger_repeat] =
         written;
     let ranked = [short, long, last];

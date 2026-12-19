@@ -104,7 +104,7 @@ fn consolidated_memory(
             source_context: None,
             id: memory,
             text: "a summary of both memories".into(),
-            vector: Box::new([0.4; brain_core::VECTOR_DIM]),
+            vector: Some(Box::new([0.4; brain_core::VECTOR_DIM])),
             kind: MemoryKind::Consolidated,
             salience: Salience::default(),
             session_id: SessionId::DEFAULT,

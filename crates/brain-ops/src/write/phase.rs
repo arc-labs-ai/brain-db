@@ -55,7 +55,9 @@ pub enum Phase {
         source_context: Option<SourceContext>,
         id: MemoryId,
         text: String,
-        vector: Box<[f32; VECTOR_DIM]>,
+        /// The memory's embedding, or `None` when the memory is embedded
+        /// after its acknowledgement and waits in the embedding queue.
+        vector: Option<Box<[f32; VECTOR_DIM]>>,
         kind: MemoryKind,
         salience: Salience,
         session_id: SessionId,
@@ -834,7 +836,9 @@ impl Phase {
             } => {
                 text.len()
                     + source_context.as_ref().map_or(0, source_context_bytes)
-                    + vector.len() * size_of::<f32>()
+                    + vector
+                        .as_ref()
+                        .map_or(0, |vector| vector.len() * size_of::<f32>())
             }
             Self::UpsertEntity {
                 canonical,
@@ -936,7 +940,7 @@ mod tests {
             source_context: None,
             id: MemoryId::pack(0, 1, 0),
             text: "hello".into(),
-            vector: Box::new([0.0_f32; VECTOR_DIM]),
+            vector: Some(Box::new([0.0_f32; VECTOR_DIM])),
             kind: MemoryKind::Episodic,
             salience: Salience::default(),
             session_id: SessionId(7),
@@ -977,7 +981,7 @@ mod tests {
             source_context: None,
             id: MemoryId::pack(0, 1, 0),
             text: text.into(),
-            vector: Box::new([0.0_f32; VECTOR_DIM]),
+            vector: Some(Box::new([0.0_f32; VECTOR_DIM])),
             kind: MemoryKind::Episodic,
             salience: Salience::default(),
             session_id: SessionId(0),

@@ -209,6 +209,7 @@ fn pipeline_wire(pipeline: &MemoryPipeline) -> MemoryPipelineDetailWire {
         .stages()
         .map(|(stage, record)| MemoryPipelineStageRecordWire {
             stage: match stage {
+                ReportedStage::Embedding => WireStage::Embedding,
                 ReportedStage::Extraction => WireStage::Extraction,
                 ReportedStage::EntityResolution => WireStage::EntityResolution,
                 ReportedStage::StatementIndexing => WireStage::StatementIndexing,

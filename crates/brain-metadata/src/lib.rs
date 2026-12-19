@@ -323,6 +323,13 @@ pub use space_entity_vectors::{
     SpaceEntityVectorsReceipt, ENTITY_VECTOR_FRAME_CLASS, MAX_ENTITY_VECTORS_PER_RECORD,
 };
 pub use space_entity_vectors::{
+    check_space_memory_vectors, commit_space_memory_vectors, memory_embed_dequeue,
+    memory_embed_enqueue, memory_embed_queue, memory_embed_queue_len,
+    memory_embed_queue_len_in_write, MemoryVectorEntry, MemoryVectorSettlement,
+    SealedSpaceMemoryVectors, SpaceMemoryVectors, SpaceMemoryVectorsApplied,
+    MAX_MEMORY_VECTORS_PER_RECORD, MEMORY_BODY_TAG,
+};
+pub use space_entity_vectors::{
     check_space_statement_vectors, commit_space_statement_vectors, open_derived_vectors,
     statement_vector_placements, statement_vector_pointer, statement_vector_pointer_relocate,
     statement_vector_rows, DerivedVectorRecord, SealedSpaceStatementVectors, SpaceStatementVectors,

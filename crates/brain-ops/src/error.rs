@@ -38,6 +38,9 @@ pub enum BackpressureCause {
     ResidencyFull,
     /// The space owner's admission lanes are full or draining.
     Busy,
+    /// The space's unprocessed writes stayed above its budget until the
+    /// write's deadline.
+    ProcessingLag,
 }
 
 impl BackpressureCause {
@@ -49,6 +52,7 @@ impl BackpressureCause {
             Self::QueueDeadline => "queue_deadline",
             Self::ResidencyFull => "residency_full",
             Self::Busy => "busy",
+            Self::ProcessingLag => "processing_lag",
         }
     }
 
@@ -60,6 +64,7 @@ impl BackpressureCause {
             Self::QueueDeadline => "overloaded: space write queue cannot meet the deadline",
             Self::ResidencyFull => "overloaded: no space residency is free",
             Self::Busy => "overloaded: space owner is busy",
+            Self::ProcessingLag => "overloaded: space processing lag exceeds its budget",
         }
     }
 }

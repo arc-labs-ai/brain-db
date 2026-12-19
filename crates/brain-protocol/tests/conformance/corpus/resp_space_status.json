@@ -68,6 +68,7 @@
     "accepted_write_lsn": 42,
     "settled_through_lsn": 40,
     "settled": false,
+    "embedding_pending": 0,
     "extraction_pending": 1,
     "entity_resolution_pending": 0,
     "statement_indexing_pending": 0,
@@ -133,6 +134,8 @@
       "skipped": 0,
       "pending": 0,
       "failed": 0
-    }
+    },
+    "processing_lag": 0,
+    "processing_lag_budget": 0
   }
 }

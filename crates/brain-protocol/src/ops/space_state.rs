@@ -32,8 +32,13 @@ pub struct SpaceStatusRequest {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SpaceStatusResponse {
     pub accepted_write_lsn: u64,
+    /// Every write at or below this LSN has no outstanding work: it finished
+    /// processing or ended in a terminal failure reported below.
     pub settled_through_lsn: u64,
+    /// No write has outstanding work; terminal failures do not hold it false.
     pub settled: bool,
+    /// Writes whose memory still waits for its embedding.
+    pub embedding_pending: u64,
     pub extraction_pending: u64,
     pub entity_resolution_pending: u64,
     pub statement_indexing_pending: u64,
@@ -42,10 +47,16 @@ pub struct SpaceStatusResponse {
     pub statement_vectors_in_flight: u64,
     pub auto_edges_pending: u64,
     pub temporal_edges_pending: u64,
+    /// Writes whose processing ended in a terminal failure.
     pub failed_writes: u64,
     pub first_failure: Option<SpaceStatusFailure>,
     pub latest_failure: Option<SpaceStatusFailure>,
     pub schema_rederivation: SchemaRederivationStatus,
+    /// Memories queued for embedding and extraction, as the space last
+    /// measured them.
+    pub processing_lag: u64,
+    /// The lag the space may reach before new writes wait for it to drain.
+    pub processing_lag_budget: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

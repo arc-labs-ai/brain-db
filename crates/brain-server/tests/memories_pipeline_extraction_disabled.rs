@@ -108,8 +108,9 @@ async fn assert_settled(client: &mut Client, space: Space, ids: &[u128], expecte
                     if value.settled {
                         assert_eq!(extraction.state, expected, "memory {memory_id}");
                         if expected == State::Skipped {
-                            assert_eq!(value.stages.len(), 7, "memory {memory_id}");
+                            assert_eq!(value.stages.len(), 8, "memory {memory_id}");
                             for (stage, skipped) in [
+                                (Stage::Embedding, false),
                                 (Stage::EntityResolution, true),
                                 (Stage::StatementIndexing, true),
                                 (Stage::LexicalPublication, true),

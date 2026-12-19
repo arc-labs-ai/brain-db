@@ -940,7 +940,7 @@ mod tests {
                     source_context: None,
                     id: MemoryId::pack(namespace.raw(), slot, 1),
                     text: "stats worker concurrent write".into(),
-                    vector: Box::new([1.0; brain_core::VECTOR_DIM]),
+                    vector: Some(Box::new([1.0; brain_core::VECTOR_DIM])),
                     kind: MemoryKind::Episodic,
                     salience: Salience::default(),
                     session_id: SessionId::DEFAULT,

@@ -81,8 +81,10 @@ mod edit;
 mod encode;
 mod erasure;
 mod errors;
+mod flow;
 mod history_expiry;
 mod hype_entities;
+mod memory_vectors;
 mod payload_keys;
 mod reads;
 mod reasoning;
@@ -180,6 +182,7 @@ pub struct SpaceOperations {
     hints: SpaceWorkHints,
     statement_vectors: Option<Arc<StatementVectorShard>>,
     derivation_backlog: SpaceDerivationBacklog,
+    flow: Arc<flow::ProcessingFlow>,
     derivation_timing: derivation_timing::DerivationTiming,
     schema_admission: Option<SchemaAdmission>,
     recall_accesses: usage::RecallAccesses,
@@ -278,6 +281,10 @@ pub struct ContentHitQueryInput {
 impl SpaceOperations {
     pub fn extraction_input(&self) -> flume::Receiver<()> {
         self.hints.extraction_input()
+    }
+
+    pub fn memory_vector_input(&self) -> flume::Receiver<()> {
+        self.hints.memory_vector_input()
     }
 
     pub fn statement_vector_input(&self) -> flume::Receiver<()> {
@@ -412,6 +419,11 @@ impl SpaceOperations {
             Some(proof) => source.with_reconciled_wal(proof),
             None => source,
         };
+        let flow = Arc::new(flow::ProcessingFlow::new(
+            Some(stores.catalog().shard_root().to_path_buf()),
+            flow::MIN_LAG_BUDGET,
+            flow::DEFAULT_WRITE_FLOW_WAIT,
+        ));
         let hooks = Arc::new(stats_rebuild::StatsRebuildSlots::new(bounds.max_resident()));
         hooks.set_executor(stats_scans.into());
         let registry = SpaceRegistry::new(
@@ -431,6 +443,7 @@ impl SpaceOperations {
             hints: SpaceWorkHints::new(),
             statement_vectors: None,
             derivation_backlog: SpaceDerivationBacklog::default(),
+            flow,
             derivation_timing: derivation_timing::DerivationTiming::new(
                 brain_core::bounds::active().requests_per_shard,
             ),
@@ -1004,12 +1017,16 @@ impl SpaceOperations {
         deadline: Option<Instant>,
     ) -> Result<LaneWait<LaneJob>, OpError> {
         self.stats.bind(self);
+        let until = match (class, deadline) {
+            (JobClass::Foreground, Some(deadline)) => deadline,
+            _ => self.wait_until(deadline),
+        };
         self.registry
             .submit(
                 key,
                 job,
                 class,
-                self.wait_until(deadline),
+                until,
                 write_pipeline::WritePipelineStart::new(Arc::clone(self), key),
             )
             .await
@@ -1746,6 +1763,7 @@ impl SpaceOperations {
         WriteEnv::new(
             &self.stores,
             &self.derivation_backlog,
+            &self.flow,
             &self.hints,
             self.statement_vectors.is_some(),
         )

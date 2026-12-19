@@ -136,10 +136,17 @@ The snapshot's pending stage counts include queued and running obligations.
 Statement vectors expose queued and running counts separately.
 `accepted_write_lsn` is the greatest accepted root-write LSN in this
 generation, or zero in an empty space. `settled_through_lsn` equals that
-watermark when no write is outstanding or failed. Otherwise it is capped at
-one less than the earliest unresolved write LSN. Whole-space `settled` is
-true when all stage counts and `failed_writes` are zero. To wait for a
-particular accepted write, compare its accepted LSN to `settled_through_lsn`.
+watermark when no write is outstanding. Otherwise it is capped at one less
+than the earliest write with outstanding (queued or running) work. A write
+whose processing ended in a terminal failure is settled with that failure: it
+never holds the watermark below later processed writes, it stays reported in
+`failed_writes`, `first_failure` and `latest_failure`, and it is not retried
+again unless an operator repairs it. A transient failure returns its work to
+the queue and holds the watermark until a retry succeeds or the failure turns
+terminal. Whole-space `settled` is true when no work is outstanding,
+whatever `failed_writes` reports. To wait for a particular accepted write,
+compare its accepted LSN to `settled_through_lsn`, then read its own outcome
+(MEMORY_GET pipeline or the lifecycle journal) to tell success from failure.
 A later write can keep whole-space `settled` false after the earlier
 watermark has settled.
 

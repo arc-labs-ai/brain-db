@@ -108,7 +108,7 @@ impl Seeder<'_> {
                 source_context: None,
                 id: self.fixture.memory(slot),
                 text: format!("{TEXT} {slot}"),
-                vector: Box::new(VECTOR),
+                vector: Some(Box::new(VECTOR)),
                 kind: MemoryKind::Episodic,
                 salience: Salience::default(),
                 session_id: session,

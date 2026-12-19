@@ -198,6 +198,7 @@ impl Client {
                 assert_eq!(
                     response.pending_stages,
                     [
+                        StageKind::Embedding,
                         StageKind::AutoEdge,
                         StageKind::TemporalEdge,
                         StageKind::Extractor

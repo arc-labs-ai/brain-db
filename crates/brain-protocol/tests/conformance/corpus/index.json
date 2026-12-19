@@ -183,37 +183,37 @@
     "name": "resp_encode",
     "opcode": "0x00A0",
     "kind": "response",
-    "payload_len": 390
+    "payload_len": 406
   },
   {
     "name": "resp_encode_trace",
     "opcode": "0x00A0",
     "kind": "response",
-    "payload_len": 1871
+    "payload_len": 1887
   },
   {
     "name": "resp_recall",
     "opcode": "0x00A1",
     "kind": "response",
-    "payload_len": 1989
+    "payload_len": 2030
   },
   {
     "name": "resp_recall_empty",
     "opcode": "0x00A1",
     "kind": "response",
-    "payload_len": 391
+    "payload_len": 432
   },
   {
     "name": "resp_recall_contested",
     "opcode": "0x00A1",
     "kind": "response",
-    "payload_len": 735
+    "payload_len": 776
   },
   {
     "name": "resp_recall_trace",
     "opcode": "0x00A1",
     "kind": "response",
-    "payload_len": 3665
+    "payload_len": 3706
   },
   {
     "name": "resp_forget",
@@ -459,7 +459,7 @@
     "name": "resp_space_status",
     "opcode": "0x00E0",
     "kind": "response",
-    "payload_len": 726
+    "payload_len": 784
   },
   {
     "name": "req_space_state",
@@ -483,7 +483,7 @@
     "name": "resp_space_status_schema_rederivation",
     "opcode": "0x00E0",
     "kind": "response",
-    "payload_len": 634
+    "payload_len": 692
   },
   {
     "name": "req_receipt_lookup",
@@ -903,7 +903,7 @@
     "name": "frame_recall_eos",
     "opcode": "0x00A1",
     "kind": "frame",
-    "payload_len": 334
+    "payload_len": 375
   },
   {
     "name": "req_entity_get",
@@ -1353,7 +1353,7 @@
     "name": "resp_encode_vector_direct",
     "opcode": "0x00AA",
     "kind": "response",
-    "payload_len": 394
+    "payload_len": 410
   },
   {
     "name": "resp_cancel_stream_ack",
