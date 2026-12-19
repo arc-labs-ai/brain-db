@@ -49,6 +49,7 @@ use std::sync::Arc;
 use brain_core::bounds::SlotStoreBounds;
 use brain_core::{MemoryId, NamespaceId, RequestId, SpaceId, SubjectId};
 use brain_crypto::GenerationBindingId;
+use brain_metadata::memory_frames::MemoryFrameSink;
 use brain_metadata::{
     abort_space_retirement, apply_space_derivation_in_txn, check_space_entity_vectors,
     check_space_link, check_space_memory_vectors, check_space_statement_vectors,
@@ -569,8 +570,11 @@ impl RepairRange {
     }
 }
 
+// Declaration order closes the engine and the memory frame appender before
+// the pin that anchors the generation's files.
 struct ReplayGeneration {
     db: MetadataDb,
+    memory_frames: Option<MemoryFrameSink>,
     pin: PublishedSpaceRecords,
     custody: NamespaceCustody,
     placement: SpacePlacement,
@@ -1136,6 +1140,7 @@ impl SpaceRecovery {
         }
         let owner = ReplayGeneration {
             db,
+            memory_frames: None,
             pin,
             custody,
             placement,
@@ -2002,11 +2007,17 @@ impl ReplayGeneration {
                         _ => Err(unproven("memory vector", identity, lsn)),
                     };
                 }
-                let frames = self.pin.generation().frame_paths().map_err(unavailable)?;
+                if self.memory_frames.is_none() {
+                    let paths = self.pin.generation().frame_paths().map_err(unavailable)?;
+                    self.memory_frames = Some(MemoryFrameSink::new(paths, identity.space()));
+                }
+                let Some(frames) = self.memory_frames.as_ref() else {
+                    return Err(scope("generation memory frames are not open"));
+                };
                 let txn = self.db.write_txn().map_err(unavailable)?;
                 self.pin
                     .require_encode_owner(&self.db, &txn, self.namespace, self.placement)?;
-                commit_space_memory_vectors(txn, &sealed, keys, &frames, lsn).map_err(refused)?;
+                commit_space_memory_vectors(txn, &sealed, keys, frames, lsn).map_err(refused)?;
                 Ok((0, true))
             }
             DerivedVectorRecord::Statements(sealed) => {

@@ -382,6 +382,15 @@ impl FrameAppender {
         self.tip
     }
 
+    /// Whether this appender may extend the segment without reopening: no row
+    /// is staged, no tip awaits publication, and the space's published tip is
+    /// still the one this appender resumed or published. Reads only the tip.
+    pub fn holds_published_tip(&self) -> Result<bool, PipelineError> {
+        Ok(self.pending_tip.is_none()
+            && self.writers.is_empty()
+            && read_tip(&self.paths)? == self.tip)
+    }
+
     /// Rows staged across all keys but not yet in any durable frame.
     ///
     /// Staged rows are not durable until a flush seals and syncs them. Rows
@@ -1927,5 +1936,27 @@ mod tests {
             assert_eq!(pipeline.segment.bytes(), SEGMENT_HEADER_BYTES as u64);
             assert_eq!(read_tip(&paths).unwrap(), Tip::empty());
         }
+    }
+
+    #[test]
+    fn a_held_appender_extends_only_the_tip_it_published() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = space(directory.path());
+        let sealer = BindingSealer::default();
+        let mut held = FrameAppender::open(paths.clone(), KEY.space, CLASS).unwrap();
+        assert!(held.holds_published_tip().unwrap());
+        held.push(&sealer, KEY, 1, [1.0; VECTOR_DIM]).unwrap();
+        assert!(!held.holds_published_tip().unwrap(), "a staged row");
+        held.flush(&sealer).unwrap();
+        assert!(held.holds_published_tip().unwrap());
+
+        let mut other = FrameAppender::open(paths.clone(), KEY.space, CLASS).unwrap();
+        other.push(&sealer, KEY, 2, [2.0; VECTOR_DIM]).unwrap();
+        other.flush(&sealer).unwrap();
+        assert!(other.holds_published_tip().unwrap());
+        assert!(
+            !held.holds_published_tip().unwrap(),
+            "another appender published a later tip"
+        );
     }
 }

@@ -78,3 +78,7 @@ harness = false
 [[bench]]
 name = "space_stats"
 harness = false
+
+[[bench]]
+name = "memory_frame_append"
+harness = false

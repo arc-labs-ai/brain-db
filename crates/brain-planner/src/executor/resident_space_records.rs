@@ -50,7 +50,7 @@ use brain_metadata::tables::memory_artifacts::{
 use brain_metadata::tables::memory_payload::ArtifactSectionError;
 use brain_metadata::{
     commit_space_claim,
-    memory_frames::GenerationFrameReader,
+    memory_frames::{GenerationFrameReader, MemoryFrameSink},
     read_space_claim_receipt, read_space_encode_receipt, read_space_txn_receipt,
     registry::{self, RegistryError},
     require_lexical_key,
@@ -524,6 +524,7 @@ impl FrameReadWork {
 struct Records {
     db: MetadataDb,
     frames: FrameHandles,
+    memory_frames: MemoryFrameSink,
     pin: PublishedSpaceRecords,
     namespace: NamespaceId,
     admission: SpaceAccessAdmission,
@@ -634,17 +635,17 @@ impl ResidentSpaceRecords {
         }
         let access = SpaceAccessGate::new(identity, readers);
         let (db, pin) = open(published)?;
-        let frames = FrameHandles::new(
-            pin.generation()
-                .frame_paths()
-                .map_err(SpaceRecordsError::from)?,
-            identity.space(),
-            store,
-        );
+        let frame_paths = pin
+            .generation()
+            .frame_paths()
+            .map_err(SpaceRecordsError::from)?;
+        let memory_frames = MemoryFrameSink::new(frame_paths.clone(), identity.space());
+        let frames = FrameHandles::new(frame_paths, identity.space(), store);
         Ok(Self {
             records: Arc::new(Records {
                 db,
                 frames,
+                memory_frames,
                 pin,
                 namespace,
                 admission: access.admission(),
@@ -1428,6 +1429,12 @@ impl ResidentSpaceUse {
         self.records
             .frames
             .with_reader(rtxn, scope, cache_budget_bytes, read)
+    }
+
+    /// The generation's memory-embedding appender, held while the
+    /// generation is resident.
+    pub fn memory_frames(&self) -> &MemoryFrameSink {
+        &self.records.memory_frames
     }
 
     /// The generation's vector frame directory, for readers that open

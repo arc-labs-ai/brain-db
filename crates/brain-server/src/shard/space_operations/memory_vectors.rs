@@ -14,7 +14,6 @@ use brain_metadata::{
 };
 use brain_ops::writer::WalSinkError;
 use brain_ops::OpError;
-use brain_storage::layout::SpacePaths;
 use brain_storage::wal::payload::SpaceEntityVectorsPayload;
 use brain_storage::wal::Lsn;
 use brain_workers::workers::space_memory_vectors::{
@@ -38,7 +37,6 @@ pub struct MemoryVectorsWrite {
 /// A sealed memory vector record waiting for its WAL record's disposition.
 pub struct PendingMemoryVectors {
     record: SealedSpaceMemoryVectors,
-    frames: SpacePaths,
 }
 
 impl MemoryVectorsWrite {
@@ -80,10 +78,7 @@ impl MemoryVectorsWrite {
         .map_err(|error| OpError::InvalidRequest(format!("memory vector record: {error}")))?;
         Ok(Stage::Append {
             record: payload.wal_record(),
-            pending: PendingMemoryVectors {
-                record: sealed,
-                frames: ctx.frame_paths()?,
-            },
+            pending: PendingMemoryVectors { record: sealed },
         })
     }
 }
@@ -104,8 +99,14 @@ impl PendingMemoryVectors {
         let committed = ctx
             .records()
             .commit_usage(ctx.placement(), unavailable, |txn| {
-                commit_space_memory_vectors(txn, &self.record, ctx.keys(), &self.frames, lsn)
-                    .map_err(memory_vectors_error)
+                commit_space_memory_vectors(
+                    txn,
+                    &self.record,
+                    ctx.keys(),
+                    ctx.records().memory_frames(),
+                    lsn,
+                )
+                .map_err(memory_vectors_error)
             });
         match committed {
             Ok(applied) => {

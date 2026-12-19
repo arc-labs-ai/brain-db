@@ -4780,7 +4780,10 @@ mod tests {
             )
             .unwrap();
             let sealed = record.seal(&keys).unwrap();
-            let frames = pin.generation().frame_paths().unwrap();
+            let frames = crate::memory_frames::MemoryFrameSink::new(
+                pin.generation().frame_paths().unwrap(),
+                pin.identity().space(),
+            );
             let applied = commit_space_memory_vectors(
                 db.write_txn().unwrap(),
                 &sealed,

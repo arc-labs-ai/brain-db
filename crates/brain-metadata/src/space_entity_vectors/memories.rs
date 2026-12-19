@@ -16,6 +16,7 @@
 //! second time, live or in replay.
 
 use super::*;
+use crate::memory_frames::MemoryFrameSink;
 use crate::space_derivation::{memory_obligation, memory_write_root};
 use crate::space_settlement::{
     apply_transition, obligation_is_open, ProgressChange, SettlementError, Stage, Transition,
@@ -489,7 +490,7 @@ pub fn commit_space_memory_vectors(
     txn: WriteTransaction,
     record: &SealedSpaceMemoryVectors,
     keys: &dyn SubjectDataKeys,
-    frames: &SpacePaths,
+    frames: &MemoryFrameSink,
     lsn: Lsn,
 ) -> Result<SpaceMemoryVectorsApplied, SpaceEntityVectorsError> {
     let applied = apply(&txn, record, Some((keys, frames)), lsn)?;
@@ -501,7 +502,7 @@ pub fn commit_space_memory_vectors(
 fn apply(
     txn: &WriteTransaction,
     sealed: &SealedSpaceMemoryVectors,
-    store: Option<(&dyn SubjectDataKeys, &SpacePaths)>,
+    store: Option<(&dyn SubjectDataKeys, &MemoryFrameSink)>,
     lsn: Lsn,
 ) -> Result<SpaceMemoryVectorsApplied, SpaceEntityVectorsError> {
     if lsn.raw() == 0 {
@@ -530,9 +531,20 @@ fn apply(
     let scope = RowScope::new(record.namespace(), record.identity().space());
     let at = record.derived_at_unix_nanos();
     let mut settlements = Vec::with_capacity(record.entries().len());
+    let mut sealed = Vec::with_capacity(record.entries().len());
     for (ordinal, entry) in record.entries().iter().enumerate() {
         let settlement = settle_memory(txn, scope, entry, store, lsn, ordinal as u32, at)?;
+        if let (MemoryVectorSettlement::Stored, Some(vector)) = (settlement, entry.vector()) {
+            sealed.push((entry.memory(), vector));
+        }
         settlements.push((entry.memory(), settlement));
+    }
+    // The record's stored vectors are sealed together, after every row they
+    // belong to has settled in this transaction.
+    if let Some((keys, frames)) = store {
+        frames
+            .append(txn, scope, keys, &sealed)
+            .map_err(SpaceEntityVectorsError::MemoryFrame)?;
     }
     let stored = settlements
         .iter()
@@ -560,7 +572,7 @@ fn settle_memory(
     txn: &WriteTransaction,
     scope: RowScope,
     entry: &MemoryVectorEntry,
-    store: Option<(&dyn SubjectDataKeys, &SpacePaths)>,
+    store: Option<(&dyn SubjectDataKeys, &MemoryFrameSink)>,
     lsn: Lsn,
     ordinal: u32,
     at: u64,
@@ -579,17 +591,13 @@ fn settle_memory(
             && row.space_id_bytes == scope.space_id_bytes
     });
     let settlement = match (live, entry.vector()) {
-        (Some(mut row), Some(vector)) => {
-            if let Some((keys, frames)) = store {
+        (Some(mut row), Some(_)) => {
+            if store.is_some() {
                 if row.embedding_model_fp != entry.model() {
                     row.embedding_model_fp = entry.model();
                     txn.open_table(MEMORIES_TABLE)?
                         .insert(memory.to_be_bytes(), row)?;
                 }
-                crate::memory_frames::append_memory_frame_at(
-                    txn, frames, scope, keys, memory, vector,
-                )
-                .map_err(SpaceEntityVectorsError::MemoryFrame)?;
                 crate::link_queue_enqueue(txn, memory, at)
                     .map_err(|error| SpaceEntityVectorsError::LinkQueue(Box::new(error)))?;
             }

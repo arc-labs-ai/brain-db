@@ -3,11 +3,12 @@
 //! Destroying a subject key makes that subject's vectors unreadable.
 //! Frame bytes remain until compaction.
 
-use brain_core::{MemoryId, NamespaceId, VECTOR_DIM};
-use std::collections::HashMap;
+use brain_core::{MemoryId, NamespaceId, SpaceId, VECTOR_DIM};
+use parking_lot::Mutex;
+use std::collections::{HashMap, VecDeque};
 
 use brain_storage::frames::pipeline::{
-    open_frame, open_frame_with_context, FrameAppender, PipelineError,
+    open_frame, open_frame_with_context, FrameAppender, PipelineError, Placement,
 };
 use brain_storage::frames::segment::{SegmentError, SegmentReadContext, VectorSegment};
 use brain_storage::frames::writer::FrameKey;
@@ -20,6 +21,9 @@ use zeroize::Zeroize;
 use crate::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use crate::tables::memory_payload::MemoryPayloadError;
 use crate::{FrameCrypto, FrameCryptoError, MetadataDb, RowScope, SealedUnder, VectorPointer};
+
+/// The frame class memory embeddings are sealed under.
+const MEMORY_CLASS: &str = "memory_embedding";
 
 /// Open a referenced frame from the held exact-generation directory. The
 /// caller owns the matching transaction and live scoped key source. No row,
@@ -664,7 +668,19 @@ fn append_memory_frame_row(
     id: MemoryId,
     vector: &[f32; VECTOR_DIM],
 ) -> Result<(), MemoryPayloadError> {
-    // An erased row cannot be re-sealed under the space key.
+    let key = sealing_key(wtxn, scope, row, id)?;
+    let keys = keys.ok_or(MemoryPayloadError::Unreadable)?;
+    MemoryFrameSink::new(paths, scope.space()).append_keyed(wtxn, scope, keys, &[(id, key, vector)])
+}
+
+/// The key `row`'s vector is sealed under. An erased row cannot be re-sealed
+/// under the space key.
+fn sealing_key(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    row: &MemoryMetadata,
+    id: MemoryId,
+) -> Result<FrameKey, MemoryPayloadError> {
     if let Some(pointer) = wtxn
         .open_table(crate::MEMORY_VECTOR_POINTERS_TABLE)
         .map_err(storage)?
@@ -676,32 +692,149 @@ fn append_memory_frame_row(
             return Err(MemoryPayloadError::SubjectUnnamed);
         }
     }
-    let keys = keys.ok_or(MemoryPayloadError::Unreadable)?;
-    let crypto = FrameCrypto::new(scope, keys);
-    let key = FrameKey {
+    Ok(FrameKey {
         space: scope.space(),
         subject: row.subject(),
-    };
-    let mut appender =
-        FrameAppender::open(paths, scope.space(), "memory_embedding").map_err(storage)?;
-    let mut placements = appender
-        .push(&crypto, key, id.raw(), *vector)
-        .map_err(append_error)?;
-    placements.extend(appender.flush(&crypto).map_err(append_error)?);
-    let placement = placements.first().ok_or(MemoryPayloadError::Unreadable)?;
-    let sealed_under = if key.subject.is_some() {
-        SealedUnder::Subject
-    } else {
-        SealedUnder::Space
-    };
-    let pointer = VectorPointer::new(
-        placement.segment,
-        placement.frame_offset,
-        placement.row_index,
-        sealed_under,
-    )
-    .map_err(storage)?;
-    crate::memory_vector_pointer_put(wtxn, id, pointer).map_err(storage)
+    })
+}
+
+/// One space's memory-embedding appender, opened on its first append and held
+/// until the sink drops, so an append costs the frames it writes and not the
+/// size of the segment it extends.
+///
+/// Every append first checks that the space's published tip is still the one
+/// the held appender left: a tip another appender published reopens it, and a
+/// failed append drops it, so the next append resumes from the published tip.
+pub struct MemoryFrameSink {
+    paths: SpacePaths,
+    space: SpaceId,
+    appender: Mutex<Option<FrameAppender>>,
+}
+
+impl MemoryFrameSink {
+    /// The sink of `space`'s frames under `paths`.
+    #[must_use]
+    pub fn new(paths: SpacePaths, space: SpaceId) -> Self {
+        Self {
+            paths,
+            space,
+            appender: Mutex::new(None),
+        }
+    }
+
+    /// The space directory the sink appends under.
+    #[must_use]
+    pub fn paths(&self) -> &SpacePaths {
+        &self.paths
+    }
+
+    /// Seal the vectors of memories whose rows are in `wtxn` and put each
+    /// memory's pointer in `wtxn`. Every frame and the tip are synced before
+    /// this returns; an aborted transaction leaves orphan frames that
+    /// compaction reclaims. A memory outside `scope` is refused with nothing
+    /// appended.
+    pub fn append(
+        &self,
+        wtxn: &WriteTransaction,
+        scope: RowScope,
+        keys: &dyn crate::SubjectDataKeys,
+        vectors: &[(MemoryId, &[f32; VECTOR_DIM])],
+    ) -> Result<(), MemoryPayloadError> {
+        let mut keyed = Vec::with_capacity(vectors.len());
+        for &(id, vector) in vectors {
+            let row = frame_row_in_write(wtxn, id)?;
+            if row.memory_id() != id
+                || id.namespace().raw() != scope.namespace_id
+                || row.namespace_id != scope.namespace_id
+                || row.space_id_bytes != scope.space_id_bytes
+            {
+                return Err(MemoryPayloadError::NoRow);
+            }
+            keyed.push((id, sealing_key(wtxn, scope, &row, id)?, vector));
+        }
+        self.append_keyed(wtxn, scope, keys, &keyed)
+    }
+
+    fn append_keyed(
+        &self,
+        wtxn: &WriteTransaction,
+        scope: RowScope,
+        keys: &dyn crate::SubjectDataKeys,
+        vectors: &[(MemoryId, FrameKey, &[f32; VECTOR_DIM])],
+    ) -> Result<(), MemoryPayloadError> {
+        if vectors.is_empty() {
+            return Ok(());
+        }
+        let crypto = FrameCrypto::new(scope, keys);
+        let placements = {
+            let mut held = self.appender.lock();
+            let sealed = self.seal(&mut held, &crypto, vectors);
+            if sealed.is_err() {
+                *held = None;
+            }
+            sealed?
+        };
+        let mut by_memory: HashMap<u128, VecDeque<Placement>> =
+            HashMap::with_capacity(placements.len());
+        for placement in placements {
+            by_memory
+                .entry(placement.row_id)
+                .or_default()
+                .push_back(placement);
+        }
+        for (id, key, _) in vectors {
+            let placement = by_memory
+                .get_mut(&id.raw())
+                .and_then(VecDeque::pop_front)
+                .ok_or(MemoryPayloadError::Unreadable)?;
+            let sealed_under = if key.subject.is_some() {
+                SealedUnder::Subject
+            } else {
+                SealedUnder::Space
+            };
+            let pointer = VectorPointer::new(
+                placement.segment,
+                placement.frame_offset,
+                placement.row_index,
+                sealed_under,
+            )
+            .map_err(storage)?;
+            crate::memory_vector_pointer_put(wtxn, *id, pointer).map_err(storage)?;
+        }
+        Ok(())
+    }
+
+    /// Push every vector through the held appender, reopened when absent or
+    /// when another appender moved the tip, and flush.
+    fn seal(
+        &self,
+        held: &mut Option<FrameAppender>,
+        crypto: &FrameCrypto<'_>,
+        vectors: &[(MemoryId, FrameKey, &[f32; VECTOR_DIM])],
+    ) -> Result<Vec<Placement>, MemoryPayloadError> {
+        let current = match held.as_ref() {
+            Some(appender) => appender.holds_published_tip().map_err(storage)?,
+            None => false,
+        };
+        if !current {
+            *held = None;
+            *held = Some(
+                FrameAppender::open(self.paths.clone(), self.space, MEMORY_CLASS)
+                    .map_err(storage)?,
+            );
+        }
+        let appender = held.as_mut().ok_or(MemoryPayloadError::Unreadable)?;
+        let mut placements = Vec::with_capacity(vectors.len());
+        for (id, key, vector) in vectors {
+            placements.extend(
+                appender
+                    .push(crypto, *key, id.raw(), **vector)
+                    .map_err(append_error)?,
+            );
+        }
+        placements.extend(appender.flush(crypto).map_err(append_error)?);
+        Ok(placements)
+    }
 }
 
 fn key_held(keys: &dyn crate::SubjectDataKeys, subject: Option<brain_core::SubjectId>) -> bool {
@@ -1174,7 +1307,7 @@ mod tests {
             subject: Some(FIXTURE_SUBJECT),
         };
         let mut appender =
-            FrameAppender::open(paths(&db, scope), scope.space(), "memory_embedding").unwrap();
+            FrameAppender::open(paths(&db, scope), scope.space(), MEMORY_CLASS).unwrap();
         let txn = db.write_txn().unwrap();
         let mut out = Vec::new();
         let mut placements = Vec::new();
@@ -1541,5 +1674,96 @@ mod tests {
         wtxn.commit().unwrap();
         let rtxn = db.read_txn().unwrap();
         assert!(read_memory_frame(&db, &rtxn, id).is_err());
+    }
+
+    /// A committed memory row at `slot` that holds no vector yet.
+    fn unembedded(db: &MetadataDb, slot: u64) -> MemoryId {
+        let id = MemoryId::pack(0, slot, 0);
+        let row = MemoryMetadata::new_active(
+            id,
+            NamespaceId::SYSTEM,
+            SpaceId::default(),
+            SessionId::DEFAULT,
+            id.slot(),
+            id.version(),
+            Some(MemorySubject::new(FIXTURE_SUBJECT).unwrap()),
+            TrustTier::Observed,
+            MemoryKind::Episodic,
+            [0; 16],
+            0.5,
+            4,
+            1,
+        );
+        let txn = db.write_txn().unwrap();
+        txn.open_table(MEMORIES_TABLE)
+            .unwrap()
+            .insert(id.to_be_bytes(), &row)
+            .unwrap();
+        txn.commit().unwrap();
+        id
+    }
+
+    #[test]
+    fn a_held_sink_seals_batches_and_resumes_after_another_appender_published() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(dir.path().join("metadata.redb"))
+            .unwrap()
+            .with_entity_keys(Arc::new(fixture_entity_keys()));
+        let scope = RowScope::new(NamespaceId::SYSTEM, SpaceId::default());
+        let keys = fixture_entity_keys();
+        let sink = MemoryFrameSink::new(paths(&db, scope), scope.space());
+        let ids: Vec<MemoryId> = (1..=4).map(|slot| unembedded(&db, slot)).collect();
+        let vector = |id: MemoryId| [id.slot() as f32; VECTOR_DIM];
+
+        let txn = db.write_txn().unwrap();
+        let (first, second) = (vector(ids[0]), vector(ids[1]));
+        sink.append(&txn, scope, &keys, &[(ids[0], &first), (ids[1], &second)])
+            .unwrap();
+        txn.commit().unwrap();
+        // Another appender of the same space publishes a later tip.
+        let txn = db.write_txn().unwrap();
+        append_memory_frame(&db, &txn, ids[2], &vector(ids[2])).unwrap();
+        txn.commit().unwrap();
+        let txn = db.write_txn().unwrap();
+        sink.append(&txn, scope, &keys, &[(ids[3], &vector(ids[3]))])
+            .unwrap();
+        txn.commit().unwrap();
+
+        let txn = db.read_txn().unwrap();
+        for id in &ids {
+            assert_eq!(
+                read_memory_frame(&db, &txn, *id).unwrap(),
+                Some(vector(*id)),
+                "{id:?}"
+            );
+        }
+        let tip = brain_storage::frames::segment::read_tip(&paths(&db, scope)).unwrap();
+        assert_eq!((tip.frames, tip.rows), (3, 4), "one frame per append");
+    }
+
+    #[test]
+    fn a_held_sink_refuses_a_memory_of_another_space_with_nothing_appended() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(dir.path().join("metadata.redb"))
+            .unwrap()
+            .with_entity_keys(Arc::new(fixture_entity_keys()));
+        let other = RowScope::new(NamespaceId::SYSTEM, SpaceId::from([9; 16]));
+        let sink = MemoryFrameSink::new(paths(&db, other), other.space());
+        let id = unembedded(&db, 1);
+        let txn = db.write_txn().unwrap();
+        assert_eq!(
+            sink.append(
+                &txn,
+                other,
+                &fixture_entity_keys(),
+                &[(id, &[1.0; VECTOR_DIM])]
+            ),
+            Err(MemoryPayloadError::NoRow)
+        );
+        drop(txn);
+        assert_eq!(
+            brain_storage::frames::segment::read_tip(&paths(&db, other)).unwrap(),
+            brain_storage::frames::Tip::empty()
+        );
     }
 }
