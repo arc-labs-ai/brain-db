@@ -18,6 +18,9 @@ use brain_protocol::{
 use tracing::Instrument;
 
 const FLUSH_WINDOW: Duration = Duration::from_millis(5);
+/// How long an operation waits for room among the pending receipts before
+/// it is refused. Room frees as operations finish and each flush lands.
+const ROOM_WAIT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ReceiptScope {
@@ -43,6 +46,7 @@ pub struct OperationReceipts {
     pending_receipts: Cell<usize>,
     flush_at: Cell<Option<Instant>>,
     flush_waiter: Cell<Option<Waker>>,
+    room_waiters: RefCell<Vec<Waker>>,
     #[cfg(test)]
     timer_wakeups: Cell<u64>,
     #[cfg(test)]
@@ -82,6 +86,8 @@ impl Drop for Flight {
         let mut pending = self.ledger.pending.borrow_mut();
         if matches!(pending.get(&self.key), Some(Entry::InFlight(id)) if *id == self.id) {
             pending.remove(&self.key);
+            drop(pending);
+            self.ledger.wake_room();
         }
     }
 }
@@ -96,6 +102,7 @@ impl OperationReceipts {
             pending_receipts: Cell::new(0),
             flush_at: Cell::new(None),
             flush_waiter: Cell::new(None),
+            room_waiters: RefCell::new(Vec::new()),
             #[cfg(test)]
             timer_wakeups: Cell::new(0),
             #[cfg(test)]
@@ -117,8 +124,14 @@ impl OperationReceipts {
                 Entry::Complete(receipt, _) => Admission::Existing(receipt.clone()),
             });
         }
-        if self.pending.borrow().len() == ReceiptStore::BATCH_LIMIT {
+        if !self.room(&map_key).await {
             return Err(OpError::Overloaded("receipt batch capacity reached".into()));
+        }
+        if let Some(entry) = self.pending.borrow().get(&map_key) {
+            return Ok(match entry {
+                Entry::InFlight(_) => Admission::InFlight,
+                Entry::Complete(receipt, _) => Admission::Existing(receipt.clone()),
+            });
         }
         self.pending
             .borrow_mut()
@@ -135,6 +148,41 @@ impl OperationReceipts {
             return Ok(Admission::Existing(Box::new(receipt)));
         }
         Ok(Admission::New(flight))
+    }
+
+    /// Wait until the pending receipts have room for `key`'s operation:
+    /// writers wait while every slot is held by an operation in flight or a
+    /// receipt waiting for its flush, and are refused only after
+    /// [`ROOM_WAIT`]. `false` when no room came in time.
+    async fn room(&self, key: &Key) -> bool {
+        let deadline = Instant::now() + ROOM_WAIT;
+        loop {
+            {
+                let pending = self.pending.borrow();
+                if pending.len() < ReceiptStore::BATCH_LIMIT || pending.contains_key(key) {
+                    return true;
+                }
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let freed = poll_fn(|cx| {
+                if self.pending.borrow().len() < ReceiptStore::BATCH_LIMIT {
+                    Poll::Ready(())
+                } else {
+                    self.room_waiters.borrow_mut().push(cx.waker().clone());
+                    Poll::Pending
+                }
+            });
+            futures_lite::future::or(freed, glommio::timer::sleep(deadline - now)).await;
+        }
+    }
+
+    fn wake_room(&self) {
+        for waiter in self.room_waiters.take() {
+            waiter.wake();
+        }
     }
 
     pub async fn lookup(
@@ -276,6 +324,8 @@ impl OperationReceipts {
                 for key in completed {
                     pending.remove(&key);
                 }
+                drop(pending);
+                self.wake_room();
             }
             Err(error) => {
                 tracing::warn!(%error, "receipt batch commit failed");
@@ -351,6 +401,50 @@ mod tests {
                 ledger.flush().await;
                 assert_eq!(ledger.entries(), 1);
                 assert_eq!(ledger.memory_bytes(), baseline);
+            });
+    }
+
+    #[test]
+    fn a_full_receipt_ledger_makes_a_writer_wait_for_room_instead_of_refusing() {
+        const SCOPE: ReceiptScope = ReceiptScope {
+            namespace: [1; 16],
+            space: [2; 16],
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = open_ledger(&dir);
+        LocalExecutorBuilder::default()
+            .make()
+            .expect("create receipt executor")
+            .run(async move {
+                let mut flights = Vec::new();
+                for n in 0..ReceiptStore::BATCH_LIMIT as u64 {
+                    let mut key = [0; 16];
+                    key[..8].copy_from_slice(&n.to_be_bytes());
+                    let Admission::New(flight) = ledger
+                        .admit(SCOPE, key, ServerRequestId(u128::from(n) + 1))
+                        .await
+                        .unwrap()
+                    else {
+                        panic!("expected a new flight");
+                    };
+                    flights.push(flight);
+                }
+                let waiting = {
+                    let ledger = Rc::clone(&ledger);
+                    glommio::spawn_local(async move {
+                        ledger
+                            .admit(SCOPE, [0xff; 16], ServerRequestId(9_999))
+                            .await
+                    })
+                };
+                timer::sleep(Duration::from_millis(20)).await;
+                // One operation finishing frees a slot for the waiting writer.
+                drop(flights.pop());
+                let admitted =
+                    timer::timeout(Duration::from_secs(5), async move { Ok(waiting.await) })
+                        .await
+                        .expect("the writer is admitted once room frees");
+                assert!(matches!(admitted, Ok(Admission::New(_))));
             });
     }
 
