@@ -1266,40 +1266,17 @@ fn apply_pre_filter_to_semantic(pre: &PreFilterSet, filters: &mut SemanticFilter
         .and_then(|range| range_to_inclusive(range.from_unix_ms, range.to_unix_ms));
 }
 
-/// English stopwords plus interrogatives, dropped from the BM25 term
-/// set. A raw cue like "When did Caroline go to the LGBTQ support
-/// group?" otherwise dilutes BM25 toward high-document-frequency
-/// function words; ranking on the content words ({caroline, go, lgbtq,
-/// support, group}) lets the lexical signal land on what the question
-/// is actually about. Kept lowercase so the comparison can be done on
-/// already-lowercased tokens.
-static LEXICAL_STOPWORDS: &[&str] = &[
-    // interrogatives
-    "when", "what", "where", "who", "whom", "whose", "why", "how", "which",
-    // auxiliaries / copulas
-    "did", "does", "do", "is", "are", "was", "were", "be", "been", "being", "am", "has", "have",
-    "had", "will", "would", "shall", "should", "can", "could", "may", "might", "must",
-    // articles / determiners
-    "the", "a", "an", "this", "that", "these", "those", "some", "any", "no",
-    // prepositions / conjunctions
-    "of", "to", "in", "on", "at", "for", "and", "or", "with", "about", "from", "as", "by", "into",
-    "over", "after", "before", "between", "out", "up", "down", "off", "than", "then", "so", "but",
-    "if", "because", // pronouns
-    "it", "its", "i", "you", "he", "she", "they", "we", "his", "her", "hers", "their", "theirs",
-    "your", "yours", "my", "mine", "our", "ours", "me", "him", "them", "us",
-];
-
 /// Strip ASCII leading/trailing punctuation from a token, preserving
 /// inner apostrophes/hyphens (so "caroline's", "co-worker" survive).
 fn trim_token_punct(tok: &str) -> &str {
     tok.trim_matches(|c: char| c.is_ascii_punctuation())
 }
 
-/// Build the BM25 term set from content words only: lowercase, strip
-/// surrounding punctuation, drop stopwords/question-words, dedup
-/// preserving first-seen order. If filtering empties the set (a cue
-/// made entirely of stopwords), fall back to the raw whitespace split
-/// so the lexical query is never empty.
+/// Build the BM25 term set: lowercase, strip surrounding punctuation and
+/// dedup preserving first-seen order. Every word is kept in any language;
+/// BM25's inverse document frequency weighs words the space holds
+/// everywhere toward zero. A cue of punctuation alone keeps its raw split so
+/// the lexical query is never empty.
 fn lexical_content_terms(text: &str) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     let mut terms: Vec<String> = Vec::new();
@@ -1309,16 +1286,11 @@ fn lexical_content_terms(text: &str) -> Vec<String> {
             continue;
         }
         let lowered = trimmed.to_lowercase();
-        if LEXICAL_STOPWORDS.contains(&lowered.as_str()) {
-            continue;
-        }
         if seen.insert(lowered.clone()) {
             terms.push(lowered);
         }
     }
     if terms.is_empty() {
-        // Degenerate guard: an all-stopword question keeps the raw
-        // split so BM25 still has something to match.
         return text.split_whitespace().map(str::to_owned).collect();
     }
     terms
@@ -1607,10 +1579,7 @@ fn maybe_apply_graph_expansion(
     for nm in &names {
         for raw in nm.split_whitespace() {
             let t = trim_token_punct(raw).to_lowercase();
-            if t.chars().count() < PRF_MIN_TERM_LEN
-                || LEXICAL_STOPWORDS.contains(&t.as_str())
-                || original.contains(&t)
-            {
+            if t.chars().count() < PRF_MIN_TERM_LEN || original.contains(&t) {
                 continue;
             }
             if seen_term.insert(t.clone()) {
@@ -1693,10 +1662,7 @@ fn prf_expansion_terms(feedback_texts: &[&str], query_terms: &[String]) -> Vec<S
                 continue;
             }
             let lowered = trimmed.to_lowercase();
-            if lowered.chars().count() < PRF_MIN_TERM_LEN
-                || LEXICAL_STOPWORDS.contains(&lowered.as_str())
-                || original.contains(lowered.as_str())
-            {
+            if lowered.chars().count() < PRF_MIN_TERM_LEN || original.contains(lowered.as_str()) {
                 continue;
             }
             let entry = stats.entry(lowered.clone()).or_insert((0, 0));
@@ -1714,6 +1680,7 @@ fn prf_expansion_terms(feedback_texts: &[&str], query_terms: &[String]) -> Vec<S
         .collect();
     ranked.sort_by(|a, b| {
         b.1.cmp(&a.1) // doc_freq desc
+            .then(b.0.chars().count().cmp(&a.0.chars().count())) // longer first
             .then(b.2.cmp(&a.2)) // total_freq desc
             .then(a.0.cmp(&b.0)) // term asc (deterministic)
     });

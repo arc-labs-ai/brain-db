@@ -1079,16 +1079,19 @@ fn empty_retriever_result_doesnt_break_fusion() {
 }
 
 #[test]
-fn lexical_terms_drop_stopwords_and_question_words() {
+fn lexical_terms_keep_every_word_for_bm25_to_weigh() {
     let terms = super::lexical_content_terms("When did Caroline go to the LGBTQ support group?");
-    assert_eq!(terms, vec!["caroline", "go", "lgbtq", "support", "group"]);
+    assert_eq!(
+        terms,
+        vec!["when", "did", "caroline", "go", "to", "the", "lgbtq", "support", "group"]
+    );
 }
 
 #[test]
 fn lexical_terms_dedup_preserves_first_seen_order() {
     let terms = super::lexical_content_terms("Paris loves Paris and London");
-    // "and" dropped; second "paris" deduped; order preserved.
-    assert_eq!(terms, vec!["paris", "loves", "london"]);
+    // The second "paris" is deduped; order is preserved.
+    assert_eq!(terms, vec!["paris", "loves", "and", "london"]);
 }
 
 #[test]
@@ -1098,11 +1101,9 @@ fn lexical_terms_preserve_inner_apostrophe_and_hyphen() {
 }
 
 #[test]
-fn lexical_terms_all_stopwords_falls_back_to_raw_split() {
-    // A cue made entirely of stopwords must not yield an empty term
-    // set; the raw whitespace split is preserved as a fallback.
-    let terms = super::lexical_content_terms("What did you do?");
-    assert_eq!(terms, vec!["What", "did", "you", "do?"]);
+fn lexical_terms_of_punctuation_alone_keep_the_raw_split() {
+    let terms = super::lexical_content_terms("?! ...");
+    assert_eq!(terms, vec!["?!", "..."]);
 }
 
 /// An empty space scope is no constraint, never a wildcard: pushing an
@@ -1500,12 +1501,11 @@ fn prf_expansion_terms_keeps_recurring_topical_words() {
 }
 
 #[test]
-fn prf_expansion_terms_drops_short_and_stopwords() {
+fn prf_expansion_terms_rank_longer_recurring_terms_first_and_drop_short_ones() {
     let texts = ["the of an it sweden id ok", "the of an it sweden by no"];
     let refs: Vec<&str> = texts.to_vec();
     let terms = super::prf_expansion_terms(&refs, &[]);
-    // Only "sweden" clears the stopword + min-length filters in both docs.
-    assert_eq!(terms, vec!["sweden".to_string()]);
+    assert_eq!(terms, vec!["sweden".to_string(), "the".to_string()]);
 }
 
 #[test]

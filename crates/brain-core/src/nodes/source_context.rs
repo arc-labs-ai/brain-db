@@ -40,18 +40,12 @@ impl SourceIdentity {
 /// Maximum UTF-8 length of an indexed creator name.
 pub const MAX_SPEAKER_BYTES: usize = 256;
 
-/// The exact-match form of a creator name: the folded spelling without a
-/// leading article. Writers and readers of creator postings both use it, so a
-/// name matches under any case, composition or spacing.
+/// The exact-match form of a creator name: its folded spelling. Writers and
+/// readers of creator postings both use it, so a name matches under any case,
+/// composition or spacing; the words of the name are kept as written.
 #[must_use]
 pub fn normalize_speaker_name(name: &str) -> String {
-    let folded = fold_speaker_text(name);
-    for article in ["the ", "a ", "an ", "this ", "that "] {
-        if let Some(name) = folded.strip_prefix(article) {
-            return name.to_owned();
-        }
-    }
-    folded
+    fold_speaker_text(name)
 }
 
 /// Unicode NFC, lower case and single spaces: the fold applied to creator
@@ -268,5 +262,18 @@ mod creator_lookup_tests {
             assert_eq!(normalize_speaker_name(spelling), creator.lookup_name());
         }
         assert_eq!(creator.lookup_name(), "álice quinn");
+    }
+
+    #[test]
+    fn creator_lookup_name_keeps_every_word_of_the_name() {
+        for name in [
+            "The Weeknd",
+            "Die Ärzte",
+            "Los Lobos",
+            "La Oreja de Van Gogh",
+        ] {
+            let creator = SourceIdentity::new(name.into()).expect("valid creator");
+            assert_eq!(creator.lookup_name(), name.to_lowercase());
+        }
     }
 }
