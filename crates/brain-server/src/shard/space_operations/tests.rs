@@ -163,6 +163,9 @@ const CACHE: NonZeroUsize = NonZeroUsize::new(4 * 1024 * 1024).unwrap();
 const LIMIT: NonZeroU64 = NonZeroU64::new(2).unwrap();
 const NAMESPACE: &str = "resident_fixture";
 const FOREIGN_NAMESPACE: &str = "foreign-fixture";
+/// Namespace stores and spaces a [`Fixture`] creates.
+const FIXTURE_NAMESPACES: usize = 2;
+const FIXTURE_SPACES: u64 = 3;
 const TEXT: &str = "Exact generation retained this café memory. Acme Corporation end Springfield. Acme Corporation end Shelbyville. Priya Nair affect Google.";
 const VECTOR: [f32; brain_core::VECTOR_DIM] = [0.25; brain_core::VECTOR_DIM];
 
@@ -749,7 +752,7 @@ pub fn published_encode_fixture() -> (tempfile::TempDir, Arc<KeystoreKeySources>
 
 #[tokio::test(flavor = "current_thread")]
 async fn native_space_create_dispatch_publishes_distinct_sibling_generations() {
-    use super::super::{spawn_shard, DispatchError, ShardSpawnConfig};
+    use super::super::{DispatchError, ShardSpawnConfig};
     use brain_ops::DispatchOutcome;
     use brain_protocol::{RequestBody, ResponseBody, SpaceCreateRequest};
 
@@ -773,7 +776,7 @@ async fn native_space_create_dispatch_publishes_distinct_sibling_generations() {
         .with_fixture_key_sources()
         .with_generation_custody(Some(keys));
     config.rerank.enabled = false;
-    let (handle, joiner) = spawn_shard(0, config).unwrap();
+    let (handle, joiner) = spawn_fixture_shard(config).unwrap();
     let create = |space: SpaceId, label: &'static str, request_id: [u8; 16]| {
         let handle = handle.clone();
         let caller = RequestCaller::from_scope(
@@ -897,7 +900,7 @@ async fn native_space_create_dispatch_publishes_distinct_sibling_generations() {
 async fn native_space_create_refuses_missing_or_damaged_custody() {
     use std::os::unix::fs::MetadataExt;
 
-    use super::super::{spawn_shard, DispatchError, ShardSpawnConfig};
+    use super::super::{DispatchError, ShardSpawnConfig};
     use brain_protocol::{RequestBody, SpaceCreateRequest};
 
     for missing in [false, true] {
@@ -924,7 +927,7 @@ async fn native_space_create_refuses_missing_or_damaged_custody() {
             .with_fixture_key_sources()
             .with_generation_custody(Some(keys));
         config.rerank.enabled = false;
-        let (handle, joiner) = spawn_shard(0, config).unwrap();
+        let (handle, joiner) = spawn_fixture_shard(config).unwrap();
         let space = SpaceId::from([46; 16]);
         let caller = RequestCaller::from_scope(
             space,
@@ -1046,7 +1049,7 @@ async fn native_space_create_refuses_missing_or_damaged_custody() {
         .with_fixture_key_sources()
         .with_generation_custody(Some(keys));
     config.rerank.enabled = false;
-    let (handle, joiner) = spawn_shard(0, config).unwrap();
+    let (handle, joiner) = spawn_fixture_shard(config).unwrap();
     let candidate = SpaceId::from([50; 16]);
     let caller = RequestCaller::from_scope(
         candidate,
@@ -1100,7 +1103,7 @@ async fn native_space_create_refuses_missing_or_damaged_custody() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn native_space_create_initializes_custody_for_the_first_space() {
-    use super::super::{spawn_shard, ShardSpawnConfig};
+    use super::super::ShardSpawnConfig;
     use brain_ops::DispatchOutcome;
     use brain_protocol::{RequestBody, ResponseBody, SpaceCreateRequest};
 
@@ -1135,7 +1138,7 @@ async fn native_space_create_initializes_custody_for_the_first_space() {
         .with_fixture_key_sources()
         .with_generation_custody(Some(keys));
     config.rerank.enabled = false;
-    let (handle, joiner) = spawn_shard(0, config).unwrap();
+    let (handle, joiner) = spawn_fixture_shard(config).unwrap();
     let space = SpaceId::from([47; 16]);
     let caller = RequestCaller::from_scope(
         space,
@@ -1601,9 +1604,13 @@ fn txn_reader_foreign_generation_counts_no_read() {
     });
 }
 
+/// A reasoning read's wall-time budget is also its wait for residency; the
+/// authorization checks below must not depend on how loaded the host is.
+const AUTHORIZED_READ_BUDGET_MS: u32 = 30_000;
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_reasoning_reads_only_an_authorized_transaction() {
-    use super::super::{spawn_shard, DispatchError, ShardSpawnConfig};
+    use super::super::{DispatchError, ShardSpawnConfig};
     use brain_ops::DispatchOutcome;
     use brain_protocol::{
         ObservationInput, PlanBudget, PlanRequest, PlanState, ReasonRequest, RequestBody,
@@ -1624,7 +1631,7 @@ async fn native_reasoning_reads_only_an_authorized_transaction() {
         .with_fixture_key_sources()
         .with_generation_custody(Some(keys))
         .with_fixture_extractor_drain_disabled();
-    let (handle, joiner) = spawn_shard(0, config).unwrap();
+    let (handle, joiner) = spawn_fixture_shard(config).unwrap();
     let txn_id = [0xab; 16];
     handle
         .dispatch_op(
@@ -1647,7 +1654,7 @@ async fn native_reasoning_reads_only_an_authorized_transaction() {
                 goal: PlanState::ByMemoryId(0),
                 budget: PlanBudget {
                     max_steps: 1,
-                    max_wall_time_ms: 1000,
+                    max_wall_time_ms: AUTHORIZED_READ_BUDGET_MS,
                     max_branches_explored: 1,
                 },
                 strategy_hint: None,
@@ -1665,7 +1672,7 @@ async fn native_reasoning_reads_only_an_authorized_transaction() {
                 confidence_threshold: 0.0,
                 session_filter: None,
                 max_inferences: 1,
-                budget_wall_time_ms: 1000,
+                budget_wall_time_ms: AUTHORIZED_READ_BUDGET_MS,
                 txn_id: Some(txn_id),
                 trace: false,
                 act_as: None,
@@ -2417,14 +2424,20 @@ impl brain_embed::Dispatcher for NativeFixtureEmbedder {
     }
 }
 
-fn spawn_two_namespace_shard(
+/// Spawn shard 0 sized for what [`Fixture`] creates: both namespace stores and
+/// all three spaces stay resident at once, so a background worker holding one
+/// never refuses a request in another.
+pub fn spawn_fixture_shard(
     config: super::super::ShardSpawnConfig,
-) -> (super::super::ShardHandle, super::super::ShardJoiner) {
+) -> Result<(super::super::ShardHandle, super::super::ShardJoiner), super::super::ShardError> {
+    let active = *brain_core::bounds::active();
+    let slot = brain_core::bounds::space_registry_bounds(&active, active.requests_per_shard);
     let bounds = brain_core::bounds::MachineBounds {
-        open_namespace_stores_per_shard: 2,
-        ..*brain_core::bounds::active()
+        open_namespace_stores_per_shard: FIXTURE_NAMESPACES,
+        space_records_cache_share_bytes: FIXTURE_SPACES * slot.slot_charge_bytes(),
+        ..active
     };
-    super::super::spawn_shard_with_bounds(0, config, &bounds, None).unwrap()
+    super::super::spawn_shard_with_bounds(0, config, &bounds, None)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2452,7 +2465,7 @@ async fn exact_space_refuses_namespace_writes_that_skip_its_generation() {
         .with_generation_custody(Some(keys))
         .with_fixture_extractor_drain_disabled();
     config.rerank.enabled = false;
-    let (handle, joiner) = spawn_two_namespace_shard(config);
+    let (handle, joiner) = spawn_fixture_shard(config).unwrap();
     let encode = EncodeRequest {
         source_context: Some(source_context_at(81)),
         text: TEXT.into(),
@@ -2582,7 +2595,7 @@ async fn exact_space_refuses_namespace_writes_that_skip_its_generation() {
 /// Memory requests require a space at the shard dispatch entry point.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_memory_routes_require_space() {
-    use super::super::{spawn_shard, DispatchError, ShardSpawnConfig};
+    use super::super::{DispatchError, ShardSpawnConfig};
     use brain_embed::Dispatcher;
     use brain_ops::{DispatchOutcome, ErrorCode};
     use brain_protocol::envelope::request::{
@@ -2621,7 +2634,7 @@ async fn native_memory_routes_require_space() {
         .with_generation_custody(Some(keys))
         .with_fixture_extractor_drain_disabled();
     config.rerank.enabled = false;
-    let (handle, joiner) = spawn_shard(0, config).unwrap();
+    let (handle, joiner) = spawn_fixture_shard(config).unwrap();
     let DispatchOutcome::Single(ResponseBody::Encode(inserted)) = handle
         .dispatch_op(
             RequestBody::Encode(EncodeRequest {
@@ -2930,7 +2943,7 @@ async fn native_owner_materialize() {
         .with_generation_custody(Some(keys))
         .with_fixture_extractor_drain_disabled();
     config.rerank.enabled = false;
-    let (handle, joiner) = spawn_two_namespace_shard(config);
+    let (handle, joiner) = spawn_fixture_shard(config).unwrap();
     let mut schema_admin = caller.clone();
     schema_admin.permissions |= brain_metadata::api_keys::bits::SCHEMA_UPLOAD;
     let declared = handle
@@ -3187,7 +3200,7 @@ async fn native_owner_session() {
         .with_generation_custody(Some(keys))
         .with_fixture_extractor_drain_disabled();
     config.rerank.enabled = false;
-    let (handle, joiner) = spawn_two_namespace_shard(config);
+    let (handle, joiner) = spawn_fixture_shard(config).unwrap();
     let dispatch = |request| handle.dispatch_op(request, caller.clone(), tracing::Span::none());
     let dispatch_keyed = |request, key| {
         handle.dispatch_operation(
@@ -3393,7 +3406,7 @@ async fn space_delete_removes_sessions() {
         .with_generation_custody(Some(keys))
         .with_fixture_extractor_drain_disabled();
     config.rerank.enabled = false;
-    let (handle, joiner) = spawn_two_namespace_shard(config);
+    let (handle, joiner) = spawn_fixture_shard(config).unwrap();
     let dispatch = |request| handle.dispatch_op(request, caller.clone(), tracing::Span::none());
     let created = dispatch(RequestBody::SessionCreate(
         brain_protocol::SessionCreateRequest {
@@ -3471,7 +3484,7 @@ async fn native_scoped_encode_dispatch_ack_uses_published_generation_and_real_wa
         .with_generation_custody(Some(keys))
         .with_fixture_extractor_drain_disabled();
     config.rerank.enabled = false;
-    let (handle, joiner) = spawn_two_namespace_shard(config);
+    let (handle, joiner) = spawn_fixture_shard(config).unwrap();
     let embeds_at_boot = embedder.calls.load(Ordering::Relaxed);
     let mut schema_admin = caller.clone();
     schema_admin.permissions |= brain_metadata::api_keys::bits::SCHEMA_UPLOAD;
@@ -6261,7 +6274,7 @@ async fn native_reasoning_walk_is_scoped_and_excludes_erased_evidence() {
         .with_fixture_key_sources()
         .with_generation_custody(Some(keys))
         .with_fixture_extractor_drain_disabled();
-    let (handle, joiner) = spawn_two_namespace_shard(config);
+    let (handle, joiner) = spawn_fixture_shard(config).unwrap();
     let send = |request, caller: &RequestCaller| {
         handle.dispatch_op(request, caller.clone(), tracing::Span::none())
     };

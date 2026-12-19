@@ -9846,7 +9846,7 @@ mod tests {
             assert_eq!(read.open_table(AGE).unwrap().len().unwrap(), MEMORIES);
         });
 
-        let (handle, joiner) = spawn_shard(0, config).unwrap();
+        let (handle, joiner) = space_operations::spawn_fixture_shard(config).unwrap();
         let cycle = tokio::time::timeout(Duration::from_secs(10), async {
             assert_eq!(
                 handle.space_registry_sample().await.unwrap().cold_opens(),
@@ -10254,7 +10254,7 @@ mod tests {
         )
         .with_space_string("lifecycle-receipt-replay".into());
         let config = stub_spawn_config(root.path()).with_generation_custody(Some(keys));
-        let (handle, joiner) = spawn_shard(0, config).unwrap();
+        let (handle, joiner) = space_operations::spawn_fixture_shard(config).unwrap();
         let created = handle
             .dispatch_op(
                 RequestBody::SpaceCreate(SpaceCreateRequest {
@@ -10358,7 +10358,8 @@ mod tests {
 
         let mut cfg = stub_spawn_config(dir).with_generation_custody(Some(keys));
         cfg.dispatcher = Arc::new(TestStubDispatcher { fingerprint });
-        let (handle, joiner) = spawn_shard(0, cfg).expect("spawn with offered model");
+        let (handle, joiner) =
+            space_operations::spawn_fixture_shard(cfg).expect("spawn with offered model");
         let caller = caller.delegated(Some(brain_core::SubjectId::from_bytes([9; 16])));
         let encoded = handle
             .dispatch_op(
@@ -10391,7 +10392,7 @@ mod tests {
     async fn exact_space_refuses_a_creating_entity_resolve() {
         let (dir, keys, caller) = space_operations::published_encode_fixture();
         let cfg = stub_spawn_config(dir.path()).with_generation_custody(Some(keys));
-        let (handle, joiner) = spawn_shard(0, cfg).expect("spawn shard");
+        let (handle, joiner) = space_operations::spawn_fixture_shard(cfg).expect("spawn shard");
         let created = handle
             .dispatch_op(
                 RequestBody::EntityResolve(brain_protocol::EntityResolveRequest {
@@ -10457,7 +10458,7 @@ mod tests {
             brain_metadata::api_keys::bits::FULL,
         );
         let cfg = stub_spawn_config(dir.path()).with_generation_custody(Some(keys));
-        let (handle, joiner) = spawn_shard(0, cfg).expect("spawn shard");
+        let (handle, joiner) = space_operations::spawn_fixture_shard(cfg).expect("spawn shard");
         let delete =
             || RequestBody::SpaceDelete(brain_protocol::SpaceDeleteRequest { act_as: None });
 
@@ -10532,7 +10533,7 @@ mod tests {
             fingerprint: MODEL_B,
         });
         assert!(matches!(
-            spawn_shard(0, cfg),
+            space_operations::spawn_fixture_shard(cfg),
             Err(ShardError::EmbeddingModelConflict(
                 ModelBindError::AlreadyBoundToAnother {
                     bound: MODEL_A,
@@ -10553,7 +10554,7 @@ mod tests {
             fingerprint: MODEL_B,
         });
         assert!(matches!(
-            spawn_shard(0, cfg),
+            space_operations::spawn_fixture_shard(cfg),
             Err(ShardError::EmbeddingModelConflict(
                 ModelBindError::AlreadyBoundToAnother {
                     bound: MODEL_A,

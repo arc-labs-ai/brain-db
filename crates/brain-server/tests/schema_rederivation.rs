@@ -734,21 +734,28 @@ fn open_candidate(prompt: &Value) -> Option<Value> {
     Some(row)
 }
 
+/// The composer's `predicate` proposal over "<subject> <predicate> <object>",
+/// made only for a memory's first compose request; a safety-net follow-up
+/// proposes nothing. Its parts are quoted from the utterance, never cited by
+/// the detector's hints: a compose request is sent before detection settles,
+/// so a request may carry no hints at all.
 fn candidate(prompt: &Value, predicate: &str, polarity: Polarity) -> Option<Value> {
+    if prompt["followup"] == true {
+        return None;
+    }
     let utterance = prompt["utterance"].as_str()?;
     utterance.find(predicate)?;
     let key = format!("{NAMESPACE}:{predicate}");
-    let findings = prompt["findings"].as_array()?;
-    let first = findings.iter().find(|row| row["start"] == 0)?;
-    let last = findings.iter().find(|row| row["end"] == utterance.len())?;
+    let (subject, _) = utterance.split_once(' ')?;
+    let (_, object) = utterance.rsplit_once(' ')?;
     let mut row = declared_proposal(
         prompt,
         &key,
         predicate,
         AssertionKind::State,
         &[
-            ("subject", json!({"entity": {"span_id": first["span_id"]}})),
-            ("object", json!({"entity": {"span_id": last["span_id"]}})),
+            ("subject", json!({"entity": {"quote": subject}})),
+            ("object", json!({"entity": {"quote": object}})),
         ],
     )?;
     row["polarity"] = json!(match polarity {

@@ -63,6 +63,21 @@ async fn direct_corpus(client: &mut Client, size: usize) -> Vec<u128> {
             .encode(SPACE, SUBJECT, &format!("quasar catalogue record {n}"))
             .await;
     }
+    // Embeddings and links change a recall's ranking until they land.
+    tokio::time::timeout(POLL_DEADLINE, async {
+        loop {
+            let status = client.space_status(SPACE, SUBJECT).await;
+            if status.embedding_pending == 0
+                && status.auto_edges_pending == 0
+                && status.temporal_edges_pending == 0
+            {
+                break;
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    })
+    .await
+    .expect("the corpus's embeddings and links land");
     tokio::time::timeout(POLL_DEADLINE, async {
         loop {
             let direct = ids(&recall(client, request(SPACE, size as u32, false)).await);

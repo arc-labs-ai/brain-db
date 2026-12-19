@@ -1369,7 +1369,7 @@ mod tests {
             EncodeRequest, ForgetMode, ForgetRequest, RequestBody, ResponseBody, WaitMode,
         };
 
-        use crate::shard::{spawn_shard, tests::stub_dispatcher, ShardSpawnConfig};
+        use crate::shard::{tests::stub_dispatcher, ShardSpawnConfig};
 
         let (root, keys, fixture_caller) = published_encode_fixture();
         let caller = RequestCaller::from_scope(
@@ -1388,7 +1388,8 @@ mod tests {
             config.forget_grace = ForgetGrace::new(Duration::from_secs(60)).unwrap();
             config
         };
-        let (handle, joiner) = spawn_shard(0, config()).unwrap();
+        let (handle, joiner) =
+            crate::shard::space_operations::spawn_fixture_shard(config()).unwrap();
         let encoded = handle
             .dispatch_op(
                 RequestBody::Encode(EncodeRequest {
@@ -1448,7 +1449,8 @@ mod tests {
             txn.commit().unwrap();
         }
 
-        let (handle, joiner) = spawn_shard(0, config()).unwrap();
+        let (handle, joiner) =
+            crate::shard::space_operations::spawn_fixture_shard(config()).unwrap();
         let outcome = handle
             .restore_memory(caller.namespace, caller.space_id, memory_id)
             .await;
@@ -1468,7 +1470,7 @@ mod tests {
             RequestBody, ResponseBody, RestoreOutcome, RestoreRequest, WaitMode,
         };
 
-        use crate::shard::{spawn_shard, tests::stub_dispatcher, DispatchError, ShardSpawnConfig};
+        use crate::shard::{tests::stub_dispatcher, DispatchError, ShardSpawnConfig};
 
         let (root, keys, fixture_caller) = published_encode_fixture();
         let caller = RequestCaller::from_scope(
@@ -1486,7 +1488,8 @@ mod tests {
             config.rerank.enabled = false;
             config
         };
-        let (handle, joiner) = spawn_shard(0, config()).unwrap();
+        let (handle, joiner) =
+            crate::shard::space_operations::spawn_fixture_shard(config()).unwrap();
         let encode = |text: &str| {
             handle.dispatch_op(
                 RequestBody::Encode(EncodeRequest {
@@ -1579,7 +1582,8 @@ mod tests {
         assert_eq!(before_retry.0, 2);
         assert!(before_retry.1 > 0);
 
-        let (handle, joiner) = spawn_shard(0, config()).unwrap();
+        let (handle, joiner) =
+            crate::shard::space_operations::spawn_fixture_shard(config()).unwrap();
         for (key, initial, expected) in [
             (81, restored, RestoreOutcome::Restored),
             (82, active, RestoreOutcome::AlreadyActive),

@@ -104,7 +104,7 @@ mod write_group;
 mod write_pipeline;
 mod writes;
 #[cfg(test)]
-pub use tests::published_encode_fixture;
+pub use tests::{published_encode_fixture, spawn_fixture_shard};
 
 pub use adapters::SpaceDerivationAdapter;
 pub use admin::{BackfillWrite, SpaceRequeueOutcome, SpaceRequeueReport};
