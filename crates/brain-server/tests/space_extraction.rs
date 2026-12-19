@@ -510,6 +510,7 @@ async fn extract_once(svc: &mut Client) -> (EncodeResponse, ExtractedView) {
     assert_eq!(
         response.pending_stages,
         [
+            StageKind::Embedding,
             StageKind::AutoEdge,
             StageKind::TemporalEdge,
             StageKind::Extractor

@@ -542,7 +542,7 @@ async fn txn_recall_invariants_hold_across_request_shapes() {
         assert_eq!(
             opcode,
             Opcode::RecallResp.as_u16(),
-            "expected RecallResp; got opcode {opcode}",
+            "expected RecallResp; got opcode {opcode}: {body:?}",
         );
         match body {
             ResponseBody::Recall(r) => {

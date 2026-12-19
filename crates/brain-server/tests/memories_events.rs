@@ -242,7 +242,12 @@ async fn memories_events_filtered_resume_and_lifecycle() {
         let mut subscriber = Subscriber::open(&server, None, Some(watched)).await;
 
         writer.forget(SPACE, SUBJECT, watched).await;
-        let forgotten = subscriber.history_notice().await;
+        let SubscriptionJournalEvent::Forgotten(forgotten) = subscriber
+            .notice(|event| matches!(event, SubscriptionJournalEvent::Forgotten(_)))
+            .await
+        else {
+            panic!("expected the watched memory's forget notice");
+        };
         drop(subscriber);
 
         let (_, body) = writer
