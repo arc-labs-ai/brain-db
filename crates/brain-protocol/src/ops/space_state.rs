@@ -34,6 +34,8 @@ pub struct SpaceStatusResponse {
     pub accepted_write_lsn: u64,
     pub settled_through_lsn: u64,
     pub settled: bool,
+    /// Writes whose memory still waits for its embedding.
+    pub embedding_pending: u64,
     pub extraction_pending: u64,
     pub entity_resolution_pending: u64,
     pub statement_indexing_pending: u64,
@@ -46,6 +48,11 @@ pub struct SpaceStatusResponse {
     pub first_failure: Option<SpaceStatusFailure>,
     pub latest_failure: Option<SpaceStatusFailure>,
     pub schema_rederivation: SchemaRederivationStatus,
+    /// Memories queued for embedding and extraction, as the space last
+    /// measured them.
+    pub processing_lag: u64,
+    /// The lag the space may reach before new writes wait for it to drain.
+    pub processing_lag_budget: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

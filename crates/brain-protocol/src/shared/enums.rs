@@ -158,6 +158,8 @@ pub enum LifecycleStage {
     StatementVectors = 4,
     AutoEdges = 5,
     TemporalEdges = 6,
+    /// The memory's embedding, written after its acknowledgement.
+    Embedding = 7,
 }
 
 #[derive(
@@ -196,6 +198,9 @@ pub enum StageKind {
     /// Entities, statements, relations extracted from memory text via
     /// the three-tier pipeline (pattern → classifier → LLM).
     Extractor = 2,
+    /// The memory's embedding, written after its acknowledgement; meaning
+    /// reads and similarity edges see the memory once it completes.
+    Embedding = 3,
 }
 
 /// Verdict of a completed stage. Carried on every `StageCompleted`

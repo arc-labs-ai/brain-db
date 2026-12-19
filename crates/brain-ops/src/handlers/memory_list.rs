@@ -877,6 +877,7 @@ pub fn take_row_point_reads() -> usize {
 
 fn wire_stage(stage: ReportedStage) -> MemoryPipelineStageWire {
     match stage {
+        ReportedStage::Embedding => MemoryPipelineStageWire::Embedding,
         ReportedStage::Extraction => MemoryPipelineStageWire::Extraction,
         ReportedStage::EntityResolution => MemoryPipelineStageWire::EntityResolution,
         ReportedStage::StatementIndexing => MemoryPipelineStageWire::StatementIndexing,

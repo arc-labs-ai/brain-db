@@ -305,7 +305,7 @@ impl SeededSpace {
                 source_context: None,
                 id,
                 text: row_text(slot),
-                vector: Box::new(unit_vector()),
+                vector: Some(Box::new(unit_vector())),
                 kind: MemoryKind::Episodic,
                 salience: Salience::default(),
                 session_id: SessionId::DEFAULT,

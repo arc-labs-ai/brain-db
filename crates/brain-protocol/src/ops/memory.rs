@@ -1009,6 +1009,7 @@ pub struct MemoryRowCounts {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MemoryPipelineStageWire {
+    Embedding,
     Extraction,
     EntityResolution,
     StatementIndexing,
@@ -1752,6 +1753,12 @@ pub struct EncodeResponse {
     /// one response without opening a subscribe stream.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub trace: Option<EncodeTrace>,
+    /// Memories of the space still queued for processing (embedding and
+    /// extraction) when this write was acknowledged. Lag is not an error: a
+    /// write is refused for lag only once the space stays above its budget
+    /// past the write's deadline.
+    #[serde(default)]
+    pub processing_lag: u64,
 }
 
 /// Full synchronous write-analysis trace for one ENCODE, surfaced on the
@@ -2358,6 +2365,14 @@ pub struct RecallResponseFrame {
     /// frame, with no passage memories, resolved cell or claims.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_result: Option<EventResultWire>,
+    /// The space's settled watermark when the read started: every write at
+    /// or below this LSN was fully processed (meaning, facts, links) and is
+    /// visible to this read. Text matches can come from newer writes.
+    #[serde(default)]
+    pub settled_through_lsn: u64,
+    /// The space's newest accepted write when the read started.
+    #[serde(default)]
+    pub accepted_write_lsn: u64,
 }
 
 impl RecallResponseFrame {
@@ -2385,6 +2400,8 @@ impl RecallResponseFrame {
             estimated_remaining: None,
             trace,
             event_result: Some(event_result),
+            settled_through_lsn: 0,
+            accepted_write_lsn: 0,
         }
     }
 
@@ -4088,6 +4105,7 @@ mod serde_smoke {
             pending_stages: vec![StageKind::Extractor],
             has_active_schema: true,
             trace: Some(trace),
+            processing_lag: 0,
         };
         let body = ResponseBody::Encode(resp);
         let bytes = body.encode();

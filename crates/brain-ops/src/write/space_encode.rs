@@ -256,7 +256,7 @@ mod tests {
             source_context: Some(source_context),
             id: MemoryId::pack(namespace, slot, 1),
             text: "quarterly garden plans".into(),
-            vector: Box::new([0.25; brain_embed::VECTOR_DIM]),
+            vector: Some(Box::new([0.25; brain_embed::VECTOR_DIM])),
             kind: MemoryKind::Episodic,
             salience: Salience::default(),
             session_id: SessionId(6),
@@ -461,7 +461,10 @@ mod tests {
             else {
                 unreachable!();
             };
-            let buffers = (text.as_ptr(), vector.as_ptr());
+            let buffers = (
+                text.as_ptr(),
+                vector.as_deref().map(|vector| vector.as_ptr()),
+            );
             let expected_source = source_context.clone();
             let intent = SpaceEncodeIntent::new(identity, catalog, request, write).unwrap();
             assert_eq!(intent.namespace(), NamespaceId::from(PRIMARY));
@@ -486,7 +489,13 @@ mod tests {
             else {
                 unreachable!();
             };
-            assert_eq!(buffers, (text.as_ptr(), vector.as_ptr()));
+            assert_eq!(
+                buffers,
+                (
+                    text.as_ptr(),
+                    vector.as_deref().map(|vector| vector.as_ptr())
+                )
+            );
             assert_eq!(text, "quarterly garden plans");
             assert_eq!(source_context, &expected_source);
             assert_eq!(*ingested_at, 22);

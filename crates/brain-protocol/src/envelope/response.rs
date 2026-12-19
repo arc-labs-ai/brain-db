@@ -845,6 +845,7 @@ mod tests {
             ],
             has_active_schema: true,
             trace: None,
+            processing_lag: 0,
         }));
     }
 
@@ -868,6 +869,7 @@ mod tests {
             pending_stages: Vec::new(),
             has_active_schema: false,
             trace: None,
+            processing_lag: 0,
         }));
     }
 
@@ -958,6 +960,8 @@ mod tests {
             is_final: false,
             cumulative_count: 1,
             estimated_remaining: Some(9),
+            settled_through_lsn: 0,
+            accepted_write_lsn: 0,
         }));
     }
 
@@ -1101,6 +1105,8 @@ mod tests {
                     query_hedge_won: false,
                 },
             })),
+            settled_through_lsn: 0,
+            accepted_write_lsn: 0,
         }));
     }
 
@@ -1352,6 +1358,8 @@ mod tests {
                 is_final: false,
                 cumulative_count: 0,
                 estimated_remaining: Some(10),
+                settled_through_lsn: 0,
+                accepted_write_lsn: 0,
             }),
             ResponseBody::Recall(RecallResponseFrame {
                 event_result: None,
@@ -1369,6 +1377,8 @@ mod tests {
                 is_final: false,
                 cumulative_count: 5,
                 estimated_remaining: Some(5),
+                settled_through_lsn: 0,
+                accepted_write_lsn: 0,
             }),
             ResponseBody::Recall(RecallResponseFrame {
                 event_result: None,
@@ -1386,6 +1396,8 @@ mod tests {
                 is_final: true,
                 cumulative_count: 10,
                 estimated_remaining: Some(0),
+                settled_through_lsn: 0,
+                accepted_write_lsn: 0,
             }),
         ];
         let encoded: Vec<Vec<u8>> = seq.iter().map(ResponseBody::encode).collect();
@@ -1424,6 +1436,8 @@ mod tests {
                 is_final: true,
                 cumulative_count: 0,
                 estimated_remaining: None,
+                settled_through_lsn: 0,
+                accepted_write_lsn: 0,
             })
             .is_final(),
             Some(true)

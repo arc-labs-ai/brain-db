@@ -80,6 +80,8 @@ fn base_frame() -> RecallResponseFrame {
         cumulative_count: 0,
         estimated_remaining: None,
         trace: None,
+        settled_through_lsn: 0,
+        accepted_write_lsn: 0,
     }
 }
 

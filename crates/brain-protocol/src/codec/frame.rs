@@ -626,6 +626,9 @@ mod tests {
             schema_rederivation: SchemaRederivationStatus::idle(SchemaGenerationId::from_bytes(
                 [0x32; 32],
             )),
+            embedding_pending: 0,
+            processing_lag: 0,
+            processing_lag_budget: 0,
         };
         let populated = SpaceStatusResponse {
             accepted_write_lsn: u64::MAX,
@@ -666,6 +669,9 @@ mod tests {
                 1,
             )
             .expect("running rebuild with pending tickets and a terminal failure"),
+            embedding_pending: 0,
+            processing_lag: 0,
+            processing_lag_budget: 0,
         };
         let status_opcode = Opcode::from_u16(0x00e0).expect("status response opcode");
         check_malformed_schema_status(status_opcode, &populated);

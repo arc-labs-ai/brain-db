@@ -607,6 +607,7 @@ fn sample_encode_response() -> EncodeResponse {
         pending_stages: vec![StageKind::AutoEdge],
         has_active_schema: true,
         trace: None,
+        processing_lag: 0,
     }
 }
 
@@ -2648,6 +2649,8 @@ define predicate calibrated {
         is_final: true,
         cumulative_count: 1,
         estimated_remaining: Some(0),
+        settled_through_lsn: 0,
+        accepted_write_lsn: 0,
     };
     cases.push(resp_case(
         "resp_recall",
@@ -2676,6 +2679,8 @@ define predicate calibrated {
         is_final: true,
         cumulative_count: 0,
         estimated_remaining: Some(0),
+        settled_through_lsn: 0,
+        accepted_write_lsn: 0,
     };
     cases.push(resp_case(
         "resp_recall_empty",
@@ -2731,6 +2736,8 @@ define predicate calibrated {
         is_final: true,
         cumulative_count: 0,
         estimated_remaining: Some(0),
+        settled_through_lsn: 0,
+        accepted_write_lsn: 0,
     };
     cases.push(resp_case(
         "resp_recall_contested",
@@ -2906,6 +2913,8 @@ define predicate calibrated {
                 query_hedge_won: false,
             },
         })),
+        settled_through_lsn: 0,
+        accepted_write_lsn: 0,
     };
     cases.push(resp_case(
         "resp_recall_trace",
@@ -3299,6 +3308,9 @@ define predicate calibrated {
             memory_id: None,
         }),
         schema_rederivation: SchemaRederivationStatus::idle(STORED_SCHEMA_GENERATION),
+        embedding_pending: 0,
+        processing_lag: 0,
+        processing_lag_budget: 0,
     };
     cases.push(resp_case(
         "resp_space_status",
@@ -3388,6 +3400,9 @@ define predicate calibrated {
             0,
         )
         .expect("completed schema re-derivation progress"),
+        embedding_pending: 0,
+        processing_lag: 0,
+        processing_lag_budget: 0,
     };
     cases.push(resp_case(
         "resp_space_status_schema_rederivation",
@@ -4123,6 +4138,8 @@ define predicate calibrated {
         is_final: true,
         cumulative_count: 0,
         estimated_remaining: Some(0),
+        settled_through_lsn: 0,
+        accepted_write_lsn: 0,
     });
     cases.push(frame_case(
         "frame_recall_eos",
@@ -5780,6 +5797,7 @@ define predicate calibrated {
         pending_stages: vec![StageKind::Extractor, StageKind::AutoEdge],
         has_active_schema: true,
         trace: None,
+        processing_lag: 0,
     };
     cases.push(resp_case(
         "resp_encode_vector_direct",

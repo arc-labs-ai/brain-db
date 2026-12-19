@@ -28,7 +28,7 @@ fn upsert_phase() -> Phase {
         source_context: None,
         id: memory(),
         text: "ticket ACME-1247".into(),
-        vector: Box::new([0.0; VECTOR_DIM]),
+        vector: Some(Box::new([0.0; VECTOR_DIM])),
         kind: MemoryKind::Semantic,
         salience: Salience::new(0.5),
         session_id: SessionId::from(9),
