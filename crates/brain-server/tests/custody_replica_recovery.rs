@@ -1120,7 +1120,12 @@ async fn reanchor_preserves_existing_replica_and_survives_interruption() {
     fs::remove_dir_all(unquarantined.replica(CustodyReplica::Spaces)).unwrap();
     let (status, body) = reanchor(&server, unquarantined.paths.uuid(), "spaces", 0, true).await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(body["quarantine"], "none", "{body}");
+    // A background worker that opens the namespace first finds the loss and
+    // quarantines it; the re-anchor then lifts it with nothing held.
+    assert!(
+        body["quarantine"] == "none" || body["quarantine"] == "lifted",
+        "{body}"
+    );
     assert_eq!(body["held_replayed"], 0, "{body}");
     server.stop().await;
 }
