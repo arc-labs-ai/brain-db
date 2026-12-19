@@ -669,6 +669,13 @@ mod settlement {
             assert_eq!(failure.stage, LifecycleStage::Extraction);
             assert_eq!(failure.cause, LifecycleFailureCause::RetryExhausted);
             if let Some(previous) = previous {
+                // The lag budget is measured at each boot; everything else
+                // the status reports survives the restart unchanged.
+                assert!(value.processing_lag_budget > 0);
+                let previous = SpaceStatusResponse {
+                    processing_lag_budget: value.processing_lag_budget,
+                    ..previous
+                };
                 assert_eq!(value, previous);
             }
             previous = Some(value);
