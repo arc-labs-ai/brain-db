@@ -594,6 +594,7 @@ mod tests {
         assert_eq!(
             ack.pending_stages,
             [
+                StageKind::Embedding,
                 StageKind::AutoEdge,
                 StageKind::TemporalEdge,
                 StageKind::Extractor
