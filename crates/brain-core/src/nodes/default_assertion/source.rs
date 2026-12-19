@@ -3,8 +3,10 @@ use crate::time::{Span, TimePoint, TimePrecision};
 
 use super::Zone;
 
+mod utterance;
 mod validate;
 
+pub use utterance::{AgentKind, SourceKind, Utterance, UtteranceParts, MAX_PARTICIPANTS};
 pub use validate::SourceContextError;
 
 /// Provenance for a memory and its segments, separate from the memory text.
@@ -18,6 +20,14 @@ pub struct SourceContext {
     /// - Email "I signed the quote" → `parts.creator=Ana, parts.submitter=mail bridge`.
     /// - Sensor "Flow 2 L/s" → `parts.creator=probe A, parts.created_at=device timestamp`.
     parts: SourceContextParts,
+
+    /// Who takes part in the content and what kind of content it is.
+    ///
+    /// - Chat "I moved" by Nate to Joanna → `utterance.source_kind=conversation_turn`.
+    /// - Policy "We require badges" → `utterance.organization=Acme`.
+    ///
+    /// `None` when the writer declared none; most contexts carry none.
+    utterance: Option<Box<Utterance>>,
 }
 
 /// The source-supplied provenance presented for validation.

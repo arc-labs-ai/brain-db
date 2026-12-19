@@ -717,7 +717,7 @@ reason_tags!(diagnostic_tag, read_diagnostic, AdmissionDiagnosticKind, "admissio
     10 => SlotQuoteNotFound, 11 => SlotQuoteAmbiguous, 12 => TimeInvalidEdtf,
     13 => TimePrecisionMismatch, 14 => TimeDurationMismatch, 15 => TimeActualAfterCreatedAt,
     16 => TimeUnsplitRange, 17 => TimeYearFromReference, 18 => UngroundedValue,
-    19 => ReplacedValueDenied,
+    19 => ReplacedValueDenied, 20 => UnresolvedReference,
 );
 
 /// Compose reason tags are dense from 0; `MalformedTimeAt` carries a fact
@@ -741,6 +741,7 @@ fn write_compose_reason(out: &mut Writer, reason: ComposeReason) -> CodecResult<
         ComposeReason::InvalidSchema => 13,
         ComposeReason::NounPhraseDecomposition => 14,
         ComposeReason::UnsourcedDenial => 15,
+        ComposeReason::SpeechAct => 16,
     };
     out.byte(tag)
 }
@@ -763,6 +764,7 @@ fn read_compose_reason(r: &mut Reader<'_>) -> CodecResult<ComposeReason> {
         13 => ComposeReason::InvalidSchema,
         14 => ComposeReason::NounPhraseDecomposition,
         15 => ComposeReason::UnsourcedDenial,
+        16 => ComposeReason::SpeechAct,
         tag => {
             return Err(AssertionSetCodecError::Tag {
                 section: "compose reason",
@@ -1550,6 +1552,7 @@ mod tests {
             ComposeReason::InvalidSchema,
             ComposeReason::NounPhraseDecomposition,
             ComposeReason::UnsourcedDenial,
+            ComposeReason::SpeechAct,
         ];
         for (tag, reason) in reasons.into_iter().enumerate() {
             let mut out = Writer {
@@ -1586,6 +1589,7 @@ mod tests {
             AdmissionDiagnosticKind::TimeYearFromReference,
             AdmissionDiagnosticKind::UngroundedValue,
             AdmissionDiagnosticKind::ReplacedValueDenied,
+            AdmissionDiagnosticKind::UnresolvedReference,
         ];
         for (tag, kind) in diagnostics.into_iter().enumerate() {
             assert_eq!(diagnostic_tag(kind), tag as u8, "{kind:?}");

@@ -1,3 +1,4 @@
+mod deixis;
 mod links;
 mod predication;
 mod schema_validation;
@@ -25,6 +26,8 @@ use brain_core::nodes::{
 use brain_core::time::Span;
 use serde::Deserialize;
 use serde_json::Value;
+
+use deixis::{Reference, Resolution};
 
 use super::{
     fact_quantity,
@@ -117,6 +120,7 @@ fn decode_document(
     let questions = answered_questions(proposed_questions, &locator, scope);
     let names = named_mentions(proposed_names, input, scope);
     let mut identities = HashMap::new();
+    let mut deictic = Vec::new();
     let mut diagnostics = Vec::new();
     let mut pending_links = Vec::with_capacity(assertions.len());
     let mut candidates: Vec<_> = (0u32..)
@@ -139,11 +143,17 @@ fn decode_document(
                 }
                 let fact: Fact = serde_json::from_value(std::mem::take(row))
                     .map_err(|_| path.refuse(ComposeReason::InvalidSchema))?;
+                if fact.speech_act {
+                    deictic.extend(fact.deictic_quotes(input.memory_text(), scope));
+                    return Err(path.refuse(ComposeReason::SpeechAct));
+                }
                 let BoundFact {
                     candidate,
                     local_id,
                     links,
+                    deictic: quoted,
                 } = fact.bind(input, &locator, full.zip(scope), path, id, &mut citations)?;
+                deictic.extend(quoted);
                 if let Some(local_id) = local_id {
                     identities
                         .entry(local_id)
@@ -241,6 +251,7 @@ fn decode_document(
                 .with_diagnostics(diagnostics.into_boxed_slice())
                 .with_questions(questions)
                 .with_names(names)
+                .with_deictic(deictic)
         })
     })
 }
@@ -503,6 +514,9 @@ struct Fact {
     /// The value the fact states for its subject when that value is itself a
     /// time; `time` stays when the fact holds.
     value_time: Option<WireValueTime>,
+    /// Whether the fact is only the turn's own conversational act.
+    #[serde(default)]
+    speech_act: bool,
 }
 
 #[derive(Deserialize)]
@@ -554,6 +568,9 @@ struct Role {
     /// The named referent's kind, a referent label key.
     #[serde(default)]
     kind: Option<Box<str>>,
+    /// What the role's words refer to.
+    #[serde(default, rename = "ref")]
+    reference: Option<Reference>,
 }
 
 #[derive(Deserialize)]
@@ -670,6 +687,8 @@ struct BoundFact {
     candidate: AssertionCandidate,
     local_id: Option<Box<str>>,
     links: Vec<WireLink>,
+    /// The quoted spans of roles referring to an agent of the utterance.
+    deictic: Vec<Span>,
 }
 
 impl Fact {
@@ -892,6 +911,7 @@ impl Fact {
                     Surface::Value(_) => None,
                 }),
         );
+        let mut deictic = Vec::new();
         for (
             index,
             Role {
@@ -899,6 +919,7 @@ impl Fact {
                 surface,
                 name,
                 kind: named_kind,
+                reference,
             },
         ) in self.roles.into_iter().enumerate()
         {
@@ -910,6 +931,37 @@ impl Fact {
                 .map(|role| role.structural_slot());
             let slot = role_slot(&role, declared_slot);
             let role_path = path.field(Roles).item(index)?;
+            if let Some(reference) = reference.filter(|reference| reference.is_deictic()) {
+                if let Surface::Quote(quote) = &surface {
+                    deictic.extend(quoted_span(
+                        evidence.text,
+                        evidence.locator,
+                        &evidence.scopes,
+                        quote,
+                    ));
+                }
+                match reference.resolve(input.source(), span) {
+                    Resolution::Agent(agent) => {
+                        let value = CandidateSlot::Entity(CandidateEntity::new(
+                            CandidateEntityRef::Source(agent),
+                            None,
+                            false,
+                        ));
+                        let field = bind_role(role, value, &mut occupied, slot);
+                        if is_circumstance(field.slot()) {
+                            circumstances.push(field);
+                        } else {
+                            roles.push(field);
+                        }
+                    }
+                    Resolution::Unresolved | Resolution::Mentioned => {
+                        evidence
+                            .diagnostics
+                            .push((AdmissionDiagnosticKind::UnresolvedReference, role_path));
+                    }
+                }
+                continue;
+            }
             let grounded = match &surface {
                 Surface::Value(value) if holds_referent(slot) => {
                     ground_participant_value(input, span, value, quoted_roles.contains(&role))
@@ -981,13 +1033,7 @@ impl Fact {
                 }
             }
             let field = bind_role(role, value, &mut occupied, slot);
-            if matches!(
-                field.slot(),
-                StructuralSlot::Location
-                    | StructuralSlot::Reason
-                    | StructuralSlot::Manner
-                    | StructuralSlot::Condition
-            ) {
+            if is_circumstance(field.slot()) {
                 circumstances.push(field);
             } else {
                 roles.push(field);
@@ -1114,8 +1160,51 @@ impl Fact {
             candidate,
             local_id: self.id,
             links: self.links,
+            deictic,
         })
     }
+
+    /// The quoted spans of this fact's roles that refer to an agent of the
+    /// utterance, located inside `scope`.
+    fn deictic_quotes(&self, text: &str, scope: Option<Span>) -> Vec<Span> {
+        let Some(scope) = scope else {
+            return Vec::new();
+        };
+        let locator = QuoteLocator::new(text);
+        let scopes = [scope];
+        self.roles
+            .iter()
+            .filter(|role| role.reference.is_some_and(Reference::is_deictic))
+            .filter_map(|role| match &role.surface {
+                Surface::Quote(quote) => quoted_span(text, &locator, &scopes, quote),
+                Surface::Value(_) => None,
+            })
+            .collect()
+    }
+}
+
+/// Where a role's quote stands: its located span, else its first occurrence
+/// inside the narrowest scope holding it when the words recur. Every other
+/// occurrence shares its spelling, which is what suppression compares.
+fn quoted_span(
+    text: &str,
+    locator: &QuoteLocator<'_>,
+    scopes: &[Span],
+    quote: &str,
+) -> Option<Span> {
+    if let Ok(found) = locator.locate(quote, scopes) {
+        return Some(found.span());
+    }
+    let quote = quote.trim();
+    if quote.is_empty() {
+        return None;
+    }
+    scopes.iter().find_map(|scope| {
+        let start = scope.start() as usize;
+        let offset = text.get(start..scope.end() as usize)?.find(quote)?;
+        let from = u32::try_from(start + offset).ok()?;
+        Span::new(from, from + u32::try_from(quote.len()).ok()?).ok()
+    })
 }
 
 /// A declared entity role can supply its citation and resolved spelling as two entries.
@@ -1360,6 +1449,17 @@ fn bind_role(
         }
         slot => CandidateRole::Slot { slot, value },
     }
+}
+
+/// Whether a filler in `slot` is a circumstance of the fact rather than a role.
+fn is_circumstance(slot: StructuralSlot) -> bool {
+    matches!(
+        slot,
+        StructuralSlot::Location
+            | StructuralSlot::Reason
+            | StructuralSlot::Manner
+            | StructuralSlot::Condition
+    )
 }
 
 /// Whether a role in `slot` holds a participant: a referent the memory names,

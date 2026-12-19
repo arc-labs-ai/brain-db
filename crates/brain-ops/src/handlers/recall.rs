@@ -1296,6 +1296,9 @@ impl ResidentRecall {
         )?;
         let claim_outcome = output.take_claim();
         let relevance = output.relevance();
+        let premise = output
+            .premise()
+            .map(brain_protocol::ops::memory::PremiseWire::from);
         let (matches, metrics) = output.into_parts();
         let mut ids = Vec::with_capacity(matches.len());
         let mut memories = Vec::with_capacity(matches.len());
@@ -1470,6 +1473,7 @@ impl ResidentRecall {
         let declared_cell = self.claim.as_ref().and(req.resolved_cell.clone());
         let mut frame = recall_frame(memories, &answer, declared_cell, trace);
         frame.relevance = relevance.into();
+        frame.premise = premise;
         if let Some(outcome) = &claim_outcome {
             attach_claim_evidence(&mut frame, outcome.reading());
         }
@@ -2078,6 +2082,7 @@ fn recall_frame(
         claims_next_cursor,
         evidence_complete: answer.evidence_complete,
         relevance: brain_protocol::ops::memory::RecallRelevanceWire::Unjudged,
+        premise: None,
         memories,
         is_final: true,
         cumulative_count,

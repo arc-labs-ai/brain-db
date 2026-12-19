@@ -427,12 +427,18 @@ pub async fn compose_windows<F: Future<Output = ()>>(
     }
     let findings = input.findings();
     let grounding = input.observation.map(|obs| obs.timing.start(Stage::Ground));
-    let mut names: Vec<_> = merged.names.into_iter().collect();
+    let deictic = ground::Deixis::new(input.memory_text(), merged.deictic);
+    let mut names: Vec<_> = merged
+        .names
+        .into_iter()
+        .filter(|name| !deictic.covers(name.span))
+        .collect();
     names.sort_unstable_by_key(|name| (name.span.start(), name.span.end(), name.label));
     ground::bind(
         &input,
         findings,
         &names,
+        &deictic,
         &mut merged.rows,
         merged.limits.max_roles,
     );
@@ -447,7 +453,8 @@ pub async fn compose_windows<F: Future<Output = ()>>(
         value: grounded?
             .with_diagnostics(merged.diagnostics.into_boxed_slice())
             .with_questions(merged.questions)
-            .with_names(names),
+            .with_names(names)
+            .with_deictic(deictic.into_spans()),
     })
 }
 
@@ -599,6 +606,7 @@ struct Merged {
     limits: ComposeLimits,
     questions: AnsweredQuestions,
     names: HashSet<NamedMention>,
+    deictic: Vec<Span>,
 }
 
 impl Merged {
@@ -612,6 +620,7 @@ impl Merged {
             limits,
             questions: AnsweredQuestions::default(),
             names: HashSet::new(),
+            deictic: Vec::new(),
         }
     }
 
@@ -712,6 +721,11 @@ impl Merged {
         for name in output.names() {
             if self.names.len() < MAX_DETECTED_SPANS {
                 self.names.insert(*name);
+            }
+        }
+        for span in output.deictic() {
+            if self.deictic.len() < MAX_DETECTED_SPANS && !self.deictic.contains(span) {
+                self.deictic.push(*span);
             }
         }
         let mut redirects = HashMap::new();
@@ -936,3 +950,6 @@ fn sense(text: &str) -> String {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod deixis_tests;

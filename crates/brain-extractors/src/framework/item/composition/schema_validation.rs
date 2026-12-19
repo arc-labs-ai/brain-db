@@ -6,6 +6,11 @@ use serde_json::Value;
 use super::response_schema;
 use crate::framework::fact_validation::ValidationPath;
 
+/// Labels the provider schema requires but a decoded fact may omit: an absent
+/// `ref` leaves the role unlabelled (grounding resolves its words) and an
+/// absent `speech_act` reads as a claim.
+const UNLABELLED_WHEN_ABSENT: [&str; 2] = ["ref", "speech_act"];
+
 pub fn check(
     schema: &Value,
     value: &mut Value,
@@ -94,11 +99,13 @@ pub fn check(
                 check(child, value, path.field(field), true, repairs)?;
             }
         }
-        if let Some(name) = properties.keys().find(|name| !fields.contains_key(*name)) {
+        if let Some(name) = properties.keys().find(|name| {
+            !fields.contains_key(*name) && !UNLABELLED_WHEN_ABSENT.contains(&name.as_str())
+        }) {
             let field = FactField::from_name(name).expect("embedded compose property");
             return Err(path.field(field).refuse(ComposeReason::InvalidSchema));
         }
-        if properties.len() != fields.len() {
+        if fields.keys().any(|name| !properties.contains_key(name)) {
             return Err(invalid());
         }
     }

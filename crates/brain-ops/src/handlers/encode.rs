@@ -309,10 +309,15 @@ impl PreparedNativeEncode {
             .transpose()
     }
 
-    /// Embed this write's text through the shard's window, whose pass sends
-    /// its hedge as `hedge` says.
+    /// Embed this write's meaning through the shard's window, whose pass
+    /// sends its hedge as `hedge` says: the text paired with its speaker's
+    /// name ([`SourceContext::meaning_text`]); the stored text is unchanged.
     pub async fn embed(&self, hedge: crate::WriteEmbedHedge) -> Result<[f32; VECTOR_DIM], OpError> {
-        crate::embedding::embed_batched_reactor_safe(&self.dispatcher, &self.request.text, hedge)
+        let meaning = self.source_context.as_ref().map_or(
+            std::borrow::Cow::Borrowed(self.request.text.as_str()),
+            |source| source.meaning_text(&self.request.text),
+        );
+        crate::embedding::embed_batched_reactor_safe(&self.dispatcher, &meaning, hedge)
             .await
             .map_err(|error| OpError::ExecError(brain_planner::ExecError::EmbedFailed(error)))
     }

@@ -313,6 +313,10 @@
               "type": "null"
             }
           ]
+        },
+        "speech_act": {
+          "type": "boolean",
+          "description": "True when the fact is only the conversational act the turn itself performs — greeting, thanking, apologising, asking, saying goodbye, addressing someone — rather than a claim about the world; false for every claim, including what someone says they did, feel, plan or hold."
         }
       },
       "required": [
@@ -329,7 +333,8 @@
         "source",
         "basis",
         "links",
-        "value_time"
+        "value_time",
+        "speech_act"
       ],
       "additionalProperties": false
     },
@@ -351,13 +356,27 @@
             "kind": {
               "type": "string",
               "description": "The kind of the referent the name names, from name_kinds, judged against the whole memory: a recurring meeting, a document or a device is a thing, not an organization. Empty when no kind fits."
+            },
+            "ref": {
+              "type": "string",
+              "enum": [
+                "speaker",
+                "addressee",
+                "reader",
+                "speaker_group",
+                "narrator",
+                "named",
+                "described"
+              ],
+              "description": "What the role's words refer to. speaker: whoever produced the content, or the segment holding the words — a first-person singular reference, or a subject the verb implies without writing it. addressee: the one particular listener the content speaks to. reader: whoever reads or follows the content, as instructions, manuals, policies and signs address them. speaker_group: a group the speaker belongs to and speaks for. narrator: a story's or document's own first-person narrator. named: a proper name. described: any other description, including a third-person pro-form resolved to the referent the memory names. Give no name for speaker, addressee, reader, speaker_group or narrator: Brain resolves them from the memory's metadata."
             }
           },
           "required": [
             "role",
             "quote",
             "name",
-            "kind"
+            "kind",
+            "ref"
           ],
           "additionalProperties": false
         },
@@ -369,11 +388,25 @@
             },
             "quote": {
               "type": "string"
+            },
+            "ref": {
+              "type": "string",
+              "enum": [
+                "speaker",
+                "addressee",
+                "reader",
+                "speaker_group",
+                "narrator",
+                "named",
+                "described"
+              ],
+              "description": "What the role's words refer to. speaker: whoever produced the content, or the segment holding the words — a first-person singular reference, or a subject the verb implies without writing it. addressee: the one particular listener the content speaks to. reader: whoever reads or follows the content, as instructions, manuals, policies and signs address them. speaker_group: a group the speaker belongs to and speaks for. narrator: a story's or document's own first-person narrator. named: a proper name. described: any other description, including a third-person pro-form resolved to the referent the memory names. Give no name for speaker, addressee, reader, speaker_group or narrator: Brain resolves them from the memory's metadata."
             }
           },
           "required": [
             "role",
-            "quote"
+            "quote",
+            "ref"
           ],
           "additionalProperties": false
         },
@@ -385,12 +418,26 @@
             },
             "value": {
               "type": "string",
-              "description": "A filler the text implies but does not quote. For a participant, the name the memory itself uses for that referent; leave the role out when the memory names no one, and never write a placeholder or a note such as unknown, unspecified or inferred."
+              "description": "A filler the text implies but does not quote. For a participant, the name the memory itself uses for that referent; for an implied speaker, addressee, reader, speaker_group or narrator — such as a subject the verb implies without writing it — an empty value with that ref. Leave the role out when the memory names no one, and never write a placeholder or a note such as unknown, unspecified or inferred."
+            },
+            "ref": {
+              "type": "string",
+              "enum": [
+                "speaker",
+                "addressee",
+                "reader",
+                "speaker_group",
+                "narrator",
+                "named",
+                "described"
+              ],
+              "description": "What the role's words refer to. speaker: whoever produced the content, or the segment holding the words — a first-person singular reference, or a subject the verb implies without writing it. addressee: the one particular listener the content speaks to. reader: whoever reads or follows the content, as instructions, manuals, policies and signs address them. speaker_group: a group the speaker belongs to and speaks for. narrator: a story's or document's own first-person narrator. named: a proper name. described: any other description, including a third-person pro-form resolved to the referent the memory names. Give no name for speaker, addressee, reader, speaker_group or narrator: Brain resolves them from the memory's metadata."
             }
           },
           "required": [
             "role",
-            "value"
+            "value",
+            "ref"
           ],
           "additionalProperties": false
         }

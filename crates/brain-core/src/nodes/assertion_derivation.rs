@@ -702,6 +702,14 @@ pub enum AdmissionDiagnosticKind {
     /// - Ticket "Deploy from main, not from the release branch." with the
     ///   release branch affirmed → the release branch is kept denied.
     ReplacedValueDenied,
+    /// A role the composer labelled as a reference to an agent of the
+    /// utterance (the speaker, the addressee, the reader, the speaker's group
+    /// or the narrator) names no one the source context declares; the fact
+    /// keeps its other fillers and omits this one, and no entity is created.
+    /// - Anonymous note "I paid the rent" → the payment is kept without a subject.
+    /// - Manual "You must reset the valve" with no declared audience group →
+    ///   the rule is kept without a subject.
+    UnresolvedReference,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -727,6 +735,7 @@ impl AdmissionDiagnosticKind {
                 | Self::TimeYearFromReference
                 | Self::UngroundedValue
                 | Self::ReplacedValueDenied
+                | Self::UnresolvedReference
         )
     }
 }

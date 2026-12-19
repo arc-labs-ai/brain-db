@@ -77,8 +77,8 @@ use std::borrow::Cow;
 
 use brain_core::nodes::source_context::SourceIdentity;
 use brain_core::nodes::{
-    Attachment, AudienceMember, CreatedAt, SegmentSource, Source, SourceContext,
-    SourceContextError, SourceContextParts, Zone,
+    AgentKind, Attachment, AudienceMember, CreatedAt, SegmentSource, Source, SourceContext,
+    SourceContextError, SourceContextParts, SourceKind, Utterance, UtteranceParts, Zone,
 };
 use brain_core::time::{Span, TimePoint, TimePrecision, ZoneOffset};
 use brain_core::MemoryId;
@@ -513,6 +513,58 @@ struct SourceContextRecord<'a> {
     lang: Option<Cow<'a, str>>,
     region: Option<Cow<'a, str>>,
     segments: Vec<SegmentRecord<'a>>,
+    #[serde(default)]
+    utterance: UtteranceRecord<'a>,
+}
+
+/// The declared utterance: content kind, creator kind and the agents around it.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UtteranceRecord<'a> {
+    source_kind: Option<Cow<'a, str>>,
+    creator_kind: Option<Cow<'a, str>>,
+    participants: Vec<Cow<'a, SourceIdentity>>,
+    audience_group: Option<Cow<'a, SourceIdentity>>,
+    on_behalf_of: Option<Cow<'a, SourceIdentity>>,
+    organization: Option<Cow<'a, SourceIdentity>>,
+}
+
+impl<'a> From<&'a Utterance> for UtteranceRecord<'a> {
+    fn from(utterance: &'a Utterance) -> Self {
+        Self {
+            source_kind: utterance
+                .source_kind()
+                .map(|kind| Cow::Borrowed(kind.as_str())),
+            creator_kind: utterance
+                .creator_kind()
+                .map(|kind| Cow::Borrowed(kind.as_str())),
+            participants: utterance.participants().iter().map(Cow::Borrowed).collect(),
+            audience_group: utterance.audience_group().map(Cow::Borrowed),
+            on_behalf_of: utterance.on_behalf_of().map(Cow::Borrowed),
+            organization: utterance.organization().map(Cow::Borrowed),
+        }
+    }
+}
+
+impl UtteranceRecord<'_> {
+    fn into_utterance(self) -> Result<Utterance, SourceContextError> {
+        let source_kind = match self.source_kind {
+            Some(name) => Some(SourceKind::parse(&name).ok_or(SourceContextError::UnknownKind)?),
+            None => None,
+        };
+        let creator_kind = match self.creator_kind {
+            Some(name) => Some(AgentKind::parse(&name).ok_or(SourceContextError::UnknownKind)?),
+            None => None,
+        };
+        Utterance::new(UtteranceParts {
+            source_kind,
+            creator_kind,
+            participants: self.participants.into_iter().map(Cow::into_owned).collect(),
+            audience_group: self.audience_group.map(Cow::into_owned),
+            on_behalf_of: self.on_behalf_of.map(Cow::into_owned),
+            organization: self.organization.map(Cow::into_owned),
+        })
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -599,12 +651,14 @@ impl<'a> From<&'a SourceContext> for SourceContextRecord<'a> {
                     creator: segment.creator().map(Cow::Borrowed),
                 })
                 .collect(),
+            utterance: UtteranceRecord::from(source.utterance()),
         }
     }
 }
 
 impl SourceContextRecord<'_> {
     fn into_context(self, text: &str) -> Result<SourceContext, SourceContextError> {
+        let utterance = self.utterance.into_utterance()?;
         let segments = self
             .segments
             .into_iter()
@@ -648,6 +702,7 @@ impl SourceContextRecord<'_> {
             },
             text,
         )
+        .map(|context| context.with_utterance(utterance))
     }
 }
 
@@ -1778,5 +1833,58 @@ mod artifact_section_tests {
         let reader = ArtifactReader::open(&read, Some(&keys), scope).unwrap();
         assert!(!reader.present(target).unwrap());
         assert!(reader.present(MemoryId::from_be_bytes([2; 16])).unwrap());
+    }
+}
+
+#[cfg(test)]
+mod source_context_record_tests {
+    use super::*;
+
+    fn agent(name: &str) -> SourceIdentity {
+        SourceIdentity::new(name.into()).unwrap()
+    }
+
+    #[test]
+    fn a_declared_utterance_survives_the_stored_record() {
+        let text = "We require badges";
+        let source = SourceContext::new(
+            SourceContextParts {
+                created_at: None,
+                creator: Some(agent("HR")),
+                submitter: None,
+                audience: Vec::new(),
+                source: None,
+                attachments: Vec::new(),
+                lang: Some("en".into()),
+                region: None,
+                segments: Vec::new(),
+            },
+            text,
+        )
+        .unwrap()
+        .with_utterance(
+            Utterance::new(UtteranceParts {
+                source_kind: Some(SourceKind::Document),
+                creator_kind: Some(AgentKind::Service),
+                participants: vec![agent("HR"), agent("Li")],
+                audience_group: Some(agent("employees")),
+                on_behalf_of: Some(agent("Acme board")),
+                organization: Some(agent("Acme")),
+            })
+            .unwrap(),
+        );
+        let stored = serde_json::to_vec(&SourceContextRecord::from(&source)).unwrap();
+        let record: SourceContextRecord<'_> = serde_json::from_slice(&stored).unwrap();
+        assert_eq!(record.into_context(text).unwrap(), source);
+    }
+
+    #[test]
+    fn a_stored_record_naming_no_known_kind_is_refused() {
+        let stored = br#"{"created_at":null,"creator":null,"submitter":null,"audience":[],"source":null,"attachments":[],"lang":null,"region":null,"segments":[],"utterance":{"source_kind":"diary","creator_kind":null,"participants":[],"audience_group":null,"on_behalf_of":null,"organization":null}}"#;
+        let record: SourceContextRecord<'_> = serde_json::from_slice(stored).unwrap();
+        assert_eq!(
+            record.into_context("text").unwrap_err(),
+            SourceContextError::UnknownKind
+        );
     }
 }

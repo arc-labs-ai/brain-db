@@ -65,7 +65,9 @@ impl<'a> AdmissionInput<'a> {
         let source = self.source_context()?;
         match role {
             CandidateSourceRole::Creator => Some(source.creator()?.name()),
-            CandidateSourceRole::Audience => Some(source.primary_audience()?.name()),
+            CandidateSourceRole::Audience => Some(source.addressee(citation)?.name()),
+            CandidateSourceRole::Organization => Some(source.utterance().organization()?.name()),
+            CandidateSourceRole::AudienceGroup => Some(source.utterance().audience_group()?.name()),
             CandidateSourceRole::Source => {
                 let record = source.source()?;
                 record.id.as_deref().or(record.title.as_deref())

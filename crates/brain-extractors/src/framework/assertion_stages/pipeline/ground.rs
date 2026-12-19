@@ -22,6 +22,47 @@ struct Referent {
     score: f32,
 }
 
+/// The spans a compose call labelled as references to an agent of the
+/// utterance, and their folded spellings. A detected span or listed name
+/// inside one, or spelled the same as one in this memory, denotes that agent
+/// and is never a referent of its own.
+///
+/// - Chat by Nate "I told you I won", both "I" labelled speaker and "you"
+///   addressee → findings `I`, `you` and every other `I` are dropped.
+pub struct Deixis<'a> {
+    text: &'a str,
+    spans: Vec<Span>,
+    spellings: HashSet<String>,
+}
+
+impl<'a> Deixis<'a> {
+    pub fn new(text: &'a str, spans: Vec<Span>) -> Self {
+        let spellings = spans
+            .iter()
+            .filter_map(|span| span.slice(text).ok())
+            .map(sense)
+            .filter(|spelling| !spelling.is_empty())
+            .collect();
+        Self {
+            text,
+            spans,
+            spellings,
+        }
+    }
+
+    /// Whether `span` lies inside a labelled reference or spells one.
+    pub fn covers(&self, span: Span) -> bool {
+        self.spans.iter().any(|outer| contains(*outer, span))
+            || span
+                .slice(self.text)
+                .is_ok_and(|surface| self.spellings.contains(&sense(surface)))
+    }
+
+    pub fn into_spans(self) -> Vec<Span> {
+        self.spans
+    }
+}
+
 /// Grounds role values and referents in detector findings and compose-marked
 /// names. A value whose cited surface is a referent's name becomes that
 /// referent's entity. A role the composer named becomes the referent inside
@@ -39,6 +80,7 @@ pub fn bind(
     input: &ComposeInput<'_>,
     findings: &DetectedSpans,
     names: &[NamedMention],
+    deictic: &Deixis<'_>,
     rows: &mut [ComposedCandidate],
     limit: usize,
 ) {
@@ -59,6 +101,7 @@ pub fn bind(
         .as_slice()
         .iter()
         .filter(|hit| labels.kind(hit.label) == Some(LabelGroupKind::Entity))
+        .filter(|hit| !deictic.covers(hit.span))
         .filter(|hit| {
             labels
                 .get(hit.label)
@@ -80,6 +123,7 @@ pub fn bind(
         names
             .iter()
             .filter(|name| !detected.contains(&(name.span.start(), name.span.end())))
+            .filter(|name| !deictic.covers(name.span))
             .filter(|name| {
                 name.label
                     .is_none_or(|label| labels.kind(label) == Some(LabelGroupKind::Entity))

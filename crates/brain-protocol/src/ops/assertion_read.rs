@@ -9,6 +9,7 @@ use brain_core::nodes::assertion_derivation::{
     ComposeRefusal, DetectFailure, DowngradeReason, FactFieldPath, SchemaGenerationId,
 };
 use brain_core::nodes::source_context::SourceIdentity;
+use brain_core::nodes::{AgentKind, SourceKind, Utterance, UtteranceParts};
 use brain_core::nodes::{
     AnchorOffset, AnchorRelation, AssertionKind, AssertionTime, AssertionTimeBound,
     AssertionTimeBounds, Attachment, AttributionAgent, AttributionBasis, AudienceMember,
@@ -779,7 +780,17 @@ pub enum AssertionReadError {
 #[serde(transparent)]
 struct BoundedRows<T, const LIMIT: usize>(Vec<T>);
 
+impl<T, const LIMIT: usize> Default for BoundedRows<T, LIMIT> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
 impl<T, const LIMIT: usize> BoundedRows<T, LIMIT> {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     fn new(rows: Vec<T>) -> Result<Self, AssertionReadError> {
         if rows.len() > LIMIT {
             return Err(AssertionReadError::RowLimit { limit: LIMIT });
@@ -987,6 +998,7 @@ enum ComposeReasonCodec {
     DuplicateIdentity,
     NounPhraseDecomposition,
     UnsourcedDenial,
+    SpeechAct,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1265,6 +1277,7 @@ enum AdmissionDiagnosticKindCodec {
     TimeYearFromReference,
     UngroundedValue,
     ReplacedValueDenied,
+    UnresolvedReference,
 }
 
 /// Native provenance and creation time carried separately from memory text.
@@ -1280,9 +1293,134 @@ pub struct SourceContextView {
     pub lang: Option<Box<str>>,
     pub region: Option<Box<str>>,
     segments: BoundedRows<SegmentSourceView, 4096>,
+    /// What kind of content the memory is. Omitted when undeclared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_kind: Option<SourceKindWire>,
+    /// What kind of agent the creator is. Omitted when undeclared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator_kind: Option<AgentKindWire>,
+    /// Everyone taking part in the content. Omitted when empty.
+    #[serde(default, skip_serializing_if = "BoundedRows::is_empty")]
+    participants: BoundedRows<SourceIdentity, { brain_core::nodes::MAX_PARTICIPANTS }>,
+    /// A declared group the content addresses as its reader. Omitted when undeclared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audience_group: Option<SourceIdentity>,
+    /// The principal an agent creator acts for. Omitted when undeclared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_behalf_of: Option<SourceIdentity>,
+    /// The organization the creator speaks for. Omitted when undeclared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization: Option<SourceIdentity>,
+}
+
+/// What kind of content a memory is; see [`brain_core::nodes::SourceKind`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceKindWire {
+    ConversationTurn,
+    Document,
+    Email,
+    Note,
+    Log,
+    ToolOutput,
+    Instructions,
+    Narrative,
+    Form,
+}
+
+impl From<SourceKindWire> for SourceKind {
+    fn from(kind: SourceKindWire) -> Self {
+        match kind {
+            SourceKindWire::ConversationTurn => Self::ConversationTurn,
+            SourceKindWire::Document => Self::Document,
+            SourceKindWire::Email => Self::Email,
+            SourceKindWire::Note => Self::Note,
+            SourceKindWire::Log => Self::Log,
+            SourceKindWire::ToolOutput => Self::ToolOutput,
+            SourceKindWire::Instructions => Self::Instructions,
+            SourceKindWire::Narrative => Self::Narrative,
+            SourceKindWire::Form => Self::Form,
+        }
+    }
+}
+
+impl From<SourceKind> for SourceKindWire {
+    fn from(kind: SourceKind) -> Self {
+        match kind {
+            SourceKind::ConversationTurn => Self::ConversationTurn,
+            SourceKind::Document => Self::Document,
+            SourceKind::Email => Self::Email,
+            SourceKind::Note => Self::Note,
+            SourceKind::Log => Self::Log,
+            SourceKind::ToolOutput => Self::ToolOutput,
+            SourceKind::Instructions => Self::Instructions,
+            SourceKind::Narrative => Self::Narrative,
+            SourceKind::Form => Self::Form,
+        }
+    }
+}
+
+/// What kind of agent produced a memory; see [`brain_core::nodes::AgentKind`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentKindWire {
+    Person,
+    Agent,
+    Service,
+    Tool,
+    Device,
+}
+
+impl From<AgentKindWire> for AgentKind {
+    fn from(kind: AgentKindWire) -> Self {
+        match kind {
+            AgentKindWire::Person => Self::Person,
+            AgentKindWire::Agent => Self::Agent,
+            AgentKindWire::Service => Self::Service,
+            AgentKindWire::Tool => Self::Tool,
+            AgentKindWire::Device => Self::Device,
+        }
+    }
+}
+
+impl From<AgentKind> for AgentKindWire {
+    fn from(kind: AgentKind) -> Self {
+        match kind {
+            AgentKind::Person => Self::Person,
+            AgentKind::Agent => Self::Agent,
+            AgentKind::Service => Self::Service,
+            AgentKind::Tool => Self::Tool,
+            AgentKind::Device => Self::Device,
+        }
+    }
 }
 
 impl SourceContextView {
+    /// The same view with the utterance fields a writer declares.
+    ///
+    /// # Errors
+    /// More than [`brain_core::nodes::MAX_PARTICIPANTS`] participants.
+    pub fn with_utterance(mut self, utterance: UtteranceParts) -> Result<Self, SourceContextError> {
+        let utterance = Utterance::new(utterance)?;
+        self.set_utterance(&utterance);
+        Ok(self)
+    }
+
+    fn set_utterance(&mut self, utterance: &Utterance) {
+        self.source_kind = utterance.source_kind().map(Into::into);
+        self.creator_kind = utterance.creator_kind().map(Into::into);
+        self.participants = BoundedRows(utterance.participants().to_vec());
+        self.audience_group = utterance.audience_group().cloned();
+        self.on_behalf_of = utterance.on_behalf_of().cloned();
+        self.organization = utterance.organization().cloned();
+    }
+
+    /// The declared participants.
+    #[must_use]
+    pub fn participants(&self) -> &[SourceIdentity] {
+        &self.participants.0
+    }
+
     pub fn validate(&self, text: &str) -> Result<SourceContext, SourceContextError> {
         let created_at = self
             .created_at
@@ -1339,12 +1477,22 @@ impl SourceContextView {
             },
             text,
         )
+        .and_then(|context| {
+            Ok(context.with_utterance(Utterance::new(UtteranceParts {
+                source_kind: self.source_kind.map(Into::into),
+                creator_kind: self.creator_kind.map(Into::into),
+                participants: self.participants.0.clone(),
+                audience_group: self.audience_group.clone(),
+                on_behalf_of: self.on_behalf_of.clone(),
+                organization: self.organization.clone(),
+            })?))
+        })
     }
 }
 
 impl From<&SourceContext> for SourceContextView {
     fn from(source: &SourceContext) -> Self {
-        Self {
+        let mut view = Self {
             created_at: source.created_at().map(CreatedAtView::from),
             creator: source.creator().cloned(),
             submitter: source.submitter().cloned(),
@@ -1386,7 +1534,15 @@ impl From<&SourceContext> for SourceContextView {
                     })
                     .collect(),
             ),
-        }
+            source_kind: None,
+            creator_kind: None,
+            participants: BoundedRows::default(),
+            audience_group: None,
+            on_behalf_of: None,
+            organization: None,
+        };
+        view.set_utterance(source.utterance());
+        view
     }
 }
 

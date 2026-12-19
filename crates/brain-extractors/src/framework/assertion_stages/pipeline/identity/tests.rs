@@ -139,7 +139,14 @@ fn ground(text: &str, detections: &[Detected], facts: Vec<Value>, names: Value) 
     let mut names = composed.names().to_vec();
     names.sort_unstable_by_key(|name| (name.span.start(), name.span.end(), name.label));
     let mut rows = composed.into_candidates().into_vec();
-    ground::bind(&input, findings.value(), &names, &mut rows, 32);
+    ground::bind(
+        &input,
+        findings.value(),
+        &names,
+        &ground::Deixis::new(input.memory_text(), Vec::new()),
+        &mut rows,
+        32,
+    );
     let kind_of = |label: Option<DetectionLabelId>| label.map(|label| KINDS[label.0 as usize]);
     let mut slots = Vec::new();
     for row in &rows {

@@ -90,6 +90,8 @@ mod hop;
 mod lexical;
 #[path = "resident_exact_recall_occurrences.rs"]
 mod occurrences;
+#[path = "resident_exact_recall_premise.rs"]
+mod premise;
 #[path = "resident_exact_recall_relevance.rs"]
 mod relevance;
 #[path = "resident_exact_recall_reverse.rs"]
@@ -109,6 +111,7 @@ use lexical::{
     MemoryLexicalSearch, MemoryLexicalWork,
 };
 use occurrences::OccurrenceRead;
+pub use premise::{FactKey, PremiseCheck};
 pub use relevance::Relevance;
 use relevance::{HitEvidence, QuestionSample, RelevanceScan, SemanticRelevance, QUESTION_SAMPLE};
 use reverse::{reverse_candidates, ReverseSource};
@@ -979,6 +982,8 @@ pub struct ResidentMemoryHit {
     assertion: Option<PromotedAssertion>,
     speaker: Option<String>,
     matched_statements: Vec<MatchedStatement>,
+    /// The subject and predicate of each matched statement, in its order.
+    fact_keys: Vec<FactKey>,
     matched_question: Option<MatchedQuestion>,
     exchange: Vec<ExchangeMember>,
     statement_supported: bool,
@@ -1018,6 +1023,11 @@ impl ResidentMemoryHit {
 
     pub fn take_exchange(&mut self) -> Vec<ExchangeMember> {
         std::mem::take(&mut self.exchange)
+    }
+
+    /// The subject and predicate of each fact that matched the cue.
+    pub fn fact_keys(&self) -> &[FactKey] {
+        &self.fact_keys
     }
 
     pub fn take_matched_statements(&mut self) -> Vec<MatchedStatement> {
@@ -1441,9 +1451,16 @@ pub struct ExactRecallOutput {
     claim: Option<ClaimOutcome>,
     metrics: Option<ExactRecallMetrics>,
     relevance: Relevance,
+    premise: Option<PremiseCheck>,
 }
 
 impl ExactRecallOutput {
+    /// Whether the entities a passage recall's cue names hold the facts that
+    /// answer it; `None` when the recall did not judge it.
+    pub fn premise(&self) -> Option<&PremiseCheck> {
+        self.premise.as_ref()
+    }
+
     /// Whether a passage recall found anything that answers its cue. A
     /// `NoMatch` recall returns no hits.
     pub fn relevance(&self) -> Relevance {
@@ -2523,6 +2540,7 @@ impl ResidentSpaceUse {
         let mut trace = new_trace()?;
         let mut hits = Vec::new();
         let mut relevance = Relevance::Unjudged;
+        let mut premise = None;
         if let (Some(metrics), Some(claim)) = (&mut metrics, plan.claim()) {
             metrics.register(claim.leaf());
         }
@@ -3363,6 +3381,17 @@ impl ResidentSpaceUse {
                     }
                     Ok((hits, relevance))
                 })?;
+                if claim_lane.is_none() && relevance != Relevance::NoMatch {
+                    // An unjudged recall weighed no hit, so its ranked hits answer the cue.
+                    let judged = relevance == Relevance::Matched;
+                    premise = PremiseCheck::of_slots(
+                        slots,
+                        hits.iter().map(|hit| {
+                            let confidence = if judged { hit.confidence } else { 1.0 };
+                            (confidence, hit.fact_keys.as_slice())
+                        }),
+                    );
+                }
             } else if let (Some(metrics), Some(elapsed)) = (&mut metrics, tokenize_elapsed) {
                 metrics.record(
                     ObservedOperator::LexicalAccess,
@@ -3394,6 +3423,7 @@ impl ResidentSpaceUse {
             claim,
             metrics,
             relevance,
+            premise,
         })
     }
 

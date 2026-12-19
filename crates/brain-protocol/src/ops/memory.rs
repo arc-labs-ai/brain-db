@@ -2218,6 +2218,37 @@ pub enum RecallRelevanceWire {
     NoMatch = 2,
 }
 
+/// Whether a passage recall's evidence holds the cue's premise, judged by
+/// entity ids: the entities the cue names against the subjects of the facts
+/// that matched it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PremiseWire {
+    pub state: PremiseStateWire,
+    /// The entities the cue names, as the recall resolved them.
+    #[serde(with = "crate::cbor::vec_byte_array16")]
+    pub asked: Vec<WireUuid>,
+    /// For `Supported`, the named entities that hold a matching fact; for
+    /// `Contradicted`, the other subjects that hold the fact the cue asks
+    /// about; empty for `NoEvidence`.
+    #[serde(with = "crate::cbor::vec_byte_array16")]
+    pub found: Vec<WireUuid>,
+}
+
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, serde_repr::Serialize_repr, serde_repr::Deserialize_repr,
+)]
+#[repr(u8)]
+pub enum PremiseStateWire {
+    /// A matching fact has a named entity as its subject.
+    Supported = 1,
+    /// The facts that match the cue hold for other subjects and for none of
+    /// the named entities: the question's premise attributes them wrongly.
+    Contradicted = 2,
+    /// No fact matched the cue.
+    NoEvidence = 3,
+}
+
 /// One claim in a shaped answer — the value the resolution ladder read out
 /// of the cell, not a memory that mentions it.
 ///
@@ -2346,6 +2377,11 @@ pub struct RecallResponseFrame {
     /// `Unjudged` for every other shape.
     #[serde(default)]
     pub relevance: RecallRelevanceWire,
+    /// Whether the entities the cue names hold the facts that answer it.
+    /// Absent when the recall did not check: a cell, event or scalar answer,
+    /// or a cue that names no known entity.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub premise: Option<PremiseWire>,
     /// The memories that evidence the answer. For `PASSAGES` these are the
     /// answer; for every claim shape they are its provenance.
     pub memories: Vec<MemoryResult>,
@@ -2394,6 +2430,7 @@ impl RecallResponseFrame {
             claims_next_cursor: Vec::new(),
             evidence_complete,
             relevance: RecallRelevanceWire::Unjudged,
+            premise: None,
             memories: Vec::new(),
             is_final: true,
             cumulative_count: 0,

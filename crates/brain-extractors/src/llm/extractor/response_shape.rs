@@ -1,7 +1,9 @@
 use brain_core::nodes::assertion_derivation::{
     CandidateOutcome, ComposeFailure, DetectedSpan, LabelGroupKind,
 };
-use brain_core::nodes::{CreatedAt, ReferenceBasis, Zone};
+use brain_core::nodes::{
+    AgentKind, CreatedAt, ReferenceBasis, SourceContext, SourceKind, Utterance, Zone,
+};
 use brain_core::time::TimePoint;
 use serde_json::{json, Value};
 
@@ -27,6 +29,12 @@ pub fn compose_memory(input: &ComposeInput<'_>) -> Result<String, ComposeFailure
         .flat_map(|source| source.audience())
         .map(|member| json!({"agent": member.agent.name(), "primary": member.primary}))
         .collect();
+    let utterance = source.map(SourceContext::utterance);
+    let participants: Vec<_> = utterance
+        .into_iter()
+        .flat_map(Utterance::participants)
+        .map(|agent| agent.name())
+        .collect();
     let attachments: Vec<_> = source
         .into_iter()
         .flat_map(|source| source.attachments())
@@ -48,6 +56,12 @@ pub fn compose_memory(input: &ComposeInput<'_>) -> Result<String, ComposeFailure
         "created_at": created_at(reference.at()),
         "created_at_basis": basis_name(reference.basis()),
         "creator": source.and_then(|source| source.creator()).map(|creator| creator.name()),
+        "creator_kind": utterance.and_then(Utterance::creator_kind).map(AgentKind::as_str),
+        "source_kind": utterance.and_then(Utterance::source_kind).map(SourceKind::as_str),
+        "participants": participants,
+        "on_behalf_of": utterance.and_then(Utterance::on_behalf_of).map(|agent| agent.name()),
+        "organization": utterance.and_then(Utterance::organization).map(|agent| agent.name()),
+        "audience_group": utterance.and_then(Utterance::audience_group).map(|agent| agent.name()),
         "audience": audience,
         "lang": source.and_then(|source| source.lang()),
         "source": source.and_then(|source| source.source()).map(|source| json!({
@@ -309,7 +323,14 @@ fn prior_fact(
                 match role {
                     CandidateSourceRole::Creator => Some(source.creator()?.name().to_owned()),
                     CandidateSourceRole::Audience => {
-                        Some(source.primary_audience()?.name().to_owned())
+                        let evidence = input.verify_citation(parts.span).ok()?.span();
+                        Some(source.addressee(evidence)?.name().to_owned())
+                    }
+                    CandidateSourceRole::Organization => {
+                        Some(source.utterance().organization()?.name().to_owned())
+                    }
+                    CandidateSourceRole::AudienceGroup => {
+                        Some(source.utterance().audience_group()?.name().to_owned())
                     }
                     CandidateSourceRole::Source => {
                         let document = source.source()?;

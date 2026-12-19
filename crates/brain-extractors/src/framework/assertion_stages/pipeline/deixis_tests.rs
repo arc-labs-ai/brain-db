@@ -1,0 +1,506 @@
+use brain_core::nodes::assertion_derivation::{
+    AdmissionDiagnosticKind, CandidateSlot, CandidateSourceRole, DetectionLabel,
+    DetectionLabelGroup, DetectionLabelId, SchemaViewLimits,
+};
+use brain_core::nodes::source_context::SourceIdentity;
+use brain_core::nodes::{
+    AudienceMember, SegmentSource, SourceContext, SourceContextParts, SourceKind, Utterance,
+    UtteranceParts,
+};
+use serde_json::{json, Value};
+
+use super::*;
+use crate::framework::item::composition;
+
+fn agent(name: &str) -> SourceIdentity {
+    SourceIdentity::new(name.into()).unwrap()
+}
+
+fn schema() -> AssertionSchema {
+    AssertionSchema::new(
+        SchemaGenerationId::from_bytes([9; 32]),
+        Box::new([DetectionLabelGroup {
+            key: "referents".into(),
+            kind: LabelGroupKind::Entity,
+            labels: Box::new([DetectionLabel {
+                id: DetectionLabelId(0),
+                key: "person".into(),
+                prompt: "named person".into(),
+                entity_type: None,
+            }]),
+        }]),
+        Box::default(),
+        SchemaViewLimits {
+            max_entries: 8,
+            max_text_bytes: 1024,
+        },
+    )
+    .unwrap()
+}
+
+fn fact(quote: &str, roles: Value) -> Value {
+    json!({
+        "id": null, "quote": quote, "predicate": {"base_form": "win", "definition": "be victorious", "symmetric": false},
+        "roles": roles, "circumstances": [], "polarity": "positive",
+        "modality": "actual", "recurrence": "single", "property": null, "basis": "stated", "links": [],
+        "value_time": null, "source": {"who": null, "relayed_by": null}, "speech_act": false,
+        "time": {"value": null, "precision": "unknown", "anchor": "unstated", "quote": null},
+    })
+}
+
+/// A source context for `text` with `creator`, `audience` and `utterance`.
+fn source(
+    text: &str,
+    creator: Option<&str>,
+    audience: &[&str],
+    segments: Vec<SegmentSource>,
+    utterance: UtteranceParts,
+) -> SourceContext {
+    SourceContext::new(
+        SourceContextParts {
+            created_at: None,
+            creator: creator.map(agent),
+            submitter: None,
+            audience: audience
+                .iter()
+                .map(|name| AudienceMember {
+                    agent: agent(name),
+                    primary: true,
+                })
+                .collect(),
+            source: None,
+            attachments: Vec::new(),
+            lang: None,
+            region: None,
+            segments,
+        },
+        text,
+    )
+    .unwrap()
+    .with_utterance(Utterance::new(utterance).unwrap())
+}
+
+/// What a grounded role holds: the source agent, a detected or named
+/// referent's spelling, or a literal.
+#[derive(Debug, PartialEq)]
+enum Held {
+    Agent(CandidateSourceRole),
+    Referent(String),
+    Literal(String),
+}
+
+struct Grounded {
+    /// One entry per fact: `None` for a rejected fact, else its roles.
+    facts: Vec<Option<Vec<Held>>>,
+    rejected: Vec<ComposeReason>,
+    unresolved: usize,
+}
+
+/// Composes `facts` over `text` under `source`, with the detector marking
+/// every surface in `detected` as a person, then grounds them as the stage does.
+fn ground(text: &str, source: &SourceContext, facts: Vec<Value>, detected: &[&str]) -> Grounded {
+    let schema = schema();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let findings = DetectInput {
+        memory_id: MemoryId::NULL,
+        text,
+        schema: &schema,
+        deadline,
+        limits: DetectLimits {
+            max_group_windows: 1,
+            max_findings: 16,
+        },
+    }
+    .complete(
+        detected
+            .iter()
+            .map(|found| {
+                let start = text.find(found).unwrap() as u32;
+                DetectedMatch {
+                    label: DetectionLabelId(0),
+                    span: Span::new(start, start + found.len() as u32).unwrap(),
+                    score: 0.9,
+                }
+            })
+            .collect(),
+    )
+    .unwrap();
+    let input = ComposeInput::new(
+        text,
+        MemoryOrigin {
+            source: Some(source),
+            ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
+            known: brain_core::nodes::KnownProperties::none(),
+        },
+        &findings,
+        &schema,
+        deadline,
+        ComposeStageLimits {
+            max_document_bytes: 16384,
+            candidates: ComposeLimits {
+                max_candidates: 16,
+                max_roles: 64,
+            },
+        },
+    )
+    .unwrap();
+    let composed = composition::decode(input, &json!({"assertions": facts}).to_string())
+        .unwrap()
+        .into_value();
+    let deixis = ground::Deixis::new(text, composed.deictic().to_vec());
+    let unresolved = composed
+        .diagnostics()
+        .iter()
+        .filter(|diagnostic| diagnostic.kind == AdmissionDiagnosticKind::UnresolvedReference)
+        .count();
+    let mut rows = composed.into_candidates().into_vec();
+    ground::bind(&input, findings.value(), &[], &deixis, &mut rows, 64);
+    let mut rejected = Vec::new();
+    let facts = rows
+        .iter()
+        .map(|row| match &row.outcome {
+            CandidateOutcome::Rejected(refusal) => {
+                rejected.push(refusal.reason());
+                None
+            }
+            CandidateOutcome::Decoded(candidate) => Some(
+                candidate
+                    .fields()
+                    .filter_map(|field| match field.value() {
+                        CandidateSlot::Entity(entity) => Some(match entity.reference {
+                            CandidateEntityRef::Source(role) => Held::Agent(role),
+                            CandidateEntityRef::Finding(id) => Held::Referent(
+                                findings
+                                    .value()
+                                    .get(id)
+                                    .unwrap()
+                                    .span
+                                    .slice(text)
+                                    .unwrap()
+                                    .to_owned(),
+                            ),
+                            CandidateEntityRef::Named(named) => {
+                                Held::Referent(entity.resolved_name().map_or_else(
+                                    || named.span.slice(text).unwrap().to_owned(),
+                                    str::to_owned,
+                                ))
+                            }
+                        }),
+                        CandidateSlot::Literal { text, .. } => {
+                            Some(Held::Literal(text.to_string()))
+                        }
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+        })
+        .collect();
+    Grounded {
+        facts,
+        rejected,
+        unresolved,
+    }
+}
+
+fn chat(text: &str, speaker: &str, others: &[&str]) -> SourceContext {
+    let mut participants: Vec<_> = others.iter().map(|name| agent(name)).collect();
+    participants.push(agent(speaker));
+    source(
+        text,
+        Some(speaker),
+        &[],
+        Vec::new(),
+        UtteranceParts {
+            source_kind: Some(SourceKind::ConversationTurn),
+            participants,
+            ..UtteranceParts::default()
+        },
+    )
+}
+
+#[test]
+fn a_first_person_subject_in_any_language_is_the_turn_speaker_and_never_an_entity() {
+    // (text, the first-person words, or None when the language drops the subject)
+    for (text, pronoun) in [
+        ("I won my first tournament", Some("I")),
+        ("Ich habe mein erstes Turnier gewonnen", Some("Ich")),
+        ("Gané mi primer torneo", None),
+        ("J'ai gagné mon premier tournoi", Some("J'")),
+        ("मैंने अपना पहला टूर्नामेंट जीता", Some("मैंने")),
+        ("初めての大会で優勝した", None),
+        ("我赢了我的第一场比赛", Some("我")),
+        ("فزت ببطولتي الأولى", None),
+    ] {
+        let source = chat(text, "Nate", &["Joanna"]);
+        let subject = match pronoun {
+            Some(quote) => json!({"role": "subject", "quote": quote, "ref": "speaker"}),
+            None => json!({"role": "subject", "value": "", "ref": "speaker"}),
+        };
+        let detected: Vec<&str> = pronoun.into_iter().collect();
+        let grounded = ground(text, &source, vec![fact(text, json!([subject]))], &detected);
+        let roles = grounded.facts[0].as_ref().unwrap();
+        assert_eq!(
+            roles,
+            &[Held::Agent(CandidateSourceRole::Creator)],
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_composer_name_for_a_reference_to_the_speaker_is_ignored() {
+    let text = "I moved to Lyon";
+    let source = chat(text, "Nate", &["Joanna"]);
+    let grounded = ground(
+        text,
+        &source,
+        vec![fact(
+            text,
+            json!([{"role": "subject", "quote": "I", "name": "I", "kind": "person", "ref": "speaker"}]),
+        )],
+        &["I"],
+    );
+    assert_eq!(
+        grounded.facts[0].as_ref().unwrap(),
+        &[Held::Agent(CandidateSourceRole::Creator)]
+    );
+}
+
+#[test]
+fn second_person_words_are_the_single_other_participant_and_every_spelling_of_them_is_suppressed() {
+    let text = "You won the race and you earned it";
+    let source = chat(text, "Nate", &["Joanna"]);
+    // Only the first "You" is a role; the detector also marked both spellings.
+    let grounded = ground(
+        text,
+        &source,
+        vec![fact(
+            text,
+            json!([{"role": "subject", "quote": "You", "ref": "addressee"}]),
+        )],
+        &["You", "you"],
+    );
+    assert_eq!(
+        grounded.facts[0].as_ref().unwrap(),
+        &[Held::Agent(CandidateSourceRole::Audience)]
+    );
+}
+
+#[test]
+fn second_person_words_among_several_participants_stay_unresolved_and_the_role_is_left_out() {
+    let text = "You won the race";
+    let source = chat(text, "Nate", &["Joanna", "Li"]);
+    let grounded = ground(
+        text,
+        &source,
+        vec![fact(
+            text,
+            json!([
+                {"role": "subject", "quote": "You", "ref": "addressee"},
+                {"role": "object", "quote": "the race", "ref": "described"}
+            ]),
+        )],
+        &["You"],
+    );
+    assert_eq!(
+        grounded.facts[0].as_ref().unwrap(),
+        &[Held::Literal("the race".into())]
+    );
+    assert_eq!(grounded.unresolved, 1);
+}
+
+#[test]
+fn a_reader_is_the_declared_audience_group_and_otherwise_an_open_subject_never_a_person() {
+    let text = "You must reset the valve before startup";
+    let roles = json!([
+        {"role": "subject", "quote": "You", "ref": "reader"},
+        {"role": "object", "quote": "the valve", "ref": "described"}
+    ]);
+    let manual = |group: Option<&str>| {
+        source(
+            text,
+            Some("Plant Engineering"),
+            &[],
+            Vec::new(),
+            UtteranceParts {
+                source_kind: Some(SourceKind::Document),
+                audience_group: group.map(agent),
+                ..UtteranceParts::default()
+            },
+        )
+    };
+    let declared = ground(
+        text,
+        &manual(Some("operators")),
+        vec![fact(text, roles.clone())],
+        &["You"],
+    );
+    assert_eq!(
+        declared.facts[0].as_ref().unwrap(),
+        &[
+            Held::Agent(CandidateSourceRole::AudienceGroup),
+            Held::Literal("the valve".into())
+        ]
+    );
+    let open = ground(text, &manual(None), vec![fact(text, roles)], &["You"]);
+    assert_eq!(
+        open.facts[0].as_ref().unwrap(),
+        &[Held::Literal("the valve".into())]
+    );
+    assert_eq!(open.unresolved, 1);
+}
+
+#[test]
+fn a_speaker_group_is_the_declared_organization_and_otherwise_unresolved() {
+    let text = "We require badges in the lab";
+    let roles = json!([{"role": "subject", "quote": "We", "ref": "speaker_group"}]);
+    let policy = |organization: Option<&str>| {
+        source(
+            text,
+            Some("HR"),
+            &[],
+            Vec::new(),
+            UtteranceParts {
+                source_kind: Some(SourceKind::Document),
+                organization: organization.map(agent),
+                ..UtteranceParts::default()
+            },
+        )
+    };
+    let declared = ground(
+        text,
+        &policy(Some("Acme")),
+        vec![fact(text, roles.clone())],
+        &["We"],
+    );
+    assert_eq!(
+        declared.facts[0].as_ref().unwrap(),
+        &[Held::Agent(CandidateSourceRole::Organization)]
+    );
+    let unknown = ground(text, &policy(None), vec![fact(text, roles)], &["We"]);
+    assert_eq!(unknown.facts[0].as_ref().unwrap(), &[]);
+    assert_eq!(unknown.unresolved, 1);
+}
+
+#[test]
+fn a_story_narrator_is_not_its_author_but_a_document_narrator_is() {
+    let text = "I walked home through the snow";
+    let roles = json!([{"role": "subject", "quote": "I", "ref": "narrator"}]);
+    let written = |kind| {
+        source(
+            text,
+            Some("Mira Holt"),
+            &[],
+            Vec::new(),
+            UtteranceParts {
+                source_kind: Some(kind),
+                ..UtteranceParts::default()
+            },
+        )
+    };
+    let story = ground(
+        text,
+        &written(SourceKind::Narrative),
+        vec![fact(text, roles.clone())],
+        &["I"],
+    );
+    assert_eq!(story.facts[0].as_ref().unwrap(), &[]);
+    assert_eq!(story.unresolved, 1);
+    let memoir = ground(
+        text,
+        &written(SourceKind::Document),
+        vec![fact(text, roles)],
+        &["I"],
+    );
+    assert_eq!(
+        memoir.facts[0].as_ref().unwrap(),
+        &[Held::Agent(CandidateSourceRole::Creator)]
+    );
+}
+
+#[test]
+fn forwarded_content_carries_its_own_speaker() {
+    let text = "Fwd from Ana: I signed the lease";
+    let start = text.find("I signed").unwrap() as u32;
+    let segment = SegmentSource::new(
+        Span::new(start, text.len() as u32).unwrap(),
+        None,
+        Some(agent("Ana")),
+    );
+    let mail = source(
+        text,
+        Some("Omar"),
+        &["Li"],
+        vec![segment],
+        UtteranceParts {
+            source_kind: Some(SourceKind::Email),
+            ..UtteranceParts::default()
+        },
+    );
+    let grounded = ground(
+        text,
+        &mail,
+        vec![fact(
+            "I signed the lease",
+            json!([{"role": "subject", "quote": "I", "ref": "speaker"}]),
+        )],
+        &["I"],
+    );
+    assert_eq!(
+        grounded.facts[0].as_ref().unwrap(),
+        &[Held::Agent(CandidateSourceRole::SegmentCreator)]
+    );
+}
+
+#[test]
+fn an_anonymous_first_person_claim_keeps_no_invented_subject() {
+    let text = "I paid the rent";
+    let anonymous = source(text, None, &[], Vec::new(), UtteranceParts::default());
+    let grounded = ground(
+        text,
+        &anonymous,
+        vec![fact(
+            text,
+            json!([
+                {"role": "subject", "quote": "I", "ref": "speaker"},
+                {"role": "object", "quote": "the rent", "ref": "described"}
+            ]),
+        )],
+        &["I"],
+    );
+    assert_eq!(
+        grounded.facts[0].as_ref().unwrap(),
+        &[Held::Literal("the rent".into())]
+    );
+    assert_eq!(grounded.unresolved, 1);
+}
+
+#[test]
+fn a_speech_act_is_not_a_fact_and_its_second_person_words_never_become_an_entity() {
+    let text = "Thank you, Nate! I finished my screenplay";
+    let source = chat(text, "Joanna", &["Nate"]);
+    let mut thanks = fact(
+        "Thank you, Nate!",
+        json!([
+            {"role": "subject", "value": "", "ref": "speaker"},
+            {"role": "object", "quote": "you", "ref": "addressee"}
+        ]),
+    );
+    thanks["speech_act"] = json!(true);
+    let finish = fact(
+        "I finished my screenplay",
+        json!([
+            {"role": "subject", "quote": "I", "ref": "speaker"},
+            {"role": "object", "quote": "my screenplay", "ref": "described"}
+        ]),
+    );
+    let grounded = ground(text, &source, vec![thanks, finish], &["you", "Nate", "I"]);
+    assert_eq!(grounded.rejected, [ComposeReason::SpeechAct]);
+    let roles = grounded.facts[1].as_ref().unwrap();
+    assert_eq!(roles[0], Held::Agent(CandidateSourceRole::Creator));
+    assert!(
+        !roles.contains(&Held::Referent("you".into()))
+            && !roles.contains(&Held::Referent("I".into())),
+        "{roles:?}"
+    );
+}

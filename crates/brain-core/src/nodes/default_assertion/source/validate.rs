@@ -6,7 +6,7 @@ use crate::time::{Span, SpanError, TimePoint, TimePrecision};
 use super::super::Zone;
 use super::{
     Attachment, AudienceMember, CreatedAt, IngestedAt, ReferenceBasis, ReferenceTime,
-    SegmentSource, Source, SourceContext, SourceContextParts,
+    SegmentSource, Source, SourceContext, SourceContextParts, Utterance,
 };
 
 const MAX_IDENTIFIER_BYTES: usize = 256;
@@ -35,6 +35,13 @@ pub enum SourceContextError {
     InvalidCreatedAtPrecision,
     #[error("segment span must identify a UTF-8 byte range in the memory text")]
     InvalidSegmentSpan(#[source] SpanError),
+    #[error(
+        "source context allows at most {} participants",
+        super::MAX_PARTICIPANTS
+    )]
+    TooManyParticipants,
+    #[error("source kind or creator kind is not a known kind")]
+    UnknownKind,
 }
 
 impl SourceContext {
@@ -67,7 +74,78 @@ impl SourceContext {
                 .slice(memory_text)
                 .map_err(SourceContextError::InvalidSegmentSpan)?;
         }
-        Ok(Self { parts })
+        Ok(Self {
+            parts,
+            utterance: None,
+        })
+    }
+
+    /// The same provenance with the utterance the writer declared.
+    #[must_use]
+    pub fn with_utterance(mut self, utterance: Utterance) -> Self {
+        self.utterance = (!utterance.is_empty()).then(|| Box::new(utterance));
+        self
+    }
+
+    #[must_use]
+    pub fn utterance(&self) -> &Utterance {
+        self.utterance
+            .as_deref()
+            .unwrap_or(&super::utterance::UNDECLARED)
+    }
+
+    /// The one agent the content addresses in the second person: the single
+    /// primary audience member, else the single participant other than the
+    /// speaker of `citation`. `None` when the context names no one or several.
+    ///
+    /// - Chat by Nate, participants `[Joanna, Nate]`, no audience → `Joanna`.
+    /// - Group chat by Nate, participants `[Joanna, Nate, Li]` → `None`.
+    #[must_use]
+    pub fn addressee(&self, citation: Span) -> Option<&SourceIdentity> {
+        if let Some(primary) = self.primary_audience() {
+            return Some(primary);
+        }
+        let speaker = self.speaker(citation);
+        let mut others = self
+            .utterance()
+            .participants()
+            .iter()
+            .filter(|participant| Some(*participant) != speaker);
+        let other = others.next()?;
+        others.next().is_none().then_some(other)
+    }
+
+    /// The agent speaking at `citation`: the one creator of the segments
+    /// covering it, else the memory's creator.
+    ///
+    /// - Email "Fwd: I signed" with segment creator Ana over "I signed" → `Ana`.
+    /// - Chat "I moved" by Nate → `Nate`.
+    #[must_use]
+    pub fn speaker(&self, citation: Span) -> Option<&SourceIdentity> {
+        let mut creators = self
+            .parts
+            .segments
+            .iter()
+            .filter(|segment| segment.covers(citation))
+            .filter_map(SegmentSource::creator);
+        match creators.next() {
+            Some(creator) => creators.all(|other| other == creator).then_some(creator),
+            None => self.creator(),
+        }
+    }
+
+    /// The text the memory's meaning is embedded from: the creator's name
+    /// paired with the stored text, so a question naming the speaker meets a
+    /// first-person turn. The stored text itself is unchanged.
+    ///
+    /// - Chat "I made pasta" by Joanna → `Joanna: I made pasta`.
+    /// - Sensor "Flow 2 L/s" with no creator → `Flow 2 L/s`.
+    #[must_use]
+    pub fn meaning_text<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
+        match self.creator() {
+            Some(creator) => format!("{}: {text}", creator.name()).into(),
+            None => text.into(),
+        }
     }
 
     #[must_use]

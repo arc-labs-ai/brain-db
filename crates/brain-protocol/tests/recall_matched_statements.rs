@@ -58,6 +58,7 @@ fn frame(memories: Vec<MemoryResult>) -> RecallResponseFrame {
         claims_next_cursor: Vec::new(),
         evidence_complete: true,
         relevance: brain_protocol::ops::memory::RecallRelevanceWire::Unjudged,
+        premise: None,
         is_final: true,
         cumulative_count: memories.len() as u32,
         memories,

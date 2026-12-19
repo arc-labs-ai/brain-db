@@ -601,7 +601,14 @@ fn ground_fact(
         .into_value()
         .into_candidates()
         .into_vec();
-    ground::bind(&input, findings.value(), &[], &mut rows, 32);
+    ground::bind(
+        &input,
+        findings.value(),
+        &[],
+        &ground::Deixis::new(input.memory_text(), Vec::new()),
+        &mut rows,
+        32,
+    );
     let CandidateOutcome::Decoded(candidate) = &rows[0].outcome else {
         panic!("{rows:?}");
     };
@@ -1419,7 +1426,14 @@ fn ground_roles(text: &str, creator: Option<&str>, roles: Value, detected: &[&st
         .into_value()
         .into_candidates()
         .into_vec();
-    ground::bind(&input, findings.value(), &[], &mut rows, 32);
+    ground::bind(
+        &input,
+        findings.value(),
+        &[],
+        &ground::Deixis::new(input.memory_text(), Vec::new()),
+        &mut rows,
+        32,
+    );
     let CandidateOutcome::Decoded(candidate) = &rows[0].outcome else {
         panic!("{rows:?}");
     };

@@ -742,6 +742,9 @@ impl<'a> AdmissionBindings<'a> {
                     CandidateSourceRole::Audience => AttributionAgent::Audience,
                     CandidateSourceRole::Source => AttributionAgent::Source,
                     CandidateSourceRole::SegmentCreator => AttributionAgent::SegmentCreator,
+                    CandidateSourceRole::Organization | CandidateSourceRole::AudienceGroup => {
+                        return Err(AdmissionReason::IncompatibleValue)
+                    }
                 }
             }
         };
@@ -891,7 +894,9 @@ fn source_citation(role: CandidateSourceRole, span: Span) -> Result<Citation, Ad
     match role {
         CandidateSourceRole::Creator => Ok(Citation::Creator),
         CandidateSourceRole::Audience => Ok(Citation::PrimaryAudience),
-        CandidateSourceRole::SegmentCreator => Ok(Citation::Span(span)),
+        CandidateSourceRole::SegmentCreator
+        | CandidateSourceRole::Organization
+        | CandidateSourceRole::AudienceGroup => Ok(Citation::Span(span)),
         CandidateSourceRole::Source => Err(AdmissionReason::IncompatibleValue),
     }
 }

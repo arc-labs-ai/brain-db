@@ -15,6 +15,7 @@ mod value;
 
 pub use known::{KnownProperties, KnownProperty};
 pub use property::{PropertyError, PropertyValues, StateProperty};
+pub use source::{AgentKind, SourceKind, Utterance, UtteranceParts, MAX_PARTICIPANTS};
 pub use source::{
     Attachment, AudienceMember, CreatedAt, IngestedAt, ReferenceBasis, ReferenceTime,
     SegmentSource, Source, SourceContext, SourceContextError, SourceContextParts,

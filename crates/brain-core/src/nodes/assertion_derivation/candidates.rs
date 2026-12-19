@@ -265,9 +265,15 @@ pub enum CandidateRef {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CandidateSourceRole {
     Creator,
+    /// The one agent the content addresses: the single primary audience
+    /// member, else the single other participant.
     Audience,
     Source,
     SegmentCreator,
+    /// The organization the creator speaks for.
+    Organization,
+    /// The declared group the content addresses as its reader.
+    AudienceGroup,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -701,6 +707,11 @@ pub enum ComposeReason {
     /// $1,900, which held until the change.
     #[error("derived fact denies a value no source denies")]
     UnsourcedDenial,
+    /// The fact is only the turn's own conversational act (a greeting, thanks,
+    /// a question asked, a farewell); the memory keeps the act, no statement
+    /// or edge does.
+    #[error("fact is the turn's own speech act")]
+    SpeechAct,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1268,6 +1279,7 @@ pub struct ComposedAssertions {
     diagnostics: Box<[AdmissionDiagnostic]>,
     questions: AnsweredQuestions,
     names: Box<[NamedMention]>,
+    deictic: Box<[Span]>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1301,6 +1313,7 @@ impl ComposedAssertions {
             diagnostics: Box::default(),
             questions: AnsweredQuestions::default(),
             names: Box::default(),
+            deictic: Box::default(),
         })
     }
 
@@ -1359,6 +1372,24 @@ impl ComposedAssertions {
     #[must_use]
     pub fn names(&self) -> &[NamedMention] {
         &self.names
+    }
+
+    /// The quoted spans the same compose call labelled as references to an
+    /// agent of the utterance ("I", "you", "we" in any language), at most
+    /// [`MAX_DETECTED_SPANS`] distinct spans in ascending order. A detected
+    /// span inside one, or spelled the same, is never an entity of its own.
+    #[must_use]
+    pub fn with_deictic(mut self, mut spans: Vec<Span>) -> Self {
+        spans.sort_unstable_by_key(|span| (span.start(), span.end()));
+        spans.dedup();
+        spans.truncate(MAX_DETECTED_SPANS);
+        self.deictic = spans.into_boxed_slice();
+        self
+    }
+
+    #[must_use]
+    pub fn deictic(&self) -> &[Span] {
+        &self.deictic
     }
 
     /// A finding counts as used when a decoded candidate cites its ID.
