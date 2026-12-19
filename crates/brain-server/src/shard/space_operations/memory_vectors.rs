@@ -181,22 +181,19 @@ impl SpaceOperations {
                                     withdrawn.push(memory);
                                     continue;
                                 };
-                                let text = read.keys().payload_key(row.subject()).ok().and_then(
-                                    |payload_key| {
-                                        brain_metadata::TextReader::open(
-                                            txn,
-                                            Some(payload_key.as_ref()),
-                                            scope,
-                                        )
-                                        .and_then(|reader| reader.get_string_of_row(&row))
-                                        .ok()
-                                        .flatten()
-                                    },
-                                );
-                                match text {
-                                    Some(text) => {
-                                        jobs.push(MemoryEmbedJob::new(memory, text, row.subject()))
-                                    }
+                                let meaning = read
+                                    .keys()
+                                    .payload_key(row.subject())
+                                    .ok()
+                                    .and_then(|payload_key| {
+                                        meaning_text(txn, scope, &row, payload_key.as_ref())
+                                    });
+                                match meaning {
+                                    Some(meaning) => jobs.push(MemoryEmbedJob::new(
+                                        memory,
+                                        meaning,
+                                        row.subject(),
+                                    )),
                                     None => withdrawn.push(memory),
                                 }
                             }
@@ -253,6 +250,26 @@ impl SpaceOperations {
             .await
             .map_err(port_error)?;
         Ok(applied.stored())
+    }
+}
+
+/// The text a memory's meaning is embedded from: its stored text paired with
+/// its speaker's name ([`brain_core::nodes::SourceContext::meaning_text`]),
+/// or the stored text alone when no speaker is declared. `None` when the
+/// text or its source context cannot be opened; the memory is not embedded.
+fn meaning_text(
+    txn: &redb::ReadTransaction,
+    scope: brain_metadata::RowScope,
+    row: &brain_metadata::tables::memory::MemoryMetadata,
+    key: &brain_metadata::GenerationPayloadKey,
+) -> Option<String> {
+    let text = brain_metadata::TextReader::open(txn, Some(key), scope)
+        .and_then(|reader| reader.get_string_of_row(row))
+        .ok()
+        .flatten()?;
+    match row.open_source_context(Some(key), &text).ok()? {
+        Some(source) => Some(source.meaning_text(&text).into_owned()),
+        None => Some(text),
     }
 }
 

@@ -149,3 +149,70 @@ async fn a_memory_embedded_after_its_ack_survives_a_restart() {
     drop(client);
     server.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_memory_embedded_after_its_ack_pairs_its_speaker_with_its_text() {
+    use brain_core::nodes::source_context::SourceIdentity;
+    use brain_core::nodes::{SourceContext, SourceContextParts};
+    use brain_protocol::{EncodeRequest, WaitMode};
+
+    const SPOKEN: &str = "I keep the obsidian lighthouse lamp lit";
+    const ANONYMOUS: &str = "the obsidian lighthouse lamp burns oil";
+
+    let data = tempfile::tempdir().expect("isolated storage");
+    let dispatcher = KeywordDispatcher::new(&[("lighthouse", 0)], [0x43; 16]);
+    let server =
+        support_harness::start_with_real_keystore_with_dispatcher(data.path(), dispatcher.clone())
+            .await;
+    let mut client = Client::connect(&server, &[SPACE.namespace]).await;
+    client
+        .create_space_extracting(SPACE, SUBJECT, ExtractionMode::Disabled)
+        .await;
+
+    let spoken = SourceContext::new(
+        SourceContextParts {
+            created_at: None,
+            creator: Some(SourceIdentity::new("Joanna".into()).unwrap()),
+            submitter: None,
+            audience: Vec::new(),
+            source: None,
+            attachments: Vec::new(),
+            lang: None,
+            region: None,
+            segments: Vec::new(),
+        },
+        SPOKEN,
+    )
+    .unwrap();
+    let (_, body) = client
+        .call(RequestBody::Encode(EncodeRequest {
+            source_context: Some((&spoken).into()),
+            text: SPOKEN.into(),
+            session_id: 0,
+            txn_id: None,
+            act_as: SPACE.act_as(SUBJECT),
+            wait: WaitMode::Ack,
+            allow_duplicates: false,
+        }))
+        .await;
+    assert!(matches!(body, ResponseBody::Encode(_)), "ENCODE: {body:?}");
+    client.encode(SPACE, SUBJECT, ANONYMOUS).await;
+    client.wait_embedded(SPACE, SUBJECT).await;
+
+    let embedded = dispatcher.embedded();
+    assert!(
+        embedded.iter().any(|text| text == "Joanna: I keep the obsidian lighthouse lamp lit"),
+        "the stored meaning pairs the speaker's name with the turn: {embedded:?}"
+    );
+    assert!(
+        !embedded.iter().any(|text| text == SPOKEN),
+        "the bare first-person turn is not what the memory's meaning is embedded from: {embedded:?}"
+    );
+    assert!(
+        embedded.iter().any(|text| text == ANONYMOUS),
+        "a memory with no declared speaker embeds its text unchanged: {embedded:?}"
+    );
+
+    drop(client);
+    server.stop().await;
+}
