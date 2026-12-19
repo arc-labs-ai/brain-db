@@ -97,9 +97,11 @@ async fn memories_recall_filters_before_rank_cutoff() {
         encode_recall_fixture(&mut client, SPACE, "editor", &text).await;
     }
 
+    // A memory's meaning is its speaker's name paired with its text, so the
+    // cue that is nearest by meaning to the editor's turn names the editor.
     let request = brain_protocol::RecallRequest {
         act_as: SPACE.act_as(SUBJECT),
-        ..support_exchange::request("inventory", 1)
+        ..support_exchange::request("editor: inventory", 1)
     };
     let baseline = support_exchange::recall(&mut client, request.clone()).await;
     assert_eq!(baseline.len(), 1);

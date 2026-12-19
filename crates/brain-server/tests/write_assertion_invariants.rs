@@ -1166,9 +1166,15 @@ async fn memory_fields_not_in_text() {
         control.artifact.keyword_fields
     );
     assert_eq!(inspected.artifact.vector, control.artifact.vector);
+    // The meaning pairs the declared speaker's name with the text; the
+    // stored text and its keyword fields stay the turn alone.
+    let speaker = context.creator().unwrap().name();
     assert_eq!(
         script.embedding_inputs(),
-        [BEACH_TRIP_TURN, BEACH_TRIP_TURN]
+        [
+            format!("{speaker}: {BEACH_TRIP_TURN}"),
+            BEACH_TRIP_TURN.to_owned()
+        ]
     );
 
     const UTTERANCE: &str = "Maintenance log: Pump P7 shut down.";
