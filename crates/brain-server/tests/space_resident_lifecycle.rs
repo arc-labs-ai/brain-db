@@ -36,11 +36,11 @@ use brain_ops::test_support::{keyed_ops_context_for_tests, run_in_glommio};
 use brain_ops::txn::TxnAuthority;
 use brain_ops::{OpError, TxnId, TxnStore};
 use brain_planner::executor::{
-    ExactRecallInputs, ExactRecallOutput, ExecutionContext, ProcessLexicalAnalyzer, QueryDeadline,
-    QueryExecutionError, QueryInterrupted, ResidentMemoryLifecycle, ResidentSpaceRecords,
-    ResidentSpaceRecordsError, ResidentSpaceUse, SpaceAccessError, SpaceStoreAdmission,
-    SpaceStoreAdmissionClass, SpaceStoreBudget, SpaceStoreBudgetError, SpaceStoreCapacity,
-    SpaceStoreCharge,
+    ExactRecallInputs, ExactRecallMetrics, ExactRecallOutput, ExecutionContext,
+    ProcessLexicalAnalyzer, QueryDeadline, QueryExecutionError, QueryInterrupted,
+    ResidentMemoryLifecycle, ResidentSpaceRecords, ResidentSpaceRecordsError, ResidentSpaceUse,
+    SpaceAccessError, SpaceStoreAdmission, SpaceStoreAdmissionClass, SpaceStoreBudget,
+    SpaceStoreBudgetError, SpaceStoreCapacity, SpaceStoreCharge,
 };
 use brain_planner::query::{
     AccessStrategy, AnnTopK, BoundQuery, ClaimCell, ClaimLookup, Estimate, ExactRecallPlan, Filter,
@@ -49,6 +49,9 @@ use brain_planner::query::{
 };
 use brain_planner::retrieval::router::Retriever;
 use brain_protocol::envelope::request::{ForgetMode, ForgetRequest};
+use brain_protocol::ops::memory::{
+    RecallTraceLane, RecallTraceLaneBudget, RecallTraceStop, RecallTraceWork, TraceReadBackend,
+};
 use brain_storage::recovery::MetadataSinkError;
 use brain_storage::wal::{
     payload::{
@@ -4088,29 +4091,58 @@ fn exact_recall_refuses_budget_overflows() {
     assert_recall_refusal(operation, identity, edges, recall_keys, |error| {
         assert_recall_budget(error, "response edge", 4096);
     });
+}
 
-    let published = fixture.publish(10);
+/// The lexical lane's candidate row in a recall trace.
+fn lexical_candidate_row(metrics: &ExactRecallMetrics) -> RecallTraceLaneBudget {
+    metrics
+        .diagnostics()
+        .multihop
+        .as_ref()
+        .and_then(|trace| trace.lanes.as_ref())
+        .expect("lane trace")
+        .rows
+        .iter()
+        .find(|row| {
+            row.lane == RecallTraceLane::MemoryLexical
+                && row.backend == Some(TraceReadBackend::NativePostings)
+                && row.work == RecallTraceWork::Candidates
+        })
+        .cloned()
+        .expect("lexical candidate row")
+}
+
+#[test]
+fn a_cue_matching_more_memories_than_the_lexical_budget_returns_its_best_matches_flagged_truncated()
+{
+    let fixture = Fixture::new();
+    let published = fixture.publish(2);
     let identity = published.paths.identity();
-    seed_recall_documents(&fixture, &published, 1..=65_537, "orchard");
+    // The best match is read last: it repeats the cue term.
+    let best = 65_538;
+    seed_recall_document_rows(
+        &fixture,
+        &published,
+        (1..best)
+            .map(|slot| (slot, "orchard"))
+            .chain([(best, "orchard orchard")]),
+        |_| None,
+    );
     let resident = fixture.open(&published);
     let operation_write = resident.try_write(identity).unwrap();
     let operation = operation_write.resident();
-    let calls = Cell::new(0);
-    assert_recall_refusal(
-        operation,
-        identity,
-        RecallFixtureQuery::lexical("orchard"),
-        |owner| {
-            calls.set(calls.get() + 1);
-            recall_keys(owner)
-        },
-        |error| assert_recall_budget(error, "lexical candidate", 65_536),
-    );
-    assert_eq!(
-        calls.get(),
-        2,
-        "only the cue weighing and the cold rebuild acquire a key"
-    );
+    let query = RecallFixtureQuery::lexical("orchard");
+    let (hits, metrics) = query
+        .execute(operation, &query.plan(identity), |_| true, recall_keys)
+        .expect("a recall is never refused for its lexical candidate budget")
+        .into_parts();
+
+    let top = hits.into_iter().next().expect("best match").into_parts().2;
+    assert_eq!(top.id, RankedItemId::Memory(recall_id(best)));
+    let row = lexical_candidate_row(&metrics.expect("recall metrics"));
+    assert!(row.ceiling < best, "the fixture exceeds the lane's budget");
+    assert_eq!(row.consumed, row.ceiling, "the lane keeps a full budget");
+    assert_eq!(row.first_stop, Some(RecallTraceStop::CandidateLimit));
 }
 
 #[test]
@@ -4495,16 +4527,29 @@ fn exact_recall_postings_lookup_is_bounded() {
             },
             recall_keys,
         );
-        match result {
-            Err(QueryExecutionError::Records(error)) => {
-                assert_recall_budget(error, "postings lookup step", STEPS as u64);
-            }
-            Err(error) => panic!("expected lookup work refusal, got {error:?}"),
-            Ok(_) => panic!("over-budget lookup returned results"),
-        }
+        let (hits, metrics) = result
+            .expect("a lane out of lookup steps ranks what it read")
+            .into_parts();
+        assert!(hits.is_empty());
+        let visits = metrics
+            .expect("recall metrics")
+            .diagnostics()
+            .multihop
+            .as_ref()
+            .and_then(|trace| trace.lanes.as_ref())
+            .expect("lane trace")
+            .rows
+            .iter()
+            .find(|row| {
+                row.lane == RecallTraceLane::MemoryLexical
+                    && row.work == RecallTraceWork::PostingVisits
+            })
+            .cloned()
+            .expect("posting visit row");
+        assert_eq!(visits.first_stop, Some(RecallTraceStop::WorkLimit));
         // The lane probes every cue term and every speaker alias of the cue,
         // one lookup step each, before it reads a posting; each posting read
-        // is one more step, and the step that exceeds the budget refuses.
+        // is one more step, and the lane stops when the budget is spent.
         let terms = brain_index::tantivy_shard::tokenizer::lexical_terms(&text).len();
         let aliases = brain_index::tantivy_shard::SpeakerCue::new(&text)
             .aliases()

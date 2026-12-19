@@ -45,6 +45,8 @@ pub struct LexicalCounters {
     pending_dead: u64,
     pending_scored: u64,
     overlay_elapsed: Duration,
+    candidates_dropped: u64,
+    stopped_at_work_limit: bool,
 }
 
 impl LexicalCounters {
@@ -83,6 +85,21 @@ impl LexicalCounters {
 
     pub fn into_predicate(self) -> PredicateWork {
         self.predicate
+    }
+
+    /// Candidates the lane dropped to stay within its budget, keeping its
+    /// best-scored.
+    pub const fn candidates_dropped(&self) -> u64 {
+        self.candidates_dropped
+    }
+
+    pub fn drop_candidates(&mut self, dropped: u64) {
+        self.candidates_dropped = self.candidates_dropped.saturating_add(dropped);
+    }
+
+    /// Whether the lane stopped reading postings at its lookup-step budget.
+    pub const fn stopped_at_work_limit(&self) -> bool {
+        self.stopped_at_work_limit
     }
 }
 
@@ -354,17 +371,18 @@ impl ResidentSpaceUse {
         let mut matches = HashMap::new();
         let mut terms: Vec<_> = terms.iter().map(String::as_str).collect();
         terms.sort_unstable();
+        // A lane out of lookup steps stops reading and ranks what it has read.
         let mut lookup_steps_left = LOOKUP_STEPS;
-        let mut lookup = || -> Result<(), E> {
+        let mut lookup = || -> Result<bool, E> {
             checkpoint()?;
-            charge(
-                &mut lookup_steps_left,
-                1,
-                LOOKUP_STEPS,
-                "postings lookup step",
-            )?;
-            Ok(())
+            let Some(left) = lookup_steps_left.checked_sub(1) else {
+                return Ok(false);
+            };
+            lookup_steps_left = left;
+            Ok(true)
         };
+        let mut stopped_at_work_limit = false;
+        let mut dropped = 0_u64;
         let stats = overlay_corpus
             .as_ref()
             .map_or_else(|| corpus.stats(), |view| view.stats);
@@ -378,7 +396,10 @@ impl ResidentSpaceUse {
         );
         let mut probed = Vec::new();
         for (term, speaker) in probes {
-            lookup()?;
+            if !lookup()? {
+                stopped_at_work_limit = true;
+                break;
+            }
             let digest = key.as_ref().map(|key| {
                 if speaker {
                     key.speaker_digest(term)
@@ -406,7 +427,14 @@ impl ResidentSpaceUse {
             };
             probed.push((term, df, term_postings));
         }
-        for (term, df, term_postings) in probed {
+        // A lane that may fill reads the rarest terms first, so the partial
+        // scores it keeps its best by carry the cue's most selective terms;
+        // speaker aliases stay last.
+        let admissible: u64 = probed.iter().filter_map(|(_, df, _)| *df).sum();
+        if admissible > candidate_ceiling as u64 {
+            probed.sort_by_key(|(_, df, _)| (df.is_none(), *df));
+        }
+        'terms: for (term, df, term_postings) in probed {
             let idf = match df {
                 None => 0.0,
                 Some(df) => {
@@ -424,7 +452,10 @@ impl ResidentSpaceUse {
                 continue;
             };
             for posting in term_postings {
-                lookup()?;
+                if !lookup()? {
+                    stopped_at_work_limit = true;
+                    break 'terms;
+                }
                 let (id, frequency) = posting.map_err(ResidentSpaceRecordsError::from)?;
                 if let Some(work) = counters.as_deref_mut() {
                     work.posting_entries = work.posting_entries.saturating_add(1);
@@ -440,17 +471,17 @@ impl ResidentSpaceUse {
                     None => accepts(&row),
                 };
                 if accepted && !coverage.is_some_and(|coverage| coverage.excludes(&row)) {
-                    let at_capacity = matches.len() >= candidate_ceiling;
+                    // A lane holding twice its budget keeps only its best
+                    // before it admits another memory.
+                    if matches.len() >= candidate_ceiling.saturating_mul(2).max(1)
+                        && !matches.contains_key(&id)
+                    {
+                        dropped = dropped
+                            .saturating_add(keep_best_matches(&mut matches, candidate_ceiling));
+                    }
                     let candidate = matches.entry(id);
                     let (length_norm, score) = match candidate {
                         Entry::Occupied(entry) => entry.into_mut(),
-                        Entry::Vacant(_) if at_capacity => {
-                            return Err(ResidentSpaceRecordsError::SearchBudget {
-                                resource: "lexical candidate",
-                                limit: candidate_ceiling as u64,
-                            }
-                            .into());
-                        }
                         Entry::Vacant(entry) => {
                             let length =
                                 corpus.length(id).map_err(ResidentSpaceRecordsError::from)?;
@@ -466,6 +497,11 @@ impl ResidentSpaceUse {
                     }
                 }
             }
+        }
+        dropped = dropped.saturating_add(keep_best_matches(&mut matches, candidate_ceiling));
+        if let Some(work) = counters.as_deref_mut() {
+            work.drop_candidates(dropped);
+            work.stopped_at_work_limit |= stopped_at_work_limit;
         }
         let mut ranked_matches: Vec<_> = matches
             .into_iter()
@@ -488,6 +524,33 @@ impl ResidentSpaceUse {
         checkpoint()?;
         Ok(ranked_matches)
     }
+}
+
+/// Keeps the `ceiling` best-scored accumulators (equal scores in id order)
+/// and returns how many it dropped. Linear in the accumulators held.
+fn keep_best_matches(matches: &mut HashMap<MemoryId, (f64, f64)>, ceiling: usize) -> u64 {
+    if matches.len() <= ceiling {
+        return 0;
+    }
+    let dropped = (matches.len() - ceiling) as u64;
+    let Some(last) = ceiling.checked_sub(1) else {
+        matches.clear();
+        return dropped;
+    };
+    let order = |left: &(f64, MemoryId), right: &(f64, MemoryId)| {
+        right
+            .0
+            .total_cmp(&left.0)
+            .then_with(|| left.1.cmp(&right.1))
+    };
+    let mut scored: Vec<_> = matches
+        .iter()
+        .map(|(id, (_, score))| (*score, *id))
+        .collect();
+    let (_, cutoff, _) = scored.select_nth_unstable_by(last, order);
+    let cutoff = *cutoff;
+    matches.retain(|id, (_, score)| order(&(*score, *id), &cutoff).is_le());
+    dropped
 }
 
 struct OverlayCorpus<'a> {
@@ -725,18 +788,6 @@ pub fn cue_term_postings<K: SubjectDataKeys, E: From<ResidentSpaceRecordsError>>
         .collect::<Result<Vec<_>, _>>()
         .map_err(ResidentSpaceRecordsError::from)?;
     Ok(Some((view.stats.documents(), held)))
-}
-
-fn charge(
-    remaining: &mut u64,
-    amount: u64,
-    limit: u64,
-    resource: &'static str,
-) -> Result<(), ResidentSpaceRecordsError> {
-    *remaining = remaining
-        .checked_sub(amount)
-        .ok_or(ResidentSpaceRecordsError::SearchBudget { resource, limit })?;
-    Ok(())
 }
 
 #[cfg(test)]

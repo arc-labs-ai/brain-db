@@ -7,7 +7,7 @@ use brain_index::{
 };
 use brain_protocol::ops::memory::{
     RecallTraceClause, RecallTraceClauseKind, RecallTraceClauseOccurrence, RecallTraceLane,
-    RecallTraceLaneBudget, RecallTraceWork, TracePostingField, TraceReadBackend,
+    RecallTraceLaneBudget, RecallTraceStop, RecallTraceWork, TracePostingField, TraceReadBackend,
 };
 
 use crate::executor::{QueryExecutionError, RecallTraceSink, TraceRow};
@@ -21,8 +21,7 @@ use super::cue_terms::WeightedCue;
 use super::{
     lexical_terms, order_lane, GenerationKeyError, LexicalCounters, LexicalRetriever,
     LexicalTraversal, MemoryId, MemoryKind, MemoryMetadata, RankedItem, RankedItemId, RecallRead,
-    RecallResult, RecallTxnOverlay, ResidentSpaceRecordsError, ResidentSpaceUse, SpeakerCue,
-    SubjectDataKeys, SubjectId,
+    RecallResult, RecallTxnOverlay, ResidentSpaceUse, SpeakerCue, SubjectDataKeys, SubjectId,
 };
 
 const MAX_CONTENT_TERMS: usize = 16;
@@ -284,6 +283,7 @@ where
         )
     };
 
+    let mut merge_dropped = 0;
     let ranking = match covered {
         Ok(mut covered) => {
             let coverage = LexicalCoverage::new(covered.frontier, &covered.ids);
@@ -293,7 +293,9 @@ where
             } else {
                 order_lane(&mut uncovered);
                 order_lane(&mut covered.eligible);
-                Ok(merge_ranked(uncovered, covered, candidate_ceiling)?)
+                let (ranking, dropped) = merge_ranked(uncovered, covered, candidate_ceiling);
+                merge_dropped = dropped;
+                Ok(ranking)
             }
         }
         Err(reason) => Err(reason),
@@ -310,6 +312,9 @@ where
         }
     };
 
+    if let Some(counters) = counters.as_deref_mut() {
+        counters.drop_candidates(merge_dropped);
+    }
     read.context.check()?;
     if let Some(trace) = trace {
         record_lexical_trace(
@@ -454,21 +459,16 @@ fn memory_query(
     }
 }
 
+/// Interleaves the two ranked partitions by rank and keeps the first
+/// `ceiling`; returns the ranking and how many candidates it dropped.
 fn merge_ranked(
     native: Vec<RankedItem>,
     covered: CoveredHits,
     ceiling: usize,
-) -> RecallResult<MemoryLexicalRanking> {
+) -> (MemoryLexicalRanking, u64) {
     let count = native.len() + covered.eligible.len();
-    if count > ceiling {
-        return Err(ResidentSpaceRecordsError::SearchBudget {
-            resource: "lexical candidate",
-            limit: ceiling as u64,
-        }
-        .into());
-    }
-
-    let mut items = Vec::with_capacity(count);
+    let kept = count.min(ceiling);
+    let mut items = Vec::with_capacity(kept);
     let mut tantivy_ranks = Vec::with_capacity(covered.eligible.len());
     let frontier = covered.frontier.frontier();
     let mut native = native.into_iter().peekable();
@@ -484,6 +484,9 @@ fn merge_ranked(
         (_, Some(_)) => tantivy.next().map(|item| (item, true)),
         _ => native.next().map(|item| (item, false)),
     } {
+        if items.len() == kept {
+            break;
+        }
         let mut item = item;
         item.rank = items.len() as u32 + 1;
         if from_tantivy {
@@ -491,13 +494,14 @@ fn merge_ranked(
         }
         items.push(item);
     }
-    Ok(MemoryLexicalRanking {
+    let ranking = MemoryLexicalRanking {
         items,
         provenance: MemoryLexicalProvenance::Partitioned {
             frontier,
             tantivy_ranks,
         },
-    })
+    };
+    (ranking, (count - kept) as u64)
 }
 
 fn record_lexical_trace(
@@ -516,6 +520,7 @@ fn record_lexical_trace(
                 TraceReadBackend::Tantivy,
                 ceiling,
                 tantivy_ranks.len(),
+                None,
             );
             if let Some(query) = query {
                 record_tantivy_clauses(trace, query);
@@ -524,11 +529,16 @@ fn record_lexical_trace(
         }
         MemoryLexicalProvenance::Native(_) => 0,
     };
+    // The lane's candidate row carries the stop when it left matches out.
+    let candidate_stop = counters
+        .is_some_and(|counters| counters.candidates_dropped() > 0)
+        .then_some(RecallTraceStop::CandidateLimit);
     record_backend(
         trace,
         TraceReadBackend::NativePostings,
         ceiling,
         ranking.items.len() - tantivy_count,
+        candidate_stop,
     );
     if let Some(counters) = counters {
         trace.record(TraceRow::Lane(RecallTraceLaneBudget {
@@ -544,7 +554,9 @@ fn record_lexical_trace(
                 _ => LOOKUP_STEPS,
             },
             consumed: counters.posting_entries(),
-            first_stop: None,
+            first_stop: counters
+                .stopped_at_work_limit()
+                .then_some(RecallTraceStop::WorkLimit),
         }));
     }
     let mut terms: Vec<_> = terms.iter().collect();
@@ -572,6 +584,7 @@ fn record_backend(
     backend: TraceReadBackend,
     ceiling: usize,
     count: usize,
+    first_stop: Option<RecallTraceStop>,
 ) {
     trace.record(TraceRow::Lane(RecallTraceLaneBudget {
         lexical_fallback: None,
@@ -581,7 +594,7 @@ fn record_backend(
         work: RecallTraceWork::Candidates,
         ceiling: ceiling as u64,
         consumed: count as u64,
-        first_stop: None,
+        first_stop,
     }));
 }
 

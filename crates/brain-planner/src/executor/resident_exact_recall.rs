@@ -840,6 +840,8 @@ impl RecallTxnOverlay {
         out: &mut Vec<RankedItem>,
         mut work: Option<&mut LexicalCounters>,
     ) -> Result<(), E> {
+        let keep = usize::try_from(ceiling).unwrap_or(usize::MAX);
+        let mut dropped = 0_u64;
         for (id, pending) in &self.encodes {
             let row = &pending.row;
             checkpoint()?;
@@ -885,15 +887,17 @@ impl RecallTxnOverlay {
                 work.score_pending();
             }
             if score > 0.0 {
-                if out.len() as u64 >= ceiling {
-                    return Err(ResidentSpaceRecordsError::SearchBudget {
-                        resource: "lexical candidate",
-                        limit: ceiling,
-                    }
-                    .into());
-                }
                 out.push(ranked(*id, score as f32));
+                // Compacting at twice the budget bounds the lane's memory and
+                // amortizes the selection.
+                if out.len() >= keep.saturating_mul(2).max(1) {
+                    dropped = dropped.saturating_add(keep_best(out, keep));
+                }
             }
+        }
+        dropped = dropped.saturating_add(keep_best(out, keep));
+        if let Some(work) = work {
+            work.drop_candidates(dropped);
         }
         Ok(())
     }
@@ -4345,15 +4349,32 @@ pub fn ranked(id: MemoryId, score: f32) -> RankedItem {
 }
 
 fn order_lane(items: &mut [RankedItem]) {
-    items.sort_unstable_by(|left, right| {
-        right
-            .score
-            .total_cmp(&left.score)
-            .then_with(|| ranked_id_order(left.id, right.id))
-    });
+    items.sort_unstable_by(lane_order);
     for (index, item) in items.iter_mut().enumerate() {
         item.rank = index as u32 + 1;
     }
+}
+
+/// Best score first; equal scores in id order.
+fn lane_order(left: &RankedItem, right: &RankedItem) -> std::cmp::Ordering {
+    right
+        .score
+        .total_cmp(&left.score)
+        .then_with(|| ranked_id_order(left.id, right.id))
+}
+
+/// Keeps the `ceiling` best items of a lane, in no particular order, and
+/// returns how many it dropped. Linear in the items held.
+pub fn keep_best(items: &mut Vec<RankedItem>, ceiling: usize) -> u64 {
+    if items.len() <= ceiling {
+        return 0;
+    }
+    let dropped = items.len() - ceiling;
+    if let Some(last) = ceiling.checked_sub(1) {
+        items.select_nth_unstable_by(last, lane_order);
+    }
+    items.truncate(ceiling);
+    dropped as u64
 }
 
 fn ranked_id_order(left: RankedItemId, right: RankedItemId) -> std::cmp::Ordering {
