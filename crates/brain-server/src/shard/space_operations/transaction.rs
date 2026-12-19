@@ -546,6 +546,7 @@ pub fn buffered_encode_ack(
         pending_stages: Vec::new(),
         has_active_schema,
         trace: None,
+        processing_lag: 0,
     }
 }
 
@@ -695,7 +696,7 @@ fn space_transaction_member(
                     source_context: encode.source_context.clone(),
                     id: encode.memory_id,
                     text: encode.text.clone(),
-                    vector: Box::new(encode.vector),
+                    vector: Some(Box::new(encode.vector)),
                     kind: encode.kind,
                     salience: brain_core::Salience::new(encode.salience_initial),
                     session_id: encode.session_id,

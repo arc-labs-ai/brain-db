@@ -66,7 +66,7 @@ fn subject_encode(
             source_context: None,
             id: memory,
             text: SIBLING_TEXT.into(),
-            vector: Box::new([0.5; brain_core::VECTOR_DIM]),
+            vector: Some(Box::new([0.5; brain_core::VECTOR_DIM])),
             kind: MemoryKind::Episodic,
             salience: Salience::default(),
             session_id: SessionId(2),

@@ -377,7 +377,7 @@ fn warm_memory_index_session_forget_advances_the_revision() {
                 source_context: None,
                 id,
                 text: TEXT.into(),
-                vector: Box::new(VECTOR),
+                vector: Some(Box::new(VECTOR)),
                 kind: MemoryKind::Episodic,
                 salience: Salience::default(),
                 session_id: session,

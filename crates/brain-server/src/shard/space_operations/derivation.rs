@@ -682,6 +682,7 @@ impl SpaceOperations {
                         tracing::debug!(error = %clear, "pending hint of a removed space was not cleared");
                     }
                 }
+                self.processing_flow().forget(key);
             }
             Err(error) => {
                 tracing::debug!(error = %error, "derivation target names no space");
@@ -1272,6 +1273,11 @@ fn queue_empty(ctx: &LaneCtx<'_>, kind: SpaceWork) -> Result<bool, OpError> {
         }),
         SpaceWork::StatementVectors => records.with_scoped_snapshot(unavailable, |txn, _| {
             brain_metadata::statement_embed_queue_len(txn)
+                .map(|queued| queued == 0)
+                .map_err(unavailable)
+        }),
+        SpaceWork::MemoryVectors => records.with_scoped_snapshot(unavailable, |txn, _| {
+            brain_metadata::memory_embed_queue_len(txn)
                 .map(|queued| queued == 0)
                 .map_err(unavailable)
         }),

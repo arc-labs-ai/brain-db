@@ -25,11 +25,12 @@ pub const LANE_BUCKETS_SECONDS: &[f64] = &[
 ];
 
 /// Every backpressure cause, in the order the scrape renders them.
-const BACKPRESSURE_CAUSES: [BackpressureCause; 4] = [
+const BACKPRESSURE_CAUSES: [BackpressureCause; 5] = [
     BackpressureCause::QueueFull,
     BackpressureCause::QueueDeadline,
     BackpressureCause::ResidencyFull,
     BackpressureCause::Busy,
+    BackpressureCause::ProcessingLag,
 ];
 
 /// How a SPACE_DELETE's retirement of its slot ended.
@@ -82,7 +83,7 @@ pub struct RegistryMetrics {
     evictions: AtomicU64,
     slot_faults: AtomicU64,
     retirements: [AtomicU64; 3],
-    backpressure: [AtomicU64; 4],
+    backpressure: [AtomicU64; 5],
     write_jobs: AtomicU64,
     write_wait_us: AtomicU64,
     write_service_us: AtomicU64,
@@ -235,7 +236,7 @@ impl RegistryMetrics {
         RetireOutcome::ALL.map(|outcome| self.retirements[outcome.index()].load(Ordering::Relaxed))
     }
 
-    fn backpressure_by_cause(&self) -> [u64; 4] {
+    fn backpressure_by_cause(&self) -> [u64; 5] {
         BACKPRESSURE_CAUSES.map(|cause| self.backpressure_counter(cause).load(Ordering::Relaxed))
     }
 
@@ -245,6 +246,7 @@ impl RegistryMetrics {
             BackpressureCause::QueueDeadline => 1,
             BackpressureCause::ResidencyFull => 2,
             BackpressureCause::Busy => 3,
+            BackpressureCause::ProcessingLag => 4,
         };
         &self.backpressure[index]
     }
@@ -467,9 +469,9 @@ impl RegistrySample {
     }
 
     /// Refused admissions by cause, each with its `cause` label.
-    pub fn backpressure(&self) -> [(&'static str, u64); 4] {
+    pub fn backpressure(&self) -> [(&'static str, u64); 5] {
         let counts = self.report.backpressure;
-        [0, 1, 2, 3].map(|index| (BACKPRESSURE_CAUSES[index].as_str(), counts[index]))
+        [0, 1, 2, 3, 4].map(|index| (BACKPRESSURE_CAUSES[index].as_str(), counts[index]))
     }
 
     /// Ended retirements by outcome, each with its `outcome` label.
@@ -514,7 +516,7 @@ pub struct RegistryReport {
     /// By [`RetireOutcome::ALL`].
     retirements: [u64; 3],
     /// By [`BACKPRESSURE_CAUSES`].
-    backpressure: [u64; 4],
+    backpressure: [u64; 5],
     write_jobs: u64,
     write_wait_us: u64,
     write_service_us: u64,
@@ -550,6 +552,7 @@ macro_rules! registry_event {
             backpressure_queue_deadline = report.backpressure[1],
             backpressure_residency_full = report.backpressure[2],
             backpressure_busy = report.backpressure[3],
+            backpressure_processing_lag = report.backpressure[4],
             write_jobs = report.write_jobs,
             write_wait_us = report.write_wait_us,
             write_service_us = report.write_service_us,
@@ -658,7 +661,7 @@ mod tests {
         assert_eq!(report.evictions, 1);
         assert_eq!(report.slot_faults, 1);
         assert_eq!(report.retirements, [1, 2, 1]);
-        assert_eq!(report.backpressure, [2, 1, 1, 0]);
+        assert_eq!(report.backpressure, [2, 1, 1, 0, 0]);
         assert_eq!(report.write_jobs, 2);
         assert_eq!(report.write_wait_us, 400);
         assert_eq!(report.write_service_us, 2_000);
@@ -875,6 +878,7 @@ mod tests {
                 ("queue_deadline", 1),
                 ("residency_full", 1),
                 ("busy", 0),
+                ("processing_lag", 0),
             ]
         );
         assert_eq!(

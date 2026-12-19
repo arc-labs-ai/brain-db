@@ -627,7 +627,12 @@ impl<J: LaneWork> SpaceRegistry<J> {
     where
         F: LaneRunnerFactory<J>,
     {
-        let waits_until = deadline.min(Instant::now() + self.bounds.lane_max_wait());
+        // A client write waits as long as its caller's deadline allows;
+        // derived work never waits past the lane's own limit.
+        let waits_until = match class {
+            JobClass::Foreground => deadline,
+            JobClass::Background => deadline.min(Instant::now() + self.bounds.lane_max_wait()),
+        };
         let mut reservation = None;
         let (slot, admission, queued) = loop {
             let (slot, _published, _) = self.resolve(key, deadline, None).await?;

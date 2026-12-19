@@ -308,7 +308,7 @@ fn warm_memory_index_drops_forgotten_and_erased_rows() {
                 source_context: None,
                 id: unindexed,
                 text: TEXT.into(),
-                vector: Box::new([0.0; VECTOR_DIM]),
+                vector: Some(Box::new([0.0; VECTOR_DIM])),
                 kind: MemoryKind::Episodic,
                 salience: Salience::default(),
                 session_id: SessionId::DEFAULT,

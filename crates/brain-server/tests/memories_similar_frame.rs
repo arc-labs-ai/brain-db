@@ -58,6 +58,8 @@ async fn memories_similar_frame_budget_returns_ranked_prefix() {
     assert!(ranking.windows(2).all(|pair| pair[0].0 != pair[1].0));
     assert!(ranking.iter().all(|&(id, _)| id != seed));
 
+    // Similarity reads a memory once its embedding lands after the ack.
+    client.wait_embedded(LARGE, SUBJECT).await;
     // Client::call reads the actual TCP frame with MAX_PAYLOAD_BYTES as its decode cap.
     let (_, body) = client.call(similar(LARGE, seed, 16)).await;
     let ResponseBody::MemorySimilar(result) = &body else {
@@ -78,6 +80,7 @@ async fn memories_similar_frame_budget_returns_ranked_prefix() {
             .encode(SMALL, SUBJECT, &format!("cedar short record {index}"))
             .await;
     }
+    client.wait_embedded(SMALL, SUBJECT).await;
     let (_, body) = client.call(similar(SMALL, seed, 4)).await;
     let ResponseBody::MemorySimilar(result) = body else {
         panic!("expected a successful similarity response: {body:?}");

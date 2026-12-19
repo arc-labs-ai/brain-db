@@ -660,6 +660,7 @@ impl SubscriptionSlot {
 
 fn project_stage(stage: ReportedStage) -> LifecycleStage {
     match stage {
+        ReportedStage::Embedding => LifecycleStage::Embedding,
         ReportedStage::Extraction => LifecycleStage::Extraction,
         ReportedStage::EntityResolution => LifecycleStage::EntityResolution,
         ReportedStage::StatementIndexing => LifecycleStage::StatementIndexing,

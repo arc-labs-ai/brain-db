@@ -39,7 +39,7 @@ fn subject_consolidation(
             source_context: None,
             id: memory,
             text: "a summary of both memories".into(),
-            vector: Box::new([0.5; brain_core::VECTOR_DIM]),
+            vector: Some(Box::new([0.5; brain_core::VECTOR_DIM])),
             kind: MemoryKind::Consolidated,
             salience: Salience::default(),
             session_id: SessionId::DEFAULT,

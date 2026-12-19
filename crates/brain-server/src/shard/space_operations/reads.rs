@@ -117,6 +117,7 @@ fn status_failure(detail: StatusFailure) -> SpaceStatusFailure {
     let failure = detail.failure();
     let write = failure.write();
     let stage = match failure.stage() {
+        ReportedStage::Embedding => LifecycleStage::Embedding,
         ReportedStage::Extraction => LifecycleStage::Extraction,
         ReportedStage::EntityResolution => LifecycleStage::EntityResolution,
         ReportedStage::StatementIndexing => LifecycleStage::StatementIndexing,
@@ -322,10 +323,21 @@ impl SpaceOperations {
             .registry
             .acquire_read(key, self.wait_until(None), None)
             .await?;
+        let budget = self.processing_flow().budget();
         blocking_storage(move || {
             read.records()
                 .with_scoped_snapshot(unavailable, |txn, scope| {
                     let status = brain_metadata::read_status(txn).map_err(unavailable)?;
+                    let extraction_queued = match brain_metadata::extraction_queue_len(txn) {
+                        Ok(queued) => queued,
+                        Err(brain_metadata::ExtractionQueueError::Table(
+                            redb::TableError::TableDoesNotExist(_),
+                        )) => 0,
+                        Err(error) => return Err(unavailable(error)),
+                    };
+                    let lag = extraction_queued.saturating_add(
+                        brain_metadata::memory_embed_queue_len(txn).map_err(unavailable)?,
+                    );
                     let (first_failure, latest_failure) =
                         status.failure_details(txn).map_err(unavailable)?;
                     let vectors = status.counts(ReportedStage::StatementVectors);
@@ -359,6 +371,7 @@ impl SpaceOperations {
                         accepted_write_lsn: status.accepted_write_lsn(),
                         settled_through_lsn: status.settled_through_lsn(),
                         settled: status.settled(),
+                        embedding_pending: status.counts(ReportedStage::Embedding).pending(),
                         extraction_pending: status.counts(ReportedStage::Extraction).pending(),
                         entity_resolution_pending: status
                             .counts(ReportedStage::EntityResolution)
@@ -379,6 +392,8 @@ impl SpaceOperations {
                         first_failure: first_failure.map(status_failure),
                         latest_failure: latest_failure.map(status_failure),
                         schema_rederivation,
+                        processing_lag: lag,
+                        processing_lag_budget: budget,
                     })
                 })
         })
@@ -724,6 +739,13 @@ impl SpaceOperations {
                 span.in_scope(|| {
                     let mut stages = brain_ops::handlers::recall::ResidentRecallStages::default();
                     let keys = published.keys();
+                    let watermark = reader.with_scoped_snapshot(unavailable, |txn, _| {
+                        brain_metadata::read_status(txn)
+                            .map(|status| {
+                                (status.accepted_write_lsn(), status.settled_through_lsn())
+                            })
+                            .map_err(unavailable)
+                    });
                     let result = query
                         .with_occurrence_names(Arc::clone(keys))
                         .execute_recorded(
@@ -747,6 +769,12 @@ impl SpaceOperations {
                         ),
                         "recall worker finished"
                     );
+                    let result = result.and_then(|mut frame| {
+                        let (accepted, settled) = watermark?;
+                        frame.accepted_write_lsn = accepted;
+                        frame.settled_through_lsn = settled;
+                        Ok(frame)
+                    });
                     (result, stages)
                 })
             })

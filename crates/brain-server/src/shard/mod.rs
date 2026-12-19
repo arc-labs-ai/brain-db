@@ -3403,6 +3403,7 @@ struct Shard {
     memory_text_task: Option<(flume::Sender<()>, glommio::Task<()>)>,
     statement_text_task: Option<(flume::Sender<()>, glommio::Task<()>)>,
     statement_vector_task: Option<(flume::Sender<()>, glommio::Task<()>)>,
+    memory_vector_task: Option<(flume::Sender<()>, glommio::Task<()>)>,
     /// The per-space lexical index registry. The hot rebuild releases each
     /// rebuilt space from it; the retriever reads from it and opens the
     /// rebuilt indexes on that space's next query, so one space's rebuild
@@ -6141,6 +6142,7 @@ fn spawn_shard_with_bounds(
             let mut __memory_text_task: Option<(flume::Sender<()>, glommio::Task<()>)> = None;
             let mut __statement_text_task: Option<(flume::Sender<()>, glommio::Task<()>)> = None;
             let mut __statement_vector_task: Option<(flume::Sender<()>, glommio::Task<()>)> = None;
+            let mut __memory_vector_task: Option<(flume::Sender<()>, glommio::Task<()>)> = None;
             // Control-plane senders for the hot tantivy rebuild.
             let mut __memory_text_control: Option<
                 flume::Sender<brain_ops::index::text_indexer::IndexerControl>,
@@ -7030,6 +7032,33 @@ fn spawn_shard_with_bounds(
                     .expect("register ExtractorWorker");
             }
 
+            // Exact-space memories are embedded after their ENCODE ack
+            // whenever this shard holds generation custody.
+            if holds_generation_custody {
+                if let Some(queue) = scheduler.worker_task_queue() {
+                    let (stop_tx, stop_rx) = flume::bounded::<()>(1);
+                    let task = brain_workers::workers::space_memory_vectors::MemoryVectorTask::new(
+                        Rc::new(space_adapters::SpaceMemoryVectorAdapter::new(Arc::clone(
+                            &space_operations,
+                        ))),
+                        ops.clone(),
+                        memory_vector_permits(),
+                    );
+                    let handle = glommio::spawn_local_into(
+                        task.run(stop_rx, space_operations.memory_vector_input())
+                            .in_current_span(),
+                        queue,
+                    )
+                    .expect("worker task queue accepts the memory vector task");
+                    __memory_vector_task = Some((stop_tx, handle));
+                } else {
+                    warn!(
+                        reason = "no worker task queue",
+                        "memory vector task not spawned"
+                    );
+                }
+            }
+
             if let Some(settings) = space_operations.statement_vector_settings() {
                 if let Some(queue) = scheduler.worker_task_queue() {
                     let (stop_tx, stop_rx) = flume::bounded::<()>(1);
@@ -7130,6 +7159,7 @@ fn spawn_shard_with_bounds(
                 memory_text_task: __memory_text_task,
                 statement_text_task: __statement_text_task,
                 statement_vector_task: __statement_vector_task,
+                memory_vector_task: __memory_vector_task,
                 lexical_indexes: lexical_indexes_for_shard,
                 lexical_keys,
                 lexical_readiness: summary.lexical_readiness,
@@ -8361,6 +8391,7 @@ async fn shard_main_loop(
         ("memory_text", shard.memory_text_task.take()),
         ("statement_text", shard.statement_text_task.take()),
         ("statement_vector", shard.statement_vector_task.take()),
+        ("memory_vector", shard.memory_vector_task.take()),
     ] {
         let Some((stop, task)) = slot else {
             continue;
@@ -12913,4 +12944,12 @@ mod tests {
             "nothing is written to the shard store on the way to the refusal",
         );
     }
+}
+
+/// Spaces one shard embeds memories for at once: the machine's parallelism,
+/// at most eight.
+fn memory_vector_permits() -> NonZeroUsize {
+    std::thread::available_parallelism().map_or(NonZeroUsize::MIN, |cores| {
+        cores.min(NonZeroUsize::new(8).unwrap_or(NonZeroUsize::MIN))
+    })
 }

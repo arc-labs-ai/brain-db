@@ -15,8 +15,8 @@ use std::convert::Infallible;
 use brain_core::{NamespaceId, RequestId};
 use brain_crypto::GenerationBindingId;
 use brain_metadata::{
-    BackfillVisit, GenerationReadKeys, SpaceEncodeReceipt, SpaceEntityVectorsApplied,
-    SpaceLinkApplied, SpacePlacement, SpaceStatementVectorsApplied, SpaceWork,
+    BackfillVisit, GenerationReadKeys, SpaceEntityVectorsApplied, SpaceLinkApplied,
+    SpaceMemoryVectorsApplied, SpacePlacement, SpaceStatementVectorsApplied, SpaceWork,
 };
 use brain_ops::index::text_indexer::LexicalChange;
 use brain_ops::writer::WalSinkError;
@@ -45,10 +45,14 @@ use super::derivation::{
 };
 use super::derived_index::{EntityVectorsWrite, LinkWrite, PendingEntityVectors, PendingLinks};
 use super::edit::{EditWrite, PendingEdit};
-use super::encode::{ContentHitWrite, EncodeAnswer, EncodeStages, EncodeWrite, PendingEncode};
+#[cfg(test)]
+use super::encode::ContentHitWrite;
+use super::encode::{EncodeAnswer, EncodeStages, EncodeWrite, PendingEncode};
 use super::erasure::{PendingSubjectErase, SpaceSubjectErasure, SubjectEraseWrite};
 use super::errors::{owner_faulted, unavailable};
+use super::flow::ProcessingFlow;
 use super::history_expiry::HistoryExpiry;
+use super::memory_vectors::{MemoryVectorsWrite, PendingMemoryVectors};
 use super::now_unix_nanos;
 use super::registry::{
     HintObservation, LaneWork, PublishedRead, SlotKey, SlotRead, SpaceWorkHints,
@@ -63,6 +67,8 @@ use super::usage::{PendingRecallUsage, PendingUsage, RecallUsageWrite, UsageWrit
 use super::write_group::TurnFacts;
 use super::SpaceRequeueOutcome;
 use super::{PendingStatementVectors, StatementVectorsWrite};
+#[cfg(test)]
+use brain_metadata::SpaceEncodeReceipt;
 use brain_protocol::SessionCreateResponse;
 
 /// The one answer to a write job. A caller that stopped waiting is not an
@@ -94,6 +100,7 @@ pub enum SlotWrite {
     /// An ENCODE with ACK that inserts one memory.
     Encode(EncodeWrite, LaneReply<EncodeAnswer>),
     /// An ENCODE probe: a prior receipt or a content hit, never a WAL record.
+    #[cfg(test)]
     ContentHit(ContentHitWrite, LaneReply<Option<SpaceEncodeReceipt>>),
     /// TXN_COMMIT of a scoped transaction.
     Transaction(TransactionWrite, LaneReply<TxnCommitResponse>),
@@ -137,6 +144,9 @@ pub enum SlotWrite {
         StatementVectorsWrite,
         LaneReply<SpaceStatementVectorsApplied>,
     ),
+    /// A batch of memory embeddings written after their ENCODEs' ack: one
+    /// record of sealed vectors.
+    MemoryVectors(MemoryVectorsWrite, LaneReply<SpaceMemoryVectorsApplied>),
     /// One consolidation step: one record of at most one consolidated memory
     /// and the memories that leave the consolidation queue.
     Consolidation(ConsolidationWrite, LaneReply<ConsolidationApplied>),
@@ -150,6 +160,7 @@ impl SlotJob for EncodeWrite {
     }
 }
 
+#[cfg(test)]
 impl SlotJob for ContentHitWrite {
     type Output = Option<SpaceEncodeReceipt>;
 
@@ -310,6 +321,14 @@ impl SlotJob for EntityVectorsWrite {
     }
 }
 
+impl SlotJob for MemoryVectorsWrite {
+    type Output = SpaceMemoryVectorsApplied;
+
+    fn into_write(self, reply: LaneReply<Self::Output>) -> SlotWrite {
+        SlotWrite::MemoryVectors(self, reply)
+    }
+}
+
 impl SlotJob for StatementVectorsWrite {
     type Output = SpaceStatementVectorsApplied;
 
@@ -331,7 +350,9 @@ impl SlotWrite {
     pub fn turn_facts(&self) -> Option<TurnFacts> {
         match self {
             Self::Encode(write, _) => write.turn_facts(),
+            #[cfg(test)]
             Self::ContentHit(write, _) => write.turn_facts(),
+            Self::Derivations(..) | Self::MemoryVectors(..) => Some(TurnFacts::Derived),
             _ => None,
         }
     }
@@ -347,6 +368,7 @@ impl SlotWrite {
     fn refused(self, refusal: OpError) -> Answer {
         let result = match self {
             Self::Encode(_, reply) => Reply::Encode(reply, Err(refusal)),
+            #[cfg(test)]
             Self::ContentHit(_, reply) => Reply::ContentHit(reply, Err(refusal)),
             Self::Transaction(_, reply) => Reply::Transaction(reply, Err(refusal)),
             Self::Single(_, reply) => Reply::Single(reply, Err(refusal)),
@@ -370,6 +392,7 @@ impl SlotWrite {
             Self::Links(_, reply) => Reply::Links(reply, Err(refusal)),
             Self::EntityVectors(_, reply) => Reply::EntityVectors(reply, Err(refusal)),
             Self::StatementVectors(_, reply) => Reply::StatementVectors(reply, Err(refusal)),
+            Self::MemoryVectors(_, reply) => Reply::MemoryVectors(reply, Err(refusal)),
             Self::Consolidation(_, reply) => Reply::Consolidation(reply, Err(refusal)),
         };
         Answer(result)
@@ -380,6 +403,7 @@ impl SlotWrite {
 pub struct WriteEnv<'s> {
     stores: &'s NamespaceStores,
     backlog: &'s SpaceDerivationBacklog,
+    flow: &'s ProcessingFlow,
     hints: &'s SpaceWorkHints,
     statement_vectors: bool,
 }
@@ -388,12 +412,14 @@ impl<'s> WriteEnv<'s> {
     pub fn new(
         stores: &'s NamespaceStores,
         backlog: &'s SpaceDerivationBacklog,
+        flow: &'s ProcessingFlow,
         hints: &'s SpaceWorkHints,
         statement_vectors: bool,
     ) -> Self {
         Self {
             stores,
             backlog,
+            flow,
             hints,
             statement_vectors,
         }
@@ -405,6 +431,7 @@ pub struct LaneNotifications {
     links: bool,
     extraction: bool,
     statement_vectors: bool,
+    memory_vectors: bool,
 }
 
 impl LaneNotifications {
@@ -417,6 +444,9 @@ impl LaneNotifications {
         }
         if self.statement_vectors {
             hints.signal_statement_vectors();
+        }
+        if self.memory_vectors {
+            hints.signal_memory_vectors();
         }
     }
 }
@@ -511,9 +541,19 @@ impl<'s> LaneCtx<'s> {
         })
     }
 
-    /// Re-measure this space's derivation queue after a write applied.
+    /// Re-measure this space's derivation queue and processing lag after a
+    /// write applied.
     pub fn measure_backlog(&self) {
         self.env.backlog.measure(self.namespace(), self.records);
+        let lag = self.records.derivation_queue_len().and_then(|derivation| {
+            Ok(derivation.saturating_add(self.records.memory_embed_queue_len()?))
+        });
+        match lag {
+            Ok(lag) => self.env.flow.record(self.key, lag),
+            Err(error) => {
+                tracing::warn!(space = %self.key.space().0, %error, "space processing lag read failed")
+            }
+        }
     }
 
     /// The generation's warm memory and entity vector indexes.
@@ -546,6 +586,14 @@ impl<'s> LaneCtx<'s> {
     pub fn mark_entity_vectors(&mut self) -> Result<(), OpError> {
         self.mark(SpaceWork::EntityVectors)?;
         self.notifications.extraction = true;
+        Ok(())
+    }
+
+    /// Mark this space as holding memories awaiting their embedding,
+    /// durably, before the ENCODE that queues them reaches the WAL.
+    pub fn mark_memory_vectors(&mut self) -> Result<(), OpError> {
+        self.mark(SpaceWork::MemoryVectors)?;
+        self.notifications.memory_vectors = true;
         Ok(())
     }
 
@@ -705,6 +753,7 @@ pub struct Answer(Reply);
 
 enum Reply {
     Encode(LaneReply<EncodeAnswer>, Result<EncodeAnswer, OpError>),
+    #[cfg(test)]
     ContentHit(
         LaneReply<Option<SpaceEncodeReceipt>>,
         Result<Option<SpaceEncodeReceipt>, OpError>,
@@ -770,6 +819,10 @@ enum Reply {
         LaneReply<SpaceStatementVectorsApplied>,
         Result<SpaceStatementVectorsApplied, OpError>,
     ),
+    MemoryVectors(
+        LaneReply<SpaceMemoryVectorsApplied>,
+        Result<SpaceMemoryVectorsApplied, OpError>,
+    ),
     Consolidation(
         LaneReply<ConsolidationApplied>,
         Result<ConsolidationApplied, OpError>,
@@ -792,6 +845,7 @@ impl Answer {
     pub fn send(self) {
         match self.0 {
             Reply::Encode(reply, result) => reply.send(result),
+            #[cfg(test)]
             Reply::ContentHit(reply, result) => reply.send(result),
             Reply::Transaction(reply, result) => reply.send(result),
             Reply::Single(reply, result) => reply.send(result.map(|body| *body)),
@@ -815,6 +869,7 @@ impl Answer {
             Reply::Links(reply, result) => reply.send(result),
             Reply::EntityVectors(reply, result) => reply.send(result),
             Reply::StatementVectors(reply, result) => reply.send(result),
+            Reply::MemoryVectors(reply, result) => reply.send(result),
             Reply::Consolidation(reply, result) => reply.send(result),
         }
     }
@@ -862,6 +917,10 @@ pub enum PendingWrite {
     StatementVectors(
         Box<PendingStatementVectors>,
         LaneReply<SpaceStatementVectorsApplied>,
+    ),
+    MemoryVectors(
+        Box<PendingMemoryVectors>,
+        LaneReply<SpaceMemoryVectorsApplied>,
     ),
     Consolidation(Box<PendingConsolidation>, LaneReply<ConsolidationApplied>),
 }
@@ -919,7 +978,6 @@ fn marks_statement_vectors(write: &SlotWrite) -> bool {
         | SlotWrite::SessionForget(..) => true,
         SlotWrite::Reextract(..)
         | SlotWrite::Encode(..)
-        | SlotWrite::ContentHit(..)
         | SlotWrite::ClearHint(..)
         | SlotWrite::Usage(..)
         | SlotWrite::RecallUsage(..)
@@ -930,7 +988,10 @@ fn marks_statement_vectors(write: &SlotWrite) -> bool {
         | SlotWrite::HistoryExpiry(..)
         | SlotWrite::Consolidation(..)
         | SlotWrite::EntityVectors(..)
-        | SlotWrite::StatementVectors(..) => false,
+        | SlotWrite::StatementVectors(..)
+        | SlotWrite::MemoryVectors(..) => false,
+        #[cfg(test)]
+        SlotWrite::ContentHit(..) => false,
     }
 }
 
@@ -950,6 +1011,7 @@ pub fn stage(ctx: &mut LaneCtx<'_>, write: SlotWrite) -> Staged {
             },
             |pending, reply| PendingWrite::Encode(Box::new(pending), reply),
         ),
+        #[cfg(test)]
         SlotWrite::ContentHit(job, reply) => attach(
             job.stage(ctx),
             reply,
@@ -1077,6 +1139,12 @@ pub fn stage(ctx: &mut LaneCtx<'_>, write: SlotWrite) -> Staged {
             reply,
             Reply::StatementVectors,
             |pending, reply| PendingWrite::StatementVectors(Box::new(pending), reply),
+        ),
+        SlotWrite::MemoryVectors(job, reply) => attach(
+            job.stage(ctx),
+            reply,
+            Reply::MemoryVectors,
+            |pending, reply| PendingWrite::MemoryVectors(Box::new(pending), reply),
         ),
         SlotWrite::Consolidation(job, reply) => attach(
             job.stage(ctx),
@@ -1256,6 +1324,13 @@ pub fn finish(
             Finished {
                 effect,
                 answer: Answer(Reply::StatementVectors(reply, result)),
+            }
+        }
+        PendingWrite::MemoryVectors(pending, reply) => {
+            let (effect, result) = pending.finish(ctx, outcome);
+            Finished {
+                effect,
+                answer: Answer(Reply::MemoryVectors(reply, result)),
             }
         }
         PendingWrite::Consolidation(pending, reply) => {

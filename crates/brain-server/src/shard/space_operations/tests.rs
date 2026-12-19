@@ -414,7 +414,7 @@ define predicate affect {{
                 source_context: None,
                 id: memory_id,
                 text: TEXT.into(),
-                vector: Box::new(VECTOR),
+                vector: Some(Box::new(VECTOR)),
                 kind: MemoryKind::Episodic,
                 salience: Salience::default(),
                 session_id: SessionId::DEFAULT,
