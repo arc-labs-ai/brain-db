@@ -5,7 +5,7 @@ use crate::time::{Span, SpanError, TimePoint, TimePrecision};
 
 use super::super::Zone;
 use super::{
-    Attachment, AudienceMember, CreatedAt, IngestedAt, ReferenceBasis, ReferenceTime,
+    AgentKind, Attachment, AudienceMember, CreatedAt, IngestedAt, ReferenceBasis, ReferenceTime,
     SegmentSource, Source, SourceContext, SourceContextParts, Utterance,
 };
 
@@ -217,6 +217,37 @@ impl SourceContext {
     #[must_use]
     pub fn segments(&self) -> &[SegmentSource] {
         &self.parts.segments
+    }
+
+    /// The individuals the writer declared as taking part in the content,
+    /// each once, in order: the creator with its declared kind, every segment
+    /// creator, every audience member and every utterance participant. Never
+    /// the organization, audience group or principal, which are not
+    /// individuals taking part, and never anyone the text alone names.
+    ///
+    /// - Chat "I signed up" by Melanie (person), participants `[Melanie, Caroline]`
+    ///   → `[(Melanie, person), (Caroline, none)]`.
+    /// - Sensor "Flow 2 L/s" with no creator → `[]`.
+    #[must_use]
+    pub fn declared_actors(&self) -> Vec<(&SourceIdentity, Option<AgentKind>)> {
+        let mut actors: Vec<(&SourceIdentity, Option<AgentKind>)> = Vec::new();
+        let creator = self
+            .creator()
+            .map(|creator| (creator, self.utterance().creator_kind()));
+        let others = self
+            .parts
+            .segments
+            .iter()
+            .filter_map(SegmentSource::creator)
+            .chain(self.parts.audience.iter().map(|member| &member.agent))
+            .chain(self.utterance().participants())
+            .map(|identity| (identity, None));
+        for (identity, kind) in creator.into_iter().chain(others) {
+            if !actors.iter().any(|(known, _)| *known == identity) {
+                actors.push((identity, kind));
+            }
+        }
+        actors
     }
 }
 

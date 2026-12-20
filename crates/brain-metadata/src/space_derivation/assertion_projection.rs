@@ -58,6 +58,9 @@ pub enum MentionCitation {
     Span(Span),
     Creator,
     PrimaryAudience,
+    /// The memory's source context declares the entity as an individual
+    /// taking part ([`brain_core::nodes::SourceContext::declared_actors`]).
+    Participant,
 }
 
 /// The predicate a projected statement is filed under.
@@ -151,12 +154,26 @@ impl<'a> ReplayAssertionEffects<'a> {
 
 pub struct ReplayEffects<'a> {
     pub assertions: Vec<ReplayAssertionEffects<'a>>,
+    /// The individuals the memory declares as taking part, each named by its
+    /// declared spelling ([`MentionCitation::Participant`]).
+    pub participants: Vec<MentionEffect<'static>>,
 }
 
-/// Refused candidates must be accounted for before the owner can seal the generation.
+/// A declared actor of the memory resolved to its entity, with the spelling
+/// the source context declares for it.
+pub struct ParticipantMention {
+    pub entity: EntityId,
+    pub spelling: String,
+}
+
+/// Refused candidates must be accounted for before the owner can seal the
+/// generation. The effects are one section per admitted assertion, then,
+/// only when the memory declares actors, one section of their participant
+/// mentions; a new entity is created by the first mention citing it.
 pub fn project_assertions(
     input: &AdmissionInput<'_>,
     candidates: &[BoundCandidate],
+    participants: &[ParticipantMention],
     creations: &BTreeMap<EntityId, EntityCreation>,
     max_bytes: usize,
 ) -> Result<PreparedAssertionEffects, OwnerRefusal> {
@@ -202,6 +219,22 @@ pub fn project_assertions(
     keep_unstated_amounts(&mut rows, &properties);
     for effects in &rows {
         ciborium::into_writer(effects, &mut writer).map_err(|_| OwnerRefusal::EffectsLimit)?;
+    }
+    if !participants.is_empty() {
+        let mentions: Vec<MentionEffect<'_>> = participants
+            .iter()
+            .map(|participant| MentionEffect {
+                entity: participant.entity,
+                role: None,
+                provenance: MentionCitation::Participant,
+                text: Cow::Borrowed(participant.spelling.as_str()),
+                creation: creations
+                    .get(&participant.entity)
+                    .filter(|_| created.insert(participant.entity))
+                    .map(Cow::Borrowed),
+            })
+            .collect();
+        ciborium::into_writer(&mentions, &mut writer).map_err(|_| OwnerRefusal::EffectsLimit)?;
     }
     prepare_effects(input, writer.bytes.into_boxed_slice(), writer.max_bytes)
 }
@@ -974,10 +1007,23 @@ pub fn decode_assertion_effects<'a>(
         }
         rows.push(ReplayAssertionEffects { row, effects });
     }
-    if reader.position() != bytes.len() as u64 {
+    let participants: Vec<MentionEffect<'static>> = if reader.position() == bytes.len() as u64 {
+        Vec::new()
+    } else {
+        ciborium::from_reader(&mut reader)
+            .map_err(|error| OwnerRefusal::Publication(Box::new(error)))?
+    };
+    if reader.position() != bytes.len() as u64
+        || participants.iter().any(|mention| {
+            mention.role.is_some() || !matches!(mention.provenance, MentionCitation::Participant)
+        })
+    {
         return Err(OwnerRefusal::EffectsMismatch);
     }
-    Ok(ReplayEffects { assertions: rows })
+    Ok(ReplayEffects {
+        assertions: rows,
+        participants,
+    })
 }
 
 #[cfg(test)]

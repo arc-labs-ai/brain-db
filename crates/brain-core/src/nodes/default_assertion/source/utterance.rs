@@ -215,7 +215,7 @@ mod tests {
     };
     use crate::time::Span;
 
-    use super::{Utterance, UtteranceParts, MAX_PARTICIPANTS};
+    use super::{AgentKind, Utterance, UtteranceParts, MAX_PARTICIPANTS};
 
     fn agent(name: &str) -> SourceIdentity {
         SourceIdentity::new(name.into()).unwrap()
@@ -321,6 +321,55 @@ mod tests {
         assert_eq!(said.meaning_text("I made pasta"), "Joanna: I made pasta");
         let anonymous = turn("Flow 2 L/s", None, &[], &[]);
         assert_eq!(anonymous.meaning_text("Flow 2 L/s"), "Flow 2 L/s");
+    }
+
+    #[test]
+    fn declared_actors_are_the_creator_with_its_kind_then_every_other_individual_once() {
+        let text = "I signed up";
+        let chat = SourceContext::new(
+            SourceContextParts {
+                created_at: None,
+                creator: Some(agent("Melanie")),
+                submitter: Some(agent("chat bridge")),
+                audience: vec![AudienceMember {
+                    agent: agent("Caroline"),
+                    primary: true,
+                }],
+                source: None,
+                attachments: Vec::new(),
+                lang: None,
+                region: None,
+                segments: Vec::new(),
+            },
+            text,
+        )
+        .unwrap()
+        .with_utterance(
+            Utterance::new(UtteranceParts {
+                creator_kind: Some(AgentKind::Person),
+                participants: vec![agent("Caroline"), agent("Melanie"), agent("Li")],
+                organization: Some(agent("Acme")),
+                audience_group: Some(agent("everyone")),
+                ..UtteranceParts::default()
+            })
+            .unwrap(),
+        );
+        let actors: Vec<_> = chat
+            .declared_actors()
+            .into_iter()
+            .map(|(identity, kind)| (identity.name(), kind))
+            .collect();
+        assert_eq!(
+            actors,
+            [
+                ("Melanie", Some(AgentKind::Person)),
+                ("Caroline", None),
+                ("Li", None),
+            ]
+        );
+        assert!(turn("Flow 2 L/s", None, &[], &[])
+            .declared_actors()
+            .is_empty());
     }
 
     #[test]

@@ -288,9 +288,13 @@ async fn turn_angles_bind_to_declared_and_source_roles() {
         .find(|row| row.span == quote(BEACH_TRIP_TURN, "Joanna"))
         .unwrap();
     assert!(unused.rows().contains(&uncited.id));
+    // The uncited vocative cites nothing; Joanna is known as the declared addressee.
     let joanna = client.resolve(SPACE, "Joanna", 0).await;
-    assert!(joanna.candidate_ids.is_empty());
-    assert_eq!(joanna.resolved_entity, [0; 16]);
+    assert_eq!(
+        joanna.outcome,
+        brain_protocol::ResolutionOutcomeWire::Resolved
+    );
+    assert!(![nate, turtles, beach, tampa].contains(&joanna.resolved_entity));
 
     let addressed_source = source(ADDRESSED, None, Some("Nate"), Some("Lena"));
     let memory = encode(&mut client, ADDRESSED, Some(addressed_source)).await;

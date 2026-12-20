@@ -107,7 +107,8 @@ use admission_bind::{
 use admission_graph::ValidatedCandidateGraph;
 use assertion_projection::{
     decode_assertion_effects, project_assertions, value_is_cited_time, EntityCreation,
-    MentionEffect, ProjectedPredicate, ProjectedRelation, ReplayAssertionEffects,
+    MentionEffect, ParticipantMention, ProjectedPredicate, ProjectedRelation,
+    ReplayAssertionEffects,
 };
 
 mod admission_bind;
@@ -2779,7 +2780,7 @@ fn apply_space_derivation_member(
             GraphRows::default()
         }
     };
-    for entity in &rows.entities {
+    for entity in rows.entities.iter().chain(&rows.actors) {
         entity_embed_enqueue(txn, *entity, derivation.derived_at_unix_nanos)?;
     }
     if let DerivationOrigin::Extraction { memory_id } = derivation.origin {
@@ -3142,6 +3143,9 @@ struct GraphRows {
     previous: PreviousProjection,
     statements: Vec<StatementId>,
     entities: Vec<EntityId>,
+    /// Entities created for the memory's declared actors that it does not
+    /// mention.
+    actors: Vec<EntityId>,
     relations: Vec<RelationId>,
     retracted: Vec<StatementId>,
     documents: Vec<SpaceStatementDocument>,
@@ -3522,7 +3526,9 @@ fn apply_prepared_assertion_set(
     // that spelling is its first sighting, and every other spelling the
     // memory cites for it is seen one instant later, so it renders as an alias.
     let mut created_here = HashSet::new();
-    let mut write_mention = |rows: &mut GraphRows, mention: &MentionEffect<'_>| {
+    // A mention the memory makes (`mentioned`) links the memory to the
+    // entity; a declared actor's mention only names the entity.
+    let mut write_mention = |rows: &mut GraphRows, mention: &MentionEffect<'_>, mentioned: bool| {
         ownership.before_mention(txn, mention.entity)?;
         let mention_at = |spelling: &str, recorded_at_unix_nanos| MentionWrite {
             subject: derivation.subject,
@@ -3553,11 +3559,16 @@ fn apply_prepared_assertion_set(
                 creation.kind.as_ref(),
                 &mention_write(&creation.spelling),
             ) {
-                Ok(()) => rows.objects.push(CommittedObject::EntityCreated {
-                    id: mention.entity,
-                    entity_type: creation.entity_type,
-                    name: creation.spelling.clone(),
-                }),
+                Ok(()) => {
+                    rows.objects.push(CommittedObject::EntityCreated {
+                        id: mention.entity,
+                        entity_type: creation.entity_type,
+                        name: creation.spelling.clone(),
+                    });
+                    if !mentioned {
+                        rows.actors.push(mention.entity);
+                    }
+                }
                 Err(EntityOpError::DuplicateNameTag { existing, .. })
                     if existing == mention.entity && live_entity_in(txn, scope, existing)? =>
                 {
@@ -3597,6 +3608,9 @@ fn apply_prepared_assertion_set(
                 &other_spelling(mention.entity, &mention.text, &created_here),
             )?;
         }
+        if !mentioned {
+            return Ok(());
+        }
         if entities.insert(mention.entity) {
             ownership.link_mention(txn, mention.entity, at)?;
             rows.entities.push(mention.entity);
@@ -3632,7 +3646,7 @@ fn apply_prepared_assertion_set(
         let first = EvidenceSpan::new(memory, text, span.start(), span.end())
             .map_err(|_| SpaceDerivationInvalid::SourceSpan)?;
         for mention in &effects.mentions {
-            write_mention(&mut rows, mention)?;
+            write_mention(&mut rows, mention, true)?;
         }
         aliases.extend(effects.aliases.into_owned());
         // Nested content projects only the claim of a self-report.
@@ -4096,6 +4110,9 @@ fn apply_prepared_assertion_set(
         )?;
         AssertionProjection::Document(document.id()).record(txn, memory, posting_time, at)?;
         rows.search_documents.push(document);
+    }
+    for mention in &effects.participants {
+        write_mention(&mut rows, mention, false)?;
     }
     rows.search_documents.extend(hype::replace_hype_questions(
         txn,
@@ -4916,6 +4933,15 @@ fn validity_bounds(bounds: Option<AssertionTimeBounds>) -> (Option<u64>, Option<
 /// A known name's entity and its declared type, when it has one.
 type KnownEntity = (EntityId, Option<EntityTypeId>);
 
+/// What a spelling names among the space's live entities and the ones this
+/// admission staged, across every entity type.
+#[derive(Clone, Copy)]
+enum KnownName {
+    Absent,
+    One(KnownEntity),
+    Several,
+}
+
 /// Entities an admission staged per name, each with the kind it was staged
 /// under.
 type StagedNames = BTreeMap<(EntityTypeId, NameTag), Vec<(Option<EntityKind>, EntityId)>>;
@@ -4932,7 +4958,7 @@ struct OwnerAdmission<'a> {
     /// Entities staged per name, each with the kind it was staged under.
     names: RefCell<StagedNames>,
     /// Known-name lookups by normalised spelling; cleared when a name is staged.
-    known: RefCell<HashMap<String, Option<KnownEntity>>>,
+    known: RefCell<HashMap<String, KnownName>>,
     /// For a derived memory, the entities its sources bound: it refers to
     /// these alone and creates none.
     restating: Option<restatement::RestatedEntities>,
@@ -5111,13 +5137,24 @@ impl OwnerAdmission<'_> {
     /// The live entity of the space, or one this admission already
     /// resolved, whose name or alias is `spelling`.
     fn known_spelling(&self, spelling: &str) -> Option<ResolvedEntity> {
+        match self.known_name(spelling)? {
+            KnownName::One((id, declared_type)) => Some(ResolvedEntity { id, declared_type }),
+            KnownName::Absent | KnownName::Several => None,
+        }
+    }
+
+    /// What `spelling` names as a name or alias among the space's live
+    /// entities and the ones this admission staged. `None` for a memory
+    /// without a subject, a blank or over-long spelling, or a store fault,
+    /// which is kept for the admission to return.
+    fn known_name(&self, spelling: &str) -> Option<KnownName> {
         self.subject?;
         let key = normalize_name(spelling);
         if key.is_empty() || spelling.len() > MAX_SLOT_SPAN_BYTES {
             return None;
         }
         if let Some(known) = self.known.borrow().get(&key) {
-            return known.map(|(id, declared_type)| ResolvedEntity { id, declared_type });
+            return Some(*known);
         }
         let scope = self.input.scope();
         let mut found = None;
@@ -5164,9 +5201,62 @@ impl OwnerAdmission<'_> {
                 ));
             }
         }
-        let found = found.filter(|_| !ambiguous);
-        self.known.borrow_mut().insert(key, found);
-        found.map(|(id, declared_type)| ResolvedEntity { id, declared_type })
+        let known = match found {
+            _ if ambiguous => KnownName::Several,
+            Some(found) => KnownName::One(found),
+            None => KnownName::Absent,
+        };
+        self.known.borrow_mut().insert(key, known);
+        Some(known)
+    }
+
+    /// The entities of the individuals the memory's source context declares
+    /// as taking part ([`brain_core::nodes::SourceContext::declared_actors`]),
+    /// each with its declared spelling. An actor resolves by that spelling: to
+    /// the one entity of any type already holding it as a name or alias whose
+    /// kind may be the same individual, else through the open type's
+    /// resolution (an entity of its kind the name is a part of, or a new one
+    /// staged with the declared agent kind). A spelling several entities hold
+    /// names none, and a derived memory registers none.
+    fn declared_actors(&self) -> Vec<ParticipantMention> {
+        let Some(context) = self.input.source_context() else {
+            return Vec::new();
+        };
+        if self.restating.is_some() {
+            return Vec::new();
+        }
+        let mut mentions: Vec<ParticipantMention> = Vec::new();
+        for (identity, agent_kind) in context.declared_actors() {
+            let spelling = identity.name();
+            let kind = agent_kind.and_then(|kind| EntityKind::new(kind.as_str()));
+            let held = match self.known_name(spelling) {
+                Some(KnownName::One((id, _))) => match kinds_agree(self.txn, kind.as_ref(), id) {
+                    Ok(agree) => Some(agree.then_some(id)),
+                    Err(error) => {
+                        self.error.set(Some(error));
+                        return Vec::new();
+                    }
+                },
+                Some(KnownName::Absent) => Some(None),
+                Some(KnownName::Several) | None => None,
+            };
+            let entity = match held {
+                Some(Some(id)) => Some(id),
+                Some(None) => {
+                    self.resolve_spelling(OPEN_ASSERTION_ENTITY_TYPE, spelling, kind, true)
+                }
+                None => None,
+            };
+            if let Some(entity) = entity {
+                if !mentions.iter().any(|mention| mention.entity == entity) {
+                    mentions.push(ParticipantMention {
+                        entity,
+                        spelling: spelling.to_owned(),
+                    });
+                }
+            }
+        }
+        mentions
     }
 }
 
@@ -5679,9 +5769,14 @@ impl SpaceDerivation {
                 .filter(|row| bound.contains_key(&row.ordinal)),
         );
         let candidates: Vec<_> = bound.into_values().collect();
+        let participants = resolver.declared_actors();
+        if let Some(error) = resolver.error.take() {
+            return Err(error);
+        }
         let effects = project_assertions(
             &input,
             &candidates,
+            &participants,
             &resolver.creations.borrow(),
             ASSERTION_LIMITS.max_bytes,
         )?;
