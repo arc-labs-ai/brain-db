@@ -87,7 +87,8 @@ ARG SCCACHE=0
 # Final binaries must be copied OUT of the cached target/ before the mount
 # is unmounted, otherwise they vanish.
 # The sccache mount is locked like the target, so one sccache server at a time
-# owns its local cache.
+# owns its local cache. A stage that compiled nothing started no server; its
+# stop step accepts only that refusal and fails on any other.
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,target=/build/target,sharing=locked \
@@ -100,7 +101,14 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
         ${CARGO_FEATURES:+--features ${CARGO_FEATURES}}; \
     mkdir -p /out; \
     cp "target/$CARGO_PROFILE/brain-server" /out/; \
-    if [ "$SCCACHE" = 1 ]; then sccache --show-stats; sccache --stop-server; fi
+    if [ "$SCCACHE" = 1 ]; then \
+      sccache --show-stats; \
+      if stopped=$(sccache --stop-server 2>&1); then printf '%s\n' "$stopped"; \
+      else case "$stopped" in \
+        *"couldn't connect to server"*) echo "sccache: no server running: this stage compiled nothing" ;; \
+        *) printf '%s\n' "$stopped" >&2; exit 1 ;; \
+      esac; fi; \
+    fi
 
 FROM rust-build AS converter
 ARG CARGO_PROFILE=release
@@ -114,7 +122,14 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     cargo build --locked --profile "$CARGO_PROFILE" -p brain-extraction-worker -p brain-extraction-convert; \
     mkdir -p /out; \
     cp "target/$CARGO_PROFILE/brain-extraction-worker" "target/$CARGO_PROFILE/brain-extraction-convert" /out/; \
-    if [ "$SCCACHE" = 1 ]; then sccache --show-stats; sccache --stop-server; fi
+    if [ "$SCCACHE" = 1 ]; then \
+      sccache --show-stats; \
+      if stopped=$(sccache --stop-server 2>&1); then printf '%s\n' "$stopped"; \
+      else case "$stopped" in \
+        *"couldn't connect to server"*) echo "sccache: no server running: this stage compiled nothing" ;; \
+        *) printf '%s\n' "$stopped" >&2; exit 1 ;; \
+      esac; fi; \
+    fi
 
 # ----------------------------------------------------------------------------
 # Classifier model bundle
