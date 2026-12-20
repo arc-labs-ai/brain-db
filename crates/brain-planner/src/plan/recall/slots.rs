@@ -433,30 +433,63 @@ pub fn text_subjects(
     Ok(entities)
 }
 
-/// Whether `cue` spells `label` — a schema name, an open predicate's without
-/// its sense digest — as one run of at most four of its words, each
-/// folded and without the punctuation around it, underscores and hyphens
-/// reading as spaces on both sides, as a cue's relation is looked up: "What class did Caroline sign up for?" spells `sign_up_for`.
-#[must_use]
-pub fn cue_spells(cue: &str, label: &str) -> bool {
-    if cue.len() > MAX_CUE_BYTES {
-        return false;
+/// Where a cue spells a relation label: the first run of at most four of its
+/// words that reads as the label — a schema name, an open predicate's without
+/// its sense digest — each word folded and without the punctuation around it,
+/// underscores and hyphens reading as spaces on both sides, as a cue's
+/// relation is looked up. "What class did Caroline sign up for?" spells
+/// `sign_up_for` over its words 4..7.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SpelledRelation {
+    cue: CueSpans,
+    tokens: Range<usize>,
+}
+
+impl SpelledRelation {
+    /// The run of `label` in `cue`; `None` when the cue does not spell it or
+    /// is past the cue bounds.
+    #[must_use]
+    pub fn find(cue: &str, label: &str) -> Option<Self> {
+        let label = fold_name(&label.replace(['_', '-'], " "));
+        let wanted: Vec<&str> = label.split_whitespace().collect();
+        if wanted.is_empty() || wanted.len() > MAX_SPAN_TOKENS {
+            return None;
+        }
+        let cue = CueSpans::new(cue)?;
+        let parts: Vec<(&str, usize)> = (0..cue.tokens.len())
+            .filter_map(|position| cue.word(position).map(|word| (word, position)))
+            .flat_map(|(word, position)| {
+                word.split(['_', '-'])
+                    .map(trim_outer)
+                    .filter(|part| !part.is_empty())
+                    .map(move |part| (part, position))
+            })
+            .collect();
+        let tokens = parts.windows(wanted.len()).find_map(|run| {
+            run.iter()
+                .zip(&wanted)
+                .all(|((part, _), wanted)| part == wanted)
+                .then(|| run[0].1..run[run.len() - 1].1 + 1)
+        })?;
+        Some(Self { cue, tokens })
     }
-    let label = fold_name(&label.replace(['_', '-'], " "));
-    let wanted: Vec<&str> = label.split_whitespace().collect();
-    if wanted.is_empty() || wanted.len() > MAX_SPAN_TOKENS {
-        return false;
+
+    /// The role `operand` takes in the spelled relation, by the rule a
+    /// resolved relation's operands are read with: the operand before the
+    /// relation is its subject (outgoing), the one after it its object
+    /// (incoming), unless the label is followed by "of". `None` for an
+    /// operand with no cue position or one inside the run.
+    #[must_use]
+    pub fn direction(&self, operand: &SubjectOperand) -> Option<TraversalDirection> {
+        let tokens = operand.tokens()?;
+        if tokens.start < self.tokens.end && self.tokens.start < tokens.end {
+            return None;
+        }
+        self.cue.direction(
+            tokens,
+            &[(self.tokens.clone(), SlotResolution::<PredicateId>::Unknown)],
+        )
     }
-    let words: Vec<String> = cue
-        .replace(['_', '-'], " ")
-        .split_whitespace()
-        .map(|word| fold_name(trim_outer(word)))
-        .filter(|word| !word.is_empty())
-        .take(MAX_CUE_TOKENS)
-        .collect();
-    words
-        .windows(wanted.len())
-        .any(|run| run.iter().zip(&wanted).all(|(word, wanted)| word == wanted))
 }
 
 fn trim_outer(span: &str) -> &str {
@@ -469,6 +502,7 @@ struct ResolvedSpans {
     answer_type: SlotResolution<AnswerTypeCandidate>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct CueSpans {
     text: String,
     tokens: Vec<Range<usize>>,
@@ -659,20 +693,56 @@ fn merge_slots<T: Copy + Ord>(matches: &[CueMatch<T>]) -> SlotResolution<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::cue_spells;
+    use std::ops::Range;
+
+    use super::{SlotResolution, SpelledRelation, SubjectOperand, TraversalDirection};
+    use brain_core::EntityId;
+
+    fn operand(tokens: Range<usize>) -> SubjectOperand {
+        SubjectOperand {
+            entity: SlotResolution::Resolved(EntityId::from_bytes([1; 16])),
+            tokens: Some(tokens),
+            direction: None,
+        }
+    }
 
     #[test]
     fn a_cue_spells_a_schema_name_as_a_run_of_its_words() {
-        assert!(cue_spells(
+        let spelled = |cue, label| SpelledRelation::find(cue, label).is_some();
+        assert!(spelled(
             "What class did Caroline sign up for?",
             "sign_up_for"
         ));
-        assert!(cue_spells("Who is Ana's co-founder?", "co-founder"));
-        assert!(!cue_spells(
+        assert!(spelled("Who is Ana's co-founder?", "co-founder"));
+        assert!(spelled("Who is Ana's co founder?", "co-founder"));
+        assert!(!spelled(
             "What class did Caroline sign up for?",
             "start_date"
         ));
-        assert!(!cue_spells("Did Caroline sign for it up?", "sign_up_for"));
-        assert!(!cue_spells("What did Caroline bake?", ""));
+        assert!(!spelled("Did Caroline sign for it up?", "sign_up_for"));
+        assert!(!spelled("What did Caroline bake?", ""));
+    }
+
+    #[test]
+    fn the_operand_before_a_spelled_relation_holds_it_and_the_one_after_it_is_its_object() {
+        // did(0) caroline(1) sign(2) up(3) for(4) a(5) pottery(6) class(7)
+        let relation =
+            SpelledRelation::find("Did Caroline sign up for a pottery class?", "sign_up_for")
+                .expect("the cue spells the relation");
+        assert_eq!(
+            relation.direction(&operand(1..2)),
+            Some(TraversalDirection::Outgoing)
+        );
+        assert_eq!(
+            relation.direction(&operand(6..8)),
+            Some(TraversalDirection::Incoming)
+        );
+        assert_eq!(relation.direction(&operand(3..4)), None);
+        let hint = SubjectOperand {
+            entity: SlotResolution::Resolved(EntityId::from_bytes([1; 16])),
+            tokens: None,
+            direction: None,
+        };
+        assert_eq!(relation.direction(&hint), None);
     }
 }

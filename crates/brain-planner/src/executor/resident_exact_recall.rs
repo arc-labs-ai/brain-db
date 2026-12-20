@@ -48,8 +48,8 @@ use crate::executor::{
     TraceLimits, TraceRow,
 };
 use crate::plan::recall::{
-    cue_spells, AnswerTypeCandidate, RankedRecallWork, RecallShape, RecallSlotStatus, RecallSlots,
-    SlotResolution, StatementKindBudgets, TraversalDirection,
+    AnswerTypeCandidate, RankedRecallWork, RecallShape, RecallSlotStatus, RecallSlots,
+    SlotResolution, SpelledRelation, StatementKindBudgets, TraversalDirection,
 };
 use crate::query::{
     AccessStrategy, ClaimLane, Estimate, ExactRecallPlan, OperatorBudget, OperatorMetrics,
@@ -2576,10 +2576,11 @@ impl ResidentSpaceUse {
                 || pipeline.graph_budget.is_some()
                 || slots.has_structured_match()
             {
-                let unanswered;
-                (hits, relevance, unanswered) = context.with_snapshot(|snapshot| {
-                    // The premise of a cue no memory answers, judged before the cutoff.
-                    let mut unanswered = None;
+                let judged_premise;
+                (hits, relevance, judged_premise) = context.with_snapshot(|snapshot| {
+                    // The premise, judged while the snapshot can read predicates and,
+                    // for a cue no memory answers, before the cutoff clears the hits.
+                    let mut judged_premise = None;
                     let txn = snapshot.txn;
                     let table = txn
                         .open_table(MEMORIES_TABLE)
@@ -3364,13 +3365,13 @@ impl ResidentSpaceUse {
                                 hits.iter().map(|hit| hit.row.memory_id()).zip(&evidence),
                             ));
                         }
+                        let spelled = |predicate| {
+                            predicate_get(txn, predicate).ok().flatten().and_then(|predicate| {
+                                SpelledRelation::find(inputs.cue, predicate_surface(&predicate.name))
+                            })
+                        };
                         if relevance == Relevance::NoMatch {
-                            let spelled = |predicate| {
-                                predicate_get(txn, predicate).ok().flatten().is_some_and(
-                                    |predicate| cue_spells(inputs.cue, predicate_surface(&predicate.name)),
-                                )
-                            };
-                            unanswered = PremiseCheck::of_unanswered(slots, spelled, || {
+                            judged_premise = PremiseCheck::of_unanswered(slots, spelled, || {
                                 hits.iter()
                                     .take(PREMISE_HITS)
                                     .map(|hit| {
@@ -3391,6 +3392,17 @@ impl ResidentSpaceUse {
                                     .collect()
                             });
                             hits.clear();
+                        } else {
+                            // An unjudged recall weighed no hit, so its ranked hits answer the cue.
+                            let judged = relevance == Relevance::Matched;
+                            judged_premise = PremiseCheck::of_slots(
+                                slots,
+                                spelled,
+                                hits.iter().map(|hit| {
+                                    let confidence = if judged { hit.confidence } else { 1.0 };
+                                    (confidence, hit.fact_keys.as_slice())
+                                }),
+                            );
                         }
                         relevance
                     } else {
@@ -3412,21 +3424,9 @@ impl ResidentSpaceUse {
                     if let Some(project) = inputs.hit_row_projector {
                         snapshot.project_hit_rows(&hits, project, || context.check())?;
                     }
-                    Ok((hits, relevance, unanswered))
+                    Ok((hits, relevance, judged_premise))
                 })?;
-                if relevance == Relevance::NoMatch {
-                    premise = unanswered;
-                } else if claim_lane.is_none() {
-                    // An unjudged recall weighed no hit, so its ranked hits answer the cue.
-                    let judged = relevance == Relevance::Matched;
-                    premise = PremiseCheck::of_slots(
-                        slots,
-                        hits.iter().map(|hit| {
-                            let confidence = if judged { hit.confidence } else { 1.0 };
-                            (confidence, hit.fact_keys.as_slice())
-                        }),
-                    );
-                }
+                premise = judged_premise;
             } else if let (Some(metrics), Some(elapsed)) = (&mut metrics, tokenize_elapsed) {
                 metrics.record(
                     ObservedOperator::LexicalAccess,
