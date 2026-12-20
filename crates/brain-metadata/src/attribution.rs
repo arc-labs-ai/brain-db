@@ -40,7 +40,7 @@ use redb::ReadableTable;
 use std::collections::HashSet;
 
 use brain_core::nodes::statement::{Statement, StatementObject, SubjectRef};
-use brain_core::{EdgeKindRef, EntityId, MemoryId, NodeRef, StatementId};
+use brain_core::{EdgeKindRef, EntityId, MemoryId, NodeRef, PredicateId, StatementId};
 
 use crate::statement::statement_get;
 use crate::tables::edge::walk_outgoing;
@@ -277,6 +277,49 @@ pub fn memory_binding(
     }
 
     binding
+}
+
+/// The subject and predicate of each live claim `memory` is evidence for,
+/// reading at most `limit` of them. Like [`memory_binding`] it fails open: a
+/// read fault yields no claim, so it is never the reason a premise is judged
+/// contradicted.
+///
+/// - "I signed up for a pottery class" by Melanie → `[(Melanie, sign_up_for),
+///   (pottery class, start_date)]`.
+#[must_use]
+pub fn memory_claims(
+    rtxn: &redb::ReadTransaction,
+    scope: RowScope,
+    memory: MemoryId,
+    limit: usize,
+) -> Vec<(EntityId, PredicateId)> {
+    let mut claims = Vec::new();
+    let Ok(table) = rtxn.open_table(STATEMENTS_BY_EVIDENCE_TABLE) else {
+        return claims;
+    };
+    let mid = memory.to_be_bytes();
+    let lo = (scope.namespace_id, scope.space_id_bytes, mid, [0u8; 16]);
+    let hi = (scope.namespace_id, scope.space_id_bytes, mid, [0xFFu8; 16]);
+    let Ok(range) = table.range(lo..=hi) else {
+        return claims;
+    };
+    for entry in range.take(limit) {
+        let Ok((key, _)) = entry else { continue };
+        let (_, _, _, id) = key.value();
+        let Ok(Some(statement)) = statement_get(rtxn, StatementId::from_bytes(id)) else {
+            continue;
+        };
+        if statement.tombstoned || statement.superseded_by.is_some() {
+            continue;
+        }
+        if let Some(subject) = statement.subject.as_entity() {
+            let claim = (subject, statement.predicate);
+            if !claims.contains(&claim) {
+                claims.push(claim);
+            }
+        }
+    }
+    claims
 }
 
 #[cfg(test)]

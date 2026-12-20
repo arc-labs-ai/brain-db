@@ -8,8 +8,9 @@ use brain_core::nodes::{CreatedAt, SourceContext};
 use brain_core::{EntityId, MemoryKind, PredicateId, StatementId};
 use brain_index::tantivy_shard::{tokenizer::lexical_terms, SpeakerCue};
 use brain_index::{LexicalGenerationIdentity, LexicalRetriever, RankedItem, RankedItemId};
+use brain_metadata::attribution::memory_claims;
 use brain_metadata::cascade::ForgetGrace;
-use brain_metadata::schema::predicate::predicate_get;
+use brain_metadata::schema::predicate::{predicate_get, predicate_surface};
 use brain_metadata::space_usage::{
     salience_now, usage_prior, SpaceMemoryUsage, SpaceUsageError, SpaceUsageReader,
 };
@@ -47,7 +48,7 @@ use crate::executor::{
     TraceLimits, TraceRow,
 };
 use crate::plan::recall::{
-    AnswerTypeCandidate, RankedRecallWork, RecallShape, RecallSlotStatus, RecallSlots,
+    cue_spells, AnswerTypeCandidate, RankedRecallWork, RecallShape, RecallSlotStatus, RecallSlots,
     SlotResolution, StatementKindBudgets, TraversalDirection,
 };
 use crate::query::{
@@ -111,7 +112,11 @@ use lexical::{
     MemoryLexicalSearch, MemoryLexicalWork,
 };
 use occurrences::OccurrenceRead;
+use premise::PREMISE_HITS;
 pub use premise::{FactKey, PremiseCheck};
+
+/// The most claims of one unanswered candidate its premise judgement reads.
+const CLAIM_READS: usize = 64;
 pub use relevance::Relevance;
 use relevance::{HitEvidence, QuestionSample, RelevanceScan, SemanticRelevance, QUESTION_SAMPLE};
 use reverse::{reverse_candidates, ReverseSource};
@@ -2571,7 +2576,10 @@ impl ResidentSpaceUse {
                 || pipeline.graph_budget.is_some()
                 || slots.has_structured_match()
             {
-                (hits, relevance) = context.with_snapshot(|snapshot| {
+                let unanswered;
+                (hits, relevance, unanswered) = context.with_snapshot(|snapshot| {
+                    // The premise of a cue no memory answers, judged before the cutoff.
+                    let mut unanswered = None;
                     let txn = snapshot.txn;
                     let table = txn
                         .open_table(MEMORIES_TABLE)
@@ -3357,6 +3365,31 @@ impl ResidentSpaceUse {
                             ));
                         }
                         if relevance == Relevance::NoMatch {
+                            let spelled = |predicate| {
+                                predicate_get(txn, predicate).ok().flatten().is_some_and(
+                                    |predicate| cue_spells(inputs.cue, predicate_surface(&predicate.name)),
+                                )
+                            };
+                            unanswered = PremiseCheck::of_unanswered(slots, spelled, || {
+                                hits.iter()
+                                    .take(PREMISE_HITS)
+                                    .map(|hit| {
+                                        let scope = RowScope::from_bytes(
+                                            hit.row.namespace_id,
+                                            hit.row.space_id_bytes,
+                                        );
+                                        memory_claims(
+                                            txn,
+                                            scope,
+                                            hit.row.memory_id(),
+                                            CLAIM_READS,
+                                        )
+                                        .into_iter()
+                                        .map(|(subject, predicate)| FactKey { subject, predicate })
+                                        .collect()
+                                    })
+                                    .collect()
+                            });
                             hits.clear();
                         }
                         relevance
@@ -3379,9 +3412,11 @@ impl ResidentSpaceUse {
                     if let Some(project) = inputs.hit_row_projector {
                         snapshot.project_hit_rows(&hits, project, || context.check())?;
                     }
-                    Ok((hits, relevance))
+                    Ok((hits, relevance, unanswered))
                 })?;
-                if claim_lane.is_none() && relevance != Relevance::NoMatch {
+                if relevance == Relevance::NoMatch {
+                    premise = unanswered;
+                } else if claim_lane.is_none() {
                     // An unjudged recall weighed no hit, so its ranked hits answer the cue.
                     let judged = relevance == Relevance::Matched;
                     premise = PremiseCheck::of_slots(

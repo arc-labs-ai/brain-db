@@ -12,7 +12,7 @@ use crate::query::ExactRecallLoweringError;
 
 mod slots;
 pub use slots::{
-    text_subjects, AnswerTypeCandidate, RecallShape, RecallSlotInput, RecallSlotStatus,
+    cue_spells, text_subjects, AnswerTypeCandidate, RecallShape, RecallSlotInput, RecallSlotStatus,
     RecallSlots, RecallTimeConstraint, ScopedRecallInventory, SlotResolution, SubjectOperand,
     TraversalDirection,
 };

@@ -69,6 +69,66 @@ impl PremiseCheck {
         slots: &RecallSlots,
         hits: impl IntoIterator<Item = (f32, &'a [FactKey])>,
     ) -> Option<Self> {
+        Self::judge(
+            Self::named_entities(slots),
+            slots.relation().resolved().copied(),
+            hits,
+        )
+    }
+
+    /// Judges the premise of a cue whose slots are `slots` when the recall
+    /// found no memory that answers it. `claims` gives the live claims each
+    /// of the strongest ranked candidates holds, in rank order before the
+    /// cutoff; it is read only when the cue names a resolved entity. A claim
+    /// counts when it is of the cue's resolved relation, or, when no relation
+    /// resolved, of a predicate the cue spells (`spelled`). A candidate's
+    /// confidence is not read: a claim of the asked relation held by another
+    /// subject is what kept it from answering. `None` when the cue names no
+    /// resolved entity.
+    ///
+    /// - "What class did Caroline sign up for?", candidate claim `Melanie sign_up_for class`
+    ///   → contradicted, found Melanie.
+    /// - "What did Caroline bake?", same candidate → no evidence.
+    #[must_use]
+    pub fn of_unanswered(
+        slots: &RecallSlots,
+        spelled: impl Fn(PredicateId) -> bool,
+        claims: impl FnOnce() -> Vec<Vec<FactKey>>,
+    ) -> Option<Self> {
+        let asked = Self::named_entities(slots);
+        if asked.is_empty() {
+            return None;
+        }
+        let ranked = claims();
+        let ranked = ranked.iter().map(Vec::as_slice);
+        match slots.relation().resolved().copied() {
+            Some(relation) => {
+                Self::judge_unanswered(asked, |predicate| predicate == relation, ranked)
+            }
+            None => Self::judge_unanswered(asked, spelled, ranked),
+        }
+    }
+
+    /// [`Self::of_unanswered`] for the `asked` entities, counting the claims
+    /// of the predicates `asks` accepts among the first [`PREMISE_HITS`]
+    /// ranked candidates.
+    #[must_use]
+    pub fn judge_unanswered<'a>(
+        asked: Vec<EntityId>,
+        asks: impl Fn(PredicateId) -> bool,
+        ranked: impl IntoIterator<Item = &'a [FactKey]>,
+    ) -> Option<Self> {
+        let facts: Vec<FactKey> = ranked
+            .into_iter()
+            .take(PREMISE_HITS)
+            .flat_map(|facts| facts.iter().copied())
+            .filter(|fact| asks(fact.predicate))
+            .collect();
+        Self::judge(asked, None, [(1.0, facts.as_slice())])
+    }
+
+    /// The resolved entities a cue names, once each, in cue order.
+    fn named_entities(slots: &RecallSlots) -> Vec<EntityId> {
         let mut asked: Vec<EntityId> = Vec::new();
         for subject in slots.subjects() {
             if let Some(entity) = subject.entity().resolved() {
@@ -77,7 +137,7 @@ impl PremiseCheck {
                 }
             }
         }
-        Self::judge(asked, slots.relation().resolved().copied(), hits)
+        asked
     }
 
     /// Judges whether the facts matched in `hits` hold for the `asked`
@@ -222,6 +282,50 @@ mod tests {
         assert_eq!(
             judged(&[JOANNA], None, &hits).state(),
             PremiseState::Contradicted
+        );
+    }
+
+    fn unanswered(asked: &[u8], relation: Option<u32>, ranked: &[Vec<FactKey>]) -> PremiseCheck {
+        PremiseCheck::judge_unanswered(
+            asked.iter().copied().map(entity).collect(),
+            |predicate| relation.map(PredicateId::from) == Some(predicate),
+            ranked.iter().map(Vec::as_slice),
+        )
+        .expect("a cue naming an entity is judged")
+    }
+
+    #[test]
+    fn a_wrong_person_question_no_memory_answers_is_contradicted_by_the_ranked_holder() {
+        let check = unanswered(
+            &[JOANNA],
+            Some(WIN),
+            &[vec![fact(NATE, WIN), fact(NATE, BAKE)]],
+        );
+        assert_eq!(check.state(), PremiseState::Contradicted);
+        assert_eq!(check.asked(), [entity(JOANNA)]);
+        assert_eq!(check.found(), [entity(NATE)]);
+    }
+
+    #[test]
+    fn an_unanswered_question_whose_relation_nobody_ranked_holds_has_no_evidence() {
+        let check = unanswered(&[JOANNA], Some(WIN), &[vec![fact(NATE, BAKE)]]);
+        assert_eq!(check.state(), PremiseState::NoEvidence);
+        assert!(check.found().is_empty());
+    }
+
+    #[test]
+    fn an_unanswered_question_asking_a_relation_no_candidate_holds_has_no_evidence() {
+        let check = unanswered(&[JOANNA], None, &[vec![fact(NATE, WIN)]]);
+        assert_eq!(check.state(), PremiseState::NoEvidence);
+    }
+
+    #[test]
+    fn an_unanswered_question_reads_only_the_strongest_ranked_candidates() {
+        let mut ranked: Vec<Vec<FactKey>> = (0..PREMISE_HITS).map(|_| Vec::new()).collect();
+        ranked.push(vec![fact(NATE, WIN)]);
+        assert_eq!(
+            unanswered(&[JOANNA], Some(WIN), &ranked).state(),
+            PremiseState::NoEvidence
         );
     }
 

@@ -433,6 +433,32 @@ pub fn text_subjects(
     Ok(entities)
 }
 
+/// Whether `cue` spells `label` — a schema name, an open predicate's without
+/// its sense digest — as one run of at most four of its words, each
+/// folded and without the punctuation around it, underscores and hyphens
+/// reading as spaces on both sides, as a cue's relation is looked up: "What class did Caroline sign up for?" spells `sign_up_for`.
+#[must_use]
+pub fn cue_spells(cue: &str, label: &str) -> bool {
+    if cue.len() > MAX_CUE_BYTES {
+        return false;
+    }
+    let label = fold_name(&label.replace(['_', '-'], " "));
+    let wanted: Vec<&str> = label.split_whitespace().collect();
+    if wanted.is_empty() || wanted.len() > MAX_SPAN_TOKENS {
+        return false;
+    }
+    let words: Vec<String> = cue
+        .replace(['_', '-'], " ")
+        .split_whitespace()
+        .map(|word| fold_name(trim_outer(word)))
+        .filter(|word| !word.is_empty())
+        .take(MAX_CUE_TOKENS)
+        .collect();
+    words
+        .windows(wanted.len())
+        .any(|run| run.iter().zip(&wanted).all(|(word, wanted)| word == wanted))
+}
+
 fn trim_outer(span: &str) -> &str {
     span.trim_matches(|ch: char| !ch.is_alphanumeric())
 }
@@ -628,5 +654,25 @@ fn merge_slots<T: Copy + Ord>(matches: &[CueMatch<T>]) -> SlotResolution<T> {
         0 => SlotResolution::Unknown,
         1 => SlotResolution::Resolved(values.into_iter().next().expect("one exact slot value")),
         _ => SlotResolution::Ambiguous(values.into_iter().collect()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cue_spells;
+
+    #[test]
+    fn a_cue_spells_a_schema_name_as_a_run_of_its_words() {
+        assert!(cue_spells(
+            "What class did Caroline sign up for?",
+            "sign_up_for"
+        ));
+        assert!(cue_spells("Who is Ana's co-founder?", "co-founder"));
+        assert!(!cue_spells(
+            "What class did Caroline sign up for?",
+            "start_date"
+        ));
+        assert!(!cue_spells("Did Caroline sign for it up?", "sign_up_for"));
+        assert!(!cue_spells("What did Caroline bake?", ""));
     }
 }
