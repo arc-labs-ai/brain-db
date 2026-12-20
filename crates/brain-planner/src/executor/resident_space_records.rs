@@ -69,9 +69,9 @@ use brain_metadata::{
     tables::space::SpaceMetadata,
     ActiveSpaceProvision, ActiveSpaceRequest, ArtifactReader, ContentHitRequest, EntityKeys,
     ExtractionQueueError, GenerationKeyError, GenerationReadKeys, LexicalIndexing,
-    LexicalPostingsError, MemoryPayloadError, MetadataDb, MetadataDbError, PublishedSpaceRecords,
-    RowScope, SpaceClaim, SpaceClaimError, SpaceClaimReceipt, SpaceDerivation,
-    SpaceDerivationApplied, SpaceDerivationBatchCheck, SpaceDerivationCorruption,
+    LexicalPostingsError, MemoryPayloadError, MetadataDb, MetadataDbError,
+    PreparedSpaceDerivations, PublishedSpaceRecords, RowScope, SpaceClaim, SpaceClaimError,
+    SpaceClaimReceipt, SpaceDerivation, SpaceDerivationApplied, SpaceDerivationCorruption,
     SpaceDerivationError, SpaceEncodeReceipt, SpaceEncodeReceiptError, SpacePlacement,
     SpaceRecordsError, SpaceRegistrationError, SpaceTxnReceipt, SpaceTxnReceiptError,
     SubjectDataKeys, SubjectId, SubjectKeyState, TextReader,
@@ -1743,45 +1743,34 @@ impl ResidentSpaceUse {
         )
     }
 
-    /// Prepare canonical rows with the current exact-space owner and write transaction.
-    pub fn prepare_assertions(
+    /// Prepares and checks a batch for one derivation record in write
+    /// transactions of this store that are never committed. Member `index` is
+    /// prepared by `prepare` against the rows of the accepted members before
+    /// it, so the batch resolves each name once; a refused member is dropped
+    /// and the rest are prepared and checked again, so the accepted members are
+    /// exactly a set that commits together, in input order
+    /// ([`brain_metadata::prepare_space_derivations_restarting`]). A member
+    /// naming another generation or namespace, a store fault, or an `Err` from
+    /// `prepare` ends the batch.
+    pub fn prepare_derivations<E>(
         &self,
         keys: &dyn EntityKeys,
-        vocabulary: &brain_metadata::schema::declared::ActiveVocabulary,
-        input: brain_metadata::AdmissionInput<'_>,
-    ) -> Result<brain_metadata::PreparedAssertionSet, ResidentSpaceRecordsError> {
-        let txn = self
-            .records
-            .db
-            .statement_write_txn()
-            .map_err(MetadataDbError::from)?;
-        Ok(SpaceDerivation::prepare_assertions(
-            &txn,
-            keys,
-            vocabulary,
-            input,
-            &|_| None,
-        )?)
-    }
-
-    /// Checks a batch for one derivation record, member by member in one
-    /// write transaction that is never committed, so each member is checked
-    /// against the rows of the accepted members before it. A refused member is
-    /// dropped and the remaining members are checked again, so the accepted
-    /// members are exactly a set that commits together, in input order. A
-    /// batch naming another generation or namespace, or a store fault, is
-    /// refused whole.
-    pub fn check_derivations(
-        &self,
-        derivations: &[SpaceDerivation],
-        keys: &dyn EntityKeys,
-    ) -> Result<SpaceDerivationBatchCheck, ResidentSpaceRecordsError> {
-        check_derivations_in(
+        count: usize,
+        prepare: impl FnMut(
+            &StatementWriteTransaction,
+            usize,
+        ) -> Result<Result<SpaceDerivation, SpaceDerivationError>, E>,
+    ) -> Result<PreparedSpaceDerivations, E>
+    where
+        E: From<ResidentSpaceRecordsError>,
+    {
+        prepare_derivations_in(
             &self.records.db,
             self.identity(),
             self.records.namespace,
-            derivations,
             keys,
+            count,
+            prepare,
         )
     }
 
@@ -2741,24 +2730,55 @@ fn check_derivation_in(
     Ok(applied)
 }
 
-fn check_derivations_in(
+/// A fault that ends a batch preparation: the store's, or the caller's own.
+enum BatchFault<E> {
+    Records(ResidentSpaceRecordsError),
+    Prepare(E),
+}
+
+impl<E> From<SpaceDerivationError> for BatchFault<E> {
+    fn from(error: SpaceDerivationError) -> Self {
+        Self::Records(error.into())
+    }
+}
+
+fn prepare_derivations_in<E>(
     db: &MetadataDb,
     identity: SpaceIdentity,
     namespace: NamespaceId,
-    derivations: &[SpaceDerivation],
     keys: &dyn EntityKeys,
-) -> Result<SpaceDerivationBatchCheck, ResidentSpaceRecordsError> {
-    if let Some(first) = derivations.first() {
-        require_derivation_owner(identity, namespace, first)?;
-    }
-    brain_metadata::check_space_derivations_restarting(
+    count: usize,
+    mut prepare: impl FnMut(
+        &StatementWriteTransaction,
+        usize,
+    ) -> Result<Result<SpaceDerivation, SpaceDerivationError>, E>,
+) -> Result<PreparedSpaceDerivations, E>
+where
+    E: From<ResidentSpaceRecordsError>,
+{
+    brain_metadata::prepare_space_derivations_restarting(
         || {
-            db.statement_write_txn()
-                .map_err(|error| ResidentSpaceRecordsError::from(MetadataDbError::from(error)))
+            db.statement_write_txn().map_err(|error| {
+                BatchFault::Records(ResidentSpaceRecordsError::from(MetadataDbError::from(
+                    error,
+                )))
+            })
         },
-        derivations,
+        count,
+        |txn, index| match prepare(txn, index).map_err(BatchFault::Prepare)? {
+            Ok(derivation) => {
+                require_derivation_owner(identity, namespace, &derivation)
+                    .map_err(BatchFault::Records)?;
+                Ok(Ok(derivation))
+            }
+            Err(refusal) => Ok(Err(refusal)),
+        },
         keys,
     )
+    .map_err(|fault| match fault {
+        BatchFault::Records(error) => E::from(error),
+        BatchFault::Prepare(error) => error,
+    })
 }
 
 fn commit_derivations_in(

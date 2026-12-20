@@ -6,21 +6,24 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use brain_core::nodes::assertion_derivation::{
-    DerivationAttemptContext, DerivationGeneration, DerivationKey,
+    ComposedAssertions, DerivationAttemptContext, DerivationGeneration, DerivationKey,
+    DerivationReceipt, DetectedSpans,
 };
 use brain_core::{
     EntityId, EntityTypeId, ExtractorId, MemoryId, MemoryKind, NamespaceId, RelationId, RequestId,
     SessionId, SpaceId, StatementId, StatementKind, SubjectId,
 };
+use brain_metadata::schema::declared::ActiveVocabulary;
 use brain_metadata::space_schema::{SchemaRebuildState, SchemaScan};
 use brain_metadata::tables::extraction_queue::EXTRACTION_QUEUE_TABLE;
 use brain_metadata::tables::memory::MEMORIES_TABLE;
 use brain_metadata::{
     extraction_queue_drain, extraction_queue_len, preview_schema_page,
     read_space_derivation_receipt, AdmissionInput, DerivationOrigin, DerivationSettlement,
-    DerivedEntity, DerivedGraph, DerivedNode, DerivedRelation, EntityKeys, ExtractionQueueError,
-    MetadataDb, QualifiedName, SpaceAssertionTable, SpaceDerivation, SpaceDerivationApplied,
-    SpaceDerivationOutcome, SpaceWork, TextReader, MAX_DERIVATIONS_PER_RECORD,
+    DerivationUsage, DerivedEntity, DerivedGraph, DerivedNode, DerivedRelation, EntityKeys,
+    ExtractionQueueError, MetadataDb, QualifiedName, SpaceAssertionTable, SpaceDerivation,
+    SpaceDerivationApplied, SpaceDerivationError, SpaceDerivationOutcome, SpaceWork,
+    StatementWriteTransaction, TextReader, MAX_DERIVATIONS_PER_RECORD,
 };
 use brain_metadata::{GenerationRootKeys, HypeQuestion, HypeVector, SpaceClaim as GenerationClaim};
 use brain_ops::handlers::statement::validate_statement_create_request;
@@ -30,7 +33,9 @@ use brain_ops::index::text_indexer::{
 };
 use brain_ops::writer::WalSinkError;
 use brain_ops::{ExactSpaceRefusal, OpError, RequestCaller};
-use brain_planner::executor::{quantize, reduce, ResidentSpaceUse, StatementVectorWidth};
+use brain_planner::executor::{
+    quantize, reduce, ResidentSpaceRecordsError, ResidentSpaceUse, StatementVectorWidth,
+};
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::{
     EvidenceRefWire, StatementCreateRequest, StatementCreateResponse, StatementObjectWire,
@@ -845,10 +850,10 @@ impl GraphWrite {
             Some(derivation.subject()),
             derivation_request_id(origin),
         )?;
-        let entry = match check_and_seal(ctx, std::slice::from_ref(&derivation))?.pop() {
-            Some(entry) => entry?,
-            None => return Err(OpError::Internal("a graph write checks one member".into()).into()),
-        };
+        records
+            .check_derivation(&derivation, ctx.keys())
+            .map_err(derivation_error)?;
+        let entry = seal_entry(&derivation, ctx.keys())?;
         let derived_at = derivation.derived_at_unix_nanos();
         let record =
             derivation_record(ctx, derived_at, vec![entry]).map_err(|error| match error {
@@ -956,7 +961,7 @@ impl DerivationBatch {
         let namespace = ctx.namespace();
         let derived_at = now_unix_nanos()?;
         let mut answers = Vec::with_capacity(self.len());
-        let mut members = Vec::with_capacity(self.len());
+        let mut planned = Vec::with_capacity(self.len());
         let (extracted, mut questions, stale) = match self {
             Self::Extracted(settlements, questions) => (settlements, questions, Vec::new()),
             Self::Stale(ids) => (Vec::new(), Vec::new(), ids),
@@ -982,7 +987,7 @@ impl DerivationBatch {
             .chain(stale.into_iter().map(|id| (id, None)));
         let mut admit_space_key = false;
         for (memory_id, member) in settlements {
-            let (member, mut member_questions) = match member {
+            let (member, member_questions) = match member {
                 Some((member, questions)) => (Some(member), questions),
                 None => (None, Vec::new()),
             };
@@ -1007,7 +1012,7 @@ impl DerivationBatch {
                         receipt.extraction_revision() == Some(member.attempt().source_revision())
                     })
                 }) {
-                    if !members.is_empty() {
+                    if !planned.is_empty() {
                         break;
                     }
                     let mut prefix = refused_only(answers);
@@ -1046,36 +1051,17 @@ impl DerivationBatch {
                                         .map(|text| text.unwrap_or_default())
                                         .map_err(unavailable)
                                 })?;
-                            let input = AdmissionInput::new(
-                                identity,
-                                brain_metadata::RowScope::new(namespace, identity.space()),
+                            PlannedSettlement::Assertions {
                                 attempt,
-                                &text,
+                                text,
                                 findings,
                                 composed,
-                            )
-                            .map_err(|error| invalid_field("assertions", &error))?;
-                            let prepared = brain_metadata::settlement_observations::measure(
-                                memory_id,
-                                attempt.source_revision(),
-                                brain_core::derivation_timing::Stage::EntityResolution,
-                                || records.prepare_assertions(ctx.keys(), vocabulary, input),
-                            )
-                            .map_err(derivation_error)?;
-                            member_questions = resolve_question_entities(
-                                records,
-                                ctx.keys(),
-                                row.subject(),
-                                &prepared,
-                                &text,
-                                member_questions,
-                            )?;
-                            DerivationSettlement::Assertions(prepared)
+                                vocabulary,
+                            }
                         }
-                        SpaceDerivationStages::Failed(receipt) => DerivationSettlement::Failed {
-                            attempt: attempt.clone(),
-                            receipt: receipt.clone(),
-                        },
+                        SpaceDerivationStages::Failed(receipt) => {
+                            PlannedSettlement::Failed { attempt, receipt }
+                        }
                     };
                     (row.subject(), row.session(), settlement)
                 }
@@ -1085,48 +1071,36 @@ impl DerivationBatch {
                 }
                 (None, _) => {
                     admit_space_key = true;
-                    (
-                        None,
-                        SessionId::DEFAULT,
-                        DerivationSettlement::Abandoned {
-                            cause: brain_metadata::FailureCause::InvalidData,
-                            reason: "memory is no longer active".into(),
-                        },
-                    )
+                    (None, SessionId::DEFAULT, PlannedSettlement::Inactive)
                 }
             };
-            let answers_questions = matches!(settlement, DerivationSettlement::Assertions(_));
-            let derivation = SpaceDerivation::new(
-                identity, namespace, origin, subject, session, derived_at, settlement,
-            )
-            .map(|derivation| derivation.with_usage(usage))
-            .and_then(|derivation| {
-                if answers_questions {
-                    derivation.with_questions(member_questions)
-                } else {
-                    Ok(derivation)
-                }
+            answers.push(MemberAnswer::Recorded);
+            planned.push(PlannedMember {
+                memory_id,
+                subject,
+                session,
+                usage,
+                questions: member_questions,
+                settlement,
             });
-            match derivation {
-                Ok(derivation) => {
-                    answers.push(MemberAnswer::Recorded);
-                    members.push(derivation);
-                }
-                Err(invalid) => answers.push(MemberAnswer::Refused(invalid.to_string())),
-            }
         }
-        let Some(first) = members.first() else {
+        let Some(first) = planned.first() else {
             return Ok(Stage::Answer(Ok(Ok(refused_only(answers)))));
         };
         admit_payload_key(
             ctx,
             admit_space_key.then_some(None),
-            derivation_request_id(first.origin()),
+            derivation_request_id(DerivationOrigin::Extraction {
+                memory_id: first.memory_id,
+            }),
         )?;
-        let checked = check_and_seal(ctx, &members)?;
+        let checked = prepare_and_seal(ctx, identity, namespace, derived_at, &planned)?;
 
         // Members in input order, each with its sealed entry or its refusal.
-        let mut checked = members.into_iter().zip(checked);
+        // Each member was prepared after the accepted members before it, so a
+        // member that fails to seal ends the record there and the members
+        // after it stay queued.
+        let mut checked = checked.into_iter();
         let mut recorded = Vec::new();
         let mut entries = Vec::new();
         let mut answered = 0;
@@ -1135,15 +1109,22 @@ impl DerivationBatch {
             if !matches!(answer, MemberAnswer::Recorded) {
                 continue;
             }
-            let (member, entry) = checked
+            let (member, entry) = match checked
                 .next()
-                .expect("one checked member per recorded answer");
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(error) => match port_error(error) {
+                .expect("one checked member per recorded answer")
+            {
+                Checked::Sealed(sealed) => *sealed,
+                Checked::Refused(error) => match port_error(error) {
                     SpaceDerivationPortError::Refused(reason) => {
                         *answer = MemberAnswer::Refused(reason);
                         continue;
+                    }
+                    other => return Ok(Stage::Answer(Ok(Err(other)))),
+                },
+                Checked::Unsealed(error) => match port_error(error) {
+                    SpaceDerivationPortError::Refused(reason) => {
+                        *answer = MemberAnswer::Refused(reason);
+                        break;
                     }
                     other => return Ok(Stage::Answer(Ok(Err(other)))),
                 },
@@ -1448,28 +1429,177 @@ pub fn admit_payload_key(
 /// Check the members against the generation as one record, each after the
 /// accepted members before it, and seal the ones it accepts, in input order.
 /// The accepted members commit together.
-fn check_and_seal(
+/// A batch member before preparation: its memory, owner and the settlement
+/// its extraction reached.
+struct PlannedMember<'a> {
+    memory_id: MemoryId,
+    subject: Option<SubjectId>,
+    session: SessionId,
+    usage: Option<DerivationUsage>,
+    questions: Vec<HypeQuestion>,
+    settlement: PlannedSettlement<'a>,
+}
+
+/// What a member settles to: a model result's assertions, prepared inside
+/// the batch against the rows of the members before it; a failed attempt; or
+/// the abandonment of a memory that is no longer active.
+enum PlannedSettlement<'a> {
+    Assertions {
+        attempt: &'a DerivationAttemptContext,
+        text: String,
+        findings: &'a DetectedSpans,
+        composed: &'a ComposedAssertions,
+        vocabulary: &'a ActiveVocabulary,
+    },
+    Failed {
+        attempt: &'a DerivationAttemptContext,
+        receipt: &'a DerivationReceipt,
+    },
+    Inactive,
+}
+
+/// One planned member after the batch check.
+enum Checked {
+    /// Accepted, with its sealed record entry.
+    Sealed(Box<(SpaceDerivation, SpaceDerivationEntry)>),
+    /// Refused by preparation or by the check.
+    Refused(OpError),
+    /// Accepted, but its entry could not be sealed.
+    Unsealed(OpError),
+}
+
+/// A fault that ends the batch: the records store's, or a member's own.
+enum BatchFault {
+    Records(ResidentSpaceRecordsError),
+    Op(OpError),
+}
+
+impl From<ResidentSpaceRecordsError> for BatchFault {
+    fn from(error: ResidentSpaceRecordsError) -> Self {
+        Self::Records(error)
+    }
+}
+
+impl From<BatchFault> for OpError {
+    fn from(fault: BatchFault) -> Self {
+        match fault {
+            BatchFault::Records(error) => derivation_error(error),
+            BatchFault::Op(error) => error,
+        }
+    }
+}
+
+/// Prepares every planned member in input order, each against the rows of the
+/// accepted members before it, so one batch resolves a name to one entity;
+/// then seals each accepted member's entry. One answer per planned member.
+fn prepare_and_seal(
     ctx: &LaneCtx<'_>,
-    members: &[SpaceDerivation],
-) -> Result<Vec<Result<SpaceDerivationEntry, OpError>>, OpError> {
+    identity: SpaceIdentity,
+    namespace: NamespaceId,
+    derived_at: u64,
+    planned: &[PlannedMember<'_>],
+) -> Result<Vec<Checked>, OpError> {
+    let records = ctx.records();
     let keys = ctx.keys();
-    ctx.records()
-        .check_derivations(members, keys)
-        .map(|checked| {
-            let mut refusals: Vec<_> = members.iter().map(|_| None).collect();
-            for (index, error) in checked.into_parts().1 {
-                refusals[index] = Some(error);
-            }
-            members
-                .iter()
-                .zip(refusals)
-                .map(|(derivation, refusal)| match refusal {
-                    Some(error) => Err(derivation_error(error.into())),
-                    None => seal_entry(derivation, keys),
-                })
-                .collect()
-        })
-        .map_err(derivation_error)
+    let prepared = records.prepare_derivations(keys, planned.len(), |txn, index| {
+        prepare_member(ctx, txn, identity, namespace, derived_at, &planned[index])
+    })?;
+    let (accepted, refused) = prepared.into_parts();
+    let mut checked: Vec<Option<Checked>> = planned.iter().map(|_| None).collect();
+    for (index, error) in refused {
+        checked[index] = Some(Checked::Refused(derivation_error(error.into())));
+    }
+    for (index, derivation) in accepted {
+        checked[index] = Some(match seal_entry(&derivation, keys) {
+            Ok(entry) => Checked::Sealed(Box::new((derivation, entry))),
+            Err(error) => Checked::Unsealed(error),
+        });
+    }
+    Ok(checked
+        .into_iter()
+        .map(|member| member.expect("every planned member is accepted or refused"))
+        .collect())
+}
+
+/// One member's derivation, its assertions prepared in `txn`.
+fn prepare_member(
+    ctx: &LaneCtx<'_>,
+    txn: &StatementWriteTransaction,
+    identity: SpaceIdentity,
+    namespace: NamespaceId,
+    derived_at: u64,
+    member: &PlannedMember<'_>,
+) -> Result<Result<SpaceDerivation, SpaceDerivationError>, BatchFault> {
+    let mut questions = Vec::new();
+    let settlement = match &member.settlement {
+        PlannedSettlement::Assertions {
+            attempt,
+            text,
+            findings,
+            composed,
+            vocabulary,
+        } => {
+            let input = AdmissionInput::new(
+                identity,
+                brain_metadata::RowScope::new(namespace, identity.space()),
+                attempt,
+                text,
+                findings,
+                composed,
+            )
+            .map_err(|error| BatchFault::Op(invalid_field("assertions", &error)))?;
+            let prepared = brain_metadata::settlement_observations::measure(
+                member.memory_id,
+                attempt.source_revision(),
+                brain_core::derivation_timing::Stage::EntityResolution,
+                || {
+                    SpaceDerivation::prepare_assertions(txn, ctx.keys(), vocabulary, input, &|_| {
+                        None
+                    })
+                },
+            )
+            .map_err(|error| BatchFault::Records(error.into()))?;
+            questions = resolve_question_entities(
+                ctx.records(),
+                ctx.keys(),
+                member.subject,
+                &prepared,
+                text,
+                member.questions.clone(),
+            )
+            .map_err(BatchFault::Op)?;
+            DerivationSettlement::Assertions(prepared)
+        }
+        PlannedSettlement::Failed { attempt, receipt } => DerivationSettlement::Failed {
+            attempt: (*attempt).clone(),
+            receipt: (*receipt).clone(),
+        },
+        PlannedSettlement::Inactive => DerivationSettlement::Abandoned {
+            cause: brain_metadata::FailureCause::InvalidData,
+            reason: "memory is no longer active".into(),
+        },
+    };
+    let answers_questions = matches!(settlement, DerivationSettlement::Assertions(_));
+    Ok(SpaceDerivation::new(
+        identity,
+        namespace,
+        DerivationOrigin::Extraction {
+            memory_id: member.memory_id,
+        },
+        member.subject,
+        member.session,
+        derived_at,
+        settlement,
+    )
+    .map(|derivation| derivation.with_usage(member.usage))
+    .and_then(|derivation| {
+        if answers_questions {
+            derivation.with_questions(questions)
+        } else {
+            Ok(derivation)
+        }
+    })
+    .map_err(SpaceDerivationError::from))
 }
 
 /// The WAL record of the checked members' sealed `entries`, in record order,

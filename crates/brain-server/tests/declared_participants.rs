@@ -306,3 +306,60 @@ async fn a_question_naming_the_addressee_or_the_speaker_is_premise_checked_and_o
     assert_eq!(nobody.premise, None);
     server.stop().await;
 }
+
+/// A fact about a thing that names no individual: `<subject> start`.
+fn thing_fact(quote: &str, subject: &str) -> Value {
+    let mut fact = quote_fact(quote, "start", "");
+    fact["source"] = json!({"who": null, "relayed_by": null});
+    fact["roles"] = json!([{"role": "subject", "quote": subject}]);
+    fact
+}
+
+/// Two turns of one conversation: the first declares Joanna as its speaker,
+/// the second as a participant of Nate's turn. Both derive, and both name the
+/// one entity Joanna (batches of turns: `space_derivation::tests::batch_identity`).
+#[tokio::test]
+async fn a_speaker_and_the_same_name_declared_in_the_next_turn_resolve_to_one_entity() {
+    const DANCE: &str = "The dance class starts on Monday.";
+    const CHESS: &str = "The chess club starts on Friday.";
+    let script = Script::new().await;
+    script.set(DANCE, &[], |_| vec![thing_fact(DANCE, "The dance class")]);
+    script.set(CHESS, &[], |_| vec![thing_fact(CHESS, "The chess club")]);
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut client, mut events) = script.start(dir.path()).await;
+
+    let joanna_turn = encode(
+        &mut client,
+        DANCE,
+        Some(chat(
+            DANCE,
+            "Joanna",
+            AgentKind::Person,
+            &["Joanna", "Nate"],
+        )),
+    )
+    .await;
+    let nate_turn = encode(
+        &mut client,
+        CHESS,
+        Some(chat(CHESS, "Nate", AgentKind::Person, &["Joanna", "Nate"])),
+    )
+    .await;
+    for memory in [joanna_turn, nate_turn] {
+        let response = settled(&mut client, &mut events, memory).await;
+        assert_eq!(
+            support_assertions::assertions(&response).assertions().len(),
+            1,
+            "{memory:?} derived its fact: {response:?}"
+        );
+    }
+    let joanna = resolved(&mut client, "Joanna")
+        .await
+        .expect("the speaker of one turn and participant of the other is one entity");
+    assert_eq!(
+        entity_kind_and_mentions(&mut client, joanna).await,
+        (Some("person".to_owned()), 2)
+    );
+    assert!(resolved(&mut client, "Nate").await.is_some());
+    server.stop().await;
+}

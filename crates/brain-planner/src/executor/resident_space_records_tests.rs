@@ -400,6 +400,22 @@ mod derivation {
         request(memory_id, graph)
     }
 
+    /// Prepares `batch` as one record of `namespace`, each member as given.
+    fn prepare_batch(
+        db: &MetadataDb,
+        namespace: NamespaceId,
+        batch: &[SpaceDerivation],
+    ) -> Result<PreparedSpaceDerivations, ResidentSpaceRecordsError> {
+        prepare_derivations_in(
+            db,
+            identity(),
+            namespace,
+            &keys(),
+            batch.len(),
+            |_, index| Ok::<_, ResidentSpaceRecordsError>(Ok(batch[index].clone())),
+        )
+    }
+
     fn entity_count(db: &MetadataDb) -> u64 {
         let txn = db.read_txn().unwrap();
         txn.open_table(brain_metadata::tables::entity::ENTITIES_TABLE)
@@ -423,8 +439,8 @@ mod derivation {
             ),
             "alone, the second member names an entity that does not exist"
         );
-        let checked = check_derivations_in(&db, identity(), NAMESPACE, &batch, &keys()).unwrap();
-        assert_eq!(checked.accepted(), &[0, 1]);
+        let checked = prepare_batch(&db, NAMESPACE, &batch).unwrap();
+        assert_eq!(checked.accepted().collect::<Vec<_>>(), [0, 1]);
         assert!(checked.refused().is_empty());
         assert_eq!(entity_count(&db), 0, "a check writes nothing");
         assert_eq!(
@@ -459,8 +475,8 @@ mod derivation {
             relation_about(first, EntityId::from_bytes([0x99; 16])),
             derivation(second),
         ];
-        let checked = check_derivations_in(&db, identity(), NAMESPACE, &batch, &keys()).unwrap();
-        assert_eq!(checked.accepted(), &[1]);
+        let checked = prepare_batch(&db, NAMESPACE, &batch).unwrap();
+        assert_eq!(checked.accepted().collect::<Vec<_>>(), [1]);
         assert!(matches!(
             checked.refused(),
             [(0, SpaceDerivationError::EntityNotFound(_))]
@@ -517,7 +533,7 @@ mod derivation {
         let (_dir, db) = queued_store(&[1]);
         let batch = [derivation(MemoryId::pack(NAMESPACE.raw(), 1, 1))];
         assert!(matches!(
-            check_derivations_in(&db, identity(), NamespaceId(8), &batch, &keys()),
+            prepare_batch(&db, NamespaceId(8), &batch),
             Err(ResidentSpaceRecordsError::Derivation(
                 SpaceDerivationError::Corruption(SpaceDerivationCorruption::WrongOwner)
             ))

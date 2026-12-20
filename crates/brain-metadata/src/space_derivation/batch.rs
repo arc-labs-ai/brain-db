@@ -56,7 +56,7 @@ pub const CHECK_LSN: Lsn = Lsn(1);
 ///
 /// A refused member may leave partial rows in `db_txn`, so the results of the
 /// members after the first refusal are provisional;
-/// [`check_space_derivations_restarting`] settles them. A batch over
+/// [`prepare_space_derivations_restarting`] settles them. A batch over
 /// [`MAX_DERIVATIONS_PER_RECORD`] refuses every member without applying any.
 /// A member that names another space identity or namespace than the first
 /// member, or repeats an earlier member's origin, is refused without applying.
@@ -221,18 +221,22 @@ fn register_member(
     Ok(())
 }
 
-/// The members of a batch that passed one check together, and the members
-/// refused, each by its index in the input.
+/// The members of a batch prepared and checked together: each accepted
+/// member's derivation by its index in the input, in input order, and each
+/// refused member's refusal by its index.
 #[derive(Debug)]
-pub struct SpaceDerivationBatchCheck {
-    accepted: Vec<usize>,
-    refused: Vec<(usize, SpaceDerivationError)>,
+pub struct PreparedSpaceDerivations {
+    accepted: ByIndex<SpaceDerivation>,
+    refused: ByIndex<SpaceDerivationError>,
 }
 
-impl SpaceDerivationBatchCheck {
+/// Values each paired with its member's index in the batch input.
+type ByIndex<T> = Vec<(usize, T)>;
+
+impl PreparedSpaceDerivations {
     /// Indices of the members that passed one check together, in input order.
-    pub fn accepted(&self) -> &[usize] {
-        &self.accepted
+    pub fn accepted(&self) -> impl Iterator<Item = usize> + '_ {
+        self.accepted.iter().map(|(index, _)| *index)
     }
 
     /// Indices of the refused members with their refusals, in input order.
@@ -240,50 +244,65 @@ impl SpaceDerivationBatchCheck {
         &self.refused
     }
 
-    pub fn into_parts(self) -> (Vec<usize>, Vec<(usize, SpaceDerivationError)>) {
+    pub fn into_parts(self) -> (ByIndex<SpaceDerivation>, ByIndex<SpaceDerivationError>) {
         (self.accepted, self.refused)
     }
 }
 
-/// Checks the batch in a fresh transaction from `begin`, drops the first
-/// refused member and checks the rest again, until one check passes every
-/// remaining member. Each transaction is rolled back. Every restart drops one
-/// member, so a batch restarts at most [`MAX_DERIVATIONS_PER_RECORD`] times.
+/// Prepares and checks a batch in one fresh transaction from `begin`. Member
+/// `index` is prepared by `prepare(txn, index)` against the rows the accepted
+/// members before it wrote, then applied, so a name an earlier member of the
+/// batch resolved or created resolves to that same entity: one batch never
+/// proposes two entities for one name the resolver can settle. A refused
+/// member is dropped and the remaining members are prepared and checked again
+/// in a fresh transaction. Each transaction is rolled back. Every restart drops
+/// one member, so a batch restarts at most [`MAX_DERIVATIONS_PER_RECORD`] times.
 ///
-/// A store fault ends the check with that fault instead of refusing the
+/// `prepare` refuses a member with `Ok(Err(refusal))` and ends the batch with
+/// `Err`. A store fault ends the check with that fault instead of refusing the
 /// member it surfaced in. A batch over [`MAX_DERIVATIONS_PER_RECORD`] is
 /// refused whole.
-pub fn check_space_derivations_restarting<E>(
+pub fn prepare_space_derivations_restarting<E>(
     mut begin: impl FnMut() -> Result<StatementWriteTransaction, E>,
-    derivations: &[SpaceDerivation],
+    count: usize,
+    mut prepare: impl FnMut(
+        &StatementWriteTransaction,
+        usize,
+    ) -> Result<Result<SpaceDerivation, SpaceDerivationError>, E>,
     keys: &dyn EntityKeys,
-) -> Result<SpaceDerivationBatchCheck, E>
+) -> Result<PreparedSpaceDerivations, E>
 where
     E: From<SpaceDerivationError>,
 {
-    if derivations.len() > MAX_DERIVATIONS_PER_RECORD {
+    if count > MAX_DERIVATIONS_PER_RECORD {
         return Err(SpaceDerivationError::from(too_many()).into());
     }
-    let mut remaining: Vec<usize> = (0..derivations.len()).collect();
+    let mut remaining: Vec<usize> = (0..count).collect();
     let mut refused = Vec::new();
-    loop {
-        let members: Vec<&SpaceDerivation> = remaining.iter().map(|&i| &derivations[i]).collect();
+    'restart: loop {
         let txn = begin()?;
-        let first_refusal = check_members(&txn, &members, keys)
-            .into_iter()
-            .enumerate()
-            .find_map(|(position, result)| result.err().map(|error| (position, error)));
-        drop(txn);
-        let Some((position, error)) = first_refusal else {
-            return Ok(SpaceDerivationBatchCheck {
-                accepted: remaining,
-                refused,
+        let mut accepted: ByIndex<SpaceDerivation> = Vec::with_capacity(remaining.len());
+        let mut check_lsn = None;
+        for position in 0..remaining.len() {
+            let index = remaining[position];
+            let checked = prepare(&txn, index)?.and_then(|derivation| {
+                let earlier: Vec<&SpaceDerivation> =
+                    accepted.iter().map(|(_, member)| member).collect();
+                check_member(&txn, &earlier, &derivation, keys, &mut check_lsn).map(|_| derivation)
             });
-        };
-        if is_store_fault(&error) {
-            return Err(error.into());
+            match checked {
+                Ok(derivation) => accepted.push((index, derivation)),
+                Err(error) if is_store_fault(&error) => return Err(error.into()),
+                Err(error) => {
+                    drop(txn);
+                    refused.push((remaining.remove(position), error));
+                    continue 'restart;
+                }
+            }
         }
-        refused.push((remaining.remove(position), error));
+        drop(txn);
+        refused.sort_by_key(|(index, _)| *index);
+        return Ok(PreparedSpaceDerivations { accepted, refused });
     }
 }
 
@@ -292,27 +311,35 @@ fn check_members(
     members: &[&SpaceDerivation],
     keys: &dyn EntityKeys,
 ) -> Vec<Result<SpaceDerivationApplied, SpaceDerivationError>> {
-    let Some(first) = members.first() else {
-        return Vec::new();
-    };
-    let batch = owner(first);
     let mut check_lsn = None;
     members
         .iter()
         .enumerate()
         .map(|(index, derivation)| {
-            let repeated = members[..index]
-                .iter()
-                .any(|earlier| earlier.origin.key() == derivation.origin.key());
-            require_batch_member(batch, owner(derivation), repeated)?;
-            let lsn = match check_lsn {
-                Some(lsn) => lsn,
-                None => *check_lsn.insert(next_check_lsn(db_txn)?),
-            };
-            apply_space_derivation_member(db_txn, derivation, keys, lsn, Some(index as u32))
-                .map(|(applied, _)| applied)
+            check_member(db_txn, &members[..index], derivation, keys, &mut check_lsn)
         })
         .collect()
+}
+
+/// Applies `derivation` in `db_txn` after the `earlier` members of its batch.
+fn check_member(
+    db_txn: &StatementWriteTransaction,
+    earlier: &[&SpaceDerivation],
+    derivation: &SpaceDerivation,
+    keys: &dyn EntityKeys,
+    check_lsn: &mut Option<Lsn>,
+) -> Result<SpaceDerivationApplied, SpaceDerivationError> {
+    let batch = owner(earlier.first().copied().unwrap_or(derivation));
+    let repeated = earlier
+        .iter()
+        .any(|member| member.origin.key() == derivation.origin.key());
+    require_batch_member(batch, owner(derivation), repeated)?;
+    let lsn = match *check_lsn {
+        Some(lsn) => lsn,
+        None => *check_lsn.insert(next_check_lsn(db_txn)?),
+    };
+    apply_space_derivation_member(db_txn, derivation, keys, lsn, Some(earlier.len() as u32))
+        .map(|(applied, _)| applied)
 }
 
 /// Speculative settlement transitions use the generation's next operation LSN.

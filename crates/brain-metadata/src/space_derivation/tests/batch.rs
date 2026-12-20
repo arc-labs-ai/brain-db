@@ -136,17 +136,18 @@ fn check_and_restart_drops_the_refused_member_and_commits_the_rest() {
     assert_batch_rolled_back(&db);
 
     let mut begins = 0;
-    let checked = check_space_derivations_restarting(
+    let checked = prepare_space_derivations_restarting(
         || {
             begins += 1;
             Ok::<_, SpaceDerivationError>(db.statement_write_txn().unwrap())
         },
-        &batch,
+        batch.len(),
+        |_, index| Ok(Ok(batch[index].clone())),
         &keys(),
     )
     .unwrap();
     assert_eq!(begins, 2, "one restart after the one refusal");
-    assert_eq!(checked.accepted(), &[0, 2]);
+    assert_eq!(checked.accepted().collect::<Vec<_>>(), [0, 2]);
     assert!(matches!(
         checked.refused(),
         [(
@@ -157,9 +158,10 @@ fn check_and_restart_drops_the_refused_member_and_commits_the_rest() {
     assert_batch_rolled_back(&db);
 
     let survivors: Vec<SpaceDerivation> = checked
-        .accepted()
-        .iter()
-        .map(|&i| batch[i].clone())
+        .into_parts()
+        .0
+        .into_iter()
+        .map(|(_, member)| member)
         .collect();
     let applied = commit_batch(&db, &survivors, 9).unwrap();
     assert_eq!(applied.len(), 2);

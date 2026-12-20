@@ -126,8 +126,8 @@ mod receipts;
 mod requeue;
 mod restatement;
 pub use batch::{
-    check_space_derivations, check_space_derivations_restarting, commit_space_derivations,
-    SpaceDerivationBatchCheck, MAX_DERIVATIONS_PER_RECORD,
+    check_space_derivations, commit_space_derivations, prepare_space_derivations_restarting,
+    PreparedSpaceDerivations, MAX_DERIVATIONS_PER_RECORD,
 };
 pub use brain_core::nodes::assertion_derivation::MAX_DERIVATION_CANDIDATES;
 pub use committed::{CommittedObject, CommittedObjects};
@@ -9487,6 +9487,7 @@ mod tests {
     }
 
     mod batch;
+    mod batch_identity;
     mod consolidation_time;
     mod corrections;
     mod described_subjects;

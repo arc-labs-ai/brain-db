@@ -277,13 +277,13 @@ pub use space_claim::{
 };
 pub use space_derivation::{
     apply_space_derivation_in_txn, apply_space_derivation_requeue, check_space_derivations,
-    check_space_derivations_restarting, commit_space_derivation, commit_space_derivations,
-    complete_derivation_lexical_publication, preview_schema_page, preview_space_derivation_requeue,
+    commit_space_derivation, commit_space_derivations, complete_derivation_lexical_publication,
+    prepare_space_derivations_restarting, preview_schema_page, preview_space_derivation_requeue,
     read_space_derivation_receipt, remove_memory_write_identity, BackfillPairs, BackfillVisit,
     CommittedObject, CommittedObjects, DerivationOrigin, DerivationRequeue, DerivationRequeueError,
     DerivationRequeueOutcome, DerivationSeal, DerivationSettlement, DerivedCounts, DerivedEntity,
     DerivedGraph, DerivedNode, DerivedObject, DerivedRelation, DerivedRetraction, DerivedStatement,
-    QualifiedName, SpaceDerivation, SpaceDerivationApplied, SpaceDerivationBatchCheck,
+    PreparedSpaceDerivations, QualifiedName, SpaceDerivation, SpaceDerivationApplied,
     SpaceDerivationCorruption, SpaceDerivationError, SpaceDerivationInvalid,
     SpaceDerivationOutcome, SpaceDerivationReceipt, SpaceStatementDocument,
     BACKFILL_DRY_RUN_WORKER_ID, BACKFILL_WORKER_ID, MAX_ARTIFACT_QUESTION_BYTES,
