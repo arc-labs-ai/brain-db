@@ -290,6 +290,8 @@ async fn a_restart_replays_queued_embeddings_once_the_gate_verifies() {
     gate.settle(verified()).expect("pending → verified");
     client.wait_embedded(SPACE, SUBJECT).await;
     assert!(endpoint.calls_matching(lighthouse) >= 1);
+    // Links follow the embedding; the write settles once they land.
+    client.wait_settled(SPACE, SUBJECT).await;
     let status = client.space_status(SPACE, SUBJECT).await;
     assert!(status.settled_through_lsn >= ack.lsn, "{status:?}");
 
