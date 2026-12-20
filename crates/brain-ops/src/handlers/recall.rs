@@ -709,6 +709,9 @@ struct CueEmbedReport {
     /// Wall time of the embed, hedge included; zero on an untraced recall.
     ms: f64,
     hedge: crate::HedgeOutcome,
+    /// The cue was not embedded, so the answer was read without the
+    /// semantic lane.
+    semantic_unavailable: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -921,11 +924,12 @@ impl ResidentRecall {
                 hedge_delay_ms = ctx.query_embed_hedge().millis(),
                 "query cue embedded"
             );
-            let query_vector =
-                query_vector_or_report(embed.result).map(|vector| (embedder.fingerprint(), vector));
+            let query_vector = query_vector_or_report(embed.result)?
+                .map(|vector| (embedder.fingerprint(), vector));
             let report = CueEmbedReport {
                 ms: elapsed_ms(embed_started),
                 hedge: embed.outcome,
+                semantic_unavailable: query_vector.is_none(),
             };
             (query_vector, report)
         } else {
@@ -1472,6 +1476,10 @@ impl ResidentRecall {
         );
         let declared_cell = self.claim.as_ref().and(req.resolved_cell.clone());
         let mut frame = recall_frame(memories, &answer, declared_cell, trace);
+        frame.degraded = self
+            .cue_embed
+            .semantic_unavailable
+            .then_some(brain_protocol::ops::memory::RecallDegradedWire::SemanticUnavailable);
         frame.relevance = relevance.into();
         frame.premise = premise;
         if let Some(outcome) = &claim_outcome {
@@ -1916,6 +1924,7 @@ fn resident_recall_trace(
             query_reused_cue: false,
             query_hedge_fired: cue_embed.hedge.fired(),
             query_hedge_won: cue_embed.hedge.hedge_won(),
+            semantic_unavailable: cue_embed.semantic_unavailable,
         },
     }))
 }
@@ -1926,20 +1935,33 @@ fn elapsed_ms(started: Option<Instant>) -> f64 {
     started.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0)
 }
 
-/// The recall query's vector, recording a provider refusal.
+/// The recall query's vector, or `None` when the recall answers without the
+/// semantic lane.
 ///
 /// A cue the embedder refuses leaves the vector lanes with no probe, so the
-/// recall is answered by the term lanes alone — a narrower candidate set than
-/// the plan asked for, carrying none of the paraphrase reach the vector lanes
-/// provide. The refusal is recorded at WARN with the provider's own message,
-/// because nothing in the response separates an answer assembled without the
-/// vector lanes from one whose vector lanes ran and matched nothing: the
-/// shape, the memories and `evidence_complete` read the same either way.
+/// recall is answered by the term lanes alone and the frame reports
+/// `degraded: SemanticUnavailable`. A provider's own refusal is recorded at
+/// WARN with its message; the embedder gate's refusal at DEBUG, because the
+/// probe logs the gate's state once. An endpoint serving another vector space
+/// refuses the recall instead: its vector is not comparable with any stored
+/// one.
 fn query_vector_or_report(
     embedded: Result<[f32; brain_embed::VECTOR_DIM], brain_embed::EmbedError>,
-) -> Option<[f32; brain_embed::VECTOR_DIM]> {
+) -> Result<Option<[f32; brain_embed::VECTOR_DIM]>, OpError> {
     match embedded {
-        Ok(vector) => Some(vector),
+        Ok(vector) => Ok(Some(vector)),
+        Err(brain_embed::EmbedError::VectorSpaceMismatch { bound, measured }) => {
+            Err(OpError::VectorSpaceMismatch { bound, measured })
+        }
+        Err(e) if e.is_gate_refusal() => {
+            tracing::debug!(
+                target: "brain_ops::recall",
+                stage = "query",
+                error = %e,
+                "cue embedding held by the embedder gate; recall answers without the semantic lane",
+            );
+            Ok(None)
+        }
         Err(e) => {
             tracing::warn!(
                 target: "brain_ops::recall",
@@ -1947,7 +1969,7 @@ fn query_vector_or_report(
                 error = %e,
                 "cue embedding refused; recall answers from the term lanes alone",
             );
-            None
+            Ok(None)
         }
     }
 }
@@ -2091,6 +2113,7 @@ fn recall_frame(
         event_result: None,
         settled_through_lsn: 0,
         accepted_write_lsn: 0,
+        degraded: None,
     }
 }
 
@@ -3147,6 +3170,7 @@ pub mod tests {
         let cue_embed = CueEmbedReport {
             ms: 2.0,
             hedge: crate::HedgeOutcome::HedgeWon,
+            semantic_unavailable: false,
         };
         let untraced = resident_recall_trace(None, space, cue_embed, ids, &answer);
         assert!(untraced.is_none());

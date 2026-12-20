@@ -215,6 +215,11 @@ pub enum ErrorCode {
     /// Engine state is permanently inconsistent; retrying or restarting does
     /// not change the stored fault and the operator must investigate it.
     UnrecoverableInternal,
+    /// The embedding endpoint answers in another vector space than the one
+    /// the deployment's vectors live in, so a semantic read is refused. Held
+    /// for the life of the process: an operator points the deployment back
+    /// at an endpoint serving its space and restarts it.
+    VectorSpaceMismatch,
 
     // Typed-graph error codes (`0x01xx` namespace). Low-byte family
     // mirrors the typed-graph opcode ranges.
@@ -338,7 +343,7 @@ impl ErrorCode {
             | Self::QueryTimeout => ErrorCategory::Unavailable,
 
             // Operator-intervention codes.
-            Self::ShardStorageFaulted | Self::UnrecoverableInternal => {
+            Self::ShardStorageFaulted | Self::UnrecoverableInternal | Self::VectorSpaceMismatch => {
                 ErrorCategory::OperatorIntervention
             }
 

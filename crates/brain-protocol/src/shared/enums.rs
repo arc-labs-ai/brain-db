@@ -534,6 +534,7 @@ pub enum ErrorCodeWire {
     // Operator intervention
     ShardStorageFaulted = 0x00A0,
     UnrecoverableInternal = 0x00A1,
+    VectorSpaceMismatch = 0x00A2,
 
     // Typed-graph error codes (0x01xx namespace; low-byte family mirrors
     // the typed-graph opcode ranges).
@@ -615,6 +616,7 @@ impl From<ErrorCode> for ErrorCodeWire {
             ErrorCode::LlmCredentialUnavailable => Self::LlmCredentialUnavailable,
             ErrorCode::ShardStorageFaulted => Self::ShardStorageFaulted,
             ErrorCode::UnrecoverableInternal => Self::UnrecoverableInternal,
+            ErrorCode::VectorSpaceMismatch => Self::VectorSpaceMismatch,
             // Typed-graph codes (0x01xx).
             ErrorCode::EntityNotFound => Self::EntityNotFound,
             ErrorCode::EntityTypeMismatch => Self::EntityTypeMismatch,
@@ -696,6 +698,7 @@ impl From<ErrorCodeWire> for ErrorCode {
             ErrorCodeWire::LlmCredentialUnavailable => Self::LlmCredentialUnavailable,
             ErrorCodeWire::ShardStorageFaulted => Self::ShardStorageFaulted,
             ErrorCodeWire::UnrecoverableInternal => Self::UnrecoverableInternal,
+            ErrorCodeWire::VectorSpaceMismatch => Self::VectorSpaceMismatch,
             // Typed-graph codes (0x01xx).
             ErrorCodeWire::EntityNotFound => Self::EntityNotFound,
             ErrorCodeWire::EntityTypeMismatch => Self::EntityTypeMismatch,
@@ -780,6 +783,7 @@ impl TryFrom<u16> for ErrorCodeWire {
             0x0095 => Ok(Self::LlmCredentialUnavailable),
             0x00A0 => Ok(Self::ShardStorageFaulted),
             0x00A1 => Ok(Self::UnrecoverableInternal),
+            0x00A2 => Ok(Self::VectorSpaceMismatch),
             0x0130 => Ok(Self::EntityNotFound),
             0x0131 => Ok(Self::EntityTypeMismatch),
             0x0132 => Ok(Self::EntityAmbiguous),
@@ -1024,6 +1028,7 @@ mod tests {
         // clients retry a dead disk again.
         assert_eq!(ErrorCodeWire::ShardStorageFaulted as u16, 0x00A0);
         assert_eq!(ErrorCodeWire::UnrecoverableInternal as u16, 0x00A1);
+        assert_eq!(ErrorCodeWire::VectorSpaceMismatch as u16, 0x00A2);
         assert_eq!(ErrorCodeWire::EntityNotFound as u16, 0x0130);
         assert_eq!(ErrorCodeWire::EntityTypeMismatch as u16, 0x0131);
         assert_eq!(ErrorCodeWire::EntityAmbiguous as u16, 0x0132);
@@ -1051,6 +1056,7 @@ mod tests {
             ErrorCode::LlmCredentialUnavailable,
             ErrorCode::ShardStorageFaulted,
             ErrorCode::UnrecoverableInternal,
+            ErrorCode::VectorSpaceMismatch,
             ErrorCode::EntityNotFound,
             ErrorCode::EntityTypeMismatch,
             ErrorCode::EntityAmbiguous,

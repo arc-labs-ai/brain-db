@@ -152,14 +152,14 @@ A precision or kernel change at the endpoint is **not** a model change, provided
 
 ### 15. The startup probe
 
-What only a live call can establish about an endpoint is measured **once**, before the dispatcher is built (`crates/brain-llm/src/embedding/probe.rs:230`). None of it is a property of the wire shape the endpoint copies, so none of it may be assumed: an endpoint that ignores `dimensions`, serves rows in another byte order, or answers in another vector space is caught here rather than after ten million writes.
+What only a live call can establish about an endpoint is measured by a background probe that starts with the boot and is never awaited by it (`crates/brain-server/src/vector_space/probe.rs`, over `crates/brain-llm/src/embedding/probe.rs`). Until it settles the embedder gate, every embed of the operator endpoint waits ([`07_failure_modes.md`](07_failure_modes.md) §0). None of it is a property of the wire shape the endpoint copies, so none of it may be assumed: an endpoint that ignores `dimensions`, serves rows in another byte order, or answers in another vector space is caught here rather than after ten million writes.
 
 The probe embeds three frozen inputs — `IDENTITY_PROBE_INPUTS` (`crates/brain-llm/src/embedding/identity.rs:20`) — **twice** at full width:
 
 - **Two requests, not one.** An endpoint that answers a fixed input differently each time has no vector space, and the second call is what establishes that. The two answers must agree at cosine `IDENTITY_COSINE_FLOOR` = 0.9999 or better on every row, or the endpoint is refused as unstable, naming both spaces it answered.
 - **Three inputs, not one.** The cost is one request either way, since the request takes an array, and three texts constrain three points of a model's output rather than one. Two related models — a distillation, an adaptation, the same weights at another precision — can agree at one point and must still read as two spaces.
 
-A third request embeds the first fixed input at the configured statement width. Its cosine against the corresponding full-width prefix must be at least 0.999. A failed request, invalid reply or disagreement refuses boot (`crates/brain-llm/src/embedding/probe.rs:346`).
+A third request embeds the first fixed input at the configured statement width. Its cosine against the corresponding full-width prefix must be at least 0.999. A failed request, invalid reply or disagreement leaves the gate `Unavailable`, and the probe retries with a doubling backoff from one second up to a minute.
 
 Both constants are **frozen**: changing either changes which endpoints a bound deployment accepts.
 
@@ -169,10 +169,10 @@ What the probe reports is `lanes`, whether the rows were `already_normalised`, t
 
 The vector space a deployment stores in is the endpoint's own answer, recorded once:
 
-- **A first boot** records the measured rows in the data directory and binds the arena to a name derived from them.
-- **A later boot** compares its endpoint's measured rows against the recorded rows by cosine and keeps the recorded name when they agree.
-- **An endpoint answering another space refuses the boot**, naming the space the arena holds, the space the endpoint serves, and the cosine that separated them.
-- **Every boot requires a measured probe.** A throttle or upstream fault that prevents measurement refuses startup (`crates/brain-server/src/lib.rs:662`).
+- **A first boot** binds the arena to the name the configuration declares (model and width, [`05_fingerprinting.md`](05_fingerprinting.md) §3.1); its probe records that name and the measured rows in the data directory, crash-safely, and verifies the gate.
+- **A later boot** binds the recorded name; its probe compares the endpoint's measured rows against the recorded rows by cosine and verifies the gate when they agree.
+- **An endpoint answering another space settles the gate to `Mismatch`**, naming the space the arena holds, the space the endpoint serves, and the cosine that separated them. No vector is written and RECALL is refused with `VectorSpaceMismatch`.
+- **No probe outcome refuses the boot.** A throttle or upstream fault that prevents measurement leaves the gate `Unavailable` and is retried; a record that is torn or corrupt refuses the boot, because it is local.
 
 A key is also bound to the `base_url` it was first used with, recorded as the host and a salted digest, never the key. Editing a `base_url` in place under an unchanged key is refused at startup, naming both hosts, rather than sending the old credential somewhere new.
 
@@ -258,18 +258,18 @@ At startup, once per process (`crates/brain-server/src/lib.rs:504-656`):
 1. Check `[embedder]` — the width against `VECTOR_DIM`, exactly one key source named, and the scheme and host rules a credential may be sent under. All before any key is read.
 2. Read the credential from the source the config names, and fail if it yields nothing.
 3. Bind the key to the host: the host it is about to be sent to must be the host it was last sent to, or a host the operator supplied a new key for (§16).
-4. Read the vector space this deployment's arena already holds, if a boot has bound one. Use the recorded rows to check the new measurement.
-5. Run the startup probe (§15) and settle the space (§16).
-6. Compute the fingerprint from the settled space, the width and the normalize flag, and build `ApiDispatcher` over the probe's own transport.
-7. Wrap it in one `CachingDispatcher` sized against the machine, and clone that `Arc` into every shard.
+4. Read the vector space this deployment's arena already holds, if a probe has recorded one; otherwise declare its name from the configuration.
+5. Compute the fingerprint from the space's name, the width and the normalize flag, build `ApiDispatcher`, and put it behind the pending embedder gate (`GatedDispatcher`).
+6. Start the probe (§15) in the background to settle the gate (§16).
+7. Wrap the gated dispatcher in one `CachingDispatcher` sized against the machine, and clone that `Arc` into every shard.
 
-Every step fails the process rather than degrading it. There is no local fallback and no second endpoint: a deployment that cannot embed cannot write, and a deployment that writes vectors from a model its arena does not hold is worse than one that does not start.
+Steps 1–4 fail the process: each is a local fact. Nothing the endpoint answers fails it. There is no local fallback and no second endpoint: a deployment whose endpoint cannot embed acknowledges writes and queues their embedding, and never writes vectors from a model its arena does not hold.
 
 ### 22. Reload and hot-swap
 
 Changing the bound model requires a [store reset and ingest](06_model_cutover.md).
 To change the serving host for the same bound model, configure credentials for
-the target host. The startup probe must identify the same vector space (§16).
+the target host. The probe must identify the same vector space (§16).
 
 ### 23. Nothing is on disk
 
@@ -281,7 +281,7 @@ The classifier tier of the extractor pipeline is a separate matter: it does run 
 
 For a given input against a given endpoint, Brain **assumes** repeated embeds produce the same vector. The cue cache depends on it, and so does the boot-time entity-HNSW fallback, which re-embeds canonical names and expects to reproduce the vector that was indexed.
 
-That assumption is checked once, at the startup probe, and only to the tolerance of §15: two answers to the same three inputs must agree at cosine 0.9999. An endpoint that fails that is refused as having no vector space.
+That assumption is checked by the probe until the gate is final, and only to the tolerance of §15: two answers to the same three inputs must agree at cosine 0.9999. An endpoint that fails that is refused as having no vector space.
 
 Caveats:
 

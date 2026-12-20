@@ -2652,11 +2652,23 @@ define predicate calibrated {
         estimated_remaining: Some(0),
         settled_through_lsn: 0,
         accepted_write_lsn: 0,
+        degraded: None,
     };
     cases.push(resp_case(
         "resp_recall",
         ResponseBody::Recall(recall_resp.clone()),
         &recall_resp,
+    ));
+    // The same answer read without the semantic lane: the embedding endpoint
+    // had not verified the deployment's vector space.
+    let recall_semantic_unavailable = RecallResponseFrame {
+        degraded: Some(brain_protocol::ops::memory::RecallDegradedWire::SemanticUnavailable),
+        ..recall_resp.clone()
+    };
+    cases.push(resp_case(
+        "resp_recall_semantic_unavailable",
+        ResponseBody::Recall(recall_semantic_unavailable.clone()),
+        &recall_semantic_unavailable,
     ));
     // The explicit "nothing": a declared cell whose last current claim was
     // superseded. Read from the cell index, so it is never a retrieval
@@ -2683,6 +2695,7 @@ define predicate calibrated {
         estimated_remaining: Some(0),
         settled_through_lsn: 0,
         accepted_write_lsn: 0,
+        degraded: None,
     };
     cases.push(resp_case(
         "resp_recall_empty",
@@ -2741,6 +2754,7 @@ define predicate calibrated {
         estimated_remaining: Some(0),
         settled_through_lsn: 0,
         accepted_write_lsn: 0,
+        degraded: None,
     };
     cases.push(resp_case(
         "resp_recall_contested",
@@ -2915,10 +2929,12 @@ define predicate calibrated {
                 query_reused_cue: false,
                 query_hedge_fired: false,
                 query_hedge_won: false,
+                semantic_unavailable: false,
             },
         })),
         settled_through_lsn: 0,
         accepted_write_lsn: 0,
+        degraded: None,
     };
     cases.push(resp_case(
         "resp_recall_trace",
@@ -4024,6 +4040,11 @@ define predicate calibrated {
             "a new API key is required to register or change the credential provider or Base URL",
         ),
         (
+            "resp_error_vector_space_mismatch",
+            ErrorCode::VectorSpaceMismatch,
+            "the embedding endpoint answers in vector space `measured:0123456789abcdef0123456789abcdef` and this deployment's vectors live in `declared:fedcba9876543210fedcba9876543210`",
+        ),
+        (
             "resp_error_llm_credential_missing",
             ErrorCode::LlmCredentialMissing,
             "no LLM provider credential for namespace acme: register a chat credential before verifying it",
@@ -4145,6 +4166,7 @@ define predicate calibrated {
         estimated_remaining: Some(0),
         settled_through_lsn: 0,
         accepted_write_lsn: 0,
+        degraded: None,
     });
     cases.push(frame_case(
         "frame_recall_eos",

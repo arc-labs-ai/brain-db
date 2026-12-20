@@ -198,6 +198,12 @@
     "payload_len": 2030
   },
   {
+    "name": "resp_recall_semantic_unavailable",
+    "opcode": "0x00A1",
+    "kind": "response",
+    "payload_len": 2040
+  },
+  {
     "name": "resp_recall_empty",
     "opcode": "0x00A1",
     "kind": "response",
@@ -850,6 +856,12 @@
     "opcode": "0x00FF",
     "kind": "response",
     "payload_len": 307
+  },
+  {
+    "name": "resp_error_vector_space_mismatch",
+    "opcode": "0x00FF",
+    "kind": "response",
+    "payload_len": 395
   },
   {
     "name": "resp_error_llm_credential_missing",

@@ -23,19 +23,12 @@
 //! The record holds no key. It holds a digest, salted by the provider name and
 //! a domain tag, which identifies a key across boots and opens nothing.
 //!
-//! The same record holds the vector space the arena is bound to: the rows
-//! the first boot's probe measured, and the name derived from them. A
-//! later boot compares its endpoint's answer against those rows by
-//! cosine, and takes the recorded name so the sixteen bytes the arena
-//! holds never move. The space is independent of the key pairings: a key
-//! rotated at the same host, or a move to a host that issued a new one,
-//! leaves the arena's vectors where they are.
+//! The vector space the arena is bound to is not here: it is the record
+//! [`crate::vector_space`] keeps, and it does not move when a key does.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use base64::Engine as _;
-use brain_llm::{VectorSpaceIdentity, VectorSpaceReference};
 use serde::{Deserialize, Serialize};
 
 /// File under the data directory holding every recorded pairing.
@@ -49,43 +42,11 @@ const DIGEST_DOMAIN: &[u8] = b"brain embed key binding:";
 /// never collide; short enough to read in a file an operator may open.
 const DIGEST_HEX_LEN: usize = 16;
 
-/// Bytes one lane of a recorded row occupies.
-const BYTES_PER_LANE: usize = 4;
-
-/// Every pairing this deployment has recorded, by provider name, and the
-/// vector space its arena is bound to.
+/// Every pairing this deployment has recorded, by provider name.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct EmbedBindings {
     #[serde(default)]
     bindings: BTreeMap<String, EmbedBinding>,
-    /// The space measured on the boot that first bound it. Independent of the
-    /// key pairings above: rotating a key, or moving to a host that issued a
-    /// new one, leaves the arena's vectors where they are.
-    #[serde(default)]
-    vector_space: Option<RecordedVectorSpace>,
-}
-
-/// The vector space a data directory records, as it is written to disk.
-///
-/// The rows are one base64 string per probe input, holding that row's
-/// little-endian four-byte lanes. `identity` is the name the boot that
-/// bound the space derived, and it is what the model fingerprint hashes:
-/// it is read back verbatim rather than recomputed, because the arena's
-/// sixteen bytes must not move.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub struct RecordedVectorSpace {
-    identity: String,
-    lanes: usize,
-    rows: Vec<String>,
-}
-
-/// The vector space this deployment's arena is bound to.
-#[derive(Clone, Debug)]
-pub struct BoundVectorSpace {
-    /// The name the model fingerprint hashes.
-    pub identity: VectorSpaceIdentity,
-    /// The rows a later boot's answer is compared against.
-    pub reference: VectorSpaceReference,
 }
 
 /// One provider name's pairing.
@@ -104,8 +65,6 @@ pub enum BindingError {
     Unreadable { path: PathBuf, detail: String },
     /// The record could not be written. Carries the path.
     Unwritable { path: PathBuf, detail: String },
-    /// The recorded vector space could not be read as one. Carries the path.
-    UndecodableSpace { path: PathBuf, detail: String },
     /// This key is already bound to another host.
     Moved {
         provider: String,
@@ -125,13 +84,6 @@ impl std::fmt::Display for BindingError {
             Self::Unwritable { path, detail } => write!(
                 f,
                 "the embedding provider binding at {} could not be written: {detail}",
-                path.display()
-            ),
-            Self::UndecodableSpace { path, detail } => write!(
-                f,
-                "the vector space recorded at {} could not be read: {detail}. This \
-                 deployment's arena is bound to that space and no other, so a record \
-                 that cannot be read is refused rather than replaced.",
                 path.display()
             ),
             Self::Moved {
@@ -220,86 +172,6 @@ pub fn bind(
     Ok(outcome)
 }
 
-/// The vector space this deployment is bound to, or `None` when no boot
-/// has bound one.
-///
-/// # Errors
-/// [`BindingError::Unreadable`] when the record cannot be read at all;
-/// [`BindingError::UndecodableSpace`] when it holds a space that is not
-/// one.
-pub fn bound_vector_space(data_dir: &Path) -> Result<Option<BoundVectorSpace>, BindingError> {
-    let path = data_dir.join(BINDING_FILE);
-    let Some(recorded) = read(&path)?.vector_space else {
-        return Ok(None);
-    };
-    let undecodable = |detail: String| BindingError::UndecodableSpace {
-        path: path.clone(),
-        detail,
-    };
-    let identity = VectorSpaceIdentity::recorded(&recorded.identity).ok_or_else(|| {
-        undecodable(format!(
-            "`{}` is not a measured identity",
-            recorded.identity
-        ))
-    })?;
-    let mut rows = Vec::with_capacity(recorded.rows.len());
-    for (i, encoded) in recorded.rows.iter().enumerate() {
-        let raw = base64::engine::general_purpose::STANDARD
-            .decode(encoded)
-            .map_err(|e| undecodable(format!("row {i} is not base64: {e}")))?;
-        if raw.len() != recorded.lanes * BYTES_PER_LANE {
-            return Err(undecodable(format!(
-                "row {i} holds {} bytes for {} lanes of four",
-                raw.len(),
-                recorded.lanes
-            )));
-        }
-        rows.push(
-            raw.as_chunks::<BYTES_PER_LANE>()
-                .0
-                .iter()
-                .copied()
-                .map(f32::from_le_bytes)
-                .collect::<Vec<f32>>(),
-        );
-    }
-    let reference = VectorSpaceReference::measure(&rows).map_err(|e| undecodable(e.to_string()))?;
-    Ok(Some(BoundVectorSpace {
-        identity,
-        reference,
-    }))
-}
-
-/// Record the vector space this boot measured, as the one every later
-/// boot's endpoint is held to.
-///
-/// # Errors
-/// The read and write variants of [`BindingError`].
-pub fn bind_vector_space(
-    data_dir: &Path,
-    identity: &VectorSpaceIdentity,
-    reference: &VectorSpaceReference,
-) -> Result<(), BindingError> {
-    let path = data_dir.join(BINDING_FILE);
-    let mut bindings = read(&path)?;
-    bindings.vector_space = Some(RecordedVectorSpace {
-        identity: identity.as_str().to_owned(),
-        lanes: reference.lanes(),
-        rows: reference
-            .rows()
-            .iter()
-            .map(|row| {
-                let mut raw = Vec::with_capacity(row.len() * BYTES_PER_LANE);
-                for lane in row {
-                    raw.extend_from_slice(&lane.to_le_bytes());
-                }
-                base64::engine::general_purpose::STANDARD.encode(raw)
-            })
-            .collect(),
-    });
-    write(&path, &bindings)
-}
-
 fn read(path: &Path) -> Result<EmbedBindings, BindingError> {
     match std::fs::read_to_string(path) {
         Ok(text) => toml::from_str(&text).map_err(|e| BindingError::Unreadable {
@@ -336,18 +208,6 @@ mod tests {
 
     fn dir() -> tempfile::TempDir {
         tempfile::tempdir().expect("a temp dir")
-    }
-
-    /// A deterministic eight-lane reference set.
-    fn reference(seed: u64) -> VectorSpaceReference {
-        let rows: Vec<Vec<f32>> = (0..brain_llm::IDENTITY_PROBE_INPUTS.len())
-            .map(|i| {
-                (0..8)
-                    .map(|lane| ((seed as usize + i * 8 + lane) % 7) as f32 + 1.0)
-                    .collect()
-            })
-            .collect();
-        VectorSpaceReference::measure(&rows).expect("a space")
     }
 
     #[test]
@@ -506,85 +366,5 @@ mod tests {
             matches!(err, BindingError::Unreadable { .. }),
             "got {err:?}"
         );
-    }
-
-    /// A reference set written and read back is the same space under the same
-    /// name, because the name is recorded rather than recomputed.
-    #[test]
-    fn a_recorded_space_reads_back_as_the_same_space_and_the_same_name() {
-        let dir = tempfile::tempdir().expect("a temp dir");
-        let reference = reference(1);
-        let identity = reference.identity();
-        bind_vector_space(dir.path(), &identity, &reference).expect("recorded");
-        let bound = bound_vector_space(dir.path())
-            .expect("readable")
-            .expect("a bound space");
-        assert_eq!(bound.identity, identity);
-        assert!(bound.reference.compare(&reference).is_same());
-    }
-
-    /// A data directory no boot has bound reads as no space, which is what a
-    /// first boot sees.
-    #[test]
-    fn a_directory_with_no_record_is_bound_to_no_space() {
-        let dir = tempfile::tempdir().expect("a temp dir");
-        assert!(bound_vector_space(dir.path()).expect("readable").is_none());
-    }
-
-    /// The space and the key pairing live in one record and neither erases
-    /// the other.
-    #[test]
-    fn binding_a_key_leaves_the_recorded_space_intact() {
-        let dir = tempfile::tempdir().expect("a temp dir");
-        let reference = reference(2);
-        let identity = reference.identity();
-        bind_vector_space(dir.path(), &identity, &reference).expect("recorded");
-        assert_eq!(
-            bind(dir.path(), "fallback", "https://api.example/v1", "sk-one").expect("bound"),
-            Bound::FirstUse
-        );
-        assert_eq!(
-            bind(dir.path(), "fallback", "https://api.example/v1", "sk-two").expect("bound"),
-            Bound::KeyRotated
-        );
-        let bound = bound_vector_space(dir.path())
-            .expect("readable")
-            .expect("a bound space");
-        assert_eq!(bound.identity, identity);
-    }
-
-    /// A hand-edited name is refused rather than taken: the arena's sixteen
-    /// bytes are derived from it.
-    #[test]
-    fn a_record_whose_name_is_not_a_measured_digest_refuses_the_boot() {
-        let dir = tempfile::tempdir().expect("a temp dir");
-        let reference = reference(3);
-        bind_vector_space(dir.path(), &reference.identity(), &reference).expect("recorded");
-        let path = dir.path().join(BINDING_FILE);
-        let text = std::fs::read_to_string(&path).expect("the record");
-        let edited = text.replace(reference.identity().as_str(), "declared:whatever");
-        assert_ne!(edited, text, "the test must have edited the name");
-        std::fs::write(&path, edited).expect("write the record");
-        let err = bound_vector_space(dir.path())
-            .expect_err("a name that is not a measured digest")
-            .to_string();
-        assert!(err.contains("declared:whatever"), "{err}");
-    }
-
-    /// A row that is not the recorded width is refused, naming both counts.
-    #[test]
-    fn a_record_whose_rows_are_the_wrong_width_refuses_the_boot() {
-        let dir = tempfile::tempdir().expect("a temp dir");
-        let reference = reference(4);
-        bind_vector_space(dir.path(), &reference.identity(), &reference).expect("recorded");
-        let path = dir.path().join(BINDING_FILE);
-        let text = std::fs::read_to_string(&path).expect("the record");
-        let edited = text.replace("lanes = 8", "lanes = 9");
-        assert_ne!(edited, text, "the test must have edited the width");
-        std::fs::write(&path, edited).expect("write the record");
-        let err = bound_vector_space(dir.path())
-            .expect_err("a width the rows do not hold")
-            .to_string();
-        assert!(err.contains('9'), "{err}");
     }
 }

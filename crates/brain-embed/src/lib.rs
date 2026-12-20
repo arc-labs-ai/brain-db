@@ -24,6 +24,9 @@
 //!   `EmbedRole`, the retrieval side the cue cache keys on.
 //! - [`passes`] — how many batches one shard may have inside its model at
 //!   once, configured from outside by the process that builds the shards.
+//! - [`gate`] — `EmbedderGate`, the one decision whether the operator's
+//!   endpoint may embed while its vector space is being verified, and
+//!   `GatedDispatcher`, the operator dispatcher behind it.
 //! - [`error`] — `EmbedError` taxonomy.
 
 #![allow(
@@ -36,6 +39,7 @@
 pub mod dispatcher;
 pub mod error;
 pub mod fingerprint;
+pub mod gate;
 pub mod passes;
 pub mod usage;
 pub mod vector;
@@ -46,4 +50,5 @@ pub use dispatcher::{
 };
 pub use error::EmbedError;
 pub use fingerprint::{blake3_hash_file, compute_api_fingerprint, compute_fingerprint, EmbedRole};
+pub use gate::{EmbedderGate, GateState, GateTransitionError, GatedDispatcher, Settled};
 pub use vector::{l2_normalize_in_place, VECTOR_DIM};

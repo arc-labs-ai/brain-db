@@ -16,6 +16,7 @@ use std::num::NonZeroU32;
 use thiserror::Error;
 
 use brain_core::{MemoryId, NamespaceId};
+use brain_embed::EmbedError;
 use brain_planner::executor::writer::WriteRefusal;
 use brain_planner::executor::{QueryExecutionError, QueryInterrupted, ResidentSpaceRecordsError};
 use brain_planner::query::{ExactRecallLoweringError, UnsupportedShape};
@@ -375,6 +376,18 @@ pub enum OpError {
     /// cannot change the fault and it needs investigation.
     #[error("permanent fault: the request cannot succeed on a retry; the fault needs investigation: {0}")]
     PermanentFault(String),
+
+    /// The operator's embedding endpoint answers in `measured`, and the
+    /// deployment's vectors live in `bound`. A semantic read is refused
+    /// rather than comparing vectors from two spaces; it succeeds again only
+    /// after an operator points the deployment at an endpoint serving
+    /// `bound` and restarts it.
+    #[error(
+        "the embedding endpoint answers in vector space `{measured}` and this deployment's \
+         vectors live in `{bound}`; semantic reads are refused until an operator restores an \
+         endpoint serving `{bound}`"
+    )]
+    VectorSpaceMismatch { bound: String, measured: String },
 }
 
 /// — stable wire error codes.
@@ -433,6 +446,10 @@ pub enum ErrorCode {
     ShardStorageFaulted,
     /// Engine state is permanently inconsistent and a retry cannot clear it.
     PermanentFault,
+    /// The embedding endpoint serves another vector space than the one the
+    /// deployment's vectors live in. Maps to wire `VectorSpaceMismatch`
+    /// (0x00A2, category `OperatorIntervention`). Terminal for the process.
+    VectorSpaceMismatch,
     QueryTimeout,
     Cancelled,
     InternalError,
@@ -541,6 +558,10 @@ impl OpError {
             Self::LlmCredentialMissing { .. } => ErrorCode::LlmCredentialMissing,
             Self::LlmCredentialBaseUrlKeyRequired => ErrorCode::LlmCredentialBaseUrlKeyRequired,
             Self::ShardStorageFaulted { .. } => ErrorCode::ShardStorageFaulted,
+            Self::VectorSpaceMismatch { .. }
+            | Self::ExecError(ExecError::EmbedFailed(EmbedError::VectorSpaceMismatch { .. })) => {
+                ErrorCode::VectorSpaceMismatch
+            }
             Self::NamespaceCustodyLost { .. } | Self::SpaceRepairFaulted { .. } => {
                 ErrorCode::PermanentFault
             }
@@ -650,6 +671,7 @@ impl OpError {
             | Self::SupersessionChainCycle { .. }
             | Self::LlmCredentialMissing { .. }
             | Self::LlmCredentialBaseUrlKeyRequired
+            | Self::VectorSpaceMismatch { .. }
             | Self::RecallInterrupted(_)
             | Self::RecallInvariant { .. }
             | Self::RecallPlan(_)

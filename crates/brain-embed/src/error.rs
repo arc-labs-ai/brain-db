@@ -87,9 +87,46 @@ pub enum EmbedError {
     /// the underlying error cannot be handed to more than one.
     #[error("shared embedding batch failed: {0}")]
     BatchFailed(String),
+
+    /// The operator's embedding endpoint answers in another vector space than
+    /// the one this deployment's vectors live in. No vector from it is
+    /// stored or compared until an operator points the deployment back at an
+    /// endpoint serving `bound`; the work it was asked for stays queued.
+    #[error(
+        "the embedding endpoint answers in vector space `{measured}`, and this deployment's \
+         vectors live in `{bound}`: vectors from two spaces are not comparable, so embedding \
+         is refused until the endpoint serves `{bound}` again"
+    )]
+    VectorSpaceMismatch { bound: String, measured: String },
+
+    /// The operator's embedding endpoint has not confirmed the deployment's
+    /// vector space and is being probed again. The work it was asked for
+    /// stays queued and is retried.
+    #[error("embedding is unavailable: {cause}")]
+    EmbedderUnavailable { cause: String },
 }
 
 impl EmbedError {
+    /// Whether the operator endpoint's gate refused the embed before any
+    /// request was sent: the vector space is unverified or another one. The
+    /// work stays queued, and the probe that settles the gate logs the state
+    /// once, so a caller retrying the work logs it at DEBUG.
+    #[must_use]
+    pub fn is_gate_refusal(&self) -> bool {
+        matches!(
+            self,
+            Self::VectorSpaceMismatch { .. } | Self::EmbedderUnavailable { .. }
+        )
+    }
+
+    /// Whether the refusal holds for the life of the process: the endpoint
+    /// serves another vector space until an operator restarts against one
+    /// serving the deployment's own.
+    #[must_use]
+    pub fn is_final_gate_refusal(&self) -> bool {
+        matches!(self, Self::VectorSpaceMismatch { .. })
+    }
+
     /// Whether this failure warrants isolating inputs and retiring an input
     /// that fails on its own.
     #[must_use]
@@ -107,7 +144,9 @@ impl EmbedError {
             | Self::ProviderAuth { .. }
             | Self::ProviderRowCountMismatch { .. }
             | Self::ProviderRuntimeUnavailable { .. }
-            | Self::BatchFailed(_) => false,
+            | Self::BatchFailed(_)
+            | Self::VectorSpaceMismatch { .. }
+            | Self::EmbedderUnavailable { .. } => false,
         }
     }
 }
@@ -175,6 +214,19 @@ mod tests {
             ),
             (EmbedError::ProviderRuntimeUnavailable { provider }, false),
             (EmbedError::BatchFailed(String::new()), false),
+            (
+                EmbedError::VectorSpaceMismatch {
+                    bound: String::new(),
+                    measured: String::new(),
+                },
+                false,
+            ),
+            (
+                EmbedError::EmbedderUnavailable {
+                    cause: String::new(),
+                },
+                false,
+            ),
         ] {
             assert_eq!(error.is_permanent(), permanent, "{error}");
         }

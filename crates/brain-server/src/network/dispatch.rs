@@ -1516,6 +1516,7 @@ fn wire_error(e: &OpError) -> (ErrorCode, Option<u32>) {
         OpCode::Overloaded => (ErrorCode::Overloaded, e.retry_after_ms()),
         OpCode::ShardStorageFaulted => (ErrorCode::ShardStorageFaulted, None),
         OpCode::PermanentFault => (ErrorCode::UnrecoverableInternal, None),
+        OpCode::VectorSpaceMismatch => (ErrorCode::VectorSpaceMismatch, None),
         OpCode::QueryTimeout => (ErrorCode::QueryTimeout, None),
         OpCode::Cancelled => (ErrorCode::Cancelled, None),
         OpCode::InternalError => (ErrorCode::Internal, None),

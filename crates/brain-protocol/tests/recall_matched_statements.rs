@@ -66,6 +66,7 @@ fn frame(memories: Vec<MemoryResult>) -> RecallResponseFrame {
         trace: None,
         settled_through_lsn: 0,
         accepted_write_lsn: 0,
+        degraded: None,
     }
 }
 

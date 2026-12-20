@@ -1190,6 +1190,7 @@ struct RecallResponseFrame {
     event_result: Option<EventResultWire>,
     settled_through_lsn: u64,
     accepted_write_lsn: u64,
+    degraded: Option<RecallDegradedWire>,
 }
 
 struct ResolvedCell { subject: [u8; 16], predicate: String } // subject is a CBOR byte string
@@ -1222,6 +1223,7 @@ struct ClaimView {
 | `trace` | Omitted unless requested. |
 | `settled_through_lsn` | The space's settled watermark when the read started: every write at or below it finished processing (meaning, links, facts) and is visible to this read, or ended in a terminal failure that SPACE_STATUS reports. A memory found by text can be newer. |
 | `accepted_write_lsn` | The space's newest accepted write when the read started. |
+| `degraded` | Omitted when the recall ran whole. SemanticUnavailable=0: the embedding endpoint has not verified the deployment's vector space, or is unreachable, so the cue was not embedded and the answer was read without the semantic lane (term, entity and structured matches only). A recall after the endpoint answers runs whole. An endpoint serving another vector space is not a degradation: RECALL is refused with `VectorSpaceMismatch` (0x00A2). |
 
 When omitted, `shape` decodes as Passages, `shape_disposition` as
 NotDeclared, `claims` and `claims_next_cursor` as empty arrays, and
@@ -1494,6 +1496,7 @@ struct RecallTraceEmbed {
     query_reused_cue: bool,
     query_hedge_fired: bool,
     query_hedge_won: bool,
+    semantic_unavailable: bool,
 }
 
 struct RecallTraceFilterChain {
@@ -1524,7 +1527,9 @@ ranked item kinds are Memory=0, Statement=1, Entity=2, Relation=3. Candidate tex
 `assembly.statement_sourced` records the statement hit whose fused position the projected memory inherited.
 `resolution.gaps` records evidence the caller did not receive. Each embed
 hedge flag is omitted when false and defaults to false on decode.
-`query_hedge_won` requires `query_hedge_fired`.
+`query_hedge_won` requires `query_hedge_fired`. `semantic_unavailable`
+is omitted when false and is set exactly when the frame's `degraded` is
+SemanticUnavailable.
 
 | Trace enum | Wire values |
 |---|---|

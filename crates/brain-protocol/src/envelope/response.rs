@@ -963,6 +963,7 @@ mod tests {
             estimated_remaining: Some(9),
             settled_through_lsn: 0,
             accepted_write_lsn: 0,
+            degraded: None,
         }));
     }
 
@@ -1105,10 +1106,12 @@ mod tests {
                     query_reused_cue: false,
                     query_hedge_fired: true,
                     query_hedge_won: false,
+                    semantic_unavailable: false,
                 },
             })),
             settled_through_lsn: 0,
             accepted_write_lsn: 0,
+            degraded: None,
         }));
     }
 
@@ -1363,6 +1366,7 @@ mod tests {
                 estimated_remaining: Some(10),
                 settled_through_lsn: 0,
                 accepted_write_lsn: 0,
+                degraded: None,
             }),
             ResponseBody::Recall(RecallResponseFrame {
                 event_result: None,
@@ -1383,6 +1387,7 @@ mod tests {
                 estimated_remaining: Some(5),
                 settled_through_lsn: 0,
                 accepted_write_lsn: 0,
+                degraded: None,
             }),
             ResponseBody::Recall(RecallResponseFrame {
                 event_result: None,
@@ -1403,6 +1408,7 @@ mod tests {
                 estimated_remaining: Some(0),
                 settled_through_lsn: 0,
                 accepted_write_lsn: 0,
+                degraded: None,
             }),
         ];
         let encoded: Vec<Vec<u8>> = seq.iter().map(ResponseBody::encode).collect();
@@ -1444,6 +1450,7 @@ mod tests {
                 estimated_remaining: None,
                 settled_through_lsn: 0,
                 accepted_write_lsn: 0,
+                degraded: None,
             })
             .is_final(),
             Some(true)

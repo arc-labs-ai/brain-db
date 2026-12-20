@@ -62,10 +62,12 @@ pub const IDENTITY_PROBE_INPUTS: [&str; 3] = [
 /// the budget it has.
 pub const IDENTITY_COSINE_FLOOR: f64 = 0.9999;
 
-/// The NAME of a stored reference set, a tagged 16-byte digest of that set's
-/// canonical bytes, and what the model fingerprint hashes. Two endpoints are
-/// compared by cosine, never by comparing these names: a name identifies the
-/// set an arena bound, not an answer.
+/// The NAME of a vector space: a tagged 16-byte digest, and what the model
+/// fingerprint hashes. A deployment's space is named by
+/// [`VectorSpaceIdentity::declared`]; a measured answer is named by
+/// [`VectorSpaceReference::identity`] so a refusal can print it. Two
+/// endpoints are compared by cosine, never by comparing these names: a name
+/// identifies the set an arena bound, not an answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VectorSpaceIdentity(String);
 
@@ -76,16 +78,38 @@ impl VectorSpaceIdentity {
         &self.0
     }
 
+    /// The name a deployment gives its vector space before any endpoint has
+    /// answered: `declared:` and thirty-two lowercase hexadecimal digits of a
+    /// digest over the configured model and width.
+    ///
+    /// A name, not a measurement. The arena binds the fingerprint derived
+    /// from it when a shard opens, which is before the startup probe has
+    /// answered; what the endpoint actually serves is held to the recorded
+    /// reference rows by cosine, never by this string.
+    #[must_use]
+    pub fn declared(model: &str, dimensions: u32) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"vector-space-declared:");
+        hasher.update(&(model.len() as u64).to_le_bytes());
+        hasher.update(model.as_bytes());
+        hasher.update(&dimensions.to_le_bytes());
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(32);
+        for byte in &digest.as_bytes()[..16] {
+            write!(&mut hex, "{byte:02x}").expect("writing to a String cannot fail");
+        }
+        Self(format!("declared:{hex}"))
+    }
+
     /// The identity a deployment recorded when it bound its vector space.
     ///
-    /// `None` unless `recorded` is the exact form
-    /// [`VectorSpaceReference::identity`] produces: `measured:` and
-    /// thirty-two lowercase hexadecimal digits. An arena's sixteen bytes are
-    /// derived from this string, so a record that is not one is refused
-    /// rather than taken.
+    /// `None` unless `recorded` is the exact form [`Self::declared`]
+    /// produces: `declared:` and thirty-two lowercase hexadecimal digits. An
+    /// arena's sixteen bytes are derived from this string, so a record that
+    /// is not one is refused rather than taken.
     #[must_use]
     pub fn recorded(recorded: &str) -> Option<Self> {
-        let digits = recorded.strip_prefix("measured:")?;
+        let digits = recorded.strip_prefix("declared:")?;
         if digits.len() != 32
             || !digits
                 .chars()
@@ -653,24 +677,25 @@ mod tests {
         assert_eq!(id.to_string(), id.as_str());
     }
 
-    /// A recorded identity reads back only in the form a measured set
+    /// A recorded identity reads back only in the form a declaration
     /// produces, so a hand-edited record cannot name a space.
     #[test]
-    fn only_a_measured_digest_reads_back_as_a_recorded_identity() {
+    fn only_a_declared_name_reads_back_as_a_recorded_identity() {
+        let declared = VectorSpaceIdentity::declared("text-embedding-3-small", 1024);
+        assert_eq!(
+            VectorSpaceIdentity::recorded(declared.as_str()).expect("a recorded identity"),
+            declared
+        );
         let measured = VectorSpaceReference::measure(&rows(15, 384))
             .expect("a space")
             .identity();
-        assert_eq!(
-            VectorSpaceIdentity::recorded(measured.as_str()).expect("a recorded identity"),
-            measured
-        );
         for bad in [
             "",
-            "measured:",
-            "measured:0123456789abcdef",
-            "measured:0123456789ABCDEF0123456789abcdef",
-            "measured:0123456789abcdef0123456789abcdefg",
-            "declared:0123456789abcdef0123456789abcdef",
+            "declared:",
+            "declared:0123456789abcdef",
+            "declared:0123456789ABCDEF0123456789abcdef",
+            "declared:0123456789abcdef0123456789abcdefg",
+            measured.as_str(),
             "0123456789abcdef0123456789abcdef",
         ] {
             assert!(
@@ -678,5 +703,24 @@ mod tests {
                 "{bad} is not a recorded identity"
             );
         }
+    }
+
+    /// The declared name depends on the model and the width and nothing
+    /// else, so every boot of one configuration names the same space.
+    #[test]
+    fn a_declared_name_is_fixed_by_model_and_width() {
+        let a = VectorSpaceIdentity::declared("text-embedding-3-small", 1024);
+        assert_eq!(
+            a,
+            VectorSpaceIdentity::declared("text-embedding-3-small", 1024)
+        );
+        assert_ne!(
+            a,
+            VectorSpaceIdentity::declared("text-embedding-3-large", 1024)
+        );
+        assert_ne!(
+            a,
+            VectorSpaceIdentity::declared("text-embedding-3-small", 512)
+        );
     }
 }

@@ -389,12 +389,23 @@ async fn run_space_entity_phase(
             }
             SpaceEnd::Embed(error) => {
                 let permanent = error.is_permanent();
-                let delay_ms = if permanent {
+                let delay_ms = if permanent || error.is_final_gate_refusal() {
                     backoff.borrow_mut().hold(target, now, FAULT_BACKOFF_MAX_MS)
                 } else {
                     backoff.borrow_mut().fault(target, now)
                 };
                 report.embed_failures += 1;
+                if error.is_gate_refusal() {
+                    debug!(
+                        target: "brain_workers::space_entity_index",
+                        namespace = target.namespace().raw(),
+                        space = %target.space().0,
+                        %error,
+                        retry_after_ms = delay_ms,
+                        "entity name embedding held by the embedder gate; the entities stay queued",
+                    );
+                    continue;
+                }
                 warn!(
                     target: "brain_workers::space_entity_index",
                     namespace = target.namespace().raw(),

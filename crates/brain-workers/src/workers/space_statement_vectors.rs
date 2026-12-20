@@ -497,7 +497,9 @@ impl StatementVectorTask {
         let now = now_unix_nanos();
         let permanent = error.is_permanent();
         let mut backoff = self.backoff.borrow_mut();
-        if permanent {
+        if error.is_final_gate_refusal() {
+            backoff.hold(target, now, FAULT_BACKOFF_MAX_MS);
+        } else if permanent {
             let retry_after_ms = backoff.hold(target, now, FAULT_BACKOFF_MAX_MS);
             warn!(
                 namespace = target.namespace().raw(),

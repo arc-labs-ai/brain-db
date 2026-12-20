@@ -519,7 +519,7 @@ impl MemoryVectorTask {
     ) {
         let now = now_unix_nanos();
         let permanent = error.is_permanent();
-        let retry_after_ms = if permanent {
+        let retry_after_ms = if permanent || error.is_final_gate_refusal() {
             self.backoff
                 .borrow_mut()
                 .hold(target, now, FAULT_BACKOFF_MAX_MS)
@@ -527,6 +527,17 @@ impl MemoryVectorTask {
             self.backoff.borrow_mut().fault(target, now)
         };
         report.borrow_mut().embed_failures += 1;
+        if error.is_gate_refusal() {
+            debug!(
+                target: "brain_workers::space_memory_vectors",
+                namespace = target.namespace().raw(),
+                space = %target.space().0,
+                %error,
+                retry_after_ms,
+                "memory embedding held by the embedder gate; the memories stay queued",
+            );
+            return;
+        }
         warn!(
             target: "brain_workers::space_memory_vectors",
             namespace = target.namespace().raw(),

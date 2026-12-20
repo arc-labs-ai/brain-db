@@ -2218,6 +2218,27 @@ pub enum RecallRelevanceWire {
     NoMatch = 2,
 }
 
+/// A part of the read pipeline a recall answered without. Absent when the
+/// recall ran whole.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    PartialEq,
+    Hash,
+    serde_repr::Serialize_repr,
+    serde_repr::Deserialize_repr,
+)]
+#[repr(u8)]
+pub enum RecallDegradedWire {
+    /// The embedding endpoint has not verified the deployment's vector space
+    /// or is unreachable, so the cue was not embedded and the answer was read
+    /// without the semantic lane: term, entity and structured matches only.
+    /// A later recall reads the full pipeline once the endpoint answers.
+    SemanticUnavailable = 0,
+}
+
 /// Whether a passage recall's evidence holds the cue's premise, judged by
 /// entity ids: the entities the cue names against the subjects of the facts
 /// that matched it.
@@ -2409,6 +2430,10 @@ pub struct RecallResponseFrame {
     /// The space's newest accepted write when the read started.
     #[serde(default)]
     pub accepted_write_lsn: u64,
+    /// The part of the read pipeline this answer was read without. Absent
+    /// from the wire when the recall ran whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub degraded: Option<RecallDegradedWire>,
 }
 
 impl RecallResponseFrame {
@@ -2439,6 +2464,7 @@ impl RecallResponseFrame {
             event_result: Some(event_result),
             settled_through_lsn: 0,
             accepted_write_lsn: 0,
+            degraded: None,
         }
     }
 
@@ -2761,6 +2787,11 @@ pub struct RecallTraceEmbed {
     /// wire when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub query_hedge_won: bool,
+    /// Whether the cue went unembedded because the embedding endpoint has not
+    /// verified the vector space or is unreachable, so the semantic lane did
+    /// not run. Absent from the wire when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub semantic_unavailable: bool,
 }
 
 /// Candidate admissions, projections, and the order handed to resolution.

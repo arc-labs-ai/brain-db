@@ -4,17 +4,30 @@ What can go wrong in the embedding layer and how Brain responds.
 
 Every failure here is a property of an endpoint, the credential presented to it, or the path to it. The engine holds no model files, so it has none to lose (§9).
 
+## 0. The embedder gate
+
+A boot never waits on the endpoint. It reads the key, the key's host pairing and the recorded vector space (all local), binds every arena to the space's name, and starts the shards; the **probe** runs beside it as a background task. The probe asks the endpoint for the frozen inputs, compares the rows against the recorded space (or, on a first boot, records them, crash-safely), and settles one process-wide **embedder gate**:
+
+| State | Embed of the operator endpoint | Write ack | Embedding workers | RECALL |
+|---|---|---|---|---|
+| `Pending` | waits for the probe | accepted | wait | the cue embed waits, up to the request's deadline |
+| `Verified` | runs | accepted | run | full |
+| `Mismatch` | refused before sending, naming both spaces | accepted | hold; work stays queued, no vector written | refused with `VectorSpaceMismatch` (0x00A2), naming both spaces |
+| `Unavailable` | refused before sending, naming the cause | accepted | retry with bounded backoff; work stays queued | runs without the semantic lane and reports `degraded: SemanticUnavailable` |
+
+`Verified` and `Mismatch` are final for the life of the process. `Unavailable` is re-probed after a doubling backoff from one second up to a minute, and moves to `Verified` or `Mismatch` when the endpoint answers. Embedding is post-ack, so no write is refused by the gate; the settled watermark stays below any write whose embedding has not run. The probe logs one summary line each time the state changes — `embedder settled` with the state, `probe_ms`, `attempt`, `first_boot` and the space: INFO for `Verified`, WARN for `Unavailable`, ERROR for `Mismatch`. Readiness never dials the endpoint. A namespace's own registered embedding key is not gated: its endpoint was measured against the recorded rows when it was registered.
+
 ## 1. The endpoint cannot be reached
 
 **Failure mode.** DNS does not resolve, TLS does not complete, the connection is refused, or the body dies mid-stream.
 
 **Detection.** The transport's own error, classified into `EmbedError::ProviderTransport { detail }`.
 
-**Response.** The embed fails. **There is no fallback.** No second endpoint, no local model, no degraded mode: a fallback to another model would write vectors the arena refuses for the life of the data set ([`05_fingerprinting.md`](05_fingerprinting.md) §6), and a fallback that stored nothing would ack a write that has no vector. An `ENCODE` whose embed fails is refused before the WAL append; a `RECALL` whose cue cannot be embedded fails its semantic lane and fuses the rest.
+**Response.** The embed fails. **There is no fallback.** No second endpoint, no local model, no degraded mode: a fallback to another model would write vectors the arena refuses for the life of the data set ([`05_fingerprinting.md`](05_fingerprinting.md) §6), and a fallback that stored nothing would ack a write that has no vector. Embedding runs after the write is acknowledged, so a failed embed leaves the memory queued for the embedding worker; a `RECALL` whose cue cannot be embedded answers without its semantic lane, fuses the rest and reports `degraded: SemanticUnavailable`.
 
 There is **no retry** inside the dispatcher ([`02_inference_pipeline.md`](02_inference_pipeline.md) §11). An embed is on the write path ahead of the ack, so a retry here would hold the ack open for a backoff rather than telling the client what happened.
 
-**At boot** a throttle or upstream failure that prevents the full-width or statement-width measurement refuses startup. Each boot needs a stable full-width answer and an agreeing statement-width prefix, including when the data directory already holds a vector-space binding ([`02_inference_pipeline.md`](02_inference_pipeline.md) §§15–16).
+**At boot** a throttle or upstream failure that prevents the full-width or statement-width measurement leaves the gate `Unavailable` and the probe retries (§0); the boot itself is not refused. Each boot's probe needs a stable full-width answer and an agreeing statement-width prefix before the gate is `Verified`, including when the data directory already holds a recorded space ([`02_inference_pipeline.md`](02_inference_pipeline.md) §§15–16).
 
 **Client action.** Treat as transient; retry the operation. The client's retry is the only retry there is.
 
@@ -72,7 +85,7 @@ The delay is **not** confined to one operation. On the `ENCODE` path a request c
 
 **Detection.** `EmbedError::ProviderAuth { provider }`. The dispatcher also refuses before sending when the resolved key is empty, so an empty credential is never put on the wire.
 
-**Response.** **Terminal.** The same credential is presented on every later call, so no retry reaches a vector. At boot this refuses the process to start rather than serving a deployment that cannot write; at run time every embed fails until the process is restarted with a key the endpoint accepts.
+**Response.** **Terminal.** The same credential is presented on every later call, so no retry reaches a vector. At boot the probe's refusal leaves the gate `Unavailable` (§0): writes are acknowledged and queued, recall answers without the semantic lane; at run time every embed fails until the process is restarted with a key the endpoint accepts.
 
 No variant of `EmbedError` carries credential material, here or anywhere. Embedding errors travel to the client, so a key reaches a log only if something puts it there.
 
@@ -116,7 +129,7 @@ Through the batch window the refusal takes the batch with it (§7). One over-lon
 
 **Failure mode.** None available. The embedding layer reads no weights, no tokenizer and no model config: there is no directory to be missing, no file to be truncated, no format to be refused, and no startup read whose slowness could delay a boot.
 
-What the layer *does* read from disk is the recorded vector-space reference set, written beside the arena by the boot that bound it. A record that is not in the exact form `VectorSpaceReference::identity` produces is **refused rather than taken** ([`05_fingerprinting.md`](05_fingerprinting.md) §3.1), because a malformed record read as a space would bind an arena to sixteen bytes derived from nothing.
+What the layer *does* read from disk is the recorded vector space, `vector_space.toml`, written beside the arena by the first probe that measured the endpoint. A record that is torn, fails its BLAKE3 checksum line, does not decode, or names its space in any form other than `VectorSpaceIdentity::declared` produces **refuses the boot and is never replaced** ([`05_fingerprinting.md`](05_fingerprinting.md) §3.1), because a malformed record read as a space would bind an arena to sixteen bytes derived from nothing.
 
 The classifier tier of the extractor pipeline is a different matter — it does run a model in process, from weights the image carries, and the server will not start without them. Its failure modes are [11. Extractors](../11_extractors/00_purpose.md)'s subject.
 
@@ -124,9 +137,9 @@ The classifier tier of the extractor pipeline is a different matter — it does 
 
 **Failure mode.** The host behind `base_url` answers the configured `model` id with another model's vectors. A proxy was repointed, an alias was re-bound, or a self-hosted engine was restarted with different weights.
 
-**Detection.** The startup probe, and nothing else. It measures the endpoint's rows and compares them against the set this deployment recorded, by cosine with headroom sized for precision and kernel differences ([`05_fingerprinting.md`](05_fingerprinting.md) §3.1).
+**Detection.** The background probe, and nothing else. It measures the endpoint's rows and compares them against the set this deployment recorded, by cosine with headroom sized for precision and kernel differences ([`05_fingerprinting.md`](05_fingerprinting.md) §3.1).
 
-**Response.** The boot is **refused**, naming the space the arena holds, the space the endpoint serves, and the cosine that separated them. Nothing is written.
+**Response.** The gate settles to `Mismatch` (§0), logged at ERROR naming the space the arena holds, the space the endpoint serves, and the cosine that separated them. The process keeps serving: writes are acknowledged and their embedding stays queued, no vector from the other space is written, and RECALL is refused with `VectorSpaceMismatch` naming both spaces.
 
 The dangerous case is a change that happens **while a process runs**: the probe runs at boot and not again, so an endpoint repointed afterwards serves rows under the fingerprint the old space produced, and they are stored. Nothing detects it, because nothing compares a stored vector against anything. It surfaces as recall quality, not as an error (§15).
 
@@ -136,7 +149,7 @@ The dangerous case is a change that happens **while a process runs**: the probe 
 
 **Failure mode.** The operator points `[embedder]` at an endpoint serving another model on a populated deployment.
 
-**Detection.** The startup probe refuses the boot (§10). This is the normal outcome and it happens before any vector moves.
+**Detection.** The background probe settles the gate to `Mismatch` (§10). This is the normal outcome and it happens before any vector moves: until the probe settles, the gate holds every embed.
 
 **Response.** Were vectors from a second model to reach the store anyway, the shard would start and keep serving reads, lexical recall and the graph lanes; every vector-bearing write would be refused with `WriterError::InvalidRequest` before the WAL append, and every semantic query with `EmbedderFingerprintMismatch`, so RECALL fuses its remaining lanes and reports the semantic lane as failed rather than ranking cross-geometry scores. Shard spawn logs the mismatch at `ERROR`, naming both ([`05_fingerprinting.md`](05_fingerprinting.md) §6). No metric carries a fingerprint distribution — there are no embedder metric series at all.
 
@@ -158,7 +171,7 @@ The dangerous case is a change that happens **while a process runs**: the probe 
 
 **Detection.** The startup probe sends the three frozen inputs **twice** for exactly this reason. The two answers must agree at cosine 0.9999 or better on every row.
 
-**Response.** The endpoint is refused as having no vector space to bind, naming both spaces it answered. An endpoint like this is refused at every boot, including a first one: binding an arena to one of two answers would store a mixture under one fingerprint for the life of the data set.
+**Response.** The probe finds no vector space to record and leaves the gate `Unavailable`, naming both spaces it answered, and retries. An endpoint like this is never verified, including on a first boot: binding an arena to one of two answers would store a mixture under one fingerprint for the life of the data set.
 
 **Operator action.** Put a single model behind the URL. A load balancer across replicas of the *same* weights is fine — that is what the floor's headroom is for.
 
@@ -180,7 +193,7 @@ Load arriving while a request is open does not open new requests beyond the boun
 
 **Failure mode.** The same input produces different vectors from one call to the next. The endpoint's kernel is non-deterministic, its weights were upgraded in place, or the host now routes to a different replica.
 
-**Detection.** The startup probe catches an endpoint that is visibly unstable (§13) and one that has moved to another space (§10). It catches neither afterwards: it runs once, at boot, and nothing re-probes.
+**Detection.** The startup probe catches an endpoint that is visibly unstable (§13) and one that has moved to another space (§10). It catches neither afterwards: once the gate is final, nothing re-probes.
 
 **Response.** None automatic. Rows that drift within the identity floor are the same space and are stored under the same fingerprint, which is the design (§13, [`05_fingerprinting.md`](05_fingerprinting.md) §4). Rows that drift past it are also stored under the same fingerprint, because the fingerprint was derived at boot — and that is the gap: it would manifest as poor cache hit value, degraded recall on cues embedded before the drift, and subtle quality issues, with no error and no metric.
 
