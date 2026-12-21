@@ -329,12 +329,15 @@ impl Generation {
             })
         }));
         let key = self.key;
-        owner.registry.continue_resident(
-            key,
-            &self.identity,
-            LaneJob::Stats(work),
-            super::write_pipeline::WritePipelineStart::new(Arc::clone(&owner), key),
-        )?;
+        owner
+            .registry
+            .continue_resident(
+                key,
+                &self.identity,
+                LaneJob::Stats(work),
+                super::write_pipeline::WritePipelineStart::new(Arc::clone(&owner), key),
+            )
+            .await?;
         drop(owner);
         answer.await.map_err(|_| AttemptError::Unanswered)?
     }
@@ -1207,6 +1210,68 @@ mod tests {
             trace.assert_event("space stats built", "DEBUG", key, None);
             assert!(trace.events("space stats repaired").is_empty());
             assert!(trace.events("space stats rebuild resumed").is_empty());
+        });
+    }
+
+    /// The background refusals with `cause` the owner's registry counted.
+    fn background_refusals(owner: &SpaceOperations, cause: &str) -> u64 {
+        owner
+            .registry
+            .sample()
+            .backpressure()
+            .into_iter()
+            .flatten()
+            .find(|&(class, counted, _)| class == "background" && counted == cause)
+            .map(|(_, _, count)| count)
+            .unwrap()
+    }
+
+    #[test]
+    fn readiness_woken_while_a_background_write_holds_the_seat_reaches_exact_without_refusal() {
+        run(|| async {
+            let fixture = Fixture::new(test_executor(), true);
+            fixture.wait_exact().await;
+            let registry = &fixture.owner.registry;
+            let served = registry.sample().write_service().count;
+            let (started, holding) = flume::bounded(1);
+            let (release, gate) = flume::bounded(1);
+            let held = StatsStep(Box::new(move |_slot| {
+                Box::pin(async move {
+                    started.send_async(()).await.unwrap();
+                    gate.recv_async().await.unwrap();
+                })
+            }));
+            let _held = registry
+                .submit(
+                    fixture.key,
+                    LaneJob::Stats(held),
+                    super::super::JobClass::Background,
+                    std::time::Instant::now() + Duration::from_secs(10),
+                    super::super::write_pipeline::WritePipelineStart::new(
+                        Arc::clone(&fixture.owner),
+                        fixture.key,
+                    ),
+                )
+                .await
+                .unwrap();
+            holding.recv_async().await.unwrap();
+
+            fixture.owner.stats.changed(fixture.identity);
+            glommio::timer::sleep(Duration::from_millis(100)).await;
+            assert_eq!(
+                background_refusals(&fixture.owner, "queue_full"),
+                0,
+                "readiness polled the lane while the seat was held"
+            );
+            assert_eq!(registry.sample().write_service().count, served);
+
+            release.send_async(()).await.unwrap();
+            while registry.sample().write_service().count < served + 2 {
+                glommio::timer::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(background_refusals(&fixture.owner, "queue_full"), 0);
+            fixture.wait_exact().await;
+            fixture.close_and_recount(3).await;
         });
     }
 

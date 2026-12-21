@@ -918,14 +918,14 @@ fn render_space_registry_metrics(
     emit_header(
         out,
         "brain_space_write_backpressure_total",
-        "Space operations refused with backpressure, by cause.",
+        "Space operations refused with backpressure, by job class (foreground: client requests; background: derived work) and cause.",
         "counter",
     );
     for (shard_id, sample) in samples {
-        for (cause, count) in sample.backpressure() {
+        for (class, cause, count) in sample.backpressure().into_iter().flatten() {
             let _ = writeln!(
                 out,
-                "brain_space_write_backpressure_total{{shard=\"{shard_id}\",cause=\"{cause}\"}} {count}"
+                "brain_space_write_backpressure_total{{shard=\"{shard_id}\",class=\"{class}\",cause=\"{cause}\"}} {count}"
             );
         }
     }
@@ -2382,6 +2382,35 @@ mod tests {
         // The inbox rides back out so the request channel stays
         // connected for as long as the handle under test lives.
         (handle, inbox)
+    }
+
+    #[test]
+    fn write_backpressure_is_labelled_by_job_class_and_cause() {
+        use brain_ops::BackpressureCause;
+
+        let sample = RegistrySample::with_refusals(
+            &[BackpressureCause::QueueFull],
+            &[
+                BackpressureCause::QueueFull,
+                BackpressureCause::QueueDeadline,
+            ],
+        );
+        let mut out = String::new();
+        render_space_registry_metrics(&mut out, &[(3, sample)]);
+        let series: Vec<&str> = out
+            .lines()
+            .filter(|line| line.starts_with("brain_space_write_backpressure_total{"))
+            .collect();
+        assert_eq!(series.len(), 10, "every class with every cause");
+        for line in [
+            "brain_space_write_backpressure_total{shard=\"3\",class=\"foreground\",cause=\"queue_full\"} 1",
+            "brain_space_write_backpressure_total{shard=\"3\",class=\"foreground\",cause=\"queue_deadline\"} 0",
+            "brain_space_write_backpressure_total{shard=\"3\",class=\"background\",cause=\"queue_full\"} 1",
+            "brain_space_write_backpressure_total{shard=\"3\",class=\"background\",cause=\"queue_deadline\"} 1",
+            "brain_space_write_backpressure_total{shard=\"3\",class=\"background\",cause=\"residency_full\"} 0",
+        ] {
+            assert!(series.contains(&line), "missing {line} in {series:#?}");
+        }
     }
 
     #[test]

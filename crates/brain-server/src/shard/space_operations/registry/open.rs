@@ -33,6 +33,7 @@ use super::super::errors::{custody_refusal, selection_failure, unavailable};
 use super::super::SpaceOperations;
 use super::residency::RegistryBounds;
 use super::slot::{PublishedRead, ReadySlot, SlotRead};
+use super::write_lane::JobClass;
 use super::SlotKey;
 #[cfg(feature = "wal-crash-test-hooks")]
 use crate::erasure_access::DestructionSigner as _;
@@ -144,7 +145,12 @@ impl SpaceOperations {
         }
         let (_, published, acquisition) = self
             .registry
-            .resolve(key, self.wait_until(None), Some(expected))
+            .resolve(
+                key,
+                self.wait_until(None),
+                Some(expected),
+                JobClass::Background,
+            )
             .await?;
         if published.placement() != placement {
             return Err(unavailable(

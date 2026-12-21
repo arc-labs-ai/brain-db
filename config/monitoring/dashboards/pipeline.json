@@ -90,15 +90,15 @@
     },
     {
       "id": 9,
-      "title": "Write-lane backpressure by cause",
+      "title": "Write-lane backpressure by class and cause",
       "type": "timeseries",
       "gridPos": {"h": 8, "w": 12, "x": 12, "y": 8},
       "datasource": {"type": "prometheus", "uid": "prometheus"},
       "fieldConfig": {"defaults": {"unit": "suffix: refusals/s"}, "overrides": []},
       "targets": [
         {
-          "expr": "sum by (shard, cause) (rate(brain_space_write_backpressure_total[5m]))",
-          "legendFormat": "shard {{shard}} · {{cause}}",
+          "expr": "sum by (shard, class, cause) (rate(brain_space_write_backpressure_total[5m]))",
+          "legendFormat": "shard {{shard}} · {{class}} · {{cause}}",
           "refId": "A",
           "datasource": {"type": "prometheus", "uid": "prometheus"}
         }

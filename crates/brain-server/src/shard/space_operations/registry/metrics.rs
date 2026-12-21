@@ -16,7 +16,7 @@ use brain_ops::{BackpressureCause, WorkerHistogram, WorkerHistogramSnapshot};
 use brain_planner::executor::VectorFootprint;
 
 use super::slot::SlotPhase;
-use super::write_lane::LaneLoad;
+use super::write_lane::{JobClass, LaneLoad};
 
 /// Bucket bounds, in seconds, of a lane's wait, service and WAL append
 /// times: 100 µs to 5 s, the lane's longest wait.
@@ -83,7 +83,8 @@ pub struct RegistryMetrics {
     evictions: AtomicU64,
     slot_faults: AtomicU64,
     retirements: [AtomicU64; 3],
-    backpressure: [AtomicU64; 5],
+    /// By [`JobClass::ALL`], then [`BACKPRESSURE_CAUSES`].
+    backpressure: [[AtomicU64; 5]; 2],
     write_jobs: AtomicU64,
     write_wait_us: AtomicU64,
     write_service_us: AtomicU64,
@@ -164,8 +165,9 @@ impl RegistryMetrics {
         }
     }
 
-    pub fn backpressure(&self, cause: BackpressureCause) {
-        self.backpressure_counter(cause)
+    /// One refusal of a `class` job, answered to its caller with `cause`.
+    pub fn backpressure(&self, class: JobClass, cause: BackpressureCause) {
+        self.backpressure_counter(class, cause)
             .fetch_add(1, Ordering::Relaxed);
     }
 
@@ -187,8 +189,9 @@ impl RegistryMetrics {
     }
 
     #[cfg(test)]
-    pub fn backpressure_count(&self, cause: BackpressureCause) -> u64 {
-        self.backpressure_counter(cause).load(Ordering::Relaxed)
+    pub fn backpressure_count(&self, class: JobClass, cause: BackpressureCause) -> u64 {
+        self.backpressure_counter(class, cause)
+            .load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -236,11 +239,20 @@ impl RegistryMetrics {
         RetireOutcome::ALL.map(|outcome| self.retirements[outcome.index()].load(Ordering::Relaxed))
     }
 
-    fn backpressure_by_cause(&self) -> [u64; 5] {
-        BACKPRESSURE_CAUSES.map(|cause| self.backpressure_counter(cause).load(Ordering::Relaxed))
+    fn backpressure_by_cause(&self) -> [[u64; 5]; 2] {
+        JobClass::ALL.map(|class| {
+            BACKPRESSURE_CAUSES.map(|cause| {
+                self.backpressure_counter(class, cause)
+                    .load(Ordering::Relaxed)
+            })
+        })
     }
 
-    fn backpressure_counter(&self, cause: BackpressureCause) -> &AtomicU64 {
+    fn backpressure_counter(&self, class: JobClass, cause: BackpressureCause) -> &AtomicU64 {
+        let class = match class {
+            JobClass::Foreground => 0,
+            JobClass::Background => 1,
+        };
         let index = match cause {
             BackpressureCause::QueueFull => 0,
             BackpressureCause::QueueDeadline => 1,
@@ -248,7 +260,7 @@ impl RegistryMetrics {
             BackpressureCause::Busy => 3,
             BackpressureCause::ProcessingLag => 4,
         };
-        &self.backpressure[index]
+        &self.backpressure[class][index]
     }
 }
 
@@ -398,9 +410,9 @@ impl SpaceFootprint {
     }
 }
 
-/// One shard's registry as the `/metrics` scrape renders it. The only label
-/// any of its values carries is a slot state, a backpressure cause or a
-/// retire outcome; never a space.
+/// One shard's registry as the `/metrics` scrape renders it. The only labels
+/// any of its values carries are a slot state, a backpressure class and
+/// cause, or a retire outcome; never a space.
 #[derive(Clone, Debug)]
 pub struct RegistrySample {
     report: RegistryReport,
@@ -416,6 +428,25 @@ pub struct RegistrySample {
 }
 
 impl RegistrySample {
+    /// An empty registry's sample after `foreground` client refusals and
+    /// `background` derived-work refusals, each by its cause.
+    #[cfg(test)]
+    pub fn with_refusals(
+        foreground: &[BackpressureCause],
+        background: &[BackpressureCause],
+    ) -> Self {
+        let metrics = RegistryMetrics::default();
+        for (class, causes) in [
+            (JobClass::Foreground, foreground),
+            (JobClass::Background, background),
+        ] {
+            for &cause in causes {
+                metrics.backpressure(class, cause);
+            }
+        }
+        metrics.sample(SlotCensus::default())
+    }
+
     /// Slots by state, each with its `state` label.
     pub fn slots(&self) -> [(&'static str, u64); 7] {
         self.report.census.by_state()
@@ -468,10 +499,19 @@ impl RegistrySample {
         self.report.slot_faults
     }
 
-    /// Refused admissions by cause, each with its `cause` label.
-    pub fn backpressure(&self) -> [(&'static str, u64); 5] {
+    /// Refused admissions by class and cause, each with its `class` and
+    /// `cause` labels.
+    pub fn backpressure(&self) -> [[(&'static str, &'static str, u64); 5]; 2] {
         let counts = self.report.backpressure;
-        [0, 1, 2, 3, 4].map(|index| (BACKPRESSURE_CAUSES[index].as_str(), counts[index]))
+        [0, 1].map(|class| {
+            [0, 1, 2, 3, 4].map(|cause| {
+                (
+                    JobClass::ALL[class].as_str(),
+                    BACKPRESSURE_CAUSES[cause].as_str(),
+                    counts[class][cause],
+                )
+            })
+        })
     }
 
     /// Ended retirements by outcome, each with its `outcome` label.
@@ -515,8 +555,8 @@ pub struct RegistryReport {
     slot_faults: u64,
     /// By [`RetireOutcome::ALL`].
     retirements: [u64; 3],
-    /// By [`BACKPRESSURE_CAUSES`].
-    backpressure: [u64; 5],
+    /// By [`JobClass::ALL`], then [`BACKPRESSURE_CAUSES`].
+    backpressure: [[u64; 5]; 2],
     write_jobs: u64,
     write_wait_us: u64,
     write_service_us: u64,
@@ -548,11 +588,16 @@ macro_rules! registry_event {
             retirements = report.retirements[0],
             retire_aborts = report.retirements[1],
             retire_faults = report.retirements[2],
-            backpressure_queue_full = report.backpressure[0],
-            backpressure_queue_deadline = report.backpressure[1],
-            backpressure_residency_full = report.backpressure[2],
-            backpressure_busy = report.backpressure[3],
-            backpressure_processing_lag = report.backpressure[4],
+            foreground_backpressure_queue_full = report.backpressure[0][0],
+            foreground_backpressure_queue_deadline = report.backpressure[0][1],
+            foreground_backpressure_residency_full = report.backpressure[0][2],
+            foreground_backpressure_busy = report.backpressure[0][3],
+            foreground_backpressure_processing_lag = report.backpressure[0][4],
+            background_backpressure_queue_full = report.backpressure[1][0],
+            background_backpressure_queue_deadline = report.backpressure[1][1],
+            background_backpressure_residency_full = report.backpressure[1][2],
+            background_backpressure_busy = report.backpressure[1][3],
+            background_backpressure_processing_lag = report.backpressure[1][4],
             write_jobs = report.write_jobs,
             write_wait_us = report.write_wait_us,
             write_service_us = report.write_service_us,
@@ -642,10 +687,11 @@ mod tests {
         metrics.retirement(RetireOutcome::Aborted, None);
         metrics.retirement(RetireOutcome::Aborted, None);
         metrics.retirement(RetireOutcome::Faulted, None);
-        metrics.backpressure(BackpressureCause::QueueFull);
-        metrics.backpressure(BackpressureCause::QueueFull);
-        metrics.backpressure(BackpressureCause::QueueDeadline);
-        metrics.backpressure(BackpressureCause::ResidencyFull);
+        metrics.backpressure(JobClass::Foreground, BackpressureCause::QueueFull);
+        metrics.backpressure(JobClass::Foreground, BackpressureCause::QueueFull);
+        metrics.backpressure(JobClass::Foreground, BackpressureCause::QueueDeadline);
+        metrics.backpressure(JobClass::Foreground, BackpressureCause::ResidencyFull);
+        metrics.backpressure(JobClass::Background, BackpressureCause::QueueFull);
         metrics.write_served(Duration::from_micros(300), Duration::from_micros(1_200));
         metrics.write_served(Duration::from_micros(100), Duration::from_micros(800));
         metrics.write_appended(Duration::from_micros(700));
@@ -661,11 +707,18 @@ mod tests {
         assert_eq!(report.evictions, 1);
         assert_eq!(report.slot_faults, 1);
         assert_eq!(report.retirements, [1, 2, 1]);
-        assert_eq!(report.backpressure, [2, 1, 1, 0, 0]);
+        assert_eq!(report.backpressure, [[2, 1, 1, 0, 0], [1, 0, 0, 0, 0]]);
         assert_eq!(report.write_jobs, 2);
         assert_eq!(report.write_wait_us, 400);
         assert_eq!(report.write_service_us, 2_000);
-        assert_eq!(metrics.backpressure_count(BackpressureCause::QueueFull), 2);
+        assert_eq!(
+            metrics.backpressure_count(JobClass::Foreground, BackpressureCause::QueueFull),
+            2
+        );
+        assert_eq!(
+            metrics.backpressure_count(JobClass::Background, BackpressureCause::QueueFull),
+            1
+        );
     }
 
     #[test]
@@ -716,9 +769,11 @@ mod tests {
         assert_eq!(fields["service_ewma_us"], 750);
         assert_eq!(fields["append_ewma_us"], 300);
         assert_eq!(fields["cold_opens"], 2);
-        assert_eq!(fields["backpressure_queue_full"], 2);
-        assert_eq!(fields["backpressure_queue_deadline"], 1);
-        assert_eq!(fields["backpressure_residency_full"], 1);
+        assert_eq!(fields["foreground_backpressure_queue_full"], 2);
+        assert_eq!(fields["foreground_backpressure_queue_deadline"], 1);
+        assert_eq!(fields["foreground_backpressure_residency_full"], 1);
+        assert_eq!(fields["background_backpressure_queue_full"], 1);
+        assert_eq!(fields["background_backpressure_queue_deadline"], 0);
         assert_eq!(fields["write_wait_us"], 400);
         for (name, value) in fields.as_object().unwrap() {
             if name != "message" {
@@ -874,11 +929,20 @@ mod tests {
         assert_eq!(
             sample.backpressure(),
             [
-                ("queue_full", 2),
-                ("queue_deadline", 1),
-                ("residency_full", 1),
-                ("busy", 0),
-                ("processing_lag", 0),
+                [
+                    ("foreground", "queue_full", 2),
+                    ("foreground", "queue_deadline", 1),
+                    ("foreground", "residency_full", 1),
+                    ("foreground", "busy", 0),
+                    ("foreground", "processing_lag", 0),
+                ],
+                [
+                    ("background", "queue_full", 1),
+                    ("background", "queue_deadline", 0),
+                    ("background", "residency_full", 0),
+                    ("background", "busy", 0),
+                    ("background", "processing_lag", 0),
+                ],
             ]
         );
         assert_eq!(

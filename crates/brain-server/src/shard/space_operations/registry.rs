@@ -510,13 +510,14 @@ impl<J: LaneWork> SpaceRegistry<J> {
     /// The slot's published read, opening it from cold if no caller is. A
     /// caller that finds another caller opening it waits for that open.
     /// Answered with [`BackpressureCause::ResidencyFull`] when no space can be
-    /// evicted to make room, or the open does not end, before `deadline`.
+    /// evicted to make room, or the open does not end, before `deadline`;
+    /// that refusal is counted as a foreground one.
     pub async fn published(
         self: &Arc<Self>,
         key: SlotKey,
         deadline: Instant,
     ) -> Result<Arc<PublishedRead>, OpError> {
-        self.resolve(key, deadline, None)
+        self.resolve(key, deadline, None, JobClass::Foreground)
             .await
             .map(|(_slot, published, _)| published)
     }
@@ -529,7 +530,9 @@ impl<J: LaneWork> SpaceRegistry<J> {
         deadline: Instant,
         query_deadline: Option<&brain_planner::executor::QueryDeadline>,
     ) -> Result<(Arc<PublishedRead>, SlotRead), OpError> {
-        let (_slot, published, acquisition) = self.resolve(key, deadline, None).await?;
+        let (_slot, published, acquisition) = self
+            .resolve(key, deadline, None, JobClass::Foreground)
+            .await?;
         if let Some(deadline) = query_deadline {
             deadline.check().map_err(OpError::RecallInterrupted)?;
         }
@@ -581,7 +584,9 @@ impl<J: LaneWork> SpaceRegistry<J> {
         expected: SpaceIdentity,
         purpose: TransactionReaderPurpose,
     ) -> Result<ResidentSpaceRead, OpError> {
-        let (_slot, published, acquisition) = self.resolve(key, deadline, Some(expected)).await?;
+        let (_slot, published, acquisition) = self
+            .resolve(key, deadline, Some(expected), JobClass::Foreground)
+            .await?;
         let registry = Arc::clone(self);
         let span = tracing::Span::current();
         glommio::executor()
@@ -612,7 +617,9 @@ impl<J: LaneWork> SpaceRegistry<J> {
     /// admitted, the job runs even when its caller stops waiting.
     ///
     /// A background job waits for the lane's background seat until its
-    /// deadline. A foreground job first reserves its
+    /// deadline or the lane's own limit, whichever comes first, and is
+    /// refused [`BackpressureCause::QueueFull`] only when the seat is still
+    /// held then. A foreground job first reserves its
     /// [bytes](LaneWork::admission_bytes) against the shard's write budget,
     /// waiting for room until its deadline; it is refused
     /// [`BackpressureCause::QueueFull`] only when the budget stays exhausted
@@ -634,13 +641,13 @@ impl<J: LaneWork> SpaceRegistry<J> {
         // derived work never waits past the lane's own limit.
         let waits_until = match class {
             JobClass::Foreground => deadline,
-            JobClass::Background => deadline.min(Instant::now() + self.bounds.lane_max_wait()),
+            JobClass::Background => self.background_waits_until(deadline),
         };
         let mut reservation = None;
         let (slot, admission, queued) = loop {
-            let (slot, _published, _) = self.resolve(key, deadline, None).await?;
-            if class == JobClass::Background && Instant::now() < waits_until {
-                if let Some(freed) = slot.lane().background_seat_wait() {
+            let (slot, _published, _) = self.resolve(key, deadline, None, class).await?;
+            if class == JobClass::Background {
+                if let Some(freed) = background_seat_wait(slot.lane(), waits_until) {
                     drop(slot);
                     wait_for_seat(freed, waits_until).await;
                     continue;
@@ -682,9 +689,14 @@ impl<J: LaneWork> SpaceRegistry<J> {
         })
     }
 
-    /// Enqueue a background continuation on the exact resident generation.
-    /// The slot must still be ready when its lane accepts the job.
-    pub fn continue_resident<F>(
+    /// Enqueue a background continuation on the exact resident generation,
+    /// which must still be ready when its lane accepts the job. Like any
+    /// background job it waits for the lane's background seat up to the
+    /// lane's own limit, and is refused [`BackpressureCause::QueueFull`] only
+    /// when the seat is still held then. A generation withdrawn or replaced
+    /// before admission refuses it [`ContinuationRefusal::Stale`]; it never
+    /// runs there.
+    pub async fn continue_resident<F>(
         self: &Arc<Self>,
         key: SlotKey,
         identity: &ResidentIdentity<J>,
@@ -694,36 +706,59 @@ impl<J: LaneWork> SpaceRegistry<J> {
     where
         F: LaneRunnerFactory<J>,
     {
-        let (slot, admission) = {
-            let slots = self.slots.lock();
-            if self.closing.load(Ordering::SeqCst) {
-                return Err(ContinuationRefusal::Stale);
-            }
-            let slot = slots.get(&key).ok_or(ContinuationRefusal::Stale)?;
-            if !std::ptr::eq(Arc::as_ptr(slot), identity.slot.as_ptr()) {
-                return Err(ContinuationRefusal::Stale);
-            }
-            let admission = slot
-                .with_ready(|ready| {
-                    (ready.records().identity() == identity.space).then(|| {
-                        slot.lane().try_submit(
-                            job,
-                            JobClass::Background,
-                            Instant::now() + self.bounds.lane_max_wait(),
-                            None,
-                        )
+        let waits_until = Instant::now() + self.bounds.lane_max_wait();
+        let mut job = Some(job);
+        let (slot, admission) = loop {
+            let freed = {
+                let slots = self.slots.lock();
+                if self.closing.load(Ordering::SeqCst) {
+                    return Err(ContinuationRefusal::Stale);
+                }
+                let slot = slots.get(&key).ok_or(ContinuationRefusal::Stale)?;
+                if !std::ptr::eq(Arc::as_ptr(slot), identity.slot.as_ptr()) {
+                    return Err(ContinuationRefusal::Stale);
+                }
+                let step = slot
+                    .with_ready(|ready| {
+                        if ready.records().identity() != identity.space {
+                            return ContinuationStep::Stale;
+                        }
+                        if let Some(freed) = background_seat_wait(slot.lane(), waits_until) {
+                            return ContinuationStep::Wait(freed);
+                        }
+                        match job.take() {
+                            Some(work) => ContinuationStep::Admitted(slot.lane().try_submit(
+                                work,
+                                JobClass::Background,
+                                waits_until,
+                                None,
+                            )),
+                            None => ContinuationStep::Stale,
+                        }
                     })
-                })
-                .flatten()
-                .ok_or(ContinuationRefusal::Stale)?
-                .map_err(ContinuationRefusal::Backpressure)?;
-            // A continuation has no waiting caller: the lane itself refuses
-            // it once it waits past its deadline.
-            let (admission, _queued) = admission;
-            (Arc::clone(slot), admission)
+                    .unwrap_or(ContinuationStep::Stale);
+                match step {
+                    ContinuationStep::Stale => return Err(ContinuationRefusal::Stale),
+                    ContinuationStep::Wait(freed) => freed,
+                    // A continuation has no waiting caller: the lane itself
+                    // refuses it once it waits past its deadline.
+                    ContinuationStep::Admitted(admitted) => {
+                        let (admission, _queued) =
+                            admitted.map_err(ContinuationRefusal::Backpressure)?;
+                        break (Arc::clone(slot), admission);
+                    }
+                }
+            };
+            wait_for_seat(freed, waits_until).await;
         };
         self.start_driver(admission, slot, run);
         Ok(())
+    }
+
+    /// The latest instant a background job admitted now waits for its
+    /// lane's seat: `deadline`, or the lane's own limit when that is sooner.
+    fn background_waits_until(&self, deadline: Instant) -> Instant {
+        deadline.min(Instant::now() + self.bounds.lane_max_wait())
     }
 
     fn start_driver<F>(self: &Arc<Self>, admission: LaneAdmission, slot: Arc<Slot<J>>, run: F)
@@ -1121,7 +1156,28 @@ impl<J: LaneWork> SpaceRegistry<J> {
     /// The slot of `key` and its published read, opening it from cold if no
     /// caller is.
     /// Under crash-test hooks, a request waits until its deadline to withdraw a marked generation once its lane is idle.
+    /// A [`BackpressureCause::ResidencyFull`] refusal is counted under
+    /// `refused_as`, the class of the caller's work.
     async fn resolve(
+        self: &Arc<Self>,
+        key: SlotKey,
+        deadline: Instant,
+        expected: Option<SpaceIdentity>,
+        refused_as: JobClass,
+    ) -> Result<(Arc<Slot<J>>, Arc<PublishedRead>, ReadAcquisition), OpError> {
+        let resolved = self.resolve_resident(key, deadline, expected).await;
+        if let Err(OpError::SpaceWriteBackpressure {
+            cause: BackpressureCause::ResidencyFull,
+            ..
+        }) = &resolved
+        {
+            self.metrics
+                .backpressure(refused_as, BackpressureCause::ResidencyFull);
+        }
+        resolved
+    }
+
+    async fn resolve_resident(
         self: &Arc<Self>,
         key: SlotKey,
         deadline: Instant,
@@ -1583,7 +1639,6 @@ impl<J: LaneWork> SpaceRegistry<J> {
     /// No space can be made resident in time: retry after about one cold
     /// open.
     fn residency_full(&self) -> OpError {
-        self.metrics.backpressure(BackpressureCause::ResidencyFull);
         let average_ms = self.open_ewma_us.load(Ordering::Relaxed).div_ceil(1_000);
         let retry_after_ms = average_ms.clamp(RESIDENCY_RETRY_FLOOR_MS, RESIDENCY_RETRY_CEILING_MS);
         OpError::SpaceWriteBackpressure {
@@ -1598,6 +1653,29 @@ impl<J: LaneWork> SpaceRegistry<J> {
     pub fn slot(&self, key: SlotKey) -> Option<Arc<Slot<J>>> {
         self.slots.lock().get(&key).cloned()
     }
+}
+
+/// Where a background continuation stands after one look at its slot.
+enum ContinuationStep {
+    /// The generation is no longer the one the continuation was made for.
+    Stale,
+    /// The seat is held; wait for it to free.
+    Wait(flume::Receiver<()>),
+    /// The lane answered the admission.
+    Admitted(Result<(LaneAdmission, QueuedJob), Backpressure>),
+}
+
+/// A receiver for the lane's background seat while a background job admitted
+/// now must still wait for it; `None` once the seat is free or `until` has
+/// passed, when the job is submitted and the lane decides.
+fn background_seat_wait<J: LaneWork>(
+    lane: &WriteLane<J>,
+    until: Instant,
+) -> Option<flume::Receiver<()>> {
+    if Instant::now() >= until {
+        return None;
+    }
+    lane.background_seat_wait()
 }
 
 async fn wait_for_seat(freed: flume::Receiver<()>, until: Instant) {

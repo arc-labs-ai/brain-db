@@ -492,7 +492,8 @@ fn an_exhausted_write_budget_answers_backpressure_with_retry_after() {
             assert!(retry_after_ms.get() > 0);
             assert_eq!(refused.retry_after_ms(), Some(retry_after_ms.get()));
         }
-        assert_eq!(summary(&owner)["backpressure_queue_full"], 2);
+        assert_eq!(summary(&owner)["foreground_backpressure_queue_full"], 2);
+        assert_eq!(summary(&owner)["background_backpressure_queue_full"], 0);
 
         // The second write waited behind the held first past the lane's
         // limit and never runs. A write waiting for room is admitted once

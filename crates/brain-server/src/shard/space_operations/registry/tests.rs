@@ -429,7 +429,12 @@ fn eviction_never_takes_a_busy_slot() {
         let fields = summary(&registry);
         assert_eq!(fields["evictions"], 1);
         assert_eq!(fields["cold_opens"], 3);
-        assert!(fields["backpressure_residency_full"].as_u64().unwrap() >= 1);
+        assert!(
+            fields["foreground_backpressure_residency_full"]
+                .as_u64()
+                .unwrap()
+                >= 1
+        );
 
         // B now has an idle lane but a held reader: D waits for the reader.
         let reader = published_b.read().unwrap();
@@ -499,7 +504,7 @@ fn a_background_job_waits_for_the_background_seat() {
             .await
             .expect("freeing the seat must resolve the wait before the deadline")
             .is_ok());
-        assert_eq!(summary(&registry)["backpressure_queue_full"], 0);
+        assert_eq!(summary(&registry)["background_backpressure_queue_full"], 0);
     });
 }
 
@@ -1137,6 +1142,7 @@ fn stats_admission_token_runs_on_current_lane_without_foreground_write() {
                     async {}
                 },
             )
+            .await
             .unwrap();
         glommio::timer::timeout(Duration::from_secs(2), async {
             received.recv_async().await.unwrap();
@@ -1168,9 +1174,11 @@ fn stats_admission_token_stale_after_reopen_is_refused() {
         let reopened = registry.published(key, deadline).await.unwrap();
         assert_eq!(token.space(), reopened.identity());
 
-        let result = registry.continue_resident(admission.key, &token, HeldWrite, |_, _| async {
-            panic!("stale admission token entered the replacement lane")
-        });
+        let result = registry
+            .continue_resident(admission.key, &token, HeldWrite, |_, _| async {
+                panic!("stale admission token entered the replacement lane")
+            })
+            .await;
         assert!(matches!(result, Err(ContinuationRefusal::Stale)));
         assert!(registry.slot(key).unwrap().lane().is_idle());
         assert_eq!(registry.sample().cold_opens(), 2);
@@ -1187,39 +1195,116 @@ fn stats_generation_hooks_continuation_refuses_stale() {
         drop(registry.published(key, deadline).await.unwrap());
         let slot = registry.slot(key).unwrap();
         let identity = SpaceRegistry::resident_identity(&slot).unwrap();
-        let assert_stale = |key| {
+        async fn assert_stale(
+            registry: &Arc<SpaceRegistry<HeldWrite>>,
+            key: SlotKey,
+            identity: &ResidentIdentity<HeldWrite>,
+        ) {
             let opens = registry.sample().cold_opens();
-            let result = registry.continue_resident(key, &identity, HeldWrite, |_, _| async {
-                panic!("stale continuation ran")
-            });
+            let result = registry
+                .continue_resident(key, identity, HeldWrite, |_, _| async {
+                    panic!("stale continuation ran")
+                })
+                .await;
             assert!(matches!(result, Err(ContinuationRefusal::Stale)));
             assert_eq!(registry.sample().cold_opens(), opens);
-        };
+        }
 
         registry.begin_retire(&slot, delete_request()).unwrap();
-        assert_stale(key);
+        assert_stale(&registry, key, &identity).await;
         assert!(registry.abort_retire(&slot));
         drop(slot);
         assert!(registry.evict_one());
-        assert_stale(key);
+        assert_stale(&registry, key, &identity).await;
 
         drop(registry.published(key, deadline).await.unwrap());
-        assert_stale(key);
+        assert_stale(&registry, key, &identity).await;
         let replacement = registry.slot(key).unwrap();
         let mut wrong_space = SpaceRegistry::resident_identity(&replacement).unwrap();
         wrong_space.space = fixture.spaces[1];
         assert!(matches!(
-            registry.continue_resident(key, &wrong_space, HeldWrite, |_, _| async {
-                panic!("wrong physical generation ran")
-            }),
+            registry
+                .continue_resident(key, &wrong_space, HeldWrite, |_, _| async {
+                    panic!("wrong physical generation ran")
+                })
+                .await,
             Err(ContinuationRefusal::Stale)
         ));
         assert_eq!(registry.sample().cold_opens(), 2);
     });
 }
 
+/// The registry's count of background refusals with `cause`.
+fn background_refusals(registry: &SpaceRegistry<HeldWrite>, cause: BackpressureCause) -> u64 {
+    registry
+        .metrics
+        .backpressure_count(JobClass::Background, cause)
+}
+
 #[test]
-fn stats_generation_hooks_continuation_lane_full() {
+fn a_continuation_waits_for_the_held_background_seat_and_runs() {
+    let fixture = Fixture::new(1);
+    run_on_shard(move || async move {
+        let key = fixture.key(0);
+        let registry = fixture.registry(bounds(GIB, 16));
+        let long = Duration::from_secs(10);
+        drop(registry.published(key, within(long)).await.unwrap());
+        let slot = registry.slot(key).unwrap();
+        let identity = SpaceRegistry::resident_identity(&slot).unwrap();
+        drop(slot);
+        let (release, gate) = flume::bounded::<()>(1);
+        let _held = registry
+            .submit(
+                key,
+                HeldWrite,
+                JobClass::Background,
+                within(long),
+                move |_slot, _job: HeldWrite| {
+                    let gate = gate.clone();
+                    async move { gate.recv_async().await.unwrap() }
+                },
+            )
+            .await
+            .unwrap();
+
+        let (ran, observed) = flume::bounded(1);
+        let answered = Rc::new(Cell::new(false));
+        let continuation = glommio::spawn_local({
+            let registry = Arc::clone(&registry);
+            let answered = Rc::clone(&answered);
+            async move {
+                let result = registry
+                    .continue_resident(key, &identity, HeldWrite, move |_slot, _job: HeldWrite| {
+                        let ran = ran.clone();
+                        async move { ran.send_async(()).await.unwrap() }
+                    })
+                    .await;
+                answered.set(true);
+                result
+            }
+        });
+        glommio::timer::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !answered.get(),
+            "the continuation was answered while the seat was held"
+        );
+        assert!(
+            observed.is_empty(),
+            "the continuation ran while the seat was held"
+        );
+
+        release.send_async(()).await.unwrap();
+        continuation.await.unwrap();
+        observed.recv_async().await.unwrap();
+        assert_eq!(
+            background_refusals(&registry, BackpressureCause::QueueFull),
+            0
+        );
+    });
+}
+
+#[test]
+fn a_continuation_is_refused_queue_full_when_the_seat_stays_held_past_the_lane_limit() {
     let fixture = Fixture::new(1);
     run_on_shard(move || async move {
         let key = fixture.key(0);
@@ -1244,17 +1329,78 @@ fn stats_generation_hooks_continuation_lane_full() {
                 .0,
             LaneAdmission::StartDriver
         );
+        let started = Instant::now();
         let refusal = registry
             .continue_resident(key, &identity, HeldWrite, |_, _| async {
                 panic!("refused continuation ran")
             })
+            .await
             .unwrap_err();
         assert!(matches!(
             refusal,
             ContinuationRefusal::Backpressure(error) if error.cause() == BackpressureCause::QueueFull
         ));
+        assert!(started.elapsed() >= registry.bounds().lane_max_wait());
+        assert_eq!(
+            background_refusals(&registry, BackpressureCause::QueueFull),
+            1
+        );
+        assert_eq!(
+            registry
+                .metrics
+                .backpressure_count(JobClass::Foreground, BackpressureCause::QueueFull),
+            0
+        );
         assert_eq!(slot.lane().load().queued, 1);
+        drop(slot);
         finish_writes(&registry, key).await;
+    });
+}
+
+#[test]
+fn a_continuation_waiting_for_the_seat_never_runs_on_a_reopened_generation() {
+    let fixture = Fixture::new(1);
+    run_on_shard(move || async move {
+        let key = fixture.key(0);
+        let registry = fixture.registry(bounds(GIB, 16));
+        let deadline = within(Duration::from_secs(10));
+        drop(registry.published(key, deadline).await.unwrap());
+        let slot = registry.slot(key).unwrap();
+        let identity = SpaceRegistry::resident_identity(&slot).unwrap();
+        let (admitted, _queued) = slot
+            .lane()
+            .try_submit(HeldWrite, JobClass::Background, deadline, None)
+            .unwrap();
+        assert_eq!(admitted, LaneAdmission::StartDriver);
+        drop(slot);
+        let mut continuation = Box::pin(registry.continue_resident(
+            key,
+            &identity,
+            HeldWrite,
+            |_, _| async { panic!("a continuation ran on a reopened generation") },
+        ));
+        assert!(
+            futures_lite::future::poll_once(&mut continuation)
+                .await
+                .is_none(),
+            "the continuation waits while the seat is held"
+        );
+
+        finish_writes(&registry, key).await;
+        assert!(registry.evict_one());
+        let reopened = registry.published(key, deadline).await.unwrap();
+        assert_eq!(reopened.identity(), identity.space());
+        drop(reopened);
+        assert!(matches!(
+            continuation.await,
+            Err(ContinuationRefusal::Stale)
+        ));
+        assert!(registry.slot(key).unwrap().lane().is_idle());
+        assert_eq!(registry.sample().cold_opens(), 2);
+        assert_eq!(
+            background_refusals(&registry, BackpressureCause::QueueFull),
+            0
+        );
     });
 }
 

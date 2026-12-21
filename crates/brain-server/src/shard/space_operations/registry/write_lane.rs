@@ -6,7 +6,8 @@
 //! background job (extractor, link or entity work) at a time. A background
 //! job beyond the seat waits through the registry until its deadline; a
 //! background job refused its seat is answered [`BackpressureCause::QueueFull`]
-//! with a retry estimate taken from the lane's measured service time. Jobs
+//! with a retry estimate taken from the lane's measured service time. Every
+//! refusal a caller receives is counted under the refused job's class. Jobs
 //! start strictly in admission order on the lane's driver. Consecutive jobs
 //! that [join](LaneWork::joins) run as one group: the driver hands the
 //! group's head every job that joins it, in admission order, so the group
@@ -47,6 +48,19 @@ pub enum JobClass {
     /// lane's single background seat, never a foreground one, so a client
     /// write waits behind at most one background job.
     Background,
+}
+
+impl JobClass {
+    /// Every class, in the order the scrape renders them.
+    pub const ALL: [Self; 2] = [Self::Foreground, Self::Background];
+
+    /// The class's `class` label.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Foreground => "foreground",
+            Self::Background => "background",
+        }
+    }
 }
 
 /// A refused admission: why, and how long the caller should wait.
@@ -122,11 +136,12 @@ pub struct LaneLoad {
     pub append_ewma_us: u64,
 }
 
-/// A job admitted to a lane, as its caller holds it while waiting: the
-/// latest instant it may start, and its claim on starting.
+/// A job admitted to a lane, as its caller holds it while waiting: its
+/// class, the latest instant it may start, and its claim on starting.
 #[derive(Debug)]
 pub struct QueuedJob {
     turn: Arc<JobTurn>,
+    class: JobClass,
     deadline: Instant,
 }
 
@@ -352,7 +367,7 @@ impl<J: LaneWork> WriteLane<J> {
                     .is_err()
                 {
                     let position = self.queued().saturating_add(1);
-                    return Err(self.refusal(BackpressureCause::QueueFull, position));
+                    return Err(self.refusal(class, BackpressureCause::QueueFull, position));
                 }
             }
         }
@@ -369,20 +384,28 @@ impl<J: LaneWork> WriteLane<J> {
         // always finds room; the jobs' reservations bound what it holds.
         if self.tx.send(job).is_err() {
             self.release(class);
-            return Err(self.refusal(BackpressureCause::QueueFull, self.queued() + 1));
+            return Err(self.refusal(class, BackpressureCause::QueueFull, self.queued() + 1));
         }
         let admission = if self.running.swap(true, Ordering::SeqCst) {
             LaneAdmission::DriverRunning
         } else {
             LaneAdmission::StartDriver
         };
-        Ok((admission, QueuedJob { turn, deadline }))
+        Ok((
+            admission,
+            QueuedJob {
+                turn,
+                class,
+                deadline,
+            },
+        ))
     }
 
     /// A refusal for a foreground job whose bytes did not fit the shard's
     /// write budget before its deadline, with the lane's retry estimate.
     pub fn budget_refusal(&self) -> Backpressure {
         self.refusal(
+            JobClass::Foreground,
             BackpressureCause::QueueFull,
             self.queued().saturating_add(1),
         )
@@ -395,7 +418,7 @@ impl<J: LaneWork> WriteLane<J> {
     pub fn expire(&self, job: &QueuedJob) -> Option<Backpressure> {
         job.turn
             .expire()
-            .then(|| self.refusal(BackpressureCause::QueueDeadline, self.queued()))
+            .then(|| self.refusal(job.class, BackpressureCause::QueueDeadline, self.queued()))
     }
 
     /// Run admitted jobs in admission order until the lane is empty, each
@@ -500,7 +523,8 @@ impl<J: LaneWork> WriteLane<J> {
     fn start(&self, job: LaneJob<J>, now: Instant) -> Option<LaneJob<J>> {
         if now > job.deadline {
             if job.turn.expire() {
-                let refusal = self.refusal(BackpressureCause::QueueDeadline, self.queued());
+                let refusal =
+                    self.refusal(job.class, BackpressureCause::QueueDeadline, self.queued());
                 job.work.refuse(refusal.into());
             }
             self.release(job.class);
@@ -566,8 +590,9 @@ impl<J: LaneWork> WriteLane<J> {
         }
     }
 
-    fn refusal(&self, cause: BackpressureCause, position: usize) -> Backpressure {
-        self.counts.metrics.backpressure(cause);
+    /// A refusal of a `class` job, counted under its class and cause.
+    fn refusal(&self, class: JobClass, cause: BackpressureCause, position: usize) -> Backpressure {
+        self.counts.metrics.backpressure(class, cause);
         Backpressure {
             cause,
             retry_after_ms: self.retry_after_ms(position),
@@ -716,7 +741,10 @@ mod tests {
             .map(|id| submit(&lane, id, JobClass::Foreground))
             .collect();
         assert_eq!(lane.queued(), 512);
-        assert_eq!(metrics.backpressure_count(BackpressureCause::QueueFull), 0);
+        assert_eq!(
+            metrics.backpressure_count(JobClass::Foreground, BackpressureCause::QueueFull),
+            0
+        );
 
         assert_eq!(drain(&lane), (0..512).collect::<Vec<_>>());
         for (id, observer) in (0..512).zip(observers) {
@@ -907,7 +935,7 @@ mod tests {
             })
         ));
         assert_eq!(
-            metrics.backpressure_count(BackpressureCause::QueueDeadline),
+            metrics.backpressure_count(JobClass::Foreground, BackpressureCause::QueueDeadline),
             1
         );
         assert_eq!(lane.queued(), 0);
@@ -923,12 +951,60 @@ mod tests {
         let (background, _b) = job(2);
         let refusal = queue_full(lane.try_submit(background, JobClass::Background, later(), None));
         assert_eq!(refusal.retry_after_ms(), lane.retry_after_ms(3));
-        assert_eq!(metrics.backpressure_count(BackpressureCause::QueueFull), 1);
+        assert_eq!(
+            metrics.backpressure_count(JobClass::Background, BackpressureCause::QueueFull),
+            1
+        );
         let error = OpError::from(refusal);
         assert_eq!(error.retry_after_ms(), Some(refusal.retry_after_ms().get()));
 
         assert_eq!(drain(&lane), vec![0, 1]);
         let _again = submit(&lane, 3, JobClass::Background);
+    }
+
+    #[test]
+    fn refusals_are_counted_under_the_refused_jobs_class() {
+        let (lane, metrics) = lane();
+        let _held = submit(&lane, 0, JobClass::Background);
+        let (background, _b) = job(1);
+        queue_full(lane.try_submit(background, JobClass::Background, later(), None));
+        assert_eq!(lane.budget_refusal().cause(), BackpressureCause::QueueFull);
+        assert_eq!(
+            metrics.backpressure_count(JobClass::Background, BackpressureCause::QueueFull),
+            1,
+            "a background job refused its seat"
+        );
+        assert_eq!(
+            metrics.backpressure_count(JobClass::Foreground, BackpressureCause::QueueFull),
+            1,
+            "a client write refused room in the write budget"
+        );
+
+        let (late, _late_observer) = job(2);
+        let (_, late_turn) = lane
+            .try_submit(late, JobClass::Foreground, later(), None)
+            .unwrap();
+        assert!(lane.expire(&late_turn).is_some());
+        assert_eq!(drain(&lane), vec![0]);
+        let (expired, expired_observer) = job(3);
+        let past = Instant::now()
+            .checked_sub(Duration::from_millis(10))
+            .unwrap();
+        let _admission = lane
+            .try_submit(expired, JobClass::Background, past, None)
+            .unwrap();
+        assert!(drain(&lane).is_empty());
+        assert!(expired_observer.recv().unwrap().is_err());
+        assert_eq!(
+            metrics.backpressure_count(JobClass::Foreground, BackpressureCause::QueueDeadline),
+            1,
+            "a client write expired by its waiting caller"
+        );
+        assert_eq!(
+            metrics.backpressure_count(JobClass::Background, BackpressureCause::QueueDeadline),
+            1,
+            "a background job past its deadline when the driver reached it"
+        );
     }
 
     #[test]
@@ -956,7 +1032,7 @@ mod tests {
         }
         assert_eq!(live.recv().unwrap().unwrap(), 2);
         assert_eq!(
-            metrics.backpressure_count(BackpressureCause::QueueDeadline),
+            metrics.backpressure_count(JobClass::Foreground, BackpressureCause::QueueDeadline),
             1
         );
         assert_eq!(lane.queued(), 0);
@@ -997,7 +1073,7 @@ mod tests {
         );
         assert_eq!(live.recv().unwrap().unwrap(), 3);
         assert_eq!(
-            metrics.backpressure_count(BackpressureCause::QueueDeadline),
+            metrics.backpressure_count(JobClass::Foreground, BackpressureCause::QueueDeadline),
             1
         );
         assert_eq!(lane.queued(), 0);

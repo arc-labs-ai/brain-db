@@ -621,10 +621,12 @@ async fn metrics_emits_space_registry_series() {
             "brain_space_slots{{shard=\"0\",state=\"{state}\"}} 0"
         ));
     }
-    for cause in ["queue_full", "queue_deadline", "residency_full", "busy"] {
-        expected.push(format!(
-            "brain_space_write_backpressure_total{{shard=\"0\",cause=\"{cause}\"}} 0"
-        ));
+    for class in ["foreground", "background"] {
+        for cause in ["queue_full", "queue_deadline", "residency_full", "busy"] {
+            expected.push(format!(
+                "brain_space_write_backpressure_total{{shard=\"0\",class=\"{class}\",cause=\"{cause}\"}} 0"
+            ));
+        }
     }
     for outcome in ["retired", "aborted", "faulted"] {
         expected.push(format!(
