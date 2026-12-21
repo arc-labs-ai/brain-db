@@ -16,8 +16,9 @@ use brain_protocol::{
     Count, ErrorCodeWire, Known, LinkRequest, MemoryGetRequest, MemoryGetResponse,
     MemoryInspectRequest, MemoryInspectResponse, MemoryInspectSectionName, MemoryKindWire,
     MemoryListDirWire, MemoryListPipelineWire, MemoryListRequest, MemoryListResponseFrame,
-    MemoryListSortWire, MemoryListTotalWire, MemoryPipelineWire, MemoryRowCounts, RequestBody,
-    ResponseBody, SpaceStateRequest, SpaceStateResponse, UnknownReason,
+    MemoryListSortWire, MemoryListTotalWire, MemoryPipelineStageStateWire, MemoryPipelineStageWire,
+    MemoryPipelineWire, MemoryRowCounts, RequestBody, ResponseBody, SpaceStateRequest,
+    SpaceStateResponse, UnknownReason,
 };
 use brain_server::config;
 use redb::TableDefinition;
@@ -186,6 +187,41 @@ async fn detail(client: &mut Client, memory_id: u128) -> MemoryGetResponse {
     detail
 }
 
+/// The detail of `memory_id` once the link worker has settled its edge
+/// stages. With auto and temporal edges disabled both settle Skipped; until
+/// then the durable pipeline still changes.
+async fn detail_with_edges_settled(client: &mut Client, memory_id: u128) -> MemoryGetResponse {
+    tokio::time::timeout(DEADLINE, async {
+        loop {
+            let detail = detail(client, memory_id).await;
+            let Known::Exact { value } = &detail.pipeline else {
+                panic!("a published space reports an exact pipeline: {detail:?}");
+            };
+            let edges: Vec<_> = value
+                .stages
+                .iter()
+                .filter(|record| {
+                    matches!(
+                        record.stage,
+                        MemoryPipelineStageWire::AutoEdges | MemoryPipelineStageWire::TemporalEdges
+                    )
+                })
+                .map(|record| record.state)
+                .collect();
+            assert_eq!(edges.len(), 2, "{detail:?}");
+            if edges
+                .iter()
+                .all(|state| *state == MemoryPipelineStageStateWire::Skipped)
+            {
+                break detail;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the link worker settles disabled edge stages")
+}
+
 async fn inspect(client: &mut Client, memory_id: u128) -> MemoryInspectResponse {
     let (_, response) = client
         .call(RequestBody::MemoryInspect(MemoryInspectRequest {
@@ -330,7 +366,7 @@ async fn memories_rebuild_existing_space_reports_unknown_until_publish() {
         }))
         .await;
     assert!(matches!(response, ResponseBody::Link(_)), "{response:?}");
-    let baseline = detail(&mut client, first).await;
+    let baseline = detail_with_edges_settled(&mut client, first).await;
     assert!(matches!(baseline.pipeline, Known::Exact { ref value } if !value.stages.is_empty()));
     drop(client);
     server.stop().await;
