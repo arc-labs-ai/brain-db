@@ -310,7 +310,7 @@ pub use space_derivation::{
 };
 pub use space_encode_receipt::{
     insert_space_encode_receipt, read_space_encode_receipt, ContentHitRequest, SpaceEncodeReceipt,
-    SpaceEncodeReceiptError, SpaceEncodeReceiptInsert,
+    SpaceEncodeReceiptError, SpaceEncodeReceiptInsert, SpaceEncodeReplay,
 };
 pub use space_entity_vectors::{
     apply_space_entity_vectors_in_txn, check_space_entity_vectors, commit_space_entity_vectors,

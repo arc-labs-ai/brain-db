@@ -72,9 +72,9 @@ use brain_metadata::{
     LexicalPostingsError, MemoryPayloadError, MetadataDb, MetadataDbError,
     PreparedSpaceDerivations, PublishedSpaceRecords, RowScope, SpaceClaim, SpaceClaimError,
     SpaceClaimReceipt, SpaceDerivation, SpaceDerivationApplied, SpaceDerivationCorruption,
-    SpaceDerivationError, SpaceEncodeReceipt, SpaceEncodeReceiptError, SpacePlacement,
-    SpaceRecordsError, SpaceRegistrationError, SpaceTxnReceipt, SpaceTxnReceiptError,
-    SubjectDataKeys, SubjectId, SubjectKeyState, TextReader,
+    SpaceDerivationError, SpaceEncodeReceipt, SpaceEncodeReceiptError, SpaceEncodeReplay,
+    SpacePlacement, SpaceRecordsError, SpaceRegistrationError, SpaceTxnReceipt,
+    SpaceTxnReceiptError, SubjectDataKeys, SubjectId, SubjectKeyState, TextReader,
 };
 use brain_metadata::{ConsolidationCommitted, SpaceConsolidation};
 use brain_protocol::envelope::response::{EncodeGraphEdge, EncodeGraphNode, EncodeStageRecord};
@@ -1506,6 +1506,23 @@ impl ResidentSpaceUse {
         )?)
     }
 
+    /// Look up the request's committed ENCODE together with the stages it
+    /// queued that are still outstanding, both from one snapshot.
+    pub fn encode_replay(
+        &self,
+        request_id: RequestId,
+    ) -> Result<Option<SpaceEncodeReplay>, ResidentSpaceRecordsError> {
+        let txn = self.records.db.read_txn().map_err(MetadataDbError::from)?;
+        let Some(receipt) =
+            read_space_encode_receipt(&txn, self.identity(), self.records.namespace, request_id)?
+        else {
+            return Ok(None);
+        };
+        SpaceEncodeReplay::read(&txn, receipt)
+            .map(Some)
+            .map_err(|error| SpaceDerivationError::Settlement(error).into())
+    }
+
     /// Look up the request in this generation's claim receipt table.
     pub fn claim_receipt(
         &self,
@@ -2582,6 +2599,13 @@ impl ResidentSpaceRead {
         request_id: RequestId,
     ) -> Result<Option<SpaceEncodeReceipt>, ResidentSpaceRecordsError> {
         self.resident.encode_receipt(request_id)
+    }
+
+    pub fn encode_replay(
+        &self,
+        request_id: RequestId,
+    ) -> Result<Option<SpaceEncodeReplay>, ResidentSpaceRecordsError> {
+        self.resident.encode_replay(request_id)
     }
 
     pub fn claim_receipt(

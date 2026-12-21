@@ -6,10 +6,13 @@ mod support_harness;
 use brain_server::config;
 
 use brain_protocol::envelope::request::{EncodeRequest, RecallRequest, RequestBody};
-use brain_protocol::envelope::response::ResponseBody;
+use brain_protocol::envelope::response::{EncodeResponse, ResponseBody};
 use brain_protocol::envelope::RequestEnvelope;
 use brain_protocol::receipt::ReceiptOutcome;
-use brain_protocol::{ErrorCodeWire, Opcode, SchemaScope, SchemaUploadRequest, WaitMode};
+use brain_protocol::{
+    ErrorCodeWire, ExtractionMode, Opcode, SchemaScope, SchemaUploadRequest, SpaceCreateRequest,
+    SpaceStatusRequest, StageKind, WaitMode,
+};
 
 use receipt_support::{call, connect, create_space, raw_call};
 use tracing::Instrument;
@@ -152,12 +155,15 @@ async fn replay_receipt_points_to_original() {
     };
     let (original, body) = call(&mut client, 3, encode(TEXT), metadata.clone()).await;
     let (replay, replayed_body) = call(&mut client, 5, encode(TEXT), metadata.clone()).await;
-    assert_eq!(body.encode(), replayed_body.encode());
     let (ResponseBody::Encode(body), ResponseBody::Encode(replayed_body)) = (body, replayed_body)
     else {
         panic!("original and replay must both answer ENCODE");
     };
-    assert_eq!(body.memory_id, replayed_body.memory_id);
+    assert_eq!(durable_facts(&replayed_body), durable_facts(&body));
+    assert!(replayed_body
+        .pending_stages
+        .iter()
+        .all(|stage| body.pending_stages.contains(stage)));
     assert_ne!(original.server_request_id, replay.server_request_id);
     assert!(!original.receipt.replayed);
     assert_eq!(replay.receipt, original.receipt.into_replayed());
@@ -166,6 +172,117 @@ async fn replay_receipt_points_to_original() {
     assert!(
         matches!(conflict, ResponseBody::Error(error) if error.code == ErrorCodeWire::IdempotencyConflict)
     );
+    server.stop().await;
+}
+
+/// The acknowledgment with the fields that describe processing now cleared:
+/// what remains is fixed when the write commits.
+fn durable_facts(ack: &EncodeResponse) -> EncodeResponse {
+    EncodeResponse {
+        pending_stages: Vec::new(),
+        processing_lag: 0,
+        ..ack.clone()
+    }
+}
+
+fn space_status() -> RequestBody {
+    RequestBody::SpaceStatus(SpaceStatusRequest { act_as: None })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_encode_replay_lists_only_the_stages_still_outstanding() {
+    const HELD: &str = "the obsidian lighthouse keeper logs every storm";
+    fn held(text: &str) -> bool {
+        text.contains("obsidian")
+    }
+
+    let dir = tempfile::tempdir().expect("data dir");
+    let dispatcher = support_harness::KeywordDispatcher::new(&[("lighthouse", 0)], [0x43; 16]);
+    dispatcher.hold_matching(held);
+    let server =
+        support_harness::start_with_real_keystore_with_dispatcher(dir.path(), dispatcher.clone())
+            .await;
+    let mut client = connect(&server).await;
+    let (_, created) = call(
+        &mut client,
+        1,
+        RequestBody::SpaceCreate(SpaceCreateRequest {
+            metadata: None,
+            act_as: None,
+            extraction: ExtractionMode::Disabled,
+        }),
+        RequestEnvelope::default(),
+    )
+    .await;
+    assert!(matches!(created, ResponseBody::SpaceCreate(created) if created.created));
+    let metadata = RequestEnvelope {
+        idempotency_key: Some([9; 16]),
+        ..RequestEnvelope::default()
+    };
+    let (original, body) = call(&mut client, 3, encode(HELD), metadata.clone()).await;
+    let ResponseBody::Encode(ack) = body else {
+        panic!("ENCODE must be acknowledged: {body:?}");
+    };
+    let in_flight = [
+        StageKind::Embedding,
+        StageKind::AutoEdge,
+        StageKind::TemporalEdge,
+    ];
+    assert_eq!(
+        ack.pending_stages,
+        [in_flight.as_slice(), &[StageKind::Extractor]].concat()
+    );
+
+    // The embedder holds the memory: its embedding and the links that need it
+    // are still outstanding, while extraction, off for this space, settled
+    // when the write was admitted.
+    let (replay, body) = call(&mut client, 5, encode(HELD), metadata.clone()).await;
+    let ResponseBody::Encode(held_replay) = body else {
+        panic!("a replay answers ENCODE: {body:?}");
+    };
+    assert!(replay.receipt.replayed);
+    assert_eq!(replay.receipt, original.receipt.clone().into_replayed());
+    assert_eq!(durable_facts(&held_replay), durable_facts(&ack));
+    assert_eq!(held_replay.pending_stages, in_flight);
+
+    dispatcher.release();
+    let mut stream = 7;
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let (_, body) = call(
+                &mut client,
+                stream,
+                space_status(),
+                RequestEnvelope::default(),
+            )
+            .await;
+            stream += 2;
+            let ResponseBody::SpaceStatus(status) = body else {
+                panic!("SPACE_STATUS failed: {body:?}");
+            };
+            if status.settled_through_lsn >= ack.lsn {
+                assert_eq!(status.failed_writes, 0, "{status:?}");
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the write settles once embedded");
+
+    let (replay, body) = call(&mut client, stream, encode(HELD), metadata).await;
+    let ResponseBody::Encode(settled_replay) = body else {
+        panic!("a replay answers ENCODE: {body:?}");
+    };
+    assert!(replay.receipt.replayed);
+    assert_eq!(replay.receipt, original.receipt.into_replayed());
+    assert_eq!(durable_facts(&settled_replay), durable_facts(&ack));
+    assert!(
+        settled_replay.pending_stages.is_empty(),
+        "a settled write has no pending stage: {:?}",
+        settled_replay.pending_stages
+    );
+    drop(client);
     server.stop().await;
 }
 

@@ -16,7 +16,9 @@ use brain_core::{SubjectId, TrustTier};
 use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::tantivy_shard::{normalize_speaker_name, MAX_SPEAKER_BYTES};
 use brain_metadata::tables::memory::{MemoryMetadata, MemorySubject};
-use brain_metadata::{ContentHitRequest, SpaceEncodeReceipt, SpaceEncodeReceiptError};
+use brain_metadata::{
+    ContentHitRequest, SpaceEncodeReceipt, SpaceEncodeReceiptError, SpaceEncodeReplay,
+};
 use brain_protocol::envelope::request::EncodeRequest;
 use brain_protocol::envelope::response::EncodeResponse;
 use brain_protocol::{StageKind, WaitMode};
@@ -417,8 +419,26 @@ impl PreparedNativeEncode {
     }
 }
 
-/// Project the immutable acknowledgment for a committed exact-space request.
+/// Project the acknowledgment of a newly committed exact-space request: it
+/// lists every stage the write queued.
 pub fn encode_ack(receipt: &SpaceEncodeReceipt) -> EncodeResponse {
+    project_ack(receipt, receipt.queued_stages())
+}
+
+/// Project the acknowledgment of a repeated request. The durable facts are the
+/// committed receipt's; `pending_stages` lists only the queued stages still
+/// outstanding when the request was answered again.
+pub fn encode_replay_ack(replay: &SpaceEncodeReplay) -> EncodeResponse {
+    project_ack(
+        replay.receipt(),
+        replay.outstanding_stages().iter().copied(),
+    )
+}
+
+fn project_ack(
+    receipt: &SpaceEncodeReceipt,
+    pending: impl Iterator<Item = brain_storage::wal::payload::SpaceEncodeStage>,
+) -> EncodeResponse {
     use brain_storage::wal::payload::SpaceEncodeStage;
     EncodeResponse {
         memory_id: receipt.memory_id().raw(),
@@ -432,8 +452,7 @@ pub fn encode_ack(receipt: &SpaceEncodeReceipt) -> EncodeResponse {
         ingested_at: receipt.ingested_at(),
         edges_out_count: 0,
         embedding_model_fp: receipt.embedding_model_fp(),
-        pending_stages: receipt
-            .queued_stages()
+        pending_stages: pending
             .map(|stage| match stage {
                 SpaceEncodeStage::Extractor => StageKind::Extractor,
                 SpaceEncodeStage::AutoEdge => StageKind::AutoEdge,

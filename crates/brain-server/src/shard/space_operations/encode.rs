@@ -11,9 +11,11 @@ use brain_core::nodes::assertion_derivation::SchemaGenerationId;
 use brain_core::{MemoryId, NamespaceId, RequestId, SubjectId, TrustTier};
 use brain_metadata::{
     tables::memory::MemorySubject, GenerationRootKeys, MetadataDb, SpaceEncodeReceipt,
-    SpaceRecordsError,
+    SpaceEncodeReplay, SpaceRecordsError,
 };
-use brain_ops::handlers::encode::{encode_ack, PreparedNativeEncode, ValidatedNativeEncode};
+use brain_ops::handlers::encode::{
+    encode_ack, encode_replay_ack, PreparedNativeEncode, ValidatedNativeEncode,
+};
 use brain_ops::index::text_indexer::LexicalChange;
 use brain_ops::write::{EncodeSource, Phase, SpaceEncodeIntent, SpaceEncodeIntentError, Write};
 use brain_ops::writer::{wal_map::space_encode_to_wal_payload, WalSinkError};
@@ -215,7 +217,11 @@ struct EncodeSchema {
 }
 
 pub enum AppliedEncode {
+    /// A content hit binding the request to an already committed memory.
     Existing(SpaceEncodeReceipt),
+    /// The request's own committed ENCODE, answered again with the stages
+    /// still outstanding.
+    Replayed(SpaceEncodeReplay),
     Inserted {
         receipt: SpaceEncodeReceipt,
         schema_version: Option<u32>,
@@ -227,6 +233,7 @@ impl AppliedEncode {
     fn response(self) -> (EncodeResponse, Option<u64>, Option<u64>) {
         match self {
             Self::Existing(receipt) => (encode_ack(&receipt), Some(0), None),
+            Self::Replayed(replay) => (encode_replay_ack(&replay), Some(0), None),
             Self::Inserted {
                 receipt,
                 schema_version,
@@ -238,7 +245,7 @@ impl AppliedEncode {
     fn take_encoded_event(&mut self) -> Option<Box<brain_ops::EventEnvelope>> {
         match self {
             Self::Inserted { encoded_event, .. } => encoded_event.take(),
-            Self::Existing(_) => None,
+            Self::Existing(_) | Self::Replayed(_) => None,
         }
     }
 
@@ -246,11 +253,13 @@ impl AppliedEncode {
     fn into_receipt(self) -> SpaceEncodeReceipt {
         match self {
             Self::Existing(receipt) | Self::Inserted { receipt, .. } => receipt,
+            Self::Replayed(replay) => *replay.receipt(),
         }
     }
 }
 
 enum Probe {
+    Replay(SpaceEncodeReplay),
     Receipt(SpaceEncodeReceipt),
     Insert(EncodeSchema),
 }
@@ -795,6 +804,9 @@ impl EncodeWrite {
                 predecessor,
             } => {
                 let schema = match probe(ctx, &caller, &EncodeFacts::of(&prepared, predecessor))? {
+                    Probe::Replay(replay) => {
+                        return Ok(Stage::Answer(Ok(AppliedEncode::Replayed(replay))));
+                    }
                     Probe::Receipt(receipt) => {
                         return Ok(Stage::Answer(Ok(AppliedEncode::Existing(receipt))));
                     }
@@ -847,10 +859,10 @@ impl EncodeWrite {
             } => {
                 let request = intent.request_key();
                 require_generation(ctx, request.identity())?;
-                if let Some(receipt) =
+                if let Some(replay) =
                     repeated_encode(ctx.records(), request.request_id(), intent.request_hash())?
                 {
-                    return Ok(Stage::Answer(Ok(AppliedEncode::Existing(receipt))));
+                    return Ok(Stage::Answer(Ok(AppliedEncode::Replayed(replay))));
                 }
                 if let Some(predecessor) = predecessor {
                     require_current_predecessor(ctx, predecessor, subject)?;
@@ -893,7 +905,7 @@ impl ContentHitWrite {
             Self::Query(query) => {
                 require_generation(ctx, query.identity)?;
                 match repeated_encode(ctx.records(), query.request_id, &query.request_digest)? {
-                    Some(receipt) => Some(receipt),
+                    Some(replay) => Some(*replay.receipt()),
                     None => bind_content(ctx, &query)?,
                 }
             }
@@ -1087,9 +1099,8 @@ fn probe(
         )?,
     }
     require_generation(ctx, facts.identity)?;
-    if let Some(receipt) = repeated_encode(ctx.records(), facts.request_id, &facts.request_digest)?
-    {
-        return Ok(Probe::Receipt(receipt));
+    if let Some(replay) = repeated_encode(ctx.records(), facts.request_id, &facts.request_digest)? {
+        return Ok(Probe::Replay(replay));
     }
     if let Some(predecessor) = facts.predecessor {
         require_current_predecessor(ctx, predecessor, facts.subject.map(MemorySubject::subject))?;
@@ -1377,17 +1388,17 @@ fn repeated_encode(
     operation: &ResidentSpaceUse,
     request_id: RequestId,
     digest: &[u8; 32],
-) -> Result<Option<SpaceEncodeReceipt>, OpError> {
-    let receipt = operation.encode_receipt(request_id).map_err(unavailable)?;
-    if receipt
+) -> Result<Option<SpaceEncodeReplay>, OpError> {
+    let replay = operation.encode_replay(request_id).map_err(unavailable)?;
+    if replay
         .as_ref()
-        .is_some_and(|receipt| receipt.request_digest() != digest)
+        .is_some_and(|replay| replay.receipt().request_digest() != digest)
     {
         return Err(OpError::Conflict(
             "ENCODE request_id was used with different inputs".into(),
         ));
     }
-    Ok(receipt)
+    Ok(replay)
 }
 
 fn require_encode_actor(

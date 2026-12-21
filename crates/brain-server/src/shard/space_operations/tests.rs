@@ -3591,7 +3591,21 @@ async fn native_scoped_encode_dispatch_ack_uses_published_generation_and_real_wa
     else {
         panic!("expected original ENCODE acknowledgment");
     };
-    assert_eq!(repeated, inserted);
+    // A repeat keeps the committed facts and lists only the stages still
+    // outstanding; extraction is never drained here, so it stays pending.
+    assert_eq!(
+        brain_protocol::envelope::response::EncodeResponse {
+            pending_stages: inserted.pending_stages.clone(),
+            processing_lag: inserted.processing_lag,
+            ..repeated.clone()
+        },
+        inserted
+    );
+    assert!(repeated
+        .pending_stages
+        .iter()
+        .all(|stage| inserted.pending_stages.contains(stage)));
+    assert!(repeated.pending_stages.contains(&StageKind::Extractor));
     let mut conflict = request.clone();
     conflict.source_context = Some(source_context_at(82));
     assert!(matches!(

@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::num::NonZeroU64;
 use std::ops::Bound::{Excluded, Unbounded};
 
+use brain_storage::wal::payload::SpaceEncodeStage;
 #[cfg(target_os = "linux")]
 use brain_storage::SpaceIdentity;
 use redb::{ReadTransaction, ReadableTable, TableDefinition, TableHandle, WriteTransaction};
@@ -563,6 +564,23 @@ impl MemoryPipeline {
             PipelineSummary::Failed(failure) => Some(failure),
             PipelineSummary::Processing | PipelineSummary::Settled => None,
         }
+    }
+
+    /// Whether the work an ENCODE acknowledgment names as `stage` still holds
+    /// an outstanding obligation. Extraction holds until extraction and every
+    /// stage that depends on it have settled. A stage ended by a terminal
+    /// failure holds nothing: it will not complete, and the failure is
+    /// reported on the write's pipeline.
+    pub fn holds(&self, stage: SpaceEncodeStage) -> bool {
+        let stages: &[Stage] = match stage {
+            SpaceEncodeStage::Embedding => &[Stage::Embedding],
+            SpaceEncodeStage::AutoEdge => &[Stage::AutoEdges],
+            SpaceEncodeStage::TemporalEdge => &[Stage::TemporalEdges],
+            SpaceEncodeStage::Extractor => &Stage::EXTRACTION_FAMILY,
+        };
+        stages
+            .iter()
+            .any(|stage| self.outstanding[stage.index()] != 0)
     }
 
     pub fn processing_stage(&self) -> Option<ReportedStage> {

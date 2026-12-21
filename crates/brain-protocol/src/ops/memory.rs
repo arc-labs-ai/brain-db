@@ -1721,11 +1721,15 @@ pub struct EncodeResponse {
     /// client detect which model produced the vector.
     #[serde(with = "serde_bytes")]
     pub embedding_model_fp: [u8; 16],
-    /// Background stages this write queued. Each entry will emit a
-    /// `SubscriptionEvent` with `event_type == StageCompleted` once
-    /// the corresponding worker commits its derived phases. Empty
-    /// when the write triggered no background work (e.g. schemaless
-    /// deployment with workers disabled, or a dedup hit).
+    /// Background stages of this write still outstanding when it was
+    /// acknowledged. A new write lists every stage it queued; a repeated
+    /// request lists only the stages not yet settled, and none once the
+    /// write has settled. A stage ended by a terminal failure is not
+    /// listed: the failure is reported on the memory's pipeline. Each
+    /// entry will emit a `SubscriptionEvent` with
+    /// `event_type == StageCompleted` once the corresponding worker
+    /// commits its derived phases. Empty when the write triggered no
+    /// background work (e.g. a dedup hit).
     pub pending_stages: Vec<StageKind>,
     /// Whether a user schema is currently declared for the scope the write
     /// landed in — the caller's own space when that space declares a

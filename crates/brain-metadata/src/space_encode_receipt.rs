@@ -9,11 +9,12 @@ use brain_core::nodes::assertion_derivation::{
 };
 use brain_core::nodes::SourceContext;
 use brain_core::{MemoryId, MemoryKind, NamespaceId, RequestId, SessionId, SpaceId};
-use brain_storage::wal::payload::{SpaceEncodeEffects, SpaceEncodePayload};
+use brain_storage::wal::payload::{SpaceEncodeEffects, SpaceEncodePayload, SpaceEncodeStage};
 use brain_storage::{wal::Lsn, NamespaceUuid, SpaceIdentity};
 use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 
 use crate::assertion_ports::OwnerRefusal;
+use crate::space_settlement::{read_pipeline, SettlementError, WriteKey};
 use crate::tables::entity_mention::SubjectDataKeys;
 use crate::tables::memory::MemoryMetadata;
 use crate::tables::memory_payload::MemoryPayloadError;
@@ -775,6 +776,51 @@ pub fn insert_space_encode_receipt(
     Ok(SpaceEncodeReceiptInsert::Inserted)
 }
 
+/// A committed ENCODE answered again for its request: the durable receipt and
+/// the stages it queued that still hold outstanding work in the snapshot the
+/// answer was read from. A settled write holds none.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SpaceEncodeReplay {
+    receipt: SpaceEncodeReceipt,
+    outstanding: Vec<SpaceEncodeStage>,
+}
+
+impl SpaceEncodeReplay {
+    /// Read the outstanding stages of `receipt`'s memory from its write's
+    /// pipeline: one write lookup and one pipeline lookup. A memory with no
+    /// recorded pipeline holds no outstanding work.
+    pub fn read(
+        txn: &ReadTransaction,
+        receipt: SpaceEncodeReceipt,
+    ) -> Result<Self, SettlementError> {
+        let pipeline = match receipt.queued_stages().next() {
+            None => None,
+            Some(_) => match WriteKey::for_memory(txn, receipt.memory_id())? {
+                Some(write) => read_pipeline(txn, write)?,
+                None => None,
+            },
+        };
+        let outstanding = pipeline.map_or_else(Vec::new, |pipeline| {
+            receipt
+                .queued_stages()
+                .filter(|stage| pipeline.holds(*stage))
+                .collect()
+        });
+        Ok(Self {
+            receipt,
+            outstanding,
+        })
+    }
+
+    pub const fn receipt(&self) -> &SpaceEncodeReceipt {
+        &self.receipt
+    }
+
+    pub fn outstanding_stages(&self) -> &[SpaceEncodeStage] {
+        &self.outstanding
+    }
+}
+
 /// Read from the caller's admitted exact records store. An empty store has
 /// no receipt table until its first committed insert.
 pub fn read_space_encode_receipt(
@@ -1300,5 +1346,118 @@ mod tests {
             build(namespace, digest, Lsn::ZERO, memory),
             Err(Error::MissingLsn)
         ));
+    }
+
+    #[cfg(target_os = "linux")]
+    mod replay {
+        use super::*;
+        use crate::space_derivation::{admit_memory_write, memory_obligation};
+        use crate::space_settlement::{
+            apply_transition, initialize_settlement, FailureCause, ProgressChange, Stage,
+            Transition,
+        };
+        use SpaceEncodeStage::{AutoEdge, Extractor, TemporalEdge};
+
+        fn root() -> WriteKey {
+            WriteKey::new(1, 0)
+        }
+
+        struct Written {
+            db: Database,
+            receipt: SpaceEncodeReceipt,
+            next_operation: u64,
+        }
+
+        impl Written {
+            /// One committed ENCODE whose write queued extraction and both link stages.
+            fn new() -> Self {
+                let db = Database::builder()
+                    .create_with_backend(redb::backends::InMemoryBackend::new())
+                    .unwrap();
+                let receipt = receipt(identity(1, 2, 3), 5, root().lsn());
+                let txn = db.begin_write().unwrap();
+                initialize_settlement(&txn).unwrap();
+                admit_memory_write(&txn, receipt.memory_id(), Lsn(root().lsn()), 0, 10, false)
+                    .unwrap();
+                txn.commit().unwrap();
+                Self {
+                    db,
+                    receipt,
+                    next_operation: root().lsn() + 1,
+                }
+            }
+
+            fn apply(&mut self, change: ProgressChange) {
+                let txn = self.db.begin_write().unwrap();
+                let operation = WriteKey::new(self.next_operation, 0);
+                self.next_operation += 1;
+                apply_transition(&txn, Transition::new(operation, root(), change)).unwrap();
+                txn.commit().unwrap();
+            }
+
+            fn complete(&mut self, stage: Stage) {
+                let obligation = memory_obligation(root(), self.receipt.memory_id(), stage);
+                self.apply(ProgressChange::Start(obligation));
+                self.apply(ProgressChange::Complete {
+                    obligation,
+                    count: 0,
+                    extracted: None,
+                    successors: Vec::new(),
+                });
+            }
+
+            fn fail(&mut self, stage: Stage) {
+                let obligation = memory_obligation(root(), self.receipt.memory_id(), stage);
+                self.apply(ProgressChange::Start(obligation));
+                self.apply(ProgressChange::Fail {
+                    obligation,
+                    cause: FailureCause::PermanentProviderFailure,
+                });
+            }
+
+            fn replay(&self) -> SpaceEncodeReplay {
+                SpaceEncodeReplay::read(&self.db.begin_read().unwrap(), self.receipt).unwrap()
+            }
+        }
+
+        #[test]
+        fn a_replay_while_derivation_runs_lists_exactly_the_outstanding_stages() {
+            let mut written = Written::new();
+            assert_eq!(
+                written.replay().outstanding_stages(),
+                [AutoEdge, TemporalEdge, Extractor]
+            );
+            written.complete(Stage::AutoEdges);
+            assert_eq!(
+                written.replay().outstanding_stages(),
+                [TemporalEdge, Extractor]
+            );
+            written.complete(Stage::Extraction);
+            assert_eq!(written.replay().outstanding_stages(), [TemporalEdge]);
+        }
+
+        #[test]
+        fn a_replay_after_the_write_settled_lists_no_stages_and_keeps_the_receipt() {
+            let mut written = Written::new();
+            for stage in [Stage::Extraction, Stage::AutoEdges, Stage::TemporalEdges] {
+                written.complete(stage);
+            }
+            let replay = written.replay();
+            assert!(replay.outstanding_stages().is_empty());
+            assert_eq!(*replay.receipt(), written.receipt);
+        }
+
+        #[test]
+        fn a_failed_stage_is_not_pending_while_its_independent_stages_still_are() {
+            let mut written = Written::new();
+            written.fail(Stage::Extraction);
+            assert_eq!(
+                written.replay().outstanding_stages(),
+                [AutoEdge, TemporalEdge]
+            );
+            written.complete(Stage::AutoEdges);
+            written.complete(Stage::TemporalEdges);
+            assert!(written.replay().outstanding_stages().is_empty());
+        }
     }
 }
