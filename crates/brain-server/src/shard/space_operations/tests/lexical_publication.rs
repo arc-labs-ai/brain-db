@@ -413,16 +413,21 @@ fn derivation_commit_is_answered_once_its_statement_is_searchable() {
     });
 }
 
-/// Deployment commit policy. Each derivation commit holds the space's lane
-/// from its record's durability to its answer; the samples are printed for
-/// the measurement record and every one stays well under the indexer's
-/// periodic commit interval.
+/// Deployment batch size, with a periodic commit interval far longer than the
+/// whole test, so no periodic commit happens while it runs. Each derivation
+/// commit holds the space's lane from its record's durability to its answer;
+/// a hold that waited for the indexer's periodic commit would last at least
+/// the rest of that interval, and every hold stays under a quarter of it. The
+/// samples are printed for the measurement record.
 #[test]
 fn derivation_commit_holds_the_lane_only_for_its_own_publication() {
     const COMMITS: u64 = 6;
     let fixture = Fixture::with_assertion_schema();
     run_on_shard(move || async move {
-        let policy = CommitPolicy::default();
+        let policy = CommitPolicy {
+            interval: Duration::from_secs(20),
+            ..CommitPolicy::default()
+        };
         let interval = policy.interval;
         let lexical = LexicalOwner::start(&fixture, policy);
         let mut samples = Vec::new();

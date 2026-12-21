@@ -1624,6 +1624,32 @@ impl SpaceOperations {
         }
     }
 
+    /// Up to `limit` open lexical publications of derivations before
+    /// `before`, in commit order from `after`, read on the blocking pool.
+    async fn open_lexical_publications(
+        &self,
+        published: Arc<PublishedRead>,
+        after: Option<OpenLexicalPublication>,
+        before: Lsn,
+        limit: usize,
+    ) -> Result<Vec<OpenLexicalPublication>, String> {
+        let read = published.read().map_err(|error| error.to_string())?;
+        let span = tracing::Span::current();
+        glommio::executor()
+            .spawn_blocking(move || {
+                span.in_scope(|| {
+                    read.records().with_scoped_snapshot(
+                        |error| error.to_string(),
+                        |txn, _| {
+                            open_lexical_publications(txn, after, before, limit)
+                                .map_err(|error| error.to_string())
+                        },
+                    )
+                })
+            })
+            .await
+    }
+
     /// Publish the open lexical publications of derivations before `before`,
     /// one page in commit order from `after`. Answers the page's last
     /// publication when more may follow. Lane only.
@@ -1634,25 +1660,13 @@ impl SpaceOperations {
         after: Option<OpenLexicalPublication>,
         before: Lsn,
     ) -> Result<Option<OpenLexicalPublication>, String> {
-        let read = published.read().map_err(|error| error.to_string())?;
-        let span = tracing::Span::current();
-        let open = glommio::executor()
-            .spawn_blocking(move || {
-                span.in_scope(|| {
-                    read.records().with_scoped_snapshot(
-                        |error| error.to_string(),
-                        |txn, _| {
-                            open_lexical_publications(
-                                txn,
-                                after,
-                                before,
-                                lexical_recovery::RECOVERY_PAGE,
-                            )
-                            .map_err(|error| error.to_string())
-                        },
-                    )
-                })
-            })
+        let open = self
+            .open_lexical_publications(
+                Arc::clone(&published),
+                after,
+                before,
+                lexical_recovery::RECOVERY_PAGE,
+            )
             .await?;
         let mut last = None;
         for publication in &open {

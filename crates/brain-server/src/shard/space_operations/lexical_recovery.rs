@@ -213,6 +213,9 @@ async fn recover(owner: Weak<SpaceOperations>, admission: Admission) {
 }
 
 async fn publish_open(owner: &Weak<SpaceOperations>, admission: &Admission) {
+    if !holds_open(owner, admission).await {
+        return;
+    }
     let mut after = None;
     loop {
         let Some(operations) = owner.upgrade() else {
@@ -272,6 +275,40 @@ async fn publish_open(owner: &Weak<SpaceOperations>, admission: &Admission) {
                 );
                 return;
             }
+        }
+    }
+}
+
+/// Whether the resident generation holds an open publication, read off its
+/// lane. A generation with none takes no lane job and changes no lane
+/// counter. A generation whose records cannot be read now is marked failed,
+/// so the indexer's next announcement checks it again.
+async fn holds_open(owner: &Weak<SpaceOperations>, admission: &Admission) -> bool {
+    let Some(operations) = owner.upgrade() else {
+        return false;
+    };
+    let space = admission.identity.space();
+    let Some(published) = operations
+        .registry
+        .resident(admission.key)
+        .filter(|published| published.identity() == space)
+    else {
+        return false;
+    };
+    match operations
+        .open_lexical_publications(published, None, Lsn(u64::MAX), 1)
+        .await
+    {
+        Ok(open) => !open.is_empty(),
+        Err(error) => {
+            operations.lexical_recovery.failed(space, admission.key);
+            tracing::debug!(
+                space_id = %space.space().0,
+                %error,
+                "open lexical publications could not be read; the indexer's next \
+                 announcement checks them again",
+            );
+            false
         }
     }
 }
