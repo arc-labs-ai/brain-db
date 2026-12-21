@@ -17,6 +17,7 @@ use brain_protocol::{
 use redb::ReadableTable;
 use tracing::Instrument;
 
+use super::super::registry::LaneArrival;
 use super::*;
 
 fn statement_hint(fixture: &Fixture) -> bool {
@@ -345,7 +346,10 @@ fn statement_embed_claim_queues_behind_a_client_write_holding_the_space() {
         // waits on the log.
         let holding = organization([6; 16], "Globex Corporation");
         let held_record = drain.recv_async().await.unwrap();
-        assert_eq!(admissions.recv_async().await, Ok(JobClass::Foreground));
+        assert_eq!(
+            admissions.recv_async().await,
+            Ok(LaneArrival::Lane(JobClass::Foreground))
+        );
 
         // The worker's claim lines up behind it on the space's write lane.
         let load = owner
@@ -360,11 +364,14 @@ fn statement_embed_claim_queues_behind_a_client_write_holding_the_space() {
             ),
             admitted = admissions.recv_async() => admitted,
         };
-        assert_eq!(admitted, Ok(JobClass::Background));
+        assert_eq!(admitted, Ok(LaneArrival::Lane(JobClass::Background)));
 
         // A client write arriving behind the claim is served after it.
         let behind = organization([7; 16], "Initech");
-        assert_eq!(admissions.recv_async().await, Ok(JobClass::Foreground));
+        assert_eq!(
+            admissions.recv_async().await,
+            Ok(LaneArrival::Lane(JobClass::Foreground))
+        );
         deliver(held_record, &owner, Lsn(3));
         holding.await.unwrap();
         let load = load.await.unwrap();
@@ -381,6 +388,218 @@ fn statement_embed_claim_queues_behind_a_client_write_holding_the_space() {
             admissions.try_recv(),
             Err(flume::TryRecvError::Empty)
         ));
+        owner.close().await;
+    });
+}
+
+/// An owner serving statement vectors that claims up to two per batch.
+fn serving_statement_vectors(
+    fixture: &Fixture,
+    wal: Arc<brain_ops::writer::ChannelWalSink>,
+) -> Arc<SpaceOperations> {
+    let settings = StatementVectorSettings::new(
+        StatementVectorWidth::new(256).unwrap(),
+        NonZeroUsize::new(2).unwrap(),
+        NonZeroUsize::MIN,
+    )
+    .unwrap();
+    let shard = Arc::new(StatementVectorShard::new(
+        Arc::new(StatementVectorDirectory::new(2)),
+        settings,
+    ));
+    Arc::new(
+        SpaceOperations::new(
+            fixture.stores.clone(),
+            Some(fixture.keys.clone()),
+            wal,
+            RedbCommittedWatermark::new(),
+        )
+        .unwrap()
+        .with_statement_vectors(Some(shard)),
+    )
+}
+
+/// A client ENTITY_CREATE of a named organization, running on the shard.
+fn create_organization(
+    fixture: &Fixture,
+    owner: &Arc<SpaceOperations>,
+    concept: u32,
+    key: [u8; 16],
+    name: &str,
+) -> glommio::Task<Result<ResponseBody, OpError>> {
+    let caller = fixture.caller(fixture.first, Some(SubjectId::from_bytes([9; 16])));
+    glommio::spawn_local(
+        owner
+            .clone()
+            .write_graph(
+                caller.with_operation_key(key),
+                RequestBody::EntityCreate(brain_protocol::EntityCreateRequest {
+                    entity_type_id: concept,
+                    canonical_name: name.into(),
+                    aliases: Vec::new(),
+                    attributes_blob: Vec::new(),
+                    session_id: 0,
+                    act_as: None,
+                }),
+            )
+            .in_current_span(),
+    )
+}
+
+#[test]
+fn statement_visibility_ack_queues_behind_a_client_write_holding_the_space() {
+    let fixture = Fixture::with_statement_vector_assertions();
+    run_on_shard(move || async move {
+        let (wal, drain) = channel_wal_sink();
+        let owner = serving_statement_vectors(&fixture, wal);
+        let seeded =
+            derivation::statement_vectors_awaiting_visibility(&fixture, &owner, &drain, 2).await;
+        let pending = derivation::statement_vector_stage_pending(&fixture, &owner).await;
+        let target = derivation::target(&fixture, fixture.first);
+        let caller = fixture.caller(fixture.first, Some(SubjectId::from_bytes([9; 16])));
+        let concept = derivation::organization_type(&owner, &caller).await;
+
+        let admissions = owner.registry.observe_admissions();
+        // A client write holds the space's single writer while its record
+        // waits on the log.
+        let holding = create_organization(&fixture, &owner, concept, [6; 16], "Globex Corporation");
+        let held_record = drain.recv_async().await.unwrap();
+        assert_eq!(
+            admissions.recv_async().await,
+            Ok(LaneArrival::Lane(JobClass::Foreground))
+        );
+
+        // The warm's acknowledgement lines up behind it on the write lane.
+        let warm = owner.clone().warm_statement_vectors(target);
+        tokio::pin!(warm);
+        let admitted = tokio::select! {
+            biased;
+            warm = &mut warm => panic!(
+                "the visibility acknowledgement finished while a client write held the space: \
+                 {warm:?}"
+            ),
+            admitted = admissions.recv_async() => admitted,
+        };
+        assert_eq!(admitted, Ok(LaneArrival::Lane(JobClass::Background)));
+        assert_eq!(
+            derivation::awaiting_visibility(&fixture, &owner).await,
+            vec![seeded.stored]
+        );
+
+        // A client write arriving behind the acknowledgement is served after it.
+        let behind = create_organization(&fixture, &owner, concept, [7; 16], "Initech");
+        assert_eq!(
+            admissions.recv_async().await,
+            Ok(LaneArrival::Lane(JobClass::Foreground))
+        );
+        deliver(held_record, &owner, Lsn(seeded.next_lsn));
+        holding.await.unwrap();
+        warm.await.unwrap();
+        assert!(derivation::awaiting_visibility(&fixture, &owner)
+            .await
+            .is_empty());
+        assert_eq!(
+            derivation::statement_vector_stage_pending(&fixture, &owner).await,
+            pending - 1,
+            "the ENCODE waiting on the stored vector's visibility completes its stage"
+        );
+        deliver(
+            drain.recv_async().await.unwrap(),
+            &owner,
+            Lsn(seeded.next_lsn + 1),
+        );
+        behind.await.unwrap();
+        assert!(matches!(
+            admissions.try_recv(),
+            Err(flume::TryRecvError::Empty)
+        ));
+        owner.close().await;
+    });
+}
+
+#[test]
+fn statement_visibility_ack_invalidates_a_set_behind_the_stored_revision() {
+    let fixture = Fixture::with_statement_vector_assertions();
+    run_on_shard(move || async move {
+        let (wal, drain) = channel_wal_sink();
+        let owner = serving_statement_vectors(&fixture, wal);
+        let seeded =
+            derivation::statement_vectors_awaiting_visibility(&fixture, &owner, &drain, 2).await;
+        let target = derivation::target(&fixture, fixture.first);
+        let key = SlotKey::new(fixture.namespace, fixture.first.space()).unwrap();
+        let published = owner.registry.resident(key).unwrap();
+
+        let admissions = owner.registry.observe_admissions();
+        // A statement-vector write that changes the stored revision holds the
+        // space while its record waits on the log.
+        let claimed = seeded.claimed;
+        let store = glommio::spawn_local(owner.clone().store_statement_vectors(
+            target,
+            derivation::SEEDED_MODEL,
+            vec![
+                brain_workers::workers::space_statement_vectors::EmbeddedStatement::new(
+                    claimed.id(),
+                    claimed.token(),
+                    claimed.sealed_under(),
+                    Box::new(VECTOR),
+                ),
+            ],
+            Vec::new(),
+        ));
+        let store_record = drain.recv_async().await.unwrap();
+        assert_eq!(
+            admissions.recv_async().await,
+            Ok(LaneArrival::Lane(JobClass::Background))
+        );
+
+        // The warm's acknowledgement waits in line for the lane's background
+        // seat behind it.
+        let warm = owner.clone().warm_statement_vectors(target);
+        tokio::pin!(warm);
+        let admitted = tokio::select! {
+            biased;
+            warm = &mut warm => panic!(
+                "the visibility acknowledgement finished while a write held the space: {warm:?}"
+            ),
+            admitted = admissions.recv_async() => admitted,
+        };
+        assert_eq!(admitted, Ok(LaneArrival::SeatLine));
+
+        // The resident set falls behind the stored revision, as a warm that
+        // read an older snapshot leaves it.
+        let statements = published.vectors().statements();
+        let revision = statements
+            .warm_revision()
+            .expect("the warm published the set");
+        assert!(statements.holds(seeded.stored));
+        statements.invalidate();
+        let width = StatementVectorWidth::new(256).unwrap();
+        assert_eq!(
+            statements.begin_warm(NonZeroUsize::new(16).unwrap(), width, 1),
+            StatementWarmStep::Continue
+        );
+        let row = StatementVectorRow::new(
+            seeded.stored,
+            derivation::SEEDED_MODEL,
+            quantize(&reduce(&VECTOR, width).unwrap()),
+        );
+        assert_eq!(
+            statements.absorb_page(vec![row], true, revision - 1),
+            StatementWarmStep::Published { rows: 1 }
+        );
+
+        deliver(store_record, &owner, Lsn(seeded.next_lsn));
+        assert_eq!(store.await.unwrap(), 1);
+        warm.await.unwrap();
+        assert_eq!(
+            admissions.recv_async().await,
+            Ok(LaneArrival::Lane(JobClass::Background))
+        );
+        assert_eq!(statements.warm_revision(), None, "the set warms again");
+        assert!(derivation::awaiting_visibility(&fixture, &owner)
+            .await
+            .contains(&seeded.stored));
+        drop(published);
         owner.close().await;
     });
 }

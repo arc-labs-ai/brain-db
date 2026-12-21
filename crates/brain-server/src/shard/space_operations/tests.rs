@@ -210,6 +210,12 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::opened(None)
+    }
+
+    /// A fixture whose shard metadata runs `maintainers` on every statement
+    /// write of its spaces.
+    fn opened(maintainers: Option<Arc<brain_metadata::StatementMaintainers>>) -> Self {
         let root = tempfile::tempdir().unwrap();
         let shard_root = root.path().join("0");
         brain_storage::ensure_dirs(&shard_root).unwrap();
@@ -220,7 +226,11 @@ impl Fixture {
         };
         let keys = Arc::new(super::super::keys::open(&config, root.path(), None).unwrap());
         let layout = ShardPaths::at(&shard_root);
-        let shared = Arc::new(MetadataDb::open(layout.metadata_db()).unwrap());
+        let shared = MetadataDb::open(layout.metadata_db()).unwrap();
+        let shared = Arc::new(match maintainers {
+            Some(maintainers) => shared.with_statement_maintainers(maintainers),
+            None => shared,
+        });
         let txn = shared.write_txn().unwrap();
         let namespace =
             brain_metadata::namespace::namespace_intern_or_get(&txn, NAMESPACE, 1).unwrap();
@@ -295,7 +305,22 @@ impl Fixture {
     }
 
     fn with_assertion_schema() -> Self {
-        Self::with_space_schema(&format!(
+        Self::new().committing_schema(&Self::assertion_schema())
+    }
+
+    /// The assertion fixture whose statement writes queue statement-vector
+    /// work, as a shard serving statement vectors does.
+    fn with_statement_vector_assertions() -> Self {
+        Self::opened(Some(Arc::new(brain_metadata::StatementMaintainers::new(
+            vec![Arc::new(brain_metadata::StatementVectorMaintainer)],
+            Vec::new(),
+            8,
+        ))))
+        .committing_schema(&Self::assertion_schema())
+    }
+
+    fn assertion_schema() -> String {
+        format!(
             r#"namespace {NAMESPACE}
 define entity_type Concept {{}}
 define entity_type Person {{}}
@@ -317,18 +342,24 @@ define predicate affect {{
     object: Value<text>
 }}
 "#
-        ))
+        )
     }
 
     /// A fixture whose first space commits `source` as its schema version 1.
     fn with_space_schema(source: &str) -> Self {
+        Self::new().committing_schema(source)
+    }
+
+    /// This fixture with its first space committing `source` as its schema
+    /// version 1.
+    fn committing_schema(self, source: &str) -> Self {
         use brain_metadata::space_schema::{
             commit_space_schema, SpaceSchemaDecls, SpaceSchemaMode, SpaceSchemaOrigin,
             SpaceSchemaOutcome, SpaceSchemaRequest,
         };
         use brain_protocol::schema::{parse_schema, validator::validate_composed};
 
-        let fixture = Self::new();
+        let fixture = self;
         let system = brain_metadata::system_schema::system_declarations().unwrap();
         let overlay = parse_schema(source).unwrap();
         let declarations = SpaceSchemaDecls::from_schema(
@@ -4680,6 +4711,136 @@ mod derivation {
             .read_space(caller.clone(), read)
             .await
             .unwrap()
+    }
+
+    /// What [`statement_vectors_awaiting_visibility`] left in the space.
+    pub struct AwaitingVisibility {
+        /// The statement whose stored vector awaits visibility to recall.
+        pub stored: StatementId,
+        /// A claimed statement-vector job of the second derivation, not yet
+        /// stored.
+        pub claimed: brain_workers::workers::space_statement_vectors::StatementEmbedJob,
+        /// The next LSN the caller delivers.
+        pub next_lsn: u64,
+    }
+
+    /// The model fingerprint the seeded statement vectors are stored under.
+    pub const SEEDED_MODEL: [u8; 16] = [0x5E; 16];
+
+    /// Seeds the space with a stored statement vector that awaits visibility
+    /// to recall through the real write path: ENCODE admits memories 1 and 2,
+    /// an extractor derivation of each commits its statements (each joins
+    /// its memory's write as a StatementVectors obligation), the
+    /// statement-vector worker claims both, and stores the first while the
+    /// generation's resident statement set is cold. The ENCODE of memory 1
+    /// waits on that vector's visibility. Delivers LSNs from `lsn`. Needs a
+    /// [`Fixture::with_statement_vector_assertions`] fixture and an owner
+    /// serving statement vectors with a batch of at least two.
+    pub async fn statement_vectors_awaiting_visibility(
+        fixture: &Fixture,
+        owner: &Arc<SpaceOperations>,
+        drain: &flume::Receiver<WalAppendMessage>,
+        lsn: u64,
+    ) -> AwaitingVisibility {
+        let space = target(fixture, fixture.first);
+        encode(fixture, owner, drain, 1, lsn).await;
+        encode(fixture, owner, drain, 2, lsn + 1).await;
+        let mut lsn = lsn + 2;
+        for (fixture_assertion, memory) in [
+            (AssertionFixture::PERSON, fixture.memory(1)),
+            (AssertionFixture::ORGANIZATION, fixture.memory(2)),
+        ] {
+            let member = fixture_assertion.load(owner, space, memory).await;
+            let commit =
+                glommio::spawn_local(owner.clone().commit_derivations(space, vec![member]));
+            deliver(drain.recv_async().await.unwrap(), owner, Lsn(lsn));
+            lsn += 1;
+            let outcomes = commit.await.unwrap();
+            assert!(
+                matches!(outcomes.as_slice(), [DerivationMemberOutcome::Committed(_)]),
+                "{outcomes:?}"
+            );
+        }
+        let load = owner
+            .clone()
+            .statement_embed_load(space, NonZeroUsize::new(2).unwrap())
+            .await
+            .unwrap();
+        let [first, second] = load.jobs() else {
+            panic!("both derivations queue a statement vector: {load:?}");
+        };
+        let stored = first.id();
+        let claimed = brain_workers::workers::space_statement_vectors::StatementEmbedJob::new(
+            second.id(),
+            second.token(),
+            second.text().to_owned(),
+            second.sealed_under(),
+        );
+        let store = glommio::spawn_local(owner.clone().store_statement_vectors(
+            space,
+            SEEDED_MODEL,
+            vec![
+                brain_workers::workers::space_statement_vectors::EmbeddedStatement::new(
+                    first.id(),
+                    first.token(),
+                    first.sealed_under(),
+                    Box::new(VECTOR),
+                ),
+            ],
+            Vec::new(),
+        ));
+        deliver(drain.recv_async().await.unwrap(), owner, Lsn(lsn));
+        assert_eq!(store.await.unwrap(), 1);
+        assert_eq!(awaiting_visibility(fixture, owner).await, vec![stored]);
+        AwaitingVisibility {
+            stored,
+            claimed,
+            next_lsn: lsn + 1,
+        }
+    }
+
+    /// The statements whose stored vectors still await visibility to recall.
+    pub async fn awaiting_visibility(
+        fixture: &Fixture,
+        owner: &Arc<SpaceOperations>,
+    ) -> Vec<StatementId> {
+        let key = SlotKey::new(fixture.namespace, fixture.first.space()).unwrap();
+        let read = owner
+            .published(key, JobClass::Foreground, None)
+            .await
+            .unwrap()
+            .read()
+            .unwrap();
+        read.records()
+            .with_scoped_snapshot(unavailable, |txn, _| {
+                brain_metadata::StatementEmbedCandidate::awaiting_visibility(txn)
+                    .map_err(unavailable)
+            })
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    /// The writes of the space still waiting on a statement-vector stage.
+    pub async fn statement_vector_stage_pending(
+        fixture: &Fixture,
+        owner: &Arc<SpaceOperations>,
+    ) -> u64 {
+        let key = SlotKey::new(fixture.namespace, fixture.first.space()).unwrap();
+        let read = owner
+            .published(key, JobClass::Foreground, None)
+            .await
+            .unwrap()
+            .read()
+            .unwrap();
+        read.records()
+            .with_scoped_snapshot(unavailable, |txn, _| {
+                brain_metadata::read_status(txn).map_err(unavailable)
+            })
+            .unwrap()
+            .counts(brain_metadata::ReportedStage::StatementVectors)
+            .pending()
     }
 
     pub async fn organization_type(owner: &Arc<SpaceOperations>, caller: &RequestCaller) -> u32 {

@@ -445,7 +445,17 @@ pub struct SpaceRegistry<J: LaneWork> {
     #[cfg(test)]
     next_read_refusal: Mutex<Option<slot::SlotReadError>>,
     #[cfg(test)]
-    admissions: Mutex<Option<flume::Sender<JobClass>>>,
+    admissions: Mutex<Option<flume::Sender<LaneArrival>>>,
+}
+
+/// How a job reached a lane, as a test observes it.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaneArrival {
+    /// The job joined the lane behind every job it already held.
+    Lane(JobClass),
+    /// The background job joined the line for the lane's background seat.
+    SeatLine,
 }
 
 impl<J: LaneWork> SpaceRegistry<J> {
@@ -584,13 +594,20 @@ impl<J: LaneWork> SpaceRegistry<J> {
         Ok(read)
     }
 
-    /// The class of every job admitted to a lane from now on, in admission
-    /// order.
+    /// Every job admitted to a lane, or lining up for its background seat,
+    /// from now on, in that order.
     #[cfg(test)]
-    pub fn observe_admissions(&self) -> flume::Receiver<JobClass> {
+    pub fn observe_admissions(&self) -> flume::Receiver<LaneArrival> {
         let (sender, admissions) = flume::unbounded();
         assert!(self.admissions.lock().replace(sender).is_none());
         admissions
+    }
+
+    #[cfg(test)]
+    fn observe(&self, admission: LaneArrival) {
+        if let Some(admissions) = &*self.admissions.lock() {
+            let _ = admissions.send(admission);
+        }
     }
 
     #[cfg(test)]
@@ -685,6 +702,8 @@ impl<J: LaneWork> SpaceRegistry<J> {
                         None => match slot.lane().request_background_seat()? {
                             SeatRequest::Seated(seat) => JobSeat::Background(seat),
                             SeatRequest::Queued(ticket) => {
+                                #[cfg(test)]
+                                self.observe(LaneArrival::SeatLine);
                                 drop(slot);
                                 seat = Some(wait_in_line(ticket, waits_until).await?);
                                 continue;
@@ -714,9 +733,7 @@ impl<J: LaneWork> SpaceRegistry<J> {
             break (slot, admission, queued);
         };
         #[cfg(test)]
-        if let Some(admissions) = &*self.admissions.lock() {
-            let _ = admissions.send(class);
-        }
+        self.observe(LaneArrival::Lane(class));
         let wait = LaneWait {
             slot: Arc::downgrade(&slot),
             queued,

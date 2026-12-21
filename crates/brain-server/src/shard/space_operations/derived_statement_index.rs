@@ -597,9 +597,10 @@ pub struct StatementVisibilityAck {
 }
 
 impl StatementVisibilityAck {
-    /// Acknowledges the vectors the warm set holds while it holds the stored
-    /// revision. A set that has fallen behind the stored revision is
-    /// invalidated and warms again; nothing is acknowledged.
+    /// Acknowledges the vectors the warm set held when the job was submitted,
+    /// while the set still holds the stored revision. A set that is no longer
+    /// warm at the stored revision is invalidated and warms again; nothing is
+    /// acknowledged.
     pub fn commit(self, ctx: &LaneCtx<'_>) -> Result<(), OpError> {
         let statements = ctx.vectors().statements();
         let stored = ctx.records().with_scoped_snapshot(unavailable, |txn, _| {
@@ -609,17 +610,10 @@ impl StatementVisibilityAck {
             statements.invalidate();
             return Ok(());
         }
-        let visible: Vec<_> = self
-            .visible
-            .into_iter()
-            .filter(|&(id, _)| statements.holds(id))
-            .collect();
-        if visible.is_empty() {
-            return Ok(());
-        }
         ctx.records()
             .commit_usage(ctx.placement(), unavailable, |txn| {
-                SpaceStatementVectorsApplied::publish_visible(txn, visible).map_err(unavailable)
+                SpaceStatementVectorsApplied::publish_visible(txn, self.visible)
+                    .map_err(unavailable)
             })
     }
 }
