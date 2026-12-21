@@ -977,6 +977,7 @@ mod tests {
         Arc::new(SpaceSlot::new(WriteLane::new(
             Arc::new(RegistryMetrics::default()),
             NonZeroUsize::MIN,
+            Arc::default(),
         )))
     }
 

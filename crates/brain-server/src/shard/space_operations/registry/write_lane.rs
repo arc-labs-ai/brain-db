@@ -33,6 +33,7 @@ use brain_ops::{BackpressureCause, OpError};
 use parking_lot::Mutex;
 
 use super::metrics::RegistryMetrics;
+use super::residency::ResidencySignal;
 use super::write_budget::WriteReservation;
 
 /// The shortest retry hint a lane gives.
@@ -218,6 +219,9 @@ struct SeatCounts {
     /// Time from a group's start to its answer.
     service: Ewma,
     metrics: Arc<RegistryMetrics>,
+    /// Notified whenever the background seat is freed, so a caller waiting
+    /// for the lane to go idle sees a seat freed outside the lane's driver.
+    idle: Arc<ResidencySignal>,
 }
 
 /// Who holds the background seat and who waits for it, in arrival order.
@@ -266,6 +270,8 @@ impl SeatCounts {
             }
         }
         line.held = false;
+        drop(line);
+        self.idle.notify();
     }
 
     /// Jobs admitted and not yet answered, both classes; a background seat
@@ -519,7 +525,12 @@ pub struct WriteLane<J> {
 impl<J: LaneWork> WriteLane<J> {
     /// A lane admitting reserved foreground jobs plus one background job,
     /// with at most `seat_waiters` callers waiting for the background seat.
-    pub fn new(metrics: Arc<RegistryMetrics>, seat_waiters: NonZeroUsize) -> Self {
+    /// `idle` is notified each time the background seat is freed.
+    pub fn new(
+        metrics: Arc<RegistryMetrics>,
+        seat_waiters: NonZeroUsize,
+        idle: Arc<ResidencySignal>,
+    ) -> Self {
         let (tx, rx) = flume::unbounded();
         Self {
             tx,
@@ -530,6 +541,7 @@ impl<J: LaneWork> WriteLane<J> {
                 seat_waiters,
                 service: Ewma::default(),
                 metrics,
+                idle,
             }),
             running: AtomicBool::new(false),
             append: Ewma::default(),
@@ -875,13 +887,26 @@ mod tests {
     const SEAT_WAITERS: usize = 4;
 
     fn lane() -> (WriteLane<FakeJob>, Arc<RegistryMetrics>) {
+        let (lane, metrics, _idle) = signalled_lane();
+        (lane, metrics)
+    }
+
+    /// A test lane and the signal it notifies when its background seat frees.
+    fn signalled_lane() -> (
+        WriteLane<FakeJob>,
+        Arc<RegistryMetrics>,
+        Arc<ResidencySignal>,
+    ) {
         let metrics = Arc::new(RegistryMetrics::default());
+        let idle = Arc::new(ResidencySignal::default());
         (
             WriteLane::new(
                 Arc::clone(&metrics),
                 NonZeroUsize::new(SEAT_WAITERS).unwrap(),
+                Arc::clone(&idle),
             ),
             metrics,
+            idle,
         )
     }
 
@@ -1300,6 +1325,34 @@ mod tests {
             .expect("a seat handed before the deadline is the caller's");
         drop(seat);
         assert!(lane.is_idle());
+    }
+
+    #[test]
+    fn a_seat_freed_outside_the_driver_wakes_callers_waiting_for_the_lane_to_go_idle() {
+        let (lane, _, idle) = signalled_lane();
+        let held = seated(&lane);
+        let ticket = queued(&lane);
+        let seen = idle.epoch();
+        drop(held);
+        assert_eq!(
+            idle.epoch(),
+            seen,
+            "a seat handed to a waiting caller leaves the lane busy"
+        );
+        assert!(!lane.is_idle());
+        let waiting = idle
+            .listen(seen)
+            .expect("nothing freed the seat since the epoch was noted");
+        drop(ticket);
+        assert!(
+            lane.is_idle(),
+            "a caller leaving with the handed seat frees it"
+        );
+        assert!(
+            waiting.try_recv().is_err() && waiting.is_disconnected(),
+            "the caller waiting for the lane to go idle is woken"
+        );
+        assert_ne!(idle.epoch(), seen);
     }
 
     #[test]

@@ -1368,7 +1368,11 @@ impl<J: LaneWork> SpaceRegistry<J> {
         if slots.len() >= self.bounds.map_entries() {
             return Err(self.residency_full());
         }
-        let lane = WriteLane::new(Arc::clone(&self.metrics), self.bounds.open_waiters());
+        let lane = WriteLane::new(
+            Arc::clone(&self.metrics),
+            self.bounds.open_waiters(),
+            Arc::clone(&self.signal),
+        );
         let slot = Arc::new(SpaceSlot::new(lane));
         let turn = slot.begin_open();
         slots.insert(key, Arc::clone(&slot));
