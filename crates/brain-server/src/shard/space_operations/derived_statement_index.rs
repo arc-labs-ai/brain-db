@@ -9,18 +9,19 @@ use brain_core::bounds::STATEMENT_EMBED_TEXT_MAX_BYTES;
 use brain_core::{NamespaceId, RequestId, StatementId, VECTOR_DIM};
 use brain_metadata::{
     check_space_statement_vectors, commit_space_statement_vectors, hype_question_count,
-    hype_vector_page, statement_embed_queue, statement_vector_count, statement_vector_revision,
-    statement_vector_rows, HypeVectorRow, RowScope, SealedSpaceStatementVectors,
-    SpaceEntityVectorsCorruption, SpaceEntityVectorsError, SpaceEntityVectorsOutcome,
-    SpaceStatementVectors, SpaceStatementVectorsApplied, SpaceWork, StatementEmbedCandidate,
-    StatementVectorEntry, StatementVectorSettlement, SubjectDataKeys,
+    hype_vector_page, statement_embed_queue, statement_vector_count, statement_vector_pointer,
+    statement_vector_revision, statement_vector_rows, HypeVectorRow, RowScope,
+    SealedSpaceStatementVectors, SpaceEntityVectorsCorruption, SpaceEntityVectorsError,
+    SpaceEntityVectorsOutcome, SpaceStatementVectors, SpaceStatementVectorsApplied, SpaceWork,
+    StatementEmbedCandidate, StatementVectorEntry, StatementVectorSettlement, SubjectDataKeys,
 };
 use brain_ops::writer::WalSinkError;
 use brain_ops::OpError;
 use brain_planner::executor::{
     quantize, ready_vector_sets, reduce, HypeRow, QuantizedVector, QueryInterrupted,
-    ResidentHypeVectors, ResidentSpaceVectors, ResidentVectorSet, StatementVectorRow,
-    StatementVectorWidth, StatementVisibility, StatementWarmStep, WARM_ROWS_PER_STEP,
+    ResidentHypeVectors, ResidentSpaceVectors, ResidentStatementVectors, ResidentVectorSet,
+    StatementVectorRow, StatementVectorWidth, StatementVisibility, StatementWarmStep,
+    WARM_ROWS_PER_STEP,
 };
 use brain_storage::layout::SpacePaths;
 use brain_storage::wal::payload::SpaceEntityVectorsPayload;
@@ -126,25 +127,43 @@ impl PendingStatementVectors {
                         })
                         .map(|(entry, _)| entry)
                         .collect();
-                    let rows = stored
-                        .iter()
-                        .filter_map(|entry| {
-                            resident_row(entry.id(), entry.model()?, entry.vector()?, self.width)
-                        })
-                        .collect();
+                    let mut rows = Vec::with_capacity(stored.len());
+                    let mut rankable = Vec::with_capacity(stored.len());
+                    let mut unrankable = Vec::new();
+                    for entry in &stored {
+                        let resident =
+                            entry
+                                .model()
+                                .zip(entry.vector())
+                                .and_then(|(model, vector)| {
+                                    Some((
+                                        model,
+                                        resident_row(entry.id(), model, vector, self.width)?,
+                                    ))
+                                });
+                        match resident {
+                            Some((model, row)) => {
+                                rows.push(row);
+                                rankable.push((entry.id(), entry.token(), model));
+                            }
+                            None => unrankable.push((entry.id(), entry.token())),
+                        }
+                    }
                     let statements = ctx.vectors().statements();
                     statements.admit(revision, rows);
                     let visible: Vec<_> = match statements.visibility() {
-                        StatementVisibility::Resident { .. } => stored
-                            .iter()
-                            .filter(|entry| statements.holds(entry.id()))
-                            .map(|entry| (entry.id(), entry.token()))
+                        StatementVisibility::Resident { .. } => rankable
+                            .into_iter()
+                            .filter(|&(id, _, model)| statements.shows(id, model))
+                            .map(|(id, token, _)| (id, token))
+                            .chain(unrankable)
                             .collect(),
-                        StatementVisibility::OnStore => stored
-                            .iter()
-                            .map(|entry| (entry.id(), entry.token()))
+                        StatementVisibility::OnStore => rankable
+                            .into_iter()
+                            .map(|(id, token, _)| (id, token))
+                            .chain(unrankable)
                             .collect(),
-                        StatementVisibility::Deferred => Vec::new(),
+                        StatementVisibility::Deferred => unrankable,
                     };
                     if !visible.is_empty() {
                         let published =
@@ -344,7 +363,7 @@ impl SpaceOperations {
 
     /// Warms the target's statement vectors and answered questions when they
     /// are cold, then acknowledges every stored statement vector visible to
-    /// recall whose writes wait for it: each one the warm set holds, or every
+    /// recall whose writes wait for it: each one the warm set shows, or every
     /// one while the set is over capacity. The
     /// acknowledgement is a background job on the space's write lane, served
     /// in arrival order with client writes.
@@ -567,26 +586,51 @@ fn warm_resident_statements(
 }
 
 /// Every stored statement vector visible to recall whose writes wait for it:
-/// each one the warm set holds, every one while the set is over capacity,
+/// each one the warm set shows, every one while the set is over capacity,
 /// and none while the set is cold, warming or invalidated.
 fn resident_awaiting_visibility(
     published: &PublishedRead,
 ) -> Result<Vec<(StatementId, u64)>, SpaceDerivationPortError> {
     let statements = published.vectors().statements();
-    let held_only = match statements.visibility() {
+    let warm = match statements.visibility() {
         StatementVisibility::Resident { .. } => true,
         StatementVisibility::OnStore => false,
         StatementVisibility::Deferred => return Ok(Vec::new()),
     };
     let read = published.read().map_err(port_unavailable)?;
-    Ok(read
-        .records()
+    read.records()
         .with_scoped_snapshot(port_unavailable, |txn, _| {
-            StatementEmbedCandidate::awaiting_visibility(txn).map_err(port_unavailable)
-        })?
-        .into_iter()
-        .filter(|&(id, _)| !held_only || statements.holds(id))
-        .collect())
+            let awaiting =
+                StatementEmbedCandidate::awaiting_visibility(txn).map_err(port_unavailable)?;
+            if !warm {
+                return Ok(awaiting);
+            }
+            shown_by_warm_set(txn, statements, awaiting).map_err(port_unavailable)
+        })
+}
+
+/// The stored vectors of `awaiting` the warm set shows: each one it holds,
+/// and each one of a model other than the set's, which recall never ranks in
+/// it.
+fn shown_by_warm_set(
+    txn: &redb::ReadTransaction,
+    statements: &ResidentStatementVectors,
+    awaiting: Vec<(StatementId, u64)>,
+) -> Result<Vec<(StatementId, u64)>, SpaceEntityVectorsError> {
+    let mut shown = Vec::with_capacity(awaiting.len());
+    for (id, token) in awaiting {
+        if statements.holds(id) {
+            shown.push((id, token));
+            continue;
+        }
+        let Some(pointer) = statement_vector_pointer(txn, id)? else {
+            continue;
+        };
+        if statements.shows(id, pointer.model()) {
+            shown.push((id, token));
+        }
+    }
+    Ok(shown)
 }
 
 /// Claims a page of queued statement embeds for the statement-vector worker
@@ -613,7 +657,7 @@ pub struct StatementVisibilityAck {
 
 impl StatementVisibilityAck {
     /// Acknowledges the submitted vectors that are visible to recall when the
-    /// job runs: those the warm set holds while it holds the stored revision,
+    /// job runs: those the warm set shows while it holds the stored revision,
     /// or all of them while the set is over capacity. A set that is otherwise
     /// not warm at the stored revision is invalidated and warms again; nothing
     /// is acknowledged.
@@ -622,17 +666,20 @@ impl StatementVisibilityAck {
         let visible = match statements.visibility() {
             StatementVisibility::OnStore => self.visible,
             StatementVisibility::Resident { revision } => {
-                let stored = ctx.records().with_scoped_snapshot(unavailable, |txn, _| {
-                    statement_vector_revision(txn).map_err(unavailable)
+                let shown = ctx.records().with_scoped_snapshot(unavailable, |txn, _| {
+                    let stored = statement_vector_revision(txn).map_err(unavailable)?;
+                    if revision != stored {
+                        return Ok(None);
+                    }
+                    shown_by_warm_set(txn, statements, self.visible)
+                        .map(Some)
+                        .map_err(unavailable)
                 })?;
-                if revision != stored {
+                let Some(shown) = shown else {
                     statements.invalidate();
                     return Ok(());
-                }
-                self.visible
-                    .into_iter()
-                    .filter(|&(id, _)| statements.holds(id))
-                    .collect()
+                };
+                shown
             }
             StatementVisibility::Deferred => {
                 statements.invalidate();

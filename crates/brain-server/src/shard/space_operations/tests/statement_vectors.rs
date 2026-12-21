@@ -762,3 +762,211 @@ fn a_stored_statement_vector_that_overflows_the_warm_set_is_visible_and_settles_
         owner.close().await;
     });
 }
+
+/// A model other than the one the seeded statement vectors are stored under,
+/// as a provider or model change leaves the space's embedder.
+const OTHER_MODEL: [u8; 16] = [0x0E; 16];
+
+#[test]
+fn a_stored_statement_vector_of_another_model_than_the_warm_set_is_visible_and_settles_its_write() {
+    let fixture = Fixture::with_statement_vector_assertions();
+    run_on_shard(move || async move {
+        let (wal, drain) = channel_wal_sink();
+        let owner = serving_statement_vectors(&fixture, wal);
+        let seeded =
+            derivation::statement_vectors_awaiting_visibility(&fixture, &owner, &drain, 2).await;
+        let target = derivation::target(&fixture, fixture.first);
+        let key = SlotKey::new(fixture.namespace, fixture.first.space()).unwrap();
+        let published = owner.registry.resident(key).unwrap();
+
+        // The worker's warm makes the seeded model's vector resident.
+        owner.clone().warm_statement_vectors(target).await.unwrap();
+        assert_eq!(
+            derivation::statement_vector_stage_pending(&fixture, &owner).await,
+            1
+        );
+        let statements = published.vectors().statements();
+        assert!(statements.holds(seeded.stored));
+
+        // The next vector is stored under another model: the warm set refuses
+        // it, and the vector is visible the moment it is stored.
+        let claimed = seeded.claimed;
+        let store = glommio::spawn_local(owner.clone().store_statement_vectors(
+            target,
+            OTHER_MODEL,
+            vec![
+                brain_workers::workers::space_statement_vectors::EmbeddedStatement::new(
+                    claimed.id(),
+                    claimed.token(),
+                    claimed.sealed_under(),
+                    Box::new(VECTOR),
+                ),
+            ],
+            Vec::new(),
+        ));
+        deliver(
+            drain.recv_async().await.unwrap(),
+            &owner,
+            Lsn(seeded.next_lsn),
+        );
+        assert_eq!(store.await.unwrap(), 1);
+        assert_eq!(
+            statements.state(),
+            brain_planner::executor::StatementSetState::Warm
+        );
+        assert!(!statements.holds(claimed.id()));
+        assert!(
+            derivation::awaiting_visibility(&fixture, &owner)
+                .await
+                .is_empty(),
+            "a vector of another model than the warm set's awaits visibility"
+        );
+        assert_eq!(
+            derivation::statement_vector_stage_pending(&fixture, &owner).await,
+            0,
+            "every ENCODE completes its StatementVectors stage"
+        );
+
+        // Recall never ranks it in this set: a cue of its model is refused the
+        // vector lane, and a cue of the set's model ranks only the set's vectors.
+        let width = StatementVectorWidth::new(256).unwrap();
+        let cue = quantize(&reduce(&VECTOR, width).unwrap());
+        assert_eq!(
+            statements.admission(Some(OTHER_MODEL)),
+            brain_planner::executor::StatementVectorAdmission::ModelMismatch
+        );
+        let ranked: Vec<_> = statements
+            .top_k(&cue, derivation::SEEDED_MODEL, 8)
+            .hits()
+            .iter()
+            .map(|&(id, _)| id)
+            .collect();
+        assert_eq!(ranked, [seeded.stored]);
+        drop(published);
+        owner.close().await;
+    });
+}
+
+#[test]
+fn a_warm_acknowledges_stored_statement_vectors_of_every_model_and_settles_their_writes() {
+    let fixture = Fixture::with_statement_vector_assertions();
+    run_on_shard(move || async move {
+        let (wal, drain) = channel_wal_sink();
+        let owner = serving_statement_vectors(&fixture, wal);
+        let seeded =
+            derivation::statement_vectors_awaiting_visibility(&fixture, &owner, &drain, 2).await;
+        let target = derivation::target(&fixture, fixture.first);
+        let key = SlotKey::new(fixture.namespace, fixture.first.space()).unwrap();
+        let published = owner.registry.resident(key).unwrap();
+        let statements = published.vectors().statements();
+        assert!(statements.is_cold());
+
+        // While the set is cold a vector of another model is stored beside
+        // the seeded one; both wait for a warm.
+        let claimed = seeded.claimed;
+        let store = glommio::spawn_local(owner.clone().store_statement_vectors(
+            target,
+            OTHER_MODEL,
+            vec![
+                brain_workers::workers::space_statement_vectors::EmbeddedStatement::new(
+                    claimed.id(),
+                    claimed.token(),
+                    claimed.sealed_under(),
+                    Box::new(VECTOR),
+                ),
+            ],
+            Vec::new(),
+        ));
+        deliver(
+            drain.recv_async().await.unwrap(),
+            &owner,
+            Lsn(seeded.next_lsn),
+        );
+        assert_eq!(store.await.unwrap(), 1);
+        let mut awaiting = derivation::awaiting_visibility(&fixture, &owner).await;
+        awaiting.sort();
+        let mut both = vec![seeded.stored, claimed.id()];
+        both.sort();
+        assert_eq!(awaiting, both);
+
+        // The warm makes one model's vectors resident and refuses the other's;
+        // its acknowledgement settles both.
+        owner.clone().warm_statement_vectors(target).await.unwrap();
+        assert_eq!(
+            statements.state(),
+            brain_planner::executor::StatementSetState::Warm
+        );
+        let (held, refused, refused_model) = if statements.holds(seeded.stored) {
+            (seeded.stored, claimed.id(), OTHER_MODEL)
+        } else {
+            (claimed.id(), seeded.stored, derivation::SEEDED_MODEL)
+        };
+        assert!(statements.holds(held));
+        assert!(!statements.holds(refused));
+        assert!(
+            derivation::awaiting_visibility(&fixture, &owner)
+                .await
+                .is_empty(),
+            "the vector of the model the warm set refuses awaits visibility"
+        );
+        assert_eq!(
+            derivation::statement_vector_stage_pending(&fixture, &owner).await,
+            0,
+            "every ENCODE completes its StatementVectors stage"
+        );
+        assert_eq!(
+            statements.admission(Some(refused_model)),
+            brain_planner::executor::StatementVectorAdmission::ModelMismatch
+        );
+        drop(published);
+        owner.close().await;
+    });
+}
+
+#[test]
+fn a_stored_statement_vector_no_resident_set_can_hold_is_visible_and_settles_its_write() {
+    let fixture = Fixture::with_statement_vector_assertions();
+    run_on_shard(move || async move {
+        let (wal, drain) = channel_wal_sink();
+        let owner = serving_statement_vectors(&fixture, wal);
+        let seeded =
+            derivation::statement_vectors_awaiting_visibility(&fixture, &owner, &drain, 2).await;
+        let pending = derivation::statement_vector_stage_pending(&fixture, &owner).await;
+        let target = derivation::target(&fixture, fixture.first);
+
+        // A vector whose resident prefix is all zeros has no direction to rank
+        // by: no resident set ever holds it, so it is visible the moment it is
+        // stored, even while the set is cold.
+        let claimed = seeded.claimed;
+        let store = glommio::spawn_local(owner.clone().store_statement_vectors(
+            target,
+            derivation::SEEDED_MODEL,
+            vec![
+                brain_workers::workers::space_statement_vectors::EmbeddedStatement::new(
+                    claimed.id(),
+                    claimed.token(),
+                    claimed.sealed_under(),
+                    Box::new([0.0; brain_core::VECTOR_DIM]),
+                ),
+            ],
+            Vec::new(),
+        ));
+        deliver(
+            drain.recv_async().await.unwrap(),
+            &owner,
+            Lsn(seeded.next_lsn),
+        );
+        assert_eq!(store.await.unwrap(), 1);
+        assert_eq!(
+            derivation::awaiting_visibility(&fixture, &owner).await,
+            vec![seeded.stored],
+            "a vector no resident set can hold awaits visibility"
+        );
+        assert_eq!(
+            derivation::statement_vector_stage_pending(&fixture, &owner).await,
+            pending - 1,
+            "the ENCODE waiting on it completes its StatementVectors stage"
+        );
+        owner.close().await;
+    });
+}

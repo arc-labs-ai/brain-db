@@ -52,8 +52,9 @@ pub enum StatementVectorAdmission {
 /// generation's resident set decides it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StatementVisibility {
-    /// The warm set holds every stored vector up to `revision`: a stored
-    /// vector is visible once the set holds it.
+    /// The warm set holds every stored vector of its model up to `revision`:
+    /// a stored vector is visible once the set holds it, and one of another
+    /// model, which the set refuses, the moment it is stored.
     Resident { revision: u64 },
     /// The set is over capacity and recall ranks without it: every stored
     /// vector is visible the moment it is stored.
@@ -294,6 +295,20 @@ impl ResidentStatementVectors {
     pub fn holds(&self, id: StatementId) -> bool {
         match &*self.set.read() {
             StatementSet::Warm { rows, .. } => rows.index.contains_key(&id),
+            _ => false,
+        }
+    }
+
+    /// Whether the warm set leaves the stored vector `id` of `model` visible
+    /// to recall: the set holds it, or the set holds another model's vectors
+    /// and refuses every vector of `model`, so recall never ranks it in this
+    /// set and it is visible the moment it is stored. `false` while the set
+    /// is not warm.
+    pub fn shows(&self, id: StatementId, model: [u8; 16]) -> bool {
+        match &*self.set.read() {
+            StatementSet::Warm { rows, .. } => {
+                rows.index.contains_key(&id) || rows.model.is_some_and(|held| held != model)
+            }
             _ => false,
         }
     }
@@ -575,6 +590,52 @@ mod tests {
         let expected = set.top_k(&vector(), MODEL, 1).hits()[0].1;
         assert_eq!(found, [Some(expected), None]);
         assert_eq!(set.similarities(&vector(), [2; 16], &[resident]), [None]);
+    }
+
+    #[test]
+    fn a_warm_set_refuses_another_models_vector_which_recall_never_ranks_and_shows_it_stored() {
+        const OTHER: [u8; 16] = [2; 16];
+        let set = warm(NonZeroUsize::new(4).unwrap());
+        let foreign = StatementId::from_bytes(2_u128.to_be_bytes());
+        set.admit(7, vec![StatementVectorRow::new(foreign, OTHER, vector())]);
+        assert_eq!(set.state(), StatementSetState::Warm);
+        assert_eq!(set.warm_revision(), Some(8));
+        assert!(!set.holds(foreign));
+        assert!(set.shows(foreign, OTHER));
+
+        let unheld = StatementId::from_bytes(3_u128.to_be_bytes());
+        assert!(
+            !set.shows(unheld, MODEL),
+            "a vector of the set's model is visible only once held"
+        );
+        assert!(set.shows(StatementId::from_bytes(1_u128.to_be_bytes()), MODEL));
+
+        assert_eq!(
+            set.admission(Some(OTHER)),
+            StatementVectorAdmission::ModelMismatch
+        );
+        assert!(set.top_k(&vector(), OTHER, 4).hits().is_empty());
+        let ranked: Vec<_> = set
+            .top_k(&vector(), MODEL, 4)
+            .hits()
+            .iter()
+            .map(|&(id, _)| id)
+            .collect();
+        assert_eq!(ranked, [StatementId::from_bytes(1_u128.to_be_bytes())]);
+        assert_eq!(set.similarities(&vector(), MODEL, &[foreign]), [None]);
+    }
+
+    #[test]
+    fn a_set_that_is_not_warm_shows_no_stored_vector() {
+        let foreign = StatementId::from_bytes(2_u128.to_be_bytes());
+        let cold = ResidentStatementVectors::cold();
+        assert!(!cold.shows(foreign, [2; 16]));
+        let warming = ResidentStatementVectors::cold();
+        assert_eq!(
+            warming.begin_warm(NonZeroUsize::MIN, WIDTH, 1),
+            StatementWarmStep::Continue
+        );
+        assert!(!warming.shows(foreign, [2; 16]));
     }
 
     #[test]
