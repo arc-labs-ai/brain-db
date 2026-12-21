@@ -5593,11 +5593,8 @@ fn spawn_shard_with_bounds(
     // the precondition for the segment scan below.
     debug_assert!(wal_dir.is_dir(), "ensure_dirs must have created wal/");
     let resident = NonZeroUsize::new(
-        brain_core::bounds::space_registry_bounds(
-            brain_core::bounds::active(),
-            requests_in_flight_for(&cfg),
-        )
-        .max_resident(),
+        brain_core::bounds::space_registry_bounds(bounds, requests_in_flight_for(&cfg))
+            .max_resident(),
     )
     .unwrap_or(NonZeroUsize::MIN);
     let (report, allocator, mut reconciled_wal) = space_recovery::ReconciledSpaceWal::reconcile(
@@ -5736,11 +5733,9 @@ fn spawn_shard_with_bounds(
     // configuration key fed, so no deployment could ask for a pinned shard.
     let placement = Placement::Unbound;
     let (permit_tx, permit_rx) = dispatch_permit_channel(requests_in_flight_for(&cfg));
-    let space_registry_bounds = space_operations::RegistryBounds::for_shard(
-        brain_core::bounds::active(),
-        requests_in_flight_for(&cfg),
-    )
-    .with_event_cursor_idle(cfg.event_cursor_idle);
+    let space_registry_bounds =
+        space_operations::RegistryBounds::for_shard(bounds, requests_in_flight_for(&cfg))
+            .with_event_cursor_idle(cfg.event_cursor_idle);
     let dispatch_permits = permit_rx.clone();
     let wal_config = cfg.wal_config;
     let total_shards_for_ops = cfg.total_shards;

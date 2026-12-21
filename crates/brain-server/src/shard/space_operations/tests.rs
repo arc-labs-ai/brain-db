@@ -1611,8 +1611,58 @@ fn txn_reader_foreign_generation_counts_no_read() {
     });
 }
 
-/// A reasoning read's wall-time budget is also its wait for residency; the
-/// authorization checks below must not depend on how loaded the host is.
+/// A shard sizes its space registry from the machine bounds it is spawned
+/// with: bounds that pay for every fixture space keep all of them resident
+/// at once, so opening one never evicts another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shard_keeps_resident_every_space_its_spawn_bounds_pay_for() {
+    use super::super::ShardSpawnConfig;
+
+    let fixture = Fixture::new();
+    let callers = [fixture.first, fixture.sibling, fixture.knowledge]
+        .map(|identity| fixture.first_party_caller(identity));
+    let Fixture {
+        _root: root,
+        stores,
+        keys,
+        ..
+    } = fixture;
+    drop(stores);
+    let config = ShardSpawnConfig::new(root.path(), Arc::new(NativeFixtureEmbedder::default()))
+        .with_fixture_key_sources()
+        .with_generation_custody(Some(keys))
+        .with_fixture_extractor_drain_disabled();
+    let (handle, joiner) = spawn_fixture_shard(config).unwrap();
+    for (n, caller) in (1u8..).zip(callers) {
+        handle
+            .dispatch_op(
+                brain_protocol::RequestBody::TxnBegin(brain_protocol::TxnBeginRequest {
+                    txn_id: [n; 16],
+                    timeout_seconds: 30,
+                    act_as: None,
+                }),
+                caller,
+                tracing::Span::none(),
+            )
+            .await
+            .unwrap();
+    }
+    let sample = handle.space_registry_sample().await.unwrap();
+    assert_eq!(
+        (sample.cold_opens(), sample.evictions()),
+        (FIXTURE_SPACES, 0),
+        "every fixture space opened once and stayed resident"
+    );
+
+    drop(handle);
+    tokio::task::spawn_blocking(move || joiner.join())
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+/// A wall-time budget no loaded host exhausts: the checks below are about
+/// which transaction a reasoning read may use, not how fast it runs.
 const AUTHORIZED_READ_BUDGET_MS: u32 = 30_000;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
