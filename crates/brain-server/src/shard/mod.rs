@@ -10337,7 +10337,20 @@ mod tests {
         else {
             panic!("expected the replayed supersede acknowledgement");
         };
-        assert_eq!(replayed, replacement);
+        // The replay answers the same replacement; its outstanding stages are
+        // those the replacement has not yet settled, so they can only shrink.
+        assert!(replayed
+            .pending_stages
+            .iter()
+            .all(|stage| replacement.pending_stages.contains(stage)));
+        assert_eq!(
+            (replayed.memory_id, replayed.superseded_id, replayed.lsn),
+            (
+                replacement.memory_id,
+                replacement.superseded_id,
+                replacement.lsn
+            )
+        );
         assert_eq!(replay.receipt, first.receipt.into_replayed());
         assert!(matches!(
             conflict.result,

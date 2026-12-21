@@ -8558,6 +8558,26 @@ mod native_encode_owner {
         assert!(owner.finish((0, 0)).await.is_empty());
     }
 
+    /// A repeated ENCODE answers the earlier ack's memory, lsn and model. Its
+    /// outstanding stages are those the memory has not yet settled and its
+    /// lag is the space's queue at answer time, so in a space holding only
+    /// this memory both can only have shrunk since the earlier answer.
+    fn assert_repeat_ack(mut repeat: EncodeResponse, earlier: &EncodeResponse) {
+        assert!(repeat.processing_lag <= earlier.processing_lag);
+        repeat.processing_lag = earlier.processing_lag;
+        assert!(
+            repeat
+                .pending_stages
+                .iter()
+                .all(|stage| earlier.pending_stages.contains(stage)),
+            "a repeat lists only stages still outstanding: {:?} after {:?}",
+            repeat.pending_stages,
+            earlier.pending_stages
+        );
+        repeat.pending_stages.clone_from(&earlier.pending_stages);
+        assert_eq!(&repeat, earlier);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn native_encode_prepare_dedup_reports_original_model_after_provider_change() {
         let owner = Owner::start().await;
@@ -8565,7 +8585,7 @@ mod native_encode_owner {
         let first = owner.encode(original.clone()).await.unwrap();
         assert_eq!(first.embedding_model_fp, MODEL);
         assert!(first.lsn > 0);
-        assert_eq!(owner.encode(original.clone()).await.unwrap(), first);
+        assert_repeat_ack(owner.encode(original.clone()).await.unwrap(), &first);
         owner.embedded("deduplicated memory").await;
         owner.operator.set_fingerprint(ROTATED);
         assert!(matches!(
@@ -8578,7 +8598,7 @@ mod native_encode_owner {
         assert_eq!(replay.memory_id, first.memory_id);
         assert_eq!(replay.lsn, 0);
         assert_eq!(replay.embedding_model_fp, first.embedding_model_fp);
-        assert_eq!(owner.encode(duplicate).await.unwrap(), replay);
+        assert_repeat_ack(owner.encode(duplicate).await.unwrap(), &replay);
         assert_eq!(owner.operator.embedded(), ["deduplicated memory"]);
         assert_eq!(owner.finish((1, 0)).await, [(first.memory_id, MODEL)]);
     }

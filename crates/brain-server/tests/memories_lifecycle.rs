@@ -460,7 +460,21 @@ async fn memories_lifecycle_supersede_race_replay_and_native_source() {
     })
     .await
     .expect("supersede replay must complete within the deadline");
-    assert_eq!(replay, answer);
+    // The replay answers the winner's replacement; its outstanding stages are
+    // those the replacement has not yet settled, so they can only have shrunk.
+    assert!(
+        replay
+            .pending_stages
+            .iter()
+            .all(|stage| answer.pending_stages.contains(stage)),
+        "a replay lists only stages still outstanding: {:?} after {:?}",
+        replay.pending_stages,
+        answer.pending_stages
+    );
+    assert_eq!(
+        (replay.memory_id, replay.superseded_id, replay.lsn),
+        (answer.memory_id, answer.superseded_id, answer.lsn)
+    );
     assert_replacement(&mut client, old, &answer).await;
     let expected_key = winner.key_id;
     drop((client, subscriber, first, second));
