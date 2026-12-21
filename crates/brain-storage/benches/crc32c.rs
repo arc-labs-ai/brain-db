@@ -6,7 +6,7 @@
 //! The bench measures throughput of `crc32c::crc32c` over four payload sizes
 //! that bracket the WAL record-payload distribution:
 //!
-//! - **64 B** — minimal-payload records (e.g., `UpdateKind`, `Reclaim`,
+//! - **64 B** — minimal-payload records (e.g., `Reclaim`,
 //!   `TxnBegin`).
 //! - **512 B** — typical `Forget` / `Link` records.
 //! - **2 KiB** — `Encode` payloads with a short text + vector reference.

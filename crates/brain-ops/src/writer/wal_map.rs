@@ -21,7 +21,6 @@
 //! Substrate phases with direct typed-payload counterparts:
 //! - UpsertMemory → WalPayload::Encode
 //! - Link / Unlink → WalPayload::Link / Unlink
-//! - UpdateKind / UpdateSession → matching payloads
 //! - UpsertRelation / Supersede(Relation) / Tombstone(Relation) → the
 //!   first-class relation payloads
 //!
@@ -60,7 +59,7 @@ use brain_storage::wal::kinds::WalRecordKind;
 use brain_storage::wal::payload::{
     EncodePayload, LinkPayload, PhaseBodyRecord, RelationLinkPayload, RelationSupersedePayload,
     RelationTombstonePayload, SpaceEncodePayload, SpaceEncodePayloadError, UnlinkPayload,
-    UpdateKindPayload, UpdateSessionPayload, WalPayload,
+    WalPayload,
 };
 
 use crate::upsert_phase::{
@@ -585,18 +584,6 @@ fn non_relation_phase_to_wal_payload(
                 }))
             }
         },
-
-        Phase::UpdateKind { id, new_kind } => Some(WalPayload::UpdateKind(UpdateKindPayload {
-            memory_id: *id,
-            new_kind: *new_kind,
-        })),
-
-        Phase::UpdateSession { id, new_session_id } => {
-            Some(WalPayload::UpdateSession(UpdateSessionPayload {
-                memory_id: *id,
-                new_session_id: *new_session_id,
-            }))
-        }
 
         // Opaque-body phases — durability rides on the redb commit; wire
         // replay flows through the post-commit typed-graph-event burst.
@@ -1958,40 +1945,6 @@ mod tests {
         };
         assert_eq!(up.source, NodeRef::Memory(MemoryId::pack(0, 1, 0)));
         assert_eq!(up.target, NodeRef::Memory(MemoryId::pack(0, 2, 0)));
-    }
-
-    #[test]
-    fn update_kind_maps_through() {
-        let phase = Phase::UpdateKind {
-            id: MemoryId::pack(0, 1, 0),
-            new_kind: MemoryKind::Semantic,
-        };
-        let w = write_for(phase.clone());
-        let WalPayload::UpdateKind(p) = phase_to_wal_payload(&phase, &w, Some(&test_keys()))
-            .unwrap()
-            .unwrap()
-        else {
-            panic!()
-        };
-        assert_eq!(p.memory_id, MemoryId::pack(0, 1, 0));
-        assert_eq!(p.new_kind, MemoryKind::Semantic);
-    }
-
-    #[test]
-    fn update_session_maps_through() {
-        let phase = Phase::UpdateSession {
-            id: MemoryId::pack(0, 1, 0),
-            new_session_id: SessionId(42),
-        };
-        let w = write_for(phase.clone());
-        let WalPayload::UpdateSession(p) = phase_to_wal_payload(&phase, &w, Some(&test_keys()))
-            .unwrap()
-            .unwrap()
-        else {
-            panic!()
-        };
-        assert_eq!(p.memory_id, MemoryId::pack(0, 1, 0));
-        assert_eq!(p.new_session_id, SessionId(42));
     }
 
     #[test]

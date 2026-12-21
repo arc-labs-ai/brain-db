@@ -14,7 +14,6 @@ use brain_metadata::{
 };
 use brain_protocol::ops::space_state::{Count, Known, UnknownReason};
 use brain_storage::recovery::MetadataSink;
-use brain_storage::wal::payload::{UpdateKindPayload, WalPayload};
 use brain_storage::{NamespaceUuid, SpaceIdentity};
 use proptest::prelude::*;
 use redb::{Database, ReadTransaction, ReadableDatabase, ReadableTable, WriteTransaction};
@@ -194,7 +193,7 @@ proptest! {
 }
 
 #[test]
-fn stats_match_exact_counts_packed_slot_endpoints_and_replay() {
+fn stats_match_exact_counts_at_packed_slot_endpoints_across_a_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("records.redb");
     let db = MetadataDb::open(&path).unwrap();
@@ -237,20 +236,23 @@ fn stats_match_exact_counts_packed_slot_endpoints_and_replay() {
     );
     drop(txn);
 
-    let payload = WalPayload::UpdateKind(UpdateKindPayload {
-        memory_id: MemoryId::pack(NAMESPACE, MAX_SLOT, 1),
-        new_kind: MemoryKind::Semantic,
-    });
-    db.apply(1, DAY, &payload).unwrap();
-    assert_replayed_endpoints(&db);
+    let semantic = Facets { kind: 1, ..facets };
+    let txn = db.write_txn().unwrap();
+    let _work = write_row(
+        &txn,
+        MemoryId::pack(NAMESPACE, MAX_SLOT, 1),
+        Some(&row(MAX_SLOT, &semantic)),
+    )
+    .unwrap();
+    txn.commit().unwrap();
+    assert_moved_endpoints(&db);
     drop(db);
 
     let db = MetadataDb::open(path).unwrap();
-    db.apply(1, DAY, &payload).unwrap();
-    assert_replayed_endpoints(&db);
+    assert_moved_endpoints(&db);
 }
 
-fn assert_replayed_endpoints(db: &MetadataDb) {
+fn assert_moved_endpoints(db: &MetadataDb) {
     let txn = db.read_txn().unwrap();
     let stats = RedbSpaceStats::new(&txn, scope());
     for (kind, slot) in [(0, 0), (1, MAX_SLOT)] {
@@ -800,7 +802,7 @@ fn memories_stats_census_and_restore_transitions() {
     use brain_metadata::tables::statement::{metadata_from_statement, StatementMetadata};
     use brain_storage::wal::payload::{
         EncodePayload, ForgetMode, ForgetPayload, ForgetReason, ReclaimPayload, RestorePayload,
-        SpaceTransactionOperation, SpaceTransactionPayload,
+        SpaceTransactionOperation, SpaceTransactionPayload, WalPayload,
     };
     use brain_storage::wal::record::Lsn;
 

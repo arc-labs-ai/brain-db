@@ -5,7 +5,7 @@
 //!
 //! ## Discriminant ranges
 //!
-//! - **1, 3..=4, 6 and 8..=14** — substrate kinds.
+//! - **1, 3..=4, 6 and 10..=14** — substrate kinds.
 //! - **0x10..=0x51** — typed-graph kinds ("WAL frame types") carried as
 //!   opaque bodies, with reserved gaps inside the block for grouping.
 //!   `0x23..=0x25` are the three currency-moving statement operations
@@ -34,8 +34,6 @@ pub enum WalRecordKind {
     Link = 3,
     Unlink = 4,
     Reclaim = 6,
-    UpdateKind = 8,
-    UpdateSession = 9,
     CheckpointBegin = 10,
     CheckpointEnd = 11,
     TxnBegin = 12,
@@ -136,8 +134,6 @@ impl WalRecordKind {
             3 => Self::Link,
             4 => Self::Unlink,
             6 => Self::Reclaim,
-            8 => Self::UpdateKind,
-            9 => Self::UpdateSession,
             10 => Self::CheckpointBegin,
             11 => Self::CheckpointEnd,
             12 => Self::TxnBegin,
@@ -202,8 +198,6 @@ pub const ALL_KINDS: &[WalRecordKind] = &[
     WalRecordKind::Link,
     WalRecordKind::Unlink,
     WalRecordKind::Reclaim,
-    WalRecordKind::UpdateKind,
-    WalRecordKind::UpdateSession,
     WalRecordKind::CheckpointBegin,
     WalRecordKind::CheckpointEnd,
     WalRecordKind::TxnBegin,
@@ -257,8 +251,6 @@ mod tests {
         assert_eq!(WalRecordKind::Link.as_u8(), 3);
         assert_eq!(WalRecordKind::Unlink.as_u8(), 4);
         assert_eq!(WalRecordKind::Reclaim.as_u8(), 6);
-        assert_eq!(WalRecordKind::UpdateKind.as_u8(), 8);
-        assert_eq!(WalRecordKind::UpdateSession.as_u8(), 9);
         assert_eq!(WalRecordKind::CheckpointBegin.as_u8(), 10);
         assert_eq!(WalRecordKind::CheckpointEnd.as_u8(), 11);
         assert_eq!(WalRecordKind::TxnBegin.as_u8(), 12);
@@ -314,6 +306,8 @@ mod tests {
         assert_eq!(WalRecordKind::from_u8(0), None); // reserved
         assert_eq!(WalRecordKind::from_u8(5), None); // gap in the substrate block
         assert_eq!(WalRecordKind::from_u8(7), None);
+        assert_eq!(WalRecordKind::from_u8(8), None);
+        assert_eq!(WalRecordKind::from_u8(9), None);
         assert_eq!(WalRecordKind::from_u8(15), None);
         // Gaps inside the opaque-body block (entity 0x16..=0x1F, etc.).
         assert_eq!(WalRecordKind::from_u8(0x16), None);
@@ -335,10 +329,10 @@ mod tests {
         let seen: std::collections::HashSet<u8> = ALL_KINDS.iter().map(|k| k.as_u8()).collect();
         assert_eq!(
             seen.len(),
-            43,
-            "11 substrate + 18 graph + 2 registry + 12 typed memory and space kinds"
+            41,
+            "9 substrate + 18 graph + 2 registry + 12 typed memory and space kinds"
         );
-        for v in [1, 3, 4, 6, 8, 9, 10, 11, 12, 13, 14] {
+        for v in [1, 3, 4, 6, 10, 11, 12, 13, 14] {
             assert!(
                 seen.contains(&v),
                 "substrate kind {v} missing from ALL_KINDS"

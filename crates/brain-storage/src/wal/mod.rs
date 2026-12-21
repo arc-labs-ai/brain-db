@@ -21,7 +21,7 @@ pub use payload::{
     ForgetMode, ForgetPayload, ForgetReason, LinkPayload, ReclaimPayload, RelationLinkPayload,
     RelationSupersedePayload, RelationTombstonePayload, SpaceEncodePayload,
     SpaceEncodePayloadError, TxnAbortPayload, TxnBeginPayload, TxnCommitPayload, UnlinkPayload,
-    UpdateKindPayload, UpdateSessionPayload, WalPayload, WalPayloadError, VECTOR_DIMS_MAX,
+    WalPayload, WalPayloadError, VECTOR_DIMS_MAX,
 };
 pub use reader::{DecodeFailure, SegmentInfo, SurvivorScan, WalReadError, WalReader};
 pub use record::{

@@ -604,18 +604,6 @@ impl ReclaimPayload {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UpdateKindPayload {
-    pub memory_id: MemoryId,
-    pub new_kind: MemoryKind,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UpdateSessionPayload {
-    pub memory_id: MemoryId,
-    pub new_session_id: SessionId,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CheckpointBeginPayload {
     pub checkpoint_id: u64,
     pub started_at_unix_nanos: u64,
@@ -783,8 +771,6 @@ pub enum WalPayload {
     Link(LinkPayload),
     Unlink(UnlinkPayload),
     Reclaim(ReclaimPayload),
-    UpdateKind(UpdateKindPayload),
-    UpdateSession(UpdateSessionPayload),
     CheckpointBegin(CheckpointBeginPayload),
     CheckpointEnd(CheckpointEndPayload),
     TxnBegin(TxnBeginPayload),
@@ -814,8 +800,6 @@ impl WalPayload {
             Self::Link(_) => WalRecordKind::Link,
             Self::Unlink(_) => WalRecordKind::Unlink,
             Self::Reclaim(_) => WalRecordKind::Reclaim,
-            Self::UpdateKind(_) => WalRecordKind::UpdateKind,
-            Self::UpdateSession(_) => WalRecordKind::UpdateSession,
             Self::CheckpointBegin(_) => WalRecordKind::CheckpointBegin,
             Self::CheckpointEnd(_) => WalRecordKind::CheckpointEnd,
             Self::TxnBegin(_) => WalRecordKind::TxnBegin,
@@ -837,8 +821,6 @@ impl WalPayload {
             Self::Link(p) => encode_link(p, &mut out),
             Self::Unlink(p) => encode_unlink(p, &mut out),
             Self::Reclaim(p) => encode_reclaim(p, &mut out),
-            Self::UpdateKind(p) => encode_update_kind(p, &mut out),
-            Self::UpdateSession(p) => encode_update_session(p, &mut out),
             Self::CheckpointBegin(p) => encode_checkpoint_begin(p, &mut out),
             Self::CheckpointEnd(p) => encode_checkpoint_end(p, &mut out),
             Self::TxnBegin(p) => encode_txn_begin(p, &mut out),
@@ -880,8 +862,6 @@ impl WalPayload {
             WalRecordKind::Link => Self::Link(decode_link(&mut r)?),
             WalRecordKind::Unlink => Self::Unlink(decode_unlink(&mut r)?),
             WalRecordKind::Reclaim => Self::Reclaim(decode_reclaim(&mut r)?),
-            WalRecordKind::UpdateKind => Self::UpdateKind(decode_update_kind(&mut r)?),
-            WalRecordKind::UpdateSession => Self::UpdateSession(decode_update_session(&mut r)?),
             WalRecordKind::CheckpointBegin => {
                 Self::CheckpointBegin(decode_checkpoint_begin(&mut r)?)
             }
@@ -1641,30 +1621,6 @@ fn decode_reclaim(r: &mut Reader<'_>) -> Result<ReclaimPayload, WalPayloadError>
     })
 }
 
-fn encode_update_kind(p: &UpdateKindPayload, out: &mut Vec<u8>) {
-    put_memory_id(out, p.memory_id);
-    out.push(memory_kind_to_u8(p.new_kind));
-}
-
-fn decode_update_kind(r: &mut Reader<'_>) -> Result<UpdateKindPayload, WalPayloadError> {
-    Ok(UpdateKindPayload {
-        memory_id: r.memory_id()?,
-        new_kind: memory_kind_from_u8(r.u8()?)?,
-    })
-}
-
-fn encode_update_session(p: &UpdateSessionPayload, out: &mut Vec<u8>) {
-    put_memory_id(out, p.memory_id);
-    put_u64_le(out, p.new_session_id.raw());
-}
-
-fn decode_update_session(r: &mut Reader<'_>) -> Result<UpdateSessionPayload, WalPayloadError> {
-    Ok(UpdateSessionPayload {
-        memory_id: r.memory_id()?,
-        new_session_id: SessionId::from(r.u64_le()?),
-    })
-}
-
 fn encode_checkpoint_begin(p: &CheckpointBeginPayload, out: &mut Vec<u8>) {
     put_u64_le(out, p.checkpoint_id);
     put_u64_le(out, p.started_at_unix_nanos);
@@ -2090,14 +2046,6 @@ mod tests {
                 memory_id: mid(0xDEAD_BEEF),
                 at_unix_nanos: 1_700_000_000_000_000_002,
             }),
-            WalPayload::UpdateKind(UpdateKindPayload {
-                memory_id: mid(21),
-                new_kind: MemoryKind::Semantic,
-            }),
-            WalPayload::UpdateSession(UpdateSessionPayload {
-                memory_id: mid(22),
-                new_session_id: SessionId(99),
-            }),
             WalPayload::CheckpointBegin(CheckpointBeginPayload {
                 checkpoint_id: 100,
                 started_at_unix_nanos: 1_700_000_000_000_000_000,
@@ -2163,11 +2111,11 @@ mod tests {
 
     #[test]
     fn one_variant_per_spec_kind() {
-        // 11 substrate kinds + 3 typed-relation kinds = 14 first-class
+        // 9 substrate kinds + 3 typed-relation kinds = 12 first-class
         // payload kinds. The fixture function must hit every one.
         let payloads = all_variants();
         let kinds: std::collections::HashSet<_> = payloads.iter().map(|p| p.kind()).collect();
-        assert_eq!(kinds.len(), 14);
+        assert_eq!(kinds.len(), 12);
     }
 
     #[test]
@@ -2274,15 +2222,15 @@ mod tests {
 
     #[test]
     fn bad_memory_kind_rejected() {
-        // UpdateKind has a single MemoryKind byte at offset 16.
-        let p = WalPayload::UpdateKind(UpdateKindPayload {
-            memory_id: mid(1),
-            new_kind: MemoryKind::Episodic,
-        });
+        // Encode carries memory id (16) + request id (16) + space id (16) +
+        // namespace (4) + session (8), so its MemoryKind byte is at offset 60.
+        let p = all_variants().swap_remove(0);
+        assert!(matches!(p, WalPayload::Encode(_)));
         let mut bytes = p.encode_to_bytes();
-        bytes[16] = 99;
+        assert_eq!(bytes[60], 0, "Episodic encodes as 0");
+        bytes[60] = 99;
         assert_eq!(
-            WalPayload::decode(WalRecordKind::UpdateKind, &bytes),
+            WalPayload::decode(WalRecordKind::Encode, &bytes),
             Err(WalPayloadError::BadMemoryKind(99))
         );
     }

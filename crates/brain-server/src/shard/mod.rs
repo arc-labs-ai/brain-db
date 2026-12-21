@@ -8846,7 +8846,7 @@ mod tests {
             WalRecordKind::Encode,
             WalRecordKind::SpaceCreate,
             WalRecordKind::SpaceDelete,
-            WalRecordKind::UpdateKind,
+            WalRecordKind::Link,
         ] {
             let watermark = RedbCommittedWatermark::sealed_through(10);
             let (reply, receiver) = flume::bounded(1);

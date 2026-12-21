@@ -76,7 +76,7 @@ The `memories` primary table is `MemoryId`-keyed; the `(namespace_id, space_id)`
 
 #### 2.2 Kind
 
-One of `Episodic`, `Semantic`, `Consolidated`. Set at creation; can be changed via `UPDATE_KIND` operation.
+One of `Episodic`, `Semantic`, `Consolidated`. Set at creation; extraction may reclassify it from the statements it produced.
 
 #### 2.3 Text size
 
@@ -786,7 +786,6 @@ Currently, Brain enforces idempotency-required for:
 - FORGET
 - LINK
 - UNLINK
-- UPDATE_KIND, UPDATE_SESSION
 - TXN_BEGIN, TXN_COMMIT
 
 For these operations, RequestId is mandatory. The wire protocol's validation checks for it.

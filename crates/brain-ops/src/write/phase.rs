@@ -317,19 +317,6 @@ pub enum Phase {
         at_unix_nanos: u64,
     },
 
-    /// Mutate a memory's kind classification. No production submitter:
-    /// reclassification is an admin concern and no operation
-    /// reclassifies a memory.
-    UpdateKind { id: MemoryId, new_kind: MemoryKind },
-
-    /// Move a memory to another session, re-keying its timeline index
-    /// entry. No production submitter: no operation moves a memory
-    /// between sessions.
-    UpdateSession {
-        id: MemoryId,
-        new_session_id: SessionId,
-    },
-
     /// Full-row replace of an existing entity. Carries the post-edit
     /// state; apply re-reads the current row to preserve immutable
     /// fields (id, entity_type, created_at) and applies the replacement
@@ -583,8 +570,6 @@ pub enum PhaseAck {
         tombstoned_at_unix_nanos: u64,
     },
     Superseded(SupersedeTarget, SupersedeReplacementId),
-    KindUpdated,
-    ContextUpdated,
     EntityUpdated {
         id: EntityId,
         /// Snapshotted post-commit entity row so the handler can return
@@ -678,8 +663,6 @@ pub enum WritePhase {
     ResolveConflict,
     VoidStatement,
     RetierStatement,
-    UpdateKind,
-    UpdateSession,
     UpdateEntity,
     RenameEntity,
     UnmergeEntities,
@@ -691,7 +674,7 @@ pub enum WritePhase {
 }
 
 impl WritePhase {
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 20] = [
         Self::UpsertMemory,
         Self::UpsertEntity,
         Self::UpsertStatement,
@@ -704,8 +687,6 @@ impl WritePhase {
         Self::ResolveConflict,
         Self::VoidStatement,
         Self::RetierStatement,
-        Self::UpdateKind,
-        Self::UpdateSession,
         Self::UpdateEntity,
         Self::RenameEntity,
         Self::UnmergeEntities,
@@ -731,8 +712,6 @@ impl WritePhase {
             Self::ResolveConflict => "resolve_conflict",
             Self::VoidStatement => "void_statement",
             Self::RetierStatement => "retier_statement",
-            Self::UpdateKind => "update_kind",
-            Self::UpdateSession => "update_session",
             Self::UpdateEntity => "update_entity",
             Self::RenameEntity => "rename_entity",
             Self::UnmergeEntities => "unmerge_entities",
@@ -804,8 +783,6 @@ impl Phase {
             Self::ResolveConflict { .. } => WritePhase::ResolveConflict,
             Self::VoidStatement { .. } => WritePhase::VoidStatement,
             Self::RetierStatement { .. } => WritePhase::RetierStatement,
-            Self::UpdateKind { .. } => WritePhase::UpdateKind,
-            Self::UpdateSession { .. } => WritePhase::UpdateSession,
             Self::UpdateEntity { .. } => WritePhase::UpdateEntity,
             Self::RenameEntity { .. } => WritePhase::RenameEntity,
             Self::UnmergeEntities { .. } => WritePhase::UnmergeEntities,

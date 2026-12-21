@@ -79,8 +79,6 @@ For each valid record, recovery applies its effect:
 | UPDATE_SALIENCE | Update memory's salience in metadata |
 | RECLAIM | Delete the exact memory and scoped/by-id residue atomically with monotonic version retirement; complete aid-cache cleanup; preserve a newer arena version |
 | CONSOLIDATE | Materialize metadata for the recorded slot, copy sealed payloads to redb, add DERIVED_FROM edges |
-| UPDATE_KIND | Update kind field in metadata |
-| UPDATE_SESSION | Update session_id in metadata |
 | SPACE_TRANSACTION | Apply the ordered members atomically in the exact records generation. FORGET applies the tombstone and cascade. RESTORE reactivates a soft-forgotten memory and reverses the applicable cascade effects. A matching committed receipt skips reapplication. |
 | TXN_BEGIN | Note the txn_id; queue subsequent records |
 | TXN_COMMIT | Apply queued records atomically |

@@ -1,8 +1,8 @@
 //! Apply functions for memory-shaped phases.
 //!
-//! Covers: UpsertMemory, UpdateKind, and UpdateSession.
+//! Covers: UpsertMemory.
 
-use brain_core::{MemoryId, MemoryKind, SessionId, SpaceId};
+use brain_core::{MemoryKind, SpaceId};
 use brain_metadata::extraction::queue::ExtractionQueueError;
 use brain_metadata::registry::RegistryError;
 use brain_metadata::space_stats::{record_transition, StatsBudget, StatsImage};
@@ -12,7 +12,7 @@ use brain_metadata::tables::memory::{
 };
 use brain_metadata::tables::memory_payload::{self, MemoryKeying};
 use brain_planner::executor::writer::WriteRefusal;
-use redb::{ReadableTable, WriteTransaction};
+use redb::WriteTransaction;
 
 use super::ApplyError;
 use crate::write::{Phase, PhaseAck, Write};
@@ -249,103 +249,9 @@ pub fn apply_upsert_memory(
     Ok(PhaseAck::UpsertedMemory(*id))
 }
 
-/// Apply [`Phase::UpdateKind`].
-pub fn apply_update_kind(
-    wtxn: &WriteTransaction,
-    phase: &Phase,
-    _write: &Write,
-) -> Result<PhaseAck, ApplyError> {
-    let Phase::UpdateKind { id, new_kind } = phase else {
-        return Err(ApplyError::PhaseMisShape("expected UpdateKind"));
-    };
-    let mut row = load_memory(wtxn, *id)?;
-    row.kind = memory_kind_to_u8(*new_kind);
-    write_memory(wtxn, *id, row)?;
-    Ok(PhaseAck::KindUpdated)
-}
-
-/// Apply [`Phase::UpdateSession`].
-pub fn apply_update_session(
-    wtxn: &WriteTransaction,
-    phase: &Phase,
-    _write: &Write,
-) -> Result<PhaseAck, ApplyError> {
-    let Phase::UpdateSession { id, new_session_id } = phase else {
-        return Err(ApplyError::PhaseMisShape("expected UpdateSession"));
-    };
-    let mut row = load_memory(wtxn, *id)?;
-    let old_session_id = SessionId(row.session_id);
-    let ingested_at = row.ingested_at;
-    row.session_id = new_session_id.raw();
-    write_memory(wtxn, *id, row.clone())?;
-
-    // Update the timeline index — the key includes session_id, so we
-    // remove the old entry and insert the new one.
-    {
-        let mut timeline_t = wtxn
-            .open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE)
-            .map_err(|e| ApplyError::storage("open TIMELINE", &e))?;
-        let old_key = space_timeline_key(
-            row.namespace_id,
-            row.space_id_bytes,
-            ingested_at,
-            old_session_id.raw(),
-            id.to_be_bytes(),
-        );
-        let _ = timeline_t
-            .remove(old_key.as_slice())
-            .map_err(|e| ApplyError::storage("TIMELINE remove (session change)", &e))?;
-        let new_key = space_timeline_key(
-            row.namespace_id,
-            row.space_id_bytes,
-            ingested_at,
-            new_session_id.raw(),
-            id.to_be_bytes(),
-        );
-        timeline_t
-            .insert(new_key.as_slice(), ())
-            .map_err(|e| ApplyError::storage("TIMELINE insert (session change)", &e))?;
-    }
-
-    Ok(PhaseAck::ContextUpdated)
-}
-
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-fn load_memory(wtxn: &WriteTransaction, id: MemoryId) -> Result<MemoryMetadata, ApplyError> {
-    let t = wtxn
-        .open_table(MEMORIES_TABLE)
-        .map_err(|e| ApplyError::storage("open MEMORIES", &e))?;
-    let row_guard = t
-        .get(&id.to_be_bytes())
-        .map_err(|e| ApplyError::storage("MEMORIES get", &e))?;
-    let Some(guard) = row_guard else {
-        return Err(ApplyError::NotFound {
-            what: "memory",
-            detail: format!("{id:?}"),
-        });
-    };
-    Ok(guard.value())
-}
-
-fn write_memory(
-    wtxn: &WriteTransaction,
-    id: MemoryId,
-    row: MemoryMetadata,
-) -> Result<(), ApplyError> {
-    let after = StatsImage::of(&row);
-    let mut t = wtxn
-        .open_table(MEMORIES_TABLE)
-        .map_err(|e| ApplyError::storage("open MEMORIES", &e))?;
-    let displaced = t
-        .insert(&id.to_be_bytes(), row)
-        .map_err(|e| ApplyError::storage("MEMORIES insert", &e))?
-        .map(|old| StatsImage::of(&old.value()));
-    drop(t);
-    record_stats(wtxn, displaced, after)
-}
 
 /// Move the memory's slot between its space's stats bitmaps in the same
 /// transaction as the row write.
@@ -362,19 +268,13 @@ fn space_id_bytes(a: SpaceId) -> [u8; 16] {
     a.into()
 }
 
-fn memory_kind_to_u8(k: MemoryKind) -> u8 {
-    match k {
-        MemoryKind::Episodic => 0,
-        MemoryKind::Semantic => 1,
-        MemoryKind::Consolidated => 2,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use brain_core::{MemoryId, SessionId};
     use brain_embed::VECTOR_DIM;
     use brain_metadata::MetadataDb;
+    use redb::ReadableTable;
     use tempfile::TempDir;
 
     use crate::write::{Phase, Write, WriteId};
@@ -554,39 +454,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn update_kind_persists() {
-        let (_dir, db) = open_db();
-        let id = MemoryId::pack(0, 1, 0);
-        let space = SpaceId::new();
-        let write = fresh_write_for(space);
-        {
-            let wtxn = db.write_txn().unwrap();
-            apply_upsert_memory(
-                &wtxn,
-                &brain_metadata::registry::keys::InMemorySpaceKeys::new(),
-                &brain_metadata::tables::entity_mention::fixture_entity_keys(),
-                &fixture_phase(id),
-                &write,
-            )
-            .unwrap();
-            wtxn.commit().unwrap();
-        }
-        let phase = Phase::UpdateKind {
-            id,
-            new_kind: MemoryKind::Semantic,
-        };
-        {
-            let wtxn = db.write_txn().unwrap();
-            apply_update_kind(&wtxn, &phase, &write).unwrap();
-            wtxn.commit().unwrap();
-        }
-        let rtxn = db.read_txn().unwrap();
-        let t = rtxn.open_table(MEMORIES_TABLE).unwrap();
-        let row = t.get(&id.to_be_bytes()).unwrap().unwrap().value();
-        assert_eq!(row.kind, 1); // Semantic
-    }
-
     /// A WAL replay of an ENCODE whose memory the store already holds leaves the
     /// memory listed once and its space counting one. A record replays on every
     /// boot after a crash; replaying it is not a second write.
@@ -723,18 +590,13 @@ mod tests {
     ) -> Result<PhaseAck, ApplyError> {
         let write = stats_write();
         let wtxn = db.write_txn().unwrap();
-        let applied = match phase {
-            Phase::UpsertMemory { .. } => apply_upsert_memory(
-                &wtxn,
-                keys,
-                &brain_metadata::tables::entity_mention::fixture_entity_keys(),
-                phase,
-                &write,
-            ),
-            Phase::UpdateKind { .. } => apply_update_kind(&wtxn, phase, &write),
-            Phase::UpdateSession { .. } => apply_update_session(&wtxn, phase, &write),
-            _ => panic!("not a memory phase"),
-        };
+        let applied = apply_upsert_memory(
+            &wtxn,
+            keys,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            phase,
+            &write,
+        );
         if applied.is_ok() {
             wtxn.commit().unwrap();
         } else {
@@ -798,7 +660,7 @@ mod tests {
     }
 
     #[test]
-    fn stats_follow_upsert_kind_and_session() {
+    fn stats_follow_an_upsert_and_its_replacement() {
         use brain_metadata::space_stats::StatsDimension::{Day, Kind, Session};
         let (_dir, db) = open_indexed_stats_db();
         let keys = brain_metadata::registry::keys::InMemorySpaceKeys::new();
@@ -810,29 +672,16 @@ mod tests {
         assert_eq!(stats_cardinality(&db, Day(4)), 1);
         assert_stats_match_recount(&db, "upsert");
 
-        let kind = Phase::UpdateKind {
-            id: stats_id(slot),
-            new_kind: MemoryKind::Semantic,
-        };
-        stats_apply(&db, &keys, &kind).unwrap();
+        stats_apply(&db, &keys, &stats_upsert(slot, MemoryKind::Semantic, 8, 4)).unwrap();
         assert_eq!(stats_cardinality(&db, Kind(0)), 0);
         assert_eq!(stats_cardinality(&db, Kind(1)), 1);
-        assert_eq!(stats_cardinality(&db, Session(7)), 1);
-        assert_stats_match_recount(&db, "update kind");
-
-        let session = Phase::UpdateSession {
-            id: stats_id(slot),
-            new_session_id: SessionId(8),
-        };
-        stats_apply(&db, &keys, &session).unwrap();
         assert_eq!(stats_cardinality(&db, Session(7)), 0);
         assert_eq!(stats_cardinality(&db, Session(8)), 1);
-        assert_eq!(stats_cardinality(&db, Kind(1)), 1);
-        assert_stats_match_recount(&db, "update session");
+        assert_stats_match_recount(&db, "replacement");
     }
 
-    /// A seeded sequence of the real memory applies over a small pool of
-    /// slots. After every committed phase the index equals a recount.
+    /// A seeded sequence of memory upserts and replacements over a small
+    /// pool of slots. After every committed phase the index equals a recount.
     #[test]
     fn stats_equal_a_recount_after_every_memory_apply() {
         let kinds = [
@@ -850,28 +699,13 @@ mod tests {
                 state ^= state << 17;
                 state
             };
-            let mut written = [false; 6];
             for step in 0..120 {
                 let roll = next();
                 let slot = roll % 6;
-                let pick = |n: u64| ((roll >> 8) % n) as usize;
-                let phase = match (roll >> 4) % 3 {
-                    _ if !written[slot as usize] => {
-                        stats_upsert(slot, kinds[pick(3)], (roll >> 16) % 3, (roll >> 24) % 2)
-                    }
-                    0 => Phase::UpdateKind {
-                        id: stats_id(slot),
-                        new_kind: kinds[pick(3)],
-                    },
-                    1 => Phase::UpdateSession {
-                        id: stats_id(slot),
-                        new_session_id: SessionId((roll >> 16) % 3),
-                    },
-                    _ => stats_upsert(slot, kinds[pick(3)], (roll >> 16) % 3, (roll >> 24) % 2),
-                };
+                let kind = kinds[((roll >> 8) % 3) as usize];
+                let phase = stats_upsert(slot, kind, (roll >> 16) % 3, (roll >> 24) % 2);
                 stats_apply(&db, &keys, &phase)
                     .unwrap_or_else(|e| panic!("seed {seed:#x} step {step}: {e:?}"));
-                written[slot as usize] = true;
                 assert_stats_match_recount(&db, &format!("seed {seed:#x} step {step}"));
             }
         }

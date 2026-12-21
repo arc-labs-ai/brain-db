@@ -255,8 +255,6 @@ The `record_type` byte:
 | 5 | UPDATE_SALIENCE | A memory's salience was updated |
 | 6 | RECLAIM | A tombstoned slot was reclaimed |
 | 7 | CONSOLIDATE | The consolidation worker created a Consolidated memory |
-| 8 | UPDATE_KIND | A memory's kind was changed |
-| 9 | UPDATE_SESSION | A memory's session was changed |
 | 10 | CHECKPOINT_BEGIN | A checkpoint started |
 | 11 | CHECKPOINT_END | A checkpoint completed |
 | 12 | TXN_BEGIN | A transaction started |
@@ -485,24 +483,6 @@ struct ConsolidatePayload {
 ```
 
 Plus the implied edges: `DERIVED_FROM` from the new memory to each source. These edges get their own LINK records, written as part of the same transaction (TXN_BEGIN/TXN_COMMIT bracket).
-
-### 12. UPDATE_KIND record payload
-
-```
-struct UpdateKindRecord {
-    memory_id: MemoryId,
-    new_kind: u8,
-}
-```
-
-### 13. UPDATE_SESSION record payload
-
-```
-struct UpdateSessionRecord {
-    memory_id: MemoryId,
-    new_session_id: SessionId,
-}
-```
 
 ### 14. Transaction records
 

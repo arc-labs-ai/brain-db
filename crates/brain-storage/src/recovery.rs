@@ -1602,11 +1602,9 @@ fn home_of<'a>(lsn: u64, payload: &'a WalPayload) -> Result<Home<'a>, RecoveryEr
         WalPayload::RelationLink(p) => Ok(Home::Namespace(p.namespace_id)),
         WalPayload::RelationSupersede(p) => Ok(Home::Namespace(p.new.namespace_id)),
         WalPayload::RelationTombstone(p) => Ok(Home::Namespace(p.namespace_id)),
-        // The id alone: these records carry no scope field, and the namespace
-        // in the id is what makes the row they touch nameable at all.
+        // The id alone: this record carries no scope field, and the namespace
+        // in the id is what makes the row it touches nameable at all.
         WalPayload::Reclaim(p) => Ok(Home::Namespace(p.memory_id.namespace())),
-        WalPayload::UpdateKind(p) => Ok(Home::Namespace(p.memory_id.namespace())),
-        WalPayload::UpdateSession(p) => Ok(Home::Namespace(p.memory_id.namespace())),
         // Shard-level state. A checkpoint's durable point covers every store on
         // the shard and a transaction bracket only moves the LSN watermark, so
         // neither belongs to a tenant.
@@ -1666,8 +1664,6 @@ fn apply_to_arena(
         // Metadata-only or no-op on the arena.
         WalPayload::Link(_)
         | WalPayload::Unlink(_)
-        | WalPayload::UpdateKind(_)
-        | WalPayload::UpdateSession(_)
         | WalPayload::CheckpointBegin(_)
         | WalPayload::CheckpointEnd(_)
         | WalPayload::TxnBegin(_)

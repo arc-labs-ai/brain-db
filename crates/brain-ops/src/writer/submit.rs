@@ -1313,8 +1313,7 @@ fn retire_question_aids(store: &brain_metadata::MetadataDb, statement: brain_cor
 ///
 /// Memory phases (UpsertMemory, Link, Unlink) and
 /// typed-graph phases (UpsertEntity, ...) publish their corresponding
-/// event types. Phases without a wire surface (UpdateKind, UpdateSession)
-/// expose metrics without publishing subscriber events.
+/// event types.
 fn publish_events_for(writer: &RealWriterHandle, write: &Write, committed_at_unix_nanos: u64) {
     let Some(bus) = writer.event_bus() else {
         // No bus wired — test path or no-schema deployment that
@@ -1451,14 +1450,9 @@ fn phase_to_envelope(
         | Phase::ApproveMerge { .. }
         | Phase::RejectMerge { .. } => None,
 
-        // Substrate phases without a subscribe-feed surface — their
-        // observability is metrics-only. Kind and session changes do not
-        // publish memory-subscribe events.
-        Phase::UpdateKind { .. }
-        | Phase::UpdateSession { .. }
         // Registry phases publish no memory-subscribe event; their wire
         // response comes straight from the handler's WriteAck.
-        | Phase::SpaceCreate { .. }
+        Phase::SpaceCreate { .. }
         | Phase::SpaceDelete { .. }
         // The currency-moving phases publish no memory-subscribe event; the
         // graph-event fan-out for a void runs on the handler path and the

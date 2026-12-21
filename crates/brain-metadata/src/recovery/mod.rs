@@ -13,7 +13,7 @@
 //! `phases` families implement a private replay trait declared here, so
 //! their apply paths are reachable only through this dispatch.
 //!
-//! - [`memory`] — Encode / UpdateKind / UpdateSession
+//! - [`memory`] — Encode
 //! - `edge` — Link / Unlink
 //! - [`relation`] — RelationLink / RelationSupersede / RelationTombstone
 //! - `phases` — `PhaseBody(_)`: entity, statement, schema, space and
@@ -37,8 +37,7 @@ use brain_core::EdgeKind;
 use brain_storage::recovery::{MetadataSink, MetadataSinkError};
 use brain_storage::wal::payload::{
     EdgePayload, EncodePayload, LinkPayload, PhaseBodyRecord, RelationLinkPayload,
-    RelationSupersedePayload, RelationTombstonePayload, UnlinkPayload, UpdateKindPayload,
-    UpdateSessionPayload, WalPayload,
+    RelationSupersedePayload, RelationTombstonePayload, UnlinkPayload, WalPayload,
 };
 use redb::{ReadableTable, WriteTransaction};
 
@@ -79,8 +78,6 @@ impl MetadataSink for MetadataDb {
             WalPayload::Link(p) => self.apply_link(lsn, timestamp_ns, p),
             WalPayload::Unlink(p) => self.apply_unlink(lsn, timestamp_ns, p),
             WalPayload::Reclaim(p) => self.apply_reclaim(lsn, p),
-            WalPayload::UpdateKind(p) => self.apply_update_kind(lsn, timestamp_ns, p),
-            WalPayload::UpdateSession(p) => self.apply_update_session(lsn, timestamp_ns, p),
             WalPayload::CheckpointBegin(p) => {
                 self.bump_next_lsn(lsn)?;
                 self.note_checkpoint_begin(p.checkpoint_id, p.started_at_unix_nanos);
@@ -110,27 +107,13 @@ impl MetadataSink for MetadataDb {
 // family module and is reachable only through the sink dispatch above.
 // ---------------------------------------------------------------------------
 
-/// Replay of encode and memory field updates, implemented in [`memory`].
+/// Replay of encode, implemented in [`memory`].
 trait MemoryReplay {
     fn apply_encode(
         &self,
         lsn: u64,
         timestamp_ns: u64,
         p: &EncodePayload,
-    ) -> Result<(), MetadataSinkError>;
-
-    fn apply_update_kind(
-        &self,
-        lsn: u64,
-        timestamp_ns: u64,
-        p: &UpdateKindPayload,
-    ) -> Result<(), MetadataSinkError>;
-
-    fn apply_update_session(
-        &self,
-        lsn: u64,
-        timestamp_ns: u64,
-        p: &UpdateSessionPayload,
     ) -> Result<(), MetadataSinkError>;
 }
 
@@ -620,8 +603,7 @@ mod tests {
     use crate::tables::edge::{EDGES_REVERSE_TABLE, EDGES_TABLE};
     use crate::tables::idempotency::{response_kind, IDEMPOTENCY_TABLE};
     use crate::tables::memory::{
-        flags, space_timeline_session_id, MEMORIES_BY_SCOPE_TABLE,
-        MEMORIES_BY_SPACE_TIMELINE_TABLE, MEMORIES_TABLE,
+        flags, MEMORIES_BY_SCOPE_TABLE, MEMORIES_BY_SPACE_TIMELINE_TABLE, MEMORIES_TABLE,
     };
     use crate::tables::memory_artifacts::{ArtifactSection, ARTIFACT_SECTIONS_TABLE};
     use crate::tables::memory_payload::artifact_sections_present;
@@ -632,7 +614,7 @@ mod tests {
     use brain_storage::wal::payload::{
         CheckpointBeginPayload, CheckpointEndPayload, EdgePayload, EncodePayload, ForgetMode,
         ForgetPayload, ForgetReason, LinkPayload, ReclaimPayload, RestorePayload, TxnBeginPayload,
-        UnlinkPayload, UpdateKindPayload, UpdateSessionPayload, WalPayload,
+        UnlinkPayload, WalPayload,
     };
     use redb::TableHandle;
     use std::path::PathBuf;
@@ -2916,78 +2898,6 @@ mod tests {
         );
     }
 
-    // ---------- UpdateKind / UpdateSession ----------
-
-    #[test]
-    fn update_kind_changes_memory_kind() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = MetadataDb::open(db_path(&dir))
-            .unwrap()
-            .with_entity_keys(std::sync::Arc::new(
-                crate::tables::entity_mention::fixture_entity_keys(),
-            ))
-            .with_space_keys(std::sync::Arc::new(
-                crate::registry::keys::InMemorySpaceKeys::new(),
-            ));
-        let enc = sample_encode(1, 1);
-        let id = enc.memory_id;
-        db.apply(1, TS, &WalPayload::Encode(enc)).unwrap();
-        db.apply(
-            2,
-            TS + 1,
-            &WalPayload::UpdateKind(UpdateKindPayload {
-                memory_id: id,
-                new_kind: MemoryKind::Semantic,
-            }),
-        )
-        .unwrap();
-
-        let rtxn = db.read_txn().unwrap();
-        let m = rtxn
-            .open_table(MEMORIES_TABLE)
-            .unwrap()
-            .get(&id.to_be_bytes())
-            .unwrap()
-            .unwrap()
-            .value();
-        assert_eq!(m.kind, memory_kind_to_u8(MemoryKind::Semantic));
-    }
-
-    #[test]
-    fn update_session_changes_memory_session() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = MetadataDb::open(db_path(&dir))
-            .unwrap()
-            .with_entity_keys(std::sync::Arc::new(
-                crate::tables::entity_mention::fixture_entity_keys(),
-            ))
-            .with_space_keys(std::sync::Arc::new(
-                crate::registry::keys::InMemorySpaceKeys::new(),
-            ));
-        let enc = sample_encode(1, 1);
-        let id = enc.memory_id;
-        db.apply(1, TS, &WalPayload::Encode(enc)).unwrap();
-        db.apply(
-            2,
-            TS + 1,
-            &WalPayload::UpdateSession(UpdateSessionPayload {
-                memory_id: id,
-                new_session_id: SessionId(999),
-            }),
-        )
-        .unwrap();
-
-        let rtxn = db.read_txn().unwrap();
-        let m = rtxn
-            .open_table(MEMORIES_TABLE)
-            .unwrap()
-            .get(&id.to_be_bytes())
-            .unwrap()
-            .unwrap()
-            .value();
-        assert_eq!(m.session_id, 999);
-    }
-
     fn timeline_keys(db: &MetadataDb) -> Vec<Vec<u8>> {
         let rtxn = db.read_txn().unwrap();
         let t = rtxn.open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE).unwrap();
@@ -2997,91 +2907,10 @@ mod tests {
             .collect()
     }
 
-    // The timeline index files a memory under its current session: a session
-    // move leaves exactly one entry, under the new session, and a later forget
-    // erases it.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn update_session_refiles_timeline_and_forget_then_erases_it() {
-        use brain_storage::wal::{payload::SpaceTransactionOperation, record::Lsn};
-
-        let dir = tempfile::tempdir().unwrap();
-        let (db, pin, active) = open_lifecycle_records(dir.path());
-        let replay = |lsn, at, member| {
-            let group = lifecycle_group(&pin, lsn, at, member);
-            pin.commit_space_transaction_without_keys(&db, scope_of(1).0, active, Lsn(lsn), &group)
-        };
-        let enc = sample_encode(1, 1);
-        let id = enc.memory_id;
-        lifecycle_encode(&db, &pin, active, 1, TS, enc);
-        assert_eq!(timeline_keys(&db).len(), 1, "encode files one entry");
-        assert_eq!(
-            space_timeline_session_id(
-                timeline_keys(&db)[0]
-                    .as_slice()
-                    .try_into()
-                    .expect("timeline key")
-            ),
-            42,
-            "filed under the encode's session"
-        );
-
-        db.apply(
-            2,
-            TS + 1,
-            &WalPayload::UpdateSession(UpdateSessionPayload {
-                memory_id: id,
-                new_session_id: SessionId(999),
-            }),
-        )
-        .unwrap();
-
-        let keys = timeline_keys(&db);
-        assert_eq!(
-            keys.len(),
-            1,
-            "a session move refiles, it does not duplicate"
-        );
-        assert_eq!(
-            space_timeline_session_id(keys[0].as_slice().try_into().expect("timeline key")),
-            999,
-            "filed under the new session"
-        );
-
-        replay(
-            3,
-            TS + 2,
-            SpaceTransactionOperation::forget(
-                forget_payload(id, 1, ForgetMode::Soft, 1),
-                [3; 32],
-                TS + 2,
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        assert!(
-            timeline_keys(&db).is_empty(),
-            "a forgotten memory holds no timeline entry"
-        );
-    }
-
     // ---------- Space stats ----------
 
     /// The owner byte of every memory the stats tests replay.
     const STATS_OWNER: u8 = 9;
-
-    fn stats_db(dir: &tempfile::TempDir) -> MetadataDb {
-        let db = MetadataDb::open(db_path(dir))
-            .unwrap()
-            .with_entity_keys(std::sync::Arc::new(
-                crate::tables::entity_mention::fixture_entity_keys(),
-            ))
-            .with_space_keys(std::sync::Arc::new(
-                crate::registry::keys::InMemorySpaceKeys::new(),
-            ));
-        seed_empty_stats(&db);
-        db
-    }
 
     /// Commit a ready, empty stats control row for the stats scope, so the
     /// first replayed write is maintained incrementally.
@@ -3164,52 +2993,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn replayed_kind_and_session_updates_move_only_their_stats_facet() {
-        use crate::space_stats::StatsDimension::{Day, Kind, Session};
-        let dir = tempfile::tempdir().unwrap();
-        let db = stats_db(&dir);
-        let enc = sample_encode(3, STATS_OWNER);
-        let id = enc.memory_id;
-        let day = TS / (86_400 * 1_000_000_000);
-        let day = u32::try_from(day).unwrap();
-        db.apply(1, TS, &WalPayload::Encode(enc)).unwrap();
-        assert_eq!(stats_cardinality(&db, Kind(0)), 1);
-        assert_eq!(stats_cardinality(&db, Session(42)), 1);
-        assert_eq!(stats_cardinality(&db, Day(day)), 1);
-
-        db.apply(
-            2,
-            TS + 1,
-            &WalPayload::UpdateKind(UpdateKindPayload {
-                memory_id: id,
-                new_kind: MemoryKind::Semantic,
-            }),
-        )
-        .unwrap();
-        assert_eq!(stats_cardinality(&db, Kind(0)), 0);
-        assert_eq!(stats_cardinality(&db, Kind(1)), 1);
-        assert_eq!(stats_cardinality(&db, Session(42)), 1);
-        assert_stats_match_recount(&db, "update kind");
-
-        db.apply(
-            3,
-            TS + 2,
-            &WalPayload::UpdateSession(UpdateSessionPayload {
-                memory_id: id,
-                new_session_id: SessionId(999),
-            }),
-        )
-        .unwrap();
-        assert_eq!(stats_cardinality(&db, Session(42)), 0);
-        assert_eq!(stats_cardinality(&db, Session(999)), 1);
-        assert_eq!(stats_cardinality(&db, Kind(1)), 1);
-        assert_eq!(stats_cardinality(&db, Day(day)), 1);
-        assert_stats_match_recount(&db, "update session");
-    }
-
-    /// A seeded sequence of replayed ENCODE, FORGET (soft and hard), RESTORE,
-    /// UpdateKind, UpdateSession and Reclaim records over a small pool of
+    /// A seeded sequence of replayed ENCODE, FORGET (soft and hard), RESTORE
+    /// and Reclaim records over a small pool of
     /// slots, each slot reused at its next version after a reclaim. After
     /// every record the index equals a recount.
     #[cfg(target_os = "linux")]
@@ -3242,9 +3027,8 @@ mod tests {
                 state
             };
             let mut rows = [Row::Absent(1); 6];
-            // Records applied per kind: encode, kind, session, forget,
-            // restore, reclaim.
-            let mut applied = [0u32; 6];
+            // Records applied per kind: encode, forget, restore, reclaim.
+            let mut applied = [0u32; 4];
             for lsn in 1..=300u64 {
                 let roll = next();
                 let slot = roll % rows.len() as u64;
@@ -3256,7 +3040,7 @@ mod tests {
                         .iter()
                         .filter(|row| matches!(row, Row::Absent(_)))
                         .count() as u32;
-                let (record, counted) = match (rows[at], (roll >> 4) % 6) {
+                let (record, counted) = match (rows[at], (roll >> 4) % 2) {
                     (Row::Absent(version), _) => {
                         let mut enc = encode_of(memory(slot, version), STATS_OWNER, stats_scope());
                         enc.request_id = stats_request(lsn);
@@ -3266,20 +3050,6 @@ mod tests {
                         rows[at] = Row::Live(version);
                         (Ok(WalPayload::Encode(enc)), 0)
                     }
-                    (Row::Live(version) | Row::Forgotten(version), 0) => (
-                        Ok(WalPayload::UpdateKind(UpdateKindPayload {
-                            memory_id: memory(slot, version),
-                            new_kind: kind,
-                        })),
-                        1,
-                    ),
-                    (Row::Live(version) | Row::Forgotten(version), 1) => (
-                        Ok(WalPayload::UpdateSession(UpdateSessionPayload {
-                            memory_id: memory(slot, version),
-                            new_session_id: session,
-                        })),
-                        2,
-                    ),
                     (Row::Live(version), _) => {
                         let mode = if (roll >> 8) % 2 == 0 {
                             ForgetMode::Soft
@@ -3293,11 +3063,11 @@ mod tests {
                         (
                             Err(SpaceTransactionOperation::forget(forget, [3; 32], TS + lsn)
                                 .unwrap()),
-                            3,
+                            1,
                         )
                     }
                     (Row::Forgotten(version), operation)
-                        if matches!(operation, 2 | 3) || resident_budget >= memory_budget =>
+                        if operation == 0 || resident_budget >= memory_budget =>
                     {
                         let mut restore = restore_payload(memory(slot, version), 0, STATS_OWNER);
                         restore.request_id = stats_request(lsn);
@@ -3306,7 +3076,7 @@ mod tests {
                                 SpaceTransactionOperation::restore(restore, [4; 32], TS + lsn)
                                     .unwrap(),
                             ),
-                            4,
+                            2,
                         )
                     }
                     (Row::Forgotten(version), _) => {
@@ -3319,7 +3089,7 @@ mod tests {
                                 memory_id: memory(slot, version),
                                 at_unix_nanos: TS + lsn,
                             })),
-                            5,
+                            3,
                         )
                     }
                 };
@@ -3344,7 +3114,7 @@ mod tests {
                 }
                 .unwrap_or_else(|e| panic!("seed {seed:#x} lsn {lsn}: {e:?}"));
                 applied[counted] += 1;
-                if let (4, Row::Forgotten(version)) = (counted, rows[at]) {
+                if let (2, Row::Forgotten(version)) = (counted, rows[at]) {
                     let live = db
                         .read_txn()
                         .unwrap()

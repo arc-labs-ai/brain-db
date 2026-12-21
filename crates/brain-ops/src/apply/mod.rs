@@ -447,8 +447,6 @@ pub fn dispatch(
         Phase::ResolveConflict { .. } => statement::apply_resolve_conflict(wtxn, phase, write),
         Phase::VoidStatement { .. } => statement::apply_void_statement(wtxn, phase, write),
         Phase::RetierStatement { .. } => statement::apply_retier_statement(wtxn, phase, write),
-        Phase::UpdateKind { .. } => memory::apply_update_kind(wtxn, phase, write),
-        Phase::UpdateSession { .. } => memory::apply_update_session(wtxn, phase, write),
         Phase::UpdateEntity { .. } => {
             entity::apply_update_entity(wtxn, required(store, phase)?, phase, write)
         }

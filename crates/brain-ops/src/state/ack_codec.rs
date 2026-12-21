@@ -113,8 +113,6 @@ mod tag {
     pub const UNLINKED: u8 = 7;
     pub const TOMBSTONED: u8 = 8;
     pub const SUPERSEDED: u8 = 9;
-    pub const KIND_UPDATED: u8 = 11;
-    pub const CONTEXT_UPDATED: u8 = 12;
     pub const ENTITY_UPDATED: u8 = 14;
     pub const ENTITY_RENAMED: u8 = 15;
     pub const ENTITIES_UNMERGED: u8 = 16;
@@ -191,8 +189,6 @@ fn write_phase_ack(out: &mut Vec<u8>, pa: &PhaseAck) {
             write_supersede_target(out, target);
             write_supersede_replacement_id(out, replacement);
         }
-        PhaseAck::KindUpdated => out.push(tag::KIND_UPDATED),
-        PhaseAck::ContextUpdated => out.push(tag::CONTEXT_UPDATED),
         PhaseAck::EntityUpdated { id, snapshot } => {
             out.push(tag::ENTITY_UPDATED);
             out.extend_from_slice(&id.to_bytes());
@@ -326,8 +322,6 @@ fn read_phase_ack(c: &mut Cursor<'_>) -> Result<PhaseAck, CodecError> {
             let repl = read_supersede_replacement_id(c)?;
             PhaseAck::Superseded(target, repl)
         }
-        tag::KIND_UPDATED => PhaseAck::KindUpdated,
-        tag::CONTEXT_UPDATED => PhaseAck::ContextUpdated,
         tag::ENTITY_UPDATED => {
             let id = EntityId::from_bytes(c.bytes16()?);
             let snapshot = read_entity(c)?;
