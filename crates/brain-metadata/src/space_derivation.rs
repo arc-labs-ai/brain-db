@@ -121,6 +121,7 @@ mod edge_plan;
 mod hype;
 mod hype_graph;
 mod known_properties;
+mod lexical_publication;
 mod memory_links;
 mod receipts;
 mod requeue;
@@ -147,6 +148,11 @@ pub use hype_graph::{
 pub use known_properties::{
     known_properties, KnownPropertiesError, MAX_KNOWN_HOLDERS, MAX_KNOWN_ROWS_PER_HOLDER,
     MAX_KNOWN_SCAN_WORDS,
+};
+pub use lexical_publication::{
+    complete_derivation_lexical_publication, fail_derivation_lexical_publication,
+    memory_evidenced_statements, open_lexical_publications, LexicalPublicationFailure,
+    OpenLexicalPublication, MAX_LEXICAL_PUBLICATION_ATTEMPTS,
 };
 pub use receipts::{project_derivation_receipt, project_receipt, ReceiptProjection};
 pub use requeue::{
@@ -2016,51 +2022,6 @@ pub fn outstanding_extraction_write(
     Ok(obligation_is_open(txn, root, obligation)?.then_some(root))
 }
 
-/// Completes the lexical publication obligation created by this derivation.
-/// Re-deriving a settled memory can publish documents without such an obligation.
-pub fn complete_derivation_lexical_publication(
-    txn: &WriteTransaction,
-    memory: MemoryId,
-    lsn: Lsn,
-    member: u32,
-    count: u64,
-    at_unix_nanos: u64,
-) -> Result<(), SettlementError> {
-    let Some(root) = memory_write_root(txn, memory)? else {
-        return Ok(());
-    };
-    let obligation = Obligation::new(Stage::LexicalPublication, memory.to_be_bytes(), lsn.raw());
-    if !obligation_is_open(txn, root, obligation)? {
-        return Ok(());
-    }
-    // The two final derivation member slots belong to lexical publication.
-    let step = batch::graph_progress_key(lsn, member).member() + 6;
-    apply_transition(
-        txn,
-        Transition::new(
-            WriteKey::new(lsn.raw(), step),
-            root,
-            ProgressChange::Start(obligation),
-        )
-        .with_event_time(at_unix_nanos),
-    )?;
-    apply_transition(
-        txn,
-        Transition::new(
-            WriteKey::new(lsn.raw(), step + 1),
-            root,
-            ProgressChange::Complete {
-                obligation,
-                count,
-                extracted: None,
-                successors: Vec::new(),
-            },
-        )
-        .with_event_time(at_unix_nanos),
-    )?;
-    Ok(())
-}
-
 fn derivation_settlement_error(error: SettlementError) -> SpaceDerivationError {
     match error {
         SettlementError::Table(error) => error.into(),
@@ -2924,10 +2885,10 @@ impl DerivationProgress {
         }
 
         let mut publications = Vec::new();
-        if !rows.documents.is_empty()
+        let publishes = !rows.documents.is_empty()
             || !rows.search_documents.is_empty()
-            || !rows.retracted.is_empty()
-        {
+            || !rows.retracted.is_empty();
+        if publishes {
             publications.push(Obligation::new(
                 Stage::LexicalPublication,
                 self.memory_id.to_be_bytes(),
@@ -2988,6 +2949,10 @@ impl DerivationProgress {
             None,
             publications,
         )?;
+        if publishes {
+            lexical_publication::track(txn, self.root, self.memory_id, self.operation)
+                .map_err(derivation_settlement_error)?;
+        }
         for entry in running_vectors {
             crate::space_statement_vectors::start_associated_write(txn, self.root, entry, self.at)
                 .map_err(derivation_statement_vector_error)?;

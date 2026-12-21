@@ -291,12 +291,14 @@ pub use space_derivation::{
     MAX_DERIVED_RETRACTIONS, MAX_DERIVED_STATEMENTS, MAX_DERIVED_TEXT_BYTES,
 };
 pub use space_derivation::{
-    bounded_source_documents, erase_derived_search_documents, project_derivation_receipt,
+    bounded_source_documents, erase_derived_search_documents, fail_derivation_lexical_publication,
+    memory_evidenced_statements, open_lexical_publications, project_derivation_receipt,
     project_receipt, read_derived_search_document, read_failed_derivation,
     read_failed_derivation_lsn, read_failed_derivation_receipt, read_space_search_documents,
     retraction_matches, CandidateRefusal, ClaimRoles, DerivedDocumentKind, DerivedDocumentPath,
-    DerivedSearchDocument, ReceiptProjection, SourceSpan, TimePrecision, MAX_DERIVATION_CANDIDATES,
-    MAX_DERIVED_QUESTIONS, QUESTION_PREDICATE, RELATION_DOCUMENT_PREDICATE,
+    DerivedSearchDocument, LexicalPublicationFailure, OpenLexicalPublication, ReceiptProjection,
+    SourceSpan, TimePrecision, MAX_DERIVATION_CANDIDATES, MAX_DERIVED_QUESTIONS,
+    MAX_LEXICAL_PUBLICATION_ATTEMPTS, QUESTION_PREDICATE, RELATION_DOCUMENT_PREDICATE,
 };
 pub use space_derivation::{
     cited_entity_names, entity_questions, hype_question_count, hype_vector_page,

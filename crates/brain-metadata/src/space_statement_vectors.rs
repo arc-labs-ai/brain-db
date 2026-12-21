@@ -19,7 +19,7 @@ use zeroize::Zeroize;
 
 use crate::space_entity_vectors::{SpaceEntityVectorsCorruption, SpaceEntityVectorsError};
 use crate::space_settlement::{
-    apply_transition, Obligation, ProgressChange, Stage, Transition, WriteKey,
+    apply_transition, obligation_is_open, Obligation, ProgressChange, Stage, Transition, WriteKey,
 };
 use crate::statement::{render_embed_text, StatementEligibility};
 use crate::tables::entity_mention::EntityKeys;
@@ -240,12 +240,33 @@ fn roots(
     Ok(roots)
 }
 
+/// Applies `change` to the vector obligation `root` holds. A write whose
+/// extraction family already ended (a stage failure released its vector
+/// obligations) no longer holds it, and is no change.
 fn transition(
     txn: &WriteTransaction,
     root: WriteKey,
     change: ProgressChange,
     at: u64,
 ) -> Result<(), SpaceEntityVectorsError> {
+    let held = match &change {
+        ProgressChange::Start(obligation)
+        | ProgressChange::Retry(obligation)
+        | ProgressChange::Skip(obligation)
+        | ProgressChange::Complete { obligation, .. }
+        | ProgressChange::Replace { obligation, .. } => *obligation,
+        _ => {
+            return Err(StorageError::Corrupted(
+                "statement vector maintenance applies only obligation transitions".into(),
+            )
+            .into())
+        }
+    };
+    if !obligation_is_open(txn, root, held)
+        .map_err(|error| StorageError::Corrupted(error.to_string()))?
+    {
+        return Ok(());
+    }
     let mut sequences = txn.open_table(TRANSITION_SEQUENCE)?;
     let next = sequences.get(root.lsn())?.map_or(0, |row| row.value());
     if next >= 1 << 30 {

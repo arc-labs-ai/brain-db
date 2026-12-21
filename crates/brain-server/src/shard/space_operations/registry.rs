@@ -391,6 +391,15 @@ impl<J: LaneWork> ResidentIdentity<J> {
     }
 }
 
+impl<J: LaneWork> Clone for ResidentIdentity<J> {
+    fn clone(&self) -> Self {
+        Self {
+            space: self.space,
+            slot: Weak::clone(&self.slot),
+        }
+    }
+}
+
 impl SpaceOperations {
     #[cfg(test)]
     pub fn history_retention(&self) -> HistoryRetention {
