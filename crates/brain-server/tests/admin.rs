@@ -674,6 +674,7 @@ async fn metrics_emits_space_registry_series() {
         "brain_space_reads_total",
         "brain_space_read_reopen_total",
         "brain_space_replay_retired_skipped_total",
+        "brain_space_lexical_changes_abandoned_total",
     ] {
         let header = format!("# TYPE {family} counter");
         assert!(body.lines().any(|line| line == header), "missing {header}");

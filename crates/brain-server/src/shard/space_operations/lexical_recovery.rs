@@ -18,15 +18,23 @@
 //! and the next page is a new lane job queued once the page is answered, so
 //! the space's foreground writes are served between pages.
 //!
-//! A failed publication consumes one of its attempts only when a retry
-//! actually publishes it; a retry the lane refuses leaves it marked for the
-//! next announcement.
+//! A publication consumes one attempt of each of its changes only when it
+//! was refused, or could not be projected, written or completed. One the
+//! statement indexer did not take (stopped, the space's writer away from it,
+//! the acknowledgement lost) consumes none; nor does a retry the lane
+//! refuses. Both stay marked for the indexer's next announcement. A change
+//! is abandoned only after its last refused attempt, logged and counted.
+//!
+//! One recovery runs per generation at a time; a trigger while it runs is
+//! coalesced into one more run after it, so triggers never race each other
+//! for the same changes.
 //!
 //! The work is proportional to the space's pending changes; a generation
 //! with none reads one empty range, takes no lane job and publishes nothing.
 
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use brain_metadata::PendingLexicalChange;
@@ -36,7 +44,7 @@ use parking_lot::Mutex;
 use tracing::Instrument;
 
 use super::registry::{ContinuationRefusal, ResidentIdentity, Slot, SlotKey};
-use super::{LaneJob, OpError, SpaceOperations};
+use super::{LaneJob, OpError, PublicationFailure, SpaceOperations};
 
 /// Pending changes one recovery lane job reads: as many facts as one
 /// statement publication writes. The publication's bounds may end the page
@@ -45,15 +53,22 @@ use super::{LaneJob, OpError, SpaceOperations};
 pub const RECOVERY_PAGE: usize =
     brain_metadata::MAX_DERIVATIONS_PER_RECORD * brain_metadata::MAX_DERIVED_STATEMENTS;
 
-/// Resident generations awaiting their recovery, and the generations with a
-/// publication that failed in this process. Each holds at most one entry per
-/// resident generation.
-pub struct LexicalRecovery(Mutex<State>);
+/// Resident generations awaiting their recovery, the generations with a
+/// publication the indexer has yet to take, and the generations whose
+/// recovery is running. Each holds at most one entry per resident
+/// generation. Counts the changes abandoned after their last attempt.
+pub struct LexicalRecovery {
+    state: Mutex<State>,
+    abandoned: AtomicU64,
+}
 
 #[derive(Default)]
 struct State {
     pending: HashMap<SpaceIdentity, Admission>,
     failed: HashMap<SpaceIdentity, SlotKey>,
+    /// One recovery runs per generation at a time. A trigger while it runs
+    /// is kept here, the latest one only, and runs once it ends.
+    running: HashMap<SpaceIdentity, Option<Admission>>,
     wake: Option<flume::Sender<()>>,
     stopped: bool,
     #[cfg(test)]
@@ -68,17 +83,21 @@ struct Admission {
 
 impl LexicalRecovery {
     pub fn new(max_resident: NonZeroUsize) -> Self {
-        Self(Mutex::new(State {
-            pending: HashMap::with_capacity(max_resident.get()),
-            failed: HashMap::with_capacity(max_resident.get()),
-            ..State::default()
-        }))
+        Self {
+            state: Mutex::new(State {
+                pending: HashMap::with_capacity(max_resident.get()),
+                failed: HashMap::with_capacity(max_resident.get()),
+                running: HashMap::with_capacity(max_resident.get()),
+                ..State::default()
+            }),
+            abandoned: AtomicU64::new(0),
+        }
     }
 
     /// Start recovering admitted generations for `owner`. Admissions before
     /// the first bind are recovered at once.
     pub fn bind(&self, owner: &Arc<SpaceOperations>) {
-        let mut state = self.0.lock();
+        let mut state = self.state.lock();
         if state.wake.is_some() || state.stopped {
             return;
         }
@@ -98,11 +117,12 @@ impl LexicalRecovery {
 
     /// Stop recovering; admissions after this are dropped.
     pub fn stop(&self) {
-        let mut state = self.0.lock();
+        let mut state = self.state.lock();
         state.stopped = true;
         state.wake = None;
         state.pending.clear();
         state.failed.clear();
+        state.running.clear();
     }
 
     pub fn admitted(&self, key: SlotKey, identity: ResidentIdentity<LaneJob>) {
@@ -116,7 +136,7 @@ impl LexicalRecovery {
     }
 
     fn queue(&self, key: SlotKey, identity: ResidentIdentity<LaneJob>) {
-        let mut state = self.0.lock();
+        let mut state = self.state.lock();
         let space = identity.space();
         state.failed.remove(&space);
         state.pending.insert(
@@ -138,15 +158,19 @@ impl LexicalRecovery {
     }
 
     pub fn withdrawn(&self, space: SpaceIdentity) {
-        let mut state = self.0.lock();
+        let mut state = self.state.lock();
         state.pending.remove(&space);
         state.failed.remove(&space);
+        if let Some(next) = state.running.get_mut(&space) {
+            *next = None;
+        }
     }
 
-    /// A publication of `space`, the space `key` names, failed and is queued
-    /// for another attempt.
-    pub fn failed(&self, space: SpaceIdentity, key: SlotKey) {
-        let mut state = self.0.lock();
+    /// A publication of `space`, the space `key` names, did not complete and
+    /// its changes stay pending: the statement indexer's next announcement
+    /// publishes them again.
+    pub fn awaits_indexer(&self, space: SpaceIdentity, key: SlotKey) {
+        let mut state = self.state.lock();
         if !state.stopped {
             state.failed.insert(space, key);
         }
@@ -155,15 +179,53 @@ impl LexicalRecovery {
     /// Recoveries that ran to their end, for tests that wait on one.
     #[cfg(test)]
     pub fn finished(&self) -> usize {
-        self.0.lock().finished
+        self.state.lock().finished
+    }
+
+    /// `changes` failed their last attempt with no write waiting on them.
+    pub fn abandoned(&self, changes: u64) {
+        self.abandoned.fetch_add(changes, Ordering::Relaxed);
+    }
+
+    /// Changes abandoned after their last attempt since the process started.
+    pub fn abandoned_total(&self) -> u64 {
+        self.abandoned.load(Ordering::Relaxed)
+    }
+
+    /// Start a recovery of `admission`'s generation unless one is running;
+    /// a running one takes `admission` up once it ends.
+    fn begin(&self, admission: Admission) -> Option<Admission> {
+        let mut state = self.state.lock();
+        let space = admission.identity.space();
+        match state.running.get_mut(&space) {
+            Some(next) => {
+                *next = Some(admission);
+                None
+            }
+            None => {
+                state.running.insert(space, None);
+                Some(admission)
+            }
+        }
+    }
+
+    /// End the running recovery of `space`: the trigger that arrived while it
+    /// ran, which runs next, or `None` when the recovery is over.
+    fn end(&self, space: SpaceIdentity) -> Option<Admission> {
+        let mut state = self.state.lock();
+        let next = state.running.get_mut(&space).and_then(Option::take);
+        if next.is_none() {
+            state.running.remove(&space);
+        }
+        next
     }
 
     fn take_failed(&self) -> Vec<(SpaceIdentity, SlotKey)> {
-        self.0.lock().failed.drain().collect()
+        self.state.lock().failed.drain().collect()
     }
 
     fn take_pending(&self) -> Vec<Admission> {
-        self.0
+        self.state
             .lock()
             .pending
             .drain()
@@ -178,8 +240,12 @@ async fn dispatch(owner: Weak<SpaceOperations>, wake: flume::Receiver<()>) {
             return;
         };
         let pending = operations.lexical_recovery.take_pending();
+        let started: Vec<_> = pending
+            .into_iter()
+            .filter_map(|admission| operations.lexical_recovery.begin(admission))
+            .collect();
         drop(operations);
-        for admission in pending {
+        for admission in started {
             let span = admission.span.clone();
             glommio::spawn_local(recover(owner.clone(), admission).instrument(span)).detach();
         }
@@ -205,11 +271,11 @@ async fn retry_when_ready(
                 .and_then(|slot| super::SpaceRegistry::resident_identity(&slot))
                 .filter(|identity| identity.space() == space);
             match identity {
-                Some(identity) => retries.push(Admission {
+                Some(identity) => retries.extend(operations.lexical_recovery.begin(Admission {
                     key,
                     identity,
                     span: tracing::Span::current(),
-                }),
+                })),
                 None => tracing::debug!(
                     space_id = %space.space().0,
                     "failed lexical publication left residency; its next admission retries it",
@@ -224,12 +290,24 @@ async fn retry_when_ready(
 }
 
 /// Publish a resident generation's pending changes, one page per lane job,
-/// until none remain or the generation is no longer resident.
+/// until none remain or the generation is no longer resident; then once more
+/// for each trigger that arrived meanwhile, the latest only.
 async fn recover(owner: Weak<SpaceOperations>, admission: Admission) {
-    publish_open(&owner, &admission).await;
+    let space = admission.identity.space();
+    let mut admission = admission;
+    loop {
+        publish_open(&owner, &admission).await;
+        let Some(operations) = owner.upgrade() else {
+            return;
+        };
+        match operations.lexical_recovery.end(space) {
+            Some(next) => admission = next,
+            None => break,
+        }
+    }
     #[cfg(test)]
     if let Some(operations) = owner.upgrade() {
-        operations.lexical_recovery.0.lock().finished += 1;
+        operations.lexical_recovery.state.lock().finished += 1;
     }
 }
 
@@ -268,7 +346,7 @@ async fn publish_open(owner: &Weak<SpaceOperations>, admission: &Admission) {
                 if let Some(operations) = owner.upgrade() {
                     operations
                         .lexical_recovery
-                        .failed(admission.identity.space(), admission.key);
+                        .awaits_indexer(admission.identity.space(), admission.key);
                 }
                 tracing::warn!(
                     space_id = %admission.identity.space().space().0,
@@ -282,15 +360,15 @@ async fn publish_open(owner: &Weak<SpaceOperations>, admission: &Admission) {
         match answer.await {
             Ok(Ok(Some(last))) => after = Some(last),
             Ok(Ok(None)) | Err(_) => return,
-            Ok(Err(error)) => {
+            Ok(Err(failure)) => {
                 if let Some(operations) = owner.upgrade() {
                     operations
                         .lexical_recovery
-                        .failed(admission.identity.space(), admission.key);
+                        .awaits_indexer(admission.identity.space(), admission.key);
                 }
-                tracing::warn!(
+                tracing::debug!(
                     space_id = %admission.identity.space().space().0,
-                    %error,
+                    %failure,
                     "lexical publication recovery stopped; the indexer's next announcement or \
                      the space's next admission resumes it",
                 );
@@ -322,7 +400,9 @@ async fn holds_open(owner: &Weak<SpaceOperations>, admission: &Admission) -> boo
     {
         Ok(open) => !open.is_empty(),
         Err(error) => {
-            operations.lexical_recovery.failed(space, admission.key);
+            operations
+                .lexical_recovery
+                .awaits_indexer(space, admission.key);
             tracing::debug!(
                 space_id = %space.space().0,
                 %error,
@@ -339,7 +419,7 @@ async fn holds_open(owner: &Weak<SpaceOperations>, admission: &Admission) -> boo
 pub struct LexicalStep {
     identity: SpaceIdentity,
     after: Option<PendingLexicalChange>,
-    reply: tokio::sync::oneshot::Sender<Result<Option<PendingLexicalChange>, String>>,
+    reply: tokio::sync::oneshot::Sender<Result<Option<PendingLexicalChange>, PublicationFailure>>,
 }
 
 impl LexicalStep {

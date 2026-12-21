@@ -823,10 +823,13 @@ impl SpaceOperations {
         self.registry.close().await;
     }
 
-    /// The registry's slots by state, counters and lane timings, for the
+    /// The registry's slots by state, counters and lane timings, with the
+    /// lexical changes abandoned after their last attempt, for the
     /// `/metrics` scrape.
     pub fn registry_sample(&self) -> RegistrySample {
-        self.registry.sample()
+        self.registry
+            .sample()
+            .with_lexical_changes_abandoned(self.lexical_recovery.abandoned_total())
     }
 
     fn namespace_name(&self, namespace: NamespaceId) -> Result<String, OpError> {
@@ -1668,7 +1671,7 @@ impl SpaceOperations {
         published: Arc<PublishedRead>,
         after: Option<PendingLexicalChange>,
         before: Lsn,
-    ) -> Result<Option<PendingLexicalChange>, String> {
+    ) -> Result<Option<PendingLexicalChange>, PublicationFailure> {
         let pending = self
             .pending_lexical_changes(
                 Arc::clone(&published),
@@ -1676,7 +1679,8 @@ impl SpaceOperations {
                 before,
                 lexical_recovery::RECOVERY_PAGE,
             )
-            .await?;
+            .await
+            .map_err(PublicationFailure::Failed)?;
         let read = pending.len();
         let started = Instant::now();
         let Some((members, documents)) = self.project_lexical_page(&published, pending).await
@@ -1764,8 +1768,10 @@ impl SpaceOperations {
     }
 
     /// Dispatch `documents` and wait until they are searchable, then complete
-    /// every member's change in one transaction; on any failure record one
-    /// failed attempt for each member instead.
+    /// every member's change in one transaction. A publication the indexer
+    /// did not take leaves every change pending with its attempts unchanged,
+    /// for the indexer's next announcement; any other failure records one
+    /// failed attempt for each member.
     async fn settle_derivation_lexical(
         &self,
         key: SlotKey,
@@ -1773,14 +1779,18 @@ impl SpaceOperations {
         members: Vec<LexicalMember>,
         documents: Result<StatementTextBatch, String>,
         started: Instant,
-    ) -> Result<(), String> {
+    ) -> Result<(), PublicationFailure> {
         let dispatched = match documents {
             Ok(documents) => self.dispatch_statements(&published, documents).await,
-            Err(error) => Err(error),
+            Err(error) => Err(PublicationFailure::Failed(error)),
         };
         let (members, result) = match dispatched {
-            Ok(()) => Self::complete_derivation_lexical(published.clone(), members).await,
-            Err(error) => (members, Err(error)),
+            Ok(()) => {
+                let (members, completed) =
+                    Self::complete_derivation_lexical(published.clone(), members).await;
+                (members, completed.map_err(PublicationFailure::Failed))
+            }
+            Err(failure) => (members, Err(failure)),
         };
         let completed = Instant::now();
         let sample = StageSample {
@@ -1812,10 +1822,24 @@ impl SpaceOperations {
                 );
                 Ok(())
             }
-            Err(error) => {
+            Err(PublicationFailure::Deferred(error)) => {
+                self.lexical_recovery
+                    .awaits_indexer(published.identity(), key);
+                tracing::debug!(
+                    namespace = key.namespace().raw(),
+                    space = %key.space().0,
+                    changes = members.len(),
+                    %error,
+                    "statement lexical publication deferred; its changes stay pending, with no \
+                     attempt consumed, until the statement indexer's next announcement or the \
+                     space's next admission",
+                );
+                Err(PublicationFailure::Deferred(error))
+            }
+            Err(PublicationFailure::Failed(error)) => {
                 self.fail_derivation_lexical(key, published, members, &error)
                     .await;
-                Err(error)
+                Err(PublicationFailure::Failed(error))
             }
         }
     }
@@ -1875,6 +1899,7 @@ impl SpaceOperations {
         self.derivation_timing
             .settled(key, identity, &observations, Instant::now());
         let mut summary = LexicalFailureSummary::default();
+        let mut abandoned = AbandonedLexicalChanges::default();
         for (change, outcome) in outcomes {
             let (subject, subject_id) = subject_fields(change.subject());
             tracing::debug!(
@@ -1885,11 +1910,18 @@ impl SpaceOperations {
                 "statement lexical change failed to publish",
             );
             summary.count(outcome);
+            if outcome == LexicalChangeFailure::Abandoned {
+                abandoned.count(change);
+            }
         }
         if summary.retrying > 0 {
-            self.lexical_recovery.failed(identity, key);
+            self.lexical_recovery.awaits_indexer(identity, key);
         }
         summary.log(key, error);
+        if abandoned.changes > 0 {
+            self.lexical_recovery.abandoned(abandoned.changes);
+            abandoned.log(key, error);
+        }
     }
 
     /// Whether this process stops between a derivation's commit and its
@@ -1959,10 +1991,10 @@ impl SpaceOperations {
         &self,
         published: &PublishedRead,
         documents: StatementTextBatch,
-    ) -> Result<(), String> {
+    ) -> Result<(), PublicationFailure> {
         let identity = published.identity();
         let physical = super::tantivy_recovery::lexical_identity(identity)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| PublicationFailure::Failed(error.to_string()))?;
         self.lexical
             .publish_tracked_statements(
                 published.namespace(),
@@ -1971,7 +2003,13 @@ impl SpaceOperations {
                 documents,
             )
             .await
-            .map_err(|error| error.to_string())
+            .map_err(|error| {
+                if error.is_deferral() {
+                    PublicationFailure::Deferred(error.to_string())
+                } else {
+                    PublicationFailure::Failed(error.to_string())
+                }
+            })
     }
 
     async fn complete_derivation_lexical(
@@ -2475,8 +2513,8 @@ impl LexicalFailureSummary {
     }
 
     /// One line for the publication: WARN when it left a change to retry, a
-    /// halted write or a lagging index, DEBUG when every change was already
-    /// published.
+    /// halted write or an abandoned change, DEBUG when every change was
+    /// already published. Abandoned changes have a line of their own.
     fn log(&self, key: SlotKey, error: &str) {
         if self.retrying + self.halted + self.abandoned == 0 {
             tracing::debug!(
@@ -2500,9 +2538,68 @@ impl LexicalFailureSummary {
             %error,
             "statement lexical publication failed; retrying changes are published again after \
              the statement indexer's next announcement or the space's next admission, a halted \
-             change halts its write, an abandoned one leaves the statement index lagging its \
-             records until a rebuild",
+             change halts its write",
         );
+    }
+}
+
+/// The changes one failed publication abandoned: each failed its last
+/// attempt with no write waiting on it, and the space's statement index lags
+/// the records for it until a rebuild.
+#[derive(Default)]
+struct AbandonedLexicalChanges {
+    changes: u64,
+    sources: u64,
+    facts: u64,
+    first_lsn: Option<Lsn>,
+    last_lsn: Option<Lsn>,
+}
+
+impl AbandonedLexicalChanges {
+    fn count(&mut self, change: PendingLexicalChange) {
+        self.changes += 1;
+        match change.subject() {
+            LexicalSubject::Source(_) => self.sources += 1,
+            LexicalSubject::Fact(_) => self.facts += 1,
+        }
+        let lsn = change.lsn();
+        self.first_lsn = Some(self.first_lsn.map_or(lsn, |first| first.min(lsn)));
+        self.last_lsn = Some(self.last_lsn.map_or(lsn, |last| last.max(lsn)));
+    }
+
+    fn log(&self, key: SlotKey, error: &str) {
+        tracing::warn!(
+            namespace = key.namespace().raw(),
+            space = %key.space().0,
+            abandoned = self.changes,
+            sources = self.sources,
+            facts = self.facts,
+            first_wal_lsn = self.first_lsn.map_or(0, Lsn::raw),
+            last_wal_lsn = self.last_lsn.map_or(0, Lsn::raw),
+            max_attempts = MAX_LEXICAL_PUBLICATION_ATTEMPTS,
+            %error,
+            "statement lexical changes abandoned after their last attempt; the space's \
+             statement index lags its records for them until a rebuild",
+        );
+    }
+}
+
+/// Why a lexical publication did not complete.
+enum PublicationFailure {
+    /// The statement indexer did not take the publication; its changes stay
+    /// pending with their attempts unchanged.
+    Deferred(String),
+    /// The publication was refused or could not be projected, written or
+    /// completed; each of its changes failed one attempt.
+    Failed(String),
+}
+
+impl std::fmt::Display for PublicationFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Deferred(error) => write!(f, "deferred: {error}"),
+            Self::Failed(error) => write!(f, "failed: {error}"),
+        }
     }
 }
 

@@ -857,7 +857,7 @@ fn render_space_registry_metrics(
     }
 
     type CounterGetter = fn(&RegistrySample) -> u64;
-    let counters: [(&str, &str, CounterGetter); 4] = [
+    let counters: [(&str, &str, CounterGetter); 5] = [
         (
             "brain_space_eviction_skipped_busy_total",
             "Busy space examinations skipped by the eviction sweep.",
@@ -877,6 +877,12 @@ fn render_space_registry_metrics(
             "brain_space_replay_retired_skipped_total",
             "WAL records skipped at startup because their generation was retired.",
             RegistrySample::replay_retired_skipped,
+        ),
+        (
+            "brain_space_lexical_changes_abandoned_total",
+            "Statement-index changes abandoned after their last refused attempt; the space's \
+             statement index lags its records for them until a rebuild.",
+            RegistrySample::lexical_changes_abandoned,
         ),
     ];
     for (name, help, get) in counters {

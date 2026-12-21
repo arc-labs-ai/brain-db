@@ -232,6 +232,7 @@ impl RegistryMetrics {
             write_service: self.write_service.snapshot(),
             write_append: self.write_append.snapshot(),
             retire: self.retire.snapshot(),
+            lexical_changes_abandoned: 0,
         }
     }
 
@@ -421,6 +422,9 @@ pub struct RegistrySample {
     reads: u64,
     read_reopens: u64,
     replay_retired_skipped: u64,
+    /// Lexical changes abandoned after their last attempt; the space
+    /// operations that own them set it.
+    lexical_changes_abandoned: u64,
     write_wait: WorkerHistogramSnapshot,
     write_service: WorkerHistogramSnapshot,
     write_append: WorkerHistogramSnapshot,
@@ -477,6 +481,23 @@ impl RegistrySample {
 
     pub fn eviction_skipped_busy(&self) -> u64 {
         self.eviction_skipped_busy
+    }
+
+    /// The sample with `count` lexical changes abandoned after their last
+    /// attempt.
+    #[must_use]
+    pub fn with_lexical_changes_abandoned(mut self, count: u64) -> Self {
+        self.lexical_changes_abandoned = count;
+        self
+    }
+
+    pub fn lexical_changes_abandoned(&self) -> u64 {
+        self.lexical_changes_abandoned
+    }
+
+    /// Lane jobs served.
+    pub fn write_jobs(&self) -> u64 {
+        self.report.write_jobs
     }
 
     pub fn reads(&self) -> u64 {

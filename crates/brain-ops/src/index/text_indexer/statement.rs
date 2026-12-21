@@ -411,7 +411,26 @@ pub enum StatementPublicationError {
     Projection(#[from] StatementProjectionError),
 }
 
+impl StatementPublicationError {
+    /// Whether the indexer did not take the publication: it has stopped, the
+    /// space's writer is away from it (quiesced, or the generation replaced),
+    /// or the acknowledgement was lost. Such a publication was not refused;
+    /// it is published again once the indexer announces it is ready, and
+    /// counts as no failed attempt.
+    pub fn is_deferral(&self) -> bool {
+        matches!(self, Self::Unavailable | Self::Interrupted)
+    }
+}
+
 impl TrackedStatementPublication {
+    /// Answer the publication with `error` without writing any of it, as
+    /// an indexer that refused the batch answers.
+    pub fn refuse(self, error: StatementPublicationError) {
+        if self.ack.try_send(Err(error)).is_err() {
+            tracing::debug!("statement publication acknowledgement receiver dropped");
+        }
+    }
+
     #[cfg(target_os = "linux")]
     fn acknowledge(&self, result: Result<(), StatementPublicationError>) {
         if self.ack.try_send(result).is_err() {
