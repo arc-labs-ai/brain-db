@@ -61,8 +61,8 @@ pub use resident_space_vectors::{
     MemoryChange, MemoryRevision, ResidentHypeVectors, ResidentSpaceVectors,
     ResidentStatementVectors, ResidentVectorSet, SpaceVectorSnapshot, SpaceVectorsError,
     StatementSetState, StatementVectorAdmission, StatementVectorHits, StatementVectorRow,
-    StatementWarmStep, VectorFootprint, VectorSetReadiness, VectorWarmWait, WarmState, WarmStep,
-    WarmVector, WARM_ROWS_PER_STEP,
+    StatementVisibility, StatementWarmStep, VectorFootprint, VectorSetReadiness, VectorWarmWait,
+    WarmState, WarmStep, WarmVector, WARM_ROWS_PER_STEP,
 };
 pub use resident_statement_vector_scorer::{statement_vector_cue, ResidentStatementVectorScorer};
 pub use result::{

@@ -45,7 +45,7 @@ mod warm_readiness;
 pub use hype::{HypeAdmission, HypeHit, HypeRow, ResidentHypeVectors};
 pub use statements::{
     ResidentStatementVectors, StatementSetState, StatementVectorAdmission, StatementVectorHits,
-    StatementVectorRow, StatementWarmStep,
+    StatementVectorRow, StatementVisibility, StatementWarmStep,
 };
 pub use warm_readiness::{
     ready_vector_sets, ResidentVectorSet, VectorSetReadiness, VectorWarmWait,

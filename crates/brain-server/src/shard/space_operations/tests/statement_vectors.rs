@@ -603,3 +603,162 @@ fn statement_visibility_ack_invalidates_a_set_behind_the_stored_revision() {
         owner.close().await;
     });
 }
+
+#[test]
+fn stored_statement_vectors_of_a_set_over_capacity_are_visible_and_settle_their_writes() {
+    let fixture = Fixture::with_statement_vector_assertions();
+    run_on_shard(move || async move {
+        let (wal, drain) = channel_wal_sink();
+        let owner = serving_statement_vectors(&fixture, wal);
+        let seeded =
+            derivation::statement_vectors_awaiting_visibility(&fixture, &owner, &drain, 2).await;
+        assert!(derivation::statement_vector_stage_pending(&fixture, &owner).await >= 2);
+        let target = derivation::target(&fixture, fixture.first);
+        let key = SlotKey::new(fixture.namespace, fixture.first.space()).unwrap();
+        let published = owner.registry.resident(key).unwrap();
+
+        // The generation holds more stored vectors than its resident set may:
+        // the warm settles the set over capacity and recall ranks without it.
+        let statements = published.vectors().statements();
+        let width = StatementVectorWidth::new(256).unwrap();
+        assert_eq!(
+            statements.begin_warm(NonZeroUsize::MIN, width, 2),
+            StatementWarmStep::OverCapacity
+        );
+
+        // The worker's warm acknowledges the vector stored before the set
+        // settled over capacity.
+        owner.clone().warm_statement_vectors(target).await.unwrap();
+        assert!(
+            derivation::awaiting_visibility(&fixture, &owner)
+                .await
+                .is_empty(),
+            "a vector stored before the set settled over capacity stays awaiting visibility"
+        );
+        assert_eq!(
+            derivation::statement_vector_stage_pending(&fixture, &owner).await,
+            1,
+            "the ENCODE waiting on the stored vector completes its StatementVectors stage"
+        );
+
+        // A vector stored while the set is over capacity is visible at once.
+        let claimed = seeded.claimed;
+        let store = glommio::spawn_local(owner.clone().store_statement_vectors(
+            target,
+            derivation::SEEDED_MODEL,
+            vec![
+                brain_workers::workers::space_statement_vectors::EmbeddedStatement::new(
+                    claimed.id(),
+                    claimed.token(),
+                    claimed.sealed_under(),
+                    Box::new(VECTOR),
+                ),
+            ],
+            Vec::new(),
+        ));
+        deliver(
+            drain.recv_async().await.unwrap(),
+            &owner,
+            Lsn(seeded.next_lsn),
+        );
+        assert_eq!(store.await.unwrap(), 1);
+        assert!(
+            derivation::awaiting_visibility(&fixture, &owner)
+                .await
+                .is_empty(),
+            "a vector stored while the set is over capacity awaits visibility"
+        );
+        assert_eq!(
+            derivation::statement_vector_stage_pending(&fixture, &owner).await,
+            0,
+            "every ENCODE completes its StatementVectors stage"
+        );
+        drop(published);
+        owner.close().await;
+    });
+}
+
+#[test]
+fn a_stored_statement_vector_that_overflows_the_warm_set_is_visible_and_settles_its_write() {
+    let fixture = Fixture::with_statement_vector_assertions();
+    run_on_shard(move || async move {
+        let (wal, drain) = channel_wal_sink();
+        let owner = serving_statement_vectors(&fixture, wal);
+        let seeded =
+            derivation::statement_vectors_awaiting_visibility(&fixture, &owner, &drain, 2).await;
+        let target = derivation::target(&fixture, fixture.first);
+        let key = SlotKey::new(fixture.namespace, fixture.first.space()).unwrap();
+        let published = owner.registry.resident(key).unwrap();
+
+        // The worker's warm makes the stored vector resident and visible.
+        owner.clone().warm_statement_vectors(target).await.unwrap();
+        assert!(derivation::awaiting_visibility(&fixture, &owner)
+            .await
+            .is_empty());
+        assert_eq!(
+            derivation::statement_vector_stage_pending(&fixture, &owner).await,
+            1
+        );
+
+        // The warm set is full: it holds as many vectors as it may.
+        let statements = published.vectors().statements();
+        let revision = statements
+            .warm_revision()
+            .expect("the warm published the set");
+        statements.invalidate();
+        let width = StatementVectorWidth::new(256).unwrap();
+        assert_eq!(
+            statements.begin_warm(NonZeroUsize::MIN, width, 1),
+            StatementWarmStep::Continue
+        );
+        let row = StatementVectorRow::new(
+            seeded.stored,
+            derivation::SEEDED_MODEL,
+            quantize(&reduce(&VECTOR, width).unwrap()),
+        );
+        assert_eq!(
+            statements.absorb_page(vec![row], true, revision),
+            StatementWarmStep::Published { rows: 1 }
+        );
+
+        // The next stored vector overflows it: the set settles over capacity
+        // and the vector is visible the moment it is stored.
+        let claimed = seeded.claimed;
+        let store = glommio::spawn_local(owner.clone().store_statement_vectors(
+            target,
+            derivation::SEEDED_MODEL,
+            vec![
+                brain_workers::workers::space_statement_vectors::EmbeddedStatement::new(
+                    claimed.id(),
+                    claimed.token(),
+                    claimed.sealed_under(),
+                    Box::new(VECTOR),
+                ),
+            ],
+            Vec::new(),
+        ));
+        deliver(
+            drain.recv_async().await.unwrap(),
+            &owner,
+            Lsn(seeded.next_lsn),
+        );
+        assert_eq!(store.await.unwrap(), 1);
+        assert_eq!(
+            statements.state(),
+            brain_planner::executor::StatementSetState::OverCapacity
+        );
+        assert!(
+            derivation::awaiting_visibility(&fixture, &owner)
+                .await
+                .is_empty(),
+            "a vector that overflows the warm set awaits visibility"
+        );
+        assert_eq!(
+            derivation::statement_vector_stage_pending(&fixture, &owner).await,
+            0,
+            "every ENCODE completes its StatementVectors stage"
+        );
+        drop(published);
+        owner.close().await;
+    });
+}

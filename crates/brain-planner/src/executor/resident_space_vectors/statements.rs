@@ -48,6 +48,21 @@ pub enum StatementVectorAdmission {
     Busy,
 }
 
+/// When a stored statement vector becomes visible to recall, as the
+/// generation's resident set decides it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatementVisibility {
+    /// The warm set holds every stored vector up to `revision`: a stored
+    /// vector is visible once the set holds it.
+    Resident { revision: u64 },
+    /// The set is over capacity and recall ranks without it: every stored
+    /// vector is visible the moment it is stored.
+    OnStore,
+    /// The set is cold, warming or invalidated: a stored vector becomes
+    /// visible when a warm makes it resident.
+    Deferred,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatementWarmStep {
     Continue,
@@ -259,6 +274,19 @@ impl ResidentStatementVectors {
         match &*self.set.read() {
             StatementSet::Warm { revision, .. } => Some(*revision),
             _ => None,
+        }
+    }
+
+    /// When a stored vector becomes visible to recall in the set's state.
+    pub fn visibility(&self) -> StatementVisibility {
+        match &*self.set.read() {
+            StatementSet::Warm { revision, .. } => StatementVisibility::Resident {
+                revision: *revision,
+            },
+            StatementSet::OverCapacity => StatementVisibility::OnStore,
+            StatementSet::Cold | StatementSet::Warming { .. } | StatementSet::Invalidated => {
+                StatementVisibility::Deferred
+            }
         }
     }
 
