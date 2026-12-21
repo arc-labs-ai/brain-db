@@ -14,7 +14,10 @@ use brain_storage::{wal::Lsn, NamespaceUuid, SpaceIdentity};
 use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 
 use crate::assertion_ports::OwnerRefusal;
-use crate::space_settlement::{read_pipeline, SettlementError, WriteKey};
+use crate::space_derivation::memory_write_root;
+use crate::space_settlement::{
+    read_pipeline, read_pipeline_in_txn, MemoryPipeline, SettlementError, WriteKey,
+};
 use crate::tables::entity_mention::SubjectDataKeys;
 use crate::tables::memory::MemoryMetadata;
 use crate::tables::memory_payload::MemoryPayloadError;
@@ -285,6 +288,8 @@ pub enum SpaceEncodeReceiptError {
     DedupKey(#[from] crate::tables::fingerprint::DedupKeyError),
     #[error("content-hit index and authoritative memory disagree")]
     InvalidDedupEvidence,
+    #[error("content-hit pipeline: {0}")]
+    Settlement(#[from] SettlementError),
 }
 
 /// An authenticated query against one selected physical generation.
@@ -337,10 +342,12 @@ impl ContentHitRequest {
     }
 }
 
-/// The transaction owner commits only a newly inserted request binding.
+/// The transaction owner commits only a newly inserted request binding. A
+/// binding carries the matched memory's stages still outstanding in the
+/// transaction that resolved it.
 pub enum ContentHitBinding {
-    Existing(SpaceEncodeReceipt),
-    Inserted(SpaceEncodeReceipt),
+    Existing(SpaceEncodeReplay),
+    Inserted(SpaceEncodeReplay),
     Miss,
 }
 
@@ -371,7 +378,9 @@ pub fn bind_content_hit_in_txn(
         if receipt.request_digest != request.request_digest {
             return Err(SpaceEncodeReceiptError::Conflict);
         }
-        return Ok(ContentHitBinding::Existing(receipt));
+        return Ok(ContentHitBinding::Existing(SpaceEncodeReplay::read_in_txn(
+            txn, receipt,
+        )?));
     }
     let subject = request.subject.map(|subject| subject.subject());
     let fingerprints = txn.open_table(fp::FINGERPRINTS_TABLE)?;
@@ -437,7 +446,9 @@ pub fn bind_content_hit_in_txn(
     }
     .checked()?;
     insert_space_encode_receipt(txn, request.identity, request.namespace, &receipt)?;
-    Ok(ContentHitBinding::Inserted(receipt))
+    Ok(ContentHitBinding::Inserted(SpaceEncodeReplay::read_in_txn(
+        txn, receipt,
+    )?))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -776,9 +787,11 @@ pub fn insert_space_encode_receipt(
     Ok(SpaceEncodeReceiptInsert::Inserted)
 }
 
-/// A committed ENCODE answered again for its request: the durable receipt and
-/// the stages it queued that still hold outstanding work in the snapshot the
-/// answer was read from. A settled write holds none.
+/// A committed ENCODE answered again: the durable receipt and the stages of
+/// its memory that still hold outstanding work in the snapshot the answer was
+/// read from. The request is either repeated or a content hit bound to the
+/// original acknowledgment of a memory with the same content. A settled
+/// memory holds none.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SpaceEncodeReplay {
     receipt: SpaceEncodeReceipt,
@@ -793,23 +806,45 @@ impl SpaceEncodeReplay {
         txn: &ReadTransaction,
         receipt: SpaceEncodeReceipt,
     ) -> Result<Self, SettlementError> {
-        let pipeline = match receipt.queued_stages().next() {
+        let pipeline = match WriteKey::for_memory(txn, receipt.memory_id())? {
+            Some(write) => read_pipeline(txn, write)?,
             None => None,
-            Some(_) => match WriteKey::for_memory(txn, receipt.memory_id())? {
-                Some(write) => read_pipeline(txn, write)?,
-                None => None,
-            },
+        };
+        Ok(Self::outstanding_in(receipt, pipeline))
+    }
+
+    /// [`Self::read`] in the transaction that resolved the content hit.
+    fn read_in_txn(
+        txn: &WriteTransaction,
+        receipt: SpaceEncodeReceipt,
+    ) -> Result<Self, SettlementError> {
+        let pipeline = match memory_write_root(txn, receipt.memory_id())? {
+            Some(write) => read_pipeline_in_txn(txn, write)?,
+            None => None,
+        };
+        Ok(Self::outstanding_in(receipt, pipeline))
+    }
+
+    /// The stages the receipt answers for that `pipeline` still holds. An
+    /// insert answers for the stages its write queued. A content hit answers
+    /// for the matched memory's write, which admitted one obligation per
+    /// stage it queued, so every stage a write can queue is asked and a stage
+    /// that write never queued holds nothing.
+    fn outstanding_in(receipt: SpaceEncodeReceipt, pipeline: Option<MemoryPipeline>) -> Self {
+        let answered = match receipt.outcome {
+            ReceiptOutcome::Insert { effects, .. } => effects,
+            ReceiptOutcome::ContentHit { .. } => SpaceEncodeEffects::embedded_later(false),
         };
         let outstanding = pipeline.map_or_else(Vec::new, |pipeline| {
-            receipt
-                .queued_stages()
+            answered
+                .stages()
                 .filter(|stage| pipeline.holds(*stage))
                 .collect()
         });
-        Ok(Self {
+        Self {
             receipt,
             outstanding,
-        })
+        }
     }
 
     pub const fn receipt(&self) -> &SpaceEncodeReceipt {
@@ -1356,7 +1391,7 @@ mod tests {
             apply_transition, initialize_settlement, FailureCause, ProgressChange, Stage,
             Transition,
         };
-        use SpaceEncodeStage::{AutoEdge, Extractor, TemporalEdge};
+        use SpaceEncodeStage::{AutoEdge, Embedding, Extractor, TemporalEdge};
 
         fn root() -> WriteKey {
             WriteKey::new(1, 0)
@@ -1371,14 +1406,30 @@ mod tests {
         impl Written {
             /// One committed ENCODE whose write queued extraction and both link stages.
             fn new() -> Self {
+                Self::admitted(false)
+            }
+
+            /// One committed ENCODE whose write also queued the memory's embedding.
+            fn embedded_later() -> Self {
+                Self::admitted(true)
+            }
+
+            fn admitted(embedding: bool) -> Self {
                 let db = Database::builder()
                     .create_with_backend(redb::backends::InMemoryBackend::new())
                     .unwrap();
                 let receipt = receipt(identity(1, 2, 3), 5, root().lsn());
                 let txn = db.begin_write().unwrap();
                 initialize_settlement(&txn).unwrap();
-                admit_memory_write(&txn, receipt.memory_id(), Lsn(root().lsn()), 0, 10, false)
-                    .unwrap();
+                admit_memory_write(
+                    &txn,
+                    receipt.memory_id(),
+                    Lsn(root().lsn()),
+                    0,
+                    10,
+                    embedding,
+                )
+                .unwrap();
                 txn.commit().unwrap();
                 Self {
                     db,
@@ -1418,6 +1469,64 @@ mod tests {
             fn replay(&self) -> SpaceEncodeReplay {
                 SpaceEncodeReplay::read(&self.db.begin_read().unwrap(), self.receipt).unwrap()
             }
+
+            /// Another request's content hit on the written memory, answered
+            /// in the binding transaction; a repeat of that request reads the
+            /// same stages from a snapshot.
+            fn content_hit(&self) -> Vec<SpaceEncodeStage> {
+                let hit = content_receipt(self.receipt);
+                let txn = self.db.begin_write().unwrap();
+                let bound = SpaceEncodeReplay::read_in_txn(&txn, hit).unwrap();
+                txn.abort().unwrap();
+                let repeated =
+                    SpaceEncodeReplay::read(&self.db.begin_read().unwrap(), hit).unwrap();
+                assert_eq!(bound, repeated);
+                assert_eq!(*bound.receipt(), hit);
+                bound.outstanding_stages().to_vec()
+            }
+        }
+
+        #[test]
+        fn a_content_hit_while_the_matched_memory_derives_lists_exactly_its_outstanding_stages() {
+            let mut written = Written::new();
+            assert_eq!(written.content_hit(), [AutoEdge, TemporalEdge, Extractor]);
+            written.complete(Stage::AutoEdges);
+            assert_eq!(written.content_hit(), [TemporalEdge, Extractor]);
+            written.complete(Stage::Extraction);
+            assert_eq!(written.content_hit(), [TemporalEdge]);
+        }
+
+        #[test]
+        fn a_content_hit_lists_the_matched_memory_embedding_only_while_its_write_awaits_it() {
+            let mut written = Written::embedded_later();
+            assert_eq!(
+                written.content_hit(),
+                [Embedding, AutoEdge, TemporalEdge, Extractor]
+            );
+            written.complete(Stage::Embedding);
+            assert_eq!(written.content_hit(), [AutoEdge, TemporalEdge, Extractor]);
+        }
+
+        #[test]
+        fn a_content_hit_after_the_matched_memory_settled_lists_no_stages() {
+            let mut written = Written::new();
+            for stage in [Stage::Extraction, Stage::AutoEdges, Stage::TemporalEdges] {
+                written.complete(stage);
+            }
+            assert!(written.content_hit().is_empty());
+        }
+
+        #[test]
+        fn a_content_hit_on_a_halted_memory_leaves_the_failed_stage_out() {
+            let mut written = Written::new();
+            written.fail(Stage::Extraction);
+            assert_eq!(written.content_hit(), [AutoEdge, TemporalEdge]);
+            written.complete(Stage::AutoEdges);
+            written.complete(Stage::TemporalEdges);
+            let txn = written.db.begin_read().unwrap();
+            let pipeline = read_pipeline(&txn, root()).unwrap().unwrap();
+            assert!(pipeline.halted());
+            assert!(written.content_hit().is_empty());
         }
 
         #[test]

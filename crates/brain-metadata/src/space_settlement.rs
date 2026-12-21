@@ -1111,13 +1111,28 @@ pub fn read_pipeline(
     write: WriteKey,
 ) -> Result<Option<MemoryPipeline>, SettlementError> {
     match txn.open_table(PIPELINES) {
-        Ok(table) => table
-            .get(write.key())?
-            .map(|row| decode_pipeline(row.value()))
-            .transpose(),
+        Ok(table) => pipeline_row(&table, write),
         Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
         Err(error) => Err(error.into()),
     }
+}
+
+/// Read this write member as the caller's uncommitted transaction sees it.
+pub fn read_pipeline_in_txn(
+    txn: &WriteTransaction,
+    write: WriteKey,
+) -> Result<Option<MemoryPipeline>, SettlementError> {
+    pipeline_row(&txn.open_table(PIPELINES)?, write)
+}
+
+fn pipeline_row(
+    table: &impl ReadableTable<RootKey, &'static [u8]>,
+    write: WriteKey,
+) -> Result<Option<MemoryPipeline>, SettlementError> {
+    table
+        .get(write.key())?
+        .map(|row| decode_pipeline(row.value()))
+        .transpose()
 }
 
 /// Read positions strictly after `after`.

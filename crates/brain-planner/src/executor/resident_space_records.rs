@@ -1888,7 +1888,7 @@ impl ResidentSpaceUse {
         request: &ContentHitRequest,
         has_active_schema: bool,
         keys: Option<&dyn SubjectDataKeys>,
-    ) -> Result<Option<SpaceEncodeReceipt>, ResidentSpaceRecordsError> {
+    ) -> Result<Option<SpaceEncodeReplay>, ResidentSpaceRecordsError> {
         Ok(self.records.pin.commit_content_hit_with_keys(
             &self.records.db,
             self.records.namespace,

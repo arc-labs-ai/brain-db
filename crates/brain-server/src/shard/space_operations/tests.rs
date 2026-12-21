@@ -3628,7 +3628,13 @@ async fn native_scoped_encode_dispatch_ack_uses_published_generation_and_real_wa
     assert_eq!(hit.memory_id, inserted.memory_id);
     assert!(hit.was_deduplicated);
     assert_eq!(hit.lsn, 0);
-    assert!(hit.pending_stages.is_empty());
+    // A content hit lists the matched memory's stages still outstanding;
+    // extraction is never drained here, so it stays pending.
+    assert!(hit
+        .pending_stages
+        .iter()
+        .all(|stage| inserted.pending_stages.contains(stage)));
+    assert!(hit.pending_stages.contains(&StageKind::Extractor));
     assert!(hit.has_active_schema);
 
     // Two concurrent writes of the same new content: one inserts, the other

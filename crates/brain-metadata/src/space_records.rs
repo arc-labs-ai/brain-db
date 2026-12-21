@@ -1535,14 +1535,17 @@ mod space_encode_commit {
         request: &crate::ContentHitRequest,
         schema: bool,
     ) -> Result<Option<crate::SpaceEncodeReceipt>, crate::SpaceEncodeReceiptError> {
-        fixture.pin.commit_content_hit_with_keys(
-            &fixture.db,
-            NAMESPACE,
-            fixture.active,
-            request,
-            schema,
-            fixture.db.subject_keys(),
-        )
+        fixture
+            .pin
+            .commit_content_hit_with_keys(
+                &fixture.db,
+                NAMESPACE,
+                fixture.active,
+                request,
+                schema,
+                fixture.db.subject_keys(),
+            )
+            .map(|hit| hit.map(|hit| *hit.receipt()))
     }
 
     #[derive(Debug, PartialEq)]
@@ -1661,7 +1664,8 @@ mod space_encode_commit {
                     false,
                     None
                 )
-                .unwrap(),
+                .unwrap()
+                .map(|hit| *hit.receipt()),
             Some(receipt)
         );
         assert_eq!(content_snapshot(&fixture, body.memory_id), before);

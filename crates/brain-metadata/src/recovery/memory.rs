@@ -1874,6 +1874,8 @@ fn copy_encode_text(
 #[cfg(target_os = "linux")]
 impl PublishedSpaceRecords {
     /// Bind a content hit using the held generation and existing payload keys.
+    /// The binding lists the matched memory's stages still outstanding when
+    /// the content matched.
     pub fn commit_content_hit_with_keys(
         &self,
         db: &MetadataDb,
@@ -1882,18 +1884,18 @@ impl PublishedSpaceRecords {
         request: &crate::ContentHitRequest,
         has_active_schema: bool,
         keys: Option<&dyn SubjectDataKeys>,
-    ) -> Result<Option<SpaceEncodeReceipt>, crate::SpaceEncodeReceiptError> {
+    ) -> Result<Option<crate::SpaceEncodeReplay>, crate::SpaceEncodeReceiptError> {
         request.require_owner(self.identity(), namespace)?;
         let mut txn = db.write_txn()?;
         txn.set_durability(redb::Durability::Immediate)?;
         self.require_encode_owner(db, &txn, namespace, active)?;
         use crate::space_encode_receipt::{bind_content_hit_in_txn, ContentHitBinding};
         match bind_content_hit_in_txn(&txn, request, has_active_schema, keys)? {
-            ContentHitBinding::Existing(receipt) => Ok(Some(receipt)),
+            ContentHitBinding::Existing(hit) => Ok(Some(hit)),
             ContentHitBinding::Miss => Ok(None),
-            ContentHitBinding::Inserted(receipt) => {
+            ContentHitBinding::Inserted(hit) => {
                 txn.commit()?;
-                Ok(Some(receipt))
+                Ok(Some(hit))
             }
         }
     }

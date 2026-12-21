@@ -425,9 +425,10 @@ pub fn encode_ack(receipt: &SpaceEncodeReceipt) -> EncodeResponse {
     project_ack(receipt, receipt.queued_stages())
 }
 
-/// Project the acknowledgment of a repeated request. The durable facts are the
-/// committed receipt's; `pending_stages` lists only the queued stages still
-/// outstanding when the request was answered again.
+/// Project the acknowledgment of a request answered by an already committed
+/// memory: a repeated request or a content hit. The durable facts are the
+/// committed receipt's; `pending_stages` lists only the memory's stages still
+/// outstanding when the request was answered.
 pub fn encode_replay_ack(replay: &SpaceEncodeReplay) -> EncodeResponse {
     project_ack(
         replay.receipt(),

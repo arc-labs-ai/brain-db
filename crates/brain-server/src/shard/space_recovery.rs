@@ -3789,8 +3789,8 @@ mod tests {
                 )
                 .unwrap()
                 .unwrap();
-            assert!(receipt.was_deduplicated());
-            receipt.source_lsn()
+            assert!(receipt.receipt().was_deduplicated());
+            receipt.receipt().source_lsn()
         } else {
             Lsn::ZERO
         };

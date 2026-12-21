@@ -217,8 +217,9 @@ struct EncodeSchema {
 }
 
 pub enum AppliedEncode {
-    /// A content hit binding the request to an already committed memory.
-    Existing(SpaceEncodeReceipt),
+    /// A content hit binding the request to an already committed memory,
+    /// answered with that memory's stages still outstanding.
+    Existing(SpaceEncodeReplay),
     /// The request's own committed ENCODE, answered again with the stages
     /// still outstanding.
     Replayed(SpaceEncodeReplay),
@@ -232,8 +233,9 @@ pub enum AppliedEncode {
 impl AppliedEncode {
     fn response(self) -> (EncodeResponse, Option<u64>, Option<u64>) {
         match self {
-            Self::Existing(receipt) => (encode_ack(&receipt), Some(0), None),
-            Self::Replayed(replay) => (encode_replay_ack(&replay), Some(0), None),
+            Self::Existing(answer) | Self::Replayed(answer) => {
+                (encode_replay_ack(&answer), Some(0), None)
+            }
             Self::Inserted {
                 receipt,
                 schema_version,
@@ -252,15 +254,15 @@ impl AppliedEncode {
     #[cfg(test)]
     fn into_receipt(self) -> SpaceEncodeReceipt {
         match self {
-            Self::Existing(receipt) | Self::Inserted { receipt, .. } => receipt,
-            Self::Replayed(replay) => *replay.receipt(),
+            Self::Inserted { receipt, .. } => receipt,
+            Self::Existing(answer) | Self::Replayed(answer) => *answer.receipt(),
         }
     }
 }
 
 enum Probe {
     Replay(SpaceEncodeReplay),
-    Receipt(SpaceEncodeReceipt),
+    ContentHit(SpaceEncodeReplay),
     Insert(EncodeSchema),
 }
 
@@ -447,7 +449,6 @@ impl SpaceOperations {
         let began = Instant::now();
         let deadline = began + window;
         let source = MemoryId::from_raw(response.memory_id);
-        let write = WriteKey::new(response.lsn, 0);
         let wait_for_write = !response.pending_stages.is_empty();
         let mut delay = Duration::from_millis(20);
         let (receipt, settlement) = loop {
@@ -473,10 +474,18 @@ impl SpaceOperations {
                                     .get(source.to_be_bytes())
                                     .map_err(unavailable)?
                                     .map(|row| row.value());
-                                let settlement = if wait_for_write {
-                                    read_write_settlement(txn, write).map_err(unavailable)?
+                                // A content hit waits on the write that admitted the
+                                // matched memory, not on a write of its own.
+                                let write = if wait_for_write {
+                                    WriteKey::for_memory(txn, source).map_err(unavailable)?
                                 } else {
-                                    WriteSettlement::Complete
+                                    None
+                                };
+                                let settlement = match write {
+                                    Some(write) => {
+                                        read_write_settlement(txn, write).map_err(unavailable)?
+                                    }
+                                    None => WriteSettlement::Complete,
                                 };
                                 let receipt = match memory {
                                     Some(row) if row.is_active() && scope.owns(row.namespace_id, row.space_id_bytes) => {
@@ -812,8 +821,8 @@ impl EncodeWrite {
                     Probe::Replay(replay) => {
                         return Ok(Stage::Answer(Ok(AppliedEncode::Replayed(replay))));
                     }
-                    Probe::Receipt(receipt) => {
-                        return Ok(Stage::Answer(Ok(AppliedEncode::Existing(receipt))));
+                    Probe::ContentHit(hit) => {
+                        return Ok(Stage::Answer(Ok(AppliedEncode::Existing(hit))));
                     }
                     Probe::Insert(schema) => schema,
                 };
@@ -911,7 +920,7 @@ impl ContentHitWrite {
                 require_generation(ctx, query.identity)?;
                 match repeated_encode(ctx.records(), query.request_id, &query.request_digest)? {
                     Some(replay) => Some(*replay.receipt()),
-                    None => bind_content(ctx, &query)?,
+                    None => bind_content(ctx, &query)?.map(|hit| *hit.receipt()),
                 }
             }
         };
@@ -1112,9 +1121,8 @@ fn probe(
     }
     let schema = encode_schema(ctx.reader())?;
     if let Some(query) = facts.query {
-        if let Some(receipt) = bind_content(ctx, &query.with_schema(schema.has_user_declarations))?
-        {
-            return Ok(Probe::Receipt(receipt));
+        if let Some(hit) = bind_content(ctx, &query.with_schema(schema.has_user_declarations))? {
+            return Ok(Probe::ContentHit(hit));
         }
     }
     Ok(Probe::Insert(schema))
@@ -1180,12 +1188,13 @@ fn require_generation(ctx: &LaneCtx<'_>, identity: SpaceIdentity) -> Result<(), 
     Ok(())
 }
 
-/// Bind the request to a memory of the same content. A receipt the
-/// generation fails to commit faults the space.
+/// Bind the request to a memory of the same content, with that memory's
+/// stages still outstanding. A receipt the generation fails to commit faults
+/// the space.
 fn bind_content(
     ctx: &LaneCtx<'_>,
     query: &ContentHitQuery,
-) -> Result<Option<SpaceEncodeReceipt>, StageError> {
+) -> Result<Option<SpaceEncodeReplay>, StageError> {
     let request = brain_metadata::ContentHitRequest::new(
         query.identity,
         query.namespace,
@@ -1215,7 +1224,7 @@ fn bind_content(
             .map(|keys| keys as &dyn brain_metadata::SubjectDataKeys),
     );
     match result {
-        Ok(receipt) => Ok(receipt),
+        Ok(hit) => Ok(hit),
         Err(brain_planner::executor::ResidentSpaceRecordsError::EncodeReceipt(
             brain_metadata::SpaceEncodeReceiptError::Conflict,
         )) => {

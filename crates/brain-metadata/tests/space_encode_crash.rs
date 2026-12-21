@@ -760,14 +760,17 @@ fn bind_hit(
     request: &ContentHitRequest,
     schema: bool,
 ) -> Result<Option<SpaceEncodeReceipt>, SpaceEncodeReceiptError> {
-    opened.pin.commit_content_hit_with_keys(
-        &opened.db,
-        LOCAL,
-        opened.placement,
-        request,
-        schema,
-        opened.db.subject_keys(),
-    )
+    opened
+        .pin
+        .commit_content_hit_with_keys(
+            &opened.db,
+            LOCAL,
+            opened.placement,
+            request,
+            schema,
+            opened.db.subject_keys(),
+        )
+        .map(|hit| hit.map(|hit| *hit.receipt()))
 }
 
 #[test]

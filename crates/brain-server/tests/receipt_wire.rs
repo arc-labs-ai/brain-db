@@ -286,6 +286,104 @@ async fn an_encode_replay_lists_only_the_stages_still_outstanding() {
     server.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_content_hit_lists_the_matched_memory_stages_still_outstanding() {
+    const HELD: &str = "the basalt observatory records every eclipse";
+    fn held(text: &str) -> bool {
+        text.contains("basalt")
+    }
+
+    let dir = tempfile::tempdir().expect("data dir");
+    let dispatcher = support_harness::KeywordDispatcher::new(&[("observatory", 0)], [0x44; 16]);
+    dispatcher.hold_matching(held);
+    let server =
+        support_harness::start_with_real_keystore_with_dispatcher(dir.path(), dispatcher.clone())
+            .await;
+    let mut client = connect(&server).await;
+    let (_, created) = call(
+        &mut client,
+        1,
+        RequestBody::SpaceCreate(SpaceCreateRequest {
+            metadata: None,
+            act_as: None,
+            extraction: ExtractionMode::Disabled,
+        }),
+        RequestEnvelope::default(),
+    )
+    .await;
+    assert!(matches!(created, ResponseBody::SpaceCreate(created) if created.created));
+    let (_, body) = call(&mut client, 3, encode(HELD), RequestEnvelope::default()).await;
+    let ResponseBody::Encode(ack) = body else {
+        panic!("ENCODE must be acknowledged: {body:?}");
+    };
+    assert!(!ack.was_deduplicated);
+    let in_flight = [
+        StageKind::Embedding,
+        StageKind::AutoEdge,
+        StageKind::TemporalEdge,
+    ];
+    assert_eq!(
+        ack.pending_stages,
+        [in_flight.as_slice(), &[StageKind::Extractor]].concat()
+    );
+
+    // The embedder holds the matched memory: a content hit lists its
+    // embedding and the links that need it, while extraction, off for this
+    // space, settled when the original write was admitted.
+    let (_, body) = call(&mut client, 5, encode(HELD), RequestEnvelope::default()).await;
+    let ResponseBody::Encode(held_hit) = body else {
+        panic!("a content hit answers ENCODE: {body:?}");
+    };
+    assert!(held_hit.was_deduplicated);
+    assert_eq!(held_hit.memory_id, ack.memory_id);
+    assert_eq!(held_hit.pending_stages, in_flight);
+
+    dispatcher.release();
+    let mut stream = 7;
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let (_, body) = call(
+                &mut client,
+                stream,
+                space_status(),
+                RequestEnvelope::default(),
+            )
+            .await;
+            stream += 2;
+            let ResponseBody::SpaceStatus(status) = body else {
+                panic!("SPACE_STATUS failed: {body:?}");
+            };
+            if status.settled_through_lsn >= ack.lsn {
+                assert_eq!(status.failed_writes, 0, "{status:?}");
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the matched write settles once embedded");
+
+    let (_, body) = call(
+        &mut client,
+        stream,
+        encode(HELD),
+        RequestEnvelope::default(),
+    )
+    .await;
+    let ResponseBody::Encode(settled_hit) = body else {
+        panic!("a content hit answers ENCODE: {body:?}");
+    };
+    assert!(settled_hit.was_deduplicated);
+    assert_eq!(settled_hit.memory_id, ack.memory_id);
+    assert!(
+        settled_hit.pending_stages.is_empty(),
+        "a settled memory has no pending stage: {:?}",
+        settled_hit.pending_stages
+    );
+    drop(client);
+    server.stop().await;
+}
+
 #[tokio::test]
 async fn one_unreplayed_receipt_per_operation() {
     let dir = tempfile::tempdir().expect("data dir");
