@@ -3784,10 +3784,7 @@ fn apply_prepared_assertion_set(
             statement.valid_to_unix_nanos = validity.to;
             statement.event_at_unix_nanos = validity.event_at;
             if statement_kind == StatementKind::Event {
-                statement.event_time = assertion
-                    .time()
-                    .and_then(|time| time.value())
-                    .and_then(brain_core::StatedTime::parse);
+                statement.event_time = assertion.time().and_then(brain_core::StatedTime::of);
             }
             let ending = match &source_claims {
                 None => txn.create_canonical_statement(

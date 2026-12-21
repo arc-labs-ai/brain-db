@@ -2441,3 +2441,243 @@ fn roles_citing_one_name_twice_keep_both_occurrences_in_role_order() {
         );
     }
 }
+
+/// The rule of an admitted fact's own time, in its canonical form.
+fn rule_of(output: &ComposedAssertions, index: usize) -> Option<String> {
+    time_of(output, index).rule().map(ToString::to_string)
+}
+
+fn has_diagnostic(output: &ComposedAssertions, kind: AdmissionDiagnosticKind, path: &str) -> bool {
+    output.diagnostics().iter().any(|row| {
+        row.kind == kind && row.path.map(|path| path.to_string()).as_deref() == Some(path)
+    })
+}
+
+#[test]
+fn a_repeating_time_keeps_its_rule_and_is_never_dated_to_one_occurrence() {
+    // Reference: Thursday 2025-06-12T09:40Z. Team calendar (monthly by ordinal weekday),
+    // ward rota (weekly on a day), wound care (every N days) and licensing (a yearly date),
+    // each with the date a composer might wrongly give it.
+    for (text, time_quote, value, rule, expected) in [
+        (
+            "Our design review now happens on the first Monday of each month.",
+            "on the first Monday of each month",
+            Some("2025-06-12"),
+            Some("FREQ=MONTHLY;BYDAY=1MO"),
+            "FREQ=MONTHLY;BYDAY=1MO",
+        ),
+        (
+            "The ward runs physio every Tuesday.",
+            "every Tuesday",
+            Some("XXXX-WXX-2"),
+            None,
+            "FREQ=WEEKLY;BYDAY=TU",
+        ),
+        (
+            "The dressing is changed every 3 days.",
+            "every 3 days",
+            Some("2025-06-12"),
+            Some("freq=daily;interval=3"),
+            "FREQ=DAILY;INTERVAL=3",
+        ),
+        (
+            "The licence renews every year on March 3.",
+            "every year on March 3",
+            Some("XXXX-03-03"),
+            None,
+            "FREQ=YEARLY;BYMONTH=3;BYMONTHDAY=3",
+        ),
+        (
+            "The clinic holds a vaccination day every other Wednesday.",
+            "every other Wednesday",
+            None,
+            Some("FREQ=WEEKLY;INTERVAL=2;BYDAY=WE"),
+            "FREQ=WEEKLY;INTERVAL=2;BYDAY=WE",
+        ),
+    ] {
+        let mut row = timed_fact(
+            text.trim_end_matches('.'),
+            json!([]),
+            json!({"value": value, "precision": "day", "anchor": "repeats", "quote": time_quote, "rule": rule}),
+            "actual",
+        );
+        row["recurrence"] = json!("recurring");
+        let output = fixture(text, json!({"assertions": [row]}));
+        let time = time_of(&output, 0);
+        assert_eq!(time.value(), None, "{text}: no single date");
+        assert_eq!(time.text(), Some(time_quote), "{text}: the words are kept");
+        assert_eq!(rule_of(&output, 0).as_deref(), Some(expected), "{text}");
+        assert_eq!(
+            time.resolve(|_| None).start(),
+            brain_core::nodes::AssertionTimeBound::Unresolved,
+            "{text}: matched as no event on any one day"
+        );
+        assert!(
+            !has_diagnostic(
+                &output,
+                AdmissionDiagnosticKind::TimeYearFromReference,
+                "facts[0].time.value"
+            ),
+            "{text}: never dated from the reference time"
+        );
+        assert_eq!(
+            has_diagnostic(
+                &output,
+                AdmissionDiagnosticKind::TimeRecurringPoint,
+                "facts[0].time.value"
+            ),
+            value.is_some(),
+            "{text}: a dropped date is noted"
+        );
+    }
+}
+
+#[test]
+fn a_repeating_time_keeps_its_time_of_day_and_the_period_it_holds_over() {
+    for (text, value, precision, rule) in [
+        // Ops runbook: the clock stays beside the rule.
+        (
+            "Backups run every Sunday at 02:00.",
+            "T02:00",
+            "minute",
+            "FREQ=WEEKLY;BYDAY=SU",
+        ),
+        // Clinical note: the period the repetition holds over stays.
+        (
+            "Since June 2 the patient walks every morning.",
+            "2025-06-02/..",
+            "day",
+            "FREQ=DAILY",
+        ),
+    ] {
+        let mut row = timed_fact(
+            text.trim_end_matches('.'),
+            json!([]),
+            json!({"value": value, "precision": precision, "anchor": "repeats", "quote": null, "rule": rule}),
+            "actual",
+        );
+        row["recurrence"] = json!("recurring");
+        let output = fixture(text, json!({"assertions": [row]}));
+        assert_eq!(time_of(&output, 0).value(), Some(value), "{text}");
+        assert_eq!(rule_of(&output, 0).as_deref(), Some(rule), "{text}");
+    }
+}
+
+#[test]
+fn a_repeating_value_is_stated_as_its_rule_never_as_a_date() {
+    // Team calendar: the object quotes the repeating time the fact cites; the lease: the
+    // value is the repeating due date. Neither states the day it was written.
+    let text = "Our design review now happens on the first Monday of each month.";
+    let mut row = fact(text.trim_end_matches('.'));
+    row["roles"] = json!([
+        {"role": "subject", "quote": "design review"},
+        {"role": "object", "quote": "the first Monday of each month"}
+    ]);
+    row["recurrence"] = json!("recurring");
+    row["property"] = json!({"name": "schedule", "values": "one", "known": null});
+    row["time"] = json!({"value": "2025-06-12", "precision": "day", "anchor": "as of creation",
+        "quote": "the first Monday of each month", "rule": "FREQ=MONTHLY;BYDAY=1MO"});
+    let lease = "Rent is due on the 1st of every month.";
+    let mut due = fact(lease.trim_end_matches('.'));
+    due["roles"] = json!([
+        {"role": "subject", "quote": "Rent"},
+        {"role": "object", "quote": "the 1st of every month"}
+    ]);
+    due["recurrence"] = json!("recurring");
+    due["value_time"] = json!({"value": "2025-07-01", "precision": "day",
+        "quote": "the 1st of every month", "rule": "FREQ=MONTHLY;BYMONTHDAY=1"});
+    for (text, row, expected) in [
+        (text, row, "FREQ=MONTHLY;BYDAY=1MO"),
+        (lease, due, "FREQ=MONTHLY;BYMONTHDAY=1"),
+    ] {
+        let output = fixture(text, json!({"assertions": [row]}));
+        let CandidateOutcome::Decoded(candidate) = &output.as_slice()[0].outcome else {
+            panic!("{text}: the fact is admitted: {:?}", output.as_slice()[0]);
+        };
+        let values: Vec<_> = candidate
+            .parts()
+            .roles
+            .iter()
+            .filter_map(|role| match role {
+                CandidateRole::Qualifier {
+                    value: CandidateSlot::Time(time),
+                    ..
+                } => Some(time.value()),
+                _ => None,
+            })
+            .collect();
+        assert!(!values.is_empty(), "{text}: the value is typed as a time");
+        for time in values {
+            assert_eq!(time.value(), None, "{text}: the value names no date");
+            assert_eq!(
+                brain_core::StatedTime::of(time)
+                    .map(|stated| stated.to_string())
+                    .as_deref(),
+                Some(expected),
+                "{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_one_off_relative_day_still_resolves_against_the_reference_time() {
+    // Reference: Thursday 2025-06-12. Logistics "next Tuesday" happens once.
+    let text = "The truck arrives next Tuesday.";
+    let row = timed_fact(
+        text.trim_end_matches('.'),
+        json!([]),
+        json!({"value": "XXXX-WXX-2", "precision": "day", "anchor": "next Tuesday after writing",
+            "quote": "next Tuesday", "rule": null}),
+        "scheduled",
+    );
+    let output = fixture(text, json!({"assertions": [row]}));
+    assert_eq!(time_of(&output, 0).value(), Some("2025-06-17"));
+    assert_eq!(rule_of(&output, 0), None);
+}
+
+#[test]
+fn an_unresolvable_or_repeating_time_never_takes_the_write_date() {
+    // Maintenance log: a time the text never states keeps no value. Habit: a repeating fact
+    // the composer dated to the day of writing, with no rule, keeps no date either.
+    let text = "The pump failed.";
+    let output = fixture(text, json!({"assertions": [fact("The pump failed")]}));
+    assert_eq!(time_of(&output, 0).value(), None);
+    let text = "Mia jogs before work.";
+    let mut row = timed_fact(
+        "Mia jogs before work",
+        json!([]),
+        json!({"value": "2025-06-12", "precision": "day", "anchor": "as of creation", "quote": null}),
+        "actual",
+    );
+    row["recurrence"] = json!("recurring");
+    let output = fixture(text, json!({"assertions": [row]}));
+    assert_eq!(time_of(&output, 0).value(), None);
+    assert_eq!(rule_of(&output, 0), None);
+    assert!(has_diagnostic(
+        &output,
+        AdmissionDiagnosticKind::TimeRecurringPoint,
+        "facts[0].time.value"
+    ));
+}
+
+#[test]
+fn a_rule_that_is_not_rfc_5545_is_noted_and_the_time_kept() {
+    let text = "The standup is at 09:00 every weekday.";
+    let mut row = timed_fact(
+        text.trim_end_matches('.'),
+        json!([]),
+        json!({"value": "T09:00", "precision": "minute", "anchor": "repeats", "quote": "09:00",
+            "rule": "every weekday"}),
+        "actual",
+    );
+    row["recurrence"] = json!("recurring");
+    let output = fixture(text, json!({"assertions": [row]}));
+    assert_eq!(time_of(&output, 0).value(), Some("T09:00"));
+    assert_eq!(rule_of(&output, 0), None);
+    assert!(has_diagnostic(
+        &output,
+        AdmissionDiagnosticKind::TimeInvalidRecurrence,
+        "facts[0].time.value"
+    ));
+}

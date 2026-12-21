@@ -750,21 +750,20 @@ fn stated_value(
 fn stated_time_value(assertion: &Assertion) -> Option<StatementObject> {
     assertion.roles().iter().find_map(|role| match role {
         Role::Qualifier { label, value } if &**label == STATED_TIME_VALUE => match &value.value {
-            Value::Time(time) => time
-                .value()
-                .and_then(StatedTime::parse)
-                .map(|time| StatementObject::Value(StatementValue::Time(time))),
+            Value::Time(time) => {
+                StatedTime::of(time).map(|time| StatementObject::Value(StatementValue::Time(time)))
+            }
             _ => None,
         },
         _ => None,
     })
 }
 
-/// A cited time as a statement value: the stated time its normalized value
-/// names ([`StatedTime`]), else the words cited for it.
+/// A cited time as a statement value: the stated time it names
+/// ([`StatedTime::of`]: a repeating time as its rule, otherwise its
+/// normalized value), else the words cited for it.
 fn time_object(time: &AssertionTime) -> Option<StatementObject> {
-    time.value()
-        .and_then(StatedTime::parse)
+    StatedTime::of(time)
         .map(StatementValue::Time)
         .or_else(|| {
             time.text()
@@ -782,10 +781,9 @@ pub fn value_is_cited_time(assertion: &Assertion, object: &StatementObject) -> b
         return false;
     };
     match object {
-        StatementObject::Value(StatementValue::Time(value)) => time
-            .value()
-            .and_then(StatedTime::parse)
-            .is_some_and(|cited| cited == *value),
+        StatementObject::Value(StatementValue::Time(value)) => {
+            StatedTime::of(time).is_some_and(|cited| cited == *value)
+        }
         StatementObject::Value(StatementValue::Text(value)) => {
             time.text().is_some_and(|cited| cited == value)
         }
@@ -811,8 +809,7 @@ pub fn value_forms(assertion: &Assertion, text: &str) -> Vec<StatementObject> {
                 forms.extend(statement_object(filler, text));
             }
             Value::Time(time) => forms.extend(
-                time.value()
-                    .and_then(StatedTime::parse)
+                StatedTime::of(time)
                     .map(StatementValue::Time)
                     .into_iter()
                     .chain(

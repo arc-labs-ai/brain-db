@@ -306,7 +306,8 @@ fn prior_fact(
         let (precision, anchor) = time
             .explanation()
             .map_or(("unknown", None), |explanation| (explanation.precision, explanation.anchor));
-        Some(json!({"value": time.value(), "precision": precision, "anchor": anchor, "quote": time.text()}))
+        let rule = time.rule().map(ToString::to_string);
+        Some(json!({"value": time.value(), "precision": precision, "anchor": anchor, "quote": time.text(), "rule": rule}))
     });
     let attribution_name =
         |step: &brain_core::nodes::assertion_derivation::CandidateAttribution| match &step.agent {

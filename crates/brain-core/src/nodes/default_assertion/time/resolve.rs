@@ -2,7 +2,9 @@ use std::cmp::Ordering;
 
 use crate::nodes::assertion::MAX_SLOT_SPAN_BYTES;
 use crate::nodes::assertion_derivation::AssertionId;
-use crate::time::{CivilDateTime, Span, SpanError, TimePoint, TimePrecision, ZoneOffset};
+use crate::time::{
+    CivilDateTime, RecurrenceRule, Span, SpanError, TimePoint, TimePrecision, ZoneOffset,
+};
 
 use super::{AnchorOffset, AnchorRelation, AssertionTime, TimeAnchor, TimeExplanationRef, Zone};
 use crate::nodes::ReferenceBasis;
@@ -36,6 +38,10 @@ pub enum AssertionTimeError {
     Zone,
     #[error("invalid or empty ISO 8601 anchor duration")]
     Offset,
+    #[error("a repeating time names no single calendar date")]
+    RecurringPoint,
+    #[error("invalid RFC 5545 recurrence rule")]
+    Rule,
 }
 
 /// An inclusive lower or exclusive upper time bound, with its known status.
@@ -141,7 +147,25 @@ impl AssertionTime {
             approximate: approximate || qualified,
             anchor,
             explanation: None,
+            rule: None,
         })
+    }
+
+    /// The time repeating by `rule`. Refuses a value naming one calendar date
+    /// or date and time: a repeating time keeps an empty value, a time of day
+    /// (`T09:30`) or the period the rule holds over (`2026-12-01/..`).
+    pub fn with_rule(mut self, rule: RecurrenceRule) -> Result<Self, AssertionTimeError> {
+        if self.value.as_deref().is_some_and(names_calendar_point) {
+            return Err(AssertionTimeError::RecurringPoint);
+        }
+        self.rule = Some(rule);
+        Ok(self)
+    }
+
+    /// How the time repeats, when it repeats.
+    #[must_use]
+    pub const fn rule(&self) -> Option<&RecurrenceRule> {
+        self.rule.as_ref()
     }
 
     pub fn with_explanation(
@@ -1096,4 +1120,19 @@ pub fn civil_from_nanos(nanos: i128) -> Option<CivilDateTime> {
         u32::try_from(clock % SECOND).ok()?,
     )
     .ok()
+}
+
+/// Whether an EDTF value names one calendar day, or a day and time, rather
+/// than a time of day (`T09:30`), a period (`2026-12-01/..`) or a coarser
+/// calendar unit (`2026`, `2026-12`, a season). An unplaced day
+/// (`XXXX-03-03`, `XXXX-WXX-1`) is one day too.
+#[must_use]
+pub fn names_calendar_point(value: &str) -> bool {
+    if value.starts_with('T') || value.contains('/') {
+        return false;
+    }
+    let date = value.split_once('T').map_or(value, |(date, _)| date);
+    let date = date.trim_end_matches(['?', '~', '%']);
+    let date = date.strip_prefix('-').unwrap_or(date);
+    date.split('-').count() >= 3
 }

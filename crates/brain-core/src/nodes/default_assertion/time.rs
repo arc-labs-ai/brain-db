@@ -1,12 +1,15 @@
 use crate::nodes::assertion_derivation::AssertionId;
-use crate::time::{Span, TimePrecision, ZoneOffset};
+use crate::time::{RecurrenceRule, Span, TimePrecision, ZoneOffset};
 
 use crate::nodes::ReferenceBasis;
 
 mod resolve;
 mod yearless;
 
-pub use resolve::{is_time_value, AssertionTimeBound, AssertionTimeBounds, AssertionTimeError};
+pub use resolve::{
+    is_time_value, names_calendar_point, AssertionTimeBound, AssertionTimeBounds,
+    AssertionTimeError,
+};
 pub use yearless::{weekday_from_reference, year_from_reference, YearSide};
 
 /// The time interval containing an event or during which a state holds.
@@ -73,6 +76,18 @@ pub struct AssertionTime {
     /// - Email "Today the gate remains open" → anchor as of the source creation date, reference said_at.
     /// - Chat "Paid rent last month" without a source time → reference ingested_at.
     explanation: Option<TimeExplanation>,
+
+    /// How the time repeats, as an RFC 5545 recurrence rule, when it repeats.
+    /// A repeating time names no single calendar day: its value is empty, a
+    /// time of day, or the period over which the rule holds.
+    ///
+    /// - Team calendar "Design review is on the first Monday of each month" →
+    ///   `rule=FREQ=MONTHLY;BYDAY=1MO`, `value` empty.
+    /// - Ops runbook "Backups run every Sunday at 02:00" →
+    ///   `rule=FREQ=WEEKLY;BYDAY=SU`, `value=T02:00`.
+    /// - Clinical note "Dressing changed every 3 days from Dec 1" →
+    ///   `rule=FREQ=DAILY;INTERVAL=3`, `value=2026-12-01/..`.
+    rule: Option<RecurrenceRule>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

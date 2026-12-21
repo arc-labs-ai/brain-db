@@ -147,7 +147,7 @@ entity identity can remain a literal with a recorded downgrade.
 | Circumstance | Meaning and allowed values |
 |---|---|
 | `location` | Physical or logical place, as entity or literal. |
-| `time` | At most one typed time value. The expression's `text` and `span` cite the utterance. The value retains EDTF (or an ISO 8601 time of day such as `T09:30` for a clock time stated without a date, whose bounds stay unresolved), `precision`, `zone`, `approximate` and an optional assertion `anchor` with a relation and optional offset. Write-time facts also retain the precision label, the source of the temporal anchor and the reference basis (`said_at` or `ingested_at`) in `explanation`. `UnknownWithinRange` marks a fact bounded by a time interval. |
+| `time` | At most one typed time value. The expression's `text` and `span` cite the utterance. The value retains EDTF (or an ISO 8601 time of day such as `T09:30` for a clock time stated without a date, whose bounds stay unresolved), `precision`, `zone`, `approximate` and an optional assertion `anchor` with a relation and optional offset. Write-time facts also retain the precision label, the source of the temporal anchor and the reference basis (`said_at` or `ingested_at`) in `explanation`. `UnknownWithinRange` marks a fact bounded by a time interval. A repeating time also carries `rule`, a canonical RFC 5545 recurrence rule (`FREQ=MONTHLY;BYDAY=1MO`); its value is then never one calendar day, only empty, a time of day, a month or year, or the period the rule holds over. |
 | `reason` | Cause or purpose, as a literal or assertion with an optional `purpose` flag. |
 | `manner` | Means or manner, as literal text. |
 | `condition` | When the proposition applies, as a literal or assertion. |

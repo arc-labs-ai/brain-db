@@ -1979,3 +1979,52 @@ fn a_period_alone_never_states_when_a_state_ends() {
         assert!(!anchored(relation, offset), "{relation:?} {offset:?}");
     }
 }
+
+#[test]
+fn a_repeating_time_names_no_single_calendar_day() {
+    use brain_core::time::RecurrenceRule;
+    let time = |value: Option<&str>| {
+        AssertionTime::new(
+            None,
+            None,
+            value.map(Into::into),
+            TimePrecision::Day,
+            Zone::Floating,
+            false,
+            None,
+        )
+        .unwrap()
+    };
+    let monthly = || RecurrenceRule::parse("FREQ=MONTHLY;BYDAY=1MO").unwrap();
+    // Team calendar "the first Monday of each month" dated to the day it was
+    // written, a ward rota dated to one Tuesday, a lease to one due date.
+    for point in [
+        "2026-12-21",
+        "2026-12-21T10:00",
+        "XXXX-03-03",
+        "XXXX-WXX-2",
+        "2026-12-21?",
+    ] {
+        assert_eq!(
+            time(Some(point)).with_rule(monthly()).unwrap_err(),
+            AssertionTimeError::RecurringPoint,
+            "{point}"
+        );
+    }
+    // No value, a time of day, a coarser unit or the period the rule holds
+    // over: the repeating time resolves to no single day.
+    for value in [None, Some("T09:30"), Some("2026-12"), Some("2027-01-04/..")] {
+        let repeating = time(value).with_rule(monthly()).unwrap();
+        assert_eq!(
+            repeating.rule().map(ToString::to_string).as_deref(),
+            Some("FREQ=MONTHLY;BYDAY=1MO"),
+            "{value:?}"
+        );
+        if value.is_none() {
+            assert_eq!(
+                repeating.resolve(|_| None).start(),
+                AssertionTimeBound::Unresolved
+            );
+        }
+    }
+}

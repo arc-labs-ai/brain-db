@@ -717,7 +717,8 @@ reason_tags!(diagnostic_tag, read_diagnostic, AdmissionDiagnosticKind, "admissio
     10 => SlotQuoteNotFound, 11 => SlotQuoteAmbiguous, 12 => TimeInvalidEdtf,
     13 => TimePrecisionMismatch, 14 => TimeDurationMismatch, 15 => TimeActualAfterCreatedAt,
     16 => TimeUnsplitRange, 17 => TimeYearFromReference, 18 => UngroundedValue,
-    19 => ReplacedValueDenied, 20 => UnresolvedReference,
+    19 => ReplacedValueDenied, 20 => UnresolvedReference, 21 => TimeInvalidRecurrence,
+    22 => TimeRecurringPoint,
 );
 
 /// Compose reason tags are dense from 0; `MalformedTimeAt` carries a fact
@@ -835,7 +836,9 @@ mod row {
         QuantityParts, QuantityRef, QuantitySpans, QuantityUnit, QuantityValue, Question,
         Recurrence, ReferenceBasis, Role, StateProperty, TimeAnchor, Zone,
     };
-    use brain_core::time::{CivilDateTime, TimePoint, TimePrecision, ZoneOffset};
+    use brain_core::time::{
+        CivilDateTime, RecurrenceRule, TimePoint, TimePrecision, ZoneOffset, MAX_RULE_BYTES,
+    };
 
     use super::{
         check_count, read_slot, slot_tag, Assertion, AssertionId, AssertionSetCodecError,
@@ -1192,7 +1195,8 @@ mod row {
                     out.text(duration)
                 }
             })
-        })
+        })?;
+        out.optional(time.rule(), |out, rule| out.text(&rule.to_string()))
     }
 
     fn write_zone(out: &mut Writer, zone: &Zone) -> CodecResult<()> {
@@ -1465,11 +1469,20 @@ mod row {
                 Ok((precision, anchor, reference))
             })?;
             let anchor = self.optional(Self::time_anchor)?;
+            let rule = self.optional(|input| {
+                let rule = input.text(MAX_RULE_BYTES)?;
+                RecurrenceRule::parse(&rule)
+                    .map_err(|_| AssertionSetCodecError::InvalidField("time recurrence rule"))
+            })?;
             let time = AssertionTime::new(text, span, value, precision, zone, approximate, anchor)?;
             let time = if let Some((precision, anchor, reference)) = explanation {
                 time.with_explanation(precision, anchor, reference)?
             } else {
                 time
+            };
+            let time = match rule {
+                Some(rule) => time.with_rule(rule)?,
+                None => time,
             };
             if time.approximate() != approximate {
                 return Err(AssertionSetCodecError::InvalidField("time approximation"));
@@ -1590,6 +1603,8 @@ mod tests {
             AdmissionDiagnosticKind::UngroundedValue,
             AdmissionDiagnosticKind::ReplacedValueDenied,
             AdmissionDiagnosticKind::UnresolvedReference,
+            AdmissionDiagnosticKind::TimeInvalidRecurrence,
+            AdmissionDiagnosticKind::TimeRecurringPoint,
         ];
         for (tag, kind) in diagnostics.into_iter().enumerate() {
             assert_eq!(diagnostic_tag(kind), tag as u8, "{kind:?}");

@@ -14,7 +14,7 @@ pub mod relation;
 pub mod source_context;
 pub mod statement;
 
-pub use default_assertion::{weekday_from_reference, year_from_reference};
+pub use default_assertion::{names_calendar_point, weekday_from_reference, year_from_reference};
 pub use default_assertion::{AgentKind, SourceKind, Utterance, UtteranceParts, MAX_PARTICIPANTS};
 pub use default_assertion::{
     Alias, AnchorOffset, AnchorRelation, Assertion, AssertionError, AssertionKind, AssertionParts,

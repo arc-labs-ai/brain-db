@@ -20,7 +20,7 @@ pub use source::{
     Attachment, AudienceMember, CreatedAt, IngestedAt, ReferenceBasis, ReferenceTime,
     SegmentSource, Source, SourceContext, SourceContextError, SourceContextParts,
 };
-pub use time::{is_time_value, weekday_from_reference, year_from_reference};
+pub use time::{is_time_value, names_calendar_point, weekday_from_reference, year_from_reference};
 pub use time::{
     AnchorOffset, AnchorRelation, AssertionTime, AssertionTimeBound, AssertionTimeBounds,
     AssertionTimeError, TimeAnchor, TimeExplanationRef, YearSide, Zone,

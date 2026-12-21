@@ -297,13 +297,17 @@ enum StatementValue {
     Bool(bool),
     UnixNanos(u64),
     Blob(Vec<u8>),
-    Time(StatedTime),                // a time of day, date, date and time or period
+    Time(StatedTime),                // a time of day, date, date and time, period or repeating time
 }
 // A StatedTime is the ISO 8601 / EDTF form the assertion layer resolves times
 // to (T09:30, 2026-12-21, XXXX-03-03, 2026-12-21T10:00, T10:05/T10:19), one
 // form for two equal times: a clock reads hh:mm, seconds only when not zero.
 // A time a claim states as its value is always a Time, never text, so "9:30"
 // and "09:30:00" fill one cell with one value and supersede like any other.
+// A repeating time is its canonical RFC 5545 recurrence rule, never one of its
+// occurrences: "the first Monday of each month" → FREQ=MONTHLY;BYDAY=1MO, and
+// "every Monday at 9:30" → FREQ=WEEKLY;BYDAY=MO;BYHOUR=9;BYMINUTE=30 (a floating
+// time of day folds into a rule that names no clock of its own).
 
 enum SubjectRef {
     Entity(EntityId),

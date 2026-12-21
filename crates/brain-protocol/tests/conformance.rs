@@ -6679,6 +6679,16 @@ fn compose_refusals_and_admission_diagnostics_roundtrip_with_stable_wire_names()
             "replaced_value_denied",
             "facts[1].polarity",
         ),
+        (
+            AdmissionDiagnosticKind::TimeInvalidRecurrence,
+            "time_invalid_recurrence",
+            "facts[1].time.value",
+        ),
+        (
+            AdmissionDiagnosticKind::TimeRecurringPoint,
+            "time_recurring_point",
+            "facts[1].value_time.value",
+        ),
     ] {
         let diagnostic = AdmissionDiagnosticView(AdmissionDiagnostic {
             ordinal: 2,

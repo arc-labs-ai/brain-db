@@ -2,7 +2,8 @@ use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::nodes::default_assertion::is_time_value;
+use crate::nodes::default_assertion::{is_time_value, AssertionTime};
+use crate::time::RecurrenceRule;
 
 /// A time stated as a value or as when an event happened, in the ISO 8601 /
 /// EDTF form the assertion layer resolves times to:
@@ -13,7 +14,11 @@ use crate::nodes::default_assertion::is_time_value;
 ///   `XXXX-03-03`, "next Monday" → `2026-12-21`;
 /// - a date and time: `2026-12-21T10:00`;
 /// - a period between two of these: an outage "10:05 to 10:19" →
-///   `T10:05/T10:19`.
+///   `T10:05/T10:19`;
+/// - a repeating time, as its RFC 5545 recurrence rule: a design review "on
+///   the first Monday of each month" → `FREQ=MONTHLY;BYDAY=1MO`, a standup
+///   "every Monday at 9:30" → `FREQ=WEEKLY;BYDAY=MO;BYHOUR=9;BYMINUTE=30`.
+///   A repeating time is never one of its occurrences.
 ///
 /// Two equal times have one form however the source wrote them: a clock time
 /// reads `Thh:mm`, with seconds only when they are not zero ("7:30", "07:30"
@@ -27,12 +32,50 @@ impl StatedTime {
     /// value is not a time.
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
+        if let Ok(rule) = RecurrenceRule::parse(value) {
+            return Some(Self::recurring(&rule));
+        }
         let canonical = value
             .split('/')
             .map(canonical_part)
             .collect::<Option<Vec<_>>>()?
             .join("/");
         is_time_value(&canonical).then(|| Self(canonical.into_boxed_str()))
+    }
+
+    /// The repeating time `rule` names, in its canonical form.
+    #[must_use]
+    pub fn recurring(rule: &RecurrenceRule) -> Self {
+        Self(rule.to_string().into_boxed_str())
+    }
+
+    /// The stated time a fact's time names: a repeating time as its rule, at
+    /// the time of day its value states when the rule names none ("every
+    /// Monday" at `T09:30`); otherwise its normalized value. A repeating time
+    /// whose value is a zoned time of day keeps its rule alone, since a rule
+    /// carries no zone.
+    #[must_use]
+    pub fn of(time: &AssertionTime) -> Option<Self> {
+        let Some(rule) = time.rule() else {
+            return time.value().and_then(Self::parse);
+        };
+        let clock = time
+            .value()
+            .and_then(Self::parse)
+            .and_then(|stated| floating_clock(stated.as_str()));
+        Some(Self::recurring(&match clock {
+            Some((hour, minute, second)) => rule.clone().at_clock(hour, minute, second),
+            None => rule.clone(),
+        }))
+    }
+
+    /// How the time repeats, when it is a repeating time.
+    #[must_use]
+    pub fn recurrence(&self) -> Option<RecurrenceRule> {
+        self.0
+            .starts_with("FREQ=")
+            .then(|| RecurrenceRule::parse(&self.0).ok())
+            .flatten()
     }
 
     #[must_use]
@@ -66,6 +109,23 @@ impl<'de> Deserialize<'de> for StatedTime {
         Self::parse(&value)
             .ok_or_else(|| serde::de::Error::custom(format!("not a stated time: {value:?}")))
     }
+}
+
+/// The hour, minute and second of a canonical time of day without a zone or
+/// a fraction (`T09:30`, `T18:30:15`).
+fn floating_clock(value: &str) -> Option<(u8, u8, u8)> {
+    let clock = value.strip_prefix('T')?;
+    if !clock
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || byte == b':')
+    {
+        return None;
+    }
+    let mut fields = clock.split(':').map(|field| field.parse::<u8>().ok());
+    let hour = fields.next()??;
+    let minute = fields.next()??;
+    let second = fields.next().unwrap_or(Some(0))?;
+    Some((hour, minute, second))
 }
 
 /// One end of a stated time in its single form: the clock part of a time
@@ -110,7 +170,7 @@ fn canonical_part(part: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::StatedTime;
+    use super::{AssertionTime, StatedTime};
 
     fn form(value: &str) -> Option<String> {
         StatedTime::parse(value).map(|time| time.as_str().to_owned())
@@ -158,6 +218,61 @@ mod tests {
             "T1:2:3:4",
         ] {
             assert_eq!(form(written), None, "{written}");
+        }
+    }
+
+    #[test]
+    fn a_repeating_time_is_its_rule_and_never_one_occurrence() {
+        for (written, stated) in [
+            ("FREQ=MONTHLY;BYDAY=1MO", "FREQ=MONTHLY;BYDAY=1MO"),
+            ("RRULE:FREQ=WEEKLY;BYDAY=TU", "FREQ=WEEKLY;BYDAY=TU"),
+            ("FREQ=DAILY;INTERVAL=2", "FREQ=DAILY;INTERVAL=2"),
+        ] {
+            let time = StatedTime::parse(written).unwrap();
+            assert_eq!(time.as_str(), stated, "{written}");
+            assert!(time.recurrence().is_some(), "{written}");
+            assert!(!time.is_period(), "{written}");
+        }
+        assert_eq!(StatedTime::parse("2026-12-21").unwrap().recurrence(), None);
+    }
+
+    #[test]
+    fn a_fact_time_states_its_rule_at_its_time_of_day() {
+        use crate::nodes::Zone;
+        use crate::time::{RecurrenceRule, TimePrecision};
+        let time = |value: Option<&str>, rule: &str| {
+            AssertionTime::new(
+                None,
+                None,
+                value.map(Into::into),
+                TimePrecision::Minute,
+                Zone::Floating,
+                false,
+                None,
+            )
+            .unwrap()
+            .with_rule(RecurrenceRule::parse(rule).unwrap())
+            .unwrap()
+        };
+        for (value, rule, stated) in [
+            (None, "FREQ=MONTHLY;BYDAY=1MO", "FREQ=MONTHLY;BYDAY=1MO"),
+            (
+                Some("T09:30"),
+                "FREQ=WEEKLY;BYDAY=MO",
+                "FREQ=WEEKLY;BYDAY=MO;BYHOUR=9;BYMINUTE=30",
+            ),
+            (Some("T02:00Z"), "FREQ=DAILY", "FREQ=DAILY"),
+            (
+                Some("2026-12-01/.."),
+                "FREQ=DAILY;INTERVAL=3",
+                "FREQ=DAILY;INTERVAL=3",
+            ),
+        ] {
+            assert_eq!(
+                StatedTime::of(&time(value, rule)).unwrap().as_str(),
+                stated,
+                "{value:?} {rule}"
+            );
         }
     }
 

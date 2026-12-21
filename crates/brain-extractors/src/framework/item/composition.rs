@@ -31,7 +31,7 @@ use deixis::{Reference, Resolution};
 
 use super::{
     fact_quantity,
-    fact_time::FactTime,
+    fact_time::{FactTime, Occurrence},
     quote_locator::{QuoteLocator, SharedRoleQuotes},
 };
 use crate::framework::{
@@ -521,9 +521,14 @@ struct Fact {
 
 #[derive(Deserialize)]
 struct WireValueTime {
-    value: Box<str>,
+    /// The stated time as EDTF or a time of day; null for a repeating value
+    /// its rule alone states.
+    value: Option<Box<str>>,
     precision: Box<str>,
     quote: Option<Box<str>>,
+    /// How the value repeats, as an RFC 5545 recurrence rule.
+    #[serde(default)]
+    rule: Option<Box<str>>,
 }
 
 #[derive(Deserialize)]
@@ -555,6 +560,9 @@ struct WireTime {
     precision: Box<str>,
     anchor: Option<Box<str>>,
     quote: Option<Box<str>>,
+    /// How the fact repeats, as an RFC 5545 recurrence rule.
+    #[serde(default)]
+    rule: Option<Box<str>>,
 }
 
 #[derive(Deserialize)]
@@ -818,13 +826,13 @@ impl Fact {
                 }
             }
         }
-        let (time, time_note) = FactTime::new(
+        let (time, time_notes) = FactTime::new(
             self.time.value,
             self.time.precision,
             self.time.anchor,
             time_quote,
             reference.as_ref(),
-            modality,
+            Occurrence::new(modality, self.recurrence.into(), self.time.rule),
             bound_circumstances
                 .iter()
                 .filter_map(|(kind, _, value)| match value {
@@ -836,7 +844,7 @@ impl Fact {
         )
         .map_err(|reason| time_path.field(Quote).refuse(reason))?
         .into_parts();
-        if let Some(note) = time_note {
+        for note in time_notes {
             evidence
                 .diagnostics
                 .push((note.kind, time_path.field(note.field)));
@@ -858,24 +866,25 @@ impl Fact {
                     })?;
                 // A time a fact states as its value is the value as written:
                 // a yearless date keeps no year, since a value is not dated
-                // by when the fact holds.
-                let (value, note) = FactTime::new(
-                    Some(stated.value),
+                // by when the fact holds. A value that repeats with its fact
+                // is its rule, never one occurrence.
+                let (value, notes) = FactTime::new(
+                    stated.value,
                     stated.precision,
                     None,
                     value_quote,
                     None,
-                    Modality::Actual,
+                    Occurrence::new(Modality::Actual, self.recurrence.into(), stated.rule),
                     std::iter::empty(),
                 )
                 .map_err(|reason| value_path.field(Quote).refuse(reason))?
                 .into_parts();
-                if let Some(note) = note {
+                for note in notes {
                     evidence
                         .diagnostics
                         .push((note.kind, value_path.field(note.field)));
                 }
-                (value.value().is_some()).then_some((value, value_span))
+                (value.value().is_some() || value.rule().is_some()).then_some((value, value_span))
             }
             None => None,
         };

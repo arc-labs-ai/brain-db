@@ -1133,7 +1133,10 @@ after its reference time) and `time_unsplit_range` (a planned range crossing
 the reference time). The reference time is the covering said-at, else the
 memory's recorded ingestion time (`explanation.reference`).
 `time_year_from_reference` records that a yearless date took its year from the
-reference time (see [wire format](02_wire_format.md)).
+reference time (see [wire format](02_wire_format.md)). `time_recurring_point`
+records that a repeating fact's time or value named one calendar day, which was
+dropped (the time keeps its rule), and `time_invalid_recurrence` that a proposed
+rule was not an RFC 5545 rule, which was dropped (the time keeps its value).
 
 
 The ENCODE receipt uses maps with `rows` (at most 64), `total` and

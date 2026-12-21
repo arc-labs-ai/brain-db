@@ -218,13 +218,25 @@
                   "type": "null"
                 }
               ]
+            },
+            "rule": {
+              "description": "How the fact repeats, as an RFC 5545 RRULE value (FREQ=WEEKLY;BYDAY=MO, FREQ=MONTHLY;BYDAY=1MO, FREQ=DAILY;INTERVAL=3, FREQ=YEARLY;BYMONTH=3;BYMONTHDAY=3), when recurrence is recurring; null otherwise.",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             }
           },
           "required": [
             "value",
             "precision",
             "anchor",
-            "quote"
+            "quote",
+            "rule"
           ],
           "additionalProperties": false
         },
@@ -286,7 +298,15 @@
               "type": "object",
               "properties": {
                 "value": {
-                  "type": "string"
+                  "description": "The time as EDTF or a time of day; null for a repeating value its rule alone states.",
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
                 "precision": {
                   "type": "string"
@@ -300,12 +320,24 @@
                       "type": "null"
                     }
                   ]
+                },
+                "rule": {
+                  "description": "How the value repeats, as an RFC 5545 RRULE value (FREQ=MONTHLY;BYDAY=1MO); null for a value that does not repeat.",
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 }
               },
               "required": [
                 "value",
                 "precision",
-                "quote"
+                "quote",
+                "rule"
               ],
               "additionalProperties": false
             },

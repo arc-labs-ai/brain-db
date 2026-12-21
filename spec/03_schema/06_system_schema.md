@@ -122,7 +122,8 @@ cites as its normalized value (`T09:30` for "the standup is at 9:30"). The
 value is typed so that one value compares equal however the source wrote it: a
 quantity reads as its canonical amount — no `+` sign, no trailing fractional
 zeros — and its unit (`36.1 C`); a time is a typed `Time` value in its single
-form (`Time("T09:30")`, `Time("XXXX-03-03")`), never text. It is a standing claim (statement kind `Fact`, even for an
+form (`Time("T09:30")`, `Time("XXXX-03-03")`), never text; a repeating time is
+its RFC 5545 rule (`Time("FREQ=MONTHLY;BYDAY=1MO")`), never one of its occurrences. It is a standing claim (statement kind `Fact`, even for an
 event assertion) whose `valid_from` is the assertion's resolved start, or the
 memory's said-at when the resolved time is the said-at's own period at a
 coarser precision or when no time resolved; a period whose last unit holds the said-at ("since Tuesday" resolved

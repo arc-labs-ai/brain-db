@@ -1469,6 +1469,22 @@ Each stage uses that snapshot.
    time qualifier, which is the statement's value. A time of day reads in one
    form (`Thh:mm`, seconds only when not zero), so "7:30", "07:30" and
    "10 Uhr"/"10:00" compare equal.
+   A repeating time is never one of its occurrences. `time` and `value_time`
+   each carry a nullable `rule`, an RFC 5545 §3.3.10 recurrence rule
+   ("the first Monday of each month" → `FREQ=MONTHLY;BYDAY=1MO`), and a fact
+   whose recurrence is `recurring` or whose time has a rule keeps it as a typed,
+   checked rule in canonical form (parts in a fixed order, sorted lists,
+   `INTERVAL=1` left out). Such a time names no single calendar day: an unplaced
+   day is never dated from the reference time and instead names its rule
+   (`XXXX-WXX-2` → `FREQ=WEEKLY;BYDAY=TU`, `XXXX-XX-15` → monthly, `XXXX-03-03`
+   → yearly), and a calendar day given as its value is dropped with the repair
+   `time_recurring_point` (a design review "on the first Monday of each month"
+   never stores the day it was written). A time of day, a month or year, and
+   the period the repetition holds over (`2027-01-04/..`) stay as its value. A
+   rule that is not RFC 5545 is dropped with the repair
+   `time_invalid_recurrence` and the time keeps its value. No next occurrence is
+   computed: a repeating time without a period resolves to no bounds, so no
+   time filter reads it as an event on any one day.
 5. **Recover uncovered mentions** makes one additional request when detections
    remain outside the evidence of the accepted facts. Results use the same
    validation and merge by evidence, predicate sense and fact fields.

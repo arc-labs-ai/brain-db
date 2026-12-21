@@ -710,6 +710,17 @@ pub enum AdmissionDiagnosticKind {
     /// - Manual "You must reset the valve" with no declared audience group →
     ///   the rule is kept without a subject.
     UnresolvedReference,
+    /// The proposed recurrence rule is not an RFC 5545 rule; the fact's time
+    /// keeps its cited text and value without a rule.
+    TimeInvalidRecurrence,
+    /// A repeating fact's time named one calendar date; the date is dropped,
+    /// since a repeating time is never one of its occurrences, and the time
+    /// keeps its cited text and its rule.
+    /// - Team calendar "Design review is on the first Monday of each month"
+    ///   dated 2026-12-21 → the time keeps `FREQ=MONTHLY;BYDAY=1MO` and no date.
+    /// - Ward note "Physio every Monday" dated with one Monday → the time
+    ///   keeps `FREQ=WEEKLY;BYDAY=MO` and no date.
+    TimeRecurringPoint,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -736,6 +747,8 @@ impl AdmissionDiagnosticKind {
                 | Self::UngroundedValue
                 | Self::ReplacedValueDenied
                 | Self::UnresolvedReference
+                | Self::TimeInvalidRecurrence
+                | Self::TimeRecurringPoint
         )
     }
 }

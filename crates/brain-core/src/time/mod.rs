@@ -1,3 +1,4 @@
+mod recurrence;
 mod region;
 mod resolve;
 
@@ -6,6 +7,9 @@ use std::num::NonZeroU32;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+pub use recurrence::{
+    Frequency, RecurrenceRule, RecurrenceRuleError, Weekday, WeekdayNum, MAX_RULE_BYTES,
+};
 pub use region::Hemisphere;
 pub use resolve::{resolve, resolve_absolute, resolve_in_calendar};
 

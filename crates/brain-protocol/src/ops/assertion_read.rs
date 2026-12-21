@@ -418,6 +418,12 @@ pub struct AssertionTimeView {
     pub anchor: Option<AssertionTimeAnchorView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explanation: Option<AssertionTimeExplanationView>,
+    /// How the time repeats, as a canonical RFC 5545 recurrence rule
+    /// (`FREQ=MONTHLY;BYDAY=1MO`). A repeating time names no single calendar
+    /// date: its value is absent, a time of day, or the period the rule holds
+    /// over. Absent for a time that does not repeat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<Box<str>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -481,11 +487,18 @@ impl AssertionTimeView {
             self.approximate,
             anchor,
         )?;
-        match &self.explanation {
+        let time = match &self.explanation {
             Some(explanation) => time.with_explanation(
                 explanation.precision.clone(),
                 explanation.anchor.clone(),
                 explanation.reference.map(Into::into),
+            )?,
+            None => time,
+        };
+        match self.rule.as_deref() {
+            Some(rule) => time.with_rule(
+                brain_core::time::RecurrenceRule::parse(rule)
+                    .map_err(|_| brain_core::nodes::AssertionTimeError::Rule)?,
             ),
             None => Ok(time),
         }
@@ -501,6 +514,7 @@ impl From<&AssertionTime> for AssertionTimeView {
             precision: time.precision(),
             zone: time.zone().clone(),
             approximate: time.approximate(),
+            rule: time.rule().map(|rule| rule.to_string().into_boxed_str()),
             explanation: time
                 .explanation()
                 .map(|explanation| AssertionTimeExplanationView {
@@ -1278,6 +1292,8 @@ enum AdmissionDiagnosticKindCodec {
     UngroundedValue,
     ReplacedValueDenied,
     UnresolvedReference,
+    TimeInvalidRecurrence,
+    TimeRecurringPoint,
 }
 
 /// Native provenance and creation time carried separately from memory text.
@@ -1587,5 +1603,55 @@ impl CreatedAtView {
                 CreatedAtZoneView::Floating => Zone::Floating,
             }),
         )
+    }
+}
+
+#[cfg(test)]
+mod time_view_tests {
+    use brain_core::nodes::{AssertionTime, AssertionTimeError, Zone};
+    use brain_core::time::{RecurrenceRule, TimePrecision};
+
+    use super::AssertionTimeView;
+
+    fn repeating(value: Option<&str>) -> AssertionTime {
+        AssertionTime::new(
+            Some("on the first Monday of each month".into()),
+            None,
+            value.map(Into::into),
+            TimePrecision::Unknown,
+            Zone::Floating,
+            false,
+            None,
+        )
+        .unwrap()
+        .with_rule(RecurrenceRule::parse("FREQ=MONTHLY;BYDAY=1MO").unwrap())
+        .unwrap()
+    }
+
+    #[test]
+    fn a_repeating_time_reads_back_with_its_rule_and_no_date() {
+        let time = repeating(None);
+        let view = AssertionTimeView::from(&time);
+        assert_eq!(view.rule.as_deref(), Some("FREQ=MONTHLY;BYDAY=1MO"));
+        assert_eq!(view.value, None);
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&view, &mut bytes).unwrap();
+        let decoded: AssertionTimeView = ciborium::from_reader(bytes.as_slice()).unwrap();
+        assert_eq!(decoded.validate().unwrap(), time);
+    }
+
+    #[test]
+    fn a_time_view_naming_a_date_and_a_rule_or_a_malformed_rule_is_refused() {
+        let mut view = AssertionTimeView::from(&repeating(None));
+        view.value = Some("2026-12-21".into());
+        assert_eq!(
+            view.validate().unwrap_err(),
+            AssertionTimeError::RecurringPoint
+        );
+        let mut view = AssertionTimeView::from(&repeating(None));
+        view.rule = Some("the first Monday of each month".into());
+        assert_eq!(view.validate().unwrap_err(), AssertionTimeError::Rule);
+        let view = AssertionTimeView::from(&repeating(Some("T09:30")));
+        assert_eq!(view.validate().unwrap().value(), Some("T09:30"));
     }
 }
