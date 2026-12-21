@@ -19,15 +19,12 @@ use std::sync::Arc;
 
 use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId, StatementId};
 use brain_index::{LexicalGenerationIdentity, SpaceAddress};
-use brain_metadata::tables::scope::RowScope;
-use brain_metadata::{MetadataDb, SpaceStatementDocument};
-use brain_storage::SpaceIdentity;
+use brain_metadata::MetadataDb;
 use redb::ReadableTable;
 
 use super::memory::{MemoryTextDispatcher, MemoryTextOp};
 use super::statement::{
-    space_derived_document, CanonicalFactDocument, DerivedDocumentKey, ScopedDerivedDocument,
-    StatementProjectionError, StatementPublicationError, StatementTextBatch,
+    CanonicalFactDocument, ScopedDerivedDocument, StatementPublicationError, StatementTextBatch,
     StatementTextDispatcher, StatementTextOp,
 };
 use crate::write::{Phase, Write};
@@ -54,13 +51,6 @@ pub enum LexicalChange {
         space: SpaceId,
         hard: bool,
     },
-    /// A memory's indexed fields changed without a new text: it was restored,
-    /// or its kind or session changed. Its document is rebuilt from the
-    /// namespace's records; a memory that is no longer active has none.
-    MemoryRefreshed {
-        id: MemoryId,
-        space: SpaceId,
-    },
     /// A statement was written. Its document is built from the namespace's
     /// records, which name its space, subject and predicate. A statement with
     /// no resolved, named subject has no document.
@@ -68,54 +58,21 @@ pub enum LexicalChange {
         namespace: NamespaceId,
         id: StatementId,
     },
-    /// An exact-space statement was committed with its document already
-    /// rendered by the generation that holds it. The document replaces the
-    /// statement's document in that space's index.
-    StatementIndexed {
-        namespace: NamespaceId,
-        document: SpaceStatementDocument,
-    },
     FactIndexed(CanonicalFactDocument),
     DerivedDocumentIndexed(ScopedDerivedDocument),
-    DerivedDocumentRemoved {
-        space: SpaceAddress,
-        key: DerivedDocumentKey,
-    },
     DerivedSourceInvalidated {
         space: SpaceAddress,
         source: MemoryId,
     },
-    /// A statement stopped being live. Its document is removed.
-    StatementRemoved {
-        namespace: NamespaceId,
-        space: SpaceId,
-        id: StatementId,
-    },
 }
 
 impl LexicalChange {
-    /// Replay a typed projection from the same exact records that own it.
-    pub fn derived_document_from_records(
-        txn: &redb::ReadTransaction,
-        identity: SpaceIdentity,
-        scope: RowScope,
-        keys: &dyn brain_metadata::EntityKeys,
-        key: DerivedDocumentKey,
-    ) -> Result<Self, StatementProjectionError> {
-        let space = SpaceAddress::new(scope.namespace(), scope.space());
-        match space_derived_document(txn, identity, scope, keys, key.source(), key.id())? {
-            Some(document) if document.key() == key => Ok(Self::DerivedDocumentIndexed(document)),
-            _ => Ok(Self::DerivedDocumentRemoved { space, key }),
-        }
-    }
-
     /// The change a committed writer phase makes to `space`'s lexical
     /// documents, or `None` when the phase changes none.
     ///
     /// Statement phases answer `None`: a statement's document needs the id
     /// the write assigned it, which the handler that committed the write
-    /// publishes as [`LexicalChange::StatementWritten`] or
-    /// [`LexicalChange::StatementRemoved`].
+    /// publishes as [`LexicalChange::StatementWritten`].
     #[must_use]
     pub fn from_phase(namespace: NamespaceId, space: SpaceId, phase: &Phase) -> Option<Self> {
         match phase {
@@ -139,11 +96,6 @@ impl LexicalChange {
                 *ingested_at,
                 *session_id,
             )),
-            Phase::UpdateKind { id, .. } | Phase::UpdateSession { id, .. }
-                if id.namespace() == namespace =>
-            {
-                Some(Self::MemoryRefreshed { id: *id, space })
-            }
             _ => None,
         }
     }
@@ -189,7 +141,7 @@ impl LexicalChange {
     }
 
     /// Whether the change alters an exact space's statement documents: a
-    /// forgotten, restored or refreshed source, or a fact or derived document
+    /// forgotten or restored source, or a fact or derived document
     /// a claim, an edit or a graph write wrote. The write that made it left
     /// the change pending in the space's records.
     #[must_use]
@@ -207,15 +159,10 @@ impl LexicalChange {
     /// A written statement's space is read from its row.
     fn space(&self) -> Option<SpaceId> {
         match self {
-            Self::MemoryWritten { space, .. }
-            | Self::MemoryForgotten { space, .. }
-            | Self::MemoryRefreshed { space, .. }
-            | Self::StatementRemoved { space, .. } => Some(*space),
-            Self::StatementIndexed { document, .. } => Some(document.space),
+            Self::MemoryWritten { space, .. } | Self::MemoryForgotten { space, .. } => Some(*space),
             Self::FactIndexed(document) => Some(document.address().space()),
             Self::DerivedDocumentIndexed(document) => Some(document.address().space()),
-            Self::DerivedDocumentRemoved { space, .. }
-            | Self::DerivedSourceInvalidated { space, .. } => Some(space.space()),
+            Self::DerivedSourceInvalidated { space, .. } => Some(space.space()),
             Self::StatementWritten { .. } => None,
         }
     }
@@ -224,14 +171,10 @@ impl LexicalChange {
         match self {
             Self::MemoryWritten { .. } => "memory_written",
             Self::MemoryForgotten { .. } => "memory_forgotten",
-            Self::MemoryRefreshed { .. } => "memory_refreshed",
             Self::StatementWritten { .. } => "statement_written",
-            Self::StatementIndexed { .. } => "statement_indexed",
             Self::FactIndexed(_) => "fact_indexed",
             Self::DerivedDocumentIndexed(_) => "derived_document_indexed",
-            Self::DerivedDocumentRemoved { .. } => "derived_document_removed",
             Self::DerivedSourceInvalidated { .. } => "derived_source_invalidated",
-            Self::StatementRemoved { .. } => "statement_removed",
         }
     }
 }
@@ -293,16 +236,13 @@ impl LexicalUpdates {
         let space = change.space();
         let kind = change.kind();
         let namespace = match &change {
-            LexicalChange::MemoryWritten { id, .. }
-            | LexicalChange::MemoryForgotten { id, .. }
-            | LexicalChange::MemoryRefreshed { id, .. } => id.namespace(),
-            LexicalChange::StatementWritten { namespace, .. }
-            | LexicalChange::StatementIndexed { namespace, .. }
-            | LexicalChange::StatementRemoved { namespace, .. } => *namespace,
+            LexicalChange::MemoryWritten { id, .. } | LexicalChange::MemoryForgotten { id, .. } => {
+                id.namespace()
+            }
+            LexicalChange::StatementWritten { namespace, .. } => *namespace,
             LexicalChange::FactIndexed(document) => document.address().namespace(),
             LexicalChange::DerivedDocumentIndexed(document) => document.address().namespace(),
-            LexicalChange::DerivedDocumentRemoved { space, .. }
-            | LexicalChange::DerivedSourceInvalidated { space, .. } => space.namespace(),
+            LexicalChange::DerivedSourceInvalidated { space, .. } => space.namespace(),
         };
         if let Err(error) = self.apply(change, records, identity).await {
             tracing::warn!(
@@ -461,20 +401,6 @@ impl LexicalUpdates {
                 .await;
                 memory.and(derived)
             }
-            LexicalChange::MemoryRefreshed { id, space } => {
-                if self.memory.is_none() {
-                    return Ok(());
-                }
-                let records = records.ok_or(Unapplied::NoRecords)?;
-                let op = super::memory::memory_document(records, id)
-                    .map_err(|error| Unapplied::Records(error.to_string()))?
-                    .unwrap_or(MemoryTextOp::Forget {
-                        id,
-                        space,
-                        hard: false,
-                    });
-                memory_op(op).await
-            }
             LexicalChange::StatementWritten { namespace, id } => {
                 if self.statements.is_none() {
                     return Ok(());
@@ -487,33 +413,14 @@ impl LexicalUpdates {
                     None => Ok(()),
                 }
             }
-            LexicalChange::StatementIndexed {
-                namespace,
-                document,
-            } => statement_op(statement_upsert(namespace, document)).await,
             LexicalChange::FactIndexed(document) => {
                 statement_op(StatementTextOp::UpsertFact(document)).await
             }
             LexicalChange::DerivedDocumentIndexed(document) => {
                 statement_op(StatementTextOp::UpsertDerived(document)).await
             }
-            LexicalChange::DerivedDocumentRemoved { space, key } => {
-                statement_op(StatementTextOp::DeleteDerived { space, key }).await
-            }
             LexicalChange::DerivedSourceInvalidated { space, source } => {
                 statement_op(StatementTextOp::DeleteDerivedSource { space, source }).await
-            }
-            LexicalChange::StatementRemoved {
-                namespace,
-                space,
-                id,
-            } => {
-                statement_op(StatementTextOp::Delete {
-                    namespace,
-                    space,
-                    id,
-                })
-                .await
             }
         }
     }
@@ -573,37 +480,6 @@ impl LexicalUpdates {
                 .map_err(|_| Unapplied::IndexerClosed("statement text")),
             None => Ok(()),
         }
-    }
-}
-
-pub fn statement_upsert(
-    namespace: NamespaceId,
-    document: SpaceStatementDocument,
-) -> StatementTextOp {
-    let SpaceStatementDocument {
-        space,
-        id,
-        subject_name,
-        predicate_id,
-        predicate_name,
-        object_text,
-        kind,
-        confidence,
-        extracted_at_unix_ms,
-        session_id,
-    } = document;
-    StatementTextOp::Upsert {
-        namespace,
-        id,
-        subject_canonical_name: subject_name,
-        predicate_id,
-        predicate_name,
-        object_text,
-        kind,
-        confidence,
-        extracted_at_unix_ms,
-        space,
-        session_id,
     }
 }
 

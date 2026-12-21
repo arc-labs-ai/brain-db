@@ -1458,7 +1458,6 @@ fn derived_source_lexical_changes(
     let mut sources = changes
         .iter()
         .filter_map(|change| match change {
-            LexicalChange::MemoryRefreshed { id, space } => Some((*id, *space)),
             LexicalChange::MemoryWritten { id, space, .. } if restores_source => {
                 Some((*id, *space))
             }

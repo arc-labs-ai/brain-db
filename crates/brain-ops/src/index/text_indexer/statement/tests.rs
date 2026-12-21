@@ -14,9 +14,12 @@ use tantivy::schema::Value;
 use tantivy::TantivyDocument;
 use tempfile::TempDir;
 
+use brain_metadata::{RowScope, SpaceStatementDocument};
+
 use crate::index::text_indexer::{
     statement::{
-        confidence_bucket, run_statement_text_indexer, StatementTextDispatcher, StatementTextOp,
+        confidence_bucket, run_statement_text_indexer, CanonicalFactDocument,
+        StatementTextDispatcher, StatementTextOp,
     },
     CommitPolicy,
 };
@@ -34,6 +37,15 @@ fn home_space() -> SpaceId {
 
 fn home() -> SpaceAddress {
     SpaceAddress::new(NS, home_space())
+}
+
+/// A canonical fact document for `document` in `namespace`'s copy of its space.
+fn fact(namespace: brain_core::NamespaceId, document: SpaceStatementDocument) -> StatementTextOp {
+    StatementTextOp::UpsertFact(CanonicalFactDocument {
+        scope: RowScope::new(namespace, document.space),
+        document,
+        sources: Vec::new(),
+    })
 }
 
 fn fresh_shard() -> (
@@ -139,19 +151,21 @@ fn dispatch_upsert_then_query_returns_hit() {
 
         let id = StatementId::from([7u8; 16]);
         dispatcher
-            .dispatch(StatementTextOp::Upsert {
-                namespace: NS,
-                id,
-                subject_canonical_name: "Alice Wong".into(),
-                predicate_id: 42,
-                predicate_name: "lives_in".into(),
-                object_text: "Paris".into(),
-                kind: StatementKind::Fact,
-                confidence: 0.85,
-                extracted_at_unix_ms: 1_700_000_000_000,
-                space: home_space(),
-                session_id: 0,
-            })
+            .dispatch(fact(
+                NS,
+                SpaceStatementDocument {
+                    space: home_space(),
+                    id,
+                    subject_name: "Alice Wong".into(),
+                    predicate_id: 42,
+                    predicate_name: "lives_in".into(),
+                    object_text: "Paris".into(),
+                    kind: StatementKind::Fact,
+                    confidence: 0.85,
+                    extracted_at_unix_ms: 1_700_000_000_000,
+                    session_id: 0,
+                },
+            ))
             .await
             .expect("the indexer accepts the op");
 
@@ -186,19 +200,21 @@ fn delete_removes_doc() {
 
         let id = StatementId::from([13u8; 16]);
         dispatcher
-            .dispatch(StatementTextOp::Upsert {
-                namespace: NS,
-                id,
-                subject_canonical_name: "Bob".into(),
-                predicate_id: 1,
-                predicate_name: "works_at".into(),
-                object_text: "Acme".into(),
-                kind: StatementKind::Fact,
-                confidence: 0.6,
-                extracted_at_unix_ms: 0,
-                space: home_space(),
-                session_id: 0,
-            })
+            .dispatch(fact(
+                NS,
+                SpaceStatementDocument {
+                    space: home_space(),
+                    id,
+                    subject_name: "Bob".into(),
+                    predicate_id: 1,
+                    predicate_name: "works_at".into(),
+                    object_text: "Acme".into(),
+                    kind: StatementKind::Fact,
+                    confidence: 0.6,
+                    extracted_at_unix_ms: 0,
+                    session_id: 0,
+                },
+            ))
             .await
             .expect("the indexer accepts the op");
         dispatcher
@@ -227,19 +243,21 @@ fn supersede_pattern_delete_then_upsert() {
         let new_id = StatementId::from([2u8; 16]);
 
         dispatcher
-            .dispatch(StatementTextOp::Upsert {
-                namespace: NS,
-                id: old_id,
-                subject_canonical_name: "Carol".into(),
-                predicate_id: 1,
-                predicate_name: "likes".into(),
-                object_text: "salsa".into(),
-                kind: StatementKind::Preference,
-                confidence: 0.7,
-                extracted_at_unix_ms: 0,
-                space: home_space(),
-                session_id: 0,
-            })
+            .dispatch(fact(
+                NS,
+                SpaceStatementDocument {
+                    space: home_space(),
+                    id: old_id,
+                    subject_name: "Carol".into(),
+                    predicate_id: 1,
+                    predicate_name: "likes".into(),
+                    object_text: "salsa".into(),
+                    kind: StatementKind::Preference,
+                    confidence: 0.7,
+                    extracted_at_unix_ms: 0,
+                    session_id: 0,
+                },
+            ))
             .await
             .expect("the indexer accepts the op");
         dispatcher
@@ -251,19 +269,21 @@ fn supersede_pattern_delete_then_upsert() {
             .await
             .expect("the indexer accepts the op");
         dispatcher
-            .dispatch(StatementTextOp::Upsert {
-                namespace: NS,
-                id: new_id,
-                subject_canonical_name: "Carol".into(),
-                predicate_id: 1,
-                predicate_name: "likes".into(),
-                object_text: "tango".into(),
-                kind: StatementKind::Preference,
-                confidence: 0.9,
-                extracted_at_unix_ms: 1_000,
-                space: home_space(),
-                session_id: 0,
-            })
+            .dispatch(fact(
+                NS,
+                SpaceStatementDocument {
+                    space: home_space(),
+                    id: new_id,
+                    subject_name: "Carol".into(),
+                    predicate_id: 1,
+                    predicate_name: "likes".into(),
+                    object_text: "tango".into(),
+                    kind: StatementKind::Preference,
+                    confidence: 0.9,
+                    extracted_at_unix_ms: 1_000,
+                    session_id: 0,
+                },
+            ))
             .await
             .expect("the indexer accepts the op");
         drop(dispatcher);
@@ -288,19 +308,21 @@ fn commit_by_time_flushes_below_n() {
         let (dispatcher, task) = spawn_drain(indexes.clone(), policy);
 
         dispatcher
-            .dispatch(StatementTextOp::Upsert {
-                namespace: NS,
-                id: StatementId::from([99u8; 16]),
-                subject_canonical_name: "Dora".into(),
-                predicate_id: 1,
-                predicate_name: "owns".into(),
-                object_text: "cabin".into(),
-                kind: StatementKind::Fact,
-                confidence: 0.5,
-                extracted_at_unix_ms: 0,
-                space: home_space(),
-                session_id: 0,
-            })
+            .dispatch(fact(
+                NS,
+                SpaceStatementDocument {
+                    space: home_space(),
+                    id: StatementId::from([99u8; 16]),
+                    subject_name: "Dora".into(),
+                    predicate_id: 1,
+                    predicate_name: "owns".into(),
+                    object_text: "cabin".into(),
+                    kind: StatementKind::Fact,
+                    confidence: 0.5,
+                    extracted_at_unix_ms: 0,
+                    session_id: 0,
+                },
+            ))
             .await
             .expect("the indexer accepts the op");
 
@@ -328,19 +350,21 @@ fn upsert_round_trips_metadata_fields() {
 
         let id = StatementId::from([3u8; 16]);
         dispatcher
-            .dispatch(StatementTextOp::Upsert {
-                namespace: NS,
-                id,
-                subject_canonical_name: "Eve".into(),
-                predicate_id: 7,
-                predicate_name: "born_in".into(),
-                object_text: "Tokyo".into(),
-                kind: StatementKind::Event,
-                confidence: 0.65,
-                extracted_at_unix_ms: 1_700_000_000_000,
-                space: home_space(),
-                session_id: 0,
-            })
+            .dispatch(fact(
+                NS,
+                SpaceStatementDocument {
+                    space: home_space(),
+                    id,
+                    subject_name: "Eve".into(),
+                    predicate_id: 7,
+                    predicate_name: "born_in".into(),
+                    object_text: "Tokyo".into(),
+                    kind: StatementKind::Event,
+                    confidence: 0.65,
+                    extracted_at_unix_ms: 1_700_000_000_000,
+                    session_id: 0,
+                },
+            ))
             .await
             .expect("the indexer accepts the op");
         drop(dispatcher);
@@ -433,19 +457,21 @@ fn a_statement_stays_in_its_space_and_leaves_with_it() {
         );
         let space_b = SpaceId::from([0x3Bu8; 16]);
         dispatcher
-            .dispatch(StatementTextOp::Upsert {
-                namespace: NS,
-                id: StatementId::from([21u8; 16]),
-                subject_canonical_name: "Farah".into(),
-                predicate_id: 1,
-                predicate_name: "collects".into(),
-                object_text: "astrolabes".into(),
-                kind: StatementKind::Fact,
-                confidence: 0.8,
-                extracted_at_unix_ms: 0,
-                space: home_space(),
-                session_id: 0,
-            })
+            .dispatch(fact(
+                NS,
+                SpaceStatementDocument {
+                    space: home_space(),
+                    id: StatementId::from([21u8; 16]),
+                    subject_name: "Farah".into(),
+                    predicate_id: 1,
+                    predicate_name: "collects".into(),
+                    object_text: "astrolabes".into(),
+                    kind: StatementKind::Fact,
+                    confidence: 0.8,
+                    extracted_at_unix_ms: 0,
+                    session_id: 0,
+                },
+            ))
             .await
             .expect("the indexer accepts the op");
         let got = wait_for_count(
@@ -577,19 +603,21 @@ fn statement_update_is_searchable_when_memory_holds_all_writer_permits() {
 
         let (dispatcher, task) = spawn_drain(indexes.clone(), policy);
         dispatcher
-            .dispatch(StatementTextOp::Upsert {
-                namespace: NS,
-                id: StatementId::from([31u8; 16]),
-                subject_canonical_name: "Farah".into(),
-                predicate_id: 1,
-                predicate_name: "collects".into(),
-                object_text: "astrolabes".into(),
-                kind: StatementKind::Fact,
-                confidence: 0.8,
-                extracted_at_unix_ms: 0,
-                space: home_space(),
-                session_id: 0,
-            })
+            .dispatch(fact(
+                NS,
+                SpaceStatementDocument {
+                    space: home_space(),
+                    id: StatementId::from([31u8; 16]),
+                    subject_name: "Farah".into(),
+                    predicate_id: 1,
+                    predicate_name: "collects".into(),
+                    object_text: "astrolabes".into(),
+                    kind: StatementKind::Fact,
+                    confidence: 0.8,
+                    extracted_at_unix_ms: 0,
+                    session_id: 0,
+                },
+            ))
             .await
             .expect("the indexer accepts the op");
         let got = wait_for_count(
@@ -685,19 +713,21 @@ fn a_batch_whose_checkout_is_withdrawn_is_requeued_and_indexed() {
         let policy = CommitPolicy::new(1, Duration::from_millis(40));
         let (dispatcher, task) = spawn_drain(indexes.clone(), policy);
         dispatcher
-            .dispatch(StatementTextOp::Upsert {
-                namespace: NS,
-                id: StatementId::from([41u8; 16]),
-                subject_canonical_name: "Farah".into(),
-                predicate_id: 1,
-                predicate_name: "collects".into(),
-                object_text: "astrolabes".into(),
-                kind: StatementKind::Fact,
-                confidence: 0.8,
-                extracted_at_unix_ms: 0,
-                space: home_space(),
-                session_id: 0,
-            })
+            .dispatch(fact(
+                NS,
+                SpaceStatementDocument {
+                    space: home_space(),
+                    id: StatementId::from([41u8; 16]),
+                    subject_name: "Farah".into(),
+                    predicate_id: 1,
+                    predicate_name: "collects".into(),
+                    object_text: "astrolabes".into(),
+                    kind: StatementKind::Fact,
+                    confidence: 0.8,
+                    extracted_at_unix_ms: 0,
+                    session_id: 0,
+                },
+            ))
             .await
             .expect("the indexer accepts the op");
         let got = wait_for_count(

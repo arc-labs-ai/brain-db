@@ -1,8 +1,7 @@
 use std::sync::Arc;
 
 use brain_core::{
-    MemoryId, MemoryKind, NamespaceId, PredicateId, Salience, SessionId, SpaceId, TrustTier,
-    VECTOR_DIM,
+    MemoryId, MemoryKind, NamespaceId, Salience, SessionId, SpaceId, TrustTier, VECTOR_DIM,
 };
 
 use super::{LexicalChange, LexicalUpdates};
@@ -43,7 +42,7 @@ fn upsert_phase() -> Phase {
 }
 
 #[test]
-fn every_memory_phase_that_changes_indexed_fields_maps_to_its_change() {
+fn a_memory_upsert_phase_maps_to_its_written_document() {
     assert_eq!(
         LexicalChange::from_phase(namespace(), space(), &upsert_phase()),
         Some(LexicalChange::MemoryWritten {
@@ -57,24 +56,6 @@ fn every_memory_phase_that_changes_indexed_fields_maps_to_its_change() {
             session: 9,
         }),
     );
-    for phase in [
-        Phase::UpdateKind {
-            id: memory(),
-            new_kind: MemoryKind::Episodic,
-        },
-        Phase::UpdateSession {
-            id: memory(),
-            new_session_id: SessionId::from(2),
-        },
-    ] {
-        assert_eq!(
-            LexicalChange::from_phase(namespace(), space(), &phase),
-            Some(LexicalChange::MemoryRefreshed {
-                id: memory(),
-                space: space(),
-            }),
-        );
-    }
     assert_eq!(
         LexicalChange::from_phase(
             namespace(),
@@ -195,78 +176,4 @@ fn a_space_erase_waits_for_both_indexers() {
     });
     futures_lite::future::block_on(updates.close_space(namespace(), space())).unwrap();
     indexers.join().expect("both indexers acknowledged");
-}
-
-/// A change whose document comes from the records and that is published with
-/// none is dropped, not applied with a guessed document.
-#[test]
-fn a_refresh_without_records_sends_nothing() {
-    let (updates, memory_rx, _statement_rx) = updates_with_queues();
-    futures_lite::future::block_on(updates.publish(
-        LexicalChange::MemoryRefreshed {
-            id: memory(),
-            space: space(),
-        },
-        None,
-    ));
-    assert!(memory_rx.try_recv().is_err());
-}
-
-fn space_statement_document() -> brain_metadata::SpaceStatementDocument {
-    brain_metadata::SpaceStatementDocument {
-        space: space(),
-        id: brain_core::StatementId::from_bytes([0x11; 16]),
-        subject_name: "Alice Johnson".into(),
-        predicate_id: u64::from(PredicateId::from(42).raw()),
-        predicate_name: "works_at".into(),
-        object_text: "Acme Corporation".into(),
-        kind: brain_core::StatementKind::Attribute,
-        confidence: 0.8,
-        extracted_at_unix_ms: 1_700_000_000_000,
-        session_id: 9,
-    }
-}
-
-/// An exact-space statement document reaches its space's index as an upsert
-/// carrying every field, and needs no namespace records.
-#[test]
-fn statement_indexed_upserts_the_rendered_document() {
-    let (updates, _memory_rx, statement_rx) = updates_with_queues();
-    futures_lite::future::block_on(updates.publish(
-        LexicalChange::StatementIndexed {
-            namespace: namespace(),
-            document: space_statement_document(),
-        },
-        None,
-    ));
-    let op = statement_rx
-        .try_recv()
-        .expect("the statement indexer received the document");
-    let StatementTextOp::Upsert {
-        namespace: op_namespace,
-        id,
-        subject_canonical_name,
-        predicate_id,
-        predicate_name,
-        object_text,
-        kind,
-        confidence,
-        extracted_at_unix_ms,
-        space: op_space,
-        session_id,
-    } = op
-    else {
-        panic!("expected an upsert, got {op:?}");
-    };
-    assert_eq!(op_namespace, namespace());
-    assert_eq!(op_space, space());
-    assert_eq!(id, brain_core::StatementId::from_bytes([0x11; 16]));
-    assert_eq!(subject_canonical_name, "Alice Johnson");
-    assert_eq!(predicate_id, 42);
-    assert_eq!(predicate_name, "works_at");
-    assert_eq!(object_text, "Acme Corporation");
-    assert_eq!(kind, brain_core::StatementKind::Attribute);
-    assert_eq!(confidence, 0.8);
-    assert_eq!(extracted_at_unix_ms, 1_700_000_000_000);
-    assert_eq!(session_id, 9);
 }

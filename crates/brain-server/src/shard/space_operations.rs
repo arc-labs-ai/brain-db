@@ -1416,8 +1416,7 @@ impl SpaceOperations {
                                     return Some(change);
                                 }
                                 match change {
-                                    LexicalChange::MemoryWritten { .. }
-                                    | LexicalChange::MemoryRefreshed { .. } => None,
+                                    LexicalChange::MemoryWritten { .. } => None,
                                     LexicalChange::MemoryForgotten {
                                         id: source, space, ..
                                     } => Some(LexicalChange::DerivedSourceInvalidated {
@@ -1524,8 +1523,7 @@ impl SpaceOperations {
             derived_sources.into_iter().map(|id| (id, None)).collect();
         for change in lexical {
             match *change {
-                LexicalChange::MemoryWritten { id, .. }
-                | LexicalChange::MemoryRefreshed { id, .. } => {
+                LexicalChange::MemoryWritten { id, .. } => {
                     changes.entry(id).or_insert(None);
                 }
                 LexicalChange::MemoryForgotten { id, hard, .. } => {

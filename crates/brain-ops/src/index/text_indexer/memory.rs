@@ -54,8 +54,6 @@ pub enum MemoryTextOp {
         /// field so the read funnel can pre-filter on it.
         session: u64,
     },
-    /// A record projection delivered without an authoritative WAL interval.
-    Project(MemoryDocument),
     /// A complete source interval with its lexical effects in WAL order.
     ApplyBatch(MemoryLexicalBatch),
     Scoped(ScopedMemoryTextOp),
@@ -279,7 +277,6 @@ fn op_space(op: &MemoryTextOp) -> brain_index::SpaceAddress {
         MemoryTextOp::Upsert { id, space, .. } | MemoryTextOp::Forget { id, space, .. } => {
             SpaceAddress::new(id.namespace(), *space)
         }
-        MemoryTextOp::Project(document) => document.address(),
         MemoryTextOp::Scoped(scoped) => op_space(&scoped.op),
         MemoryTextOp::ApplyBatch(batch) => batch.space,
         MemoryTextOp::CloseSpace {
@@ -384,17 +381,6 @@ pub async fn reindex_with_questions(
         )
         .await;
     Ok(ReindexOutcome::Dispatched)
-}
-
-/// The memory's document as its records hold it now. `None` when the memory
-/// has no active row or no text.
-pub fn memory_document(
-    metadata: &MetadataDb,
-    id: MemoryId,
-) -> Result<Option<MemoryTextOp>, ReindexError> {
-    Ok(read_document(metadata, id, Vec::new())?
-        .ok()
-        .map(MemoryTextOp::Project))
 }
 
 /// Normalize the literal and exact speaker filters with the persisted index's
@@ -1411,10 +1397,6 @@ fn apply_unstamped(
                 record_time_ns: None,
                 entities: Vec::new(),
             };
-            upsert_document(writer, fields, &document)?;
-            Ok(false)
-        }
-        MemoryTextOp::Project(document) => {
             upsert_document(writer, fields, &document)?;
             Ok(false)
         }

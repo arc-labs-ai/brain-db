@@ -34,23 +34,6 @@ use super::{CommitPolicy, DEFAULT_QUEUE_CAPACITY};
 /// Per-shard event consumed by the statement text indexer.
 #[derive(Debug, Clone)]
 pub enum StatementTextOp {
-    Upsert {
-        /// The namespace whose index this statement's document belongs to,
-        /// taken from the authenticated caller and never from the statement body.
-        namespace: brain_core::NamespaceId,
-        id: StatementId,
-        subject_canonical_name: String,
-        predicate_id: u64,
-        predicate_name: String,
-        object_text: String,
-        kind: StatementKind,
-        confidence: f32,
-        extracted_at_unix_ms: u64,
-        /// The statement row's space, and so the index its document is in.
-        space: SpaceId,
-        /// Per-utterance session id; 0 means the statement carries no session.
-        session_id: u64,
-    },
     Delete {
         /// The namespace whose index this statement's document belongs to,
         /// taken from the authenticated caller and never from the statement body.
@@ -61,10 +44,6 @@ pub enum StatementTextOp {
     },
     UpsertFact(CanonicalFactDocument),
     UpsertDerived(ScopedDerivedDocument),
-    DeleteDerived {
-        space: SpaceAddress,
-        key: DerivedDocumentKey,
-    },
     DeleteDerivedSource {
         space: SpaceAddress,
         source: MemoryId,
@@ -135,10 +114,6 @@ impl DerivedDocumentKey {
 
     pub fn source(self) -> MemoryId {
         self.source
-    }
-
-    pub fn id(self) -> StatementId {
-        self.id
     }
 
     pub fn kind_code(kind: DerivedDocumentKind) -> u64 {
@@ -448,12 +423,8 @@ fn op_space(op: &StatementTextOp) -> brain_index::SpaceAddress {
         StatementTextOp::Scoped(scoped) => op_space(&scoped.op),
         StatementTextOp::UpsertFact(document) => document.address(),
         StatementTextOp::UpsertDerived(document) => document.address(),
-        StatementTextOp::DeleteDerived { space, .. }
-        | StatementTextOp::DeleteDerivedSource { space, .. } => *space,
-        StatementTextOp::Upsert {
-            namespace, space, ..
-        }
-        | StatementTextOp::Delete {
+        StatementTextOp::DeleteDerivedSource { space, .. } => *space,
+        StatementTextOp::Delete {
             namespace, space, ..
         }
         | StatementTextOp::CloseSpace {
@@ -1178,32 +1149,6 @@ fn project_op(
         }
     };
     let projected = match op {
-        StatementTextOp::Upsert {
-            id,
-            subject_canonical_name,
-            predicate_id,
-            predicate_name,
-            object_text,
-            kind,
-            confidence,
-            extracted_at_unix_ms,
-            session_id,
-            ..
-        } => ProjectedOp::upsert(
-            fact_term(*id),
-            fact_fields(
-                fields,
-                *id,
-                subject_canonical_name,
-                *predicate_id,
-                predicate_name,
-                object_text,
-                *kind,
-                *confidence,
-                *extracted_at_unix_ms,
-                *session_id,
-            ),
-        ),
         StatementTextOp::UpsertFact(fact) => {
             if fields.identity.space() != &fact.scope.space_id_bytes {
                 return Err(TantivyError::InvalidArgument(
@@ -1255,10 +1200,6 @@ fn project_op(
                 projection.recorded_at_unix_nanos,
             );
             ProjectedOp::upsert(Term::from_field_bytes(fields.derived.id, &bytes), doc)
-        }
-        StatementTextOp::DeleteDerived { space, key } => {
-            scoped_source(*space, key.source())?;
-            ProjectedOp::delete(Term::from_field_bytes(fields.derived.id, &key.to_bytes()))
         }
         StatementTextOp::DeleteDerivedSource { space, source } => {
             scoped_source(*space, *source)?;
