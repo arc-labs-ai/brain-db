@@ -15,7 +15,7 @@
 //!     {"role": "user",    "content": "..."}
 //!   ],
 //!   "max_completion_tokens": 1024,
-//!   "reasoning_effort": "high",                 // configurable for extraction
+//!   "reasoning_effort": "low",                  // configurable for extraction
 //!   "response_format": {                       // optional
 //!     "type": "json_schema",
 //!     "json_schema": {
@@ -73,14 +73,19 @@ const READ_IDLE: ReadIdle = ReadIdle::new(std::time::Duration::from_secs(150));
 
 mod stream;
 
+/// Reasoning effort sent on an OpenAI extraction call.
+///
+/// Extraction defaults to `Low`. Reasoning tokens are billed as output and are
+/// generated before the first content byte, so a higher effort is an explicit
+/// per-model override.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum OpenAiReasoningEffort {
     None,
     Minimal,
+    #[default]
     Low,
     Medium,
-    #[default]
     High,
     Xhigh,
     Max,
@@ -1294,7 +1299,7 @@ mod tests {
         assert_eq!(seen.len(), 3);
         assert_eq!(seen[0]["reasoning_effort"], "none");
         assert!(seen[1].get("reasoning_effort").is_none());
-        assert_eq!(seen[2]["reasoning_effort"], "high");
+        assert_eq!(seen[2]["reasoning_effort"], "low");
         server.abort();
     }
 

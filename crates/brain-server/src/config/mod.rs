@@ -931,7 +931,8 @@ pub struct LlmExtractorConfig {
     /// Source token threshold for sentence-aligned compose units.
     compose_window_tokens: Option<NonZeroU32>,
     /// Effort overrides keyed by registered model ID. Extraction defaults
-    /// to high on both providers where the model supports it.
+    /// to high on Anthropic and to low reasoning effort on OpenAI where the
+    /// model supports it.
     models: brain_llm::providers::pool::ExtractionProviderSettings,
 }
 
@@ -2965,7 +2966,7 @@ mod tests {
     }
 
     #[test]
-    fn extraction_provider_config_uses_model_limits_and_high_effort_by_default() {
+    fn extraction_uses_model_limits_high_anthropic_effort_and_low_openai_effort_by_default() {
         use brain_llm::providers::{anthropic::AnthropicEffort, openai::OpenAiReasoningEffort};
 
         for config in [
@@ -2988,7 +2989,7 @@ mod tests {
             assert_eq!(config.models.anthropic_effort("claude-haiku-4-5"), None);
             assert_eq!(
                 config.models.openai_reasoning_effort("gpt-6.2-sol"),
-                OpenAiReasoningEffort::High
+                OpenAiReasoningEffort::Low
             );
         }
     }
@@ -3022,7 +3023,7 @@ mod tests {
         );
         assert_eq!(
             config.models.openai_reasoning_effort("gpt-6-luna"),
-            OpenAiReasoningEffort::High
+            OpenAiReasoningEffort::Low
         );
 
         #[cfg(target_os = "linux")]

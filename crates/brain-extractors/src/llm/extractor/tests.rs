@@ -2481,20 +2481,20 @@ async fn compose_openai_defers_to_the_model_limit_and_sends_configured_effort_an
     )
     .await;
     assert!(default.get("max_completion_tokens").is_none());
-    assert_eq!(default["reasoning_effort"], "high");
+    assert_eq!(default["reasoning_effort"], "low");
     let overridden = compose_provider_request(
         Provider::OpenAi,
         "gpt-6.2-sol",
         ExtractionProviderSettings::new(
             Default::default(),
-            [("gpt-6.2-sol".into(), OpenAiReasoningEffort::Low)].into(),
+            [("gpt-6.2-sol".into(), OpenAiReasoningEffort::Medium)].into(),
         ),
         Some(9000),
         exchanges,
     )
     .await;
     assert_eq!(overridden["max_completion_tokens"], 9000);
-    assert_eq!(overridden["reasoning_effort"], "low");
+    assert_eq!(overridden["reasoning_effort"], "medium");
 }
 
 #[test]

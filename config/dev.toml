@@ -391,12 +391,13 @@ max_inflight_batches = 2
 # A positive override caps both visible output and reasoning tokens.
 # max_tokens = 32000
 #
-# Extraction defaults to high effort on both providers where supported.
+# Extraction defaults to high effort on Anthropic and low reasoning effort on
+# OpenAI, where the model supports configurable effort.
 # Keys are the exact model IDs registered with tenant credentials.
 # [extractors.llm.models.anthropic_effort]
 # "claude-sonnet-5-5" = "medium"
 # [extractors.llm.models.openai_reasoning_effort]
-# "gpt-6.2-sol" = "low"
+# "gpt-6.2-sol" = "medium"
 
 # Index pipeline tuning. Tantivy group-commit cadence (whichever of the
 # two thresholds trips first).
