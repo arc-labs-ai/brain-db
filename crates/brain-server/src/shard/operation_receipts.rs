@@ -34,7 +34,13 @@ struct Key {
     key: [u8; 16],
 }
 
+/// What the ledger knows of one idempotency key.
 enum Entry {
+    /// An admission is reading the key's flushed receipt: the operation may
+    /// have completed already, so another admission of the key waits for
+    /// that read instead of treating the key as running.
+    Resolving(ServerRequestId),
+    /// The key's operation is running.
     InFlight(ServerRequestId),
     Complete(Box<Receipt>, u64),
 }
@@ -47,6 +53,7 @@ pub struct OperationReceipts {
     flush_at: Cell<Option<Instant>>,
     flush_waiter: Cell<Option<Waker>>,
     room_waiters: RefCell<Vec<Waker>>,
+    resolve_waiters: RefCell<Vec<Waker>>,
     #[cfg(test)]
     timer_wakeups: Cell<u64>,
     #[cfg(test)]
@@ -84,9 +91,13 @@ impl Flight {
 impl Drop for Flight {
     fn drop(&mut self) {
         let mut pending = self.ledger.pending.borrow_mut();
-        if matches!(pending.get(&self.key), Some(Entry::InFlight(id)) if *id == self.id) {
+        if matches!(
+            pending.get(&self.key),
+            Some(Entry::Resolving(id) | Entry::InFlight(id)) if *id == self.id
+        ) {
             pending.remove(&self.key);
             drop(pending);
+            self.ledger.wake_resolved();
             self.ledger.wake_room();
         }
     }
@@ -103,6 +114,7 @@ impl OperationReceipts {
             flush_at: Cell::new(None),
             flush_waiter: Cell::new(None),
             room_waiters: RefCell::new(Vec::new()),
+            resolve_waiters: RefCell::new(Vec::new()),
             #[cfg(test)]
             timer_wakeups: Cell::new(0),
             #[cfg(test)]
@@ -111,6 +123,11 @@ impl OperationReceipts {
         }
     }
 
+    /// Admit the operation `id` under `key`: its earlier receipt when the
+    /// key's operation completed, [`Admission::InFlight`] while it runs, and
+    /// otherwise a new flight that holds the key until it completes or
+    /// drops. A key whose flushed receipt another admission is reading is
+    /// answered from that read, never as in flight.
     pub async fn admit(
         self: &Rc<Self>,
         scope: ReceiptScope,
@@ -118,24 +135,18 @@ impl OperationReceipts {
         id: ServerRequestId,
     ) -> Result<Admission, OpError> {
         let map_key = Key { scope, key };
-        if let Some(entry) = self.pending.borrow().get(&map_key) {
-            return Ok(match entry {
-                Entry::InFlight(_) => Admission::InFlight,
-                Entry::Complete(receipt, _) => Admission::Existing(receipt.clone()),
-            });
+        if let Some(known) = self.known(&map_key).await {
+            return Ok(known);
         }
         if !self.room(&map_key).await {
             return Err(OpError::Overloaded("receipt batch capacity reached".into()));
         }
-        if let Some(entry) = self.pending.borrow().get(&map_key) {
-            return Ok(match entry {
-                Entry::InFlight(_) => Admission::InFlight,
-                Entry::Complete(receipt, _) => Admission::Existing(receipt.clone()),
-            });
+        if let Some(known) = self.known(&map_key).await {
+            return Ok(known);
         }
         self.pending
             .borrow_mut()
-            .insert(map_key, Entry::InFlight(id));
+            .insert(map_key, Entry::Resolving(id));
         let flight = Flight {
             ledger: Rc::clone(self),
             key: map_key,
@@ -147,7 +158,34 @@ impl OperationReceipts {
         {
             return Ok(Admission::Existing(Box::new(receipt)));
         }
+        self.pending
+            .borrow_mut()
+            .insert(map_key, Entry::InFlight(id));
+        self.wake_resolved();
         Ok(Admission::New(flight))
+    }
+
+    /// The pending ledger's answer for `key`, once no admission is reading
+    /// its flushed receipt; `None` when the pending ledger does not hold it.
+    async fn known(&self, key: &Key) -> Option<Admission> {
+        poll_fn(|cx| match self.pending.borrow().get(key) {
+            None => Poll::Ready(None),
+            Some(Entry::InFlight(_)) => Poll::Ready(Some(Admission::InFlight)),
+            Some(Entry::Complete(receipt, _)) => {
+                Poll::Ready(Some(Admission::Existing(receipt.clone())))
+            }
+            Some(Entry::Resolving(_)) => {
+                self.resolve_waiters.borrow_mut().push(cx.waker().clone());
+                Poll::Pending
+            }
+        })
+        .await
+    }
+
+    fn wake_resolved(&self) {
+        for waiter in self.resolve_waiters.take() {
+            waiter.wake();
+        }
     }
 
     /// Wait until the pending receipts have room for `key`'s operation:
@@ -199,17 +237,21 @@ impl OperationReceipts {
                         return None;
                     }
                     let request_id = match entry {
+                        Entry::Resolving(_) => return None,
                         Entry::InFlight(request_id) => *request_id,
                         Entry::Complete(receipt, _) => receipt.server_request_id,
                     };
                     (id == request_id).then_some(entry)
                 }),
             };
-            entry.map(|entry| match entry {
-                Entry::InFlight(_) => ReceiptLookupResponse::InFlight,
-                Entry::Complete(receipt, _) => ReceiptLookupResponse::Found {
+            // A key being resolved holds no operation of its own: its
+            // receipt, if any, is the flushed one.
+            entry.and_then(|entry| match entry {
+                Entry::Resolving(_) => None,
+                Entry::InFlight(_) => Some(ReceiptLookupResponse::InFlight),
+                Entry::Complete(receipt, _) => Some(ReceiptLookupResponse::Found {
                     receipt: receipt.clone(),
-                },
+                }),
             })
         };
         if let Some(result) = result {
@@ -401,6 +443,61 @@ mod tests {
                 ledger.flush().await;
                 assert_eq!(ledger.entries(), 1);
                 assert_eq!(ledger.memory_bytes(), baseline);
+            });
+    }
+
+    #[test]
+    fn concurrent_retries_of_a_flushed_operation_both_replay_its_receipt() {
+        const SCOPE: ReceiptScope = ReceiptScope {
+            namespace: [1; 16],
+            space: [2; 16],
+        };
+        const KEY: [u8; 16] = [7; 16];
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = open_ledger(&dir);
+        LocalExecutorBuilder::default()
+            .make()
+            .expect("create receipt executor")
+            .run(async move {
+                let original = ServerRequestId(1);
+                let Admission::New(flight) = ledger.admit(SCOPE, KEY, original).await.unwrap()
+                else {
+                    panic!("expected a new flight");
+                };
+                flight.complete(Receipt::new(1, original, ReceiptOutcome::Ok));
+                ledger.flush().await;
+                assert_eq!(ledger.entries(), 1, "the receipt is only on disk");
+
+                let (first, second) = futures_lite::future::zip(
+                    ledger.admit(SCOPE, KEY, ServerRequestId(2)),
+                    ledger.admit(SCOPE, KEY, ServerRequestId(3)),
+                )
+                .await;
+                for retry in [first, second] {
+                    match retry.unwrap() {
+                        Admission::Existing(receipt) => {
+                            assert_eq!(receipt.server_request_id, original);
+                        }
+                        Admission::New(_) => panic!("a completed operation ran again"),
+                        Admission::InFlight => panic!("a completed operation reported in flight"),
+                    }
+                }
+
+                let Admission::New(running) = ledger
+                    .admit(SCOPE, [8; 16], ServerRequestId(4))
+                    .await
+                    .unwrap()
+                else {
+                    panic!("an unseen key starts a new flight");
+                };
+                assert!(
+                    matches!(
+                        ledger.admit(SCOPE, [8; 16], ServerRequestId(5)).await,
+                        Ok(Admission::InFlight)
+                    ),
+                    "a running operation is reported in flight"
+                );
+                drop(running);
             });
     }
 
