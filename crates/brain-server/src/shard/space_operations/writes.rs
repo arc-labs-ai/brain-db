@@ -17,6 +17,7 @@ use brain_crypto::GenerationBindingId;
 use brain_metadata::{
     BackfillVisit, GenerationReadKeys, SpaceEntityVectorsApplied, SpaceLinkApplied,
     SpaceMemoryVectorsApplied, SpacePlacement, SpaceStatementVectorsApplied, SpaceWork,
+    StatementEmbedCandidate,
 };
 use brain_ops::index::text_indexer::LexicalChange;
 use brain_ops::writer::WalSinkError;
@@ -44,6 +45,7 @@ use super::derivation::{
     PendingDerivations, PendingGraph,
 };
 use super::derived_index::{EntityVectorsWrite, LinkWrite, PendingEntityVectors, PendingLinks};
+use super::derived_statement_index::{StatementEmbedClaim, StatementVisibilityAck};
 use super::edit::{EditWrite, PendingEdit};
 #[cfg(test)]
 use super::encode::ContentHitWrite;
@@ -144,6 +146,11 @@ pub enum SlotWrite {
         StatementVectorsWrite,
         LaneReply<SpaceStatementVectorsApplied>,
     ),
+    /// A page of queued statement embeds claimed for the statement-vector
+    /// worker; records only.
+    StatementEmbedClaim(StatementEmbedClaim, LaneReply<Vec<StatementEmbedCandidate>>),
+    /// Stored statement vectors acknowledged visible to recall; records only.
+    StatementVisibility(StatementVisibilityAck, LaneReply<()>),
     /// A batch of memory embeddings written after their ENCODEs' ack: one
     /// record of sealed vectors.
     MemoryVectors(MemoryVectorsWrite, LaneReply<SpaceMemoryVectorsApplied>),
@@ -337,6 +344,22 @@ impl SlotJob for StatementVectorsWrite {
     }
 }
 
+impl SlotJob for StatementEmbedClaim {
+    type Output = Vec<StatementEmbedCandidate>;
+
+    fn into_write(self, reply: LaneReply<Self::Output>) -> SlotWrite {
+        SlotWrite::StatementEmbedClaim(self, reply)
+    }
+}
+
+impl SlotJob for StatementVisibilityAck {
+    type Output = ();
+
+    fn into_write(self, reply: LaneReply<Self::Output>) -> SlotWrite {
+        SlotWrite::StatementVisibility(self, reply)
+    }
+}
+
 impl LaneWork for SlotWrite {
     /// The write never stages; a transaction stays open and retryable.
     fn refuse(self, refusal: OpError) {
@@ -392,6 +415,8 @@ impl SlotWrite {
             Self::Links(_, reply) => Reply::Links(reply, Err(refusal)),
             Self::EntityVectors(_, reply) => Reply::EntityVectors(reply, Err(refusal)),
             Self::StatementVectors(_, reply) => Reply::StatementVectors(reply, Err(refusal)),
+            Self::StatementEmbedClaim(_, reply) => Reply::StatementEmbedClaim(reply, Err(refusal)),
+            Self::StatementVisibility(_, reply) => Reply::StatementVisibility(reply, Err(refusal)),
             Self::MemoryVectors(_, reply) => Reply::MemoryVectors(reply, Err(refusal)),
             Self::Consolidation(_, reply) => Reply::Consolidation(reply, Err(refusal)),
         };
@@ -819,6 +844,11 @@ enum Reply {
         LaneReply<SpaceStatementVectorsApplied>,
         Result<SpaceStatementVectorsApplied, OpError>,
     ),
+    StatementEmbedClaim(
+        LaneReply<Vec<StatementEmbedCandidate>>,
+        Result<Vec<StatementEmbedCandidate>, OpError>,
+    ),
+    StatementVisibility(LaneReply<()>, Result<(), OpError>),
     MemoryVectors(
         LaneReply<SpaceMemoryVectorsApplied>,
         Result<SpaceMemoryVectorsApplied, OpError>,
@@ -869,6 +899,8 @@ impl Answer {
             Reply::Links(reply, result) => reply.send(result),
             Reply::EntityVectors(reply, result) => reply.send(result),
             Reply::StatementVectors(reply, result) => reply.send(result),
+            Reply::StatementEmbedClaim(reply, result) => reply.send(result),
+            Reply::StatementVisibility(reply, result) => reply.send(result),
             Reply::MemoryVectors(reply, result) => reply.send(result),
             Reply::Consolidation(reply, result) => reply.send(result),
         }
@@ -989,6 +1021,8 @@ fn marks_statement_vectors(write: &SlotWrite) -> bool {
         | SlotWrite::Consolidation(..)
         | SlotWrite::EntityVectors(..)
         | SlotWrite::StatementVectors(..)
+        | SlotWrite::StatementEmbedClaim(..)
+        | SlotWrite::StatementVisibility(..)
         | SlotWrite::MemoryVectors(..) => false,
         #[cfg(test)]
         SlotWrite::ContentHit(..) => false,
@@ -1140,6 +1174,12 @@ pub fn stage(ctx: &mut LaneCtx<'_>, write: SlotWrite) -> Staged {
             Reply::StatementVectors,
             |pending, reply| PendingWrite::StatementVectors(Box::new(pending), reply),
         ),
+        SlotWrite::StatementEmbedClaim(job, reply) => {
+            Staged::Answered(Answer(Reply::StatementEmbedClaim(reply, job.commit(ctx))))
+        }
+        SlotWrite::StatementVisibility(job, reply) => {
+            Staged::Answered(Answer(Reply::StatementVisibility(reply, job.commit(ctx))))
+        }
         SlotWrite::MemoryVectors(job, reply) => attach(
             job.stage(ctx),
             reply,

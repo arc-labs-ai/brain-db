@@ -196,80 +196,70 @@ impl SpaceOperations {
         };
         let limit = limit.min(settings.batch_size()).get();
         let key = SlotKey::new(target.namespace(), target.space()).map_err(port_error)?;
-        let (published, read) = match self
+        let read = match self
             .registry
             .acquire_read(key, JobClass::Background, self.wait_until(None), None)
             .await
         {
-            Ok(read) => read,
+            Ok((_, read)) => read,
             Err(error) => return Err(self.port_refusal(target, error).await),
         };
         let operations = Arc::clone(&self);
         let span = tracing::Span::current();
-        let (load, needs_visibility) = glommio::executor()
+        let (name, queued, pending_visibility) = glommio::executor()
             .spawn_blocking(move || {
                 span.in_scope(|| {
-                    let queued =
+                    let (queued, pending_visibility) =
                         read.records()
                             .with_scoped_snapshot(port_unavailable, |txn, scope| {
-                                statement_embed_queue(txn, read.keys(), scope, limit)
-                                    .map_err(port_unavailable)
+                                let queued = statement_embed_queue(txn, read.keys(), scope, limit)
+                                    .map_err(port_unavailable)?;
+                                let pending = StatementEmbedCandidate::has_pending_visibility(txn)
+                                    .map_err(port_unavailable)?;
+                                Ok((queued, pending))
                             })?;
                     let name = operations
                         .namespace_name(target.namespace())
                         .map_err(port_error)?;
-                    let queued = if queued.is_empty() {
-                        queued
-                    } else {
-                        let writer = published
-                            .records()
-                            .try_write(published.identity())
-                            .map_err(super::use_refusal)
-                            .map_err(port_error)?;
-                        writer.resident().commit_usage(
-                            published.placement(),
-                            port_unavailable,
-                            |txn| {
-                                StatementEmbedCandidate::claim_batch(txn, queued)
-                                    .map_err(port_unavailable)
-                            },
-                        )?
-                    };
-                    let mut jobs = Vec::with_capacity(queued.len());
-                    let mut withdrawn = Vec::new();
-                    for candidate in queued {
-                        match candidate {
-                            StatementEmbedCandidate::Embed(request) => {
-                                let text = request.text();
-                                let end = text
-                                    .floor_char_boundary(STATEMENT_EMBED_TEXT_MAX_BYTES as usize);
-                                jobs.push(StatementEmbedJob::new(
-                                    request.id(),
-                                    request.token(),
-                                    text[..end].to_owned(),
-                                    request.sealed_under(),
-                                ));
-                            }
-                            StatementEmbedCandidate::Withdrawn { id, token } => {
-                                withdrawn.push((id, token))
-                            }
-                        }
-                    }
-                    let needs_visibility = jobs.is_empty()
-                        && withdrawn.is_empty()
-                        && read
-                            .records()
-                            .with_scoped_snapshot(port_unavailable, |txn, _| {
-                                StatementEmbedCandidate::has_pending_visibility(txn)
-                                    .map_err(port_unavailable)
-                            })?;
-                    Ok::<_, SpaceDerivationPortError>((
-                        StatementEmbedLoad::new(Arc::from(name), jobs, withdrawn),
-                        needs_visibility,
-                    ))
+                    Ok::<_, SpaceDerivationPortError>((name, queued, pending_visibility))
                 })
             })
             .await?;
+        let claimed = if queued.is_empty() {
+            queued
+        } else {
+            match self
+                .submit(
+                    key,
+                    StatementEmbedClaim { queued },
+                    JobClass::Background,
+                    None,
+                )
+                .await
+            {
+                Ok(claimed) => claimed,
+                Err(error) => return Err(self.port_refusal(target, error).await),
+            }
+        };
+        let mut jobs = Vec::with_capacity(claimed.len());
+        let mut withdrawn = Vec::new();
+        for candidate in claimed {
+            match candidate {
+                StatementEmbedCandidate::Embed(request) => {
+                    let text = request.text();
+                    let end = text.floor_char_boundary(STATEMENT_EMBED_TEXT_MAX_BYTES as usize);
+                    jobs.push(StatementEmbedJob::new(
+                        request.id(),
+                        request.token(),
+                        text[..end].to_owned(),
+                        request.sealed_under(),
+                    ));
+                }
+                StatementEmbedCandidate::Withdrawn { id, token } => withdrawn.push((id, token)),
+            }
+        }
+        let needs_visibility = jobs.is_empty() && withdrawn.is_empty() && pending_visibility;
+        let load = StatementEmbedLoad::new(Arc::from(name), jobs, withdrawn);
         if needs_visibility {
             Arc::clone(&self).warm_statement_vectors(target).await?;
         }
@@ -349,7 +339,9 @@ impl SpaceOperations {
 
     /// Warms the target's statement vectors and answered questions when they
     /// are cold, then acknowledges every stored statement vector the warm set
-    /// holds whose writes wait for it to become visible to recall.
+    /// holds whose writes wait for it to become visible to recall. The
+    /// acknowledgement is a background job on the space's write lane, served
+    /// in arrival order with client writes.
     pub async fn warm_statement_vectors(
         self: Arc<Self>,
         target: SpaceDerivationTarget,
@@ -366,7 +358,7 @@ impl SpaceOperations {
         let width = shard.settings().width();
         let cap = self.resident_statement_rows(width);
         let span = tracing::Span::current();
-        glommio::executor()
+        let visible = glommio::executor()
             .spawn_blocking(move || {
                 span.in_scope(|| {
                     let vectors = published.vectors();
@@ -385,10 +377,25 @@ impl SpaceOperations {
                             width,
                         )?;
                     }
-                    acknowledge_resident_visibility(&published)
+                    resident_awaiting_visibility(&published)
                 })
             })
+            .await?;
+        if visible.is_empty() {
+            return Ok(());
+        }
+        match self
+            .submit(
+                key,
+                StatementVisibilityAck { visible },
+                JobClass::Background,
+                None,
+            )
             .await
+        {
+            Ok(()) => Ok(()),
+            Err(error) => Err(self.port_refusal(target, error).await),
+        }
     }
 }
 
@@ -547,48 +554,74 @@ fn warm_resident_statements(
         })
 }
 
-/// Acknowledges every stored statement vector the warm set holds whose writes
-/// wait for it to become visible to recall. The acknowledgement commits under
-/// the generation's single writer while the warm set holds the stored
-/// revision; a set that has fallen behind it is invalidated and warms again.
-fn acknowledge_resident_visibility(
+/// Every stored statement vector the warm set holds whose writes wait for it
+/// to become visible to recall; none while the set is not warm.
+fn resident_awaiting_visibility(
     published: &PublishedRead,
-) -> Result<(), SpaceDerivationPortError> {
+) -> Result<Vec<(StatementId, u64)>, SpaceDerivationPortError> {
     let statements = published.vectors().statements();
     if statements.warm_revision().is_none() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let read = published.read().map_err(port_unavailable)?;
-    let visible: Vec<(StatementId, u64)> = read
+    Ok(read
         .records()
         .with_scoped_snapshot(port_unavailable, |txn, _| {
             StatementEmbedCandidate::awaiting_visibility(txn).map_err(port_unavailable)
         })?
         .into_iter()
         .filter(|&(id, _)| statements.holds(id))
-        .collect();
-    if visible.is_empty() {
-        return Ok(());
+        .collect())
+}
+
+/// Claims a page of queued statement embeds for the statement-vector worker
+/// under the space's single writer, as a background job on its write lane.
+pub struct StatementEmbedClaim {
+    queued: Vec<StatementEmbedCandidate>,
+}
+
+impl StatementEmbedClaim {
+    /// The candidates still queued at the claim, each claimed for the worker.
+    pub fn commit(self, ctx: &LaneCtx<'_>) -> Result<Vec<StatementEmbedCandidate>, OpError> {
+        ctx.records()
+            .commit_usage(ctx.placement(), unavailable, |txn| {
+                StatementEmbedCandidate::claim_batch(txn, self.queued).map_err(unavailable)
+            })
     }
-    let writer = published
-        .records()
-        .try_write(published.identity())
-        .map_err(super::use_refusal)
-        .map_err(port_error)?;
-    let stored = read
-        .records()
-        .with_scoped_snapshot(port_unavailable, |txn, _| {
-            statement_vector_revision(txn).map_err(port_unavailable)
+}
+
+/// Acknowledges stored statement vectors as visible to recall under the
+/// space's single writer, as a background job on its write lane.
+pub struct StatementVisibilityAck {
+    visible: Vec<(StatementId, u64)>,
+}
+
+impl StatementVisibilityAck {
+    /// Acknowledges the vectors the warm set holds while it holds the stored
+    /// revision. A set that has fallen behind the stored revision is
+    /// invalidated and warms again; nothing is acknowledged.
+    pub fn commit(self, ctx: &LaneCtx<'_>) -> Result<(), OpError> {
+        let statements = ctx.vectors().statements();
+        let stored = ctx.records().with_scoped_snapshot(unavailable, |txn, _| {
+            statement_vector_revision(txn).map_err(unavailable)
         })?;
-    if statements.warm_revision() != Some(stored) {
-        statements.invalidate();
-        return Ok(());
+        if statements.warm_revision() != Some(stored) {
+            statements.invalidate();
+            return Ok(());
+        }
+        let visible: Vec<_> = self
+            .visible
+            .into_iter()
+            .filter(|&(id, _)| statements.holds(id))
+            .collect();
+        if visible.is_empty() {
+            return Ok(());
+        }
+        ctx.records()
+            .commit_usage(ctx.placement(), unavailable, |txn| {
+                SpaceStatementVectorsApplied::publish_visible(txn, visible).map_err(unavailable)
+            })
     }
-    writer
-        .resident()
-        .commit_usage(published.placement(), port_unavailable, |txn| {
-            SpaceStatementVectorsApplied::publish_visible(txn, visible).map_err(port_unavailable)
-        })
 }
 
 /// Warms the generation's answered-question vectors from `read`'s snapshot.

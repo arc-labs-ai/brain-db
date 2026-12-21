@@ -444,6 +444,8 @@ pub struct SpaceRegistry<J: LaneWork> {
     faults: Mutex<FaultRecords>,
     #[cfg(test)]
     next_read_refusal: Mutex<Option<slot::SlotReadError>>,
+    #[cfg(test)]
+    admissions: Mutex<Option<flume::Sender<JobClass>>>,
 }
 
 impl<J: LaneWork> SpaceRegistry<J> {
@@ -487,6 +489,8 @@ impl<J: LaneWork> SpaceRegistry<J> {
             faults: Mutex::new(FaultRecords::default()),
             #[cfg(test)]
             next_read_refusal: Mutex::default(),
+            #[cfg(test)]
+            admissions: Mutex::default(),
         })
     }
 
@@ -578,6 +582,15 @@ impl<J: LaneWork> SpaceRegistry<J> {
             self.metrics.read_acquired(acquisition);
         }
         Ok(read)
+    }
+
+    /// The class of every job admitted to a lane from now on, in admission
+    /// order.
+    #[cfg(test)]
+    pub fn observe_admissions(&self) -> flume::Receiver<JobClass> {
+        let (sender, admissions) = flume::unbounded();
+        assert!(self.admissions.lock().replace(sender).is_none());
+        admissions
     }
 
     #[cfg(test)]
@@ -700,6 +713,10 @@ impl<J: LaneWork> SpaceRegistry<J> {
             let (admission, queued) = slot.lane().try_submit(work, admit, waits_until)?;
             break (slot, admission, queued);
         };
+        #[cfg(test)]
+        if let Some(admissions) = &*self.admissions.lock() {
+            let _ = admissions.send(class);
+        }
         let wait = LaneWait {
             slot: Arc::downgrade(&slot),
             queued,
