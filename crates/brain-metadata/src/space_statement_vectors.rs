@@ -8,7 +8,7 @@
 
 use std::fmt;
 
-use brain_core::{MemoryId, StatementId, SubjectId};
+use brain_core::{LeadingZeroLanes, MemoryId, StatementId, SubjectId};
 #[cfg(target_os = "linux")]
 use redb::TableHandle;
 use redb::{
@@ -56,14 +56,18 @@ const NEXT_TOKEN: &str = "next_token";
 const REVISION: &str = "revision";
 const STATEMENT_SEALED_SPACE: u8 = 0;
 const STATEMENT_SEALED_SUBJECT: u8 = 1;
-pub const STATEMENT_POINTER_ROW_LEN: usize = crate::VECTOR_POINTER_BYTES + 16 + 17 + 8;
+pub const STATEMENT_POINTER_ROW_LEN: usize = crate::VECTOR_POINTER_BYTES + 16 + 17 + 8 + 2;
 
+/// A stored statement vector's frame location, model, sealing subject and
+/// token, with its leading zero lanes: whether a resident set can ever hold
+/// the vector is decided from this row without reading the vector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StatementVectorPointer {
     pointer: VectorPointer,
     model: [u8; 16],
     sealed_under: Option<SubjectId>,
     token: u64,
+    leading_zeros: LeadingZeroLanes,
 }
 
 impl StatementVectorPointer {
@@ -72,12 +76,14 @@ impl StatementVectorPointer {
         model: [u8; 16],
         sealed_under: Option<SubjectId>,
         token: u64,
+        leading_zeros: LeadingZeroLanes,
     ) -> Self {
         Self {
             pointer,
             model,
             sealed_under,
             token,
+            leading_zeros,
         }
     }
 
@@ -97,6 +103,10 @@ impl StatementVectorPointer {
         self.token
     }
 
+    pub fn leading_zeros(&self) -> LeadingZeroLanes {
+        self.leading_zeros
+    }
+
     pub fn encode(&self) -> [u8; STATEMENT_POINTER_ROW_LEN] {
         let mut bytes = [0; STATEMENT_POINTER_ROW_LEN];
         let p = crate::VECTOR_POINTER_BYTES;
@@ -109,7 +119,8 @@ impl StatementVectorPointer {
             }
             None => STATEMENT_SEALED_SPACE,
         };
-        bytes[p + 33..].copy_from_slice(&self.token.to_be_bytes());
+        bytes[p + 33..p + 41].copy_from_slice(&self.token.to_be_bytes());
+        bytes[p + 41..].copy_from_slice(&self.leading_zeros.get().to_be_bytes());
         bytes
     }
 
@@ -132,12 +143,16 @@ impl StatementVectorPointer {
             _ => return Err(SpaceEntityVectorsCorruption::PointerEncoding.into()),
         };
         let mut token = [0; 8];
-        token.copy_from_slice(&bytes[p + 33..]);
+        token.copy_from_slice(&bytes[p + 33..p + 41]);
+        let leading_zeros =
+            LeadingZeroLanes::from_stored(u16::from_be_bytes([bytes[p + 41], bytes[p + 42]]))
+                .ok_or(SpaceEntityVectorsCorruption::PointerEncoding)?;
         Ok(Self::new(
             pointer,
             model,
             sealed_under,
             u64::from_be_bytes(token),
+            leading_zeros,
         ))
     }
 }
@@ -896,7 +911,13 @@ mod tests {
         token: u64,
     ) -> StatementVectorPointer {
         let pointer = VectorPointer::new(1, 128, 0, SealedUnder::Space).unwrap();
-        let stored = StatementVectorPointer::new(pointer, [3; 16], None, token);
+        let stored = StatementVectorPointer::new(
+            pointer,
+            [3; 16],
+            None,
+            token,
+            LeadingZeroLanes::from_stored(0).unwrap(),
+        );
         txn.open_table(STATEMENT_VECTOR_POINTERS)
             .unwrap()
             .insert(row.statement_id_bytes, stored.encode())
@@ -1027,6 +1048,31 @@ mod tests {
                 .unwrap(),
             1
         );
+    }
+
+    #[test]
+    fn stored_statement_pointer_keeps_the_leading_zero_lanes_of_its_vector() {
+        let pointer = VectorPointer::new(1, 128, 0, SealedUnder::Space).unwrap();
+        let zeros = LeadingZeroLanes::from_stored(brain_core::VECTOR_DIM as u16).unwrap();
+        let stored = StatementVectorPointer::new(pointer, [3; 16], None, 7, zeros);
+        let decoded = StatementVectorPointer::decode(&stored.encode()).unwrap();
+        assert_eq!(decoded, stored);
+        assert_eq!(decoded.leading_zeros(), zeros);
+    }
+
+    #[test]
+    fn statement_pointer_with_more_leading_zero_lanes_than_a_vector_has_is_refused() {
+        let pointer = VectorPointer::new(1, 128, 0, SealedUnder::Space).unwrap();
+        let zeros = LeadingZeroLanes::from_stored(0).unwrap();
+        let mut bytes = StatementVectorPointer::new(pointer, [3; 16], None, 7, zeros).encode();
+        let over = brain_core::VECTOR_DIM as u16 + 1;
+        bytes[STATEMENT_POINTER_ROW_LEN - 2..].copy_from_slice(&over.to_be_bytes());
+        assert!(matches!(
+            StatementVectorPointer::decode(&bytes),
+            Err(SpaceEntityVectorsError::Corruption(
+                SpaceEntityVectorsCorruption::PointerEncoding
+            ))
+        ));
     }
 
     #[test]

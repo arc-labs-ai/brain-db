@@ -397,6 +397,25 @@ fn serving_statement_vectors(
     fixture: &Fixture,
     wal: Arc<brain_ops::writer::ChannelWalSink>,
 ) -> Arc<SpaceOperations> {
+    Arc::new(statement_vector_owner(fixture, wal))
+}
+
+/// An owner serving statement vectors that stops between storing statement
+/// vectors and acknowledging on store those visible to recall, as a crash
+/// there leaves them.
+fn crashing_before_statement_visibility_ack(
+    fixture: &Fixture,
+    wal: Arc<brain_ops::writer::ChannelWalSink>,
+) -> Arc<SpaceOperations> {
+    let mut owner = statement_vector_owner(fixture, wal);
+    owner.stops_before_statement_visibility_ack = true;
+    Arc::new(owner)
+}
+
+fn statement_vector_owner(
+    fixture: &Fixture,
+    wal: Arc<brain_ops::writer::ChannelWalSink>,
+) -> SpaceOperations {
     let settings = StatementVectorSettings::new(
         StatementVectorWidth::new(256).unwrap(),
         NonZeroUsize::new(2).unwrap(),
@@ -407,16 +426,14 @@ fn serving_statement_vectors(
         Arc::new(StatementVectorDirectory::new(2)),
         settings,
     ));
-    Arc::new(
-        SpaceOperations::new(
-            fixture.stores.clone(),
-            Some(fixture.keys.clone()),
-            wal,
-            RedbCommittedWatermark::new(),
-        )
-        .unwrap()
-        .with_statement_vectors(Some(shard)),
+    SpaceOperations::new(
+        fixture.stores.clone(),
+        Some(fixture.keys.clone()),
+        wal,
+        RedbCommittedWatermark::new(),
     )
+    .unwrap()
+    .with_statement_vectors(Some(shard))
 }
 
 /// A client ENTITY_CREATE of a named organization, running on the shard.
@@ -967,6 +984,162 @@ fn a_stored_statement_vector_no_resident_set_can_hold_is_visible_and_settles_its
             pending - 1,
             "the ENCODE waiting on it completes its StatementVectors stage"
         );
+        owner.close().await;
+    });
+}
+
+/// Seeds a crashed process's space with two stored statement vectors whose
+/// writes still wait on their visibility: the seeded vector, stored while the
+/// resident set was cold, and a vector whose resident prefix is all zeros,
+/// whose acknowledgement on store the crash lost. Answers the restarted owner,
+/// the seeded statement, the all-zero vector's statement and the writes then
+/// still waiting on a statement-vector stage.
+async fn restarted_after_a_lost_unholdable_acknowledgement(
+    fixture: &Fixture,
+) -> (
+    Arc<SpaceOperations>,
+    flume::Receiver<WalAppendMessage>,
+    StatementId,
+    StatementId,
+    u64,
+) {
+    let (wal, drain) = channel_wal_sink();
+    let crashed = crashing_before_statement_visibility_ack(fixture, wal);
+    let seeded =
+        derivation::statement_vectors_awaiting_visibility(fixture, &crashed, &drain, 2).await;
+    let target = derivation::target(fixture, fixture.first);
+    let claimed = seeded.claimed;
+    let store = glommio::spawn_local(crashed.clone().store_statement_vectors(
+        target,
+        derivation::SEEDED_MODEL,
+        vec![
+            brain_workers::workers::space_statement_vectors::EmbeddedStatement::new(
+                claimed.id(),
+                claimed.token(),
+                claimed.sealed_under(),
+                Box::new([0.0; brain_core::VECTOR_DIM]),
+            ),
+        ],
+        Vec::new(),
+    ));
+    deliver(
+        drain.recv_async().await.unwrap(),
+        &crashed,
+        Lsn(seeded.next_lsn),
+    );
+    assert_eq!(store.await.unwrap(), 1);
+    let mut awaiting = derivation::awaiting_visibility(fixture, &crashed).await;
+    awaiting.sort();
+    let mut both = vec![seeded.stored, claimed.id()];
+    both.sort();
+    assert_eq!(awaiting, both, "the crash lost the store's acknowledgement");
+    let pending = derivation::statement_vector_stage_pending(fixture, &crashed).await;
+    assert!(pending >= 2);
+    crashed.close().await;
+
+    let (wal, drain) = channel_wal_sink();
+    let restarted = serving_statement_vectors(fixture, wal);
+    (restarted, drain, seeded.stored, claimed.id(), pending)
+}
+
+#[test]
+fn a_stored_statement_vector_no_resident_set_can_hold_whose_acknowledgement_a_crash_lost_settles_its_write_after_restart(
+) {
+    let fixture = Fixture::with_statement_vector_assertions();
+    run_on_shard(move || async move {
+        let (owner, _drain, seeded, unholdable, pending) =
+            restarted_after_a_lost_unholdable_acknowledgement(&fixture).await;
+        let target = derivation::target(&fixture, fixture.first);
+
+        // The restarted statement-vector worker finds the space by its
+        // durable hint; its load finds nothing to embed and acknowledges what
+        // the stored vectors' writes wait for.
+        assert!(statement_hint(&fixture));
+        let targets = owner
+            .clone()
+            .statement_vector_targets(NonZeroUsize::new(2).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(targets, vec![target]);
+        let load = owner
+            .clone()
+            .statement_embed_load(target, NonZeroUsize::new(2).unwrap())
+            .await
+            .unwrap();
+        assert!(load.is_empty(), "{load:?}");
+
+        let key = SlotKey::new(fixture.namespace, fixture.first.space()).unwrap();
+        let published = owner.registry.resident(key).unwrap();
+        let statements = published.vectors().statements();
+        assert!(statements.holds(seeded));
+        assert!(!statements.holds(unholdable));
+        assert!(
+            derivation::awaiting_visibility(&fixture, &owner)
+                .await
+                .is_empty(),
+            "a vector no resident set can hold awaits visibility after the restart"
+        );
+        assert_eq!(
+            derivation::statement_vector_stage_pending(&fixture, &owner).await,
+            pending - 2,
+            "both ENCODEs waiting on the stored vectors complete their StatementVectors stage"
+        );
+        drop(published);
+        owner.close().await;
+    });
+}
+
+#[test]
+fn after_a_restart_a_vector_no_resident_set_can_hold_settles_while_the_set_warms_and_a_holdable_one_waits(
+) {
+    let fixture = Fixture::with_statement_vector_assertions();
+    run_on_shard(move || async move {
+        let (owner, _drain, seeded, _, pending) =
+            restarted_after_a_lost_unholdable_acknowledgement(&fixture).await;
+        let target = derivation::target(&fixture, fixture.first);
+        let key = SlotKey::new(fixture.namespace, fixture.first.space()).unwrap();
+        let published = owner
+            .published(key, JobClass::Foreground, None)
+            .await
+            .unwrap();
+
+        // Another reader's warm is in progress, so the worker's warm leaves
+        // the set to it: the all-zero vector is acknowledged from its stored
+        // pointer, while the seeded vector waits for a warm to hold it.
+        let statements = published.vectors().statements();
+        let width = StatementVectorWidth::new(256).unwrap();
+        assert_eq!(
+            statements.begin_warm(NonZeroUsize::new(16).unwrap(), width, 2),
+            StatementWarmStep::Continue
+        );
+        owner.clone().warm_statement_vectors(target).await.unwrap();
+        assert_eq!(
+            derivation::awaiting_visibility(&fixture, &owner).await,
+            vec![seeded],
+            "only the vector no resident set can hold is visible while the set warms"
+        );
+        assert_eq!(
+            derivation::statement_vector_stage_pending(&fixture, &owner).await,
+            pending - 1
+        );
+        assert_eq!(
+            statements.state(),
+            brain_planner::executor::StatementSetState::Warming,
+            "acknowledging a vector no set can hold leaves the warm in progress"
+        );
+
+        // Once a warm holds the seeded vector, its write settles too.
+        statements.invalidate();
+        owner.clone().warm_statement_vectors(target).await.unwrap();
+        assert!(statements.holds(seeded));
+        assert!(derivation::awaiting_visibility(&fixture, &owner)
+            .await
+            .is_empty());
+        assert_eq!(
+            derivation::statement_vector_stage_pending(&fixture, &owner).await,
+            pending - 2
+        );
+        drop(published);
         owner.close().await;
     });
 }

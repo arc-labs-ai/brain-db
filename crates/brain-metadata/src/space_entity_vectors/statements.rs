@@ -8,7 +8,7 @@ use crate::space_statement_vectors::{
 };
 use crate::statement::StatementEligibility;
 use crate::tables::statement::OpenStatementRows;
-use brain_core::{bounds::MAX_STATEMENT_VECTORS_PER_RECORD, StatementId};
+use brain_core::{bounds::MAX_STATEMENT_VECTORS_PER_RECORD, LeadingZeroLanes, StatementId};
 use zeroize::Zeroizing;
 
 pub const STATEMENT_BODY_TAG: u8 = 0x53;
@@ -638,7 +638,14 @@ fn store_vectors(
             },
         )?;
         let model = entry.model().ok_or(SpaceEntityVectorsInvalid::NilModel)?;
-        let row = StatementVectorPointer::new(pointer, model, sealed_under, entry.token());
+        let vector = entry.vector().ok_or(SpaceEntityVectorsError::Unreadable)?;
+        let row = StatementVectorPointer::new(
+            pointer,
+            model,
+            sealed_under,
+            entry.token(),
+            LeadingZeroLanes::of(vector),
+        );
         statement_vector_pointer_drop(txn, scope, entry.id())?;
         txn.open_table(STATEMENT_VECTOR_POINTERS)?
             .insert(entry.id().to_bytes(), row.encode())?;
@@ -1049,6 +1056,7 @@ pub fn statement_vector_pointer_relocate(
         current.model(),
         current.sealed_under(),
         current.token(),
+        current.leading_zeros(),
     );
     pointers.insert(id.to_bytes(), row.encode())?;
     drop(pointers);

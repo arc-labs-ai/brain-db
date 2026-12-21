@@ -37,6 +37,7 @@ pub mod derivation_timing;
 pub mod edges;
 pub mod error;
 pub mod ids;
+mod leading_zero_lanes;
 mod memory_budget;
 mod namespace_name;
 pub mod nodes;
@@ -46,6 +47,7 @@ pub mod time;
 pub mod truth;
 pub mod worker_state;
 
+pub use leading_zero_lanes::LeadingZeroLanes;
 pub use memory_budget::{CacheConsumer, CacheGrant, CacheRefusal, Ceiling, MemoryBudget};
 pub use retrieval_config::{Bm25Config, RetrievalTuning};
 

@@ -1,4 +1,4 @@
-use brain_core::VECTOR_DIM;
+use brain_core::{LeadingZeroLanes, VECTOR_DIM};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StatementVectorWidth(u16);
@@ -16,6 +16,13 @@ impl StatementVectorWidth {
 
     pub fn get(self) -> u16 {
         self.0
+    }
+
+    /// Whether a resident set of this width can hold a stored vector with
+    /// `zeros` leading zero lanes: its resident prefix has a direction to
+    /// rank by. A vector refused here is never held by any set of this width.
+    pub fn holds(self, zeros: LeadingZeroLanes) -> bool {
+        !zeros.covers(self.0)
     }
 }
 
@@ -37,6 +44,9 @@ impl ReducedVector {
     }
 }
 
+/// The unit-norm resident prefix of `full`; `None` when the prefix holds a
+/// nonfinite lane or `width` does not hold it (every lane of the prefix is
+/// zero).
 pub fn reduce(full: &[f32; VECTOR_DIM], width: StatementVectorWidth) -> Option<ReducedVector> {
     let prefix = &full[..usize::from(width.get())];
     let mut squared_norm = 0.0;
@@ -46,7 +56,7 @@ pub fn reduce(full: &[f32; VECTOR_DIM], width: StatementVectorWidth) -> Option<R
         }
         squared_norm += f64::from(value).powi(2);
     }
-    if squared_norm == 0.0 {
+    if !width.holds(LeadingZeroLanes::of(full)) {
         return None;
     }
     let norm = squared_norm.sqrt();

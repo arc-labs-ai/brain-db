@@ -199,6 +199,8 @@ pub struct SpaceOperations {
     wal_sync_marker: Option<PathBuf>,
     #[cfg(test)]
     stops_before_lexical_publication: bool,
+    #[cfg(test)]
+    stops_before_statement_visibility_ack: bool,
 }
 
 /// Every published generation is observed by its statistics rebuild and by
@@ -512,6 +514,8 @@ impl SpaceOperations {
             wal_sync_marker: None,
             #[cfg(test)]
             stops_before_lexical_publication: false,
+            #[cfg(test)]
+            stops_before_statement_visibility_ack: false,
         })
     }
 
@@ -1987,6 +1991,19 @@ impl SpaceOperations {
 
     #[cfg(not(test))]
     fn stops_before_lexical_publication(&self) -> bool {
+        false
+    }
+
+    /// Whether this process stops between storing statement vectors and
+    /// acknowledging on store those visible to recall, as a crash there
+    /// leaves them.
+    #[cfg(test)]
+    fn stops_before_statement_visibility_ack(&self) -> bool {
+        self.stops_before_statement_visibility_ack
+    }
+
+    #[cfg(not(test))]
+    fn stops_before_statement_visibility_ack(&self) -> bool {
         false
     }
 
