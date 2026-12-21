@@ -221,7 +221,7 @@ fn response(malformed: bool, organized: bool) -> Value {
             {"role": "project", "quote": "Atlas"}],
         "circumstances": [{"kind": "location", "quote": "Paris"}],
         "polarity": "positive", "modality": "actual", "recurrence": "single", "property": null,
-        "time": {"value": "2024", "precision": "year", "anchor": null, "quote": "2024"},
+        "time": {"value": "2024", "precision": "year", "anchor": null, "quote": "2024", "rule": null},
         "source": {"who": "Zoë", "relayed_by": null}, "basis": "stated", "links": [], "value_time": null,
     })];
     if organized {
@@ -230,7 +230,7 @@ fn response(malformed: bool, organized: bool) -> Value {
             "predicate": {"base_form": "joined", "definition": "become a member of a group", "symmetric": false},
             "roles": [{"role": "subject", "value": "Alice"}, {"role": "object", "quote": "Borealis"}],
             "circumstances": [], "polarity": "positive", "modality": "actual", "recurrence": "single", "property": null,
-            "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null},
+            "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null, "rule": null},
             "source": {"who": "Zoë", "relayed_by": null}, "basis": "stated", "links": [], "value_time": null,
         }));
     }

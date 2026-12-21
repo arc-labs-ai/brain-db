@@ -44,7 +44,7 @@ fn fact(quote: &str, roles: Value) -> Value {
         "roles": roles, "circumstances": [], "polarity": "positive",
         "modality": "actual", "recurrence": "single", "property": null, "basis": "stated", "links": [],
         "value_time": null, "source": {"who": null, "relayed_by": null}, "speech_act": false,
-        "time": {"value": null, "precision": "unknown", "anchor": "unstated", "quote": null},
+        "time": {"value": null, "precision": "unknown", "anchor": "unstated", "quote": null, "rule": null},
     })
 }
 

@@ -58,7 +58,8 @@ pub fn quote_reply(prompt: &Value, candidates: Vec<Value>) -> Value {
         let quote = row["text"].as_str().or_else(|| reference_text(prompt, text, &row["span"])).unwrap_or_default();
         let predicate = &row["predicate"];
         let mut time = json!({
-            "value": null, "precision": "unknown", "anchor": "time unstated", "quote": null
+            "value": null, "precision": "unknown", "anchor": "time unstated", "quote": null,
+            "rule": null
         });
         let roles: Vec<_> = row["roles"].as_array().into_iter().flatten().filter_map(|slot| {
             let label = slot["label"].as_str().or_else(|| slot["slot"].as_str())?;
@@ -74,6 +75,7 @@ pub fn quote_reply(prompt: &Value, candidates: Vec<Value>) -> Value {
                     "precision": if source["value"].is_null() { json!("unknown") } else { source["precision"].clone() },
                     "anchor": source["anchor"].as_str().or_else(|| source["value"].is_null().then_some("time unstated")),
                     "quote": source["text"].as_str().or_else(|| reference_text(prompt, text, &source["span"])),
+                    "rule": null,
                 });
             } else if let (Some(kind), Some(mut value)) = (slot["slot"].as_str(), surface(prompt, text, &slot["value"])) {
                 value["kind"] = json!(kind);

@@ -68,7 +68,7 @@ async fn boot(data: &Path) -> (Server, Client, Provider) {
                 "roles": [{"role": "subject", "quote": "Iris"}, {"role": "object", "quote": "amber"}],
                 "circumstances": [], "polarity": "positive", "modality": "actual",
                 "recurrence": "single", "property": null, "basis": "stated", "links": [], "value_time": null,
-                "time": {"value": EVENT_TIMESTAMP, "precision": "second", "anchor": "explicit UTC timestamp", "quote": EVENT_TIMESTAMP},
+                "time": {"value": EVENT_TIMESTAMP, "precision": "second", "anchor": "explicit UTC timestamp", "quote": EVENT_TIMESTAMP, "rule": null},
                 "source": {"who": "unknown creator", "relayed_by": null}
             })]
         } else {

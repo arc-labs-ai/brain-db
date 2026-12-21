@@ -1227,7 +1227,7 @@ fn wire_fact(quote: &str, base_form: &str, roles: &[(&str, &str)]) -> Value {
         "roles": roles.iter().map(|(role, quote)| json!({"role": role, "quote": quote})).collect::<Vec<_>>(),
         "circumstances": [], "polarity": "positive", "modality": "actual", "recurrence": "single",
         "property": null,
-        "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null},
+        "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null, "rule": null},
         "source": {"who": "unknown creator", "relayed_by": null}, "basis": "stated", "links": [], "value_time": null
     })
 }

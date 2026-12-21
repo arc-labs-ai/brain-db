@@ -6682,7 +6682,7 @@ fn compose_refusals_and_admission_diagnostics_roundtrip_with_stable_wire_names()
         (
             AdmissionDiagnosticKind::TimeInvalidRecurrence,
             "time_invalid_recurrence",
-            "facts[1].time.value",
+            "facts[1].time.rule",
         ),
         (
             AdmissionDiagnosticKind::TimeRecurringPoint,

@@ -28,7 +28,7 @@ fn fact(text: &str, predicate: &str, circumstances: Value) -> Value {
         "roles": [],
         "circumstances": circumstances,
         "polarity": "positive", "modality": "actual", "recurrence": "single", "property": null,
-        "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null},
+        "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null, "rule": null},
         "source": {"who": "unknown creator", "relayed_by": null},
         "basis": "stated",
         "links": [], "value_time": null,

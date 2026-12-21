@@ -168,7 +168,7 @@ fn fact(quote: &str, who: &str) -> Value {
     json!({
         "id": null, "quote": quote, "predicate": {"base_form": "catalogue", "definition": "record in a catalogue", "symmetric": false},
         "roles": [], "circumstances": [], "polarity": "positive", "modality": "actual", "recurrence": "single", "property": null,
-        "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null},
+        "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null, "rule": null},
         "source": {"who": who, "relayed_by": null}, "basis": "stated", "links": [], "value_time": null,
     })
 }
@@ -181,7 +181,7 @@ fn quote_evidence_preserves_actor_reporter_and_event_time() {
     row["roles"] =
         json!([{"role": "subject", "quote": "Alice"}, {"role": "object", "quote": "amber"}]);
     row["circumstances"] = json!([{"kind": "location", "quote": "Lyon"}]);
-    row["time"] = json!({"value": "2023-11-13", "precision": "day", "anchor": "relative to creation", "quote": "yesterday"});
+    row["time"] = json!({"value": "2023-11-13", "precision": "day", "anchor": "relative to creation", "quote": "yesterday", "rule": null});
     let records = extract(text, &["Alice", "Lyon"], vec![row]);
     let CandidateOutcome::Decoded(candidate) = &records.as_slice()[0].outcome else {
         panic!("{records:?}")

@@ -123,7 +123,7 @@ fn fact(
         "roles": roles, "circumstances": [], "polarity": "positive",
         "modality": "actual", "recurrence": "single", "property": property, "basis": "stated",
         "links": [], "value_time": null,
-        "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null},
+        "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null, "rule": null},
         "source": {"who": "unknown creator", "relayed_by": null}
     })
 }

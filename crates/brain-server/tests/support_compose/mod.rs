@@ -249,8 +249,8 @@ fn fact(quote: &str, names: &[&str], remainder: Option<&str>, date: Option<(&str
         roles.push(json!({"role": "object", "quote": remainder}));
     }
     let time = date.map_or_else(
-        || json!({"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null}),
-        |(date, precision)| json!({"value": date, "precision": precision, "anchor": "explicit date", "quote": date}),
+        || json!({"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null, "rule": null}),
+        |(date, precision)| json!({"value": date, "precision": precision, "anchor": "explicit date", "quote": date, "rule": null}),
     );
     json!({
         "id": null, "quote": quote,

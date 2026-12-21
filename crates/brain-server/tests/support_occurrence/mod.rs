@@ -89,7 +89,7 @@ pub fn fact(quote: &str, subject: &str, object: &str) -> Value {
         "roles": [{"role": "subject", "quote": subject}, {"role": "object", "quote": object}],
         "circumstances": [], "polarity": "positive", "modality": "actual",
         "recurrence": "single", "property": null, "basis": "stated", "links": [], "value_time": null,
-        "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null},
+        "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null, "rule": null},
         "source": {"who": "unknown creator", "relayed_by": null}
     })
 }
@@ -97,8 +97,7 @@ pub fn fact(quote: &str, subject: &str, object: &str) -> Value {
 /// [`fact`] dated at the UTC instant `at`, quoted verbatim from the text.
 pub fn dated_fact(quote: &str, subject: &str, object: &str, at: &str) -> Value {
     let mut fact = fact(quote, subject, object);
-    fact["time"] =
-        json!({"value": at, "precision": "second", "anchor": "explicit date", "quote": at});
+    fact["time"] = json!({"value": at, "precision": "second", "anchor": "explicit date", "quote": at, "rule": null});
     fact
 }
 

@@ -585,10 +585,11 @@ fn tournament_fact(
 /// and object of the win and of taking part are each given twice, as the
 /// verbatim surface and as the referent resolved from context.
 fn tournament_facts() -> Vec<Value> {
-    let today = |anchor: &str| json!({"value": "2022-01-21", "precision": "day", "anchor": anchor, "quote": null});
+    let today = |anchor: &str| json!({"value": "2022-01-21", "precision": "day", "anchor": anchor, "quote": null, "rule": null});
     let last_week = json!({
         "value": "2022-01-10/2022-01-16", "precision": "unknown_within_range",
-        "anchor": "the calendar week before the creation date", "quote": "last week"
+        "anchor": "the calendar week before the creation date", "quote": "last week",
+        "rule": null
     });
     let tournament_roles = json!([
         {"role": "subject", "quote": "I"},
@@ -624,7 +625,7 @@ fn tournament_facts() -> Vec<Value> {
             ("greet", "address someone with a salutation"),
             json!([{"role": "subject", "value": CREATOR}, {"role": "recipient", "value": AUDIENCE}]),
             json!([]),
-            json!({"value": "2022-01-21T19:31:00", "precision": "second", "anchor": "at message creation", "quote": null}),
+            json!({"value": "2022-01-21T19:31:00", "precision": "second", "anchor": "at message creation", "quote": null, "rule": null}),
         ),
         tournament_fact(
             None,
@@ -845,11 +846,11 @@ fn cited_fact(
 }
 
 fn clock(quote: &str) -> Value {
-    json!({"value": null, "precision": "unknown", "anchor": "the date is unstated", "quote": quote})
+    json!({"value": null, "precision": "unknown", "anchor": "the date is unstated", "quote": quote, "rule": null})
 }
 
 fn day(quote: &str) -> Value {
-    json!({"value": quote, "precision": "day", "anchor": "explicit date", "quote": quote})
+    json!({"value": quote, "precision": "day", "anchor": "explicit date", "quote": quote, "rule": null})
 }
 
 /// A subject quoting `quote` and naming the referent it denotes, classified as
@@ -884,7 +885,7 @@ fn evidence_facts(text: &str) -> Vec<Value> {
             not_at["id"] = json!("f2");
             not_at["modality"] = json!("scheduled");
             not_at["polarity"] = json!("negative");
-            let unstated = json!({"value": null, "precision": "unknown", "anchor": "as of creation", "quote": null});
+            let unstated = json!({"value": null, "precision": "unknown", "anchor": "as of creation", "quote": null, "rule": null});
             vec![
                 at,
                 not_at,
@@ -1164,9 +1165,8 @@ fn value_fact(quote: &str, roles: Value, time: Value) -> Value {
 
 /// The facts a model composes for each [`VALUE_MEMORIES`] text.
 fn value_facts(text: &str) -> Vec<Value> {
-    let clock = |value: &str, quote: &str| json!({"value": value, "precision": "minute", "anchor": "stated clock time", "quote": quote});
-    let unstated =
-        json!({"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null});
+    let clock = |value: &str, quote: &str| json!({"value": value, "precision": "minute", "anchor": "stated clock time", "quote": quote, "rule": null});
+    let unstated = json!({"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null, "rule": null});
     match text {
         "Our team standup is at 9:30, not 9:00." => vec![
             value_fact(
@@ -1447,7 +1447,7 @@ fn role_fact(
         "predicate": {"base_form": base_form, "definition": definition, "symmetric": false},
         "roles": roles, "circumstances": circumstances, "polarity": "positive",
         "modality": "actual", "recurrence": "single", "property": null, "basis": "stated", "links": [], "value_time": null,
-        "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null},
+        "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null, "rule": null},
         "source": {"who": "unknown creator", "relayed_by": null}
     })
 }

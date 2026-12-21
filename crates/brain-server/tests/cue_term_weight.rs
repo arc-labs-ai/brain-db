@@ -125,7 +125,7 @@ fn fact(quote: &str, (base_form, definition): (&str, &str), roles: Value) -> Val
         "roles": roles, "circumstances": [], "polarity": "positive",
         "modality": "actual", "recurrence": "single", "property": null, "basis": "stated",
         "links": [], "value_time": null,
-        "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null},
+        "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null, "rule": null},
         "source": {"who": "unknown creator", "relayed_by": null}
     })
 }

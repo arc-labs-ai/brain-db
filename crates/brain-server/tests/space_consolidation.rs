@@ -614,7 +614,7 @@ define predicate traveled_to {
             ],
             "circumstances": [], "polarity": "positive", "modality": "actual",
             "recurrence": "single", "property": null, "basis": "stated", "links": [], "value_time": null,
-            "time": {"value": "2020-01-15T00:00:00Z", "precision": "second", "anchor": "explicit UTC timestamp", "quote": "2020-01-15T00:00:00Z"},
+            "time": {"value": "2020-01-15T00:00:00Z", "precision": "second", "anchor": "explicit UTC timestamp", "quote": "2020-01-15T00:00:00Z", "rule": null},
             "source": {"who": "unknown creator", "relayed_by": null}
         }]})
         .to_string()
@@ -884,7 +884,7 @@ fn domain_reply(request: &str) -> String {
         ],
         "circumstances": [], "polarity": "positive", "modality": "actual",
         "recurrence": "single", "property": null, "basis": "stated", "links": [], "value_time": null,
-        "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null},
+        "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null, "rule": null},
         "source": {"who": "unknown creator", "relayed_by": null}
     }]})
     .to_string()

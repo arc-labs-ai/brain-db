@@ -42,7 +42,7 @@ fn fact(quote: &str, name: &str) -> Value {
         "roles": [{"role": "subject", "value": name}], "circumstances": [], "polarity": "positive",
         "modality": "actual", "recurrence": "single", "property": null, "basis": "stated", "links": [],
         "value_time": null, "source": {"who": "unknown creator", "relayed_by": null},
-        "time": {"value": null, "precision": "unknown", "anchor": "unstated", "quote": null},
+        "time": {"value": null, "precision": "unknown", "anchor": "unstated", "quote": null, "rule": null},
     })
 }
 
@@ -433,7 +433,7 @@ fn a_followup_fact_with_an_invalid_time_is_admitted_with_its_time_degraded() {
         ..input
     };
     let mut signed = fact("Maria Chen signed it on March 3", "Maria Chen");
-    signed["time"] = json!({"value": "--03-03", "precision": "day", "anchor": "signing date", "quote": "March 3"});
+    signed["time"] = json!({"value": "--03-03", "precision": "day", "anchor": "signing date", "quote": "March 3", "rule": null});
     let output = composition::decode(followup, &json!({"assertions": [signed]}).to_string())
         .unwrap()
         .into_value();
@@ -936,11 +936,11 @@ fn value_fact(quote: &str, roles: Value, circumstances: Value, time: Value) -> V
 }
 
 fn unstated() -> Value {
-    json!({"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null})
+    json!({"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null, "rule": null})
 }
 
 fn clock(value: &str, quote: &str) -> Value {
-    json!({"value": value, "precision": "minute", "anchor": "stated clock time", "quote": quote})
+    json!({"value": value, "precision": "minute", "anchor": "stated clock time", "quote": quote, "rule": null})
 }
 
 fn value_cases() -> Vec<ValueCase> {

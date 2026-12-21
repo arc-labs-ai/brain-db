@@ -84,7 +84,7 @@ impl FactTime {
             Some(rule) => {
                 let parsed = RecurrenceRule::parse(&rule).ok();
                 if parsed.is_none() {
-                    notes.push(TimeNote::new(TimeInvalidRecurrence, FactField::Value));
+                    notes.push(TimeNote::new(TimeInvalidRecurrence, FactField::Rule));
                 }
                 parsed
             }

@@ -18,7 +18,7 @@ fn fact(quote: &str) -> Value {
     json!({
         "id": null, "quote": quote, "predicate": {"base_form": "arrive", "definition": "reach a place", "symmetric": false},
         "roles": [], "circumstances": [], "polarity": "positive", "modality": "actual", "recurrence": "single", "property": null,
-        "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null},
+        "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null, "rule": null},
         "source": {"who": "Ana", "relayed_by": null}, "basis": "stated", "links": [], "value_time": null
     })
 }
@@ -330,7 +330,7 @@ fn source_inference_and_the_time_quote_are_preserved_and_an_unlocated_time_quote
     row["source"] = json!({"who": "Lee", "relayed_by": "Ana"});
     row["basis"] = json!("inferred");
     row["modality"] = json!("recommended");
-    row["time"] = json!({"value": "2025-06-01/2025-06-03", "precision": "unknown_within_range", "anchor": null, "quote": "June 1–3"});
+    row["time"] = json!({"value": "2025-06-01/2025-06-03", "precision": "unknown_within_range", "anchor": null, "quote": "June 1–3", "rule": null});
     let mut uncited = row.clone();
     uncited["time"]["quote"] = json!("June 1–4");
     let output = fixture(quote, json!({"assertions": [row, uncited]}));
@@ -396,7 +396,7 @@ fn a_time_disagreeing_with_its_duration_or_modality_degrades_and_keeps_the_fact(
     .map(|(value, modality, duration)| {
         let mut row = fact("Ana worked");
         row["modality"] = json!(modality);
-        row["time"] = json!({"value": value, "precision": "day", "anchor": null, "quote": null});
+        row["time"] = json!({"value": value, "precision": "day", "anchor": null, "quote": null, "rule": null});
         row["circumstances"] = json!([{"kind": "quantity", "value": duration}]);
         row
     })
@@ -432,7 +432,7 @@ fn an_actual_period_is_judged_by_its_start_and_keeps_its_end() {
     .into_iter()
     .map(|(value, _)| {
         let mut row = fact("Ana worked");
-        row["time"] = json!({"value": value, "precision": "day", "anchor": null, "quote": null});
+        row["time"] = json!({"value": value, "precision": "day", "anchor": null, "quote": null, "rule": null});
         row
     })
     .collect();
@@ -456,7 +456,7 @@ fn an_actual_period_is_judged_by_its_start_and_keeps_its_end() {
 fn duration_ranges_are_preserved_without_asserting_an_exact_elapsed_amount() {
     let text = "Ana worked for 2–4 days.";
     let mut row = fact(text);
-    row["time"] = json!({"value": "2025-05-01/2025-05-03", "precision": "day", "anchor": null, "quote": null});
+    row["time"] = json!({"value": "2025-05-01/2025-05-03", "precision": "day", "anchor": null, "quote": null, "rule": null});
     row["circumstances"] = json!([{"kind": "quantity", "quote": "2–4 days"}]);
     let output = fixture(text, json!({"assertions": [row]}));
     let CandidateOutcome::Decoded(candidate) = &output.as_slice()[0].outcome else {
@@ -625,7 +625,7 @@ fn an_invalid_time_degrades_to_its_cited_text_across_domains_and_keeps_every_rol
             text: "Acme Corp agreed to renew the contract; Maria Chen signed it on March 3.",
             quote: "Maria Chen signed it on March 3",
             roles: json!([{"role": "subject", "quote": "Maria Chen"}, {"role": "object", "quote": "it"}]),
-            time: json!({"value": "--03-03", "precision": "day", "anchor": "signing date", "quote": "March 3"}),
+            time: json!({"value": "--03-03", "precision": "day", "anchor": "signing date", "quote": "March 3", "rule": null}),
             path: "facts[0].time.value",
             kind: AdmissionDiagnosticKind::TimeInvalidEdtf,
         },
@@ -634,7 +634,7 @@ fn an_invalid_time_degrades_to_its_cited_text_across_domains_and_keeps_every_rol
             text: "Patient reports chest pain since Tuesday.",
             quote: "Patient reports chest pain since Tuesday",
             roles: json!([{"role": "subject", "quote": "Patient"}, {"role": "object", "quote": "chest pain"}]),
-            time: json!({"value": "Tuesday/..", "precision": "day", "anchor": "since Tuesday", "quote": "since Tuesday"}),
+            time: json!({"value": "Tuesday/..", "precision": "day", "anchor": "since Tuesday", "quote": "since Tuesday", "rule": null}),
             path: "facts[0].time.value",
             kind: AdmissionDiagnosticKind::TimeInvalidEdtf,
         },
@@ -643,7 +643,7 @@ fn an_invalid_time_degrades_to_its_cited_text_across_domains_and_keeps_every_rol
             text: "2026-13-45T25:61Z ERROR disk sda1 full on host db-7",
             quote: "2026-13-45T25:61Z ERROR disk sda1 full on host db-7",
             roles: json!([{"role": "subject", "quote": "disk sda1"}, {"role": "location", "quote": "host db-7"}]),
-            time: json!({"value": "2026-13-45T25:61Z", "precision": "minute", "anchor": null, "quote": "2026-13-45T25:61Z"}),
+            time: json!({"value": "2026-13-45T25:61Z", "precision": "minute", "anchor": null, "quote": "2026-13-45T25:61Z", "rule": null}),
             path: "facts[0].time.value",
             kind: AdmissionDiagnosticKind::TimeInvalidEdtf,
         },
@@ -652,7 +652,7 @@ fn an_invalid_time_degrades_to_its_cited_text_across_domains_and_keeps_every_rol
             text: "Lee closed ticket T-12 sometime.",
             quote: "Lee closed ticket T-12",
             roles: json!([{"role": "subject", "quote": "Lee"}, {"role": "object", "quote": "ticket T-12"}]),
-            time: json!({"value": null, "precision": "day", "anchor": "unstated", "quote": "sometime"}),
+            time: json!({"value": null, "precision": "day", "anchor": "unstated", "quote": "sometime", "rule": null}),
             path: "facts[0].time.precision",
             kind: AdmissionDiagnosticKind::TimePrecisionMismatch,
         },
@@ -697,7 +697,7 @@ fn a_yearless_date_without_a_said_at_takes_its_year_from_the_ingestion_time() {
     let row = timed_fact(
         "Maria Chen signed it on March 3",
         json!([{"role": "subject", "quote": "Maria Chen"}, {"role": "object", "quote": "it"}]),
-        json!({"value": "XXXX-03-03", "precision": "day", "anchor": "signing date", "quote": "March 3"}),
+        json!({"value": "XXXX-03-03", "precision": "day", "anchor": "signing date", "quote": "March 3", "rule": null}),
         "actual",
     );
     let output = fixture_at(text, json!({"assertions": [row]}), Box::default(), None);
@@ -763,7 +763,7 @@ fn a_yearless_date_takes_its_year_from_the_reference_time_on_the_modality_side()
         let row = timed_fact(
             quote,
             json!([]),
-            json!({"value": value, "precision": "day", "anchor": "year unstated", "quote": null}),
+            json!({"value": value, "precision": "day", "anchor": "year unstated", "quote": null, "rule": null}),
             modality,
         );
         let output = fixture(text, json!({"assertions": [row]}));
@@ -817,7 +817,7 @@ fn a_day_named_by_its_weekday_is_dated_from_the_reference_on_the_modality_side()
         let row = timed_fact(
             quote,
             json!([]),
-            json!({"value": weekday, "precision": "day", "anchor": "weekday", "quote": null}),
+            json!({"value": weekday, "precision": "day", "anchor": "weekday", "quote": null, "rule": null}),
             modality,
         );
         let output = fixture(text, json!({"assertions": [row]}));
@@ -1646,7 +1646,7 @@ fn relative_facts(values: [&str; 4]) -> Vec<(String, Value)> {
     .map(|((quote, modality, phrase, precision), value)| {
         let mut row = fact(quote);
         row["modality"] = json!(modality);
-        row["time"] = json!({"value": value, "precision": precision, "anchor": "relative to the reference time", "quote": phrase});
+        row["time"] = json!({"value": value, "precision": precision, "anchor": "relative to the reference time", "quote": phrase, "rule": null});
         (quote.to_owned(), row)
     })
     .collect()
@@ -2337,8 +2337,9 @@ fn a_time_valued_value_is_typed_beside_the_time_it_holds_from() {
         row["roles"] =
             json!([{"role": "subject", "value": "Ana"}, {"role": "object", "quote": value_quote}]);
         row["time"] = json!({"value": time_value, "precision": if time_value.is_some() { "day" } else { "unknown" },
-            "anchor": null, "quote": time_quote});
-        row["value_time"] = json!({"value": value, "precision": precision, "quote": value_quote});
+            "anchor": null, "quote": time_quote, "rule": null});
+        row["value_time"] =
+            json!({"value": value, "precision": precision, "quote": value_quote, "rule": null});
         if time_value.is_some() {
             row["modality"] = json!("scheduled");
         }
@@ -2647,7 +2648,7 @@ fn an_unresolvable_or_repeating_time_never_takes_the_write_date() {
     let mut row = timed_fact(
         "Mia jogs before work",
         json!([]),
-        json!({"value": "2025-06-12", "precision": "day", "anchor": "as of creation", "quote": null}),
+        json!({"value": "2025-06-12", "precision": "day", "anchor": "as of creation", "quote": null, "rule": null}),
         "actual",
     );
     row["recurrence"] = json!("recurring");
@@ -2678,6 +2679,6 @@ fn a_rule_that_is_not_rfc_5545_is_noted_and_the_time_kept() {
     assert!(has_diagnostic(
         &output,
         AdmissionDiagnosticKind::TimeInvalidRecurrence,
-        "facts[0].time.value"
+        "facts[0].time.rule"
     ));
 }

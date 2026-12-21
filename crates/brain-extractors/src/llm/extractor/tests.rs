@@ -622,7 +622,7 @@ fn compose_response_schema_requires_quotes_and_fact_provenance() {
     assert_eq!(assertion["quote"]["type"], "string");
     assert_eq!(
         assertion["time"]["required"],
-        serde_json::json!(["value", "precision", "anchor", "quote"])
+        serde_json::json!(["value", "precision", "anchor", "quote", "rule"])
     );
     assert_eq!(
         assertion["source"]["required"],
@@ -648,7 +648,9 @@ fn compose_response_schema_requires_quotes_and_fact_provenance() {
         .as_array()
         .unwrap()
         .iter()
-        .any(|role| role["required"] == serde_json::json!(["role", "quote", "name", "kind"])));
+        .any(
+            |role| role["required"] == serde_json::json!(["role", "quote", "name", "kind", "ref"])
+        ));
     let rules: Vec<u32> = super::INSTRUCTION
         .lines()
         .filter_map(|line| line.split_once(". "))

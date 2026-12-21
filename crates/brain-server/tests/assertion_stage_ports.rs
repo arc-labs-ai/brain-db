@@ -732,7 +732,7 @@ fn wire_fact(quote: &str) -> Value {
         "predicate": {"base_form": "supplies", "definition": "Supply from a supplier to a component.", "symmetric": false},
         "roles": [], "circumstances": [], "polarity": "positive", "modality": "actual",
         "recurrence": "single", "property": null, "basis": "stated", "links": [], "value_time": null,
-        "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null},
+        "time": {"value": null, "precision": "unknown", "anchor": "time unstated", "quote": null, "rule": null},
         "source": {"who": "unknown creator", "relayed_by": null},
     })
 }
@@ -786,8 +786,7 @@ fn quote_compose_grounds_ordered_roles_and_degrades_an_invalid_time() {
     let mut relation = wire_fact(TURN);
     relation["roles"] =
         json!([{"role": "subject", "quote": "Lúna"}, {"role": "object", "quote": "R7"}]);
-    relation["time"] =
-        json!({"value": "2040-03-10", "precision": "day", "anchor": null, "quote": "2040-03-10"});
+    relation["time"] = json!({"value": "2040-03-10", "precision": "day", "anchor": null, "quote": "2040-03-10", "rule": null});
     // A supply dated after the memory's reference time is scheduled, not actual.
     relation["modality"] = json!("scheduled");
     let mut malformed = relation.clone();

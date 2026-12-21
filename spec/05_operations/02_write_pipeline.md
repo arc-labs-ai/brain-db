@@ -1482,7 +1482,7 @@ Each stage uses that snapshot.
    never stores the day it was written). A time of day, a month or year, and
    the period the repetition holds over (`2027-01-04/..`) stay as its value. A
    rule that is not RFC 5545 is dropped with the repair
-   `time_invalid_recurrence` and the time keeps its value. No next occurrence is
+   `time_invalid_recurrence` at its `rule` and the time keeps its value. No next occurrence is
    computed: a repeating time without a period resolves to no bounds, so no
    time filter reads it as an event on any one day.
 5. **Recover uncovered mentions** makes one additional request when detections

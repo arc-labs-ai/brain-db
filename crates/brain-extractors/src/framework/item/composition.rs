@@ -527,7 +527,6 @@ struct WireValueTime {
     precision: Box<str>,
     quote: Option<Box<str>>,
     /// How the value repeats, as an RFC 5545 recurrence rule.
-    #[serde(default)]
     rule: Option<Box<str>>,
 }
 
@@ -561,7 +560,6 @@ struct WireTime {
     anchor: Option<Box<str>>,
     quote: Option<Box<str>>,
     /// How the fact repeats, as an RFC 5545 recurrence rule.
-    #[serde(default)]
     rule: Option<Box<str>>,
 }
 
