@@ -1216,7 +1216,8 @@ impl SubscriptionOwnerLease {
                                         | WriteEvent::Skipped(_)
                                         | WriteEvent::Replaced { .. }
                                         | WriteEvent::Failed(_)
-                                        | WriteEvent::Settled => item
+                                        | WriteEvent::Settled
+                                        | WriteEvent::Halted(_) => item
                                             .write()
                                             .memory_id(txn)
                                             .map_err(subscription_storage_error)?,

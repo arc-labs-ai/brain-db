@@ -1395,7 +1395,7 @@
     "name": "resp_memory_get",
     "opcode": "0x00AB",
     "kind": "response",
-    "payload_len": 893
+    "payload_len": 901
   },
   {
     "name": "resp_session_get",
@@ -1498,6 +1498,12 @@
     "opcode": "0x00B0",
     "kind": "response",
     "payload_len": 274
+  },
+  {
+    "name": "resp_memory_halted_event",
+    "opcode": "0x00B0",
+    "kind": "response",
+    "payload_len": 338
   },
   {
     "name": "resp_error_lifecycle_already_superseded",

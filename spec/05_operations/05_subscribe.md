@@ -95,8 +95,9 @@ a map with `stage` (uint8), `item` (16-byte CBOR byte string), and
 | `completed` | `obligation`, `count` (uint64), `extracted` (ExtractionYield, extraction only) | Work reached its completion boundary |
 | `skipped` | `obligation` | Work reached a terminal state without running. The frame has no count field |
 | `replaced` | `obligation`, `replacement` | Pending work transferred to a successor obligation |
-| `failed` | `stage`, `cause` (both uint8) | The attempt ended with an unrepaired failure |
+| `failed` | `stage`, `cause` (both uint8) | A stage failed; the write will not settle in this attempt. Independent stages may still drain |
 | `settled` | — | The attempt ended with all required work complete |
+| `halted` | `stage`, `cause` (both uint8) | The attempt ended with nothing outstanding and a stage failure recorded; names the failure the write reports |
 | `history_changed` | `ordinal` | The durable memory history changed |
 
 An extraction completion carries `extracted`, a map of what the verdict
@@ -126,8 +127,15 @@ withdrawn.
 
 The lifecycle journal and SPACE_STATUS reflect the same committed
 transitions. A stage handoff installs successor obligations as it completes
-the predecessor. Each attempt has one terminal outcome, `settled` or
-`failed`. Repair starts a new attempt for the original write identity.
+the predecessor. Each attempt that ends has one terminal outcome, `settled`
+or `halted`, journaled in the transaction that leaves nothing outstanding.
+`failed` is recorded when a stage fails; `halted` follows once the write's
+independent stages have drained, or in the same transaction when nothing else
+is outstanding. When two stages fail in one attempt, `halted` names the later
+failure, the one SPACE_STATUS and MEMORY_GET report. Repair starts a new
+attempt for the original write identity (`repair_started`); that attempt ends
+in `settled` or `halted` again. An attempt repaired before its drain ends has
+no terminal outcome of its own.
 The original failure remains outstanding until repair succeeds. A subsequent
 failure for that write updates the recorded failure without increasing the
 failed-write count.

@@ -748,17 +748,21 @@ impl RowSettlement {
             PipelineSummary::Processing => MemoryPipelineWire::Processing {
                 stage: pipeline.processing_stage().map(wire_stage),
             },
-            PipelineSummary::Failed(failure) => MemoryPipelineWire::Failed {
-                stage: wire_stage(failure.stage()),
-                cause: match failure.cause() {
-                    FailureCause::PermanentProviderFailure => {
-                        MemoryPipelineCauseWire::PermanentProviderFailure
-                    }
-                    FailureCause::RetryExhausted => MemoryPipelineCauseWire::RetryExhausted,
-                    FailureCause::PublicationFailed => MemoryPipelineCauseWire::PublicationFailed,
-                    FailureCause::InvalidData => MemoryPipelineCauseWire::InvalidData,
-                },
-            },
+            PipelineSummary::Failed(failure) | PipelineSummary::Halted(failure) => {
+                MemoryPipelineWire::Failed {
+                    stage: wire_stage(failure.stage()),
+                    cause: match failure.cause() {
+                        FailureCause::PermanentProviderFailure => {
+                            MemoryPipelineCauseWire::PermanentProviderFailure
+                        }
+                        FailureCause::RetryExhausted => MemoryPipelineCauseWire::RetryExhausted,
+                        FailureCause::PublicationFailed => {
+                            MemoryPipelineCauseWire::PublicationFailed
+                        }
+                        FailureCause::InvalidData => MemoryPipelineCauseWire::InvalidData,
+                    },
+                }
+            }
         }
     }
 }

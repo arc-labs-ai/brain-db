@@ -540,7 +540,9 @@ changed order or filter is `InvalidField(cursor)` with a reason beginning
 The request has `memory_id` and optional `act_as`. The response contains
 `memory` (a list row), `text_len`, `lsn`, `stored_at` (the ingestion time),
 optional `supersedes` and `superseded_by`, and a `pipeline` wrapped
-in `Known`. Pipeline detail contains `settled` and `stages`. Each stage
+in `Known`. Pipeline detail contains `settled`, `halted` and `stages`.
+`settled` means the attempt completed all required work; `halted` means it
+ended with nothing outstanding and a failed stage. Each stage
 record includes `stage`, `state`, `attempt` and nullable `at`. A failed
 stage includes `cause`.
 
@@ -1827,8 +1829,9 @@ alongside that tag.
 | `completed` | `obligation: LifecycleObligation, count: u64, extracted: ExtractionYield?` | The obligation completed and reported its result count; an extraction completion also carries what it derived and the model tokens it spent. |
 | `skipped` | `obligation: LifecycleObligation` | The obligation reached a terminal state without running. |
 | `replaced` | `obligation: LifecycleObligation, replacement: LifecycleObligation` | A replacement took over the obligation. |
-| `failed` | `stage: LifecycleStage, cause: LifecycleFailureCause` | The attempt ended with an unrepaired stage failure. |
+| `failed` | `stage: LifecycleStage, cause: LifecycleFailureCause` | A stage failed; the write will not settle in this attempt. Independent stages may still drain. |
 | `settled` | — | The attempt ended with all required work complete. |
+| `halted` | `stage: LifecycleStage, cause: LifecycleFailureCause` | The attempt ended with nothing outstanding and a stage failure recorded. Sent once per such attempt; only an operator repair continues the write. |
 | `history_changed` | `ordinal: u16` | Records a durable change at the given memory history ordinal. |
 
 If the request instead names another generation, the server replies on

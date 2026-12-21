@@ -906,6 +906,52 @@ mod tests {
     }
 
     #[test]
+    fn a_halted_write_names_its_failure_across_the_wire() {
+        use crate::{
+            LifecycleEvent, LifecycleFailureCause, LifecycleStage, LifecycleState, ResponseBody,
+            SubscriptionCursor, SubscriptionEvent, SubscriptionJournalEvent,
+        };
+
+        let halted = LifecycleState::Halted {
+            stage: LifecycleStage::StatementVectors,
+            cause: LifecycleFailureCause::RetryExhausted,
+        };
+        let failed = LifecycleState::Failed {
+            stage: LifecycleStage::StatementVectors,
+            cause: LifecycleFailureCause::RetryExhausted,
+        };
+        let json = serde_json::to_value(halted).expect("serialize halted state");
+        assert_eq!(json["state"], "halted");
+        assert_eq!(
+            serde_json::to_value(failed).expect("serialize failed state")["state"],
+            "failed"
+        );
+        let body = |state| {
+            ResponseBody::SubscribeEvent(SubscriptionEvent::from_journal(
+                SubscriptionJournalEvent::Lifecycle(LifecycleEvent {
+                    cursor: SubscriptionCursor {
+                        generation: [0x11; 16],
+                        position: 9,
+                    },
+                    memory_id: Some(7),
+                    write_lsn: 3,
+                    member: 0,
+                    attempt: 2,
+                    state,
+                }),
+            ))
+        };
+        let halted_body = body(halted);
+        let opcode = halted_body.opcode();
+        let wire = Frame::new(opcode.as_u16(), 0, 7, halted_body.encode()).encode();
+        let (frame, rest) = Frame::decode(&wire).expect("decode halted event frame");
+        assert!(rest.is_empty());
+        let decoded = ResponseBody::decode(opcode, &frame.payload).expect("decode halted event");
+        assert_eq!(decoded, halted_body);
+        assert_ne!(decoded, body(failed));
+    }
+
+    #[test]
     fn an_extraction_completion_carries_its_yield_across_the_wire() {
         use crate::{
             DerivationUsage, ExtractionYield, LifecycleEvent, LifecycleObligation, LifecycleStage,

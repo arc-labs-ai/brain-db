@@ -155,6 +155,7 @@
       "state": "exact",
       "value": {
         "settled": false,
+        "halted": true,
         "stages": [
           {
             "stage": "extraction",

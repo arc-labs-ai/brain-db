@@ -757,7 +757,6 @@ async fn subscribe_settled_matches_space_status() {
     assert_failure_details(&status, &detail);
     // A failed extraction records each stage that depends on it queued and
     // skipped, after the failure itself.
-    let mut failed_through = failure.cursor;
     for stage in [
         LifecycleStage::EntityResolution,
         LifecycleStage::StatementIndexing,
@@ -771,8 +770,15 @@ async fn subscribe_settled_matches_space_status() {
         assert_eq!(obligation.stage, stage);
         let skipped = events.lifecycle(stream).await;
         assert_eq!(skipped.state, LifecycleState::Skipped { obligation });
-        failed_through = skipped.cursor;
     }
+    // Nothing is left in flight: the attempt halts once, naming its failure.
+    let halted = events.lifecycle(stream).await;
+    assert_eq!(halted.state, LifecycleState::Halted { stage, cause });
+    assert_eq!(
+        (halted.write_lsn, halted.member, halted.attempt),
+        (failure.write_lsn, failure.member, 0)
+    );
+    let failed_through = halted.cursor;
     events.quiet().await;
     events.unsubscribe(stream, Some(failed_through)).await;
     drop((reader, events));

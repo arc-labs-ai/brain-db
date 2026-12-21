@@ -239,6 +239,7 @@ fn pipeline_wire(pipeline: &MemoryPipeline) -> MemoryPipelineDetailWire {
         .collect();
     MemoryPipelineDetailWire {
         settled: pipeline.settled(),
+        halted: pipeline.halted(),
         stages,
     }
 }
@@ -811,6 +812,12 @@ mod tests {
             value.stage(Stage::LexicalPublication).unwrap().state(),
             PipelineStageState::Skipped
         );
+        let wire = pipeline_wire(&value);
+        assert!(
+            wire.halted,
+            "a failed write with nothing in flight reports halted"
+        );
+        assert!(!wire.settled);
     }
 
     #[test]

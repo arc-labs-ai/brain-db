@@ -437,6 +437,10 @@ pub enum WriteEvent {
     },
     Failed(Failure),
     Settled,
+    /// The write's attempt ended with nothing outstanding and a stage failure
+    /// recorded; it names the failure the write reports. Only an operator
+    /// repair opens a new attempt, which ends in `Settled` or `Halted` again.
+    Halted(Failure),
     Superseded {
         memory_id: [u8; 16],
         by_memory: Option<[u8; 16]>,
@@ -525,7 +529,10 @@ pub enum PipelineSummary {
     #[default]
     Processing,
     Settled,
+    /// A stage failed in this attempt while other stages may still drain.
     Failed(Failure),
+    /// The attempt ended with the failure recorded and nothing outstanding.
+    Halted(Failure),
 }
 
 #[derive(Debug, Default, Eq, PartialEq, Archive, Deserialize, Serialize)]
@@ -559,9 +566,14 @@ impl MemoryPipeline {
         self.summary == PipelineSummary::Settled
     }
 
+    /// Whether the attempt ended in a stage failure with nothing outstanding.
+    pub fn halted(&self) -> bool {
+        matches!(self.summary, PipelineSummary::Halted(_))
+    }
+
     pub fn failure(&self) -> Option<Failure> {
         match self.summary {
-            PipelineSummary::Failed(failure) => Some(failure),
+            PipelineSummary::Failed(failure) | PipelineSummary::Halted(failure) => Some(failure),
             PipelineSummary::Processing | PipelineSummary::Settled => None,
         }
     }
@@ -600,6 +612,7 @@ impl MemoryPipeline {
             WriteEvent::Accepted | WriteEvent::RepairStarted => PipelineSummary::Processing,
             WriteEvent::Failed(failure) => PipelineSummary::Failed(failure),
             WriteEvent::Settled => PipelineSummary::Settled,
+            WriteEvent::Halted(failure) => PipelineSummary::Halted(failure),
             _ => return Ok(()),
         };
         *row = Some(Self {
@@ -617,6 +630,10 @@ impl MemoryPipeline {
             }
             WriteEvent::Settled => {
                 self.summary = PipelineSummary::Settled;
+                return Ok(());
+            }
+            WriteEvent::Halted(failure) => {
+                self.summary = PipelineSummary::Halted(failure);
                 return Ok(());
             }
             WriteEvent::Superseded { .. }
@@ -1685,10 +1702,15 @@ pub fn apply_transition(
     };
 
     // A failure is recorded when it happens, whether or not the write's other
-    // stages still drain; a repaired write that completes clears it.
+    // stages still drain; a repaired write that completes clears it. The
+    // write reports the failure recorded last in its current attempt.
     let terminal = effects.progress.outstanding == 0;
     let repaired = terminal && previous_failure.is_some() && !draining_failure;
-    let write_failed = effects.failure.is_some() || draining_failure;
+    let reported_failure = effects
+        .failure
+        .or_else(|| previous_failure.filter(|_| draining_failure))
+        .map(|row| row.failure);
+    let write_failed = reported_failure.is_some();
     if effects.failure.is_some() && previous_failure.is_none() {
         summary.failed_writes = summary
             .failed_writes
@@ -1701,8 +1723,13 @@ pub fn apply_transition(
             .checked_sub(1)
             .ok_or(SettlementError::Inconsistent)?;
     }
-    if terminal && !write_failed {
-        effects.events.push(WriteEvent::Settled);
+    // Each attempt that ends with nothing outstanding has exactly one terminal
+    // outcome, journaled in the transaction that ends it.
+    if terminal {
+        effects.events.push(match reported_failure {
+            Some(failure) => WriteEvent::Halted(failure),
+            None => WriteEvent::Settled,
+        });
     }
 
     summary.append_events(txn, effects.events.into_iter(), |position, event| {
@@ -1906,7 +1933,11 @@ mod tests {
         let pipeline = read_pipeline(&db.begin_read().unwrap(), write)
             .unwrap()
             .unwrap();
-        assert!(matches!(pipeline.summary(), PipelineSummary::Failed(_)));
+        assert!(pipeline.halted());
+        assert_eq!(
+            pipeline.failure().map(Failure::stage),
+            Some(ReportedStage::Extraction)
+        );
     }
 
     #[test]
@@ -1976,6 +2007,11 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(pipeline.summary(), PipelineSummary::Settled);
+        assert_eq!(
+            terminal_outcomes(&journal_of(&db, write)),
+            vec![(1, WriteEvent::Settled)],
+            "an attempt repaired before its drain ends has no terminal outcome of its own"
+        );
     }
 
     #[test]
@@ -2035,6 +2071,272 @@ mod tests {
         let settled = status();
         assert_eq!(settled.settled_through_lsn(), 5);
         assert_eq!(settled.failed_writes(), 1);
+    }
+
+    /// One write's journal entries, in commit order.
+    fn journal_of(db: &Database, write: WriteKey) -> Vec<JournalItem> {
+        let (_, items) = read_events(&db.begin_read().unwrap(), 0, 1024)
+            .unwrap()
+            .into_parts();
+        items
+            .into_iter()
+            .filter(|item| item.write() == write)
+            .collect()
+    }
+
+    fn terminal_outcomes(journal: &[JournalItem]) -> Vec<(u64, WriteEvent)> {
+        journal
+            .iter()
+            .filter(|item| matches!(item.event(), WriteEvent::Settled | WriteEvent::Halted(_)))
+            .map(|item| (item.attempt(), item.event()))
+            .collect()
+    }
+
+    struct Ledger {
+        db: Database,
+        write: WriteKey,
+    }
+
+    impl Ledger {
+        fn new() -> Self {
+            Self {
+                db: generation(),
+                write: WriteKey::new(5, 0),
+            }
+        }
+
+        fn apply(&self, operation: u64, change: ProgressChange) {
+            let txn = self.db.begin_write().unwrap();
+            apply_transition(
+                &txn,
+                Transition::new(WriteKey::new(operation, 0), self.write, change)
+                    .with_event_time(100 + operation),
+            )
+            .unwrap();
+            txn.commit().unwrap();
+        }
+
+        fn run(&self, operation: u64, obligation: Obligation) {
+            self.apply(operation, ProgressChange::Start(obligation));
+            self.apply(
+                operation + 1,
+                ProgressChange::Complete {
+                    obligation,
+                    count: 0,
+                    extracted: None,
+                    successors: Vec::new(),
+                },
+            );
+        }
+
+        fn fail(&self, operation: u64, obligation: Obligation, cause: FailureCause) {
+            self.apply(operation, ProgressChange::Start(obligation));
+            self.apply(operation + 1, ProgressChange::Fail { obligation, cause });
+        }
+
+        fn journal(&self) -> Vec<JournalItem> {
+            journal_of(&self.db, self.write)
+        }
+
+        fn pipeline(&self) -> MemoryPipeline {
+            read_pipeline(&self.db.begin_read().unwrap(), self.write)
+                .unwrap()
+                .unwrap()
+        }
+    }
+
+    #[test]
+    fn a_failed_write_with_nothing_left_in_flight_halts_in_the_failing_transaction() {
+        let ledger = Ledger::new();
+        let embedding = Obligation::new(Stage::Embedding, [1; 16], 1);
+        let extraction = Obligation::new(Stage::Extraction, [1; 16], 1);
+        ledger.apply(
+            5,
+            ProgressChange::Accept {
+                obligations: vec![embedding, extraction],
+            },
+        );
+        ledger.run(6, embedding);
+        ledger.fail(8, extraction, FailureCause::RetryExhausted);
+
+        let journal = ledger.journal();
+        let failing: Vec<_> = journal
+            .iter()
+            .filter(|item| item.at_unix_nanos() == Some(109))
+            .map(|item| item.event())
+            .collect();
+        let halt = WriteEvent::Halted(Failure {
+            write: ledger.write,
+            stage: Stage::Extraction,
+            cause: FailureCause::RetryExhausted,
+        });
+        assert!(matches!(failing.first(), Some(WriteEvent::Failed(_))));
+        assert_eq!(failing.last(), Some(&halt), "{failing:?}");
+        assert_eq!(terminal_outcomes(&journal), vec![(0, halt)]);
+        assert_eq!(journal.last().map(|item| item.event()), Some(halt));
+        let pipeline = ledger.pipeline();
+        assert!(pipeline.halted());
+        assert!(!pipeline.settled());
+    }
+
+    #[test]
+    fn a_failure_while_an_independent_stage_drains_halts_once_the_drain_ends() {
+        let ledger = Ledger::new();
+        let embedding = Obligation::new(Stage::Embedding, [1; 16], 1);
+        let extraction = Obligation::new(Stage::Extraction, [1; 16], 1);
+        ledger.apply(
+            5,
+            ProgressChange::Accept {
+                obligations: vec![embedding, extraction],
+            },
+        );
+        ledger.fail(6, extraction, FailureCause::PermanentProviderFailure);
+        assert!(terminal_outcomes(&ledger.journal()).is_empty());
+        assert!(!ledger.pipeline().halted());
+        assert!(ledger.pipeline().failure().is_some());
+
+        ledger.apply(8, ProgressChange::Start(embedding));
+        assert!(terminal_outcomes(&ledger.journal()).is_empty());
+        ledger.apply(
+            9,
+            ProgressChange::Complete {
+                obligation: embedding,
+                count: 0,
+                extracted: None,
+                successors: Vec::new(),
+            },
+        );
+
+        let journal = ledger.journal();
+        let halt = WriteEvent::Halted(Failure {
+            write: ledger.write,
+            stage: Stage::Extraction,
+            cause: FailureCause::PermanentProviderFailure,
+        });
+        assert_eq!(terminal_outcomes(&journal), vec![(0, halt)]);
+        let last = journal.last().unwrap();
+        assert_eq!(
+            (last.event(), last.at_unix_nanos()),
+            (halt, Some(109)),
+            "the halt is journaled by the transaction that ends the drain"
+        );
+        assert!(ledger.pipeline().halted());
+    }
+
+    #[test]
+    fn a_second_failure_while_draining_halts_once_naming_the_reported_failure() {
+        let ledger = Ledger::new();
+        let embedding = Obligation::new(Stage::Embedding, [1; 16], 1);
+        let extraction = Obligation::new(Stage::Extraction, [1; 16], 1);
+        ledger.apply(
+            5,
+            ProgressChange::Accept {
+                obligations: vec![embedding, extraction],
+            },
+        );
+        ledger.fail(6, extraction, FailureCause::RetryExhausted);
+        ledger.fail(8, embedding, FailureCause::PermanentProviderFailure);
+
+        let reported = Failure {
+            write: ledger.write,
+            stage: Stage::Embedding,
+            cause: FailureCause::PermanentProviderFailure,
+        };
+        assert_eq!(
+            terminal_outcomes(&ledger.journal()),
+            vec![(0, WriteEvent::Halted(reported))]
+        );
+        assert_eq!(ledger.pipeline().failure(), Some(reported));
+        let status = read_status(&ledger.db.begin_read().unwrap()).unwrap();
+        assert_eq!(status.failed_writes(), 1);
+        assert_eq!(status.latest_failure(), Some(reported));
+    }
+
+    #[test]
+    fn a_repair_after_the_halt_opens_an_attempt_with_its_own_terminal_outcome() {
+        for repair_fails in [false, true] {
+            let ledger = Ledger::new();
+            let extraction = Obligation::new(Stage::Extraction, [1; 16], 1);
+            let retried = Obligation::new(Stage::Extraction, [1; 16], 2);
+            ledger.apply(
+                5,
+                ProgressChange::Accept {
+                    obligations: vec![extraction],
+                },
+            );
+            ledger.fail(6, extraction, FailureCause::RetryExhausted);
+            ledger.apply(
+                8,
+                ProgressChange::Repair {
+                    obligations: vec![retried],
+                },
+            );
+            assert!(!ledger.pipeline().halted(), "a repair reopens the write");
+            if repair_fails {
+                ledger.fail(9, retried, FailureCause::InvalidData);
+            } else {
+                ledger.run(9, retried);
+            }
+
+            let journal = ledger.journal();
+            let halt = |cause| {
+                WriteEvent::Halted(Failure {
+                    write: ledger.write,
+                    stage: Stage::Extraction,
+                    cause,
+                })
+            };
+            let second = if repair_fails {
+                halt(FailureCause::InvalidData)
+            } else {
+                WriteEvent::Settled
+            };
+            assert_eq!(
+                terminal_outcomes(&journal),
+                vec![(0, halt(FailureCause::RetryExhausted)), (1, second)]
+            );
+            let repair = journal
+                .iter()
+                .position(|item| item.event() == WriteEvent::RepairStarted)
+                .unwrap();
+            let halts: Vec<_> = journal
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| matches!(item.event(), WriteEvent::Halted(_)))
+                .map(|(index, _)| index)
+                .collect();
+            assert!(halts[0] < repair, "{journal:?}");
+            assert_eq!(journal.last().map(|item| item.event()), Some(second));
+            let pipeline = ledger.pipeline();
+            assert_eq!(pipeline.halted(), repair_fails);
+            assert_eq!(pipeline.settled(), !repair_fails);
+            let status = read_status(&ledger.db.begin_read().unwrap()).unwrap();
+            assert_eq!(status.failed_writes(), u64::from(repair_fails));
+        }
+    }
+
+    #[test]
+    fn a_successful_write_settles_exactly_once_and_never_halts() {
+        let ledger = Ledger::new();
+        let embedding = Obligation::new(Stage::Embedding, [1; 16], 1);
+        let extraction = Obligation::new(Stage::Extraction, [1; 16], 1);
+        ledger.apply(
+            5,
+            ProgressChange::Accept {
+                obligations: vec![embedding, extraction],
+            },
+        );
+        ledger.run(6, extraction);
+        assert!(terminal_outcomes(&ledger.journal()).is_empty());
+        ledger.run(8, embedding);
+
+        assert_eq!(
+            terminal_outcomes(&ledger.journal()),
+            vec![(0, WriteEvent::Settled)]
+        );
+        let pipeline = ledger.pipeline();
+        assert!(pipeline.settled());
+        assert!(!pipeline.halted());
     }
 
     #[test]
@@ -2420,7 +2722,7 @@ mod tests {
         }
         assert_eq!(
             pipeline.summary(),
-            PipelineSummary::Failed(Failure {
+            PipelineSummary::Halted(Failure {
                 write,
                 stage: Stage::Extraction,
                 cause,
@@ -2761,7 +3063,7 @@ mod tests {
                 .unwrap();
                 (
                     ProgressChange::Fail { obligation, cause },
-                    PipelineSummary::Failed(Failure {
+                    PipelineSummary::Halted(Failure {
                         write: truncated,
                         stage: obligation.stage(),
                         cause,
@@ -2786,7 +3088,7 @@ mod tests {
             let live = read_pipeline(&latest, truncated).unwrap().unwrap();
             assert_eq!(live.summary(), expected);
             let expected_stages = match expected {
-                PipelineSummary::Failed(_) => Stage::EXTRACTION_DEPENDENTS.len(),
+                PipelineSummary::Halted(_) => Stage::EXTRACTION_DEPENDENTS.len(),
                 _ => 0,
             };
             assert_eq!(live.stages().count(), expected_stages);
@@ -3138,7 +3440,7 @@ mod tests {
             }
             assert_eq!(from_journal, skipped_pipeline);
             assert!(read_pipeline(&read, WriteKey::new(1, 2)).unwrap().is_none());
-            // The independent link stage settles on its own; the write stays failed.
+            // The independent link stage settles on its own; the write halts.
             apply(
                 WriteKey::new(19, 1),
                 failed,
@@ -3152,7 +3454,7 @@ mod tests {
             let drained = read_pipeline(&db.begin_read().unwrap(), failed)
                 .unwrap()
                 .unwrap();
-            assert!(matches!(drained.summary(), PipelineSummary::Failed(_)));
+            assert!(matches!(drained.summary(), PipelineSummary::Halted(_)));
             apply(
                 WriteKey::new(20, 0),
                 failed,

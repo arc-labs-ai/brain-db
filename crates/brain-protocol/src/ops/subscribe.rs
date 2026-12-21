@@ -214,11 +214,21 @@ pub enum LifecycleState {
         obligation: LifecycleObligation,
         replacement: LifecycleObligation,
     },
+    /// A stage failed; the write will not settle in this attempt. Independent
+    /// stages may still drain.
     Failed {
         stage: LifecycleStage,
         cause: LifecycleFailureCause,
     },
+    /// The attempt ended with all required work complete.
     Settled,
+    /// The attempt ended with nothing outstanding and a stage failure
+    /// recorded, the failure named here. Sent once per such attempt; only an
+    /// operator repair (`RepairStarted`) continues the write.
+    Halted {
+        stage: LifecycleStage,
+        cause: LifecycleFailureCause,
+    },
     /// A durable history change for the memory.
     HistoryChanged {
         ordinal: u16,

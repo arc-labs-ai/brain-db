@@ -671,6 +671,15 @@ fn project_stage(stage: ReportedStage) -> LifecycleStage {
     }
 }
 
+fn project_cause(cause: FailureCause) -> LifecycleFailureCause {
+    match cause {
+        FailureCause::PermanentProviderFailure => LifecycleFailureCause::PermanentProviderFailure,
+        FailureCause::RetryExhausted => LifecycleFailureCause::RetryExhausted,
+        FailureCause::PublicationFailed => LifecycleFailureCause::PublicationFailed,
+        FailureCause::InvalidData => LifecycleFailureCause::InvalidData,
+    }
+}
+
 fn project_obligation(work: Obligation) -> LifecycleObligation {
     LifecycleObligation {
         stage: project_stage(work.stage().reported()),
@@ -735,16 +744,13 @@ fn lifecycle_frame(
         },
         WriteEvent::Failed(failure) => LifecycleState::Failed {
             stage: project_stage(failure.stage()),
-            cause: match failure.cause() {
-                FailureCause::PermanentProviderFailure => {
-                    LifecycleFailureCause::PermanentProviderFailure
-                }
-                FailureCause::RetryExhausted => LifecycleFailureCause::RetryExhausted,
-                FailureCause::PublicationFailed => LifecycleFailureCause::PublicationFailed,
-                FailureCause::InvalidData => LifecycleFailureCause::InvalidData,
-            },
+            cause: project_cause(failure.cause()),
         },
         WriteEvent::Settled => LifecycleState::Settled,
+        WriteEvent::Halted(failure) => LifecycleState::Halted {
+            stage: project_stage(failure.stage()),
+            cause: project_cause(failure.cause()),
+        },
         WriteEvent::Superseded {
             memory_id,
             by_memory,

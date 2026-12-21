@@ -1134,7 +1134,11 @@ pub struct MemoryPipelineStageRecordWire {
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MemoryPipelineDetailWire {
+    /// The attempt ended with all required work complete.
     pub settled: bool,
+    /// The attempt ended with nothing outstanding and a failed stage; only an
+    /// operator repair continues the write.
+    pub halted: bool,
     pub stages: Vec<MemoryPipelineStageRecordWire>,
 }
 

@@ -1781,6 +1781,7 @@ fn single_read_cases() -> Vec<Case> {
         pipeline: Known::Exact {
             value: MemoryPipelineDetailWire {
                 settled: false,
+                halted: true,
                 stages: vec![
                     MemoryPipelineStageRecordWire {
                         stage: MemoryPipelineStageWire::Extraction,
@@ -1855,7 +1856,8 @@ const LIFECYCLE_MEMORY_ID: u128 = brain_core::MemoryId::pack(7, 42, 1).raw();
 
 fn memory_lifecycle_cases() -> Vec<Case> {
     use brain_protocol::{
-        ForgetMode, ForgottenEvent, LaggedEvent, MemoryHistoryEntry, MemoryHistoryKind,
+        ForgetMode, ForgottenEvent, LaggedEvent, LifecycleEvent, LifecycleFailureCause,
+        LifecycleStage, LifecycleState, MemoryHistoryEntry, MemoryHistoryKind,
         MemoryHistoryRequest, MemoryHistoryResponse, MemoryRelatedGroup, MemoryRelatedGroupKind,
         MemoryRelatedItem, MemoryRelatedRequest, MemoryRelatedResponse, MemorySupersedeRequest,
         MemorySupersedeResponse, ReextractOutcome, ReextractRequest, ReextractResponse,
@@ -1988,6 +1990,21 @@ fn memory_lifecycle_cases() -> Vec<Case> {
             },
             memory_id,
         }));
+    let halted_event =
+        SubscriptionEvent::from_journal(SubscriptionJournalEvent::Lifecycle(LifecycleEvent {
+            cursor: SubscriptionCursor {
+                generation: SPACE,
+                position: 47,
+            },
+            memory_id: Some(memory_id),
+            write_lsn: 42,
+            member: 0,
+            attempt: 1,
+            state: LifecycleState::Halted {
+                stage: LifecycleStage::Extraction,
+                cause: LifecycleFailureCause::RetryExhausted,
+            },
+        }));
 
     vec![
         req_case(
@@ -2068,6 +2085,11 @@ fn memory_lifecycle_cases() -> Vec<Case> {
             "resp_memory_restored_event",
             ResponseBody::SubscribeEvent(restored_event.clone()),
             &restored_event,
+        ),
+        resp_case(
+            "resp_memory_halted_event",
+            ResponseBody::SubscribeEvent(halted_event.clone()),
+            &halted_event,
         ),
     ]
 }

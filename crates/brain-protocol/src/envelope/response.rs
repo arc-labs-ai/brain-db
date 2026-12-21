@@ -634,6 +634,7 @@ mod tests {
             pipeline: Known::Exact {
                 value: MemoryPipelineDetailWire {
                     settled: false,
+                    halted: true,
                     stages: vec![
                         MemoryPipelineStageRecordWire {
                             stage: MemoryPipelineStageWire::Extraction,
