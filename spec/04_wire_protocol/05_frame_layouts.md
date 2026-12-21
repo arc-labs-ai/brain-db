@@ -268,7 +268,7 @@ struct PlanRequest {
     budget: PlanBudget,
     strategy_hint: Option<PlanStrategy>,
     session_filter: Option<Vec<SessionId>>,
-    txn_id: Option<TxnId>,                   // an exact space refuses PLAN with ExactSpaceUnsupported
+    txn_id: Option<TxnId>,                   // reads the transaction's snapshot, including its pending writes
     trace: bool,                             // opt-in structured PlanTrace on the final frame
     act_as: Option<ActAs>,                   // effective identity; None = the connection's own identity
 }
@@ -310,7 +310,7 @@ struct ReasonRequest {
     session_filter: Option<Vec<SessionId>>,
     max_inferences: u32,                     // max inference steps to emit
     budget_wall_time_ms: u32,                // wall-clock cap
-    txn_id: Option<TxnId>,                   // an exact space refuses REASON with ExactSpaceUnsupported
+    txn_id: Option<TxnId>,                   // reads the transaction's snapshot, including its pending writes
     trace: bool,                             // opt-in structured ReasonTrace on the final frame
     act_as: Option<ActAs>,                   // effective identity; None = the connection's own identity
 }

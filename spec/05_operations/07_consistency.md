@@ -51,13 +51,14 @@ Within a transaction:
 
 - Text ENCODE, LINK, UNLINK, and FORGET are buffered and applied atomically at
   `TXN_COMMIT`.
-- Only RECALL sees the transaction's own pending writes (read-your-writes).
-- RECALL sees committed state from before the transaction started and excludes
+- Only RECALL, PLAN and REASON see the transaction's own pending writes
+  (read-your-writes).
+- They see committed state from before the transaction started and exclude
   other transactions' uncommitted writes.
 
-An exact space refuses PLAN, REASON and ENCODE_VECTOR_DIRECT, with or without
-`txn_id`, with `ExactSpaceUnsupported` before any transaction or space is read,
-so none of them joins a transaction. See
+An exact space refuses ENCODE_VECTOR_DIRECT, with or without `txn_id`, with
+`ExactSpaceUnsupported` before any transaction or space is read, so it never
+joins a transaction. See
 [transaction operation semantics](04_transactions.md#5-operation-semantics-within-a-transaction).
 
 This is **read committed** with **read-your-writes** within the transaction.

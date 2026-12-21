@@ -105,12 +105,13 @@ The native API accepts these transaction members:
 
 - **ENCODE (text), LINK, UNLINK, and FORGET** are buffered in the transaction
   and applied atomically at `TXN_COMMIT`.
-- **RECALL** reads against a snapshot that includes the transaction's pending writes.
+- **RECALL**, **PLAN** and **REASON** read against a snapshot that includes the
+  transaction's pending writes.
 
 Every other operation is refused as a transaction member. An exact space
-refuses **PLAN**, **REASON** and `ENCODE_VECTOR_DIRECT`, with or without
-`txn`, with `ExactSpaceUnsupported` before any transaction or space is read,
-so none of them joins a transaction. `TXN_BEGIN`, `TXN_COMMIT`, and `TXN_ABORT` control its lifecycle.
+refuses `ENCODE_VECTOR_DIRECT`, with or without `txn`, with
+`ExactSpaceUnsupported` before any transaction or space is read, so it never
+joins a transaction. `TXN_BEGIN`, `TXN_COMMIT`, and `TXN_ABORT` control its lifecycle.
 
 For example, RECALL can see a pending ENCODE:
 

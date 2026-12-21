@@ -1148,8 +1148,9 @@ PLAN(start, goal, budget, strategy_hint?, session_filter?, request_id?, txn_id?,
   → stream of PlanResponseFrame
 ```
 
-An exact space refuses PLAN, with or without `txn_id`, with
-`ExactSpaceUnsupported` before any transaction or space is read. See
+The space owner serves PLAN and requires the `RECALL` grant. With `txn_id`
+it reads the transaction's snapshot, including its pending writes; an
+unknown transaction, or one begun in another space, is `TxnNotFound`. See
 [transaction operation semantics](04_transactions.md#5-operation-semantics-within-a-transaction).
 
 `start` and `goal` are each a `PlanState` — one of
@@ -1531,8 +1532,9 @@ REASON(observation, depth, confidence_threshold, max_inferences,
   → stream of ReasonResponseFrame
 ```
 
-An exact space refuses REASON, with or without `txn_id`, with
-`ExactSpaceUnsupported` before any transaction or space is read. See
+The space owner serves REASON and requires the `RECALL` grant. With `txn_id`
+it reads the transaction's snapshot, including its pending writes; an
+unknown transaction, or one begun in another space, is `TxnNotFound`. See
 [transaction operation semantics](04_transactions.md#5-operation-semantics-within-a-transaction).
 
 `observation` is an `ObservationInput` — `ByMemoryId(MemoryId)` or
