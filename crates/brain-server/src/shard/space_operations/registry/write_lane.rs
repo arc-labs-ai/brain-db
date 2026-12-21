@@ -3,12 +3,15 @@
 //!
 //! A lane admits any number of foreground writes, each holding a
 //! reservation of its bytes against the shard's write budget, and one
-//! background job (extractor, link or entity work) at a time. A background
-//! job beyond the seat waits through the registry until its deadline; a
-//! background job refused its seat is answered [`BackpressureCause::QueueFull`]
-//! with a retry estimate taken from the lane's measured service time. Every
-//! refusal a caller receives is counted under the refused job's class. Jobs
-//! start strictly in admission order on the lane's driver. Consecutive jobs
+//! background job (extractor, link or entity work) at a time. Callers
+//! waiting for the background seat are served first come, first served: a
+//! freed seat is handed to the longest waiting caller, never taken by a
+//! later arrival. A caller still waiting at its deadline leaves the line
+//! and is answered [`BackpressureCause::QueueFull`] with a retry estimate
+//! taken from the lane's measured service time, as is a caller that finds
+//! the line full. Every refusal a caller receives is counted under the
+//! refused job's class. Jobs start strictly in admission order on the
+//! lane's driver. Consecutive jobs
 //! that [join](LaneWork::joins) run as one group: the driver hands the
 //! group's head every job that joins it, in admission order, so the group
 //! shares one WAL append and one sync. A job whose deadline
@@ -19,16 +22,17 @@
 //! that submitted it stops waiting, so a write that reaches the WAL is always
 //! applied before it is acknowledged.
 
+use std::collections::VecDeque;
 use std::future::Future;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use brain_ops::{BackpressureCause, OpError};
+use parking_lot::Mutex;
 
 use super::metrics::RegistryMetrics;
-use super::residency::ResidencySignal;
 use super::write_budget::WriteReservation;
 
 /// The shortest retry hint a lane gives.
@@ -203,16 +207,43 @@ struct Seat {
 }
 
 /// The lane's seat counts, shared with the [`LaneSeats`] of every started
-/// group.
+/// group and with every caller holding or waiting for the background seat.
 struct SeatCounts {
     /// Foreground jobs admitted and not yet answered.
     foreground: AtomicUsize,
-    /// The background seat is held.
-    background: AtomicBool,
-    background_freed: ResidencySignal,
+    /// The background seat and the callers waiting for it.
+    background: Mutex<SeatLine>,
+    /// Callers that may wait for the background seat at once.
+    seat_waiters: NonZeroUsize,
     /// Time from a group's start to its answer.
     service: Ewma,
     metrics: Arc<RegistryMetrics>,
+}
+
+/// Who holds the background seat and who waits for it, in arrival order.
+/// A caller waits only while the seat is held, so an empty line with a
+/// free seat is the only state in which a caller takes the seat at once.
+#[derive(Default)]
+struct SeatLine {
+    /// The seat is held by a job or handed to a waiting caller.
+    held: bool,
+    next_ticket: u64,
+    waiting: VecDeque<SeatWaiter>,
+}
+
+impl SeatLine {
+    fn position(&self, ticket: u64) -> Option<usize> {
+        self.waiting
+            .iter()
+            .position(|waiter| waiter.ticket == ticket)
+    }
+}
+
+/// One caller waiting for the background seat; `handed` wakes it once the
+/// seat is its own.
+struct SeatWaiter {
+    ticket: u64,
+    handed: flume::Sender<()>,
 }
 
 impl SeatCounts {
@@ -221,11 +252,174 @@ impl SeatCounts {
             JobClass::Foreground => {
                 self.foreground.fetch_sub(1, Ordering::AcqRel);
             }
-            JobClass::Background => {
-                self.background.store(false, Ordering::Release);
-                self.background_freed.notify();
+            JobClass::Background => self.hand_on_background(),
+        }
+    }
+
+    /// Hand the background seat to the longest waiting caller, or free it
+    /// when no caller waits.
+    fn hand_on_background(&self) {
+        let mut line = self.background.lock();
+        while let Some(next) = line.waiting.pop_front() {
+            if next.handed.send(()).is_ok() {
+                return;
             }
         }
+        line.held = false;
+    }
+
+    /// Jobs admitted and not yet answered, both classes; a background seat
+    /// handed to a waiting caller counts as admitted.
+    fn queued(&self) -> usize {
+        self.foreground.load(Ordering::Acquire) + usize::from(self.background.lock().held)
+    }
+
+    /// The retry hint for a job at `position` in the queue: the measured
+    /// service time of that many jobs, rounded up to whole milliseconds and
+    /// held within 5 ms ..= 5 s.
+    fn retry_after_ms(&self, position: usize) -> NonZeroU32 {
+        let position = u64::try_from(position).unwrap_or(u64::MAX);
+        let wait_ms = position
+            .saturating_mul(self.service.micros())
+            .div_ceil(1_000);
+        let clamped = wait_ms.clamp(
+            u64::from(RETRY_AFTER_FLOOR_MS),
+            u64::from(RETRY_AFTER_CEILING_MS),
+        );
+        NonZeroU32::new(u32::try_from(clamped).unwrap_or(RETRY_AFTER_CEILING_MS))
+            .unwrap_or(NonZeroU32::MIN)
+    }
+
+    /// A refusal of a `class` job, counted under its class and cause.
+    fn refusal(&self, class: JobClass, cause: BackpressureCause, position: usize) -> Backpressure {
+        self.metrics.backpressure(class, cause);
+        Backpressure {
+            cause,
+            retry_after_ms: self.retry_after_ms(position),
+        }
+    }
+}
+
+/// What a job brings to its lane: a client write the reservation of its
+/// bytes against the shard's write budget, derived work the lane's
+/// background seat.
+pub enum JobSeat {
+    Foreground(Option<WriteReservation>),
+    Background(BackgroundSeat),
+}
+
+impl JobSeat {
+    fn class(&self) -> JobClass {
+        match self {
+            Self::Foreground(_) => JobClass::Foreground,
+            Self::Background(_) => JobClass::Background,
+        }
+    }
+}
+
+/// A lane's background seat, held by one caller until its job is admitted.
+/// Dropping it unused hands the seat to the next waiting caller.
+pub struct BackgroundSeat {
+    counts: Option<Arc<SeatCounts>>,
+}
+
+impl BackgroundSeat {
+    fn held(counts: &Arc<SeatCounts>) -> Self {
+        Self {
+            counts: Some(Arc::clone(counts)),
+        }
+    }
+
+    /// Give the seat to the job being admitted; the job frees it once it
+    /// is answered.
+    fn admit(mut self) {
+        self.counts = None;
+    }
+}
+
+impl Drop for BackgroundSeat {
+    fn drop(&mut self) {
+        if let Some(counts) = self.counts.take() {
+            counts.hand_on_background();
+        }
+    }
+}
+
+/// A caller's answer to a request for the background seat.
+pub enum SeatRequest {
+    /// The seat was free and no caller waited for it: it is this caller's.
+    Seated(BackgroundSeat),
+    /// The caller waits in line behind every earlier caller.
+    Queued(SeatTicket),
+}
+
+/// A caller's place in line for a lane's background seat. Dropping it
+/// leaves the line; a ticket dropped after the seat was handed to it hands
+/// the seat on to the next caller.
+pub struct SeatTicket {
+    counts: Arc<SeatCounts>,
+    ticket: u64,
+    handed: flume::Receiver<()>,
+    settled: bool,
+}
+
+impl SeatTicket {
+    /// Resolves once the seat may have been handed to this ticket; check
+    /// with [`Self::try_take`]. Dropping it before it resolves loses
+    /// nothing.
+    pub async fn handed(&self) {
+        let _ = self.handed.recv_async().await;
+    }
+
+    /// The seat, once it was handed to this ticket; `None` while earlier
+    /// callers still hold or wait for it.
+    pub fn try_take(&mut self) -> Option<BackgroundSeat> {
+        if self
+            .counts
+            .background
+            .lock()
+            .position(self.ticket)
+            .is_some()
+        {
+            return None;
+        }
+        self.settled = true;
+        Some(BackgroundSeat::held(&self.counts))
+    }
+
+    /// The seat if it was handed to this ticket; otherwise the ticket
+    /// leaves the line and the caller is refused
+    /// [`BackpressureCause::QueueFull`], counted as a background refusal.
+    pub fn settle(mut self) -> Result<BackgroundSeat, Backpressure> {
+        let mut line = self.counts.background.lock();
+        let Some(position) = line.position(self.ticket) else {
+            drop(line);
+            self.settled = true;
+            return Ok(BackgroundSeat::held(&self.counts));
+        };
+        line.waiting.remove(position);
+        drop(line);
+        self.settled = true;
+        Err(self.counts.refusal(
+            JobClass::Background,
+            BackpressureCause::QueueFull,
+            self.counts.queued().saturating_add(position),
+        ))
+    }
+}
+
+impl Drop for SeatTicket {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        let mut line = self.counts.background.lock();
+        if let Some(position) = line.position(self.ticket) {
+            line.waiting.remove(position);
+            return;
+        }
+        drop(line);
+        self.counts.hand_on_background();
     }
 }
 
@@ -323,16 +517,17 @@ pub struct WriteLane<J> {
 }
 
 impl<J: LaneWork> WriteLane<J> {
-    /// A lane admitting reserved foreground jobs plus one background job.
-    pub fn new(metrics: Arc<RegistryMetrics>) -> Self {
+    /// A lane admitting reserved foreground jobs plus one background job,
+    /// with at most `seat_waiters` callers waiting for the background seat.
+    pub fn new(metrics: Arc<RegistryMetrics>, seat_waiters: NonZeroUsize) -> Self {
         let (tx, rx) = flume::unbounded();
         Self {
             tx,
             rx,
             counts: Arc::new(SeatCounts {
                 foreground: AtomicUsize::new(0),
-                background: AtomicBool::new(false),
-                background_freed: ResidencySignal::default(),
+                background: Mutex::new(SeatLine::default()),
+                seat_waiters,
                 service: Ewma::default(),
                 metrics,
             }),
@@ -341,36 +536,77 @@ impl<J: LaneWork> WriteLane<J> {
         }
     }
 
+    /// Ask for the lane's background seat. A caller takes it at once only
+    /// when it is free and no caller waits for it; otherwise the caller
+    /// joins the end of the line. A caller finding `seat_waiters` callers
+    /// already waiting is refused [`BackpressureCause::QueueFull`].
+    pub fn request_background_seat(&self) -> Result<SeatRequest, Backpressure> {
+        let mut line = self.counts.background.lock();
+        if !line.held {
+            line.held = true;
+            return Ok(SeatRequest::Seated(BackgroundSeat::held(&self.counts)));
+        }
+        let waiting = line.waiting.len();
+        if waiting >= self.counts.seat_waiters.get() {
+            drop(line);
+            return Err(self.counts.refusal(
+                JobClass::Background,
+                BackpressureCause::QueueFull,
+                self.queued().saturating_add(waiting),
+            ));
+        }
+        let ticket = line.next_ticket;
+        line.next_ticket = line.next_ticket.wrapping_add(1);
+        let (handed, receiver) = flume::bounded(1);
+        line.waiting.push_back(SeatWaiter { ticket, handed });
+        Ok(SeatRequest::Queued(SeatTicket {
+            counts: Arc::clone(&self.counts),
+            ticket,
+            handed: receiver,
+            settled: false,
+        }))
+    }
+
+    /// Whether `seat` is this lane's background seat.
+    pub fn holds(&self, seat: &BackgroundSeat) -> bool {
+        seat.counts
+            .as_ref()
+            .is_some_and(|counts| Arc::ptr_eq(counts, &self.counts))
+    }
+
     /// Admit `work` behind every job already admitted. A foreground job
-    /// brings the `reservation` of its bytes, held until it is answered; a
-    /// background job is refused with [`BackpressureCause::QueueFull`] when
-    /// the background seat is held. A refused job is dropped unanswered; the
-    /// caller answers with the refusal. An admitted job must start by
+    /// brings the reservation of its bytes, held until it is answered; a
+    /// background job brings the lane's background seat, held until it is
+    /// answered. A background seat of another lane is refused
+    /// [`BackpressureCause::QueueFull`]. A refused job is dropped unanswered;
+    /// the caller answers with the refusal. An admitted job must start by
     /// `deadline`; its caller keeps the returned [`QueuedJob`] to expire it
     /// then.
     pub fn try_submit(
         &self,
         work: J,
-        class: JobClass,
+        seat: JobSeat,
         deadline: Instant,
-        reservation: Option<WriteReservation>,
     ) -> Result<(LaneAdmission, QueuedJob), Backpressure> {
-        match class {
-            JobClass::Foreground => {
+        let class = seat.class();
+        let reservation = match seat {
+            JobSeat::Foreground(reservation) => {
                 self.counts.foreground.fetch_add(1, Ordering::AcqRel);
+                reservation
             }
-            JobClass::Background => {
-                if self
-                    .counts
-                    .background
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                    .is_err()
-                {
-                    let position = self.queued().saturating_add(1);
-                    return Err(self.refusal(class, BackpressureCause::QueueFull, position));
+            JobSeat::Background(seat) => {
+                if !self.holds(&seat) {
+                    drop(seat);
+                    return Err(self.refusal(
+                        class,
+                        BackpressureCause::QueueFull,
+                        self.queued().saturating_add(1),
+                    ));
                 }
+                seat.admit();
+                None
             }
-        }
+        };
         let turn = Arc::new(JobTurn::waiting());
         let job = LaneJob {
             work,
@@ -545,41 +781,14 @@ impl<J: LaneWork> WriteLane<J> {
         self.counts.metrics.write_appended(append);
     }
 
-    /// The retry hint for a job at `position` in the queue: the measured
-    /// service time of that many jobs, rounded up to whole milliseconds and
-    /// held within 5 ms ..= 5 s.
-    pub fn retry_after_ms(&self, position: usize) -> NonZeroU32 {
-        let position = u64::try_from(position).unwrap_or(u64::MAX);
-        let wait_ms = position
-            .saturating_mul(self.counts.service.micros())
-            .div_ceil(1_000);
-        let clamped = wait_ms.clamp(
-            u64::from(RETRY_AFTER_FLOOR_MS),
-            u64::from(RETRY_AFTER_CEILING_MS),
-        );
-        NonZeroU32::new(u32::try_from(clamped).unwrap_or(RETRY_AFTER_CEILING_MS))
-            .unwrap_or(NonZeroU32::MIN)
-    }
-
     /// Jobs admitted and not yet answered, both classes.
     pub fn queued(&self) -> usize {
-        self.counts.foreground.load(Ordering::Acquire)
-            + usize::from(self.counts.background.load(Ordering::Acquire))
+        self.counts.queued()
     }
 
     /// No job is admitted and no driver runs.
     pub fn is_idle(&self) -> bool {
         self.queued() == 0 && !self.running.load(Ordering::SeqCst)
-    }
-
-    /// `None` when the background seat is free now; otherwise a receiver that
-    /// resolves, disconnected, once the job holding it is answered.
-    pub fn background_seat_wait(&self) -> Option<flume::Receiver<()>> {
-        let seen = self.counts.background_freed.epoch();
-        if !self.counts.background.load(Ordering::Acquire) {
-            return None;
-        }
-        self.counts.background_freed.listen(seen)
     }
 
     pub fn load(&self) -> LaneLoad {
@@ -592,11 +801,7 @@ impl<J: LaneWork> WriteLane<J> {
 
     /// A refusal of a `class` job, counted under its class and cause.
     fn refusal(&self, class: JobClass, cause: BackpressureCause, position: usize) -> Backpressure {
-        self.counts.metrics.backpressure(class, cause);
-        Backpressure {
-            cause,
-            retry_after_ms: self.retry_after_ms(position),
-        }
+        self.counts.refusal(class, cause, position)
     }
 
     fn release(&self, class: JobClass) {
@@ -666,9 +871,18 @@ mod tests {
         }
     }
 
+    /// Callers a test lane lets wait for its background seat.
+    const SEAT_WAITERS: usize = 4;
+
     fn lane() -> (WriteLane<FakeJob>, Arc<RegistryMetrics>) {
         let metrics = Arc::new(RegistryMetrics::default());
-        (WriteLane::new(Arc::clone(&metrics)), metrics)
+        (
+            WriteLane::new(
+                Arc::clone(&metrics),
+                NonZeroUsize::new(SEAT_WAITERS).unwrap(),
+            ),
+            metrics,
+        )
     }
 
     fn job(id: u32) -> (FakeJob, flume::Receiver<Result<u32, OpError>>) {
@@ -700,8 +914,30 @@ mod tests {
         class: JobClass,
     ) -> flume::Receiver<Result<u32, OpError>> {
         let (work, observer) = job(id);
-        let _admission = lane.try_submit(work, class, later(), None).unwrap();
+        let seat = match class {
+            JobClass::Foreground => JobSeat::Foreground(None),
+            JobClass::Background => JobSeat::Background(seated(lane)),
+        };
+        let _admission = lane.try_submit(work, seat, later()).unwrap();
         observer
+    }
+
+    /// The background seat of a lane whose seat is free.
+    fn seated(lane: &WriteLane<FakeJob>) -> BackgroundSeat {
+        match lane.request_background_seat() {
+            Ok(SeatRequest::Seated(seat)) => seat,
+            Ok(SeatRequest::Queued(_)) => panic!("the background seat was held"),
+            Err(refusal) => panic!("the background seat was refused: {refusal:?}"),
+        }
+    }
+
+    /// A place in line for a lane's held background seat.
+    fn queued(lane: &WriteLane<FakeJob>) -> SeatTicket {
+        match lane.request_background_seat() {
+            Ok(SeatRequest::Queued(ticket)) => ticket,
+            Ok(SeatRequest::Seated(_)) => panic!("a later caller took the seat at once"),
+            Err(refusal) => panic!("the line refused a caller: {refusal:?}"),
+        }
     }
 
     /// Drives the lane, recording the order jobs ran in and answering each.
@@ -800,7 +1036,7 @@ mod tests {
             let (work, observer) = job(id);
             let reservation = budget.try_reserve(300).unwrap();
             let _admission = lane
-                .try_submit(work, JobClass::Foreground, later(), Some(reservation))
+                .try_submit(work, JobSeat::Foreground(Some(reservation)), later())
                 .unwrap();
             observers.push(observer);
         }
@@ -839,7 +1075,7 @@ mod tests {
         let (work, _observer) = job(1);
         let reservation = budget.try_reserve(400).unwrap();
         let _admission = lane
-            .try_submit(work, JobClass::Foreground, later(), Some(reservation))
+            .try_submit(work, JobSeat::Foreground(Some(reservation)), later())
             .unwrap();
         assert_eq!(budget.held(), 400, "a queued job holds its bytes");
 
@@ -858,14 +1094,14 @@ mod tests {
         for id in 0..4 {
             let (work, observer) = groupable(id);
             let _admission = lane
-                .try_submit(work, JobClass::Foreground, later(), None)
+                .try_submit(work, JobSeat::Foreground(None), later())
                 .unwrap();
             observers.push(observer);
         }
         observers.push(submit(&lane, 4, JobClass::Foreground));
         let (work, observer) = groupable(5);
         let _admission = lane
-            .try_submit(work, JobClass::Foreground, later(), None)
+            .try_submit(work, JobSeat::Foreground(None), later())
             .unwrap();
         observers.push(observer);
 
@@ -898,18 +1134,18 @@ mod tests {
         let (lane, metrics) = lane();
         let (head, head_observer) = groupable(1);
         let _admission = lane
-            .try_submit(head, JobClass::Foreground, later(), None)
+            .try_submit(head, JobSeat::Foreground(None), later())
             .unwrap();
         let (expired, expired_observer) = groupable(2);
         let past = Instant::now()
             .checked_sub(Duration::from_millis(10))
             .unwrap();
         let _admission = lane
-            .try_submit(expired, JobClass::Foreground, past, None)
+            .try_submit(expired, JobSeat::Foreground(None), past)
             .unwrap();
         let (tail, tail_observer) = groupable(3);
         let _admission = lane
-            .try_submit(tail, JobClass::Foreground, later(), None)
+            .try_submit(tail, JobSeat::Foreground(None), later())
             .unwrap();
 
         let mut groups = Vec::new();
@@ -942,15 +1178,19 @@ mod tests {
     }
 
     #[test]
-    fn a_second_background_job_is_refused_its_seat() {
+    fn a_second_background_job_waits_in_line_for_the_held_seat() {
         let (lane, metrics) = lane();
         let _background = submit(&lane, 0, JobClass::Background);
         let _first = submit(&lane, 1, JobClass::Foreground);
         assert_eq!(lane.queued(), 2);
 
-        let (background, _b) = job(2);
-        let refusal = queue_full(lane.try_submit(background, JobClass::Background, later(), None));
-        assert_eq!(refusal.retry_after_ms(), lane.retry_after_ms(3));
+        let ticket = queued(&lane);
+        assert_eq!(lane.queued(), 2, "a waiting caller is not admitted");
+        let Err(refusal) = ticket.settle() else {
+            panic!("a caller whose deadline passed in line took the seat");
+        };
+        assert_eq!(refusal.cause(), BackpressureCause::QueueFull);
+        assert_eq!(refusal.retry_after_ms(), lane.counts.retry_after_ms(2));
         assert_eq!(
             metrics.backpressure_count(JobClass::Background, BackpressureCause::QueueFull),
             1
@@ -963,11 +1203,142 @@ mod tests {
     }
 
     #[test]
+    fn background_callers_get_the_seat_in_arrival_order() {
+        let (lane, _) = lane();
+        let held = seated(&lane);
+        let mut line: Vec<(u32, SeatTicket)> = (1..=3).map(|id| (id, queued(&lane))).collect();
+
+        drop(held);
+        let newcomer = queued(&lane);
+        line.push((4, newcomer));
+        let mut served = Vec::new();
+        while !line.is_empty() {
+            let seated: Vec<_> = line
+                .iter_mut()
+                .filter_map(|(id, ticket)| ticket.try_take().map(|seat| (*id, seat)))
+                .collect();
+            assert_eq!(seated.len(), 1, "the seat is handed to exactly one caller");
+            let (id, seat) = seated.into_iter().next().unwrap();
+            line.retain(|(waiting, _)| *waiting != id);
+            served.push(id);
+            drop(seat);
+        }
+        assert_eq!(
+            served,
+            vec![1, 2, 3, 4],
+            "a freed seat goes to the longest waiting caller, never to a later arrival"
+        );
+        assert!(lane.is_idle(), "the last caller frees the seat");
+        drop(seated(&lane));
+    }
+
+    #[test]
+    fn a_handed_seat_reaches_its_job_and_frees_once_the_job_is_answered() {
+        let (lane, _) = lane();
+        let held = seated(&lane);
+        let mut ticket = queued(&lane);
+        assert!(ticket.try_take().is_none());
+        block_on(async {
+            assert!(
+                futures_lite::future::poll_once(ticket.handed())
+                    .await
+                    .is_none(),
+                "a caller waits while the seat is held"
+            );
+        });
+        drop(held);
+        block_on(ticket.handed());
+        let seat = ticket.try_take().expect("the seat was handed on");
+        assert!(lane.holds(&seat));
+        let (work, observer) = job(7);
+        let _admission = lane
+            .try_submit(work, JobSeat::Background(seat), later())
+            .unwrap();
+        assert_eq!(lane.queued(), 1);
+        assert_eq!(drain(&lane), vec![7]);
+        assert_eq!(observer.recv().unwrap().unwrap(), 7);
+        assert!(lane.is_idle());
+    }
+
+    #[test]
+    fn a_caller_that_leaves_the_line_does_not_hold_up_the_next() {
+        let (lane, metrics) = lane();
+        let held = seated(&lane);
+        let timed_out = queued(&lane);
+        let dropped = queued(&lane);
+        let mut next = queued(&lane);
+        assert!(timed_out.settle().is_err(), "its deadline passed in line");
+        drop(dropped);
+        assert_eq!(
+            metrics.backpressure_count(JobClass::Background, BackpressureCause::QueueFull),
+            1,
+            "only the caller answered at its deadline is refused"
+        );
+        drop(held);
+        assert!(
+            next.try_take().is_some(),
+            "the seat skips callers that left"
+        );
+    }
+
+    #[test]
+    fn a_caller_dropped_after_the_seat_was_handed_to_it_hands_it_on() {
+        let (lane, _) = lane();
+        let held = seated(&lane);
+        let first = queued(&lane);
+        let mut second = queued(&lane);
+        let mut third = queued(&lane);
+        drop(held);
+        drop(first);
+        let seat = second
+            .try_take()
+            .expect("the seat passed to the next caller");
+        assert!(third.try_take().is_none());
+        drop(seat);
+        let seat = third
+            .settle()
+            .expect("a seat handed before the deadline is the caller's");
+        drop(seat);
+        assert!(lane.is_idle());
+    }
+
+    #[test]
+    fn the_line_for_the_background_seat_is_bounded() {
+        let (lane, metrics) = lane();
+        let _held = seated(&lane);
+        let _line: Vec<_> = (0..SEAT_WAITERS).map(|_| queued(&lane)).collect();
+        let Err(refusal) = lane.request_background_seat() else {
+            panic!("a caller beyond the bound joined the line");
+        };
+        assert_eq!(refusal.cause(), BackpressureCause::QueueFull);
+        assert_eq!(
+            metrics.backpressure_count(JobClass::Background, BackpressureCause::QueueFull),
+            1
+        );
+    }
+
+    #[test]
+    fn a_background_seat_of_another_lane_is_refused() {
+        let (other, _) = lane();
+        let (lane, metrics) = lane();
+        let (work, _observer) = job(1);
+        queue_full(lane.try_submit(work, JobSeat::Background(seated(&other)), later()));
+        assert!(
+            other.is_idle(),
+            "the refused seat is handed back to its lane"
+        );
+        assert!(lane.is_idle());
+        assert_eq!(
+            metrics.backpressure_count(JobClass::Background, BackpressureCause::QueueFull),
+            1
+        );
+    }
+
+    #[test]
     fn refusals_are_counted_under_the_refused_jobs_class() {
         let (lane, metrics) = lane();
         let _held = submit(&lane, 0, JobClass::Background);
-        let (background, _b) = job(1);
-        queue_full(lane.try_submit(background, JobClass::Background, later(), None));
+        assert!(queued(&lane).settle().is_err());
         assert_eq!(lane.budget_refusal().cause(), BackpressureCause::QueueFull);
         assert_eq!(
             metrics.backpressure_count(JobClass::Background, BackpressureCause::QueueFull),
@@ -982,7 +1353,7 @@ mod tests {
 
         let (late, _late_observer) = job(2);
         let (_, late_turn) = lane
-            .try_submit(late, JobClass::Foreground, later(), None)
+            .try_submit(late, JobSeat::Foreground(None), later())
             .unwrap();
         assert!(lane.expire(&late_turn).is_some());
         assert_eq!(drain(&lane), vec![0]);
@@ -991,7 +1362,7 @@ mod tests {
             .checked_sub(Duration::from_millis(10))
             .unwrap();
         let _admission = lane
-            .try_submit(expired, JobClass::Background, past, None)
+            .try_submit(expired, JobSeat::Background(seated(&lane)), past)
             .unwrap();
         assert!(drain(&lane).is_empty());
         assert!(expired_observer.recv().unwrap().is_err());
@@ -1015,7 +1386,7 @@ mod tests {
             .checked_sub(Duration::from_millis(10))
             .unwrap();
         let _admission = lane
-            .try_submit(expired, JobClass::Foreground, past, None)
+            .try_submit(expired, JobSeat::Foreground(None), past)
             .unwrap();
         let live = submit(&lane, 2, JobClass::Foreground);
 
@@ -1043,11 +1414,11 @@ mod tests {
         let (lane, metrics) = lane();
         let (head, _head_observer) = job(1);
         let (_, head_turn) = lane
-            .try_submit(head, JobClass::Foreground, later(), None)
+            .try_submit(head, JobSeat::Foreground(None), later())
             .unwrap();
         let (waiting, waiting_observer) = job(2);
         let (_, waiting_turn) = lane
-            .try_submit(waiting, JobClass::Foreground, later(), None)
+            .try_submit(waiting, JobSeat::Foreground(None), later())
             .unwrap();
         let live = submit(&lane, 3, JobClass::Foreground);
 
@@ -1082,15 +1453,18 @@ mod tests {
     #[test]
     fn retry_after_scales_service_time_by_position_within_bounds() {
         let (lane, _) = lane();
-        assert_eq!(lane.retry_after_ms(10).get(), RETRY_AFTER_FLOOR_MS);
+        assert_eq!(lane.counts.retry_after_ms(10).get(), RETRY_AFTER_FLOOR_MS);
 
         lane.counts.service.record(Duration::from_micros(900));
-        assert_eq!(lane.retry_after_ms(10).get(), 9);
-        assert_eq!(lane.retry_after_ms(11).get(), 10, "rounds up");
-        assert_eq!(lane.retry_after_ms(1).get(), RETRY_AFTER_FLOOR_MS);
-        assert_eq!(lane.retry_after_ms(10_000).get(), RETRY_AFTER_CEILING_MS);
+        assert_eq!(lane.counts.retry_after_ms(10).get(), 9);
+        assert_eq!(lane.counts.retry_after_ms(11).get(), 10, "rounds up");
+        assert_eq!(lane.counts.retry_after_ms(1).get(), RETRY_AFTER_FLOOR_MS);
         assert_eq!(
-            lane.retry_after_ms(usize::MAX).get(),
+            lane.counts.retry_after_ms(10_000).get(),
+            RETRY_AFTER_CEILING_MS
+        );
+        assert_eq!(
+            lane.counts.retry_after_ms(usize::MAX).get(),
             RETRY_AFTER_CEILING_MS
         );
     }
@@ -1148,14 +1522,14 @@ mod tests {
         let (lane, _) = lane();
         let (first, _a) = job(1);
         assert_eq!(
-            lane.try_submit(first, JobClass::Foreground, later(), None)
+            lane.try_submit(first, JobSeat::Foreground(None), later())
                 .unwrap()
                 .0,
             LaneAdmission::StartDriver
         );
         let (second, _b) = job(2);
         assert_eq!(
-            lane.try_submit(second, JobClass::Foreground, later(), None)
+            lane.try_submit(second, JobSeat::Foreground(None), later())
                 .unwrap()
                 .0,
             LaneAdmission::DriverRunning
@@ -1170,7 +1544,7 @@ mod tests {
                 let (third, observer) = job(3);
                 late.push(observer);
                 assert_eq!(
-                    lane.try_submit(third, JobClass::Foreground, later(), None)
+                    lane.try_submit(third, JobSeat::Foreground(None), later())
                         .unwrap()
                         .0,
                     LaneAdmission::DriverRunning
@@ -1188,7 +1562,7 @@ mod tests {
         assert!(lane.is_idle());
         let (fourth, _d) = job(4);
         assert_eq!(
-            lane.try_submit(fourth, JobClass::Foreground, later(), None)
+            lane.try_submit(fourth, JobSeat::Foreground(None), later())
                 .unwrap()
                 .0,
             LaneAdmission::StartDriver

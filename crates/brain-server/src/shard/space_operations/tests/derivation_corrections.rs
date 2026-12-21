@@ -74,7 +74,7 @@ fn candidates_attach_to_the_spaces_own_entity() {
         assert_eq!(
             read_entities(
                 owner
-                    .published(first_key, None)
+                    .published(first_key, JobClass::Foreground, None)
                     .await
                     .unwrap()
                     .read()
@@ -85,7 +85,7 @@ fn candidates_attach_to_the_spaces_own_entity() {
         );
         assert!(read_entities(
             owner
-                .published(sibling_key, None)
+                .published(sibling_key, JobClass::Foreground, None)
                 .await
                 .unwrap()
                 .read()
@@ -189,7 +189,12 @@ fn retraction_keeps_the_posting_and_withdraws_its_evidence_from_recall() {
         indexer.await;
 
         let key = SlotKey::new(fixture.namespace, space).unwrap();
-        let read = owner.published(key, None).await.unwrap().read().unwrap();
+        let read = owner
+            .published(key, JobClass::Foreground, None)
+            .await
+            .unwrap()
+            .read()
+            .unwrap();
         let invalidated_at = read
             .records()
             .with_scoped_snapshot(unavailable, |txn, _| {

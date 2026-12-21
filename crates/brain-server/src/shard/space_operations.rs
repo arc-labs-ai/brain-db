@@ -554,7 +554,7 @@ impl SpaceOperations {
         require_scope(&caller)?;
         let transaction_id = brain_core::TxnId(uuid::Uuid::from_bytes(request.txn_id));
         let key = self.slot_key(&caller).await?;
-        let published = self.published(key, None).await?;
+        let published = self.published(key, JobClass::Foreground, None).await?;
         let identity = published.identity();
         let read = published.read()?;
         drop(published);
@@ -928,7 +928,7 @@ impl SpaceOperations {
     ) -> Result<Option<SpaceView>, OpError> {
         let identity = placement.intent().identity();
         let key = SlotKey::new(namespace, identity.space())?;
-        let read = match self.published(key, None).await {
+        let read = match self.published(key, JobClass::Foreground, None).await {
             Ok(published) if published.identity() == identity => {
                 published.read().map_err(OpError::from)
             }
@@ -977,15 +977,17 @@ impl SpaceOperations {
     ///
     /// `deadline` is the request's deadline, if it has one; a read waits for
     /// the space to become resident at most until it, or the registry's own
-    /// limit.
+    /// limit. A residency refusal is counted under `class`, the class of the
+    /// caller's work.
     async fn published(
         self: &Arc<Self>,
         key: SlotKey,
+        class: JobClass,
         deadline: Option<Instant>,
     ) -> Result<Arc<PublishedRead>, OpError> {
         self.stats.bind(self);
         self.registry
-            .published(key, self.wait_until(deadline))
+            .published(key, class, self.wait_until(deadline))
             .await
     }
 
@@ -1070,7 +1072,7 @@ impl SpaceOperations {
         let key = self.slot_key(caller).await?;
         let (_, read) = self
             .registry
-            .acquire_read(key, self.wait_until(None), None)
+            .acquire_read(key, JobClass::Foreground, self.wait_until(None), None)
             .await?;
         Ok(read)
     }

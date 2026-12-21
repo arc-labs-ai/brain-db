@@ -114,7 +114,12 @@ async fn published_keys(
     identity: SpaceIdentity,
 ) -> SlotRead {
     let key = SlotKey::new(fixture.namespace, identity.space()).unwrap();
-    owner.published(key, None).await.unwrap().read().unwrap()
+    owner
+        .published(key, JobClass::Foreground, None)
+        .await
+        .unwrap()
+        .read()
+        .unwrap()
 }
 
 #[test]
@@ -332,7 +337,10 @@ fn warm_memory_index_drops_forgotten_and_erased_rows() {
         encode.await.unwrap();
 
         let key = SlotKey::new(fixture.namespace, first.space()).unwrap();
-        let published = owner.published(key, None).await.unwrap();
+        let published = owner
+            .published(key, JobClass::Foreground, None)
+            .await
+            .unwrap();
         let read = published.read().unwrap();
         let vectors = Arc::clone(published.vectors());
         drop(published);
@@ -417,7 +425,13 @@ fn warm_memory_index_retirement_before_link_wal() {
             panic!("two rows should warm and plan in one proposal");
         };
         let key = SlotKey::new(fixture.namespace, first.space()).unwrap();
-        let vectors = Arc::clone(owner.published(key, None).await.unwrap().vectors());
+        let vectors = Arc::clone(
+            owner
+                .published(key, JobClass::Foreground, None)
+                .await
+                .unwrap()
+                .vectors(),
+        );
         assert_eq!(vectors.memory_state(), WarmState::Warm { rows: 2 });
 
         let erasure = erase(&fixture, &owner, &drain, first, BOB, 3).await;
@@ -462,7 +476,10 @@ fn warm_memory_index_readmits_a_restored_row() {
         encode_as(&fixture, &owner, &drain, first, Some(ALICE), 1, 1).await;
         encode_as(&fixture, &owner, &drain, first, Some(ALICE), 2, 2).await;
         let key = SlotKey::new(fixture.namespace, first.space()).unwrap();
-        let published = owner.published(key, None).await.unwrap();
+        let published = owner
+            .published(key, JobClass::Foreground, None)
+            .await
+            .unwrap();
         let vectors = Arc::clone(published.vectors());
         drop(published);
 
@@ -507,7 +524,12 @@ fn warm_memory_index_readmits_a_restored_row() {
 }
 
 async fn read_settlement(owner: &Arc<SpaceOperations>, key: SlotKey) -> SpaceSettlement {
-    let read = owner.published(key, None).await.unwrap().read().unwrap();
+    let read = owner
+        .published(key, JobClass::Foreground, None)
+        .await
+        .unwrap()
+        .read()
+        .unwrap();
     glommio::executor()
         .spawn_blocking(move || {
             read.records().with_scoped_snapshot(unavailable, |txn, _| {
@@ -531,7 +553,13 @@ fn warm_memory_index_restore_stales_an_older_proposal() {
         encode_as(&fixture, &owner, &drain, first, Some(ALICE), 3, 3).await;
         let policy = SpaceLinkPolicy::new(Some(AutoEdgePolicy::new(3, 0.5).unwrap()), None);
         let key = SlotKey::new(fixture.namespace, first.space()).unwrap();
-        let vectors = Arc::clone(owner.published(key, None).await.unwrap().vectors());
+        let vectors = Arc::clone(
+            owner
+                .published(key, JobClass::Foreground, None)
+                .await
+                .unwrap()
+                .vectors(),
+        );
 
         forget_for_linking(&owner, &drain, first, one, 4).await;
         let SpaceLinkProposal::Planned(stale) = owner
@@ -755,7 +783,10 @@ fn subject_erase_marks_entity_vectors_before_its_record_and_drops_the_warm_vecto
         assert!(load.candidates().is_empty());
         assert!(!entity_vectors_marked(&fixture, fixture.first));
         let key = SlotKey::new(fixture.namespace, fixture.first.space()).unwrap();
-        let published = owner.published(key, None).await.unwrap();
+        let published = owner
+            .published(key, JobClass::Foreground, None)
+            .await
+            .unwrap();
         assert_eq!(
             published.vectors().entity_state(),
             WarmState::Warming { rows: 1 }
@@ -782,7 +813,10 @@ fn subject_erase_marks_entity_vectors_before_its_record_and_drops_the_warm_vecto
         assert_eq!(erasure.memories(), 1);
         assert_eq!(erasure.entities_orphaned(), 1);
 
-        let published = owner.published(key, None).await.unwrap();
+        let published = owner
+            .published(key, JobClass::Foreground, None)
+            .await
+            .unwrap();
         assert_eq!(
             published.vectors().entity_state(),
             WarmState::Warming { rows: 0 },

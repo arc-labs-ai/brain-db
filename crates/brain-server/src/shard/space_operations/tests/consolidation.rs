@@ -107,7 +107,12 @@ async fn commit(
 
 async fn queued(fixture: &Fixture, owner: &Arc<SpaceOperations>) -> Vec<MemoryId> {
     let key = SlotKey::new(fixture.namespace, fixture.first.space()).unwrap();
-    let read = owner.published(key, None).await.unwrap().read().unwrap();
+    let read = owner
+        .published(key, JobClass::Foreground, None)
+        .await
+        .unwrap()
+        .read()
+        .unwrap();
     read.records()
         .with_scoped_snapshot(unavailable, |txn, _| {
             consolidation_queue(txn, 8).map_err(unavailable)
@@ -125,7 +130,12 @@ async fn kind_of(
     memory: MemoryId,
 ) -> Option<MemoryKind> {
     let key = SlotKey::new(fixture.namespace, fixture.first.space()).unwrap();
-    let read = owner.published(key, None).await.unwrap().read().unwrap();
+    let read = owner
+        .published(key, JobClass::Foreground, None)
+        .await
+        .unwrap()
+        .read()
+        .unwrap();
     read.records()
         .with_scoped_snapshot(unavailable, |txn, _| {
             let rows = txn

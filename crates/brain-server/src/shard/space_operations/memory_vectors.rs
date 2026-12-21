@@ -147,7 +147,7 @@ impl SpaceOperations {
         let key = SlotKey::new(target.namespace(), target.space()).map_err(port_error)?;
         let read = match self
             .registry
-            .acquire_read(key, self.wait_until(None), None)
+            .acquire_read(key, JobClass::Background, self.wait_until(None), None)
             .await
         {
             Ok((_published, read)) => read,

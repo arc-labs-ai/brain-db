@@ -397,7 +397,10 @@ impl SpaceOperations {
         }
         let started = Instant::now();
         let key = self.slot_key(&caller).await?;
-        let identity = self.published(key, None).await?.identity();
+        let identity = self
+            .published(key, JobClass::Foreground, None)
+            .await?
+            .identity();
         let prepared = validated.select(ctx, key.namespace(), identity).await?;
         if let Some(txn_id) = txn_id {
             return self
@@ -448,7 +451,9 @@ impl SpaceOperations {
         let wait_for_write = !response.pending_stages.is_empty();
         let mut delay = Duration::from_millis(20);
         let (receipt, settlement) = loop {
-            let published = self.published(key, Some(deadline)).await?;
+            let published = self
+                .published(key, JobClass::Foreground, Some(deadline))
+                .await?;
             if published.identity() != identity {
                 return Err(OpError::Unauthorized(
                     "ENCODE generation changed during derivation".into(),
@@ -741,7 +746,7 @@ impl SpaceOperations {
         key: super::registry::SlotKey,
         identity: SpaceIdentity,
     ) -> Result<super::registry::SlotRead, OpError> {
-        let published = self.published(key, None).await?;
+        let published = self.published(key, JobClass::Foreground, None).await?;
         if published.identity() != identity {
             return Err(OpError::Unauthorized(
                 "ENCODE requires the prepared space generation".into(),
@@ -1496,7 +1501,11 @@ mod tests {
                         .with_events(events),
                     );
                     let key = owner.slot_key(&caller).await.unwrap();
-                    let identity = owner.published(key, None).await.unwrap().identity();
+                    let identity = owner
+                        .published(key, JobClass::Foreground, None)
+                        .await
+                        .unwrap()
+                        .identity();
                     let namespace = key.namespace();
                     let memory = |slot| MemoryId::pack(namespace.raw(), slot, 1);
                     let make = |slot, request: u8, inputs: u8, predecessor| {

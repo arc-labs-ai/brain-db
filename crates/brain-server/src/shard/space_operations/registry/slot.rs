@@ -765,7 +765,7 @@ mod tests {
     }
 
     fn slot() -> Arc<SpaceSlot<Fake>> {
-        let lane = WriteLane::new(Arc::default());
+        let lane = WriteLane::new(Arc::default(), std::num::NonZeroUsize::MIN);
         Arc::new(SpaceSlot::new(lane))
     }
 

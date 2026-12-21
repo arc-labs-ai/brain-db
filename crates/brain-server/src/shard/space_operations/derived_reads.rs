@@ -114,7 +114,7 @@ impl SpaceOperations {
         let key = SlotKey::new(target.namespace(), target.space()).map_err(port_error)?;
         let (published, read) = match self
             .registry
-            .acquire_read(key, self.wait_until(None), None)
+            .acquire_read(key, JobClass::Background, self.wait_until(None), None)
             .await
         {
             Ok(admitted) => admitted,
@@ -232,7 +232,7 @@ impl SpaceOperations {
         let key = SlotKey::new(target.namespace(), target.space()).map_err(port_error)?;
         let (published, read) = match self
             .registry
-            .acquire_read(key, self.wait_until(None), None)
+            .acquire_read(key, JobClass::Background, self.wait_until(None), None)
             .await
         {
             Ok(admitted) => admitted,
@@ -345,7 +345,7 @@ impl SpaceOperations {
         vectors: Vec<EntityVector>,
     ) -> Result<usize, SpaceDerivationPortError> {
         let key = SlotKey::new(target.namespace(), target.space()).map_err(port_error)?;
-        let published = match self.published(key, None).await {
+        let published = match self.published(key, JobClass::Background, None).await {
             Ok(published) => published,
             Err(error) => return Err(self.port_refusal(target, error).await),
         };
@@ -373,7 +373,7 @@ impl SpaceOperations {
         caller: RequestCaller,
     ) -> Result<bool, OpError> {
         let key = self.slot_key(&caller).await?;
-        let published = self.published(key, None).await?;
+        let published = self.published(key, JobClass::Foreground, None).await?;
         glommio::executor()
             .spawn_blocking(move || {
                 let read = published.read()?;
@@ -404,7 +404,7 @@ impl SpaceOperations {
         let key = self.slot_key(&caller).await?;
         let (published, read) = self
             .registry
-            .acquire_read(key, self.wait_until(None), None)
+            .acquire_read(key, JobClass::Foreground, self.wait_until(None), None)
             .await?;
         let span = tracing::Span::current();
         glommio::executor()
@@ -453,7 +453,7 @@ impl SpaceOperations {
         let key = SlotKey::new(target.namespace(), target.space()).map_err(port_error)?;
         match self
             .registry
-            .acquire_read(key, self.wait_until(None), None)
+            .acquire_read(key, JobClass::Background, self.wait_until(None), None)
             .await
         {
             Ok((_, read)) => Ok(read),

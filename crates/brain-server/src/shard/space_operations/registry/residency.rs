@@ -175,7 +175,6 @@ fn at_least_one(value: usize) -> NonZeroUsize {
 /// draining generation closes, and when a withdrawn generation's last read
 /// handles drop. An open notes the epoch before it tries; a notification
 /// after that wakes it, however soon it starts listening.
-/// A lane also keeps one to announce that its background seat is free.
 #[derive(Default)]
 pub struct ResidencySignal {
     epoch: AtomicU64,
@@ -497,7 +496,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::super::metrics::RegistryMetrics;
-    use super::super::write_lane::{JobClass, LaneAdmission, LaneWork, WriteLane};
+    use super::super::write_lane::{JobSeat, LaneAdmission, LaneWork, WriteLane};
     use super::*;
 
     const MIB: u64 = 1024 * 1024;
@@ -975,9 +974,10 @@ mod tests {
     }
 
     fn slot() -> Arc<SpaceSlot<TestKind>> {
-        Arc::new(SpaceSlot::new(WriteLane::new(Arc::new(
-            RegistryMetrics::default(),
-        ))))
+        Arc::new(SpaceSlot::new(WriteLane::new(
+            Arc::new(RegistryMetrics::default()),
+            NonZeroUsize::MIN,
+        )))
     }
 
     fn ready(slot: &Arc<SpaceSlot<TestKind>>) {
@@ -1003,7 +1003,7 @@ mod tests {
 
         let (admitted, _queued) = slot
             .lane()
-            .try_submit(TestJob, JobClass::Foreground, Instant::now(), None)
+            .try_submit(TestJob, JobSeat::Foreground(None), Instant::now())
             .unwrap();
         assert!(matches!(admitted, LaneAdmission::StartDriver));
         assert!(!slot.idle(), "the lane holds a job");

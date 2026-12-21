@@ -236,7 +236,13 @@ async fn warm(
         panic!("the fixture fits in one warming step");
     };
     let key = SlotKey::new(fixture.namespace, first.space()).unwrap();
-    let vectors = Arc::clone(owner.published(key, None).await.unwrap().vectors());
+    let vectors = Arc::clone(
+        owner
+            .published(key, JobClass::Foreground, None)
+            .await
+            .unwrap()
+            .vectors(),
+    );
     assert_eq!(
         vectors.memory_state(),
         WarmState::Warm {
@@ -592,7 +598,10 @@ fn entity_vector_ports_store_admit_and_resolve_one_model_in_one_space() {
 
         // The stored vector is in the generation's warm entity index.
         let key = SlotKey::new(fixture.namespace, fixture.first.space()).unwrap();
-        let published = owner.published(key, None).await.unwrap();
+        let published = owner
+            .published(key, JobClass::Foreground, None)
+            .await
+            .unwrap();
         assert_eq!(
             published.vectors().entity_state(),
             WarmState::Warming { rows: 1 }
@@ -744,7 +753,10 @@ fn derivation_read_refused_at_permit_counts_nothing() {
         let (owner, _) = fixture.owner();
         let first = target(&fixture, fixture.first);
         let key = SlotKey::new(first.namespace(), first.space()).unwrap();
-        let published = owner.published(key, None).await.unwrap();
+        let published = owner
+            .published(key, JobClass::Foreground, None)
+            .await
+            .unwrap();
         owner.registry.refuse_next_read_as_draining();
 
         let before = owner.registry_sample();
@@ -822,7 +834,10 @@ fn entity_embed_load_settles_unnamed_batches() {
             );
 
             let key = SlotKey::new(fixture.namespace, fixture.first.space()).unwrap();
-            let published = owner.published(key, None).await.unwrap();
+            let published = owner
+                .published(key, JobClass::Foreground, None)
+                .await
+                .unwrap();
             let queue = |limit| {
                 let read = published.read().unwrap();
                 read.records()

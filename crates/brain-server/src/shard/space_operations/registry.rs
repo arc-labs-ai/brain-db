@@ -19,8 +19,9 @@
 //! is erased; [`SpaceRegistry::remove_retired`] then takes it out and releases
 //! its charge.
 //!
-//! Lock order: the slot map, then the residency ledger, then a slot's state.
-//! None of them is held across I/O on an executor thread or an `.await`.
+//! Lock order: the slot map, then the residency ledger, then a slot's state,
+//! then a lane's background seat line. None of them is held across I/O on an
+//! executor thread or an `.await`.
 
 mod event_pages;
 mod hints;
@@ -75,7 +76,8 @@ pub use slot::{
 };
 pub use write_budget::WriteBudget;
 pub use write_lane::{
-    Backpressure, JobClass, LaneAdmission, LaneRunner, LaneSeats, LaneWork, QueuedJob, WriteLane,
+    BackgroundSeat, Backpressure, JobClass, JobSeat, LaneAdmission, LaneRunner, LaneSeats,
+    LaneWork, QueuedJob, SeatRequest, SeatTicket, WriteLane,
 };
 
 /// How long closing waits for the writes still running on lanes.
@@ -511,28 +513,30 @@ impl<J: LaneWork> SpaceRegistry<J> {
     /// caller that finds another caller opening it waits for that open.
     /// Answered with [`BackpressureCause::ResidencyFull`] when no space can be
     /// evicted to make room, or the open does not end, before `deadline`;
-    /// that refusal is counted as a foreground one.
+    /// that refusal is counted under `class`, the class of the caller's work.
     pub async fn published(
         self: &Arc<Self>,
         key: SlotKey,
+        class: JobClass,
         deadline: Instant,
     ) -> Result<Arc<PublishedRead>, OpError> {
-        self.resolve(key, deadline, None, JobClass::Foreground)
+        self.resolve(key, deadline, None, class)
             .await
             .map(|(_slot, published, _)| published)
     }
 
     /// Admit and count a query or worker reader. The published generation also
-    /// supplies the vector indexes for reads that need them.
+    /// supplies the vector indexes for reads that need them. A
+    /// [`BackpressureCause::ResidencyFull`] refusal is counted under `class`,
+    /// the class of the caller's work.
     pub async fn acquire_read(
         self: &Arc<Self>,
         key: SlotKey,
+        class: JobClass,
         deadline: Instant,
         query_deadline: Option<&brain_planner::executor::QueryDeadline>,
     ) -> Result<(Arc<PublishedRead>, SlotRead), OpError> {
-        let (_slot, published, acquisition) = self
-            .resolve(key, deadline, None, JobClass::Foreground)
-            .await?;
+        let (_slot, published, acquisition) = self.resolve(key, deadline, None, class).await?;
         if let Some(deadline) = query_deadline {
             deadline.check().map_err(OpError::RecallInterrupted)?;
         }
@@ -577,6 +581,8 @@ impl<J: LaneWork> SpaceRegistry<J> {
     }
 
     /// Admit a reader of the transaction's generation and count it for queries.
+    /// A transaction is always a client's, so a
+    /// [`BackpressureCause::ResidencyFull`] refusal counts as a foreground one.
     pub async fn transaction_reader(
         self: &Arc<Self>,
         key: SlotKey,
@@ -616,10 +622,11 @@ impl<J: LaneWork> SpaceRegistry<J> {
     /// drops `work` unanswered: the caller answers with the refusal. Once
     /// admitted, the job runs even when its caller stops waiting.
     ///
-    /// A background job waits for the lane's background seat until its
-    /// deadline or the lane's own limit, whichever comes first, and is
-    /// refused [`BackpressureCause::QueueFull`] only when the seat is still
-    /// held then. A foreground job first reserves its
+    /// A background job waits in line for the lane's background seat, served
+    /// in arrival order, until its deadline or the lane's own limit,
+    /// whichever comes first, and is refused [`BackpressureCause::QueueFull`]
+    /// when the seat has not reached it by then or the line is full. A
+    /// foreground job first reserves its
     /// [bytes](LaneWork::admission_bytes) against the shard's write budget,
     /// waiting for room until its deadline; it is refused
     /// [`BackpressureCause::QueueFull`] only when the budget stays exhausted
@@ -644,32 +651,44 @@ impl<J: LaneWork> SpaceRegistry<J> {
             JobClass::Background => self.background_waits_until(deadline),
         };
         let mut reservation = None;
+        let mut seat: Option<BackgroundSeat> = None;
         let (slot, admission, queued) = loop {
             let (slot, _published, _) = self.resolve(key, deadline, None, class).await?;
-            if class == JobClass::Background {
-                if let Some(freed) = background_seat_wait(slot.lane(), waits_until) {
-                    drop(slot);
-                    wait_for_seat(freed, waits_until).await;
-                    continue;
-                }
-            }
-            if class == JobClass::Foreground && reservation.is_none() {
-                let seen = self.write_budget.epoch();
-                reservation = self.write_budget.try_reserve(work.admission_bytes());
-                if reservation.is_none() {
-                    if Instant::now() >= waits_until {
-                        return Err(slot.lane().budget_refusal().into());
+            let admit = match class {
+                JobClass::Background => {
+                    // A seat handed on a lane the slot no longer owns is
+                    // handed on there; the job lines up on the slot's lane.
+                    match seat.take().filter(|seat| slot.lane().holds(seat)) {
+                        Some(seat) => JobSeat::Background(seat),
+                        None => match slot.lane().request_background_seat()? {
+                            SeatRequest::Seated(seat) => JobSeat::Background(seat),
+                            SeatRequest::Queued(ticket) => {
+                                drop(slot);
+                                seat = Some(wait_in_line(ticket, waits_until).await?);
+                                continue;
+                            }
+                        },
                     }
-                    if let Some(released) = self.write_budget.released_after(seen) {
-                        drop(slot);
-                        wait_for_seat(released, waits_until).await;
-                    }
-                    continue;
                 }
-            }
-            let (admission, queued) =
-                slot.lane()
-                    .try_submit(work, class, waits_until, reservation.take())?;
+                JobClass::Foreground => {
+                    if reservation.is_none() {
+                        let seen = self.write_budget.epoch();
+                        reservation = self.write_budget.try_reserve(work.admission_bytes());
+                        if reservation.is_none() {
+                            if Instant::now() >= waits_until {
+                                return Err(slot.lane().budget_refusal().into());
+                            }
+                            if let Some(released) = self.write_budget.released_after(seen) {
+                                drop(slot);
+                                wait_for_release(released, waits_until).await;
+                            }
+                            continue;
+                        }
+                    }
+                    JobSeat::Foreground(reservation.take())
+                }
+            };
+            let (admission, queued) = slot.lane().try_submit(work, admit, waits_until)?;
             break (slot, admission, queued);
         };
         let wait = LaneWait {
@@ -691,10 +710,11 @@ impl<J: LaneWork> SpaceRegistry<J> {
 
     /// Enqueue a background continuation on the exact resident generation,
     /// which must still be ready when its lane accepts the job. Like any
-    /// background job it waits for the lane's background seat up to the
-    /// lane's own limit, and is refused [`BackpressureCause::QueueFull`] only
-    /// when the seat is still held then. A generation withdrawn or replaced
-    /// before admission refuses it [`ContinuationRefusal::Stale`]; it never
+    /// background job it waits in line for the lane's background seat up to
+    /// the lane's own limit, and is refused [`BackpressureCause::QueueFull`]
+    /// when the seat has not reached it by then or the line is full. A
+    /// generation withdrawn or replaced before admission refuses it
+    /// [`ContinuationRefusal::Stale`], leaving the line at once; it never
     /// runs there.
     pub async fn continue_resident<F>(
         self: &Arc<Self>,
@@ -707,52 +727,84 @@ impl<J: LaneWork> SpaceRegistry<J> {
         F: LaneRunnerFactory<J>,
     {
         let waits_until = Instant::now() + self.bounds.lane_max_wait();
-        let mut job = Some(job);
-        let (slot, admission) = loop {
-            let freed = {
-                let slots = self.slots.lock();
-                if self.closing.load(Ordering::SeqCst) {
-                    return Err(ContinuationRefusal::Stale);
-                }
-                let slot = slots.get(&key).ok_or(ContinuationRefusal::Stale)?;
-                if !std::ptr::eq(Arc::as_ptr(slot), identity.slot.as_ptr()) {
-                    return Err(ContinuationRefusal::Stale);
-                }
-                let step = slot
-                    .with_ready(|ready| {
-                        if ready.records().identity() != identity.space {
-                            return ContinuationStep::Stale;
-                        }
-                        if let Some(freed) = background_seat_wait(slot.lane(), waits_until) {
-                            return ContinuationStep::Wait(freed);
-                        }
-                        match job.take() {
-                            Some(work) => ContinuationStep::Admitted(slot.lane().try_submit(
-                                work,
-                                JobClass::Background,
-                                waits_until,
-                                None,
-                            )),
-                            None => ContinuationStep::Stale,
-                        }
-                    })
-                    .unwrap_or(ContinuationStep::Stale);
-                match step {
-                    ContinuationStep::Stale => return Err(ContinuationRefusal::Stale),
-                    ContinuationStep::Wait(freed) => freed,
-                    // A continuation has no waiting caller: the lane itself
-                    // refuses it once it waits past its deadline.
-                    ContinuationStep::Admitted(admitted) => {
-                        let (admission, _queued) =
-                            admitted.map_err(ContinuationRefusal::Backpressure)?;
-                        break (Arc::clone(slot), admission);
-                    }
-                }
-            };
-            wait_for_seat(freed, waits_until).await;
+        let (_, request) = self.on_resident_lane(key, identity, |lane| {
+            lane.request_background_seat()
+                .map_err(ContinuationRefusal::Backpressure)
+        })?;
+        let seat = match request? {
+            SeatRequest::Seated(seat) => seat,
+            SeatRequest::Queued(ticket) => {
+                self.continuation_seat(key, identity, ticket, waits_until)
+                    .await?
+            }
         };
+        // A continuation has no waiting caller: the lane itself refuses it
+        // once it waits past its deadline.
+        let (slot, admitted) = self.on_resident_lane(key, identity, |lane| {
+            lane.try_submit(job, JobSeat::Background(seat), waits_until)
+        })?;
+        let (admission, _queued) = admitted.map_err(ContinuationRefusal::Backpressure)?;
         self.start_driver(admission, slot, run);
         Ok(())
+    }
+
+    /// Wait in line with `ticket` for the background seat of the generation
+    /// `identity` names. The continuation leaves the line Stale as soon as
+    /// that generation is withdrawn or replaced, and QueueFull when the seat
+    /// has not reached it by `until`.
+    async fn continuation_seat(
+        &self,
+        key: SlotKey,
+        identity: &ResidentIdentity<J>,
+        mut ticket: SeatTicket,
+        until: Instant,
+    ) -> Result<BackgroundSeat, ContinuationRefusal> {
+        loop {
+            let seen = self.signal.epoch();
+            self.on_resident_lane(key, identity, |_lane| ())?;
+            if let Some(seat) = ticket.try_take() {
+                return Ok(seat);
+            }
+            if Instant::now() >= until {
+                return ticket.settle().map_err(ContinuationRefusal::Backpressure);
+            }
+            let Some(changed) = self.signal.listen(seen) else {
+                continue;
+            };
+            futures_lite::future::or(
+                futures_lite::future::or(ticket.handed(), async {
+                    let _ = changed.recv_async().await;
+                }),
+                glommio::timer::sleep(until.saturating_duration_since(Instant::now())),
+            )
+            .await;
+        }
+    }
+
+    /// `admit` applied to the lane of the exact generation `identity` names,
+    /// with the slot map locked and that generation ready; Stale when the
+    /// registry is closing or the generation was withdrawn or replaced.
+    fn on_resident_lane<T>(
+        &self,
+        key: SlotKey,
+        identity: &ResidentIdentity<J>,
+        admit: impl FnOnce(&WriteLane<J>) -> T,
+    ) -> Result<(Arc<Slot<J>>, T), ContinuationRefusal> {
+        let slots = self.slots.lock();
+        if self.closing.load(Ordering::SeqCst) {
+            return Err(ContinuationRefusal::Stale);
+        }
+        let slot = slots.get(&key).ok_or(ContinuationRefusal::Stale)?;
+        if !std::ptr::eq(Arc::as_ptr(slot), identity.slot.as_ptr()) {
+            return Err(ContinuationRefusal::Stale);
+        }
+        let admitted = slot
+            .with_ready(|ready| {
+                (ready.records().identity() == identity.space).then(|| admit(slot.lane()))
+            })
+            .flatten()
+            .ok_or(ContinuationRefusal::Stale)?;
+        Ok((Arc::clone(slot), admitted))
     }
 
     /// The latest instant a background job admitted now waits for its
@@ -1308,7 +1360,7 @@ impl<J: LaneWork> SpaceRegistry<J> {
         if slots.len() >= self.bounds.map_entries() {
             return Err(self.residency_full());
         }
-        let lane = WriteLane::new(Arc::clone(&self.metrics));
+        let lane = WriteLane::new(Arc::clone(&self.metrics), self.bounds.open_waiters());
         let slot = Arc::new(SpaceSlot::new(lane));
         let turn = slot.begin_open();
         slots.insert(key, Arc::clone(&slot));
@@ -1655,33 +1707,30 @@ impl<J: LaneWork> SpaceRegistry<J> {
     }
 }
 
-/// Where a background continuation stands after one look at its slot.
-enum ContinuationStep {
-    /// The generation is no longer the one the continuation was made for.
-    Stale,
-    /// The seat is held; wait for it to free.
-    Wait(flume::Receiver<()>),
-    /// The lane answered the admission.
-    Admitted(Result<(LaneAdmission, QueuedJob), Backpressure>),
-}
-
-/// A receiver for the lane's background seat while a background job admitted
-/// now must still wait for it; `None` once the seat is free or `until` has
-/// passed, when the job is submitted and the lane decides.
-fn background_seat_wait<J: LaneWork>(
-    lane: &WriteLane<J>,
+/// The background seat once `ticket` reaches the head of its line, or a
+/// [`BackpressureCause::QueueFull`] refusal when it has not by `until`.
+/// Dropping the wait leaves the line, handing on a seat already handed to
+/// it.
+async fn wait_in_line(
+    mut ticket: SeatTicket,
     until: Instant,
-) -> Option<flume::Receiver<()>> {
-    if Instant::now() >= until {
-        return None;
+) -> Result<BackgroundSeat, Backpressure> {
+    if let Some(seat) = ticket.try_take() {
+        return Ok(seat);
     }
-    lane.background_seat_wait()
+    futures_lite::future::or(
+        ticket.handed(),
+        glommio::timer::sleep(until.saturating_duration_since(Instant::now())),
+    )
+    .await;
+    ticket.settle()
 }
 
-async fn wait_for_seat(freed: flume::Receiver<()>, until: Instant) {
+/// Wait until `released` resolves or `until` passes.
+async fn wait_for_release(released: flume::Receiver<()>, until: Instant) {
     futures_lite::future::or(
         async {
-            let _ = freed.recv_async().await;
+            let _ = released.recv_async().await;
         },
         glommio::timer::sleep(until.saturating_duration_since(Instant::now())),
     )

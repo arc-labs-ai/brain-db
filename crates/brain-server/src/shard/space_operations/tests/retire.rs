@@ -157,7 +157,10 @@ fn assert_quarantined_delete(order: QuarantineOrder) {
             .unwrap(),
         );
         let slot_key = key(&fixture, fixture.first);
-        let published = owner.published(slot_key, None).await.unwrap();
+        let published = owner
+            .published(slot_key, JobClass::Foreground, None)
+            .await
+            .unwrap();
         assert_eq!(published.identity(), fixture.first);
         drop(published);
 
@@ -344,7 +347,7 @@ fn a_reader_admitted_before_the_delete_drains_before_the_erase() {
         let (owner, drain) = fixture.owner();
         encode(&fixture, &owner, &drain, fixture.first, 1, 1).await;
         let published = owner
-            .published(key(&fixture, fixture.first), None)
+            .published(key(&fixture, fixture.first), JobClass::Foreground, None)
             .await
             .unwrap();
         let reader = published.read().unwrap();
@@ -521,7 +524,7 @@ fn recreating_a_deleted_space_publishes_a_new_generation() {
         assert_eq!(recreated.space(), fixture.first.space());
         assert_ne!(recreated.generation(), fixture.first.generation());
         let published = owner
-            .published(key(&fixture, fixture.first), None)
+            .published(key(&fixture, fixture.first), JobClass::Foreground, None)
             .await
             .unwrap();
         assert_eq!(published.identity(), recreated);

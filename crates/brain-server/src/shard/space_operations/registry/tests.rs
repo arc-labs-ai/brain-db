@@ -240,12 +240,34 @@ fn hold_write(registry: &SpaceRegistry<HeldWrite>, key: SlotKey) {
         .lane()
         .try_submit(
             HeldWrite,
-            JobClass::Foreground,
+            JobSeat::Foreground(None),
             within(Duration::from_secs(60)),
-            None,
         )
         .unwrap();
     assert_eq!(admitted, LaneAdmission::StartDriver);
+}
+
+/// Admit one background job to `key`'s lane, holding its background seat,
+/// and leave it unfinished.
+fn hold_background(registry: &SpaceRegistry<HeldWrite>, key: SlotKey, deadline: Instant) {
+    let slot = registry.slot(key).unwrap();
+    let Ok(SeatRequest::Seated(seat)) = slot.lane().request_background_seat() else {
+        panic!("the background seat was not free");
+    };
+    let (admitted, _queued) = slot
+        .lane()
+        .try_submit(HeldWrite, JobSeat::Background(seat), deadline)
+        .unwrap();
+    assert_eq!(admitted, LaneAdmission::StartDriver);
+}
+
+/// Run every job admitted to `key`'s lane, as the lane's driver does. A
+/// background seat it frees passes to the next caller in line.
+async fn run_writes(registry: &Arc<SpaceRegistry<HeldWrite>>, key: SlotKey) {
+    let slot = registry.slot(key).unwrap();
+    registry
+        .drive_lane(slot, |_slot, _finished: HeldWrite| async {})
+        .await;
 }
 
 /// Finish every write held on `key`'s lane, as the lane's driver does.
@@ -306,7 +328,9 @@ fn spawn_published(
     let registry = Arc::clone(registry);
     let flag = Rc::clone(&answered);
     let task = glommio::spawn_local(async move {
-        let published = registry.published(key, deadline).await;
+        let published = registry
+            .published(key, JobClass::Foreground, deadline)
+            .await;
         flag.set(true);
         published
     });
@@ -324,11 +348,20 @@ fn an_idle_namespace_store_is_evicted_for_the_next_namespace() {
         let writer = SpaceWorkHints::new();
         let deadline = within(Duration::from_secs(10));
 
-        drop(registry.published(first, deadline).await.unwrap());
+        drop(
+            registry
+                .published(first, JobClass::Foreground, deadline)
+                .await
+                .unwrap(),
+        );
         hold_write(&registry, first);
         let held = fixture.stores.get(first.namespace()).unwrap();
         writer.mark(&fixture.stores, first, kind, 1).unwrap();
-        let error = refusal(registry.published(second, deadline).await);
+        let error = refusal(
+            registry
+                .published(second, JobClass::Foreground, deadline)
+                .await,
+        );
         assert_eq!(
             error.error_code(),
             brain_ops::ErrorCode::Overloaded,
@@ -341,7 +374,12 @@ fn an_idle_namespace_store_is_evicted_for_the_next_namespace() {
         finish_writes(&registry, first).await;
         drop(held);
 
-        drop(registry.published(second, deadline).await.unwrap());
+        drop(
+            registry
+                .published(second, JobClass::Foreground, deadline)
+                .await
+                .unwrap(),
+        );
         hold_write(&registry, second);
         writer.mark(&fixture.stores, second, kind, 2).unwrap();
         finish_writes(&registry, second).await;
@@ -383,6 +421,62 @@ fn hint_load_keeps_other_namespaces_when_one_is_saturated() {
 }
 
 #[test]
+fn a_residency_refusal_is_counted_under_the_callers_job_class() {
+    let fixture = Fixture::new(3);
+    run_on_shard(move || async move {
+        let (a, b, c) = (fixture.key(0), fixture.key(1), fixture.key(2));
+        let registry = fixture.registry(bounds(TWO_RESIDENT_SHARE, 15));
+        assert_eq!(registry.bounds.max_resident().get(), 2);
+        let long = Duration::from_secs(10);
+        let short = Duration::from_millis(20);
+        for key in [a, c] {
+            drop(
+                registry
+                    .published(key, JobClass::Foreground, within(long))
+                    .await
+                    .unwrap(),
+            );
+            hold_write(&registry, key);
+        }
+        let residency_full = |class| {
+            registry
+                .metrics
+                .backpressure_count(class, BackpressureCause::ResidencyFull)
+        };
+
+        let worker = refusal(
+            registry
+                .published(b, JobClass::Background, within(short))
+                .await,
+        );
+        assert!(is_residency_full(&worker), "{worker:?}");
+        assert_eq!(residency_full(JobClass::Background), 1, "a worker's read");
+        assert_eq!(residency_full(JobClass::Foreground), 0);
+
+        let worker = refusal(
+            registry
+                .acquire_read(b, JobClass::Background, within(short), None)
+                .await,
+        );
+        assert!(is_residency_full(&worker), "{worker:?}");
+        assert_eq!(residency_full(JobClass::Background), 2, "a worker's reader");
+        assert_eq!(residency_full(JobClass::Foreground), 0);
+
+        let client = refusal(
+            registry
+                .acquire_read(b, JobClass::Foreground, within(short), None)
+                .await,
+        );
+        assert!(is_residency_full(&client), "{client:?}");
+        assert_eq!(residency_full(JobClass::Foreground), 1, "a client's read");
+        assert_eq!(residency_full(JobClass::Background), 2);
+
+        finish_writes(&registry, a).await;
+        finish_writes(&registry, c).await;
+    });
+}
+
+#[test]
 fn eviction_never_takes_a_busy_slot() {
     let fixture = Fixture::new(4);
     run_on_shard(move || async move {
@@ -398,13 +492,27 @@ fn eviction_never_takes_a_busy_slot() {
         let short = Duration::from_millis(60);
 
         // A and C fill the shard, and each holds an unfinished write.
-        drop(registry.published(a, within(long)).await.unwrap());
-        drop(registry.published(c, within(long)).await.unwrap());
+        drop(
+            registry
+                .published(a, JobClass::Foreground, within(long))
+                .await
+                .unwrap(),
+        );
+        drop(
+            registry
+                .published(c, JobClass::Foreground, within(long))
+                .await
+                .unwrap(),
+        );
         hold_write(&registry, a);
         hold_write(&registry, c);
 
         assert_eq!(registry.sample().eviction_skipped_busy(), 0);
-        let refused = refusal(registry.published(b, within(short)).await);
+        let refused = refusal(
+            registry
+                .published(b, JobClass::Foreground, within(short))
+                .await,
+        );
         assert!(registry.sample().eviction_skipped_busy() > 0);
         assert!(is_residency_full(&refused), "{refused:?}");
         assert!(registry.slot(b).is_none(), "a failed open leaves no slot");
@@ -439,7 +547,11 @@ fn eviction_never_takes_a_busy_slot() {
         // B now has an idle lane but a held reader: D waits for the reader.
         let reader = published_b.read().unwrap();
         drop(published_b);
-        let refused = refusal(registry.published(d, within(short)).await);
+        let refused = refusal(
+            registry
+                .published(d, JobClass::Foreground, within(short))
+                .await,
+        );
         assert!(is_residency_full(&refused), "{refused:?}");
         assert!(registry.slot(b).is_none(), "B's records drain once evicted");
         let frontier = reader
@@ -478,14 +590,13 @@ fn a_background_job_waits_for_the_background_seat() {
         let a = fixture.key(0);
         let registry = fixture.registry(bounds(GIB, 15));
         let long = Duration::from_secs(10);
-        drop(registry.published(a, within(long)).await.unwrap());
-        let slot = registry.slot(a).unwrap();
-        let (admitted, _queued) = slot
-            .lane()
-            .try_submit(HeldWrite, JobClass::Background, within(long), None)
-            .unwrap();
-        assert_eq!(admitted, LaneAdmission::StartDriver);
-        drop(slot);
+        drop(
+            registry
+                .published(a, JobClass::Foreground, within(long))
+                .await
+                .unwrap(),
+        );
+        hold_background(&registry, a, within(long));
         let mut second = Box::pin(registry.submit(
             a,
             HeldWrite,
@@ -499,12 +610,13 @@ fn a_background_job_waits_for_the_background_seat() {
             "background submit completed with {:?}",
             first_poll.map(|result| result.err())
         );
-        finish_writes(&registry, a).await;
+        run_writes(&registry, a).await;
         assert!(futures_lite::future::poll_once(&mut second)
             .await
             .expect("freeing the seat must resolve the wait before the deadline")
             .is_ok());
         assert_eq!(summary(&registry)["background_backpressure_queue_full"], 0);
+        finish_writes(&registry, a).await;
     });
 }
 
@@ -515,14 +627,13 @@ fn a_background_seat_held_past_the_deadline_is_refused_queue_full() {
         let a = fixture.key(0);
         let registry = fixture.registry(bounds(GIB, 15));
         let long = Duration::from_secs(10);
-        drop(registry.published(a, within(long)).await.unwrap());
-        let slot = registry.slot(a).unwrap();
-        let (admitted, _queued) = slot
-            .lane()
-            .try_submit(HeldWrite, JobClass::Background, within(long), None)
-            .unwrap();
-        assert_eq!(admitted, LaneAdmission::StartDriver);
-        drop(slot);
+        drop(
+            registry
+                .published(a, JobClass::Foreground, within(long))
+                .await
+                .unwrap(),
+        );
+        hold_background(&registry, a, within(long));
         let error = refusal(
             registry
                 .submit(
@@ -572,7 +683,7 @@ fn concurrent_first_reads_cold_open_once() {
         assert_eq!(registry.custody().opens(), 1);
 
         let again = registry
-            .published(a, within(Duration::from_secs(1)))
+            .published(a, JobClass::Foreground, within(Duration::from_secs(1)))
             .await
             .unwrap();
         assert!(Arc::ptr_eq(&again, &published[0]));
@@ -585,22 +696,38 @@ fn concurrent_first_reads_cold_open_once() {
         let (a, b, c) = (fixture.key(0), fixture.key(1), fixture.key(2));
         let registry = fixture.registry(bounds(TWO_RESIDENT_SHARE, 15));
         let long = Duration::from_secs(10);
-        drop(registry.published(a, within(long)).await.unwrap());
-        drop(registry.published(c, within(long)).await.unwrap());
+        drop(
+            registry
+                .published(a, JobClass::Foreground, within(long))
+                .await
+                .unwrap(),
+        );
+        drop(
+            registry
+                .published(c, JobClass::Foreground, within(long))
+                .await
+                .unwrap(),
+        );
         hold_write(&registry, a);
         hold_write(&registry, c);
 
         let deadline = within(long);
         let first = glommio::spawn_local({
             let registry = Arc::clone(&registry);
-            async move { registry.acquire_read(b, deadline, None).await }.in_current_span()
+            async move {
+                registry
+                    .acquire_read(b, JobClass::Foreground, deadline, None)
+                    .await
+            }
+            .in_current_span()
         });
         while registry.sample().eviction_skipped_busy() == 0 {
             assert!(Instant::now() < deadline, "B never examined busy victims");
             glommio::executor().yield_now().await;
         }
 
-        let mut second = std::pin::pin!(registry.acquire_read(b, within(long), None));
+        let mut second =
+            std::pin::pin!(registry.acquire_read(b, JobClass::Foreground, within(long), None));
         assert!(futures_lite::future::poll_once(second.as_mut())
             .await
             .is_none());
@@ -616,7 +743,10 @@ fn concurrent_first_reads_cold_open_once() {
         assert_eq!(sample.reads(), 2);
         assert_eq!(sample.read_reopens(), 2);
 
-        let (warm, _warm_read) = registry.acquire_read(b, within(long), None).await.unwrap();
+        let (warm, _warm_read) = registry
+            .acquire_read(b, JobClass::Foreground, within(long), None)
+            .await
+            .unwrap();
         assert!(Arc::ptr_eq(&first, &warm));
         let sample = registry.sample();
         assert_eq!(sample.cold_opens(), 3);
@@ -636,7 +766,12 @@ fn a_space_that_was_never_created_leaves_no_slot() {
 
         let refused = refusal(
             registry
-                .acquire_read(missing, within(Duration::from_secs(1)), None)
+                .acquire_read(
+                    missing,
+                    JobClass::Foreground,
+                    within(Duration::from_secs(1)),
+                    None,
+                )
                 .await,
         );
 
@@ -838,12 +973,12 @@ fn retire_drains_a_held_reader_before_close_and_releases_the_charge() {
         let (a, b) = (fixture.key(0), fixture.key(1));
         let registry = fixture.registry(bounds(GIB, 16));
         let published = registry
-            .published(a, within(Duration::from_secs(10)))
+            .published(a, JobClass::Foreground, within(Duration::from_secs(10)))
             .await
             .unwrap();
         drop(
             registry
-                .published(b, within(Duration::from_secs(10)))
+                .published(b, JobClass::Foreground, within(Duration::from_secs(10)))
                 .await
                 .unwrap(),
         );
@@ -858,7 +993,11 @@ fn retire_drains_a_held_reader_before_close_and_releases_the_charge() {
         assert!(!registry.is_retiring(b));
         assert!(registry.begin_retire(&slot, delete_request()).is_none());
         assert!(registry.resident(a).is_none());
-        let refused = refusal(registry.published(a, within(Duration::from_secs(1))).await);
+        let refused = refusal(
+            registry
+                .published(a, JobClass::Foreground, within(Duration::from_secs(1)))
+                .await,
+        );
         assert!(is_space_not_found(&refused), "{refused:?}");
         let fields = summary(&registry);
         assert_eq!(fields["retiring"], 1);
@@ -921,14 +1060,27 @@ fn retire_keeps_the_slot_from_eviction() {
         let registry = fixture.registry(bounds(TWO_RESIDENT_SHARE, 15));
         assert_eq!(registry.bounds.max_resident().get(), 2);
         let long = Duration::from_secs(10);
-        drop(registry.published(a, within(long)).await.unwrap());
-        drop(registry.published(c, within(long)).await.unwrap());
+        drop(
+            registry
+                .published(a, JobClass::Foreground, within(long))
+                .await
+                .unwrap(),
+        );
+        drop(
+            registry
+                .published(c, JobClass::Foreground, within(long))
+                .await
+                .unwrap(),
+        );
         let slot = registry.slot(a).unwrap();
         registry.begin_retire(&slot, delete_request()).unwrap();
         drop(slot);
 
         // B needs room: only C is evictable.
-        let published_b = registry.published(b, within(long)).await.unwrap();
+        let published_b = registry
+            .published(b, JobClass::Foreground, within(long))
+            .await
+            .unwrap();
         assert_eq!(published_b.identity(), fixture.spaces[1]);
         assert!(registry.slot(c).is_none(), "C was evicted");
         assert_eq!(registry.slot(a).unwrap().phase(), SlotPhase::Retiring);
@@ -937,7 +1089,7 @@ fn retire_keeps_the_slot_from_eviction() {
         // With A retiring and B in use, nothing is evictable.
         let refused = refusal(
             registry
-                .published(c, within(Duration::from_millis(60)))
+                .published(c, JobClass::Foreground, within(Duration::from_millis(60)))
                 .await,
         );
         assert!(is_residency_full(&refused), "{refused:?}");
@@ -952,7 +1104,7 @@ fn retire_abort_republishes_the_same_read() {
         let a = fixture.key(0);
         let registry = fixture.registry(bounds(GIB, 16));
         let published = registry
-            .published(a, within(Duration::from_secs(10)))
+            .published(a, JobClass::Foreground, within(Duration::from_secs(10)))
             .await
             .unwrap();
         let slot = registry.slot(a).unwrap();
@@ -965,7 +1117,7 @@ fn retire_abort_republishes_the_same_read() {
         assert!(registry.abort_retire(&slot));
         assert!(!registry.is_retiring(a));
         let again = registry
-            .published(a, within(Duration::from_secs(1)))
+            .published(a, JobClass::Foreground, within(Duration::from_secs(1)))
             .await
             .unwrap();
         assert!(Arc::ptr_eq(&again, &published));
@@ -985,7 +1137,7 @@ fn retire_staged_then_faulted_refuses_until_restart() {
         let registry = fixture.registry(bounds(GIB, 16));
         drop(
             registry
-                .published(a, within(Duration::from_secs(10)))
+                .published(a, JobClass::Foreground, within(Duration::from_secs(10)))
                 .await
                 .unwrap(),
         );
@@ -1000,7 +1152,11 @@ fn retire_staged_then_faulted_refuses_until_restart() {
         assert_eq!(slot.phase(), SlotPhase::Faulted);
         assert!(!registry.is_retiring(a));
         assert!(registry.drain_retired(&slot).is_none());
-        let refused = refusal(registry.published(a, within(Duration::from_secs(1))).await);
+        let refused = refusal(
+            registry
+                .published(a, JobClass::Foreground, within(Duration::from_secs(1)))
+                .await,
+        );
         assert!(!is_space_not_found(&refused), "{refused:?}");
         assert_eq!(summary(&registry)["slot_faults"], 1);
     });
@@ -1014,7 +1170,7 @@ fn retire_fault_after_close_releases_the_charge() {
         let registry = fixture.registry(bounds(GIB, 16));
         drop(
             registry
-                .published(a, within(Duration::from_secs(10)))
+                .published(a, JobClass::Foreground, within(Duration::from_secs(10)))
                 .await
                 .unwrap(),
         );
@@ -1034,7 +1190,7 @@ fn retire_fault_after_close_releases_the_charge() {
         assert_eq!(fields["slot_faults"], 1);
         assert_eq!(fields["retirements"], 0);
         assert!(registry
-            .published(a, within(Duration::from_secs(1)))
+            .published(a, JobClass::Foreground, within(Duration::from_secs(1)))
             .await
             .is_err());
     });
@@ -1121,7 +1277,7 @@ fn stats_admission_token_runs_on_current_lane_without_foreground_write() {
         let registry = fixture.registry_with_hooks(bounds(GIB, 16), hooks.clone());
         drop(
             registry
-                .published(key, within(Duration::from_secs(10)))
+                .published(key, JobClass::Foreground, within(Duration::from_secs(10)))
                 .await
                 .unwrap(),
         );
@@ -1162,7 +1318,10 @@ fn stats_admission_token_stale_after_reopen_is_refused() {
         let hooks = Arc::new(RecordedHooks::default());
         let registry = fixture.registry_with_hooks(bounds(GIB, 16), hooks.clone());
         let deadline = within(Duration::from_secs(10));
-        let original = registry.published(key, deadline).await.unwrap();
+        let original = registry
+            .published(key, JobClass::Foreground, deadline)
+            .await
+            .unwrap();
         let admission = hooks.admission.lock().take().unwrap();
         let token = admission.identity;
         assert_eq!(admission.key, key);
@@ -1171,7 +1330,10 @@ fn stats_admission_token_stale_after_reopen_is_refused() {
 
         assert!(registry.evict_one());
         assert!(token.slot.upgrade().is_none());
-        let reopened = registry.published(key, deadline).await.unwrap();
+        let reopened = registry
+            .published(key, JobClass::Foreground, deadline)
+            .await
+            .unwrap();
         assert_eq!(token.space(), reopened.identity());
 
         let result = registry
@@ -1192,7 +1354,12 @@ fn stats_generation_hooks_continuation_refuses_stale() {
         let key = fixture.key(0);
         let registry = fixture.registry(bounds(GIB, 16));
         let deadline = within(Duration::from_secs(10));
-        drop(registry.published(key, deadline).await.unwrap());
+        drop(
+            registry
+                .published(key, JobClass::Foreground, deadline)
+                .await
+                .unwrap(),
+        );
         let slot = registry.slot(key).unwrap();
         let identity = SpaceRegistry::resident_identity(&slot).unwrap();
         async fn assert_stale(
@@ -1217,7 +1384,12 @@ fn stats_generation_hooks_continuation_refuses_stale() {
         assert!(registry.evict_one());
         assert_stale(&registry, key, &identity).await;
 
-        drop(registry.published(key, deadline).await.unwrap());
+        drop(
+            registry
+                .published(key, JobClass::Foreground, deadline)
+                .await
+                .unwrap(),
+        );
         assert_stale(&registry, key, &identity).await;
         let replacement = registry.slot(key).unwrap();
         let mut wrong_space = SpaceRegistry::resident_identity(&replacement).unwrap();
@@ -1248,7 +1420,12 @@ fn a_continuation_waits_for_the_held_background_seat_and_runs() {
         let key = fixture.key(0);
         let registry = fixture.registry(bounds(GIB, 16));
         let long = Duration::from_secs(10);
-        drop(registry.published(key, within(long)).await.unwrap());
+        drop(
+            registry
+                .published(key, JobClass::Foreground, within(long))
+                .await
+                .unwrap(),
+        );
         let slot = registry.slot(key).unwrap();
         let identity = SpaceRegistry::resident_identity(&slot).unwrap();
         drop(slot);
@@ -1311,24 +1488,13 @@ fn a_continuation_is_refused_queue_full_when_the_seat_stays_held_past_the_lane_l
         let registry = fixture.registry(bounds(GIB, 16));
         drop(
             registry
-                .published(key, within(Duration::from_secs(10)))
+                .published(key, JobClass::Foreground, within(Duration::from_secs(10)))
                 .await
                 .unwrap(),
         );
         let slot = registry.slot(key).unwrap();
         let identity = SpaceRegistry::resident_identity(&slot).unwrap();
-        assert_eq!(
-            slot.lane()
-                .try_submit(
-                    HeldWrite,
-                    JobClass::Background,
-                    within(Duration::from_secs(10)),
-                    None,
-                )
-                .unwrap()
-                .0,
-            LaneAdmission::StartDriver
-        );
+        hold_background(&registry, key, within(Duration::from_secs(10)));
         let started = Instant::now();
         let refusal = registry
             .continue_resident(key, &identity, HeldWrite, |_, _| async {
@@ -1358,49 +1524,120 @@ fn a_continuation_is_refused_queue_full_when_the_seat_stays_held_past_the_lane_l
 }
 
 #[test]
-fn a_continuation_waiting_for_the_seat_never_runs_on_a_reopened_generation() {
+fn a_continuation_in_line_leaves_it_stale_once_its_generation_is_withdrawn() {
     let fixture = Fixture::new(1);
     run_on_shard(move || async move {
         let key = fixture.key(0);
         let registry = fixture.registry(bounds(GIB, 16));
         let deadline = within(Duration::from_secs(10));
-        drop(registry.published(key, deadline).await.unwrap());
+        drop(
+            registry
+                .published(key, JobClass::Foreground, deadline)
+                .await
+                .unwrap(),
+        );
         let slot = registry.slot(key).unwrap();
         let identity = SpaceRegistry::resident_identity(&slot).unwrap();
-        let (admitted, _queued) = slot
-            .lane()
-            .try_submit(HeldWrite, JobClass::Background, deadline, None)
-            .unwrap();
-        assert_eq!(admitted, LaneAdmission::StartDriver);
-        drop(slot);
+        hold_background(&registry, key, deadline);
         let mut continuation = Box::pin(registry.continue_resident(
             key,
             &identity,
             HeldWrite,
-            |_, _| async { panic!("a continuation ran on a reopened generation") },
+            |_, _| async { panic!("a continuation ran on a withdrawn generation") },
         ));
         assert!(
             futures_lite::future::poll_once(&mut continuation)
                 .await
                 .is_none(),
-            "the continuation waits while the seat is held"
+            "the continuation waits in line while the seat is held"
         );
+        let Ok(SeatRequest::Queued(mut behind)) = slot.lane().request_background_seat() else {
+            panic!("a later caller lines up behind the continuation");
+        };
 
-        finish_writes(&registry, key).await;
-        assert!(registry.evict_one());
-        let reopened = registry.published(key, deadline).await.unwrap();
-        assert_eq!(reopened.identity(), identity.space());
-        drop(reopened);
-        assert!(matches!(
-            continuation.await,
-            Err(ContinuationRefusal::Stale)
-        ));
-        assert!(registry.slot(key).unwrap().lane().is_idle());
-        assert_eq!(registry.sample().cold_opens(), 2);
+        registry.fault_slot(
+            key,
+            &slot,
+            SlotFault::new(identity.space(), delete_request(), None),
+        );
+        assert!(
+            matches!(
+                futures_lite::future::poll_once(&mut continuation).await,
+                Some(Err(ContinuationRefusal::Stale))
+            ),
+            "the continuation leaves the line as soon as its generation is withdrawn"
+        );
+        assert!(
+            behind.try_take().is_none(),
+            "the running job still holds the seat"
+        );
+        run_writes(&registry, key).await;
+        assert!(
+            behind.try_take().is_some(),
+            "the freed seat skips the continuation that left"
+        );
         assert_eq!(
             background_refusals(&registry, BackpressureCause::QueueFull),
             0
         );
+    });
+}
+
+#[test]
+fn background_jobs_waiting_for_the_seat_are_admitted_in_arrival_order() {
+    let fixture = Fixture::new(1);
+    run_on_shard(move || async move {
+        let key = fixture.key(0);
+        let registry = fixture.registry(bounds(GIB, 16));
+        let long = Duration::from_secs(10);
+        drop(
+            registry
+                .published(key, JobClass::Foreground, within(long))
+                .await
+                .unwrap(),
+        );
+        hold_background(&registry, key, within(long));
+        let admitted = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut waiters = Vec::new();
+        for id in 0..4 {
+            let registry = Arc::clone(&registry);
+            let admitted = Rc::clone(&admitted);
+            waiters.push(glommio::spawn_local(async move {
+                registry
+                    .submit(
+                        key,
+                        HeldWrite,
+                        JobClass::Background,
+                        within(long),
+                        |_slot, _job: HeldWrite| async {},
+                    )
+                    .await
+                    .unwrap();
+                admitted.borrow_mut().push(id);
+            }));
+            glommio::timer::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            admitted.borrow().is_empty(),
+            "every job waits while the seat is held"
+        );
+
+        run_writes(&registry, key).await;
+        for waiter in waiters {
+            waiter.await;
+        }
+        assert_eq!(
+            *admitted.borrow(),
+            vec![0, 1, 2, 3],
+            "the seat serves waiting jobs in the order they arrived"
+        );
+        assert_eq!(
+            background_refusals(&registry, BackpressureCause::QueueFull),
+            0
+        );
+        while !registry.slot(key).unwrap().lane().is_idle() {
+            glommio::timer::sleep(Duration::from_millis(1)).await;
+        }
     });
 }
 
@@ -1449,26 +1686,53 @@ fn stats_generation_hooks_close_withdraws_each_once() {
 
         let missing = SlotKey::new(key.namespace(), SpaceId::from([0xFF; 16])).unwrap();
         assert!(is_space_not_found(&refusal(
-            registry.published(missing, deadline).await
+            registry
+                .published(missing, JobClass::Foreground, deadline)
+                .await
         )));
         assert!(hooks.events.lock().is_empty());
 
-        drop(registry.published(key, deadline).await.unwrap());
+        drop(
+            registry
+                .published(key, JobClass::Foreground, deadline)
+                .await
+                .unwrap(),
+        );
         assert!(registry.evict_one());
-        drop(registry.published(key, deadline).await.unwrap());
+        drop(
+            registry
+                .published(key, JobClass::Foreground, deadline)
+                .await
+                .unwrap(),
+        );
         let slot = registry.slot(key).unwrap();
         assert!(registry.withdraw_for_reopen(key, &slot));
         drop(slot);
-        drop(registry.published(key, deadline).await.unwrap());
+        drop(
+            registry
+                .published(key, JobClass::Foreground, deadline)
+                .await
+                .unwrap(),
+        );
         let slot = registry.slot(key).unwrap();
         registry.begin_retire(&slot, delete_request()).unwrap();
         let draining = registry.drain_retired(&slot).unwrap();
 
-        drop(registry.published(fixture.key(1), deadline).await.unwrap());
+        drop(
+            registry
+                .published(fixture.key(1), JobClass::Foreground, deadline)
+                .await
+                .unwrap(),
+        );
         let staged = registry.slot(fixture.key(1)).unwrap();
         registry.begin_retire(&staged, delete_request()).unwrap();
 
-        drop(registry.published(fixture.key(2), deadline).await.unwrap());
+        drop(
+            registry
+                .published(fixture.key(2), JobClass::Foreground, deadline)
+                .await
+                .unwrap(),
+        );
         let faulted = registry.slot(fixture.key(2)).unwrap();
         registry.fault_slot(
             fixture.key(2),
@@ -1476,7 +1740,12 @@ fn stats_generation_hooks_close_withdraws_each_once() {
             SlotFault::new(c, delete_request(), None),
         );
 
-        drop(registry.published(fixture.key(3), deadline).await.unwrap());
+        drop(
+            registry
+                .published(fixture.key(3), JobClass::Foreground, deadline)
+                .await
+                .unwrap(),
+        );
         registry.close().await;
         registry.close().await;
         let events = hooks.events.lock();
@@ -1513,7 +1782,11 @@ fn stats_generation_hooks_slots_bound_by_residency() {
             for index in 0..usize::from(spaces) {
                 drop(
                     registry
-                        .published(fixture.key(index), within(Duration::from_secs(10)))
+                        .published(
+                            fixture.key(index),
+                            JobClass::Foreground,
+                            within(Duration::from_secs(10)),
+                        )
                         .await
                         .unwrap(),
                 );
@@ -1546,11 +1819,16 @@ fn a_reopen_marker_waits_for_a_busy_lane() {
         let key = fixture.key(0);
         let registry = fixture.registry(bounds(GIB, 15));
         let long = Duration::from_secs(10);
-        drop(registry.published(key, within(long)).await.unwrap());
+        drop(
+            registry
+                .published(key, JobClass::Foreground, within(long))
+                .await
+                .unwrap(),
+        );
         hold_write(&registry, key);
         let records = move_reopen_records(&fixture);
 
-        let mut call = Box::pin(registry.published(key, within(long)));
+        let mut call = Box::pin(registry.published(key, JobClass::Foreground, within(long)));
         assert!(
             futures_lite::future::poll_once(&mut call).await.is_none(),
             "a marked generation on a busy lane was served stale"
@@ -1570,7 +1848,7 @@ fn a_reopen_marker_on_a_lane_busy_past_the_deadline_is_refused() {
         let registry = fixture.registry(bounds(GIB, 15));
         drop(
             registry
-                .published(key, within(Duration::from_secs(10)))
+                .published(key, JobClass::Foreground, within(Duration::from_secs(10)))
                 .await
                 .unwrap(),
         );
@@ -1581,7 +1859,7 @@ fn a_reopen_marker_on_a_lane_busy_past_the_deadline_is_refused() {
             async {
                 refusal(
                     registry
-                        .published(key, within(Duration::from_millis(1)))
+                        .published(key, JobClass::Foreground, within(Duration::from_millis(1)))
                         .await,
                 )
             },

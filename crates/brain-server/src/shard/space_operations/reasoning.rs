@@ -13,7 +13,7 @@ use brain_protocol::envelope::request::{PlanRequest, ReasonRequest};
 use brain_protocol::envelope::response::ResponseBody;
 
 use super::reads::RecallCancellation;
-use super::registry::SlotRead;
+use super::registry::{JobClass, SlotRead};
 use super::SpaceOperations;
 
 impl SpaceOperations {
@@ -78,7 +78,9 @@ impl SpaceOperations {
             let reader = ctx
                 .transaction_space_reader(txn_id)?
                 .ok_or(OpError::TxnNotFound)?;
-            let published = self.published(key, Some(deadline_at)).await?;
+            let published = self
+                .published(key, JobClass::Foreground, Some(deadline_at))
+                .await?;
             if published.identity() != reader.identity() {
                 return Err(OpError::TxnNotFound);
             }
@@ -86,7 +88,12 @@ impl SpaceOperations {
         } else {
             let (_, read) = self
                 .registry
-                .acquire_read(key, self.wait_until(Some(deadline_at)), Some(&deadline))
+                .acquire_read(
+                    key,
+                    JobClass::Foreground,
+                    self.wait_until(Some(deadline_at)),
+                    Some(&deadline),
+                )
                 .await?;
             ReasoningRecords::Published(read)
         };

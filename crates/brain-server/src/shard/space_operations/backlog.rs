@@ -18,7 +18,7 @@ use brain_planner::executor::ResidentSpaceUse;
 use brain_workers::workers::SpaceDerivationTarget;
 use parking_lot::Mutex;
 
-use super::registry::SlotKey;
+use super::registry::{JobClass, SlotKey};
 use super::{unavailable, SpaceOperations};
 
 /// The most spaces whose queue length the shard tracks. A space beyond it is
@@ -142,7 +142,7 @@ impl SpaceOperations {
             .await;
         for key in marked {
             let target = SpaceDerivationTarget::new(key.namespace(), key.space());
-            let measured = match self.published(key, None).await {
+            let measured = match self.published(key, JobClass::Background, None).await {
                 Ok(published) => {
                     let read = published.read();
                     drop(published);

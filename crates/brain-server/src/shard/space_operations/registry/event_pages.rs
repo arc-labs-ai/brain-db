@@ -17,7 +17,7 @@ use brain_planner::executor::{PinnedRecordsSnapshot, QueryDeadline, ResidentSpac
 use zeroize::Zeroizing;
 
 use super::{
-    unavailable, LaneWork, NamespaceCustody, OpError, Ordering, PublishedRead,
+    unavailable, JobClass, LaneWork, NamespaceCustody, OpError, Ordering, PublishedRead,
     ResidentSpaceRecords, SlotKey, SlotRead, SpaceIdentity, SpaceReadCapacity, SpaceRegistry,
 };
 use crate::network::auth::AuthStore;
@@ -590,7 +590,12 @@ impl<J: LaneWork> SpaceRegistry<J> {
             })
             .await?;
         let (published, read) = self
-            .acquire_read(binding.key, open_until, Some(deadline))
+            .acquire_read(
+                binding.key,
+                JobClass::Foreground,
+                open_until,
+                Some(deadline),
+            )
             .await?;
         let generation = PageGeneration::new(&published);
         let custody = {

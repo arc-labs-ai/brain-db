@@ -708,7 +708,7 @@ mod tests {
     use redb::ReadableTable;
 
     use super::*;
-    use crate::shard::space_operations::RegistryBounds;
+    use crate::shard::space_operations::{JobClass, RegistryBounds};
     use crate::shard::WalReplyDisposition;
 
     struct Fixture {
@@ -860,7 +860,7 @@ mod tests {
 
         async fn reader(&self) -> SlotRead {
             self.owner
-                .published(self.key, None)
+                .published(self.key, JobClass::Foreground, None)
                 .await
                 .unwrap()
                 .read()
@@ -907,7 +907,11 @@ mod tests {
         }
 
         async fn readiness(&self) -> StatsReconcile {
-            let published = self.owner.published(self.key, None).await.unwrap();
+            let published = self
+                .owner
+                .published(self.key, JobClass::Foreground, None)
+                .await
+                .unwrap();
             let read = published.read().unwrap();
             drop(published);
             let span = tracing::Span::current();

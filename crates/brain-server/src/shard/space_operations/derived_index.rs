@@ -72,7 +72,10 @@ impl SpaceOperations {
         batch: SpaceLinkBatch,
     ) -> Result<SpaceLinkApplied, SpaceDerivationPortError> {
         let key = SlotKey::new(target.namespace(), target.space()).map_err(port_error)?;
-        let published = self.published(key, None).await.map_err(port_error)?;
+        let published = self
+            .published(key, JobClass::Background, None)
+            .await
+            .map_err(port_error)?;
         let revision = published
             .vectors()
             .memory_revision()

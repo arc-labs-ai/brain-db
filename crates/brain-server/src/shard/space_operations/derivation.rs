@@ -363,7 +363,11 @@ impl SpaceOperations {
         let deadline = self.wait_until(None);
         let mut page_admission = self.schema_admission.as_ref();
         loop {
-            let read = match self.registry.acquire_read(key, deadline, None).await {
+            let read = match self
+                .registry
+                .acquire_read(key, JobClass::Background, deadline, None)
+                .await
+            {
                 Ok((_published, read)) => read,
                 Err(error) => return Err(self.port_refusal(target, error).await),
             };
@@ -485,7 +489,7 @@ impl SpaceOperations {
         let key = SlotKey::new(target.namespace(), target.space()).map_err(port_error)?;
         let read = match self
             .registry
-            .acquire_read(key, self.wait_until(None), None)
+            .acquire_read(key, JobClass::Background, self.wait_until(None), None)
             .await
         {
             Ok((_published, read)) => read,

@@ -15,7 +15,7 @@ use brain_protocol::{ExtractionMode, SpaceCreateRequest, SpaceCreateResponse};
 
 use super::super::PublicationCache;
 use super::errors::{custody_refusal, unavailable};
-use super::registry::SlotKey;
+use super::registry::{JobClass, SlotKey};
 use super::SpaceOperations;
 
 impl SpaceOperations {
@@ -107,7 +107,7 @@ impl SpaceOperations {
         active: ActiveSpaceProvision,
         extraction: Option<ExtractionMode>,
     ) -> Result<SpaceCreateResponse, OpError> {
-        let published = match self.published(key, None).await {
+        let published = match self.published(key, JobClass::Foreground, None).await {
             Err(OpError::NotFound { what: "space", .. }) => return Err(space_being_deleted()),
             published => published?,
         };

@@ -39,7 +39,7 @@ use redb::ReadableTable;
 use zeroize::Zeroizing;
 
 use super::errors::unavailable;
-use super::registry::EventCursor;
+use super::registry::{EventCursor, JobClass};
 use super::{now_unix_nanos, require_scope, RecallCredential, SlotRead, SpaceOperations};
 
 pub struct RecallCancellation {
@@ -158,7 +158,7 @@ impl SpaceOperations {
         let key = self.slot_key(&caller).await?;
         let (_, read) = self
             .registry
-            .acquire_read(key, self.wait_until(None), None)
+            .acquire_read(key, JobClass::Foreground, self.wait_until(None), None)
             .await?;
         let lexical = if page.is_some() {
             self.registry.lexical_reader().cloned()
@@ -222,7 +222,7 @@ impl SpaceOperations {
         let key = self.slot_key(&caller).await?;
         let (_, read) = self
             .registry
-            .acquire_read(key, self.wait_until(None), None)
+            .acquire_read(key, JobClass::Foreground, self.wait_until(None), None)
             .await?;
         blocking_storage(move || {
             let now = super::now_unix_nanos()?;
@@ -269,7 +269,7 @@ impl SpaceOperations {
         let key = self.slot_key(&caller).await?;
         let (_, read) = self
             .registry
-            .acquire_read(key, self.wait_until(None), None)
+            .acquire_read(key, JobClass::Foreground, self.wait_until(None), None)
             .await?;
         let span = tracing::Span::current();
         glommio::executor()
@@ -294,7 +294,7 @@ impl SpaceOperations {
         let key = self.slot_key(&caller).await?;
         let (_, read) = self
             .registry
-            .acquire_read(key, self.wait_until(None), None)
+            .acquire_read(key, JobClass::Foreground, self.wait_until(None), None)
             .await?;
         let grace = self.forget_grace;
         let span = tracing::Span::current();
@@ -321,7 +321,7 @@ impl SpaceOperations {
         let key = self.slot_key(&caller).await?;
         let (_, read) = self
             .registry
-            .acquire_read(key, self.wait_until(None), None)
+            .acquire_read(key, JobClass::Foreground, self.wait_until(None), None)
             .await?;
         let budget = self.processing_flow().budget();
         blocking_storage(move || {
@@ -410,7 +410,7 @@ impl SpaceOperations {
         let key = self.slot_key(&caller).await?;
         let (_, read) = self
             .registry
-            .acquire_read(key, self.wait_until(None), None)
+            .acquire_read(key, JobClass::Foreground, self.wait_until(None), None)
             .await?;
         let request = request.with_memory_list_settings(
             brain_ops::handlers::memory_list::MemoryListSettings::new(
@@ -456,7 +456,7 @@ impl SpaceOperations {
         let key = self.slot_key(&caller).await?;
         let (_, read) = self
             .registry
-            .acquire_read(key, self.wait_until(None), None)
+            .acquire_read(key, JobClass::Foreground, self.wait_until(None), None)
             .await?;
         let grace = self.forget_grace;
         blocking_storage(move || {
@@ -485,7 +485,12 @@ impl SpaceOperations {
             async {
                 let key = self.slot_key(caller).await?;
                 self.registry
-                    .acquire_read(key, self.wait_until(Some(deadline_at)), Some(deadline))
+                    .acquire_read(
+                        key,
+                        JobClass::Foreground,
+                        self.wait_until(Some(deadline_at)),
+                        Some(deadline),
+                    )
                     .await
                     .map(|(_, read)| read)
             },
@@ -701,7 +706,9 @@ impl SpaceOperations {
         deadline.check().map_err(OpError::RecallInterrupted)?;
         let key = self.slot_key(&caller).await?;
         let (published, reader) = if let Some(pinned) = pinned_reader {
-            let published = self.published(key, Some(deadline_at)).await?;
+            let published = self
+                .published(key, JobClass::Foreground, Some(deadline_at))
+                .await?;
             deadline.check().map_err(OpError::RecallInterrupted)?;
             if pinned.identity() != published.identity() {
                 return Err(OpError::TxnNotFound);
@@ -710,7 +717,12 @@ impl SpaceOperations {
         } else {
             let (published, read) = self
                 .registry
-                .acquire_read(key, self.wait_until(Some(deadline_at)), Some(&deadline))
+                .acquire_read(
+                    key,
+                    JobClass::Foreground,
+                    self.wait_until(Some(deadline_at)),
+                    Some(&deadline),
+                )
                 .await?;
             (published, read.records().clone())
         };

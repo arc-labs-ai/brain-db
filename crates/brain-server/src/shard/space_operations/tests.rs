@@ -1489,7 +1489,10 @@ fn read_refused_at_permit_counts_nothing() {
         let (owner, _) = fixture.owner();
         let caller = fixture.first_party_caller(fixture.first);
         let key = SlotKey::new(fixture.namespace, caller.space_id).unwrap();
-        let published = owner.published(key, None).await.unwrap();
+        let published = owner
+            .published(key, JobClass::Foreground, None)
+            .await
+            .unwrap();
 
         for draining in [true, false] {
             let mut held_reads = Vec::new();
@@ -1579,7 +1582,11 @@ fn txn_reader_foreign_generation_counts_no_read() {
         for state in ["cold", "resident"] {
             if state == "resident" {
                 assert_eq!(
-                    owner.published(key, None).await.unwrap().identity(),
+                    owner
+                        .published(key, JobClass::Foreground, None)
+                        .await
+                        .unwrap()
+                        .identity(),
                     fixture.first
                 );
             }
@@ -5556,7 +5563,12 @@ mod links {
 
     async fn queued_links(fixture: &Fixture, owner: &Arc<SpaceOperations>) -> Vec<MemoryId> {
         let key = SlotKey::new(fixture.namespace, fixture.first.space()).unwrap();
-        let read = owner.published(key, None).await.unwrap().read().unwrap();
+        let read = owner
+            .published(key, JobClass::Foreground, None)
+            .await
+            .unwrap()
+            .read()
+            .unwrap();
         read.records()
             .with_scoped_snapshot(unavailable, |txn, _| {
                 link_queue(txn, 8).map_err(unavailable)
@@ -5751,7 +5763,12 @@ mod links {
             owner: &Arc<SpaceOperations>,
         ) -> Vec<EmbedCandidate> {
             let key = SlotKey::new(fixture.namespace, fixture.first.space()).unwrap();
-            let read = owner.published(key, None).await.unwrap().read().unwrap();
+            let read = owner
+                .published(key, JobClass::Foreground, None)
+                .await
+                .unwrap()
+                .read()
+                .unwrap();
             read.records()
                 .with_scoped_snapshot(unavailable, |txn, _| {
                     entity_embed_queue(txn, read.keys(), 16).map_err(unavailable)

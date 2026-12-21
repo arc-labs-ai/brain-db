@@ -128,7 +128,12 @@ fn encode_marks_no_statement_vector_hint() {
         deliver(drain.recv_async().await.unwrap(), &owner, Lsn(3));
         let created = claim.await.unwrap();
         let key = SlotKey::new(fixture.namespace, fixture.first.space()).unwrap();
-        let read = owner.published(key, None).await.unwrap().read().unwrap();
+        let read = owner
+            .published(key, JobClass::Foreground, None)
+            .await
+            .unwrap()
+            .read()
+            .unwrap();
         let source = read
             .records()
             .with_scoped_snapshot(unavailable, |txn, scope| {

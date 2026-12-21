@@ -129,7 +129,10 @@ mod tests {
                     let key = seed_owner.slot_key(&caller).await.unwrap();
                     let namespace = key.namespace();
                     let memory = |slot| MemoryId::pack(namespace.raw(), slot, 1);
-                    let seed = seed_owner.published(key, None).await.unwrap();
+                    let seed = seed_owner
+                        .published(key, JobClass::Foreground, None)
+                        .await
+                        .unwrap();
                     let identity = seed.identity();
                     let (missing_key, missing_value) = seed
                         .records()
