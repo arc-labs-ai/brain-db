@@ -1391,7 +1391,7 @@ impl SpaceOperations {
                         .collect(),
                     _ => Vec::new(),
                 };
-                let leaves_lexical_changes = lexical.iter().any(LexicalChange::changes_source);
+                let leaves_lexical_changes = lexical.iter().any(LexicalChange::changes_statements);
                 let lexically_filed = if can_project_memory && self.lexical.memory_enabled() {
                     self.publish_memory_lexical(&published, lsn, &lexical, derived_sources).await
                         .inspect_err(|error| tracing::warn!(%error, wal_lsn = lsn.raw(), "memory lexical prefix could not be published"))

@@ -171,7 +171,10 @@ pub fn record_cascade_change(
 pub struct CascadeSummary {
     pub history_events: CascadeHistory,
     pub scanned: u64,
-    pub evidence_dropped: u64,
+    /// The statements that lost the forgotten evidence and kept other
+    /// evidence, in the order the cascade changed them. Each stays current
+    /// with a shorter source list.
+    pub evidence_dropped: Vec<brain_core::StatementId>,
     /// Statements whose evidence emptied but that were kept rather than
     /// tombstoned. Only reachable with a zero `confidence_threshold`,
     /// which production does not use.
@@ -490,7 +493,9 @@ fn cascade_affected_statements(
                 prior_overflow_id,
                 undo_outcome::EVIDENCE_DROPPED,
             )?;
-            summary.evidence_dropped += 1;
+            summary
+                .evidence_dropped
+                .push(brain_core::StatementId::from_bytes(row.statement_id_bytes));
         }
     } // table handles dropped before tombstone / overflow-reclaim re-open.
 
@@ -2374,7 +2379,7 @@ pub mod statement_cascade_overflow_tests {
             cascade_forget_to_statements(&txn, memories[0], 0.2, 100, NOW + 1, soft_undo())
                 .unwrap();
         txn.commit().unwrap();
-        assert_eq!(summary.evidence_dropped, 1);
+        assert_eq!(summary.evidence_dropped.len(), 1);
         assert!(statement_row(&db, id).is_readable());
         assert_statement_counts(&db, identity, &memories, |i| u64::from(i == 1));
 
@@ -2402,7 +2407,7 @@ pub mod statement_cascade_overflow_tests {
         let summary =
             cascade_forget_to_statements(&wtxn, memory_ids[0], 0.2, 100, NOW + 1, None).unwrap();
         wtxn.commit().unwrap();
-        assert_eq!(summary.evidence_dropped, 1);
+        assert_eq!(summary.evidence_dropped.len(), 1);
         assert_eq!(summary.tombstoned_statement_ids.len(), 0);
 
         let row = statement_row(&db, stmt);
@@ -2620,7 +2625,7 @@ pub mod statement_cascade_overflow_tests {
         let summary =
             cascade_forget_to_statements(&wtxn, memory_ids[0], 0.2, 100, NOW + 1, None).unwrap();
         wtxn.commit().unwrap();
-        assert_eq!(summary.evidence_dropped, 1);
+        assert_eq!(summary.evidence_dropped.len(), 1);
         assert_eq!(summary.tombstoned_statement_ids.len(), 0);
 
         // Forgotten memory's row is gone; the survivor's row stays.
@@ -2697,7 +2702,7 @@ pub mod statement_cascade_overflow_tests {
         let summary =
             cascade_forget_to_statements(&wtxn, memory_ids[7], 0.05, 100, NOW + 1, None).unwrap();
         wtxn.commit().unwrap();
-        assert_eq!(summary.evidence_dropped, 1);
+        assert_eq!(summary.evidence_dropped.len(), 1);
 
         let after_row = statement_row(&db, stmt);
         let after = after_row.confidence;
@@ -2737,7 +2742,7 @@ pub mod statement_cascade_overflow_tests {
             cascade_forget_to_statements(&wtxn, memory_ids[0], 0.2, 100, NOW + 1, soft_undo())
                 .unwrap();
         wtxn.commit().unwrap();
-        assert_eq!(summary.evidence_dropped, 1);
+        assert_eq!(summary.evidence_dropped.len(), 1);
         assert!(!evidence_row_present(&db, memory_ids[0], stmt));
         assert_eq!(statement_row(&db, stmt).evidence_inline.len(), 1);
 
@@ -3074,7 +3079,7 @@ mod tests {
         };
         assert_eq!(before_reclaim.scanned, 4);
         assert_eq!(before_reclaim.tombstoned_statement_ids, vec![inline]);
-        assert_eq!(before_reclaim.evidence_dropped, 1);
+        assert_eq!(before_reclaim.evidence_dropped.len(), 1);
 
         db.apply_reclaim(
             1,
@@ -3188,7 +3193,7 @@ mod tests {
         let after_reclaim =
             cascade_forget_to_statements(&wtxn, forgotten, 0.2, 256, NOW + 1, None).unwrap();
         wtxn.commit().unwrap();
-        assert_eq!(after_reclaim.evidence_dropped, 0);
+        assert!(after_reclaim.evidence_dropped.is_empty());
         assert!(after_reclaim.tombstoned_statement_ids.is_empty());
         assert_eq!(after_reclaim.kept_stale, 0);
         assert_eq!(statement_row(&db, inline), inline_after);

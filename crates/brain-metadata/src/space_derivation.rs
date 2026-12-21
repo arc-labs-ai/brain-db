@@ -2744,6 +2744,7 @@ fn apply_space_derivation_member(
     for entity in rows.entities.iter().chain(&rows.actors) {
         entity_embed_enqueue(txn, *entity, derivation.derived_at_unix_nanos)?;
     }
+    let mut obliged = false;
     if let DerivationOrigin::Extraction { memory_id } = derivation.origin {
         extraction_queue_remove(txn, memory_id)?;
         if let Some(member) = member {
@@ -2765,7 +2766,17 @@ fn apply_space_derivation_member(
                 } else {
                     progress.apply(txn, &derivation.body, &rows, derivation.usage)?;
                 }
+                obliged = true;
             }
+        }
+    }
+    if member.is_some() && !obliged && !receipt.stale {
+        for subject in rows.unobliged_lexical_subjects(derivation.origin) {
+            lexical_publication::track_lexical_change(
+                txn,
+                lexical_publication::PendingLexicalChange::new(lsn, subject),
+            )
+            .map_err(derivation_settlement_error)?;
         }
     }
     receipt.counts = rows.counts;
@@ -2885,9 +2896,7 @@ impl DerivationProgress {
         }
 
         let mut publications = Vec::new();
-        let publishes = !rows.documents.is_empty()
-            || !rows.search_documents.is_empty()
-            || !rows.retracted.is_empty();
+        let publishes = rows.publishes();
         if publishes {
             publications.push(Obligation::new(
                 Stage::LexicalPublication,
@@ -3118,6 +3127,42 @@ struct GraphRows {
     search_documents: Vec<DerivedSearchDocument>,
     supersessions: memory_links::Supersessions,
     objects: Vec<CommittedObject>,
+}
+
+impl GraphRows {
+    /// Whether the rows change a statement document: the derivation's source
+    /// has a lexical publication to make.
+    fn publishes(&self) -> bool {
+        !self.documents.is_empty()
+            || !self.search_documents.is_empty()
+            || !self.retracted.is_empty()
+    }
+
+    /// The statement documents a committed derivation of `origin` changed
+    /// when no write's lexical publication follows them: a re-derived source,
+    /// or each fact and evidence source a graph write wrote.
+    fn unobliged_lexical_subjects(&self, origin: DerivationOrigin) -> Vec<LexicalSubject> {
+        match origin {
+            DerivationOrigin::Extraction { memory_id } => {
+                if self.publishes() {
+                    vec![LexicalSubject::Source(memory_id)]
+                } else {
+                    Vec::new()
+                }
+            }
+            DerivationOrigin::Request { .. } => self
+                .documents
+                .iter()
+                .map(|document| LexicalSubject::Fact(document.id))
+                .chain(self.retracted.iter().map(|&id| LexicalSubject::Fact(id)))
+                .chain(
+                    self.search_documents
+                        .iter()
+                        .map(|document| LexicalSubject::Source(document.source())),
+                )
+                .collect(),
+        }
+    }
 }
 
 /// What a re-derivation withdrew from its source's previous assertion set,

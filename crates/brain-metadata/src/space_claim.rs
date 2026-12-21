@@ -26,6 +26,7 @@ use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 
 use crate::entity::ops::require_live;
 use crate::schema::predicate::{predicate_id_by_qname, predicate_intern_or_get, PredicateOpError};
+use crate::space_derivation::{track_lexical_change, LexicalSubject, PendingLexicalChange};
 use crate::space_schema::{space_predicate_rule, SpacePredicateRule};
 use crate::statement::{
     statement_create_resolved, statement_schema_version, CellEnding, StatementOpError,
@@ -126,6 +127,8 @@ pub enum SpaceClaimError {
     PredicateName(String),
     #[error("claim ending names {claims} claims, more than a receipt records")]
     ReceiptTooLarge { claims: usize },
+    #[error("claim lexical change: {0}")]
+    LexicalChange(#[from] crate::space_settlement::SettlementError),
 }
 
 /// A caller-authored claim whose evidence belongs to one generation owner. It is stored under
@@ -514,6 +517,10 @@ pub fn apply_space_claim_in_txn(
         let mut table = txn.open_table(RECEIPTS)?;
         table.insert(&key, bytes.as_slice())?;
     }
+    track_lexical_change(
+        txn,
+        PendingLexicalChange::new(lsn, LexicalSubject::Fact(receipt.stored_statement_id())),
+    )?;
     Ok(SpaceClaimOutcome::Inserted(receipt))
 }
 

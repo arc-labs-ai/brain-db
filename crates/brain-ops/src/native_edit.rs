@@ -555,7 +555,8 @@ pub fn edit_refusal(error: SpaceEditError) -> OpError {
         | SpaceEditError::MissingLsn) => OpError::PermanentFault(format!("space edit: {error}")),
         error @ (SpaceEditError::Table(_)
         | SpaceEditError::Storage(_)
-        | SpaceEditError::Commit(_)) => OpError::Internal(format!("space edit: {error}")),
+        | SpaceEditError::Commit(_)
+        | SpaceEditError::LexicalChange(_)) => OpError::Internal(format!("space edit: {error}")),
     }
 }
 

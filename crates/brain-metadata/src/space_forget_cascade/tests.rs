@@ -369,7 +369,7 @@ fn space_hard_forget_tombstones_sole_evidence_dependents_and_keeps_multi_evidenc
     let cascade = forget(&f.db, f.only, SpaceForgetTransition::HardFromActive);
 
     assert_eq!(cascade.statements_tombstoned, vec![f.sole]);
-    assert_eq!(cascade.statements_evidence_dropped, 1);
+    assert_eq!(cascade.statements_evidence_dropped.len(), 1);
     assert_eq!(cascade.relations_tombstoned, 1);
     assert_eq!(cascade.relations_evidence_dropped, 1);
     assert_eq!(cascade.mentions_archived, 1);
@@ -441,7 +441,7 @@ fn space_forget_cascade_and_revert_replay_as_no_ops() {
 
     let again = forget(&f.db, f.only, SpaceForgetTransition::SoftFromActive);
     assert!(again.statements_tombstoned.is_empty());
-    assert_eq!(again.statements_evidence_dropped, 0);
+    assert!(again.statements_evidence_dropped.is_empty());
     assert_eq!(again.relations_tombstoned, 0);
     assert_eq!(again.relations_evidence_dropped, 0);
     assert_eq!(

@@ -2638,9 +2638,9 @@ impl SessionForget<'_> {
 
 /// Files a forgotten memory's session entry by its new state and runs the
 /// FORGET cascade in the same transaction, recording at `lsn` the lexical
-/// changes it leaves: the memory's statement documents and each fact it
-/// tombstoned. Returns history events for the caller to append at the
-/// committing WAL position.
+/// changes it leaves: the memory's statement documents, each fact it
+/// tombstoned and each fact whose source list it shortened. Returns history
+/// events for the caller to append at the committing WAL position.
 #[cfg(target_os = "linux")]
 pub fn cascade_space_forget(
     txn: &StatementWriteTransaction,
@@ -2699,6 +2699,7 @@ pub fn cascade_space_forget(
             cascade
                 .statements_tombstoned
                 .iter()
+                .chain(&cascade.statements_evidence_dropped)
                 .map(|&statement| LexicalSubject::Fact(statement)),
         );
         for subject in changes {

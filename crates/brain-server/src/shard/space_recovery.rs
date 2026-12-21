@@ -1374,6 +1374,7 @@ impl ReplayGeneration {
             SpaceClaimError::Table(_)
             | SpaceClaimError::Storage(_)
             | SpaceClaimError::Commit(_)
+            | SpaceClaimError::LexicalChange(_)
             | SpaceClaimError::Statement(
                 brain_metadata::statement::StatementOpError::Storage(_)
                 | brain_metadata::statement::StatementOpError::Table(_),
@@ -2453,6 +2454,7 @@ fn edit_refusal(
         SpaceEditError::Table(_)
         | SpaceEditError::Storage(_)
         | SpaceEditError::Commit(_)
+        | SpaceEditError::LexicalChange(_)
         | SpaceEditError::Statement(StatementOpError::Storage(_) | StatementOpError::Table(_)) => {
             MetadataSinkError::Transient(detail)
         }

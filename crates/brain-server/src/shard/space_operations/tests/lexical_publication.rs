@@ -944,3 +944,392 @@ fn recovery_with_nothing_pending_takes_no_lane_job_and_counts_nothing() {
         lexical.stop().await;
     });
 }
+
+/// The caller every claim, edit and graph write below runs as, for the write
+/// committed at `lsn`: each write has an operation key of its own.
+fn writer_caller(fixture: &Fixture, lsn: u64) -> RequestCaller {
+    fixture
+        .caller(fixture.first, Some(SubjectId::from_bytes([9; 16])))
+        .with_operation_key(u128::from(lsn).to_be_bytes())
+}
+
+fn inline(memories: &[MemoryId]) -> brain_protocol::EvidenceRefWire {
+    brain_protocol::EvidenceRefWire::Inline(
+        memories.iter().map(|memory| memory.to_be_bytes()).collect(),
+    )
+}
+
+fn assertion(
+    subject: [u8; 16],
+    object: &str,
+    evidence: &[MemoryId],
+) -> brain_protocol::StatementCreateRequest {
+    use brain_protocol::{StatementKindWire, StatementObjectWire, StatementValueWire};
+    brain_protocol::StatementCreateRequest {
+        kind: StatementKindWire::Fact,
+        subject,
+        predicate: format!("{NAMESPACE}:affect"),
+        object: StatementObjectWire::Value(StatementValueWire::Text(object.into())),
+        confidence: 0.9,
+        evidence: inline(evidence),
+        extractor_id: 0,
+        valid_from_unix_nanos: 0,
+        valid_to_unix_nanos: 0,
+        event_at_unix_nanos: 0,
+        schema_version: 0,
+        session_id: 0,
+        act_as: None,
+    }
+}
+
+impl LexicalOwner {
+    /// Run `write`, committing the record it appends at `lsn`.
+    async fn written<T: 'static>(
+        &self,
+        lsn: u64,
+        write: impl std::future::Future<Output = Result<T, OpError>> + 'static,
+    ) -> T {
+        let task = glommio::spawn_local(write.in_current_span());
+        deliver(
+            self.drain.recv_async().await.unwrap(),
+            &self.owner,
+            Lsn(lsn),
+        );
+        task.await.unwrap()
+    }
+
+    /// Create the entity `name` of the type whose name ends in `kind`.
+    async fn entity(&self, fixture: &Fixture, kind: &str, name: &str, lsn: u64) -> [u8; 16] {
+        let caller = writer_caller(fixture, lsn);
+        let read = brain_ops::NativeSpaceRead::prepare(
+            &caller,
+            RequestBody::EntityTypeList(brain_protocol::EntityTypeListRequest { act_as: None }),
+        )
+        .unwrap();
+        let ResponseBody::EntityTypeList(types) = self
+            .owner
+            .clone()
+            .read_space(caller.clone(), read)
+            .await
+            .unwrap()
+        else {
+            panic!("ENTITY_TYPE_LIST answers a type list");
+        };
+        let entity_type_id = types
+            .items
+            .iter()
+            .find(|item| item.type_qname.ends_with(kind))
+            .expect("the schema declares the entity type")
+            .entity_type_id;
+        let body = RequestBody::EntityCreate(brain_protocol::EntityCreateRequest {
+            entity_type_id,
+            canonical_name: name.into(),
+            aliases: Vec::new(),
+            attributes_blob: Vec::new(),
+            session_id: 0,
+            act_as: None,
+        });
+        let ResponseBody::EntityCreate(created) = self
+            .written(lsn, self.owner.clone().write_graph(caller, body))
+            .await
+        else {
+            panic!("ENTITY_CREATE answers the entity it created");
+        };
+        created.entity_id
+    }
+
+    /// Assert `subject` affects `object` directly, on `evidence`.
+    async fn claim(
+        &self,
+        fixture: &Fixture,
+        subject: [u8; 16],
+        object: &str,
+        evidence: &[MemoryId],
+        lsn: u64,
+    ) -> [u8; 16] {
+        let body = RequestBody::StatementCreate(assertion(subject, object, evidence));
+        self.written(
+            lsn,
+            self.owner
+                .clone()
+                .write_claim(writer_caller(fixture, lsn), body),
+        )
+        .await
+        .statement_id
+    }
+
+    /// Supersede `old` with `subject` affecting `object`, on `evidence`.
+    async fn supersede(
+        &self,
+        fixture: &Fixture,
+        old: [u8; 16],
+        subject: [u8; 16],
+        object: &str,
+        evidence: &[MemoryId],
+        lsn: u64,
+    ) {
+        let body = RequestBody::StatementSupersede(brain_protocol::StatementSupersedeRequest {
+            old_statement_id: old,
+            new_statement: assertion(subject, object, evidence),
+            act_as: None,
+        });
+        let answer = self
+            .written(
+                lsn,
+                self.owner.clone().edit(writer_caller(fixture, lsn), body),
+            )
+            .await;
+        assert!(
+            matches!(answer, ResponseBody::StatementSupersede(_)),
+            "{answer:?}"
+        );
+    }
+
+    /// Relate `from` to `to`, on `evidence`.
+    async fn relate(
+        &self,
+        fixture: &Fixture,
+        from: [u8; 16],
+        to: [u8; 16],
+        evidence: &[MemoryId],
+        lsn: u64,
+    ) {
+        let body = RequestBody::RelationCreate(brain_protocol::RelationCreateRequest {
+            relation_type: "brain:related_to".into(),
+            definition: None,
+            from_entity: from,
+            to_entity: to,
+            properties_blob: Vec::new(),
+            evidence: inline(evidence),
+            extractor_id: 0,
+            confidence: 0.9,
+            valid_from_unix_nanos: 0,
+            valid_to_unix_nanos: 0,
+            session_id: 0,
+            act_as: None,
+        });
+        let answer = self
+            .written(
+                lsn,
+                self.owner
+                    .clone()
+                    .write_graph(writer_caller(fixture, lsn), body),
+            )
+            .await;
+        assert!(
+            matches!(answer, ResponseBody::RelationCreate(_)),
+            "{answer:?}"
+        );
+    }
+
+    /// Statement postings matching `term`.
+    fn hits(&self, fixture: &Fixture, term: &str) -> Vec<RankedItemId> {
+        TantivyLexicalRetriever::new(Arc::clone(&self.indexes))
+            .retrieve(
+                fixture.namespace,
+                &[fixture.first.space()],
+                &LexicalQuery {
+                    terms: vec![term.into()],
+                    ..Default::default()
+                },
+                LexicalScope::StatementText,
+                &LexicalRetrieverConfig::default(),
+            )
+            .unwrap()
+            .into_iter()
+            .map(|hit| hit.id)
+            .collect()
+    }
+
+    /// Whether any committed statement document of the space lists `memory`
+    /// as a fact's or a derived document's source. A space this process has
+    /// not opened an index for lists none.
+    fn cites(&self, fixture: &Fixture, memory: MemoryId) -> bool {
+        use tantivy::collector::Count;
+        use tantivy::query::TermQuery;
+        use tantivy::schema::IndexRecordOption;
+        let Some(lexical) = self
+            .indexes
+            .get_existing(brain_index::SpaceAddress::new(
+                fixture.namespace,
+                fixture.first.space(),
+            ))
+            .unwrap()
+        else {
+            return false;
+        };
+        let index = &lexical.statements.index;
+        let searcher = index.reader().unwrap().searcher();
+        ["fact_source", "derived_source"].into_iter().any(|name| {
+            let field = index.schema().get_field(name).unwrap();
+            let query = TermQuery::new(
+                tantivy::Term::from_field_bytes(field, &memory.to_be_bytes()),
+                IndexRecordOption::Basic,
+            );
+            searcher.search(&query, &Count).unwrap() > 0
+        })
+    }
+}
+
+/// The two entities every written fact and relation below names, created
+/// and published by a live owner, with memories 1 and 2 encoded.
+async fn named_entities(fixture: &Fixture, policy: CommitPolicy) -> ([u8; 16], [u8; 16]) {
+    let live = LexicalOwner::start(fixture, policy);
+    encode(fixture, &live.owner, &live.drain, 1, 2).await;
+    encode(fixture, &live.owner, &live.drain, 2, 3).await;
+    let person = live.entity(fixture, ":Person", "Peter Gibbons", 4).await;
+    let company = live
+        .entity(fixture, ":Concept", "Globex Industries", 5)
+        .await;
+    live.stop().await;
+    (person, company)
+}
+
+/// The terms the claim and the superseding edit below make searchable.
+const WRITTEN_TERMS: [&str; 2] = ["Initech", "Hooli"];
+
+/// A fact asserted directly, a superseding edit's new fact and a relation a
+/// graph write created, each written in a process that crashed before the
+/// statement indexer committed anything of them, are searchable when the
+/// space is next opened.
+#[test]
+fn asserted_superseding_and_graph_written_facts_lost_to_a_crash_are_searchable_when_the_space_reopens(
+) {
+    let fixture = Fixture::with_assertion_schema();
+    run_on_shard(move || async move {
+        let policy = CommitPolicy::new(256, Duration::from_secs(60));
+        let (person, company) = named_entities(&fixture, policy).await;
+        let memory = [fixture.memory(1)];
+
+        let crashed = LexicalOwner::start_with(&fixture, policy, IndexerLink::severed(), true);
+        let claimed = crashed.claim(&fixture, person, "Initech", &memory, 6).await;
+        crashed
+            .supersede(&fixture, claimed, person, "Hooli", &memory, 7)
+            .await;
+        crashed
+            .relate(&fixture, person, company, &[fixture.memory(2)], 8)
+            .await;
+        for term in WRITTEN_TERMS {
+            assert!(
+                crashed.hits(&fixture, term).is_empty(),
+                "the crash lost the write that indexes {term}"
+            );
+        }
+        assert!(
+            !crashed.cites(&fixture, fixture.memory(2)),
+            "the crash lost the relation's document"
+        );
+        crashed.stop().await;
+
+        let restarted = LexicalOwner::start(&fixture, policy);
+        restarted.reopen_space(&fixture).await;
+        for term in WRITTEN_TERMS {
+            assert!(
+                !restarted.hits(&fixture, term).is_empty(),
+                "the write that indexes {term} is searchable after the space reopens"
+            );
+        }
+        assert!(
+            restarted.cites(&fixture, fixture.memory(2)),
+            "the relation's document is searchable after the space reopens"
+        );
+        restarted.stop().await;
+    });
+}
+
+/// A fact asserted directly, a superseding edit's new fact and a relation a
+/// graph write created, each lost to a crash, fail to publish when the space
+/// is next opened because the indexer has the space's writer away; once the
+/// indexer resumes the space they are searchable, with no further write to
+/// the space.
+#[test]
+fn asserted_superseding_and_graph_written_facts_whose_index_update_failed_are_searchable_when_the_indexer_resumes(
+) {
+    let fixture = Fixture::with_assertion_schema();
+    run_on_shard(move || async move {
+        let policy = CommitPolicy::new(256, Duration::from_secs(60));
+        let (person, company) = named_entities(&fixture, policy).await;
+        let memory = [fixture.memory(1)];
+
+        let crashed = LexicalOwner::start_with(&fixture, policy, IndexerLink::severed(), true);
+        let claimed = crashed.claim(&fixture, person, "Initech", &memory, 6).await;
+        crashed
+            .supersede(&fixture, claimed, person, "Hooli", &memory, 7)
+            .await;
+        crashed
+            .relate(&fixture, person, company, &[fixture.memory(2)], 8)
+            .await;
+        crashed.stop().await;
+
+        let lexical = LexicalOwner::start(&fixture, policy);
+        lexical.quiesce(&fixture).await;
+        lexical.reopen_space(&fixture).await;
+        for term in WRITTEN_TERMS {
+            assert!(
+                lexical.hits(&fixture, term).is_empty(),
+                "the index update for {term} failed while the writer was away"
+            );
+        }
+        assert!(!lexical.cites(&fixture, fixture.memory(2)));
+
+        lexical.resume(&fixture).await;
+
+        for term in WRITTEN_TERMS {
+            assert!(
+                !lexical.hits(&fixture, term).is_empty(),
+                "the write that indexes {term} is searchable once the indexer resumes"
+            );
+        }
+        assert!(
+            lexical.cites(&fixture, fixture.memory(2)),
+            "the relation's document is searchable once the indexer resumes"
+        );
+        lexical.stop().await;
+    });
+}
+
+/// A fact evidenced by two memories loses one of them to a FORGET in a
+/// process that crashed before the statement indexer committed anything of
+/// it. When the space is next opened, the fact's document lists only the
+/// remaining source.
+#[test]
+fn fact_losing_one_of_two_evidences_to_a_forget_lost_to_a_crash_lists_only_the_remaining_source_when_the_space_reopens(
+) {
+    let fixture = Fixture::with_assertion_schema();
+    run_on_shard(move || async move {
+        let policy = CommitPolicy::new(256, Duration::from_secs(60));
+        let (person, _) = named_entities(&fixture, policy).await;
+        let (first, second) = (fixture.memory(1), fixture.memory(2));
+
+        let live = LexicalOwner::start(&fixture, policy);
+        live.reopen_space(&fixture).await;
+        live.settled_after(async {
+            live.claim(&fixture, person, "Initech", &[first, second], 6)
+                .await;
+        })
+        .await;
+        assert!(live.cites(&fixture, first) && live.cites(&fixture, second));
+        live.stop().await;
+
+        let crashed = LexicalOwner::start_with(&fixture, policy, IndexerLink::severed(), true);
+        crashed.forget(&fixture, 1, 7).await;
+        assert!(
+            crashed.cites(&fixture, first),
+            "the crash lost the FORGET's change to the fact's sources"
+        );
+        crashed.stop().await;
+
+        let restarted = LexicalOwner::start(&fixture, policy);
+        restarted.reopen_space(&fixture).await;
+        assert!(
+            !restarted.hits(&fixture, "Initech").is_empty(),
+            "the fact keeps its remaining evidence and stays searchable"
+        );
+        assert!(
+            !restarted.cites(&fixture, first),
+            "the forgotten memory is no longer a source of the fact"
+        );
+        assert!(restarted.cites(&fixture, second));
+        restarted.stop().await;
+    });
+}

@@ -537,7 +537,7 @@ pub struct SpaceForgetCascade {
     /// Statements tombstoned because their last evidence was forgotten.
     pub statements_tombstoned: Vec<StatementId>,
     /// Statements that lost the forgotten evidence and kept other evidence.
-    pub statements_evidence_dropped: u64,
+    pub statements_evidence_dropped: Vec<StatementId>,
     /// Entity citations moved to the archive.
     pub mentions_archived: usize,
     /// Relation rows moved to the archive with the citations.

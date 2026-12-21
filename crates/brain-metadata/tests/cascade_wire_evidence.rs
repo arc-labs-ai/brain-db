@@ -214,7 +214,7 @@ fn forgetting_one_of_two_wire_citations_keeps_the_callers_confidence() {
     let summary =
         cascade_forget_to_statements(&wtxn, mems[0], THRESHOLD, BATCH, NOW + 1, None).unwrap();
     wtxn.commit().unwrap();
-    assert_eq!(summary.evidence_dropped, 1);
+    assert_eq!(summary.evidence_dropped.len(), 1);
     assert_eq!(summary.tombstoned_statement_ids.len(), 0);
 
     let row = statement_row(&db, stmt);
@@ -241,7 +241,7 @@ fn reverting_a_forgotten_wire_citation_keeps_the_callers_confidence() {
         cascade_forget_to_statements(&wtxn, mems[0], THRESHOLD, BATCH, NOW + 1, soft_undo())
             .unwrap();
     wtxn.commit().unwrap();
-    assert_eq!(summary.evidence_dropped, 1);
+    assert_eq!(summary.evidence_dropped.len(), 1);
 
     let wtxn = db.statement_write_txn().unwrap();
     let rsummary = cascade_revert_forget(&wtxn, scope(), mems[0], NOW + 2, BATCH).unwrap();
@@ -350,7 +350,7 @@ fn forgetting_one_of_three_mixed_citations_recomputes_over_the_survivors() {
         cascade_forget_to_statements(&wtxn, mems[2], THRESHOLD, BATCH, forget_at, None).unwrap();
     wtxn.commit().unwrap();
 
-    assert_eq!(summary.evidence_dropped, 1);
+    assert_eq!(summary.evidence_dropped.len(), 1);
     assert_eq!(summary.tombstoned_statement_ids.len(), 0);
     let row = statement_row(&db, stmt);
     assert_eq!(row.evidence_inline.len(), 2);

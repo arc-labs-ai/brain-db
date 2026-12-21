@@ -188,14 +188,18 @@ impl LexicalChange {
         Self::MemoryForgotten { id, space, hard }
     }
 
-    /// Whether the change forgets, restores or refreshes a source memory, whose
-    /// derived documents and evidenced facts a pending lexical change in the
-    /// records may name.
+    /// Whether the change alters an exact space's statement documents: a
+    /// forgotten, restored or refreshed source, or a fact or derived document
+    /// a claim, an edit or a graph write wrote. The write that made it left
+    /// the change pending in the space's records.
     #[must_use]
-    pub fn changes_source(&self) -> bool {
+    pub fn changes_statements(&self) -> bool {
         matches!(
             self,
-            Self::MemoryForgotten { .. } | Self::DerivedSourceInvalidated { .. }
+            Self::MemoryForgotten { .. }
+                | Self::DerivedSourceInvalidated { .. }
+                | Self::FactIndexed(_)
+                | Self::DerivedDocumentIndexed(_)
         )
     }
 

@@ -46,7 +46,9 @@ use crate::recovery::currency::{
     retier_statement, void_statement, RetierOutcome, VoidOutcome, RETROACTIVELY_VOIDED,
 };
 use crate::relation::ops::RelationOpError;
-use crate::space_derivation::SpaceDerivationError;
+use crate::space_derivation::{
+    track_lexical_change, LexicalSubject, PendingLexicalChange, SpaceDerivationError,
+};
 use crate::space_forget_cascade::{withdraw_fact_projections, RelationWithdrawal};
 use crate::space_history::{
     append_history, HistoryChange, HistoryEvent, HistoryEvidence, HistoryStatement,
@@ -181,6 +183,8 @@ pub enum SpaceEditError {
     Storage(#[from] redb::StorageError),
     #[error("redb commit: {0}")]
     Commit(#[from] redb::CommitError),
+    #[error("edit lexical change: {0}")]
+    LexicalChange(#[from] crate::space_settlement::SettlementError),
 }
 
 /// The operation an edit names; its byte is stored in the edit's receipt.
@@ -620,6 +624,12 @@ pub fn commit_space_edit(
             let answer = apply_op(&txn, edit, keys, &mut history)?;
             history.append(&txn, lsn)?;
             receipt::write(&txn, edit, lsn, &answer)?;
+            if let SpaceEditAnswer::Superseded { new, .. } = answer {
+                track_lexical_change(
+                    &txn,
+                    PendingLexicalChange::new(lsn, LexicalSubject::Fact(new)),
+                )?;
+            }
             SpaceEditOutcome::Applied(answer)
         }
     };
