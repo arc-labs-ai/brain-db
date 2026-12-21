@@ -94,6 +94,18 @@ impl StatementTextOp {
             op: Box::new(self),
         })
     }
+
+    /// Whether a caller waits for this op to be searchable. Such an op is
+    /// committed with its space's pending batch as soon as it arrives, never
+    /// held for the periodic commit.
+    #[cfg(target_os = "linux")]
+    fn awaits_visibility(&self) -> bool {
+        match self {
+            Self::Tracked(_) => true,
+            Self::Scoped(scoped) => scoped.op.awaits_visibility(),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -542,9 +554,14 @@ async fn run_loop(
             }
             NextOp::Op(op) => {
                 let space = op_space(&op);
+                let awaited = op.awaits_visibility();
                 pending.entry(space).or_default().push(op);
                 pending_total += 1;
-                if pending_total >= policy.n_writes {
+                if awaited {
+                    if !flush_space(&mut writers, &mut pending, &mut pending_total, space).await {
+                        return;
+                    }
+                } else if pending_total >= policy.n_writes {
                     if !flush_all(&mut writers, &mut pending, &mut pending_total).await {
                         return;
                     }

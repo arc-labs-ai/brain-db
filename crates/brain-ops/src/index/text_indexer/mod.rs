@@ -250,7 +250,8 @@ pub struct IndexerClosed;
 pub const DEFAULT_QUEUE_CAPACITY: usize = 4096;
 
 /// Default commit cadence — group commit every
-/// 256 writes or 1 second, whichever first.
+/// 256 writes or 1 second, whichever first. A statement publication whose
+/// caller waits for it to be searchable commits its space at once.
 pub const DEFAULT_COMMIT_N: usize = 256;
 pub const DEFAULT_COMMIT_MS: u64 = 1000;
 

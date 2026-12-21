@@ -4564,6 +4564,7 @@ mod derivation_corrections;
 mod derivation_events;
 mod derived_reads;
 mod isolation;
+mod lexical_publication;
 mod retire;
 mod session_delete;
 mod statement_vectors;
