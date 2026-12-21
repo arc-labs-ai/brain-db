@@ -22,6 +22,8 @@ brain-rerank = { path = "../brain-rerank", optional = true }
 thiserror.workspace = true
 tracing.workspace = true
 parking_lot.workspace = true
+# A reader waits for a resident set's warm to end on the set's own event.
+flume = { workspace = true }
 # Retrieval executor fans out independent retrievers concurrently.
 # We stay runtime-agnostic — the executor runs under whichever async
 # runtime the caller picks (Glommio in production, `block_on` in tests).

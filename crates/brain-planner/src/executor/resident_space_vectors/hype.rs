@@ -7,6 +7,8 @@
 //! while the set warms are applied when it publishes. It holds at most the
 //! warm cap's rows; a generation with more is `OverCapacity` and scores
 //! nothing. A retired generation releases its rows and never warms again.
+//! A reader that needs the questions waits for the warm in progress through
+//! [`HypeWarmWait`], which resolves the moment the set leaves warming.
 //! Mutations and scoring run on the blocking pool; the executor only calls
 //! admission.
 
@@ -72,10 +74,51 @@ enum HypeSet {
     Warming {
         rows: HypeRows,
         pending: Vec<Change>,
+        settle: WarmSettle,
     },
     Warm(HypeRows),
     OverCapacity,
     Retired,
+}
+
+/// Held by a warming set. The set leaving warming drops it, which resolves
+/// every [`HypeWarmWait`] taken while it warmed.
+struct WarmSettle {
+    _settled: flume::Sender<()>,
+    waits: flume::Receiver<()>,
+}
+
+impl WarmSettle {
+    fn new() -> Self {
+        let (settled, waits) = flume::bounded(0);
+        Self {
+            _settled: settled,
+            waits,
+        }
+    }
+}
+
+/// Whether the set's questions are resident for a reader that needs them.
+pub enum HypeReadiness {
+    /// Nothing is resident and no warm is in progress.
+    Cold,
+    /// A warm is in progress; the wait resolves when it ends.
+    Warming(HypeWarmWait),
+    /// Warm, over capacity or retired: no warm in progress will change it.
+    Settled,
+}
+
+/// Resolves when the warm in progress when it was taken ends: the set
+/// published, went over capacity, returned to cold or retired.
+pub struct HypeWarmWait(flume::Receiver<()>);
+
+impl HypeWarmWait {
+    pub async fn settled(self) {
+        // Nothing is sent: the warm ending disconnects the channel.
+        match self.0.recv_async().await {
+            Ok(()) | Err(flume::RecvError::Disconnected) => {}
+        }
+    }
 }
 
 struct HypeRows {
@@ -174,6 +217,27 @@ impl ResidentHypeVectors {
         matches!(*self.set.read(), HypeSet::Cold)
     }
 
+    /// Waits for the set's lock while a change holds it; on an executor
+    /// thread use [`Self::try_readiness`].
+    pub fn readiness(&self) -> HypeReadiness {
+        Self::readiness_of(&self.set.read())
+    }
+
+    /// `None` while a change holds the set.
+    pub fn try_readiness(&self) -> Option<HypeReadiness> {
+        self.set.try_read().map(|set| Self::readiness_of(&set))
+    }
+
+    fn readiness_of(set: &HypeSet) -> HypeReadiness {
+        match set {
+            HypeSet::Cold => HypeReadiness::Cold,
+            HypeSet::Warming { settle, .. } => {
+                HypeReadiness::Warming(HypeWarmWait(settle.waits.clone()))
+            }
+            HypeSet::Warm(_) | HypeSet::OverCapacity | HypeSet::Retired => HypeReadiness::Settled,
+        }
+    }
+
     /// Starts warming a cold set expecting `stored` rows; a set with more
     /// stored rows than `cap` becomes `OverCapacity`. Reports whether warming
     /// started.
@@ -189,6 +253,7 @@ impl ResidentHypeVectors {
         *set = HypeSet::Warming {
             rows: HypeRows::new(width, cap, stored as usize),
             pending: Vec::new(),
+            settle: WarmSettle::new(),
         };
         true
     }
@@ -214,7 +279,9 @@ impl ResidentHypeVectors {
         let HypeSet::Warming { .. } = &*set else {
             return None;
         };
-        let HypeSet::Warming { mut rows, pending } = std::mem::replace(&mut *set, HypeSet::Cold)
+        let HypeSet::Warming {
+            mut rows, pending, ..
+        } = std::mem::replace(&mut *set, HypeSet::Cold)
         else {
             unreachable!("hype set is warming under its write lock");
         };
@@ -262,7 +329,7 @@ impl ResidentHypeVectors {
                     *set = HypeSet::OverCapacity;
                 }
             }
-            HypeSet::Warming { rows, pending } => {
+            HypeSet::Warming { rows, pending, .. } => {
                 if pending.len() < rows.cap.get() {
                     pending.push(change);
                 } else {
@@ -743,5 +810,59 @@ mod tests {
             set.admission(Some(MODEL)),
             HypeAdmission::NotWarm { warm_wanted: false }
         );
+    }
+
+    fn warm_wait(set: &ResidentHypeVectors) -> HypeWarmWait {
+        match set.readiness() {
+            HypeReadiness::Warming(wait) => wait,
+            HypeReadiness::Cold => panic!("the set is cold"),
+            HypeReadiness::Settled => panic!("the set is settled"),
+        }
+    }
+
+    #[test]
+    fn a_reader_waiting_for_the_warm_proceeds_when_the_set_publishes_and_not_before() {
+        let set = ResidentHypeVectors::cold();
+        assert!(matches!(set.readiness(), HypeReadiness::Cold));
+        assert!(set.begin_warm(NonZeroUsize::new(8).unwrap(), width(), 2));
+        let mut first = Box::pin(warm_wait(&set).settled());
+        let mut second = Box::pin(warm_wait(&set).settled());
+        assert!(
+            futures_lite::future::block_on(futures_lite::future::poll_once(&mut first)).is_none()
+        );
+        assert!(set.absorb(vec![row(1, 1, 0), row(2, 2, 1)]));
+        assert!(
+            futures_lite::future::block_on(futures_lite::future::poll_once(&mut first)).is_none()
+        );
+        set.publish().unwrap();
+        futures_lite::future::block_on(first);
+        futures_lite::future::block_on(second.as_mut());
+        assert!(matches!(set.try_readiness(), Some(HypeReadiness::Settled)));
+        assert_eq!(set.admission(Some(MODEL)), HypeAdmission::Admitted);
+    }
+
+    #[test]
+    fn a_warm_that_ends_without_publishing_releases_its_readers() {
+        let cap = NonZeroUsize::new(1).unwrap();
+        let abandoned = ResidentHypeVectors::cold();
+        assert!(abandoned.begin_warm(cap, width(), 1));
+        let wait = warm_wait(&abandoned);
+        abandoned.abandon_warm();
+        futures_lite::future::block_on(wait.settled());
+        assert!(matches!(abandoned.readiness(), HypeReadiness::Cold));
+
+        let over = ResidentHypeVectors::cold();
+        assert!(over.begin_warm(cap, width(), 1));
+        let wait = warm_wait(&over);
+        assert!(!over.absorb(vec![row(1, 1, 0), row(2, 2, 1)]));
+        futures_lite::future::block_on(wait.settled());
+        assert!(matches!(over.readiness(), HypeReadiness::Settled));
+
+        let retired = ResidentHypeVectors::cold();
+        assert!(retired.begin_warm(cap, width(), 1));
+        let wait = warm_wait(&retired);
+        retired.retire();
+        futures_lite::future::block_on(wait.settled());
+        assert!(matches!(retired.readiness(), HypeReadiness::Settled));
     }
 }

@@ -41,7 +41,7 @@ use super::{ResidentSpaceRead, ResidentSpaceRecordsError};
 mod hype;
 mod statements;
 
-pub use hype::{HypeAdmission, HypeHit, HypeRow, ResidentHypeVectors};
+pub use hype::{HypeAdmission, HypeHit, HypeReadiness, HypeRow, HypeWarmWait, ResidentHypeVectors};
 pub use statements::{
     ResidentStatementVectors, StatementSetState, StatementVectorAdmission, StatementVectorHits,
     StatementVectorRow, StatementWarmStep,

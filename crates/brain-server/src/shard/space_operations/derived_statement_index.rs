@@ -17,9 +17,9 @@ use brain_metadata::{
 use brain_ops::writer::WalSinkError;
 use brain_ops::OpError;
 use brain_planner::executor::{
-    quantize, reduce, HypeRow, QuantizedVector, ResidentHypeVectors, StatementSetState,
-    StatementVectorAdmission, StatementVectorRow, StatementVectorWidth, StatementWarmStep,
-    WARM_ROWS_PER_STEP,
+    quantize, reduce, HypeReadiness, HypeRow, QuantizedVector, QueryInterrupted,
+    ResidentHypeVectors, ResidentSpaceVectors, StatementSetState, StatementVectorAdmission,
+    StatementVectorRow, StatementVectorWidth, StatementWarmStep, WARM_ROWS_PER_STEP,
 };
 use brain_storage::layout::SpacePaths;
 use brain_storage::wal::payload::SpaceEntityVectorsPayload;
@@ -32,9 +32,9 @@ use brain_workers::workers::{SpaceDerivationPortError, SpaceDerivationTarget};
 
 use super::derivation::HintClear;
 use super::errors::{port_error, port_unavailable, unavailable};
-use super::registry::{JobClass, SlotKey};
+use super::registry::{JobClass, PublishedRead, SlotKey};
 use super::writes::{apply_failed, unresolved, Effect, LaneCtx, Stage, StageError};
-use super::{now_unix_nanos, SpaceOperations};
+use super::{now_unix_nanos, SlotRead, SpaceOperations};
 
 pub struct StatementVectorsWrite {
     entries: Vec<StatementVectorEntry>,
@@ -359,31 +359,15 @@ impl SpaceOperations {
         };
         let directory = Arc::clone(shard.directory());
         let width = shard.settings().width();
-        let cap = self
-            .registry
-            .bounds()
-            .slot_store()
-            .statement_vector_rows(width.get());
+        let cap = self.resident_statement_rows(width);
         let span = tracing::Span::current();
         glommio::executor()
             .spawn_blocking(move || {
                 span.in_scope(|| {
                     let vectors = published.vectors();
-                    let hype = vectors.hype();
-                    if hype.is_cold() {
+                    if vectors.hype().is_cold() {
                         let read = published.read().map_err(port_unavailable)?;
-                        read.records()
-                            .with_scoped_snapshot(port_unavailable, |txn, scope| {
-                                warm_hype(
-                                    hype,
-                                    txn,
-                                    published.identity(),
-                                    scope,
-                                    read.keys(),
-                                    cap,
-                                    width,
-                                )
-                            })?;
+                        warm_resident_hype(vectors, &read, published.identity(), cap, width)?;
                     }
                     let statements = vectors.statements();
                     if !matches!(
@@ -519,6 +503,90 @@ impl SpaceOperations {
             })
             .await
     }
+}
+
+impl SpaceOperations {
+    /// Makes the generation's answered questions resident before a recall
+    /// judges its cue against them: a cold set is warmed for this recall on
+    /// the blocking pool, and a warm in progress is awaited until it ends. A
+    /// recall still waiting at `deadline_at` is interrupted at its deadline.
+    pub async fn ready_answered_questions(
+        &self,
+        published: &PublishedRead,
+        width: StatementVectorWidth,
+        deadline_at: Instant,
+    ) -> Result<(), OpError> {
+        let hype = published.vectors().hype();
+        let readiness = match hype.try_readiness() {
+            Some(HypeReadiness::Settled) => return Ok(()),
+            Some(HypeReadiness::Warming(wait)) => HypeReadiness::Warming(wait),
+            Some(HypeReadiness::Cold) | None => {
+                let read = published.read().map_err(unavailable)?;
+                let vectors = Arc::clone(published.vectors());
+                let identity = published.identity();
+                let cap = self.resident_statement_rows(width);
+                let span = tracing::Span::current();
+                let warm = glommio::executor().spawn_blocking(move || {
+                    span.in_scope(|| {
+                        if vectors.hype().is_cold() {
+                            warm_resident_hype(&vectors, &read, identity, cap, width)?;
+                        }
+                        Ok::<_, SpaceDerivationPortError>(vectors.hype().readiness())
+                    })
+                });
+                within_deadline(deadline_at, warm)
+                    .await?
+                    .map_err(unavailable)?
+            }
+        };
+        if let HypeReadiness::Warming(wait) = readiness {
+            within_deadline(deadline_at, wait.settled()).await?;
+        }
+        Ok(())
+    }
+
+    fn resident_statement_rows(&self, width: StatementVectorWidth) -> NonZeroUsize {
+        self.registry
+            .bounds()
+            .slot_store()
+            .statement_vector_rows(width.get())
+    }
+}
+
+/// `future`'s output, or the recall's deadline interruption once
+/// `deadline_at` passes.
+async fn within_deadline<T>(
+    deadline_at: Instant,
+    future: impl std::future::Future<Output = T>,
+) -> Result<T, OpError> {
+    glommio::timer::timeout(
+        deadline_at.saturating_duration_since(Instant::now()),
+        async { Ok(future.await) },
+    )
+    .await
+    .map_err(|_| OpError::RecallInterrupted(QueryInterrupted::Deadline))
+}
+
+/// Warms the generation's answered-question vectors from `read`'s snapshot.
+fn warm_resident_hype(
+    vectors: &ResidentSpaceVectors,
+    read: &SlotRead,
+    identity: SpaceIdentity,
+    cap: NonZeroUsize,
+    width: StatementVectorWidth,
+) -> Result<(), SpaceDerivationPortError> {
+    read.records()
+        .with_scoped_snapshot(port_unavailable, |txn, scope| {
+            warm_hype(
+                vectors.hype(),
+                txn,
+                identity,
+                scope,
+                read.keys(),
+                cap,
+                width,
+            )
+        })
 }
 
 /// Warms the generation's answered-question vectors from its stored rows.

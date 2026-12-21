@@ -729,6 +729,9 @@ impl SpaceOperations {
         let identity = published.identity();
         deadline.check().map_err(OpError::RecallInterrupted)?;
         let query = if let Some(settings) = self.statement_vector_settings() {
+            self.ready_answered_questions(&published, settings.width(), deadline_at)
+                .await?;
+            deadline.check().map_err(OpError::RecallInterrupted)?;
             let (query, admission) =
                 query.with_statement_vectors(published.vectors(), settings.width())?;
             if matches!(

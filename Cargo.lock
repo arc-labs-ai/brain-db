@@ -581,6 +581,7 @@ dependencies = [
  "brain-rerank",
  "brain-storage",
  "criterion",
+ "flume",
  "futures-lite",
  "parking_lot",
  "proptest",

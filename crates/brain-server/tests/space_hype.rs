@@ -16,8 +16,8 @@ use std::path::Path;
 use std::time::Instant;
 
 use brain_protocol::ops::memory::{
-    MultihopRecallTrace, RecallTraceAdmission, RecallTraceLane, RecallTraceStatementBucket,
-    RecallTraceWork,
+    MultihopRecallTrace, RecallRelevanceWire, RecallTraceAdmission, RecallTraceLane,
+    RecallTraceStatementBucket, RecallTraceWork,
 };
 use brain_protocol::{
     ForgetMode, ForgetRequest, MatchedQuestionSourceWire, RecallRequest, RecallResponseFrame,
@@ -698,4 +698,82 @@ async fn a_paraphrase_reaches_its_memory_through_the_question_lane_after_restart
 
     drop(client);
     server.stop().await;
+}
+
+/// Restarts the server over `data` and recalls `cue` twice in `space`: the
+/// first recall after the restart and the one after it.
+async fn first_and_second_recall_after_restart(
+    data: &Path,
+    provider: &Provider,
+    space: Space,
+    cue: &str,
+) -> (RecallResponseFrame, RecallResponseFrame) {
+    let server = start(data, provider, KeywordDispatcher::new(KEYWORDS, MODEL)).await;
+    let mut client = Client::connect(&server, &[NAMESPACE]).await;
+    let first = recall(&mut client, space, cue).await;
+    let second = recall(&mut client, space, cue).await;
+    drop(client);
+    server.stop().await;
+    (first, second)
+}
+
+fn recalled(frame: &RecallResponseFrame) -> Vec<u128> {
+    frame.memories.iter().map(|hit| hit.memory_id).collect()
+}
+
+/// The first recall after a restart judges its cue against the space's
+/// answered questions exactly as every later recall does: a cue that
+/// paraphrases a stored question is a match, and a cue no memory answers is
+/// no match, with the same hits as the recall after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_first_recall_after_a_restart_is_judged_like_the_next() {
+    support_harness::install_multi_namespace_bounds();
+    let data = tempfile::tempdir().expect("isolated real-keystore data");
+    let provider = composer().await;
+    let server = start(
+        data.path(),
+        &provider,
+        KeywordDispatcher::new(KEYWORDS, MODEL),
+    )
+    .await;
+    let mut client = Client::connect(&server, &[NAMESPACE]).await;
+    client.create_space(SPACE, SUBJECT).await;
+    let mut events = Subscription::open(&server, SPACE).await;
+    for entry in 1..=8 {
+        encode(&mut client, &mut events, SPACE, &ledger(entry)).await;
+    }
+    let notebook = encode(&mut client, &mut events, SPACE, NOTEBOOK).await;
+    encode(&mut client, &mut events, SPACE, CLINIC).await;
+    encode(&mut client, &mut events, SPACE, FLIGHT).await;
+    drop(events);
+    drop(client);
+    server.stop().await;
+
+    for (cue, verdict) in [
+        (
+            "Which fiddle did the owner keep?",
+            RecallRelevanceWire::Matched,
+        ),
+        (
+            "Where is the pedaling bicycle parked?",
+            RecallRelevanceWire::NoMatch,
+        ),
+    ] {
+        let (first, second) =
+            first_and_second_recall_after_restart(data.path(), &provider, SPACE, cue).await;
+        assert_eq!(
+            second.relevance, verdict,
+            "{cue:?} is judged once the space is serving: {:?}",
+            second.trace
+        );
+        assert_eq!(
+            first.relevance, second.relevance,
+            "{cue:?}: the first recall after a restart is judged like the next: {:?}",
+            first.trace
+        );
+        assert_eq!(recalled(&first), recalled(&second), "{cue:?}");
+        if verdict == RecallRelevanceWire::Matched {
+            assert_eq!(hype_rank(&first, notebook), Some(1), "{:?}", first.trace);
+        }
+    }
 }
