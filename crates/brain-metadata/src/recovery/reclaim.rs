@@ -1346,6 +1346,16 @@ mod tests {
             assert_eq!(page.items[0].position, HistoryPosition::new(time, lsn, 0));
             assert_eq!(page.items[0].event.change, HistoryChange::Stored);
         }
+        assert_eq!(
+            crate::pending_lexical_changes(&rtxn, None, brain_storage::wal::Lsn(u64::MAX), 16)
+                .unwrap(),
+            vec![crate::PendingLexicalChange::new(
+                brain_storage::wal::Lsn(3),
+                crate::LexicalSubject::Source(victim),
+            )],
+            "reclaim keeps the FORGET's pending re-projection of the victim's source, \
+             which removes its documents from the statement index, and adds none",
+        );
         let after = table_counts(&db);
 
         let expected_growth: &[(&str, u64)] = &[
@@ -1375,6 +1385,10 @@ mod tests {
             // extraction ever ran leaves one behind on both paths, so it is
             // convergent residue rather than a missing teardown step.
             ("extraction_queue", 1),
+            // FORGET leaves its source re-projection pending until the
+            // statement index publishes it; no indexer runs here, and
+            // reclamation keeps that change.
+            ("__space_lexical_changes", 1),
         ];
         let names: BTreeSet<_> = before.keys().chain(after.keys()).collect();
         for name in names {
