@@ -353,6 +353,24 @@ impl LexicalUpdates {
             .await
     }
 
+    /// Enqueue the applied statement documents as one tracked publication;
+    /// its answer resolves once a reader can reload them.
+    pub async fn dispatch_tracked_statements(
+        &self,
+        namespace: NamespaceId,
+        space: SpaceId,
+        identity: LexicalGenerationIdentity,
+        documents: StatementTextBatch,
+    ) -> Result<super::statement::TrackedPublication, StatementPublicationError> {
+        let dispatcher = self
+            .statements
+            .as_ref()
+            .ok_or(StatementPublicationError::Unavailable)?;
+        dispatcher
+            .dispatch_tracked_documents(SpaceAddress::new(namespace, space), identity, documents)
+            .await
+    }
+
     /// Read the physical owner alongside the write whose projections will be queued.
     pub fn generation_owner(
         txn: &brain_metadata::StatementWriteTransaction,

@@ -526,12 +526,27 @@ impl StatementTextDispatcher {
             .map_err(|_| super::IndexerClosed)
     }
 
+    /// Publish `documents` and wait until a reader can reload them.
     pub async fn publish_tracked_documents(
         &self,
         space: SpaceAddress,
         identity: LexicalGenerationIdentity,
         documents: StatementTextBatch,
     ) -> Result<(), StatementPublicationError> {
+        self.dispatch_tracked_documents(space, identity, documents)
+            .await?
+            .searchable()
+            .await
+    }
+
+    /// Enqueue `documents` as one tracked publication; the answer resolves
+    /// once a reader can reload them. **Awaits** while the queue is full.
+    pub async fn dispatch_tracked_documents(
+        &self,
+        space: SpaceAddress,
+        identity: LexicalGenerationIdentity,
+        documents: StatementTextBatch,
+    ) -> Result<TrackedPublication, StatementPublicationError> {
         let ops = documents.into_ops(space)?;
         let (ack, result) = bounded(1);
         self.dispatch(StatementTextOp::Tracked(TrackedStatementPublication {
@@ -542,7 +557,18 @@ impl StatementTextDispatcher {
         }))
         .await
         .map_err(|_| StatementPublicationError::Unavailable)?;
-        result
+        Ok(TrackedPublication(result))
+    }
+}
+
+/// A tracked publication the statement indexer has taken.
+pub struct TrackedPublication(Receiver<Result<(), StatementPublicationError>>);
+
+impl TrackedPublication {
+    /// Resolves once the publication's documents are searchable, or with
+    /// why they are not.
+    pub async fn searchable(self) -> Result<(), StatementPublicationError> {
+        self.0
             .recv_async()
             .await
             .map_err(|_| StatementPublicationError::Interrupted)?

@@ -1580,6 +1580,48 @@ fn foreground_write_queued_during_a_page_is_served_before_the_next_page() {
     });
 }
 
+/// A recovery holds the space's lane only to dispatch a page and to close
+/// its changes: a foreground write arriving while the statement indexer has
+/// yet to make the page searchable is served without waiting for it.
+#[test]
+fn foreground_write_is_served_while_the_indexer_commits_a_recovered_page() {
+    let fixture = Fixture::with_assertion_schema();
+    run_long(move || async move {
+        let lsn = session_deleted_by_a_crashed_owner(&fixture, SESSION_MEMORIES).await;
+
+        let policy = CommitPolicy::new(256, Duration::from_secs(60));
+        let link = Arc::new(IndexerLink::default());
+        let release = link.hold_next();
+        let lexical = LexicalOwner::start_with(&fixture, policy, Arc::clone(&link), false);
+        let finished = lexical.owner.lexical_recovery.finished();
+        lexical
+            .owner
+            .published(LexicalOwner::key(&fixture), JobClass::Foreground, None)
+            .await
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !link.holding() {
+            assert!(
+                Instant::now() < deadline,
+                "the first page was never published"
+            );
+            glommio::timer::sleep(Duration::from_millis(1)).await;
+        }
+
+        encode(&fixture, &lexical.owner, &lexical.drain, 5_000, lsn + 1).await;
+        assert!(
+            link.holding(),
+            "the foreground write was served while the page was still uncommitted"
+        );
+        assert_eq!(link.publications(), 1);
+
+        drop(release);
+        lexical.recovered_since(finished).await;
+        assert_eq!(lexical.pending(&fixture).await, 0);
+        lexical.stop().await;
+    });
+}
+
 /// An owner that published the first page of a session delete's changes and
 /// then lost its indexer leaves the remaining pages pending; when the space
 /// is next opened they are published, and only they.
@@ -1780,5 +1822,60 @@ fn change_refused_at_every_attempt_is_abandoned_after_its_last_and_counted() {
             "an abandoned change is not retried"
         );
         lexical.stop().await;
+    });
+}
+
+/// A graceful close publishes the changes a write left pending before the
+/// close began, while the space's lane still takes jobs, even when the
+/// recovery the write triggered had not started: the forgotten fact leaves
+/// statement search, and the next process finds nothing left to publish.
+#[test]
+fn close_publishes_the_changes_a_write_triggered_before_the_lanes_close() {
+    let fixture = Fixture::with_assertion_schema();
+    run_on_shard(move || async move {
+        let policy = CommitPolicy::new(256, Duration::from_secs(60));
+        let (statement, _) = fact_whose_forget_was_lost_to_a_crash(&fixture, policy).await;
+
+        let link = IndexerLink::severed();
+        let lexical = LexicalOwner::start_with(&fixture, policy, Arc::clone(&link), false);
+        lexical.reopen_space(&fixture).await;
+        assert!(
+            lexical.pending(&fixture).await > 0,
+            "an unreachable indexer left the FORGET's changes pending"
+        );
+        assert_eq!(
+            lexical.statement_hits(&fixture),
+            vec![RankedItemId::Statement(statement)]
+        );
+        link.severed.store(false, Ordering::SeqCst);
+
+        let key = LexicalOwner::key(&fixture);
+        let slot = lexical.owner.registry.slot(key).unwrap();
+        let resident = SpaceRegistry::resident_identity(&slot).unwrap();
+        let publications = link.publications();
+        lexical.owner.lexical_recovery.changed(key, resident);
+        lexical.owner.clone().close().await;
+        assert_eq!(
+            link.publications(),
+            publications + 1,
+            "the close published the triggered recovery"
+        );
+        assert!(
+            lexical.statement_hits(&fixture).is_empty(),
+            "the forgotten fact left statement search before the lanes closed"
+        );
+        let LexicalOwner {
+            shutdown, indexer, ..
+        } = lexical;
+        shutdown.send(()).unwrap();
+        indexer.await;
+
+        let restarted = LexicalOwner::start_with(&fixture, policy, IndexerLink::severed(), false);
+        assert_eq!(
+            restarted.pending(&fixture).await,
+            0,
+            "a graceful close leaves no change for the next admission"
+        );
+        restarted.stop().await;
     });
 }

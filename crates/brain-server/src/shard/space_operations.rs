@@ -35,7 +35,7 @@ use brain_ops::index::text_indexer::memory::{
 };
 use brain_ops::index::text_indexer::statement::{
     canonical_fact_document, space_derived_document, visit_source_derived_documents,
-    StatementTextBatch,
+    StatementPublicationError, StatementTextBatch, TrackedPublication,
 };
 use brain_ops::index::text_indexer::{LexicalChange, LexicalUpdates};
 use brain_ops::writer::{ChannelWalSink, WalSink, WalSinkError};
@@ -815,10 +815,11 @@ impl SpaceOperations {
         retire::delete_space(self, caller, request).await
     }
 
-    /// After dispatch drains, stop stats scans, finish admitted lane jobs
-    /// and close each resident generation.
+    /// After dispatch drains, publish the lexical changes every write and
+    /// admission already triggered, stop stats scans, finish admitted lane
+    /// jobs and close each resident generation.
     pub async fn close(self: Arc<Self>) {
-        self.lexical_recovery.stop();
+        self.lexical_recovery.close(&self).await;
         self.stats.stop().await;
         self.registry.close().await;
     }
@@ -1659,19 +1660,20 @@ impl SpaceOperations {
             .await
     }
 
-    /// Publish one page of the pending lexical changes committed before
+    /// Dispatch one page of the pending lexical changes committed before
     /// `before`, in commit order from `after`, as one tracked publication:
     /// every change of the page projected from one snapshot of the records,
-    /// as many as one publication holds. Answers the page's last change when
-    /// more may follow, and the failure when the page could not be published.
-    /// Lane only.
-    async fn republish_pending_lexical(
+    /// as many as one publication holds. Answers the dispatched page and its
+    /// publication, `None` when nothing is pending, and the failure, already
+    /// recorded, when the page could not be projected or dispatched. Lane
+    /// only; the publication becomes searchable after the job ends.
+    async fn dispatch_pending_lexical(
         &self,
         key: SlotKey,
         published: Arc<PublishedRead>,
         after: Option<PendingLexicalChange>,
         before: Lsn,
-    ) -> Result<Option<PendingLexicalChange>, PublicationFailure> {
+    ) -> Result<Option<(LexicalPage, TrackedStatements)>, PublicationFailure> {
         let pending = self
             .pending_lexical_changes(
                 Arc::clone(&published),
@@ -1689,14 +1691,49 @@ impl SpaceOperations {
         };
         let changes = members.len();
         let last = members.last().map(|member| member.change);
-        self.settle_derivation_lexical(key, published, members, documents, started)
+        let dispatched = match documents {
+            Ok(documents) => self.dispatch_tracked(&published, documents).await,
+            Err(error) => Err(PublicationFailure::Failed(error)),
+        };
+        match dispatched {
+            Ok(tracked) => Ok(Some((
+                LexicalPage {
+                    members,
+                    next: last
+                        .filter(|_| changes < read || read == lexical_recovery::RECOVERY_PAGE),
+                    started,
+                },
+                tracked,
+            ))),
+            Err(failure) => self
+                .settle_lexical(key, published, members, Err(failure), started)
+                .await
+                .map(|()| None),
+        }
+    }
+
+    /// Close a dispatched page's changes with what its publication answered:
+    /// completed when its documents are searchable, else as
+    /// [`Self::settle_lexical`] records the failure. Lane only.
+    async fn settle_lexical_page(
+        &self,
+        key: SlotKey,
+        published: Arc<PublishedRead>,
+        page: LexicalPage,
+        searchable: Result<(), PublicationFailure>,
+    ) -> Result<(), PublicationFailure> {
+        let LexicalPage {
+            members, started, ..
+        } = page;
+        let changes = members.len();
+        self.settle_lexical(key, published, members, searchable, started)
             .await?;
         tracing::debug!(
             changes,
             elapsed_ms = started.elapsed().as_millis() as u64,
             "pending statement lexical changes published",
         );
-        Ok(last.filter(|_| changes < read || read == lexical_recovery::RECOVERY_PAGE))
+        Ok(())
     }
 
     /// The members of one page of `pending` and the documents publishing them
@@ -1767,11 +1804,8 @@ impl SpaceOperations {
         Some(projected.unwrap_or_else(|error| (vec![LexicalMember::pending(first, 0)], Err(error))))
     }
 
-    /// Dispatch `documents` and wait until they are searchable, then complete
-    /// every member's change in one transaction. A publication the indexer
-    /// did not take leaves every change pending with its attempts unchanged,
-    /// for the indexer's next announcement; any other failure records one
-    /// failed attempt for each member.
+    /// Dispatch `documents` and wait until they are searchable, then settle
+    /// every member's change as [`Self::settle_lexical`] does.
     async fn settle_derivation_lexical(
         &self,
         key: SlotKey,
@@ -1780,11 +1814,31 @@ impl SpaceOperations {
         documents: Result<StatementTextBatch, String>,
         started: Instant,
     ) -> Result<(), PublicationFailure> {
-        let dispatched = match documents {
-            Ok(documents) => self.dispatch_statements(&published, documents).await,
+        let searchable = match documents {
+            Ok(documents) => match self.dispatch_tracked(&published, documents).await {
+                Ok(tracked) => tracked.searchable().await,
+                Err(failure) => Err(failure),
+            },
             Err(error) => Err(PublicationFailure::Failed(error)),
         };
-        let (members, result) = match dispatched {
+        self.settle_lexical(key, published, members, searchable, started)
+            .await
+    }
+
+    /// Complete every member's change in one transaction once its documents
+    /// are `searchable`. A publication the indexer did not take leaves every
+    /// change pending with its attempts unchanged, for the indexer's next
+    /// announcement; any other failure records one failed attempt for each
+    /// member. Lane only.
+    async fn settle_lexical(
+        &self,
+        key: SlotKey,
+        published: Arc<PublishedRead>,
+        members: Vec<LexicalMember>,
+        searchable: Result<(), PublicationFailure>,
+        started: Instant,
+    ) -> Result<(), PublicationFailure> {
+        let (members, result) = match searchable {
             Ok(()) => {
                 let (members, completed) =
                     Self::complete_derivation_lexical(published.clone(), members).await;
@@ -1987,29 +2041,26 @@ impl SpaceOperations {
             .await
     }
 
-    async fn dispatch_statements(
+    /// Enqueue `documents` as one tracked publication of `published`'s
+    /// generation.
+    async fn dispatch_tracked(
         &self,
         published: &PublishedRead,
         documents: StatementTextBatch,
-    ) -> Result<(), PublicationFailure> {
+    ) -> Result<TrackedStatements, PublicationFailure> {
         let identity = published.identity();
         let physical = super::tantivy_recovery::lexical_identity(identity)
             .map_err(|error| PublicationFailure::Failed(error.to_string()))?;
         self.lexical
-            .publish_tracked_statements(
+            .dispatch_tracked_statements(
                 published.namespace(),
                 identity.space(),
                 physical,
                 documents,
             )
             .await
-            .map_err(|error| {
-                if error.is_deferral() {
-                    PublicationFailure::Deferred(error.to_string())
-                } else {
-                    PublicationFailure::Failed(error.to_string())
-                }
-            })
+            .map(TrackedStatements)
+            .map_err(PublicationFailure::from_indexer)
     }
 
     async fn complete_derivation_lexical(
@@ -2592,6 +2643,39 @@ enum PublicationFailure {
     /// The publication was refused or could not be projected, written or
     /// completed; each of its changes failed one attempt.
     Failed(String),
+}
+
+impl PublicationFailure {
+    fn from_indexer(error: StatementPublicationError) -> Self {
+        if error.is_deferral() {
+            Self::Deferred(error.to_string())
+        } else {
+            Self::Failed(error.to_string())
+        }
+    }
+}
+
+/// A statement publication the indexer took.
+struct TrackedStatements(TrackedPublication);
+
+impl TrackedStatements {
+    /// Resolves once the publication's documents are searchable, or with
+    /// why they are not.
+    async fn searchable(self) -> Result<(), PublicationFailure> {
+        self.0
+            .searchable()
+            .await
+            .map_err(PublicationFailure::from_indexer)
+    }
+}
+
+/// One dispatched page of a generation's pending lexical changes: its
+/// members, the page's last change when more may follow, and when its
+/// publication started.
+struct LexicalPage {
+    members: Vec<LexicalMember>,
+    next: Option<PendingLexicalChange>,
+    started: Instant,
 }
 
 impl std::fmt::Display for PublicationFailure {
