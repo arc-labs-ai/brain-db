@@ -310,6 +310,28 @@ fn op_space(op: &StatementTextOp) -> brain_index::SpaceAddress {
 #[derive(Clone)]
 pub struct StatementTextDispatcher {
     tx: Sender<StatementTextOp>,
+    ready: StatementIndexerReady,
+}
+
+/// Announces that the statement indexer committed a batch or resumed a
+/// space: a publication it failed before may succeed now. Each
+/// announcement advances an epoch its watchers observe.
+#[derive(Clone)]
+pub struct StatementIndexerReady(Arc<tokio::sync::watch::Sender<u64>>);
+
+impl StatementIndexerReady {
+    fn new() -> Self {
+        Self(Arc::new(tokio::sync::watch::Sender::new(0)))
+    }
+
+    pub fn announce(&self) {
+        self.0.send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+    }
+
+    /// A watcher that sees every announcement after this call.
+    pub fn watch(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.0.subscribe()
+    }
 }
 
 impl StatementTextDispatcher {
@@ -318,12 +340,24 @@ impl StatementTextDispatcher {
     #[must_use]
     pub fn channel(capacity: usize) -> (Self, Receiver<StatementTextOp>) {
         let (tx, rx) = bounded(capacity);
-        (Self { tx }, rx)
+        (
+            Self {
+                tx,
+                ready: StatementIndexerReady::new(),
+            },
+            rx,
+        )
     }
 
     #[must_use]
     pub fn default_channel() -> (Self, Receiver<StatementTextOp>) {
         Self::channel(DEFAULT_QUEUE_CAPACITY)
+    }
+
+    /// The signal the indexer draining this dispatcher's queue announces
+    /// its recovery on.
+    pub fn ready(&self) -> &StatementIndexerReady {
+        &self.ready
     }
 
     /// Enqueue `op` for the indexer. **Awaits** while the queue is full.
@@ -444,10 +478,11 @@ pub fn spawn_statement_text_indexer_local(
     policy: CommitPolicy,
     shutdown: Receiver<()>,
     control: Receiver<super::IndexerControl>,
+    ready: StatementIndexerReady,
 ) -> glommio::Task<()> {
     glommio::spawn_local(
         async move {
-            run_statement_text_indexer(indexes, rx, policy, shutdown, control).await;
+            run_statement_text_indexer(indexes, rx, policy, shutdown, control, ready).await;
         }
         .in_current_span(),
     )
@@ -464,6 +499,7 @@ pub async fn run_statement_text_indexer(
     policy: CommitPolicy,
     shutdown: Receiver<()>,
     control: Receiver<super::IndexerControl>,
+    ready: StatementIndexerReady,
 ) {
     run_loop(
         super::SpaceWriters::new(indexes, brain_index::LexicalScope::StatementText),
@@ -471,6 +507,7 @@ pub async fn run_statement_text_indexer(
         policy,
         shutdown,
         control,
+        ready,
     )
     .await;
 }
@@ -533,6 +570,7 @@ async fn run_loop(
     policy: CommitPolicy,
     shutdown: Receiver<()>,
     control: Receiver<super::IndexerControl>,
+    ready: StatementIndexerReady,
 ) {
     let mut pending: HashMap<brain_index::SpaceAddress, Vec<StatementTextOp>> = HashMap::new();
     let mut pending_total: usize = 0;
@@ -558,11 +596,19 @@ async fn run_loop(
                 pending.entry(space).or_default().push(op);
                 pending_total += 1;
                 if awaited {
-                    if !flush_space(&mut writers, &mut pending, &mut pending_total, space).await {
+                    if !flush_space(
+                        &mut writers,
+                        &mut pending,
+                        &mut pending_total,
+                        space,
+                        &ready,
+                    )
+                    .await
+                    {
                         return;
                     }
                 } else if pending_total >= policy.n_writes {
-                    if !flush_all(&mut writers, &mut pending, &mut pending_total).await {
+                    if !flush_all(&mut writers, &mut pending, &mut pending_total, &ready).await {
                         return;
                     }
                     last_commit = Instant::now();
@@ -587,12 +633,12 @@ async fn run_loop(
                     pending.entry(space).or_default().push(op);
                     pending_total += 1;
                 }
-                let _ = flush_all(&mut writers, &mut pending, &mut pending_total).await;
+                let _ = flush_all(&mut writers, &mut pending, &mut pending_total, &ready).await;
                 return;
             }
             NextOp::DeadlineHit => {
                 if pending_total > 0
-                    && !flush_all(&mut writers, &mut pending, &mut pending_total).await
+                    && !flush_all(&mut writers, &mut pending, &mut pending_total, &ready).await
                 {
                     return;
                 }
@@ -612,6 +658,7 @@ async fn run_loop(
             NextOp::Control(super::IndexerControl::Resume { space, ack }) => {
                 writers.resume(space);
                 let _ = ack.send_async(()).await;
+                ready.announce();
             }
         }
     }
@@ -640,6 +687,7 @@ async fn flush_space(
     pending: &mut HashMap<brain_index::SpaceAddress, Vec<StatementTextOp>>,
     pending_total: &mut usize,
     space: brain_index::SpaceAddress,
+    ready: &StatementIndexerReady,
 ) -> bool {
     match pending.get(&space) {
         None => return true,
@@ -710,10 +758,14 @@ async fn flush_space(
     let ops = pending.remove(&space).unwrap_or_default();
     *pending_total = pending_total.saturating_sub(ops.len());
     let indexes = Arc::clone(writers.indexes());
-    let (open, ok) = flush_off_reactor(open, ops, indexes, space).await;
-    if !ok {
-        writers.discard(open);
-        return false;
+    let (open, flushed) = flush_off_reactor(open, ops, indexes, space).await;
+    match flushed {
+        Flushed::Failed => {
+            writers.discard(open);
+            return false;
+        }
+        Flushed::Committed => ready.announce(),
+        Flushed::Nothing => {}
     }
     writers.give_back(space, open);
     true
@@ -760,14 +812,26 @@ async fn flush_all(
     writers: &mut super::SpaceWriters<StatementFields>,
     pending: &mut HashMap<brain_index::SpaceAddress, Vec<StatementTextOp>>,
     pending_total: &mut usize,
+    ready: &StatementIndexerReady,
 ) -> bool {
     let spaces: Vec<_> = pending.keys().copied().collect();
     for space in spaces {
-        if !flush_space(writers, pending, pending_total, space).await {
+        if !flush_space(writers, pending, pending_total, space, ready).await {
             return false;
         }
     }
     true
+}
+
+/// What one flush did to its space's index.
+#[cfg(target_os = "linux")]
+enum Flushed {
+    /// The batch is committed.
+    Committed,
+    /// The batch held nothing to write.
+    Nothing,
+    /// A write or the commit failed; the writer's uncommitted changes are gone.
+    Failed,
 }
 
 /// Apply a batch off the reactor and acknowledge tracked writes after reload.
@@ -777,7 +841,7 @@ async fn flush_off_reactor(
     ops: Vec<StatementTextOp>,
     indexes: Arc<brain_index::LexicalIndexes>,
     space: brain_index::SpaceAddress,
-) -> (super::OpenWriter<StatementFields>, bool) {
+) -> (super::OpenWriter<StatementFields>, Flushed) {
     let span = tracing::Span::current();
     glommio::executor()
         .spawn_blocking(move || {
@@ -820,12 +884,12 @@ async fn flush_off_reactor(
                         for batch in tracked {
                             batch.acknowledge(Err(StatementPublicationError::Write(error.clone())));
                         }
-                        return (open, false);
+                        return (open, Flushed::Failed);
                     }
                     applied = true;
                 }
                 if !applied {
-                    return (open, true);
+                    return (open, Flushed::Nothing);
                 }
                 let ok = commit_with_retry(&mut open.writer, &open.commit_gen).is_ok();
                 if !tracked.is_empty() {
@@ -842,7 +906,7 @@ async fn flush_off_reactor(
                         batch.acknowledge(result);
                     }
                 }
-                (open, ok)
+                (open, if ok { Flushed::Committed } else { Flushed::Failed })
             })
         })
         .await

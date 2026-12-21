@@ -19,8 +19,8 @@ use brain_metadata::{
     WriteEvent, WriteKey,
 };
 use brain_ops::index::text_indexer::{
-    lexical_indexes, spawn_statement_text_indexer_local, CommitPolicy, LexicalUpdates,
-    StatementTextDispatcher, StatementTextOp,
+    lexical_indexes, spawn_statement_text_indexer_local, CommitPolicy, IndexerControl,
+    LexicalUpdates, StatementTextDispatcher, StatementTextOp,
 };
 use brain_workers::workers::DerivationMemberOutcome;
 
@@ -78,6 +78,7 @@ struct LexicalOwner {
     drain: flume::Receiver<WalAppendMessage>,
     indexes: Arc<LexicalIndexes>,
     shutdown: flume::Sender<()>,
+    control: flume::Sender<IndexerControl>,
     indexer: glommio::Task<()>,
 }
 
@@ -105,13 +106,14 @@ impl LexicalOwner {
         let (forward, documents) = flume::bounded(16);
         glommio::spawn_local(link.relay(sent, forward)).detach();
         let (shutdown, stopping) = flume::bounded(1);
-        let (_control, controls) = flume::bounded(1);
+        let (control, controls) = flume::bounded(1);
         let indexer = spawn_statement_text_indexer_local(
             Arc::clone(&indexes),
             documents,
             policy,
             stopping,
             controls,
+            dispatcher.ready().clone(),
         );
         let lexical = LexicalUpdates::new(None, Some(Arc::new(dispatcher)));
         let (wal, drain) = channel_wal_sink();
@@ -130,6 +132,7 @@ impl LexicalOwner {
             drain,
             indexes,
             shutdown,
+            control,
             indexer,
         }
     }
@@ -174,6 +177,48 @@ impl LexicalOwner {
             .into_iter()
             .map(|hit| hit.id)
             .collect()
+    }
+
+    /// Take the space's statement writer away from the indexer, as a live
+    /// rebuild does: a publication to the space fails until it resumes.
+    async fn quiesce(&self, fixture: &Fixture) {
+        let (ack, acked) = flume::bounded(1);
+        self.control
+            .send_async(IndexerControl::Quiesce {
+                space: brain_index::SpaceAddress::new(fixture.namespace, fixture.first.space()),
+                ack,
+            })
+            .await
+            .unwrap();
+        acked.recv_async().await.unwrap();
+    }
+
+    /// Hand the space's statement writer back to the indexer, and wait until
+    /// the retry the indexer's announcement starts has run to its end.
+    async fn resume(&self, fixture: &Fixture) {
+        let finished = self.owner.lexical_recovery.finished();
+        let (ack, acked) = flume::bounded(1);
+        self.control
+            .send_async(IndexerControl::Resume {
+                space: brain_index::SpaceAddress::new(fixture.namespace, fixture.first.space()),
+                ack,
+            })
+            .await
+            .unwrap();
+        acked.recv_async().await.unwrap();
+        self.recovered_since(finished).await;
+    }
+
+    /// Wait until a recovery started after `finished` ran to its end.
+    async fn recovered_since(&self, finished: usize) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.owner.lexical_recovery.finished() == finished {
+            assert!(
+                Instant::now() < deadline,
+                "the indexer's announcement never retried the failed publication"
+            );
+            glommio::timer::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     fn key(fixture: &Fixture) -> SlotKey {
@@ -459,7 +504,8 @@ fn publication_left_open_by_a_crash_after_the_derivation_commit_completes_when_t
 }
 
 /// A publication the indexer fails is queued again, not left pending: the
-/// space's next successful publication publishes it too, and it completes.
+/// indexer's next commit, here of the space's next write, announces its
+/// recovery, and the failed publication is published again and completes.
 #[test]
 fn failed_publication_is_retried_and_completes_once_the_indexer_recovers() {
     let fixture = Fixture::with_assertion_schema();
@@ -475,8 +521,10 @@ fn failed_publication_is_retried_and_completes_once_the_indexer_recovers() {
         assert_eq!(retrying.pipeline.summary(), PipelineSummary::Processing);
 
         link.recover();
+        let finished = lexical.owner.lexical_recovery.finished();
         encode(&fixture, &lexical.owner, &lexical.drain, 2, 4).await;
         let next = committed_statement(lexical.commit(&fixture, 2, 5).await.0);
+        lexical.recovered_since(finished).await;
 
         let hits = lexical.statement_hits(&fixture);
         assert!(
@@ -566,5 +614,99 @@ fn recovery_with_no_open_publications_publishes_nothing() {
         restarted.reopen_space(&fixture).await;
         assert_eq!(link.publications(), 0);
         restarted.stop().await;
+    });
+}
+
+/// A publication that failed while the indexer had the space's writer away
+/// is published again when the indexer resumes the space, with no further
+/// write to the space: the statement becomes searchable and the write settles.
+#[test]
+fn failed_publication_is_retried_when_the_indexer_resumes_without_another_write() {
+    let fixture = Fixture::with_assertion_schema();
+    run_on_shard(move || async move {
+        let policy = CommitPolicy::new(256, Duration::from_secs(60));
+        let lexical = LexicalOwner::start(&fixture, policy);
+        encode(&fixture, &lexical.owner, &lexical.drain, 1, 2).await;
+        lexical.quiesce(&fixture).await;
+        let statement = committed_statement(lexical.commit(&fixture, 1, 3).await.0);
+        lexical.drain_link_stages(&fixture, fixture.memory(1)).await;
+        let retrying = lexical.settlement(&fixture, fixture.memory(1)).await;
+        assert_eq!(retrying.lexical(), PipelineStageState::Retrying);
+        assert!(lexical.statement_hits(&fixture).is_empty());
+
+        lexical.resume(&fixture).await;
+
+        assert_eq!(
+            lexical.statement_hits(&fixture),
+            vec![RankedItemId::Statement(statement)],
+            "the retried statement is searchable"
+        );
+        let settled = lexical.settlement(&fixture, fixture.memory(1)).await;
+        assert_eq!(settled.lexical(), PipelineStageState::Completed);
+        assert_eq!(settled.pipeline.summary(), PipelineSummary::Settled);
+        assert_eq!(settled.events().last(), Some(&WriteEvent::Settled));
+        lexical.stop().await;
+    });
+}
+
+/// Each announcement of the indexer retries a failed publication once; one
+/// that fails every attempt halts its write after the last, and later
+/// announcements attempt it no more.
+#[test]
+fn publication_failing_every_announced_retry_halts_after_its_last_attempt() {
+    let fixture = Fixture::with_assertion_schema();
+    run_on_shard(move || async move {
+        let policy = CommitPolicy::new(256, Duration::from_secs(60));
+        let link = IndexerLink::down();
+        let lexical = LexicalOwner::start_with(&fixture, policy, Arc::clone(&link), false);
+        encode(&fixture, &lexical.owner, &lexical.drain, 1, 2).await;
+        lexical.commit(&fixture, 1, 3).await;
+        lexical.drain_link_stages(&fixture, fixture.memory(1)).await;
+        for _ in 1..brain_metadata::MAX_LEXICAL_PUBLICATION_ATTEMPTS {
+            lexical.resume(&fixture).await;
+        }
+        let attempts = link.publications();
+
+        let halted = lexical.settlement(&fixture, fixture.memory(1)).await;
+        assert_eq!(
+            halted.lexical(),
+            PipelineStageState::Failed(FailureCause::PublicationFailed)
+        );
+        let PipelineSummary::Halted(failure) = halted.pipeline.summary() else {
+            panic!("the write halts: {:?}", halted.pipeline.summary());
+        };
+        assert_eq!(failure.stage(), ReportedStage::LexicalPublication);
+        assert_eq!(halted.events().last(), Some(&WriteEvent::Halted(failure)));
+        let started = halted
+            .lexical_events()
+            .into_iter()
+            .filter(|event| matches!(event, WriteEvent::Started(_)))
+            .count();
+        assert_eq!(
+            started,
+            brain_metadata::MAX_LEXICAL_PUBLICATION_ATTEMPTS as usize
+        );
+        assert_eq!(
+            attempts,
+            brain_metadata::MAX_LEXICAL_PUBLICATION_ATTEMPTS as usize
+        );
+
+        let (ack, acked) = flume::bounded(1);
+        lexical
+            .control
+            .send_async(IndexerControl::Resume {
+                space: brain_index::SpaceAddress::new(fixture.namespace, fixture.first.space()),
+                ack,
+            })
+            .await
+            .unwrap();
+        acked.recv_async().await.unwrap();
+        glommio::timer::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            link.publications(),
+            attempts,
+            "a halted publication is not retried"
+        );
+        lexical.stop().await;
     });
 }

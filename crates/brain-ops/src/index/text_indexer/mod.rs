@@ -40,7 +40,7 @@ pub use memory::{
 pub use rebuild::{
     rebuild_memory_text, rebuild_statements, RebuildError, RebuildReport, RebuildSnapshot,
 };
-pub use statement::{StatementTextDispatcher, StatementTextOp};
+pub use statement::{StatementIndexerReady, StatementTextDispatcher, StatementTextOp};
 pub use updates::{LexicalChange, LexicalUpdates};
 #[cfg(target_os = "linux")]
 use writers::{Checkout, OpenWriter, SpaceWriters};

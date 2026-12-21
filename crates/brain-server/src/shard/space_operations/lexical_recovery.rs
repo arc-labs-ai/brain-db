@@ -7,13 +7,18 @@
 //!
 //! - when its generation is admitted (the space is opened or made resident
 //!   again), from the generation's open publications;
-//! - after a later publication of the same space succeeds, when one of the
-//!   generation's publications failed in this process.
+//! - when the statement indexer announces it committed a batch or resumed a
+//!   space, for every resident generation with a publication that failed in
+//!   this process.
+//!
+//! A failed publication consumes one of its attempts only when a retry
+//! actually publishes it; a retry the lane refuses leaves it marked for the
+//! next announcement.
 //!
 //! The work is proportional to the space's open publications; a generation
 //! with none reads one empty range and publishes nothing.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Weak};
 
@@ -37,7 +42,7 @@ pub struct LexicalRecovery(Mutex<State>);
 #[derive(Default)]
 struct State {
     pending: HashMap<SpaceIdentity, Admission>,
-    failed: HashSet<SpaceIdentity>,
+    failed: HashMap<SpaceIdentity, SlotKey>,
     wake: Option<flume::Sender<()>>,
     stopped: bool,
     #[cfg(test)]
@@ -54,7 +59,7 @@ impl LexicalRecovery {
     pub fn new(max_resident: NonZeroUsize) -> Self {
         Self(Mutex::new(State {
             pending: HashMap::with_capacity(max_resident.get()),
-            failed: HashSet::with_capacity(max_resident.get()),
+            failed: HashMap::with_capacity(max_resident.get()),
             ..State::default()
         }))
     }
@@ -72,7 +77,11 @@ impl LexicalRecovery {
         }
         state.wake = Some(notify);
         drop(state);
+        let ready = owner.lexical.statement_ready().map(|ready| ready.watch());
         let owner = Arc::downgrade(owner);
+        if let Some(ready) = ready {
+            glommio::spawn_local(retry_when_ready(owner.clone(), ready).in_current_span()).detach();
+        }
         glommio::spawn_local(dispatch(owner, wake).in_current_span()).detach();
     }
 
@@ -113,27 +122,23 @@ impl LexicalRecovery {
         state.failed.remove(&space);
     }
 
-    /// A publication of `space` failed and is queued for another attempt.
-    pub fn failed(&self, space: SpaceIdentity) {
-        self.0.lock().failed.insert(space);
-    }
-
-    /// Whether a publication of `space` failed in this process and may still
-    /// be open.
-    pub fn has_failed(&self, space: SpaceIdentity) -> bool {
-        self.0.lock().failed.contains(&space)
-    }
-
-    /// The failed publications of `space` are being published again; one
-    /// that fails again marks the space [`Self::failed`] anew.
-    pub fn clear_failed(&self, space: SpaceIdentity) {
-        self.0.lock().failed.remove(&space);
+    /// A publication of `space`, the space `key` names, failed and is queued
+    /// for another attempt.
+    pub fn failed(&self, space: SpaceIdentity, key: SlotKey) {
+        let mut state = self.0.lock();
+        if !state.stopped {
+            state.failed.insert(space, key);
+        }
     }
 
     /// Recoveries that ran to their end, for tests that wait on one.
     #[cfg(test)]
     pub fn finished(&self) -> usize {
         self.0.lock().finished
+    }
+
+    fn take_failed(&self) -> Vec<(SpaceIdentity, SlotKey)> {
+        self.0.lock().failed.drain().collect()
     }
 
     fn take_pending(&self) -> Vec<Admission> {
@@ -156,6 +161,43 @@ async fn dispatch(owner: Weak<SpaceOperations>, wake: flume::Receiver<()>) {
         for admission in pending {
             let span = admission.span.clone();
             glommio::spawn_local(recover(owner.clone(), admission).instrument(span)).detach();
+        }
+    }
+}
+
+/// On each announcement of the statement indexer, publish again the open
+/// publications of every resident generation whose publication failed.
+async fn retry_when_ready(
+    owner: Weak<SpaceOperations>,
+    mut ready: tokio::sync::watch::Receiver<u64>,
+) {
+    while ready.changed().await.is_ok() {
+        let Some(operations) = owner.upgrade() else {
+            return;
+        };
+        let failed = operations.lexical_recovery.take_failed();
+        let mut retries = Vec::with_capacity(failed.len());
+        for (space, key) in failed {
+            let identity = operations
+                .registry
+                .slot(key)
+                .and_then(|slot| super::SpaceRegistry::resident_identity(&slot))
+                .filter(|identity| identity.space() == space);
+            match identity {
+                Some(identity) => retries.push(Admission {
+                    key,
+                    identity,
+                    span: tracing::Span::current(),
+                }),
+                None => tracing::debug!(
+                    space_id = %space.space().0,
+                    "failed lexical publication left residency; its next admission retries it",
+                ),
+            }
+        }
+        drop(operations);
+        for retry in retries {
+            glommio::spawn_local(recover(owner.clone(), retry).in_current_span()).detach();
         }
     }
 }
@@ -199,11 +241,16 @@ async fn publish_open(owner: &Weak<SpaceOperations>, admission: &Admission) {
             Ok(()) => {}
             Err(ContinuationRefusal::Stale) => return,
             Err(ContinuationRefusal::Backpressure(refusal)) => {
+                if let Some(operations) = owner.upgrade() {
+                    operations
+                        .lexical_recovery
+                        .failed(admission.identity.space(), admission.key);
+                }
                 tracing::warn!(
                     space_id = %admission.identity.space().space().0,
                     retry_after_ms = refusal.retry_after_ms().get(),
-                    "lexical publication recovery refused by a full lane; the space's next \
-                     admission publishes its open publications",
+                    "lexical publication recovery refused by a full lane; the indexer's next \
+                     announcement or the space's next admission publishes its open publications",
                 );
                 return;
             }
@@ -212,10 +259,16 @@ async fn publish_open(owner: &Weak<SpaceOperations>, admission: &Admission) {
             Ok(Ok(Some(last))) => after = Some(last),
             Ok(Ok(None)) | Err(_) => return,
             Ok(Err(error)) => {
+                if let Some(operations) = owner.upgrade() {
+                    operations
+                        .lexical_recovery
+                        .failed(admission.identity.space(), admission.key);
+                }
                 tracing::warn!(
                     space_id = %admission.identity.space().space().0,
                     %error,
-                    "lexical publication recovery stopped; the space's next admission resumes it",
+                    "lexical publication recovery stopped; the indexer's next announcement or \
+                     the space's next admission resumes it",
                 );
                 return;
             }

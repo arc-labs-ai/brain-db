@@ -90,13 +90,14 @@ fn spawn_drain(
     policy: CommitPolicy,
 ) -> (StatementTextDispatcher, glommio::Task<()>) {
     let (dispatcher, rx) = StatementTextDispatcher::default_channel();
+    let ready = dispatcher.ready().clone();
     let (stop_tx, stop_rx) = flume::bounded::<()>(1);
     let (_control_tx, control_rx) = flume::bounded::<crate::index::text_indexer::IndexerControl>(1);
     let task = glommio::spawn_local(async move {
         let _stop_tx = stop_tx;
         // Held so the control channel never closes; see the memory test.
         let _control_tx = _control_tx;
-        run_statement_text_indexer(indexes, rx, policy, stop_rx, control_rx).await;
+        run_statement_text_indexer(indexes, rx, policy, stop_rx, control_rx, ready).await;
     });
     (dispatcher, task)
 }

@@ -117,6 +117,7 @@ fn retraction_keeps_the_posting_and_withdraws_its_evidence_from_recall() {
             CommitPolicy::new(1, Duration::from_secs(60)),
             stopping,
             controls,
+            dispatcher.ready().clone(),
         );
         let lexical = LexicalUpdates::new(None, Some(Arc::new(dispatcher)));
         let (wal, drain) = channel_wal_sink();

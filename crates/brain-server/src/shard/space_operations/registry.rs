@@ -709,7 +709,6 @@ impl<J: LaneWork> SpaceRegistry<J> {
     }
 
     /// Capture a ready slot's publication without opening the space.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub fn resident_identity(slot: &Arc<Slot<J>>) -> Option<ResidentIdentity<J>> {
         slot.with_ready(|ready| ResidentIdentity {
             space: ready.records().identity(),
@@ -1710,7 +1709,6 @@ impl<J: LaneWork> SpaceRegistry<J> {
     }
 
     /// The slot of `key` when the map holds one.
-    #[cfg(test)]
     pub fn slot(&self, key: SlotKey) -> Option<Arc<Slot<J>>> {
         self.slots.lock().get(&key).cloned()
     }

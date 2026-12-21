@@ -301,6 +301,13 @@ impl LexicalUpdates {
         }
     }
 
+    /// The statement indexer's recovery signal, when statements are indexed.
+    pub fn statement_ready(&self) -> Option<&super::StatementIndexerReady> {
+        self.statements
+            .as_deref()
+            .map(super::StatementTextDispatcher::ready)
+    }
+
     pub fn memory_enabled(&self) -> bool {
         self.memory.is_some()
     }

@@ -1449,19 +1449,8 @@ impl SpaceOperations {
                     match publication {
                         _ if self.stops_before_lexical_publication() => {}
                         Ok(Some(publication)) => {
-                            let published_lexical = self
-                                .publish_derivation_lexical(
-                                    key,
-                                    Arc::clone(&published),
-                                    lsn,
-                                    publication,
-                                )
+                            self.publish_derivation_lexical(key, published, lsn, publication)
                                 .await;
-                            if published_lexical.is_ok()
-                                && self.lexical_recovery.has_failed(identity)
-                            {
-                                self.republish_failed_lexical(key, published, lsn).await;
-                            }
                         }
                         Ok(None) => {}
                         Err(error) => tracing::warn!(
@@ -1613,7 +1602,7 @@ impl SpaceOperations {
         published: Arc<PublishedRead>,
         lsn: Lsn,
         publication: LexicalPublication,
-    ) -> Result<(), String> {
+    ) {
         let started = Instant::now();
         let LexicalPublication {
             facts,
@@ -1623,8 +1612,16 @@ impl SpaceOperations {
         let documents = self
             .project_derivation_lexical(&published, facts, derived)
             .await;
-        self.settle_derivation_lexical(key, published, lsn, members, documents, started)
+        if self
+            .settle_derivation_lexical(key, published, lsn, members, documents, started)
             .await
+            .is_ok()
+        {
+            tracing::debug!(
+                wal_lsn = lsn.raw(),
+                "statement lexical publication completed"
+            );
+        }
     }
 
     /// Publish the open lexical publications of derivations before `before`,
@@ -1688,34 +1685,6 @@ impl SpaceOperations {
             last = Some(*publication);
         }
         Ok(last.filter(|_| open.len() == lexical_recovery::RECOVERY_PAGE))
-    }
-
-    /// After a publication of the space succeeded, publish the publications
-    /// that failed before it. One that fails again, or one beyond this page,
-    /// waits for the space's next successful publication. Lane only.
-    async fn republish_failed_lexical(
-        &self,
-        key: SlotKey,
-        published: Arc<PublishedRead>,
-        before: Lsn,
-    ) {
-        let identity = published.identity();
-        self.lexical_recovery.clear_failed(identity);
-        match self
-            .republish_open_lexical(key, published, None, before)
-            .await
-        {
-            Ok(None) => {}
-            Ok(Some(_)) => self.lexical_recovery.failed(identity),
-            Err(error) => {
-                self.lexical_recovery.failed(identity);
-                tracing::warn!(
-                space = %key.space().0,
-                %error,
-                    "failed statement lexical publications could not be read",
-                );
-            }
-        }
     }
 
     /// The searchable documents of `memory`'s statements as the space holds
@@ -1880,7 +1849,7 @@ impl SpaceOperations {
         for (memory, outcome) in outcomes {
             match outcome {
                 LexicalPublicationFailure::Retrying { attempt } => {
-                    self.lexical_recovery.failed(identity);
+                    self.lexical_recovery.failed(identity, key);
                     tracing::warn!(
                         namespace = key.namespace().raw(),
                         space = %key.space().0,

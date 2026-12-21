@@ -6213,6 +6213,7 @@ fn spawn_shard_with_bounds(
                         policy,
                         stop_rx,
                         control_rx,
+                        dispatcher.ready().clone(),
                     );
                     __statement_text_task = Some((stop_tx, task));
                     __statement_text_control = Some(control_tx);
