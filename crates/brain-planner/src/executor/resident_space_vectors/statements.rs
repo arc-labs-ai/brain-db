@@ -1,7 +1,10 @@
 //! Resident statement vectors for one generation.
 //!
 //! Mutations run on the shard's blocking pool or the recovery thread. Scoring
-//! runs on the blocking pool. The executor only calls admission.
+//! runs on the blocking pool. The executor only calls admission and
+//! readiness. A reader that needs the vectors waits for the warm in progress
+//! through a `VectorWarmWait`, which resolves the moment the set leaves
+//! warming.
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
@@ -13,6 +16,7 @@ use brain_core::{bounds::statement_vector_index_bytes, StatementId};
 use parking_lot::RwLock;
 
 use super::super::statement_vector_codec::{score, QuantizedVector, StatementVectorWidth};
+use super::warm_readiness::{VectorSetReadiness, WarmSettle};
 
 pub struct StatementVectorRow {
     id: StatementId,
@@ -74,8 +78,15 @@ pub struct ResidentStatementVectors {
 
 enum StatementSet {
     Cold,
-    Warming { rows: StatementRows, revision: u64 },
-    Warm { rows: StatementRows, revision: u64 },
+    Warming {
+        rows: StatementRows,
+        revision: u64,
+        settle: WarmSettle,
+    },
+    Warm {
+        rows: StatementRows,
+        revision: u64,
+    },
     OverCapacity,
     Invalidated,
 }
@@ -214,6 +225,51 @@ impl ResidentStatementVectors {
         }
     }
 
+    /// Whether nothing is resident and no warm is in progress: the set was
+    /// never warmed or was invalidated.
+    pub fn is_cold(&self) -> bool {
+        matches!(
+            *self.set.read(),
+            StatementSet::Cold | StatementSet::Invalidated
+        )
+    }
+
+    /// Waits for the set's lock while a change holds it; on an executor
+    /// thread use [`Self::try_readiness`].
+    pub fn readiness(&self) -> VectorSetReadiness {
+        Self::readiness_of(&self.set.read())
+    }
+
+    /// `None` while a change holds the set.
+    pub fn try_readiness(&self) -> Option<VectorSetReadiness> {
+        self.set.try_read().map(|set| Self::readiness_of(&set))
+    }
+
+    fn readiness_of(set: &StatementSet) -> VectorSetReadiness {
+        match set {
+            StatementSet::Cold | StatementSet::Invalidated => VectorSetReadiness::Cold,
+            StatementSet::Warming { settle, .. } => VectorSetReadiness::Warming(settle.wait()),
+            StatementSet::Warm { .. } | StatementSet::OverCapacity => VectorSetReadiness::Settled,
+        }
+    }
+
+    /// The stored revision a warm set holds every vector of; `None` while
+    /// the set is not warm.
+    pub fn warm_revision(&self) -> Option<u64> {
+        match &*self.set.read() {
+            StatementSet::Warm { revision, .. } => Some(*revision),
+            _ => None,
+        }
+    }
+
+    /// Whether `id`'s vector is resident in the warm set.
+    pub fn holds(&self, id: StatementId) -> bool {
+        match &*self.set.read() {
+            StatementSet::Warm { rows, .. } => rows.index.contains_key(&id),
+            _ => false,
+        }
+    }
+
     pub fn begin_warm(
         &self,
         cap: NonZeroUsize,
@@ -231,6 +287,7 @@ impl ResidentStatementVectors {
         *set = StatementSet::Warming {
             rows: StatementRows::new(width, cap, pointer_count as usize),
             revision: 0,
+            settle: WarmSettle::new(),
         };
         StatementWarmStep::Continue
     }
@@ -281,7 +338,7 @@ impl ResidentStatementVectors {
                 *set = StatementSet::Invalidated;
                 return;
             }
-            StatementSet::Warming { rows, revision } => {
+            StatementSet::Warming { rows, revision, .. } => {
                 let next_revision = (*revision).max(before_revision + 1);
                 (rows, revision, next_revision)
             }
@@ -448,6 +505,7 @@ impl Eq for ScoredStatement {}
 
 #[cfg(test)]
 mod tests {
+    use super::super::warm_readiness::VectorWarmWait;
     use super::*;
     use crate::executor::statement_vector_codec::{quantize, reduce};
     use brain_core::bounds::{resolve, Overrides, Probe, SlotStoreBounds};
@@ -631,5 +689,93 @@ mod tests {
             StatementWarmStep::OverCapacity
         );
         assert_eq!(set.bytes(), 0);
+    }
+
+    fn warm_wait(set: &ResidentStatementVectors) -> VectorWarmWait {
+        match set.readiness() {
+            VectorSetReadiness::Warming(wait) => wait,
+            VectorSetReadiness::Cold => panic!("the set is cold"),
+            VectorSetReadiness::Settled => panic!("the set is settled"),
+        }
+    }
+
+    fn pending(wait: &mut std::pin::Pin<Box<impl std::future::Future<Output = ()>>>) -> bool {
+        futures_lite::future::block_on(futures_lite::future::poll_once(wait)).is_none()
+    }
+
+    #[test]
+    fn a_reader_waiting_for_the_statement_vector_warm_proceeds_when_it_publishes_and_not_before() {
+        let set = ResidentStatementVectors::cold();
+        assert!(matches!(set.readiness(), VectorSetReadiness::Cold));
+        assert_eq!(
+            set.begin_warm(NonZeroUsize::new(4).unwrap(), WIDTH, 2),
+            StatementWarmStep::Continue
+        );
+        let mut first = Box::pin(warm_wait(&set).settled());
+        let mut second = Box::pin(warm_wait(&set).settled());
+        assert!(pending(&mut first));
+        assert_eq!(
+            set.absorb_page(vec![row(1, &vector())], false, 7),
+            StatementWarmStep::Continue
+        );
+        set.admit(7, vec![row(3, &vector())]);
+        assert!(
+            pending(&mut first),
+            "a page or an admitted row is not the end of the warm"
+        );
+        assert_eq!(
+            set.absorb_page(vec![row(2, &vector())], true, 8),
+            StatementWarmStep::Published { rows: 3 }
+        );
+        futures_lite::future::block_on(first);
+        futures_lite::future::block_on(second.as_mut());
+        assert!(matches!(
+            set.try_readiness(),
+            Some(VectorSetReadiness::Settled)
+        ));
+        assert_eq!(
+            set.admission(Some(MODEL)),
+            StatementVectorAdmission::Admitted
+        );
+        assert_eq!(set.warm_revision(), Some(8));
+        assert!(set.holds(StatementId::from_bytes(3_u128.to_be_bytes())));
+    }
+
+    #[test]
+    fn a_statement_vector_warm_that_ends_without_publishing_releases_its_readers() {
+        let invalidated = ResidentStatementVectors::cold();
+        assert_eq!(
+            invalidated.begin_warm(NonZeroUsize::MIN, WIDTH, 1),
+            StatementWarmStep::Continue
+        );
+        let wait = warm_wait(&invalidated);
+        invalidated.invalidate();
+        futures_lite::future::block_on(wait.settled());
+        assert!(matches!(invalidated.readiness(), VectorSetReadiness::Cold));
+        assert!(invalidated.is_cold());
+
+        let over = ResidentStatementVectors::cold();
+        assert_eq!(
+            over.begin_warm(NonZeroUsize::MIN, WIDTH, 1),
+            StatementWarmStep::Continue
+        );
+        let wait = warm_wait(&over);
+        assert_eq!(
+            over.absorb_page(vec![row(1, &vector()), row(2, &vector())], true, 7),
+            StatementWarmStep::OverCapacity
+        );
+        futures_lite::future::block_on(wait.settled());
+        assert!(matches!(over.readiness(), VectorSetReadiness::Settled));
+        assert!(!over.is_cold());
+
+        let admitted_over = ResidentStatementVectors::cold();
+        assert_eq!(
+            admitted_over.begin_warm(NonZeroUsize::MIN, WIDTH, 1),
+            StatementWarmStep::Continue
+        );
+        let wait = warm_wait(&admitted_over);
+        admitted_over.admit(0, vec![row(1, &vector()), row(2, &vector())]);
+        futures_lite::future::block_on(wait.settled());
+        assert_eq!(admitted_over.state(), StatementSetState::OverCapacity);
     }
 }

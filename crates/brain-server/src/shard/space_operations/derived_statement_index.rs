@@ -1,11 +1,12 @@
 //! Statement-vector queue reads, WAL writes and resident warming for an exact space.
 
+use std::cell::Cell;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Instant;
 
 use brain_core::bounds::STATEMENT_EMBED_TEXT_MAX_BYTES;
-use brain_core::{RequestId, StatementId, VECTOR_DIM};
+use brain_core::{NamespaceId, RequestId, StatementId, VECTOR_DIM};
 use brain_metadata::{
     check_space_statement_vectors, commit_space_statement_vectors, hype_question_count,
     hype_vector_page, statement_embed_queue, statement_vector_count, statement_vector_revision,
@@ -17,8 +18,8 @@ use brain_metadata::{
 use brain_ops::writer::WalSinkError;
 use brain_ops::OpError;
 use brain_planner::executor::{
-    quantize, reduce, HypeReadiness, HypeRow, QuantizedVector, QueryInterrupted,
-    ResidentHypeVectors, ResidentSpaceVectors, StatementSetState, StatementVectorAdmission,
+    quantize, ready_vector_sets, reduce, HypeRow, QuantizedVector, QueryInterrupted,
+    ResidentHypeVectors, ResidentSpaceVectors, ResidentVectorSet, StatementVectorAdmission,
     StatementVectorRow, StatementVectorWidth, StatementWarmStep, WARM_ROWS_PER_STEP,
 };
 use brain_storage::layout::SpacePaths;
@@ -33,6 +34,7 @@ use brain_workers::workers::{SpaceDerivationPortError, SpaceDerivationTarget};
 use super::derivation::HintClear;
 use super::errors::{port_error, port_unavailable, unavailable};
 use super::registry::{JobClass, PublishedRead, SlotKey};
+use super::statement_vectors::StatementVectorDirectory;
 use super::writes::{apply_failed, unresolved, Effect, LaneCtx, Stage, StageError};
 use super::{now_unix_nanos, SlotRead, SpaceOperations};
 
@@ -345,6 +347,9 @@ impl SpaceOperations {
             .count())
     }
 
+    /// Warms the target's statement vectors and answered questions when they
+    /// are cold, then acknowledges every stored statement vector the warm set
+    /// holds whose writes wait for it to become visible to recall.
     pub async fn warm_statement_vectors(
         self: Arc<Self>,
         target: SpaceDerivationTarget,
@@ -369,136 +374,18 @@ impl SpaceOperations {
                         let read = published.read().map_err(port_unavailable)?;
                         warm_resident_hype(vectors, &read, published.identity(), cap, width)?;
                     }
-                    let statements = vectors.statements();
-                    if !matches!(
-                        statements.state(),
-                        StatementSetState::Cold | StatementSetState::Invalidated
-                    ) {
-                        return Ok(());
+                    if vectors.statements().is_cold() {
+                        let read = published.read().map_err(port_unavailable)?;
+                        warm_resident_statements(
+                            vectors,
+                            &read,
+                            published.namespace(),
+                            &directory,
+                            cap,
+                            width,
+                        )?;
                     }
-                    let start = Instant::now();
-                    directory.bind(published.namespace(), published.identity(), vectors);
-                    let read = published.read().map_err(port_unavailable)?;
-                    let frames = read.records().frame_paths().map_err(port_unavailable)?;
-                    read.records()
-                        .with_scoped_snapshot(port_unavailable, |txn, scope| {
-                            let count = statement_vector_count(txn).map_err(port_unavailable)?;
-                            if !matches!(
-                                statements.begin_warm(cap, width, count),
-                                StatementWarmStep::Continue
-                            ) {
-                                return Ok(());
-                            }
-                            let mut after = None;
-                            let mut skipped = 0;
-                            let mut visible = Vec::new();
-                            loop {
-                                let page = match statement_vector_rows(
-                                    txn,
-                                    &frames,
-                                    scope,
-                                    read.keys(),
-                                    after,
-                                    WARM_ROWS_PER_STEP,
-                                ) {
-                                    Ok(page) => page,
-                                    Err(error) => {
-                                        statements.invalidate();
-                                        return Err(port_unavailable(error));
-                                    }
-                                };
-                                let rows: Vec<_> = page
-                                    .rows()
-                                    .iter()
-                                    .filter_map(|row| {
-                                        let resident = resident_row(
-                                            row.id(),
-                                            row.model(),
-                                            row.vector(),
-                                            width,
-                                        )?;
-                                        if let Some(token) = row.pending_token() {
-                                            visible.push((row.id(), token, row.model()));
-                                        }
-                                        Some(resident)
-                                    })
-                                    .collect();
-                                skipped += page.rows().len() - rows.len();
-                                after = page.next();
-                                let writer = if after.is_none() && !visible.is_empty() {
-                                    let writer = published
-                                        .records()
-                                        .try_write(published.identity())
-                                        .map_err(super::use_refusal)
-                                        .map_err(port_error);
-                                    let current = writer.and_then(|writer| {
-                                        let revision = read.records().with_scoped_snapshot(
-                                            port_unavailable,
-                                            |txn, _| {
-                                                statement_vector_revision(txn)
-                                                    .map_err(port_unavailable)
-                                            },
-                                        )?;
-                                        Ok((writer, revision))
-                                    });
-                                    match current {
-                                        Ok((writer, revision)) if revision == page.revision() => {
-                                            Some(writer)
-                                        }
-                                        Ok(_) => {
-                                            statements.invalidate();
-                                            return Ok(());
-                                        }
-                                        Err(error) => {
-                                            statements.invalidate();
-                                            return Err(error);
-                                        }
-                                    }
-                                } else {
-                                    None
-                                };
-                                match statements.absorb_page(rows, after.is_none(), page.revision())
-                                {
-                                    StatementWarmStep::Continue => {}
-                                    StatementWarmStep::Published { rows } => {
-                                        visible.retain(|&(_, _, model)| {
-                                            statements.admission(Some(model))
-                                                == StatementVectorAdmission::Admitted
-                                        });
-                                        if let Some(writer) = writer.filter(|_| !visible.is_empty())
-                                        {
-                                            let result = writer.resident().commit_usage(
-                                                published.placement(),
-                                                port_unavailable,
-                                                |txn| {
-                                                    SpaceStatementVectorsApplied::publish_visible(
-                                                        txn,
-                                                        visible
-                                                            .into_iter()
-                                                            .map(|(id, token, _)| (id, token)),
-                                                    )
-                                                    .map_err(port_unavailable)
-                                                },
-                                            );
-                                            if let Err(error) = result {
-                                                statements.invalidate();
-                                                return Err(error);
-                                            }
-                                        }
-                                        tracing::debug!(
-                                            rows,
-                                            skipped,
-                                            ms = start.elapsed().as_millis() as u64,
-                                            "statement vectors warmed"
-                                        );
-                                        return Ok(());
-                                    }
-                                    StatementWarmStep::OverCapacity | StatementWarmStep::Lost => {
-                                        return Ok(())
-                                    }
-                                }
-                            }
-                        })
+                    acknowledge_resident_visibility(&published)
                 })
             })
             .await
@@ -506,41 +393,64 @@ impl SpaceOperations {
 }
 
 impl SpaceOperations {
-    /// Makes the generation's answered questions resident before a recall
-    /// judges its cue against them: a cold set is warmed for this recall on
-    /// the blocking pool, and a warm in progress is awaited until it ends. A
+    /// Makes the generation's statement vectors and answered questions
+    /// resident before a recall ranks and judges its cue against them. Both
+    /// sets are readied at once: a cold set is warmed for this recall on the
+    /// blocking pool, and a warm in progress is awaited until it ends. A set
+    /// over capacity stays settled and the recall runs without its lane. A
     /// recall still waiting at `deadline_at` is interrupted at its deadline.
-    pub async fn ready_answered_questions(
+    /// Vectors this warm made resident whose writes still wait to become
+    /// visible are acknowledged by the statement-vector worker.
+    pub async fn ready_resident_vectors(
         &self,
+        key: SlotKey,
         published: &PublishedRead,
-        width: StatementVectorWidth,
         deadline_at: Instant,
     ) -> Result<(), OpError> {
-        let hype = published.vectors().hype();
-        let readiness = match hype.try_readiness() {
-            Some(HypeReadiness::Settled) => return Ok(()),
-            Some(HypeReadiness::Warming(wait)) => HypeReadiness::Warming(wait),
-            Some(HypeReadiness::Cold) | None => {
-                let read = published.read().map_err(unavailable)?;
-                let vectors = Arc::clone(published.vectors());
-                let identity = published.identity();
-                let cap = self.resident_statement_rows(width);
-                let span = tracing::Span::current();
+        let Some(shard) = &self.statement_vectors else {
+            return Ok(());
+        };
+        let vectors = published.vectors();
+        let width = shard.settings().width();
+        let cap = self.resident_statement_rows(width);
+        let identity = published.identity();
+        let namespace = published.namespace();
+        let owes_visibility = Cell::new(false);
+        let warm = |set: ResidentVectorSet| {
+            let read = published.read().map_err(unavailable);
+            let vectors = Arc::clone(vectors);
+            let directory = Arc::clone(shard.directory());
+            let span = tracing::Span::current();
+            let owes_visibility = &owes_visibility;
+            async move {
+                let read = read?;
                 let warm = glommio::executor().spawn_blocking(move || {
                     span.in_scope(|| {
-                        if vectors.hype().is_cold() {
-                            warm_resident_hype(&vectors, &read, identity, cap, width)?;
-                        }
-                        Ok::<_, SpaceDerivationPortError>(vectors.hype().readiness())
+                        let owed = match set {
+                            ResidentVectorSet::Statements if vectors.statements().is_cold() => {
+                                warm_resident_statements(
+                                    &vectors, &read, namespace, &directory, cap, width,
+                                )?
+                            }
+                            ResidentVectorSet::AnsweredQuestions if vectors.hype().is_cold() => {
+                                warm_resident_hype(&vectors, &read, identity, cap, width)?;
+                                false
+                            }
+                            ResidentVectorSet::Statements
+                            | ResidentVectorSet::AnsweredQuestions => false,
+                        };
+                        Ok::<_, SpaceDerivationPortError>((vectors.readiness(set), owed))
                     })
                 });
-                within_deadline(deadline_at, warm)
-                    .await?
-                    .map_err(unavailable)?
+                let (readiness, owed) = warm.await.map_err(unavailable)?;
+                owes_visibility.set(owes_visibility.get() || owed);
+                Ok::<_, OpError>(readiness)
             }
         };
-        if let HypeReadiness::Warming(wait) = readiness {
-            within_deadline(deadline_at, wait.settled()).await?;
+        let ready = ready_vector_sets(|set| vectors.try_readiness(set), warm);
+        within_deadline(deadline_at, ready).await??;
+        if owes_visibility.get() {
+            self.request_statement_warm(key);
         }
         Ok(())
     }
@@ -565,6 +475,120 @@ async fn within_deadline<T>(
     )
     .await
     .map_err(|_| OpError::RecallInterrupted(QueryInterrupted::Deadline))
+}
+
+/// Warms the generation's statement vectors from `read`'s snapshot and binds
+/// them for the statement-vector worker. Reports whether a vector it made
+/// resident still waits to be acknowledged visible to recall.
+fn warm_resident_statements(
+    vectors: &Arc<ResidentSpaceVectors>,
+    read: &SlotRead,
+    namespace: NamespaceId,
+    directory: &StatementVectorDirectory,
+    cap: NonZeroUsize,
+    width: StatementVectorWidth,
+) -> Result<bool, SpaceDerivationPortError> {
+    let statements = vectors.statements();
+    let start = Instant::now();
+    directory.bind(namespace, vectors.identity(), vectors);
+    let frames = read.records().frame_paths().map_err(port_unavailable)?;
+    read.records()
+        .with_scoped_snapshot(port_unavailable, |txn, scope| {
+            let count = statement_vector_count(txn).map_err(port_unavailable)?;
+            if !matches!(
+                statements.begin_warm(cap, width, count),
+                StatementWarmStep::Continue
+            ) {
+                return Ok(false);
+            }
+            let mut after = None;
+            let mut skipped = 0;
+            let mut awaiting = false;
+            loop {
+                let page = match statement_vector_rows(
+                    txn,
+                    &frames,
+                    scope,
+                    read.keys(),
+                    after,
+                    WARM_ROWS_PER_STEP,
+                ) {
+                    Ok(page) => page,
+                    Err(error) => {
+                        statements.invalidate();
+                        return Err(port_unavailable(error));
+                    }
+                };
+                let rows: Vec<_> = page
+                    .rows()
+                    .iter()
+                    .filter_map(|row| {
+                        let resident = resident_row(row.id(), row.model(), row.vector(), width)?;
+                        awaiting |= row.pending_token().is_some();
+                        Some(resident)
+                    })
+                    .collect();
+                skipped += page.rows().len() - rows.len();
+                after = page.next();
+                match statements.absorb_page(rows, after.is_none(), page.revision()) {
+                    StatementWarmStep::Continue => {}
+                    StatementWarmStep::Published { rows } => {
+                        tracing::debug!(
+                            rows,
+                            skipped,
+                            ms = start.elapsed().as_millis() as u64,
+                            "statement vectors warmed"
+                        );
+                        return Ok(awaiting);
+                    }
+                    StatementWarmStep::OverCapacity | StatementWarmStep::Lost => return Ok(false),
+                }
+            }
+        })
+}
+
+/// Acknowledges every stored statement vector the warm set holds whose writes
+/// wait for it to become visible to recall. The acknowledgement commits under
+/// the generation's single writer while the warm set holds the stored
+/// revision; a set that has fallen behind it is invalidated and warms again.
+fn acknowledge_resident_visibility(
+    published: &PublishedRead,
+) -> Result<(), SpaceDerivationPortError> {
+    let statements = published.vectors().statements();
+    if statements.warm_revision().is_none() {
+        return Ok(());
+    }
+    let read = published.read().map_err(port_unavailable)?;
+    let visible: Vec<(StatementId, u64)> = read
+        .records()
+        .with_scoped_snapshot(port_unavailable, |txn, _| {
+            StatementEmbedCandidate::awaiting_visibility(txn).map_err(port_unavailable)
+        })?
+        .into_iter()
+        .filter(|&(id, _)| statements.holds(id))
+        .collect();
+    if visible.is_empty() {
+        return Ok(());
+    }
+    let writer = published
+        .records()
+        .try_write(published.identity())
+        .map_err(super::use_refusal)
+        .map_err(port_error)?;
+    let stored = read
+        .records()
+        .with_scoped_snapshot(port_unavailable, |txn, _| {
+            statement_vector_revision(txn).map_err(port_unavailable)
+        })?;
+    if statements.warm_revision() != Some(stored) {
+        statements.invalidate();
+        return Ok(());
+    }
+    writer
+        .resident()
+        .commit_usage(published.placement(), port_unavailable, |txn| {
+            SpaceStatementVectorsApplied::publish_visible(txn, visible).map_err(port_unavailable)
+        })
 }
 
 /// Warms the generation's answered-question vectors from `read`'s snapshot.

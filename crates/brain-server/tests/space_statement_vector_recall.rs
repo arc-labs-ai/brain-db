@@ -687,13 +687,6 @@ async fn over_capacity_statement_set_drops_the_lane_without_scoring() {
     let first = recall(&mut client, lexical_cue, "").await;
     let whole = statement_limits(&first);
     assert_eq!(whole.len(), 1, "only the lexical statement lane");
-    tokio::time::timeout(POLL_DEADLINE, async {
-        while warm_turns.warmed.load(Ordering::Relaxed) == 0 {
-            tokio::time::sleep(POLL_INTERVAL).await;
-        }
-    })
-    .await
-    .expect("the worker processed the cold RECALL's warm request");
 
     let before = fixture.dispatcher.calls_matching(|_| true);
     for _ in 0..6 {
@@ -719,7 +712,11 @@ async fn over_capacity_statement_set_drops_the_lane_without_scoring() {
     })
     .await
     .expect("the worker completes a turn after the repeated recalls");
-    assert_eq!(warm_turns.warmed.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        warm_turns.warmed.load(Ordering::Relaxed),
+        0,
+        "the first recall settles the set over capacity itself, and no recall asks the worker to warm it"
+    );
 
     drop(client);
     server.stop().await;
@@ -743,13 +740,17 @@ async fn unadmitted_statement_vector_lane_leaves_lexical_the_whole_allowance() {
     server.stop().await;
 
     let (server, mut client) = fixture.boot().await;
-    let cold = recall(&mut client, VALUE, "").await;
-    let [whole] = statement_limits(&cold)[..] else {
+    // A cue that cannot be embedded admits no statement vector lane.
+    fixture.dispatcher.fail_texts(&[VALUE]);
+    let unembedded = recall(&mut client, VALUE, "").await;
+    let [whole] = statement_limits(&unembedded)[..] else {
         panic!("the lexical statement lane alone holds the allowance");
     };
+    fixture.dispatcher.fail_texts(&[]);
     // Each admitted lane takes a share and the shares spend the whole allowance.
-    let warm = wait_for_vector_lane(&mut client, VALUE, 2).await;
-    let shares = statement_limits(&warm);
+    let embedded = recall(&mut client, VALUE, "").await;
+    let shares = statement_limits(&embedded);
+    assert_eq!(shares.len(), 2, "{shares:?}");
     assert!(shares.iter().all(|&share| share != 0), "{shares:?}");
     assert_eq!(shares.iter().sum::<u64>(), whole);
     // A subject hint resolves the cue's slots and opens no further lane.

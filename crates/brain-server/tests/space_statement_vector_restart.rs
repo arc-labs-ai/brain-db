@@ -163,6 +163,58 @@ async fn declare_extraction(server: &support_harness::Server) {
     support_derived::declare_schema(server, SPACE, SUBJECT, &document).await;
 }
 
+/// Encodes every claim memory in [`SPACE`] and creates its claim, then waits
+/// until every claim's statement vector is stored. Returns the claim memories
+/// and statements in [`CLAIMS`] order.
+async fn store_claims(
+    server: &support_harness::Server,
+    data: &Path,
+    scratch: &Path,
+) -> (Vec<u128>, Vec<StatementId>) {
+    let mut client = Client::connect(server, &[NAMESPACE]).await;
+    client.create_space(SPACE, SUBJECT).await;
+    declare_extraction(server).await;
+
+    let mut events = Subscription::open(server, SPACE).await;
+    let mut memories = Vec::with_capacity(CLAIMS.len());
+    let mut statements = Vec::with_capacity(CLAIMS.len());
+    for claim in &CLAIMS {
+        let memory = client.encode(SPACE, SUBJECT, claim.memory).await.memory_id;
+        events.wait_for_extraction(&[memory]).await;
+        memories.push(memory);
+        statements.push(create_claim(&mut client, claim, memory).await);
+    }
+    drop(events);
+    drop(client);
+    wait_hint_cleared(
+        data,
+        NAMESPACE,
+        SPACE.id(),
+        SpaceWork::StatementVectors,
+        scratch,
+    )
+    .await;
+    (memories, statements)
+}
+
+/// Whether `frame` recalls `memory` through the statement holding `value`.
+fn recalled_through_statement(frame: &RecallResponseFrame, memory: u128, value: &str) -> bool {
+    frame.memories.iter().any(|hit| {
+        hit.memory_id == memory
+            && hit
+                .contributing_retrievers
+                .contains(&RetrieverNameWire::Statement)
+            && hit
+                .matched_statements
+                .iter()
+                .any(|matched| matched.text.contains(value))
+    })
+}
+
+fn recalled(frame: &RecallResponseFrame) -> Vec<u128> {
+    frame.memories.iter().map(|hit| hit.memory_id).collect()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn statement_vectors_survive_real_keystore_restart() {
     support_harness::install_multi_namespace_bounds();
@@ -178,35 +230,13 @@ async fn statement_vectors_survive_real_keystore_restart() {
         |_| {},
     )
     .await;
-    let mut client = Client::connect(&server, &[NAMESPACE]).await;
-    client.create_space(SPACE, SUBJECT).await;
-    declare_extraction(&server).await;
-
-    let mut events = Subscription::open(&server, SPACE).await;
-    let mut memories = Vec::with_capacity(CLAIMS.len());
-    let mut statements = Vec::with_capacity(CLAIMS.len());
-    for claim in &CLAIMS {
-        let memory = client.encode(SPACE, SUBJECT, claim.memory).await.memory_id;
-        events.wait_for_extraction(&[memory]).await;
-        memories.push(memory);
-        statements.push(create_claim(&mut client, claim, memory).await);
-    }
-    drop(events);
-    wait_hint_cleared(
-        data.path(),
-        NAMESPACE,
-        SPACE.id(),
-        SpaceWork::StatementVectors,
-        scratch.path(),
-    )
-    .await;
+    let (memories, statements) = store_claims(&server, data.path(), scratch.path()).await;
     let (identity, records) = active_records(data.path(), SPACE, Some(scratch.path()));
     let before = pointers(&records, scratch.path(), &statements);
     assert!(
         writer.calls_matching(is_statement_input) > 0,
         "fixture must detect statement embed calls"
     );
-    drop(client);
     server.stop().await;
 
     let restarted = KeywordDispatcher::new(KEYWORDS, MODEL);
@@ -233,16 +263,7 @@ async fn statement_vectors_survive_real_keystore_restart() {
         let started = Instant::now();
         loop {
             let frame = recall(&mut client, claim.cue).await;
-            if frame.memories.iter().any(|hit| {
-                hit.memory_id == memory
-                    && hit
-                        .contributing_retrievers
-                        .contains(&RetrieverNameWire::Statement)
-                    && hit
-                        .matched_statements
-                        .iter()
-                        .any(|matched| matched.text.contains(claim.value))
-            }) {
+            if recalled_through_statement(&frame, memory, claim.value) {
                 break;
             }
             assert!(
@@ -263,4 +284,56 @@ async fn statement_vectors_survive_real_keystore_restart() {
         0,
         "restart re-embedded statements"
     );
+}
+
+/// The first recall after a restart ranks with the space's statement vectors
+/// exactly as the recall after it: a cue that only a claim's statement vector
+/// reaches returns the same hits in the same order both times, the claim's
+/// memory among them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_first_recall_after_a_restart_ranks_with_the_statement_vectors_like_the_next() {
+    support_harness::install_multi_namespace_bounds();
+    let data = tempfile::tempdir().expect("isolated real-keystore data");
+    let scratch = tempfile::tempdir().expect("scratch for store copies");
+    let provider = support_compose::composer().await;
+    let start = || {
+        support_compose::start_with_statement_vectors(
+            data.path(),
+            &[NAMESPACE],
+            &provider,
+            KeywordDispatcher::new(KEYWORDS, MODEL),
+            |_| {},
+        )
+    };
+    let server = start().await;
+    let (memories, _) = store_claims(&server, data.path(), scratch.path()).await;
+    server.stop().await;
+
+    for (claim, memory) in CLAIMS.iter().zip(memories) {
+        assert!(
+            !claim.memory.contains(claim.cue) && !claim.memory.contains(claim.value),
+            "only the claim's statement vector relates {:?} to its memory",
+            claim.cue
+        );
+        let server = start().await;
+        let mut client = Client::connect(&server, &[NAMESPACE]).await;
+        let first = recall(&mut client, claim.cue).await;
+        let second = recall(&mut client, claim.cue).await;
+        drop(client);
+        server.stop().await;
+        assert!(
+            recalled_through_statement(&second, memory, claim.value),
+            "cue {:?} reaches memory {memory} through statement {:?} once the space is serving: {:?}",
+            claim.cue,
+            claim.value,
+            second.trace
+        );
+        assert!(
+            recalled_through_statement(&first, memory, claim.value),
+            "the first recall after a restart ranks with the statement vectors: cue {:?}, trace {:?}",
+            claim.cue,
+            first.trace
+        );
+        assert_eq!(recalled(&first), recalled(&second), "cue {:?}", claim.cue);
+    }
 }

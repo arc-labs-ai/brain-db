@@ -40,11 +40,15 @@ use super::{ResidentSpaceRead, ResidentSpaceRecordsError};
 
 mod hype;
 mod statements;
+mod warm_readiness;
 
-pub use hype::{HypeAdmission, HypeHit, HypeReadiness, HypeRow, HypeWarmWait, ResidentHypeVectors};
+pub use hype::{HypeAdmission, HypeHit, HypeRow, ResidentHypeVectors};
 pub use statements::{
     ResidentStatementVectors, StatementSetState, StatementVectorAdmission, StatementVectorHits,
     StatementVectorRow, StatementWarmStep,
+};
+pub use warm_readiness::{
+    ready_vector_sets, ResidentVectorSet, VectorSetReadiness, VectorWarmWait,
 };
 
 /// Rows one warming step reads and decrypts.
@@ -576,6 +580,23 @@ impl ResidentSpaceVectors {
     /// The generation's answered-question vectors.
     pub fn hype(&self) -> &ResidentHypeVectors {
         &self.hype
+    }
+
+    /// Whether `set` is ready for a recall; `None` while a change holds it.
+    pub fn try_readiness(&self, set: ResidentVectorSet) -> Option<VectorSetReadiness> {
+        match set {
+            ResidentVectorSet::Statements => self.statements.try_readiness(),
+            ResidentVectorSet::AnsweredQuestions => self.hype.try_readiness(),
+        }
+    }
+
+    /// Whether `set` is ready for a recall, waiting for its lock while a
+    /// change holds it; on an executor thread use [`Self::try_readiness`].
+    pub fn readiness(&self, set: ResidentVectorSet) -> VectorSetReadiness {
+        match set {
+            ResidentVectorSet::Statements => self.statements.readiness(),
+            ResidentVectorSet::AnsweredQuestions => self.hype.readiness(),
+        }
     }
 
     /// Heap bytes all four sets hold now.

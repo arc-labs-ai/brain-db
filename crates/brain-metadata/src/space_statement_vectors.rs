@@ -531,6 +531,21 @@ impl StatementEmbedCandidate {
         Ok(!txn.open_table(AWAITING_VISIBILITY)?.is_empty()?)
     }
 
+    /// Every stored statement vector whose writes still wait for it to
+    /// become visible to recall, with the token it was stored under. At most
+    /// one row per stored vector.
+    pub fn awaiting_visibility(
+        txn: &ReadTransaction,
+    ) -> Result<Vec<(StatementId, u64)>, SpaceEntityVectorsError> {
+        txn.open_table(AWAITING_VISIBILITY)?
+            .iter()?
+            .map(|row| {
+                let (id, token) = row?;
+                Ok((StatementId::from_bytes(id.value()), token.value()))
+            })
+            .collect()
+    }
+
     /// Requeues a page of interrupted provider claims before publishing the generation.
     pub fn recover_claims(
         txn: &WriteTransaction,
