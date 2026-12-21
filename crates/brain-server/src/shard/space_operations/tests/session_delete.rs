@@ -16,7 +16,7 @@ use brain_storage::wal::payload::{
 
 use super::*;
 
-const DELETED: SessionId = SessionId(7);
+pub const DELETED: SessionId = SessionId(7);
 const KEPT: SessionId = SessionId(8);
 /// Memories one session FORGET record lists at most.
 const FORGET_BATCH: u64 = MAX_SPACE_TRANSACTION_OPS as u64;
@@ -56,11 +56,11 @@ fn full_caller(identity: SpaceIdentity) -> RequestCaller {
 
 /// The memories of `identity` the test encodes, with the WAL drain that
 /// commits each record at the next LSN.
-struct Seeder<'f> {
-    fixture: &'f Fixture,
-    owner: Arc<SpaceOperations>,
-    drain: flume::Receiver<WalAppendMessage>,
-    lsn: u64,
+pub struct Seeder<'f> {
+    pub fixture: &'f Fixture,
+    pub owner: Arc<SpaceOperations>,
+    pub drain: flume::Receiver<WalAppendMessage>,
+    pub lsn: u64,
 }
 
 impl Seeder<'_> {
@@ -160,7 +160,7 @@ impl Seeder<'_> {
     /// queued together are logged as one batch and applied in one metadata
     /// commit. A write refused with backpressure is sent again after its
     /// retry estimate, as a client does.
-    async fn encode_many(
+    pub async fn encode_many(
         &mut self,
         identity: SpaceIdentity,
         slots: std::ops::RangeInclusive<u64>,
@@ -229,7 +229,7 @@ impl Seeder<'_> {
     /// Run `request` as `identity`'s caller, committing each session FORGET
     /// record it appends. Answers the delete and the memories each record
     /// listed, in append order.
-    async fn delete(
+    pub async fn delete(
         &mut self,
         identity: SpaceIdentity,
         request: SessionDeleteRequest,
@@ -411,7 +411,7 @@ fn session_forget_members(
     memories.clone()
 }
 
-fn request(session: SessionId, hard: bool) -> SessionDeleteRequest {
+pub fn request(session: SessionId, hard: bool) -> SessionDeleteRequest {
     SessionDeleteRequest {
         session_id: session.raw(),
         hard,

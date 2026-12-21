@@ -1,17 +1,22 @@
 //! Publishing the pending lexical changes of a space's records.
 //!
 //! Every committed change the space's statement documents must follow — a
-//! derivation's statements, a FORGET, a restore — stays pending in the
-//! generation's records until it is published. A derivation's statements are
+//! derivation's statements, a directly asserted fact, a superseding edit's
+//! new fact, a graph write's documents, a FORGET, a restore — stays pending
+//! in the generation's records until it is published. A derivation's statements are
 //! published inside its own lane job. Every pending change is published, in
 //! commit order and as a job on the space's lane:
 //!
 //! - when its generation is admitted (the space is opened or made resident
 //!   again), so a change the process did not live to publish is published;
-//! - when a write that forgot or restored a memory is applied;
+//! - when a write that changed the space's statement documents is applied;
 //! - when the statement indexer announces it committed a batch or resumed a
 //!   space, for every resident generation with a publication that failed in
 //!   this process.
+//!
+//! One lane job publishes one page of changes as one statement publication,
+//! and the next page is a new lane job queued once the page is answered, so
+//! the space's foreground writes are served between pages.
 //!
 //! A failed publication consumes one of its attempts only when a retry
 //! actually publishes it; a retry the lane refuses leaves it marked for the
@@ -33,8 +38,12 @@ use tracing::Instrument;
 use super::registry::{ContinuationRefusal, ResidentIdentity, Slot, SlotKey};
 use super::{LaneJob, OpError, SpaceOperations};
 
-/// Pending changes one recovery lane job publishes.
-pub const RECOVERY_PAGE: usize = brain_metadata::MAX_DERIVATIONS_PER_RECORD;
+/// Pending changes one recovery lane job reads: as many facts as one
+/// statement publication writes. The publication's bounds may end the page
+/// before the last change read; the next page starts after the last change
+/// published.
+pub const RECOVERY_PAGE: usize =
+    brain_metadata::MAX_DERIVATIONS_PER_RECORD * brain_metadata::MAX_DERIVED_STATEMENTS;
 
 /// Resident generations awaiting their recovery, and the generations with a
 /// publication that failed in this process. Each holds at most one entry per

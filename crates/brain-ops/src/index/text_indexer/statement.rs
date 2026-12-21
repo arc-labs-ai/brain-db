@@ -6,7 +6,7 @@
 //! document is only ever written to its own space's index.
 
 use redb::ReadableTable;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -210,15 +210,91 @@ impl StatementTextBatch {
         self
     }
 
+    /// Whether the batch removes and writes nothing.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.removed_sources.is_empty()
+            && self.removed_facts.is_empty()
+            && self.facts.is_empty()
+            && self.derived.is_empty()
+    }
+
+    /// Adds `other`'s removals and documents to this batch, each removal and
+    /// each document once. Both batches project the records as one snapshot
+    /// holds them, so a document either holds is the same document. Refused
+    /// when the combined batch would exceed the bounds of one publication:
+    /// this batch is left unchanged and `other` is answered back.
+    pub fn merge(&mut self, other: Self) -> Result<(), Self> {
+        let mut sources: HashSet<MemoryId> = self.removed_sources.iter().copied().collect();
+        let mut removed: HashSet<StatementId> = self.removed_facts.iter().copied().collect();
+        let mut facts: HashSet<StatementId> = self
+            .facts
+            .iter()
+            .map(|document| document.document.id)
+            .collect();
+        let mut derived: HashSet<[u8; 33]> = self
+            .derived
+            .iter()
+            .map(|document| document.key().to_bytes())
+            .collect();
+        let mut combined = BatchCounts::of(self);
+        combined.removed_sources += other
+            .removed_sources
+            .iter()
+            .filter(|source| !sources.contains(*source))
+            .count();
+        combined.removed_facts += other
+            .removed_facts
+            .iter()
+            .filter(|id| !removed.contains(*id))
+            .count();
+        combined.facts += other
+            .facts
+            .iter()
+            .filter(|document| !facts.contains(&document.document.id))
+            .count();
+        for document in other
+            .derived
+            .iter()
+            .filter(|document| !derived.contains(&document.key().to_bytes()))
+        {
+            combined.derived[BatchCounts::kind(document.key().kind)] += 1;
+        }
+        if !combined.fits() {
+            return Err(other);
+        }
+        self.removed_sources.extend(
+            other
+                .removed_sources
+                .into_iter()
+                .filter(|source| sources.insert(*source)),
+        );
+        self.removed_facts.extend(
+            other
+                .removed_facts
+                .into_iter()
+                .filter(|id| removed.insert(*id)),
+        );
+        self.facts.extend(
+            other
+                .facts
+                .into_iter()
+                .filter(|document| facts.insert(document.document.id)),
+        );
+        self.derived.extend(
+            other
+                .derived
+                .into_iter()
+                .filter(|document| derived.insert(document.key().to_bytes())),
+        );
+        Ok(())
+    }
+
     fn into_ops(
         self,
         space: SpaceAddress,
     ) -> Result<Vec<StatementTextOp>, StatementPublicationError> {
-        let members = brain_metadata::MAX_DERIVATIONS_PER_RECORD;
-        let fact_limit = members * brain_metadata::MAX_DERIVED_STATEMENTS;
-        if self.facts.len() > fact_limit
-            || self.removed_facts.len() > fact_limit
-            || self.removed_sources.len() > members
+        if !BatchCounts::of(&self).fits()
             || self
                 .removed_sources
                 .iter()
@@ -233,30 +309,6 @@ impl StatementTextBatch {
                 .any(|document| document.address() != space)
         {
             return Err(StatementPublicationError::InvalidBatch);
-        }
-        for (kind, limit) in [
-            (
-                DerivedDocumentKind::Occurrence,
-                2 * brain_metadata::MAX_OCCURRENCE_RECORDS,
-            ),
-            (
-                DerivedDocumentKind::Relationship,
-                brain_metadata::MAX_DERIVED_RELATIONS,
-            ),
-            (
-                DerivedDocumentKind::GeneratedQuestion,
-                2 * brain_metadata::MAX_DERIVED_QUESTIONS,
-            ),
-        ] {
-            if self
-                .derived
-                .iter()
-                .filter(|document| document.key().kind == kind)
-                .count()
-                > members * limit
-            {
-                return Err(StatementPublicationError::InvalidBatch);
-            }
         }
         Ok(self
             .removed_sources
@@ -274,6 +326,59 @@ impl StatementTextBatch {
             .chain(self.facts.into_iter().map(StatementTextOp::UpsertFact))
             .chain(self.derived.into_iter().map(StatementTextOp::UpsertDerived))
             .collect())
+    }
+}
+
+/// The removals and documents of each kind one statement publication holds.
+/// One publication removes and writes at most one derivation record's worth
+/// of documents of each kind, and at most as many sources as facts.
+#[derive(Clone, Copy, Default)]
+struct BatchCounts {
+    removed_sources: usize,
+    removed_facts: usize,
+    facts: usize,
+    /// Occurrence, relationship and generated-question documents.
+    derived: [usize; 3],
+}
+
+impl BatchCounts {
+    fn of(batch: &StatementTextBatch) -> Self {
+        let mut counts = Self {
+            removed_sources: batch.removed_sources.len(),
+            removed_facts: batch.removed_facts.len(),
+            facts: batch.facts.len(),
+            derived: [0; 3],
+        };
+        for document in &batch.derived {
+            counts.derived[Self::kind(document.key().kind)] += 1;
+        }
+        counts
+    }
+
+    fn kind(kind: DerivedDocumentKind) -> usize {
+        match kind {
+            DerivedDocumentKind::Occurrence => 0,
+            DerivedDocumentKind::Relationship => 1,
+            DerivedDocumentKind::GeneratedQuestion => 2,
+        }
+    }
+
+    fn fits(self) -> bool {
+        let members = brain_metadata::MAX_DERIVATIONS_PER_RECORD;
+        let fact_limit = members * brain_metadata::MAX_DERIVED_STATEMENTS;
+        let derived_limits = [
+            2 * brain_metadata::MAX_OCCURRENCE_RECORDS,
+            brain_metadata::MAX_DERIVED_RELATIONS,
+            2 * brain_metadata::MAX_DERIVED_QUESTIONS,
+        ];
+        self.facts <= fact_limit
+            && self.removed_facts <= fact_limit
+            && self.removed_sources <= fact_limit
+            && self
+                .derived
+                .iter()
+                .zip(derived_limits)
+                .all(|(&count, limit)| count <= members * limit)
     }
 }
 

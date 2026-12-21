@@ -9,6 +9,7 @@
 //! lost them is repaired the same way.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::Mutex;
 use std::time::Instant;
 
 use brain_index::{
@@ -30,16 +31,36 @@ use brain_workers::workers::DerivationMemberOutcome;
 use tracing::Instrument;
 
 use super::derivation::{encode, target};
+use super::session_delete::{request, Seeder, DELETED};
 use super::*;
 
 /// The statement indexer as a space owner reaches it: the publications it
-/// received, whether it is down, refusing every publication unanswered, and
-/// whether it is severed, losing every op as a crash loses its queued batch.
-#[derive(Default)]
+/// received and when, whether it is down, refusing every publication
+/// unanswered, or goes down after a number of publications, whether it is
+/// severed, losing every op as a crash loses its queued batch, and whether
+/// it holds the next publication until it is let through.
 struct IndexerLink {
     down: AtomicBool,
     severed: AtomicBool,
     publications: AtomicUsize,
+    down_after: AtomicUsize,
+    arrivals: Mutex<Vec<Instant>>,
+    held: Mutex<Option<flume::Receiver<()>>>,
+    holding: AtomicBool,
+}
+
+impl Default for IndexerLink {
+    fn default() -> Self {
+        Self {
+            down: AtomicBool::new(false),
+            severed: AtomicBool::new(false),
+            publications: AtomicUsize::new(0),
+            down_after: AtomicUsize::new(usize::MAX),
+            arrivals: Mutex::new(Vec::new()),
+            held: Mutex::new(None),
+            holding: AtomicBool::new(false),
+        }
+    }
 }
 
 impl IndexerLink {
@@ -63,6 +84,30 @@ impl IndexerLink {
         self.publications.load(Ordering::SeqCst)
     }
 
+    /// A link that goes down once it has received `publications`.
+    fn down_after(publications: usize) -> Arc<Self> {
+        let link = Arc::new(Self::default());
+        link.down_after.store(publications, Ordering::SeqCst);
+        link
+    }
+
+    /// Hold the next publication until the answered sender is dropped or sent to.
+    fn hold_next(&self) -> flume::Sender<()> {
+        let (release, held) = flume::bounded(1);
+        *self.held.lock().unwrap() = Some(held);
+        release
+    }
+
+    /// Whether a publication is held now.
+    fn holding(&self) -> bool {
+        self.holding.load(Ordering::SeqCst)
+    }
+
+    /// When each publication arrived.
+    fn arrivals(&self) -> Vec<Instant> {
+        self.arrivals.lock().unwrap().clone()
+    }
+
     /// Forward `ops` to the indexer while it is up; a publication sent while
     /// it is down is dropped, so its caller sees the indexer fail.
     async fn relay(
@@ -75,8 +120,18 @@ impl IndexerLink {
                 continue;
             }
             if matches!(op, StatementTextOp::Tracked(_)) {
-                self.publications.fetch_add(1, Ordering::SeqCst);
-                if self.down.load(Ordering::SeqCst) {
+                self.arrivals.lock().unwrap().push(Instant::now());
+                let received = self.publications.fetch_add(1, Ordering::SeqCst);
+                let held = self.held.lock().unwrap().take();
+                if let Some(held) = held {
+                    self.holding.store(true, Ordering::SeqCst);
+                    // A send and a dropped sender both let the publication through.
+                    let _released = held.recv_async().await;
+                    self.holding.store(false, Ordering::SeqCst);
+                }
+                if self.down.load(Ordering::SeqCst)
+                    || received >= self.down_after.load(Ordering::SeqCst)
+                {
                     continue;
                 }
             }
@@ -1330,6 +1385,212 @@ fn fact_losing_one_of_two_evidences_to_a_forget_lost_to_a_crash_lists_only_the_r
             "the forgotten memory is no longer a source of the fact"
         );
         assert!(restarted.cites(&fixture, second));
+        restarted.stop().await;
+    });
+}
+
+/// Memories a session holds for the page tests below: more than one page of
+/// pending changes reads.
+const SESSION_MEMORIES: u64 = super::lexical_recovery::RECOVERY_PAGE as u64 + 76;
+
+fn run_long<F: std::future::Future<Output = ()> + 'static>(
+    make: impl FnOnce() -> F + Send + 'static,
+) {
+    glommio::LocalExecutorBuilder::default()
+        .spawn(move || async move {
+            glommio::timer::timeout(Duration::from_secs(300), async move {
+                make().await;
+                Ok(())
+            })
+            .await
+            .expect("lexical page fixture timed out");
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+impl LexicalOwner {
+    /// A seeder writing to this owner, committing its next record at `lsn + 1`.
+    fn seeder<'f>(&self, fixture: &'f Fixture, lsn: u64) -> Seeder<'f> {
+        Seeder {
+            fixture,
+            owner: Arc::clone(&self.owner),
+            drain: self.drain.clone(),
+            lsn,
+        }
+    }
+
+    /// The lexical changes the space's records hold pending.
+    async fn pending(&self, fixture: &Fixture) -> usize {
+        let published = self
+            .owner
+            .published(Self::key(fixture), JobClass::Foreground, None)
+            .await
+            .unwrap();
+        self.owner
+            .pending_lexical_changes(published, None, Lsn(u64::MAX), usize::MAX)
+            .await
+            .unwrap()
+            .len()
+    }
+
+    /// Wait until the space holds no pending lexical change.
+    async fn published_everything(&self, fixture: &Fixture) {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while self.pending(fixture).await != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "pending lexical changes were never published"
+            );
+            glommio::timer::sleep(Duration::from_millis(5)).await;
+        }
+    }
+}
+
+/// Encode `memories` memories into the deleted session with a live owner,
+/// then delete the session in a process that crashed before publishing any
+/// of the FORGETs' lexical changes. Answers the last LSN committed.
+async fn session_deleted_by_a_crashed_owner(fixture: &Fixture, memories: u64) -> u64 {
+    let policy = CommitPolicy::new(256, Duration::from_secs(60));
+    let crashed = LexicalOwner::start_with(fixture, policy, IndexerLink::severed(), true);
+    let mut seed = crashed.seeder(fixture, 0);
+    seed.encode_many(fixture.first, 1..=memories, DELETED).await;
+    let (answer, _) = seed.delete(fixture.first, request(DELETED, false)).await;
+    assert_eq!(answer.unwrap().memories_forgotten, memories);
+    let lsn = seed.lsn;
+    assert!(crashed.pending(fixture).await >= memories as usize);
+    drop(seed);
+    crashed.stop().await;
+    lsn
+}
+
+/// A session delete of 200 memories leaves 200 pending changes, published
+/// as one statement publication. The publication count, the time from the
+/// delete's answer until nothing is pending, and the intervals between
+/// publications are printed for the measurement record.
+#[test]
+fn session_delete_of_many_memories_publishes_in_a_bounded_number_of_index_commits() {
+    const MEMORIES: u64 = 200;
+    let fixture = Fixture::with_assertion_schema();
+    run_long(move || async move {
+        let policy = CommitPolicy::new(256, Duration::from_secs(60));
+        let link = Arc::new(IndexerLink::default());
+        let lexical = LexicalOwner::start_with(&fixture, policy, Arc::clone(&link), false);
+        let mut seed = lexical.seeder(&fixture, 0);
+        seed.encode_many(fixture.first, 1..=MEMORIES, DELETED).await;
+        lexical.published_everything(&fixture).await;
+        let before = link.publications();
+
+        let (answer, _) = seed.delete(fixture.first, request(DELETED, false)).await;
+        let answered = Instant::now();
+        assert_eq!(answer.unwrap().memories_forgotten, MEMORIES);
+        lexical.published_everything(&fixture).await;
+        let total = answered.elapsed();
+
+        let commits = link.publications() - before;
+        let arrivals = link.arrivals()[before..].to_vec();
+        let mut gaps: Vec<_> = arrivals
+            .windows(2)
+            .map(|pair| pair[1].duration_since(pair[0]))
+            .collect();
+        gaps.sort();
+        println!(
+            "session delete of {MEMORIES} memories: index commits={commits} \
+             total_ms={} gap_p50_ms={} gap_max_ms={}",
+            total.as_millis(),
+            gaps.get(gaps.len() / 2).map_or(0, Duration::as_millis),
+            gaps.last().map_or(0, Duration::as_millis),
+        );
+        assert!(
+            commits <= 2,
+            "{MEMORIES} forgotten memories took {commits} index commits"
+        );
+        drop(seed);
+        lexical.stop().await;
+    });
+}
+
+/// While the first page of a session delete's changes is being published,
+/// a foreground write queued on the space is served before the next page:
+/// the space's lane is released between pages.
+#[test]
+fn foreground_write_queued_during_a_page_is_served_before_the_next_page() {
+    let fixture = Fixture::with_assertion_schema();
+    run_long(move || async move {
+        let lsn = session_deleted_by_a_crashed_owner(&fixture, SESSION_MEMORIES).await;
+
+        let policy = CommitPolicy::new(256, Duration::from_secs(60));
+        let link = Arc::new(IndexerLink::default());
+        let release = link.hold_next();
+        let lexical = LexicalOwner::start_with(&fixture, policy, Arc::clone(&link), false);
+        let finished = lexical.owner.lexical_recovery.finished();
+        lexical
+            .owner
+            .published(LexicalOwner::key(&fixture), JobClass::Foreground, None)
+            .await
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !link.holding() {
+            assert!(
+                Instant::now() < deadline,
+                "the first page was never published"
+            );
+            glommio::timer::sleep(Duration::from_millis(1)).await;
+        }
+
+        let (published_when_served, ()) = futures_lite::future::zip(
+            async {
+                encode(&fixture, &lexical.owner, &lexical.drain, 5_000, lsn + 1).await;
+                link.publications()
+            },
+            async {
+                glommio::timer::sleep(Duration::from_millis(50)).await;
+                drop(release);
+            },
+        )
+        .await;
+        assert_eq!(
+            published_when_served, 1,
+            "the foreground write was served after the second page"
+        );
+
+        lexical.recovered_since(finished).await;
+        assert_eq!(link.publications(), 2, "two pages, one publication each");
+        assert_eq!(lexical.pending(&fixture).await, 0);
+        lexical.stop().await;
+    });
+}
+
+/// An owner that published the first page of a session delete's changes and
+/// then lost its indexer leaves the remaining pages pending; when the space
+/// is next opened they are published, and only they.
+#[test]
+fn pages_left_pending_when_publication_stopped_midway_complete_when_the_space_reopens() {
+    let fixture = Fixture::with_assertion_schema();
+    run_long(move || async move {
+        session_deleted_by_a_crashed_owner(&fixture, SESSION_MEMORIES).await;
+        let policy = CommitPolicy::new(256, Duration::from_secs(60));
+
+        let stopped = LexicalOwner::start_with(&fixture, policy, IndexerLink::down_after(1), false);
+        let all = stopped.pending(&fixture).await;
+        stopped.reopen_space(&fixture).await;
+        let left = stopped.pending(&fixture).await;
+        assert!(
+            left > 0 && left < all,
+            "the first page was published and the rest left pending: {left} of {all}"
+        );
+        stopped.stop().await;
+
+        let link = Arc::new(IndexerLink::default());
+        let restarted = LexicalOwner::start_with(&fixture, policy, Arc::clone(&link), false);
+        restarted.reopen_space(&fixture).await;
+        assert_eq!(restarted.pending(&fixture).await, 0);
+        assert_eq!(
+            link.publications(),
+            1,
+            "only the remaining page is published"
+        );
         restarted.stop().await;
     });
 }

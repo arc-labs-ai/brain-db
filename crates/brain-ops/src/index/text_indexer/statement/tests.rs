@@ -717,3 +717,39 @@ fn a_batch_whose_checkout_is_withdrawn_is_requeued_and_indexed() {
         task.await;
     })
 }
+
+fn removals(
+    sources: std::ops::Range<u64>,
+    facts: std::ops::Range<u8>,
+) -> super::StatementTextBatch {
+    super::StatementTextBatch::default().removing(
+        sources
+            .map(|slot| brain_core::MemoryId::pack(NS.raw(), slot, 1))
+            .collect(),
+        facts.map(|byte| StatementId::from([byte; 16])).collect(),
+    )
+}
+
+fn op_count(batch: super::StatementTextBatch) -> usize {
+    batch.into_ops(home()).expect("batch within bounds").len()
+}
+
+#[test]
+fn merged_batches_remove_each_source_and_fact_once() {
+    let mut batch = removals(1..4, 1..4);
+    batch
+        .merge(removals(3..6, 3..6))
+        .unwrap_or_else(|_| panic!("both batches fit one publication"));
+    assert_eq!(op_count(batch), 10);
+}
+
+#[test]
+fn merge_beyond_one_publication_is_refused_and_leaves_the_batch_unchanged() {
+    let limit = brain_metadata::MAX_DERIVATIONS_PER_RECORD * brain_metadata::MAX_DERIVED_STATEMENTS;
+    let mut batch = removals(0..limit as u64, 0..0);
+    let refused = batch
+        .merge(removals(limit as u64..limit as u64 + 1, 0..0))
+        .expect_err("one source past the bound");
+    assert_eq!(op_count(refused), 1);
+    assert_eq!(op_count(batch), limit);
+}
