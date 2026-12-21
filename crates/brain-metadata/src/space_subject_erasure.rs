@@ -401,6 +401,7 @@ fn hard_forget(
         let cascade = cascade_space_forget(
             txn,
             &forget,
+            lsn.raw(),
             prior,
             erased.erased_at_unix_nanos,
             records.forget_grace(),
@@ -723,6 +724,7 @@ mod tests {
         let history = cascade_space_forget(
             &txn,
             &forget,
+            1,
             prior,
             AT,
             crate::cascade::ForgetGrace::DEFAULT,

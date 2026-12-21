@@ -182,15 +182,32 @@ impl ScopedDerivedDocument {
 }
 
 /// One committed publication's projections. Each kind has its own batch bound.
+/// Removals are applied before the documents, so a document the batch writes
+/// survives a removal the same batch makes.
 #[derive(Default)]
 pub struct StatementTextBatch {
+    removed_sources: Vec<MemoryId>,
+    removed_facts: Vec<StatementId>,
     facts: Vec<CanonicalFactDocument>,
     derived: Vec<ScopedDerivedDocument>,
 }
 
 impl StatementTextBatch {
     pub fn new(facts: Vec<CanonicalFactDocument>, derived: Vec<ScopedDerivedDocument>) -> Self {
-        Self { facts, derived }
+        Self {
+            facts,
+            derived,
+            ..Self::default()
+        }
+    }
+
+    /// Also remove every derived document of `sources` and the documents of
+    /// `facts`, before this batch's documents are written.
+    #[must_use]
+    pub fn removing(mut self, sources: Vec<MemoryId>, facts: Vec<StatementId>) -> Self {
+        self.removed_sources = sources;
+        self.removed_facts = facts;
+        self
     }
 
     fn into_ops(
@@ -200,6 +217,12 @@ impl StatementTextBatch {
         let members = brain_metadata::MAX_DERIVATIONS_PER_RECORD;
         let fact_limit = members * brain_metadata::MAX_DERIVED_STATEMENTS;
         if self.facts.len() > fact_limit
+            || self.removed_facts.len() > fact_limit
+            || self.removed_sources.len() > members
+            || self
+                .removed_sources
+                .iter()
+                .any(|source| source.namespace() != space.namespace())
             || self
                 .facts
                 .iter()
@@ -236,9 +259,19 @@ impl StatementTextBatch {
             }
         }
         Ok(self
-            .facts
+            .removed_sources
             .into_iter()
-            .map(StatementTextOp::UpsertFact)
+            .map(|source| StatementTextOp::DeleteDerivedSource { space, source })
+            .chain(
+                self.removed_facts
+                    .into_iter()
+                    .map(|id| StatementTextOp::Delete {
+                        namespace: space.namespace(),
+                        space: space.space(),
+                        id,
+                    }),
+            )
+            .chain(self.facts.into_iter().map(StatementTextOp::UpsertFact))
             .chain(self.derived.into_iter().map(StatementTextOp::UpsertDerived))
             .collect())
     }

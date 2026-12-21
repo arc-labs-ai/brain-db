@@ -1,12 +1,14 @@
-//! Completing the lexical publications a derivation's own lane job could not.
+//! Publishing the pending lexical changes of a space's records.
 //!
-//! A derivation's statements are published inside its lane job, after its
-//! commit. A publication the process did not live to finish, or one that
-//! failed, stays open in the generation's records. Each is published again,
-//! in commit order and as a job on the space's lane:
+//! Every committed change the space's statement documents must follow — a
+//! derivation's statements, a FORGET, a restore — stays pending in the
+//! generation's records until it is published. A derivation's statements are
+//! published inside its own lane job. Every pending change is published, in
+//! commit order and as a job on the space's lane:
 //!
 //! - when its generation is admitted (the space is opened or made resident
-//!   again), from the generation's open publications;
+//!   again), so a change the process did not live to publish is published;
+//! - when a write that forgot or restored a memory is applied;
 //! - when the statement indexer announces it committed a batch or resumed a
 //!   space, for every resident generation with a publication that failed in
 //!   this process.
@@ -15,14 +17,14 @@
 //! actually publishes it; a retry the lane refuses leaves it marked for the
 //! next announcement.
 //!
-//! The work is proportional to the space's open publications; a generation
-//! with none reads one empty range and publishes nothing.
+//! The work is proportional to the space's pending changes; a generation
+//! with none reads one empty range, takes no lane job and publishes nothing.
 
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Weak};
 
-use brain_metadata::OpenLexicalPublication;
+use brain_metadata::PendingLexicalChange;
 use brain_storage::wal::Lsn;
 use brain_storage::SpaceIdentity;
 use parking_lot::Mutex;
@@ -31,10 +33,10 @@ use tracing::Instrument;
 use super::registry::{ContinuationRefusal, ResidentIdentity, Slot, SlotKey};
 use super::{LaneJob, OpError, SpaceOperations};
 
-/// Open publications one recovery lane job publishes.
+/// Pending changes one recovery lane job publishes.
 pub const RECOVERY_PAGE: usize = brain_metadata::MAX_DERIVATIONS_PER_RECORD;
 
-/// Admitted generations awaiting their recovery, and the generations with a
+/// Resident generations awaiting their recovery, and the generations with a
 /// publication that failed in this process. Each holds at most one entry per
 /// resident generation.
 pub struct LexicalRecovery(Mutex<State>);
@@ -95,6 +97,16 @@ impl LexicalRecovery {
     }
 
     pub fn admitted(&self, key: SlotKey, identity: ResidentIdentity<LaneJob>) {
+        self.queue(key, identity);
+    }
+
+    /// A write applied to the resident generation left pending lexical
+    /// changes of its own.
+    pub fn changed(&self, key: SlotKey, identity: ResidentIdentity<LaneJob>) {
+        self.queue(key, identity);
+    }
+
+    fn queue(&self, key: SlotKey, identity: ResidentIdentity<LaneJob>) {
         let mut state = self.0.lock();
         let space = identity.space();
         state.failed.remove(&space);
@@ -202,7 +214,7 @@ async fn retry_when_ready(
     }
 }
 
-/// Publish an admitted generation's open publications, one page per lane job,
+/// Publish a resident generation's pending changes, one page per lane job,
 /// until none remain or the generation is no longer resident.
 async fn recover(owner: Weak<SpaceOperations>, admission: Admission) {
     publish_open(&owner, &admission).await;
@@ -253,7 +265,7 @@ async fn publish_open(owner: &Weak<SpaceOperations>, admission: &Admission) {
                     space_id = %admission.identity.space().space().0,
                     retry_after_ms = refusal.retry_after_ms().get(),
                     "lexical publication recovery refused by a full lane; the indexer's next \
-                     announcement or the space's next admission publishes its open publications",
+                     announcement or the space's next admission publishes its pending changes",
                 );
                 return;
             }
@@ -279,7 +291,7 @@ async fn publish_open(owner: &Weak<SpaceOperations>, admission: &Admission) {
     }
 }
 
-/// Whether the resident generation holds an open publication, read off its
+/// Whether the resident generation holds a pending change, read off its
 /// lane. A generation with none takes no lane job and changes no lane
 /// counter. A generation whose records cannot be read now is marked failed,
 /// so the indexer's next announcement checks it again.
@@ -296,7 +308,7 @@ async fn holds_open(owner: &Weak<SpaceOperations>, admission: &Admission) -> boo
         return false;
     };
     match operations
-        .open_lexical_publications(published, None, Lsn(u64::MAX), 1)
+        .pending_lexical_changes(published, None, Lsn(u64::MAX), 1)
         .await
     {
         Ok(open) => !open.is_empty(),
@@ -305,7 +317,7 @@ async fn holds_open(owner: &Weak<SpaceOperations>, admission: &Admission) -> boo
             tracing::debug!(
                 space_id = %space.space().0,
                 %error,
-                "open lexical publications could not be read; the indexer's next \
+                "pending lexical changes could not be read; the indexer's next \
                  announcement checks them again",
             );
             false
@@ -313,12 +325,12 @@ async fn holds_open(owner: &Weak<SpaceOperations>, admission: &Admission) -> boo
     }
 }
 
-/// One page of an admitted generation's open publications, published on its
-/// lane. Answers the page's last publication when more may follow.
+/// One page of a resident generation's pending changes, published on its
+/// lane. Answers the page's last change when more may follow.
 pub struct LexicalStep {
     identity: SpaceIdentity,
-    after: Option<OpenLexicalPublication>,
-    reply: tokio::sync::oneshot::Sender<Result<Option<OpenLexicalPublication>, String>>,
+    after: Option<PendingLexicalChange>,
+    reply: tokio::sync::oneshot::Sender<Result<Option<PendingLexicalChange>, String>>,
 }
 
 impl LexicalStep {
@@ -326,7 +338,7 @@ impl LexicalStep {
         let result = match slot.published() {
             Some(published) if published.identity() == self.identity => {
                 owner
-                    .republish_open_lexical(key, published, self.after, Lsn(u64::MAX))
+                    .republish_pending_lexical(key, published, self.after, Lsn(u64::MAX))
                     .await
             }
             _ => Ok(None),

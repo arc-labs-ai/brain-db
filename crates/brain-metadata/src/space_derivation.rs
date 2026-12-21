@@ -150,9 +150,9 @@ pub use known_properties::{
     MAX_KNOWN_SCAN_WORDS,
 };
 pub use lexical_publication::{
-    complete_derivation_lexical_publication, fail_derivation_lexical_publication,
-    memory_evidenced_statements, open_lexical_publications, LexicalPublicationFailure,
-    OpenLexicalPublication, MAX_LEXICAL_PUBLICATION_ATTEMPTS,
+    complete_lexical_change, fail_lexical_change, memory_evidenced_statements,
+    pending_lexical_changes, track_lexical_change, LexicalChangeFailure, LexicalSubject,
+    PendingLexicalChange, MAX_LEXICAL_PUBLICATION_ATTEMPTS,
 };
 pub use receipts::{project_derivation_receipt, project_receipt, ReceiptProjection};
 pub use requeue::{

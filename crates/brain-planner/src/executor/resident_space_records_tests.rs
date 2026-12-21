@@ -60,7 +60,7 @@ pub fn commit_grouped_forget(db: &MetadataDb, memory_id: MemoryId, lsn: u64) {
     let txn = db.statement_write_txn().unwrap();
     let at = member.timestamp_ns();
     let prior = db.forget_memory_in_txn(&txn, lsn, at, payload).unwrap();
-    let history = cascade_space_forget(&txn, payload, prior, at, db.forget_grace()).unwrap();
+    let history = cascade_space_forget(&txn, payload, lsn, prior, at, db.forget_grace()).unwrap();
     for (memory, events) in history {
         brain_metadata::append_history(
             &txn,

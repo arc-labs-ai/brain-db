@@ -188,6 +188,17 @@ impl LexicalChange {
         Self::MemoryForgotten { id, space, hard }
     }
 
+    /// Whether the change forgets, restores or refreshes a source memory, whose
+    /// derived documents and evidenced facts a pending lexical change in the
+    /// records may name.
+    #[must_use]
+    pub fn changes_source(&self) -> bool {
+        matches!(
+            self,
+            Self::MemoryForgotten { .. } | Self::DerivedSourceInvalidated { .. }
+        )
+    }
+
     /// The space whose index the change lands in, when the change names it.
     /// A written statement's space is read from its row.
     fn space(&self) -> Option<SpaceId> {

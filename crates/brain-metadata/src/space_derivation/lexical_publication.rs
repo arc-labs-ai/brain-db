@@ -1,13 +1,27 @@
-//! A derivation's lexical publication, from the derivation's commit until its
-//! obligation closes.
+//! A space's pending lexical changes: every committed change its statement
+//! documents must follow, from the change's commit until the documents match
+//! the records.
 //!
-//! Every LexicalPublication obligation a derivation leaves open has one row,
-//! keyed by the derivation's LSN and its memory, so a generation's open
-//! publications are read in commit order without reading any other work. The
-//! row closes with its obligation: completed once the statements are
-//! searchable, or failed after [`MAX_LEXICAL_PUBLICATION_ATTEMPTS`] failed
-//! attempts. A row whose obligation the write closed another way is removed
-//! when it is next touched.
+//! A change names its subject — a source memory or a fact — and the LSN that
+//! changed it, and is recorded in the transaction that commits the change, so
+//! a change the statement indexer never received outlives a crash. Changes
+//! are keyed by LSN and subject, so a generation's pending changes are read
+//! in commit order without reading any other row.
+//!
+//! A change is published by projecting its subject's documents from the
+//! records as they stand at publication: every document the subject still
+//! projects is written and every one it no longer projects is removed.
+//! Publishing a change twice, or an older change after a newer one, leaves
+//! exactly the documents the records project.
+//!
+//! A derivation's change carries its write's LexicalPublication obligation:
+//! publishing it completes the obligation, and after
+//! [`MAX_LEXICAL_PUBLICATION_ATTEMPTS`] failed attempts the obligation fails
+//! and the write halts. A change whose obligation the write closed another way
+//! is removed when it is next touched. A change with no obligation — a FORGET
+//! or a restore — is removed once published; after the same number of failed
+//! attempts it is abandoned, and the space's statement index lags its records
+//! until a rebuild reconstructs it.
 
 use brain_core::{MemoryId, StatementId};
 use brain_storage::wal::Lsn;
@@ -20,15 +34,20 @@ use crate::space_settlement::{
 use crate::tables::scope::RowScope;
 use crate::tables::statement::STATEMENTS_BY_EVIDENCE_TABLE;
 
-type PublicationKey = (u64, [u8; 16]);
-/// `(root lsn, root member, derivation progress member, failed attempts)`.
-type PublicationRow = (u64, u32, u32, u32);
+/// `(lsn, subject kind, subject id)`.
+type ChangeKey = (u64, u8, [u8; 16]);
+/// `(obligation, failed attempts)`; the obligation is `(root lsn, root
+/// member, derivation progress member)`.
+type ChangeRow = (Option<(u64, u32, u32)>, u32);
 
-const OPEN_PUBLICATIONS: TableDefinition<PublicationKey, PublicationRow> =
-    TableDefinition::new("__space_lexical_publications");
+const PENDING_CHANGES: TableDefinition<ChangeKey, ChangeRow> =
+    TableDefinition::new("__space_lexical_changes");
 
-/// Failed attempts a lexical publication gets before its write halts: the
-/// number of apply attempts extraction gives a memory.
+const SOURCE: u8 = 0;
+const FACT: u8 = 1;
+
+/// Failed attempts a lexical change gets: the number of apply attempts
+/// extraction gives a memory.
 pub const MAX_LEXICAL_PUBLICATION_ATTEMPTS: u32 = super::MAX_BACKFILL_ATTEMPTS;
 
 /// Lexical publication transitions own the member ids from `1 << 31` at the
@@ -36,70 +55,106 @@ pub const MAX_LEXICAL_PUBLICATION_ATTEMPTS: u32 = super::MAX_BACKFILL_ATTEMPTS;
 const OPERATIONS: u32 = 1 << 31;
 const OPERATIONS_PER_MEMBER: u32 = 8;
 
-/// One open lexical publication: the statements the derivation at `lsn`
-/// derived from `memory`.
+/// What a lexical change makes match the records.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct OpenLexicalPublication {
-    lsn: Lsn,
-    memory: MemoryId,
+pub enum LexicalSubject {
+    /// Every statement document of one source memory: its derived documents
+    /// and the facts it evidences.
+    Source(MemoryId),
+    /// One fact's document.
+    Fact(StatementId),
 }
 
-impl OpenLexicalPublication {
+impl LexicalSubject {
+    fn parts(self) -> (u8, [u8; 16]) {
+        match self {
+            Self::Source(memory) => (SOURCE, memory.to_be_bytes()),
+            Self::Fact(statement) => (FACT, statement.to_bytes()),
+        }
+    }
+
+    fn from_parts(kind: u8, id: [u8; 16]) -> Result<Self, SettlementError> {
+        match kind {
+            SOURCE => Ok(Self::Source(MemoryId::from_be_bytes(id))),
+            FACT => Ok(Self::Fact(StatementId::from_bytes(id))),
+            _ => Err(SettlementError::Inconsistent),
+        }
+    }
+}
+
+/// One pending lexical change: `subject` as the commit at `lsn` left it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PendingLexicalChange {
+    lsn: Lsn,
+    subject: LexicalSubject,
+}
+
+impl PendingLexicalChange {
+    pub fn new(lsn: Lsn, subject: LexicalSubject) -> Self {
+        Self { lsn, subject }
+    }
+
     pub fn lsn(self) -> Lsn {
         self.lsn
     }
 
-    pub fn memory(self) -> MemoryId {
-        self.memory
+    pub fn subject(self) -> LexicalSubject {
+        self.subject
     }
 
-    fn key(self) -> PublicationKey {
-        (self.lsn.raw(), self.memory.to_be_bytes())
+    fn key(self) -> ChangeKey {
+        let (kind, id) = self.subject.parts();
+        (self.lsn.raw(), kind, id)
+    }
+
+    fn from_key((lsn, kind, id): ChangeKey) -> Result<Self, SettlementError> {
+        Ok(Self {
+            lsn: Lsn(lsn),
+            subject: LexicalSubject::from_parts(kind, id)?,
+        })
     }
 }
 
-/// What a failed lexical publication attempt left behind.
+/// What a failed lexical change attempt left behind.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum LexicalPublicationFailure {
-    /// The obligation is queued again; `attempt` attempts have failed.
+pub enum LexicalChangeFailure {
+    /// The change is queued again; `attempt` attempts have failed.
     Retrying { attempt: u32 },
-    /// The attempts are exhausted: the publication failed and its write halts
-    /// once its other stages drain.
+    /// The attempts are exhausted: the change's LexicalPublication obligation
+    /// failed and its write halts once its other stages drain.
     Failed,
-    /// The obligation was already closed; nothing changed.
+    /// The attempts are exhausted and the change has no obligation: it is
+    /// dropped, and the space's statement index lags its records until a
+    /// rebuild.
+    Abandoned,
+    /// The change was already published or closed; nothing changed.
     Closed,
 }
 
+/// The LexicalPublication obligation a derivation's change closes.
 #[derive(Clone, Copy)]
 struct Publication {
-    open: OpenLexicalPublication,
+    memory: MemoryId,
     root: WriteKey,
     progress_member: u32,
-    attempts: u32,
 }
 
 impl Publication {
-    fn obligation(self) -> Obligation {
+    fn obligation(self, lsn: Lsn) -> Obligation {
         Obligation::new(
             Stage::LexicalPublication,
-            self.open.memory.to_be_bytes(),
-            self.open.lsn.raw(),
+            self.memory.to_be_bytes(),
+            lsn.raw(),
         )
     }
 
-    fn row(self) -> PublicationRow {
-        (
-            self.root.lsn(),
-            self.root.member(),
-            self.progress_member,
-            self.attempts,
-        )
-    }
-
-    /// Start this attempt's obligation and end it with `outcome`.
+    /// Start attempt `attempts + 1` of the obligation and end it with
+    /// `outcome`.
     fn attempt(
         self,
         txn: &WriteTransaction,
+        lsn: Lsn,
+        attempts: u32,
         outcome: ProgressChange,
         at_unix_nanos: u64,
     ) -> Result<(), SettlementError> {
@@ -107,23 +162,41 @@ impl Publication {
             .progress_member
             .checked_mul(OPERATIONS_PER_MEMBER)
             .and_then(|offset| offset.checked_add(OPERATIONS))
-            .and_then(|base| base.checked_add(self.attempts * 2))
+            .and_then(|base| base.checked_add(attempts * 2))
             .ok_or(SettlementError::Overflow)?;
         for (member, change) in [
-            (first, ProgressChange::Start(self.obligation())),
+            (first, ProgressChange::Start(self.obligation(lsn))),
             (first + 1, outcome),
         ] {
             apply_transition(
                 txn,
-                Transition::new(
-                    WriteKey::new(self.open.lsn.raw(), member),
-                    self.root,
-                    change,
-                )
-                .with_event_time(at_unix_nanos),
+                Transition::new(WriteKey::new(lsn.raw(), member), self.root, change)
+                    .with_event_time(at_unix_nanos),
             )?;
         }
         Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Pending {
+    change: PendingLexicalChange,
+    publication: Option<Publication>,
+    attempts: u32,
+}
+
+impl Pending {
+    fn row(self) -> ChangeRow {
+        (
+            self.publication.map(|publication| {
+                (
+                    publication.root.lsn(),
+                    publication.root.member(),
+                    publication.progress_member,
+                )
+            }),
+            self.attempts,
+        )
     }
 }
 
@@ -136,138 +209,184 @@ pub fn track(
     memory: MemoryId,
     operation: WriteKey,
 ) -> Result<(), SettlementError> {
+    let lsn = Lsn(operation.lsn());
     let publication = Publication {
-        open: OpenLexicalPublication {
-            lsn: Lsn(operation.lsn()),
-            memory,
-        },
+        memory,
         root,
         progress_member: operation.member(),
-        attempts: 0,
     };
-    if obligation_is_open(txn, root, publication.obligation())? {
-        let mut table = txn.open_table(OPEN_PUBLICATIONS)?;
-        if table.get(publication.open.key())?.is_none() {
-            table.insert(publication.open.key(), publication.row())?;
-        }
+    if obligation_is_open(txn, root, publication.obligation(lsn))? {
+        insert_absent(
+            txn,
+            Pending {
+                change: PendingLexicalChange::new(lsn, LexicalSubject::Source(memory)),
+                publication: Some(publication),
+                attempts: 0,
+            },
+        )?;
     }
     Ok(())
 }
 
-/// The open publication of `memory` by the derivation at `lsn`, if its
-/// obligation is still open. A row whose obligation closed is removed.
-fn open_publication(
+/// Records `change`, which no obligation waits on. Called in the transaction
+/// that commits the change; replaying that commit keeps the attempts already
+/// recorded.
+pub fn track_lexical_change(
     txn: &WriteTransaction,
-    memory: MemoryId,
-    lsn: Lsn,
-) -> Result<Option<Publication>, SettlementError> {
-    let open = OpenLexicalPublication { lsn, memory };
-    let mut table = txn.open_table(OPEN_PUBLICATIONS)?;
-    let Some((root_lsn, root_member, progress_member, attempts)) =
-        table.get(open.key())?.map(|row| row.value())
-    else {
-        return Ok(None);
-    };
-    let publication = Publication {
-        open,
-        root: WriteKey::new(root_lsn, root_member),
-        progress_member,
-        attempts,
-    };
-    if obligation_is_open(txn, publication.root, publication.obligation())? {
-        return Ok(Some(publication));
-    }
-    table.remove(open.key())?;
-    Ok(None)
-}
-
-/// Completes the lexical publication of `memory`'s statements by the
-/// derivation at `lsn`, `count` documents now searchable. A publication with
-/// no open obligation — already completed, failed, or never tracked, as when
-/// a settled memory is re-derived — is no change.
-pub fn complete_derivation_lexical_publication(
-    txn: &WriteTransaction,
-    memory: MemoryId,
-    lsn: Lsn,
-    count: u64,
-    at_unix_nanos: u64,
+    change: PendingLexicalChange,
 ) -> Result<(), SettlementError> {
-    let Some(publication) = open_publication(txn, memory, lsn)? else {
-        return Ok(());
-    };
-    txn.open_table(OPEN_PUBLICATIONS)?
-        .remove(publication.open.key())?;
-    publication.attempt(
+    insert_absent(
         txn,
-        ProgressChange::Complete {
-            obligation: publication.obligation(),
-            count,
-            extracted: None,
-            successors: Vec::new(),
+        Pending {
+            change,
+            publication: None,
+            attempts: 0,
         },
-        at_unix_nanos,
     )
 }
 
-/// Records one failed attempt to publish `memory`'s statements by the
-/// derivation at `lsn`. The obligation is queued again (`Retrying`) until
-/// [`MAX_LEXICAL_PUBLICATION_ATTEMPTS`] attempts have failed; the last one
-/// fails the stage with [`FailureCause::PublicationFailed`].
-pub fn fail_derivation_lexical_publication(
+fn insert_absent(txn: &WriteTransaction, pending: Pending) -> Result<(), SettlementError> {
+    let mut table = txn.open_table(PENDING_CHANGES)?;
+    if table.get(pending.change.key())?.is_none() {
+        table.insert(pending.change.key(), pending.row())?;
+    }
+    Ok(())
+}
+
+/// The pending `change`, if it is still owed. A change whose obligation
+/// closed is removed.
+fn pending(
     txn: &WriteTransaction,
-    memory: MemoryId,
-    lsn: Lsn,
-    at_unix_nanos: u64,
-) -> Result<LexicalPublicationFailure, SettlementError> {
-    let Some(publication) = open_publication(txn, memory, lsn)? else {
-        return Ok(LexicalPublicationFailure::Closed);
+    change: PendingLexicalChange,
+) -> Result<Option<Pending>, SettlementError> {
+    let mut table = txn.open_table(PENDING_CHANGES)?;
+    let Some((obligation, attempts)) = table.get(change.key())?.map(|row| row.value()) else {
+        return Ok(None);
     };
-    let obligation = publication.obligation();
-    let attempt = publication
+    let publication = match (obligation, change.subject) {
+        (None, _) => None,
+        (Some((root_lsn, root_member, progress_member)), LexicalSubject::Source(memory)) => {
+            Some(Publication {
+                memory,
+                root: WriteKey::new(root_lsn, root_member),
+                progress_member,
+            })
+        }
+        (Some(_), LexicalSubject::Fact(_)) => return Err(SettlementError::Inconsistent),
+    };
+    if let Some(publication) = publication {
+        if !obligation_is_open(txn, publication.root, publication.obligation(change.lsn))? {
+            table.remove(change.key())?;
+            return Ok(None);
+        }
+    }
+    Ok(Some(Pending {
+        change,
+        publication,
+        attempts,
+    }))
+}
+
+/// Completes `change`, its subject's `count` documents now matching the
+/// records. A change no longer owed — already completed, failed, or never
+/// tracked, as when a settled memory is re-derived — is no change.
+pub fn complete_lexical_change(
+    txn: &WriteTransaction,
+    change: PendingLexicalChange,
+    count: u64,
+    at_unix_nanos: u64,
+) -> Result<(), SettlementError> {
+    let Some(pending) = pending(txn, change)? else {
+        return Ok(());
+    };
+    txn.open_table(PENDING_CHANGES)?.remove(change.key())?;
+    match pending.publication {
+        Some(publication) => publication.attempt(
+            txn,
+            change.lsn,
+            pending.attempts,
+            ProgressChange::Complete {
+                obligation: publication.obligation(change.lsn),
+                count,
+                extracted: None,
+                successors: Vec::new(),
+            },
+            at_unix_nanos,
+        ),
+        None => Ok(()),
+    }
+}
+
+/// Records one failed attempt to publish `change`. The change is queued again
+/// (`Retrying`) until [`MAX_LEXICAL_PUBLICATION_ATTEMPTS`] attempts have
+/// failed; the last one fails its obligation with
+/// [`FailureCause::PublicationFailed`], or abandons a change with none.
+pub fn fail_lexical_change(
+    txn: &WriteTransaction,
+    change: PendingLexicalChange,
+    at_unix_nanos: u64,
+) -> Result<LexicalChangeFailure, SettlementError> {
+    let Some(pending) = pending(txn, change)? else {
+        return Ok(LexicalChangeFailure::Closed);
+    };
+    let attempt = pending
         .attempts
         .checked_add(1)
         .ok_or(SettlementError::Overflow)?;
-    let mut table = txn.open_table(OPEN_PUBLICATIONS)?;
+    let mut table = txn.open_table(PENDING_CHANGES)?;
     if attempt >= MAX_LEXICAL_PUBLICATION_ATTEMPTS {
-        table.remove(publication.open.key())?;
+        table.remove(change.key())?;
         drop(table);
+        let Some(publication) = pending.publication else {
+            return Ok(LexicalChangeFailure::Abandoned);
+        };
         publication.attempt(
             txn,
+            change.lsn,
+            pending.attempts,
             ProgressChange::Fail {
-                obligation,
+                obligation: publication.obligation(change.lsn),
                 cause: FailureCause::PublicationFailed,
             },
             at_unix_nanos,
         )?;
-        return Ok(LexicalPublicationFailure::Failed);
+        return Ok(LexicalChangeFailure::Failed);
     }
     table.insert(
-        publication.open.key(),
-        Publication {
+        change.key(),
+        Pending {
             attempts: attempt,
-            ..publication
+            ..pending
         }
         .row(),
     )?;
     drop(table);
-    publication.attempt(txn, ProgressChange::Retry(obligation), at_unix_nanos)?;
-    Ok(LexicalPublicationFailure::Retrying { attempt })
+    if let Some(publication) = pending.publication {
+        publication.attempt(
+            txn,
+            change.lsn,
+            pending.attempts,
+            ProgressChange::Retry(publication.obligation(change.lsn)),
+            at_unix_nanos,
+        )?;
+    }
+    Ok(LexicalChangeFailure::Retrying { attempt })
 }
 
-/// Up to `limit` open lexical publications of derivations before `before`, in
-/// commit order, starting after `after`.
-pub fn open_lexical_publications(
+/// Up to `limit` pending lexical changes committed before `before`, in commit
+/// order, starting after `after`.
+pub fn pending_lexical_changes(
     txn: &ReadTransaction,
-    after: Option<OpenLexicalPublication>,
+    after: Option<PendingLexicalChange>,
     before: Lsn,
     limit: usize,
-) -> Result<Vec<OpenLexicalPublication>, SettlementError> {
-    let table = match txn.open_table(OPEN_PUBLICATIONS) {
+) -> Result<Vec<PendingLexicalChange>, SettlementError> {
+    let table = match txn.open_table(PENDING_CHANGES) {
         Ok(table) => table,
         Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
         Err(error) => return Err(error.into()),
     };
-    let end = (before.raw(), [0; 16]);
+    let end = (before.raw(), 0, [0; 16]);
     let rows = match after {
         Some(after) => table.range((
             std::ops::Bound::Excluded(after.key()),
@@ -275,15 +394,11 @@ pub fn open_lexical_publications(
         ))?,
         None => table.range(..end)?,
     };
-    let mut open = Vec::new();
+    let mut pending = Vec::new();
     for row in rows.take(limit) {
-        let (lsn, memory) = row?.0.value();
-        open.push(OpenLexicalPublication {
-            lsn: Lsn(lsn),
-            memory: MemoryId::from_be_bytes(memory),
-        });
+        pending.push(PendingLexicalChange::from_key(row?.0.value())?);
     }
-    Ok(open)
+    Ok(pending)
 }
 
 /// The statements `memory` evidences in `scope`: the facts a lexical
@@ -379,12 +494,12 @@ mod tests {
                 .event_tail()
         }
 
-        fn open(&self, after: Option<OpenLexicalPublication>, before: u64) -> Vec<(u64, u128)> {
-            open_lexical_publications(&self.db.begin_read().unwrap(), after, Lsn(before), 16)
-                .unwrap()
-                .into_iter()
-                .map(|open| (open.lsn().raw(), open.memory().raw()))
-                .collect()
+        fn pending(
+            &self,
+            after: Option<PendingLexicalChange>,
+            before: u64,
+        ) -> Vec<PendingLexicalChange> {
+            pending_lexical_changes(&self.db.begin_read().unwrap(), after, Lsn(before), 16).unwrap()
         }
     }
 
@@ -392,34 +507,41 @@ mod tests {
         MemoryId::from(id)
     }
 
+    fn source(lsn: u64, id: u128) -> PendingLexicalChange {
+        PendingLexicalChange::new(Lsn(lsn), LexicalSubject::Source(memory(id)))
+    }
+
+    fn fact(lsn: u64, id: u8) -> PendingLexicalChange {
+        PendingLexicalChange::new(
+            Lsn(lsn),
+            LexicalSubject::Fact(StatementId::from_bytes([id; 16])),
+        )
+    }
+
     #[test]
     fn completed_publication_settles_its_write_at_the_operation_time() {
         let ledger = Ledger::with_open_publications(&[(memory(1), 2)]);
-        ledger.write(|txn| {
-            complete_derivation_lexical_publication(txn, memory(1), Lsn(2), 1, 123).unwrap()
-        });
+        ledger.write(|txn| complete_lexical_change(txn, source(2, 1), 1, 123).unwrap());
 
         let pipeline = ledger.pipeline();
         let stage = pipeline.stage(Stage::LexicalPublication).unwrap();
         assert_eq!(stage.state(), PipelineStageState::Completed);
         assert_eq!(stage.at_unix_nanos(), Some(123));
         assert!(pipeline.settled());
-        assert!(ledger.open(None, u64::MAX).is_empty());
+        assert!(ledger.pending(None, u64::MAX).is_empty());
     }
 
     #[test]
     fn completing_an_already_completed_publication_changes_nothing() {
         let ledger = Ledger::with_open_publications(&[(memory(1), 2)]);
-        ledger.write(|txn| {
-            complete_derivation_lexical_publication(txn, memory(1), Lsn(2), 1, 123).unwrap()
-        });
+        ledger.write(|txn| complete_lexical_change(txn, source(2, 1), 1, 123).unwrap());
         let tail = ledger.event_tail();
 
         ledger.write(|txn| {
-            complete_derivation_lexical_publication(txn, memory(1), Lsn(2), 1, 456).unwrap();
+            complete_lexical_change(txn, source(2, 1), 1, 456).unwrap();
             assert_eq!(
-                fail_derivation_lexical_publication(txn, memory(1), Lsn(2), 789).unwrap(),
-                LexicalPublicationFailure::Closed
+                fail_lexical_change(txn, source(2, 1), 789).unwrap(),
+                LexicalChangeFailure::Closed
             );
         });
 
@@ -431,22 +553,19 @@ mod tests {
     #[test]
     fn failed_publication_is_retried_and_settles_once_it_completes() {
         let ledger = Ledger::with_open_publications(&[(memory(1), 2)]);
-        let failure = ledger
-            .write(|txn| fail_derivation_lexical_publication(txn, memory(1), Lsn(2), 10).unwrap());
-        assert_eq!(failure, LexicalPublicationFailure::Retrying { attempt: 1 });
+        let failure = ledger.write(|txn| fail_lexical_change(txn, source(2, 1), 10).unwrap());
+        assert_eq!(failure, LexicalChangeFailure::Retrying { attempt: 1 });
         let pipeline = ledger.pipeline();
         assert_eq!(
             pipeline.stage(Stage::LexicalPublication).unwrap().state(),
             PipelineStageState::Retrying
         );
         assert_eq!(pipeline.summary(), PipelineSummary::Processing);
-        assert_eq!(ledger.open(None, u64::MAX), vec![(2, 1)]);
+        assert_eq!(ledger.pending(None, u64::MAX), vec![source(2, 1)]);
 
-        ledger.write(|txn| {
-            complete_derivation_lexical_publication(txn, memory(1), Lsn(2), 1, 20).unwrap()
-        });
+        ledger.write(|txn| complete_lexical_change(txn, source(2, 1), 1, 20).unwrap());
         assert!(ledger.pipeline().settled());
-        assert!(ledger.open(None, u64::MAX).is_empty());
+        assert!(ledger.pending(None, u64::MAX).is_empty());
     }
 
     #[test]
@@ -454,15 +573,13 @@ mod tests {
         let ledger = Ledger::with_open_publications(&[(memory(1), 2)]);
         let mut failures = Vec::new();
         for at in 1..=u64::from(MAX_LEXICAL_PUBLICATION_ATTEMPTS) {
-            failures.push(ledger.write(|txn| {
-                fail_derivation_lexical_publication(txn, memory(1), Lsn(2), at).unwrap()
-            }));
+            failures.push(ledger.write(|txn| fail_lexical_change(txn, source(2, 1), at).unwrap()));
         }
 
         let mut expected: Vec<_> = (1..MAX_LEXICAL_PUBLICATION_ATTEMPTS)
-            .map(|attempt| LexicalPublicationFailure::Retrying { attempt })
+            .map(|attempt| LexicalChangeFailure::Retrying { attempt })
             .collect();
-        expected.push(LexicalPublicationFailure::Failed);
+        expected.push(LexicalChangeFailure::Failed);
         assert_eq!(failures, expected);
         let pipeline = ledger.pipeline();
         let PipelineSummary::Halted(failure) = pipeline.summary() else {
@@ -471,7 +588,7 @@ mod tests {
         assert_eq!(failure.stage(), Stage::LexicalPublication.reported());
         assert_eq!(failure.cause(), FailureCause::PublicationFailed);
         assert_eq!(failure.write(), root());
-        assert!(ledger.open(None, u64::MAX).is_empty());
+        assert!(ledger.pending(None, u64::MAX).is_empty());
     }
 
     #[test]
@@ -479,12 +596,60 @@ mod tests {
         let ledger =
             Ledger::with_open_publications(&[(memory(7), 5), (memory(9), 3), (memory(8), 5)]);
 
-        assert_eq!(ledger.open(None, u64::MAX), vec![(3, 9), (5, 7), (5, 8)]);
-        assert_eq!(ledger.open(None, 5), vec![(3, 9)]);
-        let first = OpenLexicalPublication {
-            lsn: Lsn(5),
-            memory: memory(7),
-        };
-        assert_eq!(ledger.open(Some(first), u64::MAX), vec![(5, 8)]);
+        assert_eq!(
+            ledger.pending(None, u64::MAX),
+            vec![source(3, 9), source(5, 7), source(5, 8)]
+        );
+        assert_eq!(ledger.pending(None, 5), vec![source(3, 9)]);
+        assert_eq!(
+            ledger.pending(Some(source(5, 7)), u64::MAX),
+            vec![source(5, 8)]
+        );
+    }
+
+    #[test]
+    fn forget_and_restore_changes_are_read_in_commit_order_with_publications() {
+        let ledger = Ledger::with_open_publications(&[(memory(1), 4)]);
+        ledger.write(|txn| {
+            for change in [source(6, 1), fact(6, 3), source(2, 1), source(6, 1)] {
+                track_lexical_change(txn, change).unwrap();
+            }
+        });
+
+        assert_eq!(
+            ledger.pending(None, u64::MAX),
+            vec![source(2, 1), source(4, 1), source(6, 1), fact(6, 3)]
+        );
+    }
+
+    #[test]
+    fn a_change_with_no_obligation_is_removed_once_published_and_touches_no_write() {
+        let ledger = Ledger::with_open_publications(&[]);
+        ledger.write(|txn| track_lexical_change(txn, fact(3, 9)).unwrap());
+        let tail = ledger.event_tail();
+
+        ledger.write(|txn| complete_lexical_change(txn, fact(3, 9), 0, 5).unwrap());
+
+        assert!(ledger.pending(None, u64::MAX).is_empty());
+        assert_eq!(ledger.event_tail(), tail);
+    }
+
+    #[test]
+    fn a_change_with_no_obligation_that_keeps_failing_is_abandoned() {
+        let ledger = Ledger::with_open_publications(&[]);
+        ledger.write(|txn| track_lexical_change(txn, source(3, 4)).unwrap());
+        let tail = ledger.event_tail();
+
+        let failures: Vec<_> = (1..=u64::from(MAX_LEXICAL_PUBLICATION_ATTEMPTS))
+            .map(|at| ledger.write(|txn| fail_lexical_change(txn, source(3, 4), at).unwrap()))
+            .collect();
+
+        let mut expected: Vec<_> = (1..MAX_LEXICAL_PUBLICATION_ATTEMPTS)
+            .map(|attempt| LexicalChangeFailure::Retrying { attempt })
+            .collect();
+        expected.push(LexicalChangeFailure::Abandoned);
+        assert_eq!(failures, expected);
+        assert!(ledger.pending(None, u64::MAX).is_empty());
+        assert_eq!(ledger.event_tail(), tail);
     }
 }

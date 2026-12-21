@@ -22,9 +22,9 @@ use brain_metadata::settlement_observations::capture;
 use brain_metadata::space_schema::SystemSchemaBaseline;
 use brain_metadata::tables::memory::MemorySubject;
 use brain_metadata::{
-    complete_derivation_lexical_publication, fail_derivation_lexical_publication,
-    memory_evidenced_statements, open_lexical_publications, LexicalPublicationFailure,
-    OpenLexicalPublication, PlacementState, SpacePlacement, SpacePlacements, SpaceWork, Stage,
+    complete_lexical_change, fail_lexical_change, memory_evidenced_statements,
+    pending_lexical_changes, LexicalChangeFailure, LexicalSubject, PendingLexicalChange,
+    PlacementState, SpacePlacement, SpacePlacements, SpaceWork, Stage,
     MAX_LEXICAL_PUBLICATION_ATTEMPTS,
 };
 use brain_ops::dispatch::blocking_storage;
@@ -1391,6 +1391,7 @@ impl SpaceOperations {
                         .collect(),
                     _ => Vec::new(),
                 };
+                let leaves_lexical_changes = lexical.iter().any(LexicalChange::changes_source);
                 let lexically_filed = if can_project_memory && self.lexical.memory_enabled() {
                     self.publish_memory_lexical(&published, lsn, &lexical, derived_sources).await
                         .inspect_err(|error| tracing::warn!(%error, wal_lsn = lsn.raw(), "memory lexical prefix could not be published"))
@@ -1424,6 +1425,11 @@ impl SpaceOperations {
                             None,
                         )
                         .await;
+                }
+                if leaves_lexical_changes && !self.stops_before_lexical_publication() {
+                    if let Some(resident) = SpaceRegistry::resident_identity(slot) {
+                        self.lexical_recovery.changed(key, resident);
+                    }
                 }
                 if let AppliedReply::Derivations(_, Ok(Ok(outcomes))) = &answer {
                     for outcome in outcomes {
@@ -1624,15 +1630,15 @@ impl SpaceOperations {
         }
     }
 
-    /// Up to `limit` open lexical publications of derivations before
-    /// `before`, in commit order from `after`, read on the blocking pool.
-    async fn open_lexical_publications(
+    /// Up to `limit` pending lexical changes committed before `before`, in
+    /// commit order from `after`, read on the blocking pool.
+    async fn pending_lexical_changes(
         &self,
         published: Arc<PublishedRead>,
-        after: Option<OpenLexicalPublication>,
+        after: Option<PendingLexicalChange>,
         before: Lsn,
         limit: usize,
-    ) -> Result<Vec<OpenLexicalPublication>, String> {
+    ) -> Result<Vec<PendingLexicalChange>, String> {
         let read = published.read().map_err(|error| error.to_string())?;
         let span = tracing::Span::current();
         glommio::executor()
@@ -1641,7 +1647,7 @@ impl SpaceOperations {
                     read.records().with_scoped_snapshot(
                         |error| error.to_string(),
                         |txn, _| {
-                            open_lexical_publications(txn, after, before, limit)
+                            pending_lexical_changes(txn, after, before, limit)
                                 .map_err(|error| error.to_string())
                         },
                     )
@@ -1650,18 +1656,18 @@ impl SpaceOperations {
             .await
     }
 
-    /// Publish the open lexical publications of derivations before `before`,
-    /// one page in commit order from `after`. Answers the page's last
-    /// publication when more may follow. Lane only.
-    async fn republish_open_lexical(
+    /// Publish the pending lexical changes committed before `before`, one page
+    /// in commit order from `after`. Answers the page's last change when more
+    /// may follow. Lane only.
+    async fn republish_pending_lexical(
         &self,
         key: SlotKey,
         published: Arc<PublishedRead>,
-        after: Option<OpenLexicalPublication>,
+        after: Option<PendingLexicalChange>,
         before: Lsn,
-    ) -> Result<Option<OpenLexicalPublication>, String> {
-        let open = self
-            .open_lexical_publications(
+    ) -> Result<Option<PendingLexicalChange>, String> {
+        let pending = self
+            .pending_lexical_changes(
                 Arc::clone(&published),
                 after,
                 before,
@@ -1669,13 +1675,13 @@ impl SpaceOperations {
             )
             .await?;
         let mut last = None;
-        for publication in &open {
+        for change in &pending {
             let started = Instant::now();
             let documents = self
-                .project_source_statements(&published, publication.memory())
+                .project_lexical_subject(&published, change.subject())
                 .await;
             let members = vec![LexicalMember {
-                memory_id: publication.memory(),
+                subject: change.subject(),
                 source_revision: None,
                 count: documents.as_ref().map_or(0, |(_, count)| *count),
             }];
@@ -1683,7 +1689,7 @@ impl SpaceOperations {
                 .settle_derivation_lexical(
                     key,
                     Arc::clone(&published),
-                    publication.lsn(),
+                    change.lsn(),
                     members,
                     documents.map(|(documents, _)| documents),
                     started,
@@ -1692,21 +1698,23 @@ impl SpaceOperations {
                 .is_ok()
             {
                 tracing::debug!(
-                    wal_lsn = publication.lsn().raw(),
-                    "open statement lexical publication completed",
+                    wal_lsn = change.lsn().raw(),
+                    "pending statement lexical change published",
                 );
             }
-            last = Some(*publication);
+            last = Some(*change);
         }
-        Ok(last.filter(|_| open.len() == lexical_recovery::RECOVERY_PAGE))
+        Ok(last.filter(|_| pending.len() == lexical_recovery::RECOVERY_PAGE))
     }
 
-    /// The searchable documents of `memory`'s statements as the space holds
-    /// them now, and their count.
-    async fn project_source_statements(
+    /// The statement documents of `subject` as the space holds it now, and
+    /// their count: every document it projects, after removing every one it
+    /// held before. A source's derived documents are all removed and its live
+    /// ones written again; a fact the records no longer project is removed.
+    async fn project_lexical_subject(
         &self,
         published: &PublishedRead,
-        memory: MemoryId,
+        subject: LexicalSubject,
     ) -> Result<(StatementTextBatch, u64), String> {
         let identity = published.identity();
         let read = published.read().map_err(|error| error.to_string())?;
@@ -1717,32 +1725,44 @@ impl SpaceOperations {
                     read.records().with_scoped_snapshot(
                         |error| error.to_string(),
                         |txn, scope| {
+                            let (sources, statements) = match subject {
+                                LexicalSubject::Source(memory) => (
+                                    vec![memory],
+                                    memory_evidenced_statements(txn, scope, memory)
+                                        .map_err(|error| error.to_string())?,
+                                ),
+                                LexicalSubject::Fact(statement) => (Vec::new(), vec![statement]),
+                            };
                             let mut facts = Vec::new();
-                            for id in memory_evidenced_statements(txn, scope, memory)
-                                .map_err(|error| error.to_string())?
-                            {
-                                if let Some(document) =
-                                    canonical_fact_document(txn, scope, read.keys(), id)
-                                        .map_err(|error| error.to_string())?
+                            let mut removed = Vec::new();
+                            for id in statements {
+                                match canonical_fact_document(txn, scope, read.keys(), id)
+                                    .map_err(|error| error.to_string())?
                                 {
-                                    facts.push(document);
+                                    Some(document) => facts.push(document),
+                                    None => removed.push(id),
                                 }
                             }
                             let mut derived = Vec::new();
-                            visit_source_derived_documents(
-                                txn,
-                                identity,
-                                scope,
-                                read.keys(),
-                                memory,
-                                |document| {
-                                    derived.push(document);
-                                    Ok(())
-                                },
-                            )
-                            .map_err(|error| error.to_string())?;
+                            for &memory in &sources {
+                                visit_source_derived_documents(
+                                    txn,
+                                    identity,
+                                    scope,
+                                    read.keys(),
+                                    memory,
+                                    |document| {
+                                        derived.push(document);
+                                        Ok(())
+                                    },
+                                )
+                                .map_err(|error| error.to_string())?;
+                            }
                             let count = (facts.len() + derived.len()) as u64;
-                            Ok((StatementTextBatch::new(facts, derived), count))
+                            Ok((
+                                StatementTextBatch::new(facts, derived).removing(sources, removed),
+                                count,
+                            ))
                         },
                     )
                 })
@@ -1780,9 +1800,11 @@ impl SpaceOperations {
             },
         };
         for member in &members {
-            if let Some(revision) = member.source_revision {
+            if let (Some(revision), LexicalSubject::Source(memory)) =
+                (member.source_revision, member.subject)
+            {
                 self.derivation_timing.record(
-                    (key, member.memory_id, revision),
+                    (key, memory, revision),
                     TimingStage::LexicalPublication,
                     sample,
                 );
@@ -1833,7 +1855,7 @@ impl SpaceOperations {
                                 let at = now_unix_nanos().map_err(|error| error.to_string())?;
                                 let mut outcomes = Vec::with_capacity(members.len());
                                 for member in &members {
-                                    outcomes.push((member.memory_id, member.fail(&txn, lsn, at)?));
+                                    outcomes.push((member.subject, member.fail(&txn, lsn, at)?));
                                 }
                                 txn.commit().map_err(|error| error.to_string())?;
                                 Ok(outcomes)
@@ -1860,35 +1882,50 @@ impl SpaceOperations {
         };
         self.derivation_timing
             .settled(key, identity, &observations, Instant::now());
-        for (memory, outcome) in outcomes {
+        for (subject, outcome) in outcomes {
+            let (subject, subject_id) = subject_fields(subject);
             match outcome {
-                LexicalPublicationFailure::Retrying { attempt } => {
+                LexicalChangeFailure::Retrying { attempt } => {
                     self.lexical_recovery.failed(identity, key);
                     tracing::warn!(
                         namespace = key.namespace().raw(),
                         space = %key.space().0,
                         wal_lsn = lsn.raw(),
-                        memory_id = %format_args!("{:032x}", memory.raw()),
+                        subject,
+                        subject_id = %subject_id,
                         attempt,
                         max_attempts = MAX_LEXICAL_PUBLICATION_ATTEMPTS,
                         %error,
-                        "statement lexical publication failed; retried after the space's next \
-                         publication or admission",
+                        "statement lexical publication failed; retried after the statement \
+                         indexer's next announcement or the space's next admission",
                     );
                 }
-                LexicalPublicationFailure::Failed => tracing::warn!(
+                LexicalChangeFailure::Failed => tracing::warn!(
                     namespace = key.namespace().raw(),
                     space = %key.space().0,
                     wal_lsn = lsn.raw(),
-                    memory_id = %format_args!("{:032x}", memory.raw()),
+                    subject,
+                    subject_id = %subject_id,
                     max_attempts = MAX_LEXICAL_PUBLICATION_ATTEMPTS,
                     %error,
                     "statement lexical publication failed its last attempt; the write halts",
                 ),
-                LexicalPublicationFailure::Closed => tracing::debug!(
+                LexicalChangeFailure::Abandoned => tracing::warn!(
+                    namespace = key.namespace().raw(),
+                    space = %key.space().0,
                     wal_lsn = lsn.raw(),
-                    memory_id = %format_args!("{:032x}", memory.raw()),
-                    "statement lexical publication already closed",
+                    subject,
+                    subject_id = %subject_id,
+                    max_attempts = MAX_LEXICAL_PUBLICATION_ATTEMPTS,
+                    %error,
+                    "statement lexical change failed its last attempt; the space's statement \
+                     index lags its records until a rebuild",
+                ),
+                LexicalChangeFailure::Closed => tracing::debug!(
+                    wal_lsn = lsn.raw(),
+                    subject,
+                    subject_id = %subject_id,
+                    "statement lexical change already published",
                 ),
             }
         }
@@ -2354,7 +2391,7 @@ impl LexicalPublication {
             let count = fact_documents.len() + derived_documents.len();
             if count != 0 || outcome.counts().retracted > 0 {
                 publication.members.push(LexicalMember {
-                    memory_id,
+                    subject: LexicalSubject::Source(memory_id),
                     source_revision: outcome.source_revision(),
                     count: count as u64,
                 });
@@ -2371,17 +2408,24 @@ impl LexicalPublication {
     }
 }
 
+/// One subject of a lexical publication: a derivation's source, or a pending
+/// change's subject, with the number of documents publishing it writes.
 #[derive(Clone, Copy)]
 struct LexicalMember {
-    memory_id: MemoryId,
+    subject: LexicalSubject,
     source_revision: Option<u64>,
     count: u64,
 }
 
 impl LexicalMember {
     fn complete(self, txn: &redb::WriteTransaction, lsn: Lsn, at: u64) -> Result<(), String> {
-        complete_derivation_lexical_publication(txn, self.memory_id, lsn, self.count, at)
-            .map_err(|error| error.to_string())
+        complete_lexical_change(
+            txn,
+            PendingLexicalChange::new(lsn, self.subject),
+            self.count,
+            at,
+        )
+        .map_err(|error| error.to_string())
     }
 
     fn fail(
@@ -2389,9 +2433,20 @@ impl LexicalMember {
         txn: &redb::WriteTransaction,
         lsn: Lsn,
         at: u64,
-    ) -> Result<LexicalPublicationFailure, String> {
-        fail_derivation_lexical_publication(txn, self.memory_id, lsn, at)
+    ) -> Result<LexicalChangeFailure, String> {
+        fail_lexical_change(txn, PendingLexicalChange::new(lsn, self.subject), at)
             .map_err(|error| error.to_string())
+    }
+}
+
+/// The log fields naming a lexical change's subject.
+fn subject_fields(subject: LexicalSubject) -> (&'static str, String) {
+    match subject {
+        LexicalSubject::Source(memory) => ("source", format!("{:032x}", memory.raw())),
+        LexicalSubject::Fact(statement) => (
+            "fact",
+            uuid::Uuid::from_bytes(statement.to_bytes()).to_string(),
+        ),
     }
 }
 

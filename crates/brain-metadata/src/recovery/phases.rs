@@ -4522,6 +4522,7 @@ define predicate admires {
             let history = cascade_space_forget(
                 &txn,
                 &payload,
+                16,
                 prior,
                 NOW + 3,
                 crate::cascade::ForgetGrace::DEFAULT,

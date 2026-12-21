@@ -277,7 +277,7 @@ pub use space_claim::{
 };
 pub use space_derivation::{
     apply_space_derivation_in_txn, apply_space_derivation_requeue, check_space_derivations,
-    commit_space_derivation, commit_space_derivations, complete_derivation_lexical_publication,
+    commit_space_derivation, commit_space_derivations, complete_lexical_change,
     prepare_space_derivations_restarting, preview_schema_page, preview_space_derivation_requeue,
     read_space_derivation_receipt, remove_memory_write_identity, BackfillPairs, BackfillVisit,
     CommittedObject, CommittedObjects, DerivationOrigin, DerivationRequeue, DerivationRequeueError,
@@ -291,13 +291,13 @@ pub use space_derivation::{
     MAX_DERIVED_RETRACTIONS, MAX_DERIVED_STATEMENTS, MAX_DERIVED_TEXT_BYTES,
 };
 pub use space_derivation::{
-    bounded_source_documents, erase_derived_search_documents, fail_derivation_lexical_publication,
-    memory_evidenced_statements, open_lexical_publications, project_derivation_receipt,
+    bounded_source_documents, erase_derived_search_documents, fail_lexical_change,
+    memory_evidenced_statements, pending_lexical_changes, project_derivation_receipt,
     project_receipt, read_derived_search_document, read_failed_derivation,
     read_failed_derivation_lsn, read_failed_derivation_receipt, read_space_search_documents,
     retraction_matches, CandidateRefusal, ClaimRoles, DerivedDocumentKind, DerivedDocumentPath,
-    DerivedSearchDocument, LexicalPublicationFailure, OpenLexicalPublication, ReceiptProjection,
-    SourceSpan, TimePrecision, MAX_DERIVATION_CANDIDATES, MAX_DERIVED_QUESTIONS,
+    DerivedSearchDocument, LexicalChangeFailure, LexicalSubject, PendingLexicalChange,
+    ReceiptProjection, SourceSpan, TimePrecision, MAX_DERIVATION_CANDIDATES, MAX_DERIVED_QUESTIONS,
     MAX_LEXICAL_PUBLICATION_ATTEMPTS, QUESTION_PREDICATE, RELATION_DOCUMENT_PREDICATE,
 };
 pub use space_derivation::{

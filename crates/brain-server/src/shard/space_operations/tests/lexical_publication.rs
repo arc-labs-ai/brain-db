@@ -4,7 +4,9 @@
 //! indexer's periodic commit. A publication a crash or an indexer failure
 //! left open is published when the space is next admitted, or after the
 //! space's next publication succeeds, and halts its write once its attempts
-//! run out.
+//! run out. A FORGET or a restore leaves its memory's statement documents
+//! pending until they match the records: a crash or an indexer failure that
+//! lost them is repaired the same way.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::time::Instant;
@@ -22,16 +24,21 @@ use brain_ops::index::text_indexer::{
     lexical_indexes, spawn_statement_text_indexer_local, CommitPolicy, IndexerControl,
     LexicalUpdates, StatementTextDispatcher, StatementTextOp,
 };
+use brain_ops::AdminRestoreOutcome;
+use brain_protocol::{ForgetMode, ForgetRequest, RequestBody, ResponseBody};
 use brain_workers::workers::DerivationMemberOutcome;
+use tracing::Instrument;
 
 use super::derivation::{encode, target};
 use super::*;
 
 /// The statement indexer as a space owner reaches it: the publications it
-/// received, and whether it is down, refusing every publication unanswered.
+/// received, whether it is down, refusing every publication unanswered, and
+/// whether it is severed, losing every op as a crash loses its queued batch.
 #[derive(Default)]
 struct IndexerLink {
     down: AtomicBool,
+    severed: AtomicBool,
     publications: AtomicUsize,
 }
 
@@ -39,6 +46,12 @@ impl IndexerLink {
     fn down() -> Arc<Self> {
         let link = Arc::new(Self::default());
         link.down.store(true, Ordering::SeqCst);
+        link
+    }
+
+    fn severed() -> Arc<Self> {
+        let link = Arc::new(Self::default());
+        link.severed.store(true, Ordering::SeqCst);
         link
     }
 
@@ -58,6 +71,9 @@ impl IndexerLink {
         indexer: flume::Sender<StatementTextOp>,
     ) {
         while let Ok(op) = ops.recv_async().await {
+            if self.severed.load(Ordering::SeqCst) {
+                continue;
+            }
             if matches!(op, StatementTextOp::Tracked(_)) {
                 self.publications.fetch_add(1, Ordering::SeqCst);
                 if self.down.load(Ordering::SeqCst) {
@@ -223,6 +239,72 @@ impl LexicalOwner {
 
     fn key(fixture: &Fixture) -> SlotKey {
         SlotKey::new(fixture.namespace, fixture.first.space()).unwrap()
+    }
+
+    /// Soft-FORGET `slot`'s memory, committed at `lsn`.
+    async fn forget(&self, fixture: &Fixture, slot: u64, lsn: u64) {
+        let caller = RequestCaller::from_scope(
+            fixture.first.space(),
+            [7; 16],
+            [8; 16],
+            NAMESPACE.into(),
+            brain_metadata::api_keys::bits::FULL,
+        );
+        let request = RequestBody::Forget(ForgetRequest {
+            memory_id: fixture.memory(slot).raw(),
+            mode: ForgetMode::Soft,
+            txn_id: None,
+            act_as: None,
+        });
+        let operation = brain_ops::NativeSingleOperation::prepare(
+            &caller
+                .clone()
+                .with_operation_key(*uuid::Uuid::now_v7().as_bytes()),
+            request,
+        )
+        .unwrap();
+        let forget = glommio::spawn_local(
+            self.owner
+                .clone()
+                .single_operation(caller, operation)
+                .in_current_span(),
+        );
+        deliver(
+            self.drain.recv_async().await.unwrap(),
+            &self.owner,
+            Lsn(lsn),
+        );
+        let ResponseBody::Forget(response) = forget.await.unwrap() else {
+            panic!("a FORGET answers with its receipt");
+        };
+        assert!(!response.was_already_forgotten);
+    }
+
+    /// Restore `slot`'s soft-forgotten memory, committed at `lsn`.
+    async fn restore(&self, fixture: &Fixture, slot: u64, lsn: u64) {
+        let restore = glommio::spawn_local(
+            self.owner
+                .clone()
+                .restore_memory(
+                    NAMESPACE.into(),
+                    fixture.first.space(),
+                    fixture.memory(slot),
+                )
+                .in_current_span(),
+        );
+        deliver(
+            self.drain.recv_async().await.unwrap(),
+            &self.owner,
+            Lsn(lsn),
+        );
+        assert_eq!(restore.await.unwrap(), AdminRestoreOutcome::Restored);
+    }
+
+    /// Run `write`, and wait until the recovery it started ran to its end.
+    async fn settled_after<F: std::future::Future<Output = ()>>(&self, write: F) {
+        let finished = self.owner.lexical_recovery.finished();
+        write.await;
+        self.recovered_since(finished).await;
     }
 
     /// Open the space, as any request to it does, and wait until the
@@ -711,6 +793,153 @@ fn publication_failing_every_announced_retry_halts_after_its_last_attempt() {
             link.publications(),
             attempts,
             "a halted publication is not retried"
+        );
+        lexical.stop().await;
+    });
+}
+
+/// The fact a memory alone evidenced is published; the memory is forgotten
+/// in a process that crashed before the statement indexer committed anything
+/// of the FORGET. When the space is next opened, the fact leaves statement
+/// search.
+#[test]
+fn forgotten_fact_whose_lexical_removal_was_lost_to_a_crash_leaves_search_when_the_space_reopens() {
+    let fixture = Fixture::with_assertion_schema();
+    run_on_shard(move || async move {
+        let policy = CommitPolicy::new(256, Duration::from_secs(60));
+        let live = LexicalOwner::start(&fixture, policy);
+        encode(&fixture, &live.owner, &live.drain, 1, 2).await;
+        let statement = committed_statement(live.commit(&fixture, 1, 3).await.0);
+        live.stop().await;
+
+        let crashed = LexicalOwner::start_with(&fixture, policy, IndexerLink::severed(), true);
+        crashed.forget(&fixture, 1, 4).await;
+        assert_eq!(
+            crashed.statement_hits(&fixture),
+            vec![RankedItemId::Statement(statement)],
+            "the crash lost the FORGET's lexical removal"
+        );
+        crashed.stop().await;
+
+        let restarted = LexicalOwner::start(&fixture, policy);
+        restarted.reopen_space(&fixture).await;
+        assert!(
+            restarted.statement_hits(&fixture).is_empty(),
+            "the forgotten memory's fact left statement search"
+        );
+        restarted.stop().await;
+    });
+}
+
+/// A FORGET whose lexical removal failed while the indexer had the space's
+/// writer away is published again when the indexer resumes the space, with no
+/// further write to the space.
+#[test]
+fn forgotten_fact_whose_lexical_removal_failed_leaves_search_when_the_indexer_resumes() {
+    let fixture = Fixture::with_assertion_schema();
+    run_on_shard(move || async move {
+        let policy = CommitPolicy::new(256, Duration::from_secs(60));
+        let lexical = LexicalOwner::start(&fixture, policy);
+        encode(&fixture, &lexical.owner, &lexical.drain, 1, 2).await;
+        let statement = committed_statement(lexical.commit(&fixture, 1, 3).await.0);
+        lexical.quiesce(&fixture).await;
+        lexical.settled_after(lexical.forget(&fixture, 1, 4)).await;
+        assert_eq!(
+            lexical.statement_hits(&fixture),
+            vec![RankedItemId::Statement(statement)],
+            "the removal failed while the writer was away"
+        );
+
+        lexical.resume(&fixture).await;
+
+        assert!(
+            lexical.statement_hits(&fixture).is_empty(),
+            "the forgotten memory's fact left statement search"
+        );
+        lexical.stop().await;
+    });
+}
+
+/// A memory forgotten and then restored, both lost to a crash before the
+/// statement indexer committed anything of them, ends with its fact
+/// searchable: the restore is published after the FORGET.
+#[test]
+fn forget_then_restore_lost_to_a_crash_ends_with_the_fact_searchable_when_the_space_reopens() {
+    let fixture = Fixture::with_assertion_schema();
+    run_on_shard(move || async move {
+        let policy = CommitPolicy::new(256, Duration::from_secs(60));
+        let live = LexicalOwner::start(&fixture, policy);
+        encode(&fixture, &live.owner, &live.drain, 1, 2).await;
+        let statement = committed_statement(live.commit(&fixture, 1, 3).await.0);
+        live.stop().await;
+
+        let crashed = LexicalOwner::start_with(&fixture, policy, IndexerLink::severed(), true);
+        crashed.forget(&fixture, 1, 4).await;
+        crashed.restore(&fixture, 1, 5).await;
+        crashed.stop().await;
+
+        let restarted = LexicalOwner::start(&fixture, policy);
+        restarted.reopen_space(&fixture).await;
+        assert_eq!(
+            restarted.statement_hits(&fixture),
+            vec![RankedItemId::Statement(statement)],
+            "the restored memory's fact is searchable"
+        );
+        restarted.stop().await;
+    });
+}
+
+/// A FORGET takes its memory's fact out of statement search, and a restore
+/// of the memory brings it back, each published in commit order.
+#[test]
+fn forgotten_fact_leaves_search_and_returns_when_its_memory_is_restored() {
+    let fixture = Fixture::with_assertion_schema();
+    run_on_shard(move || async move {
+        let policy = CommitPolicy::new(256, Duration::from_secs(60));
+        let lexical = LexicalOwner::start(&fixture, policy);
+        encode(&fixture, &lexical.owner, &lexical.drain, 1, 2).await;
+        let statement = committed_statement(lexical.commit(&fixture, 1, 3).await.0);
+
+        lexical.settled_after(lexical.forget(&fixture, 1, 4)).await;
+        assert!(lexical.statement_hits(&fixture).is_empty());
+
+        lexical.settled_after(lexical.restore(&fixture, 1, 5)).await;
+        assert_eq!(
+            lexical.statement_hits(&fixture),
+            vec![RankedItemId::Statement(statement)]
+        );
+        lexical.stop().await;
+    });
+}
+
+/// Once every change is published, a recovery of the space reads one empty
+/// range: it takes no lane job, publishes nothing and leaves the registry
+/// sample as it was.
+#[test]
+fn recovery_with_nothing_pending_takes_no_lane_job_and_counts_nothing() {
+    let fixture = Fixture::with_assertion_schema();
+    run_on_shard(move || async move {
+        let policy = CommitPolicy::new(256, Duration::from_secs(60));
+        let link = Arc::new(IndexerLink::default());
+        let lexical = LexicalOwner::start_with(&fixture, policy, Arc::clone(&link), false);
+        encode(&fixture, &lexical.owner, &lexical.drain, 1, 2).await;
+        lexical.commit(&fixture, 1, 3).await;
+        lexical.settled_after(lexical.forget(&fixture, 1, 4)).await;
+        let publications = link.publications();
+        let before = format!("{:?}", lexical.owner.registry_sample());
+
+        let key = LexicalOwner::key(&fixture);
+        let slot = lexical.owner.registry.slot(key).unwrap();
+        let resident = SpaceRegistry::resident_identity(&slot).unwrap();
+        lexical
+            .settled_after(async { lexical.owner.lexical_recovery.changed(key, resident) })
+            .await;
+
+        assert_eq!(link.publications(), publications);
+        assert_eq!(
+            format!("{:?}", lexical.owner.registry_sample()),
+            before,
+            "a recovery with nothing pending changed the registry sample"
         );
         lexical.stop().await;
     });

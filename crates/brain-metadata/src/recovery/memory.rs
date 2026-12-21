@@ -67,7 +67,8 @@ use {
     crate::{
         apply_space_derivation_requeue, apply_space_forget_cascade, insert_space_encode_receipt,
         insert_space_txn_receipt, read_space_encode_receipt, revert_space_forget,
-        DerivationRequeueOutcome, LexicalIndexing, PublishedSpaceRecords, SpaceEncodeReceipt,
+        space_derivation::track_lexical_change, DerivationRequeueOutcome, LexicalIndexing,
+        LexicalSubject, PendingLexicalChange, PublishedSpaceRecords, SpaceEncodeReceipt,
         SpaceEncodeReceiptInsert, SpaceForgetTransition, SpacePlacement, SpaceTxnReceipt,
         SpaceTxnReceiptInsert, WriteKey,
     },
@@ -2273,6 +2274,7 @@ impl PublishedSpaceRecords {
                         let events = cascade_space_forget(
                             &txn,
                             payload,
+                            lsn.raw(),
                             prior,
                             member.timestamp_ns(),
                             db.forget_grace(),
@@ -2377,6 +2379,14 @@ impl PublishedSpaceRecords {
                                 scope,
                                 payload.memory_id,
                                 member.timestamp_ns(),
+                            )
+                            .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
+                            track_lexical_change(
+                                &txn,
+                                PendingLexicalChange::new(
+                                    lsn,
+                                    LexicalSubject::Source(payload.memory_id),
+                                ),
                             )
                             .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
                             crate::space_occurrence::restore_event_source(
@@ -2599,7 +2609,7 @@ impl SessionForget<'_> {
             };
             let prior = db.forget_memory_in_txn(txn, lsn, timestamp_ns, &forget)?;
             let events =
-                cascade_space_forget(txn, &forget, prior, timestamp_ns, db.forget_grace())?;
+                cascade_space_forget(txn, &forget, lsn, prior, timestamp_ns, db.forget_grace())?;
             merge_cascade_history(history, events);
         }
         Ok(())
@@ -2627,12 +2637,15 @@ impl SessionForget<'_> {
 }
 
 /// Files a forgotten memory's session entry by its new state and runs the
-/// FORGET cascade in the same transaction. Returns history events for the
-/// caller to append at the committing WAL position.
+/// FORGET cascade in the same transaction, recording at `lsn` the lexical
+/// changes it leaves: the memory's statement documents and each fact it
+/// tombstoned. Returns history events for the caller to append at the
+/// committing WAL position.
 #[cfg(target_os = "linux")]
 pub fn cascade_space_forget(
     txn: &StatementWriteTransaction,
     payload: &ForgetPayload,
+    lsn: u64,
     prior: SpaceMemoryState,
     timestamp_ns: u64,
     grace: ForgetGrace,
@@ -2681,6 +2694,17 @@ pub fn cascade_space_forget(
             timestamp_ns,
             grace,
         )?;
+        let lsn = Lsn(lsn);
+        let changes = std::iter::once(LexicalSubject::Source(payload.memory_id)).chain(
+            cascade
+                .statements_tombstoned
+                .iter()
+                .map(|&statement| LexicalSubject::Fact(statement)),
+        );
+        for subject in changes {
+            track_lexical_change(txn, PendingLexicalChange::new(lsn, subject))
+                .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
+        }
         cascade
             .history_events
             .entry(payload.memory_id)
