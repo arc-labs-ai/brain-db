@@ -97,6 +97,8 @@ mod occurrences;
 mod premise;
 #[path = "resident_exact_recall_relevance.rs"]
 mod relevance;
+#[path = "resident_exact_recall_restatement.rs"]
+mod restatement;
 #[path = "resident_exact_recall_reverse.rs"]
 mod reverse;
 #[path = "resident_exact_recall_statements.rs"]

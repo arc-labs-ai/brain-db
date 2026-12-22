@@ -17,6 +17,10 @@
 //!   replaced follows the move for a question about where they lived
 //!   before, and a question through a colleague reaches the colleague's
 //!   memory.
+//! - Restatement: a memory one speaker restated at the same time with the
+//!   same claims takes one slot of a page, and the freed slot goes to the
+//!   next distinct memory; the same words with another value, or said on
+//!   another day, are two memories on the page.
 
 use brain_protocol::ops::memory::{RecallRelevanceWire, RecallTraceLane};
 use brain_protocol::RecallDegradedWire;
@@ -644,6 +648,138 @@ async fn an_unrelated_question_in_a_space_of_one_question_per_memory_is_never_a_
     let mut lab = Lab::boot(Setup::default()).await;
     write_each(&mut lab, &one_question_each()).await;
     assert_never_matched(&lab.recall(UNRELATED).await);
+    lab.stop().await;
+}
+
+/// The least text-vector cosine at which two memories are linked as
+/// restatements of one another.
+const RESTATEMENT_COSINE: f32 = 0.95;
+
+const CRATE_TEN: &str = "Crate 10 sits on shelf E in the cold store.";
+const CRATE_TEN_AGAIN: &str = "Crate 10 sits on shelf E in the cold store!";
+
+/// Crate 10 on shelf E, stated in `text`, said on `day`.
+fn crate_ten(text: &str, day: &'static str) -> (Memory, Composition) {
+    (
+        Memory::new(text).said_on(day),
+        Composition::new()
+            .fact(
+                Fact::new("Crate 10 sits on shelf E", "sit on", "be placed on")
+                    .subject(Role::named("Crate 10", Kind::Thing))
+                    .object(Role::literal("shelf E")),
+            )
+            .name("Crate 10", Kind::Thing)
+            .question("Which shelf holds crate 10?", "shelf E"),
+    )
+}
+
+/// The Lisbon office's marketing budget of `amount` euros, in a sentence long
+/// enough that the two amounts' texts embed within [`RESTATEMENT_COSINE`].
+fn budget(amount: &str, day: &'static str) -> (Memory, Composition) {
+    let text = format!(
+        "The quarterly marketing budget of the Lisbon harbour office, covering print flyers, \
+         radio spots, trade fair booths, sponsored newsletters, podcast adverts, billboard \
+         rentals, street banners, team travel, studio photography, translation fees, \
+         conference tickets and customer gifts, is {amount} euros."
+    );
+    let value = format!("{amount} euros");
+    let quote = "The quarterly marketing budget of the Lisbon harbour office";
+    (
+        Memory::new(&text).said_on(day),
+        Composition::new()
+            .fact(
+                Fact::new(quote, "have", "hold a value of a property")
+                    .subject(Role::named("Lisbon harbour office", Kind::Organization))
+                    .object(Role::literal(&value))
+                    .property("quarterly marketing budget", Values::One),
+            )
+            .name("Lisbon harbour office", Kind::Organization)
+            .question(
+                "What is the marketing budget of the Lisbon harbour office?",
+                &value,
+            ),
+    )
+}
+
+fn cosine(lab: &Lab, left: &str, right: &str) -> f32 {
+    let (left, right) = (lab.embedder.vector_of(left), lab.embedder.vector_of(right));
+    left.iter().zip(&right).map(|(a, b)| a * b).sum()
+}
+
+/// Two memories one speaker said on one day with the same claim take one
+/// slot of a ten-hit page; the nine distinct memories fill the rest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restated_memory_takes_one_slot_and_the_next_distinct_memory_fills_the_other() {
+    let mut lab = Lab::boot(Setup::default()).await;
+    assert!(cosine(&lab, CRATE_TEN, CRATE_TEN_AGAIN) >= RESTATEMENT_COSINE);
+    let distinct = write_each(&mut lab, &crates(9)).await;
+    let pair = write_each(
+        &mut lab,
+        &[
+            crate_ten(CRATE_TEN, "2026-03-14"),
+            crate_ten(CRATE_TEN_AGAIN, "2026-03-14"),
+        ],
+    )
+    .await;
+    let recalled = lab.recall("Which shelf holds crate 10?").await;
+    let ids = recalled.ids();
+    assert_eq!(
+        pair.iter().filter(|id| ids.contains(id)).count(),
+        1,
+        "one of the restated pair is on the page: {ids:?}"
+    );
+    for id in &distinct {
+        assert!(
+            ids.contains(id),
+            "distinct memory {id} is on the page: {ids:?}"
+        );
+    }
+    assert_eq!(ids.len(), 10);
+    lab.stop().await;
+}
+
+/// The same words with another value are a changed fact, not a restatement:
+/// both memories are on the page.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_same_words_with_another_value_keep_both_memories() {
+    let mut lab = Lab::boot(Setup::default()).await;
+    let (earlier, later) = (budget("500", "2026-03-14"), budget("600", "2026-03-14"));
+    assert!(cosine(&lab, &earlier.0.text, &later.0.text) >= RESTATEMENT_COSINE);
+    let ids = write_each(&mut lab, &[earlier, later]).await;
+    let recalled = lab
+        .recall("What is the marketing budget of the Lisbon harbour office?")
+        .await;
+    for id in &ids {
+        assert!(
+            recalled.ids().contains(id),
+            "{id} is on the page: {:?}",
+            recalled.ids()
+        );
+    }
+    lab.stop().await;
+}
+
+/// The same claim said on two days is two pieces of evidence: both
+/// memories are on the page.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_same_claim_said_on_two_days_keeps_both_memories() {
+    let mut lab = Lab::boot(Setup::default()).await;
+    let ids = write_each(
+        &mut lab,
+        &[
+            crate_ten(CRATE_TEN, "2026-03-14"),
+            crate_ten(CRATE_TEN_AGAIN, "2026-04-02"),
+        ],
+    )
+    .await;
+    let recalled = lab.recall("Which shelf holds crate 10?").await;
+    for id in &ids {
+        assert!(
+            recalled.ids().contains(id),
+            "{id} is on the page: {:?}",
+            recalled.ids()
+        );
+    }
     lab.stop().await;
 }
 

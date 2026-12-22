@@ -15,6 +15,7 @@ use crate::executor::{RecallTraceSink, RecallTraceStage, TraceRow};
 use crate::recall_limits::{MAX_RECALL_RESULTS, STATEMENT_EVIDENCE_LOOKUPS};
 
 use super::gate::{EvidenceView, VoteRefusal};
+use super::restatement::{Restatements, Utterance};
 use super::*;
 
 const FACTS_PER_HIT: usize = 4;
@@ -58,6 +59,7 @@ struct ProjectedFact {
 struct CoveragePayload {
     text: String,
     speaker: Option<String>,
+    said_at: Option<CreatedAt>,
 }
 
 impl ProjectedFact {
@@ -89,6 +91,7 @@ pub struct CoverageRead<'a, 'snapshot> {
     expansion_bytes: u64,
     fact_probes: usize,
     event_probes: usize,
+    restatements: Restatements,
 }
 
 impl<'a, 'snapshot> CoverageRead<'a, 'snapshot> {
@@ -113,7 +116,23 @@ impl<'a, 'snapshot> CoverageRead<'a, 'snapshot> {
             expansion_bytes: TEXT_BYTES,
             fact_probes: STATEMENT_EVIDENCE_LOOKUPS,
             event_probes: STATEMENT_EVIDENCE_LOOKUPS,
+            restatements: Restatements::new(inputs.record_as_of.unwrap_or(
+                match inputs.read_at_unix_nanos {
+                    0 => u64::MAX,
+                    at => at,
+                },
+            )),
         }
+    }
+
+    /// Whether `candidate` restates a hit already on the page.
+    fn restates(&mut self, candidate: &Candidate, page: &[Utterance]) -> RecallResult<bool> {
+        self.restatements.restates(
+            self.read.snapshot.txn,
+            self.inputs.overlay.as_ref(),
+            &candidate.utterance(),
+            page,
+        )
     }
 
     /// Read a row's text and creator, charging the expansion budget for the
@@ -153,6 +172,7 @@ impl<'a, 'snapshot> CoverageRead<'a, 'snapshot> {
                     String::new()
                 },
                 speaker,
+                said_at: None,
             }));
         }
         let keys = keys.for_subject(self.read.context, row.subject())?;
@@ -177,12 +197,17 @@ impl<'a, 'snapshot> CoverageRead<'a, 'snapshot> {
             .as_ref()
             .and_then(SourceContext::creator)
             .map(|creator| creator.name().to_owned());
+        let said_at = source.as_ref().and_then(SourceContext::created_at).cloned();
         let text = if self.inputs.include_text {
             text
         } else {
             String::new()
         };
-        Ok(Ok(CoveragePayload { text, speaker }))
+        Ok(Ok(CoveragePayload {
+            text,
+            speaker,
+            said_at,
+        }))
     }
 
     fn resolve<K, F>(
@@ -229,8 +254,11 @@ impl<'a, 'snapshot> CoverageRead<'a, 'snapshot> {
             trimmed_anchor(trace, id);
             return Ok(None);
         }
-        let Ok(CoveragePayload { text, speaker }) =
-            self.payload(&row, u64::from(row.text_size), keys, None)?
+        let Ok(CoveragePayload {
+            text,
+            speaker,
+            said_at,
+        }) = self.payload(&row, u64::from(row.text_size), keys, None)?
         else {
             trimmed_anchor(trace, id);
             return Ok(None);
@@ -283,6 +311,7 @@ impl<'a, 'snapshot> CoverageRead<'a, 'snapshot> {
                 let CoveragePayload {
                     text: body,
                     speaker: name,
+                    ..
                 } = match self.payload(
                     &neighbour,
                     returned,
@@ -314,6 +343,7 @@ impl<'a, 'snapshot> CoverageRead<'a, 'snapshot> {
             row,
             text,
             speaker,
+            said_at,
             anchor_len,
             neighbours,
             context_only,
@@ -535,6 +565,7 @@ struct Candidate {
     row: MemoryMetadata,
     text: String,
     speaker: Option<String>,
+    said_at: Option<CreatedAt>,
     anchor_len: usize,
     neighbours: [Option<ExchangeMember>; 2],
     /// A member whose text the allowance cuts short, down to metadata only,
@@ -577,6 +608,15 @@ struct Fit {
 impl Candidate {
     fn id(&self) -> MemoryId {
         self.row.memory_id()
+    }
+
+    fn utterance(&self) -> Utterance {
+        Utterance::new(
+            self.id(),
+            RowScope::from_bytes(self.row.namespace_id, self.row.space_id_bytes),
+            self.speaker.clone(),
+            self.said_at.clone(),
+        )
     }
 
     fn fit(&self, available: u64) -> Option<Fit> {
@@ -803,6 +843,13 @@ where
         if !state.adds_evidence(candidate, candidate.window(&fit), fit.coverage.total()) {
             continue;
         }
+        if reader.restates(candidate, &state.page)? {
+            let candidate = slot
+                .take()
+                .expect("restating candidate remains in the pool");
+            state.omit_restatement(&candidate, trace.as_deref_mut());
+            continue;
+        }
         let candidate = slot.take().expect("selected candidate remains in the pool");
         state.select(
             candidate,
@@ -829,6 +876,9 @@ where
         }
         let Some(candidate) = candidate else { continue };
         match candidate.fit(state.remaining) {
+            Some(_) if state.hits.len() < limit && reader.restates(&candidate, &state.page)? => {
+                state.omit_restatement(&candidate, trace.as_deref_mut());
+            }
             Some(fit) if state.hits.len() < limit => {
                 state.select(
                     candidate,
@@ -849,6 +899,8 @@ where
 
 struct SelectionState {
     hits: Vec<CoverageHit>,
+    /// Who said each hit and when, in hit order.
+    page: Vec<Utterance>,
     remaining: u64,
     windows: HashSet<WindowKey>,
     evidence: HashSet<EvidenceKey>,
@@ -858,6 +910,7 @@ impl SelectionState {
     fn new(limit: usize, bytes: u64) -> Self {
         Self {
             hits: Vec::with_capacity(limit),
+            page: Vec::with_capacity(limit),
             remaining: bytes,
             windows: HashSet::new(),
             evidence: HashSet::new(),
@@ -914,7 +967,16 @@ impl SelectionState {
             }
         }
         self.remaining -= fit.bytes;
+        self.page.push(candidate.utterance());
         self.hits.push(candidate.into_hit(fit));
+    }
+
+    /// A restatement of a page hit adds no evidence and takes no slot.
+    fn omit_restatement(&self, candidate: &Candidate, trace: Option<&mut RecallTraceSink>) {
+        let Some(trace) = trace else { return };
+        let id = candidate.id();
+        note_coverage(trace, id, CoverageDecision::NoNewEvidence, None);
+        note_hydration(Some(trace), id, HydrationOutcome::Duplicate, 0);
     }
 
     fn omit(&self, candidate: &Candidate, trace: Option<&mut RecallTraceSink>) {
