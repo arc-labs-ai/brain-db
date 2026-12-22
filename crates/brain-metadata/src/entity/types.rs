@@ -61,6 +61,27 @@ pub fn entity_type_lookup(
     Ok(None)
 }
 
+/// The declared or built-in entity type `name` names, in scope order with the
+/// exact space first. An open class is not a type an entity can have: a scope
+/// that binds `name` to an open class names nothing there, and the lookup
+/// continues to the next scope.
+pub fn declared_entity_type_lookup(
+    wtxn: &WriteTransaction,
+    scope: TypeScope,
+    name: &str,
+) -> Result<Option<EntityTypeDefinition>, EntityTypeOpError> {
+    for (ns, sp) in scope.chain() {
+        if let Some(id) = scope_index_get(wtxn, ns, sp, name)? {
+            let t = wtxn.open_table(ENTITY_TYPES_TABLE)?;
+            let row = t.get(&id)?.map(|g| g.value());
+            if let Some(row) = row.filter(EntityTypeDefinition::is_declared) {
+                return Ok(Some(row));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Read-only counterpart to [`entity_type_lookup`]. Used by the
 /// schema-upload pre-flight to classify each declared entity_type as
 /// new/idempotent/conflict without opening a write transaction.

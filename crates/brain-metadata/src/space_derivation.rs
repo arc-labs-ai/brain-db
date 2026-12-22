@@ -51,7 +51,7 @@ use crate::entity::ops::{
     EntityOpError, MentionWrite, OPEN_ASSERTION_ENTITY_TYPE,
 };
 use crate::entity::partial_names::{entity_named_in_part, PartialName};
-use crate::entity::types::entity_type_lookup;
+use crate::entity::types::declared_entity_type_lookup;
 use crate::extraction::queue::{extraction_queue_remove, ExtractionQueueError};
 use crate::relation::ops::{
     relation_create_with_supersession, RelationOpError, RelationPredecessor,
@@ -6443,7 +6443,7 @@ fn entity_type_id(
     qname: &QualifiedName,
 ) -> Result<EntityTypeId, SpaceDerivationError> {
     let types = TypeScope::space(scope.namespace_id, scope.space_id_bytes);
-    entity_type_lookup(txn, types, qname.name())
+    declared_entity_type_lookup(txn, types, qname.name())
         .map_err(|error| EntityOpError::Table(table_error(error)))?
         .map(|definition| definition.id())
         .ok_or_else(|| SpaceDerivationInvalid::UnknownEntityType(qname.as_str().to_owned()).into())
@@ -9899,6 +9899,7 @@ mod tests {
     mod naming;
     mod one_fact_one_edge;
     mod own_account;
+    mod primary_type;
     mod question_rows;
     mod shared_subjects;
     mod supersession;
