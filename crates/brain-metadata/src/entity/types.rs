@@ -116,13 +116,16 @@ pub struct ScopedEntityType {
     pub created_at_unix_nanos: u64,
 }
 
-/// Every entity type the given scope resolves, narrowest scope first.
+/// Every declared entity type the given scope resolves, narrowest scope
+/// first.
 ///
 /// Walks the same `(ns, space) -> (ns, base) -> (SYSTEM, base)` ladder a
 /// single lookup walks, so a caller is told exactly the types their own
 /// writes would resolve against — their space's overlay, their tenant's
 /// base, and the shared built-ins. A name shadowed by a narrower scope is
-/// returned once, as the row that would win.
+/// returned once, as the row that would win. An open class is data, not
+/// vocabulary: it is never listed, and a name whose winning row is an open
+/// class lists nothing.
 ///
 /// A store with no entity type registered lists none.
 pub fn entity_type_list_scoped(
@@ -146,7 +149,8 @@ pub fn entity_type_list_scoped(
             if !seen_names.insert(name.to_string()) {
                 continue;
             }
-            if let Some(row) = types.get(&id.value())?.map(|g| g.value()) {
+            let row = types.get(&id.value())?.map(|g| g.value());
+            if let Some(row) = row.filter(EntityTypeDefinition::is_declared) {
                 out.push(ScopedEntityType {
                     entity_type_id: row.entity_type_id,
                     name: row.name,
@@ -286,7 +290,8 @@ impl EntityTypeQnames {
 }
 
 /// Snapshot the SHARD-WIDE active entity-type names as zero-shot classifier
-/// labels — `brain:<Name>` in stable id-order. The classifier tier reads this each
+/// labels — `brain:<Name>` in stable id-order. Open class types are not
+/// labels. The classifier tier reads this each
 /// drain cycle so a user's `SCHEMA_UPLOAD` adding entity types reaches the
 /// classifier on the next batch without a shard restart.
 ///
@@ -308,7 +313,10 @@ pub fn entity_type_label_qnames(rtxn: &ReadTransaction) -> Result<Vec<String>, E
     let mut rows: Vec<(u32, String)> = Vec::new();
     for entry in t.iter()? {
         let (k, v) = entry?;
-        rows.push((k.value(), v.value().name));
+        let row = v.value();
+        if row.is_declared() {
+            rows.push((k.value(), row.name));
+        }
     }
     rows.sort_by_key(|(id, _)| *id);
     Ok(rows
@@ -344,9 +352,13 @@ pub fn render_declared_entity_types_block(
     Ok(out)
 }
 
-/// Intern an entity_type by name. Idempotent on identical
-/// `schema_blob`; refuses to clobber a pre-existing row with a
+/// Intern a declared entity_type by name. Idempotent on identical
+/// `schema_blob`; refuses to clobber a pre-existing declaration with a
 /// diverging blob.
+///
+/// A name the exact scope holds as an open class is adopted: the class
+/// becomes a declared type with `schema_blob`, keeping its id, so every
+/// entity already tagged with the class stays tagged with the declared type.
 ///
 /// A first registration takes the next identifier from the persisted
 /// monotonic cursor, so an identifier is never issued twice. On a fresh
@@ -361,50 +373,81 @@ pub fn entity_type_intern(
 ) -> Result<EntityTypeId, EntityTypeOpError> {
     // Only THIS EXACT SCOPE's own row can conflict. A built-in of the same
     // name is not a conflict — declaring `Person` in your namespace is a
-    // legitimate override, and before scoping it was an error naming a
-    // type the operator had never written. The same now holds one level
-    // down: a space declaring a name its namespace already declares is an
-    // override, not a collision, and gets its own id. That is what makes
-    // the overlay an overlay rather than a second chance to conflict.
-    if let Some(id) = scope_index_get(wtxn, scope.namespace_id(), scope.space_id(), name)? {
-        let existing = {
-            let t = wtxn.open_table(ENTITY_TYPES_TABLE)?;
-            let row = t.get(&id)?.map(|g| g.value());
-            row
-        };
-        if let Some(existing) = existing {
-            if existing.schema_blob == schema_blob {
-                return Ok(existing.id());
-            }
-            return Err(EntityTypeOpError::AlreadyExists {
-                name: name.to_string(),
-                existing_id: existing.id(),
-            });
+    // legitimate override with its own id, and a space declaring a name its
+    // namespace already declares is an overlay, not a collision.
+    if let Some(existing) = exact_scope_row(wtxn, scope, name)? {
+        if !existing.is_declared() {
+            let adopted = existing.adopted(schema_blob);
+            wtxn.open_table(ENTITY_TYPES_TABLE)?
+                .insert(&adopted.entity_type_id, &adopted)?;
+            return Ok(adopted.id());
         }
+        if existing.schema_blob == schema_blob {
+            return Ok(existing.id());
+        }
+        return Err(EntityTypeOpError::AlreadyExists {
+            name: name.to_string(),
+            existing_id: existing.id(),
+        });
     }
+    register(wtxn, scope, name, |id| {
+        EntityTypeDefinition::new(
+            id,
+            scope.namespace_id(),
+            name.to_string(),
+            schema_blob,
+            now_unix_nanos,
+        )
+    })
+}
 
-    // Fresh registration.
-    let next_id_raw = entity_type_next_id(wtxn)?;
+/// Register `name` as an open class type in `scope`, or return the type the
+/// exact scope already binds to that name. The caller resolves declarations
+/// first; see [`crate::tables::entity_type::intern_open_class_type`].
+pub fn open_class_type_register(
+    wtxn: &WriteTransaction,
+    scope: TypeScope,
+    name: &str,
+    now_unix_nanos: u64,
+) -> Result<EntityTypeId, EntityTypeOpError> {
+    if let Some(existing) = exact_scope_row(wtxn, scope, name)? {
+        return Ok(existing.id());
+    }
+    register(wtxn, scope, name, |id| {
+        EntityTypeDefinition::open_class(id, scope.namespace_id(), name.to_string(), now_unix_nanos)
+    })
+}
 
-    let row = EntityTypeDefinition::new(
-        EntityTypeId::from(next_id_raw),
-        scope.namespace_id(),
-        name.to_string(),
-        schema_blob,
-        now_unix_nanos,
-    );
-    {
-        let mut t = wtxn.open_table(ENTITY_TYPES_TABLE)?;
-        t.insert(&row.entity_type_id, &row)?;
-    }
-    {
-        let mut idx = wtxn.open_table(ENTITY_TYPES_BY_SCOPE_TABLE)?;
-        idx.insert(
-            &(scope.namespace_id(), scope.space_id(), name),
-            &row.entity_type_id,
-        )?;
-    }
-    Ok(EntityTypeId::from(next_id_raw))
+/// The row `scope` itself binds to `name`, without walking the chain.
+fn exact_scope_row(
+    wtxn: &WriteTransaction,
+    scope: TypeScope,
+    name: &str,
+) -> Result<Option<EntityTypeDefinition>, EntityTypeOpError> {
+    let Some(id) = scope_index_get(wtxn, scope.namespace_id(), scope.space_id(), name)? else {
+        return Ok(None);
+    };
+    let t = wtxn.open_table(ENTITY_TYPES_TABLE)?;
+    let row = t.get(&id)?.map(|g| g.value());
+    Ok(row)
+}
+
+/// Store a fresh row under the next id and bind `name` to it in `scope`.
+fn register(
+    wtxn: &WriteTransaction,
+    scope: TypeScope,
+    name: &str,
+    row: impl FnOnce(EntityTypeId) -> EntityTypeDefinition,
+) -> Result<EntityTypeId, EntityTypeOpError> {
+    let id = EntityTypeId::from(entity_type_next_id(wtxn)?);
+    let row = row(id);
+    wtxn.open_table(ENTITY_TYPES_TABLE)?
+        .insert(&row.entity_type_id, &row)?;
+    wtxn.open_table(ENTITY_TYPES_BY_SCOPE_TABLE)?.insert(
+        &(scope.namespace_id(), scope.space_id(), name),
+        &row.entity_type_id,
+    )?;
+    Ok(id)
 }
 
 /// Allocate the next `EntityTypeId`, advancing the persisted high-water mark.

@@ -94,7 +94,7 @@ use crate::tables::entity_mention::{
     AttributeIntent, EntityKeys, MentionKeyError, MentionPayload, MentionSeal, RowAad,
     SubjectDataKeys, SubjectId,
 };
-use crate::tables::entity_type::ENTITY_TYPES_BY_SCOPE_TABLE;
+use crate::tables::entity_type::{ENTITY_TYPES_BY_SCOPE_TABLE, ENTITY_TYPES_TABLE};
 use crate::tables::extraction_queue::EXTRACTION_QUEUE_TABLE;
 use crate::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use crate::tables::predicate::PREDICATES_TABLE;
@@ -3202,13 +3202,20 @@ fn apply_graph(
         }
     }
     let at = derivation.derived_at_unix_nanos;
+    // The declared types an entity's spelling may already be held under. An
+    // open class tags entities and holds none by name.
     let mut scope_types = Vec::new();
     if !graph.entities.is_empty() {
         let table = txn.open_table(ENTITY_TYPES_BY_SCOPE_TABLE)?;
+        let rows = txn.open_table(ENTITY_TYPES_TABLE)?;
         for (namespace, space) in TypeScope::space(scope.namespace_id, scope.space_id_bytes).chain()
         {
             for entry in table.range((namespace, space, "")..=(namespace, space, "\u{10FFFF}"))? {
-                scope_types.push(EntityTypeId::from(entry?.1.value()));
+                let id = entry?.1.value();
+                let declared = rows.get(id)?.is_some_and(|row| row.value().is_declared());
+                if declared {
+                    scope_types.push(EntityTypeId::from(id));
+                }
             }
         }
         scope_types.sort_unstable_by_key(|id| id.raw());
