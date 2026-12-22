@@ -3384,7 +3384,7 @@ impl ResidentSpaceUse {
                                 SpelledRelation::find(inputs.cue, predicate_surface(&predicate.name))
                             })
                         };
-                        let premise_cue = PremiseCue::of(slots, inputs.cue, &weighted_cue);
+                        let premise_cue = PremiseCue::of(slots);
                         let claims = |hit: &ResidentMemoryHit| {
                             let scope =
                                 RowScope::from_bytes(hit.row.namespace_id, hit.row.space_id_bytes);

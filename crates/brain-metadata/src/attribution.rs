@@ -279,38 +279,58 @@ pub fn memory_binding(
     binding
 }
 
-/// One live claim a memory is evidence for: its subject, its predicate and
-/// whether it denies what it states.
+/// One live claim a memory is evidence for: its subject, its predicate, the
+/// entity it is about when its object is one, and whether it denies what it
+/// states.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MemoryClaim {
     pub subject: EntityId,
     pub predicate: PredicateId,
+    pub object: Option<EntityId>,
     pub denied: bool,
 }
 
-/// Each live claim `memory` is evidence for, once each, reading at most
-/// `limit` of them. Like [`memory_binding`] it fails open: a read fault
-/// yields no claim, so it is never the reason a premise is judged
-/// contradicted.
+/// What one memory holds about entities: the live claims it is evidence for
+/// and the entities it mentions, each once.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct MemoryClaims {
+    pub claims: Vec<MemoryClaim>,
+    pub mentions: Vec<EntityId>,
+}
+
+/// Each live claim `memory` is evidence for and each entity it mentions,
+/// once each, reading at most `limit` of either. Like [`memory_binding`] it
+/// fails open: a read fault yields no claim and no mention, so it is never
+/// the reason a premise is judged contradicted.
 ///
-/// - "I signed up for a pottery class" by Melanie → `[(Melanie, sign_up_for),
-///   (pottery class, start_date)]`, both affirmed.
+/// - "I signed up for a pottery class" by Melanie → claims `[(Melanie,
+///   sign_up_for, pottery class), (pottery class, start_date, none)]`, both
+///   affirmed; mentions `[Melanie, pottery class]`.
 #[must_use]
 pub fn memory_claims(
     rtxn: &redb::ReadTransaction,
     scope: RowScope,
     memory: MemoryId,
     limit: usize,
-) -> Vec<MemoryClaim> {
-    let mut claims = Vec::new();
+) -> MemoryClaims {
+    let mut held = MemoryClaims::default();
+    if let Ok(rows) = walk_outgoing(rtxn, NodeRef::Memory(memory), Some(EdgeKindRef::Mentions)) {
+        for (_, to, _, _) in rows.into_iter().take(limit) {
+            if let NodeRef::Entity(id) = to {
+                if !held.mentions.contains(&id) {
+                    held.mentions.push(id);
+                }
+            }
+        }
+    }
     let Ok(table) = rtxn.open_table(STATEMENTS_BY_EVIDENCE_TABLE) else {
-        return claims;
+        return held;
     };
     let mid = memory.to_be_bytes();
     let lo = (scope.namespace_id, scope.space_id_bytes, mid, [0u8; 16]);
     let hi = (scope.namespace_id, scope.space_id_bytes, mid, [0xFFu8; 16]);
     let Ok(range) = table.range(lo..=hi) else {
-        return claims;
+        return held;
     };
     for entry in range.take(limit) {
         let Ok((key, _)) = entry else { continue };
@@ -325,14 +345,15 @@ pub fn memory_claims(
             let claim = MemoryClaim {
                 subject,
                 predicate: statement.predicate,
+                object: statement.object.as_entity(),
                 denied: statement.polarity.is_denied(),
             };
-            if !claims.contains(&claim) {
-                claims.push(claim);
+            if !held.claims.contains(&claim) {
+                held.claims.push(claim);
             }
         }
     }
-    claims
+    held
 }
 
 #[cfg(test)]

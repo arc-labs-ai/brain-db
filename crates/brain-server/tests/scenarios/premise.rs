@@ -1,14 +1,19 @@
-//! The premise check reads every element a question presupposes against what
-//! the space stores, and says only what that evidence shows.
+//! The premise check reads only what a question presupposes about stored
+//! things — the entities it names, which of them holds what it asks, the
+//! things beside them and the relation it asks — and says only what the
+//! space's claims show about those.
 //!
-//! - Supported: the named person holds the fact the question asks about.
-//! - A thing the question attributes to someone that memory never mentions
-//!   (snakes, where memory only has turtles) leaves the premise without
-//!   evidence, never supported.
-//! - Contradicted: another person holds the asked facts in several memories
-//!   and the named one holds none.
+//! - Supported: the named person holds a claim linking them to the named
+//!   thing, or a claim of the asked relation.
+//! - Contradicted: another person holds exactly the possessed thing in
+//!   several memories and the named one holds nothing of it.
+//! - Not judged: a question whose words beyond its names place no stored
+//!   thing or relation (snakes no memory mentions, a role "now", a child
+//!   memory calls a firstborn) — the check never turns those words into a
+//!   verdict.
 //! - Guards: one claim about another person never contradicts a question;
-//!   a question naming no stored entity is not judged.
+//!   another thing's claims in a memory about the named person never do; a
+//!   question naming no stored entity is not judged.
 
 use brain_protocol::ops::memory::{PremiseStateWire, PremiseWire};
 
@@ -20,9 +25,20 @@ const FINISHED: &str = "Joanna finished her first screenplay last Friday.";
 const FESTIVAL: &str = "Joanna plans to send her finished screenplay to a film festival.";
 const REWRITE: &str = "Joanna plans to rewrite her finished screenplay over the summer.";
 const SCI_FI: &str = "Nate's favorite movie is a sci-fi thriller about space.";
+const ROLE_BEFORE: &str = "Earlier, Maria's role at the company was junior analyst.";
+const PROMOTED: &str = "Maria was later promoted to engineering manager.";
+const LIVED: &str = "Earlier, Diego was living in Lisbon.";
+const MOVED: &str = "Diego has since moved to Porto.";
+const YARA_BIRTH: &str = "Yara's firstborn arrived on the night the year turns over.";
+const XENIA_BIRTH: &str = "Xenia's firstborn arrived on the longest day of the year.";
+const ZANE_BIRTH: &str = "Zane's firstborn arrived on the first stroke of the new year.";
 
 fn person(name: &str) -> Role {
     Role::named(name, Kind::Person)
+}
+
+fn thing(name: &str) -> Role {
+    Role::named(name, Kind::Thing)
 }
 
 fn turtles() -> (Memory, Composition) {
@@ -32,7 +48,7 @@ fn turtles() -> (Memory, Composition) {
             .fact(
                 Fact::new("Nate has had his two turtles", "have", "own an animal")
                     .subject(person("Nate"))
-                    .object(Role::literal("his two turtles")),
+                    .object(thing("turtles")),
             )
             .name("Nate", Kind::Person)
             .question("How long has Nate had his turtles?", "three years")
@@ -51,7 +67,7 @@ fn lake() -> (Memory, Composition) {
                     "take for a walk",
                 )
                 .subject(person("Nate"))
-                .object(Role::literal("his turtles")),
+                .object(thing("turtles")),
             )
             .name("Nate", Kind::Person)
             .question("Where does Nate walk his turtles?", "by the lake")
@@ -66,7 +82,7 @@ fn finished() -> (Memory, Composition) {
             .fact(
                 Fact::new("Joanna finished her first screenplay", "finish", "complete")
                     .subject(person("Joanna"))
-                    .object(Role::literal("her first screenplay")),
+                    .object(thing("screenplay")),
             )
             .name("Joanna", Kind::Person)
             .question(
@@ -88,7 +104,7 @@ fn festival() -> (Memory, Composition) {
                     "intend",
                 )
                 .subject(person("Joanna"))
-                .object(Role::literal("her finished screenplay")),
+                .object(thing("screenplay")),
             )
             .name("Joanna", Kind::Person)
             .question(
@@ -110,7 +126,7 @@ fn rewrite() -> (Memory, Composition) {
                     "intend",
                 )
                 .subject(person("Joanna"))
-                .object(Role::literal("her finished screenplay")),
+                .object(thing("screenplay")),
             )
             .name("Joanna", Kind::Person)
             .question(
@@ -152,6 +168,101 @@ async fn conversation() -> Lab {
     lab
 }
 
+/// One update family each: Maria's role, Diego's city.
+async fn updates() -> Lab {
+    let mut lab = Lab::boot(Setup::default()).await;
+    let writes = [
+        (
+            Memory::new(ROLE_BEFORE).said_on("2022-03-01"),
+            Composition::new()
+                .fact(
+                    Fact::new(
+                        "Maria's role at the company was junior analyst",
+                        "be",
+                        "equal",
+                    )
+                    .subject(person("Maria"))
+                    .object(Role::literal("junior analyst")),
+                )
+                .name("Maria", Kind::Person)
+                .question("What was Maria's role?", "junior analyst")
+                .contrast("Where does Diego live?"),
+        ),
+        (
+            Memory::new(PROMOTED).said_on("2022-06-01"),
+            Composition::new()
+                .fact(
+                    Fact::new(
+                        "Maria was later promoted to engineering manager",
+                        "promote to",
+                        "raise to a higher position",
+                    )
+                    .subject(person("Maria"))
+                    .object(Role::literal("engineering manager")),
+                )
+                .name("Maria", Kind::Person)
+                .question("What was Maria promoted to?", "engineering manager")
+                .contrast("Where does Diego live?"),
+        ),
+        (
+            Memory::new(LIVED).said_on("2022-03-02"),
+            Composition::new()
+                .fact(
+                    Fact::new("Diego was living in Lisbon", "live in", "reside in")
+                        .subject(person("Diego"))
+                        .object(Role::named("Lisbon", Kind::Place)),
+                )
+                .name("Diego", Kind::Person)
+                .question("Where did Diego live?", "Lisbon")
+                .contrast("What is Maria's role?"),
+        ),
+        (
+            Memory::new(MOVED).said_on("2022-06-02"),
+            Composition::new()
+                .fact(
+                    Fact::new("Diego has since moved to Porto", "move to", "relocate to")
+                        .subject(person("Diego"))
+                        .object(Role::named("Porto", Kind::Place)),
+                )
+                .name("Diego", Kind::Person)
+                .question("Where did Diego move?", "Porto")
+                .contrast("What is Maria's role?"),
+        ),
+    ];
+    for (memory, composition) in writes {
+        lab.write(&memory, &composition).await.settled();
+    }
+    lab
+}
+
+/// Three births, each told as a firstborn that arrived.
+async fn births() -> Lab {
+    let mut lab = Lab::boot(Setup::default()).await;
+    for (text, parent, day) in [
+        (YARA_BIRTH, "Yara", "2022-04-01"),
+        (XENIA_BIRTH, "Xenia", "2022-04-02"),
+        (ZANE_BIRTH, "Zane", "2022-04-03"),
+    ] {
+        let quote = text.trim_end_matches('.');
+        let when = quote
+            .split_once(" arrived ")
+            .map_or(quote, |(_, when)| when);
+        let composition = Composition::new()
+            .fact(
+                Fact::new(quote, "arrive", "be born")
+                    .subject(thing("firstborn"))
+                    .object(Role::literal(when)),
+            )
+            .name(parent, Kind::Person)
+            .question(&format!("When did {parent}'s firstborn arrive?"), quote)
+            .contrast("Where does Diego live?");
+        lab.write(&Memory::new(text).said_on(day), &composition)
+            .await
+            .settled();
+    }
+    lab
+}
+
 fn premise<'a>(recalled: &'a Recalled, cue: &str) -> &'a PremiseWire {
     recalled.premise().unwrap_or_else(|| {
         panic!(
@@ -162,28 +273,32 @@ fn premise<'a>(recalled: &'a Recalled, cue: &str) -> &'a PremiseWire {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_question_whose_named_person_holds_the_asked_fact_is_supported() {
+async fn a_question_linking_the_named_person_to_their_stored_thing_is_supported() {
     let mut lab = conversation().await;
     let nate = lab.entity("Nate").await.entity_id;
-    let cue = "How long has Nate had his turtles?";
-    let recalled = lab.recall(cue).await;
-    let premise = premise(&recalled, cue);
-    assert_eq!(premise.state, PremiseStateWire::Supported, "{premise:?}");
-    assert!(premise.asked.contains(&nate), "{premise:?}");
-    assert!(premise.found.contains(&nate), "{premise:?}");
+    for cue in [
+        "How long has Nate had his turtles?",
+        "How long has Nate had his first two turtles?",
+    ] {
+        let recalled = lab.recall(cue).await;
+        let premise = premise(&recalled, cue);
+        assert_eq!(
+            premise.state,
+            PremiseStateWire::Supported,
+            "{cue:?} {premise:?}"
+        );
+        assert!(premise.asked.contains(&nate), "{cue:?} {premise:?}");
+        assert_eq!(premise.found, [nate], "{cue:?} {premise:?}");
+    }
     lab.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_thing_memory_never_mentions_leaves_the_premise_without_evidence() {
+async fn a_thing_memory_never_mentions_is_never_judged_supported() {
     let mut lab = conversation().await;
-    let nate = lab.entity("Nate").await.entity_id;
     let cue = "How long has Nate had his snakes?";
     let recalled = lab.recall(cue).await;
-    let premise = premise(&recalled, cue);
-    assert_eq!(premise.state, PremiseStateWire::NoEvidence, "{premise:?}");
-    assert!(premise.asked.contains(&nate), "{premise:?}");
-    assert!(premise.found.is_empty(), "{premise:?}");
+    assert_eq!(recalled.premise(), None, "{cue:?} places no stored thing");
     lab.stop().await;
 }
 
@@ -196,7 +311,7 @@ async fn a_possessive_question_about_anothers_screenplay_is_contradicted_by_its_
     let recalled = lab.recall(cue).await;
     let premise = premise(&recalled, cue);
     assert_eq!(premise.state, PremiseStateWire::Contradicted, "{premise:?}");
-    assert_eq!(premise.asked, [nate], "{premise:?}");
+    assert_eq!(premise.asked.first(), Some(&nate), "{premise:?}");
     assert_eq!(premise.found, [joanna], "{premise:?}");
     lab.stop().await;
 }
@@ -204,13 +319,12 @@ async fn a_possessive_question_about_anothers_screenplay_is_contradicted_by_its_
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_claim_about_another_person_does_not_contradict_a_question() {
     let mut lab = conversation().await;
-    let joanna = lab.entity("Joanna").await.entity_id;
     let cue = "What is Joanna's favorite movie?";
     let recalled = lab.recall(cue).await;
-    let premise = premise(&recalled, cue);
-    assert_ne!(premise.state, PremiseStateWire::Contradicted, "{premise:?}");
-    assert_ne!(premise.state, PremiseStateWire::Supported, "{premise:?}");
-    assert_eq!(premise.asked, [joanna], "{premise:?}");
+    if let Some(premise) = recalled.premise() {
+        assert_ne!(premise.state, PremiseStateWire::Contradicted, "{premise:?}");
+        assert_ne!(premise.state, PremiseStateWire::Supported, "{premise:?}");
+    }
     lab.stop().await;
 }
 
@@ -219,5 +333,40 @@ async fn a_question_naming_no_stored_entity_is_not_judged() {
     let mut lab = conversation().await;
     let recalled = lab.recall("How long has someone had the turtles?").await;
     assert_eq!(recalled.premise(), None);
+    lab.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_updated_value_asked_in_words_memory_never_uses_is_not_judged() {
+    let mut lab = updates().await;
+    for cue in [
+        "What is Maria's role now?",
+        "What was Maria's role before the promotion?",
+    ] {
+        let recalled = lab.recall(cue).await;
+        assert_eq!(recalled.premise(), None, "{cue:?} places no stored thing");
+    }
+    let diego = lab.entity("Diego").await.entity_id;
+    let cue = "Which city does Diego live in now?";
+    let recalled = lab.recall(cue).await;
+    let premise = premise(&recalled, cue);
+    assert_eq!(premise.state, PremiseStateWire::Supported, "{premise:?}");
+    assert_eq!(premise.found, [diego], "{premise:?}");
+    lab.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_birth_told_of_the_named_parents_firstborn_never_contradicts_a_question_about_their_child(
+) {
+    let mut lab = births().await;
+    let cue = "On what date was Yara's child born?";
+    let recalled = lab.recall(cue).await;
+    assert_eq!(recalled.premise(), None, "{cue:?} places no stored thing");
+    let firstborn = lab.entity("firstborn").await.entity_id;
+    let cue = "When did Zane's firstborn arrive?";
+    let recalled = lab.recall(cue).await;
+    let premise = premise(&recalled, cue);
+    assert_eq!(premise.state, PremiseStateWire::Supported, "{premise:?}");
+    assert_eq!(premise.found, [firstborn], "{premise:?}");
     lab.stop().await;
 }

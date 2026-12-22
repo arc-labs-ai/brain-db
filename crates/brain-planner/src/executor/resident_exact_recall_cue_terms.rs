@@ -96,9 +96,6 @@ pub struct WeightedCue {
     /// Each distinct analyzed term's relevance weight in the space; empty
     /// when the space's statistics did not weigh the cue.
     weights: Vec<(String, f64)>,
-    /// Analyzed terms no memory and no derived document of the space holds;
-    /// empty when the space's statistics did not weigh the cue.
-    absent: HashSet<String>,
 }
 
 impl WeightedCue {
@@ -108,7 +105,6 @@ impl WeightedCue {
             index_terms: lexical_terms(cue).into_iter().collect(),
             query_terms: lexical_query_terms(cue),
             weights: Vec::new(),
-            absent: HashSet::new(),
         }
     }
 
@@ -125,12 +121,6 @@ impl WeightedCue {
         weights.sort_unstable_by(|left, right| left.0.cmp(&right.0));
         cue_terms.weights = weights;
         let spread = |term: &String| Spread::of(holders(term), memories);
-        cue_terms.absent = cue_terms
-            .index_terms
-            .iter()
-            .filter(|term| spread(term) == Spread::Absent)
-            .cloned()
-            .collect();
         if !cue_terms
             .index_terms
             .iter()
@@ -166,12 +156,6 @@ impl WeightedCue {
     /// The surface terms that carry weight, sorted and distinct.
     pub fn query_terms(&self) -> &[String] {
         &self.query_terms
-    }
-
-    /// The analyzed terms no memory and no derived document of the space
-    /// holds: what the cue names that the space never mentions.
-    pub fn absent_terms(&self) -> &HashSet<String> {
-        &self.absent
     }
 
     /// Whether no term carries weight.
@@ -335,23 +319,6 @@ mod tests {
         ];
         assert_eq!(surface(&weigh("the unknown", &space)), ["unknown"]);
         assert_eq!(surface(&weigh("the lease", &[])), ["lease", "the"]);
-    }
-
-    /// Kitchen notes: the words of a cue no memory holds are what it names
-    /// that the space never mentions; an unweighed cue names none.
-    #[test]
-    fn the_terms_no_memory_holds_are_the_cues_absent_terms_in_kitchen_notes() {
-        let space = [
-            "Nate made coconut milk ice cream.",
-            "The ice cream was rich and creamy.",
-            "Joanna baked a chocolate cake.",
-        ];
-        let cue = weigh("What did Nate think of the caramel ice cream?", &space);
-        let mut absent: Vec<&str> = cue.absent_terms().iter().map(String::as_str).collect();
-        absent.sort_unstable();
-        assert!(absent.contains(&"caramel"), "{absent:?}");
-        assert!(!absent.contains(&"cream"), "{absent:?}");
-        assert!(WeightedCue::unweighed("caramel").absent_terms().is_empty());
     }
 
     fn held(text: &str) -> std::collections::HashSet<String> {

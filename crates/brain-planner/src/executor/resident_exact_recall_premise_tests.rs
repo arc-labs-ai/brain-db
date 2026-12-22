@@ -1,230 +1,242 @@
-use std::collections::{HashMap, HashSet};
-
 use brain_core::{EntityId, PredicateId};
-use brain_index::tantivy_shard::tokenizer::lexical_terms;
 use brain_metadata::attribution::MemoryClaim;
 use brain_protocol::ops::memory::{PremiseStateWire, PremiseWire};
 
-use super::{AskedRelation, Evidence, PremiseCheck, PremiseCue, PremiseState, WeightedCue};
+use super::{Elements, Evidence, PremiseCheck, PremiseCue, PremiseState};
 
 const JOANNA: u8 = 1;
 const NATE: u8 = 2;
 const CAROLINE: u8 = 3;
 const MELANIE: u8 = 4;
 const POTTERY_CLASS: u8 = 5;
+const SCREENPLAY: u8 = 6;
+const TURTLES: u8 = 7;
+const YARA: u8 = 8;
+const FIRSTBORN: u8 = 9;
+const MARIA: u8 = 10;
+const QADIR: u8 = 11;
+const COOK: u8 = 12;
 const HAVE: u32 = 7;
 const SIGN_UP_FOR: u32 = 9;
 const START_ON: u32 = 10;
 const SEE: u32 = 11;
+const PLAN: u32 = 12;
+const ARRIVE: u32 = 13;
+const PROMOTE_TO: u32 = 14;
+const ABIDE: u32 = 15;
+const LEAVE_OFF: u32 = 16;
 
 fn entity(byte: u8) -> EntityId {
     EntityId::from_bytes([byte; 16])
 }
 
-/// A space of conversation turns whose memories, with their derived
-/// documents, are `texts`; the cue's words are weighed against them.
-fn weighed(cue: &str, texts: &[&str]) -> WeightedCue {
-    let mut held: HashMap<String, u64> = HashMap::new();
-    for text in texts {
-        let terms: HashSet<String> = lexical_terms(text).into_iter().collect();
-        for term in terms {
-            *held.entry(term).or_insert(0) += 1;
-        }
+fn entities(bytes: &[u8]) -> Vec<EntityId> {
+    bytes.iter().copied().map(entity).collect()
+}
+
+/// The premise of a cue naming `asked`.
+fn cue(asked: &[u8]) -> PremiseCue {
+    PremiseCue {
+        asked: entities(asked),
     }
-    WeightedCue::weigh(cue, texts.len() as u64, |term| {
-        held.get(term).copied().unwrap_or(0)
-    })
 }
 
-const TURNS: &[&str] = &[
-    "How long have you had them? I've had my two turtles for three years now.",
-    "His turtles bring him tons of joy, and he has walked them by the lake.",
-    "Did Melanie sign up for a pottery class? Yes, one that starts on Monday.",
-    "Where are the games? Did you go?",
-    "I made coconut milk ice cream last week and it was rich and creamy.",
-    "Joanna finished her first screenplay and sent it to a film festival.",
-    "What plans does she have for the screenplay? She hopes to see it filmed.",
-    "Her favorite movie is a romantic drama about memory.",
-    "We played video games all night at the tournament in the city.",
-    "The weather in the city was cold and rainy all week.",
-];
-
-/// The premise of `cue` naming `asked`, whose names spell `names`.
-fn cue(text: &str, asked: &[u8], names: &str) -> PremiseCue {
-    let names: HashSet<String> = lexical_terms(names).into_iter().collect();
-    PremiseCue::named(
-        asked.iter().copied().map(entity).collect(),
-        &names,
-        &weighed(text, TURNS),
-    )
-}
-
+/// A claim of `subject` about nothing the cue can name.
 fn fact(subject: u8, predicate: u32) -> MemoryClaim {
     MemoryClaim {
         subject: entity(subject),
         predicate: PredicateId::from(predicate),
+        object: None,
         denied: false,
     }
 }
 
-fn denied(subject: u8, predicate: u32) -> MemoryClaim {
+/// A claim of `subject` about the entity `object`.
+fn about(subject: u8, predicate: u32, object: u8) -> MemoryClaim {
     MemoryClaim {
-        denied: true,
+        object: Some(entity(object)),
         ..fact(subject, predicate)
     }
 }
 
+fn denied(claim: MemoryClaim) -> MemoryClaim {
+    MemoryClaim {
+        denied: true,
+        ..claim
+    }
+}
+
 fn memory(claims: Vec<MemoryClaim>) -> Evidence {
-    Evidence { claims }
-}
-
-/// A cue asking no relation, answered by the memories judged.
-fn answered() -> AskedRelation {
-    AskedRelation {
-        predicates: Vec::new(),
-        answered: true,
+    Evidence {
+        claims,
+        mentions: Vec::new(),
     }
 }
 
-fn asking(predicate: u32) -> AskedRelation {
-    AskedRelation {
-        predicates: vec![PredicateId::from(predicate)],
-        answered: true,
+/// A memory holding `claims` that mentions `mentions`.
+fn mentioning(mentions: &[u8], claims: Vec<MemoryClaim>) -> Evidence {
+    Evidence {
+        claims,
+        mentions: entities(mentions),
     }
 }
 
-fn judged(
-    cue: &PremiseCue,
-    relation: &AskedRelation,
-    holders: Option<&[u8]>,
-    evidence: &[Evidence],
-) -> PremiseCheck {
-    PremiseCheck::judge(
-        cue,
-        relation,
-        holders.map(|holders| holders.iter().copied().map(entity).collect()),
-        evidence,
-    )
-    .expect("a cue naming an entity and something more is judged")
+/// The holders the cue puts in the subject role and the things beside them,
+/// asking `relation` when it has one.
+fn role(holders: &[u8], things: &[u8], relation: Option<u32>) -> Elements {
+    Elements {
+        holders: entities(holders),
+        things: entities(things),
+        relation: relation.map(PredicateId::from).into_iter().collect(),
+        linked: false,
+    }
+}
+
+/// Named entities no role tells apart, asking `relation` when it has one.
+fn unplaced(asked: &[u8], relation: Option<u32>) -> Elements {
+    Elements {
+        holders: entities(asked),
+        things: if asked.len() > 1 {
+            entities(asked)
+        } else {
+            Vec::new()
+        },
+        relation: relation.map(PredicateId::from).into_iter().collect(),
+        linked: asked.len() > 1,
+    }
+}
+
+fn judged(cue: &PremiseCue, elements: &Elements, evidence: &[Evidence]) -> PremiseCheck {
+    PremiseCheck::judge(cue, elements, evidence)
+        .expect("a cue naming an entity and a relation or a thing is judged")
 }
 
 #[test]
-fn a_word_the_space_never_mentions_is_a_gap_of_the_premise_and_numbers_never_are() {
-    let premise = cue("How long has Nate had his snakes in 2022?", &[NATE], "Nate");
-    assert_eq!(premise.gaps, ["snake"]);
-    assert!(premise.specific.contains(&"snake".to_owned()));
-    let held = cue("How long has Nate had his turtles?", &[NATE], "Nate");
-    assert!(held.gaps.is_empty(), "{held:?}");
-}
-
-#[test]
-fn the_names_a_cue_resolves_are_not_specific_words_of_its_premise() {
-    let premise = cue("Where did Joanna's screenplay go?", &[JOANNA], "Joanna's");
-    assert!(!premise.specific.iter().any(|term| term == "joanna"));
-    assert!(premise.specific.contains(&"screenplay".to_owned()));
-}
-
-#[test]
-fn the_named_persons_fact_in_an_answering_memory_supports_the_premise() {
-    let premise = cue("How long has Nate had his turtles?", &[NATE], "Nate");
+fn a_named_person_linked_to_the_named_thing_by_an_answering_memory_supports_the_premise() {
+    // "How long has Nate had his turtles?"
     let check = judged(
-        &premise,
-        &answered(),
-        None,
-        &[memory(vec![fact(NATE, HAVE)])],
+        &cue(&[NATE, TURTLES]),
+        &unplaced(&[NATE, TURTLES], None),
+        &[memory(vec![about(NATE, HAVE, TURTLES)])],
     );
     assert_eq!(check.state(), PremiseState::Supported);
     assert_eq!(check.found(), [entity(NATE)]);
-    assert!(check.gaps().is_empty());
 }
 
 #[test]
-fn a_possessed_thing_memory_never_mentions_leaves_the_premise_unsupported() {
-    let premise = cue("How long has Nate had his snakes?", &[NATE], "Nate");
-    let check = judged(
-        &premise,
-        &answered(),
-        None,
-        &[memory(vec![fact(NATE, HAVE)])],
+fn a_person_alone_with_no_relation_or_thing_the_slots_place_is_not_judged() {
+    // "How long has Nate had his snakes?": snakes names nothing stored.
+    let snakes = PremiseCheck::judge(
+        &cue(&[NATE]),
+        &unplaced(&[NATE], None),
+        &[memory(vec![about(NATE, HAVE, TURTLES)])],
     );
-    assert_eq!(check.state(), PremiseState::Unsupported);
-    assert_eq!(check.gaps(), ["snake"]);
-    assert!(check.found().is_empty());
+    assert_eq!(snakes, None);
+    // "What is Maria's role now?": role and now name nothing stored.
+    let role_now = PremiseCheck::judge(
+        &cue(&[MARIA]),
+        &role(&[MARIA], &[], None),
+        &[memory(vec![fact(MARIA, PROMOTE_TO)])],
+    );
+    assert_eq!(role_now, None);
+}
+
+#[test]
+fn another_things_claims_in_a_memory_naming_the_possessor_never_contradict_its_premise() {
+    // "On what date was Yara's child born?" over "Yara's firstborn arrived
+    // on the night the year turns over" and "Xenia's firstborn arrived on
+    // the longest day of the year": the firstborn holds the claims.
+    let evidence = [
+        memory(vec![fact(FIRSTBORN, ARRIVE)]),
+        memory(vec![fact(FIRSTBORN, ARRIVE)]),
+    ];
     assert_eq!(
-        PremiseWire::from(&check).state,
-        PremiseStateWire::NoEvidence
+        PremiseCheck::judge(&cue(&[YARA]), &role(&[YARA], &[], None), &evidence),
+        None
     );
+    let born = judged(&cue(&[YARA]), &role(&[YARA], &[], Some(ARRIVE)), &evidence);
+    assert_eq!(born.state(), PremiseState::NoEvidence);
+    assert!(born.found().is_empty());
 }
 
 #[test]
-fn another_subjects_facts_in_two_memories_contradict_a_premise_the_possessor_never_holds() {
-    let premise = cue(
-        "What are Nate's plans for his finished screenplay?",
-        &[NATE],
-        "Nate's",
+fn another_subjects_claims_about_a_thing_the_cue_does_not_name_never_contradict() {
+    // "What food should we avoid serving Qadir?" over memories in which the
+    // cook leaves things off the plate.
+    let evidence = [
+        memory(vec![denied(fact(QADIR, ABIDE)), fact(COOK, LEAVE_OFF)]),
+        memory(vec![fact(COOK, LEAVE_OFF)]),
+        memory(vec![fact(COOK, LEAVE_OFF)]),
+    ];
+    assert_eq!(
+        PremiseCheck::judge(&cue(&[QADIR]), &unplaced(&[QADIR], None), &evidence),
+        None
     );
+    let asked = judged(
+        &cue(&[QADIR]),
+        &unplaced(&[QADIR], Some(LEAVE_OFF)),
+        &evidence,
+    );
+    assert_ne!(asked.state(), PremiseState::Contradicted);
+}
+
+#[test]
+fn another_holder_of_exactly_the_possessed_thing_in_two_memories_contradicts_the_premise() {
+    // "What are Nate's plans for his screenplay?"
     let check = judged(
-        &premise,
-        &answered(),
-        Some(&[NATE]),
+        &cue(&[NATE, SCREENPLAY]),
+        &role(&[NATE], &[SCREENPLAY], None),
         &[
-            memory(vec![fact(JOANNA, SEE)]),
-            memory(vec![fact(JOANNA, HAVE)]),
+            memory(vec![about(JOANNA, PLAN, SCREENPLAY)]),
+            memory(vec![about(JOANNA, SEE, SCREENPLAY)]),
         ],
     );
     assert_eq!(check.state(), PremiseState::Contradicted);
     assert_eq!(check.found(), [entity(JOANNA)]);
+    assert_eq!(
+        PremiseWire::from(&check).state,
+        PremiseStateWire::Contradicted
+    );
 }
 
 #[test]
-fn corroborated_evidence_for_another_subject_contradicts_even_a_premise_with_a_gap() {
-    let premise = cue("What are Nate's plans for his novella?", &[NATE], "Nate's");
-    assert_eq!(premise.gaps, ["novella"]);
+fn another_subjects_claims_on_the_asked_relation_without_the_thing_never_contradict() {
+    // "What did Nate plan?": Joanna's plans for her screenplay.
     let check = judged(
-        &premise,
-        &answered(),
-        Some(&[NATE]),
+        &cue(&[NATE]),
+        &role(&[NATE], &[], Some(PLAN)),
         &[
-            memory(vec![fact(JOANNA, SEE)]),
-            memory(vec![fact(JOANNA, HAVE)]),
+            memory(vec![about(JOANNA, PLAN, SCREENPLAY)]),
+            memory(vec![about(JOANNA, PLAN, SCREENPLAY)]),
         ],
-    );
-    assert_eq!(check.state(), PremiseState::Contradicted);
-    assert_eq!(check.gaps(), ["novella"]);
-}
-
-#[test]
-fn a_single_claim_about_another_subject_never_contradicts() {
-    let premise = cue(
-        "What is one of Joanna's favorite movies?",
-        &[JOANNA],
-        "Joanna's",
-    );
-    let check = judged(
-        &premise,
-        &answered(),
-        Some(&[JOANNA]),
-        &[memory(vec![fact(NATE, SEE)]), memory(Vec::new())],
     );
     assert_eq!(check.state(), PremiseState::NoEvidence);
     assert!(check.found().is_empty());
 }
 
 #[test]
-fn the_named_persons_fact_outweighs_another_subjects_corroborated_claims() {
-    let premise = cue(
-        "What is one of Joanna's favorite movies?",
-        &[JOANNA],
-        "Joanna's",
-    );
+fn a_single_claim_about_another_subject_never_contradicts() {
     let check = judged(
-        &premise,
-        &answered(),
-        Some(&[JOANNA]),
+        &cue(&[NATE, SCREENPLAY]),
+        &role(&[NATE], &[SCREENPLAY], None),
         &[
-            memory(vec![fact(JOANNA, SEE)]),
-            memory(vec![fact(NATE, SEE)]),
-            memory(vec![fact(NATE, SEE)]),
+            memory(vec![about(JOANNA, PLAN, SCREENPLAY)]),
+            memory(Vec::new()),
+        ],
+    );
+    assert_eq!(check.state(), PremiseState::NoEvidence);
+    assert!(check.found().is_empty());
+}
+
+#[test]
+fn the_holders_claim_about_the_thing_outweighs_another_subjects_corroborated_claims() {
+    let check = judged(
+        &cue(&[JOANNA, SCREENPLAY]),
+        &role(&[JOANNA], &[SCREENPLAY], None),
+        &[
+            memory(vec![about(NATE, SEE, SCREENPLAY)]),
+            memory(vec![about(JOANNA, PLAN, SCREENPLAY)]),
+            memory(vec![about(NATE, SEE, SCREENPLAY)]),
         ],
     );
     assert_eq!(check.state(), PremiseState::Supported);
@@ -232,15 +244,14 @@ fn the_named_persons_fact_outweighs_another_subjects_corroborated_claims() {
 }
 
 #[test]
-fn the_named_subjects_own_denials_in_two_memories_contradict_its_premise() {
-    let premise = cue("How long has Nate had his turtles?", &[NATE], "Nate");
+fn the_holders_own_denials_in_two_memories_contradict_its_premise() {
     let check = judged(
-        &premise,
-        &answered(),
-        None,
+        &cue(&[NATE, TURTLES]),
+        &unplaced(&[NATE, TURTLES], None),
         &[
-            memory(vec![denied(NATE, HAVE)]),
-            memory(vec![denied(NATE, HAVE)]),
+            memory(vec![fact(JOANNA, SEE)]),
+            memory(vec![denied(about(NATE, HAVE, TURTLES))]),
+            memory(vec![denied(about(NATE, HAVE, TURTLES))]),
         ],
     );
     assert_eq!(check.state(), PremiseState::Contradicted);
@@ -248,43 +259,63 @@ fn the_named_subjects_own_denials_in_two_memories_contradict_its_premise() {
 }
 
 #[test]
-fn one_denial_does_not_outweigh_the_named_subjects_support() {
-    let premise = cue("How long has Nate had his turtles?", &[NATE], "Nate");
+fn the_strongest_answering_memory_supporting_the_premise_is_never_outweighed() {
     let check = judged(
-        &premise,
-        &answered(),
-        None,
+        &cue(&[NATE, TURTLES]),
+        &unplaced(&[NATE, TURTLES], None),
         &[
-            memory(vec![fact(NATE, HAVE)]),
-            memory(vec![denied(NATE, HAVE)]),
+            memory(vec![about(NATE, HAVE, TURTLES)]),
+            memory(vec![denied(about(NATE, HAVE, TURTLES))]),
+            memory(vec![denied(about(NATE, HAVE, TURTLES))]),
         ],
     );
     assert_eq!(check.state(), PremiseState::Supported);
+    let weaker = judged(
+        &cue(&[NATE, TURTLES]),
+        &unplaced(&[NATE, TURTLES], None),
+        &[
+            memory(vec![denied(about(NATE, HAVE, TURTLES))]),
+            memory(vec![about(NATE, HAVE, TURTLES)]),
+            memory(vec![denied(about(NATE, HAVE, TURTLES))]),
+        ],
+    );
+    assert_eq!(weaker.state(), PremiseState::Contradicted);
 }
 
 #[test]
-fn an_asked_relation_counts_only_facts_of_that_predicate() {
-    let premise = cue(
-        "Did Caroline sign up for a pottery class?",
-        &[CAROLINE],
-        "Caroline",
+fn named_entities_no_role_tells_apart_are_never_contradicted_by_a_third_subject() {
+    let check = judged(
+        &cue(&[NATE, TURTLES]),
+        &unplaced(&[NATE, TURTLES], None),
+        &[
+            memory(vec![about(JOANNA, HAVE, TURTLES)]),
+            memory(vec![about(JOANNA, HAVE, TURTLES)]),
+        ],
     );
+    assert_eq!(check.state(), PremiseState::NoEvidence);
+}
+
+#[test]
+fn an_asked_relation_counts_only_claims_of_that_predicate_about_the_thing() {
+    // "Did Caroline sign up for a pottery class?"
+    let premise = cue(&[CAROLINE, POTTERY_CLASS]);
     let melanie_signed_up = [
-        memory(vec![fact(MELANIE, SIGN_UP_FOR), fact(CAROLINE, START_ON)]),
-        memory(vec![fact(MELANIE, SIGN_UP_FOR)]),
+        memory(vec![
+            about(MELANIE, SIGN_UP_FOR, POTTERY_CLASS),
+            about(CAROLINE, START_ON, POTTERY_CLASS),
+        ]),
+        memory(vec![about(MELANIE, SIGN_UP_FOR, POTTERY_CLASS)]),
     ];
     let check = judged(
         &premise,
-        &asking(SIGN_UP_FOR),
-        Some(&[CAROLINE]),
+        &role(&[CAROLINE], &[POTTERY_CLASS], Some(SIGN_UP_FOR)),
         &melanie_signed_up,
     );
     assert_eq!(check.state(), PremiseState::Contradicted);
     assert_eq!(check.found(), [entity(MELANIE)]);
     let other_relation = judged(
         &premise,
-        &asking(START_ON),
-        Some(&[CAROLINE]),
+        &role(&[CAROLINE], &[POTTERY_CLASS], Some(START_ON)),
         &melanie_signed_up,
     );
     assert_eq!(other_relation.state(), PremiseState::Supported);
@@ -292,18 +323,12 @@ fn an_asked_relation_counts_only_facts_of_that_predicate() {
 }
 
 #[test]
-fn a_fact_held_only_by_the_thing_asked_about_is_no_evidence_for_the_named_person() {
-    let premise = cue(
-        "Did Caroline sign up for a pottery class?",
-        &[CAROLINE, POTTERY_CLASS],
-        "Caroline pottery class",
-    );
+fn a_claim_held_by_the_thing_itself_is_no_evidence_for_the_holder() {
     let check = judged(
-        &premise,
-        &asking(SIGN_UP_FOR),
-        Some(&[CAROLINE]),
+        &cue(&[CAROLINE, POTTERY_CLASS]),
+        &role(&[CAROLINE], &[POTTERY_CLASS], Some(SIGN_UP_FOR)),
         &[
-            memory(vec![fact(POTTERY_CLASS, SIGN_UP_FOR)]),
+            memory(vec![about(POTTERY_CLASS, SIGN_UP_FOR, POTTERY_CLASS)]),
             memory(vec![fact(POTTERY_CLASS, SIGN_UP_FOR)]),
         ],
     );
@@ -312,35 +337,51 @@ fn a_fact_held_only_by_the_thing_asked_about_is_no_evidence_for_the_named_person
 }
 
 #[test]
-fn candidates_that_do_not_answer_bear_on_the_premise_only_through_the_asked_relation() {
-    let premise = cue("What did Caroline bake?", &[CAROLINE], "Caroline");
-    let unanswered = AskedRelation {
-        predicates: Vec::new(),
-        answered: false,
-    };
-    let check = judged(
-        &premise,
-        &unanswered,
-        None,
-        &[
-            memory(vec![fact(MELANIE, SIGN_UP_FOR)]),
-            memory(vec![fact(MELANIE, SIGN_UP_FOR)]),
-        ],
+fn a_cue_naming_no_entity_or_nothing_beyond_its_names_is_not_judged() {
+    let evidence = [memory(vec![about(NATE, HAVE, TURTLES)])];
+    assert!(PremiseCheck::judge(&cue(&[]), &unplaced(&[], Some(HAVE)), &evidence).is_none());
+    assert!(PremiseCheck::judge(&cue(&[NATE]), &unplaced(&[NATE], None), &evidence).is_none());
+    assert!(
+        PremiseCheck::judge(&cue(&[NATE]), &unplaced(&[NATE], Some(HAVE)), &evidence).is_some()
     );
-    assert_ne!(check.state(), PremiseState::Contradicted);
-    assert!(check.found().is_empty());
 }
 
 #[test]
-fn a_cue_naming_no_entity_or_nothing_beyond_its_names_is_not_judged() {
-    let nobody = cue("What did someone bake?", &[], "");
-    assert!(PremiseCheck::judge(&nobody, &answered(), None, &[]).is_none());
-    let names_only = PremiseCue::named(
-        vec![entity(NATE)],
-        &HashSet::new(),
-        &WeightedCue::unweighed(""),
+fn a_things_own_claim_in_a_memory_mentioning_its_possessor_supports_the_possessor() {
+    // "When did Yara's firstborn arrive?" over "Yara's firstborn arrived on
+    // the night the year turns over".
+    let premise = cue(&[YARA, FIRSTBORN]);
+    let elements = role(&[YARA], &[FIRSTBORN], Some(ARRIVE));
+    let check = judged(
+        &premise,
+        &elements,
+        &[mentioning(
+            &[YARA, FIRSTBORN],
+            vec![fact(FIRSTBORN, ARRIVE)],
+        )],
     );
-    let evidence = [memory(vec![fact(NATE, HAVE)])];
-    assert!(PremiseCheck::judge(&names_only, &answered(), None, &evidence).is_none());
-    assert!(PremiseCheck::judge(&names_only, &asking(HAVE), None, &evidence).is_some());
+    assert_eq!(check.state(), PremiseState::Supported);
+    assert_eq!(check.found(), [entity(YARA)]);
+    let elsewhere = judged(
+        &premise,
+        &elements,
+        &[mentioning(&[FIRSTBORN], vec![fact(FIRSTBORN, ARRIVE)])],
+    );
+    assert_eq!(elsewhere.state(), PremiseState::NoEvidence);
+}
+
+#[test]
+fn another_subjects_claims_in_memories_mentioning_the_holder_never_contradict() {
+    // "What are Nate's plans for his screenplay?" over memories in which
+    // Joanna plans for the screenplay Nate is mentioned beside.
+    let check = judged(
+        &cue(&[NATE, SCREENPLAY]),
+        &role(&[NATE], &[SCREENPLAY], None),
+        &[
+            mentioning(&[NATE, JOANNA], vec![about(JOANNA, PLAN, SCREENPLAY)]),
+            mentioning(&[NATE, JOANNA], vec![about(JOANNA, PLAN, SCREENPLAY)]),
+        ],
+    );
+    assert_eq!(check.state(), PremiseState::NoEvidence);
+    assert!(check.found().is_empty());
 }
