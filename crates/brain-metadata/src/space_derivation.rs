@@ -106,7 +106,7 @@ use admission_bind::{
 };
 use admission_graph::ValidatedCandidateGraph;
 use assertion_projection::{
-    decode_assertion_effects, project_assertions, value_is_cited_time, EntityCreation,
+    decode_assertion_effects, project_assertions, value_is_cited_time, ClassEffect, EntityCreation,
     MentionEffect, ParticipantMention, ProjectedPredicate, ProjectedRelation,
     ReplayAssertionEffects, StagedEntities,
 };
@@ -3661,6 +3661,15 @@ fn apply_prepared_assertion_set(
             write_mention(&mut rows, mention, true)?;
         }
     }
+    tag_entity_classes(
+        txn,
+        scope,
+        effects
+            .assertions
+            .iter()
+            .flat_map(|projected| &projected.effects.classes),
+        at,
+    )?;
     // A memory's affirmations are applied before its denials, so a denial
     // meets the cell as the memory's own account leaves it: never a value the
     // same memory replaces in another of its facts.
@@ -4029,6 +4038,110 @@ fn apply_prepared_assertion_set(
                     predicate_name: amount.property,
                     object_text,
                     kind: StatementKind::Fact,
+                    confidence: 1.0,
+                    extracted_at_unix_ms: at / 1_000_000,
+                    session_id: derivation.session.raw(),
+                });
+            }
+        }
+
+        // Each holding the fact states or marks is a standing claim of its
+        // holder under the system `holds` predicate, from when the fact holds.
+        for (index, holding) in effects.holdings.into_iter().enumerate() {
+            let predicate = {
+                let predicates = txn.open_table(PREDICATES_TABLE)?;
+                let row = predicates
+                    .get(holding.predicate.raw())?
+                    .ok_or(OwnerRefusal::EffectsMismatch)?;
+                row.value()
+            };
+            let statement_kind =
+                crate::tables::predicate::decode_kind_constraint(predicate.kind_constraint)
+                    .unwrap_or(StatementKind::Attribute);
+            let polarity = if holding.denied {
+                Polarity::Denied
+            } else {
+                Polarity::Affirmed
+            };
+            let evidence = pack_evidence_ids(
+                txn,
+                scope,
+                vec![memory],
+                writer.source_group(),
+                1.0,
+                at,
+                extractor,
+            )?;
+            let fact = CanonicalFact::new(
+                holding.holder,
+                holding.predicate,
+                holding.object.clone(),
+                vec![first],
+            )
+            .map_err(|_| SpaceDerivationInvalid::SourceSpan)?;
+            let mut statement = Statement::new_root(
+                StatementId::from_bytes(holding_projection_id(id, index)),
+                statement_kind,
+                SubjectRef::Entity(holding.holder),
+                holding.predicate,
+                holding.object,
+                polarity,
+                tier,
+                writer,
+                1.0,
+                evidence,
+                extractor,
+                at,
+                1,
+            );
+            statement.asserted_by = derivation.subject;
+            statement.modality =
+                ClaimModality::of(assertion.modality()).ok_or(OwnerRefusal::EffectsMismatch)?;
+            statement.valid_from_unix_nanos = amount_validity.from;
+            statement.valid_to_unix_nanos = amount_validity.to;
+            let ending = match &source_claims {
+                None => txn.create_canonical_statement(
+                    scope,
+                    derivation.session,
+                    &statement,
+                    &fact,
+                    keys,
+                    at,
+                )?,
+                Some(claims) => {
+                    let Some(restated) = claims.restated(&statement) else {
+                        continue;
+                    };
+                    txn.restate_canonical_statement(scope, restated, &statement, &fact, keys, at)?
+                }
+            };
+            let stored = ending.stored_id(statement.id);
+            record_cell_ending(
+                txn,
+                scope,
+                memory,
+                stored,
+                &ending,
+                &mut rows.history,
+                &mut rows.supersessions,
+            )?;
+            AssertionProjection::Statement(stored).record(txn, memory, posting_time, at)?;
+            rows.statements.push(stored);
+            rows.counts.statements += 1;
+            if let Some((subject_name, object_text)) = SpaceStatementDocument::project_text(
+                statement.subject,
+                Some(&statement.object),
+                |entity| entity_name(txn, keys, entity),
+                |entity| entity_name(txn, keys, entity),
+            )? {
+                rows.documents.push(SpaceStatementDocument {
+                    space: derivation.identity.space(),
+                    id: stored,
+                    subject_name,
+                    predicate_id: u64::from(holding.predicate.raw()),
+                    predicate_name: predicate.name,
+                    object_text,
+                    kind: statement_kind,
                     confidence: 1.0,
                     extracted_at_unix_ms: at / 1_000_000,
                     session_id: derivation.session.raw(),
@@ -5004,6 +5117,82 @@ fn amount_projection_id(id: AssertionId, index: usize) -> [u8; 16] {
     let mut bytes = [0; 16];
     hash.finalize_xof().fill(&mut bytes);
     bytes
+}
+
+/// The id of the `index`-th holding an assertion files.
+fn holding_projection_id(id: AssertionId, index: usize) -> [u8; 16] {
+    let mut hash = blake3::Hasher::new_derive_key("brain:assertion-holding");
+    hash.update(&id.memory_id().to_be_bytes());
+    hash.update(&id.generation().get().to_le_bytes());
+    hash.update(&id.ordinal().to_le_bytes());
+    hash.update(&(index as u64).to_le_bytes());
+    let mut bytes = [0; 16];
+    hash.finalize_xof().fill(&mut bytes);
+    bytes
+}
+
+/// Records each entity's class in the space's class indexes, interning the
+/// class noun as the space's open class type. A noun that cannot name a type
+/// and a derivation at the namespace base record nothing.
+fn tag_entity_classes<'a>(
+    txn: &WriteTransaction,
+    scope: RowScope,
+    classes: impl Iterator<Item = &'a ClassEffect>,
+    at: u64,
+) -> Result<(), SpaceDerivationError> {
+    use crate::tables::entity_class::{
+        tag_entity_class, CLASSES_BY_ENTITY_TABLE, ENTITIES_BY_CLASS_TABLE,
+    };
+    use crate::tables::entity_type::{intern_open_class_type, OpenClassName, OpenClassTypeError};
+
+    let mut classes = classes.peekable();
+    if classes.peek().is_none() {
+        return Ok(());
+    }
+    let mut by_class = txn.open_table(ENTITIES_BY_CLASS_TABLE)?;
+    let mut by_entity = txn.open_table(CLASSES_BY_ENTITY_TABLE)?;
+    for effect in classes {
+        let Ok(name) = OpenClassName::parse(&effect.class) else {
+            continue;
+        };
+        let class = match intern_open_class_type(txn, scope, &name, at) {
+            Ok(class) => class,
+            Err(OpenClassTypeError::BaseScope) => return Ok(()),
+            Err(OpenClassTypeError::Registry(error)) => {
+                return Err(EntityOpError::Table(table_error(error)).into())
+            }
+        };
+        let Some(entity) = class_holder(txn, scope, effect.entity)? else {
+            continue;
+        };
+        tag_entity_class(&mut by_class, &mut by_entity, scope, entity, class)?;
+    }
+    Ok(())
+}
+
+/// The entity a class of `id` is recorded on: the live end of its merge
+/// redirect chain in `scope`, since a merged entity holds no class. None
+/// when the chain ends outside `scope`, at a tombstone, or exceeds
+/// [`crate::entity::ops::MERGE_REDIRECT_MAX_HOPS`].
+fn class_holder(
+    txn: &WriteTransaction,
+    scope: RowScope,
+    id: EntityId,
+) -> Result<Option<EntityId>, SpaceDerivationError> {
+    let mut current = id;
+    for _ in 0..=crate::entity::ops::MERGE_REDIRECT_MAX_HOPS {
+        let Some(row) = entity_identity_get_inside_wtxn(txn, current)? else {
+            return Ok(None);
+        };
+        if row.scope() != scope || row.is_tombstoned() {
+            return Ok(None);
+        }
+        match row.merged_into() {
+            Some(next) => current = next,
+            None => return Ok(Some(current)),
+        }
+    }
+    Ok(None)
 }
 
 /// The id of the statement the `index`-th co-subject of an assertion files

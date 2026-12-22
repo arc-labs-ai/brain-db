@@ -1,11 +1,12 @@
 use brain_core::nodes::assertion_derivation::{
     AdmissionDiagnostic, AdmissionDiagnosticKind, AdmissionReason, AssertionCandidate, AssertionId,
     AssertionPredicateDef, AssertionRole, CandidateAttribution, CandidateAttributionAgent,
-    CandidateCitation, CandidateEntityRef, CandidatePredicate, CandidateQuantity,
+    CandidateCitation, CandidateEntityRef, CandidateHolder, CandidatePredicate, CandidateQuantity,
     CandidateQuantityOf, CandidateRef, CandidateRole, CandidateSlot, CandidateSourceRole,
-    CitationRef, DetectedSpan, DetectionLabelId, DowngradeReason, ProposedTime, ProposedTimeUse,
-    RoleMultiplicity, RoleValueKind, ScalarKind, SlotDowngrade,
+    CitationRef, DetectedSpan, DetectionLabelId, DowngradeReason, EntityClass, ProposedTime,
+    ProposedTimeUse, RoleMultiplicity, RoleValueKind, ScalarKind, SlotDowngrade,
 };
+use brain_core::nodes::statement::{StatementObject, StatementValue};
 use brain_core::nodes::{
     Assertion, AssertionEntityType, AssertionError, AssertionParts, AssertionPredicate,
     AssertionTime, Attribution, AttributionAgent, Circumstance, Citation, CitedValue, Fallback,
@@ -65,6 +66,59 @@ pub struct BoundCandidate {
     diagnostics: Vec<AdmissionDiagnostic>,
     aliases: Vec<ResolvedAlias>,
     references: Vec<Reference>,
+    holdings: Vec<BoundHolding>,
+    dropped_holders: Vec<MissingHolderEvidence>,
+    classes: Vec<(EntityId, EntityClass)>,
+    holding: bool,
+}
+
+/// A referent the fact's words mark as having one of its fillers: "my
+/// turtles" by Nate → Nate holds the turtles; "the lessee's deposit" → the
+/// lessee holds the deposit. The holder is always a bound entity, never the
+/// held referent itself.
+#[derive(Clone, Debug)]
+pub struct BoundHolding {
+    holder: EntityId,
+    citation: Citation,
+    held: StatementObject,
+}
+
+impl BoundHolding {
+    pub const fn holder(&self) -> EntityId {
+        self.holder
+    }
+
+    /// The evidence naming the holder: the holder's quoted words, or the
+    /// memory's creator or audience a deictic word ("my", "your") refers to.
+    pub const fn citation(&self) -> Citation {
+        self.citation
+    }
+
+    /// The held referent: its entity, else the words naming it ("my pets" →
+    /// "pets").
+    pub const fn held(&self) -> &StatementObject {
+        &self.held
+    }
+}
+
+/// Why a composed holder files no holding. The fact itself is admitted
+/// either way, exactly as if no holder had been composed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MissingHolderEvidence {
+    /// The holder's words lie outside the filler's words, beyond one word on
+    /// either side ("my turtles" quoting "my" holds; a quote three words away
+    /// does not).
+    QuoteOutsideFiller,
+    /// No entity or literal filler of the fact is cited over the holder's
+    /// filler.
+    NoFiller,
+    /// The holder resolves to no entity: an unresolved pro-form, a source
+    /// role the memory does not name, or a name with no entity evidence.
+    NothingBound,
+    /// The holder is the held referent itself.
+    HoldsItself,
+    /// The held filler is no entity, and its only words are the holder's.
+    UnnamedHeld,
 }
 
 /// A role's quoted words that refer to an entity without being its name: a
@@ -118,6 +172,28 @@ impl BoundCandidate {
             .iter()
             .find(|reference| reference.span == span)
             .map(|reference| &*reference.name)
+    }
+
+    /// The holdings the fact's words mark on its fillers.
+    pub fn holdings(&self) -> &[BoundHolding] {
+        &self.holdings
+    }
+
+    /// Why each composed holder that files no holding was dropped.
+    pub fn dropped_holders(&self) -> &[MissingHolderEvidence] {
+        &self.dropped_holders
+    }
+
+    /// The class the composer gives each entity filler ("tournament",
+    /// "medication"), at most one per entity.
+    pub fn classes(&self) -> &[(EntityId, EntityClass)] {
+        &self.classes
+    }
+
+    /// Whether the fact states that its subject has, keeps, owns, is related
+    /// to or includes its object.
+    pub const fn holding(&self) -> bool {
+        self.holding
     }
 
     pub fn into_parts(self) -> (Assertion, Vec<SlotDowngrade>, Vec<AdmissionDiagnostic>) {
@@ -234,6 +310,9 @@ impl<'a> AdmissionBindings<'a> {
             }
             fields.push(bound);
         }
+        let (holdings, dropped_holders) =
+            self.bind_holdings(candidate, &fields, span, &mut references);
+        let classes = classes_of(candidate, &fields);
 
         let mut roles = Vec::with_capacity(parts.roles.len());
         let mut circumstances = Vec::with_capacity(parts.circumstances.len());
@@ -308,6 +387,95 @@ impl<'a> AdmissionBindings<'a> {
             diagnostics,
             aliases,
             references,
+            holdings,
+            dropped_holders,
+            classes,
+            holding: candidate.holding(),
+        })
+    }
+
+    /// Binds each composed holder to the filler its quote marks and to the
+    /// entity it names. A holder that fails any check files no holding and is
+    /// reported with its reason; it never fails the fact.
+    fn bind_holdings(
+        &self,
+        candidate: &AssertionCandidate,
+        fields: &[BoundField<'_>],
+        span: Span,
+        references: &mut Vec<Reference>,
+    ) -> (Vec<BoundHolding>, Vec<MissingHolderEvidence>) {
+        let fillers = held_fillers(fields);
+        let mut holdings: Vec<BoundHolding> = Vec::new();
+        let mut dropped = Vec::new();
+        for holder in candidate.holders() {
+            match self.bind_holding(holder, fields, &fillers, span, references) {
+                Ok(holding) => {
+                    if !holdings
+                        .iter()
+                        .any(|known| known.holder == holding.holder && known.held == holding.held)
+                    {
+                        holdings.push(holding);
+                    }
+                }
+                Err(reason) => dropped.push(reason),
+            }
+        }
+        (holdings, dropped)
+    }
+
+    fn bind_holding(
+        &self,
+        holder: &CandidateHolder,
+        fields: &[BoundField<'_>],
+        fillers: &[(usize, Span)],
+        span: Span,
+        references: &mut Vec<Reference>,
+    ) -> Result<BoundHolding, MissingHolderEvidence> {
+        let text = self.input.text();
+        let (filler, quote) = (holder.filler(), holder.quote());
+        if self.input.citation(CitationRef::Text(quote)).is_err()
+            || !quote_beside_filler(text, filler, quote)
+        {
+            return Err(MissingHolderEvidence::QuoteOutsideFiller);
+        }
+        let field = &fields[held_filler(filler, Some(quote), fillers)?];
+        let entity = holder.holder();
+        let bound = self
+            .bind_entity(
+                entity.reference,
+                entity.resolved_name(),
+                span,
+                entity.proposed_type.as_ref(),
+            )
+            .map_err(|_| MissingHolderEvidence::NothingBound)?;
+        let named = match field.candidate.value() {
+            CandidateSlot::Entity(entity) => entity.resolved_name(),
+            _ => None,
+        };
+        let (holder_id, held) = holding_of(&bound.value.value, &field.value, named, text, quote)?;
+        if let (CandidateEntityRef::Named(_), Some(name), Citation::Span(cited)) = (
+            entity.reference,
+            entity.resolved_name(),
+            bound.value.citation,
+        ) {
+            let surface = cited
+                .slice(text)
+                .map_err(|_| MissingHolderEvidence::NothingBound)?;
+            if crate::entity::ops::normalize_name(surface)
+                != crate::entity::ops::normalize_name(name)
+                && !(is_name_sized(surface) && self.detects_name_at(cited))
+                && !references.iter().any(|reference| reference.span == cited)
+            {
+                references.push(Reference {
+                    span: cited,
+                    name: name.into(),
+                });
+            }
+        }
+        Ok(BoundHolding {
+            holder: holder_id,
+            citation: bound.value.citation,
+            held,
         })
     }
 
@@ -982,6 +1150,147 @@ pub fn word_spans(text: &str) -> Vec<(usize, usize)> {
     words
 }
 
+/// The fillers a holder or a class may mark: each entity or literal filler
+/// of a participant, place or qualifier slot, by position, with its cited
+/// words.
+fn held_fillers(fields: &[BoundField<'_>]) -> Vec<(usize, Span)> {
+    fields
+        .iter()
+        .enumerate()
+        .filter_map(
+            |(index, field)| match (&field.value.value, field.value.citation) {
+                (Value::Entity { .. } | Value::Literal(_), Citation::Span(span))
+                    if names_entity(field.candidate) =>
+                {
+                    Some((index, span))
+                }
+                _ => None,
+            },
+        )
+        .collect()
+}
+
+/// The filler a composed quote at `filler` marks, matched by overlap since
+/// grounding may narrow a filler's cited words ("my turtles" → "turtles"):
+/// the one sharing the most bytes with `filler`, the first among equals. A
+/// filler cited wholly inside `holder` is the holder's own words, never what
+/// it holds.
+fn held_filler(
+    filler: Span,
+    holder: Option<Span>,
+    fillers: &[(usize, Span)],
+) -> Result<usize, MissingHolderEvidence> {
+    let mut best: Option<(usize, u32)> = None;
+    for &(index, cited) in fillers {
+        let shared = overlap(cited, filler);
+        let inside_holder = holder
+            .is_some_and(|holder| holder.start() <= cited.start() && cited.end() <= holder.end());
+        if shared > 0 && !inside_holder && best.is_none_or(|(_, most)| shared > most) {
+            best = Some((index, shared));
+        }
+    }
+    best.map(|(index, _)| index)
+        .ok_or(MissingHolderEvidence::NoFiller)
+}
+
+/// The bytes two spans share.
+fn overlap(left: Span, right: Span) -> u32 {
+    left.end()
+        .min(right.end())
+        .saturating_sub(left.start().max(right.start()))
+}
+
+/// Whether a holder's quote lies inside its filler's quote or reaches at
+/// most one whitespace-separated word past either edge: "my turtles" quoting
+/// "my", "Nate's dog" quoting "Nate", the filler "dog" quoting "Nate's"
+/// just before it. "the dog of Nate" quoting "Nate" beside the filler "the
+/// dog" reaches two words past it and is refused.
+fn quote_beside_filler(text: &str, filler: Span, quote: Span) -> bool {
+    let (Some(before), Some(after)) = (
+        text.get(..filler.start() as usize),
+        text.get(filler.end() as usize..),
+    ) else {
+        return false;
+    };
+    let word_before = before.trim_end_matches(char::is_whitespace);
+    let reach_start = word_before
+        .trim_end_matches(|c: char| !c.is_whitespace())
+        .len();
+    let word_after = after.trim_start_matches(char::is_whitespace);
+    let reach_end = text.len()
+        - word_after
+            .trim_start_matches(|c: char| !c.is_whitespace())
+            .len();
+    reach_start <= quote.start() as usize && quote.end() as usize <= reach_end
+}
+
+/// The holder's entity and the held referent, from the bound holder and the
+/// filler it marks: the held entity, else the composer's name for the held
+/// words, else the held words themselves ([`held_words`]).
+fn holding_of(
+    holder: &Value,
+    held: &CitedValue,
+    named: Option<&str>,
+    text: &str,
+    quote: Span,
+) -> Result<(EntityId, StatementObject), MissingHolderEvidence> {
+    let Value::Entity { id: holder, .. } = holder else {
+        return Err(MissingHolderEvidence::NothingBound);
+    };
+    let object = match (&held.value, held.citation) {
+        (Value::Entity { id, .. }, _) if id == holder => {
+            return Err(MissingHolderEvidence::HoldsItself)
+        }
+        (Value::Entity { id, .. }, _) => StatementObject::Entity(*id),
+        (Value::Literal(words), Citation::Span(cited)) => {
+            let words = named
+                .or_else(|| held_words(text, cited, quote, words))
+                .ok_or(MissingHolderEvidence::UnnamedHeld)?;
+            StatementObject::Value(StatementValue::Text(words.to_owned()))
+        }
+        (Value::Literal(_), _) => return Err(MissingHolderEvidence::UnnamedHeld),
+        _ => return Err(MissingHolderEvidence::NoFiller),
+    };
+    Ok((*holder, object))
+}
+
+/// The words naming a held filler that the composer gave no name: its cited
+/// words when the holder's quote lies outside them, else the words after the
+/// holder's whitespace-separated word when the quote opens them ("my pets" →
+/// "pets", "Nate's dog" → "dog"). Any other shape names nothing.
+fn held_words<'t>(text: &'t str, cited: Span, holder: Span, literal: &'t str) -> Option<&'t str> {
+    if overlap(cited, holder) == 0 {
+        return Some(literal);
+    }
+    if holder.start() > cited.start() || holder.end() >= cited.end() {
+        return None;
+    }
+    let rest = text.get(holder.end() as usize..cited.end() as usize)?;
+    let rest = rest.trim_start_matches(|c: char| !c.is_whitespace()).trim();
+    (!rest.is_empty()).then_some(rest)
+}
+
+/// The class the composer gives each entity filler, matched to the filler by
+/// overlap like a holder; one class per entity, the first stated.
+fn classes_of(
+    candidate: &AssertionCandidate,
+    fields: &[BoundField<'_>],
+) -> Vec<(EntityId, EntityClass)> {
+    let fillers = held_fillers(fields);
+    let mut classes: Vec<(EntityId, EntityClass)> = Vec::new();
+    for (filler, class) in candidate.classes() {
+        let Ok(index) = held_filler(filler, None, &fillers) else {
+            continue;
+        };
+        if let Value::Entity { id, .. } = fields[index].value.value {
+            if !classes.iter().any(|(known, _)| *known == id) {
+                classes.push((id, class.clone()));
+            }
+        }
+    }
+    classes
+}
+
 fn cited(value: Value, citation: Citation) -> CitedValue {
     CitedValue {
         value,
@@ -1163,5 +1472,150 @@ fn value_refusal(error: ValueError) -> AdmissionReason {
         | ValueError::EntityMentionCitation
         | ValueError::InferredEntity => AdmissionReason::InvalidCitation,
         _ => AdmissionReason::IncompatibleValue,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn span(text: &str, quote: &str) -> Span {
+        let start = text.find(quote).expect("quote in text");
+        Span::new(start as u32, (start + quote.len()) as u32).unwrap()
+    }
+
+    fn entity(id: u8) -> Value {
+        Value::Entity {
+            id: EntityId::from_bytes([id; 16]),
+            text: None,
+            open_type: None,
+        }
+    }
+
+    fn literal_at(text: &str, quote: &str) -> CitedValue {
+        cited(
+            Value::Literal(quote.into()),
+            Citation::Span(span(text, quote)),
+        )
+    }
+
+    #[test]
+    fn a_holder_quote_lies_inside_its_filler_or_one_word_beside_it() {
+        let text = "I took my turtles out for a walk";
+        let beside =
+            |filler, quote| quote_beside_filler(text, span(text, filler), span(text, quote));
+        assert!(beside("my turtles", "my"));
+        assert!(beside("turtles", "my"));
+        assert!(!beside("turtles", "took"));
+        assert!(!beside("out", "my"));
+
+        let text = "Joanna walked Nate's dog Max yesterday";
+        let beside =
+            |filler, quote| quote_beside_filler(text, span(text, filler), span(text, quote));
+        assert!(beside("Nate's dog Max", "Nate"));
+        assert!(beside("dog Max", "Nate"));
+        assert!(!beside("Max", "Nate"));
+
+        let text = "Ana paid the deposit of Nate";
+        let beside =
+            |filler, quote| quote_beside_filler(text, span(text, filler), span(text, quote));
+        assert!(beside("the deposit of", "Nate"));
+        assert!(!beside("the deposit", "Nate"));
+    }
+
+    #[test]
+    fn a_holder_marks_the_filler_sharing_most_of_its_quote() {
+        let text = "Nate's dog Max chased my turtles";
+        let fillers = [
+            (0, span(text, "Nate's dog Max")),
+            (1, span(text, "turtles")),
+            (2, span(text, "my")),
+        ];
+        let held =
+            |filler, quote| held_filler(span(text, filler), Some(span(text, quote)), &fillers);
+        // Grounding narrowed "my turtles" to "turtles": overlap still finds it.
+        assert_eq!(held("my turtles", "my"), Ok(1));
+        assert_eq!(held("dog Max", "Nate"), Ok(0));
+        // A filler cited wholly inside the holder's words is the holder.
+        assert_eq!(
+            held_filler(span(text, "my"), Some(span(text, "my")), &fillers[2..]),
+            Err(MissingHolderEvidence::NoFiller)
+        );
+        assert_eq!(held("chased", "my"), Err(MissingHolderEvidence::NoFiller));
+        // The larger overlap wins; equals keep the first.
+        let wide = [(0, span(text, "dog")), (1, span(text, "dog Max"))];
+        assert_eq!(held_filler(span(text, "dog Max"), None, &wide), Ok(1));
+        let tied = [(0, span(text, "dog")), (1, span(text, "dog"))];
+        assert_eq!(held_filler(span(text, "dog"), None, &tied), Ok(0));
+    }
+
+    #[test]
+    fn an_unbound_holder_or_one_holding_itself_files_no_holding() {
+        let text = "I took my turtles out";
+        let quote = span(text, "my");
+        let turtles = literal_at(text, "my turtles");
+        assert_eq!(
+            holding_of(&Value::Literal("his".into()), &turtles, None, text, quote),
+            Err(MissingHolderEvidence::NothingBound)
+        );
+        let itself = cited(entity(1), Citation::Span(span(text, "turtles")));
+        assert_eq!(
+            holding_of(&entity(1), &itself, None, text, quote),
+            Err(MissingHolderEvidence::HoldsItself)
+        );
+        assert_eq!(
+            holding_of(
+                &entity(1),
+                &cited(entity(2), Citation::Creator),
+                None,
+                text,
+                quote
+            ),
+            Ok((
+                EntityId::from_bytes([1; 16]),
+                StatementObject::Entity(EntityId::from_bytes([2; 16]))
+            ))
+        );
+    }
+
+    #[test]
+    fn an_unnamed_held_filler_is_its_words_without_the_holders() {
+        let words = |text: &str, filler, quote, named| {
+            holding_of(
+                &entity(1),
+                &literal_at(text, filler),
+                named,
+                text,
+                span(text, quote),
+            )
+            .map(|(_, held)| held)
+        };
+        let text_value =
+            |words: &str| Ok(StatementObject::Value(StatementValue::Text(words.into())));
+        assert_eq!(
+            words("I fed my pets", "my pets", "my", None),
+            text_value("pets")
+        );
+        assert_eq!(
+            words("We met Nate's dog", "Nate's dog", "Nate", None),
+            text_value("dog")
+        );
+        assert_eq!(
+            words("I fed my pets", "pets", "my", None),
+            text_value("pets")
+        );
+        assert_eq!(
+            words("I fed my pets", "my pets", "my", Some("pets")),
+            text_value("pets")
+        );
+        // A holder closing the filler's words leaves no clean name.
+        assert_eq!(
+            words("the pets of mine", "the pets of mine", "mine", None),
+            Err(MissingHolderEvidence::UnnamedHeld)
+        );
+        assert_eq!(
+            words("I fed my", "my", "my", None),
+            Err(MissingHolderEvidence::UnnamedHeld)
+        );
     }
 }

@@ -13,8 +13,9 @@ use brain_core::{
         },
         statement::{StatedTime, StatementObject, StatementValue},
         Assertion, AssertionTime, AttributionAgent, AttributionBasis, Citation, CitedValue,
-        EntityKind, PredicateResolution, PropertyValues, Quantity, QuantityOf, QuantityValue, Role,
-        StateProperty, StructuralSlot, Value, STATED_TIME_VALUE, UNNAMED_QUANTITY_KINDS,
+        EntityKind, Polarity, PredicateResolution, PropertyValues, Quantity, QuantityOf,
+        QuantityValue, Role, StateProperty, StructuralSlot, Value, STATED_TIME_VALUE,
+        UNNAMED_QUANTITY_KINDS,
     },
     time::{Span, TimePoint},
     EntityId, EntityTypeId, PredicateId, RelationTypeId,
@@ -24,7 +25,7 @@ use serde::{Deserialize, Serialize};
 
 mod possessor;
 
-use super::admission_bind::{BoundCandidate, ResolvedAlias};
+use super::admission_bind::{BoundCandidate, BoundHolding, MissingHolderEvidence, ResolvedAlias};
 use crate::assertion_ports::{
     prepare_effects, AdmissionInput, OwnerRefusal, PreparedAssertionEffects,
 };
@@ -142,6 +143,34 @@ pub struct AmountEffect {
     pub object: StatementObject,
 }
 
+/// The system predicate every holding is filed under.
+pub const HOLDS_PREDICATE: &str = "brain:holds";
+
+/// A holding the fact's words state or mark: the holder has, keeps, owns,
+/// is related to or includes the object, filed under [`HOLDS_PREDICATE`]
+/// beside the fact's own statement.
+///
+/// - Chat "I took my turtles out" by Nate → Nate holds turtles.
+/// - Chat "I don't have a dog" by Nate → Nate holds a dog, denied.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HoldingEffect {
+    pub holder: EntityId,
+    pub predicate: PredicateId,
+    pub object: StatementObject,
+    /// The fact denies the holding. A possessive never does: "I never fed
+    /// your dog" still says the dog is the addressee's.
+    pub denied: bool,
+}
+
+/// The class the composer gives an entity the fact names ("tournament",
+/// "medication"), in the composer's spelling; the owner normalizes and
+/// interns it as the space's open class type.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClassEffect {
+    pub entity: EntityId,
+    pub class: String,
+}
+
 /// The relation type a projected edge carries.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProjectedRelation {
@@ -191,6 +220,13 @@ pub struct AssertionEffects<'a> {
     /// its telling cites ("Patient reports chest pain since Tuesday").
     pub told_by: Option<u32>,
     pub edges: Vec<EdgeEffect>,
+    /// The holdings the fact states or marks ([`HoldingEffect`]), each one no
+    /// earlier fact of the memory already files and none the fact's own
+    /// statement already is. Empty for a fact the source does not assert.
+    pub holdings: Vec<HoldingEffect>,
+    /// The class of each entity the fact names, whether or not the source
+    /// asserts the fact: a class says what the referent is.
+    pub classes: Vec<ClassEffect>,
 }
 
 /// The sealed assertion supplies roles, time and qualifications to each effect.
@@ -269,6 +305,8 @@ pub fn project_assertions(
         .map(|property| property.name().to_owned())
         .collect();
     keep_unstated_amounts(&mut rows, &properties);
+    keep_first_holdings(&mut rows);
+    log_dropped_holders(candidates);
     for effects in &rows {
         ciborium::into_writer(effects, &mut writer).map_err(|_| OwnerRefusal::EffectsLimit)?;
     }
@@ -499,6 +537,32 @@ fn project_row<'a, 's: 'a>(
         (Some(statement), true) => stated_amounts(assertion, statement.subject, input.text()),
         _ => Vec::new(),
     };
+    // A fact files holdings exactly where it could file a statement: the
+    // source asserts it, and nested content only as a self-report.
+    let files_holdings = asserted && (!assertion.nested() || matches!(telling, Telling::Told(_)));
+    let holdings = match holds_predicate(input) {
+        Some(predicate) if files_holdings => {
+            holdings(candidate, predicate, statement.as_ref(), input.text())
+        }
+        _ => Vec::new(),
+    };
+    for holding in &holdings {
+        if let Some(marked) = candidate
+            .holdings()
+            .iter()
+            .find(|marked| marked.holder() == holding.holder)
+        {
+            mention(marked.holder(), None, marked.citation())?;
+        }
+    }
+    let classes = candidate
+        .classes()
+        .iter()
+        .map(|(entity, class)| ClassEffect {
+            entity: *entity,
+            class: class.as_str().to_owned(),
+        })
+        .collect();
     let reference_unix_nanos = input
         .reference_time_for(assertion.span())
         .and_then(|reference| match reference.at().value() {
@@ -518,7 +582,19 @@ fn project_row<'a, 's: 'a>(
             Telling::None | Telling::Teller => None,
         },
         edges,
+        holdings,
+        classes,
     })
+}
+
+/// The space's [`HOLDS_PREDICATE`] in the admitted schema generation.
+fn holds_predicate(input: &AdmissionInput<'_>) -> Option<PredicateId> {
+    input
+        .schema()
+        .predicates()
+        .iter()
+        .find(|predicate| &*predicate.key == HOLDS_PREDICATE)
+        .map(|predicate| predicate.id)
 }
 
 /// The amounts a fact states beside its value ([`AmountEffect`]): every
@@ -1001,6 +1077,114 @@ pub fn value_forms(assertion: &Assertion, text: &str) -> Vec<StatementObject> {
     forms
 }
 
+/// One event per memory whose composed holders filed no holding, counting
+/// each reason.
+fn log_dropped_holders(candidates: &[BoundCandidate]) {
+    let mut dropped = candidates
+        .iter()
+        .flat_map(BoundCandidate::dropped_holders)
+        .peekable();
+    if dropped.peek().is_none() {
+        return;
+    }
+    let mut counts = [0_u32; 5];
+    for reason in dropped {
+        counts[match reason {
+            MissingHolderEvidence::QuoteOutsideFiller => 0,
+            MissingHolderEvidence::NoFiller => 1,
+            MissingHolderEvidence::NothingBound => 2,
+            MissingHolderEvidence::HoldsItself => 3,
+            MissingHolderEvidence::UnnamedHeld => 4,
+        }] += 1;
+    }
+    tracing::debug!(
+        quote_outside_filler = counts[0],
+        no_filler = counts[1],
+        nothing_bound = counts[2],
+        holds_itself = counts[3],
+        unnamed_held = counts[4],
+        "holders dropped"
+    );
+}
+
+/// Keeps one claim per holding in a memory: a holding an earlier fact
+/// already files ("my turtles" twice in one turn) is dropped from later ones.
+fn keep_first_holdings(rows: &mut [AssertionEffects<'_>]) {
+    let mut filed: Vec<HoldingEffect> = Vec::new();
+    for row in rows {
+        row.holdings.retain(|holding| {
+            let fresh = !filed.contains(holding);
+            if fresh {
+                filed.push(holding.clone());
+            }
+            fresh
+        });
+    }
+}
+
+/// The holdings one fact files under `predicate`, the space's
+/// [`HOLDS_PREDICATE`]:
+/// - each holder its words mark on a filler, affirmed whatever the fact's
+///   polarity, since a possessive is presupposed ("I never fed your dog");
+/// - when the fact states a holding ("I have two turtles", "Ana and Kai
+///   have a dog"), its object held by its entity subject and each
+///   co-subject, with the fact's polarity.
+///
+/// The fact's own statement is never filed twice: a fact already stated
+/// under `predicate` files no holding of the same value.
+fn holdings(
+    candidate: &BoundCandidate,
+    predicate: PredicateId,
+    statement: Option<&StatementEffect>,
+    text: &str,
+) -> Vec<HoldingEffect> {
+    let assertion = candidate.assertion();
+    let marked = candidate
+        .holdings()
+        .iter()
+        .map(|holding: &BoundHolding| HoldingEffect {
+            holder: holding.holder(),
+            predicate,
+            object: holding.held().clone(),
+            denied: false,
+        });
+    let stated = candidate
+        .holding()
+        .then(|| {
+            let object = slot_filler(assertion, StructuralSlot::Object)?;
+            let subject = subject_entity(assertion)?;
+            let denied = assertion.polarity() == Polarity::Negative;
+            Some(
+                std::iter::once(subject)
+                    .chain(co_subjects(assertion).into_iter().map(|(_, co)| co))
+                    .filter_map(|holder| {
+                        Some(HoldingEffect {
+                            holder,
+                            predicate,
+                            object: object_about(holder, object, text)
+                                .filter(|object| *object != StatementObject::Entity(holder))?,
+                            denied,
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .flatten()
+        .unwrap_or_default();
+    let mut filed: Vec<HoldingEffect> = Vec::new();
+    for holding in marked.chain(stated) {
+        let restates = statement.is_some_and(|statement| {
+            statement.predicate == ProjectedPredicate::Declared(predicate)
+                && statement.subject == holding.holder
+                && statement.object == holding.object
+        });
+        if !restates && !filed.contains(&holding) {
+            filed.push(holding);
+        }
+    }
+    filed
+}
+
 /// A quantity as the text a reader compares values by: the canonical decimal
 /// amount (no sign `+`, no trailing fractional zeros) and the unit as written:
 /// `36.1 C`, `30–60 days`, `45000 $`.
@@ -1183,6 +1367,13 @@ pub fn decode_assertion_effects<'a>(
                 mention.entity == alias.entity() && matches!(mention.provenance, MentionCitation::Span(span) if span == alias.span())
             }))
             || (row.assertion().nested() && !effects.edges.is_empty())
+            || (row.assertion().nested() && effects.told_by.is_none() && !effects.holdings.is_empty())
+            || !effects
+                .holdings
+                .iter()
+                .map(|holding| holding.holder)
+                .chain(effects.classes.iter().map(|class| class.entity))
+                .all(|entity| effects.mentions.iter().any(|mention| mention.entity == entity))
             || !projects_row_predicate(row.assertion(), &effects)
         {
             return Err(OwnerRefusal::EffectsMismatch);
@@ -2020,6 +2211,8 @@ mod tests {
             amounts,
             told_by: None,
             edges: Vec::new(),
+            holdings: Vec::new(),
+            classes: Vec::new(),
         };
         let mut rows = vec![
             // Sensor: the reading's own value is no second amount.
