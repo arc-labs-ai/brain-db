@@ -217,6 +217,31 @@ pub fn relation_type_lookup_by_qname(
     Ok(row.as_ref().map(RelationTypeDefinition::to_relation_type))
 }
 
+/// The relation type `predicate`'s relationships are filed under as `space`
+/// sees it: the type declared under the predicate's own qualified name.
+/// A predicate whose name is no relation-type name declares none — an open
+/// predicate a write coins (`brain:live--<digest>`) files its relationships
+/// as labelled `related_to` edges — so it answers `None`, never an identifier
+/// error.
+///
+/// # Errors
+/// redb storage failures.
+pub fn relation_type_of_predicate(
+    rtxn: &ReadTransaction,
+    predicate: &brain_core::Predicate,
+    space: [u8; 16],
+) -> Result<Option<RelationType>, RelationTypeOpError> {
+    if validate_namespace(&predicate.namespace).is_err() || validate_name(&predicate.name).is_err()
+    {
+        return Ok(None);
+    }
+    relation_type_lookup_by_qname(
+        rtxn,
+        DeclScope::space(&predicate.namespace, space),
+        &predicate.name,
+    )
+}
+
 /// Write-transaction counterpart to [`relation_type_lookup_by_qname`].
 ///
 /// A write path resolves vocabulary inside its own txn so the resolution

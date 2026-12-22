@@ -900,6 +900,18 @@ fn resident_recall_execution_error(
         QueryExecutionError::Records(cause @ ResidentSpaceRecordsError::SearchBudget { .. }) => {
             OpError::RecallQuota(cause)
         }
+        QueryExecutionError::Records(cause) if cause.is_internal_fault() => {
+            tracing::error!(
+                namespace = %scope.namespace(),
+                space = %scope.space().0,
+                cause = %cause,
+                "resident recall met an internal vocabulary fault"
+            );
+            OpError::RecallInvariant {
+                scope: Box::new(scope),
+                source: QueryExecutionError::Records(cause),
+            }
+        }
         QueryExecutionError::Records(cause) => {
             OpError::space_records(cause, OpError::RecallRecords)
         }
@@ -2320,6 +2332,43 @@ pub mod tests {
     use brain_planner::retrieval::router::Retriever;
     use brain_storage::wal::Lsn;
     use std::collections::HashSet;
+
+    /// A vocabulary identifier the read cannot use is an internal fault, not
+    /// unavailable storage: it never tells the caller to retry, while a
+    /// storage fault still does.
+    #[test]
+    fn a_vocabulary_fault_on_the_read_path_is_internal_not_retryable_storage() {
+        use crate::error::ErrorCode;
+        use brain_metadata::relation::types::RelationTypeOpError;
+        use brain_planner::executor::ResidentSpaceRecordsError;
+
+        let identity = brain_storage::SpaceIdentity::new(
+            brain_storage::NamespaceUuid::allocate(),
+            brain_core::SpaceId(uuid::Uuid::from_u128(1)),
+            uuid::Uuid::from_u128(2),
+        )
+        .expect("valid test identity");
+        let fault = resident_recall_execution_error(
+            identity,
+            QueryExecutionError::Records(ResidentSpaceRecordsError::RecallRelationType(
+                RelationTypeOpError::InvalidIdentifier {
+                    reason: "name must match [a-z][a-z0-9_]*".into(),
+                },
+            )),
+        );
+        assert!(
+            matches!(fault, OpError::RecallInvariant { .. }),
+            "{fault:?}"
+        );
+        assert_eq!(fault.error_code(), ErrorCode::InternalError);
+        assert!(!fault.to_string().contains("retry"), "{fault}");
+
+        let storage = resident_recall_execution_error(
+            identity,
+            QueryExecutionError::Records(ResidentSpaceRecordsError::InvalidWalCursor),
+        );
+        assert!(matches!(storage, OpError::RecallRecords(_)), "{storage:?}");
+    }
 
     #[test]
     fn resident_recall_lowering_keeps_typed_cause() {

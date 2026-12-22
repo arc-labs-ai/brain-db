@@ -1746,6 +1746,55 @@ fn a_question_spelling_a_coined_predicate_binds_it_as_the_relation() {
     });
 }
 
+/// A coined predicate names no relation type: its relationships are labelled
+/// `related_to` edges. A question binding one reads the space's facts and its
+/// graph and answers from them instead of failing the read.
+#[test]
+fn a_question_binding_a_coined_predicate_answers_from_its_facts_and_graph() {
+    run_in_glommio(|| async {
+        let corpus = Corpus::new();
+        let space = corpus.0.space;
+        let source = corpus.seed("Avery North lives in Lisbon.", 42);
+        let db = redb::Database::open(corpus.0.paths.records()).unwrap();
+        let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+        let avery = corpus.entity(&txn, space, NAME, source);
+        let live = predicate_intern_open(
+            &txn,
+            corpus.scope(space).space_id_bytes,
+            "live",
+            "reside in a place",
+            7,
+            1,
+        )
+        .unwrap();
+        corpus.fact(&txn, avery, live, source, "Lisbon");
+        txn.commit().unwrap();
+        drop(db);
+
+        let bound_live = |frame: &RecallResponseFrame| {
+            multihop(frame)
+                .slots
+                .as_ref()
+                .unwrap()
+                .rows
+                .contains(&RecallTraceSlot::Relation {
+                    resolution: RecallTraceSlotResolution::Resolved { value: live.raw() },
+                })
+        };
+        let mut req = request("Where does Avery North live?", "");
+        req.include_graph = true;
+        let frame = corpus.recall(req, None).await.unwrap();
+        assert!(bound_live(&frame));
+        assert_reverse_sources(&frame, &[source]);
+
+        // A possessed relative of the named person reaches no fact of its own.
+        let mut req = request("Where does Avery North's colleague live?", "");
+        req.include_graph = true;
+        let frame = corpus.recall(req, None).await.unwrap();
+        assert!(bound_live(&frame));
+    });
+}
+
 fn activity_corpus() -> (Corpus, [MemoryId; 2], MemoryId) {
     let corpus = Corpus::new();
     let space = corpus.0.space;

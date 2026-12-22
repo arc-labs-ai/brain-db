@@ -231,6 +231,24 @@ impl ResidentSpaceRecordsError {
             ) | Self::SearchWithdrawn(_)
         )
     }
+
+    /// The read met a vocabulary row the engine itself names wrongly: an
+    /// identifier no registry accepts, or a name bound to a conflicting row.
+    /// Storage answered; retrying the same read meets the same fault.
+    #[must_use]
+    pub fn is_internal_fault(&self) -> bool {
+        use brain_metadata::relation::types::RelationTypeOpError;
+        use brain_metadata::schema::predicate::PredicateOpError;
+        matches!(
+            self,
+            Self::RecallPredicate(
+                PredicateOpError::InvalidIdentifier { .. } | PredicateOpError::AlreadyExists { .. }
+            ) | Self::RecallRelationType(
+                RelationTypeOpError::InvalidIdentifier { .. }
+                    | RelationTypeOpError::AlreadyExists { .. }
+            )
+        )
+    }
 }
 
 impl From<RegistryError> for ResidentSpaceRecordsError {

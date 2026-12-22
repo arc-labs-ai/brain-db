@@ -4,7 +4,7 @@ use brain_core::{
     EdgeKindRef, EntityId, EntityTypeId, MemoryId, NodeRef, PredicateId, Relation, RelationId,
     RelationTypeId, StatementId, StatementObject,
 };
-use brain_metadata::relation::types::relation_type_lookup_by_qname;
+use brain_metadata::relation::types::relation_type_of_predicate;
 use brain_metadata::schema::predicate::predicate_get;
 use brain_metadata::statement::StatementEligibility;
 use brain_metadata::tables::{
@@ -13,7 +13,7 @@ use brain_metadata::tables::{
     entity_mention::MentionByMemoryKey,
     memory::{MemoryMetadata, MEMORIES_TABLE},
     relation::{relation_flags, RELATION_BY_EVIDENCE_TABLE, RELATION_METADATA_TABLE},
-    scope::{DeclScope, RowScope},
+    scope::RowScope,
     statement::{
         confidence_bucket, decode_object, evidence_overflow_key, subject_kind_byte,
         OpenStatementRows, StatementMetadata, EVIDENCE_OVERFLOW_TABLE,
@@ -359,8 +359,7 @@ impl ReverseLane<'_, '_, '_> {
         if !self.work.probe(ReverseReadStage::Relation) {
             return Ok(());
         }
-        let declaration = DeclScope::space(&predicate.namespace, scope.space_id_bytes);
-        let Some(kind) = relation_type_lookup_by_qname(txn, declaration, &predicate.name)? else {
+        let Some(kind) = relation_type_of_predicate(txn, &predicate, scope.space_id_bytes)? else {
             return Ok(());
         };
         let mut visited = Vec::new();

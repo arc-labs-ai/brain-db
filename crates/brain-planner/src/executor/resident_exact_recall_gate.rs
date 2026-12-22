@@ -1,6 +1,6 @@
 use brain_core::nodes::{statement::EvidenceSpan, EventId};
 use brain_core::{RelationId, StatementObject};
-use brain_metadata::relation::types::relation_type_lookup_by_qname;
+use brain_metadata::relation::types::relation_type_of_predicate;
 use brain_metadata::statement::StatementEligibility;
 use brain_metadata::tables::memory_payload::MemoryPayloadError;
 use brain_metadata::tables::relation::{relation_flags, RELATION_METADATA_TABLE};
@@ -416,9 +416,8 @@ impl<'a, 'snapshot> EvidenceView<'a, 'snapshot> {
         let Some(predicate) = predicate_get(txn, predicate_id).map_err(records)? else {
             return Ok(Err(VoteRefusal::RelationMismatch));
         };
-        let declaration = DeclScope::space(&predicate.namespace, self.scope.space_id_bytes);
-        if !relation_type_lookup_by_qname(txn, declaration, &predicate.name)
-            .map_err(records)?
+        if !relation_type_of_predicate(txn, &predicate, self.scope.space_id_bytes)
+            .map_err(ResidentSpaceRecordsError::from)?
             .is_some_and(|relation| relation.id.raw() == row.relation_type_id)
         {
             return Ok(Err(VoteRefusal::RelationMismatch));
