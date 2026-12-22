@@ -117,6 +117,7 @@ fn ground(text: &str, detections: &[Detected], facts: Vec<Value>, names: Value) 
             source: None,
             ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
             known: brain_core::nodes::KnownProperties::none(),
+            preceding: brain_core::nodes::PrecedingTurns::none(),
         },
         &findings,
         &schema,

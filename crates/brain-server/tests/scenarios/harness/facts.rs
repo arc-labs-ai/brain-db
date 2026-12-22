@@ -65,6 +65,14 @@ impl Role {
         }
     }
 
+    /// Words quoted verbatim that stand in for the referent `name` named
+    /// elsewhere, in the memory or an earlier turn of its session.
+    pub fn pro_form(quote: &str, name: &str, kind: Kind) -> Self {
+        Self {
+            value: json!({"quote": quote, "name": name, "kind": kind.key(), "ref": "pro_form"}),
+        }
+    }
+
     /// Words quoted verbatim that name no referent: a literal value.
     pub fn literal(quote: &str) -> Self {
         Self {

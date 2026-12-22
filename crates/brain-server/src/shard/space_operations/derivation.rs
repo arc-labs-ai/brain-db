@@ -9,6 +9,7 @@ use brain_core::nodes::assertion_derivation::{
     ComposedAssertions, DerivationAttemptContext, DerivationGeneration, DerivationKey,
     DerivationReceipt, DetectedSpans,
 };
+use brain_core::nodes::{PrecedingTurn, PrecedingTurns};
 use brain_core::{
     EntityId, EntityTypeId, ExtractorId, MemoryId, MemoryKind, NamespaceId, RelationId, RequestId,
     SessionId, SpaceId, StatementId, StatementKind, SubjectId,
@@ -16,7 +17,7 @@ use brain_core::{
 use brain_metadata::schema::declared::ActiveVocabulary;
 use brain_metadata::space_schema::{SchemaRebuildState, SchemaScan};
 use brain_metadata::tables::extraction_queue::EXTRACTION_QUEUE_TABLE;
-use brain_metadata::tables::memory::MEMORIES_TABLE;
+use brain_metadata::tables::memory::{session_predecessors, MEMORIES_TABLE};
 use brain_metadata::{
     extraction_queue_drain, extraction_queue_len, preview_schema_page,
     read_space_derivation_receipt, AdmissionInput, DerivationOrigin, DerivationSettlement,
@@ -675,6 +676,38 @@ impl SpaceOperations {
                 let known =
                     brain_metadata::known_properties(txn, read.keys(), scope, &entity_types, &text)
                         .map_err(port_unavailable)?;
+                let mut turns = Vec::with_capacity(PrecedingTurns::MAX);
+                for earlier in
+                    session_predecessors(txn, memory, &row, PrecedingTurns::MAX)
+                        .map_err(port_unavailable)?
+                {
+                    let earlier_row = memories
+                        .get(earlier.to_be_bytes())
+                        .map_err(port_unavailable)?
+                        .map(|row| row.value())
+                        .filter(|earlier| {
+                            earlier.is_active()
+                                && scope.owns(earlier.namespace_id, earlier.space_id_bytes)
+                                && earlier.subject() == row.subject()
+                        });
+                    let Some(earlier_row) = earlier_row else {
+                        continue;
+                    };
+                    // An earlier turn is context only: one whose words cannot
+                    // be read is left out, and the memory composes without it.
+                    match records.memory_source_from(txn, earlier, &earlier_row, read.keys()) {
+                        Ok((words, said, _)) => turns.extend(PrecedingTurn::new(
+                            said.as_ref()
+                                .and_then(|said| said.creator())
+                                .map(|creator| creator.name()),
+                            &words,
+                        )),
+                        Err(error) => {
+                            tracing::debug!(error = %error, "an earlier turn of the session is unreadable");
+                        }
+                    }
+                }
+                turns.reverse();
                 let attempt = DerivationAttemptContext::new(
                     key,
                     row.encoded_at_lsn,
@@ -683,7 +716,8 @@ impl SpaceOperations {
                     Arc::clone(vocabulary.schema()),
                 )
                 .map_err(port_unavailable)?
-                .with_known_properties(known);
+                .with_known_properties(known)
+                .with_preceding_turns(PrecedingTurns::new(turns));
                 inputs.push(
                     SpaceDerivationInput::new(
                         attempt,

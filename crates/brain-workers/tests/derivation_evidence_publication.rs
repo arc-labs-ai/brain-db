@@ -305,6 +305,7 @@ fn derive(malformed: bool, organized: bool) -> Published {
                 1_797_415_200_000_000_000,
             ),
             known: brain_core::nodes::KnownProperties::none(),
+            preceding: brain_core::nodes::PrecedingTurns::none(),
         },
         &findings,
         schema,

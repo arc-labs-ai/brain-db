@@ -7,6 +7,7 @@ use crate::time::Span;
 use super::assertion_derivation::{AssertionId, SchemaGenerationId};
 
 mod known;
+mod preceding;
 mod property;
 mod source;
 mod time;
@@ -14,6 +15,7 @@ mod validate;
 mod value;
 
 pub use known::{KnownProperties, KnownProperty};
+pub use preceding::{PrecedingTurn, PrecedingTurns};
 pub use property::{PropertyError, PropertyValues, StateProperty};
 pub use source::{AgentKind, SourceKind, Utterance, UtteranceParts, MAX_PARTICIPANTS};
 pub use source::{

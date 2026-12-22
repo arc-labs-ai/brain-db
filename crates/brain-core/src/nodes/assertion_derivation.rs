@@ -427,6 +427,7 @@ pub struct DerivationAttemptContext {
     ingested_at: IngestedAt,
     schema: Arc<AssertionSchema>,
     known: crate::nodes::KnownProperties,
+    preceding: crate::nodes::PrecedingTurns,
 }
 
 impl DerivationAttemptContext {
@@ -444,6 +445,7 @@ impl DerivationAttemptContext {
             ingested_at,
             schema,
             known: crate::nodes::KnownProperties::default(),
+            preceding: crate::nodes::PrecedingTurns::default(),
         })
     }
 
@@ -459,6 +461,20 @@ impl DerivationAttemptContext {
     #[must_use]
     pub const fn known_properties(&self) -> &crate::nodes::KnownProperties {
         &self.known
+    }
+
+    /// The attempt with the earlier turns of the memory's session, offered
+    /// to its composition as context for its references.
+    #[must_use]
+    pub fn with_preceding_turns(mut self, preceding: crate::nodes::PrecedingTurns) -> Self {
+        self.preceding = preceding;
+        self
+    }
+
+    /// The earlier turns of the memory's session offered to its composition.
+    #[must_use]
+    pub const fn preceding_turns(&self) -> &crate::nodes::PrecedingTurns {
+        &self.preceding
     }
 
     /// The memory's recorded ingestion time, identical on every replay of its write.
@@ -706,9 +722,15 @@ pub enum AdmissionDiagnosticKind {
     /// utterance (the speaker, the addressee, the reader, the speaker's group
     /// or the narrator) names no one the source context declares; the fact
     /// keeps its other fillers and omits this one, and no entity is created.
+    /// A role the composer labelled as a pro-form (words standing in for a
+    /// referent named elsewhere) is likewise left out when its name is the
+    /// words themselves or a name neither the memory, the earlier turns of
+    /// its session nor its source agents spell.
     /// - Anonymous note "I paid the rent" → the payment is kept without a subject.
     /// - Manual "You must reset the valve" with no declared audience group →
     ///   the rule is kept without a subject.
+    /// - Chat "They are so cute" with no earlier turn naming them and `They`
+    ///   named `They` → the fact is kept without a subject.
     UnresolvedReference,
     /// The proposed recurrence rule is not an RFC 5545 rule; the fact's time
     /// keeps its cited text and value without a rule.

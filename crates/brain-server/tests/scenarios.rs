@@ -30,6 +30,8 @@ mod ladder;
 mod premise;
 #[path = "scenarios/recall.rs"]
 mod recall;
+#[path = "scenarios/references.rs"]
+mod references;
 #[path = "scenarios/relations_graph.rs"]
 mod relations_graph;
 #[path = "scenarios/stages.rs"]

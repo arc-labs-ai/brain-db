@@ -28,6 +28,9 @@ pub enum Reply {
 struct Book {
     replies: HashMap<String, Reply>,
     calls: HashMap<String, usize>,
+    /// The earlier turns of its session the last compose call offered with
+    /// each memory text, as the call wrote them.
+    preceding: HashMap<String, Value>,
     unscripted: Vec<String>,
 }
 
@@ -87,6 +90,17 @@ impl Composer {
             .unwrap_or(0)
     }
 
+    /// The earlier turns of its session the last compose call for `text`
+    /// offered, as `[{"speaker", "text"}]`; `None` when it offered none.
+    pub fn preceding_turns_for(&self, text: &str) -> Option<Value> {
+        self.book
+            .lock()
+            .expect("provider book")
+            .preceding
+            .get(text)
+            .cloned()
+    }
+
     /// Memory texts a compose call named that no reply was recorded for.
     pub fn unscripted(&self) -> Vec<String> {
         self.book.lock().expect("provider book").unscripted.clone()
@@ -99,8 +113,9 @@ impl Drop for Composer {
     }
 }
 
-/// The memory text and whether the call is a follow-up, from a chat request.
-fn compose_call(request: &Value) -> Option<(String, bool)> {
+/// The memory text, whether the call is a follow-up, and the earlier turns
+/// it offered, from a chat request.
+fn compose_call(request: &Value) -> Option<(String, bool, Option<Value>)> {
     let parts: Vec<Value> = request["messages"]
         .as_array()?
         .iter()
@@ -108,7 +123,11 @@ fn compose_call(request: &Value) -> Option<(String, bool)> {
         .collect();
     let text = parts.iter().find(|part| part["sentences"].is_array())?["text"].as_str()?;
     let task = parts.iter().find(|part| part["instruction"].is_string())?;
-    Some((text.to_owned(), task["target_mentions"].is_array()))
+    Some((
+        text.to_owned(),
+        task["target_mentions"].is_array(),
+        task.get("preceding_turns").cloned(),
+    ))
 }
 
 fn empty_document() -> Value {
@@ -118,10 +137,14 @@ fn empty_document() -> Value {
 async fn answer(mut stream: TcpStream, book: Arc<Mutex<Book>>) {
     let request = read_request(&mut stream).await;
     let reply = match compose_call(&request) {
-        Some((_, true)) => Reply::Document(json!({"assertions": []})),
-        Some((text, false)) => {
+        Some((_, true, _)) => Reply::Document(json!({"assertions": []})),
+        Some((text, false, preceding)) => {
             let mut book = book.lock().expect("provider book");
             *book.calls.entry(text.clone()).or_default() += 1;
+            match preceding {
+                Some(turns) => book.preceding.insert(text.clone(), turns),
+                None => book.preceding.remove(&text),
+            };
             match book.replies.get(&text).cloned() {
                 Some(reply) => reply,
                 None => {

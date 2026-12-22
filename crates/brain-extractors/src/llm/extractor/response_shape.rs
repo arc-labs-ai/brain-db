@@ -111,6 +111,16 @@ pub fn compose_message(input: &ComposeInput<'_>) -> Result<String, ComposeFailur
     };
     task["output_conventions"] = json!(OUTPUT_CONVENTIONS);
     task["name_kinds"] = json!(name_kinds(input));
+    let preceding = input.preceding_turns();
+    if !preceding.is_empty() {
+        task["preceding_turns"] = Value::Array(
+            preceding
+                .as_slice()
+                .iter()
+                .map(|turn| json!({"speaker": turn.speaker(), "text": turn.text()}))
+                .collect(),
+        );
+    }
     let known = input.known_properties();
     if !known.is_empty() {
         task["known_properties"] = Value::Array(

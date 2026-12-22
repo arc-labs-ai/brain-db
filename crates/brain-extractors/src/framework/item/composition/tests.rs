@@ -101,6 +101,30 @@ fn compose_knowing(
     named: &[&str],
     known: &brain_core::nodes::KnownProperties,
 ) -> ComposedAssertions {
+    compose_in_session(
+        text,
+        document,
+        roles,
+        created_at,
+        ingested_at,
+        named,
+        known,
+        brain_core::nodes::PrecedingTurns::none(),
+    )
+}
+
+/// Composes a memory whose session held `preceding` before it.
+#[allow(clippy::too_many_arguments)]
+fn compose_in_session(
+    text: &str,
+    document: Value,
+    roles: Box<[AssertionRole]>,
+    created_at: Option<CreatedAt>,
+    ingested_at: u64,
+    named: &[&str],
+    known: &brain_core::nodes::KnownProperties,
+    preceding: &brain_core::nodes::PrecedingTurns,
+) -> ComposedAssertions {
     let groups = if named.is_empty() {
         Box::default()
     } else {
@@ -189,6 +213,7 @@ fn compose_knowing(
             source: Some(&source),
             ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(ingested_at),
             known,
+            preceding,
         },
         &findings,
         &schema,
@@ -2720,4 +2745,149 @@ fn a_rule_that_is_not_rfc_5545_is_noted_and_the_time_kept() {
         AdmissionDiagnosticKind::TimeInvalidRecurrence,
         "facts[0].time.rule"
     ));
+}
+
+/// Composes `text` from `roles` of one fact quoting `quote`, in a session
+/// whose earlier turns were `turns`.
+fn compose_after_turns(
+    text: &str,
+    quote: &str,
+    roles: Value,
+    turns: &[&str],
+) -> ComposedAssertions {
+    let mut row = fact(quote);
+    row["predicate"] =
+        json!({"base_form": "have", "definition": "own or keep", "symmetric": false});
+    row["roles"] = roles;
+    let preceding = brain_core::nodes::PrecedingTurns::new(
+        turns
+            .iter()
+            .filter_map(|turn| brain_core::nodes::PrecedingTurn::new(Some("Nate"), turn)),
+    );
+    compose_in_session(
+        text,
+        json!({"assertions": [row]}),
+        Box::default(),
+        None,
+        0,
+        &[],
+        brain_core::nodes::KnownProperties::none(),
+        &preceding,
+    )
+}
+
+/// The referent names the decoded fact at `index` holds in its roles.
+fn role_names(output: &ComposedAssertions, index: usize) -> Vec<String> {
+    let CandidateOutcome::Decoded(candidate) = &output.as_slice()[index].outcome else {
+        panic!("fact {index} is decoded")
+    };
+    candidate
+        .fields()
+        .filter_map(|field| match field.value() {
+            CandidateSlot::Entity(entity) => entity.resolved_name().map(str::to_owned),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_pro_form_takes_the_name_an_earlier_turn_of_its_session_spells() {
+    let text = "I've had them for 3 years.";
+    let output = compose_after_turns(
+        text,
+        "I've had them for 3 years",
+        json!([
+            {"role": "subject", "quote": "I", "ref": "speaker"},
+            {"role": "object", "quote": "them", "name": "turtles", "kind": "thing", "ref": "pro_form"}
+        ]),
+        &["Here's a photo of my turtles!"],
+    );
+    assert!(rejections(&output).is_empty());
+    assert_eq!(role_names(&output, 0), ["turtles"]);
+    assert!(!has_diagnostic(
+        &output,
+        AdmissionDiagnosticKind::UnresolvedReference,
+        "facts[0].roles[1]"
+    ));
+}
+
+#[test]
+fn a_pro_form_no_turn_names_is_left_out_and_the_fact_kept() {
+    let text = "I've had them for 3 years.";
+    // No earlier turn, and a name neither this memory nor any turn spells.
+    for (turns, name) in [
+        (&[][..], "turtles"),
+        (&["Here's a photo of my turtles!"][..], "tortoises"),
+    ] {
+        let output = compose_after_turns(
+            text,
+            "I've had them for 3 years",
+            json!([
+                {"role": "subject", "quote": "I", "ref": "speaker"},
+                {"role": "object", "quote": "them", "name": name, "kind": "thing", "ref": "pro_form"}
+            ]),
+            turns,
+        );
+        assert!(rejections(&output).is_empty(), "{name}");
+        assert!(role_names(&output, 0).is_empty(), "{name}");
+        assert!(
+            has_diagnostic(
+                &output,
+                AdmissionDiagnosticKind::UnresolvedReference,
+                "facts[0].roles[1]"
+            ),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_pro_form_named_by_its_own_words_or_unnamed_is_never_a_referent() {
+    let text = "They are so cute.";
+    // Live-dumped shape: the composer named the pronoun by itself.
+    for subject in [
+        json!({"role": "subject", "quote": "They", "name": "They", "kind": "person", "ref": "pro_form"}),
+        json!({"role": "subject", "quote": "They", "ref": "pro_form"}),
+    ] {
+        let output = compose_after_turns(
+            text,
+            "They are so cute",
+            json!([subject]),
+            &["Here's a photo of my turtles!"],
+        );
+        assert!(rejections(&output).is_empty());
+        assert!(role_names(&output, 0).is_empty());
+        assert!(has_diagnostic(
+            &output,
+            AdmissionDiagnosticKind::UnresolvedReference,
+            "facts[0].roles[0]"
+        ));
+    }
+}
+
+#[test]
+fn a_pro_form_may_name_a_referent_this_memory_spells_or_a_source_agent() {
+    // The antecedent in the same memory; and the creator, Ana, in the third person.
+    for (text, quote, words, name) in [
+        (
+            "Kai bought a kayak and I've had it for 3 years.",
+            "I've had it for 3 years",
+            "it",
+            "kayak",
+        ),
+        (
+            "She has had them for 3 years.",
+            "She has had them for 3 years",
+            "She",
+            "Ana",
+        ),
+    ] {
+        let output = compose_after_turns(
+            text,
+            quote,
+            json!([{"role": "subject", "quote": words, "name": name, "kind": "thing", "ref": "pro_form"}]),
+            &[],
+        );
+        assert_eq!(role_names(&output, 0), [name], "{text}");
+    }
 }

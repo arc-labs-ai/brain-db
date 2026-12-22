@@ -992,6 +992,20 @@ impl Fact {
                 }
                 continue;
             }
+            if reference == Some(Reference::ProForm) {
+                let words = match &surface {
+                    Surface::Quote(words) | Surface::Value(words) => words.as_ref(),
+                };
+                if !name
+                    .as_deref()
+                    .is_some_and(|name| names_antecedent(input, span, words, name))
+                {
+                    evidence
+                        .diagnostics
+                        .push((AdmissionDiagnosticKind::UnresolvedReference, role_path));
+                    continue;
+                }
+            }
             let grounded = match &surface {
                 Surface::Value(value) if holds_referent(slot) => {
                     ground_participant_value(input, span, value, quoted_roles.contains(&role))
@@ -1563,6 +1577,30 @@ fn ground_participant_value(
     } else {
         ParticipantValue::Ungrounded
     }
+}
+
+/// Whether `name` names the referent the pro-form `words` of a fact at `fact`
+/// stand in for: a name other than the words themselves, spelled as whole
+/// words in the memory or in an earlier turn of its session, or the name of
+/// one of the memory's source agents. Anything else leaves the reference
+/// unresolved, so the words never become a referent of their own.
+/// - Chat turn "I've had them for 3 years" after the turn "I just got two
+///   turtles!", with `them` named `turtles` → names the antecedent.
+/// - The same turn with `them` named `them`, or named `tortoises` that no
+///   turn spells → unresolved.
+fn names_antecedent(input: ComposeInput<'_>, fact: Span, words: &str, name: &str) -> bool {
+    let name = name.trim();
+    let folded = |text: &str| text.trim().to_lowercase();
+    if name.is_empty() || folded(name) == folded(words) {
+        return false;
+    }
+    names_source_agent(input.source(), fact, name)
+        || memory_mention(input.memory_text(), name).is_some()
+        || input
+            .preceding_turns()
+            .as_slice()
+            .iter()
+            .any(|turn| memory_mention(turn.text(), name).is_some())
 }
 
 /// Whether `value` is the name of the memory's creator, the creator of the

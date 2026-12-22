@@ -26,6 +26,10 @@ pub enum Reference {
     Narrator,
     /// A proper name.
     Named,
+    /// Words that stand in for a referent named elsewhere, in the memory or
+    /// in the turns of its session before it; the role's name is that
+    /// referent's name.
+    ProForm,
     /// Any other description.
     Described,
 }
@@ -47,7 +51,7 @@ impl Reference {
     /// referent the memory mentions.
     #[must_use]
     pub const fn is_deictic(self) -> bool {
-        !matches!(self, Self::Named | Self::Described)
+        !matches!(self, Self::Named | Self::ProForm | Self::Described)
     }
 
     /// Who the words of a fact at `fact` denote under `source`.
@@ -80,7 +84,7 @@ impl Reference {
             Self::SpeakerGroup => utterance
                 .organization()
                 .map(|_| CandidateSourceRole::Organization),
-            Self::Named | Self::Described => return Resolution::Mentioned,
+            Self::Named | Self::ProForm | Self::Described => return Resolution::Mentioned,
         };
         role.map_or(Resolution::Unresolved, Resolution::Agent)
     }

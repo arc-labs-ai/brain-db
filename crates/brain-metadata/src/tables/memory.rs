@@ -112,6 +112,57 @@ pub fn space_timeline_memory_id(key: &[u8; SPACE_TIMELINE_KEY_LEN]) -> [u8; 16] 
     key[28..44].try_into().expect("sixteen memory ID bytes")
 }
 
+/// Timeline rows one [`session_predecessors`] call reads at most, whatever
+/// the session holds: other sessions' rows interleave with the session's own.
+pub const SESSION_PREDECESSOR_SCAN_ROWS: usize = 256;
+
+/// The memories of `row`'s session in its space that were ingested before
+/// `row`, newest first, at most `limit` of them, among the last
+/// [`SESSION_PREDECESSOR_SCAN_ROWS`] timeline rows before it. A memory with no
+/// session (`0`) has none. A memory named here may since have been forgotten
+/// or belong to another subject; the caller reads each one's live row.
+///
+/// # Errors
+/// Storage errors from the timeline index.
+pub fn session_predecessors(
+    txn: &ReadTransaction,
+    id: MemoryId,
+    row: &MemoryMetadata,
+    limit: usize,
+) -> Result<Vec<MemoryId>, redb::Error> {
+    if row.session_id == 0 || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let upper = space_timeline_key(
+        row.namespace_id,
+        row.space_id_bytes,
+        row.ingested_at,
+        0,
+        id.to_be_bytes(),
+    );
+    let lower = space_timeline_prefix_space(row.namespace_id, row.space_id_bytes);
+    let timeline = txn.open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE)?;
+    let mut found = Vec::with_capacity(limit);
+    for entry in timeline
+        .range(lower.as_slice()..upper.as_slice())?
+        .rev()
+        .take(SESSION_PREDECESSOR_SCAN_ROWS)
+    {
+        let (key, _) = entry?;
+        let Ok(key) = <&[u8; SPACE_TIMELINE_KEY_LEN]>::try_from(key.value()) else {
+            continue;
+        };
+        if space_timeline_session_id(key) != row.session_id {
+            continue;
+        }
+        found.push(MemoryId::from_be_bytes(space_timeline_memory_id(key)));
+        if found.len() == limit {
+            break;
+        }
+    }
+    Ok(found)
+}
+
 /// Prefix matching every row for a `(namespace, space)` — useful for
 /// cleanup and for the in-context worker scan that further narrows by
 /// `ingested_at`.

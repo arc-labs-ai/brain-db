@@ -62,6 +62,7 @@ impl KeptComposition {
             && kept.ingested_at() == attempt.ingested_at()
             && kept.source_context() == attempt.source_context()
             && kept.known_properties() == attempt.known_properties()
+            && kept.preceding_turns() == attempt.preceding_turns()
             && *self.text == **input.text()
     }
 

@@ -187,6 +187,7 @@ fn run_detected(
             source: None,
             ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
             known: brain_core::nodes::KnownProperties::none(),
+            preceding: brain_core::nodes::PrecedingTurns::none(),
         },
         ExtractionPlan {
             compose: ComposeStageLimits {
@@ -342,6 +343,7 @@ fn a_followup_quantity_can_refer_to_a_prior_total() {
             source: None,
             ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
             known: brain_core::nodes::KnownProperties::none(),
+            preceding: brain_core::nodes::PrecedingTurns::none(),
         },
         &findings,
         &schema,
@@ -406,6 +408,7 @@ fn a_followup_fact_with_an_invalid_time_is_admitted_with_its_time_degraded() {
             source: None,
             ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
             known: brain_core::nodes::KnownProperties::none(),
+            preceding: brain_core::nodes::PrecedingTurns::none(),
         },
         &findings,
         &schema,
@@ -575,6 +578,7 @@ fn ground_fact(
             source: None,
             ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
             known: brain_core::nodes::KnownProperties::none(),
+            preceding: brain_core::nodes::PrecedingTurns::none(),
         },
         &findings,
         &schema,
@@ -1079,6 +1083,7 @@ fn extract_values(case: &ValueCase) -> (DetectedSpans, ComposedAssertions) {
             source: None,
             ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
             known: brain_core::nodes::KnownProperties::none(),
+            preceding: brain_core::nodes::PrecedingTurns::none(),
         },
         ExtractionPlan {
             compose: ComposeStageLimits {
@@ -1248,6 +1253,7 @@ fn compose_named(text: &str, reply: Value) -> ComposedAssertions {
             source: None,
             ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
             known: brain_core::nodes::KnownProperties::none(),
+            preceding: brain_core::nodes::PrecedingTurns::none(),
         },
         ExtractionPlan {
             compose: ComposeStageLimits {
@@ -1406,6 +1412,7 @@ fn ground_roles(text: &str, creator: Option<&str>, roles: Value, detected: &[&st
             source: source.as_ref(),
             ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
             known: brain_core::nodes::KnownProperties::none(),
+            preceding: brain_core::nodes::PrecedingTurns::none(),
         },
         &findings,
         &schema,

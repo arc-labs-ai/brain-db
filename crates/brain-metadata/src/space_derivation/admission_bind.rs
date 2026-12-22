@@ -598,6 +598,23 @@ impl<'a> AdmissionBindings<'a> {
             }
             CandidateEntityRef::Named(named) => {
                 let quote = self.input.citation(CitationRef::Text(named.span))?;
+                // A name with no referent kind, no proposed type and no
+                // detection is no evidence of an entity: it binds only an
+                // entity the space already knows, else stays the cited words.
+                if named.label.is_none()
+                    && proposed_type.is_none()
+                    && !self.detects_name_at(quote.span())
+                {
+                    let citation = Citation::Span(quote.span());
+                    if let Some(known) = self.known_named(quote.text(), name, citation) {
+                        return Ok(known);
+                    }
+                    return Ok(BoundEntity {
+                        value: cited(Value::Literal(quote.text().into()), citation),
+                        entity_type: None,
+                        downgrade: Some(DowngradeReason::MissingEntityEvidence),
+                    });
+                }
                 (
                     EntityEvidence::Named {
                         span: quote.span(),

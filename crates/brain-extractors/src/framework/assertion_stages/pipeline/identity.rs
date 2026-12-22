@@ -264,7 +264,20 @@ pub fn unify(
     naming_facts(text, &referents, rows, &occurrences, &mut spellings);
 
     let mut referent_of = referents_of(&mut spellings);
-    weigh_evidence(labels, text, &occurrences, &mut spellings, &mut referent_of);
+    let preceding: Vec<&str> = input
+        .preceding_turns()
+        .as_slice()
+        .iter()
+        .map(|turn| turn.text())
+        .collect();
+    weigh_evidence(
+        labels,
+        text,
+        &preceding,
+        &occurrences,
+        &mut spellings,
+        &mut referent_of,
+    );
     rewrite(labels, rows, &occurrences, &spellings, &referent_of);
 }
 
@@ -440,10 +453,12 @@ impl SplitKinds {
 /// (`quote ≠ name`), or a detected head of a description the composer left
 /// unnamed (an occurrence grounding gave no kind and no name). A referent
 /// with a listed name, a naming fact, a role citing a detected span, or a
-/// role whose quote is its name is not one.
+/// role whose quote is its name is not one. A name an earlier turn of the
+/// memory's session marks as a proper name is evidenced as it is there.
 fn weigh_evidence(
     labels: &DetectionLabels,
     text: &str,
+    preceding: &[&str],
     occurrences: &[Occurrence],
     spellings: &mut Spellings,
     referent_of: &mut [Referent],
@@ -488,7 +503,9 @@ fn weigh_evidence(
         let others = (0..count)
             .filter(|&other| roots[other] != root)
             .map(|other| &*spellings.rows[other].text);
-        if !name_evidence(text, name, person, composed[root], others) {
+        if !name_evidence(text, name, person, composed[root], others)
+            && !preceding.iter().any(|turn| words_mark_name(turn, name))
+        {
             referent_of[index].evidenced = false;
         }
     }
@@ -520,6 +537,12 @@ pub fn name_evidence<'a>(
             let other = sense(other);
             !other.is_empty() && spells_inside(&sense(name), &other)
         })
+}
+
+/// Whether `text` writes a word of `name` as a proper name, away from a
+/// sentence start.
+fn words_mark_name(text: &str, name: &str) -> bool {
+    name.split_whitespace().any(|word| marked_in(text, word))
 }
 
 /// Whether `word` occurs in `text`, away from a sentence start, written with

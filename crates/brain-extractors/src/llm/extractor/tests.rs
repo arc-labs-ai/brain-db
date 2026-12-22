@@ -698,7 +698,8 @@ fn compose_rules_resolve_pronouns_in_every_role_and_read_ability_as_actual() {
     let predication = compose_rule(10);
     for clause in [
         "A pronoun or other pro-form in any role, not only a possessive, is never a value",
-        "leave the role out when nothing in the memory resolves it",
+        "give the role ref pro_form and the name of the referent it refers to",
+        "leave the role out when nothing in the memory or preceding_turns resolves it",
     ] {
         assert!(predication.contains(clause), "{clause}");
     }
@@ -707,6 +708,7 @@ fn compose_rules_resolve_pronouns_in_every_role_and_read_ability_as_actual() {
         "An ability or capacity the subject has now",
         "use actual",
         "“The robot could fail” → possible",
+        "is considering or is unsure of is possible, never actual",
     ] {
         assert!(modality.contains(clause), "{clause}");
     }
@@ -796,6 +798,7 @@ fn compose_reference_time_is_the_said_at_else_the_ingestion_time() {
                 source: memory.source_context.as_ref(),
                 ingested_at: memory.ingested_at,
                 known: brain_core::nodes::KnownProperties::none(),
+                preceding: brain_core::nodes::PrecedingTurns::none(),
             },
             &findings,
             &schema,
@@ -2265,6 +2268,7 @@ fn compose_retains_the_provider_retry_hint_for_deferred_windows() {
             source: None,
             ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
             known: brain_core::nodes::KnownProperties::none(),
+            preceding: brain_core::nodes::PrecedingTurns::none(),
         },
         &findings,
         &schema,
@@ -2388,6 +2392,7 @@ async fn compose_provider_request(
             source: None,
             ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
             known: brain_core::nodes::KnownProperties::none(),
+            preceding: brain_core::nodes::PrecedingTurns::none(),
         },
         &findings,
         &schema,
@@ -2564,6 +2569,7 @@ fn the_compose_task_offers_the_known_properties_of_the_memorys_referents_in_each
                     source: None,
                     ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
                     known,
+                    preceding: brain_core::nodes::PrecedingTurns::none(),
                 },
                 &findings,
                 &schema,
@@ -2591,4 +2597,106 @@ fn the_compose_task_offers_the_known_properties_of_the_memorys_referents_in_each
             "{text}: nothing offered when the space records nothing"
         );
     }
+}
+
+#[test]
+fn the_compose_task_offers_the_sessions_earlier_turns_oldest_first_and_none_without_them() {
+    let schema = AssertionSchema::new(
+        SchemaGenerationId::from_bytes([1; 32]),
+        Box::new([]),
+        Box::new([]),
+        SchemaViewLimits {
+            max_entries: 16,
+            max_text_bytes: 1024,
+        },
+    )
+    .unwrap();
+    let text = "I've had them for 3 years.";
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let findings = DetectInput {
+        memory_id: memory(text).id,
+        text,
+        schema: &schema,
+        deadline,
+        limits: DetectLimits {
+            max_group_windows: 1,
+            max_findings: 1,
+        },
+    }
+    .complete(Vec::new())
+    .unwrap();
+    let turns = brain_core::nodes::PrecedingTurns::new([
+        brain_core::nodes::PrecedingTurn::new(Some("Nate"), "Here's a photo of my turtles!")
+            .unwrap(),
+        brain_core::nodes::PrecedingTurn::new(None, "They look so happy.").unwrap(),
+    ]);
+    let task = |preceding| {
+        let input = ComposeInput::new(
+            text,
+            MemoryOrigin {
+                source: None,
+                ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
+                known: brain_core::nodes::KnownProperties::none(),
+                preceding,
+            },
+            &findings,
+            &schema,
+            deadline,
+            ComposeStageLimits {
+                max_document_bytes: 1024,
+                candidates: ComposeLimits {
+                    max_candidates: 4,
+                    max_roles: 4,
+                },
+            },
+        )
+        .unwrap();
+        let memory: Value = serde_json::from_str(&super::compose_memory(&input).unwrap()).unwrap();
+        // The earlier turns are context: the memory's own text is unchanged.
+        assert_eq!(memory["text"], text);
+        serde_json::from_str::<Value>(&super::compose_message(&input).unwrap()).unwrap()
+    };
+    assert_eq!(
+        task(&turns)["preceding_turns"],
+        serde_json::json!([
+            {"speaker": "Nate", "text": "Here's a photo of my turtles!"},
+            {"speaker": null, "text": "They look so happy."}
+        ])
+    );
+    assert!(task(brain_core::nodes::PrecedingTurns::none())
+        .get("preceding_turns")
+        .is_none());
+}
+
+#[test]
+fn the_compose_schema_and_prompt_state_the_meaning_of_pro_forms_modality_and_kinds() {
+    let schema = crate::framework::item::composition::response_schema();
+    for variant in schema["$defs"]["role"]["anyOf"].as_array().unwrap() {
+        let labels: Vec<_> = variant["properties"]["ref"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(labels.contains(&"pro_form"), "{labels:?}");
+        let meaning = variant["properties"]["ref"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(meaning.contains("pro_form:"), "{meaning}");
+    }
+    let assertion = &schema["$defs"]["assertion"]["properties"];
+    let modality = assertion["modality"]["description"].as_str().unwrap();
+    for value in assertion["modality"]["enum"].as_array().unwrap() {
+        let value = value.as_str().unwrap();
+        assert!(
+            modality.contains(&format!("{value}:")),
+            "{value} has no meaning"
+        );
+    }
+    let kind = schema["$defs"]["role"]["anyOf"][0]["properties"]["kind"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(kind.contains("give it no name"), "{kind}");
+    assert!(super::INSTRUCTION.contains("preceding_turns"));
+    assert!(super::INSTRUCTION.contains("pro_form"));
 }

@@ -114,6 +114,9 @@ pub struct MemoryOrigin<'a> {
     /// The single-valued properties the space records for the referents the
     /// memory names; a composed fact stating a new value of one cites it.
     pub known: &'a brain_core::nodes::KnownProperties,
+    /// The earlier turns of the memory's session, oldest first: context for
+    /// the memory's references, never evidence for its facts.
+    pub preceding: &'a brain_core::nodes::PrecedingTurns,
 }
 
 impl<'a> MemoryOrigin<'a> {
@@ -123,6 +126,7 @@ impl<'a> MemoryOrigin<'a> {
             source: attempt.source_context(),
             ingested_at: attempt.ingested_at(),
             known: attempt.known_properties(),
+            preceding: attempt.preceding_turns(),
         }
     }
 }
@@ -253,6 +257,13 @@ impl<'a> ComposeInput<'a> {
     #[must_use]
     pub const fn known_properties(&self) -> &'a brain_core::nodes::KnownProperties {
         self.origin.known
+    }
+
+    /// The earlier turns of the memory's session offered to the composer,
+    /// oldest first.
+    #[must_use]
+    pub const fn preceding_turns(&self) -> &'a brain_core::nodes::PrecedingTurns {
+        self.origin.preceding
     }
 
     /// The time the whole memory's relative expressions resolve against.
