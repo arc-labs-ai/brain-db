@@ -57,6 +57,7 @@ pub async fn format(snap: &Snapshot<'_>) -> String {
     emit_up(&mut s);
     emit_shards_total(&mut s, snap.shards);
     emit_derivation_admission(&mut s);
+    emit_provider_limiters(&mut s);
     emit_derivation_timing(&mut s);
     emit_connection_basic(&mut s, snap.connections);
     emit_process_uptime(&mut s, snap.started_at, snap.started_at_unix_secs);
@@ -241,6 +242,116 @@ fn emit_derivation_timing(out: &mut String) {
         "counter",
     );
     emit_scalar(out, "brain_llm_provider_throttles_total", throttles);
+}
+
+/// Each provider key's adaptive call window, summed per dialect and model.
+///
+/// Keys are credentials, so they are never a label: one series per
+/// (provider, model) adds up every key serving it.
+fn emit_provider_limiters(out: &mut String) {
+    use std::collections::BTreeMap;
+
+    #[derive(Default)]
+    struct Sum {
+        keys: u64,
+        window: u64,
+        in_flight: u64,
+        waiting: u64,
+        throttles: [u64; 5],
+        paused_ms: u64,
+        overloaded: u64,
+    }
+
+    let mut sums: BTreeMap<(&'static str, String), Sum> = BTreeMap::new();
+    for summary in brain_llm::providers::pool::global().limiter_summaries() {
+        let sum = sums
+            .entry((summary.label.provider, summary.label.model.to_string()))
+            .or_default();
+        sum.keys += 1;
+        sum.window += u64::from(summary.limit.window);
+        sum.in_flight += u64::from(summary.limit.in_flight);
+        sum.waiting += summary.waiting as u64;
+        for (total, count) in sum.throttles.iter_mut().zip(summary.limit.throttles) {
+            *total += count;
+        }
+        sum.paused_ms += summary.limit.paused_ms;
+        sum.overloaded += summary.overloaded;
+    }
+    type Series = (&'static str, &'static str, fn(&Sum) -> u64);
+    let gauges: [Series; 5] = [
+        (
+            "brain_llm_provider_keys",
+            "Provider keys with a call window.",
+            |sum| sum.keys,
+        ),
+        (
+            "brain_llm_provider_window_calls",
+            "Calls the provider keys' adaptive windows admit at once.",
+            |sum| sum.window,
+        ),
+        (
+            "brain_llm_provider_window_in_flight",
+            "Calls the provider keys hold right now.",
+            |sum| sum.in_flight,
+        ),
+        (
+            "brain_llm_provider_window_waiting",
+            "Calls queued for a slot in a provider key's window.",
+            |sum| sum.waiting,
+        ),
+        (
+            "brain_llm_provider_paused_ms_total",
+            "Milliseconds provider keys were paused by a provider's retry-after.",
+            |sum| sum.paused_ms,
+        ),
+    ];
+    for (name, help, read) in gauges {
+        let kind = if name.ends_with("_total") {
+            "counter"
+        } else {
+            "gauge"
+        };
+        emit_header(out, name, help, kind);
+        for ((provider, model), sum) in &sums {
+            let _ = writeln!(
+                out,
+                "{name}{{provider=\"{provider}\",model=\"{}\"}} {}",
+                escape_label(model),
+                read(sum)
+            );
+        }
+    }
+    emit_header(
+        out,
+        "brain_llm_provider_refusals_total",
+        "Capacity refusals from providers, by kind: rate, ramp, overloaded, spend_cap, refused.",
+        "counter",
+    );
+    for ((provider, model), sum) in &sums {
+        for throttle in brain_llm::providers::limiter::Throttle::ALL {
+            let _ = writeln!(
+                out,
+                "brain_llm_provider_refusals_total{{provider=\"{provider}\",model=\"{}\",kind=\"{}\"}} {}",
+                escape_label(model),
+                throttle.as_str(),
+                sum.throttles[throttle.index()]
+            );
+        }
+    }
+    emit_header(
+        out,
+        "brain_llm_provider_overloaded_total",
+        "Calls refused before sending because a provider key's window could not admit them in time.",
+        "counter",
+    );
+    for ((provider, model), sum) in &sums {
+        let _ = writeln!(
+            out,
+            "brain_llm_provider_overloaded_total{{provider=\"{provider}\",model=\"{}\"}} {}",
+            escape_label(model),
+            sum.overloaded
+        );
+    }
 }
 
 /// What provider calls are holding right now, and the most they ever held.

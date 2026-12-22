@@ -3,7 +3,9 @@
 //! What bounds in-flight work is data and external capacity, never a count of
 //! memories or spaces: each attempt reserves the bytes its derivation state
 //! occupies from the shard's share of the machine's derivation budget, then
-//! waits for its tenant's and the shard's provider call permits. The
+//! waits for its tenant's provider call slot and the shard's call permit. A
+//! tenant's slots are its share of the adaptive window of the provider key its
+//! completions resolve to, so their count follows what the provider accepts. The
 //! scheduler keeps loading queued memories, space after space, while the
 //! memories it holds stay under the shard's resident-memory bound, so the
 //! provider permits stay busy however the pending work is spread over spaces.
@@ -12,6 +14,7 @@ use std::cell::Cell;
 
 use brain_core::bounds::{MachineBounds, PER_MEMORY_PREP_BYTES};
 use brain_core::derivation_timing::{InFlight, Reservation};
+use brain_llm::providers::limiter::{ProviderSlot, ProviderSlots};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
 /// Bytes are counted on the semaphore in KiB, so a budget of terabytes still
@@ -21,16 +24,25 @@ const BYTE_UNIT: u64 = 1024;
 /// Machine capacities of the three resources an attempt acquires, and the
 /// queued memories the scheduler holds loaded at once.
 pub struct SpacePermitLimits {
-    tenant: usize,
+    tenant: TenantSlots,
     shard: usize,
     bytes: u64,
     resident_rows: usize,
 }
 
+/// How a tenant's provider call slots are sized.
+enum TenantSlots {
+    /// The tenant's share of its provider key's adaptive window.
+    Adaptive,
+    /// A fixed count.
+    #[cfg(test)]
+    Fixed(usize),
+}
+
 impl SpacePermitLimits {
     pub fn from_bounds(bounds: &MachineBounds) -> Self {
         Self {
-            tenant: bounds.tenant_llm_calls,
+            tenant: TenantSlots::Adaptive,
             shard: bounds.llm_fanout.min(bounds.requests_per_shard),
             bytes: bounds.derivation_preparation_bytes,
             resident_rows: bounds.inflight_memories.max(1),
@@ -49,14 +61,19 @@ impl SpacePermitLimits {
         SpacePermits::new(self.shard.min(batch_size), self.bytes, probing)
     }
 
-    pub fn new_tenant(&self) -> Semaphore {
-        Semaphore::new(self.tenant)
+    /// The provider call slots of the namespace named `namespace`.
+    pub fn new_tenant(&self, namespace: &str) -> ProviderSlots {
+        match self.tenant {
+            TenantSlots::Adaptive => brain_llm::providers::pool::namespace_slots(namespace),
+            #[cfg(test)]
+            TenantSlots::Fixed(slots) => ProviderSlots::fixed(slots),
+        }
     }
 
     #[cfg(test)]
     pub fn fixture(tenant: usize, shard: usize, bytes: u64) -> Self {
         Self {
-            tenant,
+            tenant: TenantSlots::Fixed(tenant),
             shard,
             bytes,
             resident_rows: usize::MAX,
@@ -112,7 +129,7 @@ impl SpacePermits {
     /// whole budget takes the whole budget.
     pub async fn acquire<'a, 't>(
         &'a self,
-        tenant: &'t Semaphore,
+        tenant: &'t ProviderSlots,
         bytes: u64,
     ) -> Option<AttemptPermits<'a, 't>> {
         if self.shard.is_closed() {
@@ -122,7 +139,7 @@ impl SpacePermits {
             .unwrap_or(u32::MAX)
             .clamp(1, self.byte_units);
         let reserved = self.bytes.acquire_many(units).await.ok()?;
-        let tenant = tenant.acquire().await.ok()?;
+        let tenant = tenant.admit().await?;
         let shard = self.shard.acquire().await.ok()?;
         if self.shard.is_closed() {
             return None;
@@ -166,7 +183,7 @@ impl SpacePermits {
 }
 
 pub struct AttemptPermits<'a, 't> {
-    tenant: SemaphorePermit<'t>,
+    tenant: ProviderSlot<'t>,
     shard: SemaphorePermit<'a>,
     memory: PreparationPermit<'a>,
 }
@@ -205,7 +222,11 @@ mod tests {
     #[test]
     fn ten_thousand_waiters_respect_every_permit() {
         glommio::LocalExecutor::default().run(async {
-            let tenants = [Semaphore::new(2), Semaphore::new(2), Semaphore::new(2)];
+            let tenants = [
+                ProviderSlots::fixed(2),
+                ProviderSlots::fixed(2),
+                ProviderSlots::fixed(2),
+            ];
             let pool = SpacePermits::new(4, 3 * BYTE_UNIT, false);
             let active = [Cell::new(0), Cell::new(0), Cell::new(0)];
             let shard_active = Cell::new(0);
@@ -247,29 +268,29 @@ mod tests {
             assert_eq!(pool.peak(), 3);
             assert_eq!(pool.shard.available_permits(), 4);
             assert_eq!(pool.bytes.available_permits(), 3);
-            assert!(tenants.iter().all(|tenant| tenant.available_permits() == 2));
+            assert!(tenants.iter().all(|tenant| tenant.available() == 2));
         });
     }
 
     #[test]
     fn errors_and_cancellation_release_partial_and_complete_acquisitions() {
         glommio::LocalExecutor::default().run(async {
-            let tenant = Semaphore::new(1);
+            let tenant = ProviderSlots::fixed(1);
             let pool = SpacePermits::new(1, BYTE_UNIT, false);
             {
                 let _shard = pool.shard.try_acquire().unwrap();
                 let mut waiting = Box::pin(pool.acquire(&tenant, BYTE_UNIT));
                 assert!(poll_once(waiting.as_mut()).await.is_none());
-                assert_eq!(tenant.available_permits(), 0);
+                assert_eq!(tenant.available(), 0);
                 drop(waiting);
-                assert_eq!(tenant.available_permits(), 1);
+                assert_eq!(tenant.available(), 1);
             }
             {
                 let _memory = pool.bytes.try_acquire().unwrap();
                 let mut waiting = Box::pin(pool.acquire(&tenant, BYTE_UNIT));
                 assert!(poll_once(waiting.as_mut()).await.is_none());
                 assert_eq!(
-                    (tenant.available_permits(), pool.shard.available_permits()),
+                    (tenant.available(), pool.shard.available_permits()),
                     (1, 1),
                     "an attempt waiting for bytes holds no provider permit"
                 );
@@ -291,7 +312,7 @@ mod tests {
             drop(running);
             assert_eq!(pool.bytes.available_permits(), 1);
             assert_eq!(pool.shard.available_permits(), 1);
-            assert_eq!(tenant.available_permits(), 1);
+            assert_eq!(tenant.available(), 1);
             assert_eq!(pool.resident.get(), 0);
         });
     }
@@ -299,14 +320,14 @@ mod tests {
     #[test]
     fn throttling_closes_admission_and_probe_success_restores_capacity() {
         glommio::LocalExecutor::default().run(async {
-            let tenant = Semaphore::new(4);
+            let tenant = ProviderSlots::fixed(4);
             let pool = SpacePermits::new(3, 3 * BYTE_UNIT, false);
             let running = pool.acquire(&tenant, BYTE_UNIT).await.unwrap();
             pool.close_admission();
             assert!(pool.acquire(&tenant, BYTE_UNIT).await.is_none());
             drop(running);
             assert!(pool.acquire(&tenant, BYTE_UNIT).await.is_none());
-            assert_eq!(tenant.available_permits(), 4);
+            assert_eq!(tenant.available(), 4);
             assert_eq!(pool.bytes.available_permits(), 3);
 
             let pool = SpacePermits::new(3, 3 * BYTE_UNIT, true);

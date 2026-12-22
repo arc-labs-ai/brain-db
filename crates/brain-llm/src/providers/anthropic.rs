@@ -22,6 +22,9 @@ use crate::provider_http::{
     parse_retry_after, retry_delay, run_on_provider_runtime, run_schema_work,
     transient_http_status, ReadIdle,
 };
+use crate::providers::limiter::{
+    estimated_tokens, AdmittedCall, CallAdmission, CallWindow, RateSignal, Throttle,
+};
 use crate::providers::{negotiation, pool::TenantGate};
 use crate::router::PROVIDER_ANTHROPIC;
 use crate::types::{LlmRequest, LlmResponse, LlmRole};
@@ -30,6 +33,9 @@ const API_VERSION: &str = "2023-06-01";
 const STREAM_THRESHOLD: u32 = 16_000;
 const RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
 const ERROR_LIMIT: usize = 64 * 1024;
+/// Resends of one request after a transient failure, as `retry_delay` paces
+/// them.
+const MAX_RETRIES: usize = 3;
 const CACHE_BREAKPOINTS: usize = 4;
 const READ_IDLE: ReadIdle = ReadIdle::new(Duration::from_secs(150));
 const TOOL_NAME: &str = "emit_result";
@@ -101,14 +107,15 @@ impl AnthropicConfig {
     }
 }
 
-/// Tenant credentials and gate over a shared provider transport.
+/// Tenant credentials, ceiling and key window over a shared provider
+/// transport.
 pub struct AnthropicClient {
     http: reqwest::Client,
     base_url: Arc<str>,
     api_key: Arc<str>,
     model: String,
     model_id_hash: u64,
-    tenant_gate: Arc<TenantGate>,
+    admission: CallAdmission,
     config: AnthropicConfig,
     model_caps: Arc<ModelCaps>,
 }
@@ -125,30 +132,38 @@ impl std::fmt::Debug for AnthropicClient {
 impl AnthropicClient {
     pub fn over(
         http: reqwest::Client,
-        gate: Arc<TenantGate>,
+        admission: CallAdmission,
         model: impl Into<String>,
         api_key: impl Into<String>,
         base_url: impl Into<String>,
     ) -> Option<Self> {
         let model = model.into();
         let config = AnthropicConfig::for_model(&model);
-        Self::over_with_config(http, gate, model, api_key, base_url, config)
+        Self::over_with_config(http, admission, model, api_key, base_url, config)
     }
 
     pub fn over_with_config(
         http: reqwest::Client,
-        gate: Arc<TenantGate>,
+        admission: CallAdmission,
         model: impl Into<String>,
         api_key: impl Into<String>,
         base_url: impl Into<String>,
         config: AnthropicConfig,
     ) -> Option<Self> {
-        Self::over_with_model_caps(http, gate, model, api_key, base_url, config, Arc::default())
+        Self::over_with_model_caps(
+            http,
+            admission,
+            model,
+            api_key,
+            base_url,
+            config,
+            Arc::default(),
+        )
     }
 
     pub fn over_with_model_caps(
         http: reqwest::Client,
-        gate: Arc<TenantGate>,
+        admission: CallAdmission,
         model: impl Into<String>,
         api_key: impl Into<String>,
         base_url: impl Into<String>,
@@ -161,7 +176,7 @@ impl AnthropicClient {
         }
         Some(Self::new(
             http,
-            gate,
+            admission,
             model.into(),
             api_key,
             base_url.into(),
@@ -178,9 +193,10 @@ impl AnthropicClient {
     ) -> Self {
         let model = model.into();
         let config = AnthropicConfig::for_model(&model);
+        let admission = CallAdmission::standalone(gate, PROVIDER_ANTHROPIC, &model);
         Self::new(
             crate::egress::client(),
-            gate,
+            admission,
             model,
             api_key.into(),
             base_url.into(),
@@ -191,7 +207,7 @@ impl AnthropicClient {
 
     fn new(
         http: reqwest::Client,
-        tenant_gate: Arc<TenantGate>,
+        admission: CallAdmission,
         model: String,
         api_key: String,
         base_url: String,
@@ -204,7 +220,7 @@ impl AnthropicClient {
             api_key: api_key.into(),
             model_id_hash: model_id_hash(&model),
             model,
-            tenant_gate,
+            admission,
             config,
             model_caps,
         }
@@ -215,14 +231,15 @@ impl AnthropicClient {
         request: LlmRequest,
         diagnostics: Option<ProviderCallDiagnostics>,
     ) -> LlmFuture<'_> {
-        let call = Call {
+        let mut call = Call {
             http: self.http.clone(),
             base_url: Arc::clone(&self.base_url),
             api_key: Arc::clone(&self.api_key),
             diagnostics,
             read: READ_IDLE,
+            admitted: None,
         };
-        let gate = Arc::clone(&self.tenant_gate);
+        let admission = self.admission.clone();
         let config = self.config;
         let model_caps = Arc::clone(&self.model_caps);
         Box::pin(run_on_provider_runtime(
@@ -245,7 +262,13 @@ impl AnthropicClient {
                         reason: "invalid Anthropic request URL".into(),
                     })?;
                 let weight = crate::inflight::request_bytes(&request);
-                let _tenant_slot = gate.enter_call(weight).await;
+                // Anthropic counts generated tokens as they are produced, so
+                // `max_tokens` is not reserved against its limits.
+                call.admitted = Some(
+                    admission
+                        .enter(&request, weight, estimated_tokens(&request, weight, false))
+                        .await?,
+                );
                 let _origin = crate::egress::reserve_origin(&url).await;
                 let _admitted = crate::admission::global().admit_bytes(weight).await;
                 let mut retries = Retries::new();
@@ -293,6 +316,10 @@ impl LlmClient for AnthropicClient {
     fn provider(&self) -> crate::router::Provider {
         crate::router::Provider::Anthropic
     }
+
+    fn call_window(&self) -> Option<CallWindow> {
+        Some(self.admission.window())
+    }
 }
 
 fn append_path(url: &mut reqwest::Url, segments: &[&str]) -> Result<(), LlmError> {
@@ -336,9 +363,31 @@ struct Call {
     api_key: Arc<str>,
     diagnostics: Option<ProviderCallDiagnostics>,
     read: ReadIdle,
+    /// The tenant bytes and key slot the call holds; taken before the first
+    /// attempt.
+    admitted: Option<AdmittedCall>,
 }
 
 impl Call {
+    /// Record the provider's capacity refusal against the key and say when the
+    /// call may be resent, if ever.
+    fn throttled(&self, throttle: Throttle, signal: &RateSignal) -> Option<u64> {
+        let retry_at = match &self.admitted {
+            Some(admitted) => admitted.throttled(throttle, signal),
+            None => throttle.is_retryable().then(std::time::Instant::now),
+        }?;
+        let wait = retry_at.saturating_duration_since(std::time::Instant::now());
+        Some(u64::try_from(wait.as_micros().div_ceil(1000)).unwrap_or(u64::MAX))
+    }
+
+    /// Give a refused call's key slot back and wait for a new one.
+    async fn readmit(&self) -> Result<(), LlmError> {
+        match &self.admitted {
+            Some(admitted) => admitted.readmit().await,
+            None => Ok(()),
+        }
+    }
+
     async fn model_cap(
         &self,
         model_caps: &ModelCaps,
@@ -509,10 +558,39 @@ impl Call {
             brain_core::derivation_timing::provider_throttle();
         }
         let wait = parse_retry_after(response.headers());
+        let signal = RateSignal::anthropic(response.headers(), std::time::SystemTime::now());
         if let Some(diagnostics) = &self.diagnostics {
             diagnostics.provider_attempt_status(status);
         }
-        if !response.status().is_success() {
+        if response.status().is_success() {
+            if let Some(admitted) = &self.admitted {
+                admitted.succeeded(&signal);
+            }
+        } else {
+            if matches!(status, 429 | 503 | 529) {
+                let bytes = self
+                    .read
+                    .body(response, ERROR_LIMIT)
+                    .await
+                    .unwrap_or_default();
+                let fault = serde_json::from_slice::<ErrorEnvelope>(&bytes)
+                    .ok()
+                    .map(|envelope| envelope.error);
+                let throttle = Throttle::classify(status, &signal, &bytes)
+                    .expect("invariant: 429, 503 and 529 are capacity refusals");
+                if let (Some(diagnostics), Some(fault)) = (&self.diagnostics, &fault) {
+                    diagnostics.provider_error(
+                        None,
+                        Some(fault.kind.replace(&*self.api_key, "[redacted]")),
+                        Some(fault.message.replace(&*self.api_key, "[redacted]")),
+                    );
+                }
+                return Err(AttemptError::throttled(
+                    status,
+                    throttle,
+                    self.throttled(throttle, &signal),
+                ));
+            }
             if transient_http_status(status) || matches!(status, 401 | 403) {
                 return Err(AttemptError::http(status, wait));
             }
@@ -541,6 +619,15 @@ impl Call {
                     stream::Outcome::Error(fault) => {
                         if fault.status() == 429 {
                             brain_core::derivation_timing::provider_throttle();
+                        }
+                        if let Some(throttle) =
+                            Throttle::from_codes(fault.status(), &signal, fault.error_code())
+                        {
+                            return Err(AttemptError::throttled(
+                                fault.status(),
+                                throttle,
+                                self.throttled(throttle, &signal),
+                            ));
                         }
                         let mut failed =
                             self.classify(fault.status(), Some(&fault), request.schema());
@@ -638,6 +725,9 @@ enum WireResponse {
 struct AttemptError {
     error: Box<LlmError>,
     retry_after_ms: Option<u64>,
+    /// A rate or ramp refusal: the resend is admitted to the key again rather
+    /// than backed off while holding its slot.
+    readmit: bool,
 }
 
 impl From<LlmError> for AttemptError {
@@ -654,11 +744,30 @@ impl From<LlmError> for AttemptError {
         Self {
             error: Box::new(error),
             retry_after_ms: retryable.then_some(0),
+            readmit: false,
         }
     }
 }
 
 impl AttemptError {
+    /// A capacity refusal: a spend cap or a refused retry fails the call as
+    /// exhausted; anything else is resent after `retry_after_ms` when given.
+    fn throttled(status: u16, throttle: Throttle, retry_after_ms: Option<u64>) -> Self {
+        match throttle {
+            Throttle::SpendCap | Throttle::Refused => Self {
+                error: Box::new(LlmError::QuotaExhausted),
+                retry_after_ms: None,
+                readmit: false,
+            },
+            Throttle::Rate | Throttle::Ramp | Throttle::Overloaded => {
+                let mut failed = Self::http(status, retry_after_ms.unwrap_or(0));
+                failed.retry_after_ms = retry_after_ms;
+                failed.readmit = matches!(throttle, Throttle::Rate | Throttle::Ramp);
+                failed
+            }
+        }
+    }
+
     fn http(status: u16, wait: u64) -> Self {
         Self {
             error: Box::new(match status {
@@ -674,6 +783,7 @@ impl AttemptError {
                 },
             }),
             retry_after_ms: transient_http_status(status).then_some(wait),
+            readmit: false,
         }
     }
 
@@ -719,6 +829,17 @@ impl Retries {
                         diagnostics.finish_provider_attempt("completed", None);
                     }
                     return Ok(response);
+                }
+                Err(failed) if failed.readmit => {
+                    let resend = failed.retry_after_ms.filter(|_| self.used < MAX_RETRIES);
+                    if let Some(diagnostics) = &call.diagnostics {
+                        diagnostics.finish_provider_attempt(failed.outcome(), resend);
+                    }
+                    if resend.is_none() {
+                        return Err(*failed.error);
+                    }
+                    self.used += 1;
+                    call.readmit().await?;
                 }
                 Err(failed) => {
                     let wait = failed
@@ -1045,9 +1166,25 @@ struct ProviderFault {
     #[serde(rename = "type")]
     kind: String,
     message: String,
+    #[serde(default)]
+    details: Option<FaultDetails>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct FaultDetails {
+    #[serde(default)]
+    error_code: Option<String>,
 }
 
 impl ProviderFault {
+    /// The codes that tell a capacity refusal's kind apart.
+    fn error_code(&self) -> impl Iterator<Item = &str> {
+        self.details
+            .as_ref()
+            .and_then(|details| details.error_code.as_deref())
+            .into_iter()
+    }
+
     fn status(&self) -> u16 {
         match self.kind.as_str() {
             "invalid_request_error" => 400,

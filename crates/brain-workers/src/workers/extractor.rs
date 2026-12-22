@@ -161,6 +161,7 @@ mod space_metrics;
 mod space_permits;
 mod space_wants;
 
+use brain_llm::providers::limiter::ProviderSlots;
 use kept_compositions::{KeptComposition, KeptCompositions};
 use offer_check::{offer_is_stale, reads_offer, replaces_first};
 use space_permits::{PreparationPermit, SpacePermitLimits, SpacePermits};
@@ -1313,8 +1314,8 @@ struct SpaceLane {
     target: SpaceDerivationTarget,
     inputs: Vec<Rc<SpaceDerivationInput>>,
     admission: Semaphore,
-    /// The provider call permits of the space's namespace.
-    tenant: Rc<Semaphore>,
+    /// The provider call slots of the space's namespace.
+    tenant: Rc<ProviderSlots>,
     /// Rows scheduled after the snapshot, all ordered after its last row.
     refilled: Cell<usize>,
     refill_tail: Cell<Option<SpaceOrder>>,
@@ -1331,7 +1332,7 @@ impl SpaceLane {
     fn new(
         target: SpaceDerivationTarget,
         inputs: Vec<SpaceDerivationInput>,
-        tenant: Rc<Semaphore>,
+        tenant: Rc<ProviderSlots>,
     ) -> Self {
         Self {
             target,
@@ -1678,7 +1679,7 @@ struct SpaceCycle<'a, F> {
     /// Open lanes by space; a space has at most one.
     lanes: RefCell<HashMap<SpaceDerivationTarget, Rc<SpaceLane>>>,
     /// Provider call permits per namespace, shared by its lanes.
-    tenants: RefCell<HashMap<brain_core::NamespaceId, Rc<Semaphore>>>,
+    tenants: RefCell<HashMap<brain_core::NamespaceId, Rc<ProviderSlots>>>,
     /// Spaces whose lane stopped settling this run; the next run retries them.
     parked: RefCell<HashSet<SpaceDerivationTarget>>,
     /// Rows loaded into lanes, or on their way, and not yet settled.
@@ -1936,7 +1937,13 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
                     self.tenants
                         .borrow_mut()
                         .entry(target.namespace())
-                        .or_insert_with(|| Rc::new(self.worker.space_permit_limits.new_tenant())),
+                        .or_insert_with(|| {
+                            Rc::new(
+                                self.worker
+                                    .space_permit_limits
+                                    .new_tenant(inputs[0].namespace_name()),
+                            )
+                        }),
                 );
                 let lane = Rc::new(SpaceLane::new(target, inputs, tenant));
                 self.hold(lane.active().len());

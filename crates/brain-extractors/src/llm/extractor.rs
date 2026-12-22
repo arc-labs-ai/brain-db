@@ -248,7 +248,7 @@ fn compose_provider_failure(error: LlmError) -> ComposeFailure {
         LlmError::BudgetExhausted { .. } => ComposeFailure::LimitExceeded,
         LlmError::EmptyContent { billed, .. } if billed.truncated => ComposeFailure::LimitExceeded,
         LlmError::Timeout => ComposeFailure::Deadline,
-        LlmError::RateLimit { .. } => ComposeFailure::Deferred,
+        LlmError::RateLimit { .. } | LlmError::Overloaded { .. } => ComposeFailure::Deferred,
         LlmError::QuotaExhausted
         | LlmError::Refused { .. }
         | LlmError::PausedTurn { .. }

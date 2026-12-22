@@ -83,6 +83,12 @@ pub enum LlmError {
     #[error("rate limited; retry after {retry_after_ms} ms")]
     RateLimit { retry_after_ms: u64 },
 
+    /// The provider key's window could not admit the call before its
+    /// deadline, or its waiters are full. Nothing was sent or billed; the
+    /// call may be retried after `retry_after_ms`.
+    #[error("provider key at capacity; retry after {retry_after_ms} ms")]
+    Overloaded { retry_after_ms: u64 },
+
     #[error("invalid request: {reason}")]
     InvalidRequest { reason: String },
 
@@ -123,7 +129,9 @@ impl LlmError {
     #[must_use]
     pub fn retry_after_ms(&self) -> Option<u64> {
         match self {
-            Self::RateLimit { retry_after_ms } => Some(*retry_after_ms),
+            Self::RateLimit { retry_after_ms } | Self::Overloaded { retry_after_ms } => {
+                Some(*retry_after_ms)
+            }
             _ => None,
         }
     }
@@ -157,6 +165,7 @@ impl LlmError {
         match self {
             Self::Transport { .. }
             | Self::RateLimit { .. }
+            | Self::Overloaded { .. }
             | Self::StreamInterrupted
             | Self::Timeout => {
                 FailureClass::Transient

@@ -118,7 +118,7 @@ fn summary_failure(error: &LlmError) -> ConsolidationFailure {
         LlmError::EmptyContent { .. } | LlmError::Refused { .. } | LlmError::PausedTurn { .. } => {
             ConsolidationFailure::EmptyReply
         }
-        LlmError::RateLimit { .. } | LlmError::QuotaExhausted => {
+        LlmError::RateLimit { .. } | LlmError::Overloaded { .. } | LlmError::QuotaExhausted => {
             ConsolidationFailure::ProviderThrottled
         }
         LlmError::Auth { .. } => ConsolidationFailure::CredentialRejected,

@@ -9,14 +9,19 @@
 //! entry when full. An adapter eviction leaves established connections in
 //! the shared HTTP pool until that pool expires them.
 //!
-//! What a tenant is held to is explicit: `TenantGate` bounds one tenant's
-//! in-flight calls and in-flight bytes. The gate is taken BEFORE the
-//! process-wide derivation budget in `crate::admission`, so a tenant waiting
-//! on its own ceiling holds none of the budget every other tenant's call draws
-//! on.
+//! What a completion call is held to is explicit. `TenantGate` bounds one
+//! tenant's in-flight bytes and write-path embeds. How many completion calls
+//! may be in flight belongs to the provider key: one adaptive window per
+//! (dialect, endpoint, credential, model) in `crate::providers::limiter`,
+//! shared by every shard, each tenant on a key held to a fair share of it. The
+//! window starts at the machine's per-tenant call share, grows while the
+//! provider answers with headroom and shrinks when it refuses, never past the
+//! machine's request ceiling. Both are taken BEFORE the process-wide
+//! derivation budget in `crate::admission`, so a call waiting on either holds
+//! none of the budget every other tenant's call draws on.
 //!
-//! A tenant's derivation calls and its write-path embeds hold SEPARATE call
-//! slots. A derivation call is backed by the durable extraction queue, so a
+//! A tenant's derivation calls and its write-path embeds never wait on each
+//! other. A derivation call is backed by the durable extraction queue, so a
 //! parked one defers work; an embed is on the write path with nothing behind
 //! it, and an embed parked behind a tenant's own derivation backlog would
 //! stall that tenant's acks. The byte ceiling is shared by both, because the
@@ -41,6 +46,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use crate::client::LlmClient;
 use crate::embedding::transport::{EmbedHttpFuture, EmbedHttpRequest, EmbedTransport};
 use crate::providers::anthropic::{AnthropicClient, AnthropicConfig, AnthropicEffort, ModelCaps};
+use crate::providers::limiter::{
+    CallAdmission, LimitBounds, LimiterSummary, Limiters, ProviderSlots,
+};
 use crate::providers::negotiation::RefusalMemo;
 use crate::providers::openai::{OpenAIClient, OpenAiReasoningEffort};
 use crate::resolver::CredentialScope;
@@ -139,6 +147,7 @@ pub struct ClientPool {
     tenant_calls: usize,
     tenant_budget_bytes: u64,
     idle_ttl: Duration,
+    limiters: Arc<Limiters>,
     evicted_idle: AtomicU64,
     evicted_for_room: AtomicU64,
     model_caps: Arc<ModelCaps>,
@@ -170,6 +179,26 @@ pub fn shared_global() -> &'static Arc<ClientPool> {
     POOL.get_or_init(|| Arc::new(ClientPool::for_bounds(brain_core::bounds::active())))
 }
 
+/// The provider-key limiters every pool built for the process shares.
+fn process_limiters(bounds: &brain_core::bounds::MachineBounds) -> Arc<Limiters> {
+    Limiters::process(
+        ClientPool::window_bounds(bounds.tenant_llm_calls, bounds.max_requests_in_flight),
+        bounds.max_requests_in_flight,
+        TRANSPORT_IDLE_TTL,
+    )
+}
+
+/// A scheduler's provider call slots for the namespace `namespace`, sized
+/// from its share of the adaptive window of the key its completions resolve
+/// to, process-wide. The count moves with the window.
+#[must_use]
+pub fn namespace_slots(namespace: &str) -> ProviderSlots {
+    ProviderSlots::for_tenant(
+        process_limiters(brain_core::bounds::active()),
+        CredentialScope::from_identifier(namespace),
+    )
+}
+
 /// The client for one tenant's resolved credential, from the process-wide
 /// pool.
 pub fn client_for(
@@ -184,13 +213,31 @@ pub fn client_for(
 
 impl ClientPool {
     pub fn for_bounds(bounds: &brain_core::bounds::MachineBounds) -> Self {
-        Self::new(
+        let mut pool = Self::new(
             bounds.provider_transports_max,
             bounds.max_requests_in_flight,
             bounds.tenant_llm_calls,
             bounds.tenant_llm_budget_bytes,
             TRANSPORT_IDLE_TTL,
-        )
+        );
+        pool.limiters = process_limiters(bounds);
+        pool
+    }
+
+    fn window_bounds(tenant_calls: usize, ceiling: usize) -> LimitBounds {
+        LimitBounds::new(1, tenant_calls, ceiling.max(tenant_calls))
+    }
+
+    /// The most completion calls one provider key's window may grow to. A
+    /// window starts at the per-tenant call share and is never set below it.
+    #[must_use]
+    pub fn with_call_ceiling(mut self, ceiling: usize) -> Self {
+        self.limiters = Arc::new(Limiters::new(
+            Self::window_bounds(self.tenant_calls, ceiling),
+            self.gates_max,
+            self.idle_ttl,
+        ));
+        self
     }
 
     #[must_use]
@@ -200,8 +247,10 @@ impl ClientPool {
     }
 
     /// A pool holding at most `transports_max` endpoint transports and
-    /// `gates_max` idle tenant gates, where one tenant may hold `tenant_calls`
-    /// calls and `tenant_budget_bytes` bytes in flight.
+    /// `gates_max` idle tenant gates and key limiters, where one tenant may
+    /// hold `tenant_budget_bytes` bytes and `tenant_calls` embeds in flight,
+    /// and each provider key's window starts at `tenant_calls` calls. Until
+    /// [`Self::with_call_ceiling`] raises it, the window never grows past that.
     ///
     /// Every count is at least one: a pool that may hold no transport serves no
     /// tenant, and a tenant that may hold no call completes no stage.
@@ -220,6 +269,11 @@ impl ClientPool {
             tenant_calls: tenant_calls.max(1),
             tenant_budget_bytes,
             idle_ttl,
+            limiters: Arc::new(Limiters::new(
+                LimitBounds::fixed(tenant_calls.max(1)),
+                gates_max.max(1),
+                idle_ttl,
+            )),
             evicted_idle: AtomicU64::new(0),
             evicted_for_room: AtomicU64::new(0),
             model_caps: Arc::default(),
@@ -262,10 +316,19 @@ impl ClientPool {
         scope: CredentialScope,
         purpose: CompletionPurpose,
     ) -> Option<Arc<dyn LlmClient>> {
+        if api_key.is_empty() || dialect == Provider::Unknown {
+            return None;
+        }
         let http = self.transport(dialect, base_url);
+        let admission = CallAdmission::new(
+            self.gate(scope),
+            self.limiters
+                .for_tenant_key(scope, dialect, base_url, api_key, model),
+            scope,
+        );
         let client: Arc<dyn LlmClient> = match dialect {
             Provider::OpenAi => {
-                let client = OpenAIClient::over(http, self.gate(scope), model, api_key, base_url)?;
+                let client = OpenAIClient::over(http, admission, model, api_key, base_url)?;
                 Arc::new(match purpose {
                     CompletionPurpose::General => client,
                     CompletionPurpose::Extraction => client.with_reasoning_effort(
@@ -284,7 +347,7 @@ impl ClientPool {
                 };
                 Arc::new(AnthropicClient::over_with_model_caps(
                     http,
-                    self.gate(scope),
+                    admission,
                     model,
                     api_key,
                     base_url,
@@ -338,9 +401,32 @@ impl ClientPool {
         self.transports_max
     }
 
-    /// Calls one tenant may hold in flight.
+    /// Calls a provider key's window starts at, and embeds one tenant may
+    /// hold in flight.
     pub fn tenant_calls(&self) -> usize {
         self.tenant_calls
+    }
+
+    /// Pools built for the process's bounds share one limiter per key; a
+    /// hand-built pool keeps its own.
+    pub fn shares_limiters_with(&self, other: &ClientPool) -> bool {
+        Arc::ptr_eq(&self.limiters, &other.limiters)
+    }
+
+    /// The most calls a provider key's window may grow to.
+    pub fn call_ceiling(&self) -> usize {
+        self.limiters.bounds().ceiling() as usize
+    }
+
+    /// Provider-key limiters the pool currently holds.
+    pub fn key_limiters(&self) -> usize {
+        self.limiters.len()
+    }
+
+    /// Every provider-key limiter's state, for metrics. Labelled by dialect
+    /// and model only.
+    pub fn limiter_summaries(&self) -> Vec<LimiterSummary> {
+        self.limiters.summaries()
     }
 
     /// Bytes one tenant may hold in flight.
@@ -464,15 +550,14 @@ impl ClientPool {
     }
 }
 
-/// What one tenant may hold against its own provider endpoint: calls in
-/// flight, and bytes in flight.
+/// What one tenant may hold against process-wide capacity: bytes in flight
+/// across every shape, and write-path embeds in flight.
 ///
-/// Both are ceilings on one tenant's share of process-wide capacity. A tenant
-/// at either waits for its own calls to finish; it never waits for another
-/// tenant's.
+/// Both are ceilings on one tenant's share. A tenant at either waits for its
+/// own calls to finish; it never waits for another tenant's. How many
+/// completion calls it may hold is its provider key's window, not this gate.
 #[derive(Debug)]
 pub struct TenantGate {
-    calls: Arc<Semaphore>,
     embeds: Arc<Semaphore>,
     bytes: Arc<Semaphore>,
     calls_max: usize,
@@ -481,8 +566,9 @@ pub struct TenantGate {
 }
 
 impl TenantGate {
-    /// A gate admitting `calls_max` derivation calls, `calls_max` embeds and
-    /// `budget_bytes` bytes at once.
+    /// A gate admitting `calls_max` embeds and `budget_bytes` bytes at once.
+    /// `calls_max` is also the completion window of a client built over this
+    /// gate outside the pool.
     ///
     /// At least one permit of each: a tenant that may hold neither a call nor
     /// a byte completes no stage.
@@ -492,7 +578,6 @@ impl TenantGate {
             .unwrap_or(u32::MAX)
             .max(1);
         Self {
-            calls: Arc::new(Semaphore::new(calls_max)),
             embeds: Arc::new(Semaphore::new(calls_max)),
             bytes: Arc::new(Semaphore::new(budget_permits as usize)),
             calls_max,
@@ -501,10 +586,13 @@ impl TenantGate {
         }
     }
 
-    /// Wait until this tenant may hold another derivation call of `bytes`, then
-    /// admit it.
+    /// Wait until this tenant may hold another `bytes` for a completion call,
+    /// then admit them. The call's slot is its provider key's.
     pub async fn enter_call(&self, bytes: u64) -> TenantSlot {
-        self.enter(&self.calls, bytes).await
+        TenantSlot {
+            _slot: None,
+            _bytes: self.enter_bytes(bytes).await,
+        }
     }
 
     /// Wait until this tenant may hold another write-path embed of `bytes`,
@@ -517,30 +605,28 @@ impl TenantGate {
     }
 
     /// The slot is taken before the bytes, in that order for every caller, so
-    /// two of one tenant's calls cannot hold what the other waits for. Work
-    /// larger than the tenant's whole byte ceiling is admitted alone rather
-    /// than waiting for permits that can never all exist.
+    /// two of one tenant's embeds cannot hold what the other waits for.
     async fn enter(&self, slots: &Arc<Semaphore>, bytes: u64) -> TenantSlot {
         let slot = Arc::clone(slots)
             .acquire_owned()
             .await
             .expect("invariant: a tenant gate's slot semaphore is never closed");
-        let want = u32::try_from(bytes.div_ceil(BYTES_PER_PERMIT))
-            .unwrap_or(u32::MAX)
-            .clamp(1, self.budget_permits);
-        let held = Arc::clone(&self.bytes)
-            .acquire_many_owned(want)
-            .await
-            .expect("invariant: a tenant gate's byte semaphore is never closed");
         TenantSlot {
-            _slot: slot,
-            _bytes: held,
+            _slot: Some(slot),
+            _bytes: self.enter_bytes(bytes).await,
         }
     }
 
-    /// Derivation calls this tenant may still start right now.
-    pub fn available_calls(&self) -> usize {
-        self.calls.available_permits()
+    /// Work larger than the tenant's whole byte ceiling is admitted alone
+    /// rather than waiting for permits that can never all exist.
+    async fn enter_bytes(&self, bytes: u64) -> OwnedSemaphorePermit {
+        let want = u32::try_from(bytes.div_ceil(BYTES_PER_PERMIT))
+            .unwrap_or(u32::MAX)
+            .clamp(1, self.budget_permits);
+        Arc::clone(&self.bytes)
+            .acquire_many_owned(want)
+            .await
+            .expect("invariant: a tenant gate's byte semaphore is never closed")
     }
 
     /// Write-path embeds this tenant may still start right now.
@@ -553,7 +639,7 @@ impl TenantGate {
         self.bytes.available_permits() as u64 * BYTES_PER_PERMIT
     }
 
-    /// Calls this tenant may hold at once, per shape.
+    /// Embeds this tenant may hold at once.
     pub const fn calls_max(&self) -> usize {
         self.calls_max
     }
@@ -564,12 +650,12 @@ impl TenantGate {
     }
 }
 
-/// One of a tenant's calls, in flight. Releases the slot its shape was
-/// admitted against and the tenant's bytes on drop, including when the call is
-/// cancelled or panics.
+/// One of a tenant's calls, in flight. Releases its embed slot, when it took
+/// one, and the tenant's bytes on drop, including when the call is cancelled
+/// or panics.
 #[derive(Debug)]
 pub struct TenantSlot {
-    _slot: OwnedSemaphorePermit,
+    _slot: Option<OwnedSemaphorePermit>,
     _bytes: OwnedSemaphorePermit,
 }
 
@@ -608,6 +694,7 @@ impl EmbedTransport for TenantLimitedEmbed {
 mod tests {
     use super::*;
     use crate::embedding::transport::EmbedHttpResponse;
+    use crate::providers::limiter::ProviderLimiter;
     use crate::types::LlmRequest;
     use std::sync::atomic::AtomicUsize;
 
@@ -784,38 +871,92 @@ mod tests {
             global().tenant_budget_bytes(),
             brain_core::bounds::active().tenant_llm_budget_bytes
         );
+        assert_eq!(
+            global().call_ceiling(),
+            brain_core::bounds::active()
+                .max_requests_in_flight
+                .max(brain_core::bounds::active().tenant_llm_calls),
+            "a key's window may grow to the machine's request lanes"
+        );
+        assert!(
+            ClientPool::for_bounds(brain_core::bounds::active()).shares_limiters_with(global()),
+            "every pool built for the process draws on one window per key"
+        );
+        assert!(!pool(8, 4, 1 << 20).shares_limiters_with(global()));
+    }
+
+    /// The key's window, for a test to hold a slot of it.
+    fn key(p: &ClientPool, base: &str, api_key: &str) -> Arc<ProviderLimiter> {
+        p.limiters.for_key(Provider::OpenAi, base, api_key, MODEL)
     }
 
     #[tokio::test]
-    async fn one_tenant_at_its_call_cap_does_not_block_another() {
+    async fn one_tenant_at_its_keys_window_does_not_block_another_tenants_key() {
         let p = pool(8, 1, 1 << 20);
-        let a1 = p
-            .client_for(Provider::OpenAi, OPENAI_HOST, MODEL, "sk-one", tenant(1))
-            .expect("a client");
-        let b1 = p
-            .client_for(Provider::OpenAi, OPENAI_HOST, MODEL, "sk-two", tenant(2))
-            .expect("a client");
-        let ga = p.gate(tenant(1));
-        let gb = p.gate(tenant(2));
-        let held = ga.enter_call(1024).await;
-        assert_eq!(ga.available_calls(), 0);
-        // The same tenant's second call must park.
-        let parked = tokio::time::timeout(PARK, ga.enter_call(1024)).await;
+        let a = key(&p, OPENAI_HOST, "sk-one");
+        let b = key(&p, OPENAI_HOST, "sk-two");
+        let held = a.acquire(tenant(1), 1, None).await.expect("a slot");
+        assert_eq!(a.in_flight(), 1);
+        let parked = tokio::time::timeout(PARK, a.acquire(tenant(1), 1, None)).await;
+        assert!(parked.is_err(), "a key at its window must park its calls");
+        let other = tokio::time::timeout(PARK, b.acquire(tenant(2), 1, None)).await;
         assert!(
-            parked.is_err(),
-            "a tenant at its call cap must park on itself"
-        );
-        // Another tenant is untouched by it.
-        let other = tokio::time::timeout(PARK, gb.enter_call(1024)).await;
-        assert!(
-            other.is_ok(),
-            "one tenant's cap must not hold another tenant's call"
+            matches!(other, Ok(Ok(_))),
+            "one key's window must not hold another key's call"
         );
         drop(held);
-        let _after = tokio::time::timeout(PARK, ga.enter_call(1024))
+        let _after = tokio::time::timeout(PARK, a.acquire(tenant(1), 1, None))
             .await
-            .expect("the slot is released");
-        let _ = (a1, b1);
+            .expect("the slot is released")
+            .expect("admitted");
+    }
+
+    /// Limits are the provider organization's, so every client resolved for
+    /// one credential and model, on any shard, draws on one window; a second
+    /// model or credential is a window of its own.
+    #[test]
+    fn one_credential_and_model_share_one_window_across_clients() {
+        let p = pool(8, 4, 1 << 20);
+        let first = key(&p, OPENAI_HOST, "sk-one");
+        let again = key(&p, OPENAI_HOST, "sk-one");
+        assert!(Arc::ptr_eq(&first, &again));
+        let other_key = key(&p, OPENAI_HOST, "sk-two");
+        assert!(!Arc::ptr_eq(&first, &other_key));
+        let other_model = p
+            .limiters
+            .for_key(Provider::OpenAi, OPENAI_HOST, "sk-one", "gpt-4.1");
+        assert!(!Arc::ptr_eq(&first, &other_model));
+        assert_eq!(p.key_limiters(), 3);
+    }
+
+    /// A limiter is reported by dialect and model only: the credential that
+    /// keys it never reaches a summary or its debug text.
+    #[test]
+    fn a_limiter_summary_names_no_credential() {
+        let p = pool(8, 4, 1 << 20);
+        let limiter = key(&p, OPENAI_HOST, "sk-supersecret-value");
+        let summaries = p.limiter_summaries();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].label.provider, crate::router::PROVIDER_OPENAI);
+        assert_eq!(&*summaries[0].label.model, MODEL);
+        let rendered = format!("{summaries:?} {limiter:?}");
+        assert!(!rendered.contains("sk-supersecret-value"), "{rendered}");
+    }
+
+    /// A window starts at the per-tenant share and may grow to the call
+    /// ceiling; a pool built without one never grows past its start.
+    #[test]
+    fn a_keys_window_starts_at_the_tenant_share_and_grows_to_the_ceiling() {
+        let fixed = pool(8, 3, 1 << 20);
+        assert_eq!(fixed.call_ceiling(), 3);
+        let grown = pool(8, 3, 1 << 20).with_call_ceiling(40);
+        assert_eq!(grown.call_ceiling(), 40);
+        assert_eq!(key(&grown, OPENAI_HOST, "sk-one").window(), 3);
+        assert_eq!(
+            pool(8, 3, 1 << 20).with_call_ceiling(1).call_ceiling(),
+            3,
+            "a ceiling is never below the start"
+        );
     }
 
     #[tokio::test]
@@ -855,19 +996,24 @@ mod tests {
     #[tokio::test]
     async fn a_tenant_slot_is_released_on_drop() {
         let g = TenantGate::new(2, 64 * 1024);
-        let before_calls = g.available_calls();
+        let before_embeds = g.available_embeds();
         let before_bytes = g.available_bytes();
         {
-            let _held = g.enter_call(16 * 1024).await;
-            assert!(g.available_calls() < before_calls);
+            let _call = g.enter_call(16 * 1024).await;
+            let _embed = g.enter_embed(16 * 1024).await;
+            assert!(g.available_embeds() < before_embeds);
             assert!(g.available_bytes() < before_bytes);
         }
         assert_eq!(
-            g.available_calls(),
-            before_calls,
+            g.available_embeds(),
+            before_embeds,
+            "a finished embed holds nothing"
+        );
+        assert_eq!(
+            g.available_bytes(),
+            before_bytes,
             "a finished call holds nothing"
         );
-        assert_eq!(g.available_bytes(), before_bytes);
     }
 
     #[test]
@@ -904,14 +1050,11 @@ mod tests {
     /// acks.
     #[tokio::test]
     async fn a_tenants_derivation_backlog_does_not_hold_its_embed_slot() {
-        let g = TenantGate::new(1, 1 << 20);
-        let backlog = g.enter_call(1024).await;
-        assert_eq!(
-            g.available_calls(),
-            0,
-            "the tenant's derivation slot is spent"
-        );
-        let parked = tokio::time::timeout(PARK, g.enter_call(1024)).await;
+        let p = pool(8, 1, 1 << 20);
+        let window = key(&p, OPENAI_HOST, "sk-one");
+        let g = p.gate(tenant(1));
+        let backlog = window.acquire(tenant(1), 1, None).await.expect("a slot");
+        let parked = tokio::time::timeout(PARK, window.acquire(tenant(1), 1, None)).await;
         assert!(parked.is_err(), "a second derivation call must park");
         let embed = tokio::time::timeout(PARK, g.enter_embed(1024)).await;
         assert!(
@@ -920,7 +1063,7 @@ mod tests {
         );
         assert_eq!(g.available_embeds(), 0);
         drop(backlog);
-        let _next = tokio::time::timeout(PARK, g.enter_call(1024))
+        let _next = tokio::time::timeout(PARK, window.acquire(tenant(1), 1, None))
             .await
             .expect("the derivation slot is released");
     }
@@ -1228,10 +1371,12 @@ mod tests {
         }
     }
 
-    /// A resolved client takes the tenant's slot before it sends. A tenant at
-    /// its ceiling waits; it never opens a provider call beyond its share.
+    /// A resolved client takes its key's slot before it sends. A key at its
+    /// window holds the call back; it never opens a provider call beyond the
+    /// window, and a call that cannot be admitted by its deadline is refused
+    /// as overloaded.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_resolved_client_takes_the_tenants_slot_before_it_sends() {
+    async fn a_resolved_client_takes_its_keys_slot_before_it_sends() {
         let server = chat_server(None).await;
         let base = &server.base;
         let p = pool(8, 1, 1 << 20);
@@ -1239,16 +1384,30 @@ mod tests {
             .client_for(Provider::OpenAi, base, MODEL, "sk-one", tenant(1))
             .expect("a client");
 
-        // The endpoint answers immediately, so only the gate can hold this
+        // The endpoint answers immediately, so only the window can hold this
         // call back.
-        let held = p.gate(tenant(1)).enter_call(1024).await;
-        assert_eq!(p.gate(tenant(1)).available_calls(), 0);
+        let held = key(&p, base, "sk-one")
+            .acquire(tenant(1), 1, None)
+            .await
+            .expect("the window's only slot");
+        assert_eq!(
+            client.call_window().map(|w| (w.window, w.in_flight)),
+            Some((1, 1))
+        );
         let mut request = LlmRequest::new(MODEL, "hi");
         request.timeout = PARK;
         let parked = tokio::time::timeout(Duration::from_secs(2), client.complete(request))
             .await
-            .expect("the request deadline bounds tenant admission");
-        assert!(matches!(parked, Err(crate::error::LlmError::Timeout)));
+            .expect("the request deadline bounds key admission");
+        assert!(
+            matches!(parked, Err(crate::error::LlmError::Overloaded { .. })),
+            "{parked:?}"
+        );
+        assert_eq!(
+            server.accepts.load(Ordering::Relaxed),
+            0,
+            "nothing was sent"
+        );
 
         drop(held);
         let answered = client.complete(LlmRequest::new(MODEL, "hi")).await;

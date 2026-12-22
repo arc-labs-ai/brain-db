@@ -56,7 +56,10 @@ use serde::{Deserialize, Serialize};
 use crate::client::{model_id_hash, LlmClient, LlmFuture, ProviderCallDiagnostics};
 use crate::error::LlmError;
 use crate::pricing::ModelPricing;
-use crate::provider_http::{parse_retry_after, run_on_provider_runtime, ReadIdle};
+use crate::provider_http::{run_on_provider_runtime, ReadIdle};
+use crate::providers::limiter::{
+    estimated_tokens, CallAdmission, CallWindow, RateSignal, Throttle,
+};
 use crate::providers::negotiation::{
     self, Feature, Features, Negotiable, Negotiator, RefusalMemo, SendFuture,
 };
@@ -68,6 +71,9 @@ use crate::types::{LlmRequest, LlmResponse, LlmRole};
 /// `response_format = json_schema`.
 const STRUCTURED_OUTPUT_NAME: &str = "brain_extractor_output";
 const MAX_ERROR_BODY_BYTES: usize = 16 * 1024;
+/// Resends of one completion the provider refused for rate; a refusal past
+/// them reaches the caller, whose queue defers the work.
+const MAX_THROTTLE_RETRIES: usize = 3;
 const RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
 const READ_IDLE: ReadIdle = ReadIdle::new(std::time::Duration::from_secs(150));
 
@@ -141,7 +147,7 @@ pub struct OpenAIClient {
     api_key: String,
     model: String,
     model_id_hash: u64,
-    tenant_gate: Arc<TenantGate>,
+    admission: CallAdmission,
     negotiate_features: bool,
     reasoning: Option<ReasoningSettings>,
 }
@@ -157,12 +163,12 @@ impl std::fmt::Debug for OpenAIClient {
 
 impl OpenAIClient {
     /// Build over a transport the caller owns, so every tenant reaching this
-    /// endpoint sends on one connection pool, holding every call to the
-    /// tenant's `gate`. Returns `None` for an empty key: a key that cannot sign
-    /// a request is not a credential.
+    /// endpoint sends on one connection pool, holding every call to its
+    /// tenant's ceiling and its key's window. Returns `None` for an empty key:
+    /// a key that cannot sign a request is not a credential.
     pub fn over(
         http: reqwest::Client,
-        gate: Arc<TenantGate>,
+        admission: CallAdmission,
         model: impl Into<String>,
         api_key: impl Into<String>,
         base_url: impl Into<String>,
@@ -179,14 +185,14 @@ impl OpenAIClient {
             api_key: key,
             model_id_hash: hash,
             model: model_s,
-            tenant_gate: gate,
+            admission,
             negotiate_features: true,
             reasoning: None,
         })
     }
 
     /// Construct with an explicit endpoint (mock-server tests), holding every
-    /// call to `gate`.
+    /// call to `gate` and a window of its own no wider than the gate's calls.
     pub fn with_endpoint(
         gate: Arc<TenantGate>,
         model: impl Into<String>,
@@ -200,8 +206,8 @@ impl OpenAIClient {
             base_url: base_url.into(),
             api_key: api_key.into(),
             model_id_hash: hash,
+            admission: CallAdmission::standalone(gate, crate::router::PROVIDER_OPENAI, &model_s),
             model: model_s,
-            tenant_gate: gate,
             negotiate_features: true,
             reasoning: None,
         }
@@ -264,7 +270,7 @@ impl OpenAIClient {
         let api_key = self.api_key.clone();
         let endpoint = crate::CheckedBaseUrl::new("openai", &self.base_url)
             .map(|base| format!("{}/chat/completions", base.as_str()));
-        let tenant_gate = self.tenant_gate.clone();
+        let admission = self.admission.clone();
         let negotiate_features = self.negotiate_features;
         let reasoning = self.reasoning.clone();
 
@@ -284,9 +290,12 @@ impl OpenAIClient {
                     reason: "invalid OpenAI request URL".into(),
                 })?;
                 let weight = crate::inflight::request_bytes(&request);
-                // Take the tenant ceiling first. A call waiting for its
-                // tenant's capacity holds none of the process-wide budget.
-                let _tenant_slot = tenant_gate.enter_call(weight).await;
+                // Take the tenant ceiling and the key's window first. A call
+                // waiting for either holds none of the process-wide budget.
+                // OpenAI counts `max_tokens` against its token limits.
+                let admitted = admission
+                    .enter(&request, weight, estimated_tokens(&request, weight, true))
+                    .await?;
                 // Admission charges bytes against the machine's budget
                 // independently of call count. Parking applies backpressure:
                 // the durable queue retains deferred work. The request
@@ -314,28 +323,34 @@ impl OpenAIClient {
                 ) {
                     body.response_format = Some(OpenAIResponseFormat::JsonObject);
                 }
-                // Ask for every feature the model has yet to refuse and drop
-                // only the features it refuses on this call. Pass any other
-                // 400 response through unchanged.
-                let (mut resp, relaxed) =
-                    if negotiate_features && !request.has_cached_user_context() {
-                        let memo = match &reasoning {
-                            Some(settings) => &settings.refusals,
-                            None => negotiation::memo(),
+                let mut retries = 0;
+                let (mut resp, relaxed) = loop {
+                    // Ask for every feature the model has yet to refuse and
+                    // drop only the features it refuses on this call. Pass any
+                    // other 400 response through unchanged.
+                    let (resp, relaxed) =
+                        if negotiate_features && !request.has_cached_user_context() {
+                            let memo = match &reasoning {
+                                Some(settings) => &settings.refusals,
+                                None => negotiation::memo(),
+                            };
+                            let outcome = negotiation::negotiate(memo, &call, &mut body).await?;
+                            (outcome.response, outcome.relaxed)
+                        } else {
+                            (call.send(&body).await?, Features::none())
                         };
-                        let outcome = negotiation::negotiate(memo, &call, &mut body).await?;
-                        (outcome.response, outcome.relaxed)
-                    } else {
-                        (call.send(&body).await?, Features::none())
-                    };
-
-                let status = resp.status();
-                if !status.is_success() {
-                    let retry_after_ms = parse_retry_after(resp.headers());
-                    let envelope = if call
-                        .diagnostics
-                        .as_ref()
-                        .is_some_and(ProviderCallDiagnostics::is_detailed)
+                    let status = resp.status().as_u16();
+                    let signal = RateSignal::openai(resp.headers(), std::time::SystemTime::now());
+                    if resp.status().is_success() {
+                        admitted.succeeded(&signal);
+                        break (resp, relaxed);
+                    }
+                    let capacity = matches!(status, 429 | 503 | 529);
+                    let envelope = if capacity
+                        || call
+                            .diagnostics
+                            .as_ref()
+                            .is_some_and(ProviderCallDiagnostics::is_detailed)
                     {
                         negotiation::error_body(resp, MAX_ERROR_BODY_BYTES, |bytes| {
                             call.observe_error_chunk(bytes);
@@ -345,14 +360,39 @@ impl OpenAIClient {
                         String::new()
                     };
                     call.record_error(&envelope, &body);
-                    return Err(match status.as_u16() {
-                        401 | 403 => LlmError::Auth {
-                            provider: crate::router::PROVIDER_OPENAI,
-                        },
-                        429 => LlmError::RateLimit { retry_after_ms },
-                        status => rejected_request(status),
+                    let throttle = Throttle::classify(status, &signal, envelope.as_bytes());
+                    let retry_at =
+                        throttle.and_then(|throttle| admitted.throttled(throttle, &signal));
+                    let now = std::time::Instant::now();
+                    let retry_after_ms = retry_at.map_or(0, |at| {
+                        u64::try_from(at.saturating_duration_since(now).as_micros().div_ceil(1000))
+                            .unwrap_or(u64::MAX)
                     });
-                }
+                    match throttle {
+                        Some(Throttle::SpendCap | Throttle::Refused) => {
+                            return Err(LlmError::QuotaExhausted);
+                        }
+                        Some(Throttle::Rate | Throttle::Ramp) => {
+                            // The resend is admitted again, so it waits out the
+                            // key's pause and fits the window the refusal shrank.
+                            let resend = retry_at
+                                .filter(|at| retries < MAX_THROTTLE_RETRIES && admitted.fits(*at));
+                            if resend.is_none() {
+                                return Err(LlmError::RateLimit { retry_after_ms });
+                            }
+                            retries += 1;
+                            admitted.readmit().await?;
+                        }
+                        Some(Throttle::Overloaded) | None => {
+                            return Err(match status {
+                                401 | 403 => LlmError::Auth {
+                                    provider: crate::router::PROVIDER_OPENAI,
+                                },
+                                status => rejected_request(status),
+                            });
+                        }
+                    }
+                };
                 if body.stream
                     && resp
                         .headers()
@@ -456,6 +496,10 @@ impl LlmClient for OpenAIClient {
 
     fn model_id_hash(&self) -> u64 {
         self.model_id_hash
+    }
+
+    fn call_window(&self) -> Option<CallWindow> {
+        Some(self.admission.window())
     }
 }
 
@@ -1039,6 +1083,17 @@ fn decode_openai_response(
 // ---------------------------------------------------------------------------
 // Tests.
 // ---------------------------------------------------------------------------
+
+/// Admission for a client a test builds outside the pool: one call at a
+/// time.
+#[cfg(test)]
+fn test_admission() -> CallAdmission {
+    CallAdmission::standalone(
+        Arc::new(TenantGate::new(1, 1 << 20)),
+        crate::router::PROVIDER_OPENAI,
+        "gpt-4.1-mini",
+    )
+}
 
 #[cfg(test)]
 mod tests {
@@ -1830,23 +1885,31 @@ mod tests {
         );
     }
 
-    /// A call waits for its tenant's gate before it is sent, so a tenant at its
-    /// ceiling reaches no endpoint and the request deadline ends the wait.
+    /// A call waits for a slot in its key's window before it is sent, so a
+    /// key at its window reaches no endpoint, and a call that cannot be
+    /// admitted before its deadline is refused as overloaded, not cut off.
     #[tokio::test]
-    async fn a_call_waits_for_its_tenants_gate() {
-        let gate = Arc::new(TenantGate::new(1, 1 << 20));
-        let _held = gate.enter_call(1).await;
+    async fn a_call_at_a_full_window_is_refused_as_overloaded_at_its_deadline() {
         crate::egress::enable_test_development();
         let client = OpenAIClient::with_endpoint(
-            Arc::clone(&gate),
+            Arc::new(TenantGate::new(1, 1 << 20)),
             "gpt-4o-mini",
             "sk-test",
             "http://127.0.0.1:1",
         );
+        let _held = client
+            .admission
+            .limiter()
+            .acquire(crate::CredentialScope::HOUSE, 1, None)
+            .await
+            .expect("the window's only slot");
         let mut request = LlmRequest::new("gpt-4o-mini", "hi");
         request.timeout = Duration::from_millis(200);
         let error = client.complete(request).await.unwrap_err();
-        assert!(matches!(error, LlmError::Timeout), "{error:?}");
+        assert!(
+            matches!(error, LlmError::Overloaded { retry_after_ms } if retry_after_ms > 0),
+            "{error:?}"
+        );
     }
 
     /// The shape the provider actually sent when a model refused an explicit
@@ -2110,7 +2173,7 @@ mod tests {
         assert!(
             OpenAIClient::over(
                 http.clone(),
-                Arc::new(TenantGate::new(1, 1 << 20)),
+                test_admission(),
                 "gpt-4.1-mini",
                 "",
                 "https://acme.example/v1"
@@ -2118,10 +2181,11 @@ mod tests {
             .is_none(),
             "an empty key is not a credential"
         );
-        let gate = Arc::new(TenantGate::new(1, 1 << 20));
+        let admission = test_admission();
+        let gate = Arc::clone(admission.gate());
         let built = OpenAIClient::over(
             http,
-            Arc::clone(&gate),
+            admission,
             "gpt-4.1-mini",
             "sk-tenant",
             "https://acme.example/v1",
@@ -2129,7 +2193,7 @@ mod tests {
         .expect("a non-empty key builds");
         assert_eq!(built.model(), "gpt-4.1-mini");
         assert!(
-            Arc::ptr_eq(&built.tenant_gate, &gate),
+            Arc::ptr_eq(built.admission.gate(), &gate),
             "a pooled client holds every call to the tenant's gate"
         );
     }
@@ -2145,7 +2209,7 @@ mod endpoint_tests {
     fn a_registered_credential_is_reached_at_the_host_it_names() {
         let client = OpenAIClient::over(
             crate::egress::pooled_client(4),
-            Arc::new(TenantGate::new(1, 1 << 20)),
+            test_admission(),
             "gpt-4.1-mini",
             "sk-tenant",
             "https://acme-eu.openai.azure.example/openai/v1",
@@ -2165,7 +2229,7 @@ mod endpoint_tests {
     fn an_empty_key_yields_no_client_whatever_host_it_names() {
         assert!(OpenAIClient::over(
             crate::egress::pooled_client(4),
-            Arc::new(TenantGate::new(1, 1 << 20)),
+            test_admission(),
             "gpt-4.1-mini",
             "",
             "https://acme.example/v1"
@@ -2180,7 +2244,7 @@ mod endpoint_tests {
     fn a_versioned_base_is_reached_one_version_deep() {
         let client = OpenAIClient::over(
             crate::egress::pooled_client(4),
-            Arc::new(TenantGate::new(1, 1 << 20)),
+            test_admission(),
             "gpt-4.1-mini",
             "sk-tenant",
             "https://api.openai.com/v1",
@@ -2203,7 +2267,7 @@ mod endpoint_tests {
     fn a_deployment_prefix_is_kept_whole() {
         let client = OpenAIClient::over(
             crate::egress::pooled_client(4),
-            Arc::new(TenantGate::new(1, 1 << 20)),
+            test_admission(),
             "gpt-4.1-mini",
             "sk-tenant",
             "https://acme-eu.openai.azure.example/openai/v1",

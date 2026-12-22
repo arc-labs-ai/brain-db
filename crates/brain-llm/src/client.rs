@@ -276,6 +276,14 @@ pub trait LlmClient: Send + Sync {
     fn provider(&self) -> crate::router::Provider {
         crate::router::Provider::classify(self.model())
     }
+
+    /// How many calls this client's provider key may hold right now, and how
+    /// many it holds, across every tenant and shard on that key. The window
+    /// moves as the provider answers, so a scheduler reads it per decision.
+    /// `None` for a client that is not held to a provider key's window.
+    fn call_window(&self) -> Option<crate::providers::limiter::CallWindow> {
+        None
+    }
 }
 
 /// Compute the cache-key model_id hash from a model identifier.

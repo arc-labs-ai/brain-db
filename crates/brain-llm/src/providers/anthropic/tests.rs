@@ -675,7 +675,11 @@ async fn config_overrides_budget_and_effort_without_a_model_lookup() {
     };
     let client = AnthropicClient::over_with_config(
         crate::egress::client(),
-        Arc::new(TenantGate::new(1, 1 << 20)),
+        crate::providers::limiter::CallAdmission::standalone(
+            Arc::new(TenantGate::new(1, 1 << 20)),
+            crate::router::PROVIDER_ANTHROPIC,
+            MODEL,
+        ),
         MODEL,
         "fake-key",
         url,
@@ -727,4 +731,55 @@ fn repair_preserves_valid_strings_and_removes_synthetic_nulls() {
     assert!(detail["repairs"].as_array().unwrap().contains(&json!({
         "path":"/optional","kind":"omitted_null_placeholder"
     })));
+}
+
+/// The documented spend-cap 429 carries no `retry-after` and fails until the
+/// month turns: the call fails at once as exhausted, and the key refuses the
+/// next call without sending it.
+#[tokio::test]
+async fn a_spend_cap_fails_the_call_and_the_key_stops_sending() {
+    let spend_cap = Reply::json(
+        429,
+        json!({"type":"error","error":{"type":"rate_limit_error",
+            "message":"You have reached your API usage limits",
+            "details":{"error_code":"enforced_spend_limit_reached"}}}),
+    );
+    let (url, requests) = server(vec![spend_cap]).await;
+    let client = client(&url, "fake-key");
+    let started = std::time::Instant::now();
+    let error = client.complete(structured()).await.unwrap_err();
+    assert!(matches!(error, LlmError::QuotaExhausted), "{error:?}");
+    assert!(
+        started.elapsed() < Duration::from_millis(900),
+        "a spend cap is not retried"
+    );
+    let again = client.complete(structured()).await.unwrap_err();
+    assert!(matches!(again, LlmError::QuotaExhausted), "{again:?}");
+    assert_eq!(
+        requests.lock().unwrap().len(),
+        1,
+        "a spend-capped key sends nothing more"
+    );
+}
+
+/// A ramp refusal is retried after the wait it names, and halves the key's
+/// window so the retry is not one of another burst.
+#[tokio::test]
+async fn a_ramp_refusal_is_retried_after_its_wait_and_shrinks_the_window() {
+    let mut ramp = Reply::json(
+        429,
+        json!({"type":"error","error":{"type":"rate_limit_error","message":"ramp",
+            "details":{"error_code":"ramp_limit_exceeded"}}}),
+    );
+    ramp.retry_after = Some("1");
+    let (url, requests) = server(vec![
+        ramp,
+        Reply::json(200, text(r#"{"entities":["otter"]}"#, "end_turn")),
+    ])
+    .await;
+    let client = client(&url, "fake-key");
+    assert_eq!(client.call_window().map(|w| w.window), Some(4));
+    client.complete(structured()).await.unwrap();
+    assert_eq!(requests.lock().unwrap().len(), 2);
+    assert_eq!(client.call_window().map(|w| w.window), Some(2));
 }
