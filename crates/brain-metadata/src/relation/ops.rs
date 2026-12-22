@@ -1378,48 +1378,94 @@ fn find_active_relation(
     r: &Relation,
     accepts: impl Fn(&RelationMetadata) -> bool,
 ) -> Result<Option<RelationId>, RelationOpError> {
-    let anchor = NodeRef::Entity(r.from_entity);
-    let target = NodeRef::Entity(r.to_entity);
+    for (candidate, meta) in
+        current_relations_keyed(wtxn, scope, r.relation_type, r.from_entity, r.to_entity)?
+    {
+        if candidate == r.id {
+            continue;
+        }
+        let endpoints = meta.entity_endpoints();
+        let same_pair = endpoints == Some((r.from_entity, r.to_entity))
+            || (r.is_symmetric && endpoints == Some((r.to_entity, r.from_entity)));
+        if same_pair && accepts(&meta) {
+            return Ok(Some(candidate));
+        }
+    }
+    Ok(None)
+}
+
+/// Every current relation of `relation_type` in `scope` keyed from `from` to
+/// `to`, with its row.
+fn current_relations_keyed(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    relation_type: RelationTypeId,
+    from: EntityId,
+    to: EntityId,
+) -> Result<Vec<(RelationId, RelationMetadata)>, RelationOpError> {
+    let anchor = NodeRef::Entity(from);
+    let target = NodeRef::Entity(to);
 
     let mut prefix = anchor.to_bytes().to_vec();
-    EdgeKindRef::Typed(r.relation_type).encode_into(&mut prefix);
+    EdgeKindRef::Typed(relation_type).encode_into(&mut prefix);
     let mut hi = prefix.clone();
     hi.extend_from_slice(&[0xFF; 17 + 16]);
 
     let table = wtxn.open_table(EDGES_TABLE)?;
     let sidecar = wtxn.open_table(RELATION_METADATA_TABLE)?;
+    let mut found = Vec::new();
     for entry in table.range(prefix.as_slice()..=hi.as_slice())? {
         let (k, _) = entry?;
         let key = edge::EdgeKey::decode(k.value())?;
-        if key.from != anchor {
-            continue;
-        }
-        if !matches!(key.kind, EdgeKindRef::Typed(rt) if rt == r.relation_type) {
-            continue;
-        }
-        if key.to != target {
-            continue;
-        }
-        let candidate = RelationId::from(key.disambiguator);
-        if candidate == r.id {
+        if key.from != anchor
+            || !matches!(key.kind, EdgeKindRef::Typed(rt) if rt == relation_type)
+            || key.to != target
+        {
             continue;
         }
         let Some(meta) = sidecar.get(&key.disambiguator)?.map(|g| g.value()) else {
             continue;
         };
         // Same scope wall as the cardinality probe — a foreign-tenant edge
-        // surfaced by the shared table is not a duplicate of this one.
+        // surfaced by the shared table is not a relation of this scope.
         if meta.namespace_id != scope.namespace_id || meta.space_id_bytes != scope.space_id_bytes {
             continue;
         }
-        let endpoints = meta.entity_endpoints();
-        let same_pair = endpoints == Some((r.from_entity, r.to_entity))
-            || (r.is_symmetric && endpoints == Some((r.to_entity, r.from_entity)));
-        if meta.is_current() && same_pair && accepts(&meta) {
-            return Ok(Some(candidate));
+        if meta.is_current() {
+            found.push((RelationId::from(key.disambiguator), meta));
         }
     }
-    Ok(None)
+    Ok(found)
+}
+
+/// Sets where the window of each current relation of `relation_type` from
+/// `from` to `to` whose row `states` accepts ends: at `end`, or open when
+/// `end` is `None`. A relation whose window starts at or after `end` keeps
+/// its window, since it never held before that end. Returns how many
+/// relations changed.
+pub fn relation_set_window_end(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    relation_type: RelationTypeId,
+    (from, to): (EntityId, EntityId),
+    end: Option<u64>,
+    states: impl Fn(&RelationMetadata) -> bool,
+) -> Result<usize, RelationOpError> {
+    let mut changed = 0;
+    for (id, mut meta) in current_relations_keyed(wtxn, scope, relation_type, from, to)? {
+        let starts_before_end = match (end, meta.valid_from_unix_nanos) {
+            (Some(end), Some(from)) => from < end,
+            _ => true,
+        };
+        if !states(&meta) || meta.valid_to_unix_nanos == end || !starts_before_end {
+            continue;
+        }
+        meta.valid_to_unix_nanos = end;
+        wtxn.open_table(RELATION_METADATA_TABLE)?
+            .put_graph_row(wtxn, &id.to_bytes(), &meta)?;
+        changed += 1;
+    }
+    Ok(changed)
 }
 
 fn has_same_qualification(row: &RelationMetadata, relation: &Relation) -> bool {

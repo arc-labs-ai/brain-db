@@ -110,6 +110,7 @@ use assertion_projection::{
     MentionEffect, ParticipantMention, ProjectedPredicate, ProjectedRelation,
     ReplayAssertionEffects,
 };
+use edge_ends::EdgeEnds;
 use own_ends::OwnEnds;
 
 mod admission_bind;
@@ -118,6 +119,7 @@ mod assertion_projection;
 mod batch;
 mod committed;
 mod documents;
+mod edge_ends;
 mod edge_plan;
 mod hype;
 mod hype_graph;
@@ -3659,6 +3661,7 @@ fn apply_prepared_assertion_set(
     // A memory's affirmations are applied before its denials, so a denial
     // meets the cell as the memory's own account leaves it: never a value the
     // same memory replaces in another of its facts.
+    let mut edge_ends = EdgeEnds::default();
     let mut assertions = effects.assertions;
     assertions.sort_by_key(|projected| {
         projected.row.assertion().polarity() == AssertionPolarity::Negative
@@ -3716,8 +3719,7 @@ fn apply_prepared_assertion_set(
                 .as_ref()
                 .and_then(|statement| StatedPiece::of(assertion, &statement.object)),
         ) {
-            let cited_start = dated_by.time().is_some_and(|time| time.span().is_some());
-            own_ends.close(&piece, cited_start, &mut validity);
+            own_ends.close(&piece, cites_start(dated_by, dated_time), &mut validity);
         }
         // The canonical predicate the fact states, the one identity its
         // statement is filed under and its edges are keyed by.
@@ -3853,6 +3855,7 @@ fn apply_prepared_assertion_set(
                 &mut rows.history,
                 &mut rows.supersessions,
             )?;
+            edge_ends.record(stored, &ending);
             fact_ids.push(stored);
             AssertionProjection::Statement(stored).record(txn, memory, posting_time, at)?;
             rows.statements.push(stored);
@@ -4148,6 +4151,11 @@ fn apply_prepared_assertion_set(
         )?;
         AssertionProjection::Document(document.id()).record(txn, memory, posting_time, at)?;
         rows.search_documents.push(document);
+    }
+    // Every edge stating a value this memory's claims filed or ended holds
+    // as long as the cell holds that value.
+    if !edge_ends.is_empty() {
+        edge_ends.apply(txn, scope, open_vocabulary.related_to(txn)?)?;
     }
     for mention in &effects.participants {
         write_mention(&mut rows, mention, false)?;
@@ -4498,6 +4506,18 @@ struct CitedPeriod {
 ///
 /// A later write of the same claim therefore supersedes an earlier one even
 /// when neither states a time, whatever verb or kind stated it.
+/// Whether a fact's start is one its own words state: a time it cites that
+/// resolves to a start. Words with no date ("no longer", "before the move")
+/// state no start, so the fact is dated by its reference instant exactly as
+/// when it cites no time at all.
+fn cites_start(
+    dated_by: &brain_core::nodes::Assertion,
+    dated_time: Option<AssertionTimeBounds>,
+) -> bool {
+    dated_by.time().is_some_and(|time| time.span().is_some())
+        && validity_bounds(dated_time).0.is_some()
+}
+
 fn standing_valid_from(cited: Option<CitedPeriod>, reference: Option<u64>) -> Option<u64> {
     let Some(CitedPeriod {
         start,
@@ -9552,6 +9572,7 @@ mod tests {
 
     mod batch;
     mod batch_identity;
+    mod composed_move;
     mod consolidation_time;
     mod corrections;
     mod denial_in_time;

@@ -570,7 +570,7 @@ impl<'a> FixtureExtraction<'a> {
             self.candidates,
             ComposeLimits {
                 max_candidates: 4,
-                max_roles: 12,
+                max_roles: 24,
             },
         )
         .unwrap();
