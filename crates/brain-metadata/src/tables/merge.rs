@@ -167,6 +167,17 @@ pub struct RelationReroute {
     pub to_changed: u8,
 }
 
+/// One class tag a merge moved from the merged entity onto the survivor.
+///
+/// `survivor_had` is `1` when the survivor was already tagged with the
+/// class, so an unmerge returns the tag to the merged entity and leaves the
+/// survivor's own tag in place.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClassMove {
+    pub class_type_id: u32,
+    pub survivor_had: u8,
+}
+
 // ---------------------------------------------------------------------------
 // MergeRecord (v2).
 // ---------------------------------------------------------------------------
@@ -212,6 +223,8 @@ pub struct MergeRecord {
     /// Empty when no rerouted claim met a claim of the survivor's in a
     /// single-valued cell.
     pub resettled_cells: Vec<CellResettle>,
+    /// Every class tag of the merged entity, now held by the survivor.
+    pub moved_classes: Vec<ClassMove>,
 
     // Status.
     /// `0` = reversible (within grace); `1` = finalized (post-grace
@@ -263,6 +276,7 @@ impl MergeRecord {
             rerouted_relations: Vec::new(),
             rerouted_contests: Vec::new(),
             resettled_cells: Vec::new(),
+            moved_classes: Vec::new(),
             finalized: 0,
             unmerged_at_unix_nanos: 0,
             unmerged_by_actor_kind: 0,
@@ -343,6 +357,16 @@ mod tests {
         );
         rec.statements_rerouted = 2;
         rec.relations_rerouted = 1;
+        rec.moved_classes = vec![
+            ClassMove {
+                class_type_id: 41,
+                survivor_had: 0,
+            },
+            ClassMove {
+                class_type_id: 42,
+                survivor_had: 1,
+            },
+        ];
         rec
     }
 

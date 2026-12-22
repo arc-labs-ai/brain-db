@@ -12,6 +12,9 @@
 //! - its entity citations, and the relation rows it evidenced, are archived.
 //!   An entity's mention count counts active citing memories only, so it drops
 //!   with the FORGET.
+//! - an entity it cited loses its class tags when no active memory cites the
+//!   entity, or anything merged into it, any more. A merged entity's tags are
+//!   held by its survivor, so the test runs over the survivor's merge tree.
 //! - each typed relation citing it loses that evidence; a relation left with
 //!   none is tombstoned.
 //! - its active assertion set and receipt leave the live table. A soft FORGET
@@ -23,21 +26,21 @@
 //! active, and a restore brings it back with the memory.
 //!
 //! A soft FORGET journals an undo record per changed statement and relation,
-//! each expiring at the FORGET's record time plus the forget grace passed by the
+//! and one per class tag it removed, each expiring at the FORGET's record time plus the forget grace passed by the
 //! caller. [`revert_space_forget`] replays them when the memory is restored before
 //! that expiry. A hard FORGET journals nothing, and a hard FORGET of a
 //! soft-forgotten memory discards the undo records the soft one left: the
 //! cascade can no longer be reverted.
 
-use std::collections::{btree_map::Entry, BTreeMap};
+use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 
 use crate::StatementWriteTransaction;
 use brain_core::truth::WriterChannel;
 use brain_core::{
-    EdgeKindRef, EntityId, EvidenceEntry, EvidenceOverflowId, EvidenceRef, MemoryId, NodeRef,
-    RelationId, RelationTypeId, StatementId, TombstoneReason,
+    EdgeKindRef, EntityId, EntityTypeId, EvidenceEntry, EvidenceOverflowId, EvidenceRef, MemoryId,
+    NodeRef, RelationId, RelationTypeId, StatementId, TombstoneReason,
 };
-use redb::{MultimapTableDefinition, ReadableTable, WriteTransaction};
+use redb::{MultimapTableDefinition, ReadableTable, TableDefinition, WriteTransaction};
 
 use crate::cascade::{
     cascade_forget_to_cited_statements, cascade_forget_to_relations, cascade_revert_forget,
@@ -45,7 +48,10 @@ use crate::cascade::{
     DEFAULT_CASCADE_CONFIDENCE_THRESHOLD,
 };
 use crate::entity::lifecycle::{entity_archive_memory, entity_forget_revert};
-use crate::entity::ops::EntityOpError;
+use crate::entity::ops::{
+    entity_identity_get_inside_wtxn, entity_merged_from_inside_wtxn, EntityOpError,
+    MERGE_REDIRECT_MAX_HOPS,
+};
 use crate::evidence_reclaim::{read_statement_evidence_entries_w, rescore_after_evidence_removal};
 use crate::extraction::queue::{extraction_queue_remove, ExtractionQueueError};
 use crate::relation::ops::{relation_before_image, relation_tombstone};
@@ -64,8 +70,14 @@ use crate::tables::edge::{
     derived_by, link, origin, unlink, zero_disambiguator, EdgeData, EdgeKey, EDGES_REVERSE_TABLE,
     EDGES_TABLE,
 };
+use crate::tables::entity_class::{
+    classes_of_entity, tag_entity_class, untag_entity_class, CLASSES_BY_ENTITY_TABLE,
+    ENTITIES_BY_CLASS_TABLE,
+};
 use crate::tables::entity_mention::{
-    citation_key_of_by_memory, remove_citation, MentionCitationKey, ENTITY_MENTIONS_BY_MEMORY_TABLE,
+    citation_key_of_by_memory, citations_of_entity_bounds, mentions_of_memory_bounds,
+    remove_citation, MentionCitationKey, ENTITY_MENTIONS_BY_MEMORY_TABLE,
+    ENTITY_MENTION_CITATIONS_TABLE,
 };
 use crate::tables::forget_undo::{forget_undo_memory_bounds, FORGET_UNDO_LOG_TABLE};
 use crate::tables::memory::restore_deadline;
@@ -82,6 +94,42 @@ const ASSERTION_MENTION_EDGES: MultimapTableDefinition<AssertionForgetUndoKey, [
     MultimapTableDefinition::new("__space_assertion_mention_edges");
 const ASSERTION_RELATION_EVIDENCE: MultimapTableDefinition<AssertionForgetUndoKey, [u8; 16]> =
     MultimapTableDefinition::new("__space_assertion_relation_evidence");
+
+/// `(namespace_id, space, forgotten memory, entity, class type id)`.
+pub type ForgottenClassTagKey = (u32, [u8; 16], [u8; 16], [u8; 16], u32);
+
+/// The class tags a soft FORGET removed, by the memory whose FORGET removed
+/// them. A restore of that memory tags them again; a hard FORGET of it
+/// discards them.
+pub const FORGOTTEN_CLASS_TAGS_TABLE: TableDefinition<'static, ForgottenClassTagKey, ()> =
+    TableDefinition::new("__space_forgotten_class_tags");
+
+/// The inclusive range of [`FORGOTTEN_CLASS_TAGS_TABLE`] rows of `scope`.
+#[must_use]
+pub fn forgotten_class_tags_scope_bounds(
+    scope: RowScope,
+) -> (ForgottenClassTagKey, ForgottenClassTagKey) {
+    let (ns, space) = (scope.namespace_id, scope.space_id_bytes);
+    (
+        (ns, space, [0; 16], [0; 16], 0),
+        (ns, space, [0xff; 16], [0xff; 16], u32::MAX),
+    )
+}
+
+fn forgotten_class_tags_memory_bounds(
+    scope: RowScope,
+    memory: MemoryId,
+) -> (ForgottenClassTagKey, ForgottenClassTagKey) {
+    let (ns, space, memory) = (
+        scope.namespace_id,
+        scope.space_id_bytes,
+        memory.to_be_bytes(),
+    );
+    (
+        (ns, space, memory, [0; 16], 0),
+        (ns, space, memory, [0xff; 16], u32::MAX),
+    )
+}
 
 /// What withdrawing one source's evidence did to a statement.
 pub enum StatementWithdrawal {
@@ -630,7 +678,9 @@ pub fn apply_space_forget_cascade(
         forgot_at_unix_nanos,
         undo,
     )?;
+    let cited = cited_entities(wtxn, scope, memory_id)?;
     let archived = entity_archive_memory(wtxn, scope, memory_id)?;
+    untag_unsupported_classes(wtxn, scope, memory_id, &cited, undo.is_some())?;
     let relations =
         cascade_forget_to_relations(wtxn, scope, memory_id, forgot_at_unix_nanos, undo)?;
     let mut archive_history = archived.history_events;
@@ -665,6 +715,7 @@ pub fn revert_space_forget(
     let mut reverted =
         cascade_revert_forget(wtxn, scope, memory_id, restored_at_unix_nanos, usize::MAX)?;
     let mentions = entity_forget_revert(wtxn, scope, memory_id)?;
+    restore_classes(wtxn, scope, memory_id)?;
     restore_assertions(wtxn, scope, memory_id, restored_at_unix_nanos)?;
     merge_history(&mut reverted.history_events, mentions.history_events);
     Ok(SpaceForgetRevert {
@@ -725,7 +776,136 @@ pub fn discard_source_assertions(
     wtxn.open_table(SPACE_ASSERTION_FORGET_UNDO_TABLE)?
         .remove(assertion_undo_key(scope, memory))?;
     crate::AssertionProjection::remove_for_source(wtxn, memory)?;
+    take_forgotten_class_tags(wtxn, scope, memory)?;
     AssertionProjectionSource::new(scope, memory).discard_ownership(wtxn)
+}
+
+/// The distinct entities `memory` cites in `scope`.
+fn cited_entities(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    memory: MemoryId,
+) -> Result<BTreeSet<EntityId>, SpaceForgetCascadeError> {
+    let index = wtxn.open_table(ENTITY_MENTIONS_BY_MEMORY_TABLE)?;
+    let (lo, hi) = mentions_of_memory_bounds(scope, memory);
+    let mut entities = BTreeSet::new();
+    for entry in index.range(lo..=hi)? {
+        entities.insert(EntityId::from_bytes(entry?.0.value().3));
+    }
+    Ok(entities)
+}
+
+/// The entity holding `entity`'s class tags: the end of its merge redirect
+/// chain.
+fn class_holder(
+    wtxn: &WriteTransaction,
+    entity: EntityId,
+) -> Result<EntityId, SpaceForgetCascadeError> {
+    let mut at = entity;
+    for _ in 0..=MERGE_REDIRECT_MAX_HOPS {
+        let Some(next) =
+            entity_identity_get_inside_wtxn(wtxn, at)?.and_then(|row| row.merged_into_bytes)
+        else {
+            return Ok(at);
+        };
+        at = EntityId::from_bytes(next);
+    }
+    Err(EntityOpError::MergeRedirectCycle(entity).into())
+}
+
+/// Whether an active memory cites `holder` or any entity merged into it.
+fn cited_by_active_memory(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    holder: EntityId,
+) -> Result<bool, SpaceForgetCascadeError> {
+    let tree = entity_merged_from_inside_wtxn(wtxn, scope, holder)?;
+    let citations = wtxn.open_table(ENTITY_MENTION_CITATIONS_TABLE)?;
+    for entity in std::iter::once(holder).chain(tree.entities) {
+        let (lo, hi) = citations_of_entity_bounds(scope, entity);
+        for entry in citations.range(lo..=hi)? {
+            if !entry?.1.value().is_archived() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Remove the class tags of every entity `memory` cited that no active memory
+/// cites any more. A soft FORGET journals each removed tag for the restore.
+fn untag_unsupported_classes(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    memory: MemoryId,
+    cited: &BTreeSet<EntityId>,
+    journal: bool,
+) -> Result<(), SpaceForgetCascadeError> {
+    let mut holders = BTreeSet::new();
+    for entity in cited {
+        holders.insert(class_holder(wtxn, *entity)?);
+    }
+    let mut by_class = wtxn.open_table(ENTITIES_BY_CLASS_TABLE)?;
+    let mut by_entity = wtxn.open_table(CLASSES_BY_ENTITY_TABLE)?;
+    let mut forgotten = wtxn.open_table(FORGOTTEN_CLASS_TAGS_TABLE)?;
+    for holder in holders {
+        let classes = classes_of_entity(&by_entity, scope, holder, usize::MAX)?;
+        if classes.is_empty() || cited_by_active_memory(wtxn, scope, holder)? {
+            continue;
+        }
+        for class in classes {
+            untag_entity_class(&mut by_class, &mut by_entity, scope, holder, class)?;
+            if journal {
+                forgotten.insert(
+                    &(
+                        scope.namespace_id,
+                        scope.space_id_bytes,
+                        memory.to_be_bytes(),
+                        holder.to_bytes(),
+                        class.raw(),
+                    ),
+                    &(),
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Tag again every class the soft FORGET of `memory` removed, on the entity
+/// that holds the tagged entity's classes now.
+fn restore_classes(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    memory: MemoryId,
+) -> Result<(), SpaceForgetCascadeError> {
+    let tags = take_forgotten_class_tags(wtxn, scope, memory)?;
+    let mut holders = Vec::with_capacity(tags.len());
+    for (entity, class) in tags {
+        holders.push((class_holder(wtxn, entity)?, class));
+    }
+    let mut by_class = wtxn.open_table(ENTITIES_BY_CLASS_TABLE)?;
+    let mut by_entity = wtxn.open_table(CLASSES_BY_ENTITY_TABLE)?;
+    for (holder, class) in holders {
+        tag_entity_class(&mut by_class, &mut by_entity, scope, holder, class)?;
+    }
+    Ok(())
+}
+
+/// Remove and return the class tags the soft FORGET of `memory` journaled.
+fn take_forgotten_class_tags(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    memory: MemoryId,
+) -> Result<Vec<(EntityId, EntityTypeId)>, SpaceForgetCascadeError> {
+    let mut table = wtxn.open_table(FORGOTTEN_CLASS_TAGS_TABLE)?;
+    let (lo, hi) = forgotten_class_tags_memory_bounds(scope, memory);
+    let mut tags = Vec::new();
+    for entry in table.extract_if(lo..=hi, |_, _| true)? {
+        let (_, _, _, entity, class) = entry?.0.value();
+        tags.push((EntityId::from_bytes(entity), EntityTypeId::from(class)));
+    }
+    Ok(tags)
 }
 
 fn assertion_undo_key(scope: RowScope, memory: MemoryId) -> AssertionForgetUndoKey {

@@ -66,6 +66,7 @@ use crate::tables::entity::{
     ENTITIES_TABLE, ENTITY_ALIAS_TAGS_TABLE, ENTITY_BY_NAME_TAG_TABLE, ENTITY_BY_TYPE_TABLE,
     ENTITY_MERGED_FROM_TABLE, ENTITY_TRIGRAMS_TABLE, ENTITY_VECTORS_TABLE,
 };
+use crate::tables::entity_class::{CLASSES_BY_ENTITY_TABLE, ENTITIES_BY_CLASS_TABLE};
 use crate::tables::entity_mention::{
     ENTITY_MENTIONS_BY_MEMORY_TABLE, ENTITY_MENTIONS_BY_SUBJECT_TABLE, ENTITY_MENTIONS_TABLE,
     ENTITY_MENTION_CITATIONS_BY_SESSION_TABLE, ENTITY_MENTION_CITATIONS_TABLE,
@@ -130,6 +131,8 @@ pub struct SpacePurgeReport {
     pub memories: u64,
     /// Entities erased.
     pub entities: u64,
+    /// `(entity, class)` tags erased, each removed from both class indexes.
+    pub entity_classes: u64,
     /// Statements erased.
     pub statements: u64,
     /// Relations erased.
@@ -333,6 +336,10 @@ pub fn space_purge(
     report.statements = purge_statements(wtxn, space_id, &statement_ids)?;
     report.relations = purge_relations(wtxn, space_id, &relation_ids)?;
     report.entities = purge_entities(wtxn, space_id, &entity_ids)?;
+    report.entity_classes = purge_entity_classes(
+        wtxn,
+        crate::tables::scope::RowScope::from_bytes(namespace_id, space_id),
+    )?;
 
     purge_scoped_indexes(wtxn, namespace_id, space_id)?;
     crate::space_stats::purge_space_stats(
@@ -802,6 +809,38 @@ fn purge_entities(
         purge_node_edges(wtxn, NodeRef::Entity(entity))?;
         crate::entity::duplicates::merge_proposals_remove_entity(wtxn, entity)?;
         erased += 1;
+    }
+    Ok(erased)
+}
+
+/// Erase every class tag the space holds from both class indexes, and the
+/// class tags its soft-forgotten memories journaled, and return the number of
+/// `(entity, class)` pairs erased.
+fn purge_entity_classes(
+    wtxn: &WriteTransaction,
+    scope: crate::tables::scope::RowScope,
+) -> Result<u64, SpacePurgeError> {
+    let (ns, sp) = (scope.namespace_id, scope.space_id_bytes);
+    let mut erased = 0u64;
+    for entry in wtxn.open_table(CLASSES_BY_ENTITY_TABLE)?.extract_if(
+        (ns, sp, [0u8; 16], 0u32)..=(ns, sp, [0xffu8; 16], u32::MAX),
+        |_, _| true,
+    )? {
+        entry?;
+        erased += 1;
+    }
+    for entry in wtxn.open_table(ENTITIES_BY_CLASS_TABLE)?.extract_if(
+        (ns, sp, 0u32, [0u8; 16])..=(ns, sp, u32::MAX, [0xffu8; 16]),
+        |_, _| true,
+    )? {
+        entry?;
+    }
+    let (low, high) = crate::space_forget_cascade::forgotten_class_tags_scope_bounds(scope);
+    for entry in wtxn
+        .open_table(crate::space_forget_cascade::FORGOTTEN_CLASS_TAGS_TABLE)?
+        .extract_if(low..=high, |_, _| true)?
+    {
+        entry?;
     }
     Ok(erased)
 }
@@ -1994,6 +2033,32 @@ mod tests {
         }
         let subject = brain_core::EntityId::from(entities[0]);
         let object = brain_core::EntityId::from(entities[1]);
+
+        // Two class tags per entity, and one tag a soft FORGET journaled.
+        {
+            let mut by_class = wtxn
+                .open_table(ENTITIES_BY_CLASS_TABLE)
+                .expect("entities by class");
+            let mut by_entity = wtxn
+                .open_table(CLASSES_BY_ENTITY_TABLE)
+                .expect("classes by entity");
+            for entity in &entities {
+                for class in [7u32, 8] {
+                    crate::tables::entity_class::tag_entity_class(
+                        &mut by_class,
+                        &mut by_entity,
+                        scope,
+                        brain_core::EntityId::from(*entity),
+                        brain_core::EntityTypeId::from(class),
+                    )
+                    .expect("class tag");
+                }
+            }
+            wtxn.open_table(crate::space_forget_cascade::FORGOTTEN_CLASS_TAGS_TABLE)
+                .expect("forgotten class tags")
+                .insert(&(namespace_id, space, [0x0F; 16], entities[0], 9), &())
+                .expect("forgotten class tag");
+        }
 
         // A statement created directly: no evidence link, so nothing could
         // reach it from a memory.
@@ -3212,6 +3277,12 @@ mod tests {
             count!("entity_trigrams", ENTITY_TRIGRAMS_TABLE),
             count!("entity_by_type", ENTITY_BY_TYPE_TABLE),
             count!("entity_merged_from", ENTITY_MERGED_FROM_TABLE),
+            count!("entities_by_class", ENTITIES_BY_CLASS_TABLE),
+            count!("classes_by_entity", CLASSES_BY_ENTITY_TABLE),
+            count!(
+                "forgotten_class_tags",
+                crate::space_forget_cascade::FORGOTTEN_CLASS_TAGS_TABLE
+            ),
             count!("entity_resolution_audit", ENTITY_RESOLUTION_AUDIT_TABLE),
             count!("merge_log", MERGE_LOG_TABLE),
             count!("entity_merge_audit_overflow", ENTITY_MERGE_AUDIT_OVERFLOW),
@@ -3548,6 +3619,18 @@ mod tests {
                 .expect("current relation membership")
                 .insert(key, ())
                 .expect("insert sibling orphan posting");
+            crate::tables::entity_class::tag_entity_class(
+                &mut wtxn
+                    .open_table(ENTITIES_BY_CLASS_TABLE)
+                    .expect("entities by class"),
+                &mut wtxn
+                    .open_table(CLASSES_BY_ENTITY_TABLE)
+                    .expect("classes by entity"),
+                RowScope::from_bytes(namespace_id, sibling_space),
+                EntityId::from_bytes([0x5B; 16]),
+                brain_core::EntityTypeId::from(7),
+            )
+            .expect("sibling class tag");
             wtxn.commit().expect("commit sibling space and posting");
             key
         };
@@ -3582,6 +3665,7 @@ mod tests {
         assert!(report.existed);
         assert_eq!(report.memories, seeded.memories.len() as u64);
         assert_eq!(report.entities, seeded.entities.len() as u64);
+        assert_eq!(report.entity_classes, 2 * seeded.entities.len() as u64);
         assert_eq!(report.statements, seeded.statements.len() as u64);
         assert_eq!(report.relations, seeded.relations.len() as u64);
         assert_eq!(report.sessions, 2);

@@ -16,6 +16,8 @@
 //! - the rerouted statements, relations and contests, and the currency of
 //!   every claim the re-resolution of a re-keyed cell moved.
 //! - generation-local distinct-entity counts for memories citing both sides.
+//! - the merged entity's class tags, moved onto the survivor, so a merged
+//!   entity holds no class tag and the survivor is tagged with the union.
 //! - `merge_log` audit row.
 //!
 //! ## Bounds
@@ -59,14 +61,18 @@ use super::trigram::TrigramOpError;
 use super::wtxn_rows::mention_records_identity;
 use crate::tables::edge::{self, EdgeData, EdgeKey, EdgeOpError, EDGES_REVERSE_TABLE, EDGES_TABLE};
 use crate::tables::entity::{flags, EntityMetadata, ENTITIES_TABLE, ENTITY_MERGED_FROM_TABLE};
+use crate::tables::entity_class::{
+    classes_of_entity, tag_entity_class, untag_entity_class, CLASSES_BY_ENTITY_TABLE,
+    ENTITIES_BY_CLASS_TABLE,
+};
 use crate::tables::entity_mention::{
     citations_of_entity_bounds, mentions_of_memory_bounds, MentionStorageError,
     ENTITY_MENTIONS_BY_MEMORY_TABLE, ENTITY_MENTION_CITATIONS_TABLE,
 };
 use crate::tables::memory::MEMORIES_TABLE;
 use crate::tables::merge::{
-    actor_kind, CellResettle, ContestReroute, MergeRecord, RelationReroute, StatementReroute,
-    MERGE_LOG_TABLE,
+    actor_kind, CellResettle, ClassMove, ContestReroute, MergeRecord, RelationReroute,
+    StatementReroute, MERGE_LOG_TABLE,
 };
 use crate::tables::relation::{RelationMetadata, RELATION_METADATA_TABLE};
 use crate::tables::scope::RowScope;
@@ -364,6 +370,7 @@ pub fn merge_entity(
     let relations_rerouted = u32::try_from(rerouted_relations.len()).unwrap_or(u32::MAX);
 
     adjust_merged_memory_entity_counts(wtxn, scope, survivor, merged, -1)?;
+    let moved_classes = move_classes(wtxn, scope, merged, survivor)?;
 
     // 1. Set the redirect. The survivor row is untouched: it gains no
     //    alias, no counter and no attribute, because a read already
@@ -403,6 +410,7 @@ pub fn merge_entity(
     audit.rerouted_relations = rerouted_relations;
     audit.rerouted_contests = rerouted_contests;
     audit.resettled_cells = resettled_cells;
+    audit.moved_classes = moved_classes;
     {
         let mut t = wtxn.open_table(MERGE_LOG_TABLE)?;
         t.insert(
@@ -496,6 +504,7 @@ pub fn unmerge_entity(
     }
 
     adjust_merged_memory_entity_counts(wtxn, scope, survivor, merged, 1)?;
+    return_classes(wtxn, scope, &audit.moved_classes, merged, survivor)?;
 
     // 7. Mark the audit row as unmerged + finalized.
     audit.unmerged_at_unix_nanos = now_unix_nanos;
@@ -508,6 +517,58 @@ pub fn unmerge_entity(
     }
 
     Ok(survivor)
+}
+
+// ---------------------------------------------------------------------------
+// Class tags.
+// ---------------------------------------------------------------------------
+
+/// Move every class tag of `merged` onto `survivor`, in both class indexes.
+///
+/// The survivor ends tagged with the union of both entities' classes and
+/// the merged entity with none. Each moved class records whether the
+/// survivor already held it, which is what an unmerge needs to return the
+/// tag without stripping the survivor's own.
+fn move_classes(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    merged: EntityId,
+    survivor: EntityId,
+) -> Result<Vec<ClassMove>, EntityMergeOpError> {
+    let mut by_class = wtxn.open_table(ENTITIES_BY_CLASS_TABLE)?;
+    let mut by_entity = wtxn.open_table(CLASSES_BY_ENTITY_TABLE)?;
+    let classes = classes_of_entity(&by_entity, scope, merged, usize::MAX)?;
+    let mut moved = Vec::with_capacity(classes.len());
+    for class in classes {
+        untag_entity_class(&mut by_class, &mut by_entity, scope, merged, class)?;
+        let fresh = tag_entity_class(&mut by_class, &mut by_entity, scope, survivor, class)?;
+        moved.push(ClassMove {
+            class_type_id: class.raw(),
+            survivor_had: u8::from(!fresh),
+        });
+    }
+    Ok(moved)
+}
+
+/// Reverse [`move_classes`]: the merged entity gets back every class it
+/// held, and the survivor loses each class it held only through the merge.
+fn return_classes(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    moved: &[ClassMove],
+    merged: EntityId,
+    survivor: EntityId,
+) -> Result<(), EntityMergeOpError> {
+    let mut by_class = wtxn.open_table(ENTITIES_BY_CLASS_TABLE)?;
+    let mut by_entity = wtxn.open_table(CLASSES_BY_ENTITY_TABLE)?;
+    for class in moved {
+        let class_id = EntityTypeId::from(class.class_type_id);
+        if class.survivor_had == 0 {
+            untag_entity_class(&mut by_class, &mut by_entity, scope, survivor, class_id)?;
+        }
+        tag_entity_class(&mut by_class, &mut by_entity, scope, merged, class_id)?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1842,6 +1903,81 @@ mod tests {
         .unwrap();
         wtxn.commit().unwrap();
         id
+    }
+
+    fn tag_class(db: &MetadataDb, entity: EntityId, class: u32) {
+        let wtxn = db.write_txn().unwrap();
+        {
+            let mut by_class = wtxn.open_table(ENTITIES_BY_CLASS_TABLE).unwrap();
+            let mut by_entity = wtxn.open_table(CLASSES_BY_ENTITY_TABLE).unwrap();
+            tag_entity_class(
+                &mut by_class,
+                &mut by_entity,
+                test_scope(),
+                entity,
+                EntityTypeId::from(class),
+            )
+            .unwrap();
+        }
+        wtxn.commit().unwrap();
+    }
+
+    fn class_ids(db: &MetadataDb, entity: EntityId) -> Vec<u32> {
+        let rtxn = db.read_txn().unwrap();
+        let by_entity = rtxn.open_table(CLASSES_BY_ENTITY_TABLE).unwrap();
+        classes_of_entity(&by_entity, test_scope(), entity, usize::MAX)
+            .unwrap()
+            .into_iter()
+            .map(EntityTypeId::raw)
+            .collect()
+    }
+
+    fn class_members(db: &MetadataDb, class: u32) -> Vec<EntityId> {
+        let rtxn = db.read_txn().unwrap();
+        let by_class = rtxn.open_table(ENTITIES_BY_CLASS_TABLE).unwrap();
+        let mut members = crate::tables::entity_class::entities_of_class(
+            &by_class,
+            test_scope(),
+            EntityTypeId::from(class),
+            None,
+            usize::MAX,
+        )
+        .unwrap();
+        members.sort();
+        members
+    }
+
+    /// A merge leaves the survivor tagged with the union of both entities'
+    /// classes and the merged entity with none, in both class indexes; an
+    /// unmerge returns each entity exactly the classes it held before.
+    #[test]
+    fn a_merge_unions_classes_and_an_unmerge_returns_them() {
+        let dir = TempDir::new().unwrap();
+        let mut db = fresh_db(&dir);
+        let alice = person("Alice");
+        let alyss = person("Alyss");
+        put(&mut db, &alice);
+        put(&mut db, &alyss);
+        tag_class(&db, alice.id, 1);
+        tag_class(&db, alice.id, 2);
+        tag_class(&db, alyss.id, 2);
+        tag_class(&db, alyss.id, 3);
+
+        do_merge(&db, alice.id, alyss.id);
+        assert_eq!(class_ids(&db, alice.id), vec![1, 2, 3]);
+        assert!(class_ids(&db, alyss.id).is_empty());
+        for class in [1, 2, 3] {
+            assert_eq!(class_members(&db, class), vec![alice.id]);
+        }
+
+        unmerge(&db, alyss.id);
+        assert_eq!(class_ids(&db, alice.id), vec![1, 2]);
+        assert_eq!(class_ids(&db, alyss.id), vec![2, 3]);
+        assert_eq!(class_members(&db, 1), vec![alice.id]);
+        let mut both = vec![alice.id, alyss.id];
+        both.sort();
+        assert_eq!(class_members(&db, 2), both);
+        assert_eq!(class_members(&db, 3), vec![alyss.id]);
     }
 
     fn do_merge(db: &MetadataDb, survivor: EntityId, merged: EntityId) -> MergeOutcome {

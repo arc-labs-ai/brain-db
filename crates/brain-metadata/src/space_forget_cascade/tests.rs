@@ -620,3 +620,175 @@ fn memories_history_statement_erasure() {
         assert!(!format!("{:?}", page.items).contains(HISTORY_OBJECT));
     }
 }
+
+fn tag(db: &MetadataDb, entity: EntityId, class: u32) {
+    let wtxn = db.write_txn().unwrap();
+    {
+        let mut by_class = wtxn.open_table(ENTITIES_BY_CLASS_TABLE).unwrap();
+        let mut by_entity = wtxn.open_table(CLASSES_BY_ENTITY_TABLE).unwrap();
+        tag_entity_class(
+            &mut by_class,
+            &mut by_entity,
+            scope(),
+            entity,
+            EntityTypeId::from(class),
+        )
+        .unwrap();
+    }
+    wtxn.commit().unwrap();
+}
+
+/// The classes of `entity`, read from both indexes; panics when the two
+/// indexes disagree.
+fn classes(db: &MetadataDb, entity: EntityId) -> Vec<u32> {
+    use crate::tables::entity_class::entities_of_class;
+    let rtxn = db.read_txn().unwrap();
+    let by_entity = rtxn.open_table(CLASSES_BY_ENTITY_TABLE).unwrap();
+    let by_class = rtxn.open_table(ENTITIES_BY_CLASS_TABLE).unwrap();
+    let held = classes_of_entity(&by_entity, scope(), entity, usize::MAX).unwrap();
+    let mut pairs = 0u64;
+    for class in 0..16u32 {
+        let members = entities_of_class(
+            &by_class,
+            scope(),
+            EntityTypeId::from(class),
+            None,
+            usize::MAX,
+        )
+        .unwrap();
+        assert_eq!(
+            members.contains(&entity),
+            held.contains(&EntityTypeId::from(class)),
+            "class {class}: the two class indexes disagree"
+        );
+        pairs += members.len() as u64;
+    }
+    assert_eq!(
+        pairs,
+        redb::ReadableTableMetadata::len(&by_entity).unwrap(),
+        "every class pair is in both indexes"
+    );
+    held.into_iter().map(EntityTypeId::raw).collect()
+}
+
+fn forgotten_class_tags(db: &MetadataDb, memory: MemoryId) -> usize {
+    let rtxn = db.read_txn().unwrap();
+    let Ok(table) = rtxn.open_table(FORGOTTEN_CLASS_TAGS_TABLE) else {
+        return 0;
+    };
+    let (lo, hi) = forgotten_class_tags_memory_bounds(scope(), memory);
+    table.range(lo..=hi).unwrap().count()
+}
+
+/// A soft FORGET of an entity's last citing memory removes its class tags
+/// from both indexes, and a restore tags them again.
+#[test]
+fn forgetting_the_last_citing_memory_untags_the_entity_until_restored() {
+    let f = fixture();
+    tag(&f.db, f.priya, 3);
+    tag(&f.db, f.priya, 5);
+
+    forget(&f.db, f.only, SpaceForgetTransition::SoftFromActive);
+    assert!(classes(&f.db, f.priya).is_empty());
+    assert_eq!(forgotten_class_tags(&f.db, f.only), 2);
+
+    restore(&f.db, f.only);
+    assert_eq!(classes(&f.db, f.priya), vec![3, 5]);
+    assert_eq!(forgotten_class_tags(&f.db, f.only), 0);
+}
+
+/// An entity another active memory still cites keeps its classes; the
+/// FORGET of its last citing memory removes them.
+#[test]
+fn an_entity_keeps_its_classes_while_another_memory_cites_it() {
+    let (_dir, db) = open_db();
+    let (first, second) = (memory(1), memory(2));
+    seed_memories(&db, &[first, second]);
+    let priya = entity(&db, "Priya", first);
+    let wtxn = db.write_txn().unwrap();
+    crate::entity::ops::entity_mention_record(
+        &wtxn,
+        &fixture_entity_keys(),
+        priya,
+        &crate::entity::ops::MentionWrite::named(
+            FIXTURE_SUBJECT,
+            SessionId::DEFAULT,
+            second,
+            NOW,
+            "Priya",
+        ),
+    )
+    .unwrap();
+    wtxn.commit().unwrap();
+    tag(&db, priya, 4);
+
+    forget(&db, first, SpaceForgetTransition::SoftFromActive);
+    assert_eq!(classes(&db, priya), vec![4]);
+    assert_eq!(forgotten_class_tags(&db, first), 0);
+
+    forget(&db, second, SpaceForgetTransition::HardFromActive);
+    assert!(classes(&db, priya).is_empty());
+    assert_eq!(
+        forgotten_class_tags(&db, second),
+        0,
+        "a hard FORGET journals nothing"
+    );
+}
+
+/// A hard FORGET of a soft-forgotten memory makes its class removal final.
+#[test]
+fn a_hard_forget_after_a_soft_one_discards_the_class_journal() {
+    let f = fixture();
+    tag(&f.db, f.priya, 3);
+    forget(&f.db, f.only, SpaceForgetTransition::SoftFromActive);
+    assert_eq!(forgotten_class_tags(&f.db, f.only), 1);
+
+    forget(&f.db, f.only, SpaceForgetTransition::HardFromSoft);
+    assert_eq!(forgotten_class_tags(&f.db, f.only), 0);
+    assert!(classes(&f.db, f.priya).is_empty());
+}
+
+/// A merged entity's classes are held by its survivor, which keeps them while
+/// any memory cites the survivor or anything merged into it.
+#[test]
+fn a_survivor_keeps_its_classes_while_its_merge_tree_is_cited() {
+    let f = fixture();
+    let team = {
+        let rtxn = f.db.read_txn().unwrap();
+        let index = rtxn.open_table(ENTITY_MENTIONS_BY_MEMORY_TABLE).unwrap();
+        let (lo, hi) = mentions_of_memory_bounds(scope(), f.other);
+        let first = index.range(lo..=hi).unwrap().next().unwrap().unwrap();
+        EntityId::from_bytes(first.0.value().3)
+    };
+    tag(&f.db, f.priya, 3);
+    tag(&f.db, team, 6);
+    let wtxn = f.db.statement_write_txn().unwrap();
+    crate::entity::merge::merge_entity(
+        &wtxn,
+        team,
+        f.priya,
+        0.99,
+        "same".into(),
+        crate::entity::merge::MergeActor::Space([1; 16]),
+        60,
+        NOW + 1,
+    )
+    .unwrap();
+    wtxn.commit().unwrap();
+    assert_eq!(classes(&f.db, team), vec![3, 6]);
+
+    forget(&f.db, f.other, SpaceForgetTransition::SoftFromActive);
+    assert_eq!(
+        classes(&f.db, team),
+        vec![3, 6],
+        "the merged entity is still cited"
+    );
+
+    forget(&f.db, f.only, SpaceForgetTransition::SoftFromActive);
+    assert!(classes(&f.db, team).is_empty());
+    assert!(classes(&f.db, f.priya).is_empty());
+
+    restore(&f.db, f.only);
+    assert_eq!(classes(&f.db, team), vec![3, 6]);
+    assert!(classes(&f.db, f.priya).is_empty());
+}
