@@ -413,7 +413,7 @@ async fn unresolved_relation_keeps_statement_relevance_votes() {
         .find(|hit| hit.memory_id == source)
         .expect("the claim relevance vote surfaced its source");
     assert_eq!(hit.contributing_retrievers, [RetrieverNameWire::Statement]);
-    assert!(hit.matched_statements.is_empty());
+    assert!(hit.claims.is_empty());
     assert!(trace(&answer).diagnostics.scorer_promotions.is_empty());
     server.stop().await;
 }
@@ -962,10 +962,7 @@ async fn mismatched_statement_and_graph_votes_contribute_nothing() {
             "beacon: passage candidate {source:032x}"
         );
     }
-    assert!(answer
-        .memories
-        .iter()
-        .all(|hit| hit.matched_statements.is_empty()));
+    assert!(answer.memories.iter().all(|hit| hit.claims.is_empty()));
 
     // Beside words that tell memories apart, "beacon" carries no weight in any
     // lexical match: no statement or occurrence is admitted on it, and only the
@@ -1008,10 +1005,7 @@ async fn mismatched_statement_and_graph_votes_contribute_nothing() {
             "{cue:?}: passage candidate {source:032x}"
         );
     }
-    assert!(answer
-        .memories
-        .iter()
-        .all(|hit| hit.matched_statements.is_empty()));
+    assert!(answer.memories.iter().all(|hit| hit.claims.is_empty()));
     server.stop().await;
 }
 

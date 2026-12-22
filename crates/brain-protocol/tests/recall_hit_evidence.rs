@@ -1,8 +1,14 @@
+use brain_core::nodes::{Modality, Polarity};
 use brain_protocol::codec::opcode::Opcode;
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::{
-    AnswerShapeWire, MatchedQuestion, MatchedQuestionSourceWire, MatchedStatement, MemoryKindWire,
-    MemoryResult, RecallResponseFrame, RetrieverNameWire, ShapeDispositionWire,
+    AnswerShapeWire, Capped, ClaimCurrencyWire, ClaimKindWire, ClaimRelationWire, ClaimSourceWire,
+    ClaimSources, ClaimValueWire, EntityRefWire, EvidenceBoundError, FacetKeyKindWire,
+    FacetKeyWire, FacetMemberWire, FacetOccurrenceWire, FacetView, Facets, HitClaim, HitClaims,
+    MatchedQuestion, MatchedQuestionSourceWire, MemoryKindWire, MemoryResult, OccurrenceQuote,
+    PropertyCardinalityWire, RecallResponseFrame, RelationClassWire, RetrieverNameWire,
+    ShapeDispositionWire, MAX_FACETS, MAX_FACET_MEMBERS, MAX_HIT_CLAIMS, MAX_MEMBER_OCCURRENCES,
+    MAX_OCCURRENCE_QUOTE_BYTES,
 };
 use brain_protocol::{Known, MemoryLifecycleWire, MemoryPipelineWire, UnknownReason};
 use ciborium::Value;
@@ -12,7 +18,7 @@ fn hit(memory_id: u128) -> MemoryResult {
         attachments: Vec::new(),
         speaker: None,
         memory_id,
-        text: "Ana likes coffee.".into(),
+        text: "Nate keeps two turtles.".into(),
         similarity_score: 0.5,
         confidence: 0.5,
         salience_now: 0.5,
@@ -30,7 +36,7 @@ fn hit(memory_id: u128) -> MemoryResult {
         ingested_at: 1_700_000_000_000_000_000,
         edges: None,
         contributing_retrievers: vec![RetrieverNameWire::Lexical],
-        matched_statements: Vec::new(),
+        claims: HitClaims::default(),
         matched_question: None,
         exchange: Vec::new(),
         fused_score: 0.0,
@@ -47,7 +53,7 @@ fn hit(memory_id: u128) -> MemoryResult {
     }
 }
 
-fn frame(memories: Vec<MemoryResult>) -> RecallResponseFrame {
+fn frame(memories: Vec<MemoryResult>, facets: Facets) -> RecallResponseFrame {
     RecallResponseFrame {
         event_result: None,
         shape: AnswerShapeWire::Passages,
@@ -63,6 +69,7 @@ fn frame(memories: Vec<MemoryResult>) -> RecallResponseFrame {
         is_final: true,
         cumulative_count: memories.len() as u32,
         memories,
+        facets,
         estimated_remaining: None,
         trace: None,
         settled_through_lsn: 0,
@@ -78,75 +85,440 @@ fn decode_frame(bytes: &[u8]) -> RecallResponseFrame {
     }
 }
 
-#[test]
-fn recall_round_trips_populated_and_empty_statement_matches() {
-    let expected = frame(vec![
-        MemoryResult {
-            attachments: Vec::new(),
-            contributing_retrievers: vec![RetrieverNameWire::Lexical, RetrieverNameWire::Statement],
-            matched_question: Some(MatchedQuestion {
-                ordinal: 3,
-                source: MatchedQuestionSourceWire::Hyde,
-                text: "What coffee did Ana try?".into(),
-                answer_range: brain_protocol::ops::memory::InspectTextRangeWire {
-                    start: 0,
-                    end: 19,
-                },
-            }),
-            matched_statements: vec![
-                MatchedStatement {
-                    text: "Ana tried espresso.".into(),
-                    subject: "Ana".into(),
-                    event_at_unix_nanos: Some(1_700_000_000_000_000_001),
-                    polarity: brain_core::nodes::Polarity::Positive,
-                },
-                MatchedStatement {
-                    text: "Ana likes coffee.".into(),
-                    subject: "Ana".into(),
-                    event_at_unix_nanos: None,
-                    polarity: brain_core::nodes::Polarity::Positive,
-                },
-            ],
-            ..hit(7)
+fn decode_error(bytes: &[u8]) -> String {
+    ResponseBody::decode(Opcode::RecallResp, bytes)
+        .expect_err("frame is refused")
+        .to_string()
+}
+
+fn encode_value(value: &Value) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    ciborium::into_writer(value, &mut bytes).expect("write CBOR");
+    bytes
+}
+
+fn entity(byte: u8, name: &str, kind: &str) -> EntityRefWire {
+    EntityRefWire {
+        id: [byte; 16],
+        name: Some(name.into()),
+        kind: Some(kind.into()),
+    }
+}
+
+fn sources(count: u32, memory_ids: &[u128]) -> ClaimSources {
+    ClaimSources::new(
+        count,
+        Capped::first_of(memory_ids.iter().map(|&memory_id| ClaimSourceWire {
+            memory_id,
+            session_ordinal: Some(4),
+        })),
+    )
+    .expect("sources match their count")
+}
+
+fn holding_claim() -> HitClaim {
+    HitClaim {
+        holder: Some(entity(0x01, "Nate", "person")),
+        subject_text: "Nate".into(),
+        relation: ClaimRelationWire {
+            label: "holds".into(),
+            class: RelationClassWire::Holding,
         },
-        hit(8),
-    ]);
+        value: ClaimValueWire::Entity {
+            entity: entity(0x02, "turtles", "thing"),
+            classes: Capped::new(vec!["turtle".into(), "pet".into()]).unwrap(),
+        },
+        polarity: Polarity::Positive,
+        modality: Modality::Actual,
+        kind: ClaimKindWire::State,
+        event_at_unix_nanos: None,
+        currency: ClaimCurrencyWire::Current,
+        sources: sources(5, &[7, 8, 9]),
+    }
+}
+
+fn claim_of_every_value() -> Vec<HitClaim> {
+    let base = holding_claim();
+    vec![
+        base.clone(),
+        HitClaim {
+            holder: None,
+            relation: ClaimRelationWire {
+                label: "favorite genre".into(),
+                class: RelationClassWire::Property(PropertyCardinalityWire::One),
+            },
+            value: ClaimValueWire::Literal {
+                text: "drama".into(),
+            },
+            polarity: Polarity::Negative,
+            currency: ClaimCurrencyWire::Superseded,
+            sources: sources(1, &[7]),
+            ..base.clone()
+        },
+        HitClaim {
+            relation: ClaimRelationWire {
+                label: "weighs".into(),
+                class: RelationClassWire::Property(PropertyCardinalityWire::Many),
+            },
+            value: ClaimValueWire::Quantity {
+                value: "2.5".into(),
+                high: Some("3".into()),
+                unit: Some("kg".into()),
+            },
+            modality: Modality::Intended,
+            currency: ClaimCurrencyWire::Ended,
+            ..base.clone()
+        },
+        HitClaim {
+            relation: ClaimRelationWire {
+                label: "won".into(),
+                class: RelationClassWire::Declared,
+            },
+            value: ClaimValueWire::Time {
+                stated: serde_json::from_str("\"2026-12-21\"").expect("stated time"),
+            },
+            kind: ClaimKindWire::Event,
+            event_at_unix_nanos: Some(1_700_000_000_000_000_001),
+            currency: ClaimCurrencyWire::Contested,
+            sources: sources(0, &[]),
+            ..base
+        },
+    ]
+}
+
+fn occurrence(memory_id: u128) -> FacetOccurrenceWire {
+    FacetOccurrenceWire {
+        memory_id,
+        session_ordinal: Some(2),
+        at_unix_nanos: 1_700_000_000_000_000_000,
+        quote: OccurrenceQuote::new("I won the regional tournament!".into()).unwrap(),
+    }
+}
+
+fn facet(members: usize, occurrences_each: usize, total: u32, truncated: bool) -> FacetView {
+    let members = (0..members)
+        .map(|_| FacetMemberWire {
+            claim: holding_claim(),
+            occurrences: Capped::first_of((0..occurrences_each as u128).map(occurrence)),
+        })
+        .collect();
+    FacetView::new(
+        entity(0x01, "Nate", "person"),
+        FacetKeyWire {
+            label: "tournament".into(),
+            kind: FacetKeyKindWire::Class,
+        },
+        Capped::new(members).unwrap(),
+        total,
+        truncated,
+    )
+    .expect("facet total agrees with its members")
+}
+
+/// Replaces `key` in the CBOR map at `path` (a chain of map keys and array
+/// indices) with `value`.
+fn set(payload: &mut Value, path: &[&str], key: &str, value: Value) {
+    let mut node = payload;
+    for step in path {
+        node = match step.parse::<usize>() {
+            Ok(index) => &mut node.as_array_mut().expect("array")[index],
+            Err(_) => {
+                &mut node
+                    .as_map_mut()
+                    .expect("map")
+                    .iter_mut()
+                    .find(|(name, _)| name.as_text() == Some(step))
+                    .expect("key on path")
+                    .1
+            }
+        };
+    }
+    let entry = node
+        .as_map_mut()
+        .expect("map")
+        .iter_mut()
+        .find(|(name, _)| name.as_text() == Some(key))
+        .expect("key to replace");
+    entry.1 = value;
+}
+
+/// The CBOR value at `path` (a chain of map keys and array indices).
+fn at(payload: &Value, path: &[&str]) -> Value {
+    let mut node = payload;
+    for step in path {
+        node = match step.parse::<usize>() {
+            Ok(index) => &node.as_array().expect("array")[index],
+            Err(_) => {
+                &node
+                    .as_map()
+                    .expect("map")
+                    .iter()
+                    .find(|(name, _)| name.as_text() == Some(step))
+                    .expect("key on path")
+                    .1
+            }
+        };
+    }
+    node.clone()
+}
+
+fn payload(frame: RecallResponseFrame) -> Value {
+    let bytes = ResponseBody::Recall(frame).encode();
+    ciborium::from_reader(bytes.as_slice()).expect("read CBOR frame")
+}
+
+#[test]
+fn recall_round_trips_claims_of_every_value_kind_and_a_hit_without_claims() {
+    let expected = frame(
+        vec![
+            MemoryResult {
+                contributing_retrievers: vec![
+                    RetrieverNameWire::Lexical,
+                    RetrieverNameWire::Statement,
+                ],
+                matched_question: Some(MatchedQuestion {
+                    ordinal: 3,
+                    source: MatchedQuestionSourceWire::Hyde,
+                    text: "What pets does Nate have?".into(),
+                    answer_range: brain_protocol::ops::memory::InspectTextRangeWire {
+                        start: 0,
+                        end: 22,
+                    },
+                }),
+                claims: HitClaims::new(claim_of_every_value()).unwrap(),
+                ..hit(7)
+            },
+            hit(8),
+        ],
+        Facets::default(),
+    );
     let bytes = ResponseBody::Recall(expected.clone()).encode();
 
     assert_eq!(decode_frame(&bytes), expected);
 }
 
 #[test]
-fn recall_rejects_an_omitted_matched_statements_key() {
-    let expected = frame(vec![hit(7)]);
-    let bytes = ResponseBody::Recall(expected).encode();
-    decode_frame(&bytes);
-    let mut payload: Value = ciborium::from_reader(bytes.as_slice()).expect("read CBOR frame");
-    let (_, memories) = payload
+fn recall_round_trips_facets_and_omits_an_empty_facet_list() {
+    let facets =
+        Facets::new(Capped::new(vec![facet(3, 8, 3, false), facet(2, 4, 40, true)]).unwrap())
+            .unwrap();
+    let expected = frame(vec![hit(7)], facets);
+    let bytes = ResponseBody::Recall(expected.clone()).encode();
+    assert_eq!(decode_frame(&bytes), expected);
+
+    let without = payload(frame(vec![hit(7)], Facets::default()));
+    assert!(
+        without
+            .as_map()
+            .unwrap()
+            .iter()
+            .all(|(key, _)| key.as_text() != Some("facets")),
+        "an empty facet list is omitted from the wire"
+    );
+    assert!(decode_frame(&encode_value(&without)).facets.is_empty());
+}
+
+#[test]
+fn recall_rejects_an_omitted_claims_key() {
+    let mut payload = payload(frame(vec![hit(7)], Facets::default()));
+    let hit_map = payload
         .as_map_mut()
-        .expect("frame map")
+        .unwrap()
         .iter_mut()
         .find(|(key, _)| key.as_text() == Some("memories"))
-        .expect("memories key");
-    let hit_map = memories.as_array_mut().expect("memories array")[0]
+        .unwrap()
+        .1
+        .as_array_mut()
+        .unwrap()[0]
         .as_map_mut()
-        .expect("hit map");
-    let field_index = hit_map
+        .unwrap();
+    let index = hit_map
         .iter()
-        .position(|(key, _)| key.as_text() == Some("matched_statements"))
-        .expect("matched_statements key before omission");
-    let (_, matches) = hit_map.remove(field_index);
-    assert!(matches
-        .as_array()
-        .expect("matched_statements array")
-        .is_empty());
+        .position(|(key, _)| key.as_text() == Some("claims"))
+        .expect("claims key before omission");
+    hit_map.remove(index);
 
-    let mut bytes_without_key = Vec::new();
-    ciborium::into_writer(&payload, &mut bytes_without_key).expect("write CBOR without the key");
+    let error = decode_error(&encode_value(&payload));
+    assert!(error.contains("claims"), "{error}");
+}
 
-    let error = ResponseBody::decode(Opcode::RecallResp, &bytes_without_key)
-        .expect_err("matched_statements is required");
-    assert!(error.to_string().contains("matched_statements"), "{error}");
+#[test]
+fn recall_refuses_a_hit_with_more_claims_than_the_cap() {
+    let mut payload = payload(frame(
+        vec![MemoryResult {
+            claims: HitClaims::new(vec![holding_claim()]).unwrap(),
+            ..hit(7)
+        }],
+        Facets::default(),
+    ));
+    let one = at(&payload, &["memories", "0", "claims", "0"]);
+    set(
+        &mut payload,
+        &["memories", "0"],
+        "claims",
+        Value::Array(vec![one; MAX_HIT_CLAIMS + 1]),
+    );
+
+    let error = decode_error(&encode_value(&payload));
+    assert!(error.contains("at most 6"), "{error}");
+    assert_eq!(
+        HitClaims::new(vec![holding_claim(); MAX_HIT_CLAIMS + 1]),
+        Err(EvidenceBoundError::TooMany {
+            limit: MAX_HIT_CLAIMS,
+            count: MAX_HIT_CLAIMS + 1
+        })
+    );
+}
+
+#[test]
+fn claim_sources_list_exactly_the_first_three_of_their_count() {
+    assert_eq!(sources(9, &[1, 2, 3]).count(), 9);
+    for (count, listed) in [
+        (5_u32, &[1_u128, 2][..]),
+        (1, &[]),
+        (0, &[1]),
+        (2, &[1, 2, 3]),
+    ] {
+        let first = Capped::first_of(listed.iter().map(|&memory_id| ClaimSourceWire {
+            memory_id,
+            session_ordinal: None,
+        }));
+        assert_eq!(
+            ClaimSources::new(count, first),
+            Err(EvidenceBoundError::SourcesMismatch {
+                count,
+                listed: listed.len()
+            })
+        );
+    }
+
+    let mut payload = payload(frame(
+        vec![MemoryResult {
+            claims: HitClaims::new(vec![holding_claim()]).unwrap(),
+            ..hit(7)
+        }],
+        Facets::default(),
+    ));
+    set(
+        &mut payload,
+        &["memories", "0", "claims", "0", "sources"],
+        "count",
+        Value::Integer(2.into()),
+    );
+    let error = decode_error(&encode_value(&payload));
+    assert!(error.contains("listed sources"), "{error}");
+}
+
+#[test]
+fn a_facet_total_must_cover_its_members_and_match_when_untruncated() {
+    let members = || Capped::new(vec![facet(1, 1, 1, false).members()[0].clone()]).unwrap();
+    let holder = || entity(0x01, "Nate", "person");
+    let key = || FacetKeyWire {
+        label: "won".into(),
+        kind: FacetKeyKindWire::Relation,
+    };
+    assert!(FacetView::new(holder(), key(), members(), 1, false).is_ok());
+    assert!(FacetView::new(holder(), key(), members(), 9, true).is_ok());
+    for (total, truncated) in [(2, false), (0, false), (0, true)] {
+        assert_eq!(
+            FacetView::new(holder(), key(), members(), total, truncated),
+            Err(EvidenceBoundError::FacetTotal {
+                total,
+                members: 1,
+                truncated
+            })
+        );
+    }
+
+    let mut payload = payload(frame(
+        vec![hit(7)],
+        Facets::new(Capped::new(vec![facet(2, 1, 2, false)]).unwrap()).unwrap(),
+    ));
+    set(
+        &mut payload,
+        &["facets", "0"],
+        "total",
+        Value::Integer(3.into()),
+    );
+    let error = decode_error(&encode_value(&payload));
+    assert!(error.contains("facet total"), "{error}");
+}
+
+#[test]
+fn facets_refuse_lists_over_their_caps() {
+    assert_eq!(
+        Facets::new(Capped::new(vec![facet(9, MAX_MEMBER_OCCURRENCES, 9, false)]).unwrap()),
+        Err(EvidenceBoundError::FrameOccurrences { count: 72 })
+    );
+    assert!(
+        Facets::new(Capped::new(vec![facet(8, MAX_MEMBER_OCCURRENCES, 8, false)]).unwrap()).is_ok()
+    );
+    assert!(
+        Capped::<FacetView, MAX_FACETS>::new(vec![facet(1, 1, 1, false); MAX_FACETS + 1]).is_err()
+    );
+    assert!(Capped::<FacetMemberWire, MAX_FACET_MEMBERS>::new(vec![
+        facet(1, 1, 1, false).members()
+            [0]
+        .clone();
+        MAX_FACET_MEMBERS + 1
+    ])
+    .is_err());
+
+    let base = || {
+        payload(frame(
+            vec![hit(7)],
+            Facets::new(Capped::new(vec![facet(1, 1, 1, false)]).unwrap()).unwrap(),
+        ))
+    };
+    let mut too_many_facets = base();
+    let one = at(&too_many_facets, &["facets", "0"]);
+    set(
+        &mut too_many_facets,
+        &[],
+        "facets",
+        Value::Array(vec![one; MAX_FACETS + 1]),
+    );
+    let error = decode_error(&encode_value(&too_many_facets));
+    assert!(error.contains("at most 6"), "{error}");
+
+    let mut too_many_occurrences = base();
+    let one = at(
+        &too_many_occurrences,
+        &["facets", "0", "members", "0", "occurrences", "0"],
+    );
+    set(
+        &mut too_many_occurrences,
+        &["facets", "0", "members", "0"],
+        "occurrences",
+        Value::Array(vec![one; MAX_MEMBER_OCCURRENCES + 1]),
+    );
+    let error = decode_error(&encode_value(&too_many_occurrences));
+    assert!(error.contains("at most 8"), "{error}");
+}
+
+#[test]
+fn an_occurrence_quote_is_at_most_160_bytes() {
+    let long = "é".repeat(MAX_OCCURRENCE_QUOTE_BYTES);
+    assert_eq!(
+        OccurrenceQuote::new(long.clone()),
+        Err(EvidenceBoundError::QuoteTooLong { bytes: long.len() })
+    );
+    let clipped = OccurrenceQuote::clipped(&long);
+    assert_eq!(clipped.as_str().len(), MAX_OCCURRENCE_QUOTE_BYTES);
+    assert_eq!(OccurrenceQuote::clipped("short").as_str(), "short");
+
+    let mut payload = payload(frame(
+        vec![hit(7)],
+        Facets::new(Capped::new(vec![facet(1, 1, 1, false)]).unwrap()).unwrap(),
+    ));
+    set(
+        &mut payload,
+        &["facets", "0", "members", "0", "occurrences", "0"],
+        "quote",
+        Value::Text("x".repeat(MAX_OCCURRENCE_QUOTE_BYTES + 1)),
+    );
+    let error = decode_error(&encode_value(&payload));
+    assert!(error.contains("quote"), "{error}");
 }
 
 #[test]

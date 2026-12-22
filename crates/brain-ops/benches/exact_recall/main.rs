@@ -367,7 +367,7 @@ mod linux {
                     && hit
                         .contributing_retrievers
                         .contains(&RetrieverNameWire::Statement)
-                    && !hit.matched_statements.is_empty()
+                    && !hit.claims.is_empty()
             })
             .count();
         assert!(

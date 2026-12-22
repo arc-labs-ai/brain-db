@@ -77,6 +77,7 @@ fn base_frame() -> RecallResponseFrame {
         relevance: brain_protocol::ops::memory::RecallRelevanceWire::Unjudged,
         premise: None,
         memories: Vec::new(),
+        facets: Default::default(),
         is_final: true,
         cumulative_count: 0,
         estimated_remaining: None,
@@ -91,7 +92,7 @@ fn memory() -> MemoryResult {
     MemoryResult {
         attachments: Vec::new(),
         speaker: None,
-        matched_statements: Vec::new(),
+        claims: Default::default(),
         matched_question: None,
         exchange: Vec::new(),
         memory_id: 7u128,

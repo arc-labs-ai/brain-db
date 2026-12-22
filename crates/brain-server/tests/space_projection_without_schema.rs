@@ -247,7 +247,7 @@ fn cited_by_statement(answer: &RecallResponseFrame, memory: u128) -> bool {
             && hit
                 .contributing_retrievers
                 .contains(&RetrieverNameWire::Statement)
-            && !hit.matched_statements.is_empty()
+            && !hit.claims.is_empty()
     })
 }
 

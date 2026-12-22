@@ -1,6 +1,19 @@
 use brain_core::nodes::{statement::EvidenceSpan, Assertion};
 use brain_core::{EntityId, MemoryId, Polarity, StatementObject, StatementValue};
 
+/// An extracted statement that helped retrieve a memory, as rendered text.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MatchedStatement {
+    /// The rendered subject, predicate, and object.
+    pub text: String,
+    /// The subject spelling cited by the recalled memory.
+    pub subject: String,
+    /// Absolute event time when the statement supplies one.
+    pub event_at_unix_nanos: Option<u64>,
+    /// Whether the statement affirms or denies what `text` renders.
+    pub polarity: brain_core::nodes::Polarity,
+}
+
 /// The scalar display and optional entity reference of a claim object.
 pub fn claim_object_display(object: &StatementObject) -> (String, Option<EntityId>) {
     let text = match object {

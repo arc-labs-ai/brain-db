@@ -38,11 +38,12 @@ use brain_protocol::ops::memory::{
     RecallTraceStop, RecallTraceWork, TraceReadBackend, TraceTimeBounds, WantWire,
 };
 use brain_protocol::{
-    InspectTextRangeWire, MatchedQuestion, MatchedQuestionSourceWire, MatchedStatement,
-    ServerRequestId, MAX_EXCHANGE_TEXT_BYTES,
+    InspectTextRangeWire, MatchedQuestion, MatchedQuestionSourceWire, ServerRequestId,
+    MAX_EXCHANGE_TEXT_BYTES,
 };
 
 use crate::config::StatementCandidateLimit;
+use crate::executor::claim_text::MatchedStatement;
 use crate::executor::{
     ExecutionContext, QueryDeadline, QueryExecutionError, RecallTraceSink, RecallTraceStage,
     TraceLimits, TraceRow,

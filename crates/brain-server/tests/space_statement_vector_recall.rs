@@ -460,9 +460,9 @@ fn cites(answer: &RecallResponseFrame, memory: u128, value: &str) -> bool {
                 .contributing_retrievers
                 .contains(&RetrieverNameWire::Statement)
             && hit
-                .matched_statements
+                .claims
                 .iter()
-                .any(|claim| claim.text.ends_with(value))
+                .any(|claim| matches!(&claim.value, brain_protocol::ClaimValueWire::Literal { text } if text.ends_with(value)))
     })
 }
 

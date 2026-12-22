@@ -6,7 +6,7 @@ use std::sync::Arc;
 use brain_metadata::api_keys::bits;
 use brain_protocol::ops::assertion_read::AdmitReceiptView;
 use brain_protocol::ops::memory::{
-    MatchedStatement, MultihopRecallTrace, RecallResponseFrame, RecallTraceCoverageDecision,
+    MultihopRecallTrace, RecallResponseFrame, RecallTraceCoverageDecision,
     RecallTraceHydrationOutcome, RecallTraceLane, RecallTraceWork, TraceEvidenceId,
 };
 use brain_protocol::{
@@ -275,21 +275,24 @@ async fn coverage_prefers_new_evidence_to_repeated_exchange() {
             assert_eq!(novel_hit.session_id, EVENT_SESSION);
             assert_eq!(novel_hit.text, EVENT_TEXT);
             assert_eq!(novel_hit.exchange[0].text, EVENT_TEXT);
+            let [claim] = &novel_hit.claims[..] else {
+                panic!("one claim on the novel hit: {:?}", novel_hit.claims);
+            };
             assert_eq!(
-                novel_hit.matched_statements,
-                [MatchedStatement {
-                    text: EVENT_TEXT.into(),
-                    subject: "Iris".into(),
-                    event_at_unix_nanos: Some(EVENT_TIME),
-                    polarity: brain_core::nodes::Polarity::Positive,
-                }]
+                claim.value,
+                brain_protocol::ClaimValueWire::Literal {
+                    text: EVENT_TEXT.into()
+                }
             );
+            assert_eq!(claim.subject_text, "Iris");
+            assert_eq!(claim.event_at_unix_nanos, Some(EVENT_TIME));
+            assert_eq!(claim.polarity, brain_core::nodes::Polarity::Positive);
             let other_hit = hit(&answer.memories, other);
             exchange(other_hit, &[other]);
             assert_eq!(other_hit.session_id, OTHER_SESSION);
             assert_eq!(other_hit.text, OTHER_TEXT);
             assert_eq!(other_hit.exchange[0].text, OTHER_TEXT);
-            assert!(other_hit.matched_statements.is_empty());
+            assert!(other_hit.claims.is_empty());
             for shared_hit in answer
                 .memories
                 .iter()
@@ -314,7 +317,7 @@ async fn coverage_prefers_new_evidence_to_repeated_exchange() {
                         &repeat_text
                     }
                 );
-                assert!(shared_hit.matched_statements.is_empty());
+                assert!(shared_hit.claims.is_empty());
             }
             assert_hydration_budget(&answer);
         }
@@ -712,9 +715,15 @@ fn assert_hydration_budget(answer: &RecallResponseFrame) {
             .sum::<usize>();
         assert!(exchange_bytes <= MAX_EXCHANGE_TEXT_BYTES);
         let fact_bytes = hit
-            .matched_statements
+            .claims
             .iter()
-            .map(|fact| fact.text.len() + fact.subject.len())
+            .map(|claim| {
+                let text = match &claim.value {
+                    brain_protocol::ClaimValueWire::Literal { text } => text.len(),
+                    _ => 0,
+                };
+                text + claim.subject_text.len()
+            })
             .sum::<usize>();
         let bytes = (hit.text.len() + exchange_bytes + fact_bytes) as u64;
         let returned = hydration

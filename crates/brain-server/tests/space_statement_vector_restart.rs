@@ -205,9 +205,9 @@ fn recalled_through_statement(frame: &RecallResponseFrame, memory: u128, value: 
                 .contributing_retrievers
                 .contains(&RetrieverNameWire::Statement)
             && hit
-                .matched_statements
+                .claims
                 .iter()
-                .any(|matched| matched.text.contains(value))
+                .any(|claim| matches!(&claim.value, brain_protocol::ClaimValueWire::Literal { text } if text.contains(value)))
     })
 }
 

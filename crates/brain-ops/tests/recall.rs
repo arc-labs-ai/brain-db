@@ -1269,7 +1269,7 @@ fn returned_statement_sources(frame: &RecallResponseFrame) -> Vec<u128> {
                 .contains(&RetrieverNameWire::Statement)
         })
         .map(|hit| {
-            assert!(!hit.matched_statements.is_empty());
+            assert!(!hit.claims.is_empty());
             hit.memory_id
         })
         .collect::<Vec<_>>();
@@ -1551,8 +1551,11 @@ fn subject_lane_record_time_filters_before_source_dedup() {
                 .iter()
                 .find(|hit| hit.memory_id == source.raw())
                 .unwrap();
-            assert_eq!(hit.matched_statements.len(), 1);
-            assert!(hit.matched_statements[0].text.ends_with(expected));
+            assert_eq!(hit.claims.len(), 1);
+            assert!(matches!(
+                &hit.claims[0].value,
+                brain_protocol::ClaimValueWire::Literal { text } if text.ends_with(expected)
+            ));
         }
     });
 }
@@ -1828,7 +1831,7 @@ fn subject_recall_explicit_cross_session() {
                 .find(|hit| hit.memory_id == target.raw())
                 .unwrap();
             assert_eq!(hit.session_id, session);
-            assert_eq!(hit.matched_statements[0].subject, NAME);
+            assert_eq!(hit.claims[0].subject_text, NAME);
         }
         assert_eq!(
             lane_sources(&frame, RecallTraceLane::MemoryLexical),

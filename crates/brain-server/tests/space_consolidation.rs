@@ -677,17 +677,19 @@ define predicate traveled_to {
         let hits = recall(&mut client, TARGET, "planetarium", None, 1).await;
         if let Some(hit) = hits
             .iter()
-            .find(|hit| hit.memory_id == source && !hit.matched_statements.is_empty())
+            .find(|hit| hit.memory_id == source && !hit.claims.is_empty())
         {
             assert_eq!(hits[0].memory_id, source);
             assert_eq!(hit.text, TURN);
             assert!(hit
                 .contributing_retrievers
                 .contains(&brain_protocol::RetrieverNameWire::Statement));
-            let matched = &hit.matched_statements[0];
-            assert_eq!(matched.subject, "Frank Brown");
-            assert!(matched.text.contains("planetarium"));
-            assert_eq!(matched.event_at_unix_nanos, Some(1_579_046_400_000_000_000));
+            let claim = &hit.claims[0];
+            assert_eq!(claim.subject_text, "Frank Brown");
+            assert!(
+                matches!(&claim.value, brain_protocol::ClaimValueWire::Literal { text } if text.contains("planetarium"))
+            );
+            assert_eq!(claim.event_at_unix_nanos, Some(1_579_046_400_000_000_000));
             break;
         }
         assert!(

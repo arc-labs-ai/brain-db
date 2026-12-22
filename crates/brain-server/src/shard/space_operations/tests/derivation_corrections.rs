@@ -244,7 +244,7 @@ fn retraction_keeps_the_posting_and_withdraws_its_evidence_from_recall() {
         assert!(!hit
             .contributing_retrievers
             .contains(&RetrieverNameWire::Statement));
-        assert!(hit.matched_statements.is_empty());
+        assert!(hit.claims.is_empty());
 
         request.as_of_record_time_unix_nanos = Some(invalidated_at);
         let current = Box::pin(owner.clone().recall(
@@ -259,7 +259,7 @@ fn retraction_keeps_the_posting_and_withdraws_its_evidence_from_recall() {
         .await
         .unwrap();
         assert!(current.memories.iter().all(|hit| {
-            hit.matched_statements.is_empty()
+            hit.claims.is_empty()
                 && !hit
                     .contributing_retrievers
                     .contains(&RetrieverNameWire::Statement)

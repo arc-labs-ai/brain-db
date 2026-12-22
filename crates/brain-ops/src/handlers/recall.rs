@@ -58,7 +58,9 @@ use brain_protocol::ops::memory::{
     EVENT_MAX_INTERSECT_OPERANDS,
 };
 use brain_protocol::{
-    ExchangeMember, MemoryKindWire, MemoryLifecycleWire, MemoryListStateWire, RetrieverNameWire,
+    ClaimCurrencyWire, ClaimKindWire, ClaimRelationWire, ClaimSourceWire, ClaimSources,
+    ClaimValueWire, ExchangeMember, Facets, HitClaim, HitClaims, MemoryKindWire,
+    MemoryLifecycleWire, MemoryListStateWire, RelationClassWire, RetrieverNameWire,
     ServerRequestId,
 };
 
@@ -469,6 +471,36 @@ impl ClaimCursor {
 
 /// A recalled memory's attachments as the wire carries them, in the order
 /// they were supplied.
+/// A claim read from a rendered statement: the rendered text is its value,
+/// it is actual and current, and the recalled memory is its one source.
+fn rendered_claim(
+    statement: brain_planner::executor::claim_text::MatchedStatement,
+    source: ClaimSourceWire,
+) -> HitClaim {
+    HitClaim {
+        holder: None,
+        subject_text: statement.subject,
+        relation: ClaimRelationWire {
+            label: String::new(),
+            class: RelationClassWire::Sense,
+        },
+        value: ClaimValueWire::Literal {
+            text: statement.text,
+        },
+        polarity: statement.polarity,
+        modality: brain_core::nodes::Modality::Actual,
+        kind: if statement.event_at_unix_nanos.is_some() {
+            ClaimKindWire::Event
+        } else {
+            ClaimKindWire::State
+        },
+        event_at_unix_nanos: statement.event_at_unix_nanos,
+        currency: ClaimCurrencyWire::Current,
+        sources: ClaimSources::new(1, brain_protocol::Capped::first_of([source]))
+            .expect("one listed source matches a count of one"),
+    }
+}
+
 fn described(
     attachments: Vec<brain_core::nodes::Attachment>,
 ) -> Vec<brain_protocol::ops::assertion_read::AttachmentView> {
@@ -1337,6 +1369,7 @@ impl ResidentRecall {
                 .ok_or_else(|| OpError::Internal("missing recall row projection".into()))?
                 .into_fields();
             let (matched_statements, statement_supported) = hit.take_statement_support();
+
             let matched_question = hit.take_matched_question();
             let weight = hit.weight();
             let exchange = hit.take_exchange();
@@ -1347,6 +1380,15 @@ impl ResidentRecall {
             let confidence = hit.confidence();
             let (row, text, ranking, edges) = hit.into_parts();
             let memory_id = row.memory_id();
+            let source = ClaimSourceWire {
+                memory_id: memory_id.raw(),
+                session_ordinal: row.session_ordinal(),
+            };
+            let claims = HitClaims::first_of(
+                matched_statements
+                    .into_iter()
+                    .map(|statement| rendered_claim(statement, source)),
+            );
             let promoted_assertion = promotion
                 .map(|promotion| {
                     project_promoted_assertion(
@@ -1413,7 +1455,7 @@ impl ResidentRecall {
                 memory_id: memory_id.raw(),
                 text,
                 attachments,
-                matched_statements,
+                claims,
                 matched_question,
                 exchange,
                 similarity_score: similarity,
@@ -2143,6 +2185,7 @@ fn recall_frame(
         relevance: brain_protocol::ops::memory::RecallRelevanceWire::Unjudged,
         premise: None,
         memories,
+        facets: Facets::default(),
         is_final: true,
         cumulative_count,
         estimated_remaining: None,
@@ -2746,7 +2789,7 @@ pub mod tests {
         MemoryResult {
             attachments: Vec::new(),
             speaker: None,
-            matched_statements: Vec::new(),
+            claims: Default::default(),
             matched_question: None,
             exchange: Vec::new(),
             memory_id: id,

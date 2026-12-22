@@ -252,9 +252,9 @@ fn matches_claim(answer: &RecallResponseFrame, memory: u128, value: &str) -> boo
     answer.memories.iter().any(|hit| {
         hit.memory_id == memory
             && hit
-                .matched_statements
+                .claims
                 .iter()
-                .any(|claim| claim.text.ends_with(value))
+                .any(|claim| matches!(&claim.value, brain_protocol::ClaimValueWire::Literal { text } if text.ends_with(value)))
     })
 }
 

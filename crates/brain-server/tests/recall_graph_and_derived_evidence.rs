@@ -431,7 +431,7 @@ async fn malformed_assertion_candidate_leaves_the_encoded_turn_recallable() {
             let answer = recall(&mut client, evidence_request(DOCUMENT_CUE)).await;
             if let Some(hit) = answer.memories.iter().find(|hit| hit.memory_id == source) {
                 assert_eq!(hit.text, TURN);
-                assert!(hit.matched_statements.is_empty());
+                assert!(hit.claims.is_empty());
                 return;
             }
             tokio::time::sleep(POLL_INTERVAL).await;

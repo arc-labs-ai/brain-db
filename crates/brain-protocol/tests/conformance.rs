@@ -105,9 +105,9 @@ use brain_protocol::ops::memory::{
     TraceOccurrenceId, TraceSection, TraceSpan,
 };
 use brain_protocol::ops::memory::{
-    ClientRequestId, InspectQuestionWire, MatchedQuestionSourceWire, MatchedStatement,
-    MemoryInspectSection, MemoryInspectSectionName, MemoryResult, MemorySourceWire,
-    RecallTraceDiagnostics, RecallTraceScore, RecallTraceScorerPromotion,
+    ClientRequestId, InspectQuestionWire, MatchedQuestionSourceWire, MemoryInspectSection,
+    MemoryInspectSectionName, MemoryResult, MemorySourceWire, RecallTraceDiagnostics,
+    RecallTraceScore, RecallTraceScorerPromotion,
 };
 use brain_protocol::ops::query::{
     FusionConfigWire, QueryExplainRequest, QueryExplainResponse, QueryRequest, QueryTraceRequest,
@@ -2654,12 +2654,37 @@ define predicate calibrated {
                     end: 10,
                 },
             }),
-            matched_statements: vec![MatchedStatement {
-                text: "Ana likes coffee".into(),
-                subject: "Ana".into(),
-                event_at_unix_nanos: Some(7),
+            claims: brain_protocol::HitClaims::new(vec![brain_protocol::HitClaim {
+                holder: Some(brain_protocol::EntityRefWire {
+                    id: [0x0a; 16],
+                    name: Some("Ana".into()),
+                    kind: Some("person".into()),
+                }),
+                subject_text: "Ana".into(),
+                relation: brain_protocol::ClaimRelationWire {
+                    label: "likes".into(),
+                    class: brain_protocol::RelationClassWire::Property(
+                        brain_protocol::PropertyCardinalityWire::Many,
+                    ),
+                },
+                value: brain_protocol::ClaimValueWire::Literal {
+                    text: "coffee".into(),
+                },
                 polarity: brain_core::nodes::Polarity::Negative,
-            }],
+                modality: brain_core::nodes::Modality::Actual,
+                kind: brain_protocol::ClaimKindWire::State,
+                event_at_unix_nanos: Some(7),
+                currency: brain_protocol::ClaimCurrencyWire::Current,
+                sources: brain_protocol::ClaimSources::new(
+                    1,
+                    brain_protocol::Capped::first_of([brain_protocol::ClaimSourceWire {
+                        memory_id: recalled_memory.raw(),
+                        session_ordinal: None,
+                    }]),
+                )
+                .expect("one listed source"),
+            }])
+            .expect("one claim"),
             fused_score: 0.0,
             rerank_score: None,
             salience_initial: 0.0,
@@ -2672,6 +2697,77 @@ define predicate calibrated {
             edges_in_count: 0,
             graph: None,
         }],
+        facets: brain_protocol::Facets::new(
+            brain_protocol::Capped::new(vec![brain_protocol::FacetView::new(
+                brain_protocol::EntityRefWire {
+                    id: [0x0a; 16],
+                    name: Some("Ana".into()),
+                    kind: Some("person".into()),
+                },
+                brain_protocol::FacetKeyWire {
+                    label: "drink".into(),
+                    kind: brain_protocol::FacetKeyKindWire::Class,
+                },
+                brain_protocol::Capped::new(vec![brain_protocol::FacetMemberWire {
+                    claim: brain_protocol::HitClaim {
+                        holder: Some(brain_protocol::EntityRefWire {
+                            id: [0x0a; 16],
+                            name: Some("Ana".into()),
+                            kind: Some("person".into()),
+                        }),
+                        subject_text: "Ana".into(),
+                        relation: brain_protocol::ClaimRelationWire {
+                            label: "holds".into(),
+                            class: brain_protocol::RelationClassWire::Holding,
+                        },
+                        value: brain_protocol::ClaimValueWire::Entity {
+                            entity: brain_protocol::EntityRefWire {
+                                id: [0x0b; 16],
+                                name: Some("coffee".into()),
+                                kind: Some("thing".into()),
+                            },
+                            classes: brain_protocol::Capped::new(vec!["drink".into()])
+                                .expect("one class"),
+                        },
+                        polarity: brain_core::nodes::Polarity::Positive,
+                        modality: brain_core::nodes::Modality::Intended,
+                        kind: brain_protocol::ClaimKindWire::State,
+                        event_at_unix_nanos: None,
+                        currency: brain_protocol::ClaimCurrencyWire::Ended,
+                        sources: brain_protocol::ClaimSources::new(
+                            4,
+                            brain_protocol::Capped::new(
+                                [11_u128, 12, 13]
+                                    .into_iter()
+                                    .map(|memory_id| brain_protocol::ClaimSourceWire {
+                                        memory_id,
+                                        session_ordinal: Some(2),
+                                    })
+                                    .collect(),
+                            )
+                            .expect("three listed sources"),
+                        )
+                        .expect("three of four sources listed"),
+                    },
+                    occurrences: brain_protocol::Capped::new(vec![
+                        brain_protocol::FacetOccurrenceWire {
+                            memory_id: recalled_memory.raw(),
+                            session_ordinal: Some(2),
+                            at_unix_nanos: INGESTED_AT,
+                            quote: brain_protocol::OccurrenceQuote::new("Ana likes coffee".into())
+                                .expect("short quote"),
+                        },
+                    ])
+                    .expect("one occurrence"),
+                }])
+                .expect("one member"),
+                3,
+                true,
+            )
+            .expect("a truncated facet of three scanned members")])
+            .expect("one facet"),
+        )
+        .expect("one occurrence in the frame"),
         is_final: true,
         cumulative_count: 1,
         estimated_remaining: Some(0),
@@ -2715,6 +2811,7 @@ define predicate calibrated {
         relevance: brain_protocol::ops::memory::RecallRelevanceWire::Unjudged,
         premise: None,
         memories: Vec::new(),
+        facets: Default::default(),
         is_final: true,
         cumulative_count: 0,
         estimated_remaining: Some(0),
@@ -2774,6 +2871,7 @@ define predicate calibrated {
         relevance: brain_protocol::ops::memory::RecallRelevanceWire::Unjudged,
         premise: None,
         memories: Vec::new(),
+        facets: Default::default(),
         is_final: true,
         cumulative_count: 0,
         estimated_remaining: Some(0),
@@ -2801,6 +2899,7 @@ define predicate calibrated {
         relevance: brain_protocol::ops::memory::RecallRelevanceWire::Unjudged,
         premise: None,
         memories: recall_resp.memories.clone(),
+        facets: Default::default(),
         is_final: true,
         cumulative_count: 1,
         estimated_remaining: Some(0),
@@ -4186,6 +4285,7 @@ define predicate calibrated {
         relevance: brain_protocol::ops::memory::RecallRelevanceWire::Unjudged,
         premise: None,
         memories: Vec::new(),
+        facets: Default::default(),
         is_final: true,
         cumulative_count: 0,
         estimated_remaining: Some(0),

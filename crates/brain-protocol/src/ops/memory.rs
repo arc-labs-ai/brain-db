@@ -15,9 +15,11 @@ use crate::shared::primitives::{
 };
 
 mod event_operator;
+mod hit_evidence;
 mod multihop_trace;
 
 pub use event_operator::*;
+pub use hit_evidence::*;
 pub use multihop_trace::*;
 
 /// Per-request effective-identity selector carried on data-plane op
@@ -2436,6 +2438,10 @@ pub struct RecallResponseFrame {
     /// The memories that evidence the answer. For `PASSAGES` these are the
     /// answer; for every claim shape they are its provenance.
     pub memories: Vec<MemoryResult>,
+    /// What each holder the cue binds has under each key the cue binds,
+    /// past the hit limit. Omitted from the wire when empty.
+    #[serde(default, skip_serializing_if = "Facets::is_empty")]
+    pub facets: Facets,
     pub is_final: bool,
     pub cumulative_count: u32,
     pub estimated_remaining: Option<u32>,
@@ -2487,6 +2493,7 @@ impl RecallResponseFrame {
             relevance: RecallRelevanceWire::Unjudged,
             premise: None,
             memories: Vec::new(),
+            facets: Facets::default(),
             is_final: true,
             cumulative_count: 0,
             estimated_remaining: None,
@@ -3211,20 +3218,6 @@ pub struct RecallTraceFusionItem {
     pub lane_scores: Vec<(RetrieverNameWire, f32)>,
 }
 
-/// An extracted statement that helped retrieve a memory.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct MatchedStatement {
-    /// The rendered subject, predicate, and object.
-    pub text: String,
-    /// The subject spelling cited by the recalled memory.
-    pub subject: String,
-    /// Absolute event time when the statement supplies one.
-    pub event_at_unix_nanos: Option<u64>,
-    /// Whether the statement affirms or denies what `text` renders.
-    #[serde(with = "crate::ops::assertion_read::PolarityCodec")]
-    pub polarity: brain_core::nodes::Polarity,
-}
-
 /// The stored answered question that matched a recalled memory.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -3283,7 +3276,9 @@ pub struct MemoryResult {
     /// none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<AttachmentView>,
-    pub matched_statements: Vec<MatchedStatement>,
+    /// The claims this memory evidences that helped retrieve it, each
+    /// attributed to its holder; at most [`MAX_HIT_CLAIMS`].
+    pub claims: HitClaims,
     /// Null when no indexed question matched this hit.
     pub matched_question: Option<MatchedQuestion>,
     pub exchange: Vec<ExchangeMember>,

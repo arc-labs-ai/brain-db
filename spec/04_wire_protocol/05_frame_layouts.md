@@ -1188,6 +1188,7 @@ struct RecallResponseFrame {
     evidence_complete: bool,
     relevance: RecallRelevanceWire,
     memories: Vec<MemoryResult>,
+    facets: Vec<FacetView>,                  // at most 6; omitted when empty
     is_final: bool,
     cumulative_count: u32,
     estimated_remaining: Option<u32>,
@@ -1226,6 +1227,7 @@ struct ClaimView {
 | `evidence_complete` | Whether all cited memories are present in `memories`. For Passages, dropping any candidate makes it false. For Scalar and Empty it is true. A gap in evidence leaves the answer shape intact. |
 | `relevance` | Unjudged=0, Matched=1, NoMatch=2. Whether a Passages answer found anything that answers the cue, judged per memory against the space's own statistics (§13.01 "Relevance: no match"). NoMatch returns no memories. Every other shape is Unjudged. |
 | `premise` | Omitted when the recall did not judge it. Whether a Passages answer's evidence holds the cue's premise: `state` Supported=1, Contradicted=2, NoEvidence=3, Contested=4; `asked` the entities the cue names; `found` the holders holding the support (Supported), the other subjects holding the asked fact (Contradicted), or the entities both affirmed and denied (Contested). Only an actual fact bears on a premise: an intent, an arrangement, a duty or a permission neither supports nor denies it, so a premise held only as an intent is NoEvidence. Contested: the answering memories hold actual facts affirming and denying the premise on one element that nothing orders in time (no later `valid_from` ends the other); every memory holding one carries the hit flag `CONTESTED`. |
+| `facets` | Omitted when empty. What each holder the cue binds has under each key the cue binds, read past the hit limit; see `FacetView` below. At most 6 facets and 64 occurrences across them. |
 | `trace` | Omitted unless requested. |
 | `settled_through_lsn` | The space's settled watermark when the read started: every write at or below it finished processing (meaning, links, facts) and is visible to this read, or ended in a terminal failure that SPACE_STATUS reports. A memory found by text can be newer. |
 | `accepted_write_lsn` | The space's newest accepted write when the read started. |
@@ -1233,7 +1235,7 @@ struct ClaimView {
 
 When omitted, `shape` decodes as Passages, `shape_disposition` as
 NotDeclared, `claims` and `claims_next_cursor` as empty arrays, and
-`evidence_complete` as false and `relevance` as Unjudged. The `estimated_remaining` value may be null.
+`evidence_complete` as false, `relevance` as Unjudged and `facets` as an empty array. The `estimated_remaining` value may be null.
 For Passages, `memories` are the answer. For claim shapes they carry the
 answer's evidence.
 
@@ -1242,7 +1244,7 @@ struct MemoryResult {
     speaker: Option<String>,                 // null when absent
     memory_id: MemoryId,
     text: String,                            // empty unless include_text = true
-    matched_statements: Vec<MatchedStatement>,
+    claims: Vec<HitClaim>,                   // at most 6
     matched_question: Option<MatchedQuestion>,
     exchange: Vec<ExchangeMember>,
     similarity_score: f32,                   // raw cosine similarity
@@ -1271,11 +1273,64 @@ struct MemoryResult {
     graph: Option<GraphEnrichment>,          // typed-graph enrichment; exact-space RECALL leaves it None (include_graph controls memory-edge expansion)
 }
 
-struct MatchedStatement {
-    text: String,                           // rendered subject, predicate and object
-    subject: String,                        // subject spelling cited by the recalled memory
-    event_at_unix_nanos: Option<u64>,        // absolute statement event time or CBOR null
-    polarity: Polarity,                      // "positive" | "negative": whether the statement affirms or denies `text`
+struct HitClaim {
+    holder: Option<EntityRef>,               // the entity the claim is about or that holds the value; null when unresolved
+    subject_text: String,                    // the subject as the citing memory spells it
+    relation: ClaimRelation,                 // { label: String, class: RelationClass }
+    value: ClaimValue,
+    polarity: Polarity,                      // "positive" | "negative"
+    modality: Modality,                      // "actual" | "intended" | "possible" | ...
+    kind: ClaimKind,                         // "event" | "state"
+    event_at_unix_nanos: Option<u64>,        // absolute event time or CBOR null
+    currency: ClaimCurrency,                 // "current" | "ended" | "superseded" | "contested"
+    sources: ClaimSources,
+}
+
+struct EntityRef {
+    id: [u8; 16],                            // CBOR byte string
+    name: Option<String>,                    // canonical name; null when unnamed
+    kind: Option<String>,                    // open coarse kind: "person", "place", "thing", or a user label
+}
+
+enum RelationClass {                         // "holding" | {"property": "one" | "many"} | "sense" | "declared"
+    Holding,
+    Property(PropertyCardinality),
+    Sense,
+    Declared,
+}
+
+enum ClaimValue {                            // a single-key map naming the variant
+    Entity { entity: EntityRef, classes: Vec<String> },             // classes: at most 2
+    Literal { text: String },
+    Quantity { value: String, high: Option<String>, unit: Option<String> }, // exact decimal; a range when `high` is set
+    Time { stated: String },                 // ISO 8601 / EDTF stated time
+}
+
+struct ClaimSources {
+    count: u32,                              // memories citing the claim
+    first: Vec<ClaimSource>,                 // exactly min(count, 3)
+}
+
+struct ClaimSource { memory_id: MemoryId, session_ordinal: Option<u64> }
+
+struct FacetView {
+    holder: EntityRef,
+    key: FacetKey,                           // { label: String, kind: "relation" | "class" | "holds" }
+    members: Vec<FacetMember>,               // at most 32
+    total: u32,                              // members scanned; equals members.len() unless truncated
+    truncated: bool,
+}
+
+struct FacetMember {
+    claim: HitClaim,
+    occurrences: Vec<FacetOccurrence>,       // at most 8
+}
+
+struct FacetOccurrence {
+    memory_id: MemoryId,
+    session_ordinal: Option<u64>,
+    at_unix_nanos: u64,                      // the claim's event time, else the memory's record time
+    quote: String,                           // at most 160 UTF-8 bytes
 }
 
 struct ExchangeMember {
@@ -1297,12 +1352,22 @@ struct GraphEnrichment {
 }
 ```
 
-Every hit carries `matched_statements` immediately after `text` in the
-encoded map. The array is empty when there is no statement evidence. The
-exact-space path projects at most four distinct matched statements per memory
-and can return fewer when its text allowance runs out.
+Every hit carries `claims` after `attachments` (or `text` when it has none)
+in the encoded map. The array is empty when there is no claim evidence. Each
+claim names its holder, relation, value, polarity, modality, kind, currency
+and the memories that cite it. The exact-space path projects at most four
+distinct claims per memory and can return fewer when its text allowance runs
+out.
 
-`matched_question` follows `matched_statements` in the encoded map. Its value
+Every list in `claims` and `facets` is capped, and a decoder refuses a frame
+that exceeds a cap: 6 claims per hit, 3 listed sources per claim, 2 classes
+per entity value, 6 facets per frame, 32 members per facet, 8 occurrences per
+member, 64 occurrences per frame and 160 bytes per quote. A `ClaimSources`
+whose `first` is not exactly `min(count, 3)` long, and a `FacetView` whose
+`total` is below its member count (or differs from it when not
+`truncated`), are refused.
+
+`matched_question` follows `claims` in the encoded map. Its value
 is CBOR null or a map with `ordinal` (uint32), `source` (`hyde` or `turn`),
 `text` and `answer_range` (a map with `start` and `end`, uint32 byte offsets
 into the memory text, half-open). Traced hits carry the same value. See

@@ -1,5 +1,10 @@
 use std::collections::VecDeque;
 
+use crate::executor::claim_text::{
+    authored_fact_text, claim_object_display, CitedClaim, MatchedStatement,
+};
+use crate::executor::{RecallTraceSink, TraceRow};
+use crate::plan::recall::{RecallSlots, StatementBucket, StatementKindBudgets, StatementWork};
 use brain_core::{
     nodes::{
         assertion_derivation::AssertionId, statement::EvidenceSpan, Assertion, AssertionTimeBound,
@@ -31,11 +36,6 @@ use brain_protocol::ops::memory::{
     RecallTraceDisposition, RecallTraceLane, RecallTraceLaneBudget, RecallTraceStatementBucket,
     RecallTraceStop, RecallTraceWork, TraceDocumentKind, TracePostingField,
 };
-use brain_protocol::MatchedStatement;
-
-use crate::executor::claim_text::{authored_fact_text, claim_object_display, CitedClaim};
-use crate::executor::{RecallTraceSink, TraceRow};
-use crate::plan::recall::{RecallSlots, StatementBucket, StatementKindBudgets, StatementWork};
 
 use super::cue_terms::WeightedCue;
 use super::gate::{

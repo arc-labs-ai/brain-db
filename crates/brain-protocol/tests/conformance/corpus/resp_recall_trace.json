@@ -76,12 +76,56 @@
         "speaker": "alice",
         "memory_id": 554597137599862466578806341632,
         "text": "Ana likes coffee since yesterday",
-        "matched_statements": [
+        "claims": [
           {
-            "text": "Ana likes coffee",
-            "subject": "Ana",
+            "holder": {
+              "id": [
+                10,
+                10,
+                10,
+                10,
+                10,
+                10,
+                10,
+                10,
+                10,
+                10,
+                10,
+                10,
+                10,
+                10,
+                10,
+                10
+              ],
+              "name": "Ana",
+              "kind": "person"
+            },
+            "subject_text": "Ana",
+            "relation": {
+              "label": "likes",
+              "class": {
+                "property": "many"
+              }
+            },
+            "value": {
+              "literal": {
+                "text": "coffee"
+              }
+            },
+            "polarity": "negative",
+            "modality": "actual",
+            "kind": "state",
             "event_at_unix_nanos": 7,
-            "polarity": "negative"
+            "currency": "current",
+            "sources": {
+              "count": 1,
+              "first": [
+                {
+                  "memory_id": 554597137599862466578806341632,
+                  "session_ordinal": null
+                }
+              ]
+            }
           }
         ],
         "matched_question": {
