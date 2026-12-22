@@ -129,15 +129,30 @@ pub fn compose_message(input: &ComposeInput<'_>) -> Result<String, ComposeFailur
                 .iter()
                 .enumerate()
                 .map(|(index, cell)| {
-                    json!({
+                    let mut offered = json!({
                         "id": brain_core::nodes::KnownProperties::key(index),
                         "holder": cell.holder(),
                         "property": cell.property().name(),
                         "value": cell.value(),
-                    })
+                    });
+                    if let Some(kind) = cell.value_kind() {
+                        offered["value_kind"] = json!(kind.as_str());
+                    }
+                    if cell.is_restated() {
+                        offered["restated"] = json!(true);
+                    }
+                    offered
                 })
                 .collect(),
         );
+        if known.as_slice().iter().any(|cell| cell.is_restated()) {
+            let instruction = format!(
+                "{} {}",
+                task["instruction"].as_str().unwrap_or_default(),
+                RESTATED_INSTRUCTION
+            );
+            task["instruction"] = json!(instruction);
+        }
     }
     if !input.schema().predicates().is_empty() {
         task["predicates"] = Value::Array(input.schema().predicates().iter().map(|predicate| json!({
@@ -154,6 +169,11 @@ pub fn compose_message(input: &ComposeInput<'_>) -> Result<String, ComposeFailur
     }
     serde_json::to_string(&task).map_err(|_| ComposeFailure::InvalidOutput)
 }
+
+/// Told to a composition whose offer marks a known property restated: an
+/// earlier composition of the same memory stated or denied that property's
+/// current value for its holder under another property.
+const RESTATED_INSTRUCTION: &str = "A known property marked restated had its current value stated, changed or denied for its holder by an earlier composition of this memory under another property name. For each fact about that holder whose object is that value, or which changes or denies it, decide whether it states the same property; when it does, set property.known to that id. When it states a different property of the holder, keep that property and null.";
 
 /// The referent label keys a compose call may give as a name's kind.
 fn name_kinds<'a>(input: &ComposeInput<'a>) -> Vec<&'a str> {

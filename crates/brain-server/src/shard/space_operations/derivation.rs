@@ -670,9 +670,25 @@ impl SpaceOperations {
                 }
                 .map_err(port_unavailable)?;
                 let key = DerivationKey::new(memory, generation).map_err(port_unavailable)?;
-                let known =
-                    brain_metadata::known_properties(txn, read.keys(), scope, &entity_types, &text)
-                        .map_err(port_unavailable)?;
+                let actors: Vec<&str> = source
+                    .as_ref()
+                    .map(|source| {
+                        source
+                            .declared_actors()
+                            .into_iter()
+                            .map(|(actor, _)| actor.name())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let known = brain_metadata::known_properties(
+                    txn,
+                    read.keys(),
+                    scope,
+                    &entity_types,
+                    &text,
+                    &actors,
+                )
+                .map_err(port_unavailable)?;
                 let mut turns = Vec::with_capacity(PrecedingTurns::MAX);
                 for earlier in
                     session_predecessors(txn, memory, &row, PrecedingTurns::MAX)

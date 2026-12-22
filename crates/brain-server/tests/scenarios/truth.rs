@@ -14,6 +14,13 @@
 //!   the period beside the restated records, the approver as the value of
 //!   the governed organisation's property.
 //!
+//! - A fact filed outside the offered cell whose value it states or denies
+//!   composes its memory once more with that cell marked; cited then, the
+//!   move supersedes in one cell; still uncited, or an unusable retry, it
+//!   commits as composed and is counted, never merged by value alone.
+//! - A speaker's earlier value is offered to their later first-person turn,
+//!   so a value mentioned in passing supersedes it.
+//!
 //! And the guards against over-applying each rule: two disagreeing memories
 //! with no order between them stay contested; an earlier denial never ends a
 //! later affirmation; a many-valued property accumulates; a denial of one
@@ -27,8 +34,8 @@ use serde_json::json;
 
 use crate::fixtures::{self, AMSTERDAM, BERLIN, PRIYA};
 use crate::harness::{
-    is_affirmed, is_current, object_entity, Composition, Fact, Kind, Lab, Memory, Role, Setup,
-    Time, Values,
+    is_affirmed, is_current, is_open, object_entity, Composition, Fact, Kind, Lab, Memory, Reply,
+    Role, Setup, Time, Values,
 };
 
 /// Whether a claim's validity window is still open.
@@ -789,5 +796,425 @@ async fn the_requester_of_a_rule_never_supersedes_its_approver() {
             .unwrap_or_else(|| panic!("the {role}: {claims:#?}"));
         assert!(holds_now(claim), "the {role} holds now: {claim:#?}");
     }
+    lab.stop().await;
+}
+
+/// The m5 composition a live composer returned (eval ladder cycle 3,
+/// `m5-assertions-c3.txt`): the move, the new residence with the old city as
+/// a qualifier, and the denied old residence, each filed under `property`
+/// (`residence` live, against the offered `place of residence`).
+fn moved_filed_under(property: impl Fn(Fact) -> Fact) -> Composition {
+    Composition::new()
+        .fact(
+            Fact::new(
+                "Priya has moved from Berlin to Amsterdam",
+                "move",
+                "relocate one's residence",
+            )
+            .subject(Role::resolved("Priya", PRIYA, Kind::Person))
+            .role("origin", Role::named(BERLIN, Kind::Place))
+            .role("destination", Role::named(AMSTERDAM, Kind::Place))
+            .at(Time::as_of("2025-06-30")),
+        )
+        .fact(property(
+            Fact::new(
+                "Priya has moved from Berlin to Amsterdam",
+                "live in",
+                "reside in a place",
+            )
+            .subject(Role::resolved("Priya", PRIYA, Kind::Person))
+            .object(Role::named(AMSTERDAM, Kind::Place))
+            .role("qualifiers", Role::named(BERLIN, Kind::Place))
+            .inferred()
+            .at(Time::as_of("2025-06-30")),
+        ))
+        .fact(property(
+            Fact::new(
+                "she no longer lives in Berlin",
+                "live in",
+                "reside in a place",
+            )
+            .subject(Role::pro_form("she", "Priya", Kind::Person))
+            .object(Role::named(BERLIN, Kind::Place))
+            .negative()
+            .at(Time::raw(json!({
+                "value": "2025-06-30", "precision": "day",
+                "anchor": "no longer, as of created_at", "quote": "no longer", "rule": null
+            }))),
+        ))
+        .name("Priya", Kind::Person)
+        .name(BERLIN, Kind::Place)
+        .name(AMSTERDAM, Kind::Place)
+        .question("Where does Priya live now?", AMSTERDAM)
+        .contrast("What is the capital of the moon colony?")
+}
+
+/// The live composition: every residence fact under the composer's own name.
+fn moved_uncited() -> Composition {
+    moved_filed_under(|fact| fact.property("residence", Values::One))
+}
+
+/// The same facts citing the offered residence cell.
+fn moved_citing() -> Composition {
+    moved_filed_under(|fact| fact.citing(fixtures::RESIDENCE))
+}
+
+fn moved_memory() -> Memory {
+    Memory::new(fixtures::MOVED).said_on("2025-06-30")
+}
+
+/// The offered cell named `property` of the `call`-th compose call for `text`.
+fn offered_cell(lab: &Lab, text: &str, call: usize, property: &str) -> serde_json::Value {
+    let offers = lab.composer.offers_for(text);
+    offers[call]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|cell| cell["property"] == property)
+        .cloned()
+        .unwrap_or_else(|| panic!("call {call} offers {property:?}: {offers:#?}"))
+}
+
+/// The memory's residence ended: the Berlin residence superseded in one
+/// cell by the move's new residence or its denial of Berlin, Amsterdam
+/// holding now, and no affirmed relation to Berlin open.
+async fn assert_moved_in_one_cell(lab: &mut Lab) {
+    let priya = lab.entity(PRIYA).await.entity_id;
+    let berlin = lab.entity(BERLIN).await.entity_id;
+    let amsterdam = lab.entity(AMSTERDAM).await.entity_id;
+    let claims = lab.claims_of(priya).await;
+    let residence: Vec<_> = claims
+        .iter()
+        .filter(|claim| {
+            !claim.predicate.starts_with("brain:move")
+                && [Some(berlin), Some(amsterdam)].contains(&object_entity(claim))
+        })
+        .collect();
+    let cells: std::collections::BTreeSet<&str> = residence
+        .iter()
+        .map(|claim| claim.predicate.as_str())
+        .collect();
+    assert_eq!(cells.len(), 1, "one residence cell: {residence:#?}");
+    let berlin_affirmed: Vec<_> = residence
+        .iter()
+        .filter(|claim| object_entity(claim) == Some(berlin) && is_affirmed(claim))
+        .collect();
+    assert!(
+        berlin_affirmed.iter().all(|claim| !holds_now(claim)),
+        "no affirmed Berlin residence holds now: {berlin_affirmed:#?}"
+    );
+    let first = berlin_affirmed
+        .iter()
+        .find(|claim| claim.state == ClaimStateWire::Superseded)
+        .unwrap_or_else(|| panic!("the first Berlin residence is superseded: {residence:#?}"));
+    assert!(
+        residence
+            .iter()
+            .any(|claim| claim.statement_id == first.superseded_by
+                && (object_entity(claim) == Some(amsterdam) || !is_affirmed(claim))),
+        "the Berlin residence names the move's new residence or its denial: {residence:#?}"
+    );
+    assert!(
+        residence
+            .iter()
+            .any(|claim| object_entity(claim) == Some(amsterdam) && holds_now(claim)),
+        "Amsterdam holds now: {residence:#?}"
+    );
+    let edges = lab.relations_between(priya, berlin).await;
+    assert!(
+        !edges.iter().any(|edge| edge.to_entity == berlin
+            && edge.polarity == brain_core::nodes::Polarity::Positive
+            && holds_as_object(edge)
+            && is_open(edge)),
+        "no affirmed residence relation to Berlin stays open: {edges:#?}"
+    );
+}
+
+/// Whether the relation's target is the value its fact holds, as against
+/// the origin of a change.
+fn holds_as_object(edge: &brain_protocol::RelationView) -> bool {
+    edge.identity
+        .open_label
+        .as_ref()
+        .and_then(|label| label.role.as_ref())
+        .is_some_and(|role| role.slot() == brain_core::nodes::relation::GenericRelationSlot::Object)
+}
+
+const STILL_UNCITED: &str = "outcome=\"still_uncited\"";
+const RETRY_UNUSABLE: &str = "outcome=\"retry_unusable\"";
+const UNCITED_OVERLAP: &str = "brain_derivation_offer_uncited_overlap_total";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_move_filed_outside_the_offered_residence_is_composed_again_and_supersedes_it() {
+    let mut lab = Lab::boot(Setup::default()).await;
+    let (memory, composition) = fixtures::works_lives();
+    lab.write(&memory, &composition).await.settled();
+    let first = moved_uncited();
+    lab.write_composed_in_turn(
+        &moved_memory(),
+        &[first.reply(), moved_citing().reply()],
+        &first,
+    )
+    .await
+    .settled();
+
+    assert_eq!(
+        lab.composer.calls_for(fixtures::MOVED),
+        2,
+        "{:#?}",
+        lab.composer.offers_for(fixtures::MOVED)
+    );
+    let offered = offered_cell(&lab, fixtures::MOVED, 0, fixtures::RESIDENCE);
+    assert_eq!(
+        offered["value"], "Berlin",
+        "the entity value is offered by name"
+    );
+    assert_eq!(offered["value_kind"], "place");
+    assert!(offered.get("restated").is_none(), "{offered}");
+    let again = offered_cell(&lab, fixtures::MOVED, 1, fixtures::RESIDENCE);
+    assert_eq!(again["restated"], true, "the retry names the cell: {again}");
+    assert_moved_in_one_cell(&mut lab).await;
+    lab.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_move_citing_the_offered_residence_is_composed_once() {
+    let mut lab = Lab::boot(Setup::default()).await;
+    let (memory, composition) = fixtures::works_lives();
+    lab.write(&memory, &composition).await.settled();
+    lab.write(&moved_memory(), &moved_citing()).await.settled();
+
+    assert_eq!(lab.composer.calls_for(fixtures::MOVED), 1);
+    assert_moved_in_one_cell(&mut lab).await;
+    lab.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retry_still_filed_outside_the_offered_cell_commits_as_composed_and_is_counted() {
+    let mut lab = Lab::boot(Setup::default()).await;
+    let (memory, composition) = fixtures::works_lives();
+    lab.write(&memory, &composition).await.settled();
+    let uncited = moved_uncited();
+    lab.write_composed_in_turn(&moved_memory(), &[uncited.reply()], &uncited)
+        .await
+        .settled();
+
+    assert_eq!(lab.composer.calls_for(fixtures::MOVED), 2);
+    // The counter is process-wide, and other scenarios count into it too.
+    assert!(lab.metric(UNCITED_OVERLAP, STILL_UNCITED).await >= 1);
+    let priya = lab.entity(PRIYA).await.entity_id;
+    let berlin = lab.entity(BERLIN).await.entity_id;
+    let claims = lab.claims_of(priya).await;
+    let cells: std::collections::BTreeSet<&str> = claims
+        .iter()
+        .filter(|claim| {
+            !claim.predicate.starts_with("brain:move") && object_entity(claim) == Some(berlin)
+        })
+        .map(|claim| claim.predicate.as_str())
+        .collect();
+    assert_eq!(
+        cells.len(),
+        2,
+        "never merged into the offered cell: {claims:#?}"
+    );
+    lab.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unusable_retry_commits_the_first_composition_and_is_counted() {
+    for retry in [
+        Reply::Content("this is not a compose document".to_owned()),
+        Reply::Document(
+            json!({"assertions": [], "questions": [], "contrast_questions": [], "names": []}),
+        ),
+    ] {
+        let mut lab = Lab::boot(Setup::default()).await;
+        let (memory, composition) = fixtures::works_lives();
+        lab.write(&memory, &composition).await.settled();
+        let uncited = moved_uncited();
+        lab.write_composed_in_turn(&moved_memory(), &[uncited.reply(), retry.clone()], &uncited)
+            .await
+            .settled();
+
+        assert!(lab.composer.calls_for(fixtures::MOVED) >= 2, "{retry:?}");
+        assert!(
+            lab.metric(UNCITED_OVERLAP, RETRY_UNUSABLE).await >= 1,
+            "{retry:?}"
+        );
+        let priya = lab.entity(PRIYA).await.entity_id;
+        let amsterdam = lab.entity(AMSTERDAM).await.entity_id;
+        let claims = lab.claims_of(priya).await;
+        assert!(
+            claims
+                .iter()
+                .any(|claim| object_entity(claim) == Some(amsterdam) && holds_now(claim)),
+            "the first composition committed: {retry:?} {claims:#?}"
+        );
+        lab.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_birthplace_in_the_city_a_move_leaves_is_never_superseded() {
+    let mut lab = Lab::boot(Setup::default()).await;
+    let born = "Priya Raman was born in Berlin.";
+    lab.write(
+        &Memory::new(born).said_on("2025-01-06"),
+        &Composition::new()
+            .fact(
+                Fact::new(
+                    "Priya Raman was born in Berlin",
+                    "be born in",
+                    "be born in a place",
+                )
+                .subject(Role::named(PRIYA, Kind::Person))
+                .object(Role::named(BERLIN, Kind::Place))
+                .property("birthplace", Values::One)
+                .at(Time::as_of("2025-01-06")),
+            )
+            .name(PRIYA, Kind::Person)
+            .name(BERLIN, Kind::Place),
+    )
+    .await
+    .settled();
+    let uncited = moved_uncited();
+    lab.write_composed_in_turn(&moved_memory(), &[uncited.reply()], &uncited)
+        .await
+        .settled();
+
+    let offered = offered_cell(&lab, fixtures::MOVED, 0, "birthplace");
+    assert_eq!(offered["value"], "Berlin");
+    let priya = lab.entity(PRIYA).await.entity_id;
+    let berlin = lab.entity(BERLIN).await.entity_id;
+    let claims = lab.claims_of(priya).await;
+    let birthplace: Vec<_> = claims
+        .iter()
+        .filter(|claim| {
+            object_entity(claim) == Some(berlin) && claim.predicate.contains("birthplace")
+        })
+        .collect();
+    assert_eq!(birthplace.len(), 1, "{claims:#?}");
+    assert!(
+        holds_now(birthplace[0]),
+        "the birthplace stays current: {claims:#?}"
+    );
+    lab.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_value_of_the_holder_or_a_many_valued_fact_is_never_composed_again() {
+    let mut lab = Lab::boot(Setup::default()).await;
+    let (memory, composition) = fixtures::works_lives();
+    lab.write(&memory, &composition).await.settled();
+    let leads = "Priya now leads the robotics team.";
+    let visits = "Priya often visits Berlin.";
+    lab.write(
+        &Memory::new(leads).said_on("2025-03-01"),
+        &Composition::new()
+            .fact(
+                Fact::new(
+                    "Priya now leads the robotics team",
+                    "lead",
+                    "be in charge of",
+                )
+                .subject(Role::resolved("Priya", PRIYA, Kind::Person))
+                .object(Role::literal("the robotics team"))
+                .property("team role", Values::One)
+                .at(Time::as_of("2025-03-01")),
+            )
+            .name("Priya", Kind::Person),
+    )
+    .await
+    .settled();
+    lab.write(
+        &Memory::new(visits).said_on("2025-03-02"),
+        &Composition::new()
+            .fact(
+                Fact::new("Priya often visits Berlin", "visit", "go to a place")
+                    .subject(Role::resolved("Priya", PRIYA, Kind::Person))
+                    .object(Role::named(BERLIN, Kind::Place))
+                    .property("city visited", Values::Many)
+                    .at(Time::as_of("2025-03-02")),
+            )
+            .name("Priya", Kind::Person)
+            .name(BERLIN, Kind::Place),
+    )
+    .await
+    .settled();
+
+    assert_eq!(lab.composer.calls_for(leads), 1);
+    assert_eq!(lab.composer.calls_for(visits), 1);
+    let priya = lab.entity(PRIYA).await.entity_id;
+    let berlin = lab.entity(BERLIN).await.entity_id;
+    let claims = lab.claims_of(priya).await;
+    assert!(
+        claims
+            .iter()
+            .any(|claim| object_entity(claim) == Some(berlin)
+                && claim.predicate.contains("residence")
+                && holds_now(claim)),
+        "the Berlin residence still holds: {claims:#?}"
+    );
+    lab.stop().await;
+}
+
+/// A first-person value stated in passing, as LongMemEval knowledge-update
+/// 6a1eabeb words it: the speaker's earlier personal best is offered to the
+/// later turn though no word of it names the speaker, and the later value
+/// cited into that cell supersedes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_speakers_value_mentioned_in_passing_supersedes_their_earlier_value() {
+    let mut lab = Lab::boot(Setup::default()).await;
+    let set = "I recently set a personal best time in a charity 5K run with a time of 27:12.";
+    let hoping = "I'm hoping to beat my personal best time of 25:50 this time around.";
+    let property = "charity 5k personal best time";
+    let speaker = |quote: &str| Role::raw(json!({"quote": quote, "ref": "speaker"}));
+    lab.write(
+        &Memory::new(set)
+            .turn("user", "assistant")
+            .said_on("2023-05-23"),
+        &Composition::new().fact(
+            Fact::new(
+                "I recently set a personal best time in a charity 5K run with a time of 27:12",
+                "set",
+                "achieve a result",
+            )
+            .subject(speaker("I"))
+            .object(Role::literal("27:12"))
+            .property(property, Values::One)
+            .at(Time::as_of("2023-05-23")),
+        ),
+    )
+    .await
+    .settled();
+    lab.write(
+        &Memory::new(hoping)
+            .turn("user", "assistant")
+            .said_on("2023-05-30"),
+        &Composition::new().fact(
+            Fact::new(
+                "my personal best time of 25:50",
+                "have",
+                "hold a value of a property",
+            )
+            .subject(speaker("my"))
+            .object(Role::literal("25:50"))
+            .citing(property)
+            .at(Time::as_of("2023-05-30")),
+        ),
+    )
+    .await
+    .settled();
+
+    let offered = offered_cell(&lab, hoping, 0, property);
+    assert_eq!(offered["holder"], "user", "{offered}");
+    assert_eq!(offered["value"], "27:12", "{offered}");
+    let user = lab.entity("user").await.entity_id;
+    let claims = lab.claims_of(user).await;
+    let old = the_claim(&claims, "27:12");
+    let new = the_claim(&claims, "25:50");
+    assert_eq!(old.state, ClaimStateWire::Superseded, "{claims:#?}");
+    assert_eq!(old.superseded_by, new.statement_id);
+    assert!(holds_now(new), "{new:#?}");
     lab.stop().await;
 }

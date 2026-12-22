@@ -194,6 +194,17 @@ impl ComposePort for LlmComposer<'_> {
             };
             let message = compose_message(&input)?;
             let memory = compose_memory(&input)?;
+            let followup = input.followup().is_some();
+            if tracing::enabled!(target: COMPOSE_AUDIT, tracing::Level::DEBUG) {
+                tracing::debug!(
+                    target: COMPOSE_AUDIT,
+                    followup,
+                    task_bytes = message.len(),
+                    memory_bytes = memory.len(),
+                    task = audit_excerpt(&message),
+                    "compose request",
+                );
+            }
             let timeout = remaining(deadline)?;
             let mut request = LlmRequest::new(client.model(), message);
             request.system_blocks.push(SystemBlock::cached(INSTRUCTION));
@@ -233,6 +244,16 @@ impl ComposePort for LlmComposer<'_> {
                 compose_provider_failure(error)
             })?;
             remaining(deadline)?;
+            if tracing::enabled!(target: COMPOSE_AUDIT, tracing::Level::DEBUG) {
+                tracing::debug!(
+                    target: COMPOSE_AUDIT,
+                    followup,
+                    truncated = response.truncated,
+                    reply_bytes = response.content.len(),
+                    reply = audit_excerpt(&response.content),
+                    "compose reply",
+                );
+            }
             if response.truncated {
                 return Err(ComposeFailure::LimitExceeded);
             }
@@ -241,6 +262,23 @@ impl ComposePort for LlmComposer<'_> {
             Ok(output)
         })
     }
+}
+
+/// The log target a compose call's request task and reply are recorded
+/// under, at DEBUG only: they carry memory text and offered values. The
+/// provider credential travels in the client, never in either.
+const COMPOSE_AUDIT: &str = "brain_extractors::compose_audit";
+
+/// Longest excerpt of a compose task or reply recorded, in bytes.
+const AUDIT_EXCERPT_BYTES: usize = 16 * 1024;
+
+/// `text` cut at a character boundary to [`AUDIT_EXCERPT_BYTES`].
+fn audit_excerpt(text: &str) -> &str {
+    let mut end = text.len().min(AUDIT_EXCERPT_BYTES);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 fn compose_provider_failure(error: LlmError) -> ComposeFailure {

@@ -340,6 +340,22 @@ impl Lab {
         self.follow(acked).await
     }
 
+    /// Records each of `compositions` for the memory, answered to its compose
+    /// calls in turn (the hints come from the first), and writes it until it
+    /// ends.
+    pub async fn write_composed_in_turn(
+        &mut self,
+        memory: &Memory,
+        compositions: &[Reply],
+        hints: &Composition,
+    ) -> Written {
+        self.record(memory, hints);
+        self.composer
+            .record_in_turn(&memory.text, compositions.to_vec());
+        let acked = self.encode(memory).await;
+        self.follow(acked).await
+    }
+
     /// Writes every memory before waiting, then waits for each to end.
     pub async fn write_all(&mut self, steps: &[(Memory, Composition)]) -> Vec<Written> {
         let mut acked = Vec::with_capacity(steps.len());

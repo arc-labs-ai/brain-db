@@ -2636,6 +2636,99 @@ fn the_compose_task_offers_the_known_properties_of_the_memorys_referents_in_each
 }
 
 #[test]
+fn an_entity_valued_cell_is_offered_by_its_recorded_name_and_kind_and_a_restated_cell_is_marked() {
+    let schema = AssertionSchema::new(
+        SchemaGenerationId::from_bytes([1; 32]),
+        Box::new([]),
+        Box::new([]),
+        SchemaViewLimits {
+            max_entries: 16,
+            max_text_bytes: 1024,
+        },
+    )
+    .unwrap();
+    let text = "Priya has moved from Berlin to Amsterdam; she no longer lives in Berlin.";
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let findings = DetectInput {
+        memory_id: memory(text).id,
+        text,
+        schema: &schema,
+        deadline,
+        limits: DetectLimits {
+            max_group_windows: 1,
+            max_findings: 1,
+        },
+    }
+    .complete(Vec::new())
+    .unwrap();
+    let cell = |property: &str, value: &str, kind: &str| {
+        brain_core::nodes::KnownProperty::new("Priya", property, None)
+            .unwrap()
+            .with_holder_name("Priya Raman")
+            .with_entity_value(value, brain_core::nodes::EntityKind::new(kind))
+    };
+    let offered = brain_core::nodes::KnownProperties::new([
+        cell("employer", "Halcyon Robotics", "organization"),
+        cell("place of residence", "Berlin", "place"),
+    ]);
+    let task = |known| {
+        let input = ComposeInput::new(
+            text,
+            MemoryOrigin {
+                source: None,
+                ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
+                known,
+                preceding: brain_core::nodes::PrecedingTurns::none(),
+            },
+            &findings,
+            &schema,
+            deadline,
+            ComposeStageLimits {
+                max_document_bytes: 1024,
+                candidates: ComposeLimits {
+                    max_candidates: 4,
+                    max_roles: 4,
+                },
+            },
+        )
+        .unwrap();
+        serde_json::from_str::<Value>(&super::compose_message(&input).unwrap()).unwrap()
+    };
+    let first = task(&offered);
+    assert_eq!(
+        first["known_properties"],
+        serde_json::json!([
+            {"id": "p1", "holder": "Priya", "property": "employer", "value": "Halcyon Robotics", "value_kind": "organization"},
+            {"id": "p2", "holder": "Priya", "property": "place of residence", "value": "Berlin", "value_kind": "place"},
+        ])
+    );
+    assert!(!first["instruction"].as_str().unwrap().contains("restated"));
+    let restated = offered
+        .clone()
+        .restating(|cell| cell.property().name() == "place of residence");
+    let second = task(&restated);
+    assert_eq!(
+        second["known_properties"][1]["restated"],
+        serde_json::json!(true)
+    );
+    assert!(second["known_properties"][0].get("restated").is_none());
+    assert!(second["instruction"]
+        .as_str()
+        .unwrap()
+        .contains("A known property marked restated"));
+}
+
+#[test]
+fn a_compose_audit_excerpt_is_bounded_at_a_character_boundary() {
+    let short = "{\"assertions\": []}";
+    assert_eq!(super::audit_excerpt(short), short);
+    let long = "é".repeat(super::AUDIT_EXCERPT_BYTES);
+    let cut = super::audit_excerpt(&long);
+    assert!(cut.len() <= super::AUDIT_EXCERPT_BYTES);
+    assert!(long.starts_with(cut) && !cut.is_empty());
+}
+
+#[test]
 fn the_compose_task_offers_the_sessions_earlier_turns_oldest_first_and_none_without_them() {
     let schema = AssertionSchema::new(
         SchemaGenerationId::from_bytes([1; 32]),

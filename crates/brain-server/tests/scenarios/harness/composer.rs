@@ -4,6 +4,11 @@
 //!
 //! A follow-up call (the recall of target mentions) is answered with no
 //! further facts, so a memory's facts are exactly its recorded composition.
+//!
+//! A memory composed more than once gets its recorded replies in turn, the
+//! last one for every later call. A fact citing `"known": "cite:<property>"`
+//! cites the known property of that name the call offered, by its id, as a
+//! composer reading the offer would; `null` when the call offered none.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -26,8 +31,11 @@ pub enum Reply {
 
 #[derive(Default)]
 struct Book {
-    replies: HashMap<String, Reply>,
+    replies: HashMap<String, Vec<Reply>>,
     calls: HashMap<String, usize>,
+    /// The known properties each compose call for a memory text offered,
+    /// in call order.
+    offers: HashMap<String, Vec<Value>>,
     /// The earlier turns of its session the last compose call offered with
     /// each memory text, as the call wrote them.
     preceding: HashMap<String, Value>,
@@ -72,11 +80,30 @@ impl Composer {
 
     /// Records `reply` as the answer to every compose call for `text`.
     pub fn record(&self, text: &str, reply: Reply) {
+        self.record_in_turn(text, vec![reply]);
+    }
+
+    /// Records `replies` as the answers to the compose calls for `text`, in
+    /// turn; the last answers every later call.
+    pub fn record_in_turn(&self, text: &str, replies: Vec<Reply>) {
+        assert!(!replies.is_empty(), "at least one reply is recorded");
         self.book
             .lock()
             .expect("provider book")
             .replies
-            .insert(text.to_owned(), reply);
+            .insert(text.to_owned(), replies);
+    }
+
+    /// The known properties each compose call for `text` offered, in call
+    /// order; `Value::Null` for a call that offered none.
+    pub fn offers_for(&self, text: &str) -> Vec<Value> {
+        self.book
+            .lock()
+            .expect("provider book")
+            .offers
+            .get(text)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Compose calls (follow-ups excluded) made for `text` so far.
@@ -113,9 +140,17 @@ impl Drop for Composer {
     }
 }
 
-/// The memory text, whether the call is a follow-up, and the earlier turns
-/// it offered, from a chat request.
-fn compose_call(request: &Value) -> Option<(String, bool, Option<Value>)> {
+/// One compose call: the memory text, whether it is a follow-up, and the
+/// earlier turns and known properties it offered.
+struct Call {
+    text: String,
+    followup: bool,
+    preceding: Option<Value>,
+    known: Value,
+}
+
+/// The compose call a chat request makes.
+fn compose_call(request: &Value) -> Option<Call> {
     let parts: Vec<Value> = request["messages"]
         .as_array()?
         .iter()
@@ -123,11 +158,37 @@ fn compose_call(request: &Value) -> Option<(String, bool, Option<Value>)> {
         .collect();
     let text = parts.iter().find(|part| part["sentences"].is_array())?["text"].as_str()?;
     let task = parts.iter().find(|part| part["instruction"].is_string())?;
-    Some((
-        text.to_owned(),
-        task["target_mentions"].is_array(),
-        task.get("preceding_turns").cloned(),
-    ))
+    Some(Call {
+        text: text.to_owned(),
+        followup: task["target_mentions"].is_array(),
+        preceding: task.get("preceding_turns").cloned(),
+        known: task.get("known_properties").cloned().unwrap_or(Value::Null),
+    })
+}
+
+/// `document` with every `"known": "cite:<property>"` replaced by the id of
+/// the offered known property named `<property>`, or null.
+fn cite_offered(mut document: Value, known: &Value) -> Value {
+    let Some(assertions) = document["assertions"].as_array_mut() else {
+        return document;
+    };
+    for fact in assertions {
+        let Some(property) = fact["property"]["known"]
+            .as_str()
+            .and_then(|key| key.strip_prefix("cite:"))
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let id = known
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|cell| cell["property"].as_str() == Some(&property))
+            .map_or(Value::Null, |cell| cell["id"].clone());
+        fact["property"]["known"] = id;
+    }
+    document
 }
 
 fn empty_document() -> Value {
@@ -137,15 +198,31 @@ fn empty_document() -> Value {
 async fn answer(mut stream: TcpStream, book: Arc<Mutex<Book>>) {
     let request = read_request(&mut stream).await;
     let reply = match compose_call(&request) {
-        Some((_, true, _)) => Reply::Document(json!({"assertions": []})),
-        Some((text, false, preceding)) => {
+        Some(Call { followup: true, .. }) => Reply::Document(json!({"assertions": []})),
+        Some(Call {
+            text,
+            preceding,
+            known,
+            ..
+        }) => {
             let mut book = book.lock().expect("provider book");
-            *book.calls.entry(text.clone()).or_default() += 1;
+            let calls = book.calls.entry(text.clone()).or_default();
+            *calls += 1;
+            let turn = *calls - 1;
             match preceding {
                 Some(turns) => book.preceding.insert(text.clone(), turns),
                 None => book.preceding.remove(&text),
             };
-            match book.replies.get(&text).cloned() {
+            book.offers
+                .entry(text.clone())
+                .or_default()
+                .push(known.clone());
+            let recorded = book
+                .replies
+                .get(&text)
+                .map(|replies| replies[turn.min(replies.len() - 1)].clone());
+            match recorded {
+                Some(Reply::Document(document)) => Reply::Document(cite_offered(document, &known)),
                 Some(reply) => reply,
                 None => {
                     book.unscripted.push(text);

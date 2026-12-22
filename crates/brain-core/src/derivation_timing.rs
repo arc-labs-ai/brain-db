@@ -169,6 +169,30 @@ pub enum InFlight {
 static IN_FLIGHT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static SAFETY_NET_RUNS: AtomicU64 = AtomicU64::new(0);
 static PROVIDER_THROTTLES: AtomicU64 = AtomicU64::new(0);
+static UNCITED_RESTATEMENTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// How a memory composed again for stating an offered cell's value without
+/// citing the cell committed that value outside the cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UncitedRestatement {
+    /// The second composition replaced the first and still cites no cell.
+    StillUncited,
+    /// The second composition failed or decoded fewer facts, so the first
+    /// committed as composed.
+    RetryUnusable,
+}
+
+impl UncitedRestatement {
+    pub const ALL: [Self; 2] = [Self::StillUncited, Self::RetryUnusable];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::StillUncited => "still_uncited",
+            Self::RetryUnusable => "retry_unusable",
+        }
+    }
+}
 
 pub struct Reservation {
     lane: InFlight,
@@ -197,6 +221,17 @@ impl Drop for Reservation {
 
 pub fn safety_net_run() {
     SAFETY_NET_RUNS.fetch_add(1, Relaxed);
+}
+
+/// Counts one memory committed stating an offered cell's value outside it.
+pub fn uncited_restatement(outcome: UncitedRestatement) {
+    UNCITED_RESTATEMENTS[outcome as usize].fetch_add(1, Relaxed);
+}
+
+/// Memories committed stating an offered cell's value outside it, so far.
+#[must_use]
+pub fn uncited_restatements(outcome: UncitedRestatement) -> u64 {
+    UNCITED_RESTATEMENTS[outcome as usize].load(Relaxed)
 }
 
 pub fn provider_throttle() {

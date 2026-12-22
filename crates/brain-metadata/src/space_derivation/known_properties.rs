@@ -2,11 +2,17 @@
 //! names, offered to the memory's composition so an update lands in the cell
 //! of the fact it updates.
 //!
+//! The memory's declared actors (its creator, audience and participants)
+//! hold cells too, offered under the names the source declares for them.
+//!
 //! A referent is named when a run of at most [`MAX_KNOWN_NAME_WORDS`] words of
 //! the memory is the name or alias of a live entity of the space, the same
 //! exact match admission binds known names by. Each such entity contributes the
 //! current claims of its single-valued properties: the open, write-coined
-//! stateful predicates a stated property is filed under.
+//! stateful predicates a stated property is filed under. A cell offers the
+//! value its current affirming claim holds — a value's text, or an entity
+//! value's recorded name and kind — and the name the space records for the
+//! holder; a cell whose current claim only denies a value offers no value.
 //!
 //! A word of the memory that is a whole word of exactly one entity name of
 //! the space, and of no other, names that entity too ("P-7" names `Pump
@@ -18,6 +24,7 @@
 //! - Chat "Our team standup is at 9:30" → `team standup · start time · T10:00`.
 //! - Contract note "Acme Corp cut the price" → `Acme Corp · annual price · $48,000 per year`.
 //! - Sensor log "Sensor T-12 now reads 36.1 C" → `Sensor T-12 · temperature reading · 37.5 C`.
+//! - Chat "Priya moved to Amsterdam" → `Priya (Priya Raman) · place of residence · Berlin (place)`.
 
 use brain_core::nodes::{KnownProperties, KnownProperty, StatementObject, StatementValue};
 use brain_core::{EntityId, EntityTypeId};
@@ -71,9 +78,12 @@ pub enum KnownPropertiesError {
     Storage(#[from] redb::StorageError),
 }
 
-/// The known properties of the space entities `text` names, in the order the
-/// memory first names their holders, bounded by [`KnownProperties::MAX`].
-/// `entity_types` are the types a name is looked up under.
+/// The known properties of the memory's declared actors (`actors`, their
+/// names as the source declares them: the speaker of "my personal best is
+/// 25:50" holds the cell though no word of the memory names them), then of
+/// the space entities `text` names, in the order the memory first names their
+/// holders, bounded by [`KnownProperties::MAX`]. `entity_types` are the types
+/// a name is looked up under.
 ///
 /// # Errors
 /// Storage and key errors from the snapshot.
@@ -83,16 +93,38 @@ pub fn known_properties(
     scope: RowScope,
     entity_types: &[EntityTypeId],
     text: &str,
+    actors: &[&str],
 ) -> Result<KnownProperties, KnownPropertiesError> {
-    let holders = named_holders(txn, keys, scope, entity_types, text)?;
+    let mut holders: Vec<NamedHolder> = Vec::new();
+    for &actor in actors {
+        if holders.len() >= MAX_KNOWN_HOLDERS {
+            break;
+        }
+        if let Some(entity) = live_entity_named(txn, keys, scope, entity_types, actor)? {
+            if !holders.iter().any(|(known, _, _)| *known == entity) {
+                holders.push((entity, actor.to_owned(), None));
+            }
+        }
+    }
+    for (entity, spelling, word) in named_holders(txn, keys, scope, entity_types, text)? {
+        if holders.len() >= MAX_KNOWN_HOLDERS {
+            break;
+        }
+        if !holders.iter().any(|(known, _, _)| *known == entity) {
+            holders.push((entity, spelling, word));
+        }
+    }
     if holders.is_empty() {
         return Ok(KnownProperties::default());
     }
     let by_cell = txn.open_table(STATEMENTS_BY_CELL_TABLE)?;
     let predicates = txn.open_table(PREDICATES_TABLE)?;
     let rows = txn.open_statement_rows()?;
-    let mut known = Vec::new();
-    for (holder, spelling) in holders {
+    let mut known: Vec<KnownProperty> = Vec::new();
+    for (holder, spelling, word) in holders {
+        let holder_name = entity_rendered_name(txn, keys, holder)?
+            .map(|name| name.canonical_name)
+            .unwrap_or_default();
         let subject = holder.to_bytes();
         let low = (
             scope.namespace_id,
@@ -110,7 +142,11 @@ pub fn known_properties(
             u8::MAX,
             [0xff; 16],
         );
+        let mut denied: Vec<KnownProperty> = Vec::new();
         for entry in by_cell.range(low..=high)?.take(MAX_KNOWN_ROWS_PER_HOLDER) {
+            if known.len() >= KnownProperties::MAX {
+                break;
+            }
             let (key, statement) = entry?;
             let (_, _, _, predicate, current, _) = key.value();
             if current == 0 {
@@ -122,6 +158,20 @@ pub fn known_properties(
             if !definition.is_stateful || definition.origin().is_schema_declared() {
                 continue;
             }
+            let Some(cell) = KnownProperty::new(&spelling, &definition.description, None) else {
+                continue;
+            };
+            let cell = cell
+                .with_holder_name(&holder_name)
+                .with_holder_name(word.as_deref().unwrap_or_default());
+            let offered = |cells: &[KnownProperty]| {
+                cells.iter().any(|known| {
+                    known.holder() == cell.holder() && known.property() == cell.property()
+                })
+            };
+            if offered(&known) {
+                continue;
+            }
             let Some(row) = rows.get(&statement.value())?.map(|row| row.value()) else {
                 continue;
             };
@@ -131,22 +181,59 @@ pub fn known_properties(
             let Some(statement) = statement_from_metadata(&row) else {
                 continue;
             };
-            let value = match &statement.object {
-                StatementObject::Value(StatementValue::Text(text)) => Some(text.clone()),
-                StatementObject::Value(StatementValue::Integer(value)) => Some(value.to_string()),
-                StatementObject::Value(StatementValue::Float(value)) => Some(value.to_string()),
-                StatementObject::Value(StatementValue::Time(time)) => Some(time.to_string()),
-                _ => None,
-            };
-            if let Some(cell) =
-                KnownProperty::new(&spelling, &definition.description, value.as_deref())
-            {
-                known.push(cell);
+            if statement.polarity.is_denied() {
+                if !offered(&denied) {
+                    denied.push(cell);
+                }
+                continue;
             }
+            known.push(held_value(txn, keys, scope, cell, &statement.object)?);
         }
+        denied.retain(|cell| {
+            !known
+                .iter()
+                .any(|held| held.holder() == cell.holder() && held.property() == cell.property())
+        });
+        known.append(&mut denied);
     }
     Ok(KnownProperties::new(known))
 }
+
+/// `cell` with the value its current affirming claim states: a value's
+/// text, or the recorded name and kind of an entity value. An entity value
+/// that is merged follows its survivor; one with no live name, and any other
+/// object, leaves the value unstated.
+fn held_value(
+    txn: &ReadTransaction,
+    keys: &dyn EntityKeys,
+    scope: RowScope,
+    cell: KnownProperty,
+    object: &StatementObject,
+) -> Result<KnownProperty, KnownPropertiesError> {
+    let text = match object {
+        StatementObject::Value(StatementValue::Text(text)) => text.clone(),
+        StatementObject::Value(StatementValue::Integer(value)) => value.to_string(),
+        StatementObject::Value(StatementValue::Float(value)) => value.to_string(),
+        StatementObject::Value(StatementValue::Time(time)) => time.to_string(),
+        StatementObject::Entity(entity) => {
+            let Some(live) = survivor(txn, scope, *entity)? else {
+                return Ok(cell);
+            };
+            let Some(name) = entity_rendered_name(txn, keys, live)? else {
+                return Ok(cell);
+            };
+            let kind = entity_identity_get(txn, live)?.and_then(|row| row.kind());
+            return Ok(cell.with_entity_value(&name.canonical_name, kind));
+        }
+        _ => return Ok(cell),
+    };
+    Ok(cell.with_value(&text))
+}
+
+/// An entity whose cells a memory is offered: the spelling its cells are
+/// offered under, and the memory's word that named it when that word is only
+/// part of its name ("Priya" for `Priya Raman`).
+type NamedHolder = (EntityId, String, Option<String>);
 
 /// The live entities named by runs of `text`'s words, each with the spelling
 /// that named it first, longest run first at each word.
@@ -156,10 +243,10 @@ fn named_holders(
     scope: RowScope,
     entity_types: &[EntityTypeId],
     text: &str,
-) -> Result<Vec<(EntityId, String)>, KnownPropertiesError> {
+) -> Result<Vec<NamedHolder>, KnownPropertiesError> {
     let words = word_spans(text);
     let words = &words[..words.len().min(MAX_KNOWN_SCAN_WORDS)];
-    let mut holders: Vec<(EntityId, String)> = Vec::new();
+    let mut holders: Vec<NamedHolder> = Vec::new();
     let mut first = 0;
     while first < words.len() && holders.len() < MAX_KNOWN_HOLDERS {
         let longest = words.len().min(first + MAX_KNOWN_NAME_WORDS);
@@ -173,8 +260,8 @@ fn named_holders(
         }
         match matched {
             Some((entity, spelling, last)) => {
-                if !holders.iter().any(|(known, _)| *known == entity) {
-                    holders.push((entity, spelling.to_owned()));
+                if !holders.iter().any(|(known, _, _)| *known == entity) {
+                    holders.push((entity, spelling.to_owned(), None));
                 }
                 first = last + 1;
             }
@@ -190,9 +277,9 @@ fn named_holders(
         if word.is_empty() || probed.contains(&word) {
             continue;
         }
-        if let Some(found) = distinct_word_holder(txn, keys, scope, entity_types, &word)? {
-            if !holders.iter().any(|(known, _)| *known == found.0) {
-                holders.push(found);
+        if let Some((entity, name)) = distinct_word_holder(txn, keys, scope, entity_types, &word)? {
+            if !holders.iter().any(|(known, _, _)| *known == entity) {
+                holders.push((entity, name, Some(word.clone())));
             }
         }
         probed.push(word);

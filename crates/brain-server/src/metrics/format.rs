@@ -235,6 +235,21 @@ fn emit_derivation_timing(out: &mut String) {
         "counter",
     );
     emit_scalar(out, "brain_derivation_safety_net_runs_total", safety_net);
+    const UNCITED: &str = "brain_derivation_offer_uncited_overlap_total";
+    emit_header(
+        out,
+        UNCITED,
+        "Memories committed stating or denying an offered cell's value outside the cell after one more composition.",
+        "counter",
+    );
+    for outcome in derivation_timing::UncitedRestatement::ALL {
+        let _ = writeln!(
+            out,
+            "{UNCITED}{{outcome=\"{}\"}} {}",
+            outcome.label(),
+            derivation_timing::uncited_restatements(outcome)
+        );
+    }
     emit_header(
         out,
         "brain_llm_provider_throttles_total",

@@ -176,7 +176,7 @@
                       "type": "null"
                     }
                   ],
-                  "description": "The id of the known property this fact states a new value of, when the fact's subject is that known property's holder and the property is the same, whatever words the memory uses for either; null otherwise."
+                  "description": "The id of the known property this fact states a value of — a new, repeated or denied value, or a change away from its current value — when the fact's subject is that known property's holder and the property is the same, whatever words the memory uses for either; null otherwise."
                 }
               },
               "required": [

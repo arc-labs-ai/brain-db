@@ -46,8 +46,8 @@
 //!   reachable; an exhausted memory gets a terminal audit row and leaves the
 //!   extraction queue.
 use brain_core::derivation_timing::{
-    Attempt as StageAttempt, Cycle as StageCycle, Outcome as TimingOutcome, Sample as StageSample,
-    Stage as TimingStage,
+    self, Attempt as StageAttempt, Cycle as StageCycle, Outcome as TimingOutcome,
+    Sample as StageSample, Stage as TimingStage, UncitedRestatement,
 };
 use brain_core::nodes::{IngestedAt, SourceContext};
 use brain_extractors::framework::extractor::ExtractionOverflow;
@@ -164,7 +164,9 @@ mod space_wants;
 
 use brain_llm::providers::limiter::ProviderSlots;
 use kept_compositions::{KeptComposition, KeptCompositions};
-use offer_check::{offer_is_stale, reads_offer, replaces_first};
+use offer_check::{
+    mark_restated, offer_is_stale, reads_offer, replaces_first, uncited_restatements, MemoryWords,
+};
 use space_permits::{PreparationPermit, SpacePermitLimits, SpacePermits};
 use space_wants::SpaceWants;
 
@@ -3044,7 +3046,9 @@ async fn while_recomposing<'a, T>(
 /// read the cells it was offered.
 fn member_reads_offer(input: &ActiveDerivationInput, member: &SpaceDerivationMember) -> bool {
     match member.stages() {
-        SpaceDerivationStages::Completed { composed, .. } => reads_offer(input.kind(), composed),
+        SpaceDerivationStages::Completed { composed, .. } => {
+            reads_offer(input.kind(), composed, memory_words(input, member))
+        }
         SpaceDerivationStages::Failed(_) => false,
     }
 }
@@ -3099,17 +3103,37 @@ async fn split_stale_offers<'a>(
     for (position, settle) in round {
         let (input, member, _) = &settle;
         let fresh = match member.stages() {
-            SpaceDerivationStages::Completed { composed, .. } => current
-                .iter()
-                .position(|fresh| {
-                    fresh.memory_id() == input.memory_id()
-                        && offer_is_stale(
-                            member.attempt().known_properties(),
-                            fresh.attempt().known_properties(),
-                            composed,
-                        )
-                })
-                .map(|index| current.swap_remove(index)),
+            SpaceDerivationStages::Completed { composed, .. } => {
+                let offered = member.attempt().known_properties();
+                let restated = uncited_restatements(offered, composed, memory_words(input, member));
+                current
+                    .iter()
+                    .position(|fresh| {
+                        fresh.memory_id() == input.memory_id()
+                            && (!restated.is_empty()
+                                || offer_is_stale(
+                                    offered,
+                                    fresh.attempt().known_properties(),
+                                    composed,
+                                    memory_words(input, member),
+                                ))
+                    })
+                    .map(|index| {
+                        let fresh = current.swap_remove(index);
+                        if restated.is_empty() {
+                            fresh
+                        } else {
+                            debug!(
+                                target: "brain_workers::extractor",
+                                memory_id = %format_args!("{:032x}", u128::from(input.memory_id())),
+                                space = %target.space().0,
+                                restated = restated.len(),
+                                "exact-space member stated an offered cell's value without citing it",
+                            );
+                            offering_restated(fresh, &restated)
+                        }
+                    })
+            }
             SpaceDerivationStages::Failed(_) => None,
         };
         match fresh {
@@ -3128,9 +3152,50 @@ async fn split_stale_offers<'a>(
     (kept, stale)
 }
 
+/// The member's words, findings and its creator's declared name, as the
+/// offer check reads its composition.
+fn memory_words<'a>(
+    input: &'a ActiveDerivationInput,
+    member: &'a SpaceDerivationMember,
+) -> MemoryWords<'a> {
+    let creator = input
+        .attempt()
+        .source_context()
+        .and_then(|source| source.creator())
+        .map(|creator| creator.name());
+    let findings = match member.stages() {
+        SpaceDerivationStages::Completed { findings, .. } => Some(findings),
+        SpaceDerivationStages::Failed(_) => None,
+    };
+    MemoryWords::new(input.text(), findings, creator)
+}
+
+/// `fresh` offering its current cells with each of `restated` marked
+/// restated, so its next composition is told which value it left uncited.
+fn offering_restated(
+    fresh: ActiveDerivationInput,
+    restated: &[&brain_core::nodes::KnownProperty],
+) -> ActiveDerivationInput {
+    let known = mark_restated(fresh.attempt().known_properties().clone(), restated);
+    let input = ActiveDerivationInput::new(
+        fresh.attempt().clone().with_known_properties(known),
+        Arc::clone(fresh.text()),
+        fresh.namespace_name().to_owned(),
+        fresh.session_id(),
+        fresh.kind(),
+        fresh.subject(),
+    );
+    match fresh.enqueued_at_unix_nanos() {
+        Some(enqueued) => input.enqueued_at(enqueued),
+        None => input,
+    }
+}
+
 /// The member composed once more from `fresh`, the input loaded with the
 /// current cells. The first composition commits instead when the second does
 /// not complete or decodes fewer facts than the first ([`replaces_first`]).
+/// A composition that commits still stating an offered cell's value outside
+/// the cell is counted ([`derivation_timing::uncited_restatement`]).
 async fn recompose<'a, F: Fn() -> u64>(
     cycle: &SpaceCycle<'_, F>,
     target: SpaceDerivationTarget,
@@ -3139,31 +3204,58 @@ async fn recompose<'a, F: Fn() -> u64>(
 ) -> SpaceSettle<'a> {
     let fresh = Rc::new(fresh);
     let verdict = Box::pin(derive_space_member(cycle, target, &fresh)).await;
-    let SpaceVerdict::Settle(member) = verdict else {
-        return settle;
-    };
-    let (
-        SpaceDerivationStages::Completed {
-            composed: first, ..
+    let second = match verdict {
+        SpaceVerdict::Settle(member) => match (settle.1.stages(), member.stages()) {
+            (
+                SpaceDerivationStages::Completed {
+                    composed: first, ..
+                },
+                SpaceDerivationStages::Completed {
+                    composed: second, ..
+                },
+            ) if replaces_first(first, second) => Some(member),
+            _ => None,
         },
-        SpaceDerivationStages::Completed {
-            composed: second, ..
-        },
-    ) = (settle.1.stages(), member.stages())
-    else {
-        return settle;
+        _ => None,
     };
-    if !replaces_first(first, second) {
+    let Some(member) = second else {
         debug!(
             target: "brain_workers::extractor",
             memory_id = %format_args!("{:032x}", u128::from(fresh.memory_id())),
             space = %target.space().0,
-            "exact-space recomposition decoded fewer facts; the first composition commits",
+            "exact-space recomposition failed or decoded fewer facts; the first composition commits",
         );
+        count_uncited_restatement(&settle.0, &settle.1, UncitedRestatement::RetryUnusable);
         return settle;
-    }
+    };
+    count_uncited_restatement(&fresh, &member, UncitedRestatement::StillUncited);
     let (_, _, timing) = settle;
     (fresh, *member, timing)
+}
+
+/// Counts `member` as `outcome` when the composition it commits still states
+/// an offered cell's value outside the cell.
+fn count_uncited_restatement(
+    input: &ActiveDerivationInput,
+    member: &SpaceDerivationMember,
+    outcome: UncitedRestatement,
+) {
+    let SpaceDerivationStages::Completed { composed, .. } = member.stages() else {
+        return;
+    };
+    let offered = member.attempt().known_properties();
+    let restated = uncited_restatements(offered, composed, memory_words(input, member)).len();
+    if restated == 0 {
+        return;
+    }
+    derivation_timing::uncited_restatement(outcome);
+    debug!(
+        target: "brain_workers::extractor",
+        memory_id = %format_args!("{:032x}", u128::from(input.memory_id())),
+        restated,
+        outcome = outcome.label(),
+        "exact-space member commits an offered cell's value outside the cell",
+    );
 }
 
 /// Commit one round in input order. The owner answers a prefix of a batch.

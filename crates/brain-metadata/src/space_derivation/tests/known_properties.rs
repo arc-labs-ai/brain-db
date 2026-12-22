@@ -7,7 +7,7 @@ use super::liveness::{vocabulary, FixtureExtraction};
 use super::*;
 use crate::entity::ops::OPEN_ASSERTION_ENTITY_TYPE;
 use crate::statement::statement_get;
-use brain_core::nodes::{KnownProperties, PropertyValues, StateProperty};
+use brain_core::nodes::{KnownProperties, Polarity, PropertyValues, StateProperty};
 use brain_core::truth::Currency;
 
 /// One memory stating one value: its text, predicate surface, the holder and
@@ -117,12 +117,17 @@ fn publish(
 }
 
 fn offered(db: &crate::MetadataDb, text: &str) -> KnownProperties {
+    offered_with_actors(db, text, &[])
+}
+
+fn offered_with_actors(db: &crate::MetadataDb, text: &str, actors: &[&str]) -> KnownProperties {
     known_properties(
         &db.read_txn().unwrap(),
         &keys(),
         scope(),
         &[OPEN_ASSERTION_ENTITY_TYPE],
         text,
+        actors,
     )
     .unwrap()
 }
@@ -343,5 +348,122 @@ fn a_word_several_names_hold_offers_no_holder() {
     assert_eq!(
         offered(&db, "Kim Lee now earns $75,000.").as_slice().len(),
         1
+    );
+}
+
+/// Publishes `holder` holding the place `city` under `property`, affirmed or
+/// denied.
+fn place_of(
+    db: &crate::MetadataDb,
+    vocabulary: &ActiveVocabulary,
+    memory_id: MemoryId,
+    lsn: u64,
+    (holder, city, property): (&str, &str, &str),
+    polarity: Polarity,
+) {
+    if memory_id != memory(1) {
+        seed_memory(db, memory_id, Some(SUBJECT));
+    }
+    let text: &'static str =
+        Box::leak(format!("On 2025-01-06T00:00:00Z {holder} lives in {city}.").into_boxed_str());
+    let mut input =
+        FixtureExtraction::new(vocabulary, text, &[(holder, "person"), (city, "place")]);
+    input.with_polarity(polarity);
+    input.stated_value(
+        "lives",
+        &[holder, city],
+        Some("2025-01-06T00:00:00Z"),
+        one(property),
+    );
+    input.publish(db, memory_id, lsn);
+}
+
+#[test]
+fn an_entity_valued_cell_offers_the_entitys_recorded_name_and_kind() {
+    let (_dir, db, first) = fixture();
+    let vocabulary = vocabulary(&db);
+    place_of(
+        &db,
+        &vocabulary,
+        first,
+        10,
+        ("Priya Raman", "Berlin", "place of residence"),
+        Polarity::Positive,
+    );
+    let known = offered(&db, "Priya Raman has moved from Berlin to Amsterdam.");
+    let residence = known
+        .as_slice()
+        .iter()
+        .find(|cell| cell.holder() == "Priya Raman")
+        .expect("Priya Raman's residence is offered");
+    assert_eq!(residence.property().name(), "place of residence");
+    assert_eq!(residence.value(), Some("Berlin"));
+    assert_eq!(
+        residence.value_kind().map(|kind| kind.as_str()),
+        Some("place")
+    );
+    assert_eq!(
+        residence.holder_names().collect::<Vec<_>>(),
+        ["Priya Raman"],
+        "the recorded name equal to the spelling is not repeated"
+    );
+}
+
+#[test]
+fn a_cell_whose_current_claim_denies_its_value_offers_no_value() {
+    let (_dir, db, first) = fixture();
+    let vocabulary = vocabulary(&db);
+    place_of(
+        &db,
+        &vocabulary,
+        first,
+        10,
+        ("Priya Raman", "Berlin", "place of residence"),
+        Polarity::Negative,
+    );
+    let known = offered(&db, "Priya Raman now lives in Amsterdam.");
+    let cells: Vec<_> = known
+        .as_slice()
+        .iter()
+        .map(|cell| (cell.property().name(), cell.value()))
+        .collect();
+    assert_eq!(cells, [("place of residence", None)]);
+}
+
+#[test]
+fn the_speakers_cells_are_offered_to_a_first_person_memory_that_never_names_them() {
+    let (_dir, db, first) = fixture();
+    let vocabulary = vocabulary(&db);
+    let stated = Stated {
+        text: "On 2023-05-23T00:00:00Z user set a personal best of 27:12.",
+        surface: "set",
+        holder: "user",
+        value: "27:12",
+        at: "2023-05-23T00:00:00Z",
+        property: "charity 5K personal best time",
+    };
+    publish(
+        &db,
+        &vocabulary,
+        first,
+        10,
+        "person",
+        &stated,
+        one(stated.property),
+    );
+    let later = "I'm hoping to beat my personal best time of 25:50 this time around.";
+    assert!(
+        offered(&db, later).is_empty(),
+        "no word of the memory names the speaker"
+    );
+    let known = offered_with_actors(&db, later, &["user", "assistant"]);
+    let cells: Vec<_> = known
+        .as_slice()
+        .iter()
+        .map(|cell| (cell.holder(), cell.property().name(), cell.value()))
+        .collect();
+    assert_eq!(
+        cells,
+        [("user", "charity 5k personal best time", Some("27:12"))]
     );
 }

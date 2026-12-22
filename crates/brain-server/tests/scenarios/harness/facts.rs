@@ -209,6 +209,14 @@ impl Fact {
         self
     }
 
+    /// The fact states a value of the offered known property named `name`
+    /// and cites it, as a composer reading the offer does.
+    pub fn citing(mut self, name: &str) -> Self {
+        self.value["property"] =
+            json!({"name": name, "values": "one", "known": format!("cite:{name}")});
+        self
+    }
+
     pub fn negative(mut self) -> Self {
         self.value["polarity"] = json!("negative");
         self
