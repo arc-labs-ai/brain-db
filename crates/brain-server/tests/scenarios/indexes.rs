@@ -90,29 +90,52 @@ async fn the_memory_lexical_lane_never_ranks_a_memory_without_the_token() {
     lab.stop().await;
 }
 
+/// An earlier turn of the lease's session, which names the signer.
+const TOUR: &str = "On Monday the broker showed Marta Ilves the warehouse.";
 const LEASE: &str = "She signed the warehouse lease on Tuesday.";
 const MARTA: &str = "Marta Ilves";
+const LEASE_SESSION: u64 = 11;
 
-fn lease() -> Composition {
+fn tour() -> Composition {
     Composition::new()
         .fact(
             Fact::new(
-                "She signed the warehouse lease",
-                "sign",
-                "put a signature on",
+                "the broker showed Marta Ilves the warehouse",
+                "show",
+                "let someone see",
             )
-            .subject(Role::resolved("She", MARTA, Kind::Person))
-            .object(Role::literal("the warehouse lease")),
+            .subject(Role::literal("the broker"))
+            .role("recipient", Role::named(MARTA, Kind::Person))
+            .object(Role::literal("the warehouse")),
         )
         .name(MARTA, Kind::Person)
 }
 
-/// A name the composer resolved a pronoun to is held by the composed fact,
-/// not by the memory text: the statement lexical lane finds the memory by it.
+fn lease() -> Composition {
+    Composition::new().fact(
+        Fact::new(
+            "She signed the warehouse lease",
+            "sign",
+            "put a signature on",
+        )
+        .subject(Role::resolved("She", MARTA, Kind::Person))
+        .object(Role::literal("the warehouse lease")),
+    )
+}
+
+/// A name the composer resolved a pronoun to, from an earlier turn of the
+/// memory's session, is held by the composed fact, not by the memory text:
+/// the statement lexical lane finds the memory by it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_name_only_the_composed_fact_states_is_ranked_by_the_statement_lexical_lane() {
     let mut lab = Lab::boot(Setup::default()).await;
-    let lease = lab.write(&Memory::new(LEASE), &lease()).await.settled();
+    lab.write(&Memory::new(TOUR).session(LEASE_SESSION), &tour())
+        .await
+        .settled();
+    let lease = lab
+        .write(&Memory::new(LEASE).session(LEASE_SESSION), &lease())
+        .await
+        .settled();
 
     let recalled = lab.recall("Marta Ilves").await;
     assert!(

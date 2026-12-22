@@ -45,6 +45,8 @@ const SUBJECT: &str = "owner";
 const MODEL: [u8; 16] = [0xE6; 16];
 const KEYWORDS: &[(&str, usize)] = &[("report", 1)];
 const PERSON_PROMPT: &str = "named person";
+/// The system schema's prompt for a named thing or product.
+const THING_PROMPT: &str = "named thing or product";
 
 /// Org chart: a reporting line.
 const REPORTS: &str = "M. Chen reports to D. Park.";
@@ -61,24 +63,26 @@ const SENSOR_IN: &str = "Sensor T-4 is in Hall C.";
 const SENSOR_SITS: &str = "Sensor T-4 sits in Hall C.";
 const SENSOR_LOCATED: &str = "Sensor T-4 is located in Hall C.";
 
-const SURFACES: &[&str] = &[
-    "M. Chen",
-    "D. Park",
-    "Dr. Ruiz",
-    "amlodipine",
-    "insulin",
-    "J. Wu",
-    "Pallet P-9",
-    "Depot D2",
-    "L. Ortiz",
-    "T. Novak",
-    "Sensor T-4",
-    "Hall C",
+const SURFACES: &[(&str, &str)] = &[
+    ("M. Chen", PERSON_PROMPT),
+    ("D. Park", PERSON_PROMPT),
+    ("Dr. Ruiz", PERSON_PROMPT),
+    ("amlodipine", THING_PROMPT),
+    ("insulin", THING_PROMPT),
+    ("J. Wu", PERSON_PROMPT),
+    ("Pallet P-9", PERSON_PROMPT),
+    ("Depot D2", PERSON_PROMPT),
+    ("L. Ortiz", PERSON_PROMPT),
+    ("T. Novak", PERSON_PROMPT),
+    ("Sensor T-4", PERSON_PROMPT),
+    ("Hall C", PERSON_PROMPT),
 ];
 
 static HARNESS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Detects every fixture surface under the system schema's person prompt.
+/// Detects every fixture surface: the medications under the system schema's
+/// thing prompt, every other surface, each written as a proper name, under
+/// its person prompt.
 struct SurfaceDetections;
 
 impl brain_extractors::ClassifierModel for SurfaceDetections {
@@ -87,15 +91,13 @@ impl brain_extractors::ClassifierModel for SurfaceDetections {
         text: &str,
         labels: &[&str],
     ) -> Result<Vec<brain_extractors::ClassifiedSpan>, brain_extractors::ExtractorError> {
-        if !labels.contains(&PERSON_PROMPT) {
-            return Ok(Vec::new());
-        }
         Ok(SURFACES
             .iter()
-            .filter_map(|surface| {
+            .filter(|(_, prompt)| labels.contains(prompt))
+            .filter_map(|(surface, prompt)| {
                 let start = text.find(surface)?;
                 Some(brain_extractors::ClassifiedSpan {
-                    label: PERSON_PROMPT.into(),
+                    label: (*prompt).into(),
                     text: (*surface).into(),
                     char_start: start,
                     char_end: start + surface.len(),

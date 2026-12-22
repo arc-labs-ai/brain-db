@@ -1388,22 +1388,24 @@ const FOLLOW_UP: &str = "J. Wu felt better after the amlodipine dose.";
 const VISIT: &str = "K. Lee left the Vantage Corp offices.";
 
 /// The surfaces the fixture detector finds in the four memories above.
-const ROLE_SURFACES: &[&str] = &[
-    "R. Okafor",
-    "Lagos",
-    "Accra",
-    "D. Park",
-    "Vantage Corp",
-    "Dr. Ruiz",
-    "amlodipine",
-    "J. Wu",
-    "K. Lee",
-    "INC-7",
-    "M. Diaz",
-    "billing service",
+const ROLE_SURFACES: &[(&str, &str)] = &[
+    ("R. Okafor", PERSON_PROMPT),
+    ("Lagos", PERSON_PROMPT),
+    ("Accra", PERSON_PROMPT),
+    ("D. Park", PERSON_PROMPT),
+    ("Vantage Corp", PERSON_PROMPT),
+    ("Dr. Ruiz", PERSON_PROMPT),
+    ("amlodipine", THING_PROMPT),
+    ("J. Wu", PERSON_PROMPT),
+    ("K. Lee", PERSON_PROMPT),
+    ("INC-7", PERSON_PROMPT),
+    ("M. Diaz", PERSON_PROMPT),
+    ("billing service", THING_PROMPT),
 ];
 
-/// Detects every fixture surface under the system schema's person prompt.
+/// Detects every fixture surface: the medications and the service under the
+/// system schema's thing prompt, every other surface, each written as a
+/// proper name, under its person prompt.
 struct SurfaceDetections;
 
 impl brain_extractors::ClassifierModel for SurfaceDetections {
@@ -1412,15 +1414,13 @@ impl brain_extractors::ClassifierModel for SurfaceDetections {
         text: &str,
         labels: &[&str],
     ) -> Result<Vec<brain_extractors::ClassifiedSpan>, brain_extractors::ExtractorError> {
-        if !labels.contains(&PERSON_PROMPT) {
-            return Ok(Vec::new());
-        }
         Ok(ROLE_SURFACES
             .iter()
-            .filter_map(|surface| {
+            .filter(|(_, prompt)| labels.contains(prompt))
+            .filter_map(|(surface, prompt)| {
                 let start = text.find(surface)?;
                 Some(brain_extractors::ClassifiedSpan {
-                    label: PERSON_PROMPT.into(),
+                    label: (*prompt).into(),
                     text: (*surface).into(),
                     char_start: start,
                     char_end: start + surface.len(),
@@ -1568,7 +1568,7 @@ async fn every_entity_role_projects_a_labelled_directed_related_to_edge() {
     )
     .await;
     let mut entity = std::collections::BTreeMap::new();
-    for surface in ROLE_SURFACES {
+    for (surface, _) in ROLE_SURFACES {
         entity.insert(*surface, client.extracted_entity(PEOPLE, surface).await.0);
     }
     let link =

@@ -10,7 +10,7 @@ use brain_extractors::framework::assertion_stages::{
     ComposeInput, ComposeStageLimits, DetectInput, DetectLimits,
 };
 use brain_workers::workers::{
-    SpaceDerivationInput, SpaceDerivationMember, SpaceDerivationPortError,
+    ActiveDerivationInput, SpaceDerivationMember, SpaceDerivationPortError,
 };
 
 #[test]
@@ -37,7 +37,7 @@ fn a_missing_contributor_refuses_the_typed_derivation_member() {
         schema,
     )
     .unwrap();
-    let input = SpaceDerivationInput::new(
+    let input = ActiveDerivationInput::new(
         attempt,
         "A conversation turn".into(),
         "test".into(),
@@ -45,7 +45,7 @@ fn a_missing_contributor_refuses_the_typed_derivation_member() {
         MemoryKind::Episodic,
         None,
     );
-    let attempt = input.attempt().unwrap();
+    let attempt = input.attempt();
     let deadline = Instant::now();
     let findings = DetectInput {
         memory_id: input.memory_id(),

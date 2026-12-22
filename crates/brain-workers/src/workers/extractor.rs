@@ -73,8 +73,9 @@ use super::space_backoff::{
 };
 use super::space_entity_index::{SpaceEntityIndexPort, SpaceEntityPhase};
 use super::{
-    DerivationMemberOutcome, SpaceDerivationCommitted, SpaceDerivationInput, SpaceDerivationMember,
-    SpaceDerivationPort, SpaceDerivationPortError, SpaceDerivationStages, SpaceDerivationTarget,
+    ActiveDerivationInput, DerivationMemberOutcome, SpaceDerivationCommitted, SpaceDerivationInput,
+    SpaceDerivationMember, SpaceDerivationPort, SpaceDerivationPortError, SpaceDerivationStages,
+    SpaceDerivationTarget,
 };
 use brain_core::nodes::assertion_derivation::{
     AdmitFailure, ComposeFailure, ComposeLimits, ComposedAssertions, DerivationError,
@@ -1302,20 +1303,26 @@ enum SpaceVerdict {
 type SpaceOrder = (Option<u64>, MemoryId);
 
 fn space_order(input: &SpaceDerivationInput) -> SpaceOrder {
-    (
-        input.attempt().map(|attempt| attempt.source_revision()),
-        input.memory_id(),
-    )
+    match input.active() {
+        Some(active) => active_order(active),
+        None => (None, input.memory_id()),
+    }
+}
+
+fn active_order(input: &ActiveDerivationInput) -> SpaceOrder {
+    (Some(input.attempt().source_revision()), input.memory_id())
 }
 
 /// One space's open lane: its rows in commit order, and the one ordered
 /// commit stream that settles them. At most one lane per space is open.
 struct SpaceLane {
     target: SpaceDerivationTarget,
-    inputs: Vec<Rc<SpaceDerivationInput>>,
+    /// Loaded memories forgotten since they were queued, in commit order.
+    /// They settle stale before any active row and are never composed.
+    stale: Vec<MemoryId>,
+    /// Loaded active rows in commit order, all ordered after the stale ones.
+    inputs: Vec<Rc<ActiveDerivationInput>>,
     admission: Semaphore,
-    /// The provider call slots of the space's namespace.
-    tenant: Rc<ProviderSlots>,
     /// Rows scheduled after the snapshot, all ordered after its last row.
     refilled: Cell<usize>,
     refill_tail: Cell<Option<SpaceOrder>>,
@@ -1329,16 +1336,21 @@ struct SpaceLane {
 }
 
 impl SpaceLane {
-    fn new(
-        target: SpaceDerivationTarget,
-        inputs: Vec<SpaceDerivationInput>,
-        tenant: Rc<ProviderSlots>,
-    ) -> Self {
+    /// `inputs` in commit order, stale rows first.
+    fn new(target: SpaceDerivationTarget, inputs: Vec<SpaceDerivationInput>) -> Self {
+        let mut stale = Vec::new();
+        let mut active = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            match input {
+                SpaceDerivationInput::Stale(memory_id) => stale.push(memory_id),
+                SpaceDerivationInput::Active(input) => active.push(Rc::new(input)),
+            }
+        }
         Self {
             target,
-            inputs: inputs.into_iter().map(Rc::new).collect(),
+            stale,
+            inputs: active,
             admission: Semaphore::new(1),
-            tenant,
             refilled: Cell::new(0),
             refill_tail: Cell::new(None),
             unsettled: Cell::new(0),
@@ -1347,27 +1359,29 @@ impl SpaceLane {
         }
     }
 
-    fn active(&self) -> &[Rc<SpaceDerivationInput>] {
-        let stale = self.inputs.partition_point(|input| input.is_stale());
-        &self.inputs[stale..]
+    fn active(&self) -> &[Rc<ActiveDerivationInput>] {
+        &self.inputs
     }
 
     /// Rows this lane scheduled for the space, snapshot and refills.
     fn scheduled(&self) -> usize {
-        self.inputs.len() + self.refilled.get()
+        self.stale.len() + self.inputs.len() + self.refilled.get()
     }
 
     /// The last scheduled row's order; a refill takes only rows after it.
     fn tail(&self) -> Option<SpaceOrder> {
-        self.refill_tail
-            .get()
-            .or_else(|| self.inputs.last().map(|input| space_order(input)))
+        self.refill_tail.get().or_else(|| {
+            self.inputs
+                .last()
+                .map(|input| active_order(input))
+                .or_else(|| self.stale.last().map(|memory_id| (None, *memory_id)))
+        })
     }
 
-    fn note_refill(&self, rows: &[Rc<SpaceDerivationInput>]) {
+    fn note_refill(&self, rows: &[Rc<ActiveDerivationInput>]) {
         if let Some(last) = rows.last() {
             self.refilled.set(self.refilled.get() + rows.len());
-            self.refill_tail.set(Some(space_order(last)));
+            self.refill_tail.set(Some(active_order(last)));
         }
     }
 
@@ -1629,7 +1643,7 @@ async fn load_space(
             }
         }
         // Stale fences can release retry capacity before eligibility is decided.
-        for input in inputs.iter().filter(|input| !input.is_stale()) {
+        for input in inputs.iter().filter_map(SpaceDerivationInput::active) {
             let id = input.memory_id();
             if retries.get(target, id).is_some_and(|retry| {
                 retry
@@ -1696,7 +1710,7 @@ enum SpaceFeed {
     /// A newly loaded space; its active rows are launched in order.
     Lane(Rc<SpaceLane>),
     /// Rows queued behind an open lane's last scheduled row, possibly none.
-    Rows(Rc<SpaceLane>, Vec<Rc<SpaceDerivationInput>>),
+    Rows(Rc<SpaceLane>, Vec<Rc<ActiveDerivationInput>>),
 }
 
 /// What woke the scheduling loop.
@@ -1734,7 +1748,7 @@ enum SpaceTaskResult<'a> {
 }
 
 type SpaceReceiver<'a> = (
-    Rc<SpaceDerivationInput>,
+    Rc<ActiveDerivationInput>,
     oneshot::Receiver<SpaceTaskResult<'a>>,
 );
 
@@ -1933,19 +1947,7 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
         let backing_off = report.backing_off;
         match load_space(self.worker, self.port, target, &self.now, report).await {
             Ok(inputs) if !inputs.is_empty() => {
-                let tenant = Rc::clone(
-                    self.tenants
-                        .borrow_mut()
-                        .entry(target.namespace())
-                        .or_insert_with(|| {
-                            Rc::new(
-                                self.worker
-                                    .space_permit_limits
-                                    .new_tenant(inputs[0].namespace_name()),
-                            )
-                        }),
-                );
-                let lane = Rc::new(SpaceLane::new(target, inputs, tenant));
+                let lane = Rc::new(SpaceLane::new(target, inputs));
                 self.hold(lane.active().len());
                 self.lanes.borrow_mut().insert(target, Rc::clone(&lane));
                 Some(lane)
@@ -2120,7 +2122,7 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
     fn launch<'s>(
         &'s self,
         lane: &Rc<SpaceLane>,
-        input: Rc<SpaceDerivationInput>,
+        input: Rc<ActiveDerivationInput>,
         order: &flume::Sender<SpaceReceiver<'s>>,
     ) -> Option<LocalBoxFuture<'s, ()>> {
         let (mut answer, receive) = oneshot::channel();
@@ -2181,10 +2183,10 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
     /// Active rows queued after the lane's last scheduled row, in commit
     /// order. Rows with retry state and stale rows wait for the next load,
     /// which owns their bookkeeping.
-    async fn refill_rows(&self, lane: &SpaceLane) -> Vec<Rc<SpaceDerivationInput>> {
+    async fn refill_rows(&self, lane: &SpaceLane) -> Vec<Rc<ActiveDerivationInput>> {
         let scan =
             NonZeroUsize::new(EXTRACTION_QUEUE_MAX_SCAN).expect("the scan page is not empty");
-        let mut rows = match self.port.load(lane.target, scan).await {
+        let rows = match self.port.load(lane.target, scan).await {
             Ok(rows) => rows,
             Err(error) => {
                 debug!(
@@ -2198,25 +2200,51 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
             }
         };
         let tail = lane.tail();
-        {
+        let mut active: Vec<_> = {
             let retries = self.worker.space_retries.lock();
             if !retries.accepts_new(lane.target) {
                 return Vec::new();
             }
-            rows.retain(|input| {
-                !input.is_stale()
-                    && Some(space_order(input)) > tail
-                    && retries.get(lane.target, input.memory_id()).is_none()
-            });
-        }
-        rows.sort_unstable_by_key(space_order);
-        rows.into_iter().map(Rc::new).collect()
+            rows.into_iter()
+                .filter_map(|input| match input {
+                    SpaceDerivationInput::Active(input) => Some(input),
+                    SpaceDerivationInput::Stale(_) => None,
+                })
+                .filter(|input| {
+                    Some(active_order(input)) > tail
+                        && retries.get(lane.target, input.memory_id()).is_none()
+                })
+                .collect()
+        };
+        active.sort_unstable_by_key(active_order);
+        active.into_iter().map(Rc::new).collect()
+    }
+
+    /// The provider call slots of the namespace `input` belongs to, shared
+    /// by every lane of that namespace in this run.
+    fn tenant(
+        &self,
+        target: SpaceDerivationTarget,
+        input: &ActiveDerivationInput,
+    ) -> Rc<ProviderSlots> {
+        Rc::clone(
+            self.tenants
+                .borrow_mut()
+                .entry(target.namespace())
+                .or_insert_with(|| {
+                    Rc::new(
+                        self.worker
+                            .space_permit_limits
+                            .new_tenant(input.namespace_name()),
+                    )
+                }),
+        )
     }
 
     async fn prepare<'s>(
         &'s self,
         lane: &SpaceLane,
-        input: Rc<SpaceDerivationInput>,
+        input: Rc<ActiveDerivationInput>,
     ) -> SpaceTaskResult<'s> {
         if self.admission_closed(0) {
             return SpaceTaskResult::Deferred;
@@ -2228,7 +2256,8 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
             return SpaceTaskResult::Deferred;
         }
         let bytes = space_permits::preparation_bytes(input.text().len());
-        let Some(permits) = self.permits.acquire(&lane.tenant, bytes).await else {
+        let tenant = self.tenant(lane.target, &input);
+        let Some(permits) = self.permits.acquire(&tenant, bytes).await else {
             return SpaceTaskResult::Deferred;
         };
         drop(turn);
@@ -2348,13 +2377,7 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
         receivers: &flume::Receiver<SpaceReceiver<'_>>,
         report: &mut SpacePhaseReport,
     ) -> Result<SpaceProgress, SpaceDerivationPortError> {
-        let stale_ids: Vec<_> = lane
-            .inputs
-            .iter()
-            .take_while(|input| input.is_stale())
-            .map(|input| input.memory_id())
-            .collect();
-        for ids in stale_ids.chunks(MAX_DERIVATIONS_PER_RECORD) {
+        for ids in lane.stale.chunks(MAX_DERIVATIONS_PER_RECORD) {
             if self.ctx.is_shutdown() {
                 return Ok(SpaceProgress::Blocked);
             }
@@ -2426,7 +2449,7 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
     fn keep_all_unsettled<'a>(
         &self,
         target: SpaceDerivationTarget,
-        results: impl IntoIterator<Item = (Rc<SpaceDerivationInput>, SpaceTaskResult<'a>)>,
+        results: impl IntoIterator<Item = (Rc<ActiveDerivationInput>, SpaceTaskResult<'a>)>,
     ) {
         for (input, result) in results {
             self.keep_unsettled(target, &input, result);
@@ -2438,7 +2461,7 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
     fn keep_unsettled(
         &self,
         target: SpaceDerivationTarget,
-        input: &SpaceDerivationInput,
+        input: &ActiveDerivationInput,
         result: SpaceTaskResult<'_>,
     ) {
         if let SpaceTaskResult::Prepared { member, .. } = result {
@@ -2451,7 +2474,7 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
 fn keep_member(
     worker: &ExtractorWorker,
     target: SpaceDerivationTarget,
-    input: &SpaceDerivationInput,
+    input: &ActiveDerivationInput,
     member: SpaceDerivationMember,
 ) {
     if let Some((attempt, findings, composed)) = member.into_completed() {
@@ -2483,7 +2506,7 @@ impl SpaceStageTimeouts {
 async fn derive_space_member(
     cycle: &SpaceCycle<'_, impl Fn() -> u64>,
     target: SpaceDerivationTarget,
-    input: &SpaceDerivationInput,
+    input: &ActiveDerivationInput,
 ) -> SpaceVerdict {
     let SpaceCycle {
         worker,
@@ -2571,15 +2594,13 @@ async fn derive_space_member(
             provider.cost_micro_usd(),
         );
     }
-    if let Some(attempt) = input.attempt() {
-        port.observe_pipeline(
-            target,
-            input.memory_id(),
-            attempt.source_revision(),
-            &attempt_timing,
-            usage,
-        );
-    }
+    port.observe_pipeline(
+        target,
+        input.memory_id(),
+        input.attempt().source_revision(),
+        &attempt_timing,
+        usage,
+    );
     let [tokens_in, tokens_cached, tokens_out, tokens_reasoning] = usage;
     debug!(
         target: "brain_workers::derivation_probe",
@@ -2627,13 +2648,13 @@ async fn derive_space_member(
 }
 
 async fn derive_space_attempt(
-    input: &SpaceDerivationInput,
+    input: &ActiveDerivationInput,
     detector: Option<&dyn DetectPort>,
     composer: Option<&dyn ComposePort>,
     timeouts: SpaceStageTimeouts,
     observation: Option<ExtractionObservation<'_>>,
 ) -> Result<(StageOutput<DetectedSpans>, StageOutput<ComposedAssertions>), SpaceStageFailure> {
-    let attempt = input.attempt().expect("derivation input is active");
+    let attempt = input.attempt();
     let schema = attempt.schema();
     let limits = DetectLimits {
         max_group_windows: MAX_DETECT_GROUP_WINDOWS,
@@ -2754,7 +2775,7 @@ fn receipt_refusal(error: DerivationError) -> SpaceDerivationPortError {
 
 /// A memory the pipeline settled, waiting for its commit.
 type SpaceSettle<'a> = (
-    Rc<SpaceDerivationInput>,
+    Rc<ActiveDerivationInput>,
     SpaceDerivationMember,
     OrderedTiming<'a>,
 );
@@ -2769,7 +2790,7 @@ enum CommitTiming {
 struct OrderedTiming<'a> {
     port: &'a dyn SpaceDerivationPort,
     target: SpaceDerivationTarget,
-    input: Rc<SpaceDerivationInput>,
+    input: Rc<ActiveDerivationInput>,
     cycle: &'a StageCycle,
     current: CommitTiming,
     admission: Option<StageSample>,
@@ -2779,7 +2800,7 @@ impl<'a> OrderedTiming<'a> {
     fn new(
         port: &'a dyn SpaceDerivationPort,
         target: SpaceDerivationTarget,
-        input: Rc<SpaceDerivationInput>,
+        input: Rc<ActiveDerivationInput>,
         cycle: &'a StageCycle,
         ready: bool,
     ) -> Self {
@@ -2802,15 +2823,13 @@ impl<'a> OrderedTiming<'a> {
         let memory = self.input.memory_id();
         let sample = StageSample { elapsed, outcome };
         crate::derivation_probe::memory_stage(self.cycle, memory, stage, sample);
-        if let Some(attempt) = self.input.attempt() {
-            self.port.observe_stage(
-                self.target,
-                memory,
-                attempt.source_revision(),
-                stage,
-                sample,
-            );
-        }
+        self.port.observe_stage(
+            self.target,
+            memory,
+            self.input.attempt().source_revision(),
+            stage,
+            sample,
+        );
     }
 
     fn start_commit(&mut self) {
@@ -3013,7 +3032,7 @@ async fn while_recomposing<'a, T>(
 
 /// Whether the member's composition states a single-valued property and so
 /// read the cells it was offered.
-fn member_reads_offer(input: &SpaceDerivationInput, member: &SpaceDerivationMember) -> bool {
+fn member_reads_offer(input: &ActiveDerivationInput, member: &SpaceDerivationMember) -> bool {
     match member.stages() {
         SpaceDerivationStages::Completed { composed, .. } => reads_offer(input.kind(), composed),
         SpaceDerivationStages::Failed(_) => false,
@@ -3030,7 +3049,7 @@ async fn split_stale_offers<'a>(
     round: Vec<(usize, SpaceSettle<'a>)>,
 ) -> (
     Vec<SpaceSettle<'a>>,
-    Vec<(usize, SpaceSettle<'a>, SpaceDerivationInput)>,
+    Vec<(usize, SpaceSettle<'a>, ActiveDerivationInput)>,
 ) {
     let checked: Vec<MemoryId> = round
         .iter()
@@ -3043,8 +3062,14 @@ async fn split_stale_offers<'a>(
             Vec::new(),
         );
     }
-    let mut current = match port.load_tracked(target, checked).await {
-        Ok(current) => current,
+    let mut current: Vec<ActiveDerivationInput> = match port.load_tracked(target, checked).await {
+        Ok(current) => current
+            .into_iter()
+            .filter_map(|input| match input {
+                SpaceDerivationInput::Active(input) => Some(input),
+                SpaceDerivationInput::Stale(_) => None,
+            })
+            .collect(),
         Err(error) => {
             debug!(
                 target: "brain_workers::extractor",
@@ -3068,13 +3093,11 @@ async fn split_stale_offers<'a>(
                 .iter()
                 .position(|fresh| {
                     fresh.memory_id() == input.memory_id()
-                        && fresh.attempt().is_some_and(|fresh| {
-                            offer_is_stale(
-                                member.attempt().known_properties(),
-                                fresh.known_properties(),
-                                composed,
-                            )
-                        })
+                        && offer_is_stale(
+                            member.attempt().known_properties(),
+                            fresh.attempt().known_properties(),
+                            composed,
+                        )
                 })
                 .map(|index| current.swap_remove(index)),
             SpaceDerivationStages::Failed(_) => None,
@@ -3102,7 +3125,7 @@ async fn recompose<'a, F: Fn() -> u64>(
     cycle: &SpaceCycle<'_, F>,
     target: SpaceDerivationTarget,
     settle: SpaceSettle<'a>,
-    fresh: SpaceDerivationInput,
+    fresh: ActiveDerivationInput,
 ) -> SpaceSettle<'a> {
     let fresh = Rc::new(fresh);
     let verdict = Box::pin(derive_space_member(cycle, target, &fresh)).await;
@@ -3221,14 +3244,12 @@ async fn commit_space_round(
         round = Vec::new();
         let at = Instant::now();
         for (index, (input, _, timing)) in pending.iter_mut().enumerate() {
-            if let Some(attempt) = input.attempt() {
-                port.collect_post_timings(
-                    target,
-                    input.memory_id(),
-                    attempt.source_revision(),
-                    timing.cycle,
-                );
-            }
+            port.collect_post_timings(
+                target,
+                input.memory_id(),
+                input.attempt().source_revision(),
+                timing.cycle,
+            );
             let outcome = match outcomes.get(index) {
                 Some(DerivationMemberOutcome::Committed(_)) => TimingOutcome::Success,
                 Some(DerivationMemberOutcome::Refused(_)) => TimingOutcome::Failed,
@@ -3965,8 +3986,8 @@ struct AttemptFence {
 }
 
 impl AttemptFence {
-    fn of(input: &SpaceDerivationInput) -> Self {
-        let attempt = input.attempt().expect("derivation input is active");
+    fn of(input: &ActiveDerivationInput) -> Self {
+        let attempt = input.attempt();
         Self {
             key: attempt.key(),
             source_revision: attempt.source_revision(),
@@ -4091,7 +4112,7 @@ impl SpaceRetries {
     fn plan_abandonment(
         &mut self,
         target: SpaceDerivationTarget,
-        input: &SpaceDerivationInput,
+        input: &ActiveDerivationInput,
         receipt: DerivationReceipt,
         now: u64,
     ) -> Result<SpaceDerivationMember, SpaceDerivationPortError> {
@@ -4108,7 +4129,7 @@ impl SpaceRetries {
     fn charge(
         &mut self,
         target: SpaceDerivationTarget,
-        input: &SpaceDerivationInput,
+        input: &ActiveDerivationInput,
         now: u64,
         max: u32,
     ) -> bool {
@@ -16539,7 +16560,7 @@ define kind audit_entry {
                 ..SpaceStageTimeouts::DEFAULT
             };
             let result = glommio::LocalExecutor::default().run(derive_space_attempt(
-                &input,
+                input.active().unwrap(),
                 Some(&detector),
                 Some(&PendingComposer),
                 timeouts,
@@ -16617,12 +16638,9 @@ define kind audit_entry {
             input: &SpaceDerivationInput,
             known: brain_core::nodes::KnownProperties,
         ) -> SpaceDerivationInput {
+            let input = input.active().unwrap();
             SpaceDerivationInput::new(
-                input
-                    .attempt()
-                    .unwrap()
-                    .clone()
-                    .with_known_properties(known),
+                input.attempt().clone().with_known_properties(known),
                 input.text().clone(),
                 input.namespace_name().to_owned(),
                 input.session_id(),
@@ -18687,7 +18705,7 @@ define kind audit_entry {
             let receipt =
                 failed_attempt(SpaceStageFailure::Detect(DetectFailure::Provider)).unwrap();
             retries
-                .plan_abandonment(target, &input, receipt, due)
+                .plan_abandonment(target, input.active().unwrap(), receipt, due)
                 .unwrap();
         }
 

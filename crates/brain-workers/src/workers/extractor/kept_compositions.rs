@@ -21,7 +21,7 @@ use brain_core::nodes::assertion_derivation::{
 use brain_core::MemoryId;
 
 use super::space_permits::preparation_bytes;
-use crate::workers::space_derivation::{SpaceDerivationInput, SpaceDerivationTarget};
+use crate::workers::space_derivation::{ActiveDerivationInput, SpaceDerivationTarget};
 
 type Key = (SpaceDerivationTarget, MemoryId);
 
@@ -51,10 +51,8 @@ impl KeptComposition {
 
     /// Whether `input` presents the composition with exactly the inputs
     /// these results were produced from.
-    fn serves(&self, input: &SpaceDerivationInput) -> bool {
-        let Some(attempt) = input.attempt() else {
-            return false;
-        };
+    fn serves(&self, input: &ActiveDerivationInput) -> bool {
+        let attempt = input.attempt();
         let kept = self.attempt.as_ref();
         kept.key() == attempt.key()
             && kept.source_revision() == attempt.source_revision()
@@ -133,7 +131,7 @@ impl KeptCompositions {
     pub fn take(
         &mut self,
         target: SpaceDerivationTarget,
-        input: &SpaceDerivationInput,
+        input: &ActiveDerivationInput,
     ) -> Option<(DetectedSpans, ComposedAssertions)> {
         let kept = self.remove((target, input.memory_id()))?;
         kept.serves(input).then(|| kept.into_stages())
@@ -172,7 +170,7 @@ mod tests {
     use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId, SubjectId};
 
     use super::{preparation_bytes, KeptComposition, KeptCompositions};
-    use crate::workers::space_derivation::{SpaceDerivationInput, SpaceDerivationTarget};
+    use crate::workers::space_derivation::{ActiveDerivationInput, SpaceDerivationTarget};
 
     const TEXT: &str = "Alice Johnson met Bob Smith";
 
@@ -180,7 +178,7 @@ mod tests {
         SpaceDerivationTarget::new(NamespaceId::from(7), SpaceId::from([0x5A; 16]))
     }
 
-    fn input(slot: u64, source_revision: u64) -> SpaceDerivationInput {
+    fn input(slot: u64, source_revision: u64) -> ActiveDerivationInput {
         let key = DerivationKey::new(
             MemoryId::pack(7, slot, 1),
             DerivationGeneration::new(1).unwrap(),
@@ -215,7 +213,7 @@ mod tests {
             Arc::new(schema),
         )
         .unwrap();
-        SpaceDerivationInput::new(
+        ActiveDerivationInput::new(
             attempt,
             TEXT.into(),
             "acme".into(),
@@ -225,8 +223,8 @@ mod tests {
         )
     }
 
-    fn finished(input: &SpaceDerivationInput) -> KeptComposition {
-        let attempt = input.attempt().unwrap();
+    fn finished(input: &ActiveDerivationInput) -> KeptComposition {
+        let attempt = input.attempt();
         let findings = DetectedSpans::new(
             Vec::new(),
             attempt.schema().detection_labels(),

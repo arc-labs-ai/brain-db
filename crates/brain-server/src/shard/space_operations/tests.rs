@@ -580,7 +580,8 @@ impl AssertionFixture {
             ComposeInput, ComposeStageLimits, DetectInput, DetectLimits,
         };
 
-        let attempt = input.attempt().expect("fixture memory is live");
+        let input = input.active().expect("fixture memory is live");
+        let attempt = input.attempt();
         let schema = attempt.schema();
         let text = input.text();
         let quote = |needle: &str| {
@@ -721,7 +722,7 @@ fn failed_member(input: &SpaceDerivationInput) -> brain_workers::workers::SpaceD
     use brain_core::nodes::assertion_derivation::{ComposeFailure, DerivationReceipt, StageState};
 
     brain_workers::workers::SpaceDerivationMember::failed(
-        input,
+        input.active().expect("memory is live"),
         DerivationReceipt::new(
             StageState::NotRun,
             StageState::Failed(ComposeFailure::Provider),
@@ -738,7 +739,8 @@ fn empty_member(input: &SpaceDerivationInput) -> brain_workers::workers::SpaceDe
         ComposeInput, ComposeStageLimits, DetectInput, DetectLimits,
     };
 
-    let attempt = input.attempt().expect("memory is live");
+    let input = input.active().expect("memory is live");
+    let attempt = input.attempt();
     let schema = attempt.schema();
     let text = input.text();
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -4936,9 +4938,10 @@ mod derivation {
                 panic!("one queued memory, got {}", inputs.len());
             };
             assert_eq!(input.memory_id(), fixture.memory(1));
-            assert_eq!(&**input.text(), TEXT);
-            assert_eq!(input.subject(), Some(SubjectId::from_bytes(SUBJECT)));
-            assert_eq!(input.namespace_name(), NAMESPACE);
+            let active = input.active().expect("queued memory is live");
+            assert_eq!(&**active.text(), TEXT);
+            assert_eq!(active.subject(), Some(SubjectId::from_bytes(SUBJECT)));
+            assert_eq!(active.namespace_name(), NAMESPACE);
 
             let commit = glommio::spawn_local(
                 owner
@@ -5022,6 +5025,7 @@ mod derivation {
                 panic!("one queued memory, got {}", inputs.len());
             };
             assert_eq!(input.memory_id(), fixture.memory(1));
+            let input = input.active().expect("queued memory is live");
             assert_eq!(&**input.text(), TEXT);
             assert_eq!(input.subject(), Some(SubjectId::from_bytes(SUBJECT)));
 
@@ -5060,7 +5064,8 @@ mod derivation {
                     .unwrap();
                 let input = inputs.pop().unwrap();
                 let input = if slot == 3 {
-                    let attempt = input.attempt().unwrap();
+                    let active = input.active().unwrap();
+                    let attempt = active.attempt();
                     let stale =
                         brain_core::nodes::assertion_derivation::DerivationAttemptContext::new(
                             attempt.key(),
@@ -5072,11 +5077,11 @@ mod derivation {
                         .unwrap();
                     SpaceDerivationInput::new(
                         stale,
-                        Arc::clone(input.text()),
+                        Arc::clone(active.text()),
                         NAMESPACE.into(),
-                        input.session_id(),
-                        input.kind(),
-                        input.subject(),
+                        active.session_id(),
+                        active.kind(),
+                        active.subject(),
                     )
                 } else {
                     input
@@ -5293,7 +5298,7 @@ mod derivation {
                     let settle = glommio::spawn_local(owner.clone().commit_derivations(
                         first,
                         vec![brain_workers::workers::SpaceDerivationMember::failed(
-                            input,
+                            input.active().unwrap(),
                             brain_core::nodes::assertion_derivation::DerivationReceipt::new(
                                 brain_core::nodes::assertion_derivation::StageState::Failed(
                                     brain_core::nodes::assertion_derivation::DetectFailure::Provider,

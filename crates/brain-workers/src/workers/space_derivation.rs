@@ -41,15 +41,18 @@ impl SpaceDerivationTarget {
     }
 }
 
-/// One queued memory. Only an active memory has a pinned derivation attempt.
+/// One queued memory. An active memory carries its pinned derivation attempt
+/// and the inputs its stages read; a stale memory carries only its id and is
+/// settled without composing.
 #[derive(Clone, Debug)]
-pub struct SpaceDerivationInput {
-    memory_id: MemoryId,
-    active: Option<ActiveDerivationInput>,
+pub enum SpaceDerivationInput {
+    Stale(MemoryId),
+    Active(ActiveDerivationInput),
 }
 
+/// A queued memory whose derivation attempt is pinned to the live schema.
 #[derive(Clone, Debug)]
-struct ActiveDerivationInput {
+pub struct ActiveDerivationInput {
     attempt: Arc<DerivationAttemptContext>,
     text: Arc<str>,
     namespace_name: String,
@@ -71,81 +74,112 @@ impl SpaceDerivationInput {
         kind: MemoryKind,
         subject: Option<SubjectId>,
     ) -> Self {
+        Self::Active(ActiveDerivationInput::new(
+            attempt,
+            text,
+            namespace_name,
+            session_id,
+            kind,
+            subject,
+        ))
+    }
+
+    #[must_use]
+    pub fn enqueued_at(self, unix_nanos: u64) -> Self {
+        match self {
+            Self::Active(active) => Self::Active(active.enqueued_at(unix_nanos)),
+            stale @ Self::Stale(_) => stale,
+        }
+    }
+
+    pub fn stale(memory_id: MemoryId) -> Self {
+        Self::Stale(memory_id)
+    }
+
+    pub fn is_stale(&self) -> bool {
+        matches!(self, Self::Stale(_))
+    }
+
+    pub fn memory_id(&self) -> MemoryId {
+        match self {
+            Self::Stale(memory_id) => *memory_id,
+            Self::Active(active) => active.memory_id(),
+        }
+    }
+
+    pub fn attempt(&self) -> Option<&DerivationAttemptContext> {
+        self.active().map(ActiveDerivationInput::attempt)
+    }
+
+    /// The memory's stage inputs; none for a stale memory.
+    pub fn active(&self) -> Option<&ActiveDerivationInput> {
+        match self {
+            Self::Stale(_) => None,
+            Self::Active(active) => Some(active),
+        }
+    }
+}
+
+impl ActiveDerivationInput {
+    pub fn new(
+        attempt: DerivationAttemptContext,
+        text: Arc<str>,
+        namespace_name: String,
+        session_id: SessionId,
+        kind: MemoryKind,
+        subject: Option<SubjectId>,
+    ) -> Self {
         Self {
-            memory_id: attempt.key().memory_id(),
-            active: Some(ActiveDerivationInput {
-                attempt: Arc::new(attempt),
-                text,
-                namespace_name,
-                session_id,
-                kind,
-                subject,
-                enqueued_at_unix_nanos: None,
-            }),
+            attempt: Arc::new(attempt),
+            text,
+            namespace_name,
+            session_id,
+            kind,
+            subject,
+            enqueued_at_unix_nanos: None,
         }
     }
 
     #[must_use]
     pub fn enqueued_at(mut self, unix_nanos: u64) -> Self {
-        if let Some(active) = &mut self.active {
-            active.enqueued_at_unix_nanos = Some(unix_nanos);
-        }
+        self.enqueued_at_unix_nanos = Some(unix_nanos);
         self
     }
 
-    pub fn enqueued_at_unix_nanos(&self) -> Option<u64> {
-        self.active().enqueued_at_unix_nanos
-    }
-
-    pub fn stale(memory_id: MemoryId) -> Self {
-        Self {
-            memory_id,
-            active: None,
-        }
-    }
-
-    pub fn is_stale(&self) -> bool {
-        self.active.is_none()
-    }
-
     pub fn memory_id(&self) -> MemoryId {
-        self.memory_id
+        self.attempt.key().memory_id()
     }
 
-    pub fn attempt(&self) -> Option<&DerivationAttemptContext> {
-        self.active.as_ref().map(|active| active.attempt.as_ref())
+    pub fn attempt(&self) -> &DerivationAttemptContext {
+        &self.attempt
     }
 
-    fn active(&self) -> &ActiveDerivationInput {
-        self.active.as_ref().expect("derivation input is active")
+    pub fn enqueued_at_unix_nanos(&self) -> Option<u64> {
+        self.enqueued_at_unix_nanos
     }
 
     pub fn text(&self) -> &Arc<str> {
-        &self.active().text
+        &self.text
     }
 
     pub fn namespace_name(&self) -> &str {
-        &self.active().namespace_name
+        &self.namespace_name
     }
 
     pub fn session_id(&self) -> SessionId {
-        self.active().session_id
+        self.session_id
     }
 
     pub fn kind(&self) -> MemoryKind {
-        self.active().kind
+        self.kind
     }
 
     pub fn subject(&self) -> Option<SubjectId> {
-        self.active().subject
+        self.subject
     }
 
     pub fn require_contributor(&self) -> Result<SubjectId, SpaceDerivationPortError> {
-        let active = self.active.as_ref().ok_or_else(|| {
-            SpaceDerivationPortError::Refused("stale memory has no extraction input".into())
-        })?;
-        active
-            .subject
+        self.subject
             .ok_or(SpaceDerivationPortError::MissingContributor {
                 memory_id: u128::from(self.memory_id()),
             })
@@ -308,12 +342,12 @@ pub struct SpaceDerivationMember {
 
 impl SpaceDerivationMember {
     pub fn new(
-        input: &SpaceDerivationInput,
+        input: &ActiveDerivationInput,
         findings: StageOutput<DetectedSpans>,
         composed: StageOutput<ComposedAssertions>,
     ) -> Result<Self, SpaceDerivationPortError> {
         input.require_contributor()?;
-        let attempt = &input.active().attempt;
+        let attempt = &input.attempt;
         let generation = attempt.schema_generation_id();
         if findings.schema_generation_id() != generation
             || composed.schema_generation_id() != generation
@@ -336,13 +370,13 @@ impl SpaceDerivationMember {
     /// A member resuming from the completed stage results an earlier attempt
     /// produced from the same inputs.
     pub fn resumed(
-        input: &SpaceDerivationInput,
+        input: &ActiveDerivationInput,
         findings: DetectedSpans,
         composed: ComposedAssertions,
     ) -> Result<Self, SpaceDerivationPortError> {
         input.require_contributor()?;
         Ok(Self {
-            attempt: Arc::clone(&input.active().attempt),
+            attempt: Arc::clone(&input.attempt),
             stages: SpaceDerivationStages::Completed { findings, composed },
             question_embeddings: None,
             usage: None,
@@ -366,7 +400,7 @@ impl SpaceDerivationMember {
     }
 
     pub fn failed(
-        input: &SpaceDerivationInput,
+        input: &ActiveDerivationInput,
         receipt: DerivationReceipt,
     ) -> Result<Self, SpaceDerivationPortError> {
         input.require_contributor()?;
@@ -379,7 +413,7 @@ impl SpaceDerivationMember {
             ));
         }
         Ok(Self {
-            attempt: Arc::clone(&input.active().attempt),
+            attempt: Arc::clone(&input.attempt),
             stages: SpaceDerivationStages::Failed(receipt),
             question_embeddings: None,
             usage: None,
@@ -596,7 +630,7 @@ mod tests {
             StageState::NotRun,
         )
         .unwrap();
-        let member = SpaceDerivationMember::failed(&input, receipt).unwrap();
+        let member = SpaceDerivationMember::failed(input.active().unwrap(), receipt).unwrap();
 
         assert_eq!(member.memory_id(), memory_id);
         assert_eq!(member.attempt().key(), key);
