@@ -462,7 +462,7 @@ define label_group devices { kind: Entity labels: [thing: "medical device"] }
             item,
             SchemaItem::Predicate(predicate)
                 if predicate.name == "holds"
-                    && predicate.kind == brain_protocol::schema::StatementKindAst::Attribute
+                    && predicate.kind == brain_protocol::schema::StatementKindAst::Fact
                     && predicate.stateful == Some(false)
                     && !predicate.volatile
         )));

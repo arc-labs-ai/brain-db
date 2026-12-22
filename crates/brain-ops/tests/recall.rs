@@ -2534,7 +2534,7 @@ fn a_recalled_holding_names_its_holder_the_held_entity_and_its_class() {
         .unwrap();
         let row = Corpus::source(&txn, source);
         let mut statement = Corpus::statement(holder, holds, source, "", row.ingested_at, None);
-        statement.kind = StatementKind::Attribute;
+        statement.kind = StatementKind::Fact;
         statement.object = StatementObject::Entity(turtles);
         let holding = corpus.insert(&txn, &statement, source);
         txn.commit().unwrap();

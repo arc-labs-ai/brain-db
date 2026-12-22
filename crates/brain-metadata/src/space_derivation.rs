@@ -1,5 +1,6 @@
 //! Exact-space publication of assertion sets and authored graph writes.
 
+use crate::facet::HoldsPredicate;
 use crate::StatementWriteTransaction;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -6147,6 +6148,7 @@ impl SpaceDerivation {
         }
         let effects = project_assertions(
             &input,
+            HoldsPredicate::resolve_for_write(txn)?,
             &candidates,
             &participants,
             StagedEntities::new(&resolver.creations.borrow(), &resolver.settled.borrow()),

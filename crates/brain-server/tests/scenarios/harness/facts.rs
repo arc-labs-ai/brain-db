@@ -92,6 +92,27 @@ impl Role {
         Self { value }
     }
 
+    /// The referent the role's own words `quote` mark as having the filler
+    /// ("my", "Nate's", "your"), as `reference` labels them; `name` names it,
+    /// `None` for a speaker or an addressee.
+    pub fn held_by(mut self, quote: &str, reference: &str, name: Option<&str>) -> Self {
+        self.value["holder"] = json!({"quote": quote, "ref": reference, "name": name});
+        self
+    }
+
+    /// The plainest generic noun for what the referent is ("turtle",
+    /// "subsidiary").
+    pub fn class(mut self, class: &str) -> Self {
+        self.value["class"] = json!(class);
+        self
+    }
+
+    /// Sets `field` to `value`, for shapes no builder writes.
+    pub fn with(mut self, field: &str, value: Value) -> Self {
+        self.value[field] = value;
+        self
+    }
+
     fn in_slot(&self, slot: &str) -> Value {
         let mut value = self.value.clone();
         value["role"] = json!(slot);
@@ -214,6 +235,13 @@ impl Fact {
     pub fn citing(mut self, name: &str) -> Self {
         self.value["property"] =
             json!({"name": name, "values": "one", "known": format!("cite:{name}")});
+        self
+    }
+
+    /// The fact states that its subject has, keeps, owns, is related to or
+    /// includes its object.
+    pub fn holding(mut self) -> Self {
+        self.value["holding"] = json!(true);
         self
     }
 

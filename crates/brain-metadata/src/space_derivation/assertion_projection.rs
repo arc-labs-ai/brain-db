@@ -29,6 +29,7 @@ use super::admission_bind::{BoundCandidate, BoundHolding, MissingHolderEvidence,
 use crate::assertion_ports::{
     prepare_effects, AdmissionInput, OwnerRefusal, PreparedAssertionEffects,
 };
+use crate::facet::HoldsPredicate;
 use crate::space_assertion::{
     co_subjects, entity, entity_links, fillers, subject_entity, validate_assertion_citations,
 };
@@ -143,11 +144,8 @@ pub struct AmountEffect {
     pub object: StatementObject,
 }
 
-/// The system predicate every holding is filed under.
-pub const HOLDS_PREDICATE: &str = "brain:holds";
-
 /// A holding the fact's words state or mark: the holder has, keeps, owns,
-/// is related to or includes the object, filed under [`HOLDS_PREDICATE`]
+/// is related to or includes the object, filed under the system `brain:holds`
 /// beside the fact's own statement.
 ///
 /// - Chat "I took my turtles out" by Nate → Nate holds turtles.
@@ -262,6 +260,7 @@ pub struct ParticipantMention {
 /// mentions; a new entity is created by the first mention citing it.
 pub fn project_assertions(
     input: &AdmissionInput<'_>,
+    holds: Option<HoldsPredicate>,
     candidates: &[BoundCandidate],
     participants: &[ParticipantMention],
     mut staged: StagedEntities<'_>,
@@ -289,6 +288,7 @@ pub fn project_assertions(
         previous = Some(ordinal);
         let effects = project_row(
             input,
+            holds,
             candidate,
             &mut staged,
             Telling::of(&reports, ordinal),
@@ -439,6 +439,7 @@ impl Telling {
 
 fn project_row<'a, 's: 'a>(
     input: &AdmissionInput<'a>,
+    holds: Option<HoldsPredicate>,
     candidate: &'a BoundCandidate,
     staged: &mut StagedEntities<'s>,
     telling: Telling,
@@ -540,9 +541,9 @@ fn project_row<'a, 's: 'a>(
     // A fact files holdings exactly where it could file a statement: the
     // source asserts it, and nested content only as a self-report.
     let files_holdings = asserted && (!assertion.nested() || matches!(telling, Telling::Told(_)));
-    let holdings = match holds_predicate(input) {
+    let holdings = match holds {
         Some(predicate) if files_holdings => {
-            holdings(candidate, predicate, statement.as_ref(), input.text())
+            holdings(candidate, predicate.id(), statement.as_ref(), input.text())
         }
         _ => Vec::new(),
     };
@@ -585,16 +586,6 @@ fn project_row<'a, 's: 'a>(
         holdings,
         classes,
     })
-}
-
-/// The space's [`HOLDS_PREDICATE`] in the admitted schema generation.
-fn holds_predicate(input: &AdmissionInput<'_>) -> Option<PredicateId> {
-    input
-        .schema()
-        .predicates()
-        .iter()
-        .find(|predicate| &*predicate.key == HOLDS_PREDICATE)
-        .map(|predicate| predicate.id)
 }
 
 /// The amounts a fact states beside its value ([`AmountEffect`]): every
@@ -1122,8 +1113,8 @@ fn keep_first_holdings(rows: &mut [AssertionEffects<'_>]) {
     }
 }
 
-/// The holdings one fact files under `predicate`, the space's
-/// [`HOLDS_PREDICATE`]:
+/// The holdings one fact files under `predicate`, the system
+/// `brain:holds`:
 /// - each holder its words mark on a filler, affirmed whatever the fact's
 ///   polarity, since a possessive is presupposed ("I never fed your dog");
 /// - when the fact states a holding ("I have two turtles", "Ana and Kai

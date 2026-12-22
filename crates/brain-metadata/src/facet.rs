@@ -38,10 +38,12 @@ use brain_core::{
     ClaimModality, Currency, EntityId, EntityTypeId, EvidenceEntry, EvidenceRef, MemoryId,
     PredicateId, Statement, StatementId, StatementKind, StatementObject,
 };
-use redb::{ReadTransaction, ReadableTable};
+use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 use smallvec::SmallVec;
 
-use crate::schema::predicate::{predicate_lookup_by_qname, PredicateOpError};
+use crate::schema::predicate::{
+    predicate_id_by_qname, predicate_lookup_by_qname, PredicateOpError,
+};
 use crate::statement::{evidence_overflow_load, statement_get, StatementOpError};
 use crate::tables::entity_class::{
     class_members_bounds, ClassesByEntityKey, CLASSES_BY_ENTITY_TABLE, ENTITIES_BY_CLASS_TABLE,
@@ -77,14 +79,24 @@ const CLASS_SIDE_ROWS: u32 = 5;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct HoldsPredicate(PredicateId);
 
+/// The namespace and name the system schema declares holdings under.
+const HOLDS: (&str, &str) = ("brain", "holds");
+
 impl HoldsPredicate {
     /// `brain:holds` as the system schema declares it; `None` when the store
     /// was never seeded with it.
     pub fn resolve(rtxn: &ReadTransaction) -> Result<Option<Self>, PredicateOpError> {
         Ok(
-            predicate_lookup_by_qname(rtxn, DeclScope::base("brain"), "holds")?
+            predicate_lookup_by_qname(rtxn, DeclScope::base(HOLDS.0), HOLDS.1)?
                 .map(|predicate| Self(predicate.id)),
         )
+    }
+
+    /// `brain:holds` as the system schema declares it, read in the write
+    /// transaction that files holdings; `None` when the store was never
+    /// seeded with it.
+    pub fn resolve_for_write(wtxn: &WriteTransaction) -> Result<Option<Self>, PredicateOpError> {
+        Ok(predicate_id_by_qname(wtxn, DeclScope::base(HOLDS.0), HOLDS.1)?.map(Self))
     }
 
     #[must_use]

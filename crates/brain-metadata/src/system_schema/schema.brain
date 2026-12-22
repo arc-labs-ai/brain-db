@@ -109,10 +109,10 @@ define relation_type related_to {
 # Chat "I took my turtles out for a walk" by Nate → predicate=holds, subject=Nate, object=turtles.
 # Clinical note "Patient's lisinopril was stopped." → predicate=holds, subject=patient, object=lisinopril.
 define predicate holds {
-    # kind files a holding as a property of the holder, so a reader treats it as the holder's own.
-    # Chat "Nate's dog Max" → kind=Attribute, Nate holds Max.
-    # Lease "The lessee's deposit is held in escrow." → kind=Attribute, lessee holds deposit.
-    kind: Attribute
+    # kind files every holding of one holder side by side: a second held thing never contests the first.
+    # Chat "Nate's dog Max" and "my turtles" by Nate → kind=Fact, Nate holds Max and the turtles.
+    # Lease "The lessee's deposit and keys" → kind=Fact, lessee holds deposit and keys.
+    kind: Fact
     # object accepts a held entity or, for an unnamed holding, its cited words.
     # Chat "your screenplay" addressed to Joanna → object=screenplay.
     # Chat "my pets" by Nate → object="pets".

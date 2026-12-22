@@ -22,6 +22,10 @@ mod harness;
 mod entities;
 #[path = "scenarios/failure.rs"]
 mod failure;
+#[path = "scenarios/holding_premise.rs"]
+mod holding_premise;
+#[path = "scenarios/holdings.rs"]
+mod holdings;
 #[path = "scenarios/indexes.rs"]
 mod indexes;
 #[path = "scenarios/ladder.rs"]
