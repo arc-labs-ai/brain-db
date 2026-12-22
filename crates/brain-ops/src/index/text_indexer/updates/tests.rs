@@ -50,6 +50,7 @@ fn a_memory_upsert_phase_maps_to_its_written_document() {
             space: space(),
             text: "ticket ACME-1247".into(),
             speaker: None,
+            described: Vec::new(),
             questions: Vec::new(),
             kind: MemoryKind::Semantic,
             ingested_at: 4_000_000_123,

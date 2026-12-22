@@ -411,8 +411,9 @@ pub fn memory_text_schema() -> Schema {
     // delete_term by id on FORGET / re-Upsert, STORED so the
     // retriever surfaces it in `RankedItem.id`.
     sb.add_bytes_field("memory_id", INDEXED | STORED);
-    // The field holds memory text followed by HyPE questions so BM25 uses one
-    // length-normalisation population; tantivy exposes no per-field K1/B.
+    // The field holds memory text, its attachment descriptions and its HyPE
+    // questions so BM25 uses one length-normalisation population; tantivy
+    // exposes no per-field K1/B.
     sb.add_text_field("text", TEXT);
     sb.add_text_field("speaker", STRING);
     sb.add_u64_field("kind", INDEXED);
@@ -486,20 +487,22 @@ impl SpeakerCue {
     }
 }
 
-/// The lexical body indexed for one memory: its text, followed by the
-/// HyPE questions the write generated for it. Both occupy the single
+/// The lexical body indexed for one memory: its text, then the descriptions
+/// of what is attached to it, then the HyPE questions the write generated for
+/// it, each nonblank addition on its own line. All of them occupy the single
 /// `text` field of [`memory_text_schema`] so BM25 length normalisation
 /// treats them as one population; tantivy exposes no per-field `K1`/`B`.
 #[must_use]
-pub fn expanded_memory_body(text: &str, questions: &[String]) -> String {
-    let questions = questions
+pub fn expanded_memory_body(text: &str, described: &[String], questions: &[String]) -> String {
+    let additions = described
         .iter()
-        .map(|question| question.trim())
-        .filter(|question| !question.is_empty());
+        .chain(questions)
+        .map(|addition| addition.trim())
+        .filter(|addition| !addition.is_empty());
     let mut body = text.to_owned();
-    for question in questions {
+    for addition in additions {
         body.push('\n');
-        body.push_str(question);
+        body.push_str(addition);
     }
     body
 }

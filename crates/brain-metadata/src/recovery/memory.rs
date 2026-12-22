@@ -3067,7 +3067,6 @@ impl MetadataDb {
 
         copy_encode_text(wtxn, memory_id, row_subject.is_some(), sealed_text)?;
         if let (Some(lexical), Some(text)) = (target.lexical(), text) {
-            let creator = source.as_ref().and_then(SourceContext::creator);
             lexical_postings::remove_memory(wtxn, memory_id).map_err(lexical_replay_error)?;
             lexical
                 .file(
@@ -3076,7 +3075,7 @@ impl MetadataDb {
                     scope.space(),
                     memory_id,
                     text,
-                    creator,
+                    source.as_ref(),
                 )
                 .map_err(lexical_replay_error)?;
         }

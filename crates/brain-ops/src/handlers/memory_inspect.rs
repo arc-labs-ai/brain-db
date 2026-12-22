@@ -52,7 +52,6 @@ use brain_metadata::{
 };
 use brain_planner::executor::ResidentSpaceRead;
 use brain_protocol::envelope::response::EncodeStageArtifact;
-use brain_protocol::ops::assertion_read::CreatedAtView;
 use brain_protocol::ops::memory::InspectDerivationTiming;
 use brain_protocol::ops::memory::{
     ExchangeMember, InspectEntityWire, InspectIndexNameWire, InspectIndexWire, InspectKeywordWire,
@@ -404,12 +403,7 @@ impl<'a> MemoryLifecycleRead<'a> {
         };
         let questions = self.questions(row, limit)?;
         let statements = self.statements(memory, as_of, limit)?;
-        let exchange = self.exchange(
-            row,
-            &text,
-            (detail.memory.speaker, detail.memory.created_at),
-            limit,
-        )?;
+        let exchange = self.exchange(row, &text, limit)?;
         let indexing = inspect_indexing(&detail.pipeline, detail.memory.pipeline, limit);
         let keywords = keywords(&text, limit);
 
@@ -1021,13 +1015,21 @@ impl<'a> MemoryLifecycleRead<'a> {
         &self,
         row: &MemoryMetadata,
         text: &str,
-        source: (Option<String>, Option<CreatedAtView>),
         limit: usize,
     ) -> Result<MemoryInspectSection<ExchangeMember>, OpError> {
         use brain_protocol::ops::memory::{MemoryLifecycleWire, MAX_EXCHANGE_TEXT_BYTES};
 
         let mut remaining = MAX_EXCHANGE_TEXT_BYTES;
-        let mut members = vec![exchange_member(row, text, source, true, &mut remaining)];
+        let source = row
+            .open_source_context(Some(self.keys), text)
+            .map_err(lifecycle_storage)?;
+        let mut members = vec![exchange_member(
+            row,
+            text,
+            source.as_ref(),
+            true,
+            &mut remaining,
+        )];
         let mut total = 1;
         let [before, after] = row.exchange_neighbours();
         for (preceding, peer) in [(true, before), (false, after)] {
@@ -1057,17 +1059,7 @@ impl<'a> MemoryLifecycleRead<'a> {
             let source = peer
                 .open_source_context(Some(self.keys), &peer_text)
                 .map_err(lifecycle_storage)?;
-            let source = (
-                source
-                    .as_ref()
-                    .and_then(brain_core::nodes::SourceContext::creator)
-                    .map(|creator| creator.name().to_owned()),
-                source
-                    .as_ref()
-                    .and_then(brain_core::nodes::SourceContext::created_at)
-                    .map(Into::into),
-            );
-            let member = exchange_member(peer, &peer_text, source, false, &mut remaining);
+            let member = exchange_member(peer, &peer_text, source.as_ref(), false, &mut remaining);
             if preceding {
                 members.insert(0, member);
             } else {
@@ -1215,10 +1207,13 @@ impl<'a> MemoryLifecycleRead<'a> {
     }
 }
 
+/// One turn of an inspected exchange: its text within the exchange's
+/// remaining allowance, and its speaker, creation time and attachments from
+/// its source context.
 fn exchange_member(
     row: &MemoryMetadata,
     text: &str,
-    (speaker, created_at): (Option<String>, Option<CreatedAtView>),
+    source: Option<&brain_core::nodes::SourceContext>,
     matched: bool,
     remaining: &mut usize,
 ) -> ExchangeMember {
@@ -1227,10 +1222,17 @@ fn exchange_member(
     ExchangeMember {
         memory_id: row.memory_id().raw(),
         text: text[..len].to_owned(),
-        created_at,
+        created_at: source
+            .and_then(brain_core::nodes::SourceContext::created_at)
+            .map(Into::into),
         promoted_assertion: None,
         ingested_at: row.ingested_at,
-        speaker,
+        speaker: source
+            .and_then(brain_core::nodes::SourceContext::creator)
+            .map(|creator| creator.name().to_owned()),
+        attachments: source
+            .map(|source| source.attachments().iter().map(Into::into).collect())
+            .unwrap_or_default(),
         matched,
     }
 }

@@ -734,6 +734,7 @@ impl CoverageHit {
             weight,
             exchange: self.exchange,
             speaker: self.speaker,
+            attachments: Vec::new(),
             matched_statements: self.facts,
             matched_question: None,
             statement_supported: self.statement_supported,

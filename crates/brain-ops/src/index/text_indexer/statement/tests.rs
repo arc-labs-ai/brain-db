@@ -580,6 +580,7 @@ fn statement_update_is_searchable_when_memory_holds_all_writer_permits() {
                     id: MemoryId::pack(NS.raw(), n as u64 + 1, 1),
                     text: "ordinary prose".into(),
                     speaker: None,
+                    described: Vec::new(),
                     questions: Vec::new(),
                     space,
                     kind: MemoryKind::Episodic,

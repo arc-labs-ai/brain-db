@@ -198,6 +198,7 @@ fn speaker_field_does_not_change_text_statistics() {
                     id,
                     text: "conversation at the aquarium".into(),
                     speaker,
+                    described: Vec::new(),
                     questions: Vec::new(),
                     space: home_space(),
                     kind: MemoryKind::Episodic,
@@ -250,6 +251,7 @@ fn dispatch_upsert_then_query_returns_hit() {
                 id: MemoryId::pack(0, 7, 0),
                 text: "ticket ACME-1247 broke production".into(),
                 speaker: None,
+                described: Vec::new(),
                 questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Episodic,
@@ -289,6 +291,7 @@ fn question_terms_retrieve_the_memory_and_empty_questions_do_not() {
                 id,
                 text: "the passage contains only ordinary prose".into(),
                 speaker: None,
+                described: Vec::new(),
                 questions: vec!["Which nebula has the unusual designation?".into()],
                 space: home_space(),
                 kind: MemoryKind::Episodic,
@@ -310,6 +313,7 @@ fn question_terms_retrieve_the_memory_and_empty_questions_do_not() {
                 id,
                 text: "the passage contains only ordinary prose".into(),
                 speaker: None,
+                described: Vec::new(),
                 questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Episodic,
@@ -329,14 +333,27 @@ fn question_terms_retrieve_the_memory_and_empty_questions_do_not() {
 fn expanded_memory_body_preserves_order_and_skips_blank_questions() {
     let text = "memory";
     let questions = vec!["first cue".into(), "   ".into(), "second cue".into()];
-    let expanded = expanded_memory_body(text, &questions);
+    let expanded = expanded_memory_body(text, &[], &questions);
     assert!(expanded.find("first cue").unwrap() < expanded.find("second cue").unwrap());
     assert_ne!(
         expanded,
-        expanded_memory_body(text, &["second cue".into(), "first cue".into()])
+        expanded_memory_body(text, &[], &["second cue".into(), "first cue".into()])
     );
-    assert_eq!(expanded_memory_body(text, &[]), text);
-    assert_eq!(expanded_memory_body(text, &["   ".into()]), text);
+    assert_eq!(expanded_memory_body(text, &[], &[]), text);
+    assert_eq!(expanded_memory_body(text, &[], &["   ".into()]), text);
+}
+
+#[test]
+fn a_memory_body_carries_its_attachment_descriptions_before_its_questions() {
+    let body = expanded_memory_body(
+        "Check it out!",
+        &["man with purple hair".into(), "  ".into()],
+        &["who dyed their hair?".into()],
+    );
+    assert_eq!(
+        body,
+        "Check it out!\nman with purple hair\nwho dyed their hair?"
+    );
 }
 
 #[test]
@@ -352,6 +369,7 @@ fn forget_removes_doc() {
                 id,
                 text: "hello world".into(),
                 speaker: None,
+                described: Vec::new(),
                 questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Episodic,
@@ -407,6 +425,7 @@ fn hard_forget_purges_text_from_segments() {
                 id: secret,
                 text: "confidential plaintext alphaword".into(),
                 speaker: None,
+                described: Vec::new(),
                 questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Episodic,
@@ -420,6 +439,7 @@ fn hard_forget_purges_text_from_segments() {
                 id: keep,
                 text: "public record betaword".into(),
                 speaker: None,
+                described: Vec::new(),
                 questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Episodic,
@@ -470,6 +490,7 @@ fn soft_forget_tombstones_but_retains_bytes() {
                 id: drop_me,
                 text: "recoverable gammaword".into(),
                 speaker: None,
+                described: Vec::new(),
                 questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Episodic,
@@ -483,6 +504,7 @@ fn soft_forget_tombstones_but_retains_bytes() {
                 id: keep,
                 text: "retained deltaword".into(),
                 speaker: None,
+                described: Vec::new(),
                 questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Episodic,
@@ -528,6 +550,7 @@ fn commit_by_time_flushes_below_n() {
                 id: MemoryId::pack(0, 1, 0),
                 text: "elapsed timeout flushes".into(),
                 speaker: None,
+                described: Vec::new(),
                 questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Episodic,
@@ -565,6 +588,7 @@ fn commit_by_count_flushes_at_n() {
                     id: MemoryId::pack(0, slot, 0),
                     text: format!("batchword{slot}"),
                     speaker: None,
+                    described: Vec::new(),
                     questions: Vec::new(),
                     space: home_space(),
                     kind: MemoryKind::Episodic,
@@ -609,6 +633,7 @@ fn commit_payload_survives_reopen() {
                     id: MemoryId::pack(0, 1, 0),
                     text: "payload survives".into(),
                     speaker: None,
+                    described: Vec::new(),
                     questions: Vec::new(),
                     space: home_space(),
                     kind: MemoryKind::Episodic,
@@ -646,6 +671,7 @@ fn dispatching_without_drain_eventually_blocks() {
             id: MemoryId::pack(0, 1, 0),
             text: "x".into(),
             speaker: None,
+            described: Vec::new(),
             questions: Vec::new(),
             space: home_space(),
             kind: MemoryKind::Episodic,
@@ -693,6 +719,7 @@ fn upsert_round_trips_metadata_fields() {
                 id,
                 text: "round trip the stored fields".into(),
                 speaker: None,
+                described: Vec::new(),
                 questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Semantic,
@@ -763,6 +790,7 @@ fn reindex_with_questions_replaces_the_doc_without_duplicating_it() {
                 id,
                 text: "the launch retrospective covered staffing".into(),
                 speaker: None,
+                described: Vec::new(),
                 questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Semantic,
@@ -933,6 +961,7 @@ fn end_to_end_indexer_to_retriever() {
                 id,
                 text: "ticket ACME-1247 reproduces under load".into(),
                 speaker: None,
+                described: Vec::new(),
                 questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Episodic,
@@ -1016,6 +1045,7 @@ fn live_retriever_observes_commit_via_shared_generation() {
                          and the team agreed on next steps for item {i}"
                     ),
                     speaker: None,
+                    described: Vec::new(),
                     questions: Vec::new(),
                     space: home_space(),
                     kind: MemoryKind::Episodic,
@@ -1128,6 +1158,7 @@ fn quiesce_releases_lock_and_resume_rebuilds_writer() {
                 id: MemoryId::pack(0, 1, 0),
                 text: "alpha".into(),
                 speaker: None,
+                described: Vec::new(),
                 questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Episodic,
@@ -1191,6 +1222,7 @@ fn quiesce_releases_lock_and_resume_rebuilds_writer() {
                 id: MemoryId::pack(0, 3, 0),
                 text: "gamma".into(),
                 speaker: None,
+                described: Vec::new(),
                 questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Episodic,
@@ -1270,6 +1302,7 @@ fn a_space_whose_writer_cannot_be_built_does_not_stop_the_others() {
                 id: MemoryId::pack(0, 1, 0),
                 text: "alpha".into(),
                 speaker: None,
+                described: Vec::new(),
                 questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Episodic,
@@ -1287,6 +1320,7 @@ fn a_space_whose_writer_cannot_be_built_does_not_stop_the_others() {
                 id: MemoryId::pack(0, 2, 0),
                 text: "gamma".into(),
                 speaker: None,
+                described: Vec::new(),
                 questions: Vec::new(),
                 space: other.space(),
                 kind: MemoryKind::Episodic,
@@ -1336,6 +1370,7 @@ fn a_write_in_one_space_is_indexed_there_and_invisible_from_another() {
                 id,
                 text: "the zeppelin hangar inventory".into(),
                 speaker: None,
+                described: Vec::new(),
                 questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Semantic,
@@ -1429,6 +1464,7 @@ fn closing_a_space_releases_the_cache_and_preserves_files_until_retirement() {
                     id: MemoryId::pack(0, slot, 0),
                     text: text.into(),
                     speaker: None,
+                    described: Vec::new(),
                     questions: Vec::new(),
                     space,
                     kind: MemoryKind::Episodic,

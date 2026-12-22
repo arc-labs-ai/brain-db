@@ -969,14 +969,14 @@ fn restored_document(
     let Some((row, Some(text), _)) = content else {
         return Ok(None);
     };
-    let speaker = row
-        .open_creator(Some(ctx.keys()), &text)
+    let source = row
+        .open_source_context(Some(ctx.keys()), &text)
         .map_err(unavailable)?;
     Ok(Some(LexicalChange::memory_written(
         memory_id,
         ctx.identity().space(),
         text,
-        speaker,
+        source.as_ref(),
         row.kind().unwrap_or(MemoryKind::Episodic),
         row.ingested_at,
         row.session(),

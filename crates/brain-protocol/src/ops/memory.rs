@@ -5,8 +5,8 @@ use brain_core::nodes::assertion::{Modality, Polarity};
 
 use crate::envelope::request::{WireMemoryId, WireSessionId, WireUuid};
 use crate::ops::assertion_read::{
-    AssertionInspectView, CreatedAtView, DerivationReceiptView, PromotedAssertionView,
-    SourceContextView,
+    AssertionInspectView, AttachmentView, CreatedAtView, DerivationReceiptView,
+    PromotedAssertionView, SourceContextView,
 };
 use crate::ops::space_state::{Known, UnknownReason};
 use crate::shared::enums::ClaimStateWire;
@@ -3261,6 +3261,10 @@ pub struct ExchangeMember {
     pub promoted_assertion: Option<PromotedAssertionView>,
     pub ingested_at: u64,
     pub speaker: Option<String>,
+    /// What the turn's attachments are described as, in the order they were
+    /// supplied. Omitted when it has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<AttachmentView>,
     pub matched: bool,
 }
 
@@ -3274,6 +3278,11 @@ pub struct MemoryResult {
     pub speaker: Option<String>,
     pub memory_id: WireMemoryId,
     pub text: String,
+    /// What the memory's attachments are described as, in the order they
+    /// were supplied; recall searches them with the text. Omitted when it has
+    /// none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<AttachmentView>,
     pub matched_statements: Vec<MatchedStatement>,
     /// Null when no indexed question matched this hit.
     pub matched_question: Option<MatchedQuestion>,

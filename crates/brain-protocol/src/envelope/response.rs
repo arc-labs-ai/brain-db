@@ -911,6 +911,7 @@ mod tests {
             relevance: crate::ops::memory::RecallRelevanceWire::Unjudged,
             premise: None,
             memories: vec![MemoryResult {
+                attachments: Vec::new(),
                 speaker: None,
                 exchange: Vec::new(),
                 matched_question: None,

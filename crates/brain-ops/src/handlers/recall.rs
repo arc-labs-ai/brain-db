@@ -467,6 +467,14 @@ impl ClaimCursor {
     }
 }
 
+/// A recalled memory's attachments as the wire carries them, in the order
+/// they were supplied.
+fn described(
+    attachments: Vec<brain_core::nodes::Attachment>,
+) -> Vec<brain_protocol::ops::assertion_read::AttachmentView> {
+    attachments.iter().map(Into::into).collect()
+}
+
 fn require_exact_recall_scope(req: &RecallRequest) -> Result<(), OpError> {
     if req.scope != RecallScopeWire::Space {
         return Err(OpError::InvalidRequest(
@@ -1321,6 +1329,7 @@ impl ResidentRecall {
             let weight = hit.weight();
             let exchange = hit.take_exchange();
             let speaker = hit.take_speaker();
+            let attachments = described(hit.take_attachments());
             let created_at = hit.take_created_at();
             let promotion = hit.assertion();
             let confidence = hit.confidence();
@@ -1337,7 +1346,8 @@ impl ResidentRecall {
                 .transpose()?;
             let exchange = exchange
                 .into_iter()
-                .map(|member| {
+                .map(|mut member| {
+                    let attachments = described(member.take_attachments());
                     let memory_id = member.memory_id().raw();
                     let created_at = member.created_at().map(Into::into);
                     let ingested_at = member.ingested_at();
@@ -1357,6 +1367,7 @@ impl ResidentRecall {
                         memory_id,
                         text,
                         speaker,
+                        attachments,
                         created_at,
                         ingested_at,
                         promoted_assertion,
@@ -1389,6 +1400,7 @@ impl ResidentRecall {
                 speaker,
                 memory_id: memory_id.raw(),
                 text,
+                attachments,
                 matched_statements,
                 matched_question,
                 exchange,
@@ -2683,6 +2695,7 @@ pub mod tests {
     /// Minimal memory result for testing response encoding.
     fn mr_min(id: u128) -> MemoryResult {
         MemoryResult {
+            attachments: Vec::new(),
             speaker: None,
             matched_statements: Vec::new(),
             matched_question: None,
@@ -3347,6 +3360,7 @@ pub mod tests {
 
         let memories = (0..hit_count)
             .map(|index| MemoryResult {
+                attachments: Vec::new(),
                 text: "x"
                     .repeat(TEXT_BUDGET / hit_count + usize::from(index < TEXT_BUDGET % hit_count)),
                 similarity_score: score,

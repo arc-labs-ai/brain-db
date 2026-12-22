@@ -89,6 +89,7 @@ fn base_frame() -> RecallResponseFrame {
 
 fn memory() -> MemoryResult {
     MemoryResult {
+        attachments: Vec::new(),
         speaker: None,
         matched_statements: Vec::new(),
         matched_question: None,

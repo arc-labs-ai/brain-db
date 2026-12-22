@@ -17,6 +17,7 @@
 
 use std::sync::Arc;
 
+use brain_core::nodes::SourceContext;
 use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId, StatementId};
 use brain_index::{LexicalGenerationIdentity, SpaceAddress};
 use brain_metadata::MetadataDb;
@@ -33,12 +34,13 @@ use crate::write::{Phase, Write};
 #[derive(Debug, Clone, PartialEq)]
 pub enum LexicalChange {
     /// A memory's text was written. Its document is replaced with this text
-    /// followed by its HyPE questions.
+    /// followed by its attachment descriptions and its HyPE questions.
     MemoryWritten {
         id: MemoryId,
         space: SpaceId,
         text: String,
         speaker: Option<String>,
+        described: Vec<String>,
         questions: Vec<String>,
         kind: MemoryKind,
         ingested_at: u64,
@@ -88,10 +90,7 @@ impl LexicalChange {
                 *id,
                 space,
                 text.clone(),
-                source_context
-                    .as_ref()
-                    .and_then(|source| source.creator())
-                    .map(|speaker| speaker.name().to_owned()),
+                source_context.as_ref(),
                 *kind,
                 *ingested_at,
                 *session_id,
@@ -110,23 +109,32 @@ impl LexicalChange {
             .collect()
     }
 
-    /// A newly written memory's document. HyPE questions are generated after
-    /// the write and published as a second [`LexicalChange::MemoryWritten`].
+    /// A newly written memory's document: its text, its source's creator as
+    /// the speaker and its source's attachment descriptions. HyPE questions
+    /// are generated after the write and published as a second
+    /// [`LexicalChange::MemoryWritten`].
     #[must_use]
     pub fn memory_written(
         id: MemoryId,
         space: SpaceId,
         text: String,
-        speaker: Option<String>,
+        source: Option<&SourceContext>,
         kind: MemoryKind,
         ingested_at: u64,
         session: SessionId,
     ) -> Self {
+        let speaker = source
+            .and_then(SourceContext::creator)
+            .map(|speaker| speaker.name().to_owned());
+        let described = source
+            .map(|source| source.described_attachments().map(str::to_owned).collect())
+            .unwrap_or_default();
         Self::MemoryWritten {
             id,
             space,
             text,
             speaker,
+            described,
             questions: Vec::new(),
             kind,
             ingested_at,
@@ -375,6 +383,7 @@ impl LexicalUpdates {
                 space,
                 text,
                 speaker,
+                described,
                 questions,
                 kind,
                 ingested_at,
@@ -384,6 +393,7 @@ impl LexicalUpdates {
                     id,
                     text,
                     speaker,
+                    described,
                     questions,
                     space,
                     kind,

@@ -192,7 +192,9 @@ impl<'a> LexicalIndexing<'a> {
         Self { analyzer, keys }
     }
 
-    /// File the analyzed terms with the generation's authenticated term key.
+    /// File the analyzed terms of the memory's text and of its attachment
+    /// descriptions as one document, and its source's creator as its
+    /// speaker, with the generation's authenticated term key.
     ///
     /// The caller aborts the transaction on key or storage failure.
     pub fn file(
@@ -202,14 +204,20 @@ impl<'a> LexicalIndexing<'a> {
         space_id: SpaceId,
         memory_id: MemoryId,
         text: &str,
-        creator: Option<&brain_core::nodes::SourceIdentity>,
+        source: Option<&brain_core::nodes::SourceContext>,
     ) -> Result<(), LexicalPostingsError> {
         let key = ensure_lexical_key(wtxn, Some(self.keys), namespace_id, space_id)?;
         let mut terms = Vec::new();
         self.analyzer.terms(text, &mut terms);
+        for description in source
+            .into_iter()
+            .flat_map(brain_core::nodes::SourceContext::described_attachments)
+        {
+            self.analyzer.terms(description, &mut terms);
+        }
         let digests: Vec<TermDigest> = terms.iter().map(|t| key.digest(t)).collect();
         insert_terms(wtxn, memory_id, &digests)?;
-        if let Some(creator) = creator {
+        if let Some(creator) = source.and_then(brain_core::nodes::SourceContext::creator) {
             insert_speaker(wtxn, memory_id, key.speaker_digest(&creator.lookup_name()))?;
         }
         Ok(())

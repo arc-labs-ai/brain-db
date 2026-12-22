@@ -136,16 +136,40 @@ impl SourceContext {
 
     /// The text the memory's meaning is embedded from: the creator's name
     /// paired with the stored text, so a question naming the speaker meets a
-    /// first-person turn. The stored text itself is unchanged.
+    /// first-person turn, followed by each attachment's description on its
+    /// own line, since what is attached is part of what the memory says. The
+    /// stored text itself is unchanged.
     ///
     /// - Chat "I made pasta" by Joanna → `Joanna: I made pasta`.
     /// - Sensor "Flow 2 L/s" with no creator → `Flow 2 L/s`.
+    /// - Chat "Check it out!" by Nate with a photo described "man with purple
+    ///   hair" → `Nate: Check it out!` then `man with purple hair`.
     #[must_use]
     pub fn meaning_text<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
-        match self.creator() {
-            Some(creator) => format!("{}: {text}", creator.name()).into(),
-            None => text.into(),
+        let described = self.described_attachments();
+        if self.creator().is_none() && described.clone().next().is_none() {
+            return text.into();
         }
+        let mut meaning = match self.creator() {
+            Some(creator) => format!("{}: {text}", creator.name()),
+            None => text.to_owned(),
+        };
+        for description in described {
+            meaning.push('\n');
+            meaning.push_str(description);
+        }
+        meaning.into()
+    }
+
+    /// The nonblank descriptions of the memory's attachments, in the order
+    /// they were supplied, trimmed. An attachment described only by
+    /// whitespace says nothing and is skipped.
+    pub fn described_attachments(&self) -> impl Iterator<Item = &str> + Clone {
+        self.parts
+            .attachments
+            .iter()
+            .map(|attachment| attachment.text.trim())
+            .filter(|description| !description.is_empty())
     }
 
     #[must_use]

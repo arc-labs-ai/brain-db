@@ -36,7 +36,7 @@
 
 use std::cmp::Ordering;
 
-use brain_core::nodes::{AssertionTimeBound, AssertionTimeBounds, CreatedAt, Zone};
+use brain_core::nodes::{AssertionTimeBound, AssertionTimeBounds, CreatedAt, SourceContext, Zone};
 use brain_core::time::{
     resolve_absolute, Bound, EventTime, Span, TimeExpression, TimeInterval, TimePoint,
 };
@@ -563,6 +563,16 @@ pub fn read_created_at(
     row: &MemoryMetadata,
     keys: Option<&dyn SubjectDataKeys>,
 ) -> Result<Option<CreatedAt>, MemoryPayloadError> {
+    Ok(read_source_context(txn, row, keys)?.and_then(|context| context.created_at().cloned()))
+}
+
+/// The row's source context, opened with its stored text; `None` when the row
+/// declares none.
+pub fn read_source_context(
+    txn: &ReadTransaction,
+    row: &MemoryMetadata,
+    keys: Option<&dyn SubjectDataKeys>,
+) -> Result<Option<SourceContext>, MemoryPayloadError> {
     if row.sealed_source_context().is_empty() {
         return Ok(None);
     }
@@ -570,9 +580,7 @@ pub fn read_created_at(
     let text = TextReader::open(txn, keys, scope)?
         .get_string_of_row(row)?
         .unwrap_or_default();
-    Ok(row
-        .open_source_context(keys, &text)?
-        .and_then(|context| context.created_at().cloned()))
+    row.open_source_context(keys, &text)
 }
 
 fn memory_salience(

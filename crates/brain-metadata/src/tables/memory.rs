@@ -841,18 +841,6 @@ impl MemoryMetadata {
         open_source_context(keys, &keying, &sealed, text).map(Some)
     }
 
-    pub fn open_creator(
-        &self,
-        keys: Option<&dyn super::entity_mention::SubjectDataKeys>,
-        text: &str,
-    ) -> Result<Option<String>, MemoryPayloadError> {
-        Ok(self
-            .open_source_context(keys, text)?
-            .as_ref()
-            .and_then(SourceContext::creator)
-            .map(|creator| creator.name().to_owned()))
-    }
-
     #[must_use]
     pub fn exchange_neighbours(&self) -> [Option<MemoryId>; 2] {
         self.exchange

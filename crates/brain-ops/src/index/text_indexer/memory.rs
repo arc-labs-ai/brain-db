@@ -43,6 +43,8 @@ pub enum MemoryTextOp {
         text: String,
         /// Source author for the separate speaker field.
         speaker: Option<String>,
+        /// The memory's attachment descriptions, indexed with its text.
+        described: Vec<String>,
         /// The memory's HyPE questions, appended to the indexed body so the
         /// lexical lane matches a cue phrased as a question. Empty at encode
         /// time — HyPE generates them after the write acks and re-upserts.
@@ -420,6 +422,9 @@ pub struct MemoryDocument {
     id: MemoryId,
     text: String,
     speaker: Option<String>,
+    /// What the memory's attachments are described as; part of what the
+    /// memory says, so searched with its text.
+    described: Vec<String>,
     questions: Vec<String>,
     space: SpaceId,
     kind: MemoryKind,
@@ -435,11 +440,11 @@ impl MemoryDocument {
     }
 
     fn text_bytes(&self) -> usize {
-        self.questions.iter().fold(
+        self.described.iter().chain(&self.questions).fold(
             self.text
                 .len()
                 .saturating_add(self.speaker.as_ref().map_or(0, String::len)),
-            |total, question| total.saturating_add(question.len()).saturating_add(1),
+            |total, addition| total.saturating_add(addition.len()).saturating_add(1),
         )
     }
 
@@ -465,10 +470,15 @@ impl MemoryDocument {
             .as_ref()
             .and_then(|source| source.creator())
             .map(|speaker| speaker.name().to_owned());
+        let described = source_context
+            .as_ref()
+            .map(|source| source.described_attachments().map(str::to_owned).collect())
+            .unwrap_or_default();
         Ok(Some(Self {
             id: meta.memory_id(),
             text,
             speaker,
+            described,
             questions: Vec::new(),
             space: SpaceId::from(meta.space_id_bytes),
             kind: kind_from_u64(u64::from(meta.kind))?,
@@ -485,6 +495,7 @@ impl MemoryDocument {
             space: self.space,
             text: self.text,
             speaker: self.speaker,
+            described: self.described,
             questions: self.questions,
             kind: self.kind,
             ingested_at: self.ingested_at,
@@ -629,7 +640,8 @@ impl MemoryDocumentFields {
     pub fn document(&self, memory: &MemoryDocument) -> TantivyDocument {
         let mut doc = TantivyDocument::default();
         doc.add_bytes(self.memory_id, &memory.id.to_be_bytes());
-        let body = brain_index::expanded_memory_body(&memory.text, &memory.questions);
+        let body =
+            brain_index::expanded_memory_body(&memory.text, &memory.described, &memory.questions);
         doc.add_text(self.text, body);
         if let Some(speaker) = &memory.speaker {
             let speaker = brain_index::tantivy_shard::normalize_speaker_name(speaker);
@@ -1379,6 +1391,7 @@ fn apply_unstamped(
             id,
             text,
             speaker,
+            described,
             questions,
             space,
             kind,
@@ -1389,6 +1402,7 @@ fn apply_unstamped(
                 id,
                 text,
                 speaker,
+                described,
                 questions,
                 space,
                 kind,

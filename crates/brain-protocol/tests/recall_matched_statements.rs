@@ -9,6 +9,7 @@ use ciborium::Value;
 
 fn hit(memory_id: u128) -> MemoryResult {
     MemoryResult {
+        attachments: Vec::new(),
         speaker: None,
         memory_id,
         text: "Ana likes coffee.".into(),
@@ -81,6 +82,7 @@ fn decode_frame(bytes: &[u8]) -> RecallResponseFrame {
 fn recall_round_trips_populated_and_empty_statement_matches() {
     let expected = frame(vec![
         MemoryResult {
+            attachments: Vec::new(),
             contributing_retrievers: vec![RetrieverNameWire::Lexical, RetrieverNameWire::Statement],
             matched_question: Some(MatchedQuestion {
                 ordinal: 3,

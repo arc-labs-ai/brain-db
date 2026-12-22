@@ -2602,6 +2602,7 @@ define predicate calibrated {
         relevance: brain_protocol::ops::memory::RecallRelevanceWire::Unjudged,
         premise: None,
         memories: vec![MemoryResult {
+            attachments: Vec::new(),
             speaker: Some("alice".into()),
             memory_id: recalled_memory.raw(),
             text: recalled_text.into(),
@@ -2624,6 +2625,7 @@ define predicate calibrated {
             contributing_retrievers: vec![RetrieverNameWire::Statement],
             exchange: vec![
                 brain_protocol::ExchangeMember {
+                    attachments: Vec::new(),
                     memory_id: MemoryId::pack(7, 42, 2).raw(),
                     text: "What does Ana like?".into(),
                     created_at: None,
@@ -2633,6 +2635,7 @@ define predicate calibrated {
                     matched: false,
                 },
                 brain_protocol::ExchangeMember {
+                    attachments: Vec::new(),
                     memory_id: recalled_memory.raw(),
                     text: recalled_text.into(),
                     created_at: Some(civil_created_at()),

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use brain_core::nodes::assertion_derivation::AssertionId;
-use brain_core::nodes::{CreatedAt, SourceContext};
+use brain_core::nodes::{Attachment, CreatedAt, SourceContext};
 use brain_core::{EntityId, MemoryKind, PredicateId, StatementId};
 use brain_index::tantivy_shard::{tokenizer::lexical_terms, SpeakerCue};
 use brain_index::{LexicalGenerationIdentity, LexicalRetriever, RankedItem, RankedItemId};
@@ -62,7 +62,7 @@ use crate::recall_limits::{
     TEXT_BYTES, TXN_OVERLAY_ENTRIES,
 };
 use crate::resolution::{read_cell, CellClaim, CellReading, DeclaredCell};
-use crate::retrieval::filters::read_created_at;
+use crate::retrieval::filters::read_source_context;
 use crate::retrieval::fusion::{
     fuse_recall_rrf, sort_by_fused_score, FusedItem, RetrieverContribution,
 };
@@ -235,6 +235,7 @@ pub struct ExchangeMember {
     ingested_at: u64,
     assertion: Option<PromotedAssertion>,
     speaker: Option<String>,
+    attachments: Vec<Attachment>,
     matched: bool,
 }
 
@@ -259,6 +260,11 @@ impl ExchangeMember {
         self.matched
     }
 
+    /// Takes what the turn's attachments are described as.
+    pub fn take_attachments(&mut self) -> Vec<Attachment> {
+        std::mem::take(&mut self.attachments)
+    }
+
     pub fn into_text_and_speaker(self) -> (String, Option<String>) {
         (self.text, self.speaker)
     }
@@ -280,6 +286,7 @@ fn exchange_member(
         ingested_at: row.ingested_at,
         assertion: None,
         speaker,
+        attachments: Vec::new(),
         matched,
     }
 }
@@ -601,7 +608,13 @@ impl<'a> ExactRecallInputs<'a> {
         source_context: Option<SourceContext>,
     ) -> RecallResult<()> {
         let id = metadata.memory_id();
-        let analyzed = lexical_terms(&text);
+        let mut analyzed = lexical_terms(&text);
+        for description in source_context
+            .iter()
+            .flat_map(SourceContext::described_attachments)
+        {
+            analyzed.extend(lexical_terms(description));
+        }
         let length =
             u32::try_from(analyzed.len()).map_err(|_| ResidentSpaceRecordsError::SearchBudget {
                 resource: "text byte",
@@ -997,6 +1010,7 @@ pub struct ResidentMemoryHit {
     created_at: Option<CreatedAt>,
     assertion: Option<PromotedAssertion>,
     speaker: Option<String>,
+    attachments: Vec<Attachment>,
     matched_statements: Vec<MatchedStatement>,
     matched_question: Option<MatchedQuestion>,
     exchange: Vec<ExchangeMember>,
@@ -1033,6 +1047,11 @@ impl ResidentMemoryHit {
 
     pub fn take_speaker(&mut self) -> Option<String> {
         self.speaker.take()
+    }
+
+    /// Takes what the memory's attachments are described as.
+    pub fn take_attachments(&mut self) -> Vec<Attachment> {
+        std::mem::take(&mut self.attachments)
     }
 
     pub fn take_exchange(&mut self) -> Vec<ExchangeMember> {
@@ -2183,23 +2202,24 @@ where
             .1)
     }
 
-    fn created_at(
+    /// The row's source context, opened with `text` when it is the row's
+    /// whole text and read from the snapshot otherwise. `None` when the row
+    /// declares none.
+    fn source_context(
         &mut self,
         read: RecallRead<'_>,
         row: &MemoryMetadata,
         text: Option<&str>,
-    ) -> RecallResult<Option<CreatedAt>> {
+    ) -> RecallResult<Option<SourceContext>> {
         if row.sealed_source_context().is_empty() {
             return Ok(None);
         }
         let keys = self.for_subject(read.context, row.subject())?;
-        let created_at = match text.filter(|text| text.len() == row.text_size as usize) {
-            Some(text) => row
-                .open_source_context(Some(keys), text)
-                .map(|source| source.and_then(|context| context.created_at().cloned())),
-            None => read_created_at(read.snapshot.txn, row, Some(keys)),
+        let source = match text.filter(|text| text.len() == row.text_size as usize) {
+            Some(text) => row.open_source_context(Some(keys), text),
+            None => read_source_context(read.snapshot.txn, row, Some(keys)),
         };
-        Ok(created_at.map_err(ResidentSpaceRecordsError::from)?)
+        Ok(source.map_err(ResidentSpaceRecordsError::from)?)
     }
 }
 
@@ -3219,7 +3239,9 @@ impl ResidentSpaceUse {
                                 let created_at = if let Some(pending) = inputs.overlay.as_ref().and_then(|overlay| overlay.encodes.get(&id)) {
                                     pending.source_context.as_ref().and_then(SourceContext::created_at).cloned()
                                 } else {
-                                    payload_keys.created_at(read, row, None)?
+                                    payload_keys
+                                        .source_context(read, row, None)?
+                                        .and_then(|source| source.created_at().cloned())
                                 };
                                 if filter(created_at.as_ref()) {
                                     admitted_ranks.push(item);
@@ -3858,22 +3880,24 @@ impl ResidentSpaceUse {
             if let Some(question) = questions.get(id) {
                 hit.matched_question = self.matched_question(read, &hit.row, question, keys)?;
             }
-            hit.created_at =
-                if let Some(pending) = overlay.and_then(|overlay| overlay.encodes.get(&id)) {
-                    pending
-                        .source_context
-                        .as_ref()
-                        .and_then(SourceContext::created_at)
-                        .cloned()
-                } else {
-                    keys.created_at(read, &hit.row, Some(&hit.text))?
-                };
+            let source = match overlay.and_then(|overlay| overlay.encodes.get(&id)) {
+                Some(pending) => pending.source_context.clone(),
+                None => keys.source_context(read, &hit.row, Some(&hit.text))?,
+            };
+            if let Some(source) = source {
+                hit.created_at = source.created_at().cloned();
+                hit.attachments = source.attachments().to_vec();
+            }
             for member in &mut hit.exchange {
                 let member_id = member.memory_id;
                 if member_id == id {
                     member.created_at = hit.created_at.clone();
+                    member.attachments = hit.attachments.clone();
                 } else if let Some(row) = self.read_memory_from(table, member_id)? {
-                    member.created_at = keys.created_at(read, &row, Some(&member.text))?;
+                    if let Some(source) = keys.source_context(read, &row, Some(&member.text))? {
+                        member.created_at = source.created_at().cloned();
+                        member.attachments = source.attachments().to_vec();
+                    }
                 }
                 member.assertion = promotions
                     .get(&member_id)

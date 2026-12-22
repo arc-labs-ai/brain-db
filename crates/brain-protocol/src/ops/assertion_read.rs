@@ -1527,16 +1527,7 @@ impl From<&SourceContext> for SourceContextView {
                 title: source.title.clone(),
                 part_of: source.part_of.clone(),
             }),
-            attachments: BoundedRows(
-                source
-                    .attachments()
-                    .iter()
-                    .map(|attachment| AttachmentView {
-                        text: attachment.text.clone(),
-                        media_type: attachment.media_type.clone(),
-                    })
-                    .collect(),
-            ),
+            attachments: BoundedRows(source.attachments().iter().map(Into::into).collect()),
             lang: source.lang().map(Into::into),
             region: source.region().map(Into::into),
             segments: BoundedRows(
@@ -1577,11 +1568,24 @@ pub struct SourceView {
     pub part_of: Option<Box<str>>,
 }
 
+/// Something attached to a memory's source, as the writer described it: the
+/// description is part of what the memory says.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct AttachmentView {
-    text: Box<str>,
-    media_type: Box<str>,
+pub struct AttachmentView {
+    /// The supplied text describing the attachment.
+    pub text: Box<str>,
+    /// The supplied media type of the attachment.
+    pub media_type: Box<str>,
+}
+
+impl From<&Attachment> for AttachmentView {
+    fn from(attachment: &Attachment) -> Self {
+        Self {
+            text: attachment.text.clone(),
+            media_type: attachment.media_type.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

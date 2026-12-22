@@ -211,7 +211,8 @@ impl Utterance {
 mod tests {
     use crate::nodes::source_context::SourceIdentity;
     use crate::nodes::{
-        AudienceMember, SegmentSource, SourceContext, SourceContextError, SourceContextParts,
+        Attachment, AudienceMember, SegmentSource, SourceContext, SourceContextError,
+        SourceContextParts,
     };
     use crate::time::Span;
 
@@ -321,6 +322,48 @@ mod tests {
         assert_eq!(said.meaning_text("I made pasta"), "Joanna: I made pasta");
         let anonymous = turn("Flow 2 L/s", None, &[], &[]);
         assert_eq!(anonymous.meaning_text("Flow 2 L/s"), "Flow 2 L/s");
+    }
+
+    #[test]
+    fn the_meaning_text_carries_each_described_attachment_and_skips_a_blank_one() {
+        let attachment = |text: &str| Attachment {
+            text: text.into(),
+            media_type: "image/jpeg".into(),
+        };
+        let text = "Check it out!";
+        let shared = SourceContext::new(
+            SourceContextParts {
+                created_at: None,
+                creator: Some(agent("Nate")),
+                submitter: None,
+                audience: Vec::new(),
+                source: None,
+                attachments: vec![
+                    attachment(" man with purple hair "),
+                    attachment("   "),
+                    attachment("a tabby cat"),
+                ],
+                lang: None,
+                region: None,
+                segments: Vec::new(),
+            },
+            text,
+        )
+        .unwrap();
+        assert_eq!(
+            shared.meaning_text(text),
+            "Nate: Check it out!\nman with purple hair\na tabby cat"
+        );
+        assert_eq!(
+            shared.described_attachments().collect::<Vec<_>>(),
+            ["man with purple hair", "a tabby cat"]
+        );
+        let unsaid = turn(text, None, &[], &[]);
+        assert_eq!(unsaid.described_attachments().count(), 0);
+        assert!(matches!(
+            unsaid.meaning_text(text),
+            std::borrow::Cow::Borrowed(_)
+        ));
     }
 
     #[test]
