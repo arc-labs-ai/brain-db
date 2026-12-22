@@ -90,6 +90,7 @@ pub struct Setup {
     synonyms: Vec<(&'static str, usize)>,
     hints: bool,
     compose_attempts: u32,
+    measured: bool,
 }
 
 impl Default for Setup {
@@ -98,6 +99,7 @@ impl Default for Setup {
             synonyms: Vec::new(),
             hints: true,
             compose_attempts: 3,
+            measured: false,
         }
     }
 }
@@ -106,6 +108,13 @@ impl Setup {
     /// Word prefixes the embedder reads as one meaning, by shared axis.
     pub fn synonyms(mut self, synonyms: &[(&'static str, usize)]) -> Self {
         self.synonyms = synonyms.to_vec();
+        self
+    }
+
+    /// The embedder gives the texts of `harness::measured::MEASURED` the
+    /// vectors a real model gave them.
+    pub fn measured(mut self) -> Self {
+        self.measured = true;
         self
     }
 
@@ -256,7 +265,7 @@ impl Lab {
         support_harness::install_multi_namespace_bounds();
         let data = tempfile::tempdir().expect("isolated real-keystore data");
         let composer = Composer::start().await;
-        let embedder = Arc::new(MeaningEmbedder::new(&setup.synonyms));
+        let embedder = Arc::new(MeaningEmbedder::new(&setup.synonyms, setup.measured));
         let hints: Hints = Arc::default();
         let detector = setup.hints.then(|| Arc::new(NameHints(Arc::clone(&hints))));
         let attempts = setup.compose_attempts;

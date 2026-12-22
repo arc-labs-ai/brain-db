@@ -73,7 +73,9 @@ use super::postings::{
     PredicateWork, LOOKUP_STEPS,
 };
 use super::*;
-use crate::executor::{ResidentHypeVectors, ResidentStatementVectors, StatementVectorWidth};
+use crate::executor::{
+    QuantizedVector, ResidentHypeVectors, ResidentStatementVectors, StatementVectorWidth,
+};
 
 #[path = "resident_exact_recall_consolidated.rs"]
 mod consolidated;
@@ -118,7 +120,10 @@ use premise::{PremiseCue, PREMISE_HITS};
 /// The most claims of one unanswered candidate its premise judgement reads.
 const CLAIM_READS: usize = 64;
 pub use relevance::Relevance;
-use relevance::{HitEvidence, QuestionSample, RelevanceScan, SemanticRelevance, QUESTION_SAMPLE};
+use relevance::{
+    HitEvidence, QuestionSample, RelevanceScan, SemanticRelevance, StatementVectorReads,
+    QUESTION_SAMPLE,
+};
 use reverse::{reverse_candidates, ReverseSource};
 use statements::{
     statement_matches, statement_trace_lane, AdmittedStatementLane, ClaimEvidenceRanking,
@@ -1227,6 +1232,48 @@ struct RecallWeigher {
     usage_lookups: std::cell::Cell<usize>,
     #[cfg(test)]
     evidence_accesses: std::cell::Cell<usize>,
+}
+
+/// A memory's statement vectors: the statements its evidence index lists, in
+/// statement id order, that the resident statement set holds for the cue's
+/// model; and its contrast questions the resident answered-question set holds.
+struct EvidenceStatementVectors<'w> {
+    weigher: &'w RecallWeigher,
+    vectors: &'w ResidentStatementVectors,
+    questions: &'w ResidentHypeVectors,
+    model: [u8; 16],
+}
+
+impl StatementVectorReads for EvidenceStatementVectors<'_> {
+    type Error = QueryExecutionError;
+
+    fn statement_vectors(
+        &self,
+        memory: MemoryId,
+        limit: usize,
+    ) -> RecallResult<Vec<QuantizedVector>> {
+        let memory = memory.to_be_bytes();
+        let (namespace, space) = (
+            self.weigher.scope.namespace_id,
+            self.weigher.scope.space_id_bytes,
+        );
+        let mut ids = Vec::with_capacity(limit);
+        for entry in self
+            .weigher
+            .evidence
+            .range((namespace, space, memory, [0; 16])..=(namespace, space, memory, [0xff; 16]))
+            .map_err(ResidentSpaceRecordsError::from)?
+            .take(limit)
+        {
+            let (key, _) = entry.map_err(ResidentSpaceRecordsError::from)?;
+            ids.push(StatementId::from_bytes(key.value().3));
+        }
+        Ok(self.vectors.vectors(self.model, &ids))
+    }
+
+    fn contrast_vectors(&self, memory: MemoryId) -> Vec<QuantizedVector> {
+        self.questions.contrast_vectors(self.model, memory)
+    }
 }
 
 impl RecallWeigher {
@@ -3390,6 +3437,22 @@ impl ResidentSpaceUse {
                         metrics.as_mut(),
                     )?;
                     let relevance = if claim_lane.is_none() {
+                        if let (Some((vectors, _)), Some((questions, _)), Some(lane)) = (
+                            inputs.statement_vectors,
+                            inputs.answered_questions,
+                            &pipeline.semantic,
+                        ) {
+                            let reads = EvidenceStatementVectors {
+                                weigher: &weigher,
+                                vectors,
+                                questions,
+                                model: lane.vector.0,
+                            };
+                            semantic_relevance.measure_statements(
+                                &reads,
+                                hits.iter().map(|hit| hit.row.memory_id()),
+                            )?;
+                        }
                         let evidence: Vec<HitEvidence> = hits
                             .iter()
                             .map(|hit| {

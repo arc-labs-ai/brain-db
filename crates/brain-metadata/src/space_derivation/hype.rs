@@ -42,54 +42,66 @@ const MIN_VECTOR_WIDTH: usize = 64;
 
 /// A question embedding reduced to the statement-vector width and quantized
 /// to INT8 with one scale, under the embedding model that produced it, with
-/// its cosines at that width to the source's contrast questions: questions on
-/// subjects the source does not mention, which it does not answer.
+/// the source's contrast questions embedded alike: questions on subjects the
+/// source does not mention, which it does not answer.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HypeVector {
     model: [u8; 16],
     values: Vec<i8>,
     scale: f32,
-    contrast: Vec<f32>,
+    contrast: Vec<ContrastVector>,
+}
+
+/// One contrast question's embedding at the question's width and model.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct ContrastVector {
+    values: Vec<i8>,
+    scale: f32,
 }
 
 impl HypeVector {
     /// Refuses a width outside the statement-vector widths, a negative or
     /// non-finite scale, and more than [`MAX_CONTRAST_QUESTIONS`] contrast
-    /// cosines or one outside `[-1, 1]`.
+    /// vectors or one of another width or such a scale.
     pub fn new(
         model: [u8; 16],
         values: Vec<i8>,
         scale: f32,
-        contrast: Vec<f32>,
+        contrast: Vec<(Vec<i8>, f32)>,
     ) -> Result<Self, SpaceDerivationInvalid> {
         let vector = Self {
             model,
             values,
             scale,
-            contrast,
+            contrast: contrast
+                .into_iter()
+                .map(|(values, scale)| ContrastVector { values, scale })
+                .collect(),
         };
         vector.validate()?;
         Ok(vector)
     }
 
     fn validate(&self) -> Result<(), SpaceDerivationInvalid> {
+        let scaled = |scale: f32| scale.is_finite() && scale >= 0.0;
         if !(MIN_VECTOR_WIDTH..=VECTOR_DIM).contains(&self.values.len())
-            || !self.scale.is_finite()
-            || self.scale < 0.0
+            || !scaled(self.scale)
             || self.contrast.len() > MAX_CONTRAST_QUESTIONS
-            || !self
-                .contrast
-                .iter()
-                .all(|cosine| (-1.0..=1.0).contains(cosine))
+            || !self.contrast.iter().all(|contrast| {
+                contrast.values.len() == self.values.len() && scaled(contrast.scale)
+            })
         {
             return Err(SpaceDerivationInvalid::Question);
         }
         Ok(())
     }
 
-    /// The question's cosines to its source's contrast questions.
-    pub fn contrast(&self) -> &[f32] {
-        &self.contrast
+    /// The source's contrast questions, each as its quantized values and
+    /// scale.
+    pub fn contrast(&self) -> impl ExactSizeIterator<Item = (&[i8], f32)> {
+        self.contrast
+            .iter()
+            .map(|contrast| (contrast.values.as_slice(), contrast.scale))
     }
 
     pub fn model(&self) -> [u8; 16] {

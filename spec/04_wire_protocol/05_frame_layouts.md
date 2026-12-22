@@ -1432,6 +1432,7 @@ struct RecallTraceRelevance {
     verdict: RecallRelevanceWire,
     memory_scale: Option<RecallTraceCosineScale>,   // question to its own memory / to other memories
     question_scale: Option<RecallTraceCosineScale>, // two questions of one memory / of different memories or a question and its memory's contrast questions
+    statement_scale: Option<RecallTraceCosineScale>, // a question to its own memory's statements / to other memories' statements, or a memory's contrast question to its statements
     hits: Vec<RecallTraceHitEvidence>,              // every judged candidate, also when NoMatch returned none
 }
 struct RecallTraceCosineScale { answering: u32, other: u32, floor: Option<f32> } // floor: least cosine that clears
@@ -1439,6 +1440,7 @@ struct RecallTraceHitEvidence {
     memory_id: MemoryId,
     cosine: Option<f32>, memory: Option<f32>,                   // cue-to-memory cosine and its confidence
     question_cosine: Option<f32>, question: Option<f32>,        // cue-to-closest-question cosine and its confidence
+    statement_cosine: Option<f32>, statement: Option<f32>,      // cue-to-closest-statement cosine and its confidence
     terms: Option<f32>,                                         // share of the cue's term weight held
     structured: bool,
     confidence: f32,

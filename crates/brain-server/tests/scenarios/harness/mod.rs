@@ -10,6 +10,7 @@ pub mod composer;
 pub mod embedder;
 pub mod facts;
 pub mod lab;
+pub mod measured;
 pub mod reads;
 
 pub use composer::Reply;

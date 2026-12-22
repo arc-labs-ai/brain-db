@@ -504,6 +504,29 @@ impl ResidentStatementVectors {
             .collect()
     }
 
+    /// The resident vector of each statement in `ids` the set holds, in
+    /// order, skipping the ones it does not hold; none while the set is not
+    /// warm for `cue_model`.
+    pub fn vectors(&self, cue_model: [u8; 16], ids: &[StatementId]) -> Vec<QuantizedVector> {
+        let set = self.set.read();
+        let StatementSet::Warm { rows, .. } = &*set else {
+            return Vec::new();
+        };
+        if rows.model != Some(cue_model) {
+            return Vec::new();
+        }
+        let width = usize::from(rows.width.get());
+        ids.iter()
+            .filter_map(|id| {
+                let slot = *rows.index.get(id)? as usize;
+                QuantizedVector::from_parts(
+                    rows.values[slot * width..(slot + 1) * width].to_vec(),
+                    rows.scales[slot],
+                )
+            })
+            .collect()
+    }
+
     pub fn scanned_rows(&self) -> u64 {
         self.scanned_rows.load(AtomicOrdering::Relaxed)
     }

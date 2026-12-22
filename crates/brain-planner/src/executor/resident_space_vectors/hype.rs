@@ -2,7 +2,8 @@
 //!
 //! Each row is one question a source memory answers, quantized at the
 //! statement-vector width under one embedding model, with its cosines to the
-//! source's contrast questions. The set warms once from
+//! source's contrast questions; the set holds each source's contrast
+//! questions once, quantized alike. The set warms once from
 //! the generation's stored rows; a source's questions are replaced or removed
 //! as its derivations commit or it is hard-forgotten, and changes that arrive
 //! while the set warms are applied when it publishes. It holds at most the
@@ -32,6 +33,7 @@ pub struct HypeRow {
     model: [u8; 16],
     vector: QuantizedVector,
     contrast: ContrastCosines,
+    contrast_vectors: Vec<QuantizedVector>,
 }
 
 impl HypeRow {
@@ -47,13 +49,27 @@ impl HypeRow {
             model,
             vector,
             contrast: ContrastCosines::default(),
+            contrast_vectors: Vec::new(),
         }
     }
 
-    /// The question's cosines to its source's contrast questions.
+    /// The source's contrast questions at the question's width: the first
+    /// [`MAX_CONTRAST_QUESTIONS`] of that width, and the question's cosine to
+    /// each.
     #[must_use]
-    pub fn with_contrast(mut self, cosines: &[f32]) -> Self {
-        self.contrast = ContrastCosines::new(cosines);
+    pub fn with_contrast(mut self, contrast: Vec<QuantizedVector>) -> Self {
+        let width = self.vector.values().len();
+        self.contrast_vectors = contrast
+            .into_iter()
+            .filter(|vector| vector.values().len() == width)
+            .take(MAX_CONTRAST_QUESTIONS)
+            .collect();
+        let cosines: Vec<f32> = self
+            .contrast_vectors
+            .iter()
+            .map(|other| score(self.vector.values(), self.vector.scale(), other).clamp(-1.0, 1.0))
+            .collect();
+        self.contrast = ContrastCosines::new(&cosines);
         self
     }
 }
@@ -149,6 +165,8 @@ struct HypeRows {
     scales: Vec<f32>,
     keys: Vec<(MemoryId, StatementId)>,
     contrast: Vec<ContrastCosines>,
+    /// Each held source's contrast questions.
+    contrast_vectors: HashMap<MemoryId, Vec<QuantizedVector>>,
 }
 
 impl HypeRows {
@@ -162,6 +180,7 @@ impl HypeRows {
             scales: Vec::with_capacity(reserved),
             keys: Vec::with_capacity(reserved),
             contrast: Vec::with_capacity(reserved),
+            contrast_vectors: HashMap::new(),
         }
     }
 
@@ -179,6 +198,11 @@ impl HypeRows {
             }
             self.keys.push((row.source, row.id));
             self.contrast.push(row.contrast);
+            if !row.contrast_vectors.is_empty() {
+                self.contrast_vectors
+                    .entry(row.source)
+                    .or_insert(row.contrast_vectors);
+            }
             self.scales.push(row.vector.scale());
             self.values.extend_from_slice(row.vector.values());
             self.model = Some(row.model);
@@ -187,6 +211,7 @@ impl HypeRows {
     }
 
     fn remove(&mut self, source: MemoryId) {
+        self.contrast_vectors.remove(&source);
         let width = usize::from(self.width.get());
         let mut slot = self.keys.len();
         while slot > 0 {
@@ -224,6 +249,13 @@ impl HypeRows {
             + self.scales.capacity() * size_of::<f32>()
             + self.keys.capacity() * size_of::<(MemoryId, StatementId)>()
             + self.contrast.capacity() * size_of::<ContrastCosines>()
+            + self.contrast_vectors.capacity() * size_of::<(MemoryId, Vec<QuantizedVector>)>()
+            + self
+                .contrast_vectors
+                .values()
+                .flat_map(|vectors| vectors.iter())
+                .map(|vector| size_of::<QuantizedVector>() + vector.values().len())
+                .sum::<usize>()
     }
 }
 
@@ -526,6 +558,22 @@ impl ResidentHypeVectors {
         sample
     }
 
+    /// The contrast questions of `source` in the warm set under `cue_model`;
+    /// none when the set is not warm under it or the source has none.
+    pub fn contrast_vectors(&self, cue_model: [u8; 16], source: MemoryId) -> Vec<QuantizedVector> {
+        let set = self.set.read();
+        let HypeSet::Warm(rows) = &*set else {
+            return Vec::new();
+        };
+        if rows.model != Some(cue_model) {
+            return Vec::new();
+        }
+        rows.contrast_vectors
+            .get(&source)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
         match &*self.set.read() {
@@ -681,18 +729,16 @@ mod tests {
     }
 
     #[test]
-    fn a_sampled_question_keeps_its_contrast_cosines_when_another_source_is_replaced_or_removed() {
+    fn a_sampled_question_keeps_its_contrast_when_another_source_is_replaced_or_removed() {
         let set = ResidentHypeVectors::cold();
         let rows = (1..=3_u64)
-            .map(|source| {
-                row(source, source as u8, 0).with_contrast(&[0.1 * source as f32, f32::NAN])
-            })
+            .map(|source| row(source, source as u8, 0).with_contrast(vec![axis(source as usize)]))
             .collect();
         warm(&set, rows);
         set.remove_source(memory(1));
         set.replace_source(
             memory(2),
-            vec![row(2, 9, 1).with_contrast(&[0.5, 0.6, 0.7, 0.8])],
+            vec![row(2, 9, 1).with_contrast(vec![axis(1), axis(4), axis(5), axis(6)])],
         );
         let contrast: Vec<(MemoryId, Vec<f32>)> = set
             .sample(MODEL, 8)
@@ -701,11 +747,15 @@ mod tests {
             .collect();
         assert_eq!(
             contrast,
-            [
-                (memory(2), vec![0.5, 0.6, 0.7]),
-                (memory(3), vec![0.1_f32 * 3.0])
-            ]
+            [(memory(2), vec![1.0, 0.0, 0.0]), (memory(3), vec![0.0])]
         );
+        assert!(set.contrast_vectors(MODEL, memory(1)).is_empty());
+        assert_eq!(
+            set.contrast_vectors(MODEL, memory(2)),
+            [axis(1), axis(4), axis(5)]
+        );
+        assert_eq!(set.contrast_vectors(MODEL, memory(3)), [axis(3)]);
+        assert!(set.contrast_vectors([8; 16], memory(3)).is_empty());
     }
 
     #[test]

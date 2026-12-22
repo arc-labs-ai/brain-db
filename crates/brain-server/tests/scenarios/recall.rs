@@ -3,6 +3,10 @@
 //! - Relevance: a question a memory answers is a match, and a question
 //!   nothing in the space answers is no match with no memories, in a space
 //!   of one memory, a few, and many.
+//! - Statements: a paraphrase a memory's statements answer is a match
+//!   however many questions the composer proposed for it, judged on cosines a
+//!   real model measured; an unrelated question or one about another person
+//!   never is.
 //! - Degradation: with the embedder unreachable a recall says it read
 //!   without the semantic lane, and no semantic lane ranks; a healthy recall
 //!   never says so.
@@ -17,8 +21,12 @@
 use brain_protocol::ops::memory::{RecallRelevanceWire, RecallTraceLane};
 use brain_protocol::RecallDegradedWire;
 
+use serde_json::json;
+
 use crate::fixtures;
-use crate::harness::{Composition, Fact, Kind, Lab, Memory, Recalled, Role, Setup, Time, Values};
+use crate::harness::{
+    Composition, Fact, Kind, Lab, Memory, Recalled, Reply, Role, Setup, Time, Values,
+};
 
 const UNRELATED: &str = "What is the warranty period of the dishwasher?";
 
@@ -225,6 +233,30 @@ fn assert_no_match(recalled: &Recalled) {
     );
 }
 
+/// Panics if the recall matches; it answers no match unless the space's
+/// statements measured at most two answering pairs, a statement scale too
+/// small to refute a cue its other scales refute, and then it keeps its hits
+/// unjudged.
+fn assert_never_matched(recalled: &Recalled) {
+    let small_statement_scale = recalled
+        .frame
+        .trace
+        .as_ref()
+        .and_then(|trace| trace.diagnostics.relevance.as_ref())
+        .and_then(|relevance| relevance.statement_scale.as_ref())
+        .is_some_and(|scale| scale.answering <= 2);
+    if small_statement_scale {
+        assert_ne!(
+            recalled.relevance(),
+            RecallRelevanceWire::Matched,
+            "nothing in the space answers the cue: {}",
+            relevance_of(recalled)
+        );
+    } else {
+        assert_no_match(recalled);
+    }
+}
+
 /// A space of one memory matches a question that memory answers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_answered_question_in_a_one_memory_space_is_a_match() {
@@ -258,12 +290,12 @@ async fn an_answered_question_in_a_few_memory_space_is_a_match() {
     lab.stop().await;
 }
 
-/// A space of a few memories answers no match to an unrelated question.
+/// A space of a few memories never matches an unrelated question.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_unrelated_question_in_a_few_memory_space_is_no_match() {
+async fn an_unrelated_question_in_a_few_memory_space_is_never_a_match() {
     let mut lab = Lab::boot(Setup::default()).await;
     write_each(&mut lab, &[recital(), orchard(), library(), ferry()]).await;
-    assert_no_match(&lab.recall(UNRELATED).await);
+    assert_never_matched(&lab.recall(UNRELATED).await);
     lab.stop().await;
 }
 
@@ -573,13 +605,14 @@ async fn a_paraphrase_in_a_one_memory_space_with_close_contrast_questions_keeps_
     lab.stop().await;
 }
 
-/// The same one-memory space answers no match, and no memory, to a question
-/// on a subject it never mentions.
+/// The same one-memory space never matches a question on a subject it never
+/// mentions.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_unrelated_question_in_a_one_memory_space_with_close_contrast_questions_is_no_match() {
+async fn an_unrelated_question_in_a_one_memory_space_with_close_contrast_questions_is_never_a_match(
+) {
     let mut lab = Lab::boot(Setup::default()).await;
     write_each(&mut lab, &[joined()]).await;
-    assert_no_match(&lab.recall(UNRELATED).await);
+    assert_never_matched(&lab.recall(UNRELATED).await);
     lab.stop().await;
 }
 
@@ -605,11 +638,291 @@ async fn a_paraphrase_in_a_space_of_one_question_per_memory_keeps_its_memory_fir
 }
 
 /// In a space where every memory answers one question, an unrelated
-/// question is no match.
+/// question is never a match.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_unrelated_question_in_a_space_of_one_question_per_memory_is_no_match() {
+async fn an_unrelated_question_in_a_space_of_one_question_per_memory_is_never_a_match() {
     let mut lab = Lab::boot(Setup::default()).await;
     write_each(&mut lab, &one_question_each()).await;
-    assert_no_match(&lab.recall(UNRELATED).await);
+    assert_never_matched(&lab.recall(UNRELATED).await);
     lab.stop().await;
+}
+
+/// The live paraphrase of what Priya Raman's memory answers, and two cues it
+/// does not answer, all in [`crate::harness::measured::MEASURED`].
+const WORK: &str = "Where does Priya Raman work?";
+const MARS: &str = "What colour is the sky on Mars?";
+const ARJUN: &str = "Where does Arjun Mehta work?";
+
+const JOINED_QUESTIONS: [(&str, &str); 3] = [
+    (
+        "When did Priya Raman join Halcyon Robotics?",
+        "14 March 2026",
+    ),
+    (
+        "What role did Priya Raman take at Halcyon Robotics?",
+        "head of research",
+    ),
+    (
+        "Who is the head of research at Halcyon Robotics?",
+        "Priya Raman",
+    ),
+];
+
+/// Priya Raman's memory as the live composer stated it, two statements
+/// (joined Halcyon Robotics; role head of research), with the first
+/// `questions` of its answered questions and two contrast questions about the
+/// same person and organisation.
+fn joined_measured(questions: usize) -> (Memory, Composition) {
+    let priya = || Role::named("Priya Raman", Kind::Person);
+    let mut composition = Composition::new()
+        .fact(
+            Fact::new(
+                "Priya Raman joined Halcyon Robotics",
+                "join",
+                "become a member of",
+            )
+            .subject(priya())
+            .object(Role::named("Halcyon Robotics", Kind::Organization)),
+        )
+        .fact(
+            Fact::new(
+                "joined Halcyon Robotics as its head of research",
+                "role",
+                "the position someone holds",
+            )
+            .subject(priya())
+            .object(Role::literal("head of research")),
+        )
+        .name("Priya Raman", Kind::Person)
+        .name("Halcyon Robotics", Kind::Organization);
+    for (question, answer) in &JOINED_QUESTIONS[..questions] {
+        composition = composition.question(question, answer);
+    }
+    let composition = composition
+        .contrast("When did Priya Raman leave Halcyon Robotics?")
+        .contrast("What role did Priya Raman take at Vireo Labs?");
+    (Memory::new(JOINED), composition)
+}
+
+const GARDEN: &str =
+    "The community garden on Elm Street harvested forty kilos of tomatoes this summer.";
+
+/// A memory on another subject, with three answered questions.
+fn garden_measured() -> (Memory, Composition) {
+    let garden = || Role::named("community garden", Kind::Place);
+    (
+        Memory::new(GARDEN),
+        Composition::new()
+            .fact(
+                Fact::new(
+                    "The community garden on Elm Street harvested forty kilos of tomatoes",
+                    "harvest",
+                    "gather a crop",
+                )
+                .subject(garden())
+                .object(Role::literal("forty kilos of tomatoes")),
+            )
+            .fact(
+                Fact::new(
+                    "The community garden on Elm Street",
+                    "location",
+                    "where something is",
+                )
+                .subject(garden())
+                .object(Role::named("Elm Street", Kind::Place)),
+            )
+            .name("community garden", Kind::Place)
+            .name("Elm Street", Kind::Place)
+            .question(
+                "How many kilos of tomatoes did the Elm Street garden harvest?",
+                "forty kilos of tomatoes",
+            )
+            .question(
+                "What did the community garden on Elm Street harvest this summer?",
+                "tomatoes",
+            )
+            .question("Where is the community garden?", "on Elm Street")
+            .contrast("Who runs the community garden?")
+            .contrast("What other vegetables grow in the garden?"),
+    )
+}
+
+/// The judged relevance of a recall, for assertion messages.
+fn relevance_of(recalled: &Recalled) -> String {
+    format!(
+        "{:?}",
+        recalled
+            .frame
+            .trace
+            .as_ref()
+            .map(|t| &t.diagnostics.relevance)
+    )
+}
+
+/// The statement evidence the recall's trace holds for `memory`: its cosine
+/// and its confidence.
+fn statement_evidence(recalled: &Recalled, memory: u128) -> (Option<f32>, Option<f32>) {
+    recalled
+        .frame
+        .trace
+        .as_ref()
+        .and_then(|trace| trace.diagnostics.relevance.as_ref())
+        .and_then(|relevance| relevance.hits.iter().find(|hit| hit.memory_id == memory))
+        .map_or((None, None), |hit| (hit.statement_cosine, hit.statement))
+}
+
+/// Panics unless every text of `memory`'s statements and questions was
+/// embedded with its measured vector, so the verdict rests on the model's
+/// geometry.
+fn assert_measured(lab: &Lab, texts: &[&str]) {
+    let measured = lab.embedder.measured_texts();
+    let missing: Vec<&&str> = texts
+        .iter()
+        .filter(|text| !measured.contains(**text))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "embedded without their measured vectors: {missing:?}"
+    );
+}
+
+const JOINED_STATEMENTS: [&str; 2] = [
+    "Priya Raman join Halcyon Robotics",
+    "Priya Raman role head of research",
+];
+
+/// The live rung: one memory whose composer proposed two questions, so its
+/// questions measure a single answering pair that sits above the paraphrase.
+/// Its statements answer the paraphrase, and the recall is a match.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paraphrase_of_a_two_question_memory_matches_on_its_statements() {
+    let mut lab = Lab::boot(Setup::default().measured()).await;
+    let ids = write_each(&mut lab, &[joined_measured(2)]).await;
+    let recalled = lab.recall(WORK).await;
+    assert_measured(&lab, &JOINED_STATEMENTS);
+    assert_measured(
+        &lab,
+        &[JOINED, WORK, JOINED_QUESTIONS[0].0, JOINED_QUESTIONS[1].0],
+    );
+    assert_matched(&recalled, ids[0]);
+    let (cosine, confidence) = statement_evidence(&recalled, ids[0]);
+    assert!(
+        cosine.is_some_and(|cosine| (cosine - 0.748).abs() < 0.01),
+        "the cue's closest statement is the measured one: {}",
+        relevance_of(&recalled)
+    );
+    assert!(
+        confidence.is_some_and(|confidence| confidence >= 0.5),
+        "the statement evidence clears the hit: {}",
+        relevance_of(&recalled)
+    );
+    lab.stop().await;
+}
+
+/// Whether the composer proposed one question, three, or two of which one
+/// names an answer the memory does not hold beside malformed contrast
+/// entries, the paraphrase its statements answer is a match.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paraphrase_its_statements_answer_matches_whatever_questions_the_composer_proposed() {
+    for questions in [1, 3] {
+        let mut lab = Lab::boot(Setup::default().measured()).await;
+        let ids = write_each(&mut lab, &[joined_measured(questions)]).await;
+        let recalled = lab.recall(WORK).await;
+        assert_measured(&lab, &JOINED_STATEMENTS);
+        assert_eq!(
+            recalled.relevance(),
+            RecallRelevanceWire::Matched,
+            "{questions} questions: {}",
+            relevance_of(&recalled)
+        );
+        recalled.assert_within(ids[0], 1);
+        lab.stop().await;
+    }
+
+    let mut lab = Lab::boot(Setup::default().measured()).await;
+    let (memory, composition) = joined_measured(1);
+    let mut document = composition.document();
+    document["questions"]
+        .as_array_mut()
+        .expect("questions")
+        .push(json!({"question": JOINED_QUESTIONS[1].0, "answer": "chief of staff"}));
+    document["contrast_questions"]
+        .as_array_mut()
+        .expect("contrast questions")
+        .extend([json!(7), json!(null)]);
+    let id = lab
+        .write_reply(&memory, Reply::Document(document))
+        .await
+        .settled()
+        .memory;
+    let recalled = lab.recall(WORK).await;
+    assert_eq!(
+        recalled.relevance(),
+        RecallRelevanceWire::Matched,
+        "malformed: {}",
+        relevance_of(&recalled)
+    );
+    recalled.assert_within(id, 1);
+    lab.stop().await;
+}
+
+/// A memory whose composer proposed no question is judged on the pairs the
+/// space's other memories measured: its statements answer the paraphrase.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_memory_without_questions_matches_on_the_pairs_other_memories_measured() {
+    let mut lab = Lab::boot(Setup::default().measured()).await;
+    let ids = write_each(&mut lab, &[joined_measured(0), garden_measured()]).await;
+    let recalled = lab.recall(WORK).await;
+    assert_measured(
+        &lab,
+        &[
+            "community garden harvest forty kilos of tomatoes",
+            "community garden location Elm Street",
+        ],
+    );
+    assert_matched(&recalled, ids[0]);
+    lab.stop().await;
+}
+
+/// A space of one memory with no answered question measures no population
+/// on any scale: a paraphrase keeps the memory, unjudged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_one_memory_space_without_questions_keeps_a_paraphrase_unjudged() {
+    let mut lab = Lab::boot(Setup::default().measured()).await;
+    let ids = write_each(&mut lab, &[joined_measured(0)]).await;
+    let recalled = lab.recall(WORK).await;
+    assert_eq!(
+        recalled.relevance(),
+        RecallRelevanceWire::Unjudged,
+        "{}",
+        relevance_of(&recalled)
+    );
+    recalled.assert_within(ids[0], 1);
+    lab.stop().await;
+}
+
+/// In the same one-memory space, a question on a subject the memory never
+/// mentions is no match, and one about another person is never a match.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unrelated_question_or_one_about_another_person_never_matches_the_memory() {
+    for questions in [1, 2, 3] {
+        let mut lab = Lab::boot(Setup::default().measured()).await;
+        write_each(&mut lab, &[joined_measured(questions)]).await;
+        let unrelated = lab.recall(MARS).await;
+        assert_eq!(
+            unrelated.relevance(),
+            RecallRelevanceWire::NoMatch,
+            "{questions} questions: {}",
+            relevance_of(&unrelated)
+        );
+        assert!(unrelated.ids().is_empty(), "{:?}", unrelated.ids());
+        let other_person = lab.recall(ARJUN).await;
+        assert_ne!(
+            other_person.relevance(),
+            RecallRelevanceWire::Matched,
+            "{questions} questions: {}",
+            relevance_of(&other_person)
+        );
+        lab.stop().await;
+    }
 }

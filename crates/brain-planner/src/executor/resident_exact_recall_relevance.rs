@@ -16,6 +16,17 @@
 //!   contrast questions: questions on subjects the memory does not mention,
 //!   proposed with its answered questions when it was derived. A space
 //!   therefore measures both question populations from its first memory.
+//! - **Statement evidence** compares the cue's cosine to the hit's closest
+//!   stored statement with the cosine between an answered question and a
+//!   statement of the memory it was generated from, which it answers, and,
+//!   as the population that does not answer, the cosine between a memory's
+//!   contrast question and that memory's statements and between a question
+//!   and other memories' statements. Every pair is a question against a
+//!   statement, as the cue against the hit's statement is. Every sampled
+//!   question pairs with every statement of its memory, so a memory of two
+//!   statements measures two answering pairs from one question, and a memory
+//!   with no question of its own is judged on the pairs the space's other
+//!   memories measured.
 //! - **Term evidence** is the share of the cue's relevance weight the hit's
 //!   text and matched question hold ([`WeightedCue::coverage`]). Each term's
 //!   weight is its Robertson–Spärck Jones log-odds of relevance in this
@@ -45,7 +56,7 @@
 //!
 //! A recall is no match only when the space measured at least one pair of
 //! cosine populations and every hit is refuted: no measured cosine of the
-//! hit could belong to the answering population. A cosine is refuted when it
+//! hit, on any scale, could belong to the answering population. A cosine is refuted when it
 //! lies below that population's one-sided 95% lower prediction bound
 //! ([`CosineScale::refutes`]), the Student-t bound for one more pair drawn
 //! from a normal population whose mean and spread are both estimated from the
@@ -55,7 +66,7 @@
 //! A recall whose hits are neither matched nor refuted is unjudged and keeps
 //! its hits: the evidence cannot separate them.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use brain_core::{MemoryId, VECTOR_DIM};
 use brain_index::tantivy_shard::tokenizer::lexical_terms;
@@ -65,12 +76,18 @@ use brain_protocol::ops::memory::{
 
 use super::cue_terms::WeightedCue;
 use crate::executor::resident_space_vectors::SampledQuestion;
-use crate::executor::{reduce, StatementVectorWidth};
+use crate::executor::{reduce, QuantizedVector, StatementVectorWidth};
 
 /// Answered questions one recall samples to measure the space's populations.
 pub const QUESTION_SAMPLE: usize = 128;
-/// Question-to-other-memory cosines one recall measures.
+/// Question-to-other-memory cosines one recall measures, and likewise
+/// question-to-other-memory-statement cosines.
 const UNRELATED_PAIRS: usize = 4096;
+/// Statements read for one memory.
+pub const STATEMENTS_PER_MEMORY: usize = 16;
+/// Statements the statement populations read across the sampled memories;
+/// the memory that reaches it is read whole.
+pub const STATEMENT_SAMPLE: usize = 256;
 
 /// The confidence at which a hit is evidence that the recall answers.
 const DECISION: f32 = 0.5;
@@ -326,6 +343,7 @@ fn ln_erfc(x: f64) -> f64 {
 /// A bounded sample of the space's answered questions at the
 /// statement-vector width, each with the memory it was generated from and
 /// its cosines to that memory's contrast questions.
+#[derive(Default)]
 pub struct QuestionSample {
     questions: Vec<SampledQuestion>,
     by_source: HashMap<MemoryId, Vec<usize>>,
@@ -434,8 +452,29 @@ impl RelevanceScan {
             question_scale: self.sample.question_scale(),
             memory_scale: CosineScale::new(self.answering, self.other),
             cosines: self.cosines,
+            sample: self.sample,
+            cue: self.cue,
+            ..SemanticRelevance::default()
         }
     }
+}
+
+/// Reads one memory's stored vectors at the statement-vector width.
+pub trait StatementVectorReads {
+    type Error;
+
+    /// At most `limit` of the statement vectors `memory` is the evidence for,
+    /// in the same order on every read of one stored state; none when it
+    /// holds none.
+    fn statement_vectors(
+        &self,
+        memory: MemoryId,
+        limit: usize,
+    ) -> Result<Vec<QuantizedVector>, Self::Error>;
+
+    /// The contrast questions proposed with `memory`'s answered questions;
+    /// none when it has none.
+    fn contrast_vectors(&self, memory: MemoryId) -> Vec<QuantizedVector>;
 }
 
 /// The scan's measurements, ready to judge hits.
@@ -443,7 +482,11 @@ impl RelevanceScan {
 pub struct SemanticRelevance {
     memory_scale: Option<CosineScale>,
     question_scale: Option<CosineScale>,
+    statement_scale: Option<CosineScale>,
     cosines: HashMap<MemoryId, f32>,
+    statement_cosines: HashMap<MemoryId, f32>,
+    sample: QuestionSample,
+    cue: Vec<f32>,
 }
 
 impl SemanticRelevance {
@@ -455,9 +498,104 @@ impl SemanticRelevance {
         self.question_scale.as_ref()
     }
 
-    /// Whether either population pair was measured.
+    pub fn statement_scale(&self) -> Option<&CosineScale> {
+        self.statement_scale.as_ref()
+    }
+
+    /// Whether any population pair was measured.
     pub fn calibrated(&self) -> bool {
-        self.memory_scale.is_some() || self.question_scale.is_some()
+        self.memory_scale.is_some()
+            || self.question_scale.is_some()
+            || self.statement_scale.is_some()
+    }
+
+    /// Measures the statement scale from the sampled questions' memories and
+    /// the cue's cosine to the closest statement of each of `hits`.
+    ///
+    /// The sampled memories are read in id order, [`STATEMENTS_PER_MEMORY`]
+    /// statements each, until [`STATEMENT_SAMPLE`] statements are held. Each
+    /// sampled question of a memory read pairs with every statement of that
+    /// memory as an answering pair. Each read memory's contrast questions
+    /// paired with its statements, and each sampled question paired with a
+    /// rotating share of the other read memories' statements, at most
+    /// [`UNRELATED_PAIRS`] in all, are the pairs that do not answer. A vector
+    /// whose width differs from the cue's is never compared, and without a
+    /// statement read the scale stays unmeasured.
+    pub fn measure_statements<R: StatementVectorReads>(
+        &mut self,
+        reads: &R,
+        hits: impl IntoIterator<Item = MemoryId>,
+    ) -> Result<(), R::Error> {
+        if self.sample.questions.is_empty() {
+            return Ok(());
+        }
+        let sources: BTreeSet<MemoryId> = self
+            .sample
+            .questions
+            .iter()
+            .map(|question| question.source)
+            .collect();
+        let mut statements: BTreeMap<MemoryId, Vec<QuantizedVector>> = BTreeMap::new();
+        let mut held = 0;
+        for source in sources {
+            if held >= STATEMENT_SAMPLE {
+                break;
+            }
+            let vectors = reads.statement_vectors(source, STATEMENTS_PER_MEMORY)?;
+            held += vectors.len();
+            statements.insert(source, vectors);
+        }
+        let read: Vec<(MemoryId, &QuantizedVector)> = statements
+            .iter()
+            .flat_map(|(memory, vectors)| vectors.iter().map(|vector| (*memory, vector)))
+            .collect();
+        let questions = self.sample.questions.len().max(1);
+        let per_question = (UNRELATED_PAIRS / questions).clamp(1, read.len().max(1));
+        let mut answering = Vec::new();
+        let mut other = Vec::new();
+        for (memory, own) in &statements {
+            for contrast in reads.contrast_vectors(*memory) {
+                let contrast = dequantized(&contrast);
+                other.extend(own.iter().filter_map(|s| dot_stored(&contrast, s)));
+            }
+        }
+        for (at, question) in self.sample.questions.iter().enumerate() {
+            if let Some(own) = statements.get(&question.source) {
+                answering.extend(own.iter().filter_map(|s| dot_stored(&question.vector, s)));
+            }
+            if read.is_empty() {
+                continue;
+            }
+            let start = at.wrapping_mul(per_question) % read.len();
+            for step in 0..per_question {
+                let (memory, statement) = read[(start + step) % read.len()];
+                if memory != question.source {
+                    other.extend(dot_stored(&question.vector, statement));
+                }
+            }
+        }
+        self.statement_scale = CosineScale::new(answering, other);
+        for hit in hits {
+            if self.statement_cosines.contains_key(&hit) {
+                continue;
+            }
+            let read;
+            let vectors = match statements.get(&hit) {
+                Some(vectors) => vectors,
+                None => {
+                    read = reads.statement_vectors(hit, STATEMENTS_PER_MEMORY)?;
+                    &read
+                }
+            };
+            let closest = vectors
+                .iter()
+                .filter_map(|statement| dot_stored(&self.cue, statement))
+                .reduce(f32::max);
+            if let Some(closest) = closest {
+                self.statement_cosines.insert(hit, closest);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -472,6 +610,10 @@ pub struct HitEvidence {
     pub question_cosine: Option<f32>,
     /// Confidence from `question_cosine` against the question populations.
     pub question: Option<f32>,
+    /// The cue's cosine to the hit's closest stored statement.
+    pub statement_cosine: Option<f32>,
+    /// Confidence from `statement_cosine` against the statement populations.
+    pub statement: Option<f32>,
     /// Share of the cue's relevance weight the hit holds.
     pub terms: Option<f32>,
     /// The reverse index admitted the hit.
@@ -492,6 +634,7 @@ impl HitEvidence {
         text: &[&str],
     ) -> Self {
         let cosine = semantic.cosines.get(&memory).copied();
+        let statement_cosine = semantic.statement_cosines.get(&memory).copied();
         let held: HashSet<String> = text.iter().flat_map(|text| lexical_terms(text)).collect();
         let unrefuted = |cosine: Option<f32>, scale: Option<&CosineScale>| {
             cosine
@@ -507,10 +650,15 @@ impl HitEvidence {
             question: question_cosine
                 .zip(semantic.question_scale.as_ref())
                 .map(|(cosine, scale)| scale.confidence(cosine)),
+            statement_cosine,
+            statement: statement_cosine
+                .zip(semantic.statement_scale.as_ref())
+                .map(|(cosine, scale)| scale.confidence(cosine)),
             terms: cue.coverage(&held),
             structured,
             uncertain: unrefuted(cosine, semantic.memory_scale.as_ref())
-                || unrefuted(question_cosine, semantic.question_scale.as_ref()),
+                || unrefuted(question_cosine, semantic.question_scale.as_ref())
+                || unrefuted(statement_cosine, semantic.statement_scale.as_ref()),
         }
     }
 
@@ -520,7 +668,7 @@ impl HitEvidence {
         if self.structured {
             return 1.0;
         }
-        [self.memory, self.question, self.terms]
+        [self.memory, self.question, self.statement, self.terms]
             .into_iter()
             .flatten()
             .fold(0.0, f32::max)
@@ -590,6 +738,7 @@ pub fn trace<'e>(
         verdict: verdict.into(),
         memory_scale: scale(semantic.memory_scale()),
         question_scale: scale(semantic.question_scale()),
+        statement_scale: scale(semantic.statement_scale()),
         hits: hits
             .map(|(memory, evidence)| RecallTraceHitEvidence {
                 memory_id: memory.raw(),
@@ -597,6 +746,8 @@ pub fn trace<'e>(
                 memory: evidence.memory,
                 question_cosine: evidence.question_cosine,
                 question: evidence.question,
+                statement_cosine: evidence.statement_cosine,
+                statement: evidence.statement,
                 terms: evidence.terms,
                 structured: evidence.structured,
                 confidence: evidence.confidence(),
@@ -607,6 +758,27 @@ pub fn trace<'e>(
 
 fn dot(left: &[f32], right: &[f32]) -> f32 {
     left.iter().zip(right).map(|(a, b)| a * b).sum()
+}
+
+fn dequantized(vector: &QuantizedVector) -> Vec<f32> {
+    vector
+        .values()
+        .iter()
+        .map(|&value| f32::from(value) * vector.scale())
+        .collect()
+}
+
+/// The cosine of a unit vector to a stored statement vector; `None` when
+/// their widths differ.
+fn dot_stored(vector: &[f32], stored: &QuantizedVector) -> Option<f32> {
+    (vector.len() == stored.values().len()).then(|| {
+        vector
+            .iter()
+            .zip(stored.values())
+            .map(|(&a, &b)| a * f32::from(b))
+            .sum::<f32>()
+            * stored.scale()
+    })
 }
 
 #[cfg(test)]

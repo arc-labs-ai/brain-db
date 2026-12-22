@@ -35,8 +35,8 @@ use brain_ops::index::text_indexer::{
 use brain_ops::writer::WalSinkError;
 use brain_ops::{ExactSpaceRefusal, OpError, RequestCaller};
 use brain_planner::executor::{
-    quantize, reduce, statement_vector_score as score, QuantizedVector, ResidentSpaceRecordsError,
-    ResidentSpaceUse, StatementVectorWidth,
+    quantize, reduce, QuantizedVector, ResidentSpaceRecordsError, ResidentSpaceUse,
+    StatementVectorWidth,
 };
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::{
@@ -109,8 +109,8 @@ pub enum DerivationBatch {
 
 /// Each member's answered questions, with a vector quantized at the statement
 /// vector width when the member carries embeddings and statement vectors are
-/// deployed. Each vector carries its cosines at that width to the member's
-/// contrast questions.
+/// deployed. Each vector carries the member's contrast questions quantized
+/// alike.
 fn hype_questions(
     members: &[SpaceDerivationMember],
     width: Option<StatementVectorWidth>,
@@ -138,17 +138,14 @@ fn hype_questions(
                     let vector = embeddings.zip(width).and_then(|(embeddings, width)| {
                         let reduced = reduce(embeddings.vectors().get(index)?, width)?;
                         let quantized = quantize(&reduced);
-                        let cosines = contrast
-                            .iter()
-                            .map(|other| {
-                                score(quantized.values(), quantized.scale(), other).clamp(-1.0, 1.0)
-                            })
-                            .collect();
                         HypeVector::new(
                             embeddings.model(),
                             quantized.values().to_vec(),
                             quantized.scale(),
-                            cosines,
+                            contrast
+                                .iter()
+                                .map(|other| (other.values().to_vec(), other.scale()))
+                                .collect(),
                         )
                         .ok()
                     });

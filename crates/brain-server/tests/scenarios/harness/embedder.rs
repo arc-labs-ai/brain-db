@@ -9,14 +9,19 @@
 //! orthogonal: an unrelated cue still has a nearest memory, at a low cosine.
 //!
 //! Two texts sharing more meaning words score a higher cosine; a paraphrase
-//! that uses only synonyms of a memory's words still reaches it. The scenario
-//! can make every embed fail, as an unreachable provider does.
+//! that uses only synonyms of a memory's words still reaches it. A scenario
+//! may instead embed the texts of [`MEASURED`] as a real model did: they take
+//! the top axes of the meaning width, below which words are placed, so a
+//! measured text and a counted one share no axis. The scenario can make every
+//! embed fail, as an unreachable provider does.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use brain_embed::{Dispatcher, VECTOR_DIM};
+
+use super::measured::MEASURED;
 
 /// The axis every text carries.
 const SHARED_AXIS: usize = 0;
@@ -27,6 +32,8 @@ const SYNONYM_AXES: usize = 32;
 /// Every axis lies within the narrowest width Brain compares vectors at (the
 /// statement-vector width), so a reduced vector keeps a text's whole meaning.
 const MEANING_AXES: usize = 256;
+/// The first axis of the measured texts' vectors.
+const MEASURED_AXES: usize = MEANING_AXES - MEASURED[0].1.len();
 
 /// Words that carry no meaning of their own.
 const STOPWORDS: &[&str] = &[
@@ -38,7 +45,11 @@ const STOPWORDS: &[&str] = &[
 
 pub struct MeaningEmbedder {
     synonyms: Vec<(&'static str, usize)>,
+    /// Word axes end here: below the measured texts' axes when they embed.
+    word_axes: usize,
     words: Mutex<HashMap<String, usize>>,
+    /// The measured texts embedded so far.
+    measured: Mutex<BTreeSet<&'static str>>,
     failing: AtomicBool,
     calls: AtomicUsize,
 }
@@ -46,7 +57,8 @@ pub struct MeaningEmbedder {
 impl MeaningEmbedder {
     /// `synonyms` pairs a word prefix with its synonym axis, below
     /// [`SYNONYM_AXES`]; prefixes sharing an axis mean the same.
-    pub fn new(synonyms: &[(&'static str, usize)]) -> Self {
+    /// With `measured`, the texts of [`MEASURED`] embed as the model did.
+    pub fn new(synonyms: &[(&'static str, usize)], measured: bool) -> Self {
         assert!(
             synonyms
                 .iter()
@@ -55,7 +67,13 @@ impl MeaningEmbedder {
         );
         Self {
             synonyms: synonyms.to_vec(),
+            word_axes: if measured {
+                MEASURED_AXES
+            } else {
+                MEANING_AXES
+            },
             words: Mutex::default(),
+            measured: Mutex::default(),
             failing: AtomicBool::new(false),
             calls: AtomicUsize::new(0),
         }
@@ -64,6 +82,11 @@ impl MeaningEmbedder {
     /// Whether every later embed fails as an unreachable provider does.
     pub fn set_failing(&self, failing: bool) {
         self.failing.store(failing, Ordering::SeqCst);
+    }
+
+    /// The measured texts embedded so far.
+    pub fn measured_texts(&self) -> BTreeSet<&'static str> {
+        self.measured.lock().expect("measured texts").clone()
     }
 
     /// Embed calls made so far, failed ones included.
@@ -82,14 +105,14 @@ impl MeaningEmbedder {
                     if let Some(axis) = words.get(word) {
                         return *axis;
                     }
-                    if next < MEANING_AXES {
+                    if next < self.word_axes {
                         words.insert(word.to_owned(), next);
                         return next;
                     }
                     let hash = word.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
                         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
                     });
-                    SYNONYM_AXES + (hash % (MEANING_AXES - SYNONYM_AXES) as u64) as usize
+                    SYNONYM_AXES + (hash % (self.word_axes - SYNONYM_AXES) as u64) as usize
                 },
                 |(_, axis)| *axis,
             )
@@ -97,6 +120,15 @@ impl MeaningEmbedder {
 
     pub fn vector_of(&self, text: &str) -> [f32; VECTOR_DIM] {
         let mut vector = [0.0f32; VECTOR_DIM];
+        if self.word_axes == MEASURED_AXES {
+            if let Some((known, measured)) = MEASURED.iter().find(|(known, _)| *known == text) {
+                self.measured.lock().expect("measured texts").insert(known);
+                vector[MEASURED_AXES..MEANING_AXES].copy_from_slice(measured);
+                let norm = vector.iter().map(|x| x * x).sum::<f32>().sqrt();
+                vector.iter_mut().for_each(|x| *x /= norm);
+                return vector;
+            }
+        }
         vector[SHARED_AXIS] = SHARED_WEIGHT;
         let lower = text.to_lowercase();
         for word in lower

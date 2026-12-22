@@ -2656,6 +2656,10 @@ pub struct RecallTraceRelevance {
     /// questions of different memories or a question and its memory's
     /// contrast questions.
     pub question_scale: Option<RecallTraceCosineScale>,
+    /// Question-to-statement cosines: a question to the statements of the
+    /// memory it was generated from, and a question to other memories'
+    /// statements or a memory's contrast question to its statements.
+    pub statement_scale: Option<RecallTraceCosineScale>,
     /// Every judged candidate, in rank order, including those a `NoMatch`
     /// answer did not return.
     pub hits: Vec<RecallTraceHitEvidence>,
@@ -2681,6 +2685,9 @@ pub struct RecallTraceHitEvidence {
     /// The cue's cosine to the memory's closest matched answered question.
     pub question_cosine: Option<f32>,
     pub question: Option<f32>,
+    /// The cue's cosine to the memory's closest stored statement.
+    pub statement_cosine: Option<f32>,
+    pub statement: Option<f32>,
     /// Share of the cue's relevance weight the memory's text and matched
     /// question hold.
     pub terms: Option<f32>,

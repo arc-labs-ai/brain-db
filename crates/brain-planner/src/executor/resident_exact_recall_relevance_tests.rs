@@ -5,8 +5,12 @@ use brain_index::tantivy_shard::tokenizer::lexical_terms;
 
 use super::super::cue_terms::WeightedCue;
 use super::super::StatementVectorWidth;
-use super::{CosineScale, HitEvidence, QuestionSample, Relevance, RelevanceScan};
+use super::{
+    CosineScale, HitEvidence, QuestionSample, Relevance, RelevanceScan, SemanticRelevance,
+    StatementVectorReads,
+};
 use crate::executor::resident_space_vectors::SampledQuestion;
+use crate::executor::{quantize, reduce, QuantizedVector};
 
 fn memory(slot: u64) -> MemoryId {
     MemoryId::from_raw(u128::from(slot))
@@ -135,6 +139,7 @@ fn term_coverage_or_a_structured_match_clears_a_hit_the_cosine_does_not_in_insur
             cosines: [(memory(1), 0.12_f32), (memory(2), 0.1)]
                 .into_iter()
                 .collect(),
+            ..super::SemanticRelevance::default()
         }
     };
     let covered = HitEvidence::judge(&semantic, &cue, (memory(1), None, false), &[texts[0]]);
@@ -253,7 +258,7 @@ fn judged_on_questions(scale: CosineScale, cosine: f32) -> (Relevance, HitEviden
     let semantic = super::SemanticRelevance {
         memory_scale: None,
         question_scale: Some(scale),
-        cosines: HashMap::new(),
+        ..super::SemanticRelevance::default()
     };
     let hit = HitEvidence::judge(
         &semantic,
@@ -347,4 +352,259 @@ fn the_refuted_region_shrinks_as_the_answering_sample_shrinks() {
         assert!(highest <= previous, "{count}: {highest} > {previous}");
         previous = highest;
     }
+}
+
+/// Cosines text-embedding-3-small measured at the 256-wide statement-vector
+/// prefix for the live one-memory space "On 14 March 2026, Priya Raman joined
+/// Halcyon Robotics as its head of research.": its two answered questions
+/// ("When did Priya Raman join Halcyon Robotics?", "What role did Priya Raman
+/// take at Halcyon Robotics?"), its two statements ("Priya Raman join Halcyon
+/// Robotics", "Priya Raman role head of research") and two contrast questions
+/// about the same person and organisation ("When did Priya Raman leave
+/// Halcyon Robotics?", "What role did Priya Raman take at Vireo Labs?").
+mod live {
+    /// The cosine between the two answered questions.
+    pub const QUESTION_PAIR: f32 = 0.9095;
+    /// Each answered question to each contrast question.
+    pub const QUESTION_CONTRAST: [f32; 4] = [0.921, 0.6752, 0.8862, 0.7585];
+    /// Each answered question to each statement.
+    pub const STATEMENT_ANSWERING: [f32; 4] = [0.9066, 0.5574, 0.8533, 0.6385];
+    /// Each contrast question to each statement.
+    pub const STATEMENT_CONTRAST: [f32; 4] = [0.8186, 0.5604, 0.6444, 0.6919];
+    /// "Where does Priya Raman work?": its closest question and statement.
+    pub const WORK: (f32, f32) = (0.6979, 0.7483);
+    /// "What colour is the sky on Mars?".
+    pub const MARS: (f32, f32) = (0.1052, 0.0806);
+    /// "Where does Arjun Mehta work?".
+    pub const ARJUN: (f32, f32) = (0.3517, 0.3504);
+}
+
+/// The live space's verdict on one hit whose closest question and statement
+/// lie at `cue`, judged with the statement scale or without it.
+fn judged_live(cue: (f32, f32), statements: bool) -> (Relevance, HitEvidence) {
+    let question_scale =
+        CosineScale::new(vec![live::QUESTION_PAIR], live::QUESTION_CONTRAST.to_vec());
+    let statement_scale = CosineScale::new(
+        live::STATEMENT_ANSWERING.to_vec(),
+        live::STATEMENT_CONTRAST.to_vec(),
+    );
+    let semantic = if statements {
+        SemanticRelevance {
+            question_scale,
+            statement_scale,
+            statement_cosines: [(memory(1), cue.1)].into_iter().collect(),
+            ..SemanticRelevance::default()
+        }
+    } else {
+        SemanticRelevance {
+            question_scale,
+            ..SemanticRelevance::default()
+        }
+    };
+    let hit = HitEvidence::judge(
+        &semantic,
+        &WeightedCue::unweighed(""),
+        (memory(1), Some(cue.0), false),
+        &[],
+    );
+    (Relevance::of(&[hit], &semantic), hit)
+}
+
+/// The live rung: two answered questions measure one answering pair that
+/// sits above the paraphrase, so the questions alone leave it unjudged; its
+/// closest statement lies among the pairs where a question meets a statement
+/// of its memory, and the recall is a match.
+#[test]
+fn a_two_question_paraphrase_its_questions_cannot_judge_matches_on_its_statements() {
+    let (questions_only, hit) = judged_live(live::WORK, false);
+    assert_eq!(questions_only, Relevance::Unjudged, "{hit:?}");
+    let (with_statements, hit) = judged_live(live::WORK, true);
+    assert_eq!(with_statements, Relevance::Matched, "{hit:?}");
+    assert!(
+        hit.statement.is_some_and(|confidence| confidence >= 0.5),
+        "{hit:?}"
+    );
+}
+
+/// On the same live scales, a question on a subject the memory never mentions
+/// is refuted on both and answers no match, and a question about another
+/// person never clears the memory.
+#[test]
+fn an_unrelated_cue_or_one_about_another_person_never_matches_on_the_live_scales() {
+    let (unrelated, hit) = judged_live(live::MARS, true);
+    assert_eq!(unrelated, Relevance::NoMatch, "{hit:?}");
+    let (other_person, hit) = judged_live(live::ARJUN, true);
+    assert_ne!(other_person, Relevance::Matched, "{hit:?}");
+    assert!(!hit.clears(), "{hit:?}");
+}
+
+/// A hit refuted on its question scale but not on its statement scale is not
+/// refuted: the recall stays unjudged until every measured scale refutes it.
+#[test]
+fn a_hit_is_no_match_only_when_every_measured_scale_refutes_it() {
+    let statement_scale = CosineScale::new(
+        live::STATEMENT_ANSWERING.to_vec(),
+        live::STATEMENT_CONTRAST.to_vec(),
+    )
+    .expect("scale");
+    let unrefuted = (0..=1000)
+        .map(|step| step as f32 / 1000.0)
+        .find(|&cosine| {
+            !statement_scale.refutes(cosine) && statement_scale.confidence(cosine) < 0.5
+        })
+        .expect("a cosine neither refuted nor cleared");
+    let (verdict, hit) = judged_live((live::MARS.0, unrefuted), true);
+    assert!(hit.uncertain && !hit.clears(), "{hit:?}");
+    assert_eq!(verdict, Relevance::Unjudged, "{hit:?}");
+}
+
+const WIDTH: u16 = 64;
+
+fn stored(vector: &[f32; VECTOR_DIM]) -> QuantizedVector {
+    let width = StatementVectorWidth::new(WIDTH).expect("width");
+    quantize(&reduce(vector, width).expect("prefix"))
+}
+
+/// Stored statement and contrast vectors by memory.
+#[derive(Default)]
+struct Stored {
+    statements: HashMap<MemoryId, Vec<QuantizedVector>>,
+    contrast: HashMap<MemoryId, Vec<QuantizedVector>>,
+}
+
+impl StatementVectorReads for Stored {
+    type Error = std::convert::Infallible;
+
+    fn statement_vectors(
+        &self,
+        memory: MemoryId,
+        limit: usize,
+    ) -> Result<Vec<QuantizedVector>, Self::Error> {
+        Ok(self
+            .statements
+            .get(&memory)
+            .map(|vectors| vectors.iter().take(limit).cloned().collect())
+            .unwrap_or_default())
+    }
+
+    fn contrast_vectors(&self, memory: MemoryId) -> Vec<QuantizedVector> {
+        self.contrast.get(&memory).cloned().unwrap_or_default()
+    }
+}
+
+/// The relevance a scan of `questions` measures for `cue`, with the stored
+/// vectors read for `hits`.
+fn measured(
+    questions: Vec<SampledQuestion>,
+    cue: &[f32; VECTOR_DIM],
+    stored: &Stored,
+    hits: &[MemoryId],
+) -> SemanticRelevance {
+    let width = StatementVectorWidth::new(WIDTH).expect("width");
+    let mut semantic = RelevanceScan::new(QuestionSample::new(questions), cue, width, 2)
+        .expect("cue")
+        .finish();
+    let Ok(()) = semantic.measure_statements(stored, hits.iter().copied());
+    semantic
+}
+
+/// One memory with one answered question, two statements and two contrast
+/// questions measures two answering pairs (the question with each statement)
+/// and four pairs that do not answer (each contrast question with each
+/// statement); a hit's statement cosine is its closest statement's.
+#[test]
+fn a_question_pairs_with_each_statement_of_its_memory_and_contrast_questions_with_them() {
+    let stored = Stored {
+        statements: [(
+            memory(1),
+            vec![stored(&toward(0, 0.9, 40)), stored(&toward(1, 0.9, 40))],
+        )]
+        .into_iter()
+        .collect(),
+        contrast: [(
+            memory(1),
+            vec![stored(&toward(5, 0.9, 41)), stored(&toward(6, 0.9, 41))],
+        )]
+        .into_iter()
+        .collect(),
+    };
+    let question = sampled(memory(1), &toward(0, 0.8, 41), &[0.2, 0.3]);
+    let semantic = measured(vec![question], &toward(1, 0.95, 40), &stored, &[memory(1)]);
+    let scale = semantic.statement_scale().expect("statement scale");
+    assert_eq!((scale.answering(), scale.other()), (2, 4));
+    let closest = semantic.statement_cosines[&memory(1)];
+    let expected = dot(&prefix(&toward(1, 0.95, 40)), &prefix(&toward(1, 0.9, 40)));
+    assert!((closest - expected).abs() < 0.02, "{closest} vs {expected}");
+    let hit = HitEvidence::judge(
+        &semantic,
+        &WeightedCue::unweighed(""),
+        (memory(1), None, false),
+        &[],
+    );
+    assert_eq!(
+        Relevance::of(&[hit], &semantic),
+        Relevance::Matched,
+        "{hit:?}"
+    );
+}
+
+/// A memory whose composer proposed no question has no answered question of
+/// its own; its statements are judged on the pairs the other memory measured.
+#[test]
+fn a_memory_without_questions_is_judged_on_the_pairs_other_memories_measured() {
+    let stored = Stored {
+        statements: [
+            (memory(1), vec![stored(&toward(0, 0.9, 40))]),
+            (
+                memory(2),
+                vec![stored(&toward(10, 0.9, 40)), stored(&toward(11, 0.9, 40))],
+            ),
+        ]
+        .into_iter()
+        .collect(),
+        contrast: [(memory(2), vec![stored(&toward(20, 0.9, 41))])]
+            .into_iter()
+            .collect(),
+    };
+    let questions = vec![
+        sampled(memory(2), &toward(10, 0.8, 41), &[0.1]),
+        sampled(memory(2), &toward(11, 0.8, 41), &[0.1]),
+    ];
+    let semantic = measured(questions, &toward(0, 0.85, 41), &stored, &[memory(1)]);
+    assert!(semantic.statement_scale().is_some());
+    let hit = HitEvidence::judge(
+        &semantic,
+        &WeightedCue::unweighed(""),
+        (memory(1), None, false),
+        &[],
+    );
+    assert!(hit.statement_cosine.is_some(), "{hit:?}");
+    assert_eq!(
+        Relevance::of(&[hit], &semantic),
+        Relevance::Matched,
+        "{hit:?}"
+    );
+}
+
+/// Without resident statement vectors (the statement set cold, of another
+/// model, or the memory's statements not yet embedded) no statement scale is
+/// measured and a hit is judged on its other evidence alone.
+#[test]
+fn without_stored_statement_vectors_a_hit_is_judged_on_its_questions_alone() {
+    let question = sampled(memory(1), &toward(0, 0.8, 41), &[0.2, 0.3]);
+    let semantic = measured(
+        vec![question],
+        &toward(0, 0.9, 40),
+        &Stored::default(),
+        &[memory(1)],
+    );
+    assert!(semantic.statement_scale().is_none());
+    assert!(semantic.statement_cosines.is_empty());
+    let hit = HitEvidence::judge(
+        &semantic,
+        &WeightedCue::unweighed(""),
+        (memory(1), Some(0.75), false),
+        &[],
+    );
+    assert_eq!((hit.statement_cosine, hit.statement), (None, None));
 }
