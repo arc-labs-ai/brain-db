@@ -1,7 +1,8 @@
 //! How a space's failures answer the caller and the extractor port.
 
 use brain_metadata::{
-    SpaceClaimCorruption, SpaceClaimError, SpaceDerivationCorruption, SpaceDerivationError,
+    OwnerRefusal, SpaceClaimCorruption, SpaceClaimError, SpaceDerivationCorruption,
+    SpaceDerivationError,
 };
 use brain_ops::OpError;
 use brain_planner::executor::ResidentSpaceRecordsError;
@@ -141,6 +142,47 @@ pub fn derivation_error(error: ResidentSpaceRecordsError) -> OpError {
     }
 }
 
+/// How the owner answers one batch member whose derivation its check refused.
+#[derive(Debug)]
+pub enum MemberRefusal {
+    /// The member's attempt no longer matches the memory's source, schema,
+    /// derivation generation or reservation. The member stays queued and is
+    /// loaded again against the current snapshot; the other members commit.
+    Stale(OwnerRefusal),
+    /// The member's derivation is refused; the other members commit.
+    Refused(String),
+    /// The store failed under the member. The whole batch faults, every
+    /// member stays queued, and the error names the store's cause.
+    Fault(SpaceDerivationPortError),
+}
+
+/// Classifies one batch member's refused derivation: a superseded attempt is
+/// stale, a refusal of the member's own rows is refused, and only a failure
+/// of the store faults the batch.
+pub fn member_refusal(error: SpaceDerivationError) -> MemberRefusal {
+    match error {
+        SpaceDerivationError::Assertion(
+            refusal @ (OwnerRefusal::SourceNotActive
+            | OwnerRefusal::StaleSourceRevision
+            | OwnerRefusal::StaleSchemaGeneration
+            | OwnerRefusal::StaleDerivationGeneration
+            | OwnerRefusal::ReservationExpired),
+        ) => MemberRefusal::Stale(refusal),
+        error @ SpaceDerivationError::Assertion(
+            OwnerRefusal::WrongScope
+            | OwnerRefusal::InvalidRows(_)
+            | OwnerRefusal::EffectsLimit
+            | OwnerRefusal::EffectsMismatch
+            | OwnerRefusal::Projection { .. }
+            | OwnerRefusal::TicketMismatch,
+        ) => MemberRefusal::Refused(error.to_string()),
+        other => match port_error(derivation_error(other.into())) {
+            SpaceDerivationPortError::Refused(reason) => MemberRefusal::Refused(reason),
+            fault => MemberRefusal::Fault(fault),
+        },
+    }
+}
+
 /// Milliseconds the extractor waits on backpressure that gave no estimate.
 const BACKPRESSURE_RETRY_AFTER_MS: u32 = 1000;
 
@@ -163,7 +205,10 @@ pub fn port_error(error: OpError) -> SpaceDerivationPortError {
         | OpError::NotFound { .. }
         | OpError::Conflict(_)
         | OpError::MemoryLifecycle(_)) => SpaceDerivationPortError::Refused(error.to_string()),
-        other => SpaceDerivationPortError::Unavailable(other.to_string()),
+        other => SpaceDerivationPortError::Unavailable(match other.server_detail() {
+            Some(detail) => format!("{other}: {detail}"),
+            None => other.to_string(),
+        }),
     }
 }
 
@@ -175,6 +220,50 @@ pub fn port_unavailable(error: impl std::fmt::Display) -> SpaceDerivationPortErr
 mod tests {
     use super::*;
     use brain_protocol::error::MemoryLifecycleReason;
+
+    #[test]
+    fn a_superseded_attempt_is_stale_not_a_storage_fault() {
+        for refusal in [
+            OwnerRefusal::SourceNotActive,
+            OwnerRefusal::StaleSourceRevision,
+            OwnerRefusal::StaleSchemaGeneration,
+            OwnerRefusal::StaleDerivationGeneration,
+            OwnerRefusal::ReservationExpired,
+        ] {
+            let answer = member_refusal(SpaceDerivationError::Assertion(refusal));
+            assert!(matches!(answer, MemberRefusal::Stale(_)), "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn a_member_whose_rows_the_owner_refuses_is_refused_alone() {
+        let invalid = brain_core::nodes::assertion_derivation::DerivationGeneration::new(0)
+            .expect_err("generation zero is invalid");
+        for refusal in [
+            OwnerRefusal::InvalidRows(invalid),
+            OwnerRefusal::EffectsLimit,
+            OwnerRefusal::EffectsMismatch,
+            OwnerRefusal::TicketMismatch,
+            OwnerRefusal::WrongScope,
+        ] {
+            let answer = member_refusal(SpaceDerivationError::Assertion(refusal));
+            assert!(matches!(answer, MemberRefusal::Refused(_)), "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn a_store_failure_faults_the_batch_naming_its_cause() {
+        let error = SpaceDerivationError::Storage(redb::StorageError::Corrupted(
+            "page checksum mismatch".into(),
+        ));
+        let MemberRefusal::Fault(SpaceDerivationPortError::Unavailable(detail)) =
+            member_refusal(error)
+        else {
+            panic!("a store failure faults the batch");
+        };
+        assert!(detail.contains("temporarily unavailable"), "{detail}");
+        assert!(detail.contains("page checksum mismatch"), "{detail}");
+    }
 
     #[test]
     fn memories_lifecycle_error_wire_extraction_refusal() {

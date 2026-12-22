@@ -62,8 +62,8 @@ use redb::ReadableTable;
 use super::admin::SchemaPageWrite;
 use super::custody::CustodyError;
 use super::errors::{
-    claim_error, custody_refusal, derivation_error, invalid_field, invalid_graph, port_error,
-    port_unavailable, unavailable, use_refusal,
+    claim_error, custody_refusal, derivation_error, invalid_field, invalid_graph, member_refusal,
+    port_error, port_unavailable, unavailable, use_refusal, MemberRefusal,
 };
 use super::hype_entities::resolve_question_entities;
 use super::registry::{JobClass, SlotKey, SlotRead};
@@ -1169,13 +1169,17 @@ impl DerivationBatch {
                 .expect("one checked member per recorded answer")
             {
                 Checked::Sealed(sealed) => *sealed,
-                Checked::Refused(error) => match port_error(error) {
-                    SpaceDerivationPortError::Refused(reason) => {
-                        *answer = MemberAnswer::Refused(reason);
-                        continue;
-                    }
-                    other => return Ok(Stage::Answer(Ok(Err(other)))),
-                },
+                Checked::Refused(MemberRefusal::Stale(_)) => {
+                    *answer = MemberAnswer::Stale;
+                    continue;
+                }
+                Checked::Refused(MemberRefusal::Refused(reason)) => {
+                    *answer = MemberAnswer::Refused(reason);
+                    continue;
+                }
+                Checked::Refused(MemberRefusal::Fault(fault)) => {
+                    return Ok(Stage::Answer(Ok(Err(fault))));
+                }
                 Checked::Unsealed(error) => match port_error(error) {
                     SpaceDerivationPortError::Refused(reason) => {
                         *answer = MemberAnswer::Refused(reason);
@@ -1517,8 +1521,9 @@ enum PlannedSettlement<'a> {
 enum Checked {
     /// Accepted, with its sealed record entry.
     Sealed(Box<(SpaceDerivation, SpaceDerivationEntry)>),
-    /// Refused by preparation or by the check.
-    Refused(OpError),
+    /// Refused by preparation or by the check: stale, refused, or a store
+    /// fault that ends the batch.
+    Refused(MemberRefusal),
     /// Accepted, but its entry could not be sealed.
     Unsealed(OpError),
 }
@@ -1562,7 +1567,15 @@ fn prepare_and_seal(
     let (accepted, refused) = prepared.into_parts();
     let mut checked: Vec<Option<Checked>> = planned.iter().map(|_| None).collect();
     for (index, error) in refused {
-        checked[index] = Some(Checked::Refused(derivation_error(error.into())));
+        let refusal = member_refusal(error);
+        if let MemberRefusal::Stale(cause) = &refusal {
+            tracing::debug!(
+                memory_id = %format_args!("{:032x}", u128::from(planned[index].memory_id)),
+                %cause,
+                "exact-space derivation member is stale; it reloads next cycle",
+            );
+        }
+        checked[index] = Some(Checked::Refused(refusal));
     }
     for (index, derivation) in accepted {
         checked[index] = Some(match seal_entry(&derivation, keys) {
@@ -1603,7 +1616,7 @@ fn prepare_member(
                 composed,
             )
             .map_err(|error| BatchFault::Op(invalid_field("assertions", &error)))?;
-            let prepared = brain_metadata::settlement_observations::measure(
+            let prepared = match brain_metadata::settlement_observations::measure(
                 member.memory_id,
                 attempt.source_revision(),
                 brain_core::derivation_timing::Stage::EntityResolution,
@@ -1612,8 +1625,10 @@ fn prepare_member(
                         None
                     })
                 },
-            )
-            .map_err(|error| BatchFault::Records(error.into()))?;
+            ) {
+                Ok(prepared) => prepared,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
             questions = resolve_question_entities(
                 ctx.records(),
                 ctx.keys(),

@@ -1006,6 +1006,7 @@ async fn do_extractor_cycle_inner(
         let (space, ()) = futures_util::future::join(derivation, entities_beside).await;
         work.drained += space.settled;
         work.deferred += space.deferred;
+        work.stale += space.stale;
         space_backing_off = space.backing_off;
         space_hinted = space.hinted;
         space_unvisited = space.unvisited;
@@ -1089,6 +1090,8 @@ async fn do_extractor_cycle_inner(
 struct ChunkReport {
     drained: usize,
     deferred: usize,
+    /// Deferred members the owner answered stale: each reloads next cycle.
+    stale: usize,
     partial: usize,
 }
 
@@ -1096,6 +1099,7 @@ impl std::ops::AddAssign for ChunkReport {
     fn add_assign(&mut self, other: Self) {
         self.drained += other.drained;
         self.deferred += other.deferred;
+        self.stale += other.stale;
         self.partial += other.partial;
     }
 }
@@ -1111,6 +1115,7 @@ impl CycleSummary {
         let ChunkReport {
             drained,
             deferred,
+            stale,
             partial,
         } = self.work;
         let cycle_ms = self.cycle_ms;
@@ -1120,6 +1125,7 @@ impl CycleSummary {
                 drained,
                 cycle_ms,
                 deferred,
+                stale,
                 partial,
                 in_flight,
                 "extractor cycle"
@@ -1129,6 +1135,7 @@ impl CycleSummary {
                 drained,
                 cycle_ms,
                 deferred,
+                stale,
                 partial,
                 in_flight,
                 "extractor cycle"
@@ -1158,6 +1165,9 @@ struct SpacePhaseReport {
     /// Memories left queued for a later cycle by the classifier budget, the
     /// deadline, shutdown, or a batch the owner committed only in part.
     deferred: usize,
+    /// Deferred members the owner answered stale: their attempt was
+    /// superseded, and each reloads against the current snapshot.
+    stale: usize,
     /// Memories waiting until their next extraction attempt.
     backing_off: usize,
     /// Members composed a second time because an earlier member committed a
@@ -1194,6 +1204,7 @@ impl SpacePhaseReport {
             settled = self.settled,
             abandoned = self.abandoned,
             deferred = self.deferred,
+            stale = self.stale,
             backing_off = self.backing_off,
             offers_refreshed = self.offers_refreshed,
             statements = self.statements,
@@ -1248,6 +1259,7 @@ impl SpacePhaseReport {
         self.settled += other.settled;
         self.abandoned += other.abandoned;
         self.deferred += other.deferred;
+        self.stale += other.stale;
         self.backing_off += other.backing_off;
         self.offers_refreshed += other.offers_refreshed;
         self.statements = self.statements.saturating_add(other.statements);
@@ -3271,8 +3283,15 @@ async fn commit_space_round(
                     .await;
                 }
                 DerivationMemberOutcome::Stale => {
+                    debug!(
+                        target: "brain_workers::extractor",
+                        memory_id = %format_args!("{:032x}", u128::from(id)),
+                        space = %target.space().0,
+                        "exact-space derivation member is stale; it reloads next cycle",
+                    );
                     worker.space_retries.lock().remove(target, id);
                     report.deferred += 1;
+                    report.stale += 1;
                 }
                 DerivationMemberOutcome::Refused(reason) => {
                     warn!(
@@ -17505,7 +17524,10 @@ define kind audit_entry {
                 ),
             );
             let stale = phase(&env, &port);
-            assert_eq!((stale.settled, stale.deferred, stale.abandoned), (0, 1, 0));
+            assert_eq!(
+                (stale.settled, stale.deferred, stale.stale, stale.abandoned),
+                (0, 1, 1, 0)
+            );
             assert_eq!(port.queued(target()), vec![id]);
             assert_eq!(env.worker.space_retries.lock().len, 0);
             assert_eq!(phase(&env, &port).settled, 1);
