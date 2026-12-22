@@ -1,10 +1,15 @@
 use redb::ReadableDatabase;
 
-use super::{InventoryBudget, InventoryMatch, ScopedRecallInventory};
+use super::{
+    AnswerTypeCandidate, ClassLabelFold, InventoryBudget, InventoryMatch, ScopedRecallInventory,
+};
+use crate::entity::types::entity_type_intern;
 use crate::schema::predicate::{predicate_intern, predicate_intern_open, ObjectConstraint};
 use crate::tables::entity_mention::fixture_entity_keys;
+use crate::tables::entity_type::{intern_open_class_type, OpenClassName};
 use crate::tables::fresh_db;
 use crate::tables::scope::RowScope;
+use crate::tables::scope::TypeScope;
 use crate::DeclScope;
 
 const SPACE: [u8; 16] = [0xA1; 16];
@@ -179,6 +184,231 @@ fn a_declared_predicate_resolves_by_its_folded_label_with_or_without_its_owner()
             InventoryMatch::Unknown,
         ]
     );
+}
+
+/// A suffix fold standing in for the space's lexical analyzer: `-ies` and a
+/// final `-y` fold to `-i`, then a final `-s` and `-ing` are dropped, so
+/// `party`/`parties` fold to `parti` and `painting`/`paint` both to `paint`.
+struct SuffixFold;
+
+impl ClassLabelFold for SuffixFold {
+    fn analyzer(&self) -> &str {
+        "suffix"
+    }
+
+    fn fold(&self, label: &str) -> String {
+        label
+            .split_whitespace()
+            .map(|word| {
+                let word = match word.strip_suffix("ies") {
+                    Some(stem) => format!("{stem}i"),
+                    None => word.strip_suffix('s').unwrap_or(word).to_owned(),
+                };
+                let word = word.strip_suffix("ing").unwrap_or(&word).to_owned();
+                match word.strip_suffix('y') {
+                    Some(stem) => format!("{stem}i"),
+                    None => word,
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+/// A fold that leaves nothing of any label.
+struct EmptyFold;
+
+impl ClassLabelFold for EmptyFold {
+    fn analyzer(&self) -> &str {
+        "empty"
+    }
+
+    fn fold(&self, _label: &str) -> String {
+        String::new()
+    }
+}
+
+/// Open classes coined in `SPACE`, by spelling.
+fn classes(db: &redb::Database, names: &[&str]) -> Vec<AnswerTypeCandidate> {
+    let wtxn = db.begin_write().unwrap();
+    let ids = names
+        .iter()
+        .map(|name| {
+            let class = OpenClassName::parse(name).unwrap();
+            let id =
+                intern_open_class_type(&wtxn, RowScope::from_bytes(1, SPACE), &class, T0).unwrap();
+            AnswerTypeCandidate::EntityType(id)
+        })
+        .collect();
+    wtxn.commit().unwrap();
+    ids
+}
+
+/// A span's classes as spelled, then folded.
+type SpelledAndFolded = (
+    InventoryMatch<AnswerTypeCandidate>,
+    InventoryMatch<AnswerTypeCandidate>,
+);
+
+/// Each span looked up as spelled, then folded by `fold`, in one inventory;
+/// and the probes all of them charged.
+fn answer_types(
+    db: &redb::Database,
+    fold: &dyn ClassLabelFold,
+    spans: &[&str],
+) -> (Vec<SpelledAndFolded>, usize) {
+    let rtxn = db.begin_read().unwrap();
+    let keys = fixture_entity_keys();
+    let admits_mention = |_: Option<_>, _| true;
+    let admits_source = |_: &_| true;
+    let inventory = ScopedRecallInventory::new(
+        &rtxn,
+        RowScope::from_bytes(1, SPACE),
+        &keys,
+        &admits_mention,
+        &admits_source,
+    );
+    let mut budget = InventoryBudget::new(256, PROBES, 128);
+    let found = spans
+        .iter()
+        .map(|span| {
+            (
+                inventory.lookup_answer_types(span, &mut budget).unwrap(),
+                inventory
+                    .lookup_folded_answer_types(span, fold, &mut budget)
+                    .unwrap(),
+            )
+        })
+        .collect();
+    (found, PROBES - budget.probes_left())
+}
+
+#[test]
+fn a_plural_answer_type_names_the_class_it_inflects_when_the_stem_differs_from_the_spelling() {
+    let (_dir, db) = fresh_db_in();
+    let [party, painting, tournament] = classes(&db, &["party", "painting", "tournament"])[..]
+    else {
+        unreachable!()
+    };
+    let (found, _) = answer_types(&db, &SuffixFold, &["parties", "paintings", "tournaments"]);
+    assert_eq!(
+        found,
+        [
+            (InventoryMatch::Unknown, InventoryMatch::Unique(party)),
+            (InventoryMatch::Unknown, InventoryMatch::Unique(painting)),
+            (InventoryMatch::Unknown, InventoryMatch::Unique(tournament)),
+        ]
+    );
+}
+
+#[test]
+fn classes_whose_folds_differ_never_bind_each_others_spans() {
+    let (_dir, db) = fresh_db_in();
+    let [party, part] = classes(&db, &["party", "part"])[..] else {
+        unreachable!()
+    };
+    let (found, _) = answer_types(&db, &SuffixFold, &["parties", "parts", "partings"]);
+    assert_eq!(
+        found,
+        [
+            (InventoryMatch::Unknown, InventoryMatch::Unique(party)),
+            (InventoryMatch::Unknown, InventoryMatch::Unique(part)),
+            (InventoryMatch::Unknown, InventoryMatch::Unique(part)),
+        ]
+    );
+}
+
+#[test]
+fn classes_that_fold_alike_are_all_candidates_while_each_spelling_still_names_its_own() {
+    let (_dir, db) = fresh_db_in();
+    let wtxn = db.begin_write().unwrap();
+    let declared = AnswerTypeCandidate::EntityType(
+        entity_type_intern(&wtxn, TypeScope::base(1), "Painting", vec![1], T0).unwrap(),
+    );
+    wtxn.commit().unwrap();
+    let [paint] = classes(&db, &["paint"])[..] else {
+        unreachable!()
+    };
+    let mut both = vec![declared, paint];
+    both.sort_unstable();
+    let (found, _) = answer_types(&db, &SuffixFold, &["painting", "paint", "paintings"]);
+    assert_eq!(
+        found,
+        [
+            (
+                InventoryMatch::Unique(declared),
+                InventoryMatch::Ambiguous(both.clone())
+            ),
+            (
+                InventoryMatch::Unique(paint),
+                InventoryMatch::Ambiguous(both.clone())
+            ),
+            (InventoryMatch::Unknown, InventoryMatch::Ambiguous(both)),
+        ]
+    );
+}
+
+#[test]
+fn a_folded_lookup_names_no_class_for_an_owned_span_or_another_spaces_class() {
+    let (_dir, db) = fresh_db_in();
+    let wtxn = db.begin_write().unwrap();
+    let class = OpenClassName::parse("party").unwrap();
+    intern_open_class_type(&wtxn, RowScope::from_bytes(1, OTHER_SPACE), &class, T0).unwrap();
+    wtxn.commit().unwrap();
+    classes(&db, &["tournament"]);
+    let (found, _) = answer_types(&db, &SuffixFold, &["parties", "brain:tournaments"]);
+    assert!(found
+        .iter()
+        .all(|(_, folded)| *folded == InventoryMatch::Unknown));
+}
+
+#[test]
+fn a_fold_that_leaves_nothing_compares_the_spelling() {
+    let (_dir, db) = fresh_db_in();
+    let [party] = classes(&db, &["party"])[..] else {
+        unreachable!()
+    };
+    let (found, _) = answer_types(&db, &EmptyFold, &["party", "parties"]);
+    assert_eq!(
+        found,
+        [
+            (InventoryMatch::Unique(party), InventoryMatch::Unique(party)),
+            (InventoryMatch::Unknown, InventoryMatch::Unknown),
+        ]
+    );
+}
+
+#[test]
+fn folded_class_labels_are_read_once_per_inventory_however_many_spans_are_looked_up() {
+    let (_dir, db) = fresh_db_in();
+    let names: Vec<String> = (0..200).map(|n| format!("class{n}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    classes(&db, &names);
+    let rtxn = db.begin_read().unwrap();
+    let keys = fixture_entity_keys();
+    let admits_mention = |_: Option<_>, _| true;
+    let admits_source = |_: &_| true;
+    let inventory = ScopedRecallInventory::new(
+        &rtxn,
+        RowScope::from_bytes(1, SPACE),
+        &keys,
+        &admits_mention,
+        &admits_source,
+    );
+    let mut budget = InventoryBudget::new(256, PROBES, 128);
+    inventory
+        .lookup_folded_answer_types("class0s", &SuffixFold, &mut budget)
+        .unwrap();
+    let first = PROBES - budget.probes_left();
+    for n in 0..74 {
+        let found = inventory
+            .lookup_folded_answer_types(&format!("class{n}s"), &SuffixFold, &mut budget)
+            .unwrap();
+        assert!(matches!(found, InventoryMatch::Unique(_)), "{found:?}");
+    }
+    let rest = PROBES - budget.probes_left() - first;
+    assert!(first > 200, "{first} probes read the labels");
+    assert!(rest <= 74, "{rest} probes after the first read");
 }
 
 fn fresh_db_in() -> (tempfile::TempDir, redb::Database) {

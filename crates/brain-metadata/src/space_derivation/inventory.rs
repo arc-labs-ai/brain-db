@@ -157,6 +157,19 @@ pub enum InventoryMatch<T> {
     Exhausted,
 }
 
+/// The folding a cue's words and a class label share before a folded
+/// answer-type lookup compares them, such as the space's lexical analyzer,
+/// under which an inflected spelling ("parties") and the label it inflects
+/// ("party") fold alike.
+pub trait ClassLabelFold {
+    /// Names the folding. Two folds with one name fold every label alike.
+    fn analyzer(&self) -> &str;
+
+    /// `label` folded. The label arrives lowercased, with `_` and `-` read
+    /// as spaces; an empty result leaves the label as it is.
+    fn fold(&self, label: &str) -> String;
+}
+
 /// The registry identity of an exact schema answer label.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum AnswerTypeCandidate {
@@ -300,6 +313,7 @@ pub struct ScopedRecallInventory<'a> {
     admits_mention: &'a dyn Fn(Option<SubjectId>, SessionId) -> bool,
     admits_source: &'a dyn Fn(&MemoryMetadata) -> bool,
     relation_labels: OnceCell<RelationLabels>,
+    folded_classes: OnceCell<FoldedClassLabels>,
 }
 
 /// The schema-declared and system predicates a space admits, keyed by
@@ -333,6 +347,36 @@ impl RelationLabels {
     }
 }
 
+/// Every entity type and hierarchy visible from the space, keyed by its
+/// unqualified label folded by one [`ClassLabelFold`]. Read once per
+/// inventory, that is once per pinned generation, so a cue's spans cost a
+/// map probe each; its size is bounded by the classes the space sees and the
+/// lookup allowance that reads them.
+struct FoldedClassLabels {
+    analyzer: String,
+    classes: HashMap<String, Vec<AnswerTypeCandidate>>,
+}
+
+impl FoldedClassLabels {
+    fn new(fold: &dyn ClassLabelFold) -> Self {
+        Self {
+            analyzer: fold.analyzer().to_owned(),
+            classes: HashMap::new(),
+        }
+    }
+
+    fn insert(&mut self, fold: &dyn ClassLabelFold, label: &str, class: AnswerTypeCandidate) {
+        let classes = self.classes.entry(class_label(fold, label)).or_default();
+        if !classes.contains(&class) {
+            classes.push(class);
+        }
+    }
+
+    fn get(&self, folded: &str) -> &[AnswerTypeCandidate] {
+        self.classes.get(folded).map_or(&[], Vec::as_slice)
+    }
+}
+
 impl<'a> ScopedRecallInventory<'a> {
     #[must_use]
     pub fn new(
@@ -349,6 +393,7 @@ impl<'a> ScopedRecallInventory<'a> {
             admits_mention,
             admits_source,
             relation_labels: OnceCell::new(),
+            folded_classes: OnceCell::new(),
         }
     }
 
@@ -617,6 +662,95 @@ impl<'a> ScopedRecallInventory<'a> {
         })
     }
 
+    /// The classes whose unqualified label folds, under `fold`, to what the
+    /// span folds to: `parties` names the class `party` when the analyzer
+    /// folds both alike. Classes whose folds differ never meet, and classes
+    /// whose labels fold alike are all candidates. A span with an owner
+    /// names no class here; [`Self::lookup_answer_types`] reads it as spelled.
+    pub fn lookup_folded_answer_types(
+        &self,
+        span: &str,
+        fold: &dyn ClassLabelFold,
+        budget: &mut InventoryBudget,
+    ) -> Result<InventoryMatch<AnswerTypeCandidate>, InventoryLookupError> {
+        lookup(span, budget, |span, budget, matches| {
+            if span.contains(':') {
+                return Ok(());
+            }
+            let query = class_label(fold, span);
+            budget.probe()?;
+            let read;
+            let labels = match self.folded_classes.get() {
+                Some(labels) if labels.analyzer == fold.analyzer() => labels,
+                Some(_) => {
+                    read = self.read_folded_classes(fold, budget)?;
+                    &read
+                }
+                None => {
+                    let labels = self.read_folded_classes(fold, budget)?;
+                    self.folded_classes.get_or_init(|| labels)
+                }
+            };
+            for class in labels.get(&query) {
+                budget.admit(matches, *class)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Every entity type the space's type chain resolves, narrowest scope
+    /// first so a narrower type shadows a wider one of the same name, and
+    /// every hierarchy visible from the space, each under its folded label.
+    fn read_folded_classes(
+        &self,
+        fold: &dyn ClassLabelFold,
+        budget: &mut InventoryBudget,
+    ) -> Result<FoldedClassLabels, InventoryLookupError> {
+        let mut labels = FoldedClassLabels::new(fold);
+        let scope = TypeScope::space(self.scope.namespace_id, self.scope.space_id_bytes);
+        let index = self.txn.open_table(ENTITY_TYPES_BY_SCOPE_TABLE)?;
+        let types = self.txn.open_table(ENTITY_TYPES_TABLE)?;
+        let mut shadowed = BTreeSet::new();
+        for (ns, space) in scope.chain() {
+            budget.probe()?;
+            let mut entries = index.range((ns, space, "")..=(ns, space, "\u{10FFFF}"))?;
+            while let Some(entry) = budget.next(&mut entries)? {
+                let (key, id) = entry?;
+                let (_, _, name) = key.value();
+                if !shadowed.insert(name.to_owned()) {
+                    continue;
+                }
+                budget.probe()?;
+                if let Some(row) = types.get(id.value())?.map(|row| row.value()) {
+                    if row.id().raw() == id.value() && row.namespace_id == ns && row.name == name {
+                        labels.insert(fold, name, AnswerTypeCandidate::EntityType(row.id()));
+                    }
+                }
+            }
+        }
+        let hierarchies = self.txn.open_table(RELATION_TYPES_TABLE)?;
+        self.visit_rungs(
+            RELATION_TYPES_BY_SCOPE_TABLE,
+            Rungs::All,
+            budget,
+            |qname, raw, budget| {
+                budget.probe()?;
+                if let Some(entry) = hierarchies.get(raw)? {
+                    let row = entry.value();
+                    if row.id().raw() == raw
+                        && row.is_hierarchy()
+                        && qname.split_once(':')
+                            == Some((row.namespace.as_str(), row.name.as_str()))
+                    {
+                        labels.insert(fold, &row.name, AnswerTypeCandidate::Hierarchy(row.id()));
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        Ok(labels)
+    }
+
     fn lookup_entity_types(
         &self,
         span: &str,
@@ -799,6 +933,18 @@ fn lookup<T: Ord>(
 
 fn schema_label(label: &str) -> String {
     fold_name(&label.replace(['_', '-'], " "))
+}
+
+/// `label` as a folded class lookup compares it: the schema label, folded by
+/// `fold` unless the fold leaves nothing.
+fn class_label(fold: &dyn ClassLabelFold, label: &str) -> String {
+    let label = schema_label(label);
+    let folded = fold_name(&fold.fold(&label));
+    if folded.is_empty() {
+        label
+    } else {
+        folded
+    }
 }
 
 #[cfg(all(test, not(miri)))]

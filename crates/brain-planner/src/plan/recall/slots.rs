@@ -4,7 +4,7 @@ use brain_core::{EntityId, PredicateId};
 use brain_index::tantivy_shard::tokenizer::lexical_terms;
 use brain_metadata::entity::ops::fold_name;
 use brain_metadata::tables::entity_mention::{
-    InventoryBudget, InventoryLookupError, InventoryMatch,
+    ClassLabelFold, InventoryBudget, InventoryLookupError, InventoryMatch,
 };
 
 use crate::query::{BoundQuery, QueryScope, RowPredicateSummary};
@@ -367,6 +367,35 @@ pub trait SlotInventory {
         span: &str,
         budget: &mut InventoryBudget,
     ) -> Result<InventoryMatch<AnswerTypeCandidate>, InventoryLookupError>;
+
+    /// The classes whose label the space's lexical analyzer folds as it folds
+    /// `span`, so an inflected answer type ("parties") names the class it
+    /// inflects ("party"). An inventory that holds its labels already folded
+    /// looks the folded span up as a label.
+    fn folded_answer_types(
+        &self,
+        span: &str,
+        budget: &mut InventoryBudget,
+    ) -> Result<InventoryMatch<AnswerTypeCandidate>, InventoryLookupError> {
+        match folded_label(span) {
+            Some(folded) => self.answer_types(&folded, budget),
+            None => Ok(InventoryMatch::Unknown),
+        }
+    }
+}
+
+/// The space's lexical analyzer as a class-label fold: a label folds to its
+/// analyzed terms, the form a cue's words take in the lexical index.
+struct LexicalClassFold;
+
+impl ClassLabelFold for LexicalClassFold {
+    fn analyzer(&self) -> &str {
+        "lexical"
+    }
+
+    fn fold(&self, label: &str) -> String {
+        lexical_terms(label).join(" ")
+    }
 }
 
 impl SlotInventory for ScopedRecallInventory<'_> {
@@ -392,6 +421,14 @@ impl SlotInventory for ScopedRecallInventory<'_> {
         budget: &mut InventoryBudget,
     ) -> Result<InventoryMatch<AnswerTypeCandidate>, InventoryLookupError> {
         self.lookup_answer_types(span, budget)
+    }
+
+    fn folded_answer_types(
+        &self,
+        span: &str,
+        budget: &mut InventoryBudget,
+    ) -> Result<InventoryMatch<AnswerTypeCandidate>, InventoryLookupError> {
+        self.lookup_folded_answer_types(span, &LexicalClassFold, budget)
     }
 }
 
@@ -585,10 +622,7 @@ impl<'a> RecallSlotInput<'a> {
             None => {
                 let found = cue.find(&mut occupied, deadline, |span| {
                     match self.inventory.answer_types(span, budget)? {
-                        InventoryMatch::Unknown => match folded_label(span) {
-                            Some(folded) => self.inventory.answer_types(&folded, budget),
-                            None => Ok(InventoryMatch::Unknown),
-                        },
+                        InventoryMatch::Unknown => self.inventory.folded_answer_types(span, budget),
                         found => Ok(found),
                     }
                 })?;
@@ -728,7 +762,7 @@ impl SpelledRelation {
 /// answer type ("tournaments") is looked up as the label it inflects
 /// ("tournament"). `None` when the analyzer leaves the span as it is.
 fn folded_label(span: &str) -> Option<String> {
-    let folded = lexical_terms(span).join(" ");
+    let folded = LexicalClassFold.fold(span);
     (!folded.is_empty() && folded != span).then_some(folded)
 }
 
@@ -980,9 +1014,10 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        folded_label, without_clitic, AnswerTypeCandidate, InventoryBudget, InventoryLookupError,
-        InventoryMatch, RecallSlotInput, RecallSlotStatus, SlotInventory, SlotResolution,
-        SlotStage, SlotStop, SpelledRelation, SubjectOperand, TraversalDirection, INVENTORY_PROBES,
+        folded_label, without_clitic, AnswerTypeCandidate, ClassLabelFold, InventoryBudget,
+        InventoryLookupError, InventoryMatch, LexicalClassFold, RecallSlotInput, RecallSlotStatus,
+        SlotInventory, SlotResolution, SlotStage, SlotStop, SpelledRelation, SubjectOperand,
+        TraversalDirection, INVENTORY_PROBES,
     };
     use crate::query::{BoundQuery, QueryScope, RowPredicateSummary};
     use brain_core::{EntityId, PredicateId, SpaceId};
@@ -1051,7 +1086,7 @@ mod tests {
         )
     }
 
-    fn bind(inventory: &Inventory, cue: &str) -> super::RecallSlots {
+    fn bind(inventory: &dyn SlotInventory, cue: &str) -> super::RecallSlots {
         let bound = BoundQuery::new(
             scope(),
             Some(cue),
@@ -1123,6 +1158,145 @@ mod tests {
         assert_eq!(folded_label("board games").as_deref(), Some("board game"));
         assert_eq!(folded_label("tournament"), None);
         assert_eq!(folded_label("dog"), None);
+    }
+
+    #[test]
+    fn the_lexical_class_fold_meets_a_plural_with_the_class_it_inflects_and_no_other() {
+        let fold = |label: &str| LexicalClassFold.fold(label);
+        for (plural, class) in [
+            ("parties", "party"),
+            ("paintings", "painting"),
+            ("tournaments", "tournament"),
+            ("board games", "board game"),
+        ] {
+            assert_eq!(fold(plural), fold(class), "{plural} / {class}");
+        }
+        assert_ne!(
+            fold("party"),
+            "party",
+            "the class's stem differs from its spelling"
+        );
+        assert_ne!(fold("parties"), fold("part"));
+        assert_ne!(fold("parts"), fold("party"));
+    }
+
+    /// One person and the classes `classes`, looked up as spelled and, folded
+    /// by the lexical analyzer on both sides, as the store's inventory does.
+    struct ClassInventory {
+        classes: &'static [(&'static str, u32)],
+    }
+
+    impl ClassInventory {
+        fn found(ids: Vec<u32>) -> InventoryMatch<AnswerTypeCandidate> {
+            let mut ids: Vec<_> = ids
+                .into_iter()
+                .map(|id| AnswerTypeCandidate::EntityType(brain_core::EntityTypeId::from(id)))
+                .collect();
+            match ids.len() {
+                0 => InventoryMatch::Unknown,
+                1 => InventoryMatch::Unique(ids.remove(0)),
+                _ => InventoryMatch::Ambiguous(ids),
+            }
+        }
+    }
+
+    impl SlotInventory for ClassInventory {
+        fn subjects(
+            &self,
+            span: &str,
+            budget: &mut InventoryBudget,
+        ) -> Result<InventoryMatch<EntityId>, InventoryLookupError> {
+            budget.probe()?;
+            Ok(match span {
+                "nate" => InventoryMatch::Unique(NATE),
+                _ => InventoryMatch::Unknown,
+            })
+        }
+
+        fn relations(
+            &self,
+            _span: &str,
+            budget: &mut InventoryBudget,
+        ) -> Result<InventoryMatch<PredicateId>, InventoryLookupError> {
+            budget.probe()?;
+            Ok(InventoryMatch::Unknown)
+        }
+
+        fn answer_types(
+            &self,
+            span: &str,
+            budget: &mut InventoryBudget,
+        ) -> Result<InventoryMatch<AnswerTypeCandidate>, InventoryLookupError> {
+            budget.probe()?;
+            Ok(Self::found(
+                self.classes
+                    .iter()
+                    .filter(|(label, _)| *label == span)
+                    .map(|(_, id)| *id)
+                    .collect(),
+            ))
+        }
+
+        fn folded_answer_types(
+            &self,
+            span: &str,
+            budget: &mut InventoryBudget,
+        ) -> Result<InventoryMatch<AnswerTypeCandidate>, InventoryLookupError> {
+            budget.probe()?;
+            let folded = LexicalClassFold.fold(span);
+            Ok(Self::found(
+                self.classes
+                    .iter()
+                    .filter(|(label, _)| LexicalClassFold.fold(label) == folded)
+                    .map(|(_, id)| *id)
+                    .collect(),
+            ))
+        }
+    }
+
+    fn class(id: u32) -> SlotResolution<AnswerTypeCandidate> {
+        SlotResolution::Resolved(AnswerTypeCandidate::EntityType(
+            brain_core::EntityTypeId::from(id),
+        ))
+    }
+
+    #[test]
+    fn a_plural_answer_type_binds_the_class_whose_stem_differs_from_its_spelling() {
+        let inventory = ClassInventory {
+            classes: &[
+                ("party", 1),
+                ("painting", 2),
+                ("tournament", 3),
+                ("part", 4),
+            ],
+        };
+        for (cue, id) in [
+            ("Which parties did Nate go to?", 1),
+            ("Which paintings did Nate sell?", 2),
+            ("Which tournaments did Nate enter?", 3),
+            ("Which parts did Nate order?", 4),
+        ] {
+            assert_eq!(bind(&inventory, cue).answer_type(), &class(id), "{cue}");
+        }
+    }
+
+    #[test]
+    fn a_spelled_class_keeps_its_own_binding_beside_a_class_that_folds_alike() {
+        let inventory = ClassInventory {
+            classes: &[("painting", 2), ("paint", 5)],
+        };
+        assert_eq!(
+            bind(&inventory, "Which painting did Nate sell?").answer_type(),
+            &class(2)
+        );
+        assert_eq!(
+            bind(&inventory, "Which paint did Nate buy?").answer_type(),
+            &class(5)
+        );
+        assert!(matches!(
+            bind(&inventory, "Which paintings did Nate sell?").answer_type(),
+            SlotResolution::Ambiguous(_)
+        ));
     }
 
     #[test]
