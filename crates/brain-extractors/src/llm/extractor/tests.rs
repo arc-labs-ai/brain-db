@@ -2829,3 +2829,21 @@ fn the_compose_schema_and_prompt_state_the_meaning_of_pro_forms_modality_and_kin
     assert!(super::INSTRUCTION.contains("preceding_turns"));
     assert!(super::INSTRUCTION.contains("pro_form"));
 }
+
+#[test]
+fn a_memorys_windows_compose_at_once_within_its_tenants_share_and_the_keys_waiter_room() {
+    use brain_llm::providers::limiter::WAITERS_PER_SLOT;
+
+    use super::LlmComposer;
+    use crate::framework::assertion_stages::ComposePort;
+
+    let resolver = ComposeTestResolver(Arc::new(MockClient::new("gpt-4o-mini", vec![])));
+    let namespace = "window-parallelism";
+    let composer = LlmComposer::new(&resolver, namespace, None);
+    let share = brain_llm::providers::pool::namespace_slots(namespace).capacity();
+    assert!(share > 1, "a tenant starts with more than one call");
+    assert_eq!(
+        composer.window_parallelism().get(),
+        share.min(1 + WAITERS_PER_SLOT)
+    );
+}

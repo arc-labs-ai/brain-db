@@ -2,7 +2,7 @@ use super::fact_validation::{fact_path, ValidationPath};
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::pin::Pin;
 use std::time::Instant;
 
@@ -632,4 +632,11 @@ pub trait ComposePort {
         &'a self,
         input: ComposeInput<'a>,
     ) -> StageFuture<'a, Result<StageOutput<ComposedAssertions>, ComposeFailure>>;
+
+    /// Windows of one memory this port composes at once, read when the
+    /// memory's windows are sent. Every call still waits for its provider's
+    /// call window, so this bounds one memory's share, never the provider's.
+    fn window_parallelism(&self) -> NonZeroUsize {
+        NonZeroUsize::MIN
+    }
 }

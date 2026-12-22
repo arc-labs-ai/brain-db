@@ -24,6 +24,7 @@ use brain_core::nodes::{SourceContext, Zone};
 use brain_core::time::TimePoint;
 use brain_core::{ExtractorId, Memory};
 use brain_core::{ExtractorKind, Statement, StatementObject, StatementValue, SubjectRef};
+use brain_llm::providers::limiter::WAITERS_PER_SLOT;
 use brain_llm::types::SystemBlock;
 use brain_llm::{
     CredentialOutcome, FailureClass, LlmCredentialResolver, LlmError, LlmMessage, LlmRequest,
@@ -176,6 +177,17 @@ impl<'a> LlmComposer<'a> {
 }
 
 impl ComposePort for LlmComposer<'_> {
+    /// The namespace's share of its provider key's adaptive call window, and
+    /// never more than one call plus the waiters the key queues per slot.
+    /// The tenant's compositions hold at most its share of the window, so
+    /// their windows together never queue more calls than the key admits as
+    /// waiters, and a window waits for a slot instead of being refused.
+    fn window_parallelism(&self) -> std::num::NonZeroUsize {
+        let share = brain_llm::providers::pool::namespace_slots(self.namespace).capacity();
+        std::num::NonZeroUsize::new(share.min(1 + WAITERS_PER_SLOT))
+            .unwrap_or(std::num::NonZeroUsize::MIN)
+    }
+
     fn compose<'a>(
         &'a self,
         input: ComposeInput<'a>,

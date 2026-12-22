@@ -10,6 +10,7 @@ use brain_core::nodes::assertion_derivation::{
     MAX_DETECTED_SPANS,
 };
 use futures_lite::future::or;
+use futures_util::stream::{self, StreamExt};
 use unicode_normalization::UnicodeNormalization;
 
 use super::{
@@ -155,7 +156,7 @@ pub async fn extract_assertions_observed<F: Future<Output = ()>>(
             return Ok((
                 fallback.map_value(|value| value.unavailable(DetectFailure::LimitExceeded)),
                 Err(reason.into()),
-            ))
+            ));
         }
     };
     let settled = OnceCell::new();
@@ -313,25 +314,43 @@ async fn compose_once<F: Future<Output = ()>>(
             .map_err(|_| ComposeFailure::LimitExceeded)?,
     )
     .map_err(|_| ComposeFailure::InvalidOutput)?;
-    // Window requests start without waiting for detection and carry the
-    // findings settled when each is sent.
+    // Windows are independent: each is composed from the memory and its own
+    // span alone, so up to the composer's window parallelism are in flight at
+    // once, each through the provider's call window. Requests start without
+    // waiting for detection and carry the findings settled when each is sent.
+    // Results merge in window order whatever order they answer in, so the
+    // composition is the one a sequential pass over the same replies makes.
     let window_count = windows.len().max(1);
     let mut merged = Merged::new(input.limits.candidates);
     let mut completed = 0;
-    for (index, span) in windows
+    let units = windows
         .iter()
         .copied()
         .chain(windows.is_empty().then_some(full))
-        .enumerate()
-    {
+        .enumerate();
+    let in_flight = composer.window_parallelism().get().min(window_count);
+    let timer = input
+        .observation
+        .map(|obs| obs.timing.start(Stage::Compose));
+    let located_before = input
+        .observation
+        .map(|obs| obs.timing.sample(Stage::LocateValidate).elapsed);
+    let call = |(index, span): (usize, Span)| {
         let unit = ComposeInput {
             window: (window_count > 1).then_some(span),
             ..input
         };
-        match request(composer, unit, timeout, sleep, index, window_count)
-            .await
-            .and_then(|output| merged.add(index as u32, output.into_value()))
-        {
+        async move {
+            let reply = request(composer, unit, timeout, sleep, index, window_count).await;
+            (index, span, reply)
+        }
+    };
+    let mut outcome = Outcome::Skipped;
+    let mut record = |index: usize, span: Span, reply: Result<_, ComposeFailure>| {
+        outcome = outcome.max(compose_outcome(&reply));
+        match reply.and_then(|output: StageOutput<ComposedAssertions>| {
+            merged.add(index as u32, output.into_value())
+        }) {
             Ok(()) => completed += 1,
             Err(reason) => merged.failures.push(ComposeWindowFailure {
                 window: index as u32,
@@ -339,6 +358,27 @@ async fn compose_once<F: Future<Output = ()>>(
                 reason,
             }),
         }
+    };
+    if in_flight == 1 {
+        for unit in units {
+            let (index, span, reply) = call(unit).await;
+            record(index, span, reply);
+        }
+    } else {
+        let mut replies = std::pin::pin!(stream::iter(units).map(call).buffered(in_flight));
+        while let Some((index, span, reply)) = replies.next().await {
+            record(index, span, reply);
+        }
+    }
+    if let (Some(timer), Some(observation), Some(located_before)) =
+        (timer, input.observation, located_before)
+    {
+        let located = observation
+            .timing
+            .sample(Stage::LocateValidate)
+            .elapsed
+            .saturating_sub(located_before);
+        timer.finish_excluding(outcome, located);
     }
     let can_recover = completed != 0
         || merged.failures.iter().any(|row| {
@@ -558,12 +598,12 @@ async fn request<F: Future<Output = ()>>(
     window: usize,
     window_count: usize,
 ) -> Result<StageOutput<ComposedAssertions>, ComposeFailure> {
-    let stage = if input.followup.is_some() {
-        Stage::SafetyNet
-    } else {
-        Stage::Compose
-    };
-    let timer = input.observation.map(|obs| obs.timing.start(stage));
+    // A window's composition is timed by its batch; the follow-up is its own
+    // stage.
+    let timer = input
+        .observation
+        .filter(|_| input.followup.is_some())
+        .map(|obs| obs.timing.start(Stage::SafetyNet));
     let located_before = input
         .observation
         .map(|obs| obs.timing.sample(Stage::LocateValidate).elapsed);
@@ -992,3 +1032,6 @@ mod tests;
 
 #[cfg(test)]
 mod deixis_tests;
+
+#[cfg(test)]
+mod window_tests;
