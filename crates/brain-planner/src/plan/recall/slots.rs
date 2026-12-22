@@ -161,8 +161,78 @@ pub enum RecallShape {
 pub enum RecallSlotStatus {
     Unbound,
     Complete,
+    /// Binding stopped at `stage`. Every slot bound before it is kept; the
+    /// stage's own slot and every later one stay unknown.
+    Partial {
+        stage: SlotStage,
+        stop: SlotStop,
+    },
     InputLimit,
+}
+
+impl RecallSlotStatus {
+    /// Whether the subjects and the relation were each bound to the end.
+    #[must_use]
+    pub fn binds_operands(self) -> bool {
+        matches!(
+            self,
+            Self::Complete
+                | Self::Partial {
+                    stage: SlotStage::AnswerType,
+                    ..
+                }
+        )
+    }
+}
+
+impl RecallSlotStatus {
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unbound => "unbound",
+            Self::Complete => "complete",
+            Self::Partial { .. } => "partial",
+            Self::InputLimit => "input_limit",
+        }
+    }
+}
+
+/// The slots a cue is bound in, in binding order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SlotStage {
+    Subjects,
+    Relation,
+    AnswerType,
+}
+
+impl SlotStage {
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Subjects => "subjects",
+            Self::Relation => "relation",
+            Self::AnswerType => "answer_type",
+        }
+    }
+}
+
+/// What stopped a binding stage.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SlotStop {
+    /// The shared inventory allowance ran out.
     WorkLimit,
+    /// The query deadline passed.
+    Deadline,
+}
+
+impl SlotStop {
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::WorkLimit => "work_limit",
+            Self::Deadline => "deadline",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -174,6 +244,7 @@ pub struct RecallSlots {
     filter: RowPredicateSummary,
     shape: RecallShape,
     status: RecallSlotStatus,
+    probes: usize,
 }
 
 impl RecallSlots {
@@ -187,6 +258,7 @@ impl RecallSlots {
             filter,
             shape: RecallShape::Unknown,
             status: RecallSlotStatus::Unbound,
+            probes: 0,
         }
     }
 
@@ -225,9 +297,15 @@ impl RecallSlots {
         self.status
     }
 
+    /// Inventory probes the binding charged, of [`INVENTORY_PROBES`].
+    #[must_use]
+    pub fn probes_used(&self) -> usize {
+        self.probes
+    }
+
     #[must_use]
     pub fn has_structured_match(&self) -> bool {
-        self.status == RecallSlotStatus::Complete
+        self.status.binds_operands()
             && self.filter != RowPredicateSummary::Contradictory
             && self.unresolved_slots().is_none()
     }
@@ -268,10 +346,58 @@ impl RecallSlots {
     }
 }
 
+/// The lookups a cue's slots are bound against, each charged to the one
+/// allowance the whole binding shares.
+pub trait SlotInventory {
+    fn subjects(
+        &self,
+        span: &str,
+        budget: &mut InventoryBudget,
+    ) -> Result<InventoryMatch<EntityId>, InventoryLookupError>;
+
+    fn relations(
+        &self,
+        span: &str,
+        budget: &mut InventoryBudget,
+    ) -> Result<InventoryMatch<PredicateId>, InventoryLookupError>;
+
+    fn answer_types(
+        &self,
+        span: &str,
+        budget: &mut InventoryBudget,
+    ) -> Result<InventoryMatch<AnswerTypeCandidate>, InventoryLookupError>;
+}
+
+impl SlotInventory for ScopedRecallInventory<'_> {
+    fn subjects(
+        &self,
+        span: &str,
+        budget: &mut InventoryBudget,
+    ) -> Result<InventoryMatch<EntityId>, InventoryLookupError> {
+        self.lookup_subjects(span, budget)
+    }
+
+    fn relations(
+        &self,
+        span: &str,
+        budget: &mut InventoryBudget,
+    ) -> Result<InventoryMatch<PredicateId>, InventoryLookupError> {
+        self.lookup_predicates(span, budget)
+    }
+
+    fn answer_types(
+        &self,
+        span: &str,
+        budget: &mut InventoryBudget,
+    ) -> Result<InventoryMatch<AnswerTypeCandidate>, InventoryLookupError> {
+        self.lookup_answer_types(span, budget)
+    }
+}
+
 /// The cue and hints from the request, with the inventory of its admitted view.
 pub struct RecallSlotInput<'a> {
     scope: QueryScope,
-    inventory: &'a ScopedRecallInventory<'a>,
+    inventory: &'a dyn SlotInventory,
     cue: &'a str,
     subject_hint: &'a str,
     time: RecallTimeConstraint,
@@ -279,7 +405,7 @@ pub struct RecallSlotInput<'a> {
 
 impl<'a> RecallSlotInput<'a> {
     #[must_use]
-    pub fn new(scope: QueryScope, inventory: &'a ScopedRecallInventory<'a>, cue: &'a str) -> Self {
+    pub fn new(scope: QueryScope, inventory: &'a dyn SlotInventory, cue: &'a str) -> Self {
         Self {
             scope,
             inventory,
@@ -330,22 +456,43 @@ impl<'a> RecallSlotInput<'a> {
 
         let mut budget =
             InventoryBudget::new(MAX_SPAN_BYTES, INVENTORY_PROBES, INVENTORY_CANDIDATES);
-        let found = self.resolve_spans(&cue, hint, &mut budget, bound.deadline());
-        match found {
-            Ok(Some(resolved)) => {
-                slots.shape = cue.shape(resolved.subjects.len());
-                slots.subjects = resolved.subjects;
-                slots.relation = resolved.relation;
-                slots.answer_type = resolved.answer_type;
-                slots.status = RecallSlotStatus::Complete;
-            }
-            Ok(None) => slots.status = RecallSlotStatus::InputLimit,
-            Err(InventoryLookupError::Exhausted) => slots.status = RecallSlotStatus::WorkLimit,
-            Err(error) => return Err(error),
-        }
+        let bound_spans = self.resolve_spans(&cue, hint, &mut budget, bound.deadline());
+        slots.probes = INVENTORY_PROBES - budget.probes_left();
+        let Some(resolved) = bound_spans? else {
+            slots.status = RecallSlotStatus::InputLimit;
+            return Ok(slots);
+        };
+        slots.shape = cue.shape(resolved.subjects.len());
+        slots.subjects = resolved.subjects;
+        slots.relation = resolved.relation;
+        slots.answer_type = resolved.answer_type;
+        slots.status = match resolved.stopped {
+            Some((stage, stop)) => RecallSlotStatus::Partial { stage, stop },
+            None => RecallSlotStatus::Complete,
+        };
+        let (stage, stop) = match slots.status {
+            RecallSlotStatus::Partial { stage, stop } => (Some(stage.label()), Some(stop.label())),
+            _ => (None, None),
+        };
+        tracing::debug!(
+            status = slots.status.label(),
+            stage,
+            stop,
+            probes = slots.probes as u64,
+            probe_allowance = INVENTORY_PROBES as u64,
+            cue_words = cue.tokens.len() as u64,
+            subjects = slots.subjects.len() as u64,
+            relation = slots.relation.resolved().is_some(),
+            "recall slots bound"
+        );
         Ok(slots)
     }
 
+    /// Bind subjects, then the relation, then the answer type, each over the
+    /// cue words the earlier stages left free. A stage the allowance or the
+    /// deadline stops leaves its slot unknown and ends binding; the stages
+    /// before it keep what they bound. `None` when the cue names more than
+    /// [`MAX_OPERANDS`] subjects.
     fn resolve_spans(
         &self,
         cue: &CueSpans,
@@ -356,10 +503,10 @@ impl<'a> RecallSlotInput<'a> {
         let mut occupied = 0;
         let mut possessors: Vec<String> = Vec::new();
         let subject_spans = cue.find(&mut occupied, deadline, |span| {
-            match self.inventory.lookup_subjects(span, budget)? {
+            match self.inventory.subjects(span, budget)? {
                 InventoryMatch::Unknown => match without_clitic(span) {
                     Some(host) => {
-                        let found = self.inventory.lookup_subjects(host, budget)?;
+                        let found = self.inventory.subjects(host, budget)?;
                         if !matches!(found, InventoryMatch::Unknown) {
                             possessors.push(span.to_owned());
                         }
@@ -370,22 +517,51 @@ impl<'a> RecallSlotInput<'a> {
                 found => Ok(found),
             }
         })?;
-        let hint = if hint.is_empty() {
+        let mut stopped = subject_spans.stop.map(|stop| (SlotStage::Subjects, stop));
+        let hint = if hint.is_empty() || stopped.is_some() {
+            None
+        } else if past(deadline) {
+            stopped = Some((SlotStage::Subjects, SlotStop::Deadline));
             None
         } else {
-            check_deadline(deadline)?;
-            let entity = into_slot(self.inventory.lookup_subjects(hint, budget)?)?;
-            (!subject_spans.iter().any(|(_, found)| *found == entity)).then_some(entity)
+            match self.inventory.subjects(hint, budget) {
+                Ok(InventoryMatch::Exhausted) | Err(InventoryLookupError::Exhausted) => {
+                    stopped = Some((SlotStage::Subjects, SlotStop::WorkLimit));
+                    None
+                }
+                Ok(found) => {
+                    let entity = into_slot(found);
+                    (!subject_spans
+                        .matches
+                        .iter()
+                        .any(|(_, found)| *found == entity))
+                    .then_some(entity)
+                }
+                Err(error) => return Err(error),
+            }
         };
-        if subject_spans.len() + hint.as_slice().len() > MAX_OPERANDS {
+        if subject_spans.matches.len() + hint.as_slice().len() > MAX_OPERANDS {
             return Ok(None);
         }
 
-        let relation_spans = cue.find(&mut occupied, deadline, |span| {
-            self.inventory.lookup_predicates(span, budget)
-        })?;
+        let relation_spans = match stopped {
+            None => {
+                let found = cue.find(&mut occupied, deadline, |span| {
+                    self.inventory.relations(span, budget)
+                })?;
+                match found.stop {
+                    Some(stop) => {
+                        stopped = Some((SlotStage::Relation, stop));
+                        Vec::new()
+                    }
+                    None => found.matches,
+                }
+            }
+            Some(_) => Vec::new(),
+        };
         let relation = merge_slots(&relation_spans);
         let mut subjects: Vec<_> = subject_spans
+            .matches
             .into_iter()
             .map(|(tokens, entity)| SubjectOperand {
                 direction: relation
@@ -404,14 +580,26 @@ impl<'a> RecallSlotInput<'a> {
             direction: relation.resolved().map(|_| TraversalDirection::Outgoing),
             possessor: false,
         }));
-        let answer_type = merge_slots(&cue.find(&mut occupied, deadline, |span| {
-            self.inventory.lookup_answer_types(span, budget)
-        })?);
-        check_deadline(deadline)?;
+        let answer_type = match stopped {
+            None => {
+                let found = cue.find(&mut occupied, deadline, |span| {
+                    self.inventory.answer_types(span, budget)
+                })?;
+                match found.stop {
+                    Some(stop) => {
+                        stopped = Some((SlotStage::AnswerType, stop));
+                        SlotResolution::Unknown
+                    }
+                    None => merge_slots(&found.matches),
+                }
+            }
+            Some(_) => SlotResolution::Unknown,
+        };
         Ok(Some(ResolvedSpans {
             subjects,
             relation,
             answer_type,
+            stopped,
         }))
     }
 }
@@ -453,8 +641,11 @@ pub fn text_subjects(
             _ => Ok(InventoryMatch::Ambiguous(named.into_iter().collect())),
         }
     })?;
+    if found.stop.is_some() {
+        return Err(InventoryLookupError::Exhausted);
+    }
     let mut entities = Vec::new();
-    for (_, slot) in found {
+    for (_, slot) in found.matches {
         if let SlotResolution::Resolved(entity) = slot {
             if !entities.contains(&entity) {
                 entities.push(entity);
@@ -546,6 +737,13 @@ struct ResolvedSpans {
     subjects: Vec<SubjectOperand>,
     relation: SlotResolution<PredicateId>,
     answer_type: SlotResolution<AnswerTypeCandidate>,
+    stopped: Option<(SlotStage, SlotStop)>,
+}
+
+/// The spans one binding stage matched, and what stopped it early.
+struct StageMatches<T> {
+    matches: Vec<CueMatch<T>>,
+    stop: Option<SlotStop>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -614,24 +812,42 @@ impl CueSpans {
         Some(Self { text, tokens })
     }
 
+    /// The longest free spans that name something, longest first, at most
+    /// [`MAX_SPAN_TOKENS`] words each. A span longer than [`MAX_SPAN_BYTES`]
+    /// names nothing. Stops at the first lookup the allowance refuses or once
+    /// the deadline passes, keeping the spans matched before it.
     fn find<T>(
         &self,
         occupied: &mut u64,
         deadline: Instant,
         mut lookup: impl FnMut(&str) -> Result<InventoryMatch<T>, InventoryLookupError>,
-    ) -> Result<Vec<CueMatch<T>>, InventoryLookupError> {
+    ) -> Result<StageMatches<T>, InventoryLookupError> {
         let mut matches = Vec::new();
-        for len in (1..=self.tokens.len().min(MAX_SPAN_TOKENS)).rev() {
+        let mut stop = None;
+        'spans: for len in (1..=self.tokens.len().min(MAX_SPAN_TOKENS)).rev() {
             for start in 0..=self.tokens.len() - len {
                 let mask = ((1_u64 << len) - 1) << start;
                 if *occupied & mask != 0 {
                     continue;
                 }
-                check_deadline(deadline)?;
+                if past(deadline) {
+                    stop = Some(SlotStop::Deadline);
+                    break 'spans;
+                }
                 let end = start + len;
                 let span =
                     trim_outer(&self.text[self.tokens[start].start..self.tokens[end - 1].end]);
-                let slot = into_slot(lookup(span)?)?;
+                if span.len() > MAX_SPAN_BYTES {
+                    continue;
+                }
+                let slot = match lookup(span) {
+                    Ok(InventoryMatch::Exhausted) | Err(InventoryLookupError::Exhausted) => {
+                        stop = Some(SlotStop::WorkLimit);
+                        break 'spans;
+                    }
+                    Ok(found) => into_slot(found),
+                    Err(error) => return Err(error),
+                };
                 if !matches!(slot, SlotResolution::Unknown) {
                     *occupied |= mask;
                     matches.push((start..end, slot));
@@ -639,7 +855,7 @@ impl CueSpans {
             }
         }
         matches.sort_unstable_by_key(|(tokens, _)| tokens.start);
-        Ok(matches)
+        Ok(StageMatches { matches, stop })
     }
 
     fn direction(
@@ -711,19 +927,16 @@ impl CueSpans {
     }
 }
 
-fn check_deadline(deadline: Instant) -> Result<(), InventoryLookupError> {
-    if Instant::now() >= deadline {
-        return Err(InventoryLookupError::Exhausted);
-    }
-    Ok(())
+fn past(deadline: Instant) -> bool {
+    Instant::now() >= deadline
 }
 
-fn into_slot<T>(found: InventoryMatch<T>) -> Result<SlotResolution<T>, InventoryLookupError> {
+/// An exhausted lookup supplies no candidate, so it reads as unknown.
+fn into_slot<T>(found: InventoryMatch<T>) -> SlotResolution<T> {
     match found {
-        InventoryMatch::Unknown => Ok(SlotResolution::Unknown),
-        InventoryMatch::Unique(value) => Ok(SlotResolution::Resolved(value)),
-        InventoryMatch::Ambiguous(values) => Ok(SlotResolution::Ambiguous(values)),
-        InventoryMatch::Exhausted => Err(InventoryLookupError::Exhausted),
+        InventoryMatch::Unknown | InventoryMatch::Exhausted => SlotResolution::Unknown,
+        InventoryMatch::Unique(value) => SlotResolution::Resolved(value),
+        InventoryMatch::Ambiguous(values) => SlotResolution::Ambiguous(values),
     }
 }
 
@@ -749,10 +962,145 @@ fn merge_slots<T: Copy + Ord>(matches: &[CueMatch<T>]) -> SlotResolution<T> {
 mod tests {
     use std::ops::Range;
 
+    use std::time::{Duration, Instant};
+
     use super::{
-        without_clitic, SlotResolution, SpelledRelation, SubjectOperand, TraversalDirection,
+        without_clitic, AnswerTypeCandidate, InventoryBudget, InventoryLookupError, InventoryMatch,
+        RecallSlotInput, RecallSlotStatus, SlotInventory, SlotResolution, SlotStage, SlotStop,
+        SpelledRelation, SubjectOperand, TraversalDirection, INVENTORY_PROBES,
     };
-    use brain_core::EntityId;
+    use crate::query::{BoundQuery, QueryScope, RowPredicateSummary};
+    use brain_core::{EntityId, PredicateId, SpaceId};
+    use brain_storage::{NamespaceUuid, SpaceIdentity};
+    use uuid::Uuid;
+
+    const NATE: EntityId = EntityId::from_bytes([2; 16]);
+    const JOANNA: EntityId = EntityId::from_bytes([3; 16]);
+    const SIGN_UP_FOR: u32 = 9;
+    const LONG_CUE: &str = "Considering everything Nate told Joanna over those months, what kind \
+                            of class did he finally sign up for last spring?";
+
+    /// An inventory of two people and one relation label, whose relation
+    /// lookup charges `probes_per_relation_span` probes for every span.
+    struct Inventory {
+        probes_per_relation_span: usize,
+    }
+
+    impl SlotInventory for Inventory {
+        fn subjects(
+            &self,
+            span: &str,
+            budget: &mut InventoryBudget,
+        ) -> Result<InventoryMatch<EntityId>, InventoryLookupError> {
+            budget.probe()?;
+            Ok(match span {
+                "nate" => InventoryMatch::Unique(NATE),
+                "joanna" => InventoryMatch::Unique(JOANNA),
+                _ => InventoryMatch::Unknown,
+            })
+        }
+
+        fn relations(
+            &self,
+            span: &str,
+            budget: &mut InventoryBudget,
+        ) -> Result<InventoryMatch<PredicateId>, InventoryLookupError> {
+            for _ in 0..self.probes_per_relation_span {
+                budget.probe()?;
+            }
+            Ok(match span {
+                "sign up for" => InventoryMatch::Unique(PredicateId::from(SIGN_UP_FOR)),
+                _ => InventoryMatch::Unknown,
+            })
+        }
+
+        fn answer_types(
+            &self,
+            _span: &str,
+            budget: &mut InventoryBudget,
+        ) -> Result<InventoryMatch<AnswerTypeCandidate>, InventoryLookupError> {
+            budget.probe()?;
+            Ok(InventoryMatch::Unknown)
+        }
+    }
+
+    fn scope() -> QueryScope {
+        QueryScope::from_authorized(
+            SpaceIdentity::new(
+                NamespaceUuid::parse_dir_name("00000000-0000-0000-0000-000000000001")
+                    .expect("valid test namespace"),
+                SpaceId(Uuid::from_u128(1)),
+                Uuid::from_u128(1),
+            )
+            .expect("valid test identity"),
+        )
+    }
+
+    fn bind(inventory: &Inventory, cue: &str) -> super::RecallSlots {
+        let bound = BoundQuery::new(
+            scope(),
+            Some(cue),
+            None,
+            RowPredicateSummary::Unfiltered,
+            10,
+            Instant::now() + Duration::from_secs(60),
+        )
+        .expect("valid bound query");
+        RecallSlotInput::new(scope(), inventory, cue)
+            .resolve(&bound)
+            .expect("binding reads no storage")
+    }
+
+    fn subjects(slots: &super::RecallSlots) -> Vec<Option<EntityId>> {
+        slots
+            .subjects()
+            .iter()
+            .map(|operand| operand.entity().resolved().copied())
+            .collect()
+    }
+
+    #[test]
+    fn a_long_question_binds_its_subjects_and_relation_when_each_span_costs_a_few_probes() {
+        let slots = bind(
+            &Inventory {
+                probes_per_relation_span: 2,
+            },
+            LONG_CUE,
+        );
+        assert_eq!(slots.status(), RecallSlotStatus::Complete);
+        assert_eq!(subjects(&slots), [Some(NATE), Some(JOANNA)]);
+        assert_eq!(
+            slots.relation(),
+            &SlotResolution::Resolved(PredicateId::from(SIGN_UP_FOR))
+        );
+        assert!(slots.probes_used() < 400, "{} probes", slots.probes_used());
+    }
+
+    #[test]
+    fn a_relation_lookup_that_exhausts_the_allowance_keeps_the_subjects_already_bound() {
+        // One probe per coined label per span, as a scan of 400 labels charges.
+        let slots = bind(
+            &Inventory {
+                probes_per_relation_span: 400,
+            },
+            LONG_CUE,
+        );
+        assert_eq!(
+            slots.status(),
+            RecallSlotStatus::Partial {
+                stage: SlotStage::Relation,
+                stop: SlotStop::WorkLimit,
+            }
+        );
+        assert_eq!(subjects(&slots), [Some(NATE), Some(JOANNA)]);
+        assert_eq!(slots.relation(), &SlotResolution::Unknown);
+        assert_eq!(slots.answer_type(), &SlotResolution::Unknown);
+        assert_eq!(slots.probes_used(), INVENTORY_PROBES);
+        assert!(!slots.has_structured_match());
+        assert!(slots
+            .unresolved_slots()
+            .is_some_and(|missing| missing.relation() && !missing.subject()));
+    }
 
     #[test]
     fn a_name_with_a_clitic_attached_is_looked_up_by_its_host() {

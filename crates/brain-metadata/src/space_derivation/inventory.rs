@@ -1,6 +1,7 @@
 //! Declaration and recall lookups in a pinned generation.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::OnceCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use brain_core::nodes::assertion_derivation::{
@@ -19,6 +20,7 @@ use redb::{ReadOnlyTable, ReadTransaction, ReadableTable, TableDefinition};
 use crate::entity::ops::{fold_name, EntityOpError};
 use crate::entity::subject_names::{subject_name_tag_normalized, SubjectNames};
 use crate::schema::declared::{ActiveVocabulary, DeclaredSchemaIds};
+use crate::schema::predicate::{open_predicate_prefix, predicate_stem, predicate_surface};
 use crate::space_schema::{
     read_space_schema, ActiveSchemaSnapshot, PredicateDecl, RelationTypeDecl, SchemaSnapshotLimits,
     SpaceSchemaCorruption, SpaceSchemaError,
@@ -116,7 +118,11 @@ impl InventoryBudget {
         self.candidates_left
     }
 
-    fn probe(&mut self) -> Result<(), InventoryLookupError> {
+    /// Charge one row lookup or cursor step.
+    ///
+    /// # Errors
+    /// [`InventoryLookupError::Exhausted`] once no probe is left.
+    pub fn probe(&mut self) -> Result<(), InventoryLookupError> {
         self.probes_left = self
             .probes_left
             .checked_sub(1)
@@ -293,6 +299,38 @@ pub struct ScopedRecallInventory<'a> {
     keys: &'a dyn EntityKeys,
     admits_mention: &'a dyn Fn(Option<SubjectId>, SessionId) -> bool,
     admits_source: &'a dyn Fn(&MemoryMetadata) -> bool,
+    relation_labels: OnceCell<RelationLabels>,
+}
+
+/// The schema-declared and system predicates a space admits, keyed by
+/// their folded label without and with their owner. Read once per
+/// inventory; its size is bounded by the declared schema, not by the
+/// predicates writes coin.
+#[derive(Default)]
+struct RelationLabels {
+    local: HashMap<String, Vec<PredicateId>>,
+    qualified: HashMap<String, Vec<PredicateId>>,
+}
+
+impl RelationLabels {
+    fn insert(&mut self, qname: &str, id: PredicateId) {
+        let local = qname.split_once(':').map_or(qname, |(_, local)| local);
+        for (labels, label) in [(&mut self.local, local), (&mut self.qualified, qname)] {
+            let ids = labels.entry(schema_label(label)).or_default();
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+
+    fn get(&self, query: &str) -> &[PredicateId] {
+        let labels = if query.contains(':') {
+            &self.qualified
+        } else {
+            &self.local
+        };
+        labels.get(query).map_or(&[], Vec::as_slice)
+    }
 }
 
 impl<'a> ScopedRecallInventory<'a> {
@@ -310,6 +348,7 @@ impl<'a> ScopedRecallInventory<'a> {
             keys,
             admits_mention,
             admits_source,
+            relation_labels: OnceCell::new(),
         }
     }
 
@@ -429,43 +468,122 @@ impl<'a> ScopedRecallInventory<'a> {
         Ok(false)
     }
 
+    /// The predicates a cue span names as a relation: a schema-declared or
+    /// system predicate whose label folds to the span, and an open predicate
+    /// coined in this exact space whose readable stem the span spells
+    /// (`sign up for` names `brain:sign_up_for--<digest>`). Each span costs a
+    /// map probe and one key range over its own stem, never a scan of the
+    /// space's predicates.
     pub fn lookup_predicates(
         &self,
         span: &str,
         budget: &mut InventoryBudget,
     ) -> Result<InventoryMatch<PredicateId>, InventoryLookupError> {
         lookup(span, budget, |span, budget, matches| {
+            let labels = self.relation_labels(budget)?;
+            let query = schema_label(span);
             budget.probe()?;
-            let active = read_space_schema(self.txn, self.scope)?;
-            let predicates = self.txn.open_table(PREDICATES_TABLE)?;
-            self.visit_labels(
-                PREDICATES_BY_SCOPE_TABLE,
-                span,
-                budget,
-                |qname, raw, budget| {
-                    let system = qname
-                        .split_once(':')
-                        .is_some_and(|(ns, _)| ns == SYSTEM_SCHEMA_NAMESPACE);
-                    let declared = active
-                        .as_ref()
-                        .is_some_and(|schema| schema.decls().predicate(qname).is_some());
-                    if active.is_some() && !system && !declared {
-                        return Ok(());
-                    }
-                    budget.probe()?;
-                    if let Some(entry) = predicates.get(raw)? {
-                        let row = entry.value();
-                        let declared_label = row.origin().is_schema_declared()
-                            && qname.split_once(':')
-                                == Some((row.namespace.as_str(), row.name.as_str()));
-                        if row.id().raw() == raw && (declared || declared_label) {
-                            budget.admit(matches, row.id())?;
-                        }
-                    }
-                    Ok(())
-                },
-            )
+            for id in labels.get(&query) {
+                budget.admit(matches, *id)?;
+            }
+            if !query.contains(':') {
+                self.lookup_open_predicates(&query, budget, matches)?;
+            }
+            Ok(())
         })
+    }
+
+    fn relation_labels(
+        &self,
+        budget: &mut InventoryBudget,
+    ) -> Result<&RelationLabels, InventoryLookupError> {
+        if let Some(labels) = self.relation_labels.get() {
+            return Ok(labels);
+        }
+        let labels = self.read_relation_labels(budget)?;
+        Ok(self.relation_labels.get_or_init(|| labels))
+    }
+
+    /// Every declared or system predicate label visible from the space. With
+    /// a space schema, a label of the space's own owner counts only while the
+    /// schema declares it; without one, a row declared by a schema upload
+    /// under that exact name counts.
+    fn read_relation_labels(
+        &self,
+        budget: &mut InventoryBudget,
+    ) -> Result<RelationLabels, InventoryLookupError> {
+        budget.probe()?;
+        let active = read_space_schema(self.txn, self.scope)?;
+        let predicates = self.txn.open_table(PREDICATES_TABLE)?;
+        let mut labels = RelationLabels::default();
+        self.visit_rungs(
+            PREDICATES_BY_SCOPE_TABLE,
+            Rungs::Declared,
+            budget,
+            |qname, raw, budget| {
+                let system = qname
+                    .split_once(':')
+                    .is_some_and(|(ns, _)| ns == SYSTEM_SCHEMA_NAMESPACE);
+                let declared = active
+                    .as_ref()
+                    .is_some_and(|schema| schema.decls().predicate(qname).is_some());
+                if active.is_some() && !system && !declared {
+                    return Ok(());
+                }
+                budget.probe()?;
+                if let Some(entry) = predicates.get(raw)? {
+                    let row = entry.value();
+                    let declared_label = row.origin().is_schema_declared()
+                        && qname.split_once(':')
+                            == Some((row.namespace.as_str(), row.name.as_str()));
+                    if row.id().raw() == raw && (declared || declared_label) {
+                        labels.insert(qname, row.id());
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        Ok(labels)
+    }
+
+    /// The open predicates coined in this exact space whose readable stem is
+    /// the stem of `query`: one key range under `brain:<stem>--`.
+    fn lookup_open_predicates(
+        &self,
+        query: &str,
+        budget: &mut InventoryBudget,
+        matches: &mut BTreeSet<PredicateId>,
+    ) -> Result<(), InventoryLookupError> {
+        let stem = predicate_stem(query);
+        let start = format!("{SYSTEM_SCHEMA_NAMESPACE}:{}", open_predicate_prefix(&stem));
+        let end = format!("{start}\u{10FFFF}");
+        let space = self.scope.space_id_bytes;
+        let index = self.txn.open_table(PREDICATES_BY_SCOPE_TABLE)?;
+        let predicates = self.txn.open_table(PREDICATES_TABLE)?;
+        budget.probe()?;
+        let mut entries = index.range((space, start.as_str())..=(space, end.as_str()))?;
+        while let Some(entry) = budget.next(&mut entries)? {
+            let (key, id) = entry?;
+            let (_, qname) = key.value();
+            let Some((_, name)) = qname.split_once(':') else {
+                continue;
+            };
+            if predicate_surface(name) != stem {
+                continue;
+            }
+            budget.probe()?;
+            let Some(row) = predicates.get(id.value())?.map(|row| row.value()) else {
+                continue;
+            };
+            if row.id().raw() == id.value()
+                && !row.origin().is_schema_declared()
+                && row.namespace == SYSTEM_SCHEMA_NAMESPACE
+                && row.name == name
+            {
+                budget.admit(matches, row.id())?;
+            }
+        }
+        Ok(())
     }
 
     pub fn lookup_answer_types(
@@ -558,6 +676,30 @@ impl<'a> ScopedRecallInventory<'a> {
     ) -> Result<(), InventoryLookupError> {
         let query = schema_label(span);
         let qualified = query.contains(':');
+        self.visit_rungs(table, Rungs::All, budget, |qname, raw, budget| {
+            let label = if qualified {
+                qname
+            } else {
+                qname.split_once(':').map_or(qname, |(_, local)| local)
+            };
+            if schema_label(label) == query {
+                visit(qname, raw, budget)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Visit each label visible from the space once, narrowest rung first:
+    /// the space's own rows, then the namespace base under the system owner
+    /// and the space's owner. A label a narrower rung holds shadows the same
+    /// qualified name in a wider one.
+    fn visit_rungs(
+        &self,
+        table: TableDefinition<'static, ([u8; 16], &'static str), u32>,
+        rungs: Rungs,
+        budget: &mut InventoryBudget,
+        mut visit: impl FnMut(&str, u32, &mut InventoryBudget) -> Result<(), InventoryLookupError>,
+    ) -> Result<(), InventoryLookupError> {
         let index = self.txn.open_table(table)?;
         budget.probe()?;
         let owner = self
@@ -571,30 +713,60 @@ impl<'a> ScopedRecallInventory<'a> {
             .filter(|name| *name != SYSTEM_SCHEMA_NAMESPACE)
             .map(|name| format!("{name}:"));
         let space = self.scope.space_id_bytes;
-        let overlay = (space != SPACE_BASE).then_some((space, ""));
-        let bases = std::iter::once(system.as_str())
-            .chain(owned.as_deref())
-            .map(|prefix| (SPACE_BASE, prefix));
+        let last = "\u{10FFFF}";
+        let mut ranges: Vec<([u8; 16], String, String)> = Vec::with_capacity(4);
+        if space != SPACE_BASE {
+            match rungs {
+                Rungs::All => ranges.push((space, String::new(), last.to_owned())),
+                // In a space's own rows the system owner holds only the open
+                // predicates writes coin there; a declared visit steps over them.
+                Rungs::Declared => {
+                    ranges.push((space, String::new(), system.clone()));
+                    ranges.push((
+                        space,
+                        format!("{SYSTEM_SCHEMA_NAMESPACE};"),
+                        last.to_owned(),
+                    ));
+                }
+            }
+        }
+        for prefix in std::iter::once(&system).chain(owned.as_ref()) {
+            ranges.push((SPACE_BASE, prefix.clone(), format!("{prefix}{last}")));
+        }
         let mut shadowed = BTreeSet::new();
-        for (rung, prefix) in overlay.into_iter().chain(bases) {
-            let end = format!("{prefix}\u{10FFFF}");
+        for (rung, start, end) in &ranges {
             budget.probe()?;
-            let mut entries = index.range((rung, prefix)..=(rung, end.as_str()))?;
+            let mut entries = index.range((*rung, start.as_str())..=(*rung, end.as_str()))?;
             while let Some(entry) = budget.next(&mut entries)? {
                 let (key, id) = entry?;
                 let (_, qname) = key.value();
-                let label = if qualified {
-                    qname
-                } else {
-                    qname.split_once(':').map_or(qname, |(_, local)| local)
-                };
-                if schema_label(label) == query && shadowed.insert(qname.to_owned()) {
+                if rungs == Rungs::Declared && is_open_name(qname) {
+                    continue;
+                }
+                if shadowed.insert(qname.to_owned()) {
                     visit(qname, id.value(), budget)?;
                 }
             }
         }
         Ok(())
     }
+}
+
+/// Which rows of a label index a visit reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rungs {
+    /// Every row visible from the space.
+    All,
+    /// Only names a schema declares: the open predicates a write coins are
+    /// looked up by their stem instead.
+    Declared,
+}
+
+/// Whether `qname` is an open predicate name under the system owner.
+fn is_open_name(qname: &str) -> bool {
+    qname.split_once(':').is_some_and(|(owner, name)| {
+        owner == SYSTEM_SCHEMA_NAMESPACE && predicate_surface(name) != name
+    })
 }
 
 fn lookup<T: Ord>(
@@ -628,3 +800,7 @@ fn lookup<T: Ord>(
 fn schema_label(label: &str) -> String {
     fold_name(&label.replace(['_', '-'], " "))
 }
+
+#[cfg(all(test, not(miri)))]
+#[path = "inventory_tests.rs"]
+mod tests;

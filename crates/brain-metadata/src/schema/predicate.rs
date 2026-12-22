@@ -1214,6 +1214,16 @@ pub fn predicate_stem(text: &str) -> String {
     stem
 }
 
+/// The start every open predicate name of `stem` shares: the stem and the
+/// separator before its sense digest. A name under it is an open name of
+/// exactly `stem` when [`predicate_surface`] reads `stem` back.
+///
+/// - `move_to` → `move_to--`, the start of `move_to--0a1b2c3d4e5f6071`.
+#[must_use]
+pub fn open_predicate_prefix(stem: &str) -> String {
+    format!("{stem}{OPEN_PREDICATE_SEPARATOR}")
+}
+
 /// The readable part of a predicate name: an open predicate name without its
 /// sense digest, any other name unchanged.
 ///

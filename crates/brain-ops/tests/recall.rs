@@ -53,7 +53,9 @@ use brain_index::{
     RankedItemId,
 };
 use brain_metadata::recovery::memory::seal_encode_source_context;
-use brain_metadata::schema::predicate::{predicate_intern, ObjectConstraint};
+use brain_metadata::schema::predicate::{
+    predicate_intern, predicate_intern_open, ObjectConstraint,
+};
 use brain_metadata::statement::{resolve::currency_byte, statement_retract, StatementEligibility};
 use brain_metadata::{
     entity_mention_record, entity_put,
@@ -1649,6 +1651,98 @@ fn subject_recall_resolves_names() {
                 }));
             }
         }
+    });
+}
+
+/// A space naming Avery North and Blair Frost, with `coined` open predicates
+/// no question word spells and the sense `sign up for`.
+fn coined_vocabulary_corpus(coined: usize) -> (Corpus, [EntityId; 2], PredicateId) {
+    let corpus = Corpus::new();
+    let space = corpus.0.space;
+    let sources = [
+        corpus.seed("Blue skies.", 42),
+        corpus.seed("Afternoon rain.", 42),
+    ];
+    let db = redb::Database::open(corpus.0.paths.records()).unwrap();
+    let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+    let people = [
+        corpus.entity(&txn, space, NAME, sources[0]),
+        corpus.entity(&txn, space, "Blair Frost", sources[1]),
+    ];
+    let space_bytes = corpus.scope(space).space_id_bytes;
+    for n in 0..coined {
+        predicate_intern_open(
+            &txn,
+            space_bytes,
+            &format!("relate{n} to"),
+            &format!("sense {n}"),
+            7,
+            1,
+        )
+        .unwrap();
+    }
+    let sign_up_for = predicate_intern_open(
+        &txn,
+        space_bytes,
+        "sign up for",
+        "enroll in a course or activity",
+        7,
+        1,
+    )
+    .unwrap();
+    txn.commit().unwrap();
+    drop(db);
+    (corpus, people, sign_up_for)
+}
+
+fn binds_subject(trace: &MultihopRecallTrace, entity: EntityId) -> bool {
+    trace
+        .slots
+        .iter()
+        .flat_map(|section| &section.rows)
+        .any(|slot| {
+            matches!(slot, RecallTraceSlot::Subject {
+            resolution: RecallTraceSlotResolution::Resolved { value },
+            ..
+        } if value.0 == entity.to_bytes())
+        })
+}
+
+#[test]
+fn a_long_question_in_a_space_of_many_coined_predicates_binds_every_person_it_names() {
+    run_in_glommio(|| async {
+        let (corpus, people, _) = coined_vocabulary_corpus(300);
+        let cue = "Considering everything Avery North told Blair Frost over those months, \
+                   what kind of class did they finally agree on last spring?";
+        assert!(cue.split_whitespace().count() >= 20);
+        let frame = corpus.recall(request(cue, ""), None).await.unwrap();
+        let trace = multihop(&frame);
+        for person in people {
+            assert!(binds_subject(trace, person), "{:?}", trace.slots);
+        }
+    });
+}
+
+#[test]
+fn a_question_spelling_a_coined_predicate_binds_it_as_the_relation() {
+    run_in_glommio(|| async {
+        let (corpus, [avery, _], sign_up_for) = coined_vocabulary_corpus(20);
+        let frame = corpus
+            .recall(request("What class did Avery North sign up for?", ""), None)
+            .await
+            .unwrap();
+        let trace = multihop(&frame);
+        assert!(binds_subject(trace, avery));
+        assert!(trace
+            .slots
+            .as_ref()
+            .unwrap()
+            .rows
+            .contains(&RecallTraceSlot::Relation {
+                resolution: RecallTraceSlotResolution::Resolved {
+                    value: sign_up_for.raw(),
+                },
+            }));
     });
 }
 
