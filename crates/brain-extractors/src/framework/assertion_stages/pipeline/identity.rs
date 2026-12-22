@@ -13,16 +13,24 @@
 //!   Holdings"). Only referents inside the role's quote are candidates.
 //! - **Other names.** A role the composer names with words of a detected or
 //!   listed name that spans exactly the role's quote gives the referent
-//!   that name as another spelling ("Robert Mensah, whom everyone calls
-//!   Bobby": the quote "Bobby" named Robert Mensah).
+//!   that name as another spelling: a nickname ("Robert Mensah, whom
+//!   everyone calls Bobby": the quote "Bobby" named Robert Mensah) or a part
+//!   of the name ("Priya and Tomasz have a call": the quote "Priya" named
+//!   Priya Raman). Every occurrence of that spelling in the memory is then
+//!   the referent, unless roles name the spelling as two referents ("Maria"
+//!   named Maria Chen in one fact and Maria Lopez in another): such a
+//!   spelling joins neither, and each role keeps the referent it names.
 //! - **Naming facts.** A fact stating a property of its subject whose object
 //!   the composer resolves to that same referent gives the referent the
 //!   object's quoted words as a name ("Leah's bakery is called Rise and
 //!   Crumb").
-//! - **Canonical name.** The composer's own names that the text spells as a
-//!   proper name outrank other proper names (detector spans, names given by
-//!   a naming fact), which outrank descriptions the composer named a role by
-//!   ("bakery"); among equals the first use in the text wins.
+//! - **Canonical name.** The name the composer gives a role quoting a part
+//!   of it as a detected or listed name is the referent's fuller name and
+//!   outranks every other spelling ("Priya Raman" over the quoted "Priya"). The
+//!   composer's own names that the text spells as a proper name outrank
+//!   other proper names (detector spans, names given by a naming fact),
+//!   which outrank descriptions the composer named a role by ("bakery");
+//!   among equals the first use in the text wins.
 //! - **A person and a non-person spelled alike.** A spelling the memory
 //!   cites both as a person and as another kind is two referents ("Georgia
 //!   moved to Georgia": a person and a place). A cited span takes the kind
@@ -77,6 +85,9 @@ enum Standing {
     /// A proper name the composer gives: listed in names, or the name part of
     /// a longer detected name.
     Named,
+    /// The name the composer gives a role whose quoted words are a detected
+    /// or listed name written as a part of it.
+    Given,
 }
 
 struct Spelling {
@@ -235,10 +246,18 @@ pub fn unify(
     referents.sort_by_key(|(span, _)| (span.start(), span.end()));
 
     let occurrences = occurrences(labels, text, findings, rows, &split, &mut spellings);
+    let ambiguous = ambiguous_spellings(text, &referents, &occurrences);
     for occurrence in &occurrences {
         if let Some(name) = &occurrence.named {
             classifier_names(text, &referents, occurrence, name, &mut spellings);
-            other_names(text, &referents, occurrence, name, &mut spellings);
+            other_names(
+                text,
+                &referents,
+                &ambiguous,
+                occurrence,
+                name,
+                &mut spellings,
+            );
         }
         identifier_names(text, &referents, occurrence, &mut spellings);
     }
@@ -434,7 +453,7 @@ fn weigh_evidence(
     let mut bare = vec![false; count];
     let mut composed = vec![false; count];
     for (index, row) in spellings.rows.iter().enumerate() {
-        if row.standing == Standing::Named
+        if row.standing >= Standing::Named
             || (row.standing == Standing::Proper && row.detected.is_none())
         {
             bare[roots[index]] = true;
@@ -633,12 +652,16 @@ fn classifier_names(
 }
 
 /// Joins a role the composer named with a detected or listed name that
-/// spans exactly the role's quoted words, shares no words with the
-/// composer's name and holds no other referent: the composer states those
-/// words are another name of its referent ("Bobby" named Robert Mensah).
+/// spans exactly the role's quoted words, is not the composer's name with
+/// extra words and holds no other referent: the composer states those words
+/// are another name of its referent ("Bobby" named Robert Mensah, "Priya"
+/// named Priya Raman). A composer's name holding the quoted name as a part
+/// is the referent's fuller name and becomes its canonical spelling. A
+/// spelling in `ambiguous` joins nothing.
 fn other_names(
     text: &str,
     referents: &[(Span, usize)],
+    ambiguous: &HashSet<String>,
     occurrence: &Occurrence,
     name: &str,
     spellings: &mut Spellings,
@@ -647,16 +670,55 @@ fn other_names(
         return;
     };
     let (cited, name) = (sense(cited), sense(name));
-    if cited == name || spells_inside(&cited, &name) || spells_inside(&name, &cited) {
+    if cited == name || spells_inside(&cited, &name) || ambiguous.contains(&cited) {
         return;
     }
     let within = inside(referents, occurrence.span);
-    if within.iter().any(|&(span, _)| span != occurrence.span) {
+    if within.is_empty() || within.iter().any(|&(span, _)| span != occurrence.span) {
         return;
     }
     for (_, spelling) in within {
         spellings.join(spelling, occurrence.spelling);
     }
+    if spells_inside(&name, &cited) {
+        let row = &mut spellings.rows[occurrence.spelling];
+        row.standing = row.standing.max(Standing::Given);
+    }
+}
+
+/// The quoted spellings that roles of the memory name by two or more
+/// different composer names, each role quoting exactly a detected or listed
+/// name: the spelling is shared by several referents.
+fn ambiguous_spellings(
+    text: &str,
+    referents: &[(Span, usize)],
+    occurrences: &[Occurrence],
+) -> HashSet<String> {
+    let mut named_as: HashMap<String, String> = HashMap::new();
+    let mut ambiguous = HashSet::new();
+    for occurrence in occurrences {
+        let (Some(name), Ok(cited)) = (&occurrence.named, occurrence.span.slice(text)) else {
+            continue;
+        };
+        let (cited, name) = (sense(cited), sense(name));
+        if cited == name
+            || !inside(referents, occurrence.span)
+                .iter()
+                .any(|&(span, _)| span == occurrence.span)
+        {
+            continue;
+        }
+        match named_as.entry(cited) {
+            Entry::Occupied(first) if *first.get() != name => {
+                ambiguous.insert(first.key().clone());
+            }
+            Entry::Occupied(_) => {}
+            Entry::Vacant(slot) => {
+                slot.insert(name);
+            }
+        }
+    }
+    ambiguous
 }
 
 /// Joins a slot that cites an identifier inside a longer name with that name

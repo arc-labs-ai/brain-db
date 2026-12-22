@@ -1118,3 +1118,136 @@ fn a_detected_name_the_composer_names_as_another_referent_is_that_referents_spel
         "{slots:?}"
     );
 }
+
+#[test]
+fn a_listed_short_name_a_role_names_by_a_fuller_name_is_that_one_referent() {
+    // Club calendar, as composed live: the memory writes only the first
+    // names, the composer lists them and names each quoted first name by the
+    // person's full name.
+    let text = "Priya and Tomasz have a book club call every first Monday of the month.";
+    let facts = vec![fact(
+        "Priya and Tomasz have a book club call every first Monday of the month",
+        "have",
+        json!([
+            {"role": "subject", "quote": "Priya", "name": "Priya Raman", "kind": "person"},
+            {"role": "participant", "quote": "Tomasz", "name": "Tomasz Novak", "kind": "person"}
+        ]),
+        None,
+    )];
+    let slots = ground(
+        text,
+        &[
+            detected("Priya", 0, "person", 0.95),
+            detected("Tomasz", 0, "person", 0.93),
+        ],
+        facts,
+        json!([{"name": "Priya", "kind": "person"}, {"name": "Tomasz", "kind": "person"}]),
+    );
+    assert_eq!(
+        identities(&slots, |cited| cited == "Priya"),
+        vec![("Priya Raman".to_owned(), Some("person"))],
+        "{slots:?}"
+    );
+    assert_eq!(
+        identities(&slots, |cited| cited == "Tomasz"),
+        vec![("Tomasz Novak".to_owned(), Some("person"))],
+        "{slots:?}"
+    );
+}
+
+#[test]
+fn every_occurrence_of_a_short_name_the_roles_name_one_way_is_that_referent() {
+    // Facilities log: one fact gives the short name a role named by the full
+    // name; another only mentions it, so grounding keeps it as a referent of
+    // that fact.
+    let text = "Priya booked the boardroom. Priya and Tomasz host the review.";
+    let facts = vec![
+        fact(
+            "Priya booked the boardroom",
+            "book",
+            json!([
+                {"role": "subject", "quote": "Priya", "name": "Priya Raman", "kind": "person"},
+                {"role": "object", "quote": "the boardroom", "name": "boardroom", "kind": "place"}
+            ]),
+            None,
+        ),
+        fact(
+            "Priya and Tomasz host the review",
+            "host",
+            json!([{"role": "subject", "quote": "Tomasz", "name": "Tomasz", "kind": "person"}]),
+            None,
+        ),
+    ];
+    let slots = ground(
+        text,
+        &[],
+        facts,
+        json!([{"name": "Priya", "kind": "person"}, {"name": "Tomasz", "kind": "person"}]),
+    );
+    assert_eq!(
+        slots.iter().filter(|slot| slot.cited == "Priya").count(),
+        2,
+        "the mention in the second fact is a referent of that fact: {slots:?}"
+    );
+    assert_eq!(
+        identities(&slots, |cited| cited == "Priya"),
+        vec![("Priya Raman".to_owned(), Some("person"))],
+        "{slots:?}"
+    );
+}
+
+#[test]
+fn a_short_name_the_roles_name_as_two_people_joins_neither() {
+    // Office notes: two people share a first name, and each role quoting the
+    // first name is named by a different full name.
+    let text = "Maria Chen and Maria Lopez share an office. Maria waters the plants and Maria orders lunch.";
+    let facts = vec![
+        fact(
+            "Maria Chen and Maria Lopez share an office",
+            "share",
+            json!([
+                {"role": "subject", "quote": "Maria Chen", "name": "Maria Chen", "kind": "person"},
+                {"role": "participant", "quote": "Maria Lopez", "name": "Maria Lopez", "kind": "person"}
+            ]),
+            None,
+        ),
+        fact(
+            "Maria waters the plants",
+            "water",
+            json!([{"role": "subject", "quote": "Maria", "name": "Maria Chen", "kind": "person"}]),
+            None,
+        ),
+        fact(
+            "Maria orders lunch",
+            "order",
+            json!([{"role": "subject", "quote": "Maria", "name": "Maria Lopez", "kind": "person"}]),
+            None,
+        ),
+    ];
+    let slots = ground(
+        text,
+        &[],
+        facts,
+        json!([
+            {"name": "Maria Chen", "kind": "person"},
+            {"name": "Maria Lopez", "kind": "person"},
+            {"name": "Maria", "kind": "person"}
+        ]),
+    );
+    assert_eq!(
+        identities(&slots, |cited| cited == "Maria Chen"),
+        vec![("Maria Chen".to_owned(), Some("person"))],
+        "{slots:?}"
+    );
+    assert_eq!(
+        identities(&slots, |cited| cited == "Maria Lopez"),
+        vec![("Maria Lopez".to_owned(), Some("person"))],
+        "{slots:?}"
+    );
+    let named: Vec<_> = slots
+        .iter()
+        .filter(|slot| slot.cited == "Maria" && slot.name != "Maria")
+        .map(|slot| slot.name.as_str())
+        .collect();
+    assert_eq!(named, vec!["Maria Chen", "Maria Lopez"], "{slots:?}");
+}

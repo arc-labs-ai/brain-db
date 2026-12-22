@@ -67,7 +67,9 @@ impl<'a> Deixis<'a> {
 /// names. A value whose cited surface is a referent's name becomes that
 /// referent's entity. A role the composer named becomes the referent inside
 /// its quote that spells the name (taking that referent's label), else the
-/// source identity of that name, else stays the named referent. Every other
+/// source identity of that name, else stays the named referent, and a
+/// referent spanning exactly its quote as a part of that name ("Priya" named
+/// Priya Raman) is that same referent. Every other
 /// referent inside the fact's evidence is kept as a `referent` qualifier,
 /// within the composed role budget `limit`; a detected span heading a quoted
 /// description the composer left unnamed, holding no other referent ("The
@@ -341,6 +343,15 @@ pub fn bind(
                     *value = entity(&referents[index], None);
                     property = Some(described);
                 } else {
+                    // A detected or listed name spanning exactly the quoted
+                    // words that is a part of the composer's name is the
+                    // role's own referent, never another one.
+                    used.extend(inside(&referents, quote).filter(|&index| {
+                        referents[index].span == quote
+                            && quote
+                                .slice(text)
+                                .is_ok_and(|part| spells_inside(&sense(spelling), &sense(part)))
+                    }));
                     named.proposed_type =
                         role_type("named referent", "referent the composer named")
                             .filter(|kind| kind.resolution() != EntityTypeResolution::Open);

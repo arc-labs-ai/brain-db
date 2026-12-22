@@ -187,11 +187,23 @@ async fn coordinated_subjects_both_become_entities_joined_by_their_fact() {
     lab.stop().await;
 }
 
+/// The person entities of the space, by canonical name.
+async fn people(lab: &mut Lab) -> Vec<Option<String>> {
+    let mut names: Vec<_> = lab
+        .entities()
+        .await
+        .into_iter()
+        .filter(|entity| entity.kind.as_deref() == Some("person"))
+        .map(|entity| entity.canonical_name)
+        .collect();
+    names.sort_unstable();
+    names
+}
+
 /// A memory that only says "Priya" while its role names the referent by the
 /// full name a composer knew from elsewhere (the ladder's recurring-call
 /// shape, written first): the listed name and the role are one referent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "BUG: written alone, the recurring-call memory (role quoting \"Priya\" named \"Priya Raman\", names list \"Priya\") yields two person entities, \"Priya Raman\" (alias Priya) and a separate \"Priya\"; likewise \"Tomasz Novak\" and \"Tomasz\""]
 async fn a_listed_name_a_role_resolves_to_a_fuller_name_is_one_entity() {
     let mut lab = Lab::boot(Setup::default()).await;
     let (memory, composition) = fixtures::recurring_call();
@@ -199,9 +211,126 @@ async fn a_listed_name_a_role_resolves_to_a_fuller_name_is_one_entity() {
 
     let priya = lab.entity("Priya").await;
     assert_eq!(priya.canonical_name.as_deref(), Some(PRIYA));
+    assert_eq!(lab.entity(PRIYA).await.entity_id, priya.entity_id);
     assert_eq!(
         lab.entity("Tomasz").await.canonical_name.as_deref(),
         Some(TOMASZ)
+    );
+    assert_eq!(
+        people(&mut lab).await,
+        [Some(PRIYA.to_owned()), Some(TOMASZ.to_owned())],
+        "each person is one entity"
+    );
+    lab.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fuller_name_a_role_gives_a_short_name_the_composer_does_not_list_is_one_entity() {
+    let mut lab = Lab::boot(Setup::default()).await;
+    let (memory, _) = fixtures::recurring_call();
+    let composition = Composition::new().fact(
+        Fact::new(
+            "Priya and Tomasz have a book club call every first Monday of the month",
+            "have",
+            "take part in a scheduled event",
+        )
+        .subject(Role::resolved("Priya", PRIYA, Kind::Person))
+        .role(
+            "participant",
+            Role::resolved("Tomasz", TOMASZ, Kind::Person),
+        )
+        .object(Role::literal("a book club call")),
+    );
+    lab.write(&memory, &composition).await.settled();
+
+    assert_eq!(
+        people(&mut lab).await,
+        [Some(PRIYA.to_owned()), Some(TOMASZ.to_owned())],
+        "each quoted first name is the person its role names"
+    );
+    lab.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_listed_short_name_a_role_names_by_itself_is_one_entity_of_that_name() {
+    let mut lab = Lab::boot(Setup::default()).await;
+    let (memory, _) = fixtures::recurring_call();
+    let composition = Composition::new()
+        .fact(
+            Fact::new(
+                "Priya and Tomasz have a book club call every first Monday of the month",
+                "have",
+                "take part in a scheduled event",
+            )
+            .subject(Role::named("Priya", Kind::Person))
+            .role("participant", Role::named("Tomasz", Kind::Person))
+            .object(Role::literal("a book club call")),
+        )
+        .name("Priya", Kind::Person)
+        .name("Tomasz", Kind::Person);
+    lab.write(&memory, &composition).await.settled();
+
+    assert_eq!(
+        people(&mut lab).await,
+        [Some("Priya".to_owned()), Some("Tomasz".to_owned())]
+    );
+    lab.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_listed_name_a_role_quotes_without_naming_is_one_entity_by_that_name() {
+    let mut lab = Lab::boot(Setup::default()).await;
+    let (memory, _) = fixtures::recurring_call();
+    let composition = Composition::new()
+        .fact(
+            Fact::new(
+                "Priya and Tomasz have a book club call every first Monday of the month",
+                "have",
+                "take part in a scheduled event",
+            )
+            .subject(Role::literal("Priya"))
+            .role("participant", Role::literal("Tomasz"))
+            .object(Role::literal("a book club call")),
+        )
+        .name("Priya", Kind::Person)
+        .name("Tomasz", Kind::Person);
+    lab.write(&memory, &composition).await.settled();
+
+    assert_eq!(
+        people(&mut lab).await,
+        [Some("Priya".to_owned()), Some("Tomasz".to_owned())],
+        "with no name from the composer each listed name is its own spelling"
+    );
+    lab.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_mention_of_a_short_name_one_memory_names_one_way_is_one_entity() {
+    let mut lab = Lab::boot(Setup::default()).await;
+    let text = "Priya booked the boardroom. Priya and Tomasz host the review.";
+    let composition = Composition::new()
+        .fact(pair(
+            "Priya booked the boardroom",
+            "book",
+            Role::resolved("Priya", PRIYA, Kind::Person),
+            Role::literal("the boardroom"),
+        ))
+        .fact(pair(
+            "Priya and Tomasz host the review",
+            "host",
+            Role::named("Tomasz", Kind::Person),
+            Role::literal("the review"),
+        ))
+        .name("Priya", Kind::Person)
+        .name("Tomasz", Kind::Person);
+    lab.write(&Memory::new(text), &composition).await.settled();
+
+    let priya = lab.entity("Priya").await;
+    assert_eq!(priya.canonical_name.as_deref(), Some(PRIYA));
+    assert_eq!(
+        people(&mut lab).await,
+        [Some(PRIYA.to_owned()), Some("Tomasz".to_owned())],
+        "the mention no role holds is Priya Raman too"
     );
     lab.stop().await;
 }
@@ -265,6 +394,57 @@ async fn different_people_sharing_a_first_name_are_not_merged() {
             .any(|alias| alias.eq_ignore_ascii_case("Maria Chen")),
         "neither person takes the other's name"
     );
+    lab.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_people_one_memory_calls_by_one_first_name_stay_two_entities() {
+    let mut lab = Lab::boot(Setup::default()).await;
+    let text =
+        "Maria Chen and Maria Lopez share an office. Maria waters the plants and Maria orders lunch.";
+    let composition = Composition::new()
+        .fact(
+            Fact::new(
+                "Maria Chen and Maria Lopez share an office",
+                "share",
+                "use together",
+            )
+            .subject(Role::named("Maria Chen", Kind::Person))
+            .role("participant", Role::named("Maria Lopez", Kind::Person))
+            .object(Role::literal("an office")),
+        )
+        .fact(pair(
+            "Maria waters the plants",
+            "water",
+            Role::resolved("Maria", "Maria Chen", Kind::Person),
+            Role::literal("the plants"),
+        ))
+        .fact(pair(
+            "Maria orders lunch",
+            "order",
+            Role::resolved("Maria", "Maria Lopez", Kind::Person),
+            Role::literal("lunch"),
+        ))
+        .name("Maria Chen", Kind::Person)
+        .name("Maria Lopez", Kind::Person)
+        .name("Maria", Kind::Person);
+    lab.write(&Memory::new(text), &composition).await.settled();
+
+    let chen = lab.entity("Maria Chen").await;
+    let lopez = lab.entity("Maria Lopez").await;
+    assert_ne!(
+        chen.entity_id, lopez.entity_id,
+        "one first name shared in one memory keeps two people"
+    );
+    for (person, other) in [(&chen, "Maria Lopez"), (&lopez, "Maria Chen")] {
+        assert!(
+            !person
+                .aliases
+                .iter()
+                .any(|alias| alias.eq_ignore_ascii_case(other)),
+            "neither person takes the other's name: {person:?}"
+        );
+    }
     lab.stop().await;
 }
 
