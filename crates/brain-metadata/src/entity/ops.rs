@@ -2433,8 +2433,8 @@ pub fn entity_put(
 pub const OPEN_ASSERTION_ENTITY_TYPE: EntityTypeId = EntityTypeId(0);
 
 /// Create an assertion entity with the open `kind` its creating evidence
-/// gives it. The kind is fixed for the entity's lifetime, so every count
-/// derived from it stays consistent across later citations and forgets.
+/// gives it. A kind once held is never replaced; an entity created without
+/// one takes the first kind later evidence gives it ([`entity_settle_kind`]).
 pub fn put_assertion_entity(
     wtxn: &WriteTransaction,
     keys: &dyn EntityKeys,
@@ -3190,6 +3190,29 @@ fn read_entity_inside_wtxn(
     let t = wtxn.open_table(ENTITIES_TABLE)?;
     let row: Option<EntityMetadata> = t.get(&id.to_bytes())?.map(|g| g.value());
     Ok(row)
+}
+
+/// Gives `kind` to the live entity `id` when it holds none. An entity
+/// created without a kind takes the first kind evidence gives it, and keeps
+/// it: a kind it holds is never replaced. A missing or merged entity is left
+/// as it is.
+/// - Chat: Joanna is first seen as the audience of Nate's turn, which
+///   declares no kind for her; her own turn, by a person, gives `person`.
+pub fn entity_settle_kind(
+    wtxn: &WriteTransaction,
+    id: EntityId,
+    kind: &brain_core::EntityKind,
+) -> Result<(), EntityOpError> {
+    let Some(mut row) = read_entity_inside_wtxn(wtxn, id)? else {
+        return Ok(());
+    };
+    if row.kind.is_some() || row.merged_into_bytes.is_some() {
+        return Ok(());
+    }
+    row.kind = Some(kind.as_str().to_owned());
+    let mut t = wtxn.open_table(ENTITIES_TABLE)?;
+    t.put_graph_row(wtxn, &row.entity_id_bytes, &row)?;
+    Ok(())
 }
 
 /// The identity row for `id` inside a write transaction, with no name

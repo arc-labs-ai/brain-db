@@ -83,6 +83,26 @@ struct Slot {
 /// Composes `facts` and `names` over `text`, grounds them against
 /// `detections`, and returns every entity slot of every fact.
 fn ground(text: &str, detections: &[Detected], facts: Vec<Value>, names: Value) -> Vec<Slot> {
+    ground_in(
+        text,
+        None,
+        brain_core::nodes::PrecedingTurns::none(),
+        detections,
+        facts,
+        names,
+    )
+}
+
+/// [`ground`] for a memory whose source context is `source` and whose
+/// session offered `preceding` before it.
+fn ground_in(
+    text: &str,
+    source: Option<&SourceContext>,
+    preceding: &brain_core::nodes::PrecedingTurns,
+    detections: &[Detected],
+    facts: Vec<Value>,
+    names: Value,
+) -> Vec<Slot> {
     let schema = schema();
     let deadline = Instant::now() + Duration::from_secs(30);
     let label =
@@ -114,10 +134,10 @@ fn ground(text: &str, detections: &[Detected], facts: Vec<Value>, names: Value) 
     let input = ComposeInput::new(
         text,
         MemoryOrigin {
-            source: None,
+            source,
             ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
             known: brain_core::nodes::KnownProperties::none(),
-            preceding: brain_core::nodes::PrecedingTurns::none(),
+            preceding,
         },
         &findings,
         &schema,
@@ -1251,4 +1271,196 @@ fn a_short_name_the_roles_name_as_two_people_joins_neither() {
         .map(|slot| slot.name.as_str())
         .collect();
     assert_eq!(named, vec!["Maria Chen", "Maria Lopez"], "{slots:?}");
+}
+
+/// A memory, its detections, the role composed over it, the words the role
+/// cites and the kind the slot keeps.
+type PersonCase = (
+    &'static str,
+    Vec<Detected>,
+    Value,
+    &'static str,
+    Option<&'static str>,
+);
+
+#[test]
+fn a_person_kind_stands_only_for_a_name_the_writing_grounds() {
+    // Live LoCoMo shapes: the detector labels a sentence-initial pronoun and
+    // group nouns `person`, and a composer names them so. Real names keep
+    // the kind: written as a name mid-sentence, only ever capitalised, a
+    // definite description of one individual, or a script without case.
+    let cases: [PersonCase; 9] = [
+        (
+            "They sure look like they do! Adorable!",
+            vec![detected("They", 0, "person", 0.76)],
+            kinded("subject", "They", "They", "person"),
+            "They",
+            None,
+        ),
+        (
+            "Writing and hanging with friends! I have a good time with people.",
+            vec![
+                detected("friends", 0, "person", 0.83),
+                detected("people", 0, "person", 0.77),
+            ],
+            kinded("participant", "people", "people", "person"),
+            "people",
+            None,
+        ),
+        (
+            "he said the bus was late.",
+            vec![],
+            kinded("subject", "he", "he", "person"),
+            "he",
+            None,
+        ),
+        (
+            "Hey Nate! Long time no see!",
+            vec![],
+            kinded("recipient", "Nate", "Nate", "person"),
+            "Nate",
+            Some("person"),
+        ),
+        (
+            "Kai hurt his knee on Monday.",
+            vec![detected("Kai", 0, "person", 0.9)],
+            kinded("subject", "Kai", "Kai", "person"),
+            "Kai",
+            Some("person"),
+        ),
+        (
+            "Later MK found the key.",
+            vec![],
+            kinded("subject", "MK", "MK", "person"),
+            "MK",
+            Some("person"),
+        ),
+        (
+            "Rent is due and the tenant paid it.",
+            vec![],
+            kinded("subject", "the tenant", "tenant", "person"),
+            "the tenant",
+            Some("person"),
+        ),
+        (
+            "张伟到了办公室。",
+            vec![],
+            kinded("subject", "张伟", "张伟", "person"),
+            "张伟",
+            Some("person"),
+        ),
+        (
+            "talked to sarah about the move.",
+            vec![detected("sarah", 0, "person", 0.8)],
+            kinded("object", "sarah", "sarah", "person"),
+            "sarah",
+            None,
+        ),
+    ];
+    for (text, detections, role, cited, kind) in cases {
+        let quote = text.trim_end_matches(['.', '!', '。']);
+        let slots = ground(
+            text,
+            &detections,
+            vec![fact(quote, "act", json!([role]), None)],
+            json!([]),
+        );
+        assert_eq!(kinds_of(&slots, cited), [kind], "{text}: {slots:#?}");
+    }
+}
+
+#[test]
+fn a_lowercase_name_is_a_person_when_an_earlier_turn_or_the_source_declares_it() {
+    // Chat in lowercase: an earlier turn's speaker and a participant the
+    // source declares are individuals; a name nothing declares stays words.
+    let text = "we watched it with sam, priya and lee.";
+    let source = SourceContext::new(
+        brain_core::nodes::SourceContextParts {
+            created_at: None,
+            creator: Some(brain_core::nodes::SourceIdentity::new("nate".into()).unwrap()),
+            submitter: None,
+            audience: Vec::new(),
+            source: None,
+            attachments: Vec::new(),
+            lang: None,
+            region: None,
+            segments: Vec::new(),
+        },
+        text,
+    )
+    .unwrap()
+    .with_utterance(
+        brain_core::nodes::Utterance::new(brain_core::nodes::UtteranceParts {
+            participants: vec![brain_core::nodes::SourceIdentity::new("priya".into()).unwrap()],
+            ..brain_core::nodes::UtteranceParts::default()
+        })
+        .unwrap(),
+    );
+    let preceding = brain_core::nodes::PrecedingTurns::new(brain_core::nodes::PrecedingTurn::new(
+        Some("sam"),
+        "want to watch a movie?",
+    ));
+    let role = |quote: &str| kinded("participant", quote, quote, "person");
+    let slots = ground_in(
+        text,
+        Some(&source),
+        &preceding,
+        &[],
+        vec![fact(
+            text.trim_end_matches('.'),
+            "watch",
+            json!([role("sam"), role("priya"), role("lee")]),
+            None,
+        )],
+        json!([]),
+    );
+    assert_eq!(kinds_of(&slots, "sam"), [Some("person")], "{slots:#?}");
+    assert_eq!(kinds_of(&slots, "priya"), [Some("person")], "{slots:#?}");
+    assert_eq!(kinds_of(&slots, "lee"), [None], "{slots:#?}");
+}
+
+#[test]
+fn a_description_a_later_reference_points_back_to_is_a_referent() {
+    // Chat, release note: a single common noun the composer names a referent
+    // by carries a kind once another role refers back to it by other words;
+    // alone it stays a description without one.
+    let text = "The turtles might be small, but both sure have big personalities.";
+    let slots = ground(
+        text,
+        &[],
+        vec![
+            fact(
+                "The turtles might be small",
+                "be small",
+                json!([kinded("subject", "The turtles", "turtles", "thing")]),
+                None,
+            ),
+            fact(
+                "both sure have big personalities",
+                "have",
+                json!([{"role": "subject", "quote": "both", "name": "turtles", "kind": "thing", "ref": "pro_form"}]),
+                None,
+            ),
+        ],
+        json!([]),
+    );
+    assert_eq!(
+        kinds_of(&slots, "The turtles"),
+        [Some("thing")],
+        "{slots:#?}"
+    );
+
+    let text = "The contract was signed on Monday.";
+    let slots = ground(
+        text,
+        &[],
+        vec![fact(
+            "The contract was signed",
+            "sign",
+            json!([kinded("subject", "The contract", "contract", "thing")]),
+            None,
+        )],
+        json!([]),
+    );
+    assert_eq!(kinds_of(&slots, "The contract"), [None], "{slots:#?}");
 }

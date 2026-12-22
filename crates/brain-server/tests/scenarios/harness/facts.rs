@@ -281,6 +281,8 @@ impl Fact {
 pub struct Composition {
     facts: Vec<Value>,
     names: Vec<(String, Kind)>,
+    /// Words the referent detector labels without the composer listing them.
+    detected: Vec<(String, Kind)>,
     questions: Vec<(String, String)>,
     contrast: Vec<String>,
 }
@@ -299,6 +301,19 @@ impl Composition {
     pub fn name(mut self, name: &str, kind: Kind) -> Self {
         self.names.push((name.to_owned(), kind));
         self
+    }
+
+    /// Words the referent detector labels `kind` in the memory, as a live
+    /// detector hints a pronoun or a common noun the composer never lists.
+    pub fn detected(mut self, words: &str, kind: Kind) -> Self {
+        self.detected.push((words.to_owned(), kind));
+        self
+    }
+
+    /// Everything the referent detector finds in the memory: its listed
+    /// names and the words it labels besides.
+    pub fn hints(&self) -> Vec<(String, Kind)> {
+        self.names.iter().chain(&self.detected).cloned().collect()
     }
 
     /// A question the memory answers and the verbatim words answering it.

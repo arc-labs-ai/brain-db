@@ -36,8 +36,9 @@ use crate::space_assertion::{
 pub struct EntityCreation {
     pub entity_type: EntityTypeId,
     pub spelling: String,
-    /// The kind the creating evidence's referent label gives the entity;
-    /// fixed for the entity's lifetime.
+    /// The kind the creating evidence's referent label gives the entity.
+    /// An entity created without one takes the first kind later evidence
+    /// gives it; a kind once held is never replaced.
     pub kind: Option<EntityKind>,
     /// Entities the spelling, a part of each of their names, could also
     /// designate: proposed for merging with the new entity.
@@ -51,6 +52,51 @@ pub struct MentionEffect<'a> {
     pub provenance: MentionCitation,
     pub text: Cow<'a, str>,
     pub creation: Option<Cow<'a, EntityCreation>>,
+    /// The kind this memory's evidence gives an existing entity the space
+    /// holds without one; the entity takes it when it still has none.
+    pub kind: Option<Cow<'a, EntityKind>>,
+}
+
+/// The entities admission staged for one memory: those it creates, and the
+/// kind each existing entity held without one takes from this memory. Each
+/// is written by the first mention citing its entity.
+pub struct StagedEntities<'a> {
+    creations: &'a BTreeMap<EntityId, EntityCreation>,
+    kinds: &'a BTreeMap<EntityId, EntityKind>,
+    created: HashSet<EntityId>,
+    kinded: HashSet<EntityId>,
+}
+
+impl<'a> StagedEntities<'a> {
+    #[must_use]
+    pub fn new(
+        creations: &'a BTreeMap<EntityId, EntityCreation>,
+        kinds: &'a BTreeMap<EntityId, EntityKind>,
+    ) -> Self {
+        Self {
+            creations,
+            kinds,
+            created: HashSet::new(),
+            kinded: HashSet::new(),
+        }
+    }
+
+    /// The creation and the kind the next mention of `entity` carries.
+    fn first_mention(
+        &mut self,
+        entity: EntityId,
+    ) -> (Option<Cow<'a, EntityCreation>>, Option<Cow<'a, EntityKind>>) {
+        (
+            self.creations
+                .get(&entity)
+                .filter(|_| self.created.insert(entity))
+                .map(Cow::Borrowed),
+            self.kinds
+                .get(&entity)
+                .filter(|_| self.kinded.insert(entity))
+                .map(Cow::Borrowed),
+        )
+    }
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -182,7 +228,7 @@ pub fn project_assertions(
     input: &AdmissionInput<'_>,
     candidates: &[BoundCandidate],
     participants: &[ParticipantMention],
-    creations: &BTreeMap<EntityId, EntityCreation>,
+    mut staged: StagedEntities<'_>,
     max_bytes: usize,
 ) -> Result<PreparedAssertionEffects, OwnerRefusal> {
     if candidates.len() > MAX_DERIVATION_CANDIDATES {
@@ -194,7 +240,6 @@ pub fn project_assertions(
         max_bytes: max_bytes.min(MAX_DERIVATION_RECORD_BYTES),
     };
     let mut previous = None;
-    let mut created = HashSet::new();
     let reports = self_reports(candidates.iter().map(BoundCandidate::assertion));
     let mut rows = Vec::with_capacity(candidates.len());
     for candidate in candidates {
@@ -209,8 +254,7 @@ pub fn project_assertions(
         let effects = project_row(
             input,
             candidate,
-            creations,
-            &mut created,
+            &mut staged,
             Telling::of(&reports, ordinal),
         )
         .map_err(|refusal| OwnerRefusal::Projection {
@@ -231,15 +275,16 @@ pub fn project_assertions(
     if !participants.is_empty() {
         let mentions: Vec<MentionEffect<'_>> = participants
             .iter()
-            .map(|participant| MentionEffect {
-                entity: participant.entity,
-                role: None,
-                provenance: MentionCitation::Participant,
-                text: Cow::Borrowed(participant.spelling.as_str()),
-                creation: creations
-                    .get(&participant.entity)
-                    .filter(|_| created.insert(participant.entity))
-                    .map(Cow::Borrowed),
+            .map(|participant| {
+                let (creation, kind) = staged.first_mention(participant.entity);
+                MentionEffect {
+                    entity: participant.entity,
+                    role: None,
+                    provenance: MentionCitation::Participant,
+                    text: Cow::Borrowed(participant.spelling.as_str()),
+                    creation,
+                    kind,
+                }
             })
             .collect();
         ciborium::into_writer(&mentions, &mut writer).map_err(|_| OwnerRefusal::EffectsLimit)?;
@@ -354,11 +399,10 @@ impl Telling {
     }
 }
 
-fn project_row<'a>(
+fn project_row<'a, 's: 'a>(
     input: &AdmissionInput<'a>,
     candidate: &'a BoundCandidate,
-    creations: &'a BTreeMap<EntityId, EntityCreation>,
-    created: &mut HashSet<EntityId>,
+    staged: &mut StagedEntities<'s>,
     telling: Telling,
 ) -> Result<AssertionEffects<'a>, AdmissionReason> {
     let assertion = candidate.assertion();
@@ -389,15 +433,14 @@ fn project_row<'a>(
             ),
             Citation::Inferred => return Err(AdmissionReason::InvalidCitation),
         };
+        let (creation, kind) = staged.first_mention(entity);
         mentions.push(MentionEffect {
             entity,
             role: role.map(|slot| slot as u8),
             provenance,
             text: Cow::Borrowed(text),
-            creation: creations
-                .get(&entity)
-                .filter(|_| created.insert(entity))
-                .map(Cow::Borrowed),
+            creation,
+            kind,
         });
         Ok(())
     };

@@ -4,11 +4,14 @@
 //! A memory states a relation between two entities once, however many of its
 //! facts carry it:
 //! - **Circumstances.** An edge to the filler of a circumstance (the
-//!   `location` slot or a named qualifier) states the subject's circumstance,
-//!   not the event that cited it: every fact of the memory placing the subject
-//!   in that circumstance projects the one association in that role ("T-12
-//!   read 37.5 C in Warehouse B" and "T-12 read above the threshold in
-//!   Warehouse B" → one `location` edge).
+//!   `location` slot, or a named qualifier filled by a place) states the
+//!   subject's circumstance, not the event that cited it: every fact of the
+//!   memory placing the subject in that circumstance projects the one
+//!   association in that role ("T-12 read 37.5 C in Warehouse B" and "T-12
+//!   read above the threshold in Warehouse B" → one `location` edge). A named
+//!   qualifier filled by any other referent is a participant of the fact
+//!   ("experiencer", "beneficiary"): its edge states the fact's own sense
+//!   like an object's, never the role's name as a relation.
 //! - **Bare associations.** A noun-phrase association (the `related_to`
 //!   sense, which states no relation) between two entities the memory also
 //!   joins by any other edge adds nothing and is not projected ("Sensor T-12
@@ -29,6 +32,7 @@ use std::collections::HashMap;
 
 use brain_core::ids::{EntityId, PredicateId};
 use brain_core::nodes::relation::{GenericRelationSlot, RelationQualification, RelationRole};
+use brain_core::nodes::EntityKind;
 use brain_core::nodes::Modality as AssertionModality;
 use brain_core::time::Span;
 
@@ -47,25 +51,32 @@ pub struct LabelledEdge {
     pub qualification: RelationQualification,
     /// The fact's quote.
     pub quote: Span,
+    /// Whether the edge links the subject to a circumstance's filler: the
+    /// `location` slot, or a named qualifier filled by a place.
+    pub circumstance: bool,
 }
 
 impl LabelledEdge {
-    /// Whether the edge links the subject to a circumstance's filler.
+    /// Whether an edge in `role` to a filler of `kind` links the subject to
+    /// a circumstance: the `location` slot, or a named qualifier filled by a
+    /// place ("ward": Ward 3). A qualifier filled by anything else takes part
+    /// in the fact ("experiencer": Nate).
     #[must_use]
-    pub fn is_circumstance(role: &RelationRole) -> bool {
-        matches!(
-            role.slot(),
-            GenericRelationSlot::Location | GenericRelationSlot::Qualifier
-        )
+    pub fn is_circumstance(role: &RelationRole, kind: Option<&EntityKind>) -> bool {
+        match role.slot() {
+            GenericRelationSlot::Location => true,
+            GenericRelationSlot::Qualifier => kind.is_some_and(EntityKind::is_place),
+            _ => false,
+        }
     }
 
     fn is_bare_association(&self) -> bool {
-        self.association && !Self::is_circumstance(&self.role)
+        self.association && !self.circumstance
     }
 
     /// Whether the edge states its pair's relation by the fact's own sense.
     fn is_verb(&self) -> bool {
-        !self.association && !Self::is_circumstance(&self.role)
+        !self.association && !self.circumstance
     }
 
     fn pair(&self) -> (EntityId, EntityId) {

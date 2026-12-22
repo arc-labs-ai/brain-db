@@ -23,7 +23,7 @@
     },
     "names": {
       "type": "array",
-      "description": "Every proper name the memory mentions: a named person, organisation or group, place, or named thing or product, including a name inside a longer phrase or a role's quote; never a time, date or amount. name is the name exactly as written; kind is one of name_kinds.",
+      "description": "Every proper name the memory mentions: a named person, organisation or group, place, or named thing or product, including a name inside a longer phrase or a role's quote; never a time, date or amount, a pronoun, or a common noun for people in general or for an unnamed group. name is the name exactly as written; kind is one of name_kinds.",
       "items": {
         "$ref": "#/$defs/name"
       }
@@ -396,7 +396,7 @@
             },
             "kind": {
               "type": "string",
-              "description": "The kind of the referent the name names, from name_kinds, judged against the whole memory: a recurring meeting, a document or a device is a thing, not an organization. A referent no kind in name_kinds fits is not a referent to name: give it no name and keep its words as a literal."
+              "description": "The kind of the referent the name names, from name_kinds, judged against the whole memory: a recurring meeting, a document or a device is a thing, not an organization; person is one individual human, so several people (friends, kids, some people) are no person and take no name unless the group has a proper name of its own, which makes it an organization. A referent no kind in name_kinds fits is not a referent to name: give it no name and keep its words as a literal."
             },
             "ref": {
               "type": "string",
@@ -410,7 +410,7 @@
                 "pro_form",
                 "described"
               ],
-              "description": "What the role's words refer to. speaker: whoever produced the content, or the segment holding the words — a first-person singular reference, or a subject the verb implies without writing it. addressee: the one particular listener the content speaks to. reader: whoever reads or follows the content, as instructions, manuals, policies and signs address them. speaker_group: a group the speaker belongs to and speaks for. narrator: a story's or document's own first-person narrator. named: a proper name. pro_form: words that stand in for a referent named elsewhere — in this memory or in preceding_turns — instead of naming or describing it, such as a third-person pronoun or a demonstrative; name is the name of the referent they stand for, never the words themselves, and the role is left out when nothing names it. described: any other description of a referent. Give no name for speaker, addressee, reader, speaker_group or narrator: Brain resolves them from the memory's metadata."
+              "description": "What the role's words refer to. speaker: whoever produced the content, or the segment holding the words — a first-person singular reference, or a subject the verb implies without writing it. addressee: the one particular listener the content speaks to. reader: whoever reads or follows the content, as instructions, manuals, policies and signs address them. speaker_group: a group the speaker belongs to and speaks for. narrator: a story's or document's own first-person narrator. named: a proper name, never a pronoun or a common noun. pro_form: words that stand in for a referent named elsewhere — in this memory or in preceding_turns — instead of naming or describing it, such as a third-person pronoun or a demonstrative; name is the name of the referent they stand for, never the words themselves, and the role is left out when nothing names it. described: any other description of a referent. Give no name for speaker, addressee, reader, speaker_group or narrator: Brain resolves them from the memory's metadata."
             }
           },
           "required": [
@@ -443,7 +443,7 @@
                 "pro_form",
                 "described"
               ],
-              "description": "What the role's words refer to. speaker: whoever produced the content, or the segment holding the words — a first-person singular reference, or a subject the verb implies without writing it. addressee: the one particular listener the content speaks to. reader: whoever reads or follows the content, as instructions, manuals, policies and signs address them. speaker_group: a group the speaker belongs to and speaks for. narrator: a story's or document's own first-person narrator. named: a proper name. pro_form: words that stand in for a referent named elsewhere — in this memory or in preceding_turns — instead of naming or describing it, such as a third-person pronoun or a demonstrative; name is the name of the referent they stand for, never the words themselves, and the role is left out when nothing names it. described: any other description of a referent. Give no name for speaker, addressee, reader, speaker_group or narrator: Brain resolves them from the memory's metadata."
+              "description": "What the role's words refer to. speaker: whoever produced the content, or the segment holding the words — a first-person singular reference, or a subject the verb implies without writing it. addressee: the one particular listener the content speaks to. reader: whoever reads or follows the content, as instructions, manuals, policies and signs address them. speaker_group: a group the speaker belongs to and speaks for. narrator: a story's or document's own first-person narrator. named: a proper name, never a pronoun or a common noun. pro_form: words that stand in for a referent named elsewhere — in this memory or in preceding_turns — instead of naming or describing it, such as a third-person pronoun or a demonstrative; name is the name of the referent they stand for, never the words themselves, and the role is left out when nothing names it. described: any other description of a referent. Give no name for speaker, addressee, reader, speaker_group or narrator: Brain resolves them from the memory's metadata."
             }
           },
           "required": [
@@ -475,7 +475,7 @@
                 "pro_form",
                 "described"
               ],
-              "description": "What the role's words refer to. speaker: whoever produced the content, or the segment holding the words — a first-person singular reference, or a subject the verb implies without writing it. addressee: the one particular listener the content speaks to. reader: whoever reads or follows the content, as instructions, manuals, policies and signs address them. speaker_group: a group the speaker belongs to and speaks for. narrator: a story's or document's own first-person narrator. named: a proper name. pro_form: words that stand in for a referent named elsewhere — in this memory or in preceding_turns — instead of naming or describing it, such as a third-person pronoun or a demonstrative; name is the name of the referent they stand for, never the words themselves, and the role is left out when nothing names it. described: any other description of a referent. Give no name for speaker, addressee, reader, speaker_group or narrator: Brain resolves them from the memory's metadata."
+              "description": "What the role's words refer to. speaker: whoever produced the content, or the segment holding the words — a first-person singular reference, or a subject the verb implies without writing it. addressee: the one particular listener the content speaks to. reader: whoever reads or follows the content, as instructions, manuals, policies and signs address them. speaker_group: a group the speaker belongs to and speaks for. narrator: a story's or document's own first-person narrator. named: a proper name, never a pronoun or a common noun. pro_form: words that stand in for a referent named elsewhere — in this memory or in preceding_turns — instead of naming or describing it, such as a third-person pronoun or a demonstrative; name is the name of the referent they stand for, never the words themselves, and the role is left out when nothing names it. described: any other description of a referent. Give no name for speaker, addressee, reader, speaker_group or narrator: Brain resolves them from the memory's metadata."
             }
           },
           "required": [

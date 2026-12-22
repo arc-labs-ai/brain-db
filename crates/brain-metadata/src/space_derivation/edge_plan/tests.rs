@@ -34,17 +34,21 @@ fn edge(from: u8, to: u8, role: RelationRole, base_form: &str, canonical: u32) -
             recurrence: Recurrence::Single,
         },
         quote: span(0, 10),
+        circumstance: false,
     }
 }
 
 fn circumstance(from: u8, to: u8, name: &str) -> LabelledEdge {
-    edge(
-        from,
-        to,
-        role(GenericRelationSlot::Qualifier, Some(name)),
-        "related_to",
-        ASSOCIATION,
-    )
+    LabelledEdge {
+        circumstance: true,
+        ..edge(
+            from,
+            to,
+            role(GenericRelationSlot::Qualifier, Some(name)),
+            "related_to",
+            ASSOCIATION,
+        )
+    }
 }
 
 fn object() -> RelationRole {

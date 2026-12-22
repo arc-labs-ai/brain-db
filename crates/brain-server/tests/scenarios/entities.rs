@@ -545,3 +545,57 @@ async fn a_deduplicated_write_does_not_count_its_mentions_again() {
     assert_eq!(lab.entities().await.len(), entities);
     lab.stop().await;
 }
+
+/// Real names keep their person kind under the evidence a person needs: a
+/// name written as one mid-sentence, a name only ever written capitalised
+/// even at a sentence start, and a speaker the chat declares, whose turn
+/// spells their name in lowercase.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_real_name_stays_a_person_wherever_the_sentence_puts_it() {
+    let mut lab = Lab::boot(Setup::default()).await;
+    let steps = [
+        (
+            Memory::new("Hey Nate! Long time no see, how is Imani doing?").turn("joanna", "Nate"),
+            Composition::new()
+                .fact(
+                    Fact::new("how is Imani doing", "be doing", "fare")
+                        .subject(Role::named("Imani", Kind::Person)),
+                )
+                .name("Nate", Kind::Person)
+                .name("Imani", Kind::Person),
+        ),
+        (
+            Memory::new("Kai hurt his knee on Monday."),
+            Composition::new()
+                .fact(
+                    Fact::new("Kai hurt his knee", "hurt", "injure")
+                        .subject(Role::named("Kai", Kind::Person))
+                        .object(Role::literal("his knee")),
+                )
+                .name("Kai", Kind::Person),
+        ),
+        (
+            Memory::new("lol joanna here, back from the trip."),
+            Composition::new().fact(
+                Fact::new(
+                    "joanna here, back from the trip",
+                    "be back",
+                    "have returned",
+                )
+                .subject(Role::named("joanna", Kind::Person)),
+            ),
+        ),
+    ];
+    for (memory, composition) in &steps {
+        lab.write(memory, composition).await.settled();
+    }
+    for name in ["Imani", "Kai", "joanna"] {
+        let entity = lab.entity(name).await;
+        assert_eq!(
+            entity.kind.as_deref(),
+            Some(Kind::Person.key()),
+            "{name}: {entity:?}"
+        );
+    }
+    lab.stop().await;
+}

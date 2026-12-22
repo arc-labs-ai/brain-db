@@ -420,8 +420,9 @@ fn a_declared_participant_then_an_extracted_person_of_the_same_name_is_one_entit
     ];
     assert_eq!(settle_batch(&db, &vocabulary, &turns), [None, None]);
     let joanna = named_entities(&db, "Joanna");
-    // An entity's kind is fixed by the evidence that created it.
-    assert_eq!(joanna, [(joanna[0].0, None)]);
+    // An entity created without a kind takes the first kind evidence gives
+    // it, in the same batch or later.
+    assert_eq!(joanna, [(joanna[0].0, Some("person".to_owned()))]);
 }
 
 #[test]

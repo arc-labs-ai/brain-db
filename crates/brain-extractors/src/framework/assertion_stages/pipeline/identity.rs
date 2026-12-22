@@ -54,10 +54,19 @@
 //! - **Name evidence.** A referent known only by descriptions — every role
 //!   naming it cites more words than the name ("the contract" named
 //!   `contract`) and no listed name or detector span spells it — carries no
-//!   kind unless the memory gives its name evidence ([`name_evidence`]): it
-//!   then binds an entity the space already holds by that name, and creates
-//!   none. A bare referent ("amlodipine" named `amlodipine`), a listed proper
-//!   name and a detected name are unchanged.
+//!   kind unless the memory gives its name evidence ([`name_evidence`]) or
+//!   refers back to it: a role quoting other words ("both") names it by a
+//!   name the memory or an earlier turn of its session spells ("turtles").
+//!   Without either it binds an entity the space already holds by that
+//!   name, and creates none. A bare referent ("amlodipine" named
+//!   `amlodipine`), a listed proper name and a detected name are unchanged.
+//! - **Persons.** A person kind, whoever gave it, stands only for a name the
+//!   writing grounds as a person's (a proper name written as one, a declared
+//!   source agent, an earlier turn's speaker) or for a definite description
+//!   of one individual ("the tenant"). A sentence-initial pronoun the text
+//!   also writes in lowercase ("They … they") and a group noun ("friends",
+//!   "people") carry no kind, though a composer or a detector labels them
+//!   persons.
 //!
 //! A slot is rewritten only when its referent has several spellings or its
 //! own label differs from the referent's kind; the slot keeps its cited span,
@@ -264,16 +273,9 @@ pub fn unify(
     naming_facts(text, &referents, rows, &occurrences, &mut spellings);
 
     let mut referent_of = referents_of(&mut spellings);
-    let preceding: Vec<&str> = input
-        .preceding_turns()
-        .as_slice()
-        .iter()
-        .map(|turn| turn.text())
-        .collect();
     weigh_evidence(
         labels,
-        text,
-        &preceding,
+        &NameContext::of(input),
         &occurrences,
         &mut spellings,
         &mut referent_of,
@@ -448,25 +450,115 @@ impl SplitKinds {
     }
 }
 
-/// Marks each referent known only by descriptions that has no name evidence.
-/// A description is a role the composer named with more words than the name
-/// (`quote ≠ name`), or a detected head of a description the composer left
-/// unnamed (an occurrence grounding gave no kind and no name). A referent
-/// with a listed name, a naming fact, a role citing a detected span, or a
-/// role whose quote is its name is not one. A name an earlier turn of the
-/// memory's session marks as a proper name is evidenced as it is there.
+/// What a memory offers beside its cited spans as evidence of a name: its
+/// own words, the earlier turns of its session, and the individuals its
+/// source context declares together with the speakers of those turns.
+struct NameContext<'a> {
+    text: &'a str,
+    turns: Vec<&'a str>,
+    agents: Vec<&'a str>,
+}
+
+impl<'a> NameContext<'a> {
+    fn of(input: &ComposeInput<'a>) -> Self {
+        let preceding = input.preceding_turns().as_slice();
+        let declared = input
+            .source()
+            .map(|source| source.declared_actors())
+            .unwrap_or_default();
+        Self {
+            text: input.memory_text(),
+            turns: preceding.iter().map(|turn| turn.text()).collect(),
+            agents: declared
+                .into_iter()
+                .map(|(agent, _)| agent.name())
+                .chain(preceding.iter().filter_map(|turn| turn.speaker()))
+                .collect(),
+        }
+    }
+
+    /// Whether the memory or an earlier turn spells `name` as whole words.
+    fn spells(&self, name: &str) -> bool {
+        let name = sense(name);
+        !name.is_empty()
+            && std::iter::once(self.text)
+                .chain(self.turns.iter().copied())
+                .any(|text| {
+                    let text = sense(text);
+                    text == name || spells_inside(&text, &name)
+                })
+    }
+
+    /// Whether the writing of the memory and of its earlier turns lets
+    /// `name` be a person's name, whatever kind a model gave it:
+    /// - it names an individual the source declares or an earlier turn's
+    ///   speaker;
+    /// - a word of it is written with an uppercase letter away from a
+    ///   sentence start ("Hey Nate!", "with Dr. Imani", "MK said");
+    /// - the memory writes some word of it, and every word of it it writes
+    ///   is always written with an uppercase letter, though only where any
+    ///   word would be ("Kai hurt his knee"; "Priya and Tomasz …" for Priya
+    ///   Raman);
+    /// - it is written in a script without letter case, where the writing
+    ///   marks nothing and the kind given beside it stands.
+    ///
+    /// A pronoun the text also writes in lowercase ("They sure look like
+    /// they do") and a common noun ("friends", "people", "kids") are no
+    /// person's name.
+    fn grounds_person(&self, name: &str) -> bool {
+        let texts = || std::iter::once(self.text).chain(self.turns.iter().copied());
+        let wanted = sense(name);
+        let cased: Vec<&str> = name
+            .split_whitespace()
+            .filter(|word| {
+                word.chars()
+                    .any(|ch| ch.is_uppercase() || ch.is_lowercase())
+            })
+            .collect();
+        cased.is_empty()
+            || self.agents.iter().any(|agent| sense(agent) == wanted)
+            || cased
+                .iter()
+                .any(|word| texts().any(|text| written_in(text, word, Casing::Proper)))
+            || (cased
+                .iter()
+                .any(|word| texts().any(|text| written_in(text, word, Casing::Any)))
+                && !cased
+                    .iter()
+                    .any(|word| texts().any(|text| written_in(text, word, Casing::Lower))))
+    }
+}
+
+/// Decides, per referent, whether the memory gives it the evidence a new
+/// entity needs; a referent without it keeps no kind.
+///
+/// - **A person** needs its name grounded ([`NameContext::grounds_person`])
+///   or a definite description of one individual: a role whose quote holds
+///   the name among more words ("the tenant", "my mom"). The kind a composer
+///   or a detector gives is no evidence by itself: both label a
+///   sentence-initial "They" or the group noun "friends" a person.
+/// - **Any other referent** is evidenced by a listed name, a naming fact, a
+///   role citing a detected span, a role whose quote is its name, name
+///   evidence in the memory ([`name_evidence`]), a word an earlier turn marks
+///   as a proper name, or a later reference back to it: a role that quotes
+///   other words ("both", "these little guys") for a name the memory or an
+///   earlier turn spells ("turtles"). A referent known only by a
+///   description with none of these ("the contract" named `contract`) is
+///   not one.
 fn weigh_evidence(
     labels: &DetectionLabels,
-    text: &str,
-    preceding: &[&str],
+    context: &NameContext<'_>,
     occurrences: &[Occurrence],
     spellings: &mut Spellings,
     referent_of: &mut [Referent],
 ) {
+    let text = context.text;
     let count = spellings.rows.len();
     let roots: Vec<usize> = (0..count).map(|index| spellings.root(index)).collect();
     let mut bare = vec![false; count];
     let mut composed = vec![false; count];
+    let mut described = vec![false; count];
+    let mut referred_back = vec![false; count];
     for (index, row) in spellings.rows.iter().enumerate() {
         if row.standing >= Standing::Named
             || (row.standing == Standing::Proper && row.detected.is_none())
@@ -479,58 +571,72 @@ fn weigh_evidence(
         match occurrence.named.as_deref() {
             Some(name) => {
                 let quoted = occurrence.span.slice(text).ok().map(sense);
-                if quoted.as_deref() == Some(sense(name).as_str()) {
-                    bare[root] = true;
-                } else {
-                    composed[root] = true;
+                let named = sense(name);
+                match quoted {
+                    Some(quoted) if quoted == named => bare[root] = true,
+                    Some(quoted) if spells_inside(&quoted, &named) => {
+                        composed[root] = true;
+                        described[root] = true;
+                    }
+                    _ => {
+                        composed[root] = true;
+                        referred_back[root] |= context.spells(name);
+                    }
                 }
             }
             None if occurrence.label.is_some() => bare[root] = true,
             None => {}
         }
     }
+    let mut grounded = vec![false; count];
+    for index in 0..count {
+        if context.grounds_person(&spellings.rows[index].text) {
+            grounded[roots[index]] = true;
+        }
+    }
     for index in 0..count {
         let root = roots[index];
-        if bare[root] {
-            continue;
-        }
         let referent = &referent_of[index];
         let name = &spellings.rows[referent.canonical].text;
         let person = referent
             .label
             .and_then(|label| labels.get(label))
-            .is_some_and(|label| label.key.rsplit(':').next() == Some("person"));
-        let others = (0..count)
-            .filter(|&other| roots[other] != root)
-            .map(|other| &*spellings.rows[other].text);
-        if !name_evidence(text, name, person, composed[root], others)
-            && !preceding.iter().any(|turn| words_mark_name(turn, name))
-        {
+            .is_some_and(|label| label.key.rsplit(':').next() == Some(EntityKind::PERSON));
+        let evidenced = if person {
+            grounded[root] || described[root]
+        } else {
+            let others = (0..count)
+                .filter(|&other| roots[other] != root)
+                .map(|other| &*spellings.rows[other].text);
+            bare[root]
+                || referred_back[root]
+                || name_evidence(text, name, composed[root], others)
+                || context.turns.iter().any(|turn| words_mark_name(turn, name))
+        };
+        if !evidenced {
             referent_of[index].evidenced = false;
         }
     }
 }
 
 /// Whether the memory marks `name` as one individual's name rather than a
-/// common noun: the referent is a person; a word of the name holds a digit
-/// ("dock 7", "build 4.12.7", "INC-2041"); a word of the name is written in
-/// the memory, away from a sentence start, with an uppercase letter beside
-/// lowercase ones or as a single capital ("Warehouse C", "Rise and Crumb"),
-/// where an all-capital acronym ("MRI") marks nothing; the name holds
-/// another referent's name ("payments-api connection pool"); or, for a name
-/// the composer gave (`composed`), the name is a noun phrase of two or more
-/// words ("weekly ops review"). A detector's span is no composed name: its
-/// extent is the detector's, not a phrase the composer chose.
+/// common noun: a word of the name holds a digit ("dock 7", "build 4.12.7",
+/// "INC-2041"); a word of the name is written in the memory, away from a
+/// sentence start, with an uppercase letter beside lowercase ones or as a
+/// single capital ("Warehouse C", "Rise and Crumb"), where an all-capital
+/// acronym ("MRI") marks nothing; the name holds another referent's name
+/// ("payments-api connection pool"); or, for a name the composer gave
+/// (`composed`), the name is a noun phrase of two or more words ("weekly ops
+/// review"). A detector's span is no composed name: its extent is the
+/// detector's, not a phrase the composer chose.
 pub fn name_evidence<'a>(
     text: &str,
     name: &str,
-    person: bool,
     composed: bool,
     mut others: impl Iterator<Item = &'a str>,
 ) -> bool {
     let words: Vec<&str> = name.split_whitespace().collect();
-    person
-        || (composed && words.len() >= 2)
+    (composed && words.len() >= 2)
         || name.chars().any(char::is_numeric)
         || words.iter().any(|word| marked_in(text, word))
         || others.any(|other| {
@@ -558,6 +664,32 @@ fn marked_in(text: &str, word: &str) -> bool {
                 && sense(word.text) == wanted
                 && upper > 0
                 && (lower > 0 || letters == 1)
+        })
+}
+
+/// How a word is written where [`written_in`] looks for it.
+#[derive(Clone, Copy)]
+enum Casing {
+    /// Anywhere, however written.
+    Any,
+    /// With no uppercase letter.
+    Lower,
+    /// With an uppercase letter, away from a sentence start.
+    Proper,
+}
+
+/// Whether `text` writes `word` as `casing` says.
+fn written_in(text: &str, word: &str, casing: Casing) -> bool {
+    let wanted = sense(word.trim_matches(|ch: char| !ch.is_alphanumeric()));
+    !wanted.is_empty()
+        && words(text).any(|word| {
+            let upper = word.text.chars().any(char::is_uppercase);
+            sense(word.text) == wanted
+                && match casing {
+                    Casing::Any => true,
+                    Casing::Lower => !upper,
+                    Casing::Proper => upper && !word.sentence_start,
+                }
         })
 }
 

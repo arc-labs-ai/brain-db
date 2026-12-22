@@ -45,8 +45,8 @@ use crate::entity::duplicates::{
 };
 use crate::entity::ops::{
     entity_get_inside_wtxn, entity_identity_get_inside_wtxn, entity_mention_record,
-    entity_record_resolved_alias, entity_resolve_or_create, name_tag_of, normalize_name,
-    put_assertion_entity, resolve_assertion_entity, resolve_assertion_spelling,
+    entity_record_resolved_alias, entity_resolve_or_create, entity_settle_kind, name_tag_of,
+    normalize_name, put_assertion_entity, resolve_assertion_entity, resolve_assertion_spelling,
     spelling_names_a_person_and_another_kind, AssertionEntityEvidence, AssertionEntityResolution,
     EntityOpError, MentionWrite, OPEN_ASSERTION_ENTITY_TYPE,
 };
@@ -108,7 +108,7 @@ use admission_graph::ValidatedCandidateGraph;
 use assertion_projection::{
     decode_assertion_effects, project_assertions, value_is_cited_time, EntityCreation,
     MentionEffect, ParticipantMention, ProjectedPredicate, ProjectedRelation,
-    ReplayAssertionEffects,
+    ReplayAssertionEffects, StagedEntities,
 };
 use edge_ends::EdgeEnds;
 use own_ends::OwnEnds;
@@ -3615,6 +3615,9 @@ fn apply_prepared_assertion_set(
             if !live_entity_in(txn, scope, mention.entity)? {
                 return Err(SpaceDerivationError::EntityNotFound(mention.entity));
             }
+            if let Some(kind) = &mention.kind {
+                entity_settle_kind(txn, mention.entity, kind)?;
+            }
             entity_mention_record(
                 txn,
                 keys,
@@ -4744,7 +4747,10 @@ impl LabelledEdges {
             };
             let mut canonical = None;
             for (edge, role) in related {
-                let circumstance = edge_plan::LabelledEdge::is_circumstance(role);
+                let circumstance = edge_plan::LabelledEdge::is_circumstance(
+                    role,
+                    filler_kind(txn, assertions, edge.to)?.as_ref(),
+                );
                 let (stated_sense, predicate) = if circumstance {
                     let id = match association_id {
                         Some(id) => id,
@@ -4802,6 +4808,7 @@ impl LabelledEdges {
                             recurrence: assertion.recurrence(),
                         },
                         quote: assertion.span(),
+                        circumstance,
                     },
                     text,
                     definition: stated_sense.definition().to_owned(),
@@ -4920,6 +4927,32 @@ impl ReplacedRoles {
 
 /// The name of the circumstance a circumstance edge's filler is: the
 /// qualifier's label, else its slot's name.
+/// The kind of `entity` as the memory's effects create or settle it, else
+/// as the space holds it.
+fn filler_kind(
+    txn: &WriteTransaction,
+    assertions: &[ReplayAssertionEffects<'_>],
+    entity: EntityId,
+) -> Result<Option<EntityKind>, SpaceDerivationError> {
+    let stated = assertions
+        .iter()
+        .flat_map(|projected| &projected.effects.mentions)
+        .filter(|mention| mention.entity == entity)
+        .find_map(|mention| {
+            mention
+                .creation
+                .as_ref()
+                .and_then(|creation| creation.kind.clone())
+                .or_else(|| mention.kind.as_deref().cloned())
+        });
+    if stated.is_some() {
+        return Ok(stated);
+    }
+    Ok(entity_identity_get_inside_wtxn(txn, entity)?
+        .and_then(|row| row.kind)
+        .and_then(|kind| EntityKind::new(&kind)))
+}
+
 fn circumstance_name(role: &brain_core::nodes::relation::RelationRole) -> &str {
     role.name().unwrap_or(match role.slot() {
         GenericRelationSlot::Location => "location",
@@ -5039,6 +5072,9 @@ struct OwnerAdmission<'a> {
     subject: Option<SubjectId>,
     finding_types: BTreeMap<(u32, u32), Option<EntityTypeId>>,
     creations: RefCell<BTreeMap<EntityId, EntityCreation>>,
+    /// The kind each existing entity the space holds without one takes from
+    /// this memory's evidence: the first kind resolution gave it.
+    settled: RefCell<BTreeMap<EntityId, EntityKind>>,
     /// Entities staged per name, each with the kind it was staged under.
     names: RefCell<StagedNames>,
     /// Known-name lookups by normalised spelling; cleared when a name is staged.
@@ -5077,17 +5113,24 @@ impl AdmissionResolver for OwnerAdmission<'_> {
         let kind = match &evidence {
             EntityEvidence::Finding(finding) => kind_of(finding.label),
             EntityEvidence::Named { label, .. } => label.and_then(kind_of),
-            // A source agent takes the kind every referent finding spelling
-            // its name agrees on.
-            EntityEvidence::Source { identity, .. } => {
-                let mut kinds = input.findings().as_slice().iter().filter_map(|finding| {
-                    (finding.span.slice(input.text()).ok()? == *identity)
-                        .then(|| kind_of(finding.label))
-                        .flatten()
-                });
-                kinds
-                    .next()
-                    .filter(|first| kinds.all(|other| other == *first))
+            // The creator takes the kind its source declares; a source agent
+            // otherwise takes the kind every referent finding spelling its
+            // name agrees on.
+            EntityEvidence::Source { role, identity } => {
+                let declared = (*role == CandidateSourceRole::Creator)
+                    .then(|| input.source_context()?.utterance().creator_kind())
+                    .flatten()
+                    .and_then(|kind| EntityKind::new(kind.as_str()));
+                declared.or_else(|| {
+                    let mut kinds = input.findings().as_slice().iter().filter_map(|finding| {
+                        (finding.span.slice(input.text()).ok()? == *identity)
+                            .then(|| kind_of(finding.label))
+                            .flatten()
+                    });
+                    kinds
+                        .next()
+                        .filter(|first| kinds.all(|other| other == *first))
+                })
             }
         };
         let (id, entity_type) = match evidence {
@@ -5325,7 +5368,10 @@ impl OwnerAdmission<'_> {
                 Some(KnownName::Several) | None => None,
             };
             let entity = match held {
-                Some(Some(id)) => Some(id),
+                Some(Some(id)) => {
+                    self.settle_kind(id, kind.as_ref());
+                    Some(id)
+                }
                 Some(None) => {
                     self.resolve_spelling(OPEN_ASSERTION_ENTITY_TYPE, spelling, kind, true)
                 }
@@ -5350,6 +5396,24 @@ impl OwnerAdmission<'_> {
     /// spelling ("T-12" for the entity named "Sensor T-12"), or a new one
     /// staged under it with `kind`. An entity of a kind a mention of `kind`
     /// may not name ([`EntityKind::may_be_same_individual`]) is never bound.
+    /// Records that the existing entity `id` takes `kind` when the space
+    /// holds it without one; the first kind this memory gives it stands.
+    fn settle_kind(&self, id: EntityId, kind: Option<&EntityKind>) {
+        let Some(kind) = kind else {
+            return;
+        };
+        if self.settled.borrow().contains_key(&id) {
+            return;
+        }
+        match entity_identity_get_inside_wtxn(self.txn, id) {
+            Ok(Some(row)) if row.kind.is_none() && row.merged_into_bytes.is_none() => {
+                self.settled.borrow_mut().insert(id, kind.clone());
+            }
+            Ok(_) => {}
+            Err(error) => self.error.set(Some(error.into())),
+        }
+    }
+
     fn resolve_spelling(
         &self,
         entity_type: EntityTypeId,
@@ -5439,11 +5503,17 @@ impl OwnerAdmission<'_> {
         sourced: bool,
     ) -> Option<EntityId> {
         match evidence {
-            Ok(AssertionEntityResolution::Existing(id)) => self
-                .restating
-                .as_ref()
-                .is_none_or(|bound| bound.contains(id))
-                .then_some(id),
+            Ok(AssertionEntityResolution::Existing(id)) => {
+                let bound = self
+                    .restating
+                    .as_ref()
+                    .is_none_or(|bound| bound.contains(id))
+                    .then_some(id);
+                if bound.is_some() {
+                    self.settle_kind(id, kind.as_ref());
+                }
+                bound
+            }
             Ok(AssertionEntityResolution::Unresolved) => None,
             Ok(AssertionEntityResolution::Vacant { .. })
                 if self.restating.is_some()
@@ -5468,6 +5538,19 @@ impl OwnerAdmission<'_> {
                             .map(|&(_, id)| id)
                     });
                 if let Some(id) = staged {
+                    if let Some(kind) = &kind {
+                        if let Some(creation) = self.creations.borrow_mut().get_mut(&id) {
+                            creation.kind.get_or_insert_with(|| kind.clone());
+                        }
+                        if let Some(held) = self
+                            .names
+                            .borrow_mut()
+                            .get_mut(&(entity_type, tag))
+                            .and_then(|staged| staged.iter_mut().find(|(_, held)| *held == id))
+                        {
+                            held.0.get_or_insert_with(|| kind.clone());
+                        }
+                    }
                     return Some(id);
                 }
                 let candidates = match &kind {
@@ -5612,6 +5695,7 @@ impl SpaceDerivation {
             subject: source.subject(),
             finding_types: BTreeMap::new(),
             creations: RefCell::default(),
+            settled: RefCell::default(),
             names: RefCell::default(),
             known: RefCell::default(),
             restating: source_claims
@@ -5861,7 +5945,7 @@ impl SpaceDerivation {
             &input,
             &candidates,
             &participants,
-            &resolver.creations.borrow(),
+            StagedEntities::new(&resolver.creations.borrow(), &resolver.settled.borrow()),
             ASSERTION_LIMITS.max_bytes,
         )?;
         let mut assertions = Vec::with_capacity(candidates.len());

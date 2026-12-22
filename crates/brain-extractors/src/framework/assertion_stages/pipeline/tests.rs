@@ -14,6 +14,8 @@ use brain_core::nodes::StructuralSlot;
 
 const TEXT: &str = "Ana arrived. Lee departed.";
 
+/// One referent label, for things: grounding is judged apart from the
+/// evidence a person's name needs.
 fn schema() -> AssertionSchema {
     AssertionSchema::new(
         SchemaGenerationId::from_bytes([9; 32]),
@@ -22,8 +24,8 @@ fn schema() -> AssertionSchema {
             kind: LabelGroupKind::Entity,
             labels: Box::new([DetectionLabel {
                 id: DetectionLabelId(0),
-                key: "person".into(),
-                prompt: "named person".into(),
+                key: "thing".into(),
+                prompt: "named thing or product".into(),
                 entity_type: None,
             }]),
         }]),

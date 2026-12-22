@@ -455,3 +455,82 @@ async fn a_denied_fact_is_never_reported_as_an_affirmed_relation() {
     );
     lab.stop().await;
 }
+
+/// Live LoCoMo conv-42 shape: a fact whose experiencer is its speaker ("It
+/// was rich and creamy, my new favourite snack"). The edge between the two
+/// entities states the fact, never the role's name; a qualifier a place
+/// fills still places its subject under the role's name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_qualifier_naming_a_participant_states_its_fact_and_a_place_states_its_role() {
+    let mut lab = Lab::boot(Setup::default()).await;
+    write(
+        &mut lab,
+        vec![
+            (
+                Memory::new("Coconut Delight ice cream might be my new favorite snack!")
+                    .turn("Nate", "Joanna"),
+                Composition::new()
+                    .fact(
+                        Fact::new(
+                            "Coconut Delight ice cream might be my new favorite snack",
+                            "be favorite snack",
+                            "be the snack one likes most",
+                        )
+                        .subject(Role::resolved(
+                            "Coconut Delight ice cream",
+                            "Coconut Delight",
+                            Kind::Thing,
+                        ))
+                        .role(
+                            "experiencer",
+                            Role::raw(serde_json::json!({"quote": "my", "ref": "speaker"})),
+                        )
+                        .modality("possible"),
+                    )
+                    .name("Coconut Delight", Kind::Thing),
+            ),
+            (
+                Memory::new("Kai Moreno at Ward 3 was examined."),
+                Composition::new()
+                    .fact(
+                        Fact::new(
+                            "Kai Moreno at Ward 3 was examined",
+                            "be examined",
+                            "undergo a medical inspection",
+                        )
+                        .subject(Role::named("Kai Moreno", Kind::Person))
+                        .role("ward", Role::named("Ward 3", Kind::Place)),
+                    )
+                    .name("Kai Moreno", Kind::Person)
+                    .name("Ward 3", Kind::Place),
+            ),
+        ],
+    )
+    .await;
+
+    let snack = lab.entity("Coconut Delight").await.entity_id;
+    let nate = lab.entity("Nate").await.entity_id;
+    let edges = lab.relations_between(snack, nate).await;
+    assert!(
+        !edges.is_empty(),
+        "the fact links the snack and its speaker"
+    );
+    for edge in &edges {
+        let label = edge.identity.open_label.as_ref().expect("an open label");
+        assert_ne!(label.text, "experiencer", "{edge:?}");
+        assert!(label.text.contains("favorite snack"), "{edge:?}");
+    }
+
+    let kai = lab.entity("Kai Moreno").await.entity_id;
+    let ward = lab.entity("Ward 3").await.entity_id;
+    let edges = lab.relations_between(kai, ward).await;
+    assert!(
+        edges.iter().any(|edge| edge
+            .identity
+            .open_label
+            .as_ref()
+            .is_some_and(|label| label.text == "ward")),
+        "{edges:?}"
+    );
+    lab.stop().await;
+}

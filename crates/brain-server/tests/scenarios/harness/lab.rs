@@ -9,7 +9,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
-use brain_core::nodes::{CreatedAt, SourceContext, SourceContextParts};
+use brain_core::nodes::{
+    AgentKind, AudienceMember, CreatedAt, SourceContext, SourceContextParts, SourceIdentity,
+    SourceKind, UtteranceParts,
+};
 use brain_core::time::{TimePoint, TimePrecision};
 use brain_protocol::ops::subscribe::{LifecycleEvent, LifecycleState};
 use brain_protocol::{
@@ -49,6 +52,8 @@ pub struct Memory {
     /// The day the source said it, `YYYY-MM-DD`; `None` dates it by ingestion.
     pub said_on: Option<&'static str>,
     pub session: u64,
+    /// The conversation turn's speaker and the one person it addresses.
+    pub turn: Option<(&'static str, &'static str)>,
 }
 
 impl Memory {
@@ -57,7 +62,15 @@ impl Memory {
             text: text.into(),
             said_on: None,
             session: 0,
+            turn: None,
         }
+    }
+
+    /// A chat turn `speaker`, a person, says to `listener`, the two taking
+    /// part in the conversation.
+    pub fn turn(mut self, speaker: &'static str, listener: &'static str) -> Self {
+        self.turn = Some((speaker, listener));
+        self
     }
 
     pub fn said_on(mut self, day: &'static str) -> Self {
@@ -435,7 +448,7 @@ impl Lab {
         self.hints
             .lock()
             .expect("hints")
-            .insert(memory.text.clone(), composition.names().to_vec());
+            .insert(memory.text.clone(), composition.hints());
     }
 
     async fn encode(&mut self, memory: &Memory) -> brain_protocol::EncodeResponse {
@@ -595,7 +608,7 @@ async fn acknowledged(
             text: memory.text.clone(),
             session_id: memory.session,
             txn_id: None,
-            source_context: memory.said_on.map(|day| said_on(day, &memory.text)),
+            source_context: source_context(memory),
             act_as: space.act_as(SUBJECT),
             wait: WaitMode::Ack,
             allow_duplicates,
@@ -635,28 +648,53 @@ pub fn noon_nanos(day: &str) -> u64 {
     u64::try_from(days * 86_400 + 12 * 3_600).expect("a day after 1970") * 1_000_000_000
 }
 
-fn said_on(day: &str, text: &str) -> brain_protocol::ops::assertion_read::SourceContextView {
+/// The source context `memory` declares, when it declares a day or a turn.
+fn source_context(
+    memory: &Memory,
+) -> Option<brain_protocol::ops::assertion_read::SourceContextView> {
+    if memory.said_on.is_none() && memory.turn.is_none() {
+        return None;
+    }
+    let agent = |name: &str| SourceIdentity::new(name.to_owned()).expect("a valid agent");
     let context = SourceContext::new(
         SourceContextParts {
-            created_at: Some(
+            created_at: memory.said_on.map(|day| {
                 CreatedAt::new(
                     TimePoint::Instant(i128::from(noon_nanos(day))),
                     TimePrecision::Minute,
                     None,
                 )
-                .expect("a valid creation time"),
-            ),
-            creator: None,
+                .expect("a valid creation time")
+            }),
+            creator: memory.turn.map(|(speaker, _)| agent(speaker)),
             submitter: None,
-            audience: Vec::new(),
+            audience: memory
+                .turn
+                .map(|(_, listener)| AudienceMember {
+                    agent: agent(listener),
+                    primary: true,
+                })
+                .into_iter()
+                .collect(),
             source: None,
             attachments: Vec::new(),
             lang: Some("en".into()),
             region: None,
             segments: Vec::new(),
         },
-        text,
+        &memory.text,
     )
     .expect("a valid source context");
-    (&context).into()
+    let view: brain_protocol::ops::assertion_read::SourceContextView = (&context).into();
+    Some(match memory.turn {
+        Some((speaker, listener)) => view
+            .with_utterance(UtteranceParts {
+                source_kind: Some(SourceKind::ConversationTurn),
+                creator_kind: Some(AgentKind::Person),
+                participants: vec![agent(speaker), agent(listener)],
+                ..UtteranceParts::default()
+            })
+            .expect("a valid utterance"),
+        None => view,
+    })
 }

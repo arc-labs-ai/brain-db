@@ -104,7 +104,7 @@ pub fn compose_message(input: &ComposeInput<'_>) -> Result<String, ComposeFailur
         let hints = mention_values(input, &offsets, input.window_findings());
         if !hints.is_empty() {
             task["hints"] = json!(hints);
-            instruction.push_str(" The detected mentions are optional hints.");
+            instruction.push_str(" The detected mentions are a detector's guesses at spans and kinds, offered as hints: each role's ref, name and kind follow from what the memory means, so a hinted pronoun is still a pro_form and a hinted word for several people (friends, people) is still no person.");
         }
         task["instruction"] = json!(instruction);
         task

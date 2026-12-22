@@ -498,7 +498,7 @@ fn named_in(names: &[NamedMention], text: &str, spelling: &str) -> bool {
         name.span
             .slice(text)
             .is_ok_and(|listed| sense(listed) == wanted)
-    }) || super::identity::name_evidence(text, spelling, false, false, std::iter::empty())
+    }) || super::identity::name_evidence(text, spelling, false, std::iter::empty())
 }
 
 /// The one named referent a description's own quote holds besides the

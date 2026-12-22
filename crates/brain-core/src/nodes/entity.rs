@@ -116,6 +116,8 @@ impl EntityKind {
     pub const PERSON: &'static str = "person";
     /// The system schema's referent label for a named organization.
     pub const ORGANIZATION: &'static str = "organization";
+    /// The system schema's referent label for a named place.
+    pub const PLACE: &'static str = "place";
 
     /// The kind for a detection label key; `None` for an empty or over-long key.
     #[must_use]
@@ -146,6 +148,12 @@ impl EntityKind {
     #[must_use]
     pub fn is_organization(&self) -> bool {
         &*self.0 == Self::ORGANIZATION
+    }
+
+    /// Whether the kind names a place.
+    #[must_use]
+    pub fn is_place(&self) -> bool {
+        &*self.0 == Self::PLACE
     }
 
     /// Whether an entity of this kind and one of `other` may be one
