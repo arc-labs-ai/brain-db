@@ -17,9 +17,12 @@ use super::{
     *,
 };
 
+mod action_roles;
 mod floor;
 mod ground;
 mod identity;
+
+pub use action_roles::MisfiledObject;
 
 const ORDINAL_STRIDE: u32 = MAX_DERIVATION_CANDIDATES as u32;
 
@@ -258,12 +261,37 @@ async fn detect_windows(
     input.complete(matches)
 }
 
+/// Composes the memory window by window and grounds the facts. A
+/// composition that files a party or place as an action's object while a
+/// thing its words name fills no role ([`action_roles`]) is composed once
+/// more, told which facts have that shape; [`action_roles::settle`] decides
+/// which composition commits.
 pub async fn compose_windows<F: Future<Output = ()>>(
     composer: &dyn ComposePort,
     input: ComposeInput<'_>,
     limits: ComposeWindowLimits,
     timeout: Duration,
     sleep: impl Fn(Duration) -> F,
+) -> Result<StageOutput<ComposedAssertions>, ComposeWindowsError> {
+    let first = compose_once(composer, input, limits, timeout, &sleep).await?;
+    let misfiled = action_roles::misfiled_objects(&input, first.value().as_slice());
+    if misfiled.is_empty() {
+        return Ok(first);
+    }
+    let again = ComposeInput {
+        misfiled: &misfiled,
+        ..input
+    };
+    let second = compose_once(composer, again, limits, timeout, &sleep).await;
+    Ok(action_roles::settle(&input, first, second))
+}
+
+async fn compose_once<F: Future<Output = ()>>(
+    composer: &dyn ComposePort,
+    input: ComposeInput<'_>,
+    limits: ComposeWindowLimits,
+    timeout: Duration,
+    sleep: &impl Fn(Duration) -> F,
 ) -> Result<StageOutput<ComposedAssertions>, ComposeWindowsError> {
     if input.is_windowed() {
         return Err(ComposeFailure::InvalidOutput.into());
@@ -300,7 +328,7 @@ pub async fn compose_windows<F: Future<Output = ()>>(
             window: (window_count > 1).then_some(span),
             ..input
         };
-        match request(composer, unit, timeout, &sleep, index, window_count)
+        match request(composer, unit, timeout, sleep, index, window_count)
             .await
             .and_then(|output| merged.add(index as u32, output.into_value()))
         {
@@ -351,7 +379,7 @@ pub async fn compose_windows<F: Future<Output = ()>>(
                 composer,
                 followup,
                 timeout,
-                &sleep,
+                sleep,
                 window_count,
                 window_count + 1,
             )

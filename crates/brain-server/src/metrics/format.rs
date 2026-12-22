@@ -250,6 +250,21 @@ fn emit_derivation_timing(out: &mut String) {
             derivation_timing::uncited_restatements(outcome)
         );
     }
+    const MISFILED: &str = "brain_derivation_misfiled_object_total";
+    emit_header(
+        out,
+        MISFILED,
+        "Memories composed again for filing a party or place as an action's object while a thing its words name filled no role.",
+        "counter",
+    );
+    for outcome in derivation_timing::MisfiledObject::ALL {
+        let _ = writeln!(
+            out,
+            "{MISFILED}{{outcome=\"{}\"}} {}",
+            outcome.label(),
+            derivation_timing::misfiled_objects(outcome)
+        );
+    }
     emit_header(
         out,
         "brain_llm_provider_throttles_total",

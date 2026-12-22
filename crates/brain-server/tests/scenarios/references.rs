@@ -448,3 +448,137 @@ async fn a_participant_first_met_as_the_audience_takes_the_kind_her_own_turn_dec
     }
     lab.stop().await;
 }
+
+/// The relations from the space's `from` entity to `to` holding `to` in `slot`.
+async fn edges_in(
+    lab: &mut Lab,
+    from: &str,
+    to: &str,
+    slot: brain_core::nodes::relation::GenericRelationSlot,
+) -> usize {
+    let from = lab.entity(from).await.entity_id;
+    let to = lab.entity(to).await.entity_id;
+    lab.relations_between(from, to)
+        .await
+        .iter()
+        .filter(|edge| {
+            edge.to_entity == to
+                && edge
+                    .identity
+                    .open_label
+                    .as_ref()
+                    .and_then(|label| label.role.as_ref())
+                    .is_some_and(|role| role.slot() == slot)
+        })
+        .count()
+}
+
+/// Live LongMemEval turns, as composed: the user returns boots they refer
+/// back to by "them", and in a later session picks up the replacement pair.
+/// "them" is the boots; "the new pair" is a pair of its own, never the boots
+/// it replaces, so the pair to collect and the boots to return stay two
+/// things; the store the boots came from is their origin, never what was got.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_thing_referred_back_to_is_one_entity_and_its_replacement_another() {
+    use brain_core::nodes::relation::GenericRelationSlot::{Object, Origin, Recipient};
+    let mut lab = Lab::boot(Setup::default()).await;
+    let returned = "I need to return some boots to Zara, actually. I got them on February 5th, \
+                    but they were too small, so I exchanged them for a larger size.";
+    lab.write(
+        &Memory::new(returned)
+            .turn("user", "assistant")
+            .session(SESSION),
+        &Composition::new()
+            .fact(
+                Fact::new(
+                    "I need to return some boots to Zara",
+                    "return",
+                    "give merchandise back to the retailer",
+                )
+                .modality("required")
+                .subject(speaker("I"))
+                .object(Role::resolved("some boots", "boots", Kind::Thing))
+                .role("recipient", Role::named("Zara", Kind::Organization)),
+            )
+            .fact(
+                Fact::new("I got them on February 5th", "get", "obtain an item")
+                    .subject(speaker("I"))
+                    .object(Role::pro_form("them", "boots", Kind::Thing)),
+            )
+            .fact(
+                Fact::new(
+                    "I exchanged them for a larger size",
+                    "exchange",
+                    "trade an item for a replacement",
+                )
+                .subject(speaker("I"))
+                .object(Role::pro_form("them", "boots", Kind::Thing))
+                .role("replacement", Role::literal("a larger size")),
+            )
+            .name("Zara", Kind::Organization),
+    )
+    .await
+    .settled();
+    let collect = "By the way, I just exchanged a pair of boots I got from Zara on 2/5, \
+                   and I still need to pick up the new pair.";
+    lab.write(
+        &Memory::new(collect)
+            .turn("user", "assistant")
+            .session(OTHER_SESSION),
+        &Composition::new()
+            .fact(
+                Fact::new(
+                    "I just exchanged a pair of boots",
+                    "exchange",
+                    "trade an item for a replacement",
+                )
+                .subject(speaker("I"))
+                .object(Role::resolved("a pair of boots", "boots", Kind::Thing))
+                .role(
+                    "replacement",
+                    Role::resolved("the new pair", "new pair", Kind::Thing),
+                ),
+            )
+            .fact(
+                Fact::new(
+                    "boots I got from Zara on 2/5",
+                    "get",
+                    "acquire an item from a source",
+                )
+                .subject(speaker("I"))
+                .object(Role::named("boots", Kind::Thing))
+                .role("origin", Role::named("Zara", Kind::Organization)),
+            )
+            .fact(
+                Fact::new(
+                    "I still need to pick up the new pair",
+                    "pick up",
+                    "collect an item awaiting retrieval",
+                )
+                .modality("required")
+                .subject(speaker("I"))
+                .object(Role::resolved("the new pair", "new pair", Kind::Thing)),
+            )
+            .name("Zara", Kind::Organization),
+    )
+    .await
+    .settled();
+
+    let boots = lab.entities_named("boots").await;
+    assert_eq!(boots.len(), 1, "the boots are one entity: {boots:?}");
+    let pair = lab.entities_named("new pair").await;
+    assert_eq!(pair.len(), 1, "the new pair is an entity: {pair:?}");
+    assert_ne!(
+        boots[0].entity_id, pair[0].entity_id,
+        "the replacement is never the boots"
+    );
+    for words in ["them", "they"] {
+        assert!(lab.entities_named(words).await.is_empty(), "{words:?}");
+    }
+    assert!(edges_in(&mut lab, "user", "boots", Object).await >= 2);
+    assert_eq!(edges_in(&mut lab, "user", "new pair", Object).await, 1);
+    assert_eq!(edges_in(&mut lab, "user", "Zara", Object).await, 0);
+    assert_eq!(edges_in(&mut lab, "user", "Zara", Recipient).await, 1);
+    assert_eq!(edges_in(&mut lab, "user", "Zara", Origin).await, 1);
+    lab.stop().await;
+}

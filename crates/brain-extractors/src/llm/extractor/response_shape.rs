@@ -106,6 +106,12 @@ pub fn compose_message(input: &ComposeInput<'_>) -> Result<String, ComposeFailur
             task["hints"] = json!(hints);
             instruction.push_str(" The detected mentions are a detector's guesses at spans and kinds, offered as hints: each role's ref, name and kind follow from what the memory means, so a hinted pronoun is still a pro_form and a hinted word for several people (friends, people) is still no person.");
         }
+        let misfiled = misfiled_values(input);
+        if !misfiled.is_empty() {
+            task["misfiled_objects"] = Value::Array(misfiled);
+            instruction.push(' ');
+            instruction.push_str(MISFILED_INSTRUCTION);
+        }
         task["instruction"] = json!(instruction);
         task
     };
@@ -174,6 +180,28 @@ pub fn compose_message(input: &ComposeInput<'_>) -> Result<String, ComposeFailur
 /// earlier composition of the same memory stated or denied that property's
 /// current value for its holder under another property.
 const RESTATED_INSTRUCTION: &str = "A known property marked restated had its current value stated, changed or denied for its holder by an earlier composition of this memory under another property name. For each fact about that holder whose object is that value, or which changes or denies it, decide whether it states the same property; when it does, set property.known to that id. When it states a different property of the holder, keep that property and null.";
+
+/// Told to a composition of a memory whose earlier composition filed a
+/// party or place as the object of an action while a thing the same words
+/// name filled no role.
+const MISFILED_INSTRUCTION: &str = "Each entry of misfiled_objects is a fact an earlier composition of this memory gave the party or place in object as its object, while the words in thing, inside the same fact, filled no role. Decide what the action acts on. When it acts on the thing, the thing is the object, and the party or place is the recipient when it receives the thing, the destination when the thing ends up there, or the origin when the thing comes from it. Keep the party or place as the object only when the action acts on it itself, as visiting, joining or leaving it does.";
+
+/// The facts an earlier composition misfiled, as the memory's words: the
+/// fact, its object and the thing no role held.
+fn misfiled_values(input: &ComposeInput<'_>) -> Vec<Value> {
+    let text = input.memory_text();
+    input
+        .misfiled_objects()
+        .iter()
+        .filter_map(|misfiled| {
+            Some(json!({
+                "quote": misfiled.fact().slice(text).ok()?,
+                "object": misfiled.party().slice(text).ok()?,
+                "thing": misfiled.thing().slice(text).ok()?,
+            }))
+        })
+        .collect()
+}
 
 /// The referent label keys a compose call may give as a name's kind.
 fn name_kinds<'a>(input: &ComposeInput<'a>) -> Vec<&'a str> {

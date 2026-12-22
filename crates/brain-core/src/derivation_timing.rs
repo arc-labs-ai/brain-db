@@ -170,6 +170,7 @@ static IN_FLIGHT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static SAFETY_NET_RUNS: AtomicU64 = AtomicU64::new(0);
 static PROVIDER_THROTTLES: AtomicU64 = AtomicU64::new(0);
 static UNCITED_RESTATEMENTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static MISFILED_OBJECTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// How a memory composed again for stating an offered cell's value without
 /// citing the cell committed that value outside the cell.
@@ -189,6 +190,32 @@ impl UncitedRestatement {
     pub const fn label(self) -> &'static str {
         match self {
             Self::StillUncited => "still_uncited",
+            Self::RetryUnusable => "retry_unusable",
+        }
+    }
+}
+
+/// How a memory composed again for filing a party or place as an action's
+/// object, while a thing its words name filled no role, committed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MisfiledObject {
+    /// The second composition replaced the first with no such fact left.
+    Refiled,
+    /// The second composition replaced the first and still has one.
+    StillMisfiled,
+    /// The second composition failed or decoded fewer facts, so the first
+    /// committed as composed.
+    RetryUnusable,
+}
+
+impl MisfiledObject {
+    pub const ALL: [Self; 3] = [Self::Refiled, Self::StillMisfiled, Self::RetryUnusable];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Refiled => "refiled",
+            Self::StillMisfiled => "still_misfiled",
             Self::RetryUnusable => "retry_unusable",
         }
     }
@@ -232,6 +259,17 @@ pub fn uncited_restatement(outcome: UncitedRestatement) {
 #[must_use]
 pub fn uncited_restatements(outcome: UncitedRestatement) -> u64 {
     UNCITED_RESTATEMENTS[outcome as usize].load(Relaxed)
+}
+
+/// Counts one memory composed again for a misfiled action object.
+pub fn misfiled_object(outcome: MisfiledObject) {
+    MISFILED_OBJECTS[outcome as usize].fetch_add(1, Relaxed);
+}
+
+/// Memories composed again for a misfiled action object, so far.
+#[must_use]
+pub fn misfiled_objects(outcome: MisfiledObject) -> u64 {
+    MISFILED_OBJECTS[outcome as usize].load(Relaxed)
 }
 
 pub fn provider_throttle() {

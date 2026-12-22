@@ -36,6 +36,9 @@ struct Book {
     /// The known properties each compose call for a memory text offered,
     /// in call order.
     offers: HashMap<String, Vec<Value>>,
+    /// The misfiled action objects each compose call for a memory text named,
+    /// in call order.
+    misfiled: HashMap<String, Vec<Value>>,
     /// The earlier turns of its session the last compose call offered with
     /// each memory text, as the call wrote them.
     preceding: HashMap<String, Value>,
@@ -106,6 +109,18 @@ impl Composer {
             .unwrap_or_default()
     }
 
+    /// The misfiled action objects each compose call for `text` named, in
+    /// call order; `Value::Null` for a call that named none.
+    pub fn misfiled_for(&self, text: &str) -> Vec<Value> {
+        self.book
+            .lock()
+            .expect("provider book")
+            .misfiled
+            .get(text)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     /// Compose calls (follow-ups excluded) made for `text` so far.
     pub fn calls_for(&self, text: &str) -> usize {
         self.book
@@ -140,13 +155,15 @@ impl Drop for Composer {
     }
 }
 
-/// One compose call: the memory text, whether it is a follow-up, and the
-/// earlier turns and known properties it offered.
+/// One compose call: the memory text, whether it is a follow-up, the
+/// earlier turns and known properties it offered, and the misfiled action
+/// objects it named.
 struct Call {
     text: String,
     followup: bool,
     preceding: Option<Value>,
     known: Value,
+    misfiled: Value,
 }
 
 /// The compose call a chat request makes.
@@ -163,6 +180,7 @@ fn compose_call(request: &Value) -> Option<Call> {
         followup: task["target_mentions"].is_array(),
         preceding: task.get("preceding_turns").cloned(),
         known: task.get("known_properties").cloned().unwrap_or(Value::Null),
+        misfiled: task.get("misfiled_objects").cloned().unwrap_or(Value::Null),
     })
 }
 
@@ -203,6 +221,7 @@ async fn answer(mut stream: TcpStream, book: Arc<Mutex<Book>>) {
             text,
             preceding,
             known,
+            misfiled,
             ..
         }) => {
             let mut book = book.lock().expect("provider book");
@@ -217,6 +236,10 @@ async fn answer(mut stream: TcpStream, book: Arc<Mutex<Book>>) {
                 .entry(text.clone())
                 .or_default()
                 .push(known.clone());
+            book.misfiled
+                .entry(text.clone())
+                .or_default()
+                .push(misfiled);
             let recorded = book
                 .replies
                 .get(&text)

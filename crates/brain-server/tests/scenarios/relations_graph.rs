@@ -534,3 +534,383 @@ async fn a_qualifier_naming_a_participant_states_its_fact_and_a_place_states_its
     );
     lab.stop().await;
 }
+
+/// Live LongMemEval turn: the user returns boots to a store.
+const RETURN_BOOTS: &str = "I need to return some boots to Zara, actually. \
+                            I got them on February 5th, but they were too small.";
+/// A lab note in another domain: a part goes back to its maker.
+const SHIP_ROTOR: &str = "I shipped the cracked rotor back to Kestrel Instruments. \
+                          It had arrived bent.";
+const RETURN_MISFILED: &str = "brain_derivation_misfiled_object_total";
+
+/// The speaker role of a fact, as a live composer leaves it unquoted.
+fn speaker(quote: &str) -> Role {
+    Role::raw(serde_json::json!({"quote": quote, "ref": "speaker"}))
+}
+
+/// The return turn as composed: `action` is the return fact; the turn then
+/// refers back to the boots by "them".
+fn return_boots(action: Fact) -> Composition {
+    Composition::new()
+        .fact(action.modality("required"))
+        .fact(
+            Fact::new("I got them on February 5th", "get", "obtain an item")
+                .subject(speaker("I"))
+                .object(Role::pro_form("them", "boots", Kind::Thing)),
+        )
+        .fact(
+            Fact::new("they were too small", "be small", "be of too little size")
+                .subject(Role::pro_form("they", "boots", Kind::Thing))
+                .object(Role::literal("too small")),
+        )
+        .name("Zara", Kind::Organization)
+        .detected("boots", Kind::Thing)
+}
+
+/// The return as the eval run's composer filed it: the store as the object,
+/// the boots in no role.
+fn return_to_store_as_object() -> Fact {
+    Fact::new(
+        "I need to return some boots to Zara",
+        "return",
+        "give merchandise back to the retailer",
+    )
+    .subject(speaker("I"))
+    .object(Role::named("Zara", Kind::Organization))
+}
+
+/// The return with the boots as the object and the store as the recipient.
+fn return_boots_to_store() -> Fact {
+    Fact::new(
+        "I need to return some boots to Zara",
+        "return",
+        "give merchandise back to the retailer",
+    )
+    .subject(speaker("I"))
+    .object(Role::resolved("some boots", "boots", Kind::Thing))
+    .role("recipient", Role::named("Zara", Kind::Organization))
+}
+
+/// The lab note as composed: `action` is the shipping fact; the note then
+/// refers back to the rotor by "It".
+fn ship_rotor(action: Fact) -> Composition {
+    Composition::new()
+        .fact(action)
+        .fact(
+            Fact::new("It had arrived bent", "arrive", "reach a destination")
+                .subject(Role::pro_form("It", "rotor", Kind::Thing)),
+        )
+        .name("Kestrel Instruments", Kind::Organization)
+        .detected("rotor", Kind::Thing)
+}
+
+fn ship_to_maker_as_object() -> Fact {
+    Fact::new(
+        "I shipped the cracked rotor back to Kestrel Instruments",
+        "ship",
+        "send by carrier",
+    )
+    .subject(speaker("I"))
+    .object(Role::named("Kestrel Instruments", Kind::Organization))
+}
+
+fn ship_rotor_to_maker() -> Fact {
+    Fact::new(
+        "I shipped the cracked rotor back to Kestrel Instruments",
+        "ship",
+        "send by carrier",
+    )
+    .subject(speaker("I"))
+    .object(Role::resolved("the cracked rotor", "rotor", Kind::Thing))
+    .role(
+        "recipient",
+        Role::named("Kestrel Instruments", Kind::Organization),
+    )
+}
+
+/// The relations from `from` to `to` holding `to` in `slot`.
+fn edges_in(
+    edges: &[brain_protocol::RelationView],
+    to: [u8; 16],
+    slot: GenericRelationSlot,
+) -> usize {
+    edges
+        .iter()
+        .filter(|edge| {
+            edge.to_entity == to
+                && edge
+                    .identity
+                    .open_label
+                    .as_ref()
+                    .and_then(|label| label.role.as_ref())
+                    .is_some_and(|role| role.slot() == slot)
+        })
+        .count()
+}
+
+/// An action composed onto the party a thing goes to, with the thing its
+/// words name in no role, is composed once more with those facts named; the
+/// recomposition holding the thing as the object and the party as the
+/// recipient commits, in the live shape and in another domain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_action_composed_onto_the_party_its_thing_goes_to_is_composed_again_with_the_thing_as_object(
+) {
+    let mut lab = Lab::boot(Setup::default()).await;
+    let cases = [
+        (
+            RETURN_BOOTS,
+            return_boots(return_to_store_as_object()),
+            return_boots(return_boots_to_store()),
+            ("boots", "Zara", "some boots"),
+        ),
+        (
+            SHIP_ROTOR,
+            ship_rotor(ship_to_maker_as_object()),
+            ship_rotor(ship_rotor_to_maker()),
+            ("rotor", "Kestrel Instruments", "rotor"),
+        ),
+    ];
+    let refiled = lab.metric(RETURN_MISFILED, "outcome=\"refiled\"").await;
+    for (text, misfiled, refiled_composition, (thing, party, thing_words)) in cases {
+        let memory = Memory::new(text).turn("user", "assistant");
+        lab.write_composed_in_turn(
+            &memory,
+            &[misfiled.reply(), refiled_composition.reply()],
+            &misfiled,
+        )
+        .await
+        .settled();
+
+        assert_eq!(lab.composer.calls_for(text), 2, "{text}");
+        let named = lab.composer.misfiled_for(text);
+        assert!(
+            named[0].is_null(),
+            "the first call names nothing: {named:?}"
+        );
+        let entry = &named[1][0];
+        assert_eq!(entry["object"], party, "{named:?}");
+        assert!(
+            entry["thing"]
+                .as_str()
+                .is_some_and(|words| words.contains(thing_words) || thing_words.contains(words)),
+            "the second call names the thing no role held: {named:?}"
+        );
+
+        let user = lab.entity("user").await.entity_id;
+        let thing = lab.entity(thing).await.entity_id;
+        let party = lab.entity(party).await.entity_id;
+        let to_thing = lab.relations_between(user, thing).await;
+        assert!(
+            edges_in(&to_thing, thing, GenericRelationSlot::Object) >= 1,
+            "the thing is the action's object: {to_thing:#?}"
+        );
+        let to_party = lab.relations_between(user, party).await;
+        assert_eq!(
+            edges_in(&to_party, party, GenericRelationSlot::Object),
+            0,
+            "the party is never the action's object: {to_party:#?}"
+        );
+        assert_eq!(
+            edges_in(&to_party, party, GenericRelationSlot::Recipient),
+            1,
+            "the party receives the thing: {to_party:#?}"
+        );
+    }
+    assert!(lab.metric(RETURN_MISFILED, "outcome=\"refiled\"").await >= refiled + 2);
+    lab.stop().await;
+}
+
+/// The composer keeps the party as the object on the second call, or the
+/// second call yields nothing: the memory commits as first composed, nothing
+/// is re-filed by the database, and the outcome is counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recomposition_that_keeps_the_party_as_object_or_yields_nothing_commits_as_first_composed(
+) {
+    let mut lab = Lab::boot(Setup::default()).await;
+    let still = lab
+        .metric(RETURN_MISFILED, "outcome=\"still_misfiled\"")
+        .await;
+    let unusable = lab
+        .metric(RETURN_MISFILED, "outcome=\"retry_unusable\"")
+        .await;
+
+    let misfiled = return_boots(return_to_store_as_object());
+    let returned = lab
+        .write_composed_in_turn(
+            &Memory::new(RETURN_BOOTS).turn("user", "assistant"),
+            &[misfiled.reply()],
+            &misfiled,
+        )
+        .await
+        .settled();
+    let shipped = ship_rotor(ship_to_maker_as_object());
+    lab.write_composed_in_turn(
+        &Memory::new(SHIP_ROTOR).turn("user", "assistant"),
+        &[shipped.reply(), Composition::new().reply()],
+        &shipped,
+    )
+    .await
+    .settled();
+
+    for (text, party) in [(RETURN_BOOTS, "Zara"), (SHIP_ROTOR, "Kestrel Instruments")] {
+        assert_eq!(lab.composer.calls_for(text), 2, "{text}");
+        let user = lab.entity("user").await.entity_id;
+        let party = lab.entity(party).await.entity_id;
+        let edges = lab.relations_between(user, party).await;
+        assert_eq!(
+            edges_in(&edges, party, GenericRelationSlot::Object),
+            1,
+            "the first composition commits as composed: {edges:#?}"
+        );
+        assert_eq!(edges_in(&edges, party, GenericRelationSlot::Recipient), 0);
+    }
+    assert!(
+        lab.metric(RETURN_MISFILED, "outcome=\"still_misfiled\"")
+            .await
+            > still
+    );
+    assert!(
+        lab.metric(RETURN_MISFILED, "outcome=\"retry_unusable\"")
+            .await
+            > unusable
+    );
+    lab.recall("return boots Zara")
+        .await
+        .assert_within(returned.memory, 1);
+    lab.stop().await;
+}
+
+/// A place or a person an action acts on itself, a party already filed as
+/// where the thing goes, a thing beside a person, and a fact that already
+/// states where it goes: none has the shape, so each memory is composed once
+/// and keeps its roles.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_place_or_person_the_action_acts_on_itself_is_never_composed_again() {
+    let mut lab = Lab::boot(Setup::default()).await;
+    let visited = "I visited Zara yesterday but didn't buy anything.";
+    let paris_destination = "I returned to Paris last spring after two years away.";
+    let paris_object = "I returned to Paris this spring.";
+    let library = "I still have to bring the two overdue novels back to the Ashford library.";
+    let called = "I called Maria about the invoice.";
+    let flew = "I flew Lufthansa to Lisbon with my bike.";
+    let cases = [
+        (
+            visited,
+            Composition::new()
+                .fact(
+                    Fact::new(
+                        "I visited Zara yesterday",
+                        "visit",
+                        "go to a place for a short time",
+                    )
+                    .subject(speaker("I"))
+                    .object(Role::named("Zara", Kind::Organization)),
+                )
+                .name("Zara", Kind::Organization),
+            "Zara",
+            GenericRelationSlot::Object,
+        ),
+        (
+            paris_destination,
+            Composition::new()
+                .fact(
+                    Fact::new(
+                        "I returned to Paris last spring after two years away",
+                        "return",
+                        "go back to a place after an absence",
+                    )
+                    .subject(speaker("I"))
+                    .role("destination", Role::named("Paris", Kind::Place)),
+                )
+                .name("Paris", Kind::Place),
+            "Paris",
+            GenericRelationSlot::Destination,
+        ),
+        (
+            paris_object,
+            Composition::new()
+                .fact(
+                    Fact::new(
+                        "I returned to Paris this spring",
+                        "return",
+                        "go back to a place",
+                    )
+                    .subject(speaker("I"))
+                    .object(Role::named("Paris", Kind::Place)),
+                )
+                .name("Paris", Kind::Place),
+            "Paris",
+            GenericRelationSlot::Object,
+        ),
+        (
+            library,
+            Composition::new()
+                .fact(
+                    Fact::new(
+                        "I still have to bring the two overdue novels back to the Ashford library",
+                        "bring back",
+                        "return something to a place it came from",
+                    )
+                    .modality("required")
+                    .subject(speaker("I"))
+                    .object(Role::literal("the two overdue novels"))
+                    .role("destination", Role::named("Ashford library", Kind::Place)),
+                )
+                .name("Ashford library", Kind::Place)
+                .detected("novels", Kind::Thing),
+            "Ashford library",
+            GenericRelationSlot::Destination,
+        ),
+        (
+            called,
+            Composition::new()
+                .fact(
+                    Fact::new(
+                        "I called Maria about the invoice",
+                        "call",
+                        "telephone someone",
+                    )
+                    .subject(speaker("I"))
+                    .object(Role::named("Maria", Kind::Person)),
+                )
+                .name("Maria", Kind::Person)
+                .detected("invoice", Kind::Thing),
+            "Maria",
+            GenericRelationSlot::Object,
+        ),
+        (
+            flew,
+            Composition::new()
+                .fact(
+                    Fact::new(
+                        "I flew Lufthansa to Lisbon with my bike",
+                        "fly",
+                        "travel by air",
+                    )
+                    .subject(speaker("I"))
+                    .object(Role::named("Lufthansa", Kind::Organization))
+                    .role("destination", Role::named("Lisbon", Kind::Place)),
+                )
+                .name("Lufthansa", Kind::Organization)
+                .name("Lisbon", Kind::Place)
+                .detected("bike", Kind::Thing),
+            "Lufthansa",
+            GenericRelationSlot::Object,
+        ),
+    ];
+    for (text, composition, party, slot) in cases {
+        lab.write(&Memory::new(text).turn("user", "assistant"), &composition)
+            .await
+            .settled();
+        assert_eq!(lab.composer.calls_for(text), 1, "{text}");
+        assert!(
+            lab.composer.misfiled_for(text)[0].is_null(),
+            "{text}: nothing is named misfiled"
+        );
+        let user = lab.entity("user").await.entity_id;
+        let party = lab.entity(party).await.entity_id;
+        let edges = lab.relations_between(user, party).await;
+        assert_eq!(edges_in(&edges, party, slot), 1, "{text}: {edges:#?}");
+    }
+    lab.stop().await;
+}

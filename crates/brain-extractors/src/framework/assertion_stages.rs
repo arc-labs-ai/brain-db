@@ -25,7 +25,7 @@ mod pipeline;
 mod windows;
 pub use pipeline::{
     compose_windows, extract_assertions, extract_assertions_observed, ComposeWindowsError,
-    ExtractionObservation, ExtractionPlan,
+    ExtractionObservation, ExtractionPlan, MisfiledObject,
 };
 pub use windows::{sentence_spans, CodePoints, ComposeWindowLimits, DEFAULT_COMPOSE_WINDOW_TOKENS};
 
@@ -148,6 +148,7 @@ pub struct ComposeInput<'a> {
     window: Option<Span>,
     detection: Option<&'a OnceCell<Result<StageOutput<DetectedSpans>, DetectFailure>>>,
     followup: Option<Followup<'a>>,
+    misfiled: &'a [MisfiledObject],
     planned: Option<&'a [Span]>,
     failure_observer: Option<&'a dyn Fn(ComposeCallFailure)>,
     provider_diagnostics: Option<&'a ProviderCallDiagnostics>,
@@ -192,6 +193,7 @@ impl<'a> ComposeInput<'a> {
             window: None,
             detection: None,
             followup: None,
+            misfiled: &[],
             planned: None,
             failure_observer: None,
             provider_diagnostics: None,
@@ -306,6 +308,14 @@ impl<'a> ComposeInput<'a> {
     #[must_use]
     pub const fn followup(&self) -> Option<Followup<'a>> {
         self.followup
+    }
+
+    /// The facts an earlier composition of this memory filed with a party or
+    /// place as an action's object while a thing their words name filled no
+    /// role; empty for a memory's first composition.
+    #[must_use]
+    pub const fn misfiled_objects(&self) -> &'a [MisfiledObject] {
+        self.misfiled
     }
 
     #[must_use]

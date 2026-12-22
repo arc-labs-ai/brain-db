@@ -385,14 +385,15 @@
           "type": "object",
           "properties": {
             "role": {
-              "type": "string"
+              "type": "string",
+              "description": "The part the filler plays in the fact: subject, object, recipient, participant, origin, destination, content, or a short label for any other part. The object of an action is the thing it acts on; the party that receives that thing is the recipient, the place where it ends up the destination, and the party or place it comes from the origin, never the object. A party or place is the object only when the action acts on it itself, as visiting or leaving it does. Examples: “I shipped the cracked rotor back to Kestrel Instruments” → object the cracked rotor, recipient Kestrel Instruments; “We borrowed two projectors from the Linden school” → object two projectors, origin Linden school."
             },
             "quote": {
               "type": "string"
             },
             "name": {
               "type": "string",
-              "description": "The one identifiable referent the quoted words denote, written as its own name without the words around it, in the source language: the most specific proper name the memory gives that referent anywhere; otherwise, for a definite description of one particular individual the memory is about — a person, group, place, thing, document or recurring occasion known by its role or kind — the plainest noun phrase for that individual, without determiners or possessives, spelled the same way whenever it recurs. For pro_form words, the name of the referent they stand for, as this memory or preceding_turns name it. Omit it for an event or change (a deploy, a renewal, a move), for generic or abstract descriptions (a discount, a delay), for a plural or generic description whose members the memory does not identify, and for properties and values. Examples: chat “Our team standup is at 9:30” → quote “Our team standup”, name “team standup”; clinical note “Patient's lisinopril was stopped” → quote “Patient's lisinopril”, name “lisinopril”; log “service auth-gateway restarted” → quote “service auth-gateway”, name “auth-gateway”; legal filing “Defendant Northwind Holdings filed” → quote “Defendant Northwind Holdings”, name “Northwind Holdings”; court record “The defendant appealed” → quote “The defendant”, name “defendant”; ops note “this primary database failed over” → quote “this primary database”, name “primary database”."
+              "description": "The one identifiable referent the quoted words denote, written as its own name without the words around it, in the source language: the most specific proper name the memory gives that referent anywhere; otherwise, for a definite description of one particular individual the memory is about — a person, group, place, thing, document or recurring occasion known by its role or kind — the plainest noun phrase for that individual, without determiners or possessives, spelled the same way whenever it recurs. For pro_form words, the name of the referent they stand for, as this memory or preceding_turns name it. A thing first mentioned by an indefinite description (some brackets, a pair of gloves) that the memory then refers back to or says more about is one particular referent named by its plainest noun (brackets, gloves); a description meaning a different individual from one named before, such as a replacement (the new pair), is a referent of its own. Omit it for an event or change (a deploy, a renewal, a move), for generic or abstract descriptions (a discount, a delay), for a plural or generic description whose members the memory does not identify, and for properties and values. Examples: chat “Our team standup is at 9:30” → quote “Our team standup”, name “team standup”; clinical note “Patient's lisinopril was stopped” → quote “Patient's lisinopril”, name “lisinopril”; log “service auth-gateway restarted” → quote “service auth-gateway”, name “auth-gateway”; legal filing “Defendant Northwind Holdings filed” → quote “Defendant Northwind Holdings”, name “Northwind Holdings”; court record “The defendant appealed” → quote “The defendant”, name “defendant”; ops note “this primary database failed over” → quote “this primary database”, name “primary database”."
             },
             "kind": {
               "type": "string",
@@ -426,7 +427,8 @@
           "type": "object",
           "properties": {
             "role": {
-              "type": "string"
+              "type": "string",
+              "description": "The part the filler plays in the fact: subject, object, recipient, participant, origin, destination, content, or a short label for any other part. The object of an action is the thing it acts on; the party that receives that thing is the recipient, the place where it ends up the destination, and the party or place it comes from the origin, never the object. A party or place is the object only when the action acts on it itself, as visiting or leaving it does. Examples: “I shipped the cracked rotor back to Kestrel Instruments” → object the cracked rotor, recipient Kestrel Instruments; “We borrowed two projectors from the Linden school” → object two projectors, origin Linden school."
             },
             "quote": {
               "type": "string"
@@ -457,7 +459,8 @@
           "type": "object",
           "properties": {
             "role": {
-              "type": "string"
+              "type": "string",
+              "description": "The part the filler plays in the fact: subject, object, recipient, participant, origin, destination, content, or a short label for any other part. The object of an action is the thing it acts on; the party that receives that thing is the recipient, the place where it ends up the destination, and the party or place it comes from the origin, never the object. A party or place is the object only when the action acts on it itself, as visiting or leaving it does. Examples: “I shipped the cracked rotor back to Kestrel Instruments” → object the cracked rotor, recipient Kestrel Instruments; “We borrowed two projectors from the Linden school” → object two projectors, origin Linden school."
             },
             "value": {
               "type": "string",
