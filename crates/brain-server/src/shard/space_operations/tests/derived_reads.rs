@@ -767,7 +767,7 @@ fn derivation_read_refused_at_permit_counts_nothing() {
             .unwrap_err();
         assert!(
             matches!(&error, SpaceDerivationPortError::Unavailable(detail)
-                if detail == "storage for this namespace is temporarily unavailable; retry"),
+                if detail == "storage for this namespace is temporarily unavailable; retry: space generation is draining"),
             "{error:?}"
         );
         assert_eq!(
