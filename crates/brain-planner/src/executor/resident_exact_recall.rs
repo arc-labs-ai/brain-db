@@ -10,7 +10,7 @@ use brain_index::tantivy_shard::{tokenizer::lexical_terms, SpeakerCue};
 use brain_index::{LexicalGenerationIdentity, LexicalRetriever, RankedItem, RankedItemId};
 use brain_metadata::attribution::memory_claims;
 use brain_metadata::cascade::ForgetGrace;
-use brain_metadata::schema::predicate::{predicate_get, predicate_surface};
+use brain_metadata::schema::predicate::predicate_get;
 use brain_metadata::space_usage::{
     salience_now, usage_prior, SpaceMemoryUsage, SpaceUsageError, SpaceUsageReader,
 };
@@ -49,7 +49,7 @@ use crate::executor::{
 };
 use crate::plan::recall::{
     AnswerTypeCandidate, RankedRecallWork, RecallShape, RecallSlotStatus, RecallSlots,
-    SlotResolution, SpelledRelation, StatementKindBudgets, TraversalDirection,
+    SlotResolution, StatementKindBudgets, TraversalDirection,
 };
 use crate::query::{
     AccessStrategy, ClaimLane, Estimate, ExactRecallPlan, OperatorBudget, OperatorMetrics,
@@ -119,7 +119,7 @@ use lexical::{
 };
 use occurrences::OccurrenceRead;
 pub use premise::PremiseCheck;
-use premise::{PremiseCue, PREMISE_HITS};
+use premise::{PremiseCue, StoredLexicon, PREMISE_HITS};
 
 /// The most claims of one unanswered candidate its premise judgement reads.
 const CLAIM_READS: usize = 64;
@@ -3532,11 +3532,11 @@ impl ResidentSpaceUse {
                                 hits.iter().map(|hit| hit.row.memory_id()).zip(&evidence),
                             ));
                         }
-                        let spelled = |predicate| {
-                            predicate_get(txn, predicate).ok().flatten().and_then(|predicate| {
-                                SpelledRelation::find(inputs.cue, predicate_surface(&predicate.name))
-                            })
-                        };
+                        let lexicon = StoredLexicon::new(
+                            txn,
+                            RowScope::new(self.records.namespace, self.identity().space()),
+                            inputs.cue,
+                        );
                         let premise_cue = PremiseCue::of(slots);
                         let claims = |hit: &ResidentMemoryHit| {
                             let scope =
@@ -3545,7 +3545,7 @@ impl ResidentSpaceUse {
                         };
                         if relevance == Relevance::NoMatch {
                             judged_premise =
-                                PremiseCheck::of_unanswered(&premise_cue, slots, spelled, || {
+                                PremiseCheck::of_unanswered(&premise_cue, slots, &lexicon, || {
                                     hits.iter().take(PREMISE_HITS).map(claims).collect()
                                 });
                             hits.clear();
@@ -3555,7 +3555,7 @@ impl ResidentSpaceUse {
                             judged_premise = PremiseCheck::of_slots(
                                 &premise_cue,
                                 slots,
-                                spelled,
+                                &lexicon,
                                 hits.iter().map(|hit| {
                                     (if judged { hit.confidence } else { 1.0 }, hit)
                                 }),

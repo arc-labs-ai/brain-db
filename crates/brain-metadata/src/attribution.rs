@@ -47,7 +47,7 @@ use brain_core::{
 use crate::statement::statement_get;
 use crate::tables::edge::walk_outgoing;
 use crate::tables::entity_type::ENTITY_TYPES_TABLE;
-use crate::tables::statement::STATEMENTS_BY_EVIDENCE_TABLE;
+use crate::tables::statement::{STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_BY_OBJECT_ENTITY_TABLE};
 use crate::RowScope;
 
 /// What a memory's stored rows say about which entities it concerns.
@@ -353,29 +353,78 @@ pub fn memory_claims(
     for entry in range.take(limit) {
         let Ok((key, _)) = entry else { continue };
         let (_, _, _, id) = key.value();
-        let Ok(Some(statement)) = statement_get(rtxn, StatementId::from_bytes(id)) else {
-            continue;
-        };
-        if statement.tombstoned || statement.superseded_by.is_some() {
-            continue;
-        }
-        if let Some(subject) = statement.subject.as_entity() {
-            let claim = MemoryClaim {
-                subject,
-                predicate: statement.predicate,
-                object: statement.object.as_entity(),
-                denied: statement.polarity.is_denied(),
-                modality: statement.modality,
-                since: statement
-                    .valid_from_unix_nanos
-                    .or(statement.event_at_unix_nanos),
-            };
+        if let Some(claim) = live_claim(rtxn, StatementId::from_bytes(id)) {
             if !held.claims.contains(&claim) {
                 held.claims.push(claim);
             }
         }
     }
     held
+}
+
+/// Each live claim of the space `scope` whose object is the entity `thing`,
+/// once each, reading at most `limit` index rows. Like [`memory_claims`] it
+/// fails open: a read fault yields no claim.
+///
+/// - Chat "Nate keeps two turtles as pets", "Joanna loves the turtles" →
+///   for the turtles `[(Nate, pets, turtles), (Joanna, love, turtles)]`.
+#[must_use]
+pub fn object_claims(
+    rtxn: &redb::ReadTransaction,
+    scope: RowScope,
+    thing: EntityId,
+    limit: usize,
+) -> Vec<MemoryClaim> {
+    let mut claims: Vec<MemoryClaim> = Vec::new();
+    let Ok(table) = rtxn.open_table(STATEMENTS_BY_OBJECT_ENTITY_TABLE) else {
+        return claims;
+    };
+    let entity = thing.to_bytes();
+    let lo = (
+        scope.namespace_id,
+        scope.space_id_bytes,
+        entity,
+        0u8,
+        [0u8; 16],
+    );
+    let hi = (
+        scope.namespace_id,
+        scope.space_id_bytes,
+        entity,
+        u8::MAX,
+        [0xFFu8; 16],
+    );
+    let Ok(range) = table.range(lo..=hi) else {
+        return claims;
+    };
+    for entry in range.take(limit) {
+        let Ok((_, id)) = entry else { continue };
+        if let Some(claim) = live_claim(rtxn, StatementId::from_bytes(id.value())) {
+            if !claims.contains(&claim) {
+                claims.push(claim);
+            }
+        }
+    }
+    claims
+}
+
+/// The claim the statement `id` makes, when it is live and its subject is an
+/// entity.
+fn live_claim(rtxn: &redb::ReadTransaction, id: StatementId) -> Option<MemoryClaim> {
+    let statement = statement_get(rtxn, id).ok().flatten()?;
+    if statement.tombstoned || statement.superseded_by.is_some() {
+        return None;
+    }
+    Some(MemoryClaim {
+        subject: statement.subject.as_entity()?,
+        predicate: statement.predicate,
+        object: statement.object.as_entity(),
+        denied: statement.polarity.is_denied(),
+        modality: statement.modality,
+        since: statement
+            .valid_from_unix_nanos
+            .or(statement.event_at_unix_nanos),
+    })
 }
 
 #[cfg(test)]

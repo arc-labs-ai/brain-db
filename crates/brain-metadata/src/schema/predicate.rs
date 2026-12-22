@@ -1176,6 +1176,27 @@ impl OpenPredicateName {
     }
 }
 
+/// Whether a claim of `predicate` states the value of a property of its
+/// subject: a schema predicate declared of the attribute kind, or the
+/// predicate a stated property is filed under — its name is the name of the
+/// property its description records, in the property digest domain no open
+/// sense shares.
+///
+/// - Chat "Leah also plays chess", filed under `hobby` → true.
+/// - Chat "Leah loves chess", filed under the sense `love` → false.
+#[must_use]
+pub fn files_property(predicate: &Predicate) -> bool {
+    predicate.kind_constraint == Some(StatementKind::Attribute)
+        || (predicate.namespace == crate::system_schema::SYSTEM_SCHEMA_NAMESPACE
+            && brain_core::nodes::StateProperty::new(
+                &predicate.description,
+                brain_core::nodes::PropertyValues::One,
+            )
+            .is_ok_and(|property| {
+                OpenPredicateName::property(&property).as_str() == predicate.name
+            }))
+}
+
 /// The readable stem of a predicate or open relation label: the text
 /// lowercased with every run of non-alphanumerics folded to `_`, at most the
 /// characters an open predicate name keeps. Two spellings of one wording share

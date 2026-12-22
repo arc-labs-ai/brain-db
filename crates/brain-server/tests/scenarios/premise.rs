@@ -28,6 +28,12 @@
 //!   integrated, and never contests "I never integrated it". Something only
 //!   wished for ("I want improvements based on feedback") leaves a question
 //!   about the improvements made without evidence.
+//! - Possession: a possessive question ("What do Joanna's turtles eat?",
+//!   "When does Globex's Riverside warehouse open?") is contradicted when
+//!   another of the possessor's kind alone keeps the thing as a property
+//!   value and the possessor holds no claim about it, found the keeper;
+//!   loving and feeding turtles another person has is no evidence they are
+//!   one's own; two people each keeping a dog are each supported.
 
 use brain_protocol::ops::memory::recall_hit_flags::{CONTESTED, STALE};
 use brain_protocol::ops::memory::{PremiseStateWire, PremiseWire};
@@ -804,5 +810,228 @@ async fn improvements_only_wished_for_leave_a_question_about_their_making_withou
     let recalled = lab.recall(cue).await;
     let premise = premise(&recalled, cue);
     assert_eq!(premise.state, PremiseStateWire::NoEvidence, "{premise:?}");
+    lab.stop().await;
+}
+
+const NATES_TURTLES: &str =
+    "Nate keeps two turtles as pets, and they eat insects and leafy greens.";
+const LOVES_TURTLES: &str = "Joanna loves the turtles at the pond.";
+const FEEDS_TURTLES: &str =
+    "Joanna feeds the turtles at the pond every morning; they eat insects and leafy greens.";
+const TURTLES_EAT: &str = "they eat insects and leafy greens";
+const JOANNAS_DOG: &str = "Joanna keeps a dog as a pet.";
+const NATES_DOG: &str = "Nate keeps a dog as a pet too.";
+const ACME_WAREHOUSE: &str = "Acme operates the Riverside warehouse, which opens at 6 am.";
+const GLOBEX_CFO: &str = "Globex hired a new chief financial officer.";
+const TURTLES_CUE: &str = "What do Joanna's turtles eat?";
+const WAREHOUSE_CUE: &str = "When does Globex's Riverside warehouse open?";
+
+/// `holder` keeps `pet` as a pet: the pet is a value of the holder's pets.
+fn keeps(quote: &str, holder: &str, pet: &str) -> Fact {
+    Fact::new(quote, "keep", "have as a pet")
+        .subject(person(holder))
+        .object(thing(pet))
+        .property("pets", Values::Many)
+}
+
+/// The turtles eat insects and leafy greens.
+fn turtles_eat() -> Fact {
+    Fact::new(TURTLES_EAT, "eat", "consume as food")
+        .subject(Role::pro_form("they", "turtles", Kind::Thing))
+        .object(Role::literal("insects and leafy greens"))
+}
+
+/// Nate keeps the turtles as pets and Joanna finished her screenplay: she
+/// holds no claim about the turtles.
+async fn kept_turtles() -> Lab {
+    let mut lab = Lab::boot(Setup::default()).await;
+    let writes = [
+        finished(),
+        (
+            Memory::new(NATES_TURTLES).said_on("2022-02-01"),
+            Composition::new()
+                .fact(keeps("Nate keeps two turtles as pets", "Nate", "turtles"))
+                .fact(turtles_eat())
+                .name("Nate", Kind::Person)
+                .name("turtles", Kind::Thing)
+                .question("What do Nate's turtles eat?", "insects and leafy greens")
+                .contrast("What did Joanna finish?"),
+        ),
+    ];
+    for (memory, composition) in writes {
+        lab.write(&memory, &composition).await.settled();
+    }
+    lab
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_question_giving_another_persons_pets_to_the_named_person_is_contradicted_by_their_keeper(
+) {
+    let mut lab = kept_turtles().await;
+    let nate = lab.entity("Nate").await.entity_id;
+    let joanna = lab.entity("Joanna").await.entity_id;
+    let recalled = lab.recall(TURTLES_CUE).await;
+    let given = premise(&recalled, TURTLES_CUE);
+    assert_eq!(given.state, PremiseStateWire::Contradicted, "{given:?}");
+    assert!(given.asked.contains(&joanna), "{given:?}");
+    assert_eq!(given.found, [nate], "{given:?}");
+    let cue = "What do Nate's turtles eat?";
+    let recalled = lab.recall(cue).await;
+    let premise = premise(&recalled, cue);
+    assert_eq!(premise.state, PremiseStateWire::Supported, "{premise:?}");
+    assert!(premise.asked.contains(&nate), "{premise:?}");
+    lab.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn loving_and_feeding_turtles_another_person_has_never_makes_them_the_persons_own() {
+    let mut lab = Lab::boot(Setup::default()).await;
+    let writes = [
+        turtles(),
+        (
+            Memory::new(LOVES_TURTLES).said_on("2022-02-02"),
+            Composition::new()
+                .fact(
+                    Fact::new(
+                        "Joanna loves the turtles",
+                        "love",
+                        "feel deep affection for",
+                    )
+                    .subject(person("Joanna"))
+                    .object(thing("turtles")),
+                )
+                .name("Joanna", Kind::Person)
+                .name("turtles", Kind::Thing)
+                .question("What does Joanna love?", "the turtles at the pond")
+                .contrast("Where does Diego live?"),
+        ),
+        (
+            Memory::new(FEEDS_TURTLES).said_on("2022-02-03"),
+            Composition::new()
+                .fact(
+                    Fact::new("Joanna feeds the turtles", "feed", "give food to")
+                        .subject(person("Joanna"))
+                        .object(thing("turtles")),
+                )
+                .fact(turtles_eat())
+                .name("Joanna", Kind::Person)
+                .name("turtles", Kind::Thing)
+                .question(
+                    "What do the turtles at the pond eat?",
+                    "insects and leafy greens",
+                )
+                .contrast("Where does Diego live?"),
+        ),
+    ];
+    for (memory, composition) in writes {
+        lab.write(&memory, &composition).await.settled();
+    }
+    let recalled = lab.recall(TURTLES_CUE).await;
+    let given = premise(&recalled, TURTLES_CUE);
+    assert_eq!(given.state, PremiseStateWire::NoEvidence, "{given:?}");
+    assert!(given.found.is_empty(), "{given:?}");
+    // Nate only has the turtles too, by no property: never contradicted.
+    let cue = "What do Nate's turtles eat?";
+    let recalled = lab.recall(cue).await;
+    if let Some(premise) = recalled.premise() {
+        assert_ne!(premise.state, PremiseStateWire::Contradicted, "{premise:?}");
+    }
+    lab.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_people_keeping_a_dog_each_never_contradicts_a_question_about_either_dog() {
+    let mut lab = Lab::boot(Setup::default()).await;
+    for (text, holder, quote, day) in [
+        (
+            JOANNAS_DOG,
+            "Joanna",
+            "Joanna keeps a dog as a pet",
+            "2022-03-01",
+        ),
+        (NATES_DOG, "Nate", "Nate keeps a dog as a pet", "2022-03-02"),
+    ] {
+        let composition = Composition::new()
+            .fact(keeps(quote, holder, "dog"))
+            .name(holder, Kind::Person)
+            .name("dog", Kind::Thing)
+            .question(&format!("What pet does {holder} keep?"), "a dog")
+            .contrast("Where does Diego live?");
+        lab.write(&Memory::new(text).said_on(day), &composition)
+            .await
+            .settled();
+    }
+    for holder in ["Joanna", "Nate"] {
+        let id = lab.entity(holder).await.entity_id;
+        let cue = format!("How old is {holder}'s dog?");
+        let recalled = lab.recall(&cue).await;
+        let premise = premise(&recalled, &cue);
+        assert_eq!(
+            premise.state,
+            PremiseStateWire::Supported,
+            "{cue:?} {premise:?}"
+        );
+        assert!(premise.found.contains(&id), "{cue:?} {premise:?}");
+    }
+    lab.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_question_giving_one_companys_warehouse_to_another_is_contradicted_by_its_operator() {
+    let mut lab = Lab::boot(Setup::default()).await;
+    let writes = [
+        (
+            Memory::new(ACME_WAREHOUSE).said_on("2023-05-02"),
+            Composition::new()
+                .fact(
+                    Fact::new(
+                        "Acme operates the Riverside warehouse",
+                        "operate",
+                        "run a facility",
+                    )
+                    .subject(Role::named("Acme", Kind::Organization))
+                    .object(Role::named("Riverside warehouse", Kind::Place))
+                    .property("facilities", Values::Many),
+                )
+                .fact(
+                    Fact::new("which opens at 6 am", "open", "begin daily operation")
+                        .subject(Role::pro_form("which", "Riverside warehouse", Kind::Place))
+                        .object(Role::literal("6 am")),
+                )
+                .name("Acme", Kind::Organization)
+                .name("Riverside warehouse", Kind::Place)
+                .question("When does the Riverside warehouse open?", "6 am")
+                .contrast("Who did Globex hire?"),
+        ),
+        (
+            Memory::new(GLOBEX_CFO).said_on("2023-05-03"),
+            Composition::new()
+                .fact(
+                    Fact::new(
+                        "Globex hired a new chief financial officer",
+                        "hire",
+                        "employ for wages",
+                    )
+                    .subject(Role::named("Globex", Kind::Organization))
+                    .object(Role::literal("a new chief financial officer")),
+                )
+                .name("Globex", Kind::Organization)
+                .question("Who did Globex hire?", "a new chief financial officer")
+                .contrast("When does the Riverside warehouse open?"),
+        ),
+    ];
+    for (memory, composition) in writes {
+        lab.write(&memory, &composition).await.settled();
+    }
+    let acme = lab.entity("Acme").await.entity_id;
+    let recalled = lab.recall(WAREHOUSE_CUE).await;
+    let given = premise(&recalled, WAREHOUSE_CUE);
+    assert_eq!(given.state, PremiseStateWire::Contradicted, "{given:?}");
+    assert_eq!(given.found, [acme], "{given:?}");
+    let cue = "When does Acme's Riverside warehouse open?";
+    let recalled = lab.recall(cue).await;
+    let premise = premise(&recalled, cue);
+    assert_eq!(premise.state, PremiseStateWire::Supported, "{premise:?}");
+    assert!(premise.asked.contains(&acme), "{premise:?}");
     lab.stop().await;
 }
