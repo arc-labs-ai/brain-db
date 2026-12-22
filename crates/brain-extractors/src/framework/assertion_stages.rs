@@ -212,7 +212,15 @@ impl<'a> ComposeInput<'a> {
         let timer = self
             .observation
             .map(|observation| observation.timing.start(Stage::LocateValidate));
-        let result = decode();
+        // A composer reply is untrusted input: a fault while decoding it
+        // fails this window as invalid output and leaves the shard serving.
+        let result = brain_core::contain(decode).unwrap_or_else(|fault| {
+            tracing::error!(
+                site = fault.site().map(ToString::to_string),
+                "compose reply decoding panicked; the window fails as invalid output"
+            );
+            Err(ComposeFailure::InvalidOutput)
+        });
         if let Some(timer) = timer {
             timer.finish(pipeline::compose_outcome(&result));
         }

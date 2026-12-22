@@ -1379,8 +1379,7 @@ fn build_response_frame(stream_id: u32, eos: bool, body: ResponseBody) -> Frame 
 /// frame-size bound is enforced at this point rather than in each handler:
 /// the per-item limits a handler enforces (rows per page, bytes per memory)
 /// multiply out past the 16 MiB frame cap, and `Frame::new` asserts on that,
-/// which under `panic = "abort"` would end the process rather than the
-/// request.
+/// which would end the process rather than the request.
 fn encode_response_frame(stream_id: u32, eos: bool, body: ResponseBody) -> (Frame, bool) {
     let opcode = body.opcode().as_u16();
     let flags = if eos { FLAG_EOS } else { 0 };

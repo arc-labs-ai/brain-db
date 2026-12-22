@@ -1207,6 +1207,74 @@ impl ComposePort for NamingComposer {
     }
 }
 
+/// A composer whose reply decoding faults: the decoder panics on the reply.
+struct FaultingDecoder;
+
+impl ComposePort for FaultingDecoder {
+    fn compose<'a>(
+        &'a self,
+        input: ComposeInput<'a>,
+    ) -> StageFuture<'a, Result<StageOutput<ComposedAssertions>, ComposeFailure>> {
+        Box::pin(async move {
+            input.locate_and_validate(|| -> Result<StageOutput<ComposedAssertions>, _> {
+                panic!("decoder fault on a composer reply")
+            })
+        })
+    }
+}
+
+fn compose_through(composer: &dyn ComposePort, text: &str) -> AttemptOutput {
+    let schema = referent_schema();
+    block_on(extract_assertions(
+        None,
+        DetectInput {
+            memory_id: MemoryId::NULL,
+            text,
+            schema: &schema,
+            deadline: Instant::now() + Duration::from_secs(30),
+            limits: DetectLimits {
+                max_group_windows: 1,
+                max_findings: 8,
+            },
+        },
+        composer,
+        MemoryOrigin {
+            source: None,
+            ingested_at: brain_core::nodes::IngestedAt::from_commit_clock(0),
+            known: brain_core::nodes::KnownProperties::none(),
+            preceding: brain_core::nodes::PrecedingTurns::none(),
+        },
+        ExtractionPlan {
+            compose: ComposeStageLimits {
+                max_document_bytes: 8192,
+                candidates: ComposeLimits {
+                    max_candidates: 16,
+                    max_roles: 32,
+                },
+            },
+            windows: ComposeWindowLimits::for_prompt(4096, 1),
+            timeout: Duration::from_secs(30),
+        },
+        |_| pending(),
+    ))
+    .unwrap()
+}
+
+#[test]
+fn a_decoder_fault_on_a_composer_reply_fails_the_compose_as_invalid_output_and_the_thread_keeps_composing(
+) {
+    let (_, faulted) = compose_through(&FaultingDecoder, TEXT);
+    assert_eq!(
+        faulted.map(|_| ()).map_err(|error| error.reason()),
+        Err(ComposeFailure::InvalidOutput)
+    );
+    let (_, composed) = compose_through(
+        &NamingComposer(json!({"assertions": [], "names": []})),
+        TEXT,
+    );
+    assert!(composed.is_ok(), "the same thread composes the next reply");
+}
+
 fn referent_schema() -> AssertionSchema {
     let label = |id, key: &str| DetectionLabel {
         id: DetectionLabelId(id),

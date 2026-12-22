@@ -9,7 +9,9 @@
 //!   hold, is refused alone and derives nothing; a role quoting an absent
 //!   name creates no entity;
 //! - time words the composer could not resolve keep the fact with an
-//!   unresolved time;
+//!   unresolved time; a value time stated without a value or a rule keeps the
+//!   fact without one, and a value time of the wrong shape refuses its fact
+//!   alone;
 //! - a provider server error is retried up to the extractor's attempts and
 //!   then halts with `RetryExhausted`; a refusal halts at once as permanent.
 //!
@@ -238,6 +240,68 @@ async fn time_words_without_a_value_keep_the_fact_with_an_unresolved_time() {
         time["text"], "in Porto",
         "the stated words are kept: {time}"
     );
+    lab.stop().await;
+}
+
+/// Panics unless a later memory in the same space derives normally.
+async fn assert_next_write_derives(lab: &mut Lab) {
+    let (memory, composition) = sales();
+    let written = lab.write(&memory, &composition).await.settled();
+    assert_eq!(written.extracted(), Some((2, 1)));
+    assert!(written.failed_stages().is_empty(), "{:?}", written.events);
+    lab.entity("Tomas Berg").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_value_time_without_a_value_or_rule_keeps_the_fact_and_the_server_serving() {
+    let mut lab = Lab::boot(Setup::default()).await;
+    let fact = repair_fact().with(
+        "value_time",
+        json!({"value": null, "precision": "unknown", "quote": null, "rule": null}),
+    );
+    let written = lab
+        .write_reply(
+            &repairs(),
+            document(
+                vec![fact.into_value()],
+                json!([{"name": "Ines Okafor", "kind": "person"}]),
+            ),
+        )
+        .await
+        .settled();
+    assert_eq!(written.extracted(), Some((1, 1)));
+    assert!(written.failed_stages().is_empty(), "{:?}", written.events);
+    let person = lab.entity("Ines Okafor").await;
+    assert_eq!(lab.claims_of(person.entity_id).await.len(), 1);
+    assert_settled_with_failures(&mut lab, &written, 0).await;
+    assert_recallable(&mut lab, &written).await;
+    assert_next_write_derives(&mut lab).await;
+    lab.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_value_time_of_the_wrong_shape_refuses_its_fact_alone_and_the_space_settles() {
+    let mut lab = Lab::boot(Setup::default()).await;
+    let fact = repair_fact().with(
+        "value_time",
+        json!({"value": {"value": {"value": null}}, "precision": ["unknown"], "quote": null, "rule": null}),
+    );
+    let written = lab
+        .write_reply(
+            &repairs(),
+            document(
+                vec![fact.into_value()],
+                json!([{"name": "Ines Okafor", "kind": "person"}]),
+            ),
+        )
+        .await
+        .settled();
+    assert_eq!(written.extracted(), Some((0, 0)));
+    assert!(lab.assertions(written.memory).await.is_empty());
+    assert_nothing_derived(&mut lab).await;
+    assert_settled_with_failures(&mut lab, &written, 0).await;
+    assert_recallable(&mut lab, &written).await;
+    assert_next_write_derives(&mut lab).await;
     lab.stop().await;
 }
 

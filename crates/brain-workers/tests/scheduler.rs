@@ -498,10 +498,8 @@ fn panic_in_run_cycle_is_isolated_and_shutdown_stays_clean() {
     // (c) poison `shutdown()` (the stored task's panic must never re-raise at
     // join). A caught panic is counted like an error (`errors_total`).
     //
-    // NOTE: relies on the unwinding panic strategy (dev/test default). The
-    // release profile sets `panic = "abort"`, under which `catch_unwind`
-    // cannot intercept and the process aborts instead — a fail-stop, not a
-    // silent cessation.
+    // In the server binary every panic outside `brain_core::contain` aborts
+    // the process instead — a fail-stop, not a silent cessation.
     glommio_run(|| async {
         let (ops, _td) = make_ops_context();
         let mut sched = WorkerScheduler::new();

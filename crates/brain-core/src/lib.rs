@@ -5,7 +5,9 @@
 //! dependency. The exceptions are [`RetrievalTuning`] and [`bounds`], which
 //! each hold one process-global `OnceLock` installed at server boot.
 //! [`bounds`] additionally resolves that value with a pure function, so the
-//! whole sizing table is testable without installing it.
+//! whole sizing table is testable without installing it. [`contain`] scopes a
+//! panic to one computation over untrusted input; it installs the process's
+//! panic hook once.
 
 #![allow(
     clippy::module_name_repetitions,
@@ -36,6 +38,7 @@ pub mod bounds;
 pub mod derivation_timing;
 pub mod edges;
 pub mod error;
+mod fault_containment;
 pub mod ids;
 mod leading_zero_lanes;
 mod memory_budget;
@@ -47,6 +50,7 @@ pub mod time;
 pub mod truth;
 pub mod worker_state;
 
+pub use fault_containment::{abort_on_uncontained_panics, contain, ContainedPanic, PanicSite};
 pub use leading_zero_lanes::LeadingZeroLanes;
 pub use memory_budget::{CacheConsumer, CacheGrant, CacheRefusal, Ceiling, MemoryBudget};
 pub use retrieval_config::{Bm25Config, RetrievalTuning};

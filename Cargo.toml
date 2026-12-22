@@ -251,7 +251,10 @@ opt-level = 3
 debug = 1         # keep symbols for profiling
 lto = "thin"
 codegen-units = 1
-panic = "abort"
+# Panics unwind so `brain_core::contain` can end one computation over
+# untrusted input (a composer reply) without ending the process; the server
+# binary's panic hook aborts on every panic outside such a boundary.
+panic = "unwind"
 
 # Local and evaluation images (Dockerfile CARGO_PROFILE=release-local): the
 # release optimisation level and panic strategy, built in parallel — sixteen
