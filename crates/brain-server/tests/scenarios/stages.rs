@@ -12,7 +12,11 @@
 use brain_protocol::ops::subscribe::LifecycleState;
 use brain_protocol::LifecycleStage;
 
-use crate::harness::{Composition, Fact, Kind, Lab, Memory, Role, Setup, WriteEnd, Written, OTHER};
+use brain_protocol::LifecycleFailureCause;
+
+use crate::harness::{
+    Composition, Fact, Kind, Lab, Memory, Reply, Role, Setup, WriteEnd, Written, OTHER,
+};
 
 /// A repair shop note: a person, the shop and its city.
 const REPAIRS: &str = "Ines Okafor repairs bicycles at Northgate Cycles in Porto.";
@@ -139,6 +143,77 @@ fn delivery() -> (Memory, Composition) {
     (Memory::new(DELIVERY), composition)
 }
 
+/// People of the workshop notes, one per note.
+const ARTISANS: [&str; 10] = [
+    "Lena Ortiz",
+    "Marek Novak",
+    "Sofia Lindqvist",
+    "Kwame Asante",
+    "Yuki Tanaka",
+    "Priya Raman",
+    "Omar Haddad",
+    "Clara Weiss",
+    "Diego Morales",
+    "Hana Kovac",
+];
+/// What each artisan restores, one per note.
+const CRAFTS: [&str; 10] = [
+    "lamps", "clocks", "violins", "looms", "kites", "radios", "saddles", "pianos", "canoes",
+    "bells",
+];
+
+/// The `index`th workshop note: one artisan restoring one craft, a fact
+/// naming one person.
+fn workshop(index: usize) -> (Memory, Composition) {
+    let (artisan, craft) = (ARTISANS[index], CRAFTS[index]);
+    let text = format!("{artisan} restores old {craft} in the harbour workshop.");
+    let composition = Composition::new()
+        .fact(
+            Fact::new(
+                &format!("{artisan} restores old {craft}"),
+                "restore",
+                "bring back to good condition",
+            )
+            .subject(Role::named(artisan, Kind::Person))
+            .object(Role::literal(craft)),
+        )
+        .name(artisan, Kind::Person);
+    (Memory::new(text), composition)
+}
+
+/// Writes `count` workshop notes at once over `connections` connections:
+/// each write settles with the entities of its own note, each is its own
+/// memory, and the space settles through the last of them.
+async fn writes_issued_together_settle(count: usize, connections: usize) {
+    let mut lab = Lab::boot(Setup::default()).await;
+    let steps: Vec<_> = (0..count).map(workshop).collect();
+    let written = lab.write_together(&steps, connections).await;
+    assert_eq!(written.len(), count);
+    for write in &written {
+        assert_eq!(write.end, WriteEnd::Settled, "{:?}", write.events);
+        assert_no_failure(write);
+        assert!(
+            write.extracted().is_some_and(|(entities, _)| entities > 0),
+            "each write derived its own entities: {:?}",
+            write.events
+        );
+    }
+    let mut memories: Vec<u128> = written.iter().map(|write| write.memory).collect();
+    memories.sort_unstable();
+    memories.dedup();
+    assert_eq!(memories.len(), count, "each write is its own memory");
+    for artisan in &ARTISANS[..count] {
+        lab.entity(artisan).await;
+    }
+    let last = written.iter().map(|write| write.lsn).max().expect("writes");
+    let status = lab.status().await;
+    assert!(status.settled, "{status:?}");
+    assert!(status.settled_through_lsn >= last, "{status:?}");
+    assert_eq!(status.lexical_publication_pending, 0, "{status:?}");
+    assert_eq!(status.failed_writes, 0, "{status:?}");
+    lab.stop().await;
+}
+
 /// The count a stage's completion reported for this write, summed over its
 /// obligations.
 fn completed_count(written: &Written, stage: LifecycleStage) -> u64 {
@@ -263,7 +338,6 @@ async fn successive_writes_each_settle_and_the_space_settles_through_the_last() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "writes never all ended: {3: Settled, 5: Settled}; with three ENCODEs issued back to back the first write (lsn 1) never settles: SPACE_STATUS stays settled false, settled_through_lsn 0, lexical_publication_pending 1, while the same three written one at a time each settle"]
 async fn several_writes_issued_together_each_settle_with_their_own_yield() {
     let mut lab = Lab::boot(Setup::default()).await;
     let written = lab.write_all(&[repairs(), sales(), delivery()]).await;
@@ -282,7 +356,69 @@ async fn several_writes_issued_together_each_settle_with_their_own_yield() {
     for name in ["Ines Okafor", "Tomas Berg", "Ada Mensah"] {
         lab.entity(name).await;
     }
-    assert!(lab.status().await.settled);
+    let status = lab.status().await;
+    assert!(status.settled, "{status:?}");
+    assert!(
+        written
+            .iter()
+            .all(|write| status.settled_through_lsn >= write.lsn),
+        "{status:?}"
+    );
+    lab.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn five_writes_issued_together_over_several_connections_each_settle() {
+    writes_issued_together_settle(5, 3).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ten_writes_issued_together_over_several_connections_each_settle() {
+    writes_issued_together_settle(10, 4).await;
+}
+
+/// One write of a batch issued together whose extraction the provider
+/// refuses halts on its own; every other write of the batch settles, and the
+/// space settles through the last write with the one failure reported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_halting_among_writes_issued_together_holds_back_none_of_the_others() {
+    let mut lab = Lab::boot(Setup::default().compose_attempts(2)).await;
+    const REFUSED: usize = 1;
+    let steps: Vec<_> = (0..5)
+        .map(|index| {
+            let (memory, composition) = workshop(index);
+            let reply = if index == REFUSED {
+                Reply::Status(400)
+            } else {
+                composition.reply()
+            };
+            (memory, reply)
+        })
+        .collect();
+    let written = lab.write_replies_together(steps, 3).await;
+    for (index, write) in written.iter().enumerate() {
+        if index == REFUSED {
+            assert!(
+                matches!(
+                    write.end,
+                    WriteEnd::Halted {
+                        stage: LifecycleStage::Extraction,
+                        cause: LifecycleFailureCause::PermanentProviderFailure,
+                    }
+                ),
+                "{:?}",
+                write.events
+            );
+        } else {
+            assert_eq!(write.end, WriteEnd::Settled, "{:?}", write.events);
+            assert_no_failure(write);
+        }
+    }
+    let last = written.iter().map(|write| write.lsn).max().expect("writes");
+    let status = lab.status().await;
+    assert!(status.settled, "{status:?}");
+    assert!(status.settled_through_lsn >= last, "{status:?}");
+    assert_eq!(status.failed_writes, 1, "{status:?}");
     lab.stop().await;
 }
 

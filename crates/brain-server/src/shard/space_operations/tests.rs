@@ -4700,6 +4700,24 @@ mod derivation {
         write.await.unwrap();
     }
 
+    /// Issue the ENCODE of `slot`'s memory as a native ENCODE that shares the
+    /// write pipeline with the writes in flight. Its record reaches the drain
+    /// and the write stays logged and unapplied until the caller delivers it;
+    /// the task ends once the write is answered.
+    pub fn issue_pipelined_encode(
+        fixture: &Fixture,
+        owner: &Arc<SpaceOperations>,
+        slot: u64,
+    ) -> glommio::Task<()> {
+        let caller = subject_caller(fixture, fixture.first);
+        let request = RequestId::from([slot as u8; 16]);
+        let intent = fixture.intent(fixture.first, &caller, slot, request, 11);
+        let write = owner.clone().persist_pipelined_encode(caller, intent);
+        glommio::spawn_local(async move {
+            write.await.unwrap();
+        })
+    }
+
     async fn read(
         owner: &Arc<SpaceOperations>,
         caller: &RequestCaller,

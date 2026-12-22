@@ -31,7 +31,7 @@ use brain_protocol::{ForgetMode, ForgetRequest, RequestBody, ResponseBody};
 use brain_workers::workers::DerivationMemberOutcome;
 use tracing::Instrument;
 
-use super::derivation::{encode, target};
+use super::derivation::{encode, issue_pipelined_encode, target};
 use super::session_delete::{request, Seeder, DELETED};
 use super::*;
 
@@ -602,6 +602,115 @@ fn derivation_commit_holds_the_lane_only_for_its_own_publication() {
             "a derivation commit held the lane for {:?}",
             sorted[sorted.len() - 1]
         );
+        lexical.stop().await;
+    });
+}
+
+/// A derivation applied while a later ENCODE of its space is logged and not
+/// yet applied closes its lexical publication through the writer the lane
+/// holds for that ENCODE: its statement is searchable, the publication
+/// completes and nothing is left pending, and the ENCODE is applied behind it.
+#[test]
+fn derivation_applied_while_a_later_write_is_in_flight_completes_its_lexical_publication() {
+    let fixture = Fixture::with_assertion_schema();
+    run_on_shard(move || async move {
+        let lexical =
+            LexicalOwner::start(&fixture, CommitPolicy::new(256, Duration::from_secs(60)));
+        encode(&fixture, &lexical.owner, &lexical.drain, 1, 2).await;
+        let first = target(&fixture, fixture.first);
+        let member = AssertionFixture::PERSON
+            .load(&lexical.owner, first, fixture.memory(1))
+            .await;
+        let commit = glommio::spawn_local(
+            lexical
+                .owner
+                .clone()
+                .commit_derivations(first, vec![member]),
+        );
+        let derivation = lexical.drain.recv_async().await.unwrap();
+        let later = issue_pipelined_encode(&fixture, &lexical.owner, 2);
+        let later_record = lexical.drain.recv_async().await.unwrap();
+
+        deliver(derivation, &lexical.owner, Lsn(3));
+        let mut outcomes = commit.await.unwrap();
+        assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+        let statement = committed_statement(outcomes.remove(0));
+        assert_eq!(
+            lexical.statement_hits(&fixture),
+            vec![RankedItemId::Statement(statement)],
+            "the answered statement is searchable"
+        );
+        let settlement = lexical.settlement(&fixture, fixture.memory(1)).await;
+        assert_eq!(
+            settlement.lexical(),
+            PipelineStageState::Completed,
+            "{:?}",
+            settlement.lexical_events()
+        );
+        assert_eq!(lexical.pending(&fixture).await, 0);
+
+        deliver(later_record, &lexical.owner, Lsn(4));
+        later.await;
+        lexical.stop().await;
+    });
+}
+
+/// A publication whose completion could not be recorded, another writer
+/// holding the space when its statement became searchable, stays pending:
+/// the statement indexer's next announcement publishes it again and
+/// completes it.
+#[test]
+fn publication_whose_completion_could_not_be_recorded_completes_on_the_indexers_next_announcement()
+{
+    let fixture = Fixture::with_assertion_schema();
+    run_on_shard(move || async move {
+        let link = Arc::new(IndexerLink::default());
+        let lexical = LexicalOwner::start_with(
+            &fixture,
+            CommitPolicy::new(256, Duration::from_secs(60)),
+            Arc::clone(&link),
+            false,
+        );
+        encode(&fixture, &lexical.owner, &lexical.drain, 1, 2).await;
+        let release = link.hold_next();
+        let first = target(&fixture, fixture.first);
+        let member = AssertionFixture::PERSON
+            .load(&lexical.owner, first, fixture.memory(1))
+            .await;
+        let commit = glommio::spawn_local(
+            lexical
+                .owner
+                .clone()
+                .commit_derivations(first, vec![member]),
+        );
+        let derivation = lexical.drain.recv_async().await.unwrap();
+        deliver(derivation, &lexical.owner, Lsn(3));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !link.holding() {
+            assert!(
+                Instant::now() < deadline,
+                "the derivation's statements were never published"
+            );
+            glommio::timer::sleep(Duration::from_millis(1)).await;
+        }
+        let published = lexical
+            .owner
+            .published(LexicalOwner::key(&fixture), JobClass::Foreground, None)
+            .await
+            .unwrap();
+        let other_writer = published.records().try_write(published.identity()).unwrap();
+        drop(release);
+        commit.await.unwrap();
+        let unrecorded = lexical.settlement(&fixture, fixture.memory(1)).await;
+        assert_eq!(unrecorded.lexical(), PipelineStageState::Queued);
+        assert_eq!(lexical.pending(&fixture).await, 1);
+
+        drop(other_writer);
+        lexical.quiesce(&fixture).await;
+        lexical.resume(&fixture).await;
+        let completed = lexical.settlement(&fixture, fixture.memory(1)).await;
+        assert_eq!(completed.lexical(), PipelineStageState::Completed);
+        assert_eq!(lexical.pending(&fixture).await, 0);
         lexical.stop().await;
     });
 }

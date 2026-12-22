@@ -31,8 +31,12 @@ pub const SPACE: Space = Space::new(NAMESPACE, "scenario");
 /// A second space of the same namespace, for isolation scenarios.
 pub const OTHER: Space = Space::new(NAMESPACE, "neighbour");
 pub const SUBJECT: &str = "scenario-owner";
-/// The longest a write may take from its acknowledgement to its end on the
-/// stage stream, retries of a refused compose call included.
+/// The longest a write, or a batch of writes issued together, may take from
+/// its acknowledgement to its end on the stage stream, retries of a refused
+/// compose call included. It stays well inside the server's idle window
+/// (300 s, then 30 s for a pong this client never sends), so a write that
+/// never ends is reported as such before the server closes the idle
+/// connection.
 const WRITE_DEADLINE: Duration = Duration::from_secs(90);
 
 /// Scenarios of one test binary booting a shard at once.
@@ -322,6 +326,71 @@ impl Lab {
             self.composer.record(&memory.text, composition.reply());
             acked.push(self.encode(memory).await);
         }
+        self.follow_all(acked).await
+    }
+
+    /// Records each composition, then writes every memory at once over
+    /// `connections` connections and waits for each write to end.
+    pub async fn write_together(
+        &mut self,
+        steps: &[(Memory, Composition)],
+        connections: usize,
+    ) -> Vec<Written> {
+        for (memory, composition) in steps {
+            self.record(memory, composition);
+        }
+        let replies = steps
+            .iter()
+            .map(|(memory, composition)| (memory.clone(), composition.reply()))
+            .collect();
+        self.write_replies_together(replies, connections).await
+    }
+
+    /// Writes every memory, each with its composer's answer and no hints,
+    /// at once over `connections` connections, the memories dealt to them in
+    /// turn and each connection sending its own one after another; then
+    /// waits for each write to end. Answers in the order of `steps`.
+    pub async fn write_replies_together(
+        &mut self,
+        steps: Vec<(Memory, Reply)>,
+        connections: usize,
+    ) -> Vec<Written> {
+        assert!(connections > 0, "at least one connection writes");
+        let mut dealt: Vec<Vec<(usize, Memory)>> = vec![Vec::new(); connections];
+        for (index, (memory, reply)) in steps.into_iter().enumerate() {
+            assert!(
+                self.sessions.contains(&memory.session),
+                "writes issued together use an opened session"
+            );
+            self.composer.record(&memory.text, reply);
+            dealt[index % connections].push((index, memory));
+        }
+        let mut writers = tokio::task::JoinSet::new();
+        for memories in dealt.into_iter().filter(|memories| !memories.is_empty()) {
+            let mut client = Client::connect(&self.server, &[NAMESPACE]).await;
+            writers.spawn(async move {
+                let mut acked = Vec::with_capacity(memories.len());
+                for (index, memory) in memories {
+                    acked.push((
+                        index,
+                        acknowledged(&mut client, SPACE, &memory, false).await,
+                    ));
+                }
+                acked
+            });
+        }
+        let mut acked = Vec::new();
+        while let Some(answered) = writers.join_next().await {
+            acked.extend(answered.expect("a writing connection ran to its end"));
+        }
+        acked.sort_by_key(|(index, _)| *index);
+        self.follow_all(acked.into_iter().map(|(_, ack)| ack).collect())
+            .await
+    }
+
+    /// Waits on the stage stream until every acknowledged write ends;
+    /// answers in the order of `acked`.
+    async fn follow_all(&mut self, acked: Vec<brain_protocol::EncodeResponse>) -> Vec<Written> {
         let mut written = Vec::with_capacity(acked.len());
         let mut pending: HashMap<u64, Vec<LifecycleEvent>> = acked
             .iter()
@@ -329,7 +398,7 @@ impl Lab {
             .map(|ack| (ack.lsn, Vec::new()))
             .collect();
         let mut ends = HashMap::new();
-        tokio::time::timeout(WRITE_DEADLINE * steps.len().max(1) as u32, async {
+        tokio::time::timeout(WRITE_DEADLINE, async {
             while ends.len() < pending.len() {
                 let event = self.stream.next_lifecycle().await;
                 if let Some(events) = pending.get_mut(&event.write_lsn) {
@@ -395,22 +464,7 @@ impl Lab {
             );
             self.sessions.push(memory.session);
         }
-        let (_, body) = self
-            .client
-            .call_admitted(RequestBody::Encode(EncodeRequest {
-                text: memory.text.clone(),
-                session_id: memory.session,
-                txn_id: None,
-                source_context: memory.said_on.map(|day| said_on(day, &memory.text)),
-                act_as: space.act_as(SUBJECT),
-                wait: WaitMode::Ack,
-                allow_duplicates,
-            }))
-            .await;
-        match body {
-            ResponseBody::Encode(acked) => acked,
-            other => panic!("ENCODE {:?} failed: {other:?}", memory.text),
-        }
+        acknowledged(&mut self.client, space, memory, allow_duplicates).await
     }
 
     /// Waits on the stage stream until the acknowledged write ends.
@@ -495,6 +549,31 @@ impl Lab {
         drop(self.stream);
         drop(self.other_stream);
         self.server.stop().await;
+    }
+}
+
+/// ENCODE of `memory` into `space` over `client`, acknowledged once the
+/// space's write lane admits it.
+async fn acknowledged(
+    client: &mut Client,
+    space: Space,
+    memory: &Memory,
+    allow_duplicates: bool,
+) -> brain_protocol::EncodeResponse {
+    let (_, body) = client
+        .call_admitted(RequestBody::Encode(EncodeRequest {
+            text: memory.text.clone(),
+            session_id: memory.session,
+            txn_id: None,
+            source_context: memory.said_on.map(|day| said_on(day, &memory.text)),
+            act_as: space.act_as(SUBJECT),
+            wait: WaitMode::Ack,
+            allow_duplicates,
+        }))
+        .await;
+    match body {
+        ResponseBody::Encode(acked) => acked,
+        other => panic!("ENCODE {:?} failed: {other:?}", memory.text),
     }
 }
 
