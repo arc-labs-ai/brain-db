@@ -3,9 +3,10 @@
 //! Every pending memory of a space gets its own derivation as soon as it is
 //! pending: a memory written while an earlier one composes takes a free
 //! provider permit at once instead of waiting for the earlier memory to
-//! settle. What bounds the calls in flight is the provider admission the
-//! deployment resolved (one tenant's calls, one shard's fan-out and request
-//! lane), never a count of memories per cycle.
+//! settle. What bounds the calls in flight is the tenant's share of its
+//! provider key's adaptive window, held under the shard's resident-memory
+//! bound, never a count of memories per cycle and never the shard's write
+//! request lane.
 //!
 //! The provider here is a local chat endpoint that holds every compose call
 //! for one provider latency and records how many overlap.
@@ -328,13 +329,28 @@ impl Client {
     }
 }
 
-/// Provider calls the deployment admits at once for one tenant on one shard.
+/// Provider calls the deployment admits at once for one tenant on one shard
+/// before the key's window has grown: the window a key starts at, under the
+/// shard's resident-memory bound.
 fn provider_permits() -> usize {
     let bounds = brain_core::bounds::active();
-    bounds
-        .tenant_llm_calls
-        .min(bounds.llm_fanout)
-        .min(bounds.requests_per_shard)
+    bounds.tenant_llm_calls.min(bounds.inflight_memories)
+}
+
+/// Provider calls one tenant on one shard may ever have in flight: the
+/// window's ceiling, under the shard's resident-memory bound.
+fn provider_ceiling() -> usize {
+    let bounds = brain_core::bounds::active();
+    bounds.max_requests_in_flight.min(bounds.inflight_memories)
+}
+
+/// The calls in flight reached `floor` and never passed the ceiling.
+fn assert_peak_within(peak: usize, floor: usize) {
+    assert!(
+        peak >= floor && peak <= provider_ceiling(),
+        "calls in flight peaked at {peak}: at least {floor}, at most {}",
+        provider_ceiling()
+    );
 }
 
 async fn boot(data_dir: &std::path::Path, provider: &SlowProvider) -> support_harness::Server {
@@ -414,10 +430,7 @@ async fn memories_written_while_one_composes_start_their_provider_calls_at_once(
         (LATENCY * waves + Duration::from_millis(100)).as_millis()
     );
     eprintln!("throughput.later_writes: {}", timeline(&calls));
-    assert_eq!(
-        calls.peak, expected_peak,
-        "calls in flight reach the admission limit"
-    );
+    assert_peak_within(calls.peak, expected_peak);
     assert!(
         calls.peak_at - first_call < LATENCY,
         "the limit is reached while the first memory still composes"
@@ -430,9 +443,10 @@ async fn memories_written_while_one_composes_start_their_provider_calls_at_once(
     server.stop().await;
 }
 
-/// Pending memories filling the provider's admission limit [`WAVES`] times
-/// over run at that limit from the first call, wave after wave, with no gap
-/// between waves.
+/// Pending memories filling the provider's starting admission [`WAVES`] times
+/// over run at least at that limit from the first call, wave after wave, with
+/// no gap between waves; a window that grows meanwhile only starts calls
+/// sooner.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pending_memories_run_wave_after_wave_at_the_admission_limit_without_gaps() {
     /// Back-to-back waves of provider calls the pending memories need.
@@ -465,7 +479,7 @@ async fn pending_memories_run_wave_after_wave_at_the_admission_limit_without_gap
         (LATENCY * waves).as_millis()
     );
     eprintln!("throughput.pending: {}", timeline(&calls));
-    assert_eq!(calls.peak, pending.min(permits));
+    assert_peak_within(calls.peak, pending.min(permits));
     assert!(
         calls.peak_at - first_call < LATENCY,
         "the admission limit is reached within the first provider latency"
@@ -527,10 +541,7 @@ async fn one_memory_in_each_of_many_spaces_fills_the_admission_limit_in_one_phas
         (LATENCY * waves).as_millis()
     );
     eprintln!("throughput.spaces: {}", timeline(&calls));
-    assert_eq!(
-        calls.peak, permits,
-        "one memory in each of the spaces a phase loads fills the admission limit"
-    );
+    assert_peak_within(calls.peak, permits);
     assert!(
         wall < LATENCY * waves + Duration::from_secs(2),
         "{} spaces' memories settle in {waves} provider latencies: {wall:?}",

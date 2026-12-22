@@ -3,12 +3,18 @@
 //! What bounds in-flight work is data and external capacity, never a count of
 //! memories or spaces: each attempt reserves the bytes its derivation state
 //! occupies from the shard's share of the machine's derivation budget, then
-//! waits for its tenant's provider call slot and the shard's call permit. A
-//! tenant's slots are its share of the adaptive window of the provider key its
-//! completions resolve to, so their count follows what the provider accepts. The
-//! scheduler keeps loading queued memories, space after space, while the
-//! memories it holds stay under the shard's resident-memory bound, so the
-//! provider permits stay busy however the pending work is spread over spaces.
+//! waits for its tenant's provider call slot and the shard's composition
+//! permit. A tenant's slots are its share of the adaptive window of the
+//! provider key its completions resolve to, so the calls in flight follow what
+//! the provider accepts. The composition permits are the shard's
+//! resident-memory bound: the memories whose preparation the machine affords
+//! to hold at once, so however far the window grows, the shard never holds
+//! more compositions than its memory pays for. Neither counts write lanes: a
+//! composition writes nothing, and its commit takes a lane of the space's
+//! write path when it settles. The scheduler keeps loading queued memories,
+//! space after space, while the memories it holds stay under the same bound,
+//! so the provider slots stay busy however the pending work is spread over
+//! spaces.
 
 use std::cell::Cell;
 
@@ -25,7 +31,7 @@ const BYTE_UNIT: u64 = 1024;
 /// queued memories the scheduler holds loaded at once.
 pub struct SpacePermitLimits {
     tenant: TenantSlots,
-    shard: usize,
+    compositions: usize,
     bytes: u64,
     resident_rows: usize,
 }
@@ -41,11 +47,12 @@ enum TenantSlots {
 
 impl SpacePermitLimits {
     pub fn from_bounds(bounds: &MachineBounds) -> Self {
+        let resident = bounds.inflight_memories.max(1);
         Self {
             tenant: TenantSlots::Adaptive,
-            shard: bounds.llm_fanout.min(bounds.requests_per_shard),
+            compositions: resident,
             bytes: bounds.derivation_preparation_bytes,
-            resident_rows: bounds.inflight_memories.max(1),
+            resident_rows: resident,
         }
     }
 
@@ -57,8 +64,15 @@ impl SpacePermitLimits {
         self.resident_rows
     }
 
-    pub fn new_pool(&self, batch_size: usize, probing: bool) -> SpacePermits {
-        SpacePermits::new(self.shard.min(batch_size), self.bytes, probing)
+    /// Compositions the shard runs at once, whatever its tenants' windows
+    /// allow.
+    #[cfg(test)]
+    pub fn compositions(&self) -> usize {
+        self.compositions
+    }
+
+    pub fn new_pool(&self, probing: bool) -> SpacePermits {
+        SpacePermits::new(self.compositions, self.bytes, probing)
     }
 
     /// The provider call slots of the namespace named `namespace`.
@@ -71,12 +85,21 @@ impl SpacePermitLimits {
     }
 
     #[cfg(test)]
-    pub fn fixture(tenant: usize, shard: usize, bytes: u64) -> Self {
+    pub fn fixture(tenant: usize, compositions: usize, bytes: u64) -> Self {
         Self {
             tenant: TenantSlots::Fixed(tenant),
-            shard,
+            compositions,
             bytes,
             resident_rows: usize::MAX,
+        }
+    }
+
+    /// The machine's limits with every tenant held to `slots` provider calls.
+    #[cfg(test)]
+    pub fn with_tenant_slots(self, slots: usize) -> Self {
+        Self {
+            tenant: TenantSlots::Fixed(slots),
+            ..self
         }
     }
 
@@ -96,7 +119,7 @@ pub fn preparation_bytes(text_bytes: usize) -> u64 {
 }
 
 pub struct SpacePermits {
-    shard: Semaphore,
+    compositions: Semaphore,
     bytes: Semaphore,
     byte_units: u32,
     capacity: usize,
@@ -111,7 +134,7 @@ impl SpacePermits {
             .unwrap_or(u32::MAX)
             .clamp(1, Semaphore::MAX_PERMITS as u32);
         Self {
-            shard: Semaphore::new(if probing { 1 } else { capacity }),
+            compositions: Semaphore::new(if probing { 1 } else { capacity }),
             bytes: Semaphore::new(byte_units as usize),
             byte_units,
             capacity,
@@ -124,7 +147,7 @@ impl SpacePermits {
     /// The caller holds its space's admission turn until all three permits
     /// have been acquired, so a later LSN never holds bytes the head of its
     /// own ordered commit stream waits for. Bytes come first: an attempt
-    /// waiting for a provider call permit already owns the state it will fill,
+    /// waiting for a provider call slot already owns the state it will fill,
     /// and one waiting for bytes holds nothing. A reservation larger than the
     /// whole budget takes the whole budget.
     pub async fn acquire<'a, 't>(
@@ -132,7 +155,7 @@ impl SpacePermits {
         tenant: &'t ProviderSlots,
         bytes: u64,
     ) -> Option<AttemptPermits<'a, 't>> {
-        if self.shard.is_closed() {
+        if self.compositions.is_closed() {
             return None;
         }
         let units = u32::try_from(bytes.div_ceil(BYTE_UNIT))
@@ -140,8 +163,8 @@ impl SpacePermits {
             .clamp(1, self.byte_units);
         let reserved = self.bytes.acquire_many(units).await.ok()?;
         let tenant = tenant.admit().await?;
-        let shard = self.shard.acquire().await.ok()?;
-        if self.shard.is_closed() {
+        let composition = self.compositions.acquire().await.ok()?;
+        if self.compositions.is_closed() {
             return None;
         }
         let resident = self.resident.get() + 1;
@@ -149,7 +172,7 @@ impl SpacePermits {
         self.peak.set(self.peak.get().max(resident));
         Some(AttemptPermits {
             tenant,
-            shard,
+            composition,
             memory: PreparationPermit {
                 pool: self,
                 _bytes: reserved,
@@ -159,11 +182,11 @@ impl SpacePermits {
     }
 
     pub fn close_admission(&self) {
-        self.shard.close();
+        self.compositions.close();
     }
 
     pub fn closed(&self) -> bool {
-        self.shard.is_closed()
+        self.compositions.is_closed()
     }
 
     /// Attempts admitted and not yet settled, preparing or prepared.
@@ -172,8 +195,8 @@ impl SpacePermits {
     }
 
     pub fn recover(&self) {
-        if self.probing.replace(false) && !self.shard.is_closed() {
-            self.shard.add_permits(self.capacity - 1);
+        if self.probing.replace(false) && !self.compositions.is_closed() {
+            self.compositions.add_permits(self.capacity - 1);
         }
     }
 
@@ -184,7 +207,7 @@ impl SpacePermits {
 
 pub struct AttemptPermits<'a, 't> {
     tenant: ProviderSlot<'t>,
-    shard: SemaphorePermit<'a>,
+    composition: SemaphorePermit<'a>,
     memory: PreparationPermit<'a>,
 }
 
@@ -193,10 +216,10 @@ impl<'a> AttemptPermits<'a, '_> {
     pub fn prepared(self) -> PreparationPermit<'a> {
         let Self {
             tenant,
-            shard,
+            composition,
             memory,
         } = self;
-        drop((tenant, shard));
+        drop((tenant, composition));
         memory
     }
 }
@@ -219,6 +242,26 @@ mod tests {
     use futures_lite::future::{poll_once, yield_now};
     use futures_util::stream::{FuturesUnordered, StreamExt as _};
 
+    /// A shard whose namespace's provider window has grown past the WAL
+    /// request lane composes up to its resident-memory bound: compositions
+    /// write nothing, so the lane never caps them.
+    #[test]
+    fn compositions_follow_the_resident_memory_bound_not_the_request_lane() {
+        let bounds = brain_core::bounds::resolve(
+            &brain_core::bounds::Probe {
+                derivation_share_bytes: Some(1 << 30),
+                shards: 4,
+                ..brain_core::bounds::Probe::unconfigured()
+            },
+            &brain_core::bounds::Overrides::default(),
+        );
+        let limits = SpacePermitLimits::from_bounds(&bounds);
+        assert!(bounds.inflight_memories > bounds.requests_per_shard);
+        assert!(bounds.inflight_memories > bounds.llm_fanout);
+        assert_eq!(limits.compositions(), bounds.inflight_memories);
+        assert_eq!(limits.resident_rows(), bounds.inflight_memories);
+    }
+
     #[test]
     fn ten_thousand_waiters_respect_every_permit() {
         glommio::LocalExecutor::default().run(async {
@@ -229,31 +272,25 @@ mod tests {
             ];
             let pool = SpacePermits::new(4, 3 * BYTE_UNIT, false);
             let active = [Cell::new(0), Cell::new(0), Cell::new(0)];
-            let shard_active = Cell::new(0);
+            let composing = Cell::new(0);
             let prepared = Cell::new(0);
             let completed = Cell::new(0);
             let mut tasks: FuturesUnordered<_> = (0..10_000)
                 .map(|index| {
-                    let (tenants, pool, active, shard_active, prepared, completed) = (
-                        &tenants,
-                        &pool,
-                        &active,
-                        &shard_active,
-                        &prepared,
-                        &completed,
-                    );
+                    let (tenants, pool, active, composing, prepared, completed) =
+                        (&tenants, &pool, &active, &composing, &prepared, &completed);
                     async move {
                         let tenant = index % tenants.len();
                         let permits = pool.acquire(&tenants[tenant], BYTE_UNIT).await.unwrap();
                         active[tenant].set(active[tenant].get() + 1);
-                        shard_active.set(shard_active.get() + 1);
+                        composing.set(composing.get() + 1);
                         prepared.set(prepared.get() + 1);
                         assert!(active[tenant].get() <= 2);
-                        assert!(shard_active.get() <= 4);
+                        assert!(composing.get() <= 4);
                         assert!(prepared.get() <= 3);
                         yield_now().await;
                         active[tenant].set(active[tenant].get() - 1);
-                        shard_active.set(shard_active.get() - 1);
+                        composing.set(composing.get() - 1);
                         let memory = permits.prepared();
                         yield_now().await;
                         prepared.set(prepared.get() - 1);
@@ -266,7 +303,7 @@ mod tests {
             while tasks.next().await.is_some() {}
             assert_eq!(completed.get(), 10_000);
             assert_eq!(pool.peak(), 3);
-            assert_eq!(pool.shard.available_permits(), 4);
+            assert_eq!(pool.compositions.available_permits(), 4);
             assert_eq!(pool.bytes.available_permits(), 3);
             assert!(tenants.iter().all(|tenant| tenant.available() == 2));
         });
@@ -278,7 +315,7 @@ mod tests {
             let tenant = ProviderSlots::fixed(1);
             let pool = SpacePermits::new(1, BYTE_UNIT, false);
             {
-                let _shard = pool.shard.try_acquire().unwrap();
+                let _shard = pool.compositions.try_acquire().unwrap();
                 let mut waiting = Box::pin(pool.acquire(&tenant, BYTE_UNIT));
                 assert!(poll_once(waiting.as_mut()).await.is_none());
                 assert_eq!(tenant.available(), 0);
@@ -290,7 +327,7 @@ mod tests {
                 let mut waiting = Box::pin(pool.acquire(&tenant, BYTE_UNIT));
                 assert!(poll_once(waiting.as_mut()).await.is_none());
                 assert_eq!(
-                    (tenant.available(), pool.shard.available_permits()),
+                    (tenant.available(), pool.compositions.available_permits()),
                     (1, 1),
                     "an attempt waiting for bytes holds no provider permit"
                 );
@@ -311,7 +348,7 @@ mod tests {
             assert_eq!(pool.bytes.available_permits(), 0);
             drop(running);
             assert_eq!(pool.bytes.available_permits(), 1);
-            assert_eq!(pool.shard.available_permits(), 1);
+            assert_eq!(pool.compositions.available_permits(), 1);
             assert_eq!(tenant.available(), 1);
             assert_eq!(pool.resident.get(), 0);
         });
@@ -338,9 +375,9 @@ mod tests {
             pool.recover();
             let second = queued.await.unwrap();
             let third = pool.acquire(&tenant, BYTE_UNIT).await.unwrap();
-            assert_eq!(pool.shard.available_permits(), 0);
+            assert_eq!(pool.compositions.available_permits(), 0);
             drop((probe, second, third));
-            assert_eq!(pool.shard.available_permits(), 3);
+            assert_eq!(pool.compositions.available_permits(), 3);
         });
     }
 }

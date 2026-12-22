@@ -974,8 +974,7 @@ async fn do_extractor_cycle_inner(
         // entity-vector phase keeps its cadence beside it.
         let (running, finished) = flume::bounded::<()>(1);
         let derivation = async {
-            let space =
-                run_space_phase(worker, ctx, port, micro_batch, deadline, now_unix_nanos).await;
+            let space = run_space_phase(worker, ctx, port, deadline, now_unix_nanos).await;
             drop(running);
             space
         };
@@ -1406,7 +1405,6 @@ async fn run_space_phase(
     worker: &ExtractorWorker,
     ctx: &WorkerContext,
     port: &dyn SpaceDerivationPort,
-    micro_batch: usize,
     deadline: CycleDeadline,
     now: impl Fn() -> u64,
 ) -> SpacePhaseReport {
@@ -1438,7 +1436,7 @@ async fn run_space_phase(
             &timing,
             worker
                 .space_permit_limits
-                .new_pool(micro_batch.max(1), provider == ProviderAdmission::Probe),
+                .new_pool(provider == ProviderAdmission::Probe),
         );
         let run = cycle.run(targets, omitted).await;
         report.merge_run(run);
@@ -16504,7 +16502,7 @@ define kind audit_entry {
                 vec![(target(), (1..=5).map(classifier_input).collect())],
             );
             glommio::LocalExecutor::default().run(async {
-                assert_eq!(run_phase(&env, &port, 8, now_unix_nanos).await.settled, 5);
+                assert_eq!(run_phase(&env, &port, now_unix_nanos).await.settled, 5);
                 offload.drain().await;
             });
             let mut calls = model.requests.lock().clone();
@@ -16527,7 +16525,7 @@ define kind audit_entry {
             let memory = input.memory_id();
             let port = FakePort::new(env.running.clone(), vec![(target(), vec![input])]);
             glommio::LocalExecutor::default().run(async {
-                let report = run_phase(&env, &port, 8, || 0).await;
+                let report = run_phase(&env, &port, || 0).await;
                 assert_eq!((report.settled, report.backing_off), (1, 0));
                 offload.drain().await;
             });
@@ -16802,7 +16800,7 @@ define kind audit_entry {
                 .extend([(id(1), (id(2), cell)), (id(3), (id(2), later))]);
             *composer.port.borrow_mut() = Some(port.clone());
             glommio::LocalExecutor::default().run(async {
-                let report = run_phase(&env, &port, 8, now_unix_nanos).await;
+                let report = run_phase(&env, &port, now_unix_nanos).await;
                 assert_eq!((report.settled, report.offers_refreshed), (3, 1));
                 assert!(port.queued(target()).is_empty());
                 assert_eq!(
@@ -16860,7 +16858,7 @@ define kind audit_entry {
                 .borrow_mut()
                 .insert(id(1), (id(2), cell));
             glommio::LocalExecutor::default().run(async {
-                let report = run_phase(&env, &port, 8, now_unix_nanos).await;
+                let report = run_phase(&env, &port, now_unix_nanos).await;
                 assert_eq!((report.settled, report.offers_refreshed), (2, 1));
             });
             assert_eq!(
@@ -16920,21 +16918,15 @@ define kind audit_entry {
             count * (brain_core::bounds::PER_MEMORY_PREP_BYTES + 2 * 1024)
         }
 
-        fn phase(env: &Env, port: &FakePort, micro_batch: usize) -> SpacePhaseReport {
-            glommio::LocalExecutor::default().run(run_phase(env, port, micro_batch, now_unix_nanos))
+        fn phase(env: &Env, port: &FakePort) -> SpacePhaseReport {
+            glommio::LocalExecutor::default().run(run_phase(env, port, now_unix_nanos))
         }
 
-        async fn run_phase(
-            env: &Env,
-            port: &FakePort,
-            micro_batch: usize,
-            now: impl Fn() -> u64,
-        ) -> SpacePhaseReport {
+        async fn run_phase(env: &Env, port: &FakePort, now: impl Fn() -> u64) -> SpacePhaseReport {
             run_space_phase(
                 &env.worker,
                 &env.ctx,
                 port,
-                micro_batch,
                 CycleDeadline::new(Instant::now(), Duration::from_secs(30)),
                 now,
             )
@@ -16948,11 +16940,11 @@ define kind audit_entry {
             let port = FakePort::new(env.running.clone(), vec![(target(), vec![input(1)])]);
             glommio::LocalExecutor::default().run(async {
                 for _ in 0..2 {
-                    assert_eq!(run_phase(&env, &port, 8, || 0).await.deferred, 1);
+                    assert_eq!(run_phase(&env, &port, || 0).await.deferred, 1);
                     assert!(port.commits().is_empty());
                     assert_eq!(env.worker.space_retries.lock().len, 0);
                 }
-                assert_eq!(run_phase(&env, &port, 8, || 0).await.settled, 1);
+                assert_eq!(run_phase(&env, &port, || 0).await.settled, 1);
                 assert_eq!(port.commits(), vec![(id, None, 2)]);
                 assert_eq!(env.worker.space_retries.lock().len, 0);
             });
@@ -16966,7 +16958,7 @@ define kind audit_entry {
             let id = input(1).memory_id();
             let port = FakePort::new(env.running.clone(), vec![(target(), vec![input(1)])]);
             glommio::LocalExecutor::default().run(async {
-                let report = run_phase(&env, &port, 8, || 0).await;
+                let report = run_phase(&env, &port, || 0).await;
                 assert_eq!((report.settled, report.backing_off), (1, 0));
                 assert_eq!(port.commits(), vec![(id, None, 0)]);
             });
@@ -17047,6 +17039,7 @@ define kind audit_entry {
         #[test]
         fn space_drain_commits_in_lsn_order_when_composition_finishes_out_of_order() {
             let mut env = setup(None);
+            env.worker.space_permit_limits = SpacePermitLimits::fixture(64, 3, memories(64));
             let (composer, release) = GatedComposer::install(&mut env, 1..=3);
             let row = |slot, lsn| {
                 input_for_attempt(
@@ -17062,7 +17055,7 @@ define kind audit_entry {
                 vec![(target(), vec![row(1, 30), row(2, 10), row(3, 20)])],
             );
             glommio::LocalExecutor::default().run(async {
-                let mut cycle = std::pin::pin!(run_phase(&env, &port, 3, || 0));
+                let mut cycle = std::pin::pin!(run_phase(&env, &port, || 0));
                 assert!(futures_lite::future::poll_once(cycle.as_mut())
                     .await
                     .is_none());
@@ -17093,13 +17086,14 @@ define kind audit_entry {
         #[test]
         fn space_drain_commits_a_failed_middle_receipt_in_its_lsn_slot() {
             let mut env = setup(None);
+            env.worker.space_permit_limits = SpacePermitLimits::fixture(64, 3, memories(64));
             let (composer, release) = GatedComposer::install(&mut env, 1..=3);
             let port = FakePort::new(
                 env.running.clone(),
                 vec![(target(), (1..=3).map(input).collect())],
             );
             glommio::LocalExecutor::default().run(async {
-                let mut cycle = std::pin::pin!(run_phase(&env, &port, 3, || 0));
+                let mut cycle = std::pin::pin!(run_phase(&env, &port, || 0));
                 assert!(futures_lite::future::poll_once(cycle.as_mut())
                     .await
                     .is_none());
@@ -17158,7 +17152,7 @@ define kind audit_entry {
                     .try_send(Err(ComposeFailure::Unavailable))
                     .unwrap();
                 release[&3].try_send(Ok(())).unwrap();
-                let report = run_phase(&env, &port, 8, || 0).await;
+                let report = run_phase(&env, &port, || 0).await;
                 assert_eq!(
                     (report.settled, report.backing_off, report.abandoned),
                     (2, 1, 0)
@@ -17178,14 +17172,14 @@ define kind audit_entry {
                         .get(target(), failing)
                         .unwrap()
                         .due();
-                    let early = run_phase(&env, &port, 8, || due - 1).await;
+                    let early = run_phase(&env, &port, || due - 1).await;
                     assert_eq!((early.backing_off, early.settled), (1, 0));
                     assert!(port.batches().is_empty());
 
                     release[&2]
                         .try_send(Err(ComposeFailure::Unavailable))
                         .unwrap();
-                    let report = run_phase(&env, &port, 8, || due).await;
+                    let report = run_phase(&env, &port, || due).await;
                     if attempt < budget {
                         assert_eq!((report.backing_off, report.abandoned), (1, 0));
                         assert!(port.batches().is_empty());
@@ -17231,7 +17225,7 @@ define kind audit_entry {
                 vec![(target(), (1..=5).map(input).collect())],
             );
             glommio::LocalExecutor::default().run(async {
-                let mut cycle = std::pin::pin!(run_phase(&env, &port, 8, || 0));
+                let mut cycle = std::pin::pin!(run_phase(&env, &port, || 0));
                 assert!(futures_lite::future::poll_once(cycle.as_mut())
                     .await
                     .is_none());
@@ -17268,7 +17262,6 @@ define kind audit_entry {
                     &env.worker,
                     &env.ctx,
                     &*port,
-                    2,
                     deadline,
                     || 0
                 ));
@@ -17301,7 +17294,7 @@ define kind audit_entry {
                 ],
             );
             glommio::LocalExecutor::default().run(async {
-                let mut cycle = std::pin::pin!(run_phase(&env, &port, 8, || 0));
+                let mut cycle = std::pin::pin!(run_phase(&env, &port, || 0));
                 assert!(futures_lite::future::poll_once(cycle.as_mut())
                     .await
                     .is_none());
@@ -17327,6 +17320,7 @@ define kind audit_entry {
         #[test]
         fn space_drain_probes_with_one_memory_after_provider_backoff() {
             let mut env = setup(None);
+            env.worker.space_permit_limits = SpacePermitLimits::fixture(64, 3, memories(64));
             let (composer, release) = GatedComposer::install(&mut env, 1..=3);
             let port = FakePort::new(
                 env.running.clone(),
@@ -17334,11 +17328,11 @@ define kind audit_entry {
             );
             env.worker.space_backoff.lock().provider_throttled(0, 400);
             glommio::LocalExecutor::default().run(async {
-                let held = run_phase(&env, &port, 3, || 399_999_999).await;
+                let held = run_phase(&env, &port, || 399_999_999).await;
                 assert_eq!(held.in_flight, 0);
                 assert!(port.calls().is_empty());
 
-                let mut cycle = std::pin::pin!(run_phase(&env, &port, 3, || 400_000_000));
+                let mut cycle = std::pin::pin!(run_phase(&env, &port, || 400_000_000));
                 assert!(futures_lite::future::poll_once(cycle.as_mut())
                     .await
                     .is_none());
@@ -17370,6 +17364,7 @@ define kind audit_entry {
         #[test]
         fn space_drain_one_permit_drains_every_space_in_one_phase() {
             let mut env = setup(None);
+            env.worker.space_permit_limits = SpacePermitLimits::fixture(64, 1, memories(64));
             let composer = DelayedComposer::install(&mut env, Duration::from_millis(5));
             let port = FakePort::new(
                 env.running.clone(),
@@ -17378,7 +17373,7 @@ define kind audit_entry {
                     (other(), (4..=6).map(input).collect()),
                 ],
             );
-            let report = phase(&env, &port, 1);
+            let report = phase(&env, &port);
             assert_eq!(report.settled, 6);
             assert_eq!(composer.peak.get(), 1, "one provider call at a time");
             for (space, slots) in [(target(), 1..=3), (other(), 4..=6)] {
@@ -17400,6 +17395,7 @@ define kind audit_entry {
         #[test]
         fn space_drain_shutdown_preserves_pending_rows_and_retries_them_once() {
             let mut env = setup(None);
+            env.worker.space_permit_limits = SpacePermitLimits::fixture(64, 2, memories(64));
             let (composer, release) = GatedComposer::install(&mut env, 1..=3);
             let port = FakePort::new(
                 env.running.clone(),
@@ -17407,7 +17403,7 @@ define kind audit_entry {
             );
             glommio::LocalExecutor::default().run(async {
                 release[&1].try_send(Ok(())).unwrap();
-                let mut cycle = std::pin::pin!(run_phase(&env, &port, 2, || 0));
+                let mut cycle = std::pin::pin!(run_phase(&env, &port, || 0));
                 for _ in 0..3 {
                     assert!(futures_lite::future::poll_once(cycle.as_mut())
                         .await
@@ -17432,7 +17428,7 @@ define kind audit_entry {
                 );
 
                 let restarted = setup(None);
-                assert_eq!(run_phase(&restarted, &port, 2, || 0).await.settled, 2);
+                assert_eq!(run_phase(&restarted, &port, || 0).await.settled, 2);
                 assert_eq!(
                     port.batches(),
                     [
@@ -17494,7 +17490,8 @@ define kind audit_entry {
 
         #[test]
         fn space_drain_reloads_a_stale_schema_attempt() {
-            let env = setup(None);
+            let mut env = setup(None);
+            env.worker.space_permit_limits = SpacePermitLimits::fixture(64, 1, memories(64));
             let original = input(1);
             let id = original.memory_id();
             let port = FakePort::new(env.running.clone(), vec![(target(), vec![original])]);
@@ -17507,11 +17504,11 @@ define kind audit_entry {
                     LabelGroupKind::ActionState,
                 ),
             );
-            let stale = phase(&env, &port, 1);
+            let stale = phase(&env, &port);
             assert_eq!((stale.settled, stale.deferred, stale.abandoned), (0, 1, 0));
             assert_eq!(port.queued(target()), vec![id]);
             assert_eq!(env.worker.space_retries.lock().len, 0);
-            assert_eq!(phase(&env, &port, 1).settled, 1);
+            assert_eq!(phase(&env, &port).settled, 1);
             assert_eq!(env.runs.load(Ordering::SeqCst), 2);
             assert_eq!(
                 port.schema_ids.borrow().as_slice(),
@@ -17525,13 +17522,14 @@ define kind audit_entry {
         #[test]
         fn space_drain_commits_the_ready_prefix_while_a_later_lsn_is_running() {
             let mut env = setup(None);
+            env.worker.space_permit_limits = SpacePermitLimits::fixture(64, 2, memories(64));
             let (composer, release) = GatedComposer::install(&mut env, 1..=3);
             let port = FakePort::new(
                 env.running.clone(),
                 vec![(target(), (1..=3).map(input).collect())],
             );
             glommio::LocalExecutor::default().run(async {
-                let mut cycle = std::pin::pin!(run_phase(&env, &port, 2, || 0));
+                let mut cycle = std::pin::pin!(run_phase(&env, &port, || 0));
                 assert!(futures_lite::future::poll_once(cycle.as_mut())
                     .await
                     .is_none());
@@ -17626,7 +17624,7 @@ define kind audit_entry {
                 };
                 let scheduler = async {
                     loop {
-                        run_phase(&env, &port, 32, now_unix_nanos).await;
+                        run_phase(&env, &port, now_unix_nanos).await;
                         if written.get() && port.queued(target()).is_empty() {
                             break;
                         }
@@ -17670,7 +17668,7 @@ define kind audit_entry {
             );
             let (report, wall) = glommio::LocalExecutor::default().run(async {
                 let started = Instant::now();
-                let report = run_phase(&env, &port, PERMITS, now_unix_nanos).await;
+                let report = run_phase(&env, &port, now_unix_nanos).await;
                 (report, started.elapsed())
             });
             let waves = PENDING.div_ceil(PERMITS as u64) as u32;
@@ -17729,6 +17727,150 @@ define kind audit_entry {
                 .collect()
         }
 
+        /// Machine bounds of a four-shard deployment whose derivation share
+        /// affords the measured residency ceiling, with `overrides` applied.
+        fn four_shard_bounds(
+            overrides: brain_core::bounds::Overrides,
+        ) -> brain_core::bounds::MachineBounds {
+            brain_core::bounds::resolve(
+                &brain_core::bounds::Probe {
+                    derivation_share_bytes: Some(1 << 30),
+                    shards: 4,
+                    ..brain_core::bounds::Probe::unconfigured()
+                },
+                &overrides,
+            )
+        }
+
+        /// Queued writes in each of the four spaces of [`sixty_writes`].
+        const SIXTY_PER_SPACE: u64 = 15;
+
+        /// What one namespace's sixty queued writes over four spaces saw when
+        /// its provider window share was `window` on a shard with `bounds`.
+        struct SixtyWrites {
+            peak_compositions: usize,
+            /// Most memories admitted and not yet settled at once.
+            resident_peak: usize,
+            /// Most queued memories held loaded at once.
+            loaded_peak: usize,
+            commits: Vec<(SpaceDerivationTarget, Vec<MemoryId>)>,
+        }
+
+        fn sixty_writes(window: usize, bounds: &brain_core::bounds::MachineBounds) -> SixtyWrites {
+            let mut env = setup(None);
+            env.worker.space_permit_limits =
+                SpacePermitLimits::from_bounds(bounds).with_tenant_slots(window);
+            let composer = DelayedComposer::install(&mut env, Duration::from_millis(200));
+            let targets = spaces(4);
+            let port = FakePort::new(env.running.clone(), queues_over(&targets, SIXTY_PER_SPACE));
+            let (resident_peak, loaded_peak) = glommio::LocalExecutor::default().run(async {
+                let (mut resident, mut loaded) = (0, 0);
+                let mut phases = 0;
+                while targets
+                    .iter()
+                    .any(|target| !port.queued(*target).is_empty())
+                {
+                    assert!(phases < 64, "the queues never drained");
+                    let report = run_phase(&env, &port, now_unix_nanos).await;
+                    resident = resident.max(report.in_flight);
+                    loaded = loaded.max(report.loaded_peak);
+                    phases += 1;
+                }
+                (resident, loaded)
+            });
+            let commits = port
+                .calls()
+                .into_iter()
+                .filter_map(|call| match call {
+                    Call::CommitBatch(target, members) => Some((
+                        target,
+                        members.iter().map(|member| member.memory_id).collect(),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            SixtyWrites {
+                peak_compositions: composer.peak.get(),
+                resident_peak,
+                loaded_peak,
+                commits,
+            }
+        }
+
+        /// Each space's memories commit once, in write order, in batches no
+        /// larger than one write record.
+        fn assert_committed_in_order(writes: &SixtyWrites) {
+            let targets = spaces(4);
+            let expected = queues_over(&targets, SIXTY_PER_SPACE);
+            for (target, inputs) in expected {
+                let committed: Vec<MemoryId> = writes
+                    .commits
+                    .iter()
+                    .filter(|(space, _)| *space == target)
+                    .flat_map(|(_, ids)| ids.iter().copied())
+                    .collect();
+                let written: Vec<MemoryId> =
+                    inputs.iter().map(SpaceDerivationInput::memory_id).collect();
+                assert_eq!(committed, written);
+            }
+            assert!(writes
+                .commits
+                .iter()
+                .all(|(_, ids)| ids.len() <= MAX_DERIVATIONS_PER_RECORD));
+        }
+
+        /// A namespace whose provider window has grown past the shard's WAL
+        /// request lane composes up to its window share: its spaces all live
+        /// on one shard, and compositions hold no write lane.
+        #[test]
+        fn a_namespace_window_wider_than_the_request_lane_fills_the_window() {
+            const WINDOW: usize = 40;
+            let bounds = four_shard_bounds(brain_core::bounds::Overrides::default());
+            assert!(bounds.requests_per_shard < WINDOW && WINDOW < bounds.inflight_memories);
+            let writes = sixty_writes(WINDOW, &bounds);
+            eprintln!(
+                "window: requests_per_shard={} window={WINDOW} peak={}",
+                bounds.requests_per_shard, writes.peak_compositions
+            );
+            assert!(writes.peak_compositions > bounds.requests_per_shard);
+            assert_eq!(writes.peak_compositions, WINDOW);
+            assert!(writes.resident_peak <= writes.loaded_peak);
+            assert_committed_in_order(&writes);
+        }
+
+        /// A narrow window holds the namespace to it, however many memories
+        /// wait and however much the shard could hold.
+        #[test]
+        fn a_namespace_never_composes_past_its_window_share() {
+            const WINDOW: usize = 8;
+            let bounds = four_shard_bounds(brain_core::bounds::Overrides::default());
+            let writes = sixty_writes(WINDOW, &bounds);
+            assert_eq!(writes.peak_compositions, WINDOW);
+            assert!(writes.resident_peak <= writes.loaded_peak);
+            assert_committed_in_order(&writes);
+        }
+
+        /// A window wider than the shard's resident-memory bound is held to
+        /// the bound: the shard never composes more memories than it affords
+        /// to hold.
+        #[test]
+        fn the_resident_memory_bound_caps_compositions_under_a_wide_window() {
+            const WINDOW: usize = 40;
+            const RESIDENT: usize = 24;
+            let bounds = four_shard_bounds(brain_core::bounds::Overrides {
+                inflight_memories_ceiling: Some(RESIDENT),
+                ..Default::default()
+            });
+            assert_eq!(bounds.inflight_memories, RESIDENT);
+            let writes = sixty_writes(WINDOW, &bounds);
+            assert_eq!(writes.peak_compositions, RESIDENT);
+            // A space's queue page loads whole, so the holding passes the
+            // bound by at most one page.
+            assert!(writes.loaded_peak <= RESIDENT + SIXTY_PER_SPACE as usize);
+            assert!(writes.resident_peak <= writes.loaded_peak);
+            assert_committed_in_order(&writes);
+        }
+
         fn percentile(sorted: &[Duration], pct: usize) -> Duration {
             sorted[(sorted.len() * pct / 100).min(sorted.len() - 1)]
         }
@@ -17758,7 +17900,7 @@ define kind audit_entry {
                     .any(|target| !port.queued(*target).is_empty())
                 {
                     assert!(phases < 64, "the queues never drained");
-                    run_phase(&env, &port, PERMITS, now_unix_nanos).await;
+                    run_phase(&env, &port, now_unix_nanos).await;
                     phases += 1;
                 }
                 (phases, started.elapsed())
@@ -17799,7 +17941,7 @@ define kind audit_entry {
                 SpacePermitLimits::fixture(64, 64, memories(64)).with_resident_rows(10);
             let targets = spaces(4);
             let port = FakePort::new(env.running.clone(), queues_over(&targets, 5));
-            let report = phase(&env, &port, 8);
+            let report = phase(&env, &port);
             assert_eq!(
                 (report.spaces, report.unvisited, report.settled),
                 (4, 0, 20)
@@ -17817,7 +17959,7 @@ define kind audit_entry {
             env.worker.space_permit_limits =
                 SpacePermitLimits::fixture(64, 64, memories(64)).with_resident_rows(3);
             let port = FakePort::new(env.running.clone(), queues_over(&spaces(1), 5));
-            let report = phase(&env, &port, 8);
+            let report = phase(&env, &port);
             assert_eq!((report.settled, report.loaded_peak), (5, 5));
         }
 
@@ -17856,7 +17998,7 @@ define kind audit_entry {
             );
             let port = FakePort::new(env.running.clone(), queues);
             glommio::LocalExecutor::default().run(async {
-                let mut run = std::pin::pin!(run_phase(&env, &port, 8, || 0));
+                let mut run = std::pin::pin!(run_phase(&env, &port, || 0));
                 let mut released = HashSet::new();
                 while released.len() < 5 {
                     let next = || {
@@ -17908,7 +18050,7 @@ define kind audit_entry {
                 vec![(target(), vec![input(1)]), (other(), Vec::new())],
             );
             glommio::LocalExecutor::default().run(async {
-                let mut run = std::pin::pin!(run_phase(&env, &port, 8, || 0));
+                let mut run = std::pin::pin!(run_phase(&env, &port, || 0));
                 poll_until(run.as_mut(), || composer.started.borrow().contains(&1)).await;
                 port.queues.borrow_mut()[1].1.push(input(2));
                 hint.try_send(()).unwrap();
@@ -17949,7 +18091,7 @@ define kind audit_entry {
             let mut queues = queues_over(&busy, 4);
             queues.push((small, small_rows));
             let port = FakePort::new(env.running.clone(), queues);
-            assert_eq!(phase(&env, &port, 2).settled, 26);
+            assert_eq!(phase(&env, &port).settled, 26);
             let batches: Vec<_> = port
                 .calls()
                 .into_iter()
@@ -17976,7 +18118,7 @@ define kind audit_entry {
             let port = FakePort::new(env.running.clone(), queues_over(&targets, 2));
             glommio::LocalExecutor::default().run(async {
                 release[&1].try_send(Ok(())).unwrap();
-                let mut run = std::pin::pin!(run_phase(&env, &port, 2, || 0));
+                let mut run = std::pin::pin!(run_phase(&env, &port, || 0));
                 poll_until(run.as_mut(), || !port.commits().is_empty()).await;
                 poll_until(run.as_mut(), || composer.started.borrow().contains(&3)).await;
                 assert_eq!(port.batches(), [vec![complete_member(1)]]);
@@ -17989,7 +18131,7 @@ define kind audit_entry {
                 assert_eq!(queued, 7);
 
                 let restarted = setup(None);
-                assert_eq!(run_phase(&restarted, &port, 2, || 0).await.settled, 7);
+                assert_eq!(run_phase(&restarted, &port, || 0).await.settled, 7);
             });
             let mut committed: Vec<_> = port.commits().iter().map(|c| c.0).collect();
             committed.sort_unstable();
@@ -18080,7 +18222,7 @@ define kind audit_entry {
             env.worker.space_composer = Some(composer.clone());
             let targets = spaces(12);
             let port = FakePort::new(env.running.clone(), queues_over(&targets, 3));
-            let report = phase(&env, &port, PERMITS);
+            let report = phase(&env, &port);
             eprintln!(
                 "varying: settled={} peak={} mean_in_flight={:.2} loaded_peak={}",
                 report.settled,
@@ -18134,8 +18276,7 @@ define kind audit_entry {
                     env.running.clone(),
                     vec![(target(), (1..=6).map(input).collect())],
                 );
-                let report =
-                    glommio::LocalExecutor::default().run(run_phase(&env, &port, 64, || 0));
+                let report = glommio::LocalExecutor::default().run(run_phase(&env, &port, || 0));
                 assert_eq!((report.settled, report.in_flight), (6, 1));
                 assert_eq!(composer.peak.get(), 1);
                 let committed: Vec<_> = port.commits().iter().map(|entry| entry.0).collect();
@@ -18175,7 +18316,7 @@ define kind audit_entry {
                     }
                     let _ = hint.try_send(());
                 };
-                let phase = run_space_phase(&env.worker, &env.ctx, &*port, 8, deadline, || 0);
+                let phase = run_space_phase(&env.worker, &env.ctx, &*port, deadline, || 0);
                 let ((), first) = futures_util::future::join(writes, phase).await;
                 let ended = started.elapsed();
                 assert_eq!((first.scheduled, first.settled), (1, 1));
@@ -18183,7 +18324,7 @@ define kind audit_entry {
                 assert_eq!(port.queued(target()), [input(2).memory_id()]);
                 assert_eq!(port.queued(other()), [input(3).memory_id()]);
 
-                let next = run_phase(&env, &port, 8, || 0).await;
+                let next = run_phase(&env, &port, || 0).await;
                 assert_eq!(next.settled, 2);
                 assert!(port.queued(target()).is_empty() && port.queued(other()).is_empty());
                 assert_eq!(composer.starts.borrow().len(), 3);
@@ -18206,8 +18347,8 @@ define kind audit_entry {
                 ],
             );
             glommio::LocalExecutor::default().run(async {
-                let first = run_phase(&env, &port, 8, || 0).await;
-                let second = run_phase(&env, &port, 8, || 0).await;
+                let first = run_phase(&env, &port, || 0).await;
+                let second = run_phase(&env, &port, || 0).await;
                 assert!(
                     port.queued(third).is_empty(),
                     "queued space never visited: {:?}",
@@ -18229,11 +18370,11 @@ define kind audit_entry {
             glommio::LocalExecutor::default().run(async {
                 release[&2].try_send(Ok(())).unwrap();
                 release[&1].try_send(Err(ComposeFailure::Deferred)).unwrap();
-                let first = run_phase(&env, &port, 8, || 0).await;
+                let first = run_phase(&env, &port, || 0).await;
                 assert_eq!(first.settled, 0);
                 assert!(port.commits().is_empty());
                 release[&1].try_send(Ok(())).unwrap();
-                let second = run_phase(&env, &port, 8, || 0).await;
+                let second = run_phase(&env, &port, || 0).await;
                 assert_eq!(second.settled, 2);
             });
             assert_eq!(*composer.started.borrow(), [1, 2, 1]);
@@ -18260,7 +18401,7 @@ define kind audit_entry {
             glommio::LocalExecutor::default().run(async {
                 release[&2].try_send(Ok(())).unwrap();
                 release[&1].try_send(Err(ComposeFailure::Deferred)).unwrap();
-                assert_eq!(run_phase(&env, &port, 8, || 0).await.settled, 0);
+                assert_eq!(run_phase(&env, &port, || 0).await.settled, 0);
                 port.queues.borrow_mut()[0].1[1] = input_for_attempt(
                     2,
                     "Alice Johnson met Bob Smith (2)".into(),
@@ -18270,7 +18411,7 @@ define kind audit_entry {
                 );
                 release[&1].try_send(Ok(())).unwrap();
                 release[&2].try_send(Ok(())).unwrap();
-                assert_eq!(run_phase(&env, &port, 8, || 0).await.settled, 2);
+                assert_eq!(run_phase(&env, &port, || 0).await.settled, 2);
             });
             let mut started = composer.started.borrow().clone();
             started.sort_unstable();
@@ -18293,7 +18434,7 @@ define kind audit_entry {
             let mut settled = 0;
             glommio::LocalExecutor::default().run(async {
                 while !port.queued(target()).is_empty() {
-                    let report = run_phase(&env, &port, 4, || 0).await;
+                    let report = run_phase(&env, &port, || 0).await;
                     assert_eq!(report.scheduled, report.settled);
                     assert!(report.scheduled <= EXTRACTION_QUEUE_MAX_SCAN);
                     assert_eq!(report.in_flight, 2);
@@ -18334,7 +18475,7 @@ define kind audit_entry {
                     let mut retries = env.worker.space_retries.lock();
                     retries.admit(small, small_memory).unwrap();
                 }
-                let mut cycle = std::pin::pin!(run_phase(&env, &port, 2, || 0));
+                let mut cycle = std::pin::pin!(run_phase(&env, &port, || 0));
                 assert!(futures_lite::future::poll_once(cycle.as_mut())
                     .await
                     .is_none());
@@ -18358,12 +18499,13 @@ define kind audit_entry {
         /// provider permits drains in one phase.
         #[test]
         fn space_drain_drains_a_queue_longer_than_its_provider_permits() {
-            let env = setup(None);
+            let mut env = setup(None);
+            env.worker.space_permit_limits = SpacePermitLimits::fixture(64, 2, memories(64));
             let port = FakePort::new(
                 env.running.clone(),
                 vec![(target(), (1..=10).map(input).collect())],
             );
-            let report = phase(&env, &port, 2);
+            let report = phase(&env, &port);
             assert_eq!((report.scheduled, report.settled), (10, 10));
             assert!(port.queued(target()).is_empty());
         }
@@ -18378,7 +18520,7 @@ define kind audit_entry {
                 env.running.clone(),
                 vec![(target(), (1..=count).map(input).collect())],
             );
-            let report = phase(&env, &port, 64);
+            let report = phase(&env, &port);
             assert_eq!(report.settled, count as usize);
             assert!(report.batches >= 2);
             assert!(port
@@ -18406,7 +18548,7 @@ define kind audit_entry {
             env.worker.space_permit_limits = SpacePermitLimits::fixture(64, 64, memories(4));
             let port = FakePort::new(env.running.clone(), queues());
             port.commit_answers.borrow_mut().push_back(queue_full(250));
-            let report = phase(&env, &port, 4);
+            let report = phase(&env, &port);
             assert!(report.queue_full);
             assert_eq!(report.max_retry_after_ms, 250);
             assert_eq!(report.settled, 2);
@@ -18422,14 +18564,14 @@ define kind audit_entry {
             let env = setup(None);
             let port = FakePort::new(env.running.clone(), queues());
             *port.pending_answer.borrow_mut() = Some(queue_full(250));
-            let report = phase(&env, &port, 8);
+            let report = phase(&env, &port);
             assert!(report.queue_full);
             assert_eq!(port.calls(), vec![Call::Pending]);
 
             let env = setup(None);
             let port = FakePort::new(env.running.clone(), queues());
             port.load_answers.borrow_mut().push_back(queue_full(250));
-            let report = phase(&env, &port, 8);
+            let report = phase(&env, &port);
             assert!(report.queue_full);
             assert_eq!(report.max_retry_after_ms, 250);
             assert_eq!(port.calls(), vec![Call::Pending, Call::Load(target())]);
@@ -18448,12 +18590,12 @@ define kind audit_entry {
             );
             port.commit_answers.borrow_mut().push_back(queue_full(400));
             glommio::LocalExecutor::default().run(async {
-                let first = run_phase(&env, &port, 2, || 0).await;
+                let first = run_phase(&env, &port, || 0).await;
                 assert!(first.queue_full);
                 assert_eq!(first.settled, 1);
                 port.take_calls();
 
-                let next = run_phase(&env, &port, 8, || 400_000_000 - 1).await;
+                let next = run_phase(&env, &port, || 400_000_000 - 1).await;
                 assert_eq!(next.settled, 1);
                 assert_eq!(
                     port.take_calls(),
@@ -18464,7 +18606,7 @@ define kind audit_entry {
                     ]
                 );
 
-                let resumed = run_phase(&env, &port, 8, || 400_000_000).await;
+                let resumed = run_phase(&env, &port, || 400_000_000).await;
                 assert_eq!(resumed.settled, 2);
                 assert_eq!(
                     port.batches(),
@@ -18483,12 +18625,12 @@ define kind audit_entry {
             let port = FakePort::new(env.running.clone(), vec![(target(), vec![input(1)])]);
             *port.pending_answer.borrow_mut() = Some(queue_full(retry_after_ms));
             let before_full = Instant::now();
-            let report = phase(&env, &port, 8);
+            let report = phase(&env, &port);
             let after_full = Instant::now();
             assert!(report.queue_full);
             assert_eq!(port.take_calls(), vec![Call::Pending]);
 
-            let report = phase(&env, &port, 8);
+            let report = phase(&env, &port);
             assert!(before_full.elapsed() < Duration::from_millis(u64::from(retry_after_ms)));
             assert_eq!(report.settled, 0);
             assert!(
@@ -18501,7 +18643,7 @@ define kind audit_entry {
                     .saturating_sub(after_full.elapsed())
                     + Duration::from_millis(20),
             );
-            let report = phase(&env, &port, 8);
+            let report = phase(&env, &port);
             assert_eq!(report.settled, 1);
             assert_eq!(port.commits().len(), 1);
         }
@@ -18519,7 +18661,7 @@ define kind audit_entry {
 
             glommio::LocalExecutor::default().run(async {
                 port.load_answers.borrow_mut().push_back(fault());
-                run_phase(&env, &port, 8, || 0).await;
+                run_phase(&env, &port, || 0).await;
                 assert_eq!(port.take_calls(), vec![Call::Pending, Call::Load(target())]);
 
                 for due in [SECOND_NS, 3 * SECOND_NS, 8 * SECOND_NS] {
@@ -18528,7 +18670,7 @@ define kind audit_entry {
                     } else {
                         due - 1
                     };
-                    run_phase(&env, &port, 8, || before).await;
+                    run_phase(&env, &port, || before).await;
                     assert_eq!(port.take_calls(), vec![Call::Pending]);
 
                     if due == SECOND_NS {
@@ -18538,7 +18680,7 @@ define kind audit_entry {
                             .borrow_mut()
                             .push_back(SpaceDerivationPortError::Refused("batch refused".into()));
                     }
-                    let report = run_phase(&env, &port, 8, || due).await;
+                    let report = run_phase(&env, &port, || due).await;
                     if due == SECOND_NS {
                         assert_eq!(port.take_calls(), vec![Call::Pending, Call::Load(target())]);
                     } else {
@@ -18561,11 +18703,11 @@ define kind audit_entry {
                 assert!(env.worker.space_retries.lock().len == 0);
 
                 port.load_answers.borrow_mut().push_back(fault());
-                run_phase(&env, &port, 8, || 8 * SECOND_NS).await;
+                run_phase(&env, &port, || 8 * SECOND_NS).await;
                 assert_eq!(port.take_calls(), vec![Call::Pending, Call::Load(target())]);
-                run_phase(&env, &port, 8, || 9 * SECOND_NS - 1).await;
+                run_phase(&env, &port, || 9 * SECOND_NS - 1).await;
                 assert_eq!(port.take_calls(), vec![Call::Pending]);
-                run_phase(&env, &port, 8, || 9 * SECOND_NS).await;
+                run_phase(&env, &port, || 9 * SECOND_NS).await;
                 assert_eq!(port.take_calls(), vec![Call::Pending, Call::Load(target())]);
             });
         }
@@ -18598,7 +18740,7 @@ define kind audit_entry {
                 glommio::LocalExecutor::default().run(async {
                     let mut now = 0;
                     for round in 0..budget + 4 {
-                        let report = run_phase(&env, &port, 8, || now).await;
+                        let report = run_phase(&env, &port, || now).await;
                         assert_eq!(report.settled, 0);
                         let expected: Vec<_> = (1..=count)
                             .map(|slot| {
@@ -18635,7 +18777,7 @@ define kind audit_entry {
                             .unwrap()
                             .due();
                         if space_due < member_due {
-                            run_phase(&env, &port, 8, || space_due).await;
+                            run_phase(&env, &port, || space_due).await;
                             assert_eq!(
                                 port.take_calls(),
                                 vec![Call::Pending, Call::Load(target())]
@@ -18666,7 +18808,7 @@ define kind audit_entry {
                 }
 
                 glommio::LocalExecutor::default().run(async {
-                    run_phase(&env, &port, 8, || 0).await;
+                    run_phase(&env, &port, || 0).await;
                     port.take_calls();
                     let due = || {
                         env.worker
@@ -18679,7 +18821,7 @@ define kind audit_entry {
                     let first_due = due();
                     let expected = vec![(id, Some("assertion admission failed".into()), 0)];
 
-                    let report = run_phase(&env, &port, 8, || first_due).await;
+                    let report = run_phase(&env, &port, || first_due).await;
                     assert_eq!(report.abandoned, 0);
                     assert_eq!(port.commits(), expected);
                     port.take_calls();
@@ -18688,7 +18830,7 @@ define kind audit_entry {
 
                     port.commit_fault.set(None);
                     port.refuse_abandonments.set(false);
-                    let report = run_phase(&env, &port, 8, || retry_due).await;
+                    let report = run_phase(&env, &port, || retry_due).await;
                     assert_eq!(report.abandoned, 1);
                     assert_eq!(port.commits(), expected);
                     assert_eq!(env.runs.load(Ordering::SeqCst), 1);
@@ -18769,11 +18911,11 @@ define kind audit_entry {
                 let mut now = 0;
                 let mut previous_cursor = None;
                 for expected in discovery {
-                    let revisit = run_phase(&env, &port, 8, || now).await;
+                    let revisit = run_phase(&env, &port, || now).await;
                     assert_eq!(env.worker.space_retries.lock().hint_cursor, previous_cursor);
                     now += 60 * SECOND_NS;
 
-                    let discovered = run_phase(&env, &port, 8, || now).await;
+                    let discovered = run_phase(&env, &port, || now).await;
                     previous_cursor = Some((expected.namespace(), Some(expected.space())));
                     assert_eq!(env.worker.space_retries.lock().hint_cursor, previous_cursor);
                     // The healthy space settles in the step that lists it,
@@ -18823,7 +18965,7 @@ define kind audit_entry {
                     .1
                     .push(input(1));
                 Rc::get_mut(&mut port).unwrap().targets = vec![newcomer];
-                let full = run_phase(&env, &port, 8, || now).await;
+                let full = run_phase(&env, &port, || now).await;
                 assert!(full.deferred > 0);
                 assert_eq!(env.runs.load(Ordering::SeqCst), 1);
                 assert_eq!(port.queued(newcomer), [first]);
@@ -18838,7 +18980,7 @@ define kind audit_entry {
                 Rc::get_mut(&mut port).unwrap().targets.insert(0, reclaimed);
                 for _ in 0..2 {
                     now += 60 * SECOND_NS;
-                    run_phase(&env, &port, 8, || now).await;
+                    run_phase(&env, &port, || now).await;
                     if port.queued(newcomer).is_empty() {
                         break;
                     }
@@ -18895,14 +19037,14 @@ define kind audit_entry {
                             .space_backoff
                             .lock()
                             .fault(target(), start - SECOND_NS);
-                        let full = run_phase(&env, &port, 8, || start).await;
+                        let full = run_phase(&env, &port, || start).await;
                         assert_eq!(full.deferred, 2);
                         assert!(port.batches().is_empty());
                         assert_eq!(env.runs.load(Ordering::SeqCst), 0);
                         port.take_calls();
 
                         let due = start + SECOND_NS;
-                        run_phase(&env, &port, 8, || due).await;
+                        run_phase(&env, &port, || due).await;
                         assert_eq!(
                             port.commits(),
                             vec![(
@@ -18924,7 +19066,7 @@ define kind audit_entry {
                         port.take_calls();
 
                         port.commit_fault.set(None);
-                        let recovered = run_phase(&env, &port, 8, || due + 60 * SECOND_NS).await;
+                        let recovered = run_phase(&env, &port, || due + 60 * SECOND_NS).await;
                         assert_eq!(recovered.abandoned, 1);
                         assert_eq!(
                             env.worker.space_retries.lock().len,
@@ -18933,11 +19075,10 @@ define kind audit_entry {
                         port.take_calls();
                         port.queues.borrow_mut().truncate(1);
                         for _ in 1..SPACE_RETRY_NEWCOMER_RESERVE {
-                            let releasing =
-                                run_phase(&env, &port, 8, || due + 60 * SECOND_NS).await;
+                            let releasing = run_phase(&env, &port, || due + 60 * SECOND_NS).await;
                             assert_eq!(releasing.settled, 0);
                         }
-                        let admitted = run_phase(&env, &port, 8, || due + 60 * SECOND_NS).await;
+                        let admitted = run_phase(&env, &port, || due + 60 * SECOND_NS).await;
                         assert_eq!(admitted.settled, 1);
                         assert_eq!(port.batches(), vec![vec![complete_member(1)]]);
                         assert_eq!(env.runs.load(Ordering::SeqCst), 1);
@@ -18950,7 +19091,7 @@ define kind audit_entry {
                                     + APPLY_FAILURE_STATE_TTL_NANOS
                                     + u64::from(round) * 60 * SECOND_NS
                             };
-                            let report = run_phase(&env, &port, 8, || now).await;
+                            let report = run_phase(&env, &port, || now).await;
                             assert_eq!(report.deferred, 2 - free as usize);
                             assert!(report.backing_off > 0);
                             if round == 0 {
@@ -19015,7 +19156,7 @@ define kind audit_entry {
                     ));
 
                 glommio::LocalExecutor::default().run(async {
-                    let faulted = run_phase(&env, &port, 8, || 0).await;
+                    let faulted = run_phase(&env, &port, || 0).await;
                     assert_eq!(faulted.settled, 0);
                     assert_eq!(port.take_calls(), [Call::Pending, Call::Load(target())]);
                     assert_eq!(
@@ -19030,7 +19171,7 @@ define kind audit_entry {
 
                     // One phase settles the whole due tracked page.
                     let page = SpaceDerivationInput::MAX_TRACKED_IDS;
-                    let report = run_phase(&env, &port, 8, || 60 * SECOND_NS).await;
+                    let report = run_phase(&env, &port, || 60 * SECOND_NS).await;
                     assert_eq!(report.settled, page);
                     assert_eq!(report.abandoned, page);
                     assert_eq!(
@@ -19123,16 +19264,16 @@ define kind audit_entry {
                     retry_after_ms: 1000,
                 }));
             glommio::LocalExecutor::default().run(async {
-                run_phase(&env, &port, 8, || 0).await;
+                run_phase(&env, &port, || 0).await;
                 assert_eq!(port.take_calls(), vec![Call::Pending]);
                 assert_eq!(
                     env.worker.space_retries.lock().hint_cursor,
                     Some((target().namespace(), Some(target().space())))
                 );
-                run_phase(&env, &port, 8, || 0).await;
+                run_phase(&env, &port, || 0).await;
                 assert!(port.take_calls().is_empty());
 
-                run_phase(&env, &port, 8, || SECOND_NS).await;
+                run_phase(&env, &port, || SECOND_NS).await;
                 assert_eq!(port.take_calls(), vec![Call::Pending]);
                 assert_eq!(env.worker.space_retries.lock().hint_cursor, None);
             });
@@ -19155,7 +19296,7 @@ define kind audit_entry {
                             .borrow_mut()
                             .push_back(SpaceDerivationPortError::SpaceGone);
                     }
-                    let report = run_phase(&env, &port, 8, || 0).await;
+                    let report = run_phase(&env, &port, || 0).await;
                     assert_eq!(port.take_calls().get(1), Some(&Call::Load(target())));
                     assert_eq!(report.settled, 1);
                     assert_eq!(env.runs.load(Ordering::SeqCst), 1);
@@ -19166,7 +19307,7 @@ define kind audit_entry {
                         );
                         for _ in 0..2 * initial_len.div_ceil(SpaceDerivationInput::MAX_TRACKED_IDS)
                         {
-                            assert_eq!(run_phase(&env, &port, 8, || 0).await.settled, 0);
+                            assert_eq!(run_phase(&env, &port, || 0).await.settled, 0);
                         }
                     }
                     let retries = env.worker.space_retries.lock();
@@ -19185,7 +19326,7 @@ define kind audit_entry {
                 .push((target(), vec![input(1), input(2)]));
             seed_abandonment(&env, target(), 3, u64::MAX);
             glommio::LocalExecutor::default().run(async {
-                let report = run_phase(&env, &port, 8, || 0).await;
+                let report = run_phase(&env, &port, || 0).await;
                 assert_eq!(report.backing_off, 1);
                 assert_eq!(port.take_calls().get(1), Some(&Call::Load(target())));
                 assert!(env
@@ -19194,7 +19335,7 @@ define kind audit_entry {
                     .lock()
                     .get(target(), input(3).memory_id())
                     .is_none());
-                run_phase(&env, &port, 8, || 0).await;
+                run_phase(&env, &port, || 0).await;
                 assert_eq!(port.take_calls(), vec![Call::Pending, Call::Load(other())]);
                 assert_eq!(env.worker.space_retries.lock().len, 1);
                 assert!(!env
@@ -19209,7 +19350,7 @@ define kind audit_entry {
                     .get(&target())
                     .copied()
                     .unwrap_or(0);
-                let report = run_phase(&env, &port, 8, || 0).await;
+                let report = run_phase(&env, &port, || 0).await;
                 assert_eq!(report.backing_off, 1);
                 assert_eq!(
                     port.tracked_probes
@@ -19233,14 +19374,14 @@ define kind audit_entry {
             seed_abandonment(&env, target(), 1, u64::MAX);
             glommio::LocalExecutor::default().run(async {
                 port.head_snapshot.replace(Some(vec![input(1)]));
-                let head_only = run_phase(&env, &port, 8, || 0).await;
+                let head_only = run_phase(&env, &port, || 0).await;
                 assert_eq!(head_only.backing_off, 1);
                 assert_eq!(env.worker.space_retries.lock().len, 1);
 
                 port.queues.borrow_mut()[0].1.push(input(1));
                 seed_abandonment(&env, target(), 1, 0);
                 port.head_snapshot.replace(Some(Vec::new()));
-                let point_only = run_phase(&env, &port, 8, || 0).await;
+                let point_only = run_phase(&env, &port, || 0).await;
                 assert_eq!(point_only.abandoned, 1);
                 assert_eq!(env.worker.space_retries.lock().len, 0);
                 assert_eq!(env.runs.load(Ordering::SeqCst), 0);
@@ -19259,25 +19400,25 @@ define kind audit_entry {
                     .push_back(SpaceDerivationPortError::NoCredential(
                         "missing credential".into(),
                     ));
-                run_phase(&env, &port, 8, || 0).await;
+                run_phase(&env, &port, || 0).await;
                 assert_eq!(port.take_calls(), vec![Call::Pending, Call::Load(target())]);
 
-                run_phase(&env, &port, 8, || due - 1).await;
+                run_phase(&env, &port, || due - 1).await;
                 assert_eq!(port.take_calls(), vec![Call::Pending]);
                 port.load_answers
                     .borrow_mut()
                     .push_back(SpaceDerivationPortError::Unavailable(
                         "owner unavailable".into(),
                     ));
-                run_phase(&env, &port, 8, || due).await;
+                run_phase(&env, &port, || due).await;
                 assert_eq!(port.take_calls(), vec![Call::Pending, Call::Load(target())]);
-                run_phase(&env, &port, 8, || due + SECOND_NS - 1).await;
+                run_phase(&env, &port, || due + SECOND_NS - 1).await;
                 assert_eq!(port.take_calls(), vec![Call::Pending]);
 
                 port.load_answers
                     .borrow_mut()
                     .push_back(SpaceDerivationPortError::SpaceGone);
-                run_phase(&env, &port, 8, || due + SECOND_NS).await;
+                run_phase(&env, &port, || due + SECOND_NS).await;
                 assert_eq!(port.take_calls(), vec![Call::Pending, Call::Load(target())]);
 
                 port.load_answers
@@ -19285,11 +19426,11 @@ define kind audit_entry {
                     .push_back(SpaceDerivationPortError::Unavailable(
                         "owner unavailable".into(),
                     ));
-                run_phase(&env, &port, 8, || due + SECOND_NS).await;
+                run_phase(&env, &port, || due + SECOND_NS).await;
                 assert_eq!(port.take_calls(), vec![Call::Pending, Call::Load(target())]);
-                run_phase(&env, &port, 8, || due + 2 * SECOND_NS - 1).await;
+                run_phase(&env, &port, || due + 2 * SECOND_NS - 1).await;
                 assert_eq!(port.take_calls(), vec![Call::Pending]);
-                let report = run_phase(&env, &port, 8, || due + 2 * SECOND_NS).await;
+                let report = run_phase(&env, &port, || due + 2 * SECOND_NS).await;
                 assert_eq!(report.settled, 1);
                 assert_eq!(
                     port.take_calls(),
@@ -19319,7 +19460,7 @@ define kind audit_entry {
                     port.load_answers.borrow_mut().push_back(
                         SpaceDerivationPortError::Unavailable("owner unavailable".into()),
                     );
-                    run_phase(&env, &port, 8, || u64::from(index != 0)).await;
+                    run_phase(&env, &port, || u64::from(index != 0)).await;
                     assert_eq!(
                         port.take_calls(),
                         vec![Call::Pending, Call::Load(space(index))]
@@ -19349,7 +19490,7 @@ define kind audit_entry {
         fn space_drain_permanent_failure_commits_abandoned() {
             let env = setup(Some(ComposeFailure::LimitExceeded));
             let port = FakePort::new(env.running.clone(), vec![(target(), vec![input(1)])]);
-            let report = phase(&env, &port, 8);
+            let report = phase(&env, &port);
             assert_eq!(report.abandoned, 1);
             let commits = port.commits();
             assert_eq!(commits.len(), 1);
@@ -19363,7 +19504,7 @@ define kind audit_entry {
             port.member_refusals
                 .borrow_mut()
                 .insert(MemoryId::pack(7, 2, 1), "entity type".into());
-            let report = phase(&env, &port, 8);
+            let report = phase(&env, &port);
             assert_eq!(report.settled, 2);
             assert_eq!(report.abandoned, 1);
             assert_eq!(report.batches, 2);
@@ -19385,6 +19526,7 @@ define kind audit_entry {
         #[test]
         fn space_drain_unanswered_members_stay_ahead_of_later_work() {
             let mut env = setup(None);
+            env.worker.space_permit_limits = SpacePermitLimits::fixture(64, 2, memories(64));
             let (composer, release) = GatedComposer::install(&mut env, 1..=3);
             let port = FakePort::new(
                 env.running.clone(),
@@ -19392,7 +19534,7 @@ define kind audit_entry {
             );
             port.answer_limit.set(Some(1));
             glommio::LocalExecutor::default().run(async {
-                let mut cycle = std::pin::pin!(run_phase(&env, &port, 2, || 0));
+                let mut cycle = std::pin::pin!(run_phase(&env, &port, || 0));
                 assert!(futures_lite::future::poll_once(cycle.as_mut())
                     .await
                     .is_none());
@@ -19415,7 +19557,7 @@ define kind audit_entry {
             );
 
             port.take_calls();
-            let report = phase(&setup(None), &port, 2);
+            let report = phase(&setup(None), &port);
             assert_eq!((report.settled, report.deferred), (2, 0));
             let submitted: Vec<_> = port.batches().into_iter().flatten().collect();
             assert_eq!(submitted, [complete_member(2), complete_member(3)]);
