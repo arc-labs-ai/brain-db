@@ -1,6 +1,7 @@
 use std::{collections::BTreeSet, ops::Range, time::Instant};
 
 use brain_core::{EntityId, PredicateId};
+use brain_index::tantivy_shard::tokenizer::lexical_terms;
 use brain_metadata::entity::ops::fold_name;
 use brain_metadata::tables::entity_mention::{
     InventoryBudget, InventoryLookupError, InventoryMatch,
@@ -583,7 +584,13 @@ impl<'a> RecallSlotInput<'a> {
         let answer_type = match stopped {
             None => {
                 let found = cue.find(&mut occupied, deadline, |span| {
-                    self.inventory.answer_types(span, budget)
+                    match self.inventory.answer_types(span, budget)? {
+                        InventoryMatch::Unknown => match folded_label(span) {
+                            Some(folded) => self.inventory.answer_types(&folded, budget),
+                            None => Ok(InventoryMatch::Unknown),
+                        },
+                        found => Ok(found),
+                    }
                 })?;
                 match found.stop {
                     Some(stop) => {
@@ -715,6 +722,14 @@ impl SpelledRelation {
             &[(self.tokens.clone(), SlotResolution::<PredicateId>::Unknown)],
         )
     }
+}
+
+/// `span` as the space's lexical analyzer folds its words, so an inflected
+/// answer type ("tournaments") is looked up as the label it inflects
+/// ("tournament"). `None` when the analyzer leaves the span as it is.
+fn folded_label(span: &str) -> Option<String> {
+    let folded = lexical_terms(span).join(" ");
+    (!folded.is_empty() && folded != span).then_some(folded)
 }
 
 fn trim_outer(span: &str) -> &str {
@@ -965,9 +980,9 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        without_clitic, AnswerTypeCandidate, InventoryBudget, InventoryLookupError, InventoryMatch,
-        RecallSlotInput, RecallSlotStatus, SlotInventory, SlotResolution, SlotStage, SlotStop,
-        SpelledRelation, SubjectOperand, TraversalDirection, INVENTORY_PROBES,
+        folded_label, without_clitic, AnswerTypeCandidate, InventoryBudget, InventoryLookupError,
+        InventoryMatch, RecallSlotInput, RecallSlotStatus, SlotInventory, SlotResolution,
+        SlotStage, SlotStop, SpelledRelation, SubjectOperand, TraversalDirection, INVENTORY_PROBES,
     };
     use crate::query::{BoundQuery, QueryScope, RowPredicateSummary};
     use brain_core::{EntityId, PredicateId, SpaceId};
@@ -1100,6 +1115,14 @@ mod tests {
         assert!(slots
             .unresolved_slots()
             .is_some_and(|missing| missing.relation() && !missing.subject()));
+    }
+
+    #[test]
+    fn an_inflected_answer_type_is_looked_up_as_the_label_it_inflects() {
+        assert_eq!(folded_label("tournaments").as_deref(), Some("tournament"));
+        assert_eq!(folded_label("board games").as_deref(), Some("board game"));
+        assert_eq!(folded_label("tournament"), None);
+        assert_eq!(folded_label("dog"), None);
     }
 
     #[test]

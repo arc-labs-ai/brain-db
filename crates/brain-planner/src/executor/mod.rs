@@ -16,6 +16,7 @@ pub mod reason;
 mod reasoning_read;
 mod recall_trace;
 mod resident_event_operators;
+mod resident_exact_recall_facets;
 mod resident_hype_scorer;
 mod resident_question_subject_scorer;
 mod resident_space_links;
@@ -41,6 +42,9 @@ pub use recall_trace::{RecallTraceSink, RecallTraceStage, TraceBudget, TraceLimi
 pub use resident_event_operators::{
     execute_event_operator, EventDistinctProjection, EventIncompleteReason, EventOperand,
     EventOperation, EventOperator, EventOperatorError, EventOperatorOutcome, EventPageValue,
+};
+pub use resident_exact_recall_facets::{
+    recall_facets, RecallFacets, RecallFacetsError, RecalledFacet,
 };
 pub use resident_hype_scorer::ResidentHypeScorer;
 pub use resident_question_subject_scorer::{QuestionSubjectScorer, QUESTION_SUBJECT_LANE};

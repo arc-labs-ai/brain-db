@@ -10,7 +10,11 @@ use brain_metadata::tables::entity_mention::InventoryLookupError;
 use super::common::{FilterRule, FilterStage, ShardId, SortKey};
 use crate::query::ExactRecallLoweringError;
 
+mod aggregate;
 mod slots;
+pub use aggregate::{
+    AggregateKey, AggregateOperator, FacetRead, MAX_AGGREGATE_HOLDERS, MAX_AGGREGATE_KEYS,
+};
 pub use slots::{
     text_subjects, AnswerTypeCandidate, RecallShape, RecallSlotInput, RecallSlotStatus,
     RecallSlots, RecallTimeConstraint, ScopedRecallInventory, SlotInventory, SlotResolution,
@@ -29,12 +33,14 @@ pub enum ScopedRecallLoweringError {
     Inventory(#[from] InventoryLookupError),
 }
 
-/// Scoped slots and independent lane reserves for a ranked exact recall.
+/// Scoped slots and independent lane reserves for a ranked exact recall, and
+/// the aggregate its slots plan beside the ranked page.
 #[derive(Debug, Eq, PartialEq)]
 pub struct RankedRecallWork {
     slots: RecallSlots,
     statements: StatementKindBudgets,
     reverse: ReverseWorkBudget,
+    aggregate: Option<AggregateOperator>,
 }
 
 impl RankedRecallWork {
@@ -45,10 +51,12 @@ impl RankedRecallWork {
         } else {
             ReverseWorkBudget::default()
         };
+        let aggregate = AggregateOperator::plan(&slots);
         Self {
             slots,
             statements,
             reverse,
+            aggregate,
         }
     }
 
@@ -65,6 +73,13 @@ impl RankedRecallWork {
     #[must_use]
     pub fn reverse(&self) -> ReverseWorkBudget {
         self.reverse
+    }
+
+    /// The facets planned beside the ranked page; `None` when the slots bind
+    /// no holder and key.
+    #[must_use]
+    pub fn aggregate(&self) -> Option<&AggregateOperator> {
+        self.aggregate.as_ref()
     }
 }
 
