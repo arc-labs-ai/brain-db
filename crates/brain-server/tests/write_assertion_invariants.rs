@@ -1170,16 +1170,34 @@ async fn memory_fields_not_in_text() {
         control.artifact.keyword_fields
     );
     assert_eq!(inspected.artifact.vector, control.artifact.vector);
-    // The meaning pairs the declared speaker's name with the text; the
-    // stored text and its keyword fields stay the turn alone.
+    // The meaning pairs the declared speaker's name with the text and
+    // carries what the attachment is described as, which is part of what the
+    // memory says. The stored text and its keyword ranges stay the turn
+    // alone, and no other source field (source id or title, media type)
+    // reaches any embedded text.
     let speaker = context.creator().unwrap().name();
+    let [attachment] = context.attachments() else {
+        panic!("the fixture attaches one description");
+    };
+    let embedded = script.embedding_inputs();
     assert_eq!(
-        script.embedding_inputs(),
+        embedded,
         [
-            format!("{speaker}: {BEACH_TRIP_TURN}"),
+            format!("{speaker}: {BEACH_TRIP_TURN}\n{}", attachment.text),
             BEACH_TRIP_TURN.to_owned()
         ]
     );
+    let source = context.source().unwrap();
+    for field in [
+        source.id.as_deref().unwrap(),
+        source.title.as_deref().unwrap(),
+        &*attachment.media_type,
+    ] {
+        assert!(
+            embedded.iter().all(|text| !text.contains(field)),
+            "{field} reached an embedded text: {embedded:?}"
+        );
+    }
 
     const UTTERANCE: &str = "Maintenance log: Pump P7 shut down.";
     const EVIDENCE: &str = "Pump P7 shut down";
