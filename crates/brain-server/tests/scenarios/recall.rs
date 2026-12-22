@@ -21,6 +21,9 @@
 //!   same claims takes one slot of a page, and the freed slot goes to the
 //!   next distinct memory; the same words with another value, or said on
 //!   another day, are two memories on the page.
+//! - Reserved place: an answer whose words only its answered question
+//!   shares with the cue keeps a place on the page when the answered-question
+//!   lane ranks it first, however many memories the broad lanes rank above it.
 
 use brain_protocol::ops::memory::{RecallRelevanceWire, RecallTraceLane};
 use brain_protocol::RecallDegradedWire;
@@ -28,8 +31,9 @@ use brain_protocol::RecallDegradedWire;
 use serde_json::json;
 
 use crate::fixtures;
+use crate::harness::reads::recall_request;
 use crate::harness::{
-    Composition, Fact, Kind, Lab, Memory, Recalled, Reply, Role, Setup, Time, Values,
+    Composition, Fact, Kind, Lab, Memory, Recalled, Reply, Role, Setup, Time, Values, SPACE,
 };
 
 const UNRELATED: &str = "What is the warranty period of the dishwasher?";
@@ -1061,4 +1065,94 @@ async fn an_unrelated_question_or_one_about_another_person_never_matches_the_mem
         );
         lab.stop().await;
     }
+}
+
+const GENRE_CUE: &str = "What genre is Joanna's first screenplay?";
+const GENRE_ANSWER: &str = "It's a mix of drama and romance!";
+const DRAFTS: [(&str, &str, &str); 4] = [
+    (
+        "Joanna finished her first screenplay draft on Friday.",
+        "finished her first screenplay draft",
+        "When did Joanna finish the draft?",
+    ),
+    (
+        "Joanna printed her first screenplay at the library.",
+        "printed her first screenplay",
+        "Where did Joanna print the pages?",
+    ),
+    (
+        "Joanna mailed her first screenplay to a festival.",
+        "mailed her first screenplay",
+        "Which festival got the mailed pages?",
+    ),
+    (
+        "Joanna rewrote the opening scene of her first screenplay.",
+        "rewrote the opening scene of her first screenplay",
+        "Which scene was rewritten?",
+    ),
+];
+
+/// A memory naming Joanna's first screenplay in the cue's own words, which
+/// every broad lane ranks above the elliptical answer.
+fn draft((text, quote, question): (&str, &str, &str)) -> (Memory, Composition) {
+    (
+        Memory::new(text),
+        Composition::new()
+            .fact(
+                Fact::new(&format!("Joanna {quote}"), "work on", "work on a piece")
+                    .subject(Role::named("Joanna", Kind::Person))
+                    .object(Role::literal("her first screenplay")),
+            )
+            .name("Joanna", Kind::Person)
+            .question(question, "Joanna")
+            .contrast("Which train goes to the airport?"),
+    )
+}
+
+/// An answer that holds none of the cue's words: only its answered question
+/// says what it answers.
+fn genre() -> (Memory, Composition) {
+    (
+        Memory::new(GENRE_ANSWER),
+        Composition::new()
+            .question(GENRE_CUE, "a mix of drama and romance")
+            .question("Which genres does the screenplay mix?", "drama and romance")
+            .contrast("How many players are on a rugby team?"),
+    )
+}
+
+/// Four memories name the cue's words and the answer names none of them, so
+/// rank fusion puts the answer below a page of two. The answered-question
+/// lane ranks it first at a cosine the space's question scale judges
+/// answering, so it takes the page's last place and the broad lanes' head
+/// keeps the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_the_question_lane_ranks_first_keeps_a_place_below_broad_lane_hits() {
+    const PAGE: u32 = 2;
+    let mut lab = Lab::boot(Setup::default()).await;
+    let mut steps: Vec<_> = DRAFTS.into_iter().map(draft).collect();
+    steps.push(genre());
+    let ids = write_each(&mut lab, &steps).await;
+    let answer = ids[DRAFTS.len()];
+
+    let mut request = recall_request(SPACE, GENRE_CUE);
+    request.max_results = PAGE;
+    let recalled = lab.recall_with(request).await;
+
+    assert!(
+        recalled.lane_ranked(RecallTraceLane::Hype, answer),
+        "the answered-question lane ranks the answer: {:?}",
+        recalled.lanes_of(answer)
+    );
+    assert_eq!(recalled.ids().len(), PAGE as usize, "{:?}", recalled.ids());
+    recalled.assert_within(answer, PAGE as usize);
+    assert!(
+        recalled
+            .ids()
+            .iter()
+            .any(|id| ids[..DRAFTS.len()].contains(id)),
+        "the broad lanes' head keeps its place: {:?}",
+        recalled.ids()
+    );
+    lab.stop().await;
 }

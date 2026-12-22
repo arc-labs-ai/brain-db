@@ -97,6 +97,8 @@ mod occurrences;
 mod premise;
 #[path = "resident_exact_recall_relevance.rs"]
 mod relevance;
+#[path = "resident_exact_recall_reservation.rs"]
+mod reservation;
 #[path = "resident_exact_recall_restatement.rs"]
 mod restatement;
 #[path = "resident_exact_recall_reverse.rs"]
@@ -3002,6 +3004,7 @@ impl ResidentSpaceUse {
                     let mut seen_support = HashSet::new();
                     let mut statement_trace = StatementTracePairs::default();
                     let mut question_cosines: HashMap<MemoryId, f32> = HashMap::new();
+                    let mut reservation = reservation::PageReservation::default();
                     let statement_start = metrics.is_some().then(Instant::now);
                     let statement_view =
                         StatementMatchRead::new(self, read, (inputs, &weighted_cue), slots, &visible);
@@ -3061,6 +3064,10 @@ impl ResidentSpaceUse {
                                 .extend(support.into_iter().take(available));
                         }
                         if lane.tag() == statements::HYPE_LANE {
+                            reservation = reservation::PageReservation::of_question_lane(
+                                &matches.ranked,
+                                semantic_relevance.question_scale(),
+                            );
                             for item in &matches.ranked {
                                 if let RankedItemId::Memory(id) = item.id {
                                     let best = question_cosines.entry(id).or_insert(item.score);
@@ -3351,7 +3358,8 @@ impl ResidentSpaceUse {
                         }
                     }
 
-                    let (ranks, weights, drops) = weighing.finish(&mut reads)?;
+                    let (mut ranks, weights, drops) = weighing.finish(&mut reads)?;
+                    reservation.place(&mut ranks, limit);
                     if let Some(metrics) = &mut metrics {
                         metrics.weighing = WeighingAccount::of(candidates, &drops);
                     }

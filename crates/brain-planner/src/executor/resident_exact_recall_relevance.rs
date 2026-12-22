@@ -176,6 +176,12 @@ impl CosineScale {
         (1.0 / (1.0 + (other - answering).exp())) as f32
     }
 
+    /// Whether `cosine` is evidence that the pair answers: its confidence
+    /// reaches one half.
+    pub fn answers(&self, cosine: f32) -> bool {
+        self.confidence(cosine) >= DECISION
+    }
+
     /// The least cosine whose confidence reaches one half, to within
     /// `2^-24` of the cosine range.
     pub fn floor(&self) -> Option<f32> {
