@@ -638,7 +638,11 @@ fn compose_response_schema_requires_quotes_and_fact_provenance() {
     );
     assert_eq!(
         schema["required"],
-        serde_json::json!(["assertions", "questions", "names"])
+        serde_json::json!(["assertions", "questions", "contrast_questions", "names"])
+    );
+    assert_eq!(
+        schema["properties"]["contrast_questions"]["items"]["type"],
+        "string"
     );
     assert_eq!(
         schema["$defs"]["name"]["required"],

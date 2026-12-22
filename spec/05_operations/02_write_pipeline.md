@@ -1563,10 +1563,16 @@ Each stage uses that snapshot.
 
 An answered question whose answer quote is not found in its window, that is
 not a bounded question, or that repeats an earlier question is dropped; it
-never refuses the facts. Before the batch commits, the owner's port embeds the
-members' questions in one call with the space's read embedder, and the owner
-reduces and quantizes each vector at the statement-vector width. The derivation
-record carries each question, its answer span and its vector. Applying it
+never refuses the facts. The same compose call proposes up to three contrast
+questions: questions on subjects the memory does not mention, so it answers
+none of them. A contrast question that is not a bounded question or repeats an
+earlier one is dropped. Before the batch commits, the owner's port embeds the
+members' answered and contrast questions in one call with the space's read
+embedder, and the owner reduces and quantizes each vector at the
+statement-vector width. Each answered question's vector carries its cosines at
+that width to the memory's contrast questions; contrast questions are never
+stored, indexed or searched. The derivation record carries each answered
+question, its answer span and its vector with those cosines. Applying it
 replaces the memory's prior questions: each question becomes a
 generated-question search document and one row of the generation's
 answered-question table, sealed like the document and keyed by source memory.

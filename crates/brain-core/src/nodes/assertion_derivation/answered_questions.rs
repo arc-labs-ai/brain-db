@@ -1,5 +1,10 @@
 //! Questions a memory answers, proposed by the same compose call that
 //! proposes its assertions. Recall matches a cue against them (HyPE).
+//!
+//! The same call proposes contrast questions: questions on subjects the
+//! memory does not mention, which it therefore does not answer. They are
+//! never searched; recall measures how far a question the memory answers
+//! lies from them, so a space judges relevance from its first memory.
 
 use thiserror::Error;
 
@@ -7,6 +12,8 @@ use crate::time::Span;
 
 /// Questions one memory may carry.
 pub const MAX_ANSWERED_QUESTIONS: usize = 3;
+/// Contrast questions one memory may carry.
+pub const MAX_CONTRAST_QUESTIONS: usize = 3;
 /// Bytes of one question's text.
 pub const MAX_QUESTION_BYTES: usize = 256;
 
@@ -31,12 +38,8 @@ pub struct AnsweredQuestion {
 impl AnsweredQuestion {
     /// Trims the text; refuses a text that is not a bounded question.
     pub fn new(text: &str, answer: Span) -> Result<Self, AnsweredQuestionError> {
-        let text = text.trim();
-        if text.len() <= 1 || text.len() > MAX_QUESTION_BYTES || !text.ends_with('?') {
-            return Err(AnsweredQuestionError::Text);
-        }
         Ok(Self {
-            text: text.into(),
+            text: question_text(text)?.into(),
             answer,
         })
     }
@@ -99,6 +102,55 @@ impl AnsweredQuestions {
     }
 }
 
+/// The trimmed text of a bounded question.
+fn question_text(text: &str) -> Result<&str, AnsweredQuestionError> {
+    let text = text.trim();
+    if text.len() <= 1 || text.len() > MAX_QUESTION_BYTES || !text.ends_with('?') {
+        return Err(AnsweredQuestionError::Text);
+    }
+    Ok(text)
+}
+
+/// At most [`MAX_CONTRAST_QUESTIONS`] distinct bounded questions on subjects
+/// the memory does not mention, in proposal order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ContrastQuestions(Vec<Box<str>>);
+
+impl ContrastQuestions {
+    /// Keeps a bounded question whose trimmed text is new while room remains;
+    /// reports whether it was kept.
+    pub fn offer(&mut self, text: &str) -> bool {
+        let Ok(text) = question_text(text) else {
+            return false;
+        };
+        if self.is_full() || self.0.iter().any(|kept| **kept == *text) {
+            return false;
+        }
+        self.0.push(text.into());
+        true
+    }
+
+    #[must_use]
+    pub fn is_full(&self) -> bool {
+        self.0.len() == MAX_CONTRAST_QUESTIONS
+    }
+
+    #[must_use]
+    pub fn as_slice(&self) -> &[Box<str>] {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,5 +194,18 @@ mod tests {
             ]),
             Err(AnsweredQuestionError::Limit)
         );
+    }
+
+    #[test]
+    fn a_memory_keeps_at_most_three_distinct_bounded_contrast_questions() {
+        let mut set = ContrastQuestions::default();
+        assert!(set.offer(" What is the capital of Peru? "));
+        assert!(!set.offer("What is the capital of Peru?"));
+        assert!(!set.offer("Not a question."));
+        assert!(set.offer("How tall is Everest?"));
+        assert!(set.offer("Who wrote Hamlet?"));
+        assert!(!set.offer("When did Rome fall?"));
+        assert_eq!(set.len(), MAX_CONTRAST_QUESTIONS);
+        assert_eq!(&*set.as_slice()[0], "What is the capital of Peru?");
     }
 }

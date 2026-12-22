@@ -263,25 +263,40 @@ pub enum SpaceDerivationStages {
     Failed(DerivationReceipt),
 }
 
-/// The embeddings of a member's answered questions, in question order, under
-/// one embedding model.
+/// The embeddings of a member's answered and contrast questions, each in
+/// question order, under one embedding model.
 #[derive(Debug)]
 pub struct QuestionEmbeddings {
     model: [u8; 16],
     vectors: Vec<[f32; VECTOR_DIM]>,
+    contrast: Vec<[f32; VECTOR_DIM]>,
 }
 
 impl QuestionEmbeddings {
-    pub fn new(model: [u8; 16], vectors: Vec<[f32; VECTOR_DIM]>) -> Self {
-        Self { model, vectors }
+    pub fn new(
+        model: [u8; 16],
+        vectors: Vec<[f32; VECTOR_DIM]>,
+        contrast: Vec<[f32; VECTOR_DIM]>,
+    ) -> Self {
+        Self {
+            model,
+            vectors,
+            contrast,
+        }
     }
 
     pub fn model(&self) -> [u8; 16] {
         self.model
     }
 
+    /// One vector per answered question.
     pub fn vectors(&self) -> &[[f32; VECTOR_DIM]] {
         &self.vectors
+    }
+
+    /// One vector per contrast question.
+    pub fn contrast(&self) -> &[[f32; VECTOR_DIM]] {
+        &self.contrast
     }
 }
 
@@ -407,12 +422,24 @@ impl SpaceDerivationMember {
         }
     }
 
-    /// Attaches one embedding per question, in question order.
+    /// The questions on subjects the composed memory does not mention; none
+    /// for a failed attempt.
+    pub fn contrast_questions(&self) -> &[Box<str>] {
+        match &self.stages {
+            SpaceDerivationStages::Completed { composed, .. } => composed.contrast().as_slice(),
+            SpaceDerivationStages::Failed(_) => &[],
+        }
+    }
+
+    /// Attaches one embedding per answered and per contrast question, in
+    /// question order.
     pub fn embed_questions(
         &mut self,
         embeddings: QuestionEmbeddings,
     ) -> Result<(), SpaceDerivationPortError> {
-        if embeddings.vectors.len() != self.questions().len() {
+        if embeddings.vectors.len() != self.questions().len()
+            || embeddings.contrast.len() != self.contrast_questions().len()
+        {
             return Err(SpaceDerivationPortError::Refused(
                 "question embeddings must match the member's questions".into(),
             ));

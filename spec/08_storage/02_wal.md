@@ -625,8 +625,8 @@ data), which space status reports. The derivation record schema byte is `3`.
 Entry origin tag `0` is extraction and `1` is request; each carries a subject
 presence byte, a body tag (`0` assertion set, `1` terminal settlement, `2`
 authored graph) and the length-prefixed seal. An assertion set carries the
-memory's answered questions (HyPE) with their embeddings and the entities
-each asks about, so replay rebuilds them without an embedder call. The encoder checks the origin/body pairing and the whole
+memory's answered questions (HyPE) with their embeddings, each embedding's
+cosines to the memory's contrast questions, and the entities each asks about, so replay rebuilds them without an embedder call. The encoder checks the origin/body pairing and the whole
 encoded derivation record cap before append.
 
 #### 21.1 Canonical assertion-set fragment

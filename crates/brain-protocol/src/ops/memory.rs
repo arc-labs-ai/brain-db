@@ -2653,15 +2653,16 @@ pub struct RecallTraceRelevance {
     /// from, and to other memories.
     pub memory_scale: Option<RecallTraceCosineScale>,
     /// Question-to-question cosines: two questions of one memory, and
-    /// questions of different memories.
+    /// questions of different memories or a question and its memory's
+    /// contrast questions.
     pub question_scale: Option<RecallTraceCosineScale>,
     /// Every judged candidate, in rank order, including those a `NoMatch`
     /// answer did not return.
     pub hits: Vec<RecallTraceHitEvidence>,
 }
 
-/// Two measured cosine populations and the least measured cosine whose
-/// confidence reaches one half.
+/// Two measured cosine populations and the least cosine whose confidence
+/// reaches one half.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RecallTraceCosineScale {
     pub answering: u32,

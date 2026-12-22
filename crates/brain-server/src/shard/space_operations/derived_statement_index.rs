@@ -777,7 +777,7 @@ fn warm_hype(
 pub fn hype_row(row: HypeVectorRow) -> Option<HypeRow> {
     let HypeVectorRow { source, id, vector } = row;
     let quantized = QuantizedVector::from_parts(vector.values().to_vec(), vector.scale())?;
-    Some(HypeRow::new(source, id, vector.model(), quantized))
+    Some(HypeRow::new(source, id, vector.model(), quantized).with_contrast(vector.contrast()))
 }
 
 fn resident_row(

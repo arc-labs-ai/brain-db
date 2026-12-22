@@ -6,6 +6,7 @@ use brain_index::tantivy_shard::tokenizer::lexical_terms;
 use super::super::cue_terms::WeightedCue;
 use super::super::StatementVectorWidth;
 use super::{CosineScale, HitEvidence, QuestionSample, Relevance, RelevanceScan};
+use crate::executor::resident_space_vectors::SampledQuestion;
 
 fn memory(slot: u64) -> MemoryId {
     MemoryId::from_raw(u128::from(slot))
@@ -23,6 +24,14 @@ fn toward(topic: usize, cos: f32, shared: usize) -> [f32; VECTOR_DIM] {
 
 fn prefix(vector: &[f32; VECTOR_DIM]) -> Vec<f32> {
     vector[..64].to_vec()
+}
+
+fn dot(left: &[f32], right: &[f32]) -> f32 {
+    left.iter().zip(right).map(|(a, b)| a * b).sum()
+}
+
+fn sampled(source: MemoryId, vector: &[f32; VECTOR_DIM], contrast: &[f32]) -> SampledQuestion {
+    SampledQuestion::new(source, prefix(vector), contrast)
 }
 
 fn weigh(cue: &str, texts: &[&str]) -> WeightedCue {
@@ -46,9 +55,10 @@ fn weigh(cue: &str, texts: &[&str]) -> WeightedCue {
 fn an_unrelated_cue_answers_no_match_and_a_related_cue_matches_on_the_space_own_scale() {
     let width = StatementVectorWidth::new(64).expect("width");
     let memories: Vec<[f32; VECTOR_DIM]> = (0..6).map(|topic| toward(topic, 0.9, 40)).collect();
-    let questions: Vec<(MemoryId, Vec<f32>)> = (0..6)
+    let questions: Vec<SampledQuestion> = (0..6)
         .flat_map(|topic| {
-            [0.8_f32, 0.7].map(|cos| (memory(topic as u64 + 1), prefix(&toward(topic, cos, 41))))
+            [0.8_f32, 0.7]
+                .map(|cos| sampled(memory(topic as u64 + 1), &toward(topic, cos, 41), &[]))
         })
         .collect();
     let judge = |cue: [f32; VECTOR_DIM]| {
@@ -156,4 +166,83 @@ fn a_space_without_measured_populations_leaves_the_recall_unjudged() {
     assert_eq!(hit.confidence(), 0.0);
     assert_eq!(Relevance::of(&[hit], &semantic), Relevance::Unjudged);
     assert_eq!(Relevance::of(&[], &semantic), Relevance::Unjudged);
+}
+
+/// A space holding one memory: its three answered questions are the
+/// population that answers alike, and their cosines to the memory's contrast
+/// questions the population that does not. A cue its questions answer
+/// matches and an unrelated cue answers no match, though no other memory
+/// exists to measure the memory populations against.
+#[test]
+fn a_one_memory_space_matches_a_question_it_answers_and_answers_no_match_to_an_unrelated_one() {
+    let width = StatementVectorWidth::new(64).expect("width");
+    let questions: Vec<[f32; VECTOR_DIM]> = [0.8_f32, 0.75, 0.7]
+        .iter()
+        .map(|&cos| toward(0, cos, 41))
+        .collect();
+    let contrast = [0.08_f32, 0.12, 0.15];
+    let judge = |cue: [f32; VECTOR_DIM], contrast: &[f32]| {
+        let sample = QuestionSample::new(
+            questions
+                .iter()
+                .map(|question| sampled(memory(1), question, contrast))
+                .collect(),
+        );
+        let mut scan = RelevanceScan::new(sample, &cue, width, 1).expect("cue");
+        scan.observe(memory(1), &toward(0, 0.9, 40));
+        let semantic = scan.finish();
+        let closest = questions
+            .iter()
+            .map(|question| dot(&prefix(&cue), &prefix(question)))
+            .fold(f32::MIN, f32::max);
+        let hit = HitEvidence::judge(
+            &semantic,
+            &WeightedCue::unweighed(""),
+            (memory(1), Some(closest), false),
+            &[],
+        );
+        (
+            Relevance::of(&[hit], &semantic),
+            hit,
+            semantic.memory_scale().is_none(),
+        )
+    };
+
+    let (related, hit, no_memory_scale) = judge(toward(0, 0.75, 43), &contrast);
+    assert!(no_memory_scale, "one memory has no other memory to measure");
+    assert_eq!(related, Relevance::Matched, "{hit:?}");
+    let (unrelated, hit, _) = judge(toward(30, 0.95, 42), &contrast);
+    assert_eq!(unrelated, Relevance::NoMatch, "{hit:?}");
+    let (without_contrast, hit, _) = judge(toward(0, 0.75, 43), &[]);
+    assert_eq!(without_contrast, Relevance::Unjudged, "{hit:?}");
+}
+
+/// Two memories hold two questions each, so each population has four
+/// pairs and the populations do not overlap. A cue just above every pair
+/// that does not answer lies far nearer that population than the answering
+/// one and answers no match; a cue near the answering pairs matches. The
+/// decision rests on where the cosine lies between them, not on how many
+/// pairs each holds.
+#[test]
+fn a_few_memory_space_judges_a_cosine_between_its_populations_by_where_it_lies() {
+    for (answering, other) in [(4, 4), (2, 4), (4, 2)] {
+        let scale = CosineScale::new(
+            [0.6_f32, 0.65, 0.7, 0.8][..answering].to_vec(),
+            [0.0_f32, 0.05, 0.1, 0.15][..other].to_vec(),
+        )
+        .expect("both populations");
+        assert!(
+            scale.confidence(0.17) < 0.5,
+            "{answering}/{other}: {}",
+            scale.confidence(0.17)
+        );
+        assert!(
+            scale.confidence(0.55) >= 0.5,
+            "{answering}/{other}: {}",
+            scale.confidence(0.55)
+        );
+        let floor = scale.floor().expect("a cosine clears");
+        assert!(floor > 0.15 && floor < 0.6, "{answering}/{other}: {floor}");
+        assert!(scale.confidence(floor) >= 0.5);
+    }
 }

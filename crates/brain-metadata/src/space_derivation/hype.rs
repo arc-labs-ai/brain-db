@@ -12,7 +12,9 @@
 //! replay rebuilds all three. The questions' entity edges live in
 //! [`super::hype_graph`].
 
-use brain_core::nodes::assertion_derivation::{AnsweredQuestion, MAX_ANSWERED_QUESTIONS};
+use brain_core::nodes::assertion_derivation::{
+    AnsweredQuestion, MAX_ANSWERED_QUESTIONS, MAX_CONTRAST_QUESTIONS,
+};
 use brain_core::nodes::statement::EvidenceSpan;
 use brain_core::{EntityId, MemoryId, StatementId, SubjectId, VECTOR_DIM};
 use brain_storage::SpaceIdentity;
@@ -39,24 +41,32 @@ const SUBJECTED: u8 = 1;
 const MIN_VECTOR_WIDTH: usize = 64;
 
 /// A question embedding reduced to the statement-vector width and quantized
-/// to INT8 with one scale, under the embedding model that produced it.
+/// to INT8 with one scale, under the embedding model that produced it, with
+/// its cosines at that width to the source's contrast questions: questions on
+/// subjects the source does not mention, which it does not answer.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HypeVector {
     model: [u8; 16],
     values: Vec<i8>,
     scale: f32,
+    contrast: Vec<f32>,
 }
 
 impl HypeVector {
+    /// Refuses a width outside the statement-vector widths, a negative or
+    /// non-finite scale, and more than [`MAX_CONTRAST_QUESTIONS`] contrast
+    /// cosines or one outside `[-1, 1]`.
     pub fn new(
         model: [u8; 16],
         values: Vec<i8>,
         scale: f32,
+        contrast: Vec<f32>,
     ) -> Result<Self, SpaceDerivationInvalid> {
         let vector = Self {
             model,
             values,
             scale,
+            contrast,
         };
         vector.validate()?;
         Ok(vector)
@@ -66,10 +76,20 @@ impl HypeVector {
         if !(MIN_VECTOR_WIDTH..=VECTOR_DIM).contains(&self.values.len())
             || !self.scale.is_finite()
             || self.scale < 0.0
+            || self.contrast.len() > MAX_CONTRAST_QUESTIONS
+            || !self
+                .contrast
+                .iter()
+                .all(|cosine| (-1.0..=1.0).contains(cosine))
         {
             return Err(SpaceDerivationInvalid::Question);
         }
         Ok(())
+    }
+
+    /// The question's cosines to its source's contrast questions.
+    pub fn contrast(&self) -> &[f32] {
+        &self.contrast
     }
 
     pub fn model(&self) -> [u8; 16] {

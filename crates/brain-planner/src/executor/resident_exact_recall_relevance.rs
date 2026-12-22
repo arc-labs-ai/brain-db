@@ -11,7 +11,11 @@
 //!   answers, and to the other memories, which it does not.
 //! - **Question evidence** compares the cue's cosine to the hit's closest
 //!   answered question with the cosine between two questions of one memory
-//!   and between questions of different memories.
+//!   and, as the population that does not answer, the cosine between
+//!   questions of different memories and between a memory's question and its
+//!   contrast questions: questions on subjects the memory does not mention,
+//!   proposed with its answered questions when it was derived. A space
+//!   therefore measures both question populations from its first memory.
 //! - **Term evidence** is the share of the cue's relevance weight the hit's
 //!   text and matched question hold ([`WeightedCue::coverage`]). Each term's
 //!   weight is its Robertson–Spärck Jones log-odds of relevance in this
@@ -31,8 +35,11 @@
 //! of the population that answers as of the population that does not: the
 //! share of answering pairs at or below it reaches the share of other pairs
 //! at or above it, the point where both populations are misjudged equally
-//! often. A hit's confidence scales each kind of evidence so that one half is
-//! that decision point and takes the largest; a structured hit has
+//! often. Each share is read from a Gaussian kernel estimate of its
+//! population ([`CosineScale::confidence`]), so a cosine between two
+//! populations that do not overlap is judged by how far it lies from each,
+//! however few pairs each holds. A hit's confidence scales each kind of
+//! evidence so that one half is that decision point and takes the largest; a structured hit has
 //! confidence one. A recall is a match when a hit's confidence reaches one
 //! half; it is no match when none does and the space measured at least one
 //! pair of cosine populations; otherwise it is unjudged and keeps its hits.
@@ -46,6 +53,7 @@ use brain_protocol::ops::memory::{
 };
 
 use super::cue_terms::WeightedCue;
+use crate::executor::resident_space_vectors::SampledQuestion;
 use crate::executor::{reduce, StatementVectorWidth};
 
 /// Answered questions one recall samples to measure the space's populations.
@@ -60,66 +68,210 @@ const DECISION: f32 = 0.5;
 /// pairs where it does not.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CosineScale {
-    answering: Vec<f32>,
-    other: Vec<f32>,
+    answering: Pool,
+    /// The other population's cosines negated, so the share at or above a
+    /// cosine is read like the answering share at or below one.
+    other: Pool,
+    bandwidth: f64,
 }
+
+/// Kernel widths beyond which a pair's share is taken as whole or none.
+const KERNEL_REACH: f64 = 5.0;
+/// Cosines are pooled at this many steps per unit.
+const POOL_STEPS: f64 = 256.0;
+/// The narrowest kernel, far below the pooling step.
+const MIN_BANDWIDTH: f64 = 1e-6;
 
 impl CosineScale {
     /// `None` unless both populations hold a finite cosine.
-    pub fn new(mut answering: Vec<f32>, mut other: Vec<f32>) -> Option<Self> {
-        answering.retain(|cosine| cosine.is_finite());
-        other.retain(|cosine| cosine.is_finite());
+    pub fn new(answering: Vec<f32>, other: Vec<f32>) -> Option<Self> {
+        let answering = finite(answering.into_iter().map(f64::from));
+        let other = finite(other.into_iter().map(|cosine| -f64::from(cosine)));
         if answering.is_empty() || other.is_empty() {
             return None;
         }
-        answering.sort_unstable_by(f32::total_cmp);
-        other.sort_unstable_by(f32::total_cmp);
-        Some(Self { answering, other })
+        let pairs = (answering.len() + other.len()) as f64;
+        let squares = squares_about_mean(&answering) + squares_about_mean(&other);
+        let spread = (squares / (pairs - 2.0).max(1.0)).sqrt();
+        let bandwidth = (1.06 * spread * pairs.powf(-0.2)).max(MIN_BANDWIDTH);
+        Some(Self {
+            answering: Pool::new(answering),
+            other: Pool::new(other),
+            bandwidth,
+        })
     }
 
     /// How typical `cosine` is of the answering pairs against the others,
-    /// in `(0, 1)`: `a / (a + b)` where `a` is the share of answering pairs
-    /// at or below it and `b` the share of other pairs at or above it, each
-    /// counted with half a pair so that neither is ever zero.
+    /// in `[0, 1]`: `a / (a + b)` where `a` is the share of answering pairs
+    /// at or below it and `b` the share of other pairs at or above it.
+    ///
+    /// Each share is read from its population's Gaussian kernel estimate,
+    /// one kernel per pair with the width of Silverman's rule of thumb,
+    /// `1.06 · s · n^(-1/5)`, where `s` is the spread of the pairs about
+    /// their own population's mean and `n` counts both populations. As the
+    /// populations grow the shares approach their measured fractions; while
+    /// they are small, a cosine between two populations that do not overlap
+    /// is judged by how many kernel widths it lies from each, not by how many
+    /// pairs each holds. Confidence never falls as the cosine rises.
     pub fn confidence(&self, cosine: f32) -> f32 {
-        let below = self.answering.partition_point(|&value| value <= cosine);
-        let above = self.other.len() - self.other.partition_point(|&value| value < cosine);
-        let answering = (below as f32 + 0.5) / (self.answering.len() as f32 + 1.0);
-        let other = (above as f32 + 0.5) / (self.other.len() as f32 + 1.0);
-        answering / (answering + other)
+        let cosine = f64::from(cosine);
+        let answering = self.answering.ln_share_at_or_below(cosine, self.bandwidth);
+        let other = self.other.ln_share_at_or_below(-cosine, self.bandwidth);
+        (1.0 / (1.0 + (other - answering).exp())) as f32
     }
 
-    /// The least measured cosine whose confidence reaches one half.
+    /// The least cosine whose confidence reaches one half, to within
+    /// `2^-24` of the cosine range.
     pub fn floor(&self) -> Option<f32> {
-        self.answering
-            .iter()
-            .chain(&self.other)
-            .copied()
-            .filter(|&cosine| self.confidence(cosine) >= DECISION)
-            .min_by(f32::total_cmp)
+        if self.confidence(1.0) < DECISION {
+            return None;
+        }
+        let (mut low, mut high) = (-1.0_f32, 1.0_f32);
+        for _ in 0..25 {
+            let middle = (low + high) / 2.0;
+            if self.confidence(middle) >= DECISION {
+                high = middle;
+            } else {
+                low = middle;
+            }
+        }
+        Some(high)
     }
 
     pub fn answering(&self) -> usize {
-        self.answering.len()
+        self.answering.pairs
     }
 
     pub fn other(&self) -> usize {
-        self.other.len()
+        self.other.pairs
     }
 }
 
+fn finite(values: impl Iterator<Item = f64>) -> Vec<f64> {
+    values.filter(|value| value.is_finite()).collect()
+}
+
+fn squares_about_mean(values: &[f64]) -> f64 {
+    let mean = values.iter().sum::<f64>() / values.len() as f64;
+    values.iter().map(|value| (value - mean).powi(2)).sum()
+}
+
+/// One population pooled at [`POOL_STEPS`] steps per unit: its distinct
+/// pooled cosines in ascending order, each with the number of pairs at or
+/// below it.
+#[derive(Clone, Debug, PartialEq)]
+struct Pool {
+    at: Vec<f64>,
+    held: Vec<f64>,
+    pairs: usize,
+}
+
+impl Pool {
+    fn new(values: Vec<f64>) -> Self {
+        let mut pooled: Vec<f64> = values
+            .iter()
+            .map(|value| (value * POOL_STEPS).round() / POOL_STEPS)
+            .collect();
+        pooled.sort_unstable_by(f64::total_cmp);
+        let mut at: Vec<f64> = Vec::new();
+        let mut held: Vec<f64> = Vec::new();
+        for (count, value) in pooled.iter().enumerate() {
+            let count = (count + 1) as f64;
+            if at.last() == Some(value) {
+                *held.last_mut().expect("held follows at") = count;
+            } else {
+                at.push(*value);
+                held.push(count);
+            }
+        }
+        Self {
+            at,
+            held,
+            pairs: values.len(),
+        }
+    }
+
+    fn held_before(&self, index: usize) -> f64 {
+        index.checked_sub(1).map_or(0.0, |before| self.held[before])
+    }
+
+    /// The natural log of the share of pairs at or below `cosine` under
+    /// Gaussian kernels of width `bandwidth`. Pairs more than
+    /// [`KERNEL_REACH`] widths below count whole and those as far above
+    /// count nothing, unless nothing else counts: then the nearest pairs
+    /// above alone give the share.
+    fn ln_share_at_or_below(&self, cosine: f64, bandwidth: f64) -> f64 {
+        let reach = KERNEL_REACH * bandwidth;
+        let start = self.at.partition_point(|&value| value < cosine - reach);
+        let end = self.at.partition_point(|&value| value <= cosine + reach);
+        let held = self.held_before(start)
+            + (start..end)
+                .map(|index| {
+                    (self.held[index] - self.held_before(index))
+                        * normal_cdf((cosine - self.at[index]) / bandwidth)
+                })
+                .sum::<f64>();
+        let pairs = (self.pairs as f64).ln();
+        if held > f64::MIN_POSITIVE {
+            return held.ln() - pairs;
+        }
+        let nearest = end.min(self.at.len() - 1);
+        (self.held[nearest] - self.held_before(nearest)).ln()
+            + ln_normal_cdf((cosine - self.at[nearest]) / bandwidth)
+            - pairs
+    }
+}
+
+/// The standard normal distribution function.
+fn normal_cdf(z: f64) -> f64 {
+    let x = -z / std::f64::consts::SQRT_2;
+    if x >= 0.0 {
+        0.5 * ln_erfc(x).exp()
+    } else {
+        1.0 - 0.5 * ln_erfc(-x).exp()
+    }
+}
+
+/// The natural log of the standard normal distribution function, finite far
+/// into its lower tail.
+fn ln_normal_cdf(z: f64) -> f64 {
+    let x = -z / std::f64::consts::SQRT_2;
+    if x >= 0.0 {
+        ln_erfc(x) - std::f64::consts::LN_2
+    } else {
+        (1.0 - 0.5 * ln_erfc(-x).exp()).ln()
+    }
+}
+
+/// `ln erfc(x)` for `x >= 0`, with fractional error below `1.2e-7` in
+/// `erfc` (the Chebyshev fit of Press et al., Numerical Recipes §6.2),
+/// computed without forming `erfc` so it stays finite for large `x`.
+fn ln_erfc(x: f64) -> f64 {
+    let t = 1.0 / (1.0 + 0.5 * x);
+    let series = -1.265_512_23
+        + t * (1.000_023_68
+            + t * (0.374_091_96
+                + t * (0.096_784_18
+                    + t * (-0.186_288_06
+                        + t * (0.278_868_07
+                            + t * (-1.135_203_98
+                                + t * (1.488_515_87 + t * (-0.822_152_23 + t * 0.170_872_77))))))));
+    t.ln() - x * x + series
+}
+
 /// A bounded sample of the space's answered questions at the
-/// statement-vector width, with the memory each was generated from.
+/// statement-vector width, each with the memory it was generated from and
+/// its cosines to that memory's contrast questions.
 pub struct QuestionSample {
-    questions: Vec<(MemoryId, Vec<f32>)>,
+    questions: Vec<SampledQuestion>,
     by_source: HashMap<MemoryId, Vec<usize>>,
 }
 
 impl QuestionSample {
-    pub fn new(questions: Vec<(MemoryId, Vec<f32>)>) -> Self {
+    pub fn new(questions: Vec<SampledQuestion>) -> Self {
         let mut by_source: HashMap<MemoryId, Vec<usize>> = HashMap::new();
-        for (at, (source, _)) in questions.iter().enumerate() {
-            by_source.entry(*source).or_default().push(at);
+        for (at, question) in questions.iter().enumerate() {
+            by_source.entry(question.source).or_default().push(at);
         }
         Self {
             questions,
@@ -128,14 +280,16 @@ impl QuestionSample {
     }
 
     /// Cosines between two questions of one memory against cosines between
-    /// questions of different memories.
+    /// questions of different memories and between a question and its
+    /// memory's contrast questions.
     pub fn question_scale(&self) -> Option<CosineScale> {
         let mut same = Vec::new();
         let mut different = Vec::new();
-        for (at, (source, vector)) in self.questions.iter().enumerate() {
-            for (other_source, other) in &self.questions[at + 1..] {
-                let cosine = dot(vector, other);
-                if source == other_source {
+        for (at, question) in self.questions.iter().enumerate() {
+            different.extend_from_slice(question.contrast.as_slice());
+            for other in &self.questions[at + 1..] {
+                let cosine = dot(&question.vector, &other.vector);
+                if question.source == other.source {
                     same.push(cosine);
                 } else {
                     different.push(cosine);
@@ -195,16 +349,16 @@ impl RelevanceScan {
         if let Some(own) = self.sample.by_source.get(&memory) {
             for &at in own {
                 self.answering
-                    .push(dot(&self.sample.questions[at].1, reduced));
+                    .push(dot(&self.sample.questions[at].vector, reduced));
             }
         }
         let questions = self.sample.questions.len();
         if questions > 0 && self.other.len() < UNRELATED_PAIRS {
             let start = self.scanned.wrapping_mul(self.per_memory) % questions;
             for step in 0..self.per_memory {
-                let (source, question) = &self.sample.questions[(start + step) % questions];
-                if *source != memory {
-                    self.other.push(dot(question, reduced));
+                let question = &self.sample.questions[(start + step) % questions];
+                if question.source != memory {
+                    self.other.push(dot(&question.vector, reduced));
                 }
             }
         }

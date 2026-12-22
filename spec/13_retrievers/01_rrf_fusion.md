@@ -39,7 +39,11 @@ space when the recall runs.
   not), and the cue's cosine to every memory.
 - **Question evidence.** The cue's cosine to the hit's closest matched
   answered question, against the cosines between two sampled questions of
-  one memory and between questions of different memories.
+  one memory (they answer alike) and, as the population that does not,
+  between questions of different memories and between a sampled question and
+  its memory's contrast questions (§05.02): questions on subjects the memory
+  does not mention, whose cosines to each answered question are stored with
+  it. A space measures both question populations from its first memory.
 - **Term evidence.** The share of the cue's Robertson–Spärck Jones weight
   (§13.02 step 7) that the hit's text and matched question hold. A cue term
   no memory holds weighs the most a space of that size gives; terms held by
@@ -53,10 +57,19 @@ space when the recall runs.
   resolved subject and relation.
 
 For a cosine `c` judged against an answering population `A` and another
-population `O`, the confidence is `a / (a + b)` with
-`a = (|{x ∈ A : x ≤ c}| + ½) / (|A| + 1)` and
-`b = (|{x ∈ O : x ≥ c}| + ½) / (|O| + 1)`. It rises with `c` and reaches
-one half where both populations would be misjudged equally often. Term
+population `O`, the confidence is `a / (a + b)` with `a = F_A(c)` and
+`b = 1 − F_O(c)`. `F_P` is the population's Gaussian kernel estimate of its
+distribution: the mean over its pairs `x` of `Φ((c − x) / h)`, with one
+bandwidth for both populations by Silverman's rule of thumb,
+`h = 1.06 · s · n^(−1/5)` (B. W. Silverman, *Density Estimation for
+Statistics and Data Analysis*, 1986, §3.4.2), where `s` is the spread of the
+pairs about their own population's mean and `n = |A| + |O|`. Cosines are
+pooled at steps of `1/256`, and a pair more than five bandwidths away counts whole or not at
+all. It rises with `c` and
+reaches one half where both populations would be misjudged equally often; as
+the populations grow `F_P` approaches their measured fractions, and between
+two small populations that do not overlap the decision rests on how many
+bandwidths `c` lies from each, not on how many pairs each holds. Term
 evidence is its share directly. A hit's `confidence` is the largest of its
 evidence, `1.0` for a structured hit and `0.0` when nothing was judged.
 
@@ -66,7 +79,7 @@ one population pair — the page is then empty — and `Unjudged` otherwise,
 when the memories are returned as ranked. Cell, event and scalar answers
 are `Unjudged`. Ranking is unchanged: relevance decides only whether the
 page is returned. Traced recalls report both scales (population sizes and
-the least measured cosine that clears) and each judged hit's evidence in
+the least cosine that clears) and each judged hit's evidence in
 `diagnostics.relevance`.
 
 ## Why this formula

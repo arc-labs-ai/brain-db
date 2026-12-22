@@ -14,8 +14,8 @@ use super::{Assertion, AssertionKind, IngestedAt, ReferenceTime, SourceContext, 
 use crate::{EntityTypeId, MemoryId, PredicateId, RelationTypeId};
 
 pub use answered_questions::{
-    AnsweredQuestion, AnsweredQuestionError, AnsweredQuestions, MAX_ANSWERED_QUESTIONS,
-    MAX_QUESTION_BYTES,
+    AnsweredQuestion, AnsweredQuestionError, AnsweredQuestions, ContrastQuestions,
+    MAX_ANSWERED_QUESTIONS, MAX_CONTRAST_QUESTIONS, MAX_QUESTION_BYTES,
 };
 pub use candidates::{
     AssertionCandidate, AssertionCandidateParts, CandidateAttribution, CandidateAttributionAgent,

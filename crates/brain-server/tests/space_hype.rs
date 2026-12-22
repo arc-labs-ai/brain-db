@@ -68,6 +68,7 @@ const CLINIC: &str = "The clinic prescribed amoxicillin to D. Patel.";
 const STANDUP: &str = "The weekly standup starts at 9:30, not 9:00.";
 const FLIGHT: &str = "Flight QF12 departs from gate B7 at noon.";
 const DRAFT: &str = "The untitled draft mentions nothing in particular.";
+const RECITAL: &str = "The violin recital is on Friday in Hall C.";
 
 /// The questions each memory answers: (memory, question, answer quote).
 const QUESTIONS: &[(&str, &str, &str)] = &[
@@ -86,6 +87,15 @@ const QUESTIONS: &[(&str, &str, &str)] = &[
     (STANDUP, "What time does the weekly standup begin?", "9:30"),
     (FLIGHT, "Which gate does the plane leave from?", "gate B7"),
     (FLIGHT, "What is the takeoff hour for QF12?", "noon"),
+    (RECITAL, "When is the violin recital?", "Friday"),
+    (RECITAL, "Where is the fiddle recital held?", "Hall C"),
+];
+
+/// The contrast questions each memory's compose call proposes: questions on
+/// subjects the memory does not mention.
+const CONTRAST: &[(&str, &str)] = &[
+    (RECITAL, "Which gate does the plane leave from?"),
+    (RECITAL, "Where is the pedaling machine kept?"),
 ];
 
 fn is_question(text: &str) -> bool {
@@ -152,9 +162,15 @@ async fn composer() -> Provider {
             .map(|(_, question, answer)| json!({"question": question, "answer": answer}))
             .collect();
         questions.extend(ledger_questions(text));
+        let contrast: Vec<&str> = CONTRAST
+            .iter()
+            .filter(|(memory, _)| text.contains(memory))
+            .map(|(_, question)| *question)
+            .collect();
         Some(json!({
             "assertions": support_compose::facts(text, &names),
             "questions": questions,
+            "contrast_questions": contrast,
         }))
     })
     .await
@@ -776,4 +792,119 @@ async fn the_first_recall_after_a_restart_is_judged_like_the_next() {
             assert_eq!(hype_rank(&first, notebook), Some(1), "{:?}", first.trace);
         }
     }
+}
+
+/// Recalls `cue` in `space` until the space's question populations are
+/// measured, and returns the judged frame.
+async fn judged_recall(client: &mut Client, space: Space, cue: &str) -> RecallResponseFrame {
+    let started = Instant::now();
+    loop {
+        let frame = recall(client, space, cue).await;
+        if frame.relevance != RecallRelevanceWire::Unjudged {
+            return frame;
+        }
+        assert!(
+            started.elapsed() < POLL_DEADLINE,
+            "cue {cue:?} should be judged: {:?}",
+            frame.trace
+        );
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+}
+
+/// Encodes `memories` into a fresh space and judges a cue one memory's
+/// answered questions paraphrase, an unrelated cue, and a cue paraphrasing
+/// only a contrast question.
+async fn judge_small_space(memories: &[&str]) {
+    support_harness::install_multi_namespace_bounds();
+    let data = tempfile::tempdir().expect("isolated real-keystore data");
+    let scratch = tempfile::tempdir().expect("scratch for store copies");
+    let provider = composer().await;
+    let server = start(
+        data.path(),
+        &provider,
+        KeywordDispatcher::new(KEYWORDS, MODEL),
+    )
+    .await;
+    let mut client = Client::connect(&server, &[NAMESPACE]).await;
+    client.create_space(SPACE, SUBJECT).await;
+    let mut events = Subscription::open(&server, SPACE).await;
+    let mut recital = None;
+    for memory in memories {
+        let id = encode(&mut client, &mut events, SPACE, memory).await;
+        if *memory == RECITAL {
+            recital = Some(id);
+        }
+    }
+    drop(events);
+    let recital = recital.expect("the recital memory is encoded");
+    let answered = QUESTIONS
+        .iter()
+        .filter(|(memory, _, _)| memories.contains(memory))
+        .count() as u64;
+    assert_eq!(
+        stored_questions(data.path(), SPACE, scratch.path()),
+        answered,
+        "contrast questions are never stored as answered questions"
+    );
+
+    let related = recall_by_question(
+        &mut client,
+        SPACE,
+        "Which day is the fiddle recital?",
+        recital,
+    )
+    .await;
+    assert_eq!(
+        related.relevance,
+        RecallRelevanceWire::Matched,
+        "{:?}",
+        related.trace
+    );
+    let unrelated =
+        judged_recall(&mut client, SPACE, "Which antibiotic did the patient take?").await;
+    assert_eq!(
+        unrelated.relevance,
+        RecallRelevanceWire::NoMatch,
+        "{:?}",
+        unrelated.trace
+    );
+    let contrast = judged_recall(&mut client, SPACE, "Which gate does the plane leave from?").await;
+    assert_eq!(
+        contrast.relevance,
+        RecallRelevanceWire::NoMatch,
+        "{:?}",
+        contrast.trace
+    );
+    let evidence = contrast
+        .trace
+        .as_ref()
+        .and_then(|trace| trace.diagnostics.relevance.as_ref())
+        .expect("a traced recall reports its relevance evidence");
+    assert!(
+        evidence
+            .hits
+            .iter()
+            .all(|hit| hit.question_cosine.is_none_or(|cosine| cosine < 0.5)),
+        "a contrast question is never matched as a question the memory answers: {evidence:?}"
+    );
+
+    drop(client);
+    server.stop().await;
+}
+
+/// A space holding one memory judges relevance from that memory's answered
+/// and contrast questions: a paraphrase of a question it answers matches, and
+/// a cue on a subject it never mentions answers no match.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_one_memory_space_matches_a_question_it_answers_and_answers_no_match_to_an_unrelated_one()
+{
+    judge_small_space(&[RECITAL]).await;
+}
+
+/// A space holding a few memories judges the same way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_few_memory_space_matches_a_question_it_answers_and_answers_no_match_to_an_unrelated_one()
+{
+    judge_small_space(&[RECITAL, NOTEBOOK, STANDUP]).await;
 }

@@ -1272,6 +1272,45 @@ fn compose_keeps_the_questions_a_memory_answers_with_located_answers() {
     assert!(without.questions().is_empty());
 }
 
+#[test]
+fn compose_keeps_contrast_questions_on_subjects_the_memory_does_not_mention() {
+    let text = "Ana arrived in Paris.";
+    let composed = fixture(
+        text,
+        json!({
+            "assertions": [fact("Ana arrived in Paris.")],
+            "questions": [],
+            "contrast_questions": [
+                "How tall is Mount Kenya?",
+                "Not a question",
+                7,
+                "How tall is Mount Kenya?",
+                "Who painted the Night Watch?",
+                "When does the ferry leave?",
+                "What is the boiling point of tin?"
+            ]
+        }),
+    );
+    let contrast: Vec<&str> = composed
+        .contrast()
+        .as_slice()
+        .iter()
+        .map(|text| &**text)
+        .collect();
+    assert_eq!(
+        contrast,
+        [
+            "How tall is Mount Kenya?",
+            "Who painted the Night Watch?",
+            "When does the ferry leave?"
+        ],
+        "malformed and repeated contrast questions drop; three are kept"
+    );
+    assert_eq!(composed.as_slice().len(), 1);
+    let without = fixture(text, json!({"assertions": [fact("Ana arrived in Paris.")]}));
+    assert!(without.contrast().is_empty());
+}
+
 fn predication(quote: &str, base_form: &str, roles: &[(&str, &str)]) -> Value {
     let mut row = fact(quote);
     row["predicate"] = json!({"base_form": base_form, "definition": base_form, "symmetric": false});

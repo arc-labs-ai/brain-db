@@ -1,7 +1,8 @@
 //! Resident answered-question vectors (HyPE) for one generation.
 //!
 //! Each row is one question a source memory answers, quantized at the
-//! statement-vector width under one embedding model. The set warms once from
+//! statement-vector width under one embedding model, with its cosines to the
+//! source's contrast questions. The set warms once from
 //! the generation's stored rows; a source's questions are replaced or removed
 //! as its derivations commit or it is hard-forgotten, and changes that arrive
 //! while the set warms are applied when it publishes. It holds at most the
@@ -17,6 +18,7 @@ use std::collections::{BinaryHeap, HashMap};
 use std::mem::size_of;
 use std::num::NonZeroUsize;
 
+use brain_core::nodes::assertion_derivation::MAX_CONTRAST_QUESTIONS;
 use brain_core::{MemoryId, StatementId};
 use parking_lot::RwLock;
 
@@ -29,6 +31,7 @@ pub struct HypeRow {
     id: StatementId,
     model: [u8; 16],
     vector: QuantizedVector,
+    contrast: ContrastCosines,
 }
 
 impl HypeRow {
@@ -43,6 +46,62 @@ impl HypeRow {
             id,
             model,
             vector,
+            contrast: ContrastCosines::default(),
+        }
+    }
+
+    /// The question's cosines to its source's contrast questions.
+    #[must_use]
+    pub fn with_contrast(mut self, cosines: &[f32]) -> Self {
+        self.contrast = ContrastCosines::new(cosines);
+        self
+    }
+}
+
+/// A question's cosines to its source's contrast questions: questions on
+/// subjects the source does not mention, which it does not answer. Holds the
+/// first [`MAX_CONTRAST_QUESTIONS`] finite cosines.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ContrastCosines {
+    values: [f32; MAX_CONTRAST_QUESTIONS],
+    len: u8,
+}
+
+impl ContrastCosines {
+    pub fn new(cosines: &[f32]) -> Self {
+        let mut contrast = Self::default();
+        for &cosine in cosines.iter().filter(|cosine| cosine.is_finite()) {
+            let at = usize::from(contrast.len);
+            if at == MAX_CONTRAST_QUESTIONS {
+                break;
+            }
+            contrast.values[at] = cosine;
+            contrast.len += 1;
+        }
+        contrast
+    }
+
+    pub fn as_slice(&self) -> &[f32] {
+        &self.values[..usize::from(self.len)]
+    }
+}
+
+/// One answered question of a relevance sample: the memory it was generated
+/// from, its dequantized vector and its cosines to that memory's contrast
+/// questions.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SampledQuestion {
+    pub source: MemoryId,
+    pub vector: Vec<f32>,
+    pub contrast: ContrastCosines,
+}
+
+impl SampledQuestion {
+    pub fn new(source: MemoryId, vector: Vec<f32>, contrast: &[f32]) -> Self {
+        Self {
+            source,
+            vector,
+            contrast: ContrastCosines::new(contrast),
         }
     }
 }
@@ -89,6 +148,7 @@ struct HypeRows {
     values: Vec<i8>,
     scales: Vec<f32>,
     keys: Vec<(MemoryId, StatementId)>,
+    contrast: Vec<ContrastCosines>,
 }
 
 impl HypeRows {
@@ -101,6 +161,7 @@ impl HypeRows {
             values: Vec::with_capacity(reserved * usize::from(width.get())),
             scales: Vec::with_capacity(reserved),
             keys: Vec::with_capacity(reserved),
+            contrast: Vec::with_capacity(reserved),
         }
     }
 
@@ -117,6 +178,7 @@ impl HypeRows {
                 return false;
             }
             self.keys.push((row.source, row.id));
+            self.contrast.push(row.contrast);
             self.scales.push(row.vector.scale());
             self.values.extend_from_slice(row.vector.values());
             self.model = Some(row.model);
@@ -134,6 +196,7 @@ impl HypeRows {
             }
             let last = self.keys.len() - 1;
             self.keys.swap_remove(slot);
+            self.contrast.swap_remove(slot);
             self.scales.swap_remove(slot);
             if slot != last {
                 let end = last * width;
@@ -160,6 +223,7 @@ impl HypeRows {
         self.values.capacity()
             + self.scales.capacity() * size_of::<f32>()
             + self.keys.capacity() * size_of::<(MemoryId, StatementId)>()
+            + self.contrast.capacity() * size_of::<ContrastCosines>()
     }
 }
 
@@ -402,13 +466,14 @@ impl ResidentHypeVectors {
     }
 
     /// At most `questions` answered questions of the warm set under
-    /// `cue_model`, dequantized, each with the memory it was generated from.
+    /// `cue_model`, dequantized, each with the memory it was generated from
+    /// and its cosines to that memory's contrast questions.
     /// Sources are taken whole and spread evenly over the set, so the sample
     /// holds questions that share a source as well as questions that do not.
     /// Selection follows source and question ids, never the order rows were
     /// warmed or replaced in, so every read of one stored state takes the same
     /// sample. Empty when the set is not warm under that model.
-    pub fn sample(&self, cue_model: [u8; 16], questions: usize) -> Vec<(MemoryId, Vec<f32>)> {
+    pub fn sample(&self, cue_model: [u8; 16], questions: usize) -> Vec<SampledQuestion> {
         let set = self.set.read();
         let HypeSet::Warm(rows) = &*set else {
             return Vec::new();
@@ -449,13 +514,14 @@ impl ResidentHypeVectors {
             }
             let scale = rows.scales[slot];
             let values = &rows.values[slot * width..(slot + 1) * width];
-            sample.push((
+            sample.push(SampledQuestion {
                 source,
-                values
+                vector: values
                     .iter()
                     .map(|&value| f32::from(value) * scale)
                     .collect(),
-            ));
+                contrast: rows.contrast[slot],
+            });
         }
         sample
     }
@@ -615,6 +681,34 @@ mod tests {
     }
 
     #[test]
+    fn a_sampled_question_keeps_its_contrast_cosines_when_another_source_is_replaced_or_removed() {
+        let set = ResidentHypeVectors::cold();
+        let rows = (1..=3_u64)
+            .map(|source| {
+                row(source, source as u8, 0).with_contrast(&[0.1 * source as f32, f32::NAN])
+            })
+            .collect();
+        warm(&set, rows);
+        set.remove_source(memory(1));
+        set.replace_source(
+            memory(2),
+            vec![row(2, 9, 1).with_contrast(&[0.5, 0.6, 0.7, 0.8])],
+        );
+        let contrast: Vec<(MemoryId, Vec<f32>)> = set
+            .sample(MODEL, 8)
+            .into_iter()
+            .map(|question| (question.source, question.contrast.as_slice().to_vec()))
+            .collect();
+        assert_eq!(
+            contrast,
+            [
+                (memory(2), vec![0.5, 0.6, 0.7]),
+                (memory(3), vec![0.1_f32 * 3.0])
+            ]
+        );
+    }
+
+    #[test]
     fn a_relevance_sample_takes_whole_sources_spread_over_the_set_whatever_the_warm_order() {
         let set = ResidentHypeVectors::cold();
         let rows: Vec<HypeRow> = (0..8_u64)
@@ -629,11 +723,11 @@ mod tests {
 
         let sample = set.sample(MODEL, 12);
         assert_eq!(sample.len(), 12);
-        let mut sources: Vec<MemoryId> = sample.iter().map(|(source, _)| *source).collect();
+        let mut sources: Vec<MemoryId> = sample.iter().map(|question| question.source).collect();
         sources.dedup();
         assert_eq!(sources, [memory(0), memory(2), memory(4), memory(6)]);
-        for (_, vector) in &sample {
-            let norm: f32 = vector.iter().map(|value| value * value).sum();
+        for question in &sample {
+            let norm: f32 = question.vector.iter().map(|value| value * value).sum();
             assert!((norm - 1.0).abs() < 0.02, "{norm}");
         }
         assert!(set.sample([8; 16], 12).is_empty());

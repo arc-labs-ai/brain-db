@@ -6,7 +6,7 @@ use super::{
     DetectFailure, DetectReceipt, DetectionLabelId, DetectionLabels, LabelGroupKind,
     SchemaGenerationId, StageState, MAX_DERIVATION_CANDIDATES, MAX_DETECTED_SPANS,
 };
-use super::{AnsweredQuestions, AssertionId, FactFieldPath, ProposedTimeUse};
+use super::{AnsweredQuestions, AssertionId, ContrastQuestions, FactFieldPath, ProposedTimeUse};
 use crate::nodes::assertion::{MAX_QUANTITIES, MAX_SLOT_SPAN_BYTES};
 use crate::nodes::{
     AssertionEntityType, AssertionKind, AssertionPredicate, AssertionTime, AttributionBasis,
@@ -1278,6 +1278,7 @@ pub struct ComposedAssertions {
     window_failures: Box<[ComposeWindowFailure]>,
     diagnostics: Box<[AdmissionDiagnostic]>,
     questions: AnsweredQuestions,
+    contrast: ContrastQuestions,
     names: Box<[NamedMention]>,
     deictic: Box<[Span]>,
 }
@@ -1312,6 +1313,7 @@ impl ComposedAssertions {
             window_failures: Box::default(),
             diagnostics: Box::default(),
             questions: AnsweredQuestions::default(),
+            contrast: ContrastQuestions::default(),
             names: Box::default(),
             deictic: Box::default(),
         })
@@ -1356,6 +1358,19 @@ impl ComposedAssertions {
     #[must_use]
     pub fn questions(&self) -> &AnsweredQuestions {
         &self.questions
+    }
+
+    /// The questions on subjects the memory does not mention, proposed by
+    /// the same compose call.
+    #[must_use]
+    pub fn with_contrast(mut self, contrast: ContrastQuestions) -> Self {
+        self.contrast = contrast;
+        self
+    }
+
+    #[must_use]
+    pub fn contrast(&self) -> &ContrastQuestions {
+        &self.contrast
     }
 
     /// The proper names the same compose call marked, at most

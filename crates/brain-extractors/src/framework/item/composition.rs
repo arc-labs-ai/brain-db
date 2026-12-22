@@ -13,9 +13,9 @@ use brain_core::nodes::assertion_derivation::{
     CandidateAttributionAgent, CandidateCitation, CandidateEntity, CandidateEntityRef,
     CandidateOutcome, CandidatePredicate, CandidateRef, CandidateRole, CandidateSlot,
     CandidateSourceRole, CitationRef, ComposeFailure, ComposeReason, ComposeRefusal,
-    ComposedAssertions, ComposedCandidate, FactField, FactFieldPath, FactLinkKind, LabelGroupKind,
-    ProposedTime, ProposedTimeUse, RoleMultiplicity, RoleValueKind, MAX_DERIVATION_CANDIDATES,
-    MAX_SLOT_DOWNGRADES,
+    ComposedAssertions, ComposedCandidate, ContrastQuestions, FactField, FactFieldPath,
+    FactLinkKind, LabelGroupKind, ProposedTime, ProposedTimeUse, RoleMultiplicity, RoleValueKind,
+    MAX_DERIVATION_CANDIDATES, MAX_SLOT_DOWNGRADES,
 };
 use brain_core::nodes::assertion_derivation::{DetectionLabelId, NamedMention, MAX_DETECTED_SPANS};
 use brain_core::nodes::{
@@ -69,11 +69,13 @@ fn decode_document(
         .filter(|fields| {
             fields.len()
                 == 1 + usize::from(fields.contains_key("questions"))
+                    + usize::from(fields.contains_key("contrast_questions"))
                     + usize::from(fields.contains_key("names"))
                 && fields.contains_key("assertions")
         })
         .ok_or(ComposeFailure::InvalidOutput)?;
     let proposed_questions = fields.remove("questions");
+    let proposed_contrast = fields.remove("contrast_questions");
     let proposed_names = fields.remove("names");
     let assertions = fields
         .get_mut("assertions")
@@ -118,6 +120,7 @@ fn decode_document(
     let scope = input.window_span().or(full);
     let locator = QuoteLocator::new(input.memory_text());
     let questions = answered_questions(proposed_questions, &locator, scope);
+    let contrast = contrast_questions(proposed_contrast);
     let names = named_mentions(proposed_names, input, scope);
     let mut identities = HashMap::new();
     let mut deictic = Vec::new();
@@ -250,6 +253,7 @@ fn decode_document(
             value
                 .with_diagnostics(diagnostics.into_boxed_slice())
                 .with_questions(questions)
+                .with_contrast(contrast)
                 .with_names(names)
                 .with_deictic(deictic)
         })
@@ -367,6 +371,25 @@ fn answered_questions(
         }
     }
     questions
+}
+
+/// The proposed contrast questions, at most `MAX_CONTRAST_QUESTIONS` distinct
+/// bounded ones in proposal order. A malformed entry is dropped; it never
+/// refuses the assertions.
+fn contrast_questions(proposed: Option<Value>) -> ContrastQuestions {
+    let mut contrast = ContrastQuestions::default();
+    let Some(Value::Array(rows)) = proposed else {
+        return contrast;
+    };
+    for row in rows {
+        if contrast.is_full() {
+            break;
+        }
+        if let Value::String(text) = row {
+            contrast.offer(&text);
+        }
+    }
+    contrast
 }
 
 fn bind_quantity_subset(

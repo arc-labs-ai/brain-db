@@ -29,16 +29,18 @@ impl SpaceDerivationAdapter {
         }
     }
 
-    /// Embeds each batch's answered questions with the space's read embedder
-    /// before the batch commits, so recall can match a cue against them.
+    /// Embeds each batch's answered and contrast questions with the space's
+    /// read embedder before the batch commits, so recall can match a cue
+    /// against the answered ones and judge relevance against both.
     pub fn with_question_embedder(mut self, ops: Rc<OpsContext>) -> Self {
         self.question_embedder = Some(ops);
         self
     }
 }
 
-/// One embedding call per batch for every member's questions. A failed call
-/// leaves the questions without vectors: they stay lexically searchable.
+/// One embedding call per batch for every member's answered and contrast
+/// questions. A failed call leaves the questions without vectors: the answered
+/// ones stay lexically searchable.
 async fn embed_questions(
     ops: &OpsContext,
     owner: &SpaceOperations,
@@ -47,7 +49,18 @@ async fn embed_questions(
 ) {
     let texts: Vec<String> = members
         .iter()
-        .flat_map(|member| member.questions().iter().map(|q| q.text().to_owned()))
+        .flat_map(|member| {
+            member
+                .questions()
+                .iter()
+                .map(|question| question.text().to_owned())
+                .chain(
+                    member
+                        .contrast_questions()
+                        .iter()
+                        .map(|text| text.to_string()),
+                )
+        })
         .collect();
     if texts.is_empty() {
         return;
@@ -84,11 +97,17 @@ async fn embed_questions(
     };
     let mut vectors = vectors.into_iter();
     for member in members {
-        let mine: Vec<_> = vectors.by_ref().take(member.questions().len()).collect();
-        if mine.is_empty() {
+        let answered: Vec<_> = vectors.by_ref().take(member.questions().len()).collect();
+        let contrast: Vec<_> = vectors
+            .by_ref()
+            .take(member.contrast_questions().len())
+            .collect();
+        if answered.is_empty() && contrast.is_empty() {
             continue;
         }
-        if let Err(error) = member.embed_questions(QuestionEmbeddings::new(model, mine)) {
+        if let Err(error) =
+            member.embed_questions(QuestionEmbeddings::new(model, answered, contrast))
+        {
             tracing::warn!(%error, "question embeddings refused");
         }
     }

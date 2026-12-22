@@ -34,7 +34,8 @@ use brain_ops::index::text_indexer::{
 use brain_ops::writer::WalSinkError;
 use brain_ops::{ExactSpaceRefusal, OpError, RequestCaller};
 use brain_planner::executor::{
-    quantize, reduce, ResidentSpaceRecordsError, ResidentSpaceUse, StatementVectorWidth,
+    quantize, reduce, statement_vector_score as score, QuantizedVector, ResidentSpaceRecordsError,
+    ResidentSpaceUse, StatementVectorWidth,
 };
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::{
@@ -107,7 +108,8 @@ pub enum DerivationBatch {
 
 /// Each member's answered questions, with a vector quantized at the statement
 /// vector width when the member carries embeddings and statement vectors are
-/// deployed.
+/// deployed. Each vector carries its cosines at that width to the member's
+/// contrast questions.
 fn hype_questions(
     members: &[SpaceDerivationMember],
     width: Option<StatementVectorWidth>,
@@ -116,6 +118,17 @@ fn hype_questions(
         .iter()
         .map(|member| {
             let embeddings = member.question_embeddings();
+            let contrast: Vec<QuantizedVector> = embeddings
+                .zip(width)
+                .map(|(embeddings, width)| {
+                    embeddings
+                        .contrast()
+                        .iter()
+                        .filter_map(|vector| reduce(vector, width))
+                        .map(|reduced| quantize(&reduced))
+                        .collect()
+                })
+                .unwrap_or_default();
             member
                 .questions()
                 .iter()
@@ -124,10 +137,17 @@ fn hype_questions(
                     let vector = embeddings.zip(width).and_then(|(embeddings, width)| {
                         let reduced = reduce(embeddings.vectors().get(index)?, width)?;
                         let quantized = quantize(&reduced);
+                        let cosines = contrast
+                            .iter()
+                            .map(|other| {
+                                score(quantized.values(), quantized.scale(), other).clamp(-1.0, 1.0)
+                            })
+                            .collect();
                         HypeVector::new(
                             embeddings.model(),
                             quantized.values().to_vec(),
                             quantized.scale(),
+                            cosines,
                         )
                         .ok()
                     });

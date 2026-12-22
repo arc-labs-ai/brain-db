@@ -1431,10 +1431,10 @@ struct RecallTraceDiagnostics {
 struct RecallTraceRelevance {
     verdict: RecallRelevanceWire,
     memory_scale: Option<RecallTraceCosineScale>,   // question to its own memory / to other memories
-    question_scale: Option<RecallTraceCosineScale>, // two questions of one memory / of different memories
+    question_scale: Option<RecallTraceCosineScale>, // two questions of one memory / of different memories or a question and its memory's contrast questions
     hits: Vec<RecallTraceHitEvidence>,              // every judged candidate, also when NoMatch returned none
 }
-struct RecallTraceCosineScale { answering: u32, other: u32, floor: Option<f32> } // floor: least measured cosine that clears
+struct RecallTraceCosineScale { answering: u32, other: u32, floor: Option<f32> } // floor: least cosine that clears
 struct RecallTraceHitEvidence {
     memory_id: MemoryId,
     cosine: Option<f32>, memory: Option<f32>,                   // cue-to-memory cosine and its confidence

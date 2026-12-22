@@ -42,7 +42,7 @@ mod hype;
 mod statements;
 mod warm_readiness;
 
-pub use hype::{HypeAdmission, HypeHit, HypeRow, ResidentHypeVectors};
+pub use hype::{HypeAdmission, HypeHit, HypeRow, ResidentHypeVectors, SampledQuestion};
 pub use statements::{
     ResidentStatementVectors, StatementSetState, StatementVectorAdmission, StatementVectorHits,
     StatementVectorRow, StatementVisibility, StatementWarmStep,

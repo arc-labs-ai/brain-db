@@ -5,8 +5,9 @@ use std::time::Duration;
 
 use brain_core::derivation_timing::{self, InFlight};
 use brain_core::nodes::assertion_derivation::{
-    nested_ordinals, AdmissionDiagnostic, AnsweredQuestions, ComposeWindowFailure, NamedMention,
-    PropositionLink, FOLLOWUP_COMPOSE_WINDOW, MAX_COMPOSE_WINDOWS, MAX_DETECTED_SPANS,
+    nested_ordinals, AdmissionDiagnostic, AnsweredQuestions, ComposeWindowFailure,
+    ContrastQuestions, NamedMention, PropositionLink, FOLLOWUP_COMPOSE_WINDOW, MAX_COMPOSE_WINDOWS,
+    MAX_DETECTED_SPANS,
 };
 use futures_lite::future::or;
 use unicode_normalization::UnicodeNormalization;
@@ -453,6 +454,7 @@ pub async fn compose_windows<F: Future<Output = ()>>(
         value: grounded?
             .with_diagnostics(merged.diagnostics.into_boxed_slice())
             .with_questions(merged.questions)
+            .with_contrast(merged.contrast)
             .with_names(names)
             .with_deictic(deictic.into_spans()),
     })
@@ -605,6 +607,7 @@ struct Merged {
     roles: usize,
     limits: ComposeLimits,
     questions: AnsweredQuestions,
+    contrast: ContrastQuestions,
     names: HashSet<NamedMention>,
     deictic: Vec<Span>,
 }
@@ -619,6 +622,7 @@ impl Merged {
             roles: 0,
             limits,
             questions: AnsweredQuestions::default(),
+            contrast: ContrastQuestions::default(),
             names: HashSet::new(),
             deictic: Vec::new(),
         }
@@ -717,6 +721,9 @@ impl Merged {
         }
         for question in output.questions().as_slice() {
             self.questions.offer(question.clone());
+        }
+        for question in output.contrast().as_slice() {
+            self.contrast.offer(question);
         }
         for name in output.names() {
             if self.names.len() < MAX_DETECTED_SPANS {
