@@ -9520,6 +9520,7 @@ mod tests {
     mod batch_identity;
     mod consolidation_time;
     mod corrections;
+    mod denial_in_time;
     mod described_subjects;
     mod kinded_identity;
     mod known_properties;

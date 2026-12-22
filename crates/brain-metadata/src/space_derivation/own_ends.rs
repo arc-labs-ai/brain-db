@@ -19,6 +19,11 @@
 //! dates at or after the end is a later account, and two values cited for one
 //! instant are a disagreement the cell records as a contest. A value already
 //! ending where its time says keeps that end.
+//!
+//! Across memories the cell orders the same pairs by world time: a denial
+//! dated after another memory's affirmation of a value that changes ends it
+//! at the denial's start, and an affirmation dated after a denial holds over
+//! it.
 
 use brain_core::nodes::{AssertionTimeBounds, Role};
 use brain_core::{EntityId, StatementObject};

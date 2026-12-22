@@ -4,7 +4,13 @@
 //! order and each one either decides or passes to the next:
 //!
 //! 0. **Polarity** — the same object asserted and denied is a contest at once,
-//!    scoped to that object and not to the cell. A denial of one object beside
+//!    scoped to that object and not to the cell, unless world time orders the
+//!    two: on a volatile predicate, at one tier, with each claim dated at its
+//!    own instant, the later claim holds the object from its start and the
+//!    earlier one held it until then. A denial dated after the affirmation
+//!    ends the value; an affirmation dated after the denial restores it. A
+//!    pair with no order (one instant, an undated side, a stable predicate or
+//!    two tiers) stays a contest. A denial of one object beside
 //!    an affirmation of another, or beside another denial, coexists; only an
 //!    affirmed object the hierarchy places under the denied one goes on to the
 //!    later rungs.
@@ -222,9 +228,13 @@ pub fn resolve(
     let same_object = left.object == right.object;
 
     // Rung 0 — polarity. A denial of the same object contradicts it whatever
-    // the cardinality, and is never a re-assertion.
+    // the cardinality, and is never a re-assertion, unless world time orders
+    // the pair into one value's history.
     if same_object && left.polarity != right.polarity {
-        return Verdict::at(Rung::Polarity, Outcome::Contested(ContestScope::Object));
+        return polarity_sequence(left, right, predicate, now).unwrap_or(Verdict::at(
+            Rung::Polarity,
+            Outcome::Contested(ContestScope::Object),
+        ));
     }
     // A denial names a value the subject does not hold, so it can dispute only
     // an affirmation of that value or of a value the hierarchy places under it;
@@ -342,6 +352,48 @@ pub fn resolve(
 
     // Rung 4 — contest.
     Verdict::at(Rung::Contest, Outcome::Contested(ContestScope::Cell))
+}
+
+/// The order world time gives one object affirmed and denied, when it gives
+/// one.
+///
+/// A volatile value starts and stops holding, so an affirmation and a denial of
+/// it dated at distinct instants are its history and not a dispute: the later
+/// claim holds the object from its own start, and the earlier one held it
+/// until then. A later start in the future is a plan, which takes over at that
+/// start while both stay current.
+///
+/// No order exists, and the pair contests, when the predicate is stable (its
+/// value cannot stop holding, so a denial contradicts it), when either claim is
+/// undated or both name one instant, or when the tiers differ: a denial is
+/// never settled by provenance, and a lower-tier claim never ends a
+/// higher-tier one by arriving later.
+fn polarity_sequence(
+    left: &Claim<'_>,
+    right: &Claim<'_>,
+    predicate: &PredicateFacts,
+    now: u64,
+) -> Option<Verdict> {
+    if !predicate.volatile || left.tier != right.tier {
+        return None;
+    }
+    let (Some(l), Some(r)) = (left.valid_from, right.valid_from) else {
+        return None;
+    };
+    if l == r {
+        return None;
+    }
+    let (later, start) = if l > r {
+        (Side::Left, l)
+    } else {
+        (Side::Right, r)
+    };
+    let outcome = if start > now {
+        Outcome::Succeeds(later)
+    } else {
+        Outcome::Holds(later)
+    };
+    Some(Verdict::at(Rung::WorldTime, outcome))
 }
 
 // ---------------------------------------------------------------------------
@@ -639,6 +691,12 @@ mod tests {
             volatile: false,
         }
     }
+    fn multi_volatile() -> PredicateFacts {
+        PredicateFacts {
+            cardinality: Cardinality::OneToMany,
+            volatile: true,
+        }
+    }
 
     struct B<'a> {
         subject: &'a SubjectRef,
@@ -721,6 +779,116 @@ mod tests {
             resolve(&inc.c(), &cur.c(), &single(false), &NoHierarchy, NOW).rung,
             Rung::Polarity
         );
+    }
+
+    /// "She no longer lives in Berlin", dated after "she lives in Berlin" on a
+    /// value that changes over time: the denial holds the object and the
+    /// affirmation held it until the denial's start, from either side.
+    #[test]
+    fn a_later_denial_of_a_volatile_value_ends_the_earlier_affirmation() {
+        let (s, o) = (subj(1), ent(7));
+        let affirmed = B::new(&s, &o, TrustTier::Observed).from(100);
+        let denied = B::new(&s, &o, TrustTier::Observed).denied().from(200);
+        for p in [single(true), multi_volatile()] {
+            let v = resolve(&denied.c(), &affirmed.c(), &p, &NoHierarchy, NOW);
+            assert_eq!(v, Verdict::at(Rung::WorldTime, Outcome::Holds(Side::Left)));
+            let v = resolve(&affirmed.c(), &denied.c(), &p, &NoHierarchy, NOW);
+            assert_eq!(v, Verdict::at(Rung::WorldTime, Outcome::Holds(Side::Right)));
+        }
+    }
+
+    /// A value denied and later affirmed again holds from the affirmation.
+    #[test]
+    fn a_later_affirmation_holds_over_an_earlier_denial() {
+        let (s, o) = (subj(1), ent(7));
+        let denied = B::new(&s, &o, TrustTier::Observed).denied().from(100);
+        let affirmed = B::new(&s, &o, TrustTier::Observed).from(200);
+        let v = resolve(&denied.c(), &affirmed.c(), &single(true), &NoHierarchy, NOW);
+        assert_eq!(v, Verdict::at(Rung::WorldTime, Outcome::Holds(Side::Right)));
+    }
+
+    /// A denial dated in the future is a plan: both stay current and the
+    /// affirmation holds until the denial's start.
+    #[test]
+    fn a_planned_denial_succeeds_the_affirmation_at_its_start() {
+        let (s, o) = (subj(1), ent(7));
+        let affirmed = B::new(&s, &o, TrustTier::Observed).from(100);
+        let denied = B::new(&s, &o, TrustTier::Observed).denied().from(NOW + 500);
+        let v = resolve(&denied.c(), &affirmed.c(), &single(true), &NoHierarchy, NOW);
+        assert_eq!(
+            v,
+            Verdict::at(Rung::WorldTime, Outcome::Succeeds(Side::Left))
+        );
+    }
+
+    /// An affirmation and a denial with nothing to order them contest the
+    /// object: one instant, an undated side, a stable predicate or two tiers.
+    #[test]
+    fn an_affirmation_and_denial_without_a_world_time_order_contest() {
+        let (s, o) = (subj(1), ent(7));
+        let contest = Verdict::at(Rung::Polarity, Outcome::Contested(ContestScope::Object));
+        let cases = [
+            (
+                B::new(&s, &o, TrustTier::Observed).from(200),
+                B::new(&s, &o, TrustTier::Observed).denied().from(200),
+                single(true),
+            ),
+            (
+                B::new(&s, &o, TrustTier::Observed),
+                B::new(&s, &o, TrustTier::Observed).denied().from(200),
+                single(true),
+            ),
+            (
+                B::new(&s, &o, TrustTier::Observed).from(100),
+                B::new(&s, &o, TrustTier::Observed).denied(),
+                single(true),
+            ),
+            (
+                B::new(&s, &o, TrustTier::Observed).from(100),
+                B::new(&s, &o, TrustTier::Observed).denied().from(200),
+                single(false),
+            ),
+            (
+                B::new(&s, &o, TrustTier::Observed).from(100),
+                B::new(&s, &o, TrustTier::Observed).denied().from(200),
+                multi(),
+            ),
+            (
+                B::new(&s, &o, TrustTier::Curated).from(100),
+                B::new(&s, &o, TrustTier::Observed).denied().from(200),
+                single(true),
+            ),
+            (
+                B::new(&s, &o, TrustTier::Observed).from(100),
+                B::new(&s, &o, TrustTier::Curated).denied().from(200),
+                single(true),
+            ),
+        ];
+        for (affirmed, denied, p) in &cases {
+            for (l, r) in [(affirmed, denied), (denied, affirmed)] {
+                assert_eq!(
+                    resolve(&l.c(), &r.c(), p, &NoHierarchy, NOW),
+                    contest,
+                    "{:?}/{:?} {p:?}",
+                    l.valid_from,
+                    r.valid_from
+                );
+            }
+        }
+    }
+
+    /// Over a whole cell, a later denial leaves the earlier affirmation
+    /// displaced and the denial current, with no contest.
+    #[test]
+    fn a_cell_with_a_later_denial_holds_no_contest() {
+        let (s, o) = (subj(1), ent(7));
+        let built = [
+            B::new(&s, &o, TrustTier::Observed).from(100),
+            B::new(&s, &o, TrustTier::Observed).denied().from(200),
+        ];
+        let v = resolve_set(&uncontested_cell(&built), &single(true), &NoHierarchy, NOW);
+        assert_eq!(v.contest, None);
+        assert_eq!(v.standings, vec![Standing::Displaced, Standing::Current]);
     }
 
     fn text(value: &str) -> StatementObject {
@@ -1310,6 +1478,12 @@ mod tests {
                 B::new(&s, &o, TrustTier::Observed),
                 B::new(&s, &o, TrustTier::Observed).denied(),
                 single(false),
+            ),
+            // rung 0 passed to world time — a later denial of a volatile value
+            (
+                B::new(&s, &o, TrustTier::Observed).from(100),
+                B::new(&s, &o, TrustTier::Observed).denied().from(200),
+                single(true),
             ),
             // rung 1 — unequal tiers
             (

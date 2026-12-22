@@ -11,18 +11,18 @@ use crate::tables::statement::statement_from_metadata;
 use brain_core::nodes::{AssertionKind, Polarity, PropertyValues, StateProperty, StructuralSlot};
 use brain_core::truth::{Currency, Polarity as ClaimPolarity};
 
-const DAY: u64 = 86_400_000_000_000;
+pub const DAY: u64 = 86_400_000_000_000;
 /// When the earlier memory was received, before the derivations run at `AT`.
-const FIRST_SAID: u64 = AT - 200 * DAY;
+pub const FIRST_SAID: u64 = AT - 200 * DAY;
 /// When the memory reporting the move was received, months later.
-const MOVE_SAID: u64 = AT - 25 * DAY;
+pub const MOVE_SAID: u64 = AT - 25 * DAY;
 
-fn residence() -> StateProperty {
+pub fn residence() -> StateProperty {
     StateProperty::new("city of residence", PropertyValues::One).unwrap()
 }
 
 /// Every statement on record.
-fn statements(db: &crate::MetadataDb) -> Vec<Statement> {
+pub fn statements(db: &crate::MetadataDb) -> Vec<Statement> {
     let read = db.read_txn().unwrap();
     let table = crate::space_stats::statement_snapshot(&read).unwrap();
     table
@@ -33,7 +33,7 @@ fn statements(db: &crate::MetadataDb) -> Vec<Statement> {
 }
 
 /// Every statement in the cell of `like`: one subject, one predicate.
-fn cell(db: &crate::MetadataDb, like: &Statement) -> Vec<Statement> {
+pub fn cell(db: &crate::MetadataDb, like: &Statement) -> Vec<Statement> {
     statements(db)
         .into_iter()
         .filter(|s| s.subject == like.subject && s.predicate == like.predicate)
@@ -41,7 +41,7 @@ fn cell(db: &crate::MetadataDb, like: &Statement) -> Vec<Statement> {
 }
 
 /// Whether `s` cites `memory` among its evidence.
-fn cites(s: &Statement, memory: MemoryId) -> bool {
+pub fn cites(s: &Statement, memory: MemoryId) -> bool {
     match &s.evidence {
         brain_core::EvidenceRef::Inline(entries) => {
             entries.iter().any(|entry| entry.memory_id == memory)
@@ -50,7 +50,7 @@ fn cites(s: &Statement, memory: MemoryId) -> bool {
     }
 }
 
-fn subject_entity(s: &Statement) -> EntityId {
+pub fn subject_entity(s: &Statement) -> EntityId {
     match s.subject {
         SubjectRef::Entity(entity) => entity,
         ref other => panic!("entity subject expected: {other:?}"),
@@ -58,13 +58,13 @@ fn subject_entity(s: &Statement) -> EntityId {
 }
 
 /// A memory stating where a person lives, its time uncited.
-struct Lives {
-    text: &'static str,
-    person: &'static str,
-    city: &'static str,
+pub struct Lives {
+    pub text: &'static str,
+    pub person: &'static str,
+    pub city: &'static str,
 }
 
-const PRIYA_IN_BERLIN: Lives = Lives {
+pub const PRIYA_IN_BERLIN: Lives = Lives {
     text: "Priya Raman lives in Berlin.",
     person: "Priya Raman",
     city: "Berlin",
@@ -78,7 +78,7 @@ const PRIYA_IN_AMSTERDAM: Lives = Lives {
 
 /// Publishes `lives`, received at `said`, and returns its residence
 /// statement.
-fn publish_residence(
+pub fn publish_residence(
     db: &crate::MetadataDb,
     vocabulary: &ActiveVocabulary,
     memory_id: MemoryId,
