@@ -110,6 +110,7 @@ use assertion_projection::{
     MentionEffect, ParticipantMention, ProjectedPredicate, ProjectedRelation,
     ReplayAssertionEffects,
 };
+use own_ends::OwnEnds;
 
 mod admission_bind;
 mod admission_graph;
@@ -123,6 +124,7 @@ mod hype_graph;
 mod known_properties;
 mod lexical_publication;
 mod memory_links;
+mod own_ends;
 mod receipts;
 mod requeue;
 mod restatement;
@@ -3641,12 +3643,20 @@ fn apply_prepared_assertion_set(
     )?;
     let dated_starts = DatedStarts::of(&effects.assertions, &times);
     let stated_ends = StatedEnds::of(&effects.assertions, &times, &dated_starts);
+    let own_ends = OwnEnds::of(&effects.assertions, &times, &dated_starts, text);
     let tellers: HashMap<u32, &brain_core::nodes::Assertion> = effects
         .assertions
         .iter()
         .map(|projected| (projected.row.id().ordinal(), projected.row.assertion()))
         .collect();
-    for projected in effects.assertions {
+    // A memory's affirmations are applied before its denials, so a denial
+    // meets the cell as the memory's own account leaves it: never a value the
+    // same memory replaces in another of its facts.
+    let mut assertions = effects.assertions;
+    assertions.sort_by_key(|projected| {
+        projected.row.assertion().polarity() == AssertionPolarity::Negative
+    });
+    for projected in assertions {
         let row = projected.row;
         let assertion = row.assertion();
         let search_document = projected.search_document();
@@ -3691,6 +3701,19 @@ fn apply_prepared_assertion_set(
         ) {
             validity.to = StatedPiece::of(assertion, &statement.object)
                 .and_then(|piece| stated_ends.continuation(&piece, from));
+        }
+        // A value this memory itself denies or reports a change away from
+        // held until the memory's own end of it.
+        if let (true, false, Some(piece)) = (
+            property,
+            assertion.nested(),
+            effects
+                .statement
+                .as_ref()
+                .and_then(|statement| StatedPiece::of(assertion, &statement.object)),
+        ) {
+            let cited_start = dated_by.time().is_some_and(|time| time.span().is_some());
+            own_ends.close(&piece, cited_start, &mut validity);
         }
         // The canonical predicate the fact states, the one identity its
         // statement is filed under and its edges are keyed by.
@@ -9504,5 +9527,6 @@ mod tests {
     mod memory_links;
     mod naming;
     mod one_fact_one_edge;
+    mod own_account;
     mod supersession;
 }

@@ -894,7 +894,7 @@ fn object_about(subject: EntityId, object: &CitedValue, text: &str) -> Option<St
 }
 
 /// A quantity object reads as its cited source text ("420 EUR", "37.5 C").
-fn statement_object(object: &CitedValue, text: &str) -> Option<StatementObject> {
+pub fn statement_object(object: &CitedValue, text: &str) -> Option<StatementObject> {
     match (&object.value, object.citation) {
         (Value::Entity { id, .. }, _) => Some(StatementObject::Entity(*id)),
         (Value::Literal(text), _) => Some(StatementObject::Value(StatementValue::Text(
