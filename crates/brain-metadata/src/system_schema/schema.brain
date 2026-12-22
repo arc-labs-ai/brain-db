@@ -104,6 +104,33 @@ define relation_type related_to {
     description: "Explicit general association."
 }
 
+# holds records that the subject has, keeps, owns, is related to or includes the object:
+# possession, kinship, membership or part. Attitude and contact verbs never file it.
+# Chat "I took my turtles out for a walk" by Nate → predicate=holds, subject=Nate, object=turtles.
+# Clinical note "Patient's lisinopril was stopped." → predicate=holds, subject=patient, object=lisinopril.
+define predicate holds {
+    # kind files a holding as a property of the holder, so a reader treats it as the holder's own.
+    # Chat "Nate's dog Max" → kind=Attribute, Nate holds Max.
+    # Lease "The lessee's deposit is held in escrow." → kind=Attribute, lessee holds deposit.
+    kind: Attribute
+    # object accepts a held entity or, for an unnamed holding, its cited words.
+    # Chat "your screenplay" addressed to Joanna → object=screenplay.
+    # Chat "my pets" by Nate → object="pets".
+    object: Any
+    # stateful keeps every holding: a new one never retires an earlier one.
+    # Chat "I got a dog" after "I have two turtles" → Nate holds turtles and dog.
+    # Ops note "Node n7 joined our cluster" after n3 → cluster holds n3 and n7.
+    stateful: false
+    # volatile is false: a later holding never supersedes an earlier one by its time alone.
+    # Chat "Max is Nate's dog" and later "Max is Joanna's dog" → both holdings stand.
+    # Registry "Lot 4 belongs to Ana" and later "Lot 4 belongs to Ben" → both holdings stand.
+    volatile: false
+    # description states which relation the declaration means.
+    # Chat "my turtles" → description="The subject has, keeps, owns, is related to or includes the object."
+    # Ops note "our cluster's node n7" → description="The subject has, keeps, owns, is related to or includes the object."
+    description: "The subject has, keeps, owns, is related to or includes the object."
+}
+
 # classifier detects cited spans that provide evidence for composition.
 # Email "Ask Arun tomorrow." → extractor=classifier, person="Arun", time_expression="tomorrow".
 # Sensor "Pump P-7 pressure 7 kPa." → extractor=classifier, thing="Pump P-7", quantity="7 kPa".

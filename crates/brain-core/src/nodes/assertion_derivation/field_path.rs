@@ -37,6 +37,7 @@ fields! {
     Links => "links", Relation => "relation", Target => "target",
     Property => "property", Name => "name", Values => "values", Known => "known", Symmetric => "symmetric",
     ValueTime => "value_time", Ref => "ref", SpeechAct => "speech_act", Rule => "rule",
+    Holder => "holder", Holding => "holding", Class => "class",
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -88,10 +89,10 @@ impl FactFieldPath {
 
     pub fn new(fact: u32, segments: &[FactPathSegment]) -> Result<Self, InvalidFactFieldPath> {
         use FactField::{
-            Anchor, BaseForm, Basis, Circumstances, Definition, Id, Kind, Known, Links, Modality,
-            Name, Polarity, Precision, Predicate, Property, Quote, Recurrence, Ref, Relation,
-            RelayedBy, Role, Roles, Rule, Source, SpeechAct, Symmetric, Target, Time, Value,
-            ValueTime, Values, Who,
+            Anchor, BaseForm, Basis, Circumstances, Class, Definition, Holder, Holding, Id, Kind,
+            Known, Links, Modality, Name, Polarity, Precision, Predicate, Property, Quote,
+            Recurrence, Ref, Relation, RelayedBy, Role, Roles, Rule, Source, SpeechAct, Symmetric,
+            Target, Time, Value, ValueTime, Values, Who,
         };
         use FactPathSegment::{Field, Index};
         let valid = matches!(
@@ -111,6 +112,7 @@ impl FactFieldPath {
                     | Links
                     | ValueTime
                     | SpeechAct
+                    | Holding
             )] | [Field(Predicate), Field(BaseForm | Definition | Symmetric)]
                 | [Field(Property), Field(Name | Values | Known)]
                 | [
@@ -123,7 +125,7 @@ impl FactFieldPath {
                 | [
                     Field(Roles),
                     Index(_),
-                    Field(Role | Quote | Value | Name | Kind | Ref)
+                    Field(Role | Quote | Value | Name | Kind | Ref | Holder | Class)
                 ]
                 | [Field(Circumstances), Index(_), Field(Kind | Quote | Value)]
                 | [Field(Links), Index(_), Field(Relation | Target)]
@@ -230,5 +232,35 @@ impl ComposeRefusal {
 
     pub const fn path(&self) -> FactFieldPath {
         self.path
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn holder_class_and_holding_paths_round_trip() {
+        for text in [
+            "facts[0].holding",
+            "facts[2].roles[1].holder",
+            "facts[2].roles[1].class",
+        ] {
+            let path: FactFieldPath = text.parse().unwrap();
+            assert_eq!(path.to_string(), text);
+        }
+    }
+
+    #[test]
+    fn holder_and_class_belong_only_to_roles() {
+        for text in [
+            "facts[0].holder",
+            "facts[0].class",
+            "facts[0].circumstances[0].holder",
+            "facts[0].roles[0].holding",
+            "facts[0].roles[0].holder.quote",
+        ] {
+            assert_eq!(text.parse::<FactFieldPath>(), Err(InvalidFactFieldPath));
+        }
     }
 }

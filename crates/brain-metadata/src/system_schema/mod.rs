@@ -439,10 +439,10 @@ define label_group devices { kind: Entity labels: [thing: "medical device"] }
     }
 
     #[test]
-    fn system_schema_declares_only_detection_extraction_and_generic_relation() {
+    fn system_schema_declares_only_detection_extraction_generic_relation_and_holding() {
         let system = system_declarations().unwrap();
         let items = &system.schema().as_schema().items;
-        assert_eq!(items.len(), 6);
+        assert_eq!(items.len(), 7);
         assert_eq!(
             items
                 .iter()
@@ -458,6 +458,14 @@ define label_group devices { kind: Entity labels: [thing: "medical device"] }
             2
         );
         assert!(items.iter().any(|item| matches!(item, SchemaItem::RelationType(relation) if relation.name == "related_to")));
+        assert!(items.iter().any(|item| matches!(
+            item,
+            SchemaItem::Predicate(predicate)
+                if predicate.name == "holds"
+                    && predicate.kind == brain_protocol::schema::StatementKindAst::Attribute
+                    && predicate.stateful == Some(false)
+                    && !predicate.volatile
+        )));
     }
 
     #[test]

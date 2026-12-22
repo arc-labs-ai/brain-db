@@ -19,6 +19,7 @@ const MAX_TEXT_BYTES: usize = 4096;
 const MAX_SLOT_FILLERS: usize = 4096;
 const MAX_ATTRIBUTION: usize = 16;
 const MAX_LINKS: usize = 32;
+const MAX_CLASS_BYTES: usize = 64;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct SpanId(pub u32);
@@ -436,6 +437,77 @@ impl CandidateEntity {
     }
 }
 
+/// The plainest generic common noun for what a referent is, as the composer
+/// states it: singular, in the source language, surrounding whitespace
+/// trimmed. Refuses blank words, control characters and words over 64 bytes.
+///
+/// - Chat "I won another video game tournament" → `tournament`.
+/// - Clinical note "Patient's lisinopril was stopped" → `medication`.
+/// - Ops note "our cluster's node n7 rebooted" → `node`.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct EntityClass(Box<str>);
+
+impl EntityClass {
+    pub fn new(noun: &str) -> Result<Self, ComposeReason> {
+        let noun = noun.trim();
+        if noun.is_empty() || noun.chars().any(char::is_control) {
+            return Err(ComposeReason::MalformedCandidate);
+        }
+        if noun.len() > MAX_CLASS_BYTES {
+            return Err(ComposeReason::LimitExceeded);
+        }
+        Ok(Self(noun.into()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// The referent the quoted words mark as having one role's filler: whose it
+/// is, whom it belongs to or what it is part of. The filler is the role's
+/// quoted words; the holder's own words are never the whole filler, since a
+/// referent never holds itself, and an unnamed referent never holds.
+///
+/// - Chat "I took my turtles out" by Nate → filler `my turtles`, quote `my`, holder the creator.
+/// - Chat "Nate's dog Max" by Joanna → filler `Nate's dog Max`, quote `Nate`, holder `Nate`.
+/// - Lease "the lessee's deposit" → filler `the lessee's deposit`, quote `lessee`, holder `lessee`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CandidateHolder {
+    filler: Span,
+    quote: Span,
+    holder: CandidateEntity,
+}
+
+impl CandidateHolder {
+    pub fn new(filler: Span, quote: Span, holder: CandidateEntity) -> Result<Self, ComposeReason> {
+        if quote == filler || holder.unnamed {
+            return Err(ComposeReason::MalformedCandidate);
+        }
+        Ok(Self {
+            filler,
+            quote,
+            holder,
+        })
+    }
+
+    #[must_use]
+    pub const fn filler(&self) -> Span {
+        self.filler
+    }
+
+    #[must_use]
+    pub const fn quote(&self) -> Span {
+        self.quote
+    }
+
+    #[must_use]
+    pub const fn holder(&self) -> &CandidateEntity {
+        &self.holder
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CandidateSlot {
     Entity(CandidateEntity),
@@ -723,6 +795,9 @@ pub struct AssertionCandidate {
     carried_parents: Vec<(u32, FactFieldPath)>,
     explicitly_nested: bool,
     noun_phrase: Option<NounPhraseArguments>,
+    holders: Vec<CandidateHolder>,
+    classes: Vec<(Span, EntityClass)>,
+    holding: bool,
 }
 
 /// The quoted arguments of a noun-phrase internal fact: its whole quote lies
@@ -863,6 +938,9 @@ impl AssertionCandidate {
             fact_link_paths: Vec::new(),
             carried_parents: Vec::new(),
             noun_phrase: None,
+            holders: Vec::new(),
+            classes: Vec::new(),
+            holding: false,
         })
     }
 
@@ -940,6 +1018,71 @@ impl AssertionCandidate {
         let affirmed = self.parts.polarity == Polarity::Positive;
         self.parts.polarity = Polarity::Negative;
         affirmed
+    }
+
+    /// Records who holds the filler quoted at `holder.filler()`. A filler has
+    /// one holder: restating it is a no-op, naming a different one is refused.
+    pub fn hold(&mut self, holder: CandidateHolder) -> Result<(), ComposeReason> {
+        match self.holder_of(holder.filler) {
+            Some(existing) if *existing == holder => Ok(()),
+            Some(_) => Err(ComposeReason::MalformedCandidate),
+            None if self.holders.len() >= MAX_SLOT_FILLERS => Err(ComposeReason::LimitExceeded),
+            None => {
+                self.holders.push(holder);
+                Ok(())
+            }
+        }
+    }
+
+    pub fn holders(&self) -> impl Iterator<Item = &CandidateHolder> {
+        self.holders.iter()
+    }
+
+    /// The holder of the filler the role quotes at `filler`.
+    #[must_use]
+    pub fn holder_of(&self, filler: Span) -> Option<&CandidateHolder> {
+        self.holders.iter().find(|holder| holder.filler == filler)
+    }
+
+    /// Records the class of the referent the role quotes at `filler`. A
+    /// filler has one class: restating it is a no-op, a different one is
+    /// refused.
+    pub fn classify(&mut self, filler: Span, class: EntityClass) -> Result<(), ComposeReason> {
+        match self.class_of(filler) {
+            Some(existing) if *existing == class => Ok(()),
+            Some(_) => Err(ComposeReason::MalformedCandidate),
+            None if self.classes.len() >= MAX_SLOT_FILLERS => Err(ComposeReason::LimitExceeded),
+            None => {
+                self.classes.push((filler, class));
+                Ok(())
+            }
+        }
+    }
+
+    pub fn classes(&self) -> impl Iterator<Item = (Span, &EntityClass)> {
+        self.classes.iter().map(|(filler, class)| (*filler, class))
+    }
+
+    /// The class of the referent the role quotes at `filler`.
+    #[must_use]
+    pub fn class_of(&self, filler: Span) -> Option<&EntityClass> {
+        self.classes
+            .iter()
+            .find_map(|(quoted, class)| (*quoted == filler).then_some(class))
+    }
+
+    /// Records that the fact states its subject has, keeps, owns, is related
+    /// to or includes its object; admission files a holding beside the fact.
+    ///
+    /// - Chat "I have two turtles" → holding.
+    /// - Chat "I love turtles" → not holding.
+    pub fn mark_holding(&mut self) {
+        self.holding = true;
+    }
+
+    #[must_use]
+    pub const fn holding(&self) -> bool {
+        self.holding
     }
 
     pub fn mark_nested(&mut self) {
@@ -1233,6 +1376,11 @@ impl AssertionCandidate {
                 };
                 step.span.into_iter().chain(agent)
             }))
+            .chain(
+                self.holders
+                    .iter()
+                    .map(|holder| CitationRef::Text(holder.quote)),
+            )
     }
 }
 
@@ -1453,5 +1601,142 @@ impl ComposedAssertions {
                 .collect(),
         )?
         .with_window_failures(self.window_failures.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn span(start: u32, end: u32) -> Span {
+        Span::new(start, end).unwrap()
+    }
+
+    fn fact() -> AssertionCandidate {
+        let text = "I took my turtles out for a walk";
+        AssertionCandidate::new(AssertionCandidateParts {
+            id: 1,
+            text: text.into(),
+            span: CitationRef::Text(span(0, 32)),
+            kind: AssertionKind::Event,
+            predicate: None,
+            roles: Vec::new(),
+            circumstances: Vec::new(),
+            polarity: Polarity::Positive,
+            modality: Modality::Actual,
+            recurrence: Recurrence::Single,
+            property: None,
+            attribution: Vec::new(),
+            links: Vec::new(),
+            nested: false,
+            schema_generation: SchemaGenerationId::from_bytes([0; 32]),
+        })
+        .unwrap()
+    }
+
+    fn creator() -> CandidateEntity {
+        CandidateEntity::new(
+            CandidateEntityRef::Source(CandidateSourceRole::Creator),
+            None,
+            false,
+        )
+    }
+
+    #[test]
+    fn entity_class_is_the_trimmed_noun() {
+        assert_eq!(
+            EntityClass::new("  tournament ").unwrap().as_str(),
+            "tournament"
+        );
+        assert_eq!(
+            EntityClass::new("board game").unwrap().as_str(),
+            "board game"
+        );
+    }
+
+    #[test]
+    fn entity_class_refuses_blank_control_and_overlong_nouns() {
+        assert_eq!(
+            EntityClass::new("   "),
+            Err(ComposeReason::MalformedCandidate)
+        );
+        assert_eq!(
+            EntityClass::new("dog\ncat"),
+            Err(ComposeReason::MalformedCandidate)
+        );
+        assert_eq!(
+            EntityClass::new(&"n".repeat(MAX_CLASS_BYTES + 1)),
+            Err(ComposeReason::LimitExceeded)
+        );
+        assert!(EntityClass::new(&"n".repeat(MAX_CLASS_BYTES)).is_ok());
+    }
+
+    #[test]
+    fn a_referent_never_holds_itself_and_an_unnamed_referent_never_holds() {
+        let filler = span(7, 17);
+        assert_eq!(
+            CandidateHolder::new(filler, filler, creator()),
+            Err(ComposeReason::MalformedCandidate)
+        );
+        let unnamed = CandidateEntity::new(
+            CandidateEntityRef::Named(NamedMention {
+                span: span(7, 9),
+                label: None,
+            }),
+            None,
+            true,
+        );
+        assert_eq!(
+            CandidateHolder::new(filler, span(7, 9), unnamed),
+            Err(ComposeReason::MalformedCandidate)
+        );
+        let holder = CandidateHolder::new(filler, span(7, 9), creator()).unwrap();
+        assert_eq!(holder.filler(), filler);
+        assert_eq!(holder.quote(), span(7, 9));
+    }
+
+    #[test]
+    fn a_filler_has_one_holder_and_the_holder_words_are_cited() {
+        let mut fact = fact();
+        let filler = span(7, 17);
+        let holder = CandidateHolder::new(filler, span(7, 9), creator()).unwrap();
+        fact.hold(holder.clone()).unwrap();
+        fact.hold(holder.clone()).unwrap();
+        assert_eq!(fact.holders().count(), 1);
+        assert_eq!(fact.holder_of(filler), Some(&holder));
+        assert_eq!(fact.holder_of(span(10, 17)), None);
+        let rival = CandidateHolder::new(
+            filler,
+            span(7, 9),
+            CandidateEntity::named(span(7, 9), "Joanna", None).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(fact.hold(rival), Err(ComposeReason::MalformedCandidate));
+        assert!(fact
+            .citations()
+            .any(|citation| citation == CitationRef::Text(span(7, 9))));
+    }
+
+    #[test]
+    fn a_filler_has_one_class() {
+        let mut fact = fact();
+        let filler = span(10, 17);
+        let turtle = EntityClass::new("turtle").unwrap();
+        fact.classify(filler, turtle.clone()).unwrap();
+        fact.classify(filler, turtle.clone()).unwrap();
+        assert_eq!(fact.classes().count(), 1);
+        assert_eq!(fact.class_of(filler), Some(&turtle));
+        assert_eq!(
+            fact.classify(filler, EntityClass::new("pet").unwrap()),
+            Err(ComposeReason::MalformedCandidate)
+        );
+    }
+
+    #[test]
+    fn a_fact_states_a_holding_only_when_marked() {
+        let mut fact = fact();
+        assert!(!fact.holding());
+        fact.mark_holding();
+        assert!(fact.holding());
     }
 }
