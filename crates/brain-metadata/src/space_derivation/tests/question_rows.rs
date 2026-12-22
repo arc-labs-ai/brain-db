@@ -7,7 +7,7 @@ use crate::space_derivation::hype::{
     decode_hype_questions, decode_vector_row, encode_hype_questions, encode_vector_row,
     HypeQuestion, HypeVector,
 };
-use brain_core::nodes::assertion_derivation::AnsweredQuestion;
+use brain_core::nodes::assertion_derivation::{AnsweredQuestion, MAX_CONTRAST_QUESTIONS};
 use brain_core::time::Span;
 
 const WIDTH: usize = 256;
@@ -62,7 +62,7 @@ fn a_derivation_record_keeps_every_question_its_vector_and_its_contrast_question
 
 #[test]
 fn a_question_row_stores_one_byte_per_quantized_value() {
-    for contrast in 0..=3 {
+    for contrast in 0..=MAX_CONTRAST_QUESTIONS {
         let stored = encode_vector_row(Some(&vector(contrast)));
         assert_eq!(
             stored.len(),
@@ -94,10 +94,30 @@ fn a_truncated_padded_or_mismatched_question_record_is_refused() {
     negative_scale[1 + 16 + 2..1 + 16 + 2 + 4].copy_from_slice(&(-1.0f32).to_bits().to_be_bytes());
     assert!(decode_vector_row(&negative_scale).is_err());
 
-    let mut four_contrast = encode_vector_row(Some(&vector(3)));
+    let mut sixth_contrast = encode_vector_row(Some(&vector(MAX_CONTRAST_QUESTIONS)));
     let count = 1 + 16 + 2 + 4 + WIDTH;
-    four_contrast[count..count + 2].copy_from_slice(&4u16.to_be_bytes());
-    four_contrast.extend_from_slice(&0.006f32.to_bits().to_be_bytes());
-    four_contrast.extend(std::iter::repeat_n(0u8, WIDTH));
-    assert!(decode_vector_row(&four_contrast).is_err());
+    let over = u16::try_from(MAX_CONTRAST_QUESTIONS + 1).unwrap();
+    sixth_contrast[count..count + 2].copy_from_slice(&over.to_be_bytes());
+    sixth_contrast.extend_from_slice(&0.006f32.to_bits().to_be_bytes());
+    sixth_contrast.extend(std::iter::repeat_n(0u8, WIDTH));
+    assert!(decode_vector_row(&sixth_contrast).is_err());
+}
+
+#[test]
+fn a_record_of_five_questions_decodes_and_a_sixth_is_refused() {
+    let five: Vec<HypeQuestion> = ["Who?", "What?", "When?", "Where?", "Why?"]
+        .into_iter()
+        .map(|text| question(text, Some(vector(MAX_CONTRAST_QUESTIONS))))
+        .collect();
+    let decoded = decode_hype_questions(&encode_hype_questions(&five)).unwrap();
+    assert_eq!(decoded, five);
+
+    let mut six = five;
+    six.push(question("How?", None));
+    assert!(matches!(
+        decode_hype_questions(&encode_hype_questions(&six)),
+        Err(SpaceDerivationError::Invalid(
+            SpaceDerivationInvalid::TooMany { limit: 5, .. }
+        ))
+    ));
 }

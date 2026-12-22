@@ -11,9 +11,9 @@ use thiserror::Error;
 use crate::time::Span;
 
 /// Questions one memory may carry.
-pub const MAX_ANSWERED_QUESTIONS: usize = 3;
+pub const MAX_ANSWERED_QUESTIONS: usize = 5;
 /// Contrast questions one memory may carry.
-pub const MAX_CONTRAST_QUESTIONS: usize = 3;
+pub const MAX_CONTRAST_QUESTIONS: usize = 5;
 /// Bytes of one question's text.
 pub const MAX_QUESTION_BYTES: usize = 256;
 
@@ -176,35 +176,53 @@ mod tests {
     }
 
     #[test]
-    fn a_memory_keeps_at_most_three_distinct_questions() {
+    fn a_memory_keeps_at_most_five_distinct_questions() {
         let question = |text: &str| AnsweredQuestion::new(text, span(0, 1)).unwrap();
+        let texts = ["Who?", "What?", "When?", "Where?", "Why?"];
         let mut set = AnsweredQuestions::default();
         assert!(set.offer(question("Who?")));
         assert!(!set.offer(question("Who?")));
-        assert!(set.offer(question("What?")));
-        assert!(set.offer(question("When?")));
-        assert!(!set.offer(question("Where?")));
+        for text in &texts[1..] {
+            assert!(set.offer(question(text)));
+        }
+        assert!(set.is_full());
+        assert!(!set.offer(question("How?")));
         assert_eq!(set.len(), MAX_ANSWERED_QUESTIONS);
+        let kept: Vec<&str> = set.as_slice().iter().map(AnsweredQuestion::text).collect();
+        assert_eq!(kept, texts);
+    }
+
+    #[test]
+    fn five_proposed_questions_decode_and_a_sixth_is_refused() {
+        let question = |text: &str| AnsweredQuestion::new(text, span(0, 1)).unwrap();
+        let five = ["Who?", "What?", "When?", "Where?", "Why?"].map(question);
         assert_eq!(
-            AnsweredQuestions::new(vec![
-                question("Who?"),
-                question("What?"),
-                question("When?"),
-                question("Where?"),
-            ]),
+            AnsweredQuestions::new(five.to_vec()).map(|set| set.len()),
+            Ok(5)
+        );
+        let mut six = five.to_vec();
+        six.push(question("How?"));
+        assert_eq!(
+            AnsweredQuestions::new(six),
             Err(AnsweredQuestionError::Limit)
         );
     }
 
     #[test]
-    fn a_memory_keeps_at_most_three_distinct_bounded_contrast_questions() {
+    fn a_memory_keeps_at_most_five_distinct_bounded_contrast_questions() {
         let mut set = ContrastQuestions::default();
         assert!(set.offer(" What is the capital of Peru? "));
         assert!(!set.offer("What is the capital of Peru?"));
         assert!(!set.offer("Not a question."));
-        assert!(set.offer("How tall is Everest?"));
-        assert!(set.offer("Who wrote Hamlet?"));
-        assert!(!set.offer("When did Rome fall?"));
+        for text in [
+            "How tall is Everest?",
+            "Who wrote Hamlet?",
+            "When did Rome fall?",
+            "Where is Timbuktu?",
+        ] {
+            assert!(set.offer(text));
+        }
+        assert!(!set.offer("Why is the sky blue?"));
         assert_eq!(set.len(), MAX_CONTRAST_QUESTIONS);
         assert_eq!(&*set.as_slice()[0], "What is the capital of Peru?");
     }

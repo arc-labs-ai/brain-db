@@ -46,7 +46,7 @@ const MIN_VECTOR_WIDTH: usize = 64;
 ///
 /// Stored as model (16 bytes), width (u16), scale (f32), one byte per value,
 /// then the contrast count (u16) and each contrast question's scale and
-/// values: 1060 bytes for a 256-wide question with three contrast questions.
+/// values: 1580 bytes for a 256-wide question with five contrast questions.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HypeVector {
     model: [u8; 16],

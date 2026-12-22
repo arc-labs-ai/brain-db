@@ -12,7 +12,7 @@ use brain_core::nodes::assertion_derivation::{
     CandidateRef, CandidateSourceRole, ComposeReason, ComposeRefusal, DerivationAttemptContext,
     DerivationError, DerivationGeneration, DerivationKey, DerivationReceipt, DetectionLabelId,
     FactField, FactFieldPath, FactLinkKind, FactPathSegment, LabelGroupKind, SchemaGenerationId,
-    StageState,
+    StageState, MAX_ANSWERED_QUESTIONS,
 };
 use brain_core::nodes::relation::{GenericRelationSlot, OpenRelationLabel, RelationQualification};
 use brain_core::nodes::{
@@ -500,7 +500,7 @@ impl ClaimRoles {
 
 pub const QUESTION_PREDICATE: &str = "answered_question";
 pub const RELATION_DOCUMENT_PREDICATE: &str = "relationship_document";
-pub const MAX_DERIVED_QUESTIONS: usize = 3;
+pub const MAX_DERIVED_QUESTIONS: usize = MAX_ANSWERED_QUESTIONS;
 
 /// `namespace:name`, both halves non-empty, at most `MAX_DERIVED_TEXT_BYTES`.
 #[derive(Clone, Debug, PartialEq, Eq)]

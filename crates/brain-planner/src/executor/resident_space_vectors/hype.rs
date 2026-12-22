@@ -738,7 +738,14 @@ mod tests {
         set.remove_source(memory(1));
         set.replace_source(
             memory(2),
-            vec![row(2, 9, 1).with_contrast(vec![axis(1), axis(4), axis(5), axis(6)])],
+            vec![row(2, 9, 1).with_contrast(vec![
+                axis(1),
+                axis(4),
+                axis(5),
+                axis(6),
+                axis(7),
+                axis(8),
+            ])],
         );
         let contrast: Vec<(MemoryId, Vec<f32>)> = set
             .sample(MODEL, 8)
@@ -747,12 +754,15 @@ mod tests {
             .collect();
         assert_eq!(
             contrast,
-            [(memory(2), vec![1.0, 0.0, 0.0]), (memory(3), vec![0.0])]
+            [
+                (memory(2), vec![1.0, 0.0, 0.0, 0.0, 0.0]),
+                (memory(3), vec![0.0])
+            ]
         );
         assert!(set.contrast_vectors(MODEL, memory(1)).is_empty());
         assert_eq!(
             set.contrast_vectors(MODEL, memory(2)),
-            [axis(1), axis(4), axis(5)]
+            [axis(1), axis(4), axis(5), axis(6), axis(7)]
         );
         assert_eq!(set.contrast_vectors(MODEL, memory(3)), [axis(3)]);
         assert!(set.contrast_vectors([8; 16], memory(3)).is_empty());
