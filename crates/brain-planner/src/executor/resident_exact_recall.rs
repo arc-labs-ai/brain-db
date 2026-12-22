@@ -112,8 +112,8 @@ use lexical::{
     MemoryLexicalSearch, MemoryLexicalWork,
 };
 use occurrences::OccurrenceRead;
-use premise::PREMISE_HITS;
-pub use premise::{FactKey, PremiseCheck};
+pub use premise::PremiseCheck;
+use premise::{PremiseCue, PREMISE_HITS};
 
 /// The most claims of one unanswered candidate its premise judgement reads.
 const CLAIM_READS: usize = 64;
@@ -989,8 +989,6 @@ pub struct ResidentMemoryHit {
     assertion: Option<PromotedAssertion>,
     speaker: Option<String>,
     matched_statements: Vec<MatchedStatement>,
-    /// The subject and predicate of each matched statement, in its order.
-    fact_keys: Vec<FactKey>,
     matched_question: Option<MatchedQuestion>,
     exchange: Vec<ExchangeMember>,
     statement_supported: bool,
@@ -1030,11 +1028,6 @@ impl ResidentMemoryHit {
 
     pub fn take_exchange(&mut self) -> Vec<ExchangeMember> {
         std::mem::take(&mut self.exchange)
-    }
-
-    /// The subject and predicate of each fact that matched the cue.
-    pub fn fact_keys(&self) -> &[FactKey] {
-        &self.fact_keys
     }
 
     pub fn take_matched_statements(&mut self) -> Vec<MatchedStatement> {
@@ -3391,38 +3384,29 @@ impl ResidentSpaceUse {
                                 SpelledRelation::find(inputs.cue, predicate_surface(&predicate.name))
                             })
                         };
+                        let premise_cue = PremiseCue::of(slots, inputs.cue, &weighted_cue);
+                        let claims = |hit: &ResidentMemoryHit| {
+                            let scope =
+                                RowScope::from_bytes(hit.row.namespace_id, hit.row.space_id_bytes);
+                            memory_claims(txn, scope, hit.row.memory_id(), CLAIM_READS)
+                        };
                         if relevance == Relevance::NoMatch {
-                            judged_premise = PremiseCheck::of_unanswered(slots, spelled, || {
-                                hits.iter()
-                                    .take(PREMISE_HITS)
-                                    .map(|hit| {
-                                        let scope = RowScope::from_bytes(
-                                            hit.row.namespace_id,
-                                            hit.row.space_id_bytes,
-                                        );
-                                        memory_claims(
-                                            txn,
-                                            scope,
-                                            hit.row.memory_id(),
-                                            CLAIM_READS,
-                                        )
-                                        .into_iter()
-                                        .map(|(subject, predicate)| FactKey { subject, predicate })
-                                        .collect()
-                                    })
-                                    .collect()
-                            });
+                            judged_premise =
+                                PremiseCheck::of_unanswered(&premise_cue, slots, spelled, || {
+                                    hits.iter().take(PREMISE_HITS).map(claims).collect()
+                                });
                             hits.clear();
                         } else {
                             // An unjudged recall weighed no hit, so its ranked hits answer the cue.
                             let judged = relevance == Relevance::Matched;
                             judged_premise = PremiseCheck::of_slots(
+                                &premise_cue,
                                 slots,
                                 spelled,
                                 hits.iter().map(|hit| {
-                                    let confidence = if judged { hit.confidence } else { 1.0 };
-                                    (confidence, hit.fact_keys.as_slice())
+                                    (if judged { hit.confidence } else { 1.0 }, hit)
                                 }),
+                                claims,
                             );
                         }
                         relevance

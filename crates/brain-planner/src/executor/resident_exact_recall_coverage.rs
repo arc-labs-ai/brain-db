@@ -51,7 +51,6 @@ impl From<EvidenceKey> for TraceEvidenceId {
 struct ProjectedFact {
     id: StatementId,
     rendered: MatchedStatement,
-    fact: FactKey,
     time: Option<AssertionTimeBounds>,
     events: Vec<(EventId, Option<EpisodeId>)>,
 }
@@ -409,7 +408,6 @@ impl<'a, 'snapshot> CoverageRead<'a, 'snapshot> {
                 projected.push(ProjectedFact {
                     id: fact,
                     rendered: rendered.matched,
-                    fact: rendered.fact,
                     time: rendered.time,
                     events,
                 });
@@ -654,12 +652,6 @@ impl Candidate {
             text: self.text,
             speaker: self.speaker,
             exchange,
-            fact_keys: self
-                .facts
-                .iter()
-                .take(fit.coverage.total())
-                .map(|fact| fact.fact)
-                .collect(),
             facts: self
                 .facts
                 .into_iter()
@@ -678,7 +670,6 @@ pub struct CoverageHit {
     speaker: Option<String>,
     exchange: Vec<ExchangeMember>,
     facts: Vec<MatchedStatement>,
-    fact_keys: Vec<FactKey>,
     statement_supported: bool,
 }
 
@@ -704,7 +695,6 @@ impl CoverageHit {
             exchange: self.exchange,
             speaker: self.speaker,
             matched_statements: self.facts,
-            fact_keys: self.fact_keys,
             matched_question: None,
             statement_supported: self.statement_supported,
             confidence: 0.0,

@@ -43,6 +43,7 @@ pub struct SubjectOperand {
     entity: SlotResolution<EntityId>,
     tokens: Option<Range<usize>>,
     direction: Option<TraversalDirection>,
+    possessor: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -119,6 +120,22 @@ impl SubjectOperand {
     #[must_use]
     pub fn direction(&self) -> Option<TraversalDirection> {
         self.direction
+    }
+
+    /// Whether the cue spells this operand's name with a clitic attached
+    /// (`Joanna's`): the operand owns or does what the cue asks about.
+    #[must_use]
+    pub fn is_possessor(&self) -> bool {
+        self.possessor
+    }
+
+    /// The cue words this operand spans, folded as the cue was read; `None`
+    /// for a subject hint or a cue past the cue bounds.
+    #[must_use]
+    pub fn spelling(&self, cue: &str) -> Option<String> {
+        CueSpans::new(cue)?
+            .span(self.tokens.as_ref()?)
+            .map(str::to_owned)
     }
 }
 
@@ -337,8 +354,21 @@ impl<'a> RecallSlotInput<'a> {
         deadline: Instant,
     ) -> Result<Option<ResolvedSpans>, InventoryLookupError> {
         let mut occupied = 0;
+        let mut possessors: Vec<String> = Vec::new();
         let subject_spans = cue.find(&mut occupied, deadline, |span| {
-            self.inventory.lookup_subjects(span, budget)
+            match self.inventory.lookup_subjects(span, budget)? {
+                InventoryMatch::Unknown => match without_clitic(span) {
+                    Some(host) => {
+                        let found = self.inventory.lookup_subjects(host, budget)?;
+                        if !matches!(found, InventoryMatch::Unknown) {
+                            possessors.push(span.to_owned());
+                        }
+                        Ok(found)
+                    }
+                    None => Ok(InventoryMatch::Unknown),
+                },
+                found => Ok(found),
+            }
         })?;
         let hint = if hint.is_empty() {
             None
@@ -361,6 +391,9 @@ impl<'a> RecallSlotInput<'a> {
                 direction: relation
                     .resolved()
                     .and_then(|_| cue.direction(&tokens, &relation_spans)),
+                possessor: possessors
+                    .iter()
+                    .any(|span| Some(span.as_str()) == cue.span(&tokens)),
                 tokens: Some(tokens),
                 entity,
             })
@@ -369,6 +402,7 @@ impl<'a> RecallSlotInput<'a> {
             entity,
             tokens: None,
             direction: relation.resolved().map(|_| TraversalDirection::Outgoing),
+            possessor: false,
         }));
         let answer_type = merge_slots(&cue.find(&mut occupied, deadline, |span| {
             self.inventory.lookup_answer_types(span, budget)
@@ -494,6 +528,18 @@ impl SpelledRelation {
 
 fn trim_outer(span: &str) -> &str {
     span.trim_matches(|ch: char| !ch.is_alphanumeric())
+}
+
+/// The span without the clitic its last word ends in: the letters after the
+/// word's last apostrophe. A subject the cue spells with a clitic attached
+/// (`Joanna's`, `Joanna’s`) names the entity its host spells. `None` when
+/// the last word carries no such clitic.
+fn without_clitic(span: &str) -> Option<&str> {
+    let at = span.rfind(['\'', '’'])?;
+    let (host, clitic) = (&span[..at], &span[at..]);
+    let clitic = clitic.trim_start_matches(['\'', '’']);
+    let attached = host.chars().next_back().is_some_and(char::is_alphanumeric);
+    (attached && !clitic.is_empty() && clitic.chars().all(char::is_alphabetic)).then_some(host)
 }
 
 struct ResolvedSpans {
@@ -627,6 +673,14 @@ impl CueSpans {
         nearest.and_then(|(_, direction)| direction)
     }
 
+    /// The words over `tokens` without the punctuation around them, as
+    /// [`Self::find`] looks a span up.
+    fn span(&self, tokens: &Range<usize>) -> Option<&str> {
+        let first = self.tokens.get(tokens.start)?;
+        let last = self.tokens.get(tokens.end.checked_sub(1)?)?;
+        self.text.get(first.start..last.end).map(trim_outer)
+    }
+
     fn word(&self, position: usize) -> Option<&str> {
         self.tokens
             .get(position)
@@ -695,14 +749,39 @@ fn merge_slots<T: Copy + Ord>(matches: &[CueMatch<T>]) -> SlotResolution<T> {
 mod tests {
     use std::ops::Range;
 
-    use super::{SlotResolution, SpelledRelation, SubjectOperand, TraversalDirection};
+    use super::{
+        without_clitic, SlotResolution, SpelledRelation, SubjectOperand, TraversalDirection,
+    };
     use brain_core::EntityId;
+
+    #[test]
+    fn a_name_with_a_clitic_attached_is_looked_up_by_its_host() {
+        assert_eq!(without_clitic("joanna's"), Some("joanna"));
+        assert_eq!(without_clitic("joanna’s"), Some("joanna"));
+        assert_eq!(without_clitic("the smiths' house"), None);
+        assert_eq!(without_clitic("joanna"), None);
+        assert_eq!(without_clitic("'s"), None);
+        assert_eq!(without_clitic("route 66's"), Some("route 66"));
+        assert_eq!(without_clitic("o'brien's"), Some("o'brien"));
+    }
+
+    #[test]
+    fn an_operand_spells_the_cue_words_it_spans() {
+        let cue = "What genre is Joanna's first novella?";
+        assert_eq!(operand(3..4).spelling(cue).as_deref(), Some("joanna's"));
+        assert_eq!(
+            operand(4..6).spelling(cue).as_deref(),
+            Some("first novella")
+        );
+        assert_eq!(operand(6..7).spelling(cue), None);
+    }
 
     fn operand(tokens: Range<usize>) -> SubjectOperand {
         SubjectOperand {
             entity: SlotResolution::Resolved(EntityId::from_bytes([1; 16])),
             tokens: Some(tokens),
             direction: None,
+            possessor: false,
         }
     }
 
@@ -742,6 +821,7 @@ mod tests {
             entity: SlotResolution::Resolved(EntityId::from_bytes([1; 16])),
             tokens: None,
             direction: None,
+            possessor: false,
         };
         assert_eq!(relation.direction(&hint), None);
     }

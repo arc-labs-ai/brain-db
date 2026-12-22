@@ -1,50 +1,230 @@
 //! Whether a passage recall's evidence holds the cue's premise.
 //!
-//! Judged by entity ids alone: the entities the cue names, as the recall's
-//! slots resolved them, against the subjects of the facts that matched the
-//! cue in the strongest answering memories. When the cue puts some of the
-//! named entities in the subject role of the asked relation, only those can
-//! hold the premise; the others it names are what the relation is asked
-//! about. The role is read from where the cue spells the relation, never from
-//! the cue's other words.
+//! The premise is what the cue presupposes: the entities it names (as the
+//! recall's slots resolved them), the relation it asks and the specific words
+//! it uses for what they hold or do (the cue terms that carry weight in the
+//! space, the names' own words aside). Each element is checked against what
+//! the space stores:
+//!
+//! - A specific word that no memory and no derived document of the space
+//!   holds is a gap: the premise names something memory never mentions.
+//!   A number is a value the record's times and values answer, never a gap.
+//! - A fact bears on the premise when it is a live claim one of the
+//!   strongest answering memories is evidence for and, when the cue asks a
+//!   relation (resolved, or spelled by the cue), is of that relation.
+//! - Only the named entities in the subject role hold the premise: by the
+//!   asked relation's operand directions, else the ones the cue marks as
+//!   possessors (`Nate's screenplay`), else every named entity. An affirming
+//!   bearing fact of one of them supports it.
+//! - Contradiction needs corroboration: the subject's denying bearing facts,
+//!   in at least [`CORROBORATION`] memories, outnumber its supporting ones; or
+//!   nothing supports the premise and another subject holds bearing facts in
+//!   at least [`CORROBORATION`] memories. One claim about another subject
+//!   never contradicts.
+//! - A premise the cue gives nothing to check by — no resolved entity, or
+//!   neither a relation nor a specific word — is not judged.
+
+use std::collections::HashSet;
 
 use brain_core::{EntityId, PredicateId};
+use brain_index::tantivy_shard::tokenizer::lexical_terms;
+use brain_metadata::attribution::MemoryClaim;
 use brain_protocol::ops::memory::{PremiseStateWire, PremiseWire};
 
+use super::WeightedCue;
 use crate::plan::recall::{RecallSlots, SpelledRelation, SubjectOperand, TraversalDirection};
 
 /// How many of the strongest answering memories the judgement reads.
 pub const PREMISE_HITS: usize = 3;
 
+/// The fewest memories whose facts must agree before evidence contradicts a
+/// premise.
+pub const CORROBORATION: usize = 2;
+
 /// The confidence at which a memory answers the cue; see the relevance judgement.
 const ANSWERS_CUE: f32 = 0.5;
-
-/// The subject and predicate of one fact that matched the cue.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct FactKey {
-    pub subject: EntityId,
-    pub predicate: PredicateId,
-}
 
 /// The judgement of a premise.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PremiseState {
-    /// A matching fact has a named entity in the asked subject role as its
-    /// subject.
+    /// A named entity in the subject role holds evidence bearing on the
+    /// premise, nothing outweighs it, and memory mentions every specific word
+    /// of the cue.
     Supported,
-    /// The matching facts hold for other subjects and for none of the named
-    /// entities.
+    /// Corroborated evidence conflicts with the premise: the named subject's
+    /// own facts deny it, or only other subjects hold the facts it asks about.
     Contradicted,
-    /// No fact matched the cue in the answering memories.
+    /// No fact bears on the premise.
     NoEvidence,
+    /// The premise names something memory never mentions ([`PremiseCheck::gaps`]).
+    Unsupported,
 }
 
-/// The premise judgement with the entities it compared.
+/// The premise judgement with the entities and words it compared.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PremiseCheck {
     state: PremiseState,
     asked: Vec<EntityId>,
     found: Vec<EntityId>,
+    gaps: Vec<String>,
+}
+
+/// The elements of a cue's premise: the entities it names, and the specific
+/// words it uses beyond their names, with those the space never holds.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PremiseCue {
+    asked: Vec<EntityId>,
+    specific: Vec<String>,
+    gaps: Vec<String>,
+}
+
+impl PremiseCue {
+    /// The premise of `cue`, whose slots are `slots`, as `weighted` weighed
+    /// its terms against the space.
+    ///
+    /// - "How long has Nate had his snakes?" in a space that never mentions
+    ///   snakes → asked Nate, gap `snake`.
+    #[must_use]
+    pub fn of(slots: &RecallSlots, cue: &str, weighted: &WeightedCue) -> Self {
+        let names: HashSet<String> = slots
+            .subjects()
+            .iter()
+            .filter(|operand| operand.entity().resolved().is_some())
+            .filter_map(|operand| operand.spelling(cue))
+            .flat_map(|spelling| lexical_terms(&spelling))
+            .collect();
+        Self::named(named_entities(slots), &names, weighted)
+    }
+
+    /// The premise naming `asked`, whose names analyze to `names`, as
+    /// `weighted` weighed the cue's terms.
+    fn named(asked: Vec<EntityId>, names: &HashSet<String>, weighted: &WeightedCue) -> Self {
+        let mut specific: Vec<String> = weighted
+            .index_terms()
+            .iter()
+            .filter(|term| !names.contains(*term))
+            .cloned()
+            .collect();
+        specific.sort_unstable();
+        let gaps = specific
+            .iter()
+            .filter(|term| weighted.absent_terms().contains(*term))
+            .filter(|term| !term.chars().all(|ch| ch.is_ascii_digit()))
+            .cloned()
+            .collect();
+        Self {
+            asked,
+            specific,
+            gaps,
+        }
+    }
+
+    /// Whether the cue gives something beyond its names to check.
+    fn names_content(&self) -> bool {
+        !self.specific.is_empty()
+    }
+}
+
+/// One memory's evidence: the live claims it holds.
+struct Evidence {
+    claims: Vec<MemoryClaim>,
+}
+
+/// The relation a cue asks, as far as it can be read: the predicates it
+/// resolved or spells; none when it asks none the evidence holds. Without
+/// one, every fact of an answering memory bears on the premise (`answered`),
+/// and none of a candidate that does not answer.
+struct AskedRelation {
+    predicates: Vec<PredicateId>,
+    answered: bool,
+}
+
+impl AskedRelation {
+    fn of(
+        slots: &RecallSlots,
+        spelled: impl Fn(PredicateId) -> Option<SpelledRelation>,
+        (evidence, answered): (&[Evidence], bool),
+    ) -> (Self, Option<Vec<EntityId>>) {
+        if let Some(relation) = slots.relation().resolved() {
+            let asked = Self {
+                predicates: vec![*relation],
+                answered,
+            };
+            return (asked, subject_role(slots, std::iter::empty()));
+        }
+        let mut predicates = Vec::new();
+        let mut spellings = Vec::new();
+        let mut read: Vec<PredicateId> = Vec::new();
+        for fact in evidence.iter().flat_map(|evidence| &evidence.claims) {
+            let predicate = fact.predicate;
+            if read.contains(&predicate) {
+                continue;
+            }
+            read.push(predicate);
+            if let Some(spelling) = spelled(predicate) {
+                predicates.push(predicate);
+                spellings.push(spelling);
+            }
+        }
+        let holders = subject_role(slots, spellings.into_iter());
+        (
+            Self {
+                predicates,
+                answered,
+            },
+            holders,
+        )
+    }
+
+    fn is_asked(&self) -> bool {
+        !self.predicates.is_empty()
+    }
+
+    /// Whether `claim` bears on the premise.
+    fn bears(&self, claim: &MemoryClaim) -> bool {
+        if self.predicates.is_empty() {
+            self.answered
+        } else {
+            self.predicates.contains(&claim.predicate)
+        }
+    }
+}
+
+/// The memories, by their place in the evidence, in which each subject holds
+/// a bearing fact, in first-seen order.
+#[derive(Default)]
+struct Holdings(Vec<(EntityId, Vec<usize>)>);
+
+impl Holdings {
+    fn add(&mut self, subject: EntityId, memory: usize) {
+        match self.0.iter_mut().find(|(held, _)| *held == subject) {
+            Some((_, memories)) => {
+                if !memories.contains(&memory) {
+                    memories.push(memory);
+                }
+            }
+            None => self.0.push((subject, vec![memory])),
+        }
+    }
+
+    fn memories(&self) -> HashSet<usize> {
+        self.0
+            .iter()
+            .flat_map(|(_, memories)| memories.iter().copied())
+            .collect()
+    }
+
+    fn subjects(&self) -> Vec<EntityId> {
+        self.0.iter().map(|(subject, _)| *subject).collect()
+    }
+
+    fn corroborated(&self) -> Vec<EntityId> {
+        self.0
+            .iter()
+            .filter(|(_, memories)| memories.len() >= CORROBORATION)
+            .map(|(subject, _)| *subject)
+            .collect()
+    }
 }
 
 impl PremiseCheck {
@@ -59,242 +239,209 @@ impl PremiseCheck {
         &self.asked
     }
 
-    /// The named entities holding a matching fact when supported; the other
-    /// subjects holding the matching facts when contradicted.
+    /// The named entities holding the supporting evidence when supported;
+    /// the other subjects holding the corroborated facts when contradicted
+    /// by them, and none when the named subject's own facts deny it.
     #[must_use]
     pub fn found(&self) -> &[EntityId] {
         &self.found
     }
 
-    /// Judges the premise of a cue whose slots are `slots` against the facts
-    /// matched in `hits`, given in rank order with their confidence.
+    /// The specific words of the cue memory never mentions.
+    #[must_use]
+    pub fn gaps(&self) -> &[String] {
+        &self.gaps
+    }
+
+    /// Judges the premise `cue` of a recall whose slots are `slots` against
+    /// the strongest of `hits` that answer it, given in rank order with their
+    /// confidence; `claims` reads the live claims a hit is evidence for.
     /// `spelled` gives where the cue spells a predicate, read when the cue's
-    /// relation did not resolve. `None` when the cue names no resolved entity.
+    /// relation did not resolve. `None` when the premise gives nothing to
+    /// check by.
     ///
-    /// - "Did Caroline sign up for a pottery class?", matching facts
-    ///   `Melanie sign_up_for class` and `pottery class start_on Monday`
-    ///   → contradicted, found Melanie: the class is what the relation is
-    ///   asked about, not who is asked to hold it.
+    /// - "Did Caroline sign up for a pottery class?", Melanie's claims
+    ///   `sign_up_for` in two answering memories → contradicted, found
+    ///   Melanie.
+    /// - "What are Nate's plans for his screenplay?", Joanna's claims in two
+    ///   answering memories, none of Nate's → contradicted, found Joanna.
+    /// - "How long has Nate had his snakes?", Nate's claim "had them for 3
+    ///   years", no memory mentioning snakes → unsupported, gap `snake`.
     #[must_use]
-    pub fn of_slots<'a>(
+    pub fn of_slots<H>(
+        cue: &PremiseCue,
         slots: &RecallSlots,
         spelled: impl Fn(PredicateId) -> Option<SpelledRelation>,
-        hits: impl IntoIterator<Item = (f32, &'a [FactKey])>,
+        hits: impl IntoIterator<Item = (f32, H)>,
+        claims: impl Fn(H) -> Vec<MemoryClaim>,
     ) -> Option<Self> {
-        Self::judge(
-            Self::named_entities(slots),
-            |facts| Self::subject_role(slots, distinct_predicates(facts).filter_map(&spelled)),
-            slots.relation().resolved().copied(),
-            hits,
-        )
-    }
-
-    /// Judges the premise of a cue whose slots are `slots` when the recall
-    /// found no memory that answers it. `claims` gives the live claims each
-    /// of the strongest ranked candidates holds, in rank order before the
-    /// cutoff; it is read only when the cue names a resolved entity. A claim
-    /// counts when it is of the cue's resolved relation, or, when no relation
-    /// resolved, of a predicate the cue spells (`spelled`). A candidate's
-    /// confidence is not read: a claim of the asked relation held by another
-    /// subject is what kept it from answering. `None` when the cue names no
-    /// resolved entity.
-    ///
-    /// - "What class did Caroline sign up for?", candidate claim `Melanie sign_up_for class`
-    ///   → contradicted, found Melanie.
-    /// - "What did Caroline bake?", same candidate → no evidence.
-    #[must_use]
-    pub fn of_unanswered(
-        slots: &RecallSlots,
-        spelled: impl Fn(PredicateId) -> Option<SpelledRelation>,
-        claims: impl FnOnce() -> Vec<Vec<FactKey>>,
-    ) -> Option<Self> {
-        let asked = Self::named_entities(slots);
-        if asked.is_empty() {
+        if cue.asked.is_empty() {
             return None;
         }
-        let ranked = claims();
-        let ranked = ranked.iter().map(Vec::as_slice);
-        match slots.relation().resolved().copied() {
-            Some(relation) => Self::judge_unanswered(
-                asked,
-                |predicate| predicate == relation,
-                |_| Self::subject_role(slots, std::iter::empty()),
-                ranked,
-            ),
-            None => {
-                let mut relations: Vec<(PredicateId, Option<SpelledRelation>)> = Vec::new();
-                for facts in ranked.clone().take(PREMISE_HITS) {
-                    for predicate in distinct_predicates(facts) {
-                        if !relations.iter().any(|(seen, _)| *seen == predicate) {
-                            relations.push((predicate, spelled(predicate)));
-                        }
-                    }
-                }
-                let spells = |predicate: PredicateId| {
-                    relations
-                        .iter()
-                        .any(|(seen, relation)| *seen == predicate && relation.is_some())
-                };
-                Self::judge_unanswered(
-                    asked,
-                    spells,
-                    |_| {
-                        Self::subject_role(
-                            slots,
-                            relations
-                                .iter()
-                                .filter_map(|(_, relation)| relation.clone()),
-                        )
-                    },
-                    ranked,
-                )
-            }
-        }
-    }
-
-    /// [`Self::of_unanswered`] for the `asked` entities, counting the claims
-    /// of the predicates `asks` accepts among the first [`PREMISE_HITS`]
-    /// ranked candidates; `holders` is as in [`Self::judge`].
-    #[must_use]
-    pub fn judge_unanswered<'a>(
-        asked: Vec<EntityId>,
-        asks: impl Fn(PredicateId) -> bool,
-        holders: impl FnOnce(&[FactKey]) -> Option<Vec<EntityId>>,
-        ranked: impl IntoIterator<Item = &'a [FactKey]>,
-    ) -> Option<Self> {
-        let facts: Vec<FactKey> = ranked
-            .into_iter()
-            .take(PREMISE_HITS)
-            .flat_map(|facts| facts.iter().copied())
-            .filter(|fact| asks(fact.predicate))
-            .collect();
-        Self::judge(asked, holders, None, [(1.0, facts.as_slice())])
-    }
-
-    /// The resolved entities a cue names, once each, in cue order.
-    fn named_entities(slots: &RecallSlots) -> Vec<EntityId> {
-        let mut asked: Vec<EntityId> = Vec::new();
-        for subject in slots.subjects() {
-            if let Some(entity) = subject.entity().resolved() {
-                if !asked.contains(entity) {
-                    asked.push(*entity);
-                }
-            }
-        }
-        asked
-    }
-
-    /// The named entities the cue puts in the subject role of the relation it
-    /// asks: by the resolved relation's operand directions, else by where
-    /// the cue spells each of `spelled`. `None` when the cue puts none there.
-    fn subject_role(
-        slots: &RecallSlots,
-        spelled: impl Iterator<Item = SpelledRelation>,
-    ) -> Option<Vec<EntityId>> {
-        let mut holders: Vec<EntityId> = Vec::new();
-        let mut hold = |direction: Option<TraversalDirection>, operand: &SubjectOperand| {
-            if let Some(entity) = operand.entity().resolved() {
-                if direction == Some(TraversalDirection::Outgoing) && !holders.contains(entity) {
-                    holders.push(*entity);
-                }
-            }
-        };
-        if slots.relation().resolved().is_some() {
-            for operand in slots.subjects() {
-                hold(operand.direction(), operand);
-            }
-        } else {
-            for relation in spelled {
-                for operand in slots.subjects() {
-                    hold(relation.direction(operand), operand);
-                }
-            }
-        }
-        (!holders.is_empty()).then_some(holders)
-    }
-
-    /// Judges whether the facts matched in `hits` hold for the `asked`
-    /// entities; only facts of `relation` count when the cue resolved one.
-    /// `holders` gives, from the counted facts, the named entities the cue
-    /// puts in the subject role of the relation it asks; `None` when it puts
-    /// none there, and then every named entity may hold a fact.
-    ///
-    /// - "What did Joanna win?", top fact `Nate win tournament` → contradicted, found Nate.
-    /// - "What did Nate win?", top fact `Nate win tournament` → supported, found Nate.
-    /// - "What did Joanna win?", answering memories hold no fact → no evidence.
-    #[must_use]
-    pub fn judge<'a>(
-        asked: Vec<EntityId>,
-        holders: impl FnOnce(&[FactKey]) -> Option<Vec<EntityId>>,
-        relation: Option<PredicateId>,
-        hits: impl IntoIterator<Item = (f32, &'a [FactKey])>,
-    ) -> Option<Self> {
-        if asked.is_empty() {
-            return None;
-        }
-        let facts: Vec<FactKey> = hits
+        let evidence: Vec<Evidence> = hits
             .into_iter()
             .filter(|(confidence, _)| *confidence >= ANSWERS_CUE)
             .take(PREMISE_HITS)
-            .flat_map(|(_, facts)| facts.iter().copied())
-            .filter(|fact| relation.is_none_or(|relation| fact.predicate == relation))
+            .map(|(_, hit)| Evidence {
+                claims: claims(hit),
+            })
             .collect();
-        let holders = holders(&facts);
-        Some(Self::classify(asked, holders.as_deref(), &facts))
+        let (relation, holders) = AskedRelation::of(slots, spelled, (&evidence, true));
+        Self::judge(cue, &relation, holders, &evidence)
     }
 
-    /// Supported when a fact's subject is a named entity in the subject role
-    /// (any named entity when `holders` is `None`); contradicted when only
-    /// subjects the cue does not name hold the facts. A fact held by a named
-    /// entity outside the subject role neither supports nor contradicts.
-    fn classify(asked: Vec<EntityId>, holders: Option<&[EntityId]>, facts: &[FactKey]) -> Self {
-        let holds = holders.unwrap_or(&asked);
-        let mut supported = Vec::new();
-        let mut others = Vec::new();
-        for fact in facts {
-            let bucket = if holds.contains(&fact.subject) {
-                &mut supported
-            } else if asked.contains(&fact.subject) {
-                continue;
-            } else {
-                &mut others
-            };
-            if !bucket.contains(&fact.subject) {
-                bucket.push(fact.subject);
+    /// Judges the premise `cue` of a recall whose slots are `slots` when the
+    /// recall found no memory that answers it. `claims` gives the live claims
+    /// each of the strongest ranked candidates holds, in rank order before
+    /// the cutoff; it is read only when the cue names a resolved entity. A
+    /// candidate's confidence is not read: a claim of the asked relation held
+    /// by another subject is what kept it from answering. `None` when the
+    /// premise gives nothing to check by.
+    ///
+    /// - "What class did Caroline sign up for?", Melanie's claim
+    ///   `sign_up_for` in two candidates → contradicted, found Melanie.
+    /// - "What did Caroline bake?", the same candidates → no evidence.
+    #[must_use]
+    pub fn of_unanswered(
+        cue: &PremiseCue,
+        slots: &RecallSlots,
+        spelled: impl Fn(PredicateId) -> Option<SpelledRelation>,
+        claims: impl FnOnce() -> Vec<Vec<MemoryClaim>>,
+    ) -> Option<Self> {
+        if cue.asked.is_empty() {
+            return None;
+        }
+        let evidence: Vec<Evidence> = claims()
+            .into_iter()
+            .take(PREMISE_HITS)
+            .map(|claims| Evidence { claims })
+            .collect();
+        let (relation, holders) = AskedRelation::of(slots, spelled, (&evidence, false));
+        Self::judge(cue, &relation, holders, &evidence)
+    }
+
+    /// Judges `cue` against `evidence`, one entry per memory. `holders` are
+    /// the named entities the cue puts in the subject role of `relation`;
+    /// `None` when it puts none there, and then every named entity may hold
+    /// the premise. A fact held by a named entity outside the subject role
+    /// neither supports nor contradicts.
+    fn judge(
+        cue: &PremiseCue,
+        relation: &AskedRelation,
+        holders: Option<Vec<EntityId>>,
+        evidence: &[Evidence],
+    ) -> Option<Self> {
+        if cue.asked.is_empty() || !(relation.is_asked() || cue.names_content()) {
+            return None;
+        }
+        let holds = holders.unwrap_or_else(|| cue.asked.clone());
+        let mut support = Holdings::default();
+        let mut denial = Holdings::default();
+        let mut others = Holdings::default();
+        for (memory, evidence) in evidence.iter().enumerate() {
+            for claim in evidence.claims.iter().filter(|claim| relation.bears(claim)) {
+                let subject = claim.subject;
+                if holds.contains(&subject) {
+                    if claim.denied {
+                        denial.add(subject, memory);
+                    } else {
+                        support.add(subject, memory);
+                    }
+                } else if !cue.asked.contains(&subject) && !claim.denied {
+                    others.add(subject, memory);
+                }
             }
         }
-        let (state, found) = if !supported.is_empty() {
-            (PremiseState::Supported, supported)
-        } else if !others.is_empty() {
-            (PremiseState::Contradicted, others)
+        let supporting = support.memories().len();
+        let denying = denial.memories().len();
+        let gaps = cue.gaps.clone();
+        let (state, found) = if denying >= CORROBORATION && denying > supporting {
+            (PremiseState::Contradicted, Vec::new())
+        } else if supporting > 0 && gaps.is_empty() {
+            (PremiseState::Supported, support.subjects())
+        } else if supporting == 0 && !others.corroborated().is_empty() {
+            (PremiseState::Contradicted, others.corroborated())
+        } else if !gaps.is_empty() {
+            (PremiseState::Unsupported, Vec::new())
         } else {
             (PremiseState::NoEvidence, Vec::new())
         };
-        Self {
+        Some(Self {
             state,
-            asked,
+            asked: cue.asked.clone(),
             found,
-        }
+            gaps,
+        })
     }
 }
 
-/// The predicates of `facts`, once each, in order.
-fn distinct_predicates(facts: &[FactKey]) -> impl Iterator<Item = PredicateId> + '_ {
-    facts.iter().enumerate().filter_map(|(at, fact)| {
-        (!facts[..at]
+/// The resolved entities a cue names, once each, in cue order.
+fn named_entities(slots: &RecallSlots) -> Vec<EntityId> {
+    let mut asked: Vec<EntityId> = Vec::new();
+    for subject in slots.subjects() {
+        if let Some(entity) = subject.entity().resolved() {
+            if !asked.contains(entity) {
+                asked.push(*entity);
+            }
+        }
+    }
+    asked
+}
+
+/// The named entities the cue puts in the subject role of the relation it
+/// asks: by the resolved relation's operand directions, else by where the
+/// cue spells each of `spelled`, else the operands it marks as possessors.
+/// `None` when the cue puts none there.
+fn subject_role(
+    slots: &RecallSlots,
+    spelled: impl Iterator<Item = SpelledRelation>,
+) -> Option<Vec<EntityId>> {
+    let mut holders: Vec<EntityId> = Vec::new();
+    let mut hold = |direction: Option<TraversalDirection>, operand: &SubjectOperand| {
+        if let Some(entity) = operand.entity().resolved() {
+            if direction == Some(TraversalDirection::Outgoing) && !holders.contains(entity) {
+                holders.push(*entity);
+            }
+        }
+    };
+    if slots.relation().resolved().is_some() {
+        for operand in slots.subjects() {
+            hold(operand.direction(), operand);
+        }
+    } else {
+        for relation in spelled {
+            for operand in slots.subjects() {
+                hold(relation.direction(operand), operand);
+            }
+        }
+    }
+    if holders.is_empty() {
+        for operand in slots
+            .subjects()
             .iter()
-            .any(|seen| seen.predicate == fact.predicate))
-        .then_some(fact.predicate)
-    })
+            .filter(|operand| operand.is_possessor())
+        {
+            if let Some(entity) = operand.entity().resolved() {
+                if !holders.contains(entity) {
+                    holders.push(*entity);
+                }
+            }
+        }
+    }
+    (!holders.is_empty()).then_some(holders)
 }
 
 impl From<&PremiseCheck> for PremiseWire {
+    /// A premise naming something memory never mentions reaches the wire as
+    /// no evidence: memory holds nothing for the premise as the cue states it.
     fn from(check: &PremiseCheck) -> Self {
         Self {
             state: match check.state {
                 PremiseState::Supported => PremiseStateWire::Supported,
                 PremiseState::Contradicted => PremiseStateWire::Contradicted,
-                PremiseState::NoEvidence => PremiseStateWire::NoEvidence,
+                PremiseState::NoEvidence | PremiseState::Unsupported => {
+                    PremiseStateWire::NoEvidence
+                }
             },
             asked: check.asked.iter().map(|id| id.to_bytes()).collect(),
             found: check.found.iter().map(|id| id.to_bytes()).collect(),
@@ -303,222 +450,5 @@ impl From<&PremiseCheck> for PremiseWire {
 }
 
 #[cfg(test)]
-mod tests {
-    use brain_core::{EntityId, PredicateId};
-
-    use super::{FactKey, PremiseCheck, PremiseState, PREMISE_HITS};
-
-    fn entity(byte: u8) -> EntityId {
-        EntityId::from_bytes([byte; 16])
-    }
-
-    fn fact(subject: u8, predicate: u32) -> FactKey {
-        FactKey {
-            subject: entity(subject),
-            predicate: PredicateId::from(predicate),
-        }
-    }
-
-    const JOANNA: u8 = 1;
-    const NATE: u8 = 2;
-    const CAROLINE: u8 = 3;
-    const MELANIE: u8 = 4;
-    const POTTERY_CLASS: u8 = 5;
-    const WIN: u32 = 7;
-    const BAKE: u32 = 8;
-    const SIGN_UP_FOR: u32 = 9;
-    const START_ON: u32 = 10;
-
-    fn judged(asked: &[u8], relation: Option<u32>, hits: &[(f32, Vec<FactKey>)]) -> PremiseCheck {
-        PremiseCheck::judge(
-            asked.iter().copied().map(entity).collect(),
-            |_| None,
-            relation.map(PredicateId::from),
-            hits.iter()
-                .map(|(confidence, facts)| (*confidence, facts.as_slice())),
-        )
-        .expect("a cue naming an entity is judged")
-    }
-
-    #[test]
-    fn a_question_about_one_person_answered_by_anothers_fact_is_contradicted() {
-        let check = judged(&[JOANNA], None, &[(0.9, vec![fact(NATE, WIN)])]);
-        assert_eq!(check.state(), PremiseState::Contradicted);
-        assert_eq!(check.found(), [entity(NATE)]);
-        assert_eq!(check.asked(), [entity(JOANNA)]);
-    }
-
-    #[test]
-    fn a_fact_held_by_the_named_person_supports_the_premise() {
-        let check = judged(
-            &[NATE],
-            None,
-            &[(0.9, vec![fact(JOANNA, BAKE), fact(NATE, WIN)])],
-        );
-        assert_eq!(check.state(), PremiseState::Supported);
-        assert_eq!(check.found(), [entity(NATE)]);
-    }
-
-    #[test]
-    fn answering_memories_without_matched_facts_are_no_evidence() {
-        let check = judged(&[JOANNA], None, &[(0.9, Vec::new())]);
-        assert_eq!(check.state(), PremiseState::NoEvidence);
-        assert!(check.found().is_empty());
-    }
-
-    #[test]
-    fn a_resolved_relation_only_counts_facts_of_that_predicate() {
-        let hits = [(0.9, vec![fact(JOANNA, BAKE), fact(NATE, WIN)])];
-        assert_eq!(
-            judged(&[JOANNA], Some(WIN), &hits).state(),
-            PremiseState::Contradicted
-        );
-        assert_eq!(
-            judged(&[JOANNA], Some(BAKE), &hits).state(),
-            PremiseState::Supported
-        );
-    }
-
-    #[test]
-    fn memories_that_do_not_answer_the_cue_and_memories_past_the_strongest_are_not_read() {
-        let mut hits = vec![(0.2, vec![fact(JOANNA, WIN)])];
-        hits.extend((0..PREMISE_HITS).map(|_| (0.9, vec![fact(NATE, WIN)])));
-        hits.push((0.9, vec![fact(JOANNA, WIN)]));
-        assert_eq!(
-            judged(&[JOANNA], None, &hits).state(),
-            PremiseState::Contradicted
-        );
-    }
-
-    fn unanswered(asked: &[u8], relation: Option<u32>, ranked: &[Vec<FactKey>]) -> PremiseCheck {
-        PremiseCheck::judge_unanswered(
-            asked.iter().copied().map(entity).collect(),
-            |predicate| relation.map(PredicateId::from) == Some(predicate),
-            |_| None,
-            ranked.iter().map(Vec::as_slice),
-        )
-        .expect("a cue naming an entity is judged")
-    }
-
-    #[test]
-    fn a_wrong_person_question_no_memory_answers_is_contradicted_by_the_ranked_holder() {
-        let check = unanswered(
-            &[JOANNA],
-            Some(WIN),
-            &[vec![fact(NATE, WIN), fact(NATE, BAKE)]],
-        );
-        assert_eq!(check.state(), PremiseState::Contradicted);
-        assert_eq!(check.asked(), [entity(JOANNA)]);
-        assert_eq!(check.found(), [entity(NATE)]);
-    }
-
-    #[test]
-    fn an_unanswered_question_whose_relation_nobody_ranked_holds_has_no_evidence() {
-        let check = unanswered(&[JOANNA], Some(WIN), &[vec![fact(NATE, BAKE)]]);
-        assert_eq!(check.state(), PremiseState::NoEvidence);
-        assert!(check.found().is_empty());
-    }
-
-    #[test]
-    fn an_unanswered_question_asking_a_relation_no_candidate_holds_has_no_evidence() {
-        let check = unanswered(&[JOANNA], None, &[vec![fact(NATE, WIN)]]);
-        assert_eq!(check.state(), PremiseState::NoEvidence);
-    }
-
-    #[test]
-    fn an_unanswered_question_reads_only_the_strongest_ranked_candidates() {
-        let mut ranked: Vec<Vec<FactKey>> = (0..PREMISE_HITS).map(|_| Vec::new()).collect();
-        ranked.push(vec![fact(NATE, WIN)]);
-        assert_eq!(
-            unanswered(&[JOANNA], Some(WIN), &ranked).state(),
-            PremiseState::NoEvidence
-        );
-    }
-
-    #[test]
-    fn a_cue_naming_no_entity_is_not_judged() {
-        let hits = [(0.9, vec![fact(NATE, WIN)])];
-        assert!(PremiseCheck::judge(
-            Vec::new(),
-            |_| None,
-            None,
-            hits.iter()
-                .map(|(confidence, facts)| (*confidence, facts.as_slice())),
-        )
-        .is_none());
-    }
-
-    /// "Did Caroline sign up for a pottery class?": the cue puts Caroline in
-    /// the subject role of the relation it asks; the class is its object.
-    fn caroline_holds(_: &[FactKey]) -> Option<Vec<EntityId>> {
-        Some(vec![entity(CAROLINE)])
-    }
-
-    fn person_and_thing(facts: Vec<FactKey>) -> PremiseCheck {
-        PremiseCheck::judge(
-            vec![entity(CAROLINE), entity(POTTERY_CLASS)],
-            caroline_holds,
-            None,
-            [(0.9, facts.as_slice())],
-        )
-        .expect("a cue naming an entity is judged")
-    }
-
-    #[test]
-    fn a_person_and_thing_question_whose_fact_another_person_holds_is_contradicted() {
-        let check = person_and_thing(vec![
-            fact(MELANIE, SIGN_UP_FOR),
-            fact(POTTERY_CLASS, START_ON),
-        ]);
-        assert_eq!(check.state(), PremiseState::Contradicted);
-        assert_eq!(check.found(), [entity(MELANIE)]);
-        assert_eq!(check.asked(), [entity(CAROLINE), entity(POTTERY_CLASS)]);
-    }
-
-    #[test]
-    fn a_person_and_thing_question_whose_fact_the_named_person_holds_is_supported() {
-        let check = person_and_thing(vec![
-            fact(MELANIE, SIGN_UP_FOR),
-            fact(POTTERY_CLASS, START_ON),
-            fact(CAROLINE, SIGN_UP_FOR),
-        ]);
-        assert_eq!(check.state(), PremiseState::Supported);
-        assert_eq!(check.found(), [entity(CAROLINE)]);
-    }
-
-    #[test]
-    fn a_fact_held_only_by_the_thing_asked_about_is_no_evidence_for_the_named_person() {
-        let check = person_and_thing(vec![fact(POTTERY_CLASS, START_ON)]);
-        assert_eq!(check.state(), PremiseState::NoEvidence);
-        assert!(check.found().is_empty());
-    }
-
-    #[test]
-    fn a_question_naming_only_a_thing_is_supported_by_a_fact_the_thing_holds() {
-        let check = PremiseCheck::judge(
-            vec![entity(POTTERY_CLASS)],
-            |_| None,
-            None,
-            [(
-                0.9,
-                [fact(MELANIE, SIGN_UP_FOR), fact(POTTERY_CLASS, START_ON)].as_slice(),
-            )],
-        )
-        .expect("a cue naming an entity is judged");
-        assert_eq!(check.state(), PremiseState::Supported);
-        assert_eq!(check.found(), [entity(POTTERY_CLASS)]);
-    }
-
-    #[test]
-    fn an_unanswered_person_and_thing_question_is_contradicted_by_the_other_holder_only() {
-        let check = PremiseCheck::judge_unanswered(
-            vec![entity(CAROLINE), entity(POTTERY_CLASS)],
-            |predicate| predicate == PredicateId::from(SIGN_UP_FOR),
-            caroline_holds,
-            [[fact(POTTERY_CLASS, SIGN_UP_FOR), fact(MELANIE, SIGN_UP_FOR)].as_slice()],
-        )
-        .expect("a cue naming an entity is judged");
-        assert_eq!(check.state(), PremiseState::Contradicted);
-        assert_eq!(check.found(), [entity(MELANIE)]);
-    }
-}
+#[path = "resident_exact_recall_premise_tests.rs"]
+mod tests;

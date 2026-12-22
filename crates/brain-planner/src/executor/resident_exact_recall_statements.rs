@@ -1810,7 +1810,6 @@ impl<'a> StatementProjection<'a> {
 
 pub struct RenderedStatement {
     pub matched: MatchedStatement,
-    pub fact: FactKey,
     pub time: Option<AssertionTimeBounds>,
     pub proof: Option<(AssertionId, EvidenceSpan)>,
 }
@@ -1861,10 +1860,6 @@ fn render(
     let Some(subject) = mentions.name(scope, memory, statement.subject_entity_bytes, keys)? else {
         return Ok(None);
     };
-    let fact = FactKey {
-        subject: EntityId::from_bytes(statement.subject_entity_bytes),
-        predicate: PredicateId::from(statement.predicate_id),
-    };
     let polarity = polarity_from_byte(statement.polarity)
         .ok_or_else(|| index_error("invalid statement polarity"))?;
     let wire_polarity = brain_protocol::ops::statement::polarity_to_wire(polarity);
@@ -1886,7 +1881,6 @@ fn render(
                 event_at_unix_nanos,
                 polarity: wire_polarity,
             },
-            fact,
             time,
             proof: Some((id, claim.witness())),
         }));
@@ -1917,7 +1911,6 @@ fn render(
             event_at_unix_nanos: statement.event_at_unix_nanos,
             polarity: wire_polarity,
         },
-        fact,
         time: None,
         proof: None,
     }))
@@ -2045,10 +2038,6 @@ mod tests {
                         subject: "Ana".to_owned(),
                         event_at_unix_nanos: None,
                         polarity: brain_core::nodes::Polarity::Positive,
-                    },
-                    fact: FactKey {
-                        subject: EntityId::from_bytes([1; 16]),
-                        predicate: PredicateId::from(1),
                     },
                     time: None,
                     proof: None,

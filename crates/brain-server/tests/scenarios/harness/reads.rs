@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 
 use brain_core::nodes::Polarity;
-use brain_protocol::ops::memory::{RecallRelevanceWire, RecallTraceLane};
+use brain_protocol::ops::memory::{PremiseWire, RecallRelevanceWire, RecallTraceLane};
 use brain_protocol::{
     ClaimStateWire, EntityListRequest, EntityView, MemoryInspectRequest, RecallDegradedWire,
     RecallRequest, RecallResponseFrame, RecallScopeWire, RelationListFromRequest,
@@ -101,6 +101,11 @@ impl Recalled {
 
     pub fn degraded(&self) -> Option<RecallDegradedWire> {
         self.frame.degraded
+    }
+
+    /// The recall's premise judgement; `None` when the cue was not checked.
+    pub fn premise(&self) -> Option<&PremiseWire> {
+        self.frame.premise.as_ref()
     }
 
     /// The lanes whose candidates ranked `memory`, by the trace.

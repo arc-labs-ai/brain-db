@@ -279,20 +279,29 @@ pub fn memory_binding(
     binding
 }
 
-/// The subject and predicate of each live claim `memory` is evidence for,
-/// reading at most `limit` of them. Like [`memory_binding`] it fails open: a
-/// read fault yields no claim, so it is never the reason a premise is judged
+/// One live claim a memory is evidence for: its subject, its predicate and
+/// whether it denies what it states.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MemoryClaim {
+    pub subject: EntityId,
+    pub predicate: PredicateId,
+    pub denied: bool,
+}
+
+/// Each live claim `memory` is evidence for, once each, reading at most
+/// `limit` of them. Like [`memory_binding`] it fails open: a read fault
+/// yields no claim, so it is never the reason a premise is judged
 /// contradicted.
 ///
 /// - "I signed up for a pottery class" by Melanie → `[(Melanie, sign_up_for),
-///   (pottery class, start_date)]`.
+///   (pottery class, start_date)]`, both affirmed.
 #[must_use]
 pub fn memory_claims(
     rtxn: &redb::ReadTransaction,
     scope: RowScope,
     memory: MemoryId,
     limit: usize,
-) -> Vec<(EntityId, PredicateId)> {
+) -> Vec<MemoryClaim> {
     let mut claims = Vec::new();
     let Ok(table) = rtxn.open_table(STATEMENTS_BY_EVIDENCE_TABLE) else {
         return claims;
@@ -313,7 +322,11 @@ pub fn memory_claims(
             continue;
         }
         if let Some(subject) = statement.subject.as_entity() {
-            let claim = (subject, statement.predicate);
+            let claim = MemoryClaim {
+                subject,
+                predicate: statement.predicate,
+                denied: statement.polarity.is_denied(),
+            };
             if !claims.contains(&claim) {
                 claims.push(claim);
             }

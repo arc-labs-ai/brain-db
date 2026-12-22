@@ -26,6 +26,8 @@ mod failure;
 mod indexes;
 #[path = "scenarios/ladder.rs"]
 mod ladder;
+#[path = "scenarios/premise.rs"]
+mod premise;
 #[path = "scenarios/recall.rs"]
 mod recall;
 #[path = "scenarios/relations_graph.rs"]
