@@ -22,6 +22,7 @@ use std::path::PathBuf;
 use super::{load_durable_lsn, MetadataDb, MetadataDbError};
 use crate::cascade::ForgetGrace;
 use crate::schema::declared::{ActiveVocabulary, DeclaredSchemaIds, VocabularyError};
+use crate::space_derivation::SourceDerivedTexts;
 use crate::space_schema::{
     read_active_schema_snapshot, ActiveSchemaError, ActiveSchemaSnapshot, SchemaSnapshotLimits,
     SpaceSchemaError,
@@ -30,7 +31,8 @@ use crate::system_schema::SYSTEM_SCHEMA_NAMESPACE;
 use crate::tables::entity_mention::{EntityKeys, ScopedRecallInventory, SubjectDataKeys};
 use crate::tables::entity_type::{ENTITY_TYPES_BY_SCOPE_TABLE, ENTITY_TYPES_TABLE};
 use crate::tables::lexical_postings::{
-    ensure_lexical_key, insert_speaker, insert_terms, LexicalPostingsError, TermDigest,
+    ensure_lexical_key, insert_speaker, insert_terms, memory_text_filed, remove_derived_terms,
+    replace_derived_terms, LexicalPostingsError, TermDigest,
 };
 use crate::tables::memory::{memory_scope_upper, MemoryMetadata, MemoryScopeIndexError};
 use crate::tables::predicate::PREDICATES_BY_SCOPE_TABLE;
@@ -221,6 +223,35 @@ impl<'a> LexicalIndexing<'a> {
             insert_speaker(wtxn, memory_id, key.speaker_digest(&creator.lookup_name()))?;
         }
         Ok(())
+    }
+
+    /// File the analyzed terms of `derived` as its memory's derived terms,
+    /// replacing those filed before: a field beside the memory's text that
+    /// leaves the text's length and the corpus totals unchanged. Terms the
+    /// text already holds are left out, and a memory whose text is not filed
+    /// (forgotten, soft forgotten or never indexed) holds none. Returns the
+    /// number of distinct terms filed.
+    ///
+    /// The caller aborts the transaction on key or storage failure.
+    pub fn file_derived(
+        &self,
+        wtxn: &WriteTransaction,
+        namespace_id: u32,
+        space_id: SpaceId,
+        derived: &SourceDerivedTexts,
+    ) -> Result<usize, LexicalPostingsError> {
+        let memory_id = derived.memory();
+        if !memory_text_filed(wtxn, memory_id)? {
+            remove_derived_terms(wtxn, memory_id)?;
+            return Ok(0);
+        }
+        let key = ensure_lexical_key(wtxn, Some(self.keys), namespace_id, space_id)?;
+        let mut terms = Vec::new();
+        for text in derived.texts() {
+            self.analyzer.terms(text, &mut terms);
+        }
+        let digests: Vec<TermDigest> = terms.iter().map(|t| key.digest(t)).collect();
+        replace_derived_terms(wtxn, memory_id, &digests)
     }
 }
 
@@ -2851,7 +2882,9 @@ mod space_encode_commit {
             ]
         }
 
-        /// The built-in schema creates no entity type or custom kind rows.
+        /// The built-in schema creates no entity type or custom kind rows,
+        /// and exactly one predicate: `holds`, with its scope binding and id
+        /// high water.
         fn assert_seeded(rows: &[(String, Rows)]) {
             let empty: Vec<&str> = rows
                 .iter()
@@ -2864,14 +2897,42 @@ mod space_encode_commit {
                     ENTITY_TYPES_TABLE.name(),
                     ENTITY_TYPES_BY_SCOPE_TABLE.name(),
                     ENTITY_TYPE_ID_CURSOR_TABLE.name(),
-                    PREDICATES_TABLE.name(),
-                    PREDICATES_BY_SCOPE_TABLE.name(),
-                    PREDICATE_ID_HIGH_WATER_TABLE.name(),
                     KINDS_TABLE.name(),
                     KINDS_BY_BYTE_TABLE.name(),
                     KIND_BYTE_CURSOR_TABLE.name()
                 ]
             );
+            let predicate_rows: Vec<(&str, usize)> = rows
+                .iter()
+                .filter(|(name, _)| {
+                    [
+                        PREDICATES_TABLE.name(),
+                        PREDICATES_BY_SCOPE_TABLE.name(),
+                        PREDICATE_ID_HIGH_WATER_TABLE.name(),
+                    ]
+                    .contains(&name.as_str())
+                })
+                .map(|(name, rows)| (name.as_str(), rows.len()))
+                .collect();
+            assert_eq!(
+                predicate_rows,
+                [
+                    (PREDICATES_TABLE.name(), 1),
+                    (PREDICATES_BY_SCOPE_TABLE.name(), 1),
+                    (PREDICATE_ID_HIGH_WATER_TABLE.name(), 1)
+                ]
+            );
+        }
+
+        fn assert_holds_seeded(db: &MetadataDb) {
+            let txn = db.read_txn().unwrap();
+            let holds = crate::schema::predicate::predicate_lookup_by_qname(
+                &txn,
+                DeclScope::space(SYSTEM_SCHEMA_NAMESPACE, SPACE),
+                "holds",
+            )
+            .unwrap();
+            assert!(holds.is_some(), "the built-in schema declares holds");
         }
 
         fn type_ids(txn: &ReadTransaction, scope: TypeScope) -> Vec<(u32, String)> {
@@ -2908,6 +2969,7 @@ mod space_encode_commit {
             let fixture = Fixture::new();
             let before = schema_rows(&fixture.db);
             assert_seeded(&before);
+            assert_holds_seeded(&fixture.db);
 
             let txn = fixture.db.write_txn().unwrap();
             seed_system_schema_in(&txn, SPACE_SYSTEM_SCHEMA_SEEDED_AT_UNIX_NANOS).unwrap();

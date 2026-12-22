@@ -22,17 +22,29 @@
 //! or a restore — is removed once published; after the same number of failed
 //! attempts it is abandoned, and the space's statement index lags its records
 //! until a rebuild reconstructs it.
+//!
+//! Publishing a source also files its derived terms
+//! ([`source_derived_texts`]) into the memory postings, replacing those filed
+//! before: a live source holds the terms of its answered questions and the
+//! names its facts bind; a forgotten one holds none.
 
-use brain_core::{MemoryId, StatementId};
+use brain_core::{EntityId, MemoryId, StatementId, StatementObject, SubjectRef};
 use brain_storage::wal::Lsn;
+use brain_storage::SpaceIdentity;
 use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 
+use super::SpaceDerivationError;
+use crate::entity::ops::{entity_identity_get, entity_rendered_name};
 use crate::space_settlement::{
     apply_transition, obligation_is_open, FailureCause, Obligation, ProgressChange,
     SettlementError, Stage, Transition, WriteKey,
 };
+use crate::tables::entity_mention::EntityKeys;
+use crate::tables::memory::MEMORIES_TABLE;
 use crate::tables::scope::RowScope;
-use crate::tables::statement::STATEMENTS_BY_EVIDENCE_TABLE;
+use crate::tables::statement::{
+    statement_from_metadata, OpenStatementRows, STATEMENTS_BY_EVIDENCE_TABLE,
+};
 
 /// `(lsn, subject kind, subject id)`.
 type ChangeKey = (u64, u8, [u8; 16]);
@@ -426,6 +438,105 @@ pub fn memory_evidenced_statements(
         statements.push(StatementId::from_bytes(row?.0.value().3));
     }
     Ok(statements)
+}
+
+/// What a source's derivation states about it beyond its own words, in the
+/// order it is read: the text of each answered question, then the name of
+/// each entity its live facts bind, once each.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SourceDerivedTexts {
+    memory: MemoryId,
+    texts: Vec<String>,
+}
+
+impl SourceDerivedTexts {
+    pub fn memory(&self) -> MemoryId {
+        self.memory
+    }
+
+    pub fn texts(&self) -> &[String] {
+        &self.texts
+    }
+}
+
+/// The derived texts of `memory` as `txn` holds the records. A source that
+/// is not live in `scope` has none; a question or name whose keys are gone
+/// is left out.
+pub fn source_derived_texts(
+    txn: &ReadTransaction,
+    identity: SpaceIdentity,
+    scope: RowScope,
+    keys: &dyn EntityKeys,
+    memory: MemoryId,
+) -> Result<SourceDerivedTexts, SpaceDerivationError> {
+    let mut derived = SourceDerivedTexts {
+        memory,
+        texts: Vec::new(),
+    };
+    if memory.namespace() != scope.namespace() {
+        return Ok(derived);
+    }
+    let source = match txn.open_table(MEMORIES_TABLE) {
+        Ok(table) => table.get(memory.to_be_bytes())?.map(|row| row.value()),
+        Err(redb::TableError::TableDoesNotExist(_)) => None,
+        Err(error) => return Err(error.into()),
+    };
+    let Some(source) = source.filter(|row| {
+        row.memory_id_bytes == memory.to_be_bytes()
+            && scope.owns(row.namespace_id, row.space_id_bytes)
+            && row.is_active()
+    }) else {
+        return Ok(derived);
+    };
+    for question in
+        super::source_hype_questions(txn, identity, scope, memory, source.subject(), keys)?
+    {
+        derived.texts.push(question.text().to_owned());
+    }
+    let statements = memory_evidenced_statements(txn, scope, memory)
+        .map_err(super::derivation_settlement_error)?;
+    if statements.is_empty() {
+        return Ok(derived);
+    }
+    let rows = txn.open_statement_rows()?;
+    let mut bound: Vec<EntityId> = Vec::new();
+    for id in statements {
+        let Some(row) = rows.get(id.to_bytes())?.map(|row| row.value()) else {
+            continue;
+        };
+        if row.scope() != scope || row.is_tombstoned() {
+            continue;
+        }
+        let Some(statement) = statement_from_metadata(&row) else {
+            continue;
+        };
+        let subject = match statement.subject {
+            SubjectRef::Entity(entity) => Some(entity),
+            SubjectRef::Memory(_) | SubjectRef::Pending(_) => None,
+        };
+        let object = match statement.object {
+            StatementObject::Entity(entity) => Some(entity),
+            _ => None,
+        };
+        for entity in subject.into_iter().chain(object) {
+            if !bound.contains(&entity) {
+                bound.push(entity);
+            }
+        }
+    }
+    for entity in bound {
+        let live = entity_identity_get(txn, entity)?
+            .is_some_and(|row| row.scope() == scope && !row.is_tombstoned());
+        if !live {
+            continue;
+        }
+        if let Some(name) = entity_rendered_name(txn, keys, entity)? {
+            if !derived.texts.contains(&name.canonical_name) {
+                derived.texts.push(name.canonical_name);
+            }
+        }
+    }
+    Ok(derived)
 }
 
 #[cfg(test)]

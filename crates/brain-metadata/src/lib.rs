@@ -295,10 +295,11 @@ pub use space_derivation::{
     memory_evidenced_statements, pending_lexical_changes, project_derivation_receipt,
     project_receipt, read_derived_search_document, read_failed_derivation,
     read_failed_derivation_lsn, read_failed_derivation_receipt, read_space_search_documents,
-    retraction_matches, CandidateRefusal, ClaimRoles, DerivedDocumentKind, DerivedDocumentPath,
-    DerivedSearchDocument, LexicalChangeFailure, LexicalSubject, PendingLexicalChange,
-    ReceiptProjection, SourceSpan, TimePrecision, MAX_DERIVATION_CANDIDATES, MAX_DERIVED_QUESTIONS,
-    MAX_LEXICAL_PUBLICATION_ATTEMPTS, QUESTION_PREDICATE, RELATION_DOCUMENT_PREDICATE,
+    retraction_matches, source_derived_texts, CandidateRefusal, ClaimRoles, DerivedDocumentKind,
+    DerivedDocumentPath, DerivedSearchDocument, LexicalChangeFailure, LexicalSubject,
+    PendingLexicalChange, ReceiptProjection, SourceDerivedTexts, SourceSpan, TimePrecision,
+    MAX_DERIVATION_CANDIDATES, MAX_DERIVED_QUESTIONS, MAX_LEXICAL_PUBLICATION_ATTEMPTS,
+    QUESTION_PREDICATE, RELATION_DOCUMENT_PREDICATE,
 };
 pub use space_derivation::{
     cited_entity_names, entity_questions, hype_question_count, hype_vector_page,

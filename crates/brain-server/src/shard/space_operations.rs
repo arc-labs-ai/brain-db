@@ -23,9 +23,9 @@ use brain_metadata::space_schema::SystemSchemaBaseline;
 use brain_metadata::tables::memory::MemorySubject;
 use brain_metadata::{
     complete_lexical_change, fail_lexical_change, memory_evidenced_statements,
-    pending_lexical_changes, LexicalChangeFailure, LexicalSubject, PendingLexicalChange,
-    PlacementState, SpacePlacement, SpacePlacements, SpaceWork, Stage,
-    MAX_LEXICAL_PUBLICATION_ATTEMPTS,
+    pending_lexical_changes, source_derived_texts, LexicalChangeFailure, LexicalIndexing,
+    LexicalSubject, PendingLexicalChange, PlacementState, SourceDerivedTexts, SpacePlacement,
+    SpacePlacements, SpaceWork, Stage, MAX_LEXICAL_PUBLICATION_ATTEMPTS,
 };
 use brain_ops::dispatch::blocking_storage;
 use brain_ops::handlers::limits::SPACE_LIST_MAX_LIMIT;
@@ -43,6 +43,7 @@ use brain_ops::{OpError, RedbCommittedWatermark, RequestCaller};
 use brain_planner::executor::context::NamespaceStores;
 #[cfg(test)]
 use brain_planner::executor::context::StoreGate;
+use brain_planner::executor::ProcessLexicalAnalyzer;
 use brain_planner::executor::ResidentSpaceRead;
 use brain_planner::executor::ResidentSpaceUse;
 use brain_protocol::envelope::response::{SpaceView, TxnAbortResponse};
@@ -2102,6 +2103,43 @@ impl SpaceOperations {
             .map_err(PublicationFailure::from_indexer)
     }
 
+    /// The derived texts of every source `members` publishes, read from one
+    /// snapshot of the records, and the scope they were read in. A source no
+    /// longer live reads as none, so publishing it clears its derived terms.
+    fn read_source_derived_texts(
+        read: &SlotRead,
+        members: &[LexicalMember],
+    ) -> Result<
+        (
+            brain_metadata::tables::scope::RowScope,
+            Vec<SourceDerivedTexts>,
+        ),
+        String,
+    > {
+        let identity = read.records().identity();
+        read.records().with_scoped_snapshot(
+            |error| error.to_string(),
+            |txn, scope| {
+                let mut sources: Vec<MemoryId> = Vec::new();
+                for member in members {
+                    if let LexicalSubject::Source(memory) = member.change.subject() {
+                        if !sources.contains(&memory) {
+                            sources.push(memory);
+                        }
+                    }
+                }
+                let derived = sources
+                    .into_iter()
+                    .map(|memory| {
+                        source_derived_texts(txn, identity, scope, read.keys(), memory)
+                            .map_err(|error| error.to_string())
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                Ok((scope, derived))
+            },
+        )
+    }
+
     async fn complete_derivation_lexical(
         published: Arc<PublishedRead>,
         members: Vec<LexicalMember>,
@@ -2121,10 +2159,19 @@ impl SpaceOperations {
             .spawn_blocking(move || {
                 let (result, observations) = capture(|| {
                     span.in_scope(|| {
+                        let read = published.read().map_err(|error| error.to_string())?;
+                        let (scope, derived) = Self::read_source_derived_texts(&read, &members)?;
+                        let analyzer = ProcessLexicalAnalyzer;
+                        let lexical = LexicalIndexing::new(&analyzer, read.keys());
                         writer.commit(&published, |txn| {
                             let at = now_unix_nanos().map_err(|error| error.to_string())?;
                             for member in &members {
                                 member.complete(&txn, at)?;
+                            }
+                            for texts in &derived {
+                                lexical
+                                    .file_derived(&txn, scope.namespace_id, scope.space(), texts)
+                                    .map_err(|error| error.to_string())?;
                             }
                             txn.commit().map_err(|error| error.to_string())
                         })

@@ -10,6 +10,12 @@
 //!   the term key nor a tokenizer.
 //! - [`LEXICAL_KEY_TABLE`] and [`LEXICAL_KEY_ID_TABLE`]: the sealed term key
 //!   and the key identity required by the postings.
+//! - Derived-term postings and their forward rows: the terms a memory's
+//!   derivation states about it beyond its own text — its answered questions
+//!   and the names it binds — as a field of their own. They never count
+//!   toward a text length or the corpus totals, a term the text holds is
+//!   never filed again as derived, and only a memory whose text is filed
+//!   holds any.
 //!
 //! ## The digest is keyed, and the key is erasable
 //!
@@ -20,7 +26,10 @@
 //! beside the rows, so destroying the ring closes the oracle together with
 //! the text.
 
-use std::{collections::HashMap, fmt};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt,
+};
 
 use brain_core::{MemoryId, SpaceId};
 use redb::{
@@ -149,6 +158,10 @@ pub const LEXICAL_FORWARD_TABLE: MultimapTableDefinition<'static, [u8; 16], Forw
 const LENGTHS: TableDefinition<[u8; 16], u32> = TableDefinition::new("lexical_lengths");
 const TOKEN_TOTAL: TableDefinition<u8, u64> = TableDefinition::new("lexical_token_total");
 const SPEAKER_TOTAL: TableDefinition<u8, u64> = TableDefinition::new("lexical_speaker_total");
+const DERIVED_POSTINGS: MultimapTableDefinition<[u8; 32], PostingValue> =
+    MultimapTableDefinition::new("lexical_derived_postings");
+const DERIVED_FORWARD: MultimapTableDefinition<[u8; 16], ForwardValue> =
+    MultimapTableDefinition::new("lexical_derived_forward");
 const SOFT_FORGOTTEN_FORWARD: MultimapTableDefinition<[u8; 16], ForwardValue> =
     MultimapTableDefinition::new("lexical_soft_forgotten_forward");
 type SoftForgottenPosting = (u64, [u8; LEXICAL_KEY_ID_LEN], Option<u32>);
@@ -165,6 +178,9 @@ pub const LEXICAL_KEY_ID_TABLE: TableDefinition<'static, u8, [u8; LEXICAL_KEY_ID
 
 const SINGLETON_ROW: u8 = 0;
 const SPEAKER_MEMBERSHIP: u32 = 0;
+
+/// Distinct derived terms one memory holds at most.
+pub const MAX_DERIVED_TERMS: usize = 64;
 
 /// Bytes in a term key: one data key's worth, from the same generator.
 pub const LEXICAL_TERM_KEY_LEN: usize = brain_crypto::DATA_KEY_LEN;
@@ -541,6 +557,99 @@ pub fn remove_memory(
     remove_postings(wtxn, id, None)
 }
 
+/// Whether the text of `id` is filed: a memory that is forgotten, soft
+/// forgotten or never indexed has no filed text.
+pub fn memory_text_filed(
+    wtxn: &redb::WriteTransaction,
+    id: MemoryId,
+) -> Result<bool, LexicalPostingsError> {
+    Ok(wtxn
+        .open_table(LENGTHS)
+        .map_err(storage)?
+        .get(id.to_be_bytes())
+        .map_err(storage)?
+        .is_some())
+}
+
+/// File `digests` as the derived terms of `id`, replacing every derived term
+/// filed for it before, each with its number of occurrences. A term the
+/// memory's text already holds is left out, terms past the first
+/// [`MAX_DERIVED_TERMS`] distinct ones are left out, and a memory whose text
+/// is not filed holds none. Returns the number of distinct terms filed. The
+/// caller aborts the transaction on any error.
+pub fn replace_derived_terms(
+    wtxn: &redb::WriteTransaction,
+    id: MemoryId,
+    digests: &[TermDigest],
+) -> Result<usize, LexicalPostingsError> {
+    remove_derived_terms(wtxn, id)?;
+    if digests.is_empty() || !memory_text_filed(wtxn, id)? {
+        return Ok(0);
+    }
+    let id = id.to_be_bytes();
+    let text: HashSet<[u8; 32]> = wtxn
+        .open_multimap_table(LEXICAL_FORWARD_TABLE)
+        .map_err(storage)?
+        .get(id)
+        .map_err(storage)?
+        .filter_map(|row| match row {
+            Ok(row) => {
+                let (digest, count) = row.value();
+                (count != SPEAKER_MEMBERSHIP).then_some(Ok(digest))
+            }
+            Err(error) => Some(Err(storage(error))),
+        })
+        .collect::<Result<_, _>>()?;
+    let mut terms: Vec<([u8; 32], u32)> = Vec::new();
+    for digest in digests {
+        let digest = *digest.as_bytes();
+        if text.contains(&digest) {
+            continue;
+        }
+        match terms.iter().position(|(filed, _)| *filed == digest) {
+            Some(at) => {
+                terms[at].1 = terms[at]
+                    .1
+                    .checked_add(1)
+                    .ok_or(LexicalPostingsError::CorpusStats)?;
+            }
+            None if terms.len() < MAX_DERIVED_TERMS => terms.push((digest, 1)),
+            None => {}
+        }
+    }
+    let mut postings = wtxn
+        .open_multimap_table(DERIVED_POSTINGS)
+        .map_err(storage)?;
+    let mut forward = wtxn.open_multimap_table(DERIVED_FORWARD).map_err(storage)?;
+    for (digest, count) in &terms {
+        postings.insert(digest, (id, *count)).map_err(storage)?;
+        forward.insert(id, (*digest, *count)).map_err(storage)?;
+    }
+    Ok(terms.len())
+}
+
+/// Remove every derived term of `id` without a term key or tokenizer.
+/// Returns the number of distinct terms removed. The caller aborts on error.
+pub fn remove_derived_terms(
+    wtxn: &redb::WriteTransaction,
+    id: MemoryId,
+) -> Result<usize, LexicalPostingsError> {
+    let id = id.to_be_bytes();
+    let mut forward = wtxn.open_multimap_table(DERIVED_FORWARD).map_err(storage)?;
+    let mut postings = wtxn
+        .open_multimap_table(DERIVED_POSTINGS)
+        .map_err(storage)?;
+    let mut removed = 0;
+    for entry in forward.remove_all(id).map_err(storage)? {
+        let (digest, count) = entry.map_err(storage)?.value();
+        if !postings.remove(digest, (id, count)).map_err(storage)? {
+            return Err(LexicalPostingsError::CorpusStats);
+        }
+        removed += 1;
+    }
+    Ok(removed)
+}
+
 /// Move a source's exact postings out of the searchable corpus until restore.
 pub fn soft_forget_memory(
     wtxn: &redb::WriteTransaction,
@@ -556,6 +665,7 @@ fn remove_postings(
     id: MemoryId,
     archive_at: Option<u64>,
 ) -> Result<usize, LexicalPostingsError> {
+    remove_derived_terms(wtxn, id)?;
     let id = id.to_be_bytes();
     let mut lengths = wtxn.open_table(LENGTHS).map_err(storage)?;
     let length = lengths.remove(id).map_err(storage)?.map(|row| row.value());
@@ -885,6 +995,37 @@ impl PostingsReader {
     /// Document frequency, from the posting-list count redb maintains.
     pub fn document_frequency(&self, digest: &TermDigest) -> Result<u64, LexicalPostingsError> {
         Ok(self.term_postings(digest)?.document_frequency())
+    }
+}
+
+/// The derived-term postings of a RECALL snapshot: per term digest, each
+/// memory holding it as a derived term and its occurrences there.
+pub struct DerivedPostingsReader {
+    table: Option<redb::ReadOnlyMultimapTable<[u8; 32], PostingValue>>,
+}
+
+impl DerivedPostingsReader {
+    /// Open the derived postings in `rtxn`. A snapshot with none reads as empty.
+    pub fn open(rtxn: &redb::ReadTransaction) -> Result<Self, LexicalPostingsError> {
+        match rtxn.open_multimap_table(DERIVED_POSTINGS) {
+            Ok(table) => Ok(Self { table: Some(table) }),
+            Err(redb::TableError::TableDoesNotExist(_)) => Ok(Self { table: None }),
+            Err(e) => Err(storage(e)),
+        }
+    }
+
+    /// Occurrences and memory ids under `digest`, in memory id order.
+    pub fn term_postings(
+        &self,
+        digest: &TermDigest,
+    ) -> Result<TermPostings<'_>, LexicalPostingsError> {
+        let inner = self
+            .table
+            .as_ref()
+            .map(|table| table.get(digest.as_bytes()))
+            .transpose()
+            .map_err(storage)?;
+        Ok(TermPostings { inner })
     }
 }
 
@@ -1333,5 +1474,161 @@ mod tests {
         r.open_multimap_table(LEXICAL_FORWARD_TABLE).unwrap();
         r.open_table(LEXICAL_KEY_TABLE).unwrap();
         r.open_table(LEXICAL_KEY_ID_TABLE).unwrap();
+    }
+
+    fn derived(db: &redb::Database, d: &TermDigest) -> Vec<(MemoryId, u32)> {
+        let r = db.begin_read().unwrap();
+        DerivedPostingsReader::open(&r)
+            .unwrap()
+            .term_postings(d)
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    fn derived_forward(db: &redb::Database, id: MemoryId) -> u64 {
+        let r = db.begin_read().unwrap();
+        match r.open_multimap_table(DERIVED_FORWARD) {
+            Ok(table) => table.get(id.to_be_bytes()).unwrap().len(),
+            Err(redb::TableError::TableDoesNotExist(_)) => 0,
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    fn corpus(db: &redb::Database) -> (u64, f64, Option<u32>) {
+        let r = db.begin_read().unwrap();
+        let reader = PostingsReader::open(&r).unwrap();
+        let corpus = reader.corpus(&r).unwrap();
+        let stats = corpus.stats();
+        (
+            stats.documents(),
+            stats.average_length(),
+            corpus.indexed_length(memory(1)).unwrap(),
+        )
+    }
+
+    #[test]
+    fn derived_terms_leave_text_statistics_unchanged_and_skip_terms_the_text_holds() {
+        let (_d, db) = fresh_db();
+        let keys = InMemoryEntityKeys::new([0x11; 32]);
+        let key = mint(&db, &keys);
+        let (mix, genre, joanna) = (key.digest("mix"), key.digest("genre"), key.digest("joanna"));
+        let w = db.begin_write().unwrap();
+        insert_terms(&w, memory(1), &[mix, key.digest("drama")]).unwrap();
+        insert_terms(&w, memory(2), &[genre]).unwrap();
+        w.commit().unwrap();
+        let before = corpus(&db);
+
+        let w = db.begin_write().unwrap();
+        let filed = replace_derived_terms(&w, memory(1), &[genre, joanna, joanna, mix]).unwrap();
+        w.commit().unwrap();
+
+        assert_eq!(filed, 2);
+        assert_eq!(corpus(&db), before);
+        assert_eq!(derived(&db, &genre), vec![(memory(1), 1)]);
+        assert_eq!(derived(&db, &joanna), vec![(memory(1), 2)]);
+        assert!(
+            derived(&db, &mix).is_empty(),
+            "a text term is never derived"
+        );
+        assert_eq!(
+            ids(&db, &genre),
+            vec![memory(2)],
+            "the text postings are untouched"
+        );
+    }
+
+    #[test]
+    fn refiling_derived_terms_replaces_the_earlier_set_exactly() {
+        let (_d, db) = fresh_db();
+        let keys = InMemoryEntityKeys::new([0x11; 32]);
+        let key = mint(&db, &keys);
+        let (genre, turtles, nate) = (
+            key.digest("genre"),
+            key.digest("turtles"),
+            key.digest("nate"),
+        );
+        let w = db.begin_write().unwrap();
+        insert_terms(&w, memory(1), &[key.digest("them")]).unwrap();
+        w.commit().unwrap();
+
+        for _ in 0..2 {
+            let w = db.begin_write().unwrap();
+            replace_derived_terms(&w, memory(1), &[genre, turtles]).unwrap();
+            w.commit().unwrap();
+        }
+        assert_eq!(derived(&db, &genre), vec![(memory(1), 1)]);
+        assert_eq!(derived_forward(&db, memory(1)), 2);
+
+        let w = db.begin_write().unwrap();
+        replace_derived_terms(&w, memory(1), &[nate]).unwrap();
+        w.commit().unwrap();
+        assert!(derived(&db, &genre).is_empty());
+        assert!(derived(&db, &turtles).is_empty());
+        assert_eq!(derived(&db, &nate), vec![(memory(1), 1)]);
+        assert_eq!(derived_forward(&db, memory(1)), 1);
+    }
+
+    #[test]
+    fn forgetting_a_memory_removes_every_derived_term_it_filed() {
+        let (_d, db) = fresh_db();
+        let keys = InMemoryEntityKeys::new([0x11; 32]);
+        let key = mint(&db, &keys);
+        let (genre, joanna) = (key.digest("genre"), key.digest("joanna"));
+        let w = db.begin_write().unwrap();
+        for slot in [1, 2] {
+            insert_terms(&w, memory(slot), &[key.digest("mix")]).unwrap();
+            replace_derived_terms(&w, memory(slot), &[genre, joanna]).unwrap();
+        }
+        w.commit().unwrap();
+
+        let w = db.begin_write().unwrap();
+        remove_memory(&w, memory(1)).unwrap();
+        soft_forget_memory(&w, memory(2), 9).unwrap();
+        w.commit().unwrap();
+        for digest in [genre, joanna] {
+            assert!(derived(&db, &digest).is_empty());
+        }
+        assert_eq!(derived_forward(&db, memory(1)), 0);
+        assert_eq!(derived_forward(&db, memory(2)), 0);
+
+        let w = db.begin_write().unwrap();
+        restore_memory(&w, memory(2), 9).unwrap();
+        w.commit().unwrap();
+        assert_eq!(ids(&db, &key.digest("mix")), vec![memory(2)]);
+        assert!(
+            derived(&db, &genre).is_empty(),
+            "restore files the text alone"
+        );
+    }
+
+    #[test]
+    fn a_memory_whose_text_is_not_filed_holds_no_derived_terms() {
+        let (_d, db) = fresh_db();
+        let keys = InMemoryEntityKeys::new([0x11; 32]);
+        let key = mint(&db, &keys);
+        let genre = key.digest("genre");
+        let w = db.begin_write().unwrap();
+        assert_eq!(replace_derived_terms(&w, memory(3), &[genre]).unwrap(), 0);
+        w.commit().unwrap();
+        assert!(derived(&db, &genre).is_empty());
+        assert_eq!(derived_forward(&db, memory(3)), 0);
+    }
+
+    #[test]
+    fn a_memory_holds_at_most_the_first_bounded_number_of_derived_terms() {
+        let (_d, db) = fresh_db();
+        let keys = InMemoryEntityKeys::new([0x11; 32]);
+        let key = mint(&db, &keys);
+        let terms: Vec<TermDigest> = (0..=MAX_DERIVED_TERMS)
+            .map(|n| key.digest(&format!("term{n}")))
+            .collect();
+        let w = db.begin_write().unwrap();
+        insert_terms(&w, memory(1), &[key.digest("text")]).unwrap();
+        let filed = replace_derived_terms(&w, memory(1), &terms).unwrap();
+        w.commit().unwrap();
+        assert_eq!(filed, MAX_DERIVED_TERMS);
+        assert_eq!(derived_forward(&db, memory(1)), MAX_DERIVED_TERMS as u64);
+        assert!(derived(&db, &terms[MAX_DERIVED_TERMS]).is_empty());
     }
 }
