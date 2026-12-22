@@ -22,7 +22,7 @@ use brain_protocol::{
     EncodeRequest, EvidenceRefWire, RecallRequest, RecallResponseFrame, RecallScopeWire,
     RequestBody, ResponseBody, RetrieverNameWire, SchemaScope, SchemaUploadRequest,
     SessionCreateRequest, StatementCreateRequest, StatementKindWire, StatementObjectWire,
-    StatementValueWire, WaitMode,
+    StatementSupersedeRequest, StatementValueWire, WaitMode,
 };
 use brain_server::config;
 use brain_storage::SpaceIdentity;
@@ -50,6 +50,14 @@ define predicate routes {
     object: Any
 }
 define predicate archives {
+    kind: Fact
+    object: Any
+}
+define predicate residence {
+    kind: Fact
+    object: Any
+}
+define predicate colleague {
     kind: Fact
     object: Any
 }
@@ -128,6 +136,29 @@ async fn encode(client: &mut Client, text: &str, session_id: u64) -> u128 {
     written.memory_id
 }
 
+fn fact_request(
+    subject: [u8; 16],
+    predicate: &str,
+    object: StatementObjectWire,
+    source: u128,
+) -> StatementCreateRequest {
+    StatementCreateRequest {
+        kind: StatementKindWire::Fact,
+        subject,
+        predicate: predicate.into(),
+        object,
+        confidence: 0.9,
+        evidence: EvidenceRefWire::Inline(vec![memory_bytes(source)]),
+        extractor_id: 0,
+        valid_from_unix_nanos: 0,
+        valid_to_unix_nanos: 0,
+        event_at_unix_nanos: 0,
+        schema_version: 0,
+        session_id: VISIBLE_SESSION,
+        act_as: SPACE.act_as(SUBJECT),
+    }
+}
+
 async fn fact(
     client: &mut Client,
     subject: [u8; 16],
@@ -136,21 +167,9 @@ async fn fact(
     source: u128,
 ) -> [u8; 16] {
     let (_, body) = client
-        .call(RequestBody::StatementCreate(StatementCreateRequest {
-            kind: StatementKindWire::Fact,
-            subject,
-            predicate: predicate.into(),
-            object,
-            confidence: 0.9,
-            evidence: EvidenceRefWire::Inline(vec![memory_bytes(source)]),
-            extractor_id: 0,
-            valid_from_unix_nanos: 0,
-            valid_to_unix_nanos: 0,
-            event_at_unix_nanos: 0,
-            schema_version: 0,
-            session_id: VISIBLE_SESSION,
-            act_as: SPACE.act_as(SUBJECT),
-        }))
+        .call(RequestBody::StatementCreate(fact_request(
+            subject, predicate, object, source,
+        )))
         .await;
     let ResponseBody::StatementCreate(created) = body else {
         panic!("STATEMENT_CREATE failed: {body:?}");
@@ -993,5 +1012,132 @@ async fn mismatched_statement_and_graph_votes_contribute_nothing() {
         .memories
         .iter()
         .all(|hit| hit.matched_statements.is_empty()));
+    server.stop().await;
+}
+
+/// Read as of an instant before a move was recorded, a recall asking where
+/// someone lives ranks the memory that stated the old home first: its
+/// residence claim was current at that instant, and the memory reporting the
+/// move, recorded later, is absent from every lane and its claim votes for
+/// nothing. Read at present, the memory reporting the move ranks above the
+/// memory whose claim it superseded.
+#[tokio::test]
+async fn an_as_of_recall_ranks_by_the_record_as_it_stood_then() {
+    const RESIDENCE: &str = "tenant_recall_planning:residence";
+    const COLLEAGUE: &str = "tenant_recall_planning:colleague";
+    const CUE: &str = "Where does Priya live?";
+
+    let data = tempfile::tempdir().expect("isolated server");
+    let (server, mut client) = boot(data.path()).await;
+    create_space(&server, &mut client).await;
+    let priya = entity(&mut client, "Priya Raman").await;
+    let stated = encode(&mut client, "Priya Raman lives in Berlin.", VISIBLE_SESSION).await;
+    let neighbour = encode(
+        &mut client,
+        "Priya Raman lives near Tomasz, her colleague.",
+        VISIBLE_SESSION,
+    )
+    .await;
+    for unrelated in [
+        "The warehouse robot ships in March.",
+        "The book club meets on the first Monday.",
+        "Halcyon Robotics opened a new lab.",
+        "Tomasz presented the quarterly roadmap.",
+    ] {
+        encode(&mut client, unrelated, VISIBLE_SESSION).await;
+    }
+    let berlin = fact(&mut client, priya, RESIDENCE, text_value("Berlin"), stated).await;
+    fact(
+        &mut client,
+        priya,
+        COLLEAGUE,
+        text_value("Tomasz"),
+        neighbour,
+    )
+    .await;
+    client.wait_settled(SPACE, SUBJECT).await;
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let before_the_move = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after the epoch")
+        .as_nanos() as u64;
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+
+    let moved = encode(
+        &mut client,
+        "Priya has moved from Berlin to Amsterdam; she no longer lives in Berlin.",
+        VISIBLE_SESSION,
+    )
+    .await;
+    let (_, body) = client
+        .call(RequestBody::StatementSupersede(StatementSupersedeRequest {
+            old_statement_id: berlin,
+            new_statement: fact_request(priya, RESIDENCE, text_value("Amsterdam"), moved),
+            act_as: SPACE.act_as(SUBJECT),
+        }))
+        .await;
+    let ResponseBody::StatementSupersede(superseded) = body else {
+        panic!("STATEMENT_SUPERSEDE failed: {body:?}");
+    };
+    let amsterdam = superseded.new_statement_id;
+    client.wait_settled(SPACE, SUBJECT).await;
+
+    let query = RecallRequest {
+        subject_name: String::new(),
+        confidence_threshold: 0.0,
+        ..request(CUE, 6, false)
+    };
+    let order = |answer: &RecallResponseFrame| {
+        answer
+            .memories
+            .iter()
+            .map(|hit| hit.memory_id)
+            .collect::<Vec<_>>()
+    };
+
+    tokio::time::timeout(POLL_DEADLINE, async {
+        loop {
+            let answer = recall(&mut client, query.clone()).await;
+            if [stated, neighbour, moved]
+                .into_iter()
+                .all(|memory| raw_candidate(&answer, RecallTraceLane::MemoryLexical, memory))
+            {
+                break;
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    })
+    .await
+    .expect("the lexical lane indexes every memory");
+
+    let then = recall(
+        &mut client,
+        RecallRequest {
+            as_of_record_time_unix_nanos: Some(before_the_move),
+            ..query.clone()
+        },
+    )
+    .await;
+    assert_eq!(order(&then).first(), Some(&stated), "{:?}", order(&then));
+    assert!(!returned(&then, moved), "{:?}", order(&then));
+    assert!(multihop(&then)
+        .ranks
+        .iter()
+        .flat_map(|section| &section.rows)
+        .all(|rank| rank.memory_id != moved));
+    assert!(multihop(&then)
+        .dispositions
+        .iter()
+        .flat_map(|section| &section.rows)
+        .all(|row| row.admission != RecallTraceAdmission::Admitted
+            || row.evidence != Some(TraceEvidenceId::Fact(amsterdam))));
+
+    let now = recall(&mut client, query).await;
+    let at = |memory: u128| order(&now).iter().position(|id| *id == memory);
+    assert!(
+        at(moved).expect("the move is recalled") < at(stated).expect("the old home is recalled"),
+        "{:?}",
+        order(&now)
+    );
     server.stop().await;
 }

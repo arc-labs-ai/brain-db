@@ -474,7 +474,7 @@ impl<'a, 'snapshot> CoverageRead<'a, 'snapshot> {
         let statement = statement.value();
         let at = self
             .inputs
-            .occurrence_as_of
+            .record_as_of
             .unwrap_or(match self.inputs.read_at_unix_nanos {
                 0 => u64::MAX,
                 at => at,

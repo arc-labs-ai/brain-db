@@ -1049,7 +1049,7 @@ where
         .time()
         .resolved()
         .and_then(|time| time.record_as_of_unix_nanos)
-        .or(input.inputs.occurrence_as_of)
+        .or(input.inputs.record_as_of)
         .unwrap_or(if input.inputs.read_at_unix_nanos == 0 {
             u64::MAX
         } else {

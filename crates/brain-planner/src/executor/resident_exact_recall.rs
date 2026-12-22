@@ -15,7 +15,7 @@ use brain_metadata::space_usage::{
     salience_now, usage_prior, SpaceMemoryUsage, SpaceUsageError, SpaceUsageReader,
 };
 use brain_metadata::statement::resolve::currency_byte;
-use brain_metadata::statement::withdrawn_by_operation;
+use brain_metadata::statement::RecordView;
 use brain_metadata::tables::edge::{
     derived_by as edge_derived_by, list_memory_edges_from_checked, origin as edge_origin, EdgeData,
     MemoryEdgePage,
@@ -289,7 +289,7 @@ pub struct ExactRecallInputs<'a> {
     overlay: Option<RecallTxnOverlay>,
     limits: RecallLimits,
     read_at_unix_nanos: u64,
-    occurrence_as_of: Option<u64>,
+    record_as_of: Option<u64>,
     inventory_keys: Option<&'a dyn EntityKeys>,
     admits_mention: &'a dyn Fn(Option<SubjectId>, SessionId) -> bool,
     memory_retriever: Option<&'a dyn LexicalRetriever>,
@@ -366,7 +366,7 @@ impl<'a> ExactRecallInputs<'a> {
             overlay: None,
             limits: RecallLimits::default(),
             read_at_unix_nanos: 0,
-            occurrence_as_of: None,
+            record_as_of: None,
             inventory_keys: None,
             admits_mention: &|_, _| true,
             memory_retriever: None,
@@ -490,9 +490,11 @@ impl<'a> ExactRecallInputs<'a> {
         self
     }
 
-    /// Read occurrences recorded at or before `as_of`, when given.
-    pub fn with_occurrence_as_of(mut self, as_of: Option<u64>) -> Self {
-        self.occurrence_as_of = as_of;
+    /// Reads the record as it stood at `as_of`, when given: occurrences
+    /// recorded by then, and claims as they stood then — extracted by then,
+    /// and withdrawn only by what was recorded by then.
+    pub fn with_record_as_of(mut self, as_of: Option<u64>) -> Self {
+        self.record_as_of = as_of;
         self
     }
 
@@ -1060,7 +1062,8 @@ impl ResidentMemoryHit {
 
 /// What a recall reads about one hit beyond its fused rank, at the recall's
 /// read time. Nothing here is stored: salience decays and the withdrawn share
-/// follows the claims as they stand when the recall runs.
+/// follows the claims as they stand when the recall runs, or as they stood at
+/// its as-of record instant.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RecallWeight {
     salience_now: f32,
@@ -1225,6 +1228,7 @@ struct RecallWeigher {
     statements: redb::ReadOnlyTable<[u8; 16], StatementMetadata>,
     scope: RowScope,
     read_at_unix_nanos: u64,
+    view: RecordView,
     salience_floor: f32,
     #[cfg(test)]
     usage_lookups: std::cell::Cell<usize>,
@@ -1247,6 +1251,7 @@ impl RecallWeigher {
                 .map_err(ResidentSpaceRecordsError::from)?,
             scope,
             read_at_unix_nanos: inputs.read_at_unix_nanos,
+            view: RecordView::at(inputs.record_as_of),
             salience_floor: inputs.salience_floor,
             #[cfg(test)]
             usage_lookups: std::cell::Cell::new(0),
@@ -1310,7 +1315,8 @@ impl RecallWeigher {
 
     /// The share of the claims among the first [`STALE_EVIDENCE_CLAIMS`] of
     /// `matched` that `memory` evidences and an operation withdrew, or `None`
-    /// when `memory` evidences none of them.
+    /// when `memory` evidences none of them. Claims and withdrawals are read
+    /// at the recall's [`RecordView`].
     fn matched_withdrawn(
         &self,
         memory: MemoryId,
@@ -1336,8 +1342,12 @@ impl RecallWeigher {
             else {
                 continue;
             };
+            let claim = claim.value();
+            if !self.view.holds(&claim) {
+                continue;
+            }
             claims += 1;
-            if withdrawn_by_operation(claim.value().currency) {
+            if self.view.withdrawn(&claim) {
                 withdrawn += 1;
             }
         }
@@ -1345,7 +1355,8 @@ impl RecallWeigher {
     }
 
     /// The cell and standing of the claim stored as `statement`, when it is a
-    /// claim about an entity in this recall's scope.
+    /// claim about an entity in this recall's scope that the record held at
+    /// the recall's [`RecordView`].
     fn cell_claim(&self, statement: &[u8; 16]) -> RecallResult<Option<succession::CellClaim>> {
         let Some(row) = self
             .statements
@@ -1358,25 +1369,30 @@ impl RecallWeigher {
         if row.namespace_id != self.scope.namespace_id
             || row.space_id_bytes != self.scope.space_id_bytes
             || row.subject_kind != subject_kind_byte::ENTITY
+            || !self.view.holds(&row)
         {
             return Ok(None);
         }
-        let closed = self.read_at_unix_nanos != 0
+        // A claim the record ended after the as-of instant stands as it did
+        // before that end: current and open.
+        let stood = self.view.ended_later(&row);
+        let held = stood || (row.tombstoned == 0 && row.currency == currency_byte::CURRENT);
+        let closed = !stood
+            && self.read_at_unix_nanos != 0
             && row
                 .valid_to_unix_nanos
                 .is_some_and(|to| to <= self.read_at_unix_nanos);
         let standing = if row.polarity == brain_metadata::statement::resolve::polarity_byte::DENIED
         {
             succession::Standing::Denied
-        } else if row.tombstoned == 0
-            && row.currency == currency_byte::CURRENT
+        } else if held
             && self.read_at_unix_nanos != 0
             && row
                 .valid_from_unix_nanos
                 .is_some_and(|from| from > self.read_at_unix_nanos)
         {
             succession::Standing::Planned
-        } else if row.tombstoned == 0 && row.currency == currency_byte::CURRENT && !closed {
+        } else if held && !closed {
             succession::Standing::Current
         } else {
             succession::Standing::Retired
@@ -1408,7 +1424,8 @@ impl RecallWeigher {
 
     /// The share of the claims `memory` evidences that were withdrawn by an
     /// operation, when it evidences between one and [`STALE_EVIDENCE_CLAIMS`]
-    /// claims; 0 otherwise.
+    /// claims; 0 otherwise. Claims and withdrawals are read at the recall's
+    /// [`RecordView`].
     fn evidence_withdrawn(&self, memory: MemoryId) -> RecallResult<f32> {
         let memory = memory.to_be_bytes();
         let (namespace, space) = (self.scope.namespace_id, self.scope.space_id_bytes);
@@ -1426,11 +1443,15 @@ impl RecallWeigher {
             else {
                 continue;
             };
+            let claim = claim.value();
+            if !self.view.holds(&claim) {
+                continue;
+            }
             claims += 1;
             if claims > STALE_EVIDENCE_CLAIMS {
                 return Ok(0.0);
             }
-            if withdrawn_by_operation(claim.value().currency) {
+            if self.view.withdrawn(&claim) {
                 withdrawn += 1;
             }
         }
@@ -5353,6 +5374,42 @@ mod weight_tests {
                 .unwrap()
                 .map(|weight| weigher.with_evidence(weight, row.memory_id(), &[]).unwrap())
         }
+
+        /// Restamps `statement` as extracted at the record instant
+        /// `extracted_at` and, when `ended_at` is given, as withdrawn at that
+        /// record instant.
+        fn restamp(&self, statement: StatementId, extracted_at: u64, ended_at: Option<u64>) {
+            let wtxn = self.db.statement_write_txn().unwrap();
+            {
+                let mut rows = wtxn.open_statement_rows_mut().unwrap();
+                let mut row = rows.get(statement.to_bytes()).unwrap().unwrap().value();
+                row.extracted_at_unix_nanos = extracted_at;
+                row.state_since_unix_nanos = ended_at.unwrap_or(extracted_at);
+                row.record_invalidated_at_unix_nanos = ended_at;
+                rows.put_graph_row(&statement.to_bytes(), &row).unwrap();
+            }
+            wtxn.commit().unwrap();
+        }
+
+        /// The share of `memory`'s claims withdrawn as a recall reading the
+        /// record at `as_of` sees it, judged on `matched`.
+        fn withdrawn_share(
+            &self,
+            memory: &MemoryMetadata,
+            as_of: Option<u64>,
+            matched: &[StatementId],
+        ) -> f32 {
+            let txn = self.db.read_txn().unwrap();
+            let inputs = ExactRecallInputs::new("cue", None, 0.0)
+                .read_at(T0 + 100)
+                .with_record_as_of(as_of);
+            let weigher = RecallWeigher::open(&txn, self.scope, &inputs).unwrap();
+            let weight = weigher.weigh(memory, false).unwrap().unwrap();
+            weigher
+                .with_evidence(weight, memory.memory_id(), matched)
+                .unwrap()
+                .withdrawn_share()
+        }
     }
 
     #[test]
@@ -5577,6 +5634,82 @@ mod weight_tests {
             let unasked = HashMap::from([(unrelated.memory_id(), vec![elsewhere])]);
             assert!(successions(&unasked).is_empty(), "{domain}");
         }
+    }
+
+    /// A recall reading the record as it stood before a move weighs the
+    /// memory that stated the old home on the record of that time: the
+    /// residence claim a later memory superseded was current then, so the
+    /// memory is not demoted, and the later memory holding the new value
+    /// does not succeed it. Read at present, the same memory is demoted and
+    /// succeeded.
+    #[test]
+    fn an_as_of_read_weighs_a_claim_superseded_later_as_it_stood_then() {
+        let space = Space::new();
+        let [stated, moved] = [1, 2].map(|slot| space.memory(slot, 0.6));
+        let residence = space.fact(
+            stated.memory_id(),
+            1,
+            10,
+            currency_byte::SUPERSEDED,
+            Some(T0 + 10),
+        );
+        let employer = space.fact(stated.memory_id(), 1, 20, currency_byte::CURRENT, None);
+        let new_home = space.fact(moved.memory_id(), 1, 10, currency_byte::CURRENT, None);
+        space.restamp(residence, T0, Some(T0 + 10));
+        space.restamp(employer, T0, None);
+        space.restamp(new_home, T0 + 10, None);
+        let before_the_move = Some(T0 + 5);
+
+        assert_eq!(space.withdrawn_share(&stated, None, &[residence]), 1.0);
+        assert_eq!(space.withdrawn_share(&stated, None, &[]), 0.5);
+        assert_eq!(
+            space.withdrawn_share(&stated, before_the_move, &[residence]),
+            0.0
+        );
+        assert_eq!(space.withdrawn_share(&stated, before_the_move, &[]), 0.0);
+        assert_eq!(
+            space.withdrawn_share(&stated, Some(T0 + 10), &[residence]),
+            1.0
+        );
+
+        let ranked = [&stated, &moved].map(|row| FusedItem {
+            id: RankedItemId::Memory(row.memory_id()),
+            fused_score: 0.5,
+            contributing: Vec::new(),
+            rerank_score: None,
+        });
+        let successions = |as_of: Option<u64>| {
+            let txn = space.db.read_txn().unwrap();
+            let inputs = ExactRecallInputs::new("cue", None, 0.0)
+                .read_at(T0 + 100)
+                .with_record_as_of(as_of);
+            let weigher = RecallWeigher::open(&txn, space.scope, &inputs).unwrap();
+            let asked = HashMap::from([(stated.memory_id(), vec![residence])]);
+            read_successions(&weigher, &asked, &ranked, 10, |_| false, || Ok(())).unwrap()
+        };
+        assert_eq!(successions(None), [(moved.memory_id(), stated.memory_id())]);
+        assert!(successions(before_the_move).is_empty());
+    }
+
+    /// A claim extracted after a recall's as-of instant never counts toward
+    /// a memory's weight at that instant, however it later stands; a
+    /// withdrawal recorded by the instant counts, one recorded after it does
+    /// not.
+    #[test]
+    fn a_claim_extracted_after_the_as_of_instant_never_weighs_the_memory() {
+        let space = Space::new();
+        let note = space.memory(1, 0.6);
+        let held = space.fact(note.memory_id(), 1, 10, currency_byte::CURRENT, None);
+        let later = space.fact(note.memory_id(), 1, 20, currency_byte::RETRACTED, None);
+        space.restamp(held, T0, None);
+        space.restamp(later, T0 + 10, Some(T0 + 20));
+
+        assert_eq!(space.withdrawn_share(&note, None, &[]), 0.5);
+        assert_eq!(space.withdrawn_share(&note, Some(T0 + 5), &[]), 0.0);
+        assert_eq!(space.withdrawn_share(&note, Some(T0 + 5), &[later]), 0.0);
+        assert_eq!(space.withdrawn_share(&note, Some(T0 + 15), &[]), 0.0);
+        assert_eq!(space.withdrawn_share(&note, Some(T0 + 20), &[]), 0.5);
+        assert_eq!(space.withdrawn_share(&note, Some(T0 + 20), &[later]), 1.0);
     }
 
     /// A memory holding one superseded and one current claim is not demoted

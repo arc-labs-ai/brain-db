@@ -17,6 +17,61 @@ pub fn has_no_withdrawal(statement: &StatementMetadata) -> bool {
         && !withdrawn_by_operation(statement.currency)
 }
 
+/// The record-axis instant a read sees claims at: the record as it stands,
+/// or as it stood at an as-of instant. At an as-of instant a claim extracted
+/// later does not exist yet, and a supersession, retraction, void, tombstone
+/// or forget recorded later has not happened yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordView {
+    Present,
+    AsOf(u64),
+}
+
+impl RecordView {
+    /// The view of a read with an optional as-of record instant.
+    pub fn at(as_of: Option<u64>) -> Self {
+        as_of.map_or(Self::Present, Self::AsOf)
+    }
+
+    /// Whether the record held `statement` at this view: always at present;
+    /// at an as-of instant, only a claim extracted at or before it.
+    pub fn holds(self, statement: &StatementMetadata) -> bool {
+        match self {
+            Self::Present => true,
+            Self::AsOf(at) => statement.extracted_at_unix_nanos <= at,
+        }
+    }
+
+    /// Whether the record ended `statement` only after this view. Such a
+    /// claim reads as it stood before its end: unwithdrawn, untombstoned and
+    /// open.
+    pub fn ended_later(self, statement: &StatementMetadata) -> bool {
+        match self {
+            Self::Present => false,
+            Self::AsOf(at) => record_end(statement).is_some_and(|end| end > at),
+        }
+    }
+
+    /// Whether an operation — supersession, retraction or void — had
+    /// withdrawn `statement` at this view.
+    pub fn withdrawn(self, statement: &StatementMetadata) -> bool {
+        withdrawn_by_operation(statement.currency) && !self.ended_later(statement)
+    }
+}
+
+/// The record-axis instant the record stopped believing `statement`, or
+/// `None` while it still does.
+fn record_end(statement: &StatementMetadata) -> Option<u64> {
+    if has_no_withdrawal(statement) {
+        return None;
+    }
+    Some(
+        statement
+            .record_invalidated_at_unix_nanos
+            .unwrap_or(statement.state_since_unix_nanos),
+    )
+}
+
 pub struct StatementEligibility(());
 
 impl StatementEligibility {
