@@ -18,10 +18,21 @@
 //! - Guards: one claim about another person never contradicts a question;
 //!   another thing's claims in a memory about the named person never do; a
 //!   question naming no stored entity is not judged.
+//! - Contested: the speaker never baked sourdough bread and made one, said
+//!   the same day, or a named person works and no longer works somewhere, on
+//!   one day: the premise is contested and every memory holding either side
+//!   carries the `CONTESTED` hit flag. Said months apart, the later claim
+//!   ends the earlier one: nothing is contested and the ended memory is
+//!   stale.
+//! - Intent: trying to integrate a payment gateway is no evidence it was
+//!   integrated, and never contests "I never integrated it". Something only
+//!   wished for ("I want improvements based on feedback") leaves a question
+//!   about the improvements made without evidence.
 
+use brain_protocol::ops::memory::recall_hit_flags::{CONTESTED, STALE};
 use brain_protocol::ops::memory::{PremiseStateWire, PremiseWire};
 
-use crate::harness::{Composition, Fact, Kind, Lab, Memory, Recalled, Role, Setup};
+use crate::harness::{Composition, Fact, Kind, Lab, Memory, Recalled, Role, Setup, Time, Values};
 
 const TURTLES: &str = "Nate has had his two turtles for three years now.";
 const LAKE: &str = "Nate walks his turtles by the lake every morning.";
@@ -397,8 +408,20 @@ async fn one_claim_about_another_person_does_not_contradict_a_question() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_question_naming_no_stored_entity_is_not_judged() {
     let mut lab = conversation().await;
-    let recalled = lab.recall("How long has someone had the turtles?").await;
+    let recalled = lab.recall("How long has someone had the iguanas?").await;
     assert_eq!(recalled.premise(), None);
+    lab.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_question_placing_only_a_held_thing_is_judged_by_whoever_holds_it() {
+    let mut lab = conversation().await;
+    let turtles = lab.entity("turtles").await.entity_id;
+    let cue = "How long has someone had the turtles?";
+    let recalled = lab.recall(cue).await;
+    let premise = premise(&recalled, cue);
+    assert_eq!(premise.state, PremiseStateWire::Supported, "{premise:?}");
+    assert_eq!(premise.found, [turtles], "{premise:?}");
     lab.stop().await;
 }
 
@@ -467,5 +490,319 @@ async fn a_question_in_the_speakers_words_about_places_never_stored_is_never_sup
     let cue = "How many days passed between my visit to the Louvre and the Prado?";
     let recalled = lab.recall(cue).await;
     assert_eq!(recalled.premise(), None, "{cue:?} names no stored place");
+    lab.stop().await;
+}
+
+const NEVER_BAKED: &str = "I have never baked sourdough bread.";
+const MADE_BREAD: &str = "I made a sourdough bread for the party.";
+const BREAD: &str = "sourdough bread";
+
+/// The speaker's account of a sourdough bread: never baked, then made, each
+/// said on its day and dated by it.
+async fn bread(never_on: &'static str, made_on: &'static str) -> (Lab, u128, u128) {
+    let mut lab = Lab::boot(Setup::default()).await;
+    let never = lab
+        .write(
+            &Memory::new(NEVER_BAKED)
+                .turn("Sam", "Ada")
+                .said_on(never_on),
+            &Composition::new()
+                .fact(
+                    Fact::new(
+                        "I have never baked sourdough bread",
+                        "bake",
+                        "cook in an oven",
+                    )
+                    .subject(speaker("I"))
+                    .object(thing(BREAD))
+                    .at(Time::as_of(never_on))
+                    .negative(),
+                )
+                .name(BREAD, Kind::Thing)
+                .question("What have I never baked?", "sourdough bread")
+                .contrast("Where does Nate walk his turtles?"),
+        )
+        .await
+        .settled()
+        .memory;
+    let made = lab
+        .write(
+            &Memory::new(MADE_BREAD).turn("Sam", "Ada").said_on(made_on),
+            &Composition::new()
+                .fact(
+                    Fact::new("I made a sourdough bread for the party", "make", "create")
+                        .subject(speaker("I"))
+                        .object(thing(BREAD))
+                        .at(Time::as_of(made_on)),
+                )
+                .name(BREAD, Kind::Thing)
+                .question("What did I make for the party?", "a sourdough bread")
+                .contrast("Where does Nate walk his turtles?"),
+        )
+        .await
+        .settled()
+        .memory;
+    (lab, never, made)
+}
+
+/// The wire flags of `memory` in `recalled`.
+fn flags(recalled: &Recalled, memory: u128) -> u32 {
+    recalled
+        .frame
+        .memories
+        .iter()
+        .find(|hit| hit.memory_id == memory)
+        .unwrap_or_else(|| panic!("memory {memory} is recalled: {:?}", recalled.ids()))
+        .flags
+}
+
+const BREAD_CUE: &str = "How did my sourdough bread turn out?";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_denial_and_an_affirmation_said_the_same_day_contest_the_premise_and_flag_both_memories()
+{
+    let (mut lab, never, made) = bread("2024-04-05", "2024-04-05").await;
+    let bread = lab.entity(BREAD).await.entity_id;
+    let recalled = lab.recall(BREAD_CUE).await;
+    let premise = premise(&recalled, BREAD_CUE);
+    assert_eq!(premise.state, PremiseStateWire::Contested, "{premise:?}");
+    assert_eq!(premise.found, [bread], "{premise:?}");
+    for memory in [never, made] {
+        assert_ne!(
+            flags(&recalled, memory) & CONTESTED,
+            0,
+            "{memory} is contested"
+        );
+    }
+    lab.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_later_affirmation_ends_an_earlier_denial_and_nothing_is_contested() {
+    let (mut lab, never, made) = bread("2024-01-05", "2024-04-05").await;
+    let recalled = lab.recall(BREAD_CUE).await;
+    let premise = premise(&recalled, BREAD_CUE);
+    assert_eq!(premise.state, PremiseStateWire::Supported, "{premise:?}");
+    for memory in [never, made] {
+        if recalled.rank(memory).is_some() {
+            assert_eq!(
+                flags(&recalled, memory) & CONTESTED,
+                0,
+                "{memory} is not contested"
+            );
+        }
+    }
+    lab.stop().await;
+}
+
+const ORCHID: &str = "Orchid Labs";
+const MARA: &str = "Mara Ilic";
+
+/// Mara's employment at Orchid Labs, affirmed or denied, as a one-valued
+/// employer property.
+fn employment(quote: &str, negative: bool) -> Composition {
+    let fact = Fact::new(quote, "work at", "be employed by an organization")
+        .subject(person(MARA))
+        .object(Role::named(ORCHID, Kind::Organization))
+        .property("employer", Values::One);
+    Composition::new()
+        .fact(if negative { fact.negative() } else { fact })
+        .name(MARA, Kind::Person)
+        .name(ORCHID, Kind::Organization)
+        .question("Where does Mara Ilic work?", ORCHID)
+        .contrast("Where does Nate walk his turtles?")
+}
+
+/// "Mara Ilic works at Orchid Labs" and "Mara Ilic no longer works at Orchid
+/// Labs", each said on its day.
+async fn employed(works_on: &'static str, left_on: &'static str) -> (Lab, u128, u128) {
+    let mut lab = Lab::boot(Setup::default()).await;
+    let works = lab
+        .write(
+            &Memory::new("Mara Ilic works at Orchid Labs.").said_on(works_on),
+            &employment("Mara Ilic works at Orchid Labs", false),
+        )
+        .await
+        .settled()
+        .memory;
+    let left = lab
+        .write(
+            &Memory::new("Mara Ilic no longer works at Orchid Labs.").said_on(left_on),
+            &employment("Mara Ilic no longer works at Orchid Labs", true),
+        )
+        .await
+        .settled()
+        .memory;
+    (lab, works, left)
+}
+
+const WORK_CUE: &str = "Does Mara Ilic work at Orchid Labs?";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_holders_affirmation_and_denial_on_one_day_contest_the_premise() {
+    let (mut lab, works, left) = employed("2025-04-01", "2025-04-01").await;
+    let mara = lab.entity(MARA).await.entity_id;
+    let recalled = lab.recall(WORK_CUE).await;
+    let premise = premise(&recalled, WORK_CUE);
+    assert_eq!(premise.state, PremiseStateWire::Contested, "{premise:?}");
+    assert!(premise.found.contains(&mara), "{premise:?}");
+    for memory in [works, left] {
+        assert_ne!(
+            flags(&recalled, memory) & CONTESTED,
+            0,
+            "{memory} is contested"
+        );
+    }
+    lab.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_later_denial_supersedes_the_affirmation_which_is_stale_and_never_contested() {
+    let (mut lab, works, left) = employed("2025-01-15", "2025-06-15").await;
+    let recalled = lab.recall(WORK_CUE).await;
+    if let Some(premise) = recalled.premise() {
+        assert_ne!(premise.state, PremiseStateWire::Contested, "{premise:?}");
+        assert_ne!(premise.state, PremiseStateWire::Supported, "{premise:?}");
+    }
+    assert_eq!(flags(&recalled, left) & (CONTESTED | STALE), 0);
+    let ended = flags(&recalled, works);
+    assert_ne!(ended & STALE, 0, "the superseded affirmation is stale");
+    assert_eq!(
+        ended & CONTESTED,
+        0,
+        "the superseded affirmation is not contested"
+    );
+    lab.stop().await;
+}
+
+const TRYING: &str = "I'm trying to integrate the payment gateway.";
+const NEVER_INTEGRATED: &str = "I have never actually integrated the payment gateway.";
+const GATEWAY: &str = "payment gateway";
+const GATEWAY_CUE: &str = "How did I integrate the payment gateway?";
+
+/// The speaker integrating the payment gateway, dated by the day it was
+/// said.
+fn integration(quote: &str) -> Fact {
+    Fact::new(quote, "integrate", "combine into a system")
+        .subject(speaker("I"))
+        .object(thing(GATEWAY))
+        .at(Time::as_of("2024-04-05"))
+}
+
+fn gateway(fact: Fact) -> Composition {
+    Composition::new()
+        .fact(fact)
+        .name(GATEWAY, Kind::Thing)
+        .question("What am I working on?", "the payment gateway")
+        .contrast("Where does Nate walk his turtles?")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_integration_held_only_as_an_attempt_has_no_evidence() {
+    let mut lab = Lab::boot(Setup::default()).await;
+    lab.write(
+        &Memory::new(TRYING).turn("Sam", "Ada").said_on("2024-04-05"),
+        &gateway(integration("I'm trying to integrate the payment gateway").modality("intended")),
+    )
+    .await
+    .settled();
+    let recalled = lab.recall(GATEWAY_CUE).await;
+    let premise = premise(&recalled, GATEWAY_CUE);
+    assert_eq!(premise.state, PremiseStateWire::NoEvidence, "{premise:?}");
+    lab.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_attempt_and_a_denial_of_the_act_never_contest() {
+    let mut lab = Lab::boot(Setup::default()).await;
+    let trying = lab
+        .write(
+            &Memory::new(TRYING).turn("Sam", "Ada").said_on("2024-04-05"),
+            &gateway(
+                integration("I'm trying to integrate the payment gateway").modality("intended"),
+            ),
+        )
+        .await
+        .settled()
+        .memory;
+    let never = lab
+        .write(
+            &Memory::new(NEVER_INTEGRATED)
+                .turn("Sam", "Ada")
+                .said_on("2024-04-05"),
+            &gateway(
+                integration("I have never actually integrated the payment gateway").negative(),
+            ),
+        )
+        .await
+        .settled()
+        .memory;
+    let recalled = lab.recall(GATEWAY_CUE).await;
+    if let Some(premise) = recalled.premise() {
+        assert_ne!(premise.state, PremiseStateWire::Contested, "{premise:?}");
+        assert_ne!(premise.state, PremiseStateWire::Supported, "{premise:?}");
+    }
+    for memory in [trying, never] {
+        if recalled.rank(memory).is_some() {
+            assert_eq!(
+                flags(&recalled, memory) & CONTESTED,
+                0,
+                "{memory} is not contested"
+            );
+        }
+    }
+    let gateway = lab.entity(GATEWAY).await.entity_id;
+    let claims: Vec<_> = lab
+        .statements()
+        .await
+        .into_iter()
+        .filter(|claim| crate::harness::object_entity(claim) == Some(gateway))
+        .collect();
+    assert_eq!(
+        claims.len(),
+        2,
+        "the attempt and the denial are both claims: {claims:#?}"
+    );
+    assert!(
+        claims
+            .iter()
+            .all(|claim| claim.state != brain_protocol::ClaimStateWire::Contested),
+        "an attempt and a denial of the act coexist: {claims:#?}"
+    );
+    lab.stop().await;
+}
+
+const WISHED: &str = "I want the dashboard improvements to be based on user feedback.";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn improvements_only_wished_for_leave_a_question_about_their_making_without_evidence() {
+    let mut lab = Lab::boot(Setup::default()).await;
+    lab.write(
+        &Memory::new(WISHED).turn("Sam", "Ada").said_on("2024-04-05"),
+        &Composition::new()
+            .fact(
+                Fact::new(
+                    "I want the dashboard improvements to be based on user feedback",
+                    "base on",
+                    "use as the foundation for",
+                )
+                .subject(thing("dashboard improvements"))
+                .object(thing("user feedback"))
+                .modality("desired"),
+            )
+            .name("dashboard improvements", Kind::Thing)
+            .name("user feedback", Kind::Thing)
+            .question(
+                "What should the dashboard improvements be based on?",
+                "user feedback",
+            )
+            .contrast("Where does Nate walk his turtles?"),
+    )
+    .await
+    .settled();
+    let cue = "How did the user feedback influence the dashboard improvements I made?";
+    let recalled = lab.recall(cue).await;
+    let premise = premise(&recalled, cue);
+    assert_eq!(premise.state, PremiseStateWire::NoEvidence, "{premise:?}");
     lab.stop().await;
 }

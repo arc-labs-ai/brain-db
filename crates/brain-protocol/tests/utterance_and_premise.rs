@@ -118,3 +118,32 @@ fn a_premise_round_trips_with_its_entity_ids() {
     let decoded: PremiseWire = ciborium::from_reader(cbor(&premise).as_slice()).unwrap();
     assert_eq!(decoded, premise);
 }
+
+#[test]
+fn a_contested_premise_is_state_four_on_the_wire() {
+    let premise = PremiseWire {
+        state: PremiseStateWire::Contested,
+        asked: vec![[1; 16]],
+        found: vec![[1; 16]],
+    };
+    let bytes = cbor(&premise);
+    let value: ciborium::Value = ciborium::from_reader(bytes.as_slice()).unwrap();
+    let state = value
+        .as_map()
+        .and_then(|map| {
+            map.iter()
+                .find(|(key, _)| key.as_text() == Some("state"))
+                .map(|(_, state)| state.clone())
+        })
+        .expect("a premise carries its state");
+    assert_eq!(state, ciborium::Value::Integer(4.into()));
+    let decoded: PremiseWire = ciborium::from_reader(bytes.as_slice()).unwrap();
+    assert_eq!(decoded, premise);
+}
+
+#[test]
+fn the_contested_hit_flag_is_bit_four_beside_stale() {
+    use brain_protocol::ops::memory::recall_hit_flags::{CONTESTED, STALE};
+    assert_eq!(STALE, 0x8);
+    assert_eq!(CONTESTED, 0x10);
+}

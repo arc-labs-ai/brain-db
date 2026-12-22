@@ -44,6 +44,7 @@ impl Snapshot {
         let memory = &self.memories[&id];
         memory.weight.map(|weight| RecallWeight {
             withdrawn: f32::from(u8::from(memory.stale)),
+            contested: false,
             ..weight
         })
     }
@@ -73,6 +74,7 @@ impl CandidateReads for Snapshot {
         self.evidence.push(memory);
         Ok(RecallWeight {
             withdrawn: f32::from(u8::from(self.memories[&memory].stale)),
+            contested: false,
             ..weight
         })
     }
@@ -100,6 +102,7 @@ fn weight(salience_now: f32, used: u32, not_used: u32, wrong: u32) -> RecallWeig
             ..SpaceMemoryUsage::default()
         },
         withdrawn: 0.0,
+        contested: false,
     }
 }
 

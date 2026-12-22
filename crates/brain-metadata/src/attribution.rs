@@ -40,7 +40,9 @@ use redb::ReadableTable;
 use std::collections::HashSet;
 
 use brain_core::nodes::statement::{Statement, StatementObject, SubjectRef};
-use brain_core::{EdgeKindRef, EntityId, MemoryId, NodeRef, PredicateId, StatementId};
+use brain_core::{
+    ClaimModality, EdgeKindRef, EntityId, MemoryId, NodeRef, PredicateId, StatementId,
+};
 
 use crate::statement::statement_get;
 use crate::tables::edge::walk_outgoing;
@@ -280,22 +282,38 @@ pub fn memory_binding(
 }
 
 /// One live claim a memory is evidence for: its subject, its predicate, the
-/// entity it is about when its object is one, and whether it denies what it
-/// states.
+/// entity it is about when its object is one, whether it denies what it
+/// states, whether it states what holds or a commitment, and the world-time
+/// instant it holds from (its `valid_from`, else its event time).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MemoryClaim {
     pub subject: EntityId,
     pub predicate: PredicateId,
     pub object: Option<EntityId>,
     pub denied: bool,
+    pub modality: ClaimModality,
+    pub since: Option<u64>,
 }
 
 /// What one memory holds about entities: the live claims it is evidence for
 /// and the entities it mentions, each once.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MemoryClaims {
+    pub memory: MemoryId,
     pub claims: Vec<MemoryClaim>,
     pub mentions: Vec<EntityId>,
+}
+
+impl MemoryClaims {
+    /// `memory`, holding no claim and mentioning nothing.
+    #[must_use]
+    pub const fn empty(memory: MemoryId) -> Self {
+        Self {
+            memory,
+            claims: Vec::new(),
+            mentions: Vec::new(),
+        }
+    }
 }
 
 /// Each live claim `memory` is evidence for and each entity it mentions,
@@ -305,7 +323,7 @@ pub struct MemoryClaims {
 ///
 /// - "I signed up for a pottery class" by Melanie → claims `[(Melanie,
 ///   sign_up_for, pottery class), (pottery class, start_date, none)]`, both
-///   affirmed; mentions `[Melanie, pottery class]`.
+///   affirmed and actual; mentions `[Melanie, pottery class]`.
 #[must_use]
 pub fn memory_claims(
     rtxn: &redb::ReadTransaction,
@@ -313,7 +331,7 @@ pub fn memory_claims(
     memory: MemoryId,
     limit: usize,
 ) -> MemoryClaims {
-    let mut held = MemoryClaims::default();
+    let mut held = MemoryClaims::empty(memory);
     if let Ok(rows) = walk_outgoing(rtxn, NodeRef::Memory(memory), Some(EdgeKindRef::Mentions)) {
         for (_, to, _, _) in rows.into_iter().take(limit) {
             if let NodeRef::Entity(id) = to {
@@ -347,6 +365,10 @@ pub fn memory_claims(
                 predicate: statement.predicate,
                 object: statement.object.as_entity(),
                 denied: statement.polarity.is_denied(),
+                modality: statement.modality,
+                since: statement
+                    .valid_from_unix_nanos
+                    .or(statement.event_at_unix_nanos),
             };
             if !held.claims.contains(&claim) {
                 held.claims.push(claim);

@@ -870,8 +870,8 @@ fn world_time_verdict(
     now: u64,
 ) -> brain_core::Verdict {
     use brain_core::{
-        Cardinality, Claim, NoHierarchy, Polarity, PredicateFacts, StatementObject, StatementValue,
-        SubjectRef, TrustTier, WriterChannel,
+        Cardinality, Claim, ClaimModality, NoHierarchy, Polarity, PredicateFacts, StatementObject,
+        StatementValue, SubjectRef, TrustTier, WriterChannel,
     };
     let subject = SubjectRef::Entity(EntityId::from_bytes([0x7A; 16]));
     let incoming = StatementObject::Value(StatementValue::Text("berlin".into()));
@@ -889,6 +889,7 @@ fn world_time_verdict(
             subject: &subject,
             object: &incoming,
             polarity: Polarity::Affirmed,
+            modality: ClaimModality::Actual,
             tier: TrustTier::Asserted,
             valid_from: incoming_valid_from,
             writer: channel,
@@ -897,6 +898,7 @@ fn world_time_verdict(
             subject: &subject,
             object: &current,
             polarity: Polarity::Affirmed,
+            modality: ClaimModality::Actual,
             tier: TrustTier::Asserted,
             valid_from: current_valid_from,
             writer: channel,

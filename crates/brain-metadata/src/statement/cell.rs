@@ -70,6 +70,7 @@ pub fn claim_of(s: &Statement) -> Claim<'_> {
         subject: &s.subject,
         object: &s.object,
         polarity: s.polarity,
+        modality: s.modality,
         tier: s.tier,
         valid_from: s.valid_from_unix_nanos,
         writer: s.writer,

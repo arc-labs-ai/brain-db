@@ -1225,6 +1225,7 @@ struct ClaimView {
 | `claims_next_cursor` | Keyset cursor for Set, encoded as an array of unsigned bytes. Empty on the last page or when there is no next page. |
 | `evidence_complete` | Whether all cited memories are present in `memories`. For Passages, dropping any candidate makes it false. For Scalar and Empty it is true. A gap in evidence leaves the answer shape intact. |
 | `relevance` | Unjudged=0, Matched=1, NoMatch=2. Whether a Passages answer found anything that answers the cue, judged per memory against the space's own statistics (§13.01 "Relevance: no match"). NoMatch returns no memories. Every other shape is Unjudged. |
+| `premise` | Omitted when the recall did not judge it. Whether a Passages answer's evidence holds the cue's premise: `state` Supported=1, Contradicted=2, NoEvidence=3, Contested=4; `asked` the entities the cue names; `found` the holders holding the support (Supported), the other subjects holding the asked fact (Contradicted), or the entities both affirmed and denied (Contested). Only an actual fact bears on a premise: an intent, an arrangement, a duty or a permission neither supports nor denies it, so a premise held only as an intent is NoEvidence. Contested: the answering memories hold actual facts affirming and denying the premise on one element that nothing orders in time (no later `valid_from` ends the other); every memory holding one carries the hit flag `CONTESTED`. |
 | `trace` | Omitted unless requested. |
 | `settled_through_lsn` | The space's settled watermark when the read started: every write at or below it finished processing (meaning, links, facts) and is visible to this read, or ended in a terminal failure that SPACE_STATUS reports. A memory found by text can be newer. |
 | `accepted_write_lsn` | The space's newest accepted write when the read started. |
@@ -1261,7 +1262,7 @@ struct MemoryResult {
     rerank_score: Option<f32>,               // None when rerank is disabled
     salience_initial: f32,
     lsn: u64,
-    flags: u32,
+    flags: u32,                              // ACTIVE 0x1, HARD_FORGOTTEN 0x2, PINNED 0x4 stored; STALE 0x8, CONTESTED 0x10 decided per recall
     consolidated_at_unix_nanos: Option<u64>,
     created_at: Option<CreatedAt>,
     promoted_assertion: Option<PromotedAssertionView>,

@@ -22,7 +22,7 @@ use brain_core::nodes::{
     EventRole, EventSourceKey, EventTime, EventTimes, Polarity as AssertionPolarity,
     PredicateResolution, UnresolvedEventTimeReason, Value,
 };
-use brain_core::truth::{Polarity, WriterChannel};
+use brain_core::truth::{ClaimModality, Polarity, WriterChannel};
 #[cfg(test)]
 use brain_core::{EdgeKindRef, NodeRef};
 use brain_core::{
@@ -3815,6 +3815,8 @@ fn apply_prepared_assertion_set(
                 1,
             );
             statement.asserted_by = derivation.subject;
+            statement.modality =
+                ClaimModality::of(assertion.modality()).ok_or(OwnerRefusal::EffectsMismatch)?;
             statement.valid_from_unix_nanos = validity.from;
             statement.valid_to_unix_nanos = validity.to;
             statement.event_at_unix_nanos = validity.event_at;
@@ -3980,6 +3982,8 @@ fn apply_prepared_assertion_set(
                 1,
             );
             statement.asserted_by = derivation.subject;
+            statement.modality =
+                ClaimModality::of(assertion.modality()).ok_or(OwnerRefusal::EffectsMismatch)?;
             statement.valid_from_unix_nanos = amount_validity.from;
             statement.valid_to_unix_nanos = amount_validity.to;
             let ending = match &source_claims {

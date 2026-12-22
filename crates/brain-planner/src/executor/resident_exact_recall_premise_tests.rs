@@ -1,4 +1,4 @@
-use brain_core::{EntityId, PredicateId};
+use brain_core::{ClaimModality, EntityId, MemoryId, PredicateId};
 use brain_metadata::attribution::{MemoryClaim, MemoryClaims};
 use brain_protocol::ops::memory::{PremiseStateWire, PremiseWire};
 
@@ -35,6 +35,21 @@ const TOUR: u32 = 17;
 const ATTEND: u32 = 18;
 const VISIT: u32 = 19;
 const MENTOR: u32 = 20;
+const WRITE: u32 = 21;
+const IMPLEMENT: u32 = 22;
+const INTEGRATE: u32 = 23;
+const ROUTES: u8 = 17;
+const LOGIN_MODULE: u8 = 18;
+const FEEDBACK: u8 = 19;
+const IMPROVEMENTS: u8 = 20;
+
+/// A memory id no other fixture memory has.
+fn next_memory() -> MemoryId {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    MemoryId::from_raw(u128::from(
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+    ))
+}
 
 fn entity(byte: u8) -> EntityId {
     EntityId::from_bytes([byte; 16])
@@ -58,6 +73,8 @@ fn fact(subject: u8, predicate: u32) -> MemoryClaim {
         predicate: PredicateId::from(predicate),
         object: None,
         denied: false,
+        modality: ClaimModality::Actual,
+        since: None,
     }
 }
 
@@ -76,16 +93,30 @@ fn denied(claim: MemoryClaim) -> MemoryClaim {
     }
 }
 
-fn memory(claims: Vec<MemoryClaim>) -> Evidence {
-    Evidence {
-        claims,
-        mentions: Vec::new(),
+/// `claim` as an intent rather than an act.
+fn intended(claim: MemoryClaim) -> MemoryClaim {
+    MemoryClaim {
+        modality: ClaimModality::Intended,
+        ..claim
     }
+}
+
+/// `claim`, holding from the world-time instant `at`.
+fn dated(claim: MemoryClaim, at: u64) -> MemoryClaim {
+    MemoryClaim {
+        since: Some(at),
+        ..claim
+    }
+}
+
+fn memory(claims: Vec<MemoryClaim>) -> Evidence {
+    mentioning(&[], claims)
 }
 
 /// A memory holding `claims` that mentions `mentions`.
 fn mentioning(mentions: &[u8], claims: Vec<MemoryClaim>) -> Evidence {
     Evidence {
+        memory: next_memory(),
         claims,
         mentions: entities(mentions),
     }
@@ -266,23 +297,26 @@ fn the_holders_own_denials_in_two_memories_contradict_its_premise() {
 
 #[test]
 fn the_strongest_answering_memory_supporting_the_premise_is_never_outweighed() {
+    // The affirmation holds from after both denials, so it ends them.
     let check = judged(
         &cue(&[NATE, TURTLES]),
         &unplaced(&[NATE, TURTLES], None),
         &[
-            memory(vec![about(NATE, HAVE, TURTLES)]),
-            memory(vec![denied(about(NATE, HAVE, TURTLES))]),
-            memory(vec![denied(about(NATE, HAVE, TURTLES))]),
+            memory(vec![dated(about(NATE, HAVE, TURTLES), 30)]),
+            memory(vec![dated(denied(about(NATE, HAVE, TURTLES)), 10)]),
+            memory(vec![dated(denied(about(NATE, HAVE, TURTLES)), 20)]),
         ],
     );
     assert_eq!(check.state(), PremiseState::Supported);
+    assert!(check.contested().is_empty());
+    // A later denial ends the affirmation, and two denials contradict.
     let weaker = judged(
         &cue(&[NATE, TURTLES]),
         &unplaced(&[NATE, TURTLES], None),
         &[
-            memory(vec![denied(about(NATE, HAVE, TURTLES))]),
-            memory(vec![about(NATE, HAVE, TURTLES)]),
-            memory(vec![denied(about(NATE, HAVE, TURTLES))]),
+            memory(vec![dated(denied(about(NATE, HAVE, TURTLES)), 30)]),
+            memory(vec![dated(about(NATE, HAVE, TURTLES), 10)]),
+            memory(vec![dated(denied(about(NATE, HAVE, TURTLES)), 20)]),
         ],
     );
     assert_eq!(weaker.state(), PremiseState::Contradicted);
@@ -413,11 +447,24 @@ fn places_the_speaker_visited_held_by_the_answering_memories_support_their_quest
         &premise,
         &unplaced(&[MOMA, MET], None),
         &[
-            mentioning(&[MET], Vec::new()),
+            mentioning(&[MET], vec![fact(SPEAKER, ATTEND)]),
             mentioning(&[MOMA], vec![fact(SPEAKER, TOUR)]),
         ],
     );
     assert_eq!(mentioned.state(), PremiseState::Supported);
+    // A mention in a memory stating nothing actual, or only committing to
+    // the place, holds nothing.
+    for met in [
+        mentioning(&[MET], Vec::new()),
+        mentioning(&[MET], vec![intended(about(SPEAKER, VISIT, MET))]),
+    ] {
+        let unheld = judged(
+            &premise,
+            &unplaced(&[MOMA, MET], None),
+            &[met, mentioning(&[MOMA], vec![fact(SPEAKER, TOUR)])],
+        );
+        assert_eq!(unheld.state(), PremiseState::NoEvidence);
+    }
 }
 
 #[test]
@@ -502,6 +549,7 @@ fn answering(before: usize, named: &[u8]) -> Vec<(f32, MemoryClaims)> {
             (
                 0.9,
                 MemoryClaims {
+                    memory: next_memory(),
                     claims: vec![about(SPEAKER, VISIT, BROOKLYN)],
                     mentions: entities(&[BROOKLYN]),
                 },
@@ -512,6 +560,7 @@ fn answering(before: usize, named: &[u8]) -> Vec<(f32, MemoryClaims)> {
         hits.push((
             0.9,
             MemoryClaims {
+                memory: next_memory(),
                 claims: vec![about(SPEAKER, VISIT, *place)],
                 mentions: entities(&[*place]),
             },
@@ -541,4 +590,209 @@ fn each_further_named_place_widens_the_answering_memories_read_by_one() {
     let mut weak = answering(0, &[MET]);
     weak.push((0.1, answering(0, &[MOMA]).remove(0).1));
     assert_eq!(judge(weak), PremiseState::NoEvidence);
+}
+
+#[test]
+fn an_affirmed_and_a_denied_claim_nothing_orders_contest_the_premise_and_name_both_memories() {
+    // "How did I build the routes?" over "I never wrote the routes" and "I
+    // implemented the routes", said on one day.
+    let never = mentioning(
+        &[ROUTES],
+        vec![dated(denied(about(SPEAKER, WRITE, ROUTES)), 5)],
+    );
+    let implemented = mentioning(&[ROUTES], vec![dated(about(SPEAKER, IMPLEMENT, ROUTES), 5)]);
+    let memories = [never.memory, implemented.memory];
+    let check = judged(
+        &cue(&[ROUTES]),
+        &unplaced(&[ROUTES], None),
+        &[never, implemented],
+    );
+    assert_eq!(check.state(), PremiseState::Contested);
+    assert_eq!(check.found(), [entity(ROUTES)]);
+    assert_eq!(check.contested(), memories);
+    assert_eq!(PremiseWire::from(&check).state, PremiseStateWire::Contested);
+    // Undated claims are not ordered either.
+    let undated = judged(
+        &cue(&[ROUTES]),
+        &unplaced(&[ROUTES], None),
+        &[
+            memory(vec![denied(about(SPEAKER, WRITE, ROUTES))]),
+            memory(vec![about(SPEAKER, IMPLEMENT, ROUTES)]),
+        ],
+    );
+    assert_eq!(undated.state(), PremiseState::Contested);
+}
+
+#[test]
+fn a_named_holders_own_affirmation_and_denial_on_one_day_contest_its_premise() {
+    // "How long has Nate had his turtles?" over "Nate has turtles" and "Nate
+    // never had turtles", said the same day.
+    let check = judged(
+        &cue(&[NATE, TURTLES]),
+        &role(&[NATE], &[TURTLES], None),
+        &[
+            memory(vec![dated(denied(about(NATE, HAVE, TURTLES)), 5)]),
+            memory(vec![fact(JOANNA, SEE)]),
+            memory(vec![dated(about(NATE, HAVE, TURTLES), 5)]),
+        ],
+    );
+    assert_eq!(check.state(), PremiseState::Contested);
+    assert_eq!(check.found(), [entity(NATE)]);
+    assert_eq!(check.contested().len(), 2);
+}
+
+#[test]
+fn a_later_claim_ends_the_earlier_opposite_one_and_nothing_is_contested() {
+    for (never_at, implemented_at, state) in [
+        (5, 9, PremiseState::Supported),
+        (9, 5, PremiseState::NoEvidence),
+    ] {
+        let check = judged(
+            &cue(&[ROUTES]),
+            &unplaced(&[ROUTES], None),
+            &[
+                memory(vec![dated(denied(about(SPEAKER, WRITE, ROUTES)), never_at)]),
+                memory(vec![dated(
+                    about(SPEAKER, IMPLEMENT, ROUTES),
+                    implemented_at,
+                )]),
+            ],
+        );
+        assert_eq!(check.state(), state, "never at {never_at}");
+        assert!(check.contested().is_empty());
+    }
+}
+
+#[test]
+fn an_intent_and_an_actual_claim_never_contest() {
+    // "I'm trying to integrate the login module" beside "I never integrated
+    // the login module", on one day.
+    let elements = unplaced(&[LOGIN_MODULE], Some(INTEGRATE));
+    let trying = intended(dated(about(SPEAKER, INTEGRATE, LOGIN_MODULE), 5));
+    let never = dated(denied(about(SPEAKER, INTEGRATE, LOGIN_MODULE)), 5);
+    let check = judged(
+        &cue(&[LOGIN_MODULE]),
+        &elements,
+        &[
+            mentioning(&[LOGIN_MODULE], vec![trying]),
+            mentioning(&[LOGIN_MODULE], vec![never]),
+        ],
+    );
+    assert_ne!(check.state(), PremiseState::Contested);
+    assert!(check.contested().is_empty());
+    // An intended denial never contests an actual affirmation either.
+    let done = judged(
+        &cue(&[LOGIN_MODULE]),
+        &elements,
+        &[
+            memory(vec![intended(never)]),
+            memory(vec![dated(about(SPEAKER, INTEGRATE, LOGIN_MODULE), 5)]),
+        ],
+    );
+    assert_eq!(done.state(), PremiseState::Supported);
+}
+
+#[test]
+fn an_act_held_only_as_an_intent_has_no_evidence() {
+    // "How did I integrate the login module?" over "I'm trying to integrate
+    // the login module".
+    let trying = about(SPEAKER, INTEGRATE, LOGIN_MODULE);
+    for elements in [
+        unplaced(&[LOGIN_MODULE], Some(INTEGRATE)),
+        unplaced(&[LOGIN_MODULE], None),
+    ] {
+        let intent = judged(
+            &cue(&[LOGIN_MODULE]),
+            &elements,
+            &[mentioning(&[LOGIN_MODULE], vec![intended(trying)])],
+        );
+        assert_eq!(intent.state(), PremiseState::NoEvidence);
+        let act = judged(
+            &cue(&[LOGIN_MODULE]),
+            &elements,
+            &[mentioning(&[LOGIN_MODULE], vec![trying])],
+        );
+        assert_eq!(act.state(), PremiseState::Supported);
+    }
+    // A holder's intent never supports the holder's premise.
+    let held = judged(
+        &cue(&[NATE, TURTLES]),
+        &role(&[NATE], &[TURTLES], None),
+        &[memory(vec![intended(about(NATE, HAVE, TURTLES))])],
+    );
+    assert_eq!(held.state(), PremiseState::NoEvidence);
+}
+
+#[test]
+fn things_held_only_in_a_wish_leave_the_speakers_question_without_evidence() {
+    // "How did the feedback influence the improvements I made?" over "I want
+    // improvements based on feedback": a wish files no claim, and its
+    // mentions hold nothing.
+    let wished = [mentioning(&[IMPROVEMENTS, FEEDBACK], Vec::new())];
+    let both = judged(
+        &cue(&[FEEDBACK, IMPROVEMENTS]),
+        &unplaced(&[FEEDBACK, IMPROVEMENTS], None),
+        &wished,
+    );
+    assert_eq!(both.state(), PremiseState::NoEvidence);
+    let one = judged(
+        &cue(&[IMPROVEMENTS]),
+        &unplaced(&[IMPROVEMENTS], None),
+        &wished,
+    );
+    assert_eq!(one.state(), PremiseState::NoEvidence);
+    // A thing someone unnamed actually made is held.
+    let made = judged(
+        &cue(&[IMPROVEMENTS]),
+        &unplaced(&[IMPROVEMENTS], None),
+        &[mentioning(
+            &[IMPROVEMENTS],
+            vec![about(SPEAKER, IMPLEMENT, IMPROVEMENTS)],
+        )],
+    );
+    assert_eq!(made.state(), PremiseState::Supported);
+}
+
+#[test]
+fn one_presupposed_name_that_holds_claims_of_its_own_is_not_judged_without_a_relation() {
+    // "How long has Nate had his snakes?": Nate holds claims, so the cue asks
+    // about a thing of his it does not place.
+    let evidence = [mentioning(&[NATE], vec![about(NATE, HAVE, TURTLES)])];
+    assert_eq!(
+        PremiseCheck::judge(&cue(&[NATE]), &unplaced(&[NATE], None), &evidence),
+        None
+    );
+    // The turtles are held, never holding: someone unnamed has them.
+    let turtles = judged(&cue(&[TURTLES]), &unplaced(&[TURTLES], None), &evidence);
+    assert_eq!(turtles.state(), PremiseState::Supported);
+}
+
+#[test]
+fn a_duty_in_force_bears_on_its_premise_and_never_contests_an_act() {
+    // "How often must I rotate the routes?" over "You must rotate the routes
+    // monthly": a duty is a norm in force, not a pending act.
+    let duty = |claim: MemoryClaim| MemoryClaim {
+        modality: ClaimModality::Required,
+        ..claim
+    };
+    let rule = judged(
+        &cue(&[ROUTES]),
+        &unplaced(&[ROUTES], None),
+        &[mentioning(
+            &[ROUTES],
+            vec![duty(about(SPEAKER, IMPLEMENT, ROUTES))],
+        )],
+    );
+    assert_eq!(rule.state(), PremiseState::Supported);
+    // "You must rotate the routes" beside "I never rotated the routes".
+    let unmet = judged(
+        &cue(&[ROUTES]),
+        &unplaced(&[ROUTES], None),
+        &[
+            memory(vec![dated(duty(about(SPEAKER, IMPLEMENT, ROUTES)), 5)]),
+            memory(vec![dated(denied(about(SPEAKER, IMPLEMENT, ROUTES)), 5)]),
+        ],
+    );
+    assert_ne!(unmet.state(), PremiseState::Contested);
+    assert!(unmet.contested().is_empty());
 }

@@ -57,6 +57,18 @@ impl RecordView {
     pub fn withdrawn(self, statement: &StatementMetadata) -> bool {
         withdrawn_by_operation(statement.currency) && !self.ended_later(statement)
     }
+
+    /// Whether `statement` stood contested at this view: its cell disputes
+    /// its value and no claim there is current. At an as-of instant, only a
+    /// contest that began at or before it.
+    pub fn contested(self, statement: &StatementMetadata) -> bool {
+        statement.tombstoned == 0
+            && statement.currency == currency_byte::CONTESTED
+            && match self {
+                Self::Present => true,
+                Self::AsOf(at) => statement.state_since_unix_nanos <= at,
+            }
+    }
 }
 
 /// The record-axis instant the record stopped believing `statement`, or

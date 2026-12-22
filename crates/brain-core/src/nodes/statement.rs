@@ -28,7 +28,9 @@
 //! superseded statement (record axis still active then); a query "what
 //! was true on April 1?" does not (object axis already closed).
 
-use crate::truth::claim::{Currency, Polarity, SourceGroup, TrustTier, WriterChannel};
+use crate::truth::claim::{
+    ClaimModality, Currency, Polarity, SourceGroup, TrustTier, WriterChannel,
+};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
@@ -470,6 +472,10 @@ pub struct Statement {
     /// Whether this claim affirms its object or denies it. Stored, never
     /// inferred from the text.
     pub polarity: Polarity,
+    /// Whether this claim states what holds or a commitment (an intent, an
+    /// arrangement, a duty or a permission). Stored, never inferred from the
+    /// text.
+    pub modality: ClaimModality,
     /// Provenance. A higher tier wins outright in a single-valued cell and
     /// between two claims naming one object; claims naming different objects
     /// of a multi-valued cell coexist whatever their tiers. A writer may lower
@@ -553,6 +559,7 @@ impl Statement {
     /// - `version = 1`
     /// - `superseded_by = None`, `supersedes = None`
     /// - `tombstoned = false`
+    /// - `modality = Actual`
     /// - `valid_from / valid_to / event_at / event_time = None` (caller may
     ///   override)
     #[must_use]
@@ -579,6 +586,7 @@ impl Statement {
             predicate,
             object,
             polarity,
+            modality: ClaimModality::Actual,
             tier,
             writer,
             asserted_by: None,

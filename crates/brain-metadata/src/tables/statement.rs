@@ -1019,6 +1019,10 @@ pub struct StatementMetadata {
     /// [`crate::statement::resolve::polarity_to_byte`]. Stored, never
     /// inferred from the text.
     pub polarity: u8,
+    /// Whether the claim states what holds or a commitment; see
+    /// [`crate::statement::resolve::modality_to_byte`]. Stored, never
+    /// inferred from the text.
+    pub modality: u8,
     /// Provenance tier; see [`crate::statement::resolve::tier_to_byte`]. A
     /// higher tier wins outright in a single-valued cell and between two claims
     /// naming one object; claims naming different objects of a multi-valued
@@ -1389,6 +1393,7 @@ pub fn metadata_from_statement(s: &Statement, scope: RowScope) -> StatementMetad
         currency: crate::statement::resolve::currency_to_byte(s.currency),
         state_since_unix_nanos: s.state_since_unix_nanos,
         polarity: crate::statement::resolve::polarity_to_byte(s.polarity),
+        modality: crate::statement::resolve::modality_to_byte(s.modality),
         tier: crate::statement::resolve::tier_to_byte(s.tier),
         writer_key_id: s.writer.key_id,
         writer_acts_as,
@@ -1462,6 +1467,7 @@ pub fn statement_from_metadata(m: &StatementMetadata) -> Option<Statement> {
         record_invalidated_at_unix_nanos: m.record_invalidated_at_unix_nanos,
         is_stateful: m.is_stateful != 0,
         polarity: crate::statement::resolve::polarity_from_byte(m.polarity)?,
+        modality: crate::statement::resolve::modality_from_byte(m.modality)?,
         tier: crate::statement::resolve::tier_from_byte(m.tier)?,
         writer,
         asserted_by: m.asserted_by_bytes.map(brain_core::SubjectId::from_bytes),

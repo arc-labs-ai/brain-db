@@ -87,8 +87,9 @@ pub use resolution::{
 };
 pub use truth::{
     highest_tier, resolve as resolve_claims, resolve_set as resolve_claim_set, CellMember, Claim,
-    ContestScope, Currency, NoHierarchy, Outcome, Polarity, PredicateFacts, Refinement, Rung,
-    SetVerdict, Side, SourceGroup, Standing, TrustTier, Verdict, WriterChannel, WriterIdentity,
+    ClaimModality, ContestScope, Currency, NoHierarchy, Outcome, Polarity, PredicateFacts,
+    Refinement, Rung, SetVerdict, Side, SourceGroup, Standing, TrustTier, Verdict, WriterChannel,
+    WriterIdentity,
 };
 pub use worker_state::{
     BackfillId, BackfillProgress, BackfillRange, BackfillRequest, WorkerPriority,

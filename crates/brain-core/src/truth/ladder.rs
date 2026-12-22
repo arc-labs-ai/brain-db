@@ -3,7 +3,10 @@
 //! Every pair of claims in a cell enters this ladder. The rungs run in a fixed
 //! order and each one either decides or passes to the next:
 //!
-//! 0. **Polarity** — the same object asserted and denied is a contest at once,
+//! 0. **Polarity** — one object named by an actual claim and by a commitment
+//!    (an intent, an arrangement, a duty or a permission) is two accounts:
+//!    they coexist whatever their polarities. Otherwise the same object
+//!    asserted and denied is a contest at once,
 //!    scoped to that object and not to the cell, unless world time orders the
 //!    two: on a volatile predicate, at one tier, with each claim dated at its
 //!    own instant, the later claim holds the object from its start and the
@@ -51,7 +54,7 @@ use crate::nodes::{
     kinds::Cardinality,
     statement::{StatementObject, SubjectRef},
 };
-use crate::truth::claim::{Polarity, TrustTier, WriterChannel};
+use crate::truth::claim::{ClaimModality, Polarity, TrustTier, WriterChannel};
 
 /// What the ladder is told about the predicate the cell belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +83,8 @@ pub struct Claim<'a> {
     pub subject: &'a SubjectRef,
     pub object: &'a StatementObject,
     pub polarity: Polarity,
+    /// Whether the claim states what holds or a commitment.
+    pub modality: ClaimModality,
     pub tier: TrustTier,
     /// When the claim became true in the world. Open-ended if `None`.
     pub valid_from: Option<u64>,
@@ -226,6 +231,15 @@ pub fn resolve(
     now: u64,
 ) -> Verdict {
     let same_object = left.object == right.object;
+
+    // Rung 0 — modality. One object held as an act and as a commitment are
+    // different accounts: an intent never affirms the act, a denial of the
+    // act never denies the intent, and neither folds into or displaces the
+    // other. Different values of one cell meet on the later rungs whatever
+    // their modality, so a scheduled value takes the cell over at its start.
+    if same_object && left.modality.is_actual() != right.modality.is_actual() {
+        return Verdict::at(Rung::Polarity, Outcome::Coexist);
+    }
 
     // Rung 0 — polarity. A denial of the same object contradicts it whatever
     // the cardinality, and is never a re-assertion, unless world time orders
@@ -702,6 +716,7 @@ mod tests {
         subject: &'a SubjectRef,
         object: &'a StatementObject,
         polarity: Polarity,
+        modality: ClaimModality,
         tier: TrustTier,
         valid_from: Option<u64>,
         writer: WriterChannel,
@@ -712,10 +727,15 @@ mod tests {
                 subject,
                 object,
                 polarity: Polarity::Affirmed,
+                modality: ClaimModality::Actual,
                 tier,
                 valid_from: None,
                 writer: BACKEND,
             }
+        }
+        fn intended(mut self) -> Self {
+            self.modality = ClaimModality::Intended;
+            self
         }
         fn denied(mut self) -> Self {
             self.polarity = Polarity::Denied;
@@ -734,6 +754,7 @@ mod tests {
                 subject: self.subject,
                 object: self.object,
                 polarity: self.polarity,
+                modality: self.modality,
                 tier: self.tier,
                 valid_from: self.valid_from,
                 writer: self.writer,
@@ -779,6 +800,26 @@ mod tests {
             resolve(&inc.c(), &cur.c(), &single(false), &NoHierarchy, NOW).rung,
             Rung::Polarity
         );
+    }
+
+    /// "I'm trying to integrate the login module" beside "I never integrated
+    /// the login module" at one instant: an intent and a denial of the act
+    /// never contest, nor does the act displace or fold into the intent, in
+    /// either order and at any tier.
+    #[test]
+    fn an_intent_and_an_actual_claim_of_one_object_coexist() {
+        let (s, o) = (subj(1), ent(7));
+        let intent = B::new(&s, &o, TrustTier::Observed).intended();
+        let never = B::new(&s, &o, TrustTier::Observed).denied();
+        let done = B::new(&s, &o, TrustTier::Curated);
+        for actual in [&never, &done] {
+            for (left, right) in [(intent.c(), actual.c()), (actual.c(), intent.c())] {
+                let verdict = resolve(&left, &right, &single(true), &NoHierarchy, NOW);
+                assert_eq!(verdict.outcome, Outcome::Coexist);
+            }
+        }
+        let contested = resolve(&never.c(), &done.c(), &single(true), &NoHierarchy, NOW);
+        assert_ne!(contested.outcome, Outcome::Coexist);
     }
 
     /// "She no longer lives in Berlin", dated after "she lives in Berlin" on a
@@ -1986,6 +2027,7 @@ mod highest_tier_tests {
             subject: s,
             object: o,
             polarity: Polarity::Affirmed,
+            modality: ClaimModality::Actual,
             tier,
             valid_from: None,
             writer: WriterChannel::first_party(1),

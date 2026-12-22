@@ -1072,6 +1072,8 @@ pub struct RecallWeight {
     /// withdrew, in `[0, 1]`; 0 for a memory evidencing no claim or more
     /// claims than a recall reads.
     withdrawn: f32,
+    /// Whether a claim the memory evidences stood contested.
+    contested: bool,
 }
 
 impl RecallWeight {
@@ -1102,6 +1104,12 @@ impl RecallWeight {
     /// The share of the memory's claims withdrawn by an operation, in `[0, 1]`.
     pub fn withdrawn_share(&self) -> f32 {
         self.withdrawn
+    }
+
+    /// Whether a claim the recall read of the memory stood contested: its
+    /// cell disputes its value and no claim there is current.
+    pub fn is_contested(&self) -> bool {
+        self.contested
     }
 
     /// The largest [`factor`](Self::factor) any weight reaches: full
@@ -1332,6 +1340,7 @@ impl RecallWeigher {
                 salience_now,
                 usage,
                 withdrawn: 0.0,
+                contested: false,
             }))
         })
     }
@@ -1348,25 +1357,26 @@ impl RecallWeigher {
     ) -> RecallResult<RecallWeight> {
         #[cfg(test)]
         self.evidence_accesses.set(self.evidence_accesses.get() + 1);
-        weight.withdrawn = match self.matched_withdrawn(memory, matched)? {
-            Some(share) => share,
+        (weight.withdrawn, weight.contested) = match self.matched_withdrawn(memory, matched)? {
+            Some(read) => read,
             None => self.evidence_withdrawn(memory)?,
         };
         Ok(weight)
     }
 
     /// The share of the claims among the first [`STALE_EVIDENCE_CLAIMS`] of
-    /// `matched` that `memory` evidences and an operation withdrew, or `None`
-    /// when `memory` evidences none of them. Claims and withdrawals are read
-    /// at the recall's [`RecordView`].
+    /// `matched` that `memory` evidences and an operation withdrew, with
+    /// whether one of them stood contested, or `None` when `memory` evidences
+    /// none of them. Claims, withdrawals and contests are read at the
+    /// recall's [`RecordView`].
     fn matched_withdrawn(
         &self,
         memory: MemoryId,
         matched: &[StatementId],
-    ) -> RecallResult<Option<f32>> {
+    ) -> RecallResult<Option<(f32, bool)>> {
         let memory = memory.to_be_bytes();
         let (namespace, space) = (self.scope.namespace_id, self.scope.space_id_bytes);
-        let (mut claims, mut withdrawn) = (0_usize, 0_usize);
+        let (mut claims, mut withdrawn, mut contested) = (0_usize, 0_usize, false);
         for statement in matched.iter().take(STALE_EVIDENCE_CLAIMS) {
             let statement = statement.to_bytes();
             if self
@@ -1392,8 +1402,9 @@ impl RecallWeigher {
             if self.view.withdrawn(&claim) {
                 withdrawn += 1;
             }
+            contested |= self.view.contested(&claim);
         }
-        Ok((claims > 0).then(|| withdrawn as f32 / claims as f32))
+        Ok((claims > 0).then(|| (withdrawn as f32 / claims as f32, contested)))
     }
 
     /// The cell and standing of the claim stored as `statement`, when it is a
@@ -1510,16 +1521,17 @@ impl RecallWeigher {
 
     /// The share of the claims `memory` evidences that were withdrawn by an
     /// operation, when it evidences between one and [`STALE_EVIDENCE_CLAIMS`]
-    /// claims; 0 otherwise. Claims and withdrawals are read at the recall's
+    /// claims; 0 otherwise. Beside it, whether a claim read stood contested.
+    /// Claims, withdrawals and contests are read at the recall's
     /// [`RecordView`].
-    fn evidence_withdrawn(&self, memory: MemoryId) -> RecallResult<f32> {
+    fn evidence_withdrawn(&self, memory: MemoryId) -> RecallResult<(f32, bool)> {
         let memory = memory.to_be_bytes();
         let (namespace, space) = (self.scope.namespace_id, self.scope.space_id_bytes);
         let entries = self
             .evidence
             .range((namespace, space, memory, [0; 16])..=(namespace, space, memory, [0xFF; 16]))
             .map_err(ResidentSpaceRecordsError::from)?;
-        let (mut claims, mut withdrawn) = (0_usize, 0_usize);
+        let (mut claims, mut withdrawn, mut contested) = (0_usize, 0_usize, false);
         for entry in entries {
             let (key, _) = entry.map_err(ResidentSpaceRecordsError::from)?;
             let Some(claim) = self
@@ -1535,17 +1547,19 @@ impl RecallWeigher {
             }
             claims += 1;
             if claims > STALE_EVIDENCE_CLAIMS {
-                return Ok(0.0);
+                return Ok((0.0, contested));
             }
             if self.view.withdrawn(&claim) {
                 withdrawn += 1;
             }
+            contested |= self.view.contested(&claim);
         }
-        Ok(if claims == 0 {
+        let share = if claims == 0 {
             0.0
         } else {
             withdrawn as f32 / claims as f32
-        })
+        };
+        Ok((share, contested))
     }
 }
 

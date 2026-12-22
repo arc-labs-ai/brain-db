@@ -70,6 +70,59 @@ impl Polarity {
     }
 }
 
+/// Whether a claim states what holds or what an agent has committed to bring
+/// about. Only an asserted fact files a claim, so a claim is actual or one of
+/// the commitments; a possible, desired or advised fact files none.
+///
+/// - "I integrated the login module" → `Actual`.
+/// - "I'm trying to integrate the login module" → `Intended`.
+///
+/// An actual claim and a commitment never decide each other: an intent does
+/// not affirm the act, and a denial of the act does not deny the intent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ClaimModality {
+    Actual,
+    Intended,
+    Scheduled,
+    Required,
+    Permitted,
+}
+
+impl ClaimModality {
+    /// The modality of a claim filed from a fact of `modality`; `None` for a
+    /// fact the source does not assert, which files no claim.
+    #[must_use]
+    pub const fn of(modality: crate::nodes::Modality) -> Option<Self> {
+        use crate::nodes::Modality;
+        Some(match modality {
+            Modality::Actual => Self::Actual,
+            Modality::Intended => Self::Intended,
+            Modality::Scheduled => Self::Scheduled,
+            Modality::Required => Self::Required,
+            Modality::Permitted => Self::Permitted,
+            Modality::Possible
+            | Modality::Expected
+            | Modality::Desired
+            | Modality::Counterfactual
+            | Modality::Recommended => return None,
+        })
+    }
+
+    /// Whether the claim states what holds rather than a commitment.
+    #[must_use]
+    pub const fn is_actual(self) -> bool {
+        matches!(self, Self::Actual)
+    }
+
+    /// Whether the claim states what an agent means to bring about and has
+    /// not: an intent or an arrangement. A duty or a permission is a norm in
+    /// force, not a pending act.
+    #[must_use]
+    pub const fn is_pending(self) -> bool {
+        matches!(self, Self::Intended | Self::Scheduled)
+    }
+}
+
 /// The channel a claim was written through.
 ///
 /// `acts_as` names the subject a delegated write was made on behalf of. A claim

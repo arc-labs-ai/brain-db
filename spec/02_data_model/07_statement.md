@@ -119,6 +119,12 @@ A `one` property is stateful and volatile, so in its cell:
   earlier claim's end while it is still the one the merge set. A plan and a
   claim with the same `valid_from`, or a plan against a claim with none,
   coexist;
+- one value named by an actual claim and by a commitment (modality
+  `intended`, `scheduled`, `required` or `permitted`) is two accounts that
+  coexist whatever their polarities, so "I'm trying to integrate X" beside
+  "I never integrated X" opens no contest, and "I integrated X" neither folds
+  into nor displaces the intent. Different values meet as any two values do,
+  so a scheduled value takes the cell over at its start;
 - a denied value (polarity `negative`: a value the memory rules out, corrects
   or replaces) contests only an affirmation of the same value, or of a value
   the refinement hierarchy places under it. Beside an affirmed different value,
@@ -172,6 +178,9 @@ struct StatementRow {
     subject: EntityId,
     predicate: PredicateId,
     object: StatementObject,
+    modality: ClaimModality,  // Actual | Intended | Scheduled | Required
+                              // | Permitted: what holds, or a commitment;
+                              // only an asserted fact files a claim
     confidence: f32,
     evidence: Vec<MemoryId>,
     extractor_id: ExtractorId,

@@ -2260,7 +2260,8 @@ pub struct PremiseWire {
     pub asked: Vec<WireUuid>,
     /// For `Supported`, the named entities that hold a matching fact; for
     /// `Contradicted`, the other subjects that hold the fact the cue asks
-    /// about; empty for `NoEvidence`.
+    /// about; for `Contested`, the entities whose facts disagree; empty for
+    /// `NoEvidence`.
     #[serde(with = "crate::cbor::vec_byte_array16")]
     pub found: Vec<WireUuid>,
 }
@@ -2275,8 +2276,28 @@ pub enum PremiseStateWire {
     /// The facts that match the cue hold for other subjects and for none of
     /// the named entities: the question's premise attributes them wrongly.
     Contradicted = 2,
-    /// No fact matched the cue.
+    /// No fact matched the cue. A commitment (an intent, an arrangement, a
+    /// duty or a permission) never supports a premise: a cue's premise held
+    /// only as an intent has no evidence.
     NoEvidence = 3,
+    /// The answering memories hold facts that affirm the premise and facts
+    /// that deny it, and nothing orders them in time: no later fact ends the
+    /// other. Every hit holding one of them carries
+    /// [`recall_hit_flags::CONTESTED`]. An intent and an actual fact never
+    /// contest.
+    Contested = 4,
+}
+
+/// The read-time bits of [`MemoryResult::flags`] a recall decides; the
+/// stored bits (`ACTIVE = 0x1`, `HARD_FORGOTTEN = 0x2`, `PINNED = 0x4`) come
+/// from the memory row.
+pub mod recall_hit_flags {
+    /// Every claim the memory evidences was withdrawn by an operation.
+    pub const STALE: u32 = 1 << 3;
+    /// The memory evidences a claim in a contested state, or a fact in an
+    /// unordered conflict over the cue's premise
+    /// ([`super::PremiseStateWire::Contested`]).
+    pub const CONTESTED: u32 = 1 << 4;
 }
 
 /// One claim in a shaped answer — the value the resolution ladder read out
@@ -3305,15 +3326,19 @@ pub struct MemoryResult {
     /// the moment this memory was written."
     pub lsn: u64,
     /// Status flags: `ACTIVE = 0x1`, `HARD_FORGOTTEN = 0x2`,
-    /// `PINNED = 0x4`, `STALE = 0x8`. Bits `4..=31` are reserved and always
-    /// clear.
+    /// `PINNED = 0x4`, `STALE = 0x8`, `CONTESTED = 0x10`. Bits `5..=31` are
+    /// reserved and always clear.
     ///
     /// `ACTIVE`, `HARD_FORGOTTEN` and `PINNED` are the memory row's stored
     /// flags; no writer sets `PINNED`. On a recall from a created space,
     /// `STALE` is decided when the recall runs: it is set when the memory
     /// evidences at least one claim and every claim it evidences was
     /// superseded, retracted or voided, and such a memory ranks at half its
-    /// score. A contested claim does not make its evidence stale. Whether a
+    /// score. A contested claim does not make its evidence stale.
+    /// `CONTESTED` is decided when the recall runs too: it is set when the
+    /// memory evidences a claim whose cell is contested, or holds a fact in an
+    /// unordered conflict over the cue's premise (the premise is then
+    /// `Contested`). Whether a
     /// row is a consolidation summary is carried by
     /// `consolidated_at_unix_nanos`, not by a flag bit.
     pub flags: u32,

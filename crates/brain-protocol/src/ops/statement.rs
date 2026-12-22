@@ -960,9 +960,10 @@ impl StatementView {
             record_invalidated_at_unix_nanos: None,
             polarity: polarity_from_wire(self.polarity),
             // Truth-state fields the wire struct does not carry yet. A
-            // decoded statement is observed rather than asserted, carries
-            // no delegated channel, and is current as of the instant it
-            // was extracted.
+            // decoded statement states what holds, is observed rather than
+            // asserted, carries no delegated channel, and is current as of
+            // the instant it was extracted.
+            modality: brain_core::ClaimModality::Actual,
             tier: brain_core::TrustTier::Observed,
             writer,
             // The view names no end user, so none is recoverable here, and

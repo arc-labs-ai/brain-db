@@ -34,9 +34,9 @@
 
 use crate::StatementWriteTransaction;
 use brain_core::{
-    CellMember, ContestScope, Currency, EntityId, EvidenceEntry, NoHierarchy, Outcome, Polarity,
-    Predicate, PredicateFacts, Refinement, Side, Standing, Statement, StatementId, StatementKind,
-    TrustTier,
+    CellMember, ClaimModality, ContestScope, Currency, EntityId, EvidenceEntry, NoHierarchy,
+    Outcome, Polarity, Predicate, PredicateFacts, Refinement, Side, Standing, Statement,
+    StatementId, StatementKind, TrustTier,
 };
 use redb::{ReadableTable, WriteTransaction};
 
@@ -127,6 +127,41 @@ pub const fn polarity_from_byte(b: u8) -> Option<Polarity> {
     Some(match b {
         polarity_byte::AFFIRMED => Polarity::Affirmed,
         polarity_byte::DENIED => Polarity::Denied,
+        _ => return None,
+    })
+}
+
+/// The stored byte for each [`ClaimModality`]. Stable; never reassigned.
+pub mod modality_byte {
+    pub const ACTUAL: u8 = 0;
+    pub const INTENDED: u8 = 1;
+    pub const SCHEDULED: u8 = 2;
+    pub const REQUIRED: u8 = 3;
+    pub const PERMITTED: u8 = 4;
+}
+
+/// The stored byte for a claim's modality.
+#[must_use]
+pub const fn modality_to_byte(m: ClaimModality) -> u8 {
+    match m {
+        ClaimModality::Actual => modality_byte::ACTUAL,
+        ClaimModality::Intended => modality_byte::INTENDED,
+        ClaimModality::Scheduled => modality_byte::SCHEDULED,
+        ClaimModality::Required => modality_byte::REQUIRED,
+        ClaimModality::Permitted => modality_byte::PERMITTED,
+    }
+}
+
+/// Decode a stored modality byte. An unrecognised byte is corruption, not a
+/// default: reading an intent as an act reverses what the claim states.
+#[must_use]
+pub const fn modality_from_byte(b: u8) -> Option<ClaimModality> {
+    Some(match b {
+        modality_byte::ACTUAL => ClaimModality::Actual,
+        modality_byte::INTENDED => ClaimModality::Intended,
+        modality_byte::SCHEDULED => ClaimModality::Scheduled,
+        modality_byte::REQUIRED => ClaimModality::Required,
+        modality_byte::PERMITTED => ClaimModality::Permitted,
         _ => return None,
     })
 }

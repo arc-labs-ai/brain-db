@@ -1303,6 +1303,10 @@ impl ResidentRecall {
         let premise = output
             .premise()
             .map(brain_protocol::ops::memory::PremiseWire::from);
+        let premise_contested = output
+            .premise()
+            .map(|premise| premise.contested().to_vec())
+            .unwrap_or_default();
         let (matches, metrics) = output.into_parts();
         let mut ids = Vec::with_capacity(matches.len());
         let mut memories = Vec::with_capacity(matches.len());
@@ -1430,7 +1434,11 @@ impl ResidentRecall {
                 rerank_score: None,
                 salience_initial: row.salience_initial,
                 lsn: row.encoded_at_lsn,
-                flags: stale_evidence_flag(row.flags, weight.is_stale()),
+                flags: evidence_flags(
+                    row.flags,
+                    weight.is_stale(),
+                    weight.is_contested() || premise_contested.contains(&memory_id),
+                ),
                 consolidated_at_unix_nanos: row.consolidated_at_unix_nanos,
                 created_at: created_at.as_ref().map(Into::into),
                 promoted_assertion,
@@ -1516,14 +1524,19 @@ impl ResidentRecallStages {
 }
 
 /// The wire flags of a recalled memory: its stored flags, with `STALE` set
-/// exactly when every claim it evidences was withdrawn by an operation.
-fn stale_evidence_flag(stored: u32, stale: bool) -> u32 {
-    use brain_metadata::tables::memory::flags::STALE;
+/// exactly when every claim it evidences was withdrawn by an operation, and
+/// `CONTESTED` exactly when it evidences a contested claim or a fact in an
+/// unordered conflict over the cue's premise.
+fn evidence_flags(stored: u32, stale: bool, contested: bool) -> u32 {
+    use brain_protocol::ops::memory::recall_hit_flags::{CONTESTED, STALE};
+    let mut flags = stored & !(STALE | CONTESTED);
     if stale {
-        stored | STALE
-    } else {
-        stored & !STALE
+        flags |= STALE;
     }
+    if contested {
+        flags |= CONTESTED;
+    }
+    flags
 }
 
 /// Cuts a `SET` answer to the page after `after`, in statement-id order, and
@@ -4566,14 +4579,21 @@ pub mod tests {
 }
 
 #[cfg(test)]
-mod stale_flag_tests {
-    use super::stale_evidence_flag;
-    use brain_metadata::tables::memory::flags::{ACTIVE, STALE};
+mod evidence_flag_tests {
+    use super::evidence_flags;
+    use brain_metadata::tables::memory::flags::ACTIVE;
+    use brain_protocol::ops::memory::recall_hit_flags::{CONTESTED, STALE};
 
     #[test]
-    fn the_stale_flag_is_the_read_time_verdict() {
-        assert_eq!(stale_evidence_flag(ACTIVE, true), ACTIVE | STALE);
-        assert_eq!(stale_evidence_flag(ACTIVE | STALE, false), ACTIVE);
-        assert_eq!(stale_evidence_flag(ACTIVE, false), ACTIVE);
+    fn the_stale_and_contested_flags_are_the_read_time_verdicts() {
+        assert_eq!(evidence_flags(ACTIVE, true, false), ACTIVE | STALE);
+        assert_eq!(evidence_flags(ACTIVE | STALE, false, false), ACTIVE);
+        assert_eq!(evidence_flags(ACTIVE, false, false), ACTIVE);
+        assert_eq!(evidence_flags(ACTIVE, false, true), ACTIVE | CONTESTED);
+        assert_eq!(evidence_flags(ACTIVE | CONTESTED, false, false), ACTIVE);
+        assert_eq!(
+            evidence_flags(ACTIVE, true, true),
+            ACTIVE | STALE | CONTESTED
+        );
     }
 }

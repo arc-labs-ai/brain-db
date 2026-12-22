@@ -176,6 +176,7 @@ impl SourceClaims {
                     && s.predicate == statement.predicate
                     && s.kind == statement.kind
                     && s.polarity == statement.polarity
+                    && s.modality == statement.modality
                     && source.value == value
             })
             .max_by_key(|source| {
