@@ -48,7 +48,7 @@ use brain_metadata::tables::relation::{
 use brain_metadata::{
     ArtifactReader, GenerationReadKeys, HistoryEntry, HistoryPosition, HistoryRetention,
     HistorySection, HistorySnapshot, HistoryStoreError, PipelineStageState, RelatedCursor,
-    RelatedGroup, Stage, TextReader,
+    RelatedGroup, RelatedReadError, Stage, TextReader,
 };
 use brain_planner::executor::ResidentSpaceRead;
 use brain_protocol::envelope::response::EncodeStageArtifact;
@@ -970,10 +970,8 @@ impl<'a> MemoryLifecycleRead<'a> {
     ) -> Result<bool, OpError> {
         use brain_core::NodeRef;
 
-        match visible_memory_in(self.txn, self.scope, peer, self.now, self.grace, self.keys) {
-            Ok(peer) if !matches!(peer.lifecycle(), MemoryLifecycleWire::Forgotten { .. }) => {}
-            Ok(_) | Err(MemoryDetailError::NotFound) => return Ok(false),
-            Err(error) => return Err(lifecycle_storage(error)),
+        if !self.listed_peer(peer)? {
+            return Ok(false);
         }
         let (from, to) = match direction {
             MemoryLinkDirection::Outgoing => (memory, peer),
@@ -988,6 +986,21 @@ impl<'a> MemoryLifecycleRead<'a> {
         )
         .map(|edge| edge.is_some())
         .map_err(lifecycle_storage)
+    }
+
+    /// A peer that links and related groups list: visible in the caller's
+    /// space and not forgotten. A peer that is gone, past its restore window,
+    /// erased with its subject or forgotten is not listed; only a storage
+    /// fault is an error.
+    fn listed_peer(&self, peer: MemoryId) -> Result<bool, OpError> {
+        match visible_memory_in(self.txn, self.scope, peer, self.now, self.grace, self.keys) {
+            Ok(peer) => Ok(!matches!(
+                peer.lifecycle(),
+                MemoryLifecycleWire::Forgotten { .. }
+            )),
+            Err(MemoryDetailError::NotFound) => Ok(false),
+            Err(error) => Err(lifecycle_storage(error)),
+        }
     }
 
     fn link_endpoint_active_at(
@@ -1143,8 +1156,12 @@ impl<'a> MemoryLifecycleRead<'a> {
                 group,
                 limit.get(),
                 after,
+                |peer| self.listed_peer(peer),
             )
-            .map_err(lifecycle_storage)?;
+            .map_err(|error| match error {
+                RelatedReadError::Index(cause) => lifecycle_storage(cause),
+                RelatedReadError::Peer(error) => error,
+            })?;
             // Divide the frame budget among the requested groups, including
             // map overhead and one continuation token per group.
             let group_count = if selected.is_some() {
@@ -1156,7 +1173,9 @@ impl<'a> MemoryLifecycleRead<'a> {
             let mut items = Vec::with_capacity(page.items.len());
             let mut next = page.next;
             for (index, item) in page.items.iter().enumerate() {
-                let detail = memory_detail_in(
+                // A listed peer whose text its subject's key no longer opens
+                // is absent, like any memory that is not found.
+                let detail = match memory_detail_in(
                     self.txn,
                     self.scope,
                     self.generation,
@@ -1164,8 +1183,11 @@ impl<'a> MemoryLifecycleRead<'a> {
                     self.now,
                     self.grace,
                     self.keys,
-                )
-                .map_err(lifecycle_storage)?;
+                ) {
+                    Ok(detail) => detail,
+                    Err(MemoryDetailError::NotFound) => continue,
+                    Err(error) => return Err(lifecycle_storage(error)),
+                };
                 let row_bytes = detail.memory.text.len()
                     + detail.memory.speaker.as_ref().map_or(0, String::len)
                     + 512;

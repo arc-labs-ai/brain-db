@@ -768,8 +768,8 @@ pub struct MemoryRelatedItem {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MemoryRelatedGroup {
     pub group: MemoryRelatedGroupKind,
-    /// Distinct related memories when `count_exact`; otherwise the group's
-    /// evidence pair count, an upper bound on them.
+    /// Distinct listed related memories when `count_exact`; otherwise the
+    /// group's index count, an upper bound on them.
     pub count: u64,
     pub count_exact: bool,
     /// Items in descending strength order.

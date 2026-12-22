@@ -699,6 +699,174 @@ async fn memories_lifecycle_history_retention_related_and_as_of() {
     server.stop().await;
 }
 
+/// One related group of `memory`, read `limit` rows at a time from `cursor`.
+async fn related_group(
+    client: &mut Client,
+    memory_id: u128,
+    group: MemoryRelatedGroupKind,
+    limit: u32,
+    cursor: Vec<u8>,
+) -> MemoryRelatedGroup {
+    let (_, response) = client
+        .call(RequestBody::MemoryRelated(MemoryRelatedRequest {
+            memory_id,
+            limit,
+            group: Some(group),
+            cursor,
+            act_as: caller(HOME),
+        }))
+        .await;
+    let ResponseBody::MemoryRelated(answer) = response else {
+        panic!("related {group:?}: {response:?}")
+    };
+    let [one] = <[MemoryRelatedGroup; 1]>::try_from(answer.groups).expect("one group");
+    assert_eq!(one.group, group);
+    assert!(one.items.len() <= limit as usize);
+    one
+}
+
+/// Every related memory of `memory` in `group`, paging one row at a time
+/// until a page ends the group.
+async fn related_ids(
+    client: &mut Client,
+    memory_id: u128,
+    group: MemoryRelatedGroupKind,
+) -> Vec<u128> {
+    let mut ids = Vec::new();
+    let mut cursor = Vec::new();
+    for _ in 0..8 {
+        let page = related_group(client, memory_id, group, 1, cursor.clone()).await;
+        ids.extend(page.items.iter().map(|item| item.memory.memory_id));
+        if page.next_cursor.is_empty() {
+            return ids;
+        }
+        assert_ne!(page.next_cursor, cursor);
+        cursor = page.next_cursor;
+    }
+    panic!("related {group:?} did not exhaust")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn memories_lifecycle_related_skips_forgotten_peers() {
+    let data = tempfile::tempdir().unwrap();
+    let provider = support_compose::composer().await;
+    let server = start_composing(data.path(), &provider).await;
+    let mut client = create_composing_spaces(&server).await;
+    let mut ids = Vec::new();
+    for text in [
+        "A. Johnson thanked B. Smith.",
+        "A. Johnson called C. Brown.",
+        "A. Johnson met D. Green.",
+        "A. Johnson paid E. White.",
+        "A. Johnson hired F. Black.",
+    ] {
+        let id = client.encode(HOME, OWNER, text).await.memory_id;
+        wait_extraction(
+            &mut client,
+            id,
+            |state| state == MemoryPipelineStageStateWire::Completed,
+            true,
+        )
+        .await;
+        ids.push(id);
+    }
+    let anchor = ids[0];
+    let (hard, soft, live) = (ids[1], ids[2], [ids[3], ids[4]]);
+    let (_, response) = client
+        .call(RequestBody::Link(LinkRequest {
+            source: anchor,
+            target: live[0],
+            kind: EdgeKindWire::Contradicts,
+            weight: 1.0,
+            txn_id: None,
+            act_as: caller(HOME),
+        }))
+        .await;
+    assert!(matches!(response, ResponseBody::Link(_)), "{response:?}");
+    let shared = MemoryRelatedGroupKind::SharedEntity;
+    let contradicts = MemoryRelatedGroupKind::Contradicts;
+    let all = related_group(&mut client, anchor, shared, 100, Vec::new()).await;
+    assert_eq!((all.count, all.count_exact), (4, true));
+    assert_eq!(related_ids(&mut client, anchor, shared).await, &ids[1..]);
+
+    for (memory_id, mode) in [(hard, ForgetMode::Hard), (soft, ForgetMode::Soft)] {
+        let (_, response) = client
+            .call(RequestBody::Forget(ForgetRequest {
+                memory_id,
+                mode,
+                txn_id: None,
+                act_as: caller(HOME),
+            }))
+            .await;
+        assert!(matches!(response, ResponseBody::Forget(_)), "{response:?}");
+    }
+
+    // Every group answers; the forgotten peers are neither listed nor counted.
+    let (_, response) = client
+        .call(RequestBody::MemoryRelated(MemoryRelatedRequest {
+            memory_id: anchor,
+            limit: 2,
+            group: None,
+            cursor: Vec::new(),
+            act_as: caller(HOME),
+        }))
+        .await;
+    let ResponseBody::MemoryRelated(answer) = response else {
+        panic!("related after forget: {response:?}")
+    };
+    assert_eq!(answer.groups.len(), 6);
+    for group in &answer.groups {
+        let listed: Vec<_> = group
+            .items
+            .iter()
+            .map(|item| item.memory.memory_id)
+            .collect();
+        match group.group {
+            MemoryRelatedGroupKind::SharedEntity => {
+                assert_eq!((group.count, group.count_exact), (2, true));
+                assert_eq!(listed, live);
+                assert!(group.next_cursor.is_empty());
+            }
+            MemoryRelatedGroupKind::Contradicts => {
+                assert_eq!((group.count, group.count_exact), (1, true));
+                assert_eq!(listed, [live[0]]);
+            }
+            _ => assert!(
+                !listed.contains(&hard) && !listed.contains(&soft),
+                "{group:?}"
+            ),
+        }
+    }
+
+    // A one-row page reads past both forgotten rows to the first live one,
+    // and its continuation reaches the second.
+    let first = related_group(&mut client, anchor, shared, 1, Vec::new()).await;
+    assert_eq!(first.items.len(), 1);
+    assert_eq!(first.items[0].memory.memory_id, live[0]);
+    assert!(!first.next_cursor.is_empty());
+    assert_eq!(related_ids(&mut client, anchor, shared).await, live);
+    assert_eq!(
+        related_ids(&mut client, anchor, contradicts).await,
+        [live[0]]
+    );
+
+    // A restored peer is listed again.
+    let (_, response) = client.call(restore(HOME, soft)).await;
+    assert!(matches!(response, ResponseBody::Restore(_)), "{response:?}");
+    let restored = related_group(&mut client, anchor, shared, 100, Vec::new()).await;
+    assert_eq!((restored.count, restored.count_exact), (3, true));
+    assert_eq!(
+        restored
+            .items
+            .iter()
+            .map(|item| item.memory.memory_id)
+            .collect::<Vec<_>>(),
+        [soft, live[0], live[1]]
+    );
+    drop(client);
+    server.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn memories_lifecycle_restore_refusals_leave_tombstone_and_history_unchanged() {
     let data = tempfile::tempdir().unwrap();

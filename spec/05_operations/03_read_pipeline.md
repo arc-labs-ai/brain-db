@@ -57,11 +57,15 @@ IDs in `shared_relation`); the other groups carry an empty `via`. A memory
 sharing two entities is one row with two `via` IDs. `shared_relation` joins
 memories whose facts back a relation between the same two entities under the
 same relation type, whatever words each relation carries. `supersedes` and
-`superseded_by` follow the `SUPERSEDES` memory edges. `count` is the number of
-distinct related memories, exact (`count_exact = true`) when the group holds at
-most 1,024 evidence pairs; above that it is the pair count, an upper bound,
-with `count_exact = false`. Continue a group using both its name and its
-`next_cursor`. The native memory row includes lifecycle state and can carry
+`superseded_by` follow the `SUPERSEDES` memory edges. A group lists only
+related memories that are visible and not forgotten: a related memory that is
+gone, past its restore window or forgotten is skipped, never an error, and a
+page keeps reading past such rows (at most 1,024 per page, then it ends with a
+`next_cursor` after the last row read). `count` is the number of distinct
+listed related memories, exact (`count_exact = true`) when a shared group holds
+at most 1,024 evidence pairs or a link group at most 1,024 peers; above that it
+is the group's index count, an upper bound, with `count_exact = false`.
+Continue a group using both its name and its `next_cursor`. The native memory row includes lifecycle state and can carry
 `forgotten_at` and `restore_until` for a forgotten memory.
 
 Both reads use server-issued opaque cursors bound to the effective scope,

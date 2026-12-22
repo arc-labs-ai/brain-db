@@ -369,7 +369,7 @@ pub use space_placement::{
 };
 pub use space_related::{
     related_page, set_related_link, set_related_membership, RelatedAnchor, RelatedCandidate,
-    RelatedCursor, RelatedGroup, RelatedIndexError, RelatedLink, RelatedPage,
+    RelatedCursor, RelatedGroup, RelatedIndexError, RelatedLink, RelatedPage, RelatedReadError,
 };
 pub use space_repair_journal::{
     purge_space_repair_intent, SpaceRepairIntent, SpaceRepairJournal, SpaceRepairJournalError,

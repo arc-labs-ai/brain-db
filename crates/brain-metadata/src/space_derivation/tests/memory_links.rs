@@ -36,7 +36,10 @@ fn related(
     group: RelatedGroup,
 ) -> (u64, bool, Vec<(MemoryId, usize)>) {
     let read = db.read_txn().unwrap();
-    let page = related_page(&read, scope(), owner, group, 100, None).unwrap();
+    let page = related_page(&read, scope(), owner, group, 100, None, |_| {
+        Ok::<_, std::convert::Infallible>(true)
+    })
+    .unwrap();
     let items = page
         .items
         .iter()

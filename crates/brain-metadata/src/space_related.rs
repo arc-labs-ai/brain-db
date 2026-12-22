@@ -163,6 +163,28 @@ pub enum RelatedIndexError {
     Limit,
 }
 
+/// A related read fails on its index or on the caller's peer check, each
+/// carrying its cause.
+#[derive(Debug, thiserror::Error)]
+pub enum RelatedReadError<E> {
+    #[error(transparent)]
+    Index(#[from] RelatedIndexError),
+    #[error("related peer check: {0}")]
+    Peer(E),
+}
+
+impl<E> From<redb::TableError> for RelatedReadError<E> {
+    fn from(cause: redb::TableError) -> Self {
+        Self::Index(cause.into())
+    }
+}
+
+impl<E> From<redb::StorageError> for RelatedReadError<E> {
+    fn from(cause: redb::StorageError) -> Self {
+        Self::Index(cause.into())
+    }
+}
+
 fn prefix(scope: RowScope, group: RelatedGroup, id: u128) -> Prefix {
     (scope.namespace_id, scope.space_id_bytes, group as u8, id)
 }
@@ -466,14 +488,19 @@ pub struct RelatedCandidate {
     pub via: Vec<u128>,
 }
 
-/// The most evidence pairs a shared group's distinct-memory count reads. A
-/// larger group reports its pair count as an upper bound.
+/// The most evidence pairs a shared group's distinct-memory count reads, and
+/// the most peers a link group's count reads. A larger group reports its index
+/// count as an upper bound.
 pub const RELATED_COUNT_SCAN: u64 = 1_024;
+
+/// The most unlisted rows one page reads past. A page that reaches it ends
+/// with a continuation after the last row it read, so every page advances.
+pub const RELATED_SKIP_SCAN: usize = 1_024;
 
 #[derive(Debug, Eq, PartialEq)]
 pub struct RelatedPage {
-    /// Distinct related memories when `count_exact`; otherwise the group's
-    /// evidence pair count, an upper bound on them.
+    /// Distinct listed related memories when `count_exact`; otherwise the
+    /// group's index count, an upper bound on them.
     pub count: u64,
     pub count_exact: bool,
     pub items: Vec<RelatedCandidate>,
@@ -488,59 +515,97 @@ impl RelatedPage {
     }
 }
 
-/// Reads one group from the caller-held space snapshot. Cursor scope and
-/// visibility are checked by the caller. Counts and pages share that snapshot.
+/// Reads one group from the caller-held space snapshot. Cursor scope is
+/// checked by the caller, and `listed` decides whether a related memory is
+/// shown: an unlisted memory is neither an item nor counted, and the page
+/// reads past it. Counts and pages share that snapshot.
 /// Every group lists each related memory once. A shared group places a memory
 /// at its strongest anchor (descending strength, ascending memory id, then
 /// ascending anchor id) and names every anchor it shares in `via`; it counts
-/// distinct memories exactly up to [`RELATED_COUNT_SCAN`] evidence pairs. The
-/// cursor retains the anchor id even when the group does not display it.
-pub fn related_page(
+/// distinct listed memories exactly up to [`RELATED_COUNT_SCAN`] evidence
+/// pairs, and a link group up to [`RELATED_COUNT_SCAN`] peers. The cursor
+/// retains the anchor id even when the group does not display it.
+pub fn related_page<E>(
     txn: &ReadTransaction,
     scope: RowScope,
     memory: MemoryId,
     group: RelatedGroup,
     limit: usize,
     after: Option<RelatedCursor>,
-) -> Result<RelatedPage, RelatedIndexError> {
-    query_page(txn, scope, memory, group, limit, after, || {})
+    listed: impl FnMut(MemoryId) -> Result<bool, E>,
+) -> Result<RelatedPage, RelatedReadError<E>> {
+    query_page(txn, scope, memory, group, limit, after, listed, || {})
 }
 
-fn query_page(
+/// The page under construction: rows arrive in page order and listed ones
+/// become items. A full page ends at the next listed row, so a continuation
+/// always leads to one; any page ends after reading past
+/// [`RELATED_SKIP_SCAN`] unlisted rows, continuing after the last one.
+struct PageFill {
+    page: RelatedPage,
+    limit: usize,
+    last: Option<RelatedCursor>,
+    skipped: usize,
+}
+
+impl PageFill {
+    /// Offers the next row; `false` once the page is complete.
+    fn offer<E>(
+        &mut self,
+        listed: &mut impl FnMut(MemoryId) -> Result<bool, E>,
+        rank: Rank,
+        anchor: u128,
+        via: Vec<u128>,
+    ) -> Result<bool, RelatedReadError<E>> {
+        let position = RelatedCursor { rank, via: anchor };
+        let memory = MemoryId::from_raw(rank.1);
+        if listed(memory).map_err(RelatedReadError::Peer)? {
+            if self.page.items.len() == self.limit {
+                self.page.next = self.last;
+                return Ok(false);
+            }
+            self.last = Some(position);
+            self.page.positions.push(position);
+            self.page.items.push(RelatedCandidate { memory, via });
+            return Ok(true);
+        }
+        self.last = Some(position);
+        self.skipped += 1;
+        if self.skipped == RELATED_SKIP_SCAN {
+            self.page.next = self.last;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn query_page<E>(
     txn: &ReadTransaction,
     scope: RowScope,
     memory: MemoryId,
     group: RelatedGroup,
     limit: usize,
     after: Option<RelatedCursor>,
+    mut listed: impl FnMut(MemoryId) -> Result<bool, E>,
     mut visit: impl FnMut(),
-) -> Result<RelatedPage, RelatedIndexError> {
+) -> Result<RelatedPage, RelatedReadError<E>> {
     if !(1..=100).contains(&limit) {
-        return Err(RelatedIndexError::Limit);
+        return Err(RelatedIndexError::Limit.into());
     }
     let owner = prefix(scope, group, memory.raw());
     let end = (u32::MAX, u128::MAX);
-    let mut page = RelatedPage {
-        count: 0,
-        count_exact: true,
-        items: Vec::new(),
-        next: None,
-        positions: Vec::new(),
-    };
-    let mut last = None;
-    let mut push = |rank: Rank, anchor, via: Vec<u128>| {
-        if page.items.len() == limit {
-            page.next = last;
-            return false;
-        }
-        let position = RelatedCursor { rank, via: anchor };
-        last = Some(position);
-        page.positions.push(position);
-        page.items.push(RelatedCandidate {
-            memory: MemoryId::from_raw(rank.1),
-            via,
-        });
-        true
+    let mut fill = PageFill {
+        page: RelatedPage {
+            count: 0,
+            count_exact: true,
+            items: Vec::new(),
+            next: None,
+            positions: Vec::new(),
+        },
+        limit,
+        last: None,
+        skipped: 0,
     };
     if group.shared() {
         let memberships = txn.open_table(MEMBERSHIPS)?;
@@ -613,7 +678,7 @@ fn query_page(
                 } else {
                     Vec::new()
                 };
-                if !push(rank, via, shown) {
+                if !fill.offer(&mut listed, rank, via, shown)? {
                     break;
                 }
             }
@@ -622,6 +687,7 @@ fn query_page(
                 heads.push(Reverse((key.value().1, via, stream)));
             }
         }
+        let mut page = fill.page;
         if pairs <= RELATED_COUNT_SCAN {
             let mut distinct = std::collections::HashSet::new();
             for &(via, own_key) in &anchors {
@@ -634,7 +700,7 @@ fn query_page(
                     }
                 }
             }
-            page.count = distinct.len() as u64;
+            page.count = count_listed(distinct, &mut listed)?;
         } else {
             page.count = pairs;
             page.count_exact = false;
@@ -643,7 +709,7 @@ fn query_page(
     }
 
     // A missing count row means an empty group.
-    page.count = txn
+    let indexed = txn
         .open_table(PEER_COUNTS)?
         .get(owner)?
         .map_or(0, |row| row.value());
@@ -655,11 +721,34 @@ fn query_page(
     for entry in peers.range((lower, Included((owner, end))))? {
         let (key, _) = entry?;
         visit();
-        if !push(key.value().1, 0, Vec::new()) {
+        if !fill.offer(&mut listed, key.value().1, 0, Vec::new())? {
             break;
         }
     }
+    let mut page = fill.page;
+    if indexed <= RELATED_COUNT_SCAN {
+        let mut all = Vec::new();
+        for entry in peers.range((owner, (0, 0))..=(owner, end))? {
+            all.push(entry?.0.value().1 .1);
+        }
+        page.count = count_listed(all, &mut listed)?;
+    } else {
+        page.count = indexed;
+        page.count_exact = false;
+    }
     Ok(page)
+}
+
+/// How many of these distinct related memories are listed.
+fn count_listed<E>(
+    peers: impl IntoIterator<Item = u128>,
+    listed: &mut impl FnMut(MemoryId) -> Result<bool, E>,
+) -> Result<u64, RelatedReadError<E>> {
+    let mut count = 0;
+    for peer in peers {
+        count += u64::from(listed(MemoryId::from_raw(peer)).map_err(RelatedReadError::Peer)?);
+    }
+    Ok(count)
 }
 
 #[cfg(all(test, not(miri)))]
@@ -724,6 +813,12 @@ mod tests {
     use super::*;
     use brain_core::{EvidenceEntry, ExtractorId, SourceGroup};
     use redb::{Database, ReadableDatabase, ReadableTableMetadata, TableHandle};
+    use std::convert::Infallible;
+
+    /// Lists every related memory.
+    fn all(_: MemoryId) -> Result<bool, Infallible> {
+        Ok(true)
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -778,7 +873,16 @@ mod tests {
 
         let read = db.read_txn().unwrap();
         let page = |scope, owner, after| {
-            related_page(&read, scope, owner, RelatedGroup::Contradicts, 2, after).unwrap()
+            related_page(
+                &read,
+                scope,
+                owner,
+                RelatedGroup::Contradicts,
+                2,
+                after,
+                all,
+            )
+            .unwrap()
         };
         let first = page(scope, owner, None);
         assert_eq!(first.count, 4);
@@ -809,7 +913,7 @@ mod tests {
             let read = db.read_txn().unwrap();
             for (id, expected) in [(owner, forward), (memory(3), reverse)] {
                 assert_eq!(
-                    related_page(&read, scope, id, RelatedGroup::Contradicts, 2, None)
+                    related_page(&read, scope, id, RelatedGroup::Contradicts, 2, None, all)
                         .unwrap()
                         .count,
                     expected,
@@ -913,6 +1017,7 @@ mod tests {
                 RelatedGroup::SharedEntity,
                 2,
                 None,
+                all,
                 || visited += 1,
             )
             .unwrap();
@@ -982,7 +1087,7 @@ mod tests {
         assert_eq!(first.count, 23);
         let shared = RelatedGroup::SharedEntity;
         let read = |snapshot: &ReadTransaction, id, group, after| {
-            related_page(snapshot, scope, id, group, 2, after).unwrap()
+            related_page(snapshot, scope, id, group, 2, after, all).unwrap()
         };
         let candidate = |slot, via: &[u128]| RelatedCandidate {
             memory: memory(slot),
@@ -1003,12 +1108,12 @@ mod tests {
 
         for limit in [0, 101] {
             assert!(matches!(
-                related_page(&pairs, scope, owner, shared, limit, None),
-                Err(RelatedIndexError::Limit)
+                related_page(&pairs, scope, owner, shared, limit, None, all),
+                Err(RelatedReadError::Index(RelatedIndexError::Limit))
             ));
         }
         for limit in [1, 100] {
-            let page = related_page(&pairs, scope, owner, shared, limit, None).unwrap();
+            let page = related_page(&pairs, scope, owner, shared, limit, None, all).unwrap();
             assert_eq!(page.count, 23);
             assert!(page.count_exact);
             assert_eq!(page.items, expected[..limit.min(expected.len())]);
@@ -1019,7 +1124,8 @@ mod tests {
         let mut paged = Vec::new();
         for chunk in expected.chunks(2) {
             let mut visits = 0;
-            let page = query_page(&pairs, scope, owner, shared, 2, cursor, || visits += 1).unwrap();
+            let page =
+                query_page(&pairs, scope, owner, shared, 2, cursor, all, || visits += 1).unwrap();
             // Two anchors, two rows, and at most two duplicate positions skipped.
             assert!(visits <= 2 * (2 + 1) + 2);
             assert_eq!(page.count, 23);
@@ -1110,7 +1216,7 @@ mod tests {
             .chain([3])
             .map(|slot| candidate(slot, &[10]))
             .collect();
-        let full = related_page(&reranked, scope, owner, shared, 100, None).unwrap();
+        let full = related_page(&reranked, scope, owner, shared, 100, None, all).unwrap();
         assert_eq!(full.count, page.count);
         assert_eq!(
             full.items, expected,
@@ -1126,5 +1232,124 @@ mod tests {
             cursor = ranked.next;
         }
         assert_eq!(cursor, None);
+    }
+
+    #[test]
+    fn memories_related_skips_unlisted_peers() {
+        let db = Database::builder()
+            .create_with_backend(redb::backends::InMemoryBackend::new())
+            .unwrap();
+        let scope = RowScope::from_bytes(7, [8; 16]);
+        let memory = |slot| MemoryId::pack(7, slot, 1);
+        let owner = memory(1);
+        let hub = memory(2000);
+        let w = db.begin_write().unwrap();
+        crate::space_link::materialize_space_link_tables(&w).unwrap();
+        for slot in 1..=6 {
+            set_related_membership(
+                &w,
+                scope,
+                RelatedAnchor::Entity(10),
+                memory(slot),
+                Some(600),
+            )
+            .unwrap();
+        }
+        for slot in 2000..=3029 {
+            set_related_membership(
+                &w,
+                scope,
+                RelatedAnchor::Entity(20),
+                memory(slot),
+                Some(600),
+            )
+            .unwrap();
+        }
+        for slot in [2, 3] {
+            set_related_link(
+                &w,
+                scope,
+                RelatedLink::Contradicts,
+                owner,
+                memory(slot),
+                1,
+                Some(5),
+            )
+            .unwrap();
+        }
+        w.commit().unwrap();
+        let read = db.begin_read().unwrap();
+        let gone = [memory(3), memory(4)];
+        let listed = |peer: MemoryId| Ok::<_, Infallible>(!gone.contains(&peer));
+        let peers = |page: &RelatedPage| {
+            page.items
+                .iter()
+                .map(|item| item.memory)
+                .collect::<Vec<_>>()
+        };
+
+        // Unlisted rows neither fill a page nor count; paging resumes after
+        // the last row read and loses no listed row.
+        let shared = |after| {
+            related_page(
+                &read,
+                scope,
+                owner,
+                RelatedGroup::SharedEntity,
+                2,
+                after,
+                listed,
+            )
+            .unwrap()
+        };
+        let first = shared(None);
+        assert_eq!((first.count, first.count_exact), (3, true));
+        assert_eq!(peers(&first), [memory(2), memory(5)]);
+        let second = shared(first.next);
+        assert_eq!(second.count, 3);
+        assert_eq!(peers(&second), [memory(6)]);
+        assert_eq!(second.next, None);
+
+        let link = |after| {
+            related_page(
+                &read,
+                scope,
+                owner,
+                RelatedGroup::Contradicts,
+                1,
+                after,
+                listed,
+            )
+            .unwrap()
+        };
+        let page = link(None);
+        assert_eq!((page.count, page.count_exact), (1, true));
+        assert_eq!(peers(&page), [memory(2)]);
+        assert_eq!(page.next, None);
+
+        // A page reads past at most RELATED_SKIP_SCAN unlisted rows, then
+        // ends with a continuation after the last row it read.
+        let last = memory(3029);
+        let only_last = |peer: MemoryId| Ok::<_, Infallible>(peer == last);
+        let hub_page = |after| {
+            related_page(
+                &read,
+                scope,
+                hub,
+                RelatedGroup::SharedEntity,
+                1,
+                after,
+                only_last,
+            )
+            .unwrap()
+        };
+        let first = hub_page(None);
+        assert_eq!((first.count, first.count_exact), (1029, false));
+        assert!(first.items.is_empty());
+        let skipped_to = memory(2000 + RELATED_SKIP_SCAN as u64);
+        assert_eq!(first.next.unwrap().parts().1, skipped_to);
+        let second = hub_page(first.next);
+        assert_eq!(peers(&second), [last]);
+        assert_eq!(second.next, None);
     }
 }
