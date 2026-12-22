@@ -48,6 +48,8 @@ pub const LLM_CONTEXT_FETCH_BUCKETS_SECONDS: &[f64] = &[
 ///   from `embedding` so dashboards can show how often the
 ///   disambiguator earns its cost.
 /// - `create` is the tier-5 fall-through that minted a fresh entity.
+/// - `known` is an exact-space admission naming an entity the space
+///   already held; the admission does not report which lookup matched it.
 ///
 /// Discriminants are append-only — they index counter slots that
 /// observability systems read by position. Reordering is a breaking
@@ -60,6 +62,7 @@ pub enum ResolverOutcome {
     Embedding = 3,
     Disambiguated = 4,
     Create = 5,
+    Known = 6,
 }
 
 impl ResolverOutcome {
@@ -251,6 +254,11 @@ impl ExtractorMetrics {
     /// outcome.
     pub fn inc_resolver_outcome(&self, outcome: ResolverOutcome) {
         self.resolver_outcome_total[outcome.idx()].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Adds `n` entity mentions resolved with `outcome`.
+    pub fn add_resolver_outcomes(&self, outcome: ResolverOutcome, n: u64) {
+        self.resolver_outcome_total[outcome.idx()].fetch_add(n, Ordering::Relaxed);
     }
 
     /// Observed once per LLM-tier dispatch — the approximate input

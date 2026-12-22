@@ -43,6 +43,7 @@ pub const RESOLVER_OUTCOME_LABELS: &[&str] = &[
     "embedding",
     "disambiguated",
     "create",
+    "known",
 ];
 
 /// Item kinds published by the `items_written_total` counter family

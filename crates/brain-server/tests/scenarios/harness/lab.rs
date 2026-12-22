@@ -514,6 +514,36 @@ impl Lab {
         }
     }
 
+    /// The sum of every sample of the counter `name` whose labels contain
+    /// `labels`, scraped from the server's admin `/metrics`.
+    pub async fn metric(&self, name: &str, labels: &str) -> u64 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut admin = tokio::net::TcpStream::connect(self.server.admin_addr)
+            .await
+            .expect("the admin listener accepts");
+        admin
+            .write_all(b"GET /metrics HTTP/1.0\r\nHost: localhost\r\n\r\n")
+            .await
+            .expect("the metrics request is sent");
+        let mut body = String::new();
+        admin
+            .read_to_string(&mut body)
+            .await
+            .expect("the metrics page is read");
+        body.lines()
+            .filter(|line| {
+                line.strip_prefix(name)
+                    .is_some_and(|rest| rest.starts_with('{') && rest.contains(labels))
+            })
+            .map(|line| {
+                line.rsplit(' ')
+                    .next()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or_else(|| panic!("an integer counter sample: {line}"))
+            })
+            .sum()
+    }
+
     pub async fn status(&mut self) -> SpaceStatusResponse {
         self.status_of(SPACE).await
     }

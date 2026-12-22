@@ -2002,7 +2002,7 @@ fn emit_extractor_metrics(out: &mut String, shards: &[ShardHandle]) {
     emit_header(
         out,
         "brain_extractor_resolver_outcome_total",
-        "Resolver tier that satisfied each entity mention.",
+        "How each entity mention resolved: the lookup tier that matched it, `create` for a new entity, or `known` for an entity the space already held.",
         "counter",
     );
     for shard in shards {

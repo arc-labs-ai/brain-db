@@ -60,6 +60,8 @@ struct ProviderCallObservation {
     started: OnceLock<Instant>,
     first_byte: OnceLock<Duration>,
     usage: [AtomicU64; 4],
+    /// Micro-USD the provider billed across the observed calls.
+    cost_micro_usd: AtomicU64,
 }
 
 impl ProviderCallDiagnostics {
@@ -71,6 +73,7 @@ impl ProviderCallDiagnostics {
             started: OnceLock::new(),
             first_byte: OnceLock::new(),
             usage: Default::default(),
+            cost_micro_usd: AtomicU64::new(0),
         }))
     }
 
@@ -83,6 +86,7 @@ impl ProviderCallDiagnostics {
             started: OnceLock::new(),
             first_byte: OnceLock::new(),
             usage: Default::default(),
+            cost_micro_usd: AtomicU64::new(0),
         }))
     }
 
@@ -115,6 +119,15 @@ impl ProviderCallDiagnostics {
         ]) {
             slot.fetch_add(tokens, Relaxed);
         }
+        self.0
+            .cost_micro_usd
+            .fetch_add(response.cost_micro_usd, Relaxed);
+    }
+
+    /// Micro-USD (1e-6 USD) the provider billed across every call this
+    /// observation saw, priced from each response's reported usage.
+    pub fn cost_micro_usd(&self) -> u64 {
+        self.0.cost_micro_usd.load(Relaxed)
     }
 
     pub fn usage(&self) -> [u64; 4] {
@@ -287,5 +300,28 @@ mod tests {
         assert_eq!(a, b);
         let c = model_id_hash("claude-sonnet-4-6");
         assert_ne!(a, c);
+    }
+
+    fn billed(cost_micro_usd: u64) -> LlmResponse {
+        LlmResponse {
+            content: String::new(),
+            tokens_in: 100,
+            tokens_out: 20,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 50,
+            cost_micro_usd,
+            model_version: "scenario-chat".to_owned(),
+            truncated: false,
+        }
+    }
+
+    #[test]
+    fn an_observation_sums_the_spend_of_every_billed_call() {
+        let observed = ProviderCallDiagnostics::timing_only();
+        assert_eq!(observed.cost_micro_usd(), 0);
+        observed.add_usage(&billed(1_200));
+        observed.clone().add_usage(&billed(35));
+        assert_eq!(observed.cost_micro_usd(), 1_235);
+        assert_eq!(observed.usage()[0], 300, "input tokens include cache reads");
     }
 }

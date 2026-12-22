@@ -72,8 +72,8 @@ use super::space_backoff::{
 };
 use super::space_entity_index::{SpaceEntityIndexPort, SpaceEntityPhase};
 use super::{
-    DerivationMemberOutcome, SpaceDerivationInput, SpaceDerivationMember, SpaceDerivationPort,
-    SpaceDerivationPortError, SpaceDerivationStages, SpaceDerivationTarget,
+    DerivationMemberOutcome, SpaceDerivationCommitted, SpaceDerivationInput, SpaceDerivationMember,
+    SpaceDerivationPort, SpaceDerivationPortError, SpaceDerivationStages, SpaceDerivationTarget,
     SPACE_TARGETS_PER_CYCLE,
 };
 use brain_core::nodes::assertion_derivation::{
@@ -123,7 +123,7 @@ use brain_metadata::tables::predicate::{PREDICATES_TABLE, PREDICATE_EMBEDDINGS_T
 use brain_metadata::tables::relation::RELATION_TYPE_EMBEDDINGS_TABLE;
 use brain_metadata::{
     entity_get_inside_wtxn, pipeline_has_extracted, resolution_audit_write, retraction_matches,
-    DerivedCounts, MAX_DERIVATIONS_PER_RECORD,
+    MAX_DERIVATIONS_PER_RECORD,
 };
 use brain_metadata::{llm_spend_add, tables::llm_spend::llm_spend_stage};
 use brain_ops::apply::encode_helpers::{
@@ -157,6 +157,7 @@ use futures_lite::future::block_on;
 
 mod kept_compositions;
 mod offer_check;
+mod space_metrics;
 mod space_permits;
 
 use kept_compositions::{KeptComposition, KeptCompositions};
@@ -2264,6 +2265,14 @@ async fn derive_space_member(
         );
     }
     let usage = provider.usage();
+    if result.is_some() {
+        space_metrics::record_attempt(
+            &worker.metrics,
+            detector.is_some(),
+            &attempt_timing,
+            provider.cost_micro_usd(),
+        );
+    }
     if let Some(attempt) = input.attempt() {
         port.observe_pipeline(
             target,
@@ -2587,7 +2596,7 @@ async fn commit_stale_batch(
     for (&id, outcome) in ids.iter().zip(outcomes) {
         match outcome {
             DerivationMemberOutcome::Committed(committed) => {
-                settle_committed(worker, ctx, target, id, None, committed.counts(), report).await;
+                settle_committed(worker, ctx, target, id, None, &committed, report).await;
             }
             DerivationMemberOutcome::Stale => {
                 worker.space_retries.lock().remove(target, id);
@@ -2939,7 +2948,7 @@ async fn commit_space_round(
                         target,
                         id,
                         receipt.failed_reason(),
-                        committed.counts(),
+                        &committed,
                         report,
                     )
                     .await;
@@ -3009,9 +3018,11 @@ async fn settle_committed(
     target: SpaceDerivationTarget,
     memory_id: MemoryId,
     abandoning: Option<&str>,
-    counts: DerivedCounts,
+    committed: &SpaceDerivationCommitted,
     report: &mut SpacePhaseReport,
 ) {
+    let counts = committed.counts();
+    space_metrics::record_committed(&worker.metrics, counts, committed.objects().objects());
     worker.space_retries.lock().remove(target, memory_id);
     report.settled += 1;
     report.statements = report.statements.saturating_add(counts.statements);

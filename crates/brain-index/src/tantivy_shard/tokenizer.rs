@@ -7,6 +7,10 @@
 //! 3. Sublanguage preservation — URL, ticket-style code IDs, and
 //!    dot/underscore-joined identifiers survive as single tokens.
 //! 4. Generic tokenisation of the residue, by script:
+//!    - words are cut at Unicode word boundaries (UAX #29): letters joined
+//!      by an apostrophe, a full stop or a middle dot (`Joanna's`, `l'eau`)
+//!      and digits joined by a separator (`3.5`, `1,000`) stay one word, and
+//!      every apostrophe form is indexed as U+0027;
 //!    - a run in a whitespace-delimited script becomes one token, stemmed
 //!      in the configured language;
 //!    - a run in an unsegmented script (see [`is_unsegmented_script`])
@@ -29,6 +33,7 @@ use std::sync::{Arc, LazyLock};
 use regex::Regex;
 use rust_stemmers::{Algorithm, Stemmer};
 use tantivy::tokenizer::{TextAnalyzer, Token, TokenStream, Tokenizer};
+use unicode_normalization::char::is_combining_mark;
 use unicode_normalization::UnicodeNormalization;
 
 /// Registered analyzer for both lexical schemas' `TEXT` fields.
@@ -278,9 +283,102 @@ fn emit_residue(
     out: &mut Vec<Token>,
     position: &mut u32,
 ) {
-    for m in word_re.find_iter(text) {
-        emit_run(m.as_str(), offset_base + m.start(), stemmer, out, position);
+    for (start, end) in word_spans(text, word_re) {
+        emit_run(
+            &text[start..end],
+            offset_base + start,
+            stemmer,
+            out,
+            position,
+        );
     }
+}
+
+/// Byte spans of the words of `text`: runs of letters, marks and digits,
+/// joined across one mid-word separator where Unicode word segmentation
+/// (UAX #29 WB6/WB7 and WB11/WB12) places no boundary — a letter, then
+/// MidLetter, MidNumLet or Single_Quote, then a letter; or a digit, then
+/// MidNum, MidNumLet or Single_Quote, then a digit. A run in an unsegmented
+/// script is never joined, since it is cut into bigrams rather than words.
+/// The colon forms of MidLetter are tailored out: a colon separates words,
+/// as it separates a field from its value in a lexical query.
+fn word_spans<'t>(text: &'t str, word_re: &'t Regex) -> impl Iterator<Item = (usize, usize)> + 't {
+    let mut runs = word_re.find_iter(text).peekable();
+    std::iter::from_fn(move || {
+        let first = runs.next()?;
+        let (start, mut end) = (first.start(), first.end());
+        while let Some(next) = runs.peek() {
+            let mut between = text[end..next.start()].chars();
+            let joined = match (between.next(), between.next()) {
+                (Some(mid), None) => joins_word(&text[start..end], mid, next.as_str()),
+                _ => false,
+            };
+            if !joined {
+                break;
+            }
+            end = next.end();
+            runs.next();
+        }
+        Some((start, end))
+    })
+}
+
+/// Whether `mid` continues the word ending `before` into the run `after`.
+fn joins_word(before: &str, mid: char, after: &str) -> bool {
+    let Some(last) = before.chars().rev().find(|ch| !is_combining_mark(*ch)) else {
+        return false;
+    };
+    let Some(first) = after.chars().next() else {
+        return false;
+    };
+    let letter = |ch: char| ch.is_alphabetic() && !is_unsegmented_script(ch);
+    if letter(last) && letter(first) {
+        return is_mid_letter(mid) || is_mid_num_let(mid);
+    }
+    if last.is_numeric() && first.is_numeric() {
+        return is_mid_num(mid) || is_mid_num_let(mid);
+    }
+    false
+}
+
+/// UAX #29 MidLetter without its colon forms.
+fn is_mid_letter(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00B7}' | '\u{0387}' | '\u{055F}' | '\u{05F4}' | '\u{2027}'
+    )
+}
+
+/// UAX #29 MidNumLet and Single_Quote.
+fn is_mid_num_let(ch: char) -> bool {
+    is_apostrophe(ch) || matches!(ch, '.' | '\u{2024}' | '\u{FE52}' | '\u{FF0E}')
+}
+
+/// UAX #29 MidNum: the infix numeric separators.
+fn is_mid_num(ch: char) -> bool {
+    matches!(
+        ch,
+        ',' | ';'
+            | '\u{037E}'
+            | '\u{0589}'
+            | '\u{060C}'
+            | '\u{060D}'
+            | '\u{066C}'
+            | '\u{07F8}'
+            | '\u{2044}'
+            | '\u{FE10}'
+            | '\u{FE14}'
+            | '\u{FE50}'
+            | '\u{FE54}'
+            | '\u{FF0C}'
+            | '\u{FF1B}'
+    )
+}
+
+/// The apostrophe forms of UAX #29 Single_Quote and MidNumLet. Each is
+/// indexed as U+0027, the form stemmers read a possessive or contraction in.
+fn is_apostrophe(ch: char) -> bool {
+    matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{FF07}')
 }
 
 /// Cut one alphanumeric run into tokens.
@@ -343,7 +441,11 @@ fn emit_stretch(
     if unsegmented {
         emit_bigrams(stretch, offset_base, out, position);
     } else {
-        let lowered = stretch.to_lowercase();
+        let lowered: String = stretch
+            .chars()
+            .map(|ch| if is_apostrophe(ch) { '\'' } else { ch })
+            .flat_map(char::to_lowercase)
+            .collect();
         let text = match stemmer {
             Some(s) => s.stem(&lowered).into_owned(),
             None => lowered,

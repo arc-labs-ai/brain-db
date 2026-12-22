@@ -582,3 +582,165 @@ async fn another_spaces_write_never_reaches_this_spaces_status_or_graph() {
     recalled.assert_absent(other.memory);
     lab.stop().await;
 }
+
+/// The stage stream's lifecycle stage that ends the stage an ENCODE ack names
+/// pending.
+fn ending_stage(kind: brain_protocol::StageKind) -> LifecycleStage {
+    match kind {
+        brain_protocol::StageKind::Embedding => LifecycleStage::Embedding,
+        brain_protocol::StageKind::AutoEdge => LifecycleStage::AutoEdges,
+        brain_protocol::StageKind::TemporalEdge => LifecycleStage::TemporalEdges,
+        brain_protocol::StageKind::Extractor => LifecycleStage::Extraction,
+    }
+}
+
+/// The terminal events (completed, skipped or failed) the stream delivered
+/// for `stage` of this write.
+fn terminal_events(written: &Written, stage: LifecycleStage) -> usize {
+    written
+        .events
+        .iter()
+        .filter(|event| match event.state {
+            LifecycleState::Completed { obligation, .. }
+            | LifecycleState::Skipped { obligation } => obligation.stage == stage,
+            LifecycleState::Failed { stage: failed, .. } => failed == stage,
+            _ => false,
+        })
+        .count()
+}
+
+/// Panics unless the write's `Settled` is its last event and arrives once.
+fn assert_settled_last(written: &Written) {
+    let settled = written
+        .events
+        .iter()
+        .filter(|event| event.state == LifecycleState::Settled)
+        .count();
+    assert_eq!(settled, 1, "one Settled per write: {:?}", written.events);
+    assert_eq!(
+        written.events.last().map(|event| event.state),
+        Some(LifecycleState::Settled),
+        "no event of a write arrives after it settled: {:?}",
+        written.events
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_stage_the_ack_names_pending_ends_exactly_once_before_the_write_settles() {
+    let mut lab = Lab::boot(Setup::default()).await;
+    for (memory, composition) in [repairs(), (Memory::new(IDLE), Composition::new())] {
+        lab.composer.record(&memory.text, composition.reply());
+        let acked = lab.encode_in(crate::harness::SPACE, &memory, false).await;
+        let pending = acked.pending_stages.clone();
+        assert!(
+            pending.contains(&brain_protocol::StageKind::Embedding),
+            "the memory is embedded after its ack: {pending:?}"
+        );
+        let written = lab.follow(acked).await.settled();
+        for kind in &pending {
+            let stage = ending_stage(*kind);
+            assert_eq!(
+                terminal_events(&written, stage),
+                1,
+                "{kind:?} named pending in the ack ends once on the stream: {:?}",
+                written.events
+            );
+        }
+        assert_settled_last(&written);
+    }
+    lab.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_stage_of_a_settled_write_ends_twice_or_after_it_settled() {
+    let mut lab = Lab::boot(Setup::default()).await;
+    let written = lab.write_all(&[repairs(), sales(), delivery()]).await;
+    for write in &written {
+        assert_eq!(write.end, WriteEnd::Settled, "{:?}", write.events);
+        for stage in [
+            LifecycleStage::Embedding,
+            LifecycleStage::AutoEdges,
+            LifecycleStage::TemporalEdges,
+            LifecycleStage::Extraction,
+        ] {
+            assert_eq!(
+                terminal_events(write, stage),
+                1,
+                "{stage:?} ends once: {:?}",
+                write.events
+            );
+        }
+        assert_settled_last(write);
+    }
+    lab.stop().await;
+}
+
+/// The extractor counter `name{labels}` once it reaches `want`, or its value
+/// at the deadline: the worker records a commit just after the stream reports it.
+async fn extractor_counter(lab: &Lab, name: &str, labels: &str, want: u64) -> u64 {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let value = lab.metric(name, labels).await;
+        if value >= want || tokio::time::Instant::now() >= deadline {
+            return value;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn extractor_counters_move_by_what_each_derivation_wrote() {
+    const WRITTEN: &str = "brain_extractor_items_written_total";
+    const RESOLVED: &str = "brain_extractor_resolver_outcome_total";
+    const TIERS: &str = "brain_extractor_tier_runs_total";
+    let mut lab = Lab::boot(Setup::default()).await;
+    let (memory, composition) = repairs();
+    let first = lab.write(&memory, &composition).await.settled();
+    let (entities, statements) = first.extracted().expect("the extraction yield");
+    assert_eq!(entities, 3);
+    assert_eq!(
+        extractor_counter(&lab, WRITTEN, "item_kind=\"entity\"", entities).await,
+        entities,
+        "each created entity is one written row"
+    );
+    assert_eq!(
+        extractor_counter(&lab, WRITTEN, "item_kind=\"statement\"", statements).await,
+        statements
+    );
+    assert_eq!(
+        lab.metric(WRITTEN, "item_kind=\"statement\"").await,
+        lab.statements().await.len() as u64,
+        "the counter matches the claims the space holds"
+    );
+    assert_eq!(lab.metric(RESOLVED, "tier=\"create\"").await, entities);
+    assert_eq!(lab.metric(RESOLVED, "tier=\"known\"").await, 0);
+    assert_eq!(
+        extractor_counter(&lab, TIERS, "tier=\"llm\",status=\"ran\"", 1).await,
+        1,
+        "one composer run per derived memory"
+    );
+
+    let (memory, composition) = scooters();
+    let second = lab.write(&memory, &composition).await.settled();
+    let (mentioned, more) = second.extracted().expect("the extraction yield");
+    assert!(mentioned > 0);
+    assert_eq!(
+        extractor_counter(&lab, RESOLVED, "tier=\"known\"", mentioned).await,
+        mentioned,
+        "the later memory names entities the space already held"
+    );
+    assert_eq!(
+        lab.metric(WRITTEN, "item_kind=\"entity\"").await,
+        entities,
+        "naming a held entity writes no entity row"
+    );
+    assert_eq!(
+        extractor_counter(&lab, WRITTEN, "item_kind=\"statement\"", statements + more).await,
+        statements + more
+    );
+    assert_eq!(
+        extractor_counter(&lab, TIERS, "tier=\"llm\",status=\"ran\"", 2).await,
+        2
+    );
+    lab.stop().await;
+}

@@ -1552,3 +1552,53 @@ fn removed_derived_documents_hold_no_term() {
 
     assert_eq!(holders(&retriever, &shard, &["who"], 8), [1]);
 }
+
+// ---------------------------------------------------------------------------
+// Possessives: the query reaches the analyzer's whole word.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_possessive_cue_reaches_its_owner_without_a_stray_term() {
+    let (_dir, shard, retriever) = fresh();
+    let joanna = MemoryId::pack(0, 1, 0);
+    write_memory(
+        &shard,
+        joanna,
+        "Joanna's favorite movie is Eternal Sunshine",
+        MemoryKind::Episodic,
+        0,
+    );
+    write_memory(
+        &shard,
+        MemoryId::pack(0, 2, 0),
+        "Nate keeps a turtle named s",
+        MemoryKind::Episodic,
+        0,
+    );
+    let hits = |query: LexicalQuery| {
+        retriever
+            .retrieve(
+                NS,
+                &[home()],
+                &query,
+                LexicalScope::MemoryText,
+                &LexicalRetrieverConfig::default(),
+            )
+            .expect("a possessive cue parses")
+            .into_iter()
+            .map(|hit| hit.id)
+            .collect::<Vec<_>>()
+    };
+    for cue in ["Joanna's", "Joanna\u{2019}s", "Joanna", "joanna's"] {
+        assert_eq!(
+            hits(term_query(cue)),
+            [RankedItemId::Memory(joanna)],
+            "{cue} reaches Joanna's memory and no memory holding a bare `s`"
+        );
+    }
+    let phrase = LexicalQuery {
+        phrase_clauses: vec![vec!["Joanna's".into(), "favorite".into()]],
+        ..Default::default()
+    };
+    assert_eq!(hits(phrase), [RankedItemId::Memory(joanna)]);
+}
