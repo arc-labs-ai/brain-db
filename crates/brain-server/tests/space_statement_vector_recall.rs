@@ -316,7 +316,9 @@ fn claims_per_turn() -> usize {
 const SEED_WRITERS: usize = 4;
 
 /// STATEMENT_CREATE of one claim per value, spread over `writers` at once.
-/// Returns the writers once every claim is created.
+/// The writes queue on the space's one lane, so a write the lane refuses
+/// before it runs is resent once the lane's retry hint passes. Returns the
+/// writers once every claim is created.
 async fn create_concurrently(
     writers: Vec<Client>,
     entity: [u8; 16],
@@ -331,7 +333,12 @@ async fn create_concurrently(
     for (mut writer, share) in writers.into_iter().zip(shares) {
         created.spawn(async move {
             for value in share {
-                create(&mut writer, claim(entity, evidence, &value)).await;
+                let request = RequestBody::StatementCreate(claim(entity, evidence, &value));
+                let (_, body) = writer.call_admitted(request).await;
+                assert!(
+                    matches!(body, ResponseBody::StatementCreate(_)),
+                    "STATEMENT_CREATE failed: {body:?}"
+                );
             }
             writer
         });

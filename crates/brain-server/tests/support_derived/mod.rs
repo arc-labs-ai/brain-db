@@ -41,6 +41,9 @@ use crate::support_harness::Server;
 pub const FLAG_EOS: u8 = 1 << 7;
 pub const POLL_DEADLINE: Duration = Duration::from_secs(30);
 pub const POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// Sends of one write that [`Client::call_admitted`] makes before it gives
+/// up on the space's lane admitting it.
+pub const ADMISSION_ATTEMPTS: usize = 32;
 pub const PERSON: u32 = 1;
 pub const ORGANIZATION: u32 = 2;
 
@@ -266,6 +269,41 @@ impl Client {
     /// One request and its answer. Background derivation never holds a
     /// request back, so no answer is Overloaded.
     pub async fn call(&mut self, req: RequestBody) -> (u16, ResponseBody) {
+        let opcode = req.opcode().as_u16();
+        let (resp_opcode, body) = self.exchange(req).await;
+        if let ResponseBody::Error(error) = &body {
+            assert_ne!(
+                error.code,
+                ErrorCodeWire::Overloaded,
+                "opcode {opcode} answered Overloaded: {error:?}"
+            );
+        }
+        (resp_opcode, body)
+    }
+
+    /// One request and its answer once the space's write lane admits it.
+    /// Writes the caller issues at once queue on one lane, and a write the
+    /// lane cannot start within its wait is answered Overloaded without
+    /// running; it is resent after the answer's `retry_after_ms`, at most
+    /// [`ADMISSION_ATTEMPTS`] times.
+    pub async fn call_admitted(&mut self, req: RequestBody) -> (u16, ResponseBody) {
+        let opcode = req.opcode().as_u16();
+        for _ in 0..ADMISSION_ATTEMPTS {
+            match self.exchange(req.clone()).await {
+                (_, ResponseBody::Error(error)) if error.code == ErrorCodeWire::Overloaded => {
+                    let wait = error
+                        .retry_after_ms
+                        .expect("Overloaded carries retry_after_ms");
+                    tokio::time::sleep(Duration::from_millis(u64::from(wait))).await;
+                }
+                answer => return answer,
+            }
+        }
+        panic!("opcode {opcode} stayed Overloaded through {ADMISSION_ATTEMPTS} attempts");
+    }
+
+    /// One request and its answer, whatever it is.
+    async fn exchange(&mut self, req: RequestBody) -> (u16, ResponseBody) {
         let stream_id = self.next_stream;
         self.next_stream += 2;
         let opcode = req.opcode().as_u16();
@@ -286,13 +324,6 @@ impl Client {
             crate::support_harness::operation_response(&resp.payload),
         )
         .expect("decode resp");
-        if let ResponseBody::Error(error) = &body {
-            assert_ne!(
-                error.code,
-                ErrorCodeWire::Overloaded,
-                "opcode {opcode} answered Overloaded: {error:?}"
-            );
-        }
         (resp_opcode, body)
     }
 
