@@ -825,6 +825,12 @@ fn related_edges(
 /// as its cited text. A filler that is the subject's own entity reads as the
 /// words cited for it ([`object_about`]). The origin of a transition is where
 /// it started, never the value its subject holds.
+///
+/// A filler that only restates the property ([`restates_property`]) names
+/// what the property is about, never its value: the value is the fact's next
+/// stated one ("source records to be retained for 7 years", object "source
+/// records", property `source records retention period` → 7 years), and a
+/// fact stating no other value states none.
 fn stated_value(
     assertion: &Assertion,
     subject: EntityId,
@@ -835,8 +841,10 @@ fn stated_value(
     if let Some(stated) = stated_time_value(assertion) {
         return Some(stated);
     }
+    let named = assertion.property().filter(|_| property);
     let value = |filler: &CitedValue| match &filler.value {
         Value::Quantity(quantity) if property => Some(quantity_text(quantity)),
+        _ if named.is_some_and(|named| restates_property(filler, named, text)) => None,
         _ => object_about(subject, filler, text),
     };
     [
@@ -867,6 +875,39 @@ fn stated_value(
             _ => None,
         })
     })
+}
+
+/// Whether a filler's words only restate the property its fact states a
+/// value of: it has words, and every one of them is a word of the property's
+/// name, whatever the case ("source records" for `source records retention
+/// period`, "Notice" for `notice period`). A quantity or a time is a value,
+/// never a restatement; a filler with any word of its own ("offline" for
+/// `status`, "Berlin office" for `office location`) is a value.
+fn restates_property(filler: &CitedValue, property: &StateProperty, text: &str) -> bool {
+    let words = match (&filler.value, filler.citation) {
+        (Value::Literal(literal), _) => &**literal,
+        (Value::Entity { .. }, Citation::Span(span)) => match span.slice(text) {
+            Ok(cited) => cited,
+            Err(_) => return false,
+        },
+        (
+            Value::Entity {
+                text: Some(named), ..
+            },
+            _,
+        ) => &**named,
+        _ => return false,
+    };
+    let lowered = |words: &str| -> Vec<String> {
+        words
+            .split(|ch: char| !ch.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .map(str::to_lowercase)
+            .collect()
+    };
+    let named: HashSet<String> = lowered(property.name()).into_iter().collect();
+    let words = lowered(words);
+    !words.is_empty() && words.iter().all(|word| named.contains(word))
 }
 
 /// The first referent of a fact's coordinated subject other than `subject`.
@@ -1243,6 +1284,16 @@ mod tests {
                 })
             })
             .collect();
+        fact_in(text, roles, circumstances, property)
+    }
+
+    /// An open fact over the whole `text` with `roles` and `circumstances`.
+    fn fact_in(
+        text: &str,
+        roles: Vec<Role>,
+        circumstances: Vec<Circumstance>,
+        property: Option<StateProperty>,
+    ) -> Assertion {
         Assertion::new(
             brain_core::nodes::AssertionParts {
                 id: 1,
@@ -1849,6 +1900,102 @@ mod tests {
             assert_eq!(amounts.len(), 1, "{text}");
             assert_eq!(amounts[0].property, cell, "{text}");
         }
+    }
+
+    /// A required one-valued property of `holder` over the whole `text`,
+    /// with `object` as its object and `amount` as a stated duration beside it.
+    fn rule_value(
+        text: &str,
+        property: &str,
+        object: Option<CitedValue>,
+        amount: Option<&str>,
+    ) -> Assertion {
+        let mut roles = vec![Role::Subject(entity(text, "Atlas", SUBJECT))];
+        roles.extend(object.map(Role::Object));
+        let circumstances = amount
+            .map(|amount| Circumstance::Quantity(quantity(text, amount, "duration", false)))
+            .into_iter()
+            .collect();
+        fact_in(
+            text,
+            roles,
+            circumstances,
+            Some(StateProperty::new(property, PropertyValues::One).unwrap()),
+        )
+    }
+
+    #[test]
+    fn a_property_value_is_never_the_words_that_only_restate_the_property() {
+        // Records policy, live composer shape: the retained records as the
+        // object and the period as a stated duration beside them.
+        let text = "Atlas source records must be retained for 7 years";
+        let folded = rule_value(
+            text,
+            "source records retention period",
+            Some(literal(text, "source records")),
+            Some("7 years"),
+        );
+        assert_eq!(value(&folded, text), text_value("7 years"));
+        // The same with the period as the object.
+        let placed = rule_value(
+            text,
+            "source records retention period",
+            Some(quantity(text, "7 years", "quantity", false)),
+            None,
+        );
+        assert_eq!(value(&placed, text), value(&folded, text));
+        // Case never makes words a value of their own.
+        let text = "Atlas Source Records must be retained for 7 years";
+        let cased = rule_value(
+            text,
+            "source records retention period",
+            Some(literal(text, "Source Records")),
+            Some("7 years"),
+        );
+        assert_eq!(value(&cased, text), text_value("7 years"));
+        // A restatement beside no other value states no value at all.
+        let text = "Atlas source records have a retention period";
+        let bare = rule_value(
+            text,
+            "source records retention period",
+            Some(literal(text, "source records")),
+            None,
+        );
+        assert_eq!(value(&bare, text), None);
+    }
+
+    #[test]
+    fn a_property_value_with_words_of_its_own_stays_the_value() {
+        // Device status: "offline" is the status, the duration only how long.
+        let text = "Atlas has been offline for 3 hours";
+        let status = rule_value(
+            text,
+            "status",
+            Some(literal(text, "offline")),
+            Some("3 hours"),
+        );
+        assert_eq!(value(&status, text), text_value("offline"));
+        // Office: one shared word never makes the value a restatement.
+        let text = "Atlas works from the Berlin office for 2 years";
+        let office = rule_value(
+            text,
+            "office location",
+            Some(literal(text, "Berlin office")),
+            Some("2 years"),
+        );
+        assert_eq!(value(&office, text), text_value("Berlin office"));
+        // A fact stating no property keeps its object whatever its words.
+        let text = "Atlas retains source records for 7 years";
+        let open = fact(
+            text,
+            vec![
+                Role::Subject(entity(text, "Atlas", SUBJECT)),
+                Role::Object(literal(text, "source records")),
+            ],
+            None,
+            None,
+        );
+        assert_eq!(value(&open, text), text_value("source records"));
     }
 
     #[test]

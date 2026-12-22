@@ -150,7 +150,7 @@
           ]
         },
         "property": {
-          "description": "The property of the subject whose value the object states, or null when the fact states no property value.",
+          "description": "The property of the subject whose value the object states, or null when the fact states no property value. The object is the value itself: an amount or duration quoted as the object, never only as a circumstance; a status, a time, a place; the party a rule names for a duty. Never the thing the property is about, which belongs in the name. A later value of the same property is a fact of the same shape: the same holder as subject, the same name, the new value as object.",
           "anyOf": [
             {
               "type": "object",

@@ -9,13 +9,21 @@
 //! - A later denial ends an earlier affirmation of the same value.
 //! - An as-of read answers from the record as it stood then.
 //!
+//! - A rule restated with a new value (a retention period, an approver)
+//!   supersedes the old value in one cell, as the live composer shapes it:
+//!   the period beside the restated records, the approver as the value of
+//!   the governed organisation's property.
+//!
 //! And the guards against over-applying each rule: two disagreeing memories
 //! with no order between them stay contested; an earlier denial never ends a
 //! later affirmation; a many-valued property accumulates; a denial of one
 //! value never ends a claim of another; an as-of read never sees a record
-//! made after it.
+//! made after it; a different attribute of the same thing (a deletion period
+//! beside a retention period, a requester beside an approver) never
+//! supersedes it; facts that state no property are never merged.
 
 use brain_protocol::{ClaimStateWire, StatementObjectWire, StatementValueWire, StatementView};
+use serde_json::json;
 
 use crate::fixtures::{self, AMSTERDAM, BERLIN, PRIYA};
 use crate::harness::{
@@ -503,5 +511,283 @@ async fn an_as_of_read_does_not_see_a_memory_recorded_after_it() {
     then.assert_absent(moved.memory);
     let now = lab.recall("Where does Priya live now?").await;
     now.assert_within(moved.memory, 1);
+    lab.stop().await;
+}
+
+/// A records rule as the live composer shaped it (rule-execution
+/// retention-01): the rule's own `require` fact naming its content, and the
+/// retention fact holding the property, with the period either quoted as the
+/// object or only beside a restating object as a stated duration.
+fn records_rule(text: &str, period: &str, folded: bool, property: &str, verb: &str) -> Composition {
+    let content = text
+        .split_once(" requires ")
+        .map(|(_, content)| content.trim_end_matches('.'))
+        .unwrap();
+    let retention = Fact::new(content, verb, "keep records for a specified period")
+        .id("content")
+        .subject(Role::named("Atlas", Kind::Thing))
+        .property(property, Values::One)
+        .modality("required")
+        .at(Time::as_of("2026-12-22"));
+    let retention = if folded {
+        retention.object(Role::literal("source records")).with(
+            "circumstances",
+            json!([{"kind": "duration", "quote": period}]),
+        )
+    } else {
+        retention.object(Role::literal(period)).with(
+            "circumstances",
+            json!([{"kind": "scope", "quote": "source records"}, {"kind": "duration", "quote": period}]),
+        )
+    };
+    Composition::new()
+        .fact(
+            Fact::new(
+                text.trim_end_matches('.'),
+                "require",
+                "impose an obligation",
+            )
+            .subject(Role::resolved(
+                "The records rule for Atlas",
+                "records rule",
+                Kind::Thing,
+            ))
+            .role("qualifiers", Role::named("Atlas", Kind::Thing))
+            .link("content", "content")
+            .at(Time::as_of("2026-12-22")),
+        )
+        .fact(retention)
+        .name("Atlas", Kind::Thing)
+        .question("How long must Atlas source records be retained?", period)
+        .contrast("Who painted the lighthouse?")
+}
+
+const RETENTION: &str = "source records retention period";
+const RETAINED_90_DAYS: &str =
+    "The records rule for Atlas requires source records to be retained for 90 days.";
+const RETAINED_7_YEARS: &str =
+    "The records rule for Atlas requires source records to be retained for 7 years.";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restated_rule_with_a_new_period_supersedes_the_old_period_in_one_cell() {
+    let mut lab = Lab::boot(Setup::default()).await;
+    lab.write(
+        &Memory::new(RETAINED_90_DAYS).said_on("2026-12-20"),
+        &records_rule(RETAINED_90_DAYS, "90 days", false, RETENTION, "retain"),
+    )
+    .await
+    .settled();
+    // The live reply for the new period quoted the retained records as the
+    // object and gave the period only as a duration beside them.
+    lab.write(
+        &Memory::new(RETAINED_7_YEARS).said_on("2026-12-21"),
+        &records_rule(RETAINED_7_YEARS, "7 years", true, RETENTION, "retain"),
+    )
+    .await
+    .settled();
+
+    let atlas = lab.entity("Atlas").await.entity_id;
+    let claims = lab.claims_of(atlas).await;
+    let old = the_claim(&claims, "90 days");
+    let new = the_claim(&claims, "7 years");
+    assert_eq!(new.predicate, old.predicate, "one cell: {claims:#?}");
+    assert_eq!(old.state, ClaimStateWire::Superseded, "{old:#?}");
+    assert_eq!(old.superseded_by, new.statement_id, "{old:#?}");
+    assert!(holds_now(new), "the new period holds now: {new:#?}");
+    assert!(
+        stating(&claims, "source records").is_empty(),
+        "the retained records are never the period: {claims:#?}"
+    );
+    assert_eq!(
+        stating(&claims, "7 years").len(),
+        1,
+        "the period files once, never again as an amount beside it: {claims:#?}"
+    );
+    lab.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_different_period_of_the_same_records_never_supersedes_the_retention_period() {
+    let mut lab = Lab::boot(Setup::default()).await;
+    lab.write(
+        &Memory::new(RETAINED_90_DAYS).said_on("2026-12-20"),
+        &records_rule(RETAINED_90_DAYS, "90 days", false, RETENTION, "retain"),
+    )
+    .await
+    .settled();
+    let deleted = "The records rule for Atlas requires source records to be deleted after 30 days.";
+    lab.write(
+        &Memory::new(deleted).said_on("2026-12-21"),
+        &records_rule(
+            deleted,
+            "30 days",
+            true,
+            "source records deletion period",
+            "delete",
+        ),
+    )
+    .await
+    .settled();
+
+    let atlas = lab.entity("Atlas").await.entity_id;
+    let claims = lab.claims_of(atlas).await;
+    let retained = the_claim(&claims, "90 days");
+    let deletion = the_claim(&claims, "30 days");
+    assert_ne!(retained.predicate, deletion.predicate, "{claims:#?}");
+    assert!(holds_now(retained), "retention still holds: {retained:#?}");
+    assert!(
+        holds_now(deletion),
+        "deletion holds beside it: {deletion:#?}"
+    );
+    lab.stop().await;
+}
+
+/// A purchasing rule naming the approver of requests above its threshold.
+/// `as_value` is the shape the compose contract asks for (the governed
+/// organisation holds the approval property, the approver is its value);
+/// otherwise the live rule-execution shape (the approver is the subject of
+/// `approve`, the organisation only a referent beside it, no property).
+fn approval_rule(text: &str, approver: &str, as_value: bool) -> Composition {
+    let quote = text
+        .split_once(" requires ")
+        .map(|(_, content)| content.trim_end_matches('.'))
+        .unwrap();
+    let fact = Fact::new(quote, "approve", "give formal authorization to a request")
+        .modality("required")
+        .at(Time::as_of("2026-12-22"));
+    // A definite description of one individual ("the procurement lead").
+    let party = Role::resolved(&format!("the {approver}"), approver, Kind::Person);
+    let fact = if as_value {
+        fact.subject(Role::named("Bluebird", Kind::Organization))
+            .object(party)
+            .property("approval of requests above the threshold", Values::One)
+    } else {
+        fact.subject(party)
+            .object(Role::literal("requests above the threshold"))
+            .role("qualifiers", Role::named("Bluebird", Kind::Organization))
+    };
+    Composition::new()
+        .fact(fact)
+        .name("Bluebird", Kind::Organization)
+        .question(
+            "Who approves Bluebird requests above the threshold?",
+            approver,
+        )
+        .contrast("Which bus goes to the airport?")
+}
+
+const BY_CONTROLLER: &str = "The purchasing rule for Bluebird requires requests above the threshold to be approved by the regional controller.";
+const BY_PROCUREMENT: &str = "The purchasing rule for Bluebird requires requests above the threshold to be approved by the procurement lead.";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rules_new_approver_held_as_its_value_supersedes_the_old_approver() {
+    let mut lab = Lab::boot(Setup::default()).await;
+    lab.write(
+        &Memory::new(BY_CONTROLLER).said_on("2026-12-20"),
+        &approval_rule(BY_CONTROLLER, "regional controller", true),
+    )
+    .await
+    .settled();
+    lab.write(
+        &Memory::new(BY_PROCUREMENT).said_on("2026-12-21"),
+        &approval_rule(BY_PROCUREMENT, "procurement lead", true),
+    )
+    .await
+    .settled();
+
+    let bluebird = lab.entity("Bluebird").await.entity_id;
+    let controller = lab.entity("regional controller").await.entity_id;
+    let procurement = lab.entity("procurement lead").await.entity_id;
+    let claims = lab.claims_of(bluebird).await;
+    let approved_by = |approver| {
+        claims
+            .iter()
+            .find(|claim| object_entity(claim) == Some(approver))
+            .unwrap_or_else(|| panic!("an approval claim: {claims:#?}"))
+    };
+    let old = approved_by(controller);
+    let new = approved_by(procurement);
+    assert_eq!(old.predicate, new.predicate, "{claims:#?}");
+    assert_eq!(old.state, ClaimStateWire::Superseded, "{old:#?}");
+    assert_eq!(old.superseded_by, new.statement_id, "{old:#?}");
+    assert!(holds_now(new), "{new:#?}");
+    lab.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn approvers_stated_as_doers_with_no_property_are_never_merged_or_superseded() {
+    let mut lab = Lab::boot(Setup::default()).await;
+    lab.write(
+        &Memory::new(BY_CONTROLLER).said_on("2026-12-20"),
+        &approval_rule(BY_CONTROLLER, "regional controller", false),
+    )
+    .await
+    .settled();
+    lab.write(
+        &Memory::new(BY_PROCUREMENT).said_on("2026-12-21"),
+        &approval_rule(BY_PROCUREMENT, "procurement lead", false),
+    )
+    .await
+    .settled();
+
+    for approver in ["regional controller", "procurement lead"] {
+        let id = lab.entity(approver).await.entity_id;
+        let claims = lab.claims_of(id).await;
+        let approval = the_claim(&claims, "requests above the threshold");
+        assert!(
+            holds_now(approval),
+            "an approval no property makes one-valued stays current: {approval:#?}"
+        );
+    }
+    lab.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_requester_of_a_rule_never_supersedes_its_approver() {
+    let mut lab = Lab::boot(Setup::default()).await;
+    lab.write(
+        &Memory::new(BY_CONTROLLER).said_on("2026-12-20"),
+        &approval_rule(BY_CONTROLLER, "regional controller", true),
+    )
+    .await
+    .settled();
+    let submitted =
+        "The purchasing rule for Bluebird requires requests above the threshold to be submitted by the team lead.";
+    lab.write(
+        &Memory::new(submitted).said_on("2026-12-21"),
+        &Composition::new()
+            .fact(
+                Fact::new(
+                    "requests above the threshold to be submitted by the team lead",
+                    "submit",
+                    "hand in a request for a decision",
+                )
+                .subject(Role::named("Bluebird", Kind::Organization))
+                .object(Role::resolved("the team lead", "team lead", Kind::Person))
+                .property("submission of requests above the threshold", Values::One)
+                .modality("required")
+                .at(Time::as_of("2026-12-22")),
+            )
+            .name("Bluebird", Kind::Organization)
+            .question(
+                "Who submits Bluebird requests above the threshold?",
+                "team lead",
+            )
+            .contrast("Which bus goes to the airport?"),
+    )
+    .await
+    .settled();
+
+    let bluebird = lab.entity("Bluebird").await.entity_id;
+    let controller = lab.entity("regional controller").await.entity_id;
+    let lead = lab.entity("team lead").await.entity_id;
+    let claims = lab.claims_of(bluebird).await;
+    for (party, role) in [(controller, "approver"), (lead, "requester")] {
+        let claim = claims
+            .iter()
+            .find(|claim| object_entity(claim) == Some(party))
+            .unwrap_or_else(|| panic!("the {role}: {claims:#?}"));
+        assert!(holds_now(claim), "the {role} holds now: {claim:#?}");
+    }
     lab.stop().await;
 }

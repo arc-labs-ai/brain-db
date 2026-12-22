@@ -662,7 +662,7 @@ fn compose_response_schema_requires_quotes_and_fact_provenance() {
         .collect();
     assert_eq!(
         rules,
-        (1..=21).collect::<Vec<_>>(),
+        (1..=22).collect::<Vec<_>>(),
         "rules are numbered in order"
     );
     for input in ["created_at_basis", "name_kinds", "XXXX"] {
@@ -690,6 +690,42 @@ fn compose_rule_keeps_the_earlier_value_of_a_change_as_its_origin_and_denials_de
         "“The ferry leaves from pier 4, not pier 2” → pier 4 positive, pier 2 negative",
     ] {
         assert!(rule.contains(clause), "{clause}");
+    }
+}
+
+#[test]
+fn compose_rules_place_a_property_value_as_the_object_and_a_rules_named_party_as_its_value() {
+    let property = compose_rule(18);
+    for clause in [
+        "The object of a fact that sets property is the property's value and nothing else",
+        "quote it as the object, never only as a circumstance or a qualifier",
+        "never make the object what the property is about",
+        "A later value of the same property",
+        "is its own fact of the same shape: the same holder as subject, the same property name, the new value as object",
+    ] {
+        assert!(property.contains(clause), "{clause}");
+    }
+    assert!(compose_rule(16).contains("is the fact's object, quoted as written (rule 18)"));
+    let duty = compose_rule(22);
+    for clause in [
+        "sets a property value of what it governs",
+        "the party named is the object",
+        "The named party is never the subject of the duty's verb",
+        "→ subject Corvid, object CFO, the same property",
+    ] {
+        assert!(duty.contains(clause), "{clause}");
+    }
+    let schema = super::composition::response_schema();
+    let described = schema["$defs"]["assertion"]["properties"]["property"]["description"]
+        .as_str()
+        .unwrap();
+    for clause in [
+        "The object is the value itself",
+        "never only as a circumstance",
+        "the party a rule names for a duty",
+        "Never the thing the property is about",
+    ] {
+        assert!(described.contains(clause), "{clause}");
     }
 }
 
