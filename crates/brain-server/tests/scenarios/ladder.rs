@@ -342,6 +342,16 @@ async fn current_state_recall_ranks_the_move_above_the_earlier_residence() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn employer_recall_matches_the_memory_naming_where_the_person_works() {
+    let (mut lab, written) = ladder().await;
+    let recalled = lab.recall("Where does Priya Raman work?").await;
+    assert_eq!(recalled.relevance(), RecallRelevanceWire::Matched);
+    assert!(recalled.degraded().is_none());
+    recalled.assert_within(written[WORKS_LIVES].memory, 3);
+    lab.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn history_recall_as_of_before_the_move_finds_the_earlier_residence() {
     let (mut lab, written) = ladder().await;
     let recalled = lab
