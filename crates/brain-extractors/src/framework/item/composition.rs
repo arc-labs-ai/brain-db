@@ -11,11 +11,11 @@ use brain_core::nodes::assertion_derivation::{
     AdmissionDiagnostic, AdmissionDiagnosticKind, AnsweredQuestion, AnsweredQuestions,
     AssertionCandidate, AssertionCandidateParts, AssertionPredicateDef, CandidateAttribution,
     CandidateAttributionAgent, CandidateCitation, CandidateEntity, CandidateEntityRef,
-    CandidateOutcome, CandidatePredicate, CandidateRef, CandidateRole, CandidateSlot,
-    CandidateSourceRole, CitationRef, ComposeFailure, ComposeReason, ComposeRefusal,
-    ComposedAssertions, ComposedCandidate, ContrastQuestions, FactField, FactFieldPath,
-    FactLinkKind, LabelGroupKind, ProposedTime, ProposedTimeUse, RoleMultiplicity, RoleValueKind,
-    MAX_DERIVATION_CANDIDATES, MAX_SLOT_DOWNGRADES,
+    CandidateHolder, CandidateOutcome, CandidatePredicate, CandidateRef, CandidateRole,
+    CandidateSlot, CandidateSourceRole, CitationRef, ComposeFailure, ComposeReason, ComposeRefusal,
+    ComposedAssertions, ComposedCandidate, ContrastQuestions, EntityClass, FactField,
+    FactFieldPath, FactLinkKind, LabelGroupKind, ProposedTime, ProposedTimeUse, RoleMultiplicity,
+    RoleValueKind, MAX_DERIVATION_CANDIDATES, MAX_SLOT_DOWNGRADES,
 };
 use brain_core::nodes::assertion_derivation::{DetectionLabelId, NamedMention, MAX_DETECTED_SPANS};
 use brain_core::nodes::{
@@ -540,6 +540,10 @@ struct Fact {
     /// Whether the fact is only the turn's own conversational act.
     #[serde(default)]
     speech_act: bool,
+    /// Whether the fact states that its subject has, keeps, owns, is related
+    /// to or includes its object; absent reads as not.
+    #[serde(default)]
+    holding: bool,
 }
 
 #[derive(Deserialize)]
@@ -600,6 +604,31 @@ struct Role {
     /// What the role's words refer to.
     #[serde(default, rename = "ref")]
     reference: Option<Reference>,
+    /// The referent the role's own words mark as having its filler.
+    #[serde(default)]
+    holder: Option<WireHolder>,
+    /// The plainest generic noun for what the role's referent is.
+    #[serde(default)]
+    class: Option<Box<str>>,
+}
+
+/// A role's possessor as the composer marks it: its words, what they refer
+/// to and the possessor's name.
+#[derive(Deserialize)]
+struct WireHolder {
+    quote: Box<str>,
+    #[serde(default, rename = "ref")]
+    reference: Option<Reference>,
+    #[serde(default)]
+    name: Option<Box<str>>,
+}
+
+/// The holder and class the composer gives the role quoted at `filler`.
+struct FillerHints {
+    filler: Span,
+    holder: Option<CandidateHolder>,
+    class: Option<Box<str>>,
+    path: FactFieldPath,
 }
 
 #[derive(Deserialize)]
@@ -936,6 +965,7 @@ impl Fact {
                 }),
         );
         let mut deictic = Vec::new();
+        let mut hints = Vec::new();
         for (
             index,
             Role {
@@ -944,6 +974,8 @@ impl Fact {
                 name,
                 kind: named_kind,
                 reference,
+                holder,
+                class,
             },
         ) in self.roles.into_iter().enumerate()
         {
@@ -966,11 +998,7 @@ impl Fact {
                 }
                 match reference.resolve(input.source(), span) {
                     Resolution::Agent(agent) => {
-                        let value = CandidateSlot::Entity(CandidateEntity::new(
-                            CandidateEntityRef::Source(agent),
-                            source_agent_type(),
-                            false,
-                        ));
+                        let value = CandidateSlot::Entity(deixis::agent_entity(agent));
                         let field = bind_role(role, value, &mut occupied, slot);
                         if is_circumstance(field.slot()) {
                             circumstances.push(field);
@@ -1068,6 +1096,22 @@ impl Fact {
                     | CandidateSlot::Assertion { .. } => {
                         return Err(name_path.refuse(ComposeReason::MalformedCandidate));
                     }
+                }
+            }
+            let referent = matches!(
+                value,
+                CandidateSlot::Entity(_) | CandidateSlot::Literal { .. }
+            );
+            if let Some(CitationRef::Text(filler)) = value.citation().filter(|_| referent) {
+                if holder.is_some() || class.is_some() {
+                    hints.push(FillerHints {
+                        filler,
+                        holder: holder.and_then(|holder| {
+                            bind_holder(input, &evidence, span, filler, holder, &mut deictic)
+                        }),
+                        class,
+                        path: role_path,
+                    });
                 }
             }
             let field = bind_role(role, value, &mut occupied, slot);
@@ -1176,7 +1220,7 @@ impl Fact {
             }
         }
         let property = restate_known_cell(input.known_properties(), self.property, &mut roles);
-        let candidate = AssertionCandidate::new(AssertionCandidateParts {
+        let mut candidate = AssertionCandidate::new(AssertionCandidateParts {
             id,
             text: text.into(),
             span: CitationRef::Text(span),
@@ -1194,6 +1238,12 @@ impl Fact {
             schema_generation: input.schema().schema_generation_id(),
         })
         .map_err(|reason| path.refuse(reason))?;
+        for hint in hints {
+            hint.mark(&mut candidate);
+        }
+        if self.holding {
+            candidate.mark_holding();
+        }
         Ok(BoundFact {
             candidate,
             local_id: self.id,
@@ -1221,13 +1271,95 @@ impl Fact {
     }
 }
 
-/// The open type a declared agent of the utterance is proposed with, so
-/// admission binds it to the entity its source identity names.
-fn source_agent_type() -> Option<brain_core::nodes::AssertionEntityType> {
-    brain_core::nodes::AssertionEntityType::new(
-        "source agent".into(),
-        "agent identified in the memory envelope".into(),
-        brain_core::nodes::EntityTypeResolution::Open,
+impl FillerHints {
+    /// Records the holder and class on `candidate`. A class that is no plain
+    /// noun, or a holder or class contradicting one already recorded for the
+    /// filler, is dropped; the fact keeps its claim.
+    fn mark(self, candidate: &mut AssertionCandidate) {
+        if let Some(holder) = self.holder {
+            if candidate.hold(holder).is_err() {
+                tracing::debug!(path = %self.path, "compose holder dropped");
+            }
+        }
+        if let Some(class) = self.class {
+            if EntityClass::new(&class)
+                .and_then(|class| candidate.classify(self.filler, class))
+                .is_err()
+            {
+                tracing::debug!(path = %self.path, "compose class dropped");
+            }
+        }
+    }
+}
+
+/// The holder the composer marks on the role quoted at `filler` in the fact
+/// at `fact`: its words lie inside the filler or in the one word beside it,
+/// are not the whole filler, and denote a referent. "my" and "your" bind the
+/// declared speaker or addressee as a role's words do; a pro-form binds only
+/// when its name is spelled in the memory, its preceding turns or its source;
+/// a name or description binds by the composer's name, else by its own words.
+/// Any other holder is dropped and the fact decodes without it.
+///
+/// - Chat "I took my turtles out" by Nate, holder `my` speaker → the creator.
+/// - Lease "the lessee's deposit", holder `lessee` described → `lessee`.
+/// - Chat "his car", `his` pro_form named `Omar` nowhere spelled → dropped.
+fn bind_holder(
+    input: ComposeInput<'_>,
+    evidence: &Evidence<'_, '_>,
+    fact: Span,
+    filler: Span,
+    wire: WireHolder,
+    deictic: &mut Vec<Span>,
+) -> Option<CandidateHolder> {
+    let beside = word_reach(evidence.text, filler, evidence.scopes[1]);
+    let scopes: &[Span] = match &beside {
+        Some(beside) => &[filler, *beside],
+        None => &[filler],
+    };
+    let quote = evidence.locator.locate(&wire.quote, scopes).ok()?.span();
+    let words = quote.slice(evidence.text).ok()?;
+    let entity = match wire
+        .reference
+        .map(|reference| reference.resolve(input.source(), fact))
+    {
+        Some(Resolution::Agent(agent)) => {
+            deictic.push(quote);
+            deixis::agent_entity(agent)
+        }
+        Some(Resolution::Unresolved) => return None,
+        Some(Resolution::Mentioned) | None => {
+            let name = wire
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty());
+            let name = if wire.reference == Some(Reference::ProForm) {
+                name.filter(|name| names_antecedent(input, fact, words, name))?
+            } else {
+                name.unwrap_or_else(|| words.trim())
+            };
+            CandidateEntity::named(quote, name, None).ok()?
+        }
+    };
+    CandidateHolder::new(filler, quote, entity).ok()
+}
+
+/// `filler` widened by the one word on each side of it, inside `scope`.
+fn word_reach(text: &str, filler: Span, scope: Span) -> Option<Span> {
+    let before = text.get(..filler.start() as usize)?;
+    let after = text.get(filler.end() as usize..)?;
+    let start = before
+        .trim_end_matches(char::is_whitespace)
+        .trim_end_matches(|ch: char| !ch.is_whitespace())
+        .len();
+    let end = text.len()
+        - after
+            .trim_start_matches(char::is_whitespace)
+            .trim_start_matches(|ch: char| !ch.is_whitespace())
+            .len();
+    Span::new(
+        u32::try_from(start).ok()?.max(scope.start()),
+        u32::try_from(end).ok()?.min(scope.end()),
     )
     .ok()
 }

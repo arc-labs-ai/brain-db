@@ -652,9 +652,13 @@ fn compose_response_schema_requires_quotes_and_fact_provenance() {
         .as_array()
         .unwrap()
         .iter()
-        .any(
-            |role| role["required"] == serde_json::json!(["role", "quote", "name", "kind", "ref"])
-        ));
+        .any(|role| role["required"]
+            == serde_json::json!(["role", "quote", "name", "kind", "ref", "holder", "class"])));
+    assert_eq!(
+        schema["$defs"]["holder"]["required"],
+        serde_json::json!(["quote", "ref", "name"])
+    );
+    assert_eq!(assertion["holding"]["type"], "boolean");
     let rules: Vec<u32> = super::INSTRUCTION
         .lines()
         .filter_map(|line| line.split_once(". "))
@@ -667,6 +671,15 @@ fn compose_response_schema_requires_quotes_and_fact_provenance() {
     );
     for input in ["created_at_basis", "name_kinds", "XXXX"] {
         assert!(super::INSTRUCTION.contains(input), "{input}");
+    }
+    for clause in [
+        "give that possessor as the role's holder",
+        "Give no holder when the words mark no possessor",
+        "Give each role whose words denote a referent its class",
+        "Set holding to true only when the fact itself states",
+        "without determiners and without its possessor",
+    ] {
+        assert!(super::INSTRUCTION.contains(clause), "{clause}");
     }
 }
 

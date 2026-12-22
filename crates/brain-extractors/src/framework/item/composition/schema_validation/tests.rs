@@ -3,7 +3,7 @@ use brain_core::nodes::assertion_derivation::{
 };
 use serde_json::{json, Value};
 
-use super::{check, response_schema};
+use super::{check, response_schema, HINTS};
 use crate::framework::fact_validation::{fact_path, ValidationPath};
 
 /// Walks `schema` the way `check` does, recording the path of every property
@@ -27,8 +27,13 @@ fn walk(schema: &Value, segments: &mut Vec<FactPathSegment>, visited: &mut Vec<S
         let path = parent
             .field(field)
             .unwrap_or_else(|_| panic!("compose property {name} under {parent} has a field path"));
-        segments.push(FactPathSegment::Field(field));
         visited.push(path.to_string());
+        // A hint is checked whole and dropped when it does not fit, so its
+        // inner properties need no path of their own.
+        if HINTS.contains(&name.as_str()) {
+            continue;
+        }
+        segments.push(FactPathSegment::Field(field));
         walk(child, segments, visited);
         segments.pop();
     }
@@ -62,6 +67,9 @@ fn every_property_the_compose_schema_declares_has_a_fact_field_path() {
         "facts[0].value_time.rule",
         "facts[0].roles[0].ref",
         "facts[0].speech_act",
+        "facts[0].holding",
+        "facts[0].roles[0].holder",
+        "facts[0].roles[0].class",
     ] {
         assert!(
             visited.iter().any(|path| path == expected),
@@ -228,5 +236,84 @@ fn an_unreadable_schema_is_refused_not_panicked() {
             (ComposeReason::InvalidSchema, fact_path(0)),
             "{schema}"
         );
+    }
+}
+
+fn role_schema() -> &'static Value {
+    &response_schema()["$defs"]["role"]
+}
+
+fn role_path() -> FactFieldPath {
+    fact_path(0)
+        .field(FactField::Roles)
+        .and_then(|roles| roles.item(0))
+        .unwrap()
+}
+
+#[test]
+fn a_role_with_a_holder_and_a_class_keeps_both() {
+    let mut role = json!({"role": "object", "quote": "the lessee's deposit", "name": "deposit",
+        "kind": "thing", "ref": "described", "class": "deposit",
+        "holder": {"quote": "lessee", "ref": "described", "name": "lessee"}});
+    let expected = role.clone();
+    check(role_schema(), &mut role, role_path(), false, &mut None).expect("a holder fits");
+    assert_eq!(role, expected);
+}
+
+#[test]
+fn a_role_without_hints_or_with_a_holder_missing_its_nullable_name_is_accepted() {
+    for mut role in [
+        json!({"role": "object", "quote": "the deposit", "ref": "described"}),
+        json!({"role": "object", "quote": "my turtles", "ref": "described",
+            "holder": {"quote": "my", "ref": "speaker"}, "class": null}),
+    ] {
+        let expected = role.clone();
+        check(role_schema(), &mut role, role_path(), false, &mut None)
+            .expect("absent hints read as none");
+        assert_eq!(role, expected);
+    }
+}
+
+#[test]
+fn a_garbled_hint_is_dropped_and_never_refuses_its_role_or_fact() {
+    for (garbled, dropped) in [
+        (json!({"holder": "my"}), "holder"),
+        (
+            json!({"holder": {"quote": 3, "ref": "speaker", "name": null}}),
+            "holder",
+        ),
+        (
+            json!({"holder": {"quote": "my", "ref": "owner", "name": null}}),
+            "holder",
+        ),
+        (
+            json!({"holder": {"quote": "my", "ref": "speaker", "name": null, "kind": "person"}}),
+            "holder",
+        ),
+        (json!({"class": 7}), "class"),
+        (json!({"class": ["turtle"]}), "class"),
+    ] {
+        let mut role = json!({"role": "object", "quote": "my turtles", "ref": "described"});
+        let (key, value) = garbled.as_object().unwrap().iter().next().unwrap();
+        role[key] = value.clone();
+        check(role_schema(), &mut role, role_path(), false, &mut None)
+            .unwrap_or_else(|refusal| panic!("{garbled}: refused {refusal:?}"));
+        assert!(role.get(dropped).is_none(), "{garbled}: {role}");
+        assert_eq!(role["quote"], "my turtles");
+    }
+    // A hint on a value role, which declares none, is dropped too.
+    let mut role = json!({"role": "subject", "value": "", "ref": "speaker", "class": "person"});
+    check(role_schema(), &mut role, role_path(), false, &mut None)
+        .expect("a stray hint on a value role is dropped");
+    assert!(role.get("class").is_none());
+    let fact_schema = &response_schema()["$defs"]["assertion"];
+    for holding in [json!("yes"), json!(null), json!(1)] {
+        let mut probe = json!({"holding": holding});
+        // Only the hint is under test: a fact missing its required fields is
+        // refused at one of them, never at the hint.
+        let refusal = check(fact_schema, &mut probe, fact_path(0), false, &mut None)
+            .expect_err("a fact without its claim fields is refused");
+        assert_ne!(refusal.path().to_string(), "facts[0].holding", "{holding}");
+        assert!(probe.get("holding").is_none(), "{holding}");
     }
 }

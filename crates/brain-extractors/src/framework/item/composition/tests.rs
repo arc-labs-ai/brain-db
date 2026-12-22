@@ -2924,3 +2924,143 @@ fn a_pro_form_may_name_a_referent_this_memory_spells_or_a_source_agent() {
         assert_eq!(role_names(&output, 0), [name], "{text}");
     }
 }
+
+/// The span of the first occurrence of `words` in `text`.
+fn span_of(text: &str, words: &str) -> Span {
+    let start = text
+        .find(words)
+        .unwrap_or_else(|| panic!("{words} in {text}"));
+    Span::new(start as u32, (start + words.len()) as u32).unwrap()
+}
+
+fn fact_with_roles(quote: &str, roles: Value) -> Value {
+    let mut row = fact(quote);
+    row["roles"] = roles;
+    row
+}
+
+#[test]
+fn a_possessive_holder_a_class_and_a_stated_holding_are_carried_on_the_fact() {
+    let text =
+        "I took my kayaks to the lake. The lessee's deposit was returned. I have two kayaks.";
+    let mut holding = fact_with_roles(
+        "I have two kayaks",
+        json!([
+            {"role": "subject", "quote": "I", "ref": "speaker", "holder": null, "class": null},
+            {"role": "object", "quote": "two kayaks", "ref": "described", "holder": null, "class": "kayak"}
+        ]),
+    );
+    holding["holding"] = json!(true);
+    let output = fixture(
+        text,
+        json!({"assertions": [
+            fact_with_roles("I took my kayaks to the lake", json!([
+                {"role": "subject", "quote": "I", "ref": "speaker", "holder": null, "class": null},
+                {"role": "object", "quote": "my kayaks", "ref": "described", "class": "kayak",
+                    "holder": {"quote": "my", "ref": "speaker", "name": null}}
+            ])),
+            // The possessor stands in the one word before the filler.
+            fact_with_roles("The lessee's deposit was returned", json!([
+                {"role": "object", "quote": "deposit", "ref": "described", "class": "deposit",
+                    "holder": {"quote": "lessee's", "ref": "described", "name": "lessee"}}
+            ])),
+            holding
+        ]}),
+    );
+    assert!(rejections(&output).is_empty(), "{:?}", rejections(&output));
+
+    let took = decoded(&output, 0);
+    let filler = span_of(text, "my kayaks");
+    let holder = took.holder_of(filler).expect("my kayaks has a holder");
+    assert_eq!(holder.quote(), span_of(text, "my"));
+    assert_eq!(
+        holder.holder().reference,
+        CandidateEntityRef::Source(CandidateSourceRole::Creator)
+    );
+    assert_eq!(
+        took.class_of(filler).map(EntityClass::as_str),
+        Some("kayak")
+    );
+    assert!(!took.holding());
+
+    let returned = decoded(&output, 1);
+    let holder = returned
+        .holder_of(span_of(text, "deposit"))
+        .expect("the deposit has a holder");
+    assert_eq!(holder.quote(), span_of(text, "lessee's"));
+    assert_eq!(holder.holder().resolved_name(), Some("lessee"));
+
+    let had = decoded(&output, 2);
+    assert!(had.holding());
+    assert_eq!(had.holders().count(), 0);
+    assert_eq!(
+        had.class_of(span_of(text, "two kayaks"))
+            .map(EntityClass::as_str),
+        Some("kayak")
+    );
+}
+
+#[test]
+fn a_pro_form_holder_binds_the_name_an_earlier_turn_spells() {
+    let text = "His car broke down.";
+    let output = compose_after_turns(
+        text,
+        "His car broke down",
+        json!([{"role": "subject", "quote": "His car", "ref": "described", "class": "car",
+            "holder": {"quote": "His", "ref": "pro_form", "name": "Omar"}}]),
+        &["Omar drove to work today."],
+    );
+    let holder = decoded(&output, 0)
+        .holder_of(span_of(text, "His car"))
+        .expect("his car has a holder");
+    assert_eq!(holder.holder().resolved_name(), Some("Omar"));
+}
+
+#[test]
+fn a_holder_outside_its_filler_holding_itself_or_naming_no_one_is_dropped_and_the_fact_kept() {
+    let text =
+        "Omar sold the boat. Leah waved. His car broke. Your plan worked. Omar fixed the boat.";
+    let mut garbled = fact_with_roles(
+        "Omar fixed the boat",
+        json!([{"role": "object", "quote": "the boat", "ref": "described",
+            "holder": "Omar", "class": 3}]),
+    );
+    garbled["holding"] = json!("yes");
+    let output = fixture(
+        text,
+        json!({"assertions": [
+            // The possessor's words lie two words before the filler.
+            fact_with_roles("Omar sold the boat", json!([
+                {"role": "object", "quote": "the boat", "ref": "described", "class": null,
+                    "holder": {"quote": "Omar", "ref": "named", "name": "Omar"}}
+            ])),
+            // A referent never holds itself.
+            fact_with_roles("Leah waved", json!([
+                {"role": "subject", "quote": "Leah", "name": "Leah", "kind": "person", "ref": "named",
+                    "class": null, "holder": {"quote": "Leah", "ref": "named", "name": "Leah"}}
+            ])),
+            // A pro-form whose name nothing spells.
+            fact_with_roles("His car broke", json!([
+                {"role": "subject", "quote": "His car", "ref": "described", "class": null,
+                    "holder": {"quote": "His", "ref": "pro_form", "name": "Priya"}}
+            ])),
+            // An addressee the source does not declare.
+            fact_with_roles("Your plan worked", json!([
+                {"role": "subject", "quote": "Your plan", "ref": "described", "class": null,
+                    "holder": {"quote": "Your", "ref": "addressee", "name": null}}
+            ])),
+            garbled
+        ]}),
+    );
+    assert!(rejections(&output).is_empty(), "{:?}", rejections(&output));
+    for index in 0..5 {
+        let fact = decoded(&output, index);
+        assert_eq!(fact.holders().count(), 0, "fact {index}");
+        assert!(!fact.holding(), "fact {index}");
+        assert_eq!(fact.classes().count(), 0, "fact {index}");
+        assert!(
+            fact.fields().next().is_some(),
+            "fact {index} keeps its role"
+        );
+    }
+}

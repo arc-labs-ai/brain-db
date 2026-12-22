@@ -14,6 +14,12 @@ mod tests;
 /// absent `speech_act` reads as a claim.
 const UNLABELLED_WHEN_ABSENT: [&str; 2] = ["ref", "speech_act"];
 
+/// What the composer may add to a fact or a role beyond its claim: a role's
+/// holder and class, and whether the fact states a holding. A hint that is
+/// absent, or that does not fit its schema, is dropped and the fact decodes
+/// as one without it; a hint never refuses its fact.
+pub const HINTS: [&str; 3] = ["holder", "class", "holding"];
+
 pub fn check(
     schema: &Value,
     value: &mut Value,
@@ -95,9 +101,17 @@ pub fn check(
     if let (Some(properties), Some(fields)) =
         (schema["properties"].as_object(), value.as_object_mut())
     {
+        let mut unfit = Vec::new();
         for (name, value) in fields.iter_mut() {
             if let Some(child) = properties.get(name) {
                 let (field, field_path) = property_path(path, name)?;
+                if HINTS.contains(&name.as_str()) {
+                    if !fits(child, value) {
+                        tracing::debug!(path = %field_path, "compose hint dropped");
+                        unfit.push(name.clone());
+                    }
+                    continue;
+                }
                 // The link binder owns relation aliases and invalid-link diagnostics.
                 if field == FactField::Relation && value.is_string() {
                     continue;
@@ -105,12 +119,18 @@ pub fn check(
                 check(child, value, field_path, true, repairs)?;
             }
         }
+        for name in unfit {
+            fields.remove(&name);
+        }
         if let Some(name) = properties.keys().find(|name| {
-            !fields.contains_key(*name) && !UNLABELLED_WHEN_ABSENT.contains(&name.as_str())
+            !fields.contains_key(*name)
+                && !UNLABELLED_WHEN_ABSENT.contains(&name.as_str())
+                && !HINTS.contains(&name.as_str())
         }) {
             let (_, field_path) = property_path(path, name)?;
             return Err(field_path.refuse(ComposeReason::InvalidSchema));
         }
+        fields.retain(|name, _| properties.contains_key(name) || !HINTS.contains(&name.as_str()));
         if fields.keys().any(|name| !properties.contains_key(name)) {
             return Err(invalid());
         }
@@ -127,6 +147,55 @@ pub fn check(
         }
     }
     Ok(())
+}
+
+/// Whether `value` fits `schema` as it stands: every declared property
+/// present unless it may be absent (a hint, an unlabelled label, or a
+/// nullable value, which reads as null), no undeclared one, and every value
+/// of its declared type or enum. Nothing is repaired.
+fn fits(schema: &Value, value: &Value) -> bool {
+    if let Some(reference) = schema["$ref"].as_str() {
+        return reference
+            .strip_prefix('#')
+            .and_then(|pointer| response_schema().pointer(pointer))
+            .is_some_and(|target| fits(target, value));
+    }
+    if let Some(choices) = schema["anyOf"].as_array() {
+        return choices.iter().any(|branch| fits(branch, value));
+    }
+    let typed = match schema["type"].as_str() {
+        None => true,
+        Some("string") => value.is_string(),
+        Some("object") => value.is_object(),
+        Some("array") => value.is_array(),
+        Some("null") => value.is_null(),
+        Some("boolean") => value.is_boolean(),
+        Some(_) => false,
+    };
+    if !typed
+        || schema["enum"]
+            .as_array()
+            .is_some_and(|allowed| !allowed.contains(value))
+    {
+        return false;
+    }
+    if let (Some(properties), Some(fields)) = (schema["properties"].as_object(), value.as_object())
+    {
+        let declared = fields
+            .iter()
+            .all(|(name, value)| properties.get(name).is_some_and(|child| fits(child, value)));
+        let complete = properties.iter().all(|(name, child)| {
+            fields.contains_key(name)
+                || HINTS.contains(&name.as_str())
+                || UNLABELLED_WHEN_ABSENT.contains(&name.as_str())
+                || fits(child, &Value::Null)
+        });
+        return declared && complete;
+    }
+    if let Some(items) = value.as_array() {
+        return items.iter().all(|item| fits(&schema["items"], item));
+    }
+    true
 }
 
 /// The location of a schema property under `path`. A property no fact field

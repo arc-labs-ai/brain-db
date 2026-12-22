@@ -358,6 +358,10 @@
         "speech_act": {
           "type": "boolean",
           "description": "True when the fact is only the conversational act the turn itself performs — greeting, thanking, apologising, asking, saying goodbye, addressing someone — including a conventional formula whose words are not meant literally (a greeting such as long time no see asserts no seeing), rather than a claim about the world; false for every claim, including what someone says they did, feel, plan or hold."
+        },
+        "holding": {
+          "type": "boolean",
+          "description": "True when the fact itself states that its subject has, keeps, owns, is related to or includes its object: a possession, a kinship, a membership or a part. False for every other relation, including liking, using, meeting, caring for or acting on something, which keeps its own predicate; false when unsure."
         }
       },
       "required": [
@@ -375,7 +379,8 @@
         "basis",
         "links",
         "value_time",
-        "speech_act"
+        "speech_act",
+        "holding"
       ],
       "additionalProperties": false
     },
@@ -393,7 +398,7 @@
             },
             "name": {
               "type": "string",
-              "description": "The one identifiable referent the quoted words denote, written as its own name without the words around it, in the source language: the most specific proper name the memory gives that referent anywhere; otherwise, for a definite description of one particular individual the memory is about — a person, group, place, thing, document or recurring occasion known by its role or kind — the plainest noun phrase for that individual, without determiners or possessives, spelled the same way whenever it recurs. For pro_form words, the name of the referent they stand for, as this memory or preceding_turns name it. A thing first mentioned by an indefinite description (some brackets, a pair of gloves) that the memory then refers back to or says more about is one particular referent named by its plainest noun (brackets, gloves); a description meaning a different individual from one named before, such as a replacement (the new pair), is a referent of its own. Omit it for an event or change (a deploy, a renewal, a move), for generic or abstract descriptions (a discount, a delay), for a plural or generic description whose members the memory does not identify, and for properties and values. Examples: chat “Our team standup is at 9:30” → quote “Our team standup”, name “team standup”; clinical note “Patient's lisinopril was stopped” → quote “Patient's lisinopril”, name “lisinopril”; log “service auth-gateway restarted” → quote “service auth-gateway”, name “auth-gateway”; legal filing “Defendant Northwind Holdings filed” → quote “Defendant Northwind Holdings”, name “Northwind Holdings”; court record “The defendant appealed” → quote “The defendant”, name “defendant”; ops note “this primary database failed over” → quote “this primary database”, name “primary database”."
+              "description": "The one identifiable referent the quoted words denote, written as its own name without the words around it, in the source language: the most specific proper name the memory gives that referent anywhere; otherwise, for a definite description of one particular individual the memory is about — a person, group, place, thing, document or recurring occasion known by its role or kind — the plainest noun phrase for that individual, without determiners and without its possessor, which goes in holder, spelled the same way whenever it recurs. For pro_form words, the name of the referent they stand for, as this memory or preceding_turns name it. A thing first mentioned by an indefinite description (some brackets, a pair of gloves) that the memory then refers back to or says more about is one particular referent named by its plainest noun (brackets, gloves); a description meaning a different individual from one named before, such as a replacement (the new pair), is a referent of its own. Omit it for an event or change (a deploy, a renewal, a move), for generic or abstract descriptions (a discount, a delay), for a plural or generic description whose members the memory does not identify, and for properties and values. Examples: chat “Our team standup is at 9:30” → quote “Our team standup”, name “team standup”; clinical note “Patient's lisinopril was stopped” → quote “Patient's lisinopril”, name “lisinopril”; log “service auth-gateway restarted” → quote “service auth-gateway”, name “auth-gateway”; legal filing “Defendant Northwind Holdings filed” → quote “Defendant Northwind Holdings”, name “Northwind Holdings”; court record “The defendant appealed” → quote “The defendant”, name “defendant”; ops note “this primary database failed over” → quote “this primary database”, name “primary database”."
             },
             "kind": {
               "type": "string",
@@ -412,6 +417,19 @@
                 "described"
               ],
               "description": "What the role's words refer to. speaker: whoever produced the content, or the segment holding the words — a first-person singular reference, or a subject the verb implies without writing it. addressee: the one particular listener the content speaks to. reader: whoever reads or follows the content, as instructions, manuals, policies and signs address them. speaker_group: a group the speaker belongs to and speaks for. narrator: a story's or document's own first-person narrator. named: a proper name, never a pronoun or a common noun. pro_form: words that stand in for a referent named elsewhere — in this memory or in preceding_turns — instead of naming or describing it, such as a third-person pronoun or a demonstrative; name is the name of the referent they stand for, never the words themselves, and the role is left out when nothing names it. described: any other description of a referent. Give no name for speaker, addressee, reader, speaker_group or narrator: Brain resolves them from the memory's metadata."
+            },
+            "holder": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/holder"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "class": {
+              "$ref": "#/$defs/class"
             }
           },
           "required": [
@@ -419,7 +437,9 @@
             "quote",
             "name",
             "kind",
-            "ref"
+            "ref",
+            "holder",
+            "class"
           ],
           "additionalProperties": false
         },
@@ -446,12 +466,27 @@
                 "described"
               ],
               "description": "What the role's words refer to. speaker: whoever produced the content, or the segment holding the words — a first-person singular reference, or a subject the verb implies without writing it. addressee: the one particular listener the content speaks to. reader: whoever reads or follows the content, as instructions, manuals, policies and signs address them. speaker_group: a group the speaker belongs to and speaks for. narrator: a story's or document's own first-person narrator. named: a proper name, never a pronoun or a common noun. pro_form: words that stand in for a referent named elsewhere — in this memory or in preceding_turns — instead of naming or describing it, such as a third-person pronoun or a demonstrative; name is the name of the referent they stand for, never the words themselves, and the role is left out when nothing names it. described: any other description of a referent. Give no name for speaker, addressee, reader, speaker_group or narrator: Brain resolves them from the memory's metadata."
+            },
+            "holder": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/holder"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "class": {
+              "$ref": "#/$defs/class"
             }
           },
           "required": [
             "role",
             "quote",
-            "ref"
+            "ref",
+            "holder",
+            "class"
           ],
           "additionalProperties": false
         },
@@ -568,6 +603,55 @@
         "target"
       ],
       "additionalProperties": false
+    },
+    "holder": {
+      "type": "object",
+      "description": "The referent the role's own words mark as having the filler: whose it is, whom it belongs to or what it is part of, as a possessive, a genitive or an of-phrase states it. quote is the possessor's words exactly as written, inside the role's quote or the one word beside it, never the whole quote; ref labels them as a role's ref does; name names the possessor as a role's name does, null for speaker, addressee, reader, speaker_group or narrator. Use null for holder when the words mark no possessor, when the possessor is only implied by the verb or the context, or when unsure.",
+      "properties": {
+        "quote": {
+          "type": "string"
+        },
+        "ref": {
+          "type": "string",
+          "enum": [
+            "speaker",
+            "addressee",
+            "reader",
+            "speaker_group",
+            "narrator",
+            "named",
+            "pro_form",
+            "described"
+          ]
+        },
+        "name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "quote",
+        "ref",
+        "name"
+      ],
+      "additionalProperties": false
+    },
+    "class": {
+      "description": "The plainest generic common noun for what kind of thing the role's referent is, singular, in the source language, without its name, its possessor or the words that single it out: the noun a list of such things would be headed by. Null for a value, an amount, a time, an event or an abstraction, and when unsure.",
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ]
     }
   }
 }

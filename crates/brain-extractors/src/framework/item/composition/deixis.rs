@@ -1,12 +1,16 @@
-//! A role's reference label and its resolution from the memory's metadata.
+//! A role's or a holder's reference label and its resolution from the
+//! memory's metadata.
 //!
-//! The composer labels what a role's words refer to from a closed set; Brain
-//! decides who that is from the source context alone. A reference to an agent
-//! of the utterance never creates an entity: it binds the declared source
-//! agent, or the role is left out.
+//! The composer labels what a role's words, or a holder's possessive words,
+//! refer to from a closed set; Brain decides who that is from the source
+//! context alone. A reference to an agent of the utterance never creates an
+//! entity: it binds the declared source agent, or the role or holder is left
+//! out. "my turtles" holds by the speaker exactly as "I" acts as the speaker.
 
-use brain_core::nodes::assertion_derivation::CandidateSourceRole;
-use brain_core::nodes::{SourceContext, SourceKind};
+use brain_core::nodes::assertion_derivation::{
+    CandidateEntity, CandidateEntityRef, CandidateSourceRole,
+};
+use brain_core::nodes::{AssertionEntityType, EntityTypeResolution, SourceContext, SourceKind};
 use brain_core::time::Span;
 use serde::Deserialize;
 
@@ -90,6 +94,20 @@ impl Reference {
     }
 }
 
+/// The entity a reference to `agent` of the utterance binds: the declared
+/// source agent itself, proposed with the open type admission binds to the
+/// entity its source identity names.
+#[must_use]
+pub fn agent_entity(agent: CandidateSourceRole) -> CandidateEntity {
+    let source_agent = AssertionEntityType::new(
+        "source agent".into(),
+        "agent identified in the memory envelope".into(),
+        EntityTypeResolution::Open,
+    )
+    .ok();
+    CandidateEntity::new(CandidateEntityRef::Source(agent), source_agent, false)
+}
+
 /// The source role that holds the speaker of `fact`: the creator of the
 /// segments covering it, else the memory's creator.
 fn speaker(source: &SourceContext, fact: Span) -> Option<CandidateSourceRole> {
@@ -107,4 +125,25 @@ fn speaker(source: &SourceContext, fact: Span) -> Option<CandidateSourceRole> {
 
 fn covers(outer: Span, inner: Span) -> bool {
     outer.start() <= inner.start() && inner.end() <= outer.end()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_holders_agent_reference_binds_the_declared_source_agent_itself() {
+        for agent in [
+            CandidateSourceRole::Creator,
+            CandidateSourceRole::SegmentCreator,
+            CandidateSourceRole::Audience,
+        ] {
+            let entity = agent_entity(agent);
+            assert_eq!(entity.reference, CandidateEntityRef::Source(agent));
+            assert!(!entity.unnamed);
+            let kind = entity.proposed_type.expect("a source agent is typed");
+            assert_eq!(kind.base_form(), "source agent");
+            assert_eq!(kind.resolution(), EntityTypeResolution::Open);
+        }
+    }
 }
