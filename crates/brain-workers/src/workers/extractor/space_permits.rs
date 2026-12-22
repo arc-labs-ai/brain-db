@@ -3,10 +3,10 @@
 //! What bounds in-flight work is data and external capacity, never a count of
 //! memories or spaces: each attempt reserves the bytes its derivation state
 //! occupies from the shard's share of the machine's derivation budget, then
-//! waits for its tenant's and the shard's provider call permits. A phase loads
-//! queued memories from as many spaces as it takes to hold the shard's
-//! resident-memory bound, so the provider permits stay busy however the
-//! pending work is spread over spaces.
+//! waits for its tenant's and the shard's provider call permits. The
+//! scheduler keeps loading queued memories, space after space, while the
+//! memories it holds stay under the shard's resident-memory bound, so the
+//! provider permits stay busy however the pending work is spread over spaces.
 
 use std::cell::Cell;
 
@@ -19,12 +19,12 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 const BYTE_UNIT: u64 = 1024;
 
 /// Machine capacities of the three resources an attempt acquires, and the
-/// queued memories one phase loads before it stops visiting further spaces.
+/// queued memories the scheduler holds loaded at once.
 pub struct SpacePermitLimits {
     tenant: usize,
     shard: usize,
     bytes: u64,
-    phase_rows: usize,
+    resident_rows: usize,
 }
 
 impl SpacePermitLimits {
@@ -33,15 +33,16 @@ impl SpacePermitLimits {
             tenant: bounds.tenant_llm_calls,
             shard: bounds.llm_fanout.min(bounds.requests_per_shard),
             bytes: bounds.derivation_preparation_bytes,
-            phase_rows: bounds.inflight_memories.max(1),
+            resident_rows: bounds.inflight_memories.max(1),
         }
     }
 
-    /// Queued memories a phase loads before it stops visiting further
-    /// spaces: the shard's resident-memory bound. A space is loaded whole, so
-    /// the first space visited is always loaded however long its queue.
-    pub fn phase_rows(&self) -> usize {
-        self.phase_rows
+    /// Loaded, unsettled memories under which the scheduler loads a further
+    /// space or more rows of an open one: the shard's resident-memory bound.
+    /// A space's queue page is loaded whole, so the holding can pass the bound
+    /// by at most one page, and a space is always loaded when nothing is held.
+    pub fn resident_rows(&self) -> usize {
+        self.resident_rows
     }
 
     pub fn new_pool(&self, batch_size: usize, probing: bool) -> SpacePermits {
@@ -58,13 +59,16 @@ impl SpacePermitLimits {
             tenant,
             shard,
             bytes,
-            phase_rows: usize::MAX,
+            resident_rows: usize::MAX,
         }
     }
 
     #[cfg(test)]
-    pub fn with_phase_rows(self, phase_rows: usize) -> Self {
-        Self { phase_rows, ..self }
+    pub fn with_resident_rows(self, resident_rows: usize) -> Self {
+        Self {
+            resident_rows,
+            ..self
+        }
     }
 }
 
@@ -106,11 +110,11 @@ impl SpacePermits {
     /// waiting for a provider call permit already owns the state it will fill,
     /// and one waiting for bytes holds nothing. A reservation larger than the
     /// whole budget takes the whole budget.
-    pub async fn acquire<'a>(
+    pub async fn acquire<'a, 't>(
         &'a self,
-        tenant: &'a Semaphore,
+        tenant: &'t Semaphore,
         bytes: u64,
-    ) -> Option<AttemptPermits<'a>> {
+    ) -> Option<AttemptPermits<'a, 't>> {
         if self.shard.is_closed() {
             return None;
         }
@@ -161,13 +165,13 @@ impl SpacePermits {
     }
 }
 
-pub struct AttemptPermits<'a> {
-    tenant: SemaphorePermit<'a>,
+pub struct AttemptPermits<'a, 't> {
+    tenant: SemaphorePermit<'t>,
     shard: SemaphorePermit<'a>,
     memory: PreparationPermit<'a>,
 }
 
-impl<'a> AttemptPermits<'a> {
+impl<'a> AttemptPermits<'a, '_> {
     /// Completed preparations keep their byte charge until ordered settlement.
     pub fn prepared(self) -> PreparationPermit<'a> {
         let Self {

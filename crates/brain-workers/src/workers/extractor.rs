@@ -53,8 +53,9 @@ use brain_core::nodes::{IngestedAt, SourceContext};
 use brain_extractors::framework::extractor::ExtractionOverflow;
 use brain_llm::client::ProviderCallDiagnostics;
 use brain_metadata::{CandidateRefusal, StatementWriteTransaction, MAX_DERIVATION_CANDIDATES};
+use futures_util::future::LocalBoxFuture;
 use futures_util::stream::{FuturesUnordered, StreamExt as _};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::num::NonZeroUsize;
@@ -158,10 +159,12 @@ mod kept_compositions;
 mod offer_check;
 mod space_metrics;
 mod space_permits;
+mod space_wants;
 
 use kept_compositions::{KeptComposition, KeptCompositions};
 use offer_check::{offer_is_stale, reads_offer, replaces_first};
 use space_permits::{PreparationPermit, SpacePermitLimits, SpacePermits};
+use space_wants::SpaceWants;
 
 type MetadataStore = brain_planner::SharedMetadataDb;
 
@@ -1137,13 +1140,17 @@ impl CycleSummary {
 // Exact-space phase.
 // ---------------------------------------------------------------------------
 
-/// What one cycle's exact-space phase did.
+/// What one cycle's exact-space derivation run did: the scheduler's one
+/// summary, rendered by [`SpacePhaseReport::log`].
 #[derive(Clone, Copy, Default)]
 struct SpacePhaseReport {
+    /// Spaces loaded into a lane, a space reloaded after its lane ended included.
     spaces: usize,
     scheduled: usize,
     /// Peak admitted preparations, including results awaiting ordered settlement.
     in_flight: usize,
+    /// Peak rows held loaded and unsettled, against the resident bound.
+    loaded_peak: usize,
     /// Memories whose derivation the owner committed, abandoned ones included.
     settled: usize,
     abandoned: usize,
@@ -1165,7 +1172,7 @@ struct SpacePhaseReport {
     hinted: bool,
     /// The longest retry hint a full queue answered, in milliseconds.
     max_retry_after_ms: u32,
-    /// Hinted spaces the phase listed but did not visit; a later cycle must.
+    /// Listed spaces the run stopped before loading; a later cycle must.
     unvisited: usize,
 }
 
@@ -1180,6 +1187,9 @@ impl SpacePhaseReport {
             target: "brain_workers::extractor",
             spaces = self.spaces,
             scheduled = self.scheduled,
+            in_flight = self.in_flight,
+            loaded_peak = self.loaded_peak,
+            unvisited = self.unvisited,
             settled = self.settled,
             abandoned = self.abandoned,
             deferred = self.deferred,
@@ -1222,6 +1232,14 @@ impl SpacePhaseReport {
             end_to_end_p95_ms = p95(TimingStage::EndToEnd),
             "extractor space phase",
         );
+    }
+
+    /// Adds what a run's feed and settlements did to the listing's report.
+    fn merge_run(&mut self, run: Self) {
+        self.spaces += run.spaces;
+        self.unvisited += run.unvisited;
+        self.hinted |= run.hinted;
+        self.merge_settlements(run);
     }
 
     fn merge_settlements(&mut self, other: Self) {
@@ -1289,23 +1307,42 @@ fn space_order(input: &SpaceDerivationInput) -> SpaceOrder {
     )
 }
 
+/// One space's open lane: its rows in commit order, and the one ordered
+/// commit stream that settles them. At most one lane per space is open.
 struct SpaceLane {
     target: SpaceDerivationTarget,
     inputs: Vec<Rc<SpaceDerivationInput>>,
     admission: Semaphore,
+    /// The provider call permits of the space's namespace.
+    tenant: Rc<Semaphore>,
     /// Rows scheduled after the snapshot, all ordered after its last row.
     refilled: Cell<usize>,
     refill_tail: Cell<Option<SpaceOrder>>,
+    /// Launched rows whose results settlement has not yet consumed.
+    unsettled: Cell<usize>,
+    /// Refills the feed sent and the scheduling loop has not yet received;
+    /// the lane stays open for them.
+    refills: Cell<usize>,
+    /// No further row is launched into this lane; its stream is ending.
+    closing: Cell<bool>,
 }
 
 impl SpaceLane {
-    fn new(target: SpaceDerivationTarget, inputs: Vec<SpaceDerivationInput>) -> Self {
+    fn new(
+        target: SpaceDerivationTarget,
+        inputs: Vec<SpaceDerivationInput>,
+        tenant: Rc<Semaphore>,
+    ) -> Self {
         Self {
             target,
             inputs: inputs.into_iter().map(Rc::new).collect(),
             admission: Semaphore::new(1),
+            tenant,
             refilled: Cell::new(0),
             refill_tail: Cell::new(None),
+            unsettled: Cell::new(0),
+            refills: Cell::new(0),
+            closing: Cell::new(false),
         }
     }
 
@@ -1314,7 +1351,7 @@ impl SpaceLane {
         &self.inputs[stale..]
     }
 
-    /// Rows this phase scheduled for the space, snapshot and refills.
+    /// Rows this lane scheduled for the space, snapshot and refills.
     fn scheduled(&self) -> usize {
         self.inputs.len() + self.refilled.get()
     }
@@ -1332,8 +1369,24 @@ impl SpaceLane {
             self.refill_tail.set(Some(space_order(last)));
         }
     }
+
+    /// Nothing launched is unsettled and no refill is on its way: the lane's
+    /// commit stream may end.
+    fn drained(&self) -> bool {
+        self.unsettled.get() == 0 && self.refills.get() == 0
+    }
 }
 
+/// One run of exact-space derivation within an extractor cycle.
+///
+/// Derivation runs as one continuous pipeline: the run lists hinted spaces,
+/// loads them while the memories it holds stay under the shard's resident
+/// bound, and starts each memory's provider call as soon as a permit frees. Each memory commits through its space's ordered stream as
+/// soon as it and every earlier row of the space are done, and a settled row
+/// makes room for the next space or the next rows of an open one. A write
+/// hint lists newly queued spaces and refills open lanes while the run goes
+/// on. The run ends when nothing is left to load and every open lane has
+/// settled, or at the deadline or shutdown once admitted work has settled.
 async fn run_space_phase(
     worker: &ExtractorWorker,
     ctx: &WorkerContext,
@@ -1346,9 +1399,6 @@ async fn run_space_phase(
     let timing = StageCycle::new();
     let mut report = SpacePhaseReport::default();
     let stop = || ctx.is_shutdown() || deadline.expired();
-    let Some(targets_limit) = NonZeroUsize::new(SPACES_LISTED_PER_CYCLE) else {
-        return report;
-    };
     let provider = {
         let backoff = worker.space_backoff.lock();
         let now = now();
@@ -1360,6 +1410,44 @@ async fn run_space_phase(
     if provider == ProviderAdmission::Held {
         return report;
     }
+    let Ok((targets, omitted)) = list_spaces(worker, port, &now, &mut report).await else {
+        return report;
+    };
+    if !targets.is_empty() {
+        let cycle = SpaceCycle::new(
+            worker,
+            ctx,
+            port,
+            deadline,
+            now,
+            &timing,
+            worker
+                .space_permit_limits
+                .new_pool(micro_batch.max(1), provider == ProviderAdmission::Probe),
+        );
+        let run = cycle.run(targets, omitted).await;
+        report.merge_run(run);
+        report.in_flight = cycle.permits.peak();
+        report.loaded_peak = cycle.loaded_peak.get();
+    }
+    report.log(phase_started.elapsed().as_millis() as u64, &timing);
+    report
+}
+
+/// One listing of hinted spaces in visit order. The page starts after the
+/// last space visited, whether or not it had work, so spaces that load
+/// nothing never hold the page while others wait; the omitted retry target
+/// comes on top of the page, first or last by turns. A failed listing defers
+/// the next one and answers `Err`.
+async fn list_spaces(
+    worker: &ExtractorWorker,
+    port: &dyn SpaceDerivationPort,
+    now: &impl Fn() -> u64,
+    report: &mut SpacePhaseReport,
+) -> Result<(Vec<SpaceDerivationTarget>, Option<SpaceDerivationTarget>), ()> {
+    let Some(targets_limit) = NonZeroUsize::new(SPACES_LISTED_PER_CYCLE) else {
+        return Err(());
+    };
     let mut cursor = worker.space_retries.lock().hint_cursor;
     let listed = port.pending_spaces(targets_limit, &mut cursor).await;
     let targets = match listed {
@@ -1372,12 +1460,9 @@ async fn run_space_phase(
             };
             worker.space_backoff.lock().defer_phase(now(), delay);
             report.note_pending_error(&error);
-            return report;
+            return Err(());
         }
     };
-    // Visit the hinted spaces in turn: the page starts after the last space
-    // visited, whether or not it had work, so spaces that load nothing never
-    // hold the page while others wait. A retry target comes on top of the page.
     let mut targets: Vec<_> = targets
         .into_iter()
         .filter(|target| {
@@ -1393,85 +1478,24 @@ async fn run_space_phase(
         let next = (index + 1) % targets.len();
         targets.rotate_left(next);
     }
-    let omitted = {
-        let mut retries = worker.space_retries.lock();
-        let prefer_discovery = retries.prefer_discovery;
-        let omitted = retries
-            .next_omitted(|target| targets.contains(target))
-            .filter(|target| worker.space_backoff.lock().space_due(*target, now()));
-        if let Some(target) = omitted {
-            if prefer_discovery && !targets.is_empty() {
-                targets.push(target);
-            } else {
-                targets.insert(0, target);
-            }
-        }
-        if prefer_discovery || targets.is_empty() {
-            retries.hint_cursor = cursor;
-        }
-        retries.prefer_discovery = !prefer_discovery;
-        omitted
-    };
-    // Spaces are visited in turn until the loaded memories reach the shard's
-    // resident bound; the rest wait for the next phase, which starts after the
-    // last space visited. The omitted retry target keeps its one visit.
-    let phase_rows = worker.space_permit_limits.phase_rows();
-    let mut loaded = 0;
-    let mut lanes = Vec::new();
-    for target in targets {
-        if stop() || report.queue_full {
-            report.unvisited += 1;
-            skipped_space(target, SpaceSkip::Stopped);
-            continue;
-        }
-        if loaded >= phase_rows && Some(target) != omitted {
-            report.unvisited += 1;
-            skipped_space(target, SpaceSkip::NotReached);
-            continue;
-        }
-        report.spaces += 1;
-        worker.space_retries.lock().last_visited = Some(target);
-        let backing_off = report.backing_off;
-        match load_space(worker, port, target, &now, &mut report).await {
-            Ok(inputs) if !inputs.is_empty() => {
-                loaded += inputs.len();
-                lanes.push(SpaceLane::new(target, inputs));
-            }
-            Ok(_) if backing_off == report.backing_off => {
-                skipped_space(target, SpaceSkip::Empty);
-                worker.space_backoff.lock().forget(target)
-            }
-            Ok(_) => skipped_space(target, SpaceSkip::MembersBackingOff),
-            Err(error) => {
-                skipped_space(target, SpaceSkip::LoadError);
-                note_space_error(worker, target, error, now(), &mut report)
-            }
+    let mut retries = worker.space_retries.lock();
+    let prefer_discovery = retries.prefer_discovery;
+    let omitted = retries
+        .next_omitted(|target| targets.contains(target))
+        .filter(|target| worker.space_backoff.lock().space_due(*target, now()));
+    if let Some(target) = omitted {
+        if prefer_discovery && !targets.is_empty() {
+            targets.push(target);
+        } else {
+            targets.insert(0, target);
         }
     }
-    if stop() || report.queue_full {
-        report.deferred += lanes.iter().map(|lane| lane.inputs.len()).sum::<usize>();
-    } else if !lanes.is_empty() {
-        let cycle = SpaceCycle {
-            worker,
-            ctx,
-            port,
-            deadline,
-            now,
-            timing: &timing,
-            permits: worker
-                .space_permit_limits
-                .new_pool(micro_batch.max(1), provider == ProviderAdmission::Probe),
-            yielding: Cell::new(false),
-        };
-        let settled = cycle.run(&lanes).await;
-        report.hinted = settled.hinted;
-        report.merge_settlements(settled);
-        report.in_flight = cycle.permits.peak();
+    if prefer_discovery || targets.is_empty() {
+        retries.hint_cursor = cursor;
     }
-    report.log(phase_started.elapsed().as_millis() as u64, &timing);
-    report
+    retries.prefer_discovery = !prefer_discovery;
+    Ok((targets, omitted))
 }
-
 /// Hinted spaces a space phase lists beyond the ones it visits, so the visit
 /// order can rotate through every hinted space.
 const SPACES_LISTED_PER_CYCLE: usize = 64;
@@ -1481,8 +1505,6 @@ const SPACES_LISTED_PER_CYCLE: usize = 64;
 enum SpaceSkip {
     /// The space is waiting out an earlier fault or a full owner queue.
     BackingOff,
-    /// The space was listed beyond this cycle's visits; the next cycle starts after it.
-    NotReached,
     /// Shutdown, the cycle deadline or a full owner queue stopped the visits.
     Stopped,
     /// The space had no queued member to derive.
@@ -1497,7 +1519,6 @@ impl SpaceSkip {
     fn as_str(self) -> &'static str {
         match self {
             Self::BackingOff => "backing_off",
-            Self::NotReached => "not_reached",
             Self::Stopped => "stopped",
             Self::Empty => "empty",
             Self::MembersBackingOff => "members_backing_off",
@@ -1651,17 +1672,42 @@ struct SpaceCycle<'a, F> {
     now: F,
     timing: &'a StageCycle,
     permits: SpacePermits,
-    /// Past the deadline, other work waits for the next snapshot: admission
-    /// closes and the phase ends once its admitted work settles.
+    /// Past the deadline, other work waits for the next run: admission
+    /// closes and the run ends once its admitted work settles.
     yielding: Cell<bool>,
+    /// Open lanes by space; a space has at most one.
+    lanes: RefCell<HashMap<SpaceDerivationTarget, Rc<SpaceLane>>>,
+    /// Provider call permits per namespace, shared by its lanes.
+    tenants: RefCell<HashMap<brain_core::NamespaceId, Rc<Semaphore>>>,
+    /// Spaces whose lane stopped settling this run; the next run retries them.
+    parked: RefCell<HashSet<SpaceDerivationTarget>>,
+    /// Rows loaded into lanes, or on their way, and not yet settled.
+    loaded: Cell<usize>,
+    loaded_peak: Cell<usize>,
+    /// Wakes the feed when loaded rows settle or a lane closes.
+    room: (flume::Sender<()>, flume::Receiver<()>),
+    /// Wakes the scheduling loop when a lane has nothing left unsettled.
+    idle: (flume::Sender<()>, flume::Receiver<()>),
 }
 
-/// What woke the phase's scheduling loop.
-enum SpaceWake {
-    Finished,
-    Idle,
-    Refill(usize, Vec<Rc<SpaceDerivationInput>>),
+/// What the feed hands the scheduling loop.
+enum SpaceFeed {
+    /// A newly loaded space; its active rows are launched in order.
+    Lane(Rc<SpaceLane>),
+    /// Rows queued behind an open lane's last scheduled row, possibly none.
+    Rows(Rc<SpaceLane>, Vec<Rc<SpaceDerivationInput>>),
 }
+
+/// What woke the scheduling loop.
+enum SpaceWake {
+    Progress,
+    Fed(SpaceFeed),
+    FeedEnded,
+    Settled(SpaceSettled),
+}
+
+/// A lane whose commit stream ended, its report, and whether it advanced.
+type SpaceSettled = (Rc<SpaceLane>, SpacePhaseReport, bool);
 
 async fn space_write_hint(input: Option<&flume::Receiver<()>>) {
     if let Some(input) = input {
@@ -1696,155 +1742,390 @@ struct PreparationHold<'a> {
     _retry: Option<SpaceReservation<'a>>,
 }
 
-impl<F: Fn() -> u64> SpaceCycle<'_, F> {
-    /// The shard polls one scoped task per pending row and an independent
-    /// ordered receiver per space. Each receiver owns cancellation of its suffix.
-    ///
-    /// Admission is continuous: every pending row gets its task at once and
-    /// takes its byte reservation and provider permits as soon as admitted work
-    /// frees them. A write hint schedules the rows queued behind each space's
-    /// last scheduled row while the phase runs. The phase ends when no
-    /// scheduled row is left to prepare.
-    async fn run(&self, lanes: &[SpaceLane]) -> SpacePhaseReport {
-        let mut tenants = HashMap::new();
-        for lane in lanes {
-            tenants
-                .entry(lane.target.namespace())
-                .or_insert_with(|| self.worker.space_permit_limits.new_tenant());
+impl<'a, F> SpaceCycle<'a, F> {
+    fn new(
+        worker: &'a ExtractorWorker,
+        ctx: &'a WorkerContext,
+        port: &'a dyn SpaceDerivationPort,
+        deadline: CycleDeadline,
+        now: F,
+        timing: &'a StageCycle,
+        permits: SpacePermits,
+    ) -> Self {
+        Self {
+            worker,
+            ctx,
+            port,
+            deadline,
+            now,
+            timing,
+            permits,
+            yielding: Cell::new(false),
+            lanes: RefCell::default(),
+            tenants: RefCell::default(),
+            parked: RefCell::default(),
+            loaded: Cell::new(0),
+            loaded_peak: Cell::new(0),
+            room: flume::bounded(1),
+            idle: flume::bounded(1),
         }
-        let tenant = |lane: &SpaceLane| &tenants[&lane.target.namespace()];
-        let mut tasks = FuturesUnordered::new();
-        let (senders, receivers): (Vec<_>, Vec<_>) =
-            lanes.iter().map(|_| flume::unbounded()).unzip();
-        let mut inputs: Vec<_> = lanes.iter().map(|lane| lane.active().iter()).collect();
+    }
+}
+
+impl<F: Fn() -> u64> SpaceCycle<'_, F> {
+    /// The feed and the scheduling loop run side by side on the shard: the
+    /// feed loads spaces and rows as room frees, and the loop launches one
+    /// scoped task per row and polls one ordered commit stream per lane.
+    async fn run(
+        &self,
+        listed: Vec<SpaceDerivationTarget>,
+        omitted: Option<SpaceDerivationTarget>,
+    ) -> SpacePhaseReport {
+        let mut wants = SpaceWants::default();
+        for target in listed {
+            wants.push(target);
+        }
+        // The feed holds at most the resident bound plus one queue page.
+        let (feed, fed) = flume::unbounded();
+        let (mut report, driven) =
+            futures_util::future::join(self.feed(wants, omitted, feed), self.drive(fed)).await;
+        report.merge_settlements(driven);
+        report
+    }
+
+    /// Loads waiting spaces and refills open lanes while room is left; a
+    /// write hint lists newly queued spaces and queues every open lane for a
+    /// refill. Ends once no lane is open and nothing more may be loaded;
+    /// spaces still waiting then are left for the next run.
+    async fn feed(
+        &self,
+        mut wants: SpaceWants,
+        omitted: Option<SpaceDerivationTarget>,
+        feed: flume::Sender<SpaceFeed>,
+    ) -> SpacePhaseReport {
+        let mut report = SpacePhaseReport::default();
+        let mut omitted = omitted;
         loop {
-            let mut added = false;
-            for ((lane, inputs), sender) in lanes.iter().zip(&mut inputs).zip(&senders) {
-                if let Some(input) = inputs.next() {
-                    tasks.extend(self.launch(lane, tenant(lane), input.clone(), sender));
-                    added = true;
-                }
-            }
-            if !added {
+            if !self
+                .serve(&mut wants, &mut omitted, &feed, &mut report)
+                .await
+            {
                 break;
             }
-        }
-        let settlements = futures_util::future::join_all(
-            lanes
-                .iter()
-                .zip(receivers)
-                .map(|(lane, receivers)| self.settle(lane, receivers)),
-        );
-        // Refills reach the scheduling loop through a channel, so loading them
-        // never stalls the tasks it polls. Rows are bounded by the queue page.
-        let (fresh, refilled) = flume::unbounded();
-        let (running, stopped) = flume::bounded::<()>(1);
-        let refill = async {
-            let mut hinted = false;
-            loop {
-                let hint = async {
-                    space_write_hint(self.worker.space_input.as_ref()).await;
-                    true
-                }
-                .or(async {
-                    let _ = stopped.recv_async().await;
-                    false
-                })
-                .await;
-                if !hint {
-                    break;
-                }
-                hinted = true;
-                if self.deadline.expired() && self.others_wait(lanes).await {
+            if self.lanes.borrow().is_empty() && (wants.is_empty() || self.loads_stopped(&report)) {
+                break;
+            }
+            let hinted = async {
+                let _ = self.room.1.recv_async().await;
+                false
+            }
+            .or(async {
+                space_write_hint(self.worker.space_input.as_ref()).await;
+                true
+            })
+            .await;
+            if !hinted || self.yielding.get() {
+                continue;
+            }
+            report.hinted = true;
+            if self.deadline.expired() {
+                if self.others_wait().await {
                     self.yielding.set(true);
-                    break;
+                    continue;
                 }
-                for (index, lane) in lanes.iter().enumerate() {
-                    if !self.admits_refill() {
-                        break;
-                    }
-                    if lane.admission.is_closed() {
-                        continue;
-                    }
-                    let rows = self.refill_rows(lane).await;
-                    if rows.is_empty() {
-                        continue;
-                    }
-                    lane.note_refill(&rows);
-                    if fresh.send((index, rows)).is_err() {
-                        return hinted;
+            } else if !self.loads_stopped(&report) {
+                if let Ok((listed, _)) =
+                    list_spaces(self.worker, self.port, &self.now, &mut report).await
+                {
+                    for target in listed {
+                        wants.push(target);
                     }
                 }
             }
-            hinted
-        };
-        let drive = async {
-            let mut scheduled = tasks.len();
-            loop {
-                let wake = async {
-                    match tasks.next().await {
-                        Some(()) => SpaceWake::Finished,
-                        None => match refilled.try_recv() {
-                            Ok((index, rows)) => SpaceWake::Refill(index, rows),
-                            Err(_) => SpaceWake::Idle,
-                        },
-                    }
-                }
-                .or(async {
-                    match refilled.recv_async().await {
-                        Ok((index, rows)) => SpaceWake::Refill(index, rows),
-                        Err(_) => std::future::pending().await,
-                    }
-                })
-                .await;
-                match wake {
-                    SpaceWake::Idle => break,
-                    SpaceWake::Finished => {}
-                    SpaceWake::Refill(index, rows) => {
-                        let lane = &lanes[index];
-                        let before = tasks.len();
-                        tasks.extend(rows.into_iter().filter_map(|input| {
-                            self.launch(lane, tenant(lane), input, &senders[index])
-                        }));
-                        scheduled += tasks.len() - before;
-                    }
-                }
-                glommio::executor().yield_if_needed().await;
+            for target in self.lanes.borrow().keys() {
+                wants.push(*target);
             }
-            drop((senders, running));
-            scheduled
-        };
-        let ((scheduled, hinted), reports) =
-            futures_util::future::join(futures_util::future::join(drive, refill), settlements)
-                .await;
-        let mut report = SpacePhaseReport {
-            scheduled,
-            hinted,
-            ..SpacePhaseReport::default()
-        };
-        for settled in reports {
-            report.merge_settlements(settled);
+        }
+        for target in wants.drain() {
+            report.unvisited += 1;
+            skipped_space(target, SpaceSkip::Stopped);
         }
         report
     }
 
+    /// Serves waiting spaces while the loaded rows are under the resident
+    /// bound; the omitted retry target is loaded whatever the room. A space
+    /// whose lane is closing waits for the lane to end. `false` once the
+    /// scheduling loop is gone.
+    async fn serve(
+        &self,
+        wants: &mut SpaceWants,
+        omitted: &mut Option<SpaceDerivationTarget>,
+        feed: &flume::Sender<SpaceFeed>,
+        report: &mut SpacePhaseReport,
+    ) -> bool {
+        let bound = self.worker.space_permit_limits.resident_rows();
+        let mut later = Vec::new();
+        loop {
+            let next = if self.loaded.get() < bound {
+                wants.pop()
+            } else {
+                omitted.filter(|target| wants.take(*target))
+            };
+            let Some(target) = next else {
+                break;
+            };
+            if Some(target) == *omitted {
+                *omitted = None;
+            }
+            let open = self.lanes.borrow().get(&target).cloned();
+            match open {
+                Some(lane) if lane.closing.get() || lane.admission.is_closed() => {
+                    later.push(target);
+                }
+                Some(lane) => {
+                    if !self.admits_refill() {
+                        continue;
+                    }
+                    lane.refills.set(lane.refills.get() + 1);
+                    let rows = self.refill_rows(&lane).await;
+                    lane.note_refill(&rows);
+                    self.hold(rows.len());
+                    if feed.send(SpaceFeed::Rows(lane, rows)).is_err() {
+                        return false;
+                    }
+                }
+                None if self.parked.borrow().contains(&target) => {}
+                None if self.loads_stopped(report) => later.push(target),
+                None => {
+                    if !self
+                        .worker
+                        .space_backoff
+                        .lock()
+                        .space_due(target, (self.now)())
+                    {
+                        skipped_space(target, SpaceSkip::BackingOff);
+                        continue;
+                    }
+                    if let Some(lane) = self.load(target, report).await {
+                        if feed.send(SpaceFeed::Lane(lane)).is_err() {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        for target in later {
+            wants.push(target);
+        }
+        true
+    }
+
+    /// Loads the space's queued rows into a new open lane.
+    async fn load(
+        &self,
+        target: SpaceDerivationTarget,
+        report: &mut SpacePhaseReport,
+    ) -> Option<Rc<SpaceLane>> {
+        report.spaces += 1;
+        self.worker.space_retries.lock().last_visited = Some(target);
+        let backing_off = report.backing_off;
+        match load_space(self.worker, self.port, target, &self.now, report).await {
+            Ok(inputs) if !inputs.is_empty() => {
+                let tenant = Rc::clone(
+                    self.tenants
+                        .borrow_mut()
+                        .entry(target.namespace())
+                        .or_insert_with(|| Rc::new(self.worker.space_permit_limits.new_tenant())),
+                );
+                let lane = Rc::new(SpaceLane::new(target, inputs, tenant));
+                self.hold(lane.active().len());
+                self.lanes.borrow_mut().insert(target, Rc::clone(&lane));
+                Some(lane)
+            }
+            Ok(_) if backing_off == report.backing_off => {
+                skipped_space(target, SpaceSkip::Empty);
+                self.worker.space_backoff.lock().forget(target);
+                None
+            }
+            Ok(_) => {
+                skipped_space(target, SpaceSkip::MembersBackingOff);
+                None
+            }
+            Err(error) => {
+                skipped_space(target, SpaceSkip::LoadError);
+                note_space_error(self.worker, target, error, (self.now)(), report);
+                None
+            }
+        }
+    }
+
+    /// New spaces are loaded until shutdown, the deadline, a full owner
+    /// queue or closed admission.
+    fn loads_stopped(&self, report: &SpacePhaseReport) -> bool {
+        self.ctx.is_shutdown()
+            || self.deadline.expired()
+            || report.queue_full
+            || self.permits.closed()
+            || self.yielding.get()
+    }
+
+    fn hold(&self, rows: usize) {
+        let loaded = self.loaded.get() + rows;
+        self.loaded.set(loaded);
+        self.loaded_peak.set(self.loaded_peak.get().max(loaded));
+    }
+
+    fn unhold(&self, rows: usize) {
+        if rows == 0 {
+            return;
+        }
+        self.loaded.set(self.loaded.get() - rows);
+        let _ = self.room.0.try_send(());
+    }
+
+    /// Settlement consumed `rows` of the lane's launched rows.
+    fn release(&self, lane: &SpaceLane, rows: usize) {
+        lane.unsettled.set(lane.unsettled.get() - rows);
+        self.unhold(rows);
+        if lane.unsettled.get() == 0 {
+            let _ = self.idle.0.try_send(());
+        }
+    }
+
+    /// Launches every fed row, round-robin between the lanes fed together,
+    /// and closes the commit stream of each lane with nothing left to settle.
+    /// Ends once the feed has ended and every launched row and lane settled.
+    async fn drive(&self, fed: flume::Receiver<SpaceFeed>) -> SpacePhaseReport {
+        let mut report = SpacePhaseReport::default();
+        let mut tasks: FuturesUnordered<LocalBoxFuture<'_, ()>> = FuturesUnordered::new();
+        let mut settlements: FuturesUnordered<LocalBoxFuture<'_, SpaceSettled>> =
+            FuturesUnordered::new();
+        let mut orders = HashMap::new();
+        let mut feeding = true;
+        while feeding || !tasks.is_empty() || !settlements.is_empty() {
+            let wake = async {
+                if tasks.next().await.is_none() {
+                    std::future::pending::<()>().await;
+                }
+                SpaceWake::Progress
+            }
+            .or(async {
+                match settlements.next().await {
+                    Some(settled) => SpaceWake::Settled(settled),
+                    None => std::future::pending().await,
+                }
+            })
+            .or(async {
+                if !feeding {
+                    std::future::pending::<()>().await;
+                }
+                match fed.recv_async().await {
+                    Ok(item) => SpaceWake::Fed(item),
+                    Err(_) => SpaceWake::FeedEnded,
+                }
+            })
+            .or(async {
+                let _ = self.idle.1.recv_async().await;
+                SpaceWake::Progress
+            })
+            .await;
+            match wake {
+                SpaceWake::Progress => {}
+                SpaceWake::FeedEnded => feeding = false,
+                SpaceWake::Settled((lane, settled, advanced)) => {
+                    self.lanes.borrow_mut().remove(&lane.target);
+                    orders.remove(&lane.target);
+                    if !advanced {
+                        self.parked.borrow_mut().insert(lane.target);
+                    }
+                    report.merge_settlements(settled);
+                    let _ = self.room.0.try_send(());
+                }
+                SpaceWake::Fed(item) => {
+                    let mut launches = Vec::new();
+                    for item in std::iter::once(item).chain(fed.try_iter()) {
+                        match item {
+                            SpaceFeed::Lane(lane) => {
+                                let (order, receivers) = flume::unbounded();
+                                orders.insert(lane.target, order);
+                                let rows = lane.active().to_vec();
+                                let settling = Rc::clone(&lane);
+                                settlements.push(Box::pin(async move {
+                                    let (settled, advanced) =
+                                        self.settle(&settling, receivers).await;
+                                    (settling, settled, advanced)
+                                }));
+                                launches.push((lane, rows.into_iter()));
+                            }
+                            SpaceFeed::Rows(lane, rows) => {
+                                lane.refills.set(lane.refills.get() - 1);
+                                launches.push((lane, rows.into_iter()));
+                            }
+                        }
+                    }
+                    let mut launched = true;
+                    while launched {
+                        launched = false;
+                        for (lane, rows) in &mut launches {
+                            let Some(input) = rows.next() else {
+                                continue;
+                            };
+                            launched = true;
+                            match orders
+                                .get(&lane.target)
+                                .and_then(|order| self.launch(lane, input, order))
+                            {
+                                Some(task) => {
+                                    tasks.push(task);
+                                    report.scheduled += 1;
+                                }
+                                None => self.unhold(1),
+                            }
+                        }
+                    }
+                }
+            }
+            self.close_drained(&mut orders);
+            glommio::executor().yield_if_needed().await;
+        }
+        report
+    }
+
+    /// Ends the commit stream of every open lane with nothing launched left
+    /// unsettled and no refill on its way.
+    fn close_drained<T>(&self, orders: &mut HashMap<SpaceDerivationTarget, T>) {
+        let lanes = self.lanes.borrow();
+        orders.retain(|target, _| {
+            let Some(lane) = lanes.get(target) else {
+                return false;
+            };
+            if !lane.drained() {
+                return true;
+            }
+            lane.closing.set(true);
+            false
+        });
+    }
+
     /// Queue the row's ordered receiver and return its preparation task.
     /// `None` when the space's settlement has already stopped.
-    fn launch<'a>(
-        &'a self,
-        lane: &'a SpaceLane,
-        tenant: &'a Semaphore,
+    fn launch<'s>(
+        &'s self,
+        lane: &Rc<SpaceLane>,
         input: Rc<SpaceDerivationInput>,
-        receivers: &flume::Sender<SpaceReceiver<'a>>,
-    ) -> Option<Pin<Box<dyn Future<Output = ()> + 'a>>> {
+        order: &flume::Sender<SpaceReceiver<'s>>,
+    ) -> Option<LocalBoxFuture<'s, ()>> {
         let (mut answer, receive) = oneshot::channel();
-        receivers.send((input.clone(), receive)).ok()?;
+        order.send((input.clone(), receive)).ok()?;
+        lane.unsettled.set(lane.unsettled.get() + 1);
+        let lane = Rc::clone(lane);
         Some(Box::pin(async move {
             let result = async {
                 answer.closed().await;
                 None
             }
-            .or(async { Some(self.prepare(lane, tenant, input).await) })
+            .or(async { Some(self.prepare(&lane, input).await) })
             .await;
             if let Some(result) = result {
                 let _ = answer.send(result);
@@ -1854,16 +2135,16 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
 
     /// Admission is open before the deadline, and after it while admitted
     /// work is still unsettled and no other work waits: a freed permit then
-    /// goes to the next row instead of idling until the next phase.
+    /// goes to the next row instead of idling until the next run.
     fn admission_closed(&self, own: usize) -> bool {
         self.ctx.is_shutdown()
             || self.permits.closed()
             || (self.deadline.expired() && (self.yielding.get() || self.permits.resident() <= own))
     }
 
-    /// Work only the next snapshot schedules: a retry that is due, or a
-    /// pending space this phase holds no lane for.
-    async fn others_wait(&self, lanes: &[SpaceLane]) -> bool {
+    /// Work only the next run schedules: a retry that is due, or a pending
+    /// space this run holds no lane for.
+    async fn others_wait(&self) -> bool {
         let now = (self.now)();
         let retry_due = self
             .worker
@@ -1876,13 +2157,12 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
         if retry_due {
             return true;
         }
-        let Some(limit) = NonZeroUsize::new(lanes.len() + 1) else {
+        let open: Vec<_> = self.lanes.borrow().keys().copied().collect();
+        let Some(limit) = NonZeroUsize::new(open.len() + 1) else {
             return false;
         };
         match self.port.pending_spaces(limit, &mut None).await {
-            Ok(pending) => pending
-                .iter()
-                .any(|target| lanes.iter().all(|lane| lane.target != *target)),
+            Ok(pending) => pending.iter().any(|target| !open.contains(target)),
             Err(_) => true,
         }
     }
@@ -1892,7 +2172,7 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
     }
 
     /// Active rows queued after the lane's last scheduled row, in commit
-    /// order. Rows with retry state and stale rows wait for the next snapshot,
+    /// order. Rows with retry state and stale rows wait for the next load,
     /// which owns their bookkeeping.
     async fn refill_rows(&self, lane: &SpaceLane) -> Vec<Rc<SpaceDerivationInput>> {
         let scan =
@@ -1926,12 +2206,11 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
         rows.into_iter().map(Rc::new).collect()
     }
 
-    async fn prepare<'a>(
-        &'a self,
-        lane: &'a SpaceLane,
-        tenant: &'a Semaphore,
+    async fn prepare<'s>(
+        &'s self,
+        lane: &SpaceLane,
         input: Rc<SpaceDerivationInput>,
-    ) -> SpaceTaskResult<'a> {
+    ) -> SpaceTaskResult<'s> {
         if self.admission_closed(0) {
             return SpaceTaskResult::Deferred;
         }
@@ -1942,7 +2221,7 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
             return SpaceTaskResult::Deferred;
         }
         let bytes = space_permits::preparation_bytes(input.text().len());
-        let Some(permits) = self.permits.acquire(tenant, bytes).await else {
+        let Some(permits) = self.permits.acquire(&lane.tenant, bytes).await else {
             return SpaceTaskResult::Deferred;
         };
         drop(turn);
@@ -2012,11 +2291,13 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
         }
     }
 
+    /// Settles the lane's rows in commit order until its stream ends or
+    /// settlement stops; `true` when the lane advanced to its end.
     async fn settle(
         &self,
         lane: &SpaceLane,
         receivers: flume::Receiver<SpaceReceiver<'_>>,
-    ) -> SpacePhaseReport {
+    ) -> (SpacePhaseReport, bool) {
         let mut report = SpacePhaseReport::default();
         let result = self.commit_ordered(lane, &receivers, &mut report).await;
         // Settlement has stopped: the unsettled suffix is cancelled and the
@@ -2029,6 +2310,8 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
             }
         }
         drop(receivers);
+        self.release(lane, lane.unsettled.get());
+        let advanced = matches!(result, Ok(SpaceProgress::Advanced));
         match result {
             Ok(SpaceProgress::Advanced) if lane.scheduled() != 0 => {
                 self.worker.space_backoff.lock().forget(lane.target);
@@ -2049,7 +2332,7 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
                 note_space_error(self.worker, lane.target, error, (self.now)(), &mut report);
             }
         }
-        report
+        (report, advanced)
     }
 
     async fn commit_ordered(
@@ -2076,6 +2359,7 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
         let mut ready = std::pin::pin!(ordered.ready_chunks(MAX_DERIVATIONS_PER_RECORD));
         let settled = 'chunks: {
             while let Some(chunk) = ready.next().await {
+                let consumed = chunk.len();
                 if self.ctx.is_shutdown() {
                     self.keep_all_unsettled(lane.target, chunk);
                     break 'chunks Ok(SpaceProgress::Blocked);
@@ -2117,6 +2401,7 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
                     }
                 }
                 drop(holds);
+                self.release(lane, consumed);
                 if !matches!(outcome, Ok(SpaceProgress::Advanced)) {
                     break 'chunks outcome;
                 }
@@ -15590,8 +15875,8 @@ define kind audit_entry {
 
         use super::super::{
             derive_space_attempt, failed_attempt, failed_attempt_reason, now_unix_nanos,
-            run_space_phase, CycleDeadline, ExtractorWorker, SpaceCycle, SpaceLane,
-            SpacePermitLimits, SpacePhaseReport, SpaceStageFailure, SpaceStageTimeouts,
+            run_space_phase, CycleDeadline, ExtractorWorker, SpacePermitLimits, SpacePhaseReport,
+            SpaceStageFailure, SpaceStageTimeouts,
         };
         use crate::context::WorkerContext;
         use crate::worker::Worker;
@@ -17424,9 +17709,8 @@ define kind audit_entry {
         }
 
         /// Memories queued across many spaces of one namespace keep the
-        /// provider at its permit limit: the phase loads as many spaces as the
-        /// shard's resident bound holds, so the calls run wave after wave
-        /// instead of one small burst per pair of spaces.
+        /// provider at its permit limit: the run keeps loading spaces as rows
+        /// settle, so the calls run wave after wave.
         #[test]
         fn memories_queued_across_many_spaces_keep_the_provider_at_its_permit_limit() {
             const LATENCY: Duration = Duration::from_millis(300);
@@ -17437,7 +17721,7 @@ define kind audit_entry {
             let mut env = setup(None);
             env.worker.space_permit_limits =
                 SpacePermitLimits::fixture(64, PERMITS, memories(pending))
-                    .with_phase_rows(pending as usize);
+                    .with_resident_rows(pending as usize);
             let composer = DelayedComposer::install(&mut env, LATENCY);
             let targets = spaces(SPACES);
             let port = FakePort::new(env.running.clone(), queues_over(&targets, PER_SPACE));
@@ -17480,32 +17764,336 @@ define kind audit_entry {
             );
         }
 
-        /// A phase stops visiting spaces once the memories it loaded reach the
-        /// shard's resident bound; the spaces it did not reach are the next
-        /// phase's first visits. A space longer than the bound is loaded whole.
+        /// The scheduler loads a further space only while the memories it
+        /// holds are under the shard's resident bound, and one run still
+        /// drains every space. A space longer than the bound is loaded whole.
         #[test]
-        fn a_phase_stops_visiting_spaces_once_its_loaded_memories_reach_the_resident_bound() {
+        fn a_space_is_loaded_only_while_the_held_memories_are_under_the_resident_bound() {
             let mut env = setup(None);
             env.worker.space_permit_limits =
-                SpacePermitLimits::fixture(64, 64, memories(64)).with_phase_rows(10);
+                SpacePermitLimits::fixture(64, 64, memories(64)).with_resident_rows(10);
             let targets = spaces(4);
             let port = FakePort::new(env.running.clone(), queues_over(&targets, 5));
-            glommio::LocalExecutor::default().run(async {
-                let first = run_phase(&env, &port, 8, || 0).await;
-                assert_eq!((first.spaces, first.unvisited, first.settled), (2, 2, 10));
-                assert!(port.queued(targets[0]).is_empty() && port.queued(targets[1]).is_empty());
-                let second = run_phase(&env, &port, 8, || 0).await;
-                assert_eq!((second.spaces, second.settled), (2, 10));
-                for target in &targets {
-                    assert!(port.queued(*target).is_empty());
-                }
-            });
+            let report = phase(&env, &port, 8);
+            assert_eq!(
+                (report.spaces, report.unvisited, report.settled),
+                (4, 0, 20)
+            );
+            assert!(
+                (10..10 + 5).contains(&report.loaded_peak),
+                "held {} rows",
+                report.loaded_peak
+            );
+            for target in &targets {
+                assert!(port.queued(*target).is_empty());
+            }
 
             let mut env = setup(None);
             env.worker.space_permit_limits =
-                SpacePermitLimits::fixture(64, 64, memories(64)).with_phase_rows(3);
+                SpacePermitLimits::fixture(64, 64, memories(64)).with_resident_rows(3);
             let port = FakePort::new(env.running.clone(), queues_over(&spaces(1), 5));
-            assert_eq!(phase(&env, &port, 8).settled, 5);
+            let report = phase(&env, &port, 8);
+            assert_eq!((report.settled, report.loaded_peak), (5, 5));
+        }
+
+        /// Polls the run until `ready` holds; the run must not end first.
+        async fn poll_until(
+            mut run: std::pin::Pin<&mut impl std::future::Future<Output = SpacePhaseReport>>,
+            ready: impl Fn() -> bool,
+        ) {
+            for _ in 0..64 {
+                if ready() {
+                    return;
+                }
+                assert!(futures_lite::future::poll_once(run.as_mut())
+                    .await
+                    .is_none());
+                futures_lite::future::yield_now().await;
+            }
+            assert!(ready(), "the run never reached the expected state");
+        }
+
+        /// A slow memory never holds the rest back: while it composes, each
+        /// permit that frees goes to the next row or the next space, and those
+        /// commit; its own space commits behind it, in order, once it ends.
+        #[test]
+        fn a_slow_memory_never_blocks_other_memories_from_starting_or_committing() {
+            let mut env = setup(None);
+            env.worker.space_permit_limits =
+                SpacePermitLimits::fixture(64, 2, memories(64)).with_resident_rows(3);
+            let (composer, release) = GatedComposer::install(&mut env, 1..=6);
+            let targets = spaces(5);
+            let mut queues = vec![(targets[0], vec![input(1), input(2)])];
+            queues.extend(
+                (3..=6)
+                    .zip(&targets[1..])
+                    .map(|(slot, t)| (*t, vec![input(slot)])),
+            );
+            let port = FakePort::new(env.running.clone(), queues);
+            glommio::LocalExecutor::default().run(async {
+                let mut run = std::pin::pin!(run_phase(&env, &port, 8, || 0));
+                let mut released = HashSet::new();
+                while released.len() < 5 {
+                    let next = || {
+                        let started = composer.started.borrow();
+                        started
+                            .iter()
+                            .copied()
+                            .find(|slot| *slot != 1 && !released.contains(slot))
+                    };
+                    poll_until(run.as_mut(), || next().is_some()).await;
+                    assert!(composer.active.get() <= 2, "permits never exceeded");
+                    let slot = next().unwrap();
+                    release[&slot].try_send(Ok(())).unwrap();
+                    released.insert(slot);
+                }
+                let others: Vec<_> = (3..=6).map(|slot| input(slot).memory_id()).collect();
+                poll_until(run.as_mut(), || {
+                    let committed: Vec<_> = port.commits().iter().map(|c| c.0).collect();
+                    others.iter().all(|id| committed.contains(id))
+                })
+                .await;
+                assert!(
+                    port.queued(targets[0]).len() == 2,
+                    "the slow space waits in order"
+                );
+                assert!(!composer.finished.borrow().contains(&1));
+                release[&1].try_send(Ok(())).unwrap();
+                let report = run.await;
+                assert_eq!((report.settled, report.spaces), (6, 5));
+                assert!(report.loaded_peak <= 3, "held {} rows", report.loaded_peak);
+            });
+            let committed: Vec<_> = port.commits().iter().map(|c| c.0).collect();
+            let first = committed.iter().position(|id| *id == input(1).memory_id());
+            let second = committed.iter().position(|id| *id == input(2).memory_id());
+            assert!(first < second, "{committed:?}");
+        }
+
+        /// A space written while the run is busy elsewhere is listed by the
+        /// write's hint and starts at once; it commits while an earlier memory
+        /// of another space still composes.
+        #[test]
+        fn a_space_written_during_a_run_starts_without_waiting_for_the_run_to_end() {
+            let mut env = setup(None);
+            let (hint, hints) = flume::bounded(1);
+            env.worker.space_input = Some(hints);
+            let (composer, release) = GatedComposer::install(&mut env, 1..=2);
+            let port = FakePort::new(
+                env.running.clone(),
+                vec![(target(), vec![input(1)]), (other(), Vec::new())],
+            );
+            glommio::LocalExecutor::default().run(async {
+                let mut run = std::pin::pin!(run_phase(&env, &port, 8, || 0));
+                poll_until(run.as_mut(), || composer.started.borrow().contains(&1)).await;
+                port.queues.borrow_mut()[1].1.push(input(2));
+                hint.try_send(()).unwrap();
+                poll_until(run.as_mut(), || composer.started.borrow().contains(&2)).await;
+                release[&2].try_send(Ok(())).unwrap();
+                poll_until(run.as_mut(), || port.queued(other()).is_empty()).await;
+                assert_eq!(port.commits(), vec![(input(2).memory_id(), None, 2)]);
+                release[&1].try_send(Ok(())).unwrap();
+                let report = run.await;
+                assert_eq!(report.settled, 2);
+                assert!(report.hinted);
+            });
+        }
+
+        /// Spaces are loaded round-robin between tenants: a small tenant
+        /// listed behind a busy tenant's many spaces is loaded next, and its
+        /// memories commit before most of the busy tenant's.
+        #[test]
+        fn a_small_tenant_listed_behind_a_busy_tenant_settles_before_the_busy_tenant_drains() {
+            let mut env = setup(None);
+            env.worker.space_permit_limits =
+                SpacePermitLimits::fixture(64, 2, memories(64)).with_resident_rows(4);
+            DelayedComposer::install(&mut env, Duration::from_millis(5));
+            let busy = spaces(6);
+            let small = SpaceDerivationTarget::new(NamespaceId::from(8), other().space());
+            let small_rows: Vec<_> = (101..=102)
+                .map(|slot| {
+                    input_for_namespace(
+                        8,
+                        slot,
+                        format!("Alice Johnson met Bob Smith ({slot})").into(),
+                        1,
+                        LabelGroupKind::ActionState,
+                        slot,
+                    )
+                })
+                .collect();
+            let mut queues = queues_over(&busy, 4);
+            queues.push((small, small_rows));
+            let port = FakePort::new(env.running.clone(), queues);
+            assert_eq!(phase(&env, &port, 2).settled, 26);
+            let batches: Vec<_> = port
+                .calls()
+                .into_iter()
+                .filter_map(|call| match call {
+                    Call::CommitBatch(target, _) => Some(target),
+                    _ => None,
+                })
+                .collect();
+            let last_small = batches.iter().rposition(|t| *t == small).unwrap();
+            let third_busy = batches.iter().position(|t| *t == busy[2]).unwrap();
+            assert!(last_small < third_busy, "{batches:?}");
+        }
+
+        /// Shutdown mid-run stops loading and cancels what composes; no
+        /// memory is lost: every unsettled memory stays queued, and one run
+        /// after a restart commits each exactly once.
+        #[test]
+        fn shutdown_mid_run_loses_no_memory_and_a_restart_commits_each_once() {
+            let mut env = setup(None);
+            env.worker.space_permit_limits =
+                SpacePermitLimits::fixture(64, 2, memories(64)).with_resident_rows(2);
+            let (composer, release) = GatedComposer::install(&mut env, 1..=8);
+            let targets = spaces(4);
+            let port = FakePort::new(env.running.clone(), queues_over(&targets, 2));
+            glommio::LocalExecutor::default().run(async {
+                release[&1].try_send(Ok(())).unwrap();
+                let mut run = std::pin::pin!(run_phase(&env, &port, 2, || 0));
+                poll_until(run.as_mut(), || !port.commits().is_empty()).await;
+                poll_until(run.as_mut(), || composer.started.borrow().contains(&3)).await;
+                assert_eq!(port.batches(), [vec![complete_member(1)]]);
+                env.ctx.shutdown.store(true, Ordering::Relaxed);
+                let report = run.await;
+                assert_eq!(report.settled, 1);
+                assert!(report.unvisited >= 1, "spaces left for the restart");
+                assert_eq!(composer.active.get(), 0, "every call cancelled");
+                let queued: usize = targets.iter().map(|t| port.queued(*t).len()).sum();
+                assert_eq!(queued, 7);
+
+                let restarted = setup(None);
+                assert_eq!(run_phase(&restarted, &port, 2, || 0).await.settled, 7);
+            });
+            let mut committed: Vec<_> = port.commits().iter().map(|c| c.0).collect();
+            committed.sort_unstable();
+            assert_eq!(
+                committed,
+                (1..=8)
+                    .map(|slot| input(slot).memory_id())
+                    .collect::<Vec<_>>()
+            );
+        }
+
+        /// A composer whose call latency depends on the memory, recording the
+        /// time-weighted mean of overlapping calls.
+        struct VaryingComposer {
+            active: Cell<usize>,
+            peak: Cell<usize>,
+            busy_ns: Cell<u128>,
+            last: Cell<Option<Instant>>,
+            span: Cell<(Option<Instant>, Option<Instant>)>,
+        }
+
+        impl VaryingComposer {
+            fn step(&self, delta: isize) {
+                let now = Instant::now();
+                if let Some(last) = self.last.get() {
+                    let elapsed = now.duration_since(last).as_nanos();
+                    self.busy_ns
+                        .set(self.busy_ns.get() + elapsed * self.active.get() as u128);
+                }
+                self.last.set(Some(now));
+                let (first, _) = self.span.get();
+                self.span.set((first.or(Some(now)), Some(now)));
+                self.active
+                    .set((self.active.get() as isize + delta) as usize);
+                self.peak.set(self.peak.get().max(self.active.get()));
+            }
+
+            fn mean(&self) -> f64 {
+                let (Some(first), Some(last)) = self.span.get() else {
+                    return 0.0;
+                };
+                self.busy_ns.get() as f64 / last.duration_since(first).as_nanos().max(1) as f64
+            }
+        }
+
+        impl ComposePort for VaryingComposer {
+            fn compose<'a>(
+                &'a self,
+                input: ComposeInput<'a>,
+            ) -> StageFuture<'a, Result<StageOutput<ComposedAssertions>, ComposeFailure>>
+            {
+                Box::pin(async move {
+                    if input.followup().is_some() {
+                        return input.complete(0, Vec::new());
+                    }
+                    let (_, slot) = input.memory_text().rsplit_once('(').unwrap();
+                    let slot = slot.trim_end_matches(')').parse::<u64>().unwrap();
+                    let latency = if slot % 9 == 1 {
+                        300
+                    } else {
+                        10 + slot * 37 % 50
+                    };
+                    self.step(1);
+                    glommio::timer::sleep(Duration::from_millis(latency)).await;
+                    self.step(-1);
+                    input.complete(1, vec![fixture_rejected_row()])
+                })
+            }
+        }
+
+        /// Under provider latencies that vary thirty-fold, calls stay near the
+        /// permit limit across spaces and never above it, the held memories
+        /// stay within the resident bound and one queue page, and every space
+        /// commits in its own order.
+        #[test]
+        fn varying_provider_latency_keeps_calls_near_the_permit_limit() {
+            const PERMITS: usize = 4;
+            let mut env = setup(None);
+            env.worker.space_permit_limits =
+                SpacePermitLimits::fixture(64, PERMITS, memories(64)).with_resident_rows(6);
+            let composer = Rc::new(VaryingComposer {
+                active: Cell::new(0),
+                peak: Cell::new(0),
+                busy_ns: Cell::new(0),
+                last: Cell::new(None),
+                span: Cell::new((None, None)),
+            });
+            env.worker.space_composer = Some(composer.clone());
+            let targets = spaces(12);
+            let port = FakePort::new(env.running.clone(), queues_over(&targets, 3));
+            let report = phase(&env, &port, PERMITS);
+            eprintln!(
+                "varying: settled={} peak={} mean_in_flight={:.2} loaded_peak={}",
+                report.settled,
+                composer.peak.get(),
+                composer.mean(),
+                report.loaded_peak
+            );
+            assert_eq!(report.settled, 36);
+            assert_eq!(composer.peak.get(), PERMITS);
+            assert!(
+                composer.mean() >= 0.6 * PERMITS as f64,
+                "{:.2}",
+                composer.mean()
+            );
+            assert!(
+                report.loaded_peak < 6 + 3,
+                "held {} rows",
+                report.loaded_peak
+            );
+            for (target, slots) in targets.iter().zip(queues_over(&targets, 3)) {
+                let committed: Vec<_> = port
+                    .batches()
+                    .into_iter()
+                    .zip(port.calls().into_iter().filter_map(|call| match call {
+                        Call::CommitBatch(t, _) => Some(t),
+                        _ => None,
+                    }))
+                    .filter(|(_, t)| t == target)
+                    .flat_map(|(members, _)| members)
+                    .map(|member| member.memory_id)
+                    .collect();
+                let expected: Vec<_> = slots
+                    .1
+                    .iter()
+                    .map(SpaceDerivationInput::memory_id)
+                    .collect();
+                assert_eq!(committed, expected);
+            }
         }
 
         /// A byte budget that holds one memory admits one at a time, and a
@@ -17664,32 +18252,30 @@ define kind audit_entry {
             assert_eq!(started, [1, 1, 2, 2]);
         }
 
+        /// A queue far longer than a page drains page after page, each run
+        /// loading one page of the space and settling every row it loaded.
         #[test]
-        fn space_drain_schedules_every_memory_in_a_ten_thousand_row_snapshot() {
+        fn a_ten_thousand_row_queue_drains_page_after_page_within_its_permits() {
+            use super::super::EXTRACTION_QUEUE_MAX_SCAN;
+
             let mut env = setup(None);
             env.worker.space_permit_limits = SpacePermitLimits::fixture(3, 4, memories(2));
             let count = 10_000;
-            let inputs: Vec<_> = (1..=count).map(input).collect();
-            let port = FakePort::new(env.running.clone(), vec![(target(), inputs.clone())]);
-            let lane = SpaceLane::new(target(), inputs);
-            let timing = brain_core::derivation_timing::Cycle::new();
-            let cycle = SpaceCycle {
-                worker: &env.worker,
-                ctx: &env.ctx,
-                port: &*port,
-                deadline: CycleDeadline::new(Instant::now(), Duration::from_secs(300)),
-                now: || 0,
-                timing: &timing,
-                permits: env.worker.space_permit_limits.new_pool(4, false),
-                yielding: Cell::new(false),
-            };
-
-            let report = glommio::LocalExecutor::default().run(cycle.run(&[lane]));
-            assert_eq!(
-                (report.scheduled, report.settled),
-                (count as usize, count as usize)
+            let port = FakePort::new(
+                env.running.clone(),
+                vec![(target(), (1..=count).map(input).collect())],
             );
-            assert_eq!(cycle.permits.peak(), 2);
+            let mut settled = 0;
+            glommio::LocalExecutor::default().run(async {
+                while !port.queued(target()).is_empty() {
+                    let report = run_phase(&env, &port, 4, || 0).await;
+                    assert_eq!(report.scheduled, report.settled);
+                    assert!(report.scheduled <= EXTRACTION_QUEUE_MAX_SCAN);
+                    assert_eq!(report.in_flight, 2);
+                    settled += report.settled;
+                }
+            });
+            assert_eq!(settled, count as usize);
             assert_eq!(env.worker.space_retries.lock().len, 0);
             assert!(port.queued(target()).is_empty());
         }
