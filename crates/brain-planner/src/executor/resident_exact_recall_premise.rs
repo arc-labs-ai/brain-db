@@ -176,23 +176,30 @@ pub trait PremiseLexicon {
     fn holdings(&self, thing: EntityId, limit: usize) -> Vec<HoldingClaim>;
 }
 
-/// The instant a stored holding is read at: every holding whose validity
-/// has not ended.
-const HOLDINGS_READ_AT: u64 = u64::MAX;
-
 /// The premise lexicon of a cue over one read transaction of the space
-/// `scope`. A read fault reads as nothing recorded: no spelling, no
-/// property, no kind, no claim, no holding.
+/// `scope`, with holdings in force at `read_at`. A read fault reads as nothing
+/// recorded: no spelling, no property, no kind, no claim, no holding.
 pub struct StoredLexicon<'a> {
     txn: &'a ReadTransaction,
     scope: RowScope,
     cue: &'a str,
+    read_at: u64,
 }
 
 impl<'a> StoredLexicon<'a> {
     #[must_use]
-    pub const fn new(txn: &'a ReadTransaction, scope: RowScope, cue: &'a str) -> Self {
-        Self { txn, scope, cue }
+    pub const fn new(
+        txn: &'a ReadTransaction,
+        scope: RowScope,
+        cue: &'a str,
+        read_at_unix_nanos: u64,
+    ) -> Self {
+        Self {
+            txn,
+            scope,
+            cue,
+            read_at: read_at_unix_nanos,
+        }
     }
 }
 
@@ -227,7 +234,7 @@ impl PremiseLexicon for StoredLexicon<'_> {
     fn holdings(&self, thing: EntityId, limit: usize) -> Vec<HoldingClaim> {
         match HoldsPredicate::resolve(self.txn) {
             Ok(Some(holds)) => {
-                holds_claims(self.txn, self.scope, thing, holds, HOLDINGS_READ_AT, limit)
+                holds_claims(self.txn, self.scope, thing, holds, self.read_at, limit)
             }
             _ => Vec::new(),
         }

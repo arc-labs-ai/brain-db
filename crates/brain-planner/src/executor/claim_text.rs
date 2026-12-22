@@ -1,9 +1,17 @@
-use brain_core::nodes::{statement::EvidenceSpan, Assertion};
-use brain_core::{EntityId, MemoryId, Polarity, StatementObject, StatementValue};
+use std::collections::HashMap;
+
+use brain_core::nodes::{statement::EvidenceSpan, Assertion, PropertyValues};
+use brain_core::{
+    ClaimModality, EntityId, EntityTypeId, MemoryId, Polarity, PredicateId, StatementId,
+    StatementKind, StatementObject, StatementValue,
+};
+use brain_metadata::facet::MemberCurrency;
 
 /// An extracted statement that helped retrieve a memory, as rendered text.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MatchedStatement {
+    /// The stored statement this renders.
+    pub statement: StatementId,
     /// The rendered subject, predicate, and object.
     pub text: String,
     /// The subject spelling cited by the recalled memory.
@@ -12,6 +20,115 @@ pub struct MatchedStatement {
     pub event_at_unix_nanos: Option<u64>,
     /// Whether the statement affirms or denies what `text` renders.
     pub polarity: brain_core::nodes::Polarity,
+}
+
+/// Most citing memories a described claim lists.
+pub const MAX_LISTED_SOURCES: usize = 3;
+/// Most classes an entity label carries.
+pub const MAX_LABEL_CLASSES: usize = 2;
+
+/// A stored statement as a recall reads it: who holds what under which
+/// relation, how it is qualified, whether it is in force at the read time, and
+/// which memories the reader may see citing it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StatedClaim {
+    pub statement: StatementId,
+    /// The subject entity; `None` for a subject that is not a resolved entity.
+    pub holder: Option<EntityId>,
+    pub predicate: PredicateId,
+    pub value: StatementObject,
+    pub kind: StatementKind,
+    pub polarity: Polarity,
+    pub modality: ClaimModality,
+    pub event_at_unix_nanos: Option<u64>,
+    pub currency: MemberCurrency,
+    /// Citing memories the reader is admitted to, counted over at most
+    /// [`MAX_SOURCE_READS`] citations.
+    pub source_count: u32,
+    /// The earliest-recorded of them, at most [`MAX_LISTED_SOURCES`].
+    pub sources: Vec<MemoryId>,
+}
+
+/// Most citations of one claim whose memories a recall reads to count and
+/// list its sources.
+pub const MAX_SOURCE_READS: usize = 16;
+
+/// What a relation is, as a claim reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelationClass {
+    /// `brain:holds`: the holder has, keeps, owns or includes the value.
+    Holding,
+    /// A stated property of the holder, one value at a time or many.
+    Property(PropertyValues),
+    /// A predicate sense the store coined from a source's wording.
+    Sense,
+    /// A predicate the space's schema declares.
+    Declared,
+}
+
+/// A relation's readable label and class.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelationLabel {
+    pub label: String,
+    pub class: RelationClass,
+}
+
+/// An entity as a recall's reader may name it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EntityLabel {
+    /// The spelling a memory the reader is admitted to cites it by; `None`
+    /// when no such spelling was read.
+    pub name: Option<String>,
+    /// Its open, coarse kind (`person`, `thing`, ...).
+    pub kind: Option<String>,
+    /// Its classes (`dog`, `tournament`), at most [`MAX_LABEL_CLASSES`].
+    pub classes: Vec<String>,
+}
+
+/// The labels the claims and facets of one recall refer to, each read once.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ClaimLabels {
+    pub entities: HashMap<EntityId, EntityLabel>,
+    pub relations: HashMap<PredicateId, RelationLabel>,
+    /// The name of every class a facet is keyed by.
+    pub classes: HashMap<EntityTypeId, String>,
+    /// The session ordinal of every listed source and occurrence memory.
+    pub ordinals: HashMap<MemoryId, Option<u64>>,
+}
+
+impl ClaimLabels {
+    #[must_use]
+    pub fn entity(&self, id: EntityId) -> Option<&EntityLabel> {
+        self.entities.get(&id)
+    }
+
+    #[must_use]
+    pub fn relation(&self, id: PredicateId) -> Option<&RelationLabel> {
+        self.relations.get(&id)
+    }
+
+    #[must_use]
+    pub fn class(&self, id: EntityTypeId) -> Option<&str> {
+        self.classes.get(&id).map(String::as_str)
+    }
+
+    #[must_use]
+    pub fn ordinal(&self, memory: MemoryId) -> Option<u64> {
+        self.ordinals.get(&memory).copied().flatten()
+    }
+}
+
+/// The modality a stored claim modality reports.
+#[must_use]
+pub const fn claim_modality(modality: ClaimModality) -> brain_core::nodes::Modality {
+    use brain_core::nodes::Modality;
+    match modality {
+        ClaimModality::Actual => Modality::Actual,
+        ClaimModality::Intended => Modality::Intended,
+        ClaimModality::Scheduled => Modality::Scheduled,
+        ClaimModality::Required => Modality::Required,
+        ClaimModality::Permitted => Modality::Permitted,
+    }
 }
 
 /// The scalar display and optional entity reference of a claim object.

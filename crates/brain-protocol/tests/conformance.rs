@@ -2929,6 +2929,7 @@ define predicate calibrated {
             diagnostics: RecallTraceDiagnostics {
                 multihop: None,
                 relevance: None,
+                omitted_evidence: Vec::new(),
                 lexical_terms: vec!["kettl".to_owned()],
                 scorer_promotions: vec![RecallTraceScorerPromotion {
                     scorer: "claim:lexical".to_owned(),

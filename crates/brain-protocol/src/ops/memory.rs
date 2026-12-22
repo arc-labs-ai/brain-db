@@ -2668,6 +2668,20 @@ pub struct RecallTraceDiagnostics {
     /// How a passage recall judged whether it found anything.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relevance: Option<RecallTraceRelevance>,
+    /// Parts of the frame's evidence a read fault left out; empty when the
+    /// frame carries every claim and facet the recall read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omitted_evidence: Vec<RecallTraceEvidencePart>,
+}
+
+/// A part of a recall frame's evidence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecallTraceEvidencePart {
+    /// The structured claims on the hits.
+    Claims,
+    /// The frame's facets.
+    Facets,
 }
 
 /// The populations a passage recall measured from the space's answered

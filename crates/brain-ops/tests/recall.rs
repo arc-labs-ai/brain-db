@@ -42,10 +42,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use brain_core::nodes::{CreatedAt, SourceContext, SourceContextParts, SourceIdentity};
 use brain_core::time::{TimePoint, TimePrecision};
 use brain_core::{
-    EntityId, EntityType, EvidenceEntry, EvidenceRef, ExtractorId, MemoryId, MemoryKind,
-    NamespaceId, Polarity, PredicateId, SessionId, SourceGroup, SpaceId, Statement, StatementId,
-    StatementKind, StatementObject, StatementValue, SubjectRef, TombstoneReason, TrustTier,
-    WriterChannel,
+    ClaimModality, EntityId, EntityType, EvidenceEntry, EvidenceRef, ExtractorId, MemoryId,
+    MemoryKind, NamespaceId, Polarity, PredicateId, SessionId, SourceGroup, SpaceId, Statement,
+    StatementId, StatementKind, StatementObject, StatementValue, SubjectRef, TombstoneReason,
+    TrustTier, WriterChannel,
 };
 use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::{
@@ -57,8 +57,12 @@ use brain_metadata::schema::predicate::{
     predicate_intern, predicate_intern_open, ObjectConstraint,
 };
 use brain_metadata::statement::{resolve::currency_byte, statement_retract, StatementEligibility};
+use brain_metadata::tables::entity_class::{
+    tag_entity_class, CLASSES_BY_ENTITY_TABLE, ENTITIES_BY_CLASS_TABLE,
+};
+use brain_metadata::tables::entity_type::{intern_open_class_type, OpenClassName};
 use brain_metadata::{
-    entity_mention_record, entity_put,
+    entity_mention_record, entity_put, predicate_lookup_by_qname,
     tables::memory::{flags, MemoryMetadata, MemorySubject, MEMORIES_TABLE},
     DeclScope, MentionWrite, RowScope, SpacePlacements, StatementWriteTransaction,
 };
@@ -73,6 +77,10 @@ use brain_planner::executor::statement_lanes::{
 use brain_planner::executor::{QueryDeadline, QueryExecutionError};
 use brain_protocol::envelope::request::{ForgetMode, MemoryKindWire, RecallRequest};
 use brain_protocol::envelope::response::RecallResponseFrame;
+use brain_protocol::ops::memory::{
+    ClaimCurrencyWire, ClaimKindWire, ClaimSourceWire, ClaimValueWire, FacetKeyKindWire,
+    RelationClassWire, MAX_FACET_MEMBERS, MAX_FRAME_OCCURRENCES,
+};
 use brain_protocol::ops::memory::{
     MultihopRecallTrace, RecallTraceAdmission, RecallTraceLane, RecallTraceRefusal,
     RecallTraceSlot, RecallTraceSlotResolution, RecallTraceStatementBucket, RecallTraceStop,
@@ -2469,5 +2477,267 @@ fn memories_recall_eligibility_precedes_top_k_pipeline() {
                 Err(QueryExecutionError::InvalidRecallPlan)
             ));
         }
+    });
+}
+
+/// The claim the recalled `source` carries for the statement `fact`.
+fn hit_claim(
+    frame: &RecallResponseFrame,
+    source: MemoryId,
+    value: &str,
+) -> brain_protocol::ops::memory::HitClaim {
+    frame
+        .memories
+        .iter()
+        .find(|hit| hit.memory_id == source.raw())
+        .unwrap_or_else(|| panic!("memory {source:?} recalled"))
+        .claims
+        .iter()
+        .find(|claim| match &claim.value {
+            ClaimValueWire::Literal { text } => text == value,
+            ClaimValueWire::Entity { entity, .. } => entity.name.as_deref() == Some(value),
+            _ => false,
+        })
+        .unwrap_or_else(|| panic!("a claim valued {value}"))
+        .clone()
+}
+
+#[test]
+fn a_recalled_holding_names_its_holder_the_held_entity_and_its_class() {
+    run_in_glommio(|| async {
+        let corpus = Corpus::new();
+        let space = corpus.0.space;
+        let source = corpus.seed("My turtles came along.", 42);
+        let scope = corpus.scope(space);
+        let db = redb::Database::open(corpus.0.paths.records()).unwrap();
+        let holds = predicate_lookup_by_qname(
+            &redb::ReadableDatabase::begin_read(&db).unwrap(),
+            DeclScope::base("brain"),
+            "holds",
+        )
+        .unwrap()
+        .expect("the system schema declares brain:holds")
+        .id;
+        let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+        let holder = corpus.entity(&txn, space, NAME, source);
+        let turtles = corpus.entity(&txn, space, "turtles", source);
+        let turtle =
+            intern_open_class_type(&txn, scope, &OpenClassName::parse("turtle").unwrap(), 1)
+                .unwrap();
+        tag_entity_class(
+            &mut txn.open_table(ENTITIES_BY_CLASS_TABLE).unwrap(),
+            &mut txn.open_table(CLASSES_BY_ENTITY_TABLE).unwrap(),
+            scope,
+            turtles,
+            turtle,
+        )
+        .unwrap();
+        let row = Corpus::source(&txn, source);
+        let mut statement = Corpus::statement(holder, holds, source, "", row.ingested_at, None);
+        statement.kind = StatementKind::Attribute;
+        statement.object = StatementObject::Entity(turtles);
+        let holding = corpus.insert(&txn, &statement, source);
+        txn.commit().unwrap();
+        drop(db);
+
+        let query = corpus
+            .prepare(space, request("Avery North holds turtles", ""))
+            .await
+            .unwrap()
+            .with_statement_search(Arc::new(StatementCandidates::new([holding])));
+        let frame = corpus.execute(space, query, None).unwrap();
+        let claim = hit_claim(&frame, source, "turtles");
+        assert_eq!(
+            claim.holder.as_ref().map(|holder| holder.id),
+            Some(holder.to_bytes())
+        );
+        assert_eq!(claim.holder.unwrap().name.as_deref(), Some(NAME));
+        assert_eq!(claim.subject_text, NAME);
+        assert_eq!(claim.relation.label, "holds");
+        assert_eq!(claim.relation.class, RelationClassWire::Holding);
+        let ClaimValueWire::Entity { entity, classes } = &claim.value else {
+            panic!("a holding of an entity is valued by the entity");
+        };
+        assert_eq!(entity.id, turtles.to_bytes());
+        assert_eq!(classes.to_vec(), ["turtle"]);
+        assert_eq!(claim.polarity, brain_core::nodes::Polarity::Positive);
+        assert_eq!(claim.modality, brain_core::nodes::Modality::Actual);
+        assert_eq!(claim.kind, ClaimKindWire::State);
+        assert_eq!(claim.currency, ClaimCurrencyWire::Current);
+        assert_eq!(claim.sources.count(), 1);
+        assert_eq!(
+            claim.sources.first(),
+            [ClaimSourceWire {
+                memory_id: source.raw(),
+                session_ordinal: row.session_ordinal(),
+            }]
+        );
+    });
+}
+
+#[test]
+fn an_intended_event_claim_is_marked_intended_and_dated() {
+    run_in_glommio(|| async {
+        let corpus = Corpus::new();
+        let space = corpus.0.space;
+        let source = corpus.seed("He plans the outing.", 42);
+        let db = redb::Database::open(corpus.0.paths.records()).unwrap();
+        let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+        let predicate = Corpus::predicate(&txn, corpus.scope(space), RELATION);
+        let entity = corpus.entity(&txn, space, NAME, source);
+        let recorded_at = Corpus::source(&txn, source).ingested_at;
+        let event_at = recorded_at + 86_400_000_000_000;
+        let mut statement = Corpus::statement(
+            entity,
+            predicate,
+            source,
+            "hiking",
+            recorded_at,
+            Some(event_at),
+        );
+        statement.modality = ClaimModality::Intended;
+        let intended = corpus.insert(&txn, &statement, source);
+        txn.commit().unwrap();
+        drop(db);
+
+        let query = corpus
+            .prepare(space, request(QUESTION, ""))
+            .await
+            .unwrap()
+            .with_statement_search(Arc::new(StatementCandidates::new([intended])));
+        let frame = corpus.execute(space, query, None).unwrap();
+        let claim = hit_claim(&frame, source, "hiking");
+        assert_eq!(claim.modality, brain_core::nodes::Modality::Intended);
+        assert_eq!(claim.kind, ClaimKindWire::Event);
+        assert_eq!(claim.event_at_unix_nanos, Some(event_at));
+        assert_eq!(claim.relation.label, RELATION);
+        assert_eq!(claim.relation.class, RelationClassWire::Declared);
+    });
+}
+
+#[test]
+fn a_claim_a_later_one_displaced_is_reported_superseded_and_its_successor_current() {
+    run_in_glommio(|| async {
+        let corpus = Corpus::new();
+        let source = corpus.seed("A quiet day.", 42);
+        let space = corpus.0.space;
+        let db = redb::Database::open(corpus.0.paths.records()).unwrap();
+        let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+        let scope = corpus.scope(space);
+        let predicate = predicate_intern(
+            &txn,
+            DeclScope::space("facts", scope.space_id_bytes),
+            "assignment",
+            Some(StatementKind::Fact),
+            ObjectConstraint::ANY,
+            1,
+            "",
+            true,
+            1,
+        )
+        .unwrap();
+        let entity = corpus.entity(&txn, space, NAME, source);
+        let mut earlier = Corpus::statement(entity, predicate, source, "receiving", 2, None);
+        earlier.valid_from_unix_nanos = Some(2);
+        let mut later = Corpus::statement(entity, predicate, source, "shipping", 4, None);
+        later.valid_from_unix_nanos = Some(4);
+        corpus.insert(&txn, &earlier, source);
+        corpus.insert(&txn, &later, source);
+        txn.commit().unwrap();
+        drop(db);
+
+        for (as_of, value, currency) in [
+            (None, "shipping", ClaimCurrencyWire::Current),
+            (Some(3), "receiving", ClaimCurrencyWire::Superseded),
+        ] {
+            let mut req = request("assignment", NAME);
+            req.as_of_record_time_unix_nanos = as_of;
+            let frame = corpus.recall(req, None).await.unwrap();
+            let claim = hit_claim(&frame, source, value);
+            assert_eq!(claim.currency, currency, "{value}");
+            assert_eq!(claim.relation.label, "assignment");
+        }
+    });
+}
+
+/// Avery North's `count` interests, each told by its own memory, and the
+/// first of those memories.
+async fn interests(corpus: &Corpus, count: usize) -> Vec<MemoryId> {
+    let space = corpus.0.space;
+    let sources: Vec<MemoryId> = (0..count)
+        .map(|index| corpus.seed(&format!("He enjoyed topic {index}."), 42))
+        .collect();
+    let db = redb::Database::open(corpus.0.paths.records()).unwrap();
+    let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+    let predicate = Corpus::predicate(&txn, corpus.scope(space), RELATION);
+    let entity = corpus.entity(&txn, space, NAME, sources[0]);
+    for (index, source) in sources.iter().enumerate() {
+        corpus.mention(&txn, entity, *source, NAME);
+        corpus.fact(&txn, entity, predicate, *source, &format!("topic {index}"));
+    }
+    txn.commit().unwrap();
+    sources
+}
+
+#[test]
+fn a_cue_naming_a_holder_and_a_relation_returns_the_holders_members_as_a_facet() {
+    run_in_glommio(|| async {
+        let corpus = Corpus::new();
+        let sources = interests(&corpus, 2).await;
+
+        let frame = corpus.recall(request(QUESTION, ""), None).await.unwrap();
+        assert_eq!(frame.facets.len(), 1);
+        let facet = &frame.facets[0];
+        assert_eq!(facet.holder().name.as_deref(), Some(NAME));
+        assert_eq!(facet.key().label, RELATION);
+        assert_eq!(facet.key().kind, FacetKeyKindWire::Relation);
+        assert_eq!(facet.total(), 2);
+        assert!(!facet.truncated());
+        let mut told: Vec<u128> = facet
+            .members()
+            .iter()
+            .map(|member| {
+                assert_eq!(member.claim.currency, ClaimCurrencyWire::Current);
+                assert_eq!(member.claim.relation.label, RELATION);
+                assert_eq!(member.occurrences.len(), 1);
+                assert!(member.occurrences[0]
+                    .quote
+                    .as_str()
+                    .starts_with("He enjoyed topic"));
+                member.occurrences[0].memory_id
+            })
+            .collect();
+        told.sort_unstable();
+        let mut expected: Vec<u128> = sources.iter().map(|source| source.raw()).collect();
+        expected.sort_unstable();
+        assert_eq!(told, expected);
+
+        let unheld = corpus.recall(request(RELATION, ""), None).await.unwrap();
+        assert!(
+            unheld.facets.is_empty(),
+            "a cue binding no holder plans no facet"
+        );
+    });
+}
+
+#[test]
+fn a_facet_lists_at_most_its_member_cap_and_counts_every_member() {
+    run_in_glommio(|| async {
+        let corpus = Corpus::new();
+        interests(&corpus, MAX_FACET_MEMBERS + 8).await;
+
+        let frame = corpus.recall(request(QUESTION, ""), None).await.unwrap();
+        assert_eq!(frame.facets.len(), 1);
+        let facet = &frame.facets[0];
+        assert_eq!(facet.members().len(), MAX_FACET_MEMBERS);
+        assert_eq!(facet.total() as usize, MAX_FACET_MEMBERS + 8);
+        assert!(facet.truncated());
+        let occurrences: usize = frame
+            .facets
+            .iter()
+            .flat_map(|facet| facet.members())
+            .map(|member| member.occurrences.len())
+            .sum();
+        assert!(occurrences <= MAX_FRAME_OCCURRENCES);
     });
 }

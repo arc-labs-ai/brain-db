@@ -135,6 +135,7 @@ use statements::{
     MatchedQuestions, StatementEvidencePair, StatementExhaustion, StatementLane,
     StatementLaneProbe, StatementLanes, StatementMatchRead, StatementProjection,
 };
+pub use statements::{EvidenceOmissions, RecallEvidence};
 use weighing::{weigh_at_salience_floor, BoundedWeighing, CandidateReads, WeighingDrops};
 
 const CHECKPOINT_INTERVAL: usize = 64;
@@ -1600,9 +1601,16 @@ pub struct ExactRecallOutput {
     metrics: Option<ExactRecallMetrics>,
     relevance: Relevance,
     premise: Option<PremiseCheck>,
+    evidence: RecallEvidence,
 }
 
 impl ExactRecallOutput {
+    /// What the hits' matched statements and the planned facets state; empty
+    /// for a recall read without a pinned recall read.
+    pub fn take_evidence(&mut self) -> RecallEvidence {
+        std::mem::take(&mut self.evidence)
+    }
+
     /// Whether the entities a passage recall's cue names hold the facts that
     /// answer it; `None` when the recall did not judge it.
     pub fn premise(&self) -> Option<&PremiseCheck> {
@@ -2576,7 +2584,7 @@ impl ResidentSpaceRead {
                     Ok(planned) => planned,
                     Err(error) => return Ok(Err(error)),
                 };
-                let output = resident.execute_recall(
+                let mut output = resident.execute_recall(
                     (&context, &deadline),
                     (planned.plan(), planned.ranked_work()),
                     (&inputs, admitted.as_ref(), retrieval_end),
@@ -2584,6 +2592,16 @@ impl ResidentSpaceRead {
                     keys,
                     capture_trace,
                 )?;
+                if let Some(read) = admitted.as_ref() {
+                    output.evidence = RecallEvidence::read(
+                        read,
+                        planned.ranked_work(),
+                        output
+                            .hits
+                            .iter()
+                            .map(|hit| (&hit.row, hit.matched_statements.as_slice())),
+                    );
+                }
                 check.check()?;
                 Ok(Ok(output))
             })
@@ -3537,6 +3555,10 @@ impl ResidentSpaceUse {
                             txn,
                             RowScope::new(self.records.namespace, self.identity().space()),
                             inputs.cue,
+                            match inputs.read_at_unix_nanos {
+                                0 => u64::MAX,
+                                at => at,
+                            },
                         );
                         let premise_cue = PremiseCue::of(slots);
                         let claims = |hit: &ResidentMemoryHit| {
@@ -3618,6 +3640,7 @@ impl ResidentSpaceUse {
             metrics,
             relevance,
             premise,
+            evidence: RecallEvidence::default(),
         })
     }
 

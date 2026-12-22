@@ -5,8 +5,8 @@
 mod exact_recall;
 pub use exact_recall::statements as statement_lanes;
 pub use exact_recall::{
-    ClaimOutcome, ExactRecallInputs, ExactRecallMetrics, ExactRecallOutput, HitRowSource,
-    RecallLaneMetrics, WeighingAccount,
+    ClaimOutcome, EvidenceOmissions, ExactRecallInputs, ExactRecallMetrics, ExactRecallOutput,
+    HitRowSource, RecallEvidence, RecallLaneMetrics, WeighingAccount,
 };
 
 #[path = "resident_space_postings.rs"]
@@ -1029,6 +1029,11 @@ impl<'a> ResidentRecallRead<'a> {
 
     pub fn read_at(&self) -> u64 {
         self.policy.read_at
+    }
+
+    /// The keys the recall's reader opens entity mentions with.
+    pub fn entity_keys(&self) -> &'a dyn EntityKeys {
+        self.policy.keys
     }
 
     pub fn graph_enabled(&self) -> bool {

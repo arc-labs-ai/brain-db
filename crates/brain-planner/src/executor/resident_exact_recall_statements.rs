@@ -1,10 +1,16 @@
 use std::collections::VecDeque;
 
+use std::collections::HashMap;
+
 use crate::executor::claim_text::{
-    authored_fact_text, claim_object_display, CitedClaim, MatchedStatement,
+    authored_fact_text, claim_object_display, CitedClaim, ClaimLabels, EntityLabel,
+    MatchedStatement, RelationClass, RelationLabel, StatedClaim, MAX_LABEL_CLASSES,
+    MAX_LISTED_SOURCES, MAX_SOURCE_READS,
 };
+use crate::executor::{recall_facets, RecallFacets, ResidentRecallRead};
 use crate::executor::{RecallTraceSink, TraceRow};
 use crate::plan::recall::{RecallSlots, StatementBucket, StatementKindBudgets, StatementWork};
+use brain_core::nodes::PropertyValues;
 use brain_core::{
     nodes::{
         assertion_derivation::AssertionId, statement::EvidenceSpan, Assertion, AssertionTimeBound,
@@ -13,18 +19,29 @@ use brain_core::{
     time::TimePoint,
     RelationId, StatementId,
 };
+use brain_core::{EvidenceRef, PredicateId};
 use brain_index::tantivy_shard::retriever::LexicalDocumentKind;
 use brain_index::{
     LexicalError, LexicalFilters, LexicalGenerationIdentity, LexicalQuery, LexicalRetrieverConfig,
     SpaceAddress,
 };
+use brain_metadata::entity::ops::entity_identity_get;
+use brain_metadata::facet::{FacetKey, HoldsPredicate, MemberCurrency};
 use brain_metadata::schema::predicate::predicate_get;
+use brain_metadata::schema::predicate::{files_property, predicate_surface};
 use brain_metadata::statement::embed_text::bound_embed_text;
 use brain_metadata::statement::resolve::polarity_from_byte;
+use brain_metadata::statement::{evidence_overflow_load, statement_get};
+use brain_metadata::system_schema::SYSTEM_SCHEMA_NAMESPACE;
+use brain_metadata::tables::entity_class::{
+    classes_of_entity, ClassesByEntityKey, CLASSES_BY_ENTITY_TABLE,
+};
 use brain_metadata::tables::entity_mention::{
     citation_key_of_by_memory, mention_key_of_by_memory, MentionKeyError, MentionPayload,
     ENTITY_MENTIONS_BY_MEMORY_TABLE, ENTITY_MENTIONS_TABLE, ENTITY_MENTION_CITATIONS_TABLE,
 };
+use brain_metadata::tables::entity_type::{EntityTypeDefinition, ENTITY_TYPES_TABLE};
+use brain_metadata::tables::memory::MEMORIES_TABLE;
 use brain_metadata::tables::relation::{relation_flags, RELATION_METADATA_TABLE};
 use brain_metadata::tables::statement::decode_object;
 use brain_metadata::{
@@ -267,7 +284,7 @@ impl MentionReads {
         scope: RowScope,
         memory: MemoryId,
         entity: [u8; 16],
-        keys: &impl SubjectDataKeys,
+        keys: &(impl SubjectDataKeys + ?Sized),
     ) -> RecallResult<Option<String>> {
         let ns = scope.namespace_id;
         let space = scope.space_id_bytes;
@@ -1876,6 +1893,7 @@ fn render(
         });
         return Ok(Some(RenderedStatement {
             matched: MatchedStatement {
+                statement: StatementId::from_bytes(statement.statement_id_bytes),
                 text: bound_embed_text(claim.text(), claim.text().len()).to_owned(),
                 subject,
                 event_at_unix_nanos,
@@ -1906,6 +1924,7 @@ fn render(
     text.truncate(bound_embed_text(&text, text.len()).len());
     Ok(Some(RenderedStatement {
         matched: MatchedStatement {
+            statement: StatementId::from_bytes(statement.statement_id_bytes),
             text,
             subject,
             event_at_unix_nanos: statement.event_at_unix_nanos,
@@ -1914,6 +1933,333 @@ fn render(
         time: None,
         proof: None,
     }))
+}
+
+/// What the claims and facets of one recall state, read over the recall's
+/// pinned snapshot as its reader may see them.
+///
+/// Reading them never fails a recall: a storage fault while describing the
+/// hits' claims leaves every claim out, and one while reading facets leaves
+/// every facet out; [`RecallEvidence::omitted`] says which.
+#[derive(Debug, Default)]
+pub struct RecallEvidence {
+    claims: HashMap<StatementId, StatedClaim>,
+    facets: RecallFacets,
+    labels: ClaimLabels,
+    omitted: EvidenceOmissions,
+}
+
+/// Which parts of a recall's evidence a fault left out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EvidenceOmissions {
+    pub claims: bool,
+    pub facets: bool,
+}
+
+impl RecallEvidence {
+    /// Describe each hit's matched statements and execute the aggregate
+    /// `work` planned, over `read`.
+    pub fn read<'h>(
+        read: &ResidentRecallRead<'_>,
+        work: Option<&RankedRecallWork>,
+        hits: impl IntoIterator<Item = (&'h MemoryMetadata, &'h [MatchedStatement])>,
+    ) -> Self {
+        let mut evidence = Self::default();
+        let mut reader = match EvidenceReader::open(read) {
+            Ok(reader) => reader,
+            Err(error) => {
+                tracing::warn!(error = %error, "recall evidence unreadable; claims and facets omitted");
+                evidence.omitted = EvidenceOmissions {
+                    claims: true,
+                    facets: work.is_some_and(|work| work.aggregate().is_some()),
+                };
+                return evidence;
+            }
+        };
+        if let Err(error) = reader.hit_claims(hits, &mut evidence.claims) {
+            tracing::warn!(error = %error, "recall claims unreadable; claims omitted");
+            evidence.claims.clear();
+            evidence.omitted.claims = true;
+        }
+        if let Some(work) = work {
+            match recall_facets(read, work)
+                .map_err(|error| QueryExecutionError::from(index_error(error)))
+                .and_then(|facets| reader.facet_labels(&facets).map(|()| facets))
+            {
+                Ok(facets) => evidence.facets = facets,
+                Err(error) => {
+                    tracing::warn!(error = %error, "recall facets unreadable; facets omitted");
+                    evidence.omitted.facets = true;
+                }
+            }
+        }
+        evidence.labels = reader.labels;
+        evidence
+    }
+
+    /// The structured claim of a matched statement; `None` when it was not
+    /// described or is not in force at the read time.
+    #[must_use]
+    pub fn claim(&self, statement: StatementId) -> Option<&StatedClaim> {
+        self.claims.get(&statement)
+    }
+
+    #[must_use]
+    pub fn facets(&self) -> &RecallFacets {
+        &self.facets
+    }
+
+    #[must_use]
+    pub fn labels(&self) -> &ClaimLabels {
+        &self.labels
+    }
+
+    #[must_use]
+    pub const fn omitted(&self) -> EvidenceOmissions {
+        self.omitted
+    }
+}
+
+/// Reads statements, labels and source admission for one recall, each label
+/// and each memory's admission once.
+struct EvidenceReader<'r, 'a> {
+    read: &'r ResidentRecallRead<'a>,
+    mentions: MentionReads,
+    memories: redb::ReadOnlyTable<[u8; 16], MemoryMetadata>,
+    classes: redb::ReadOnlyTable<ClassesByEntityKey, ()>,
+    types: redb::ReadOnlyTable<u32, EntityTypeDefinition>,
+    holds: Option<HoldsPredicate>,
+    labels: ClaimLabels,
+    admitted: HashMap<MemoryId, bool>,
+}
+
+impl<'r, 'a> EvidenceReader<'r, 'a> {
+    fn open(read: &'r ResidentRecallRead<'a>) -> RecallResult<Self> {
+        let txn = read.transaction();
+        Ok(Self {
+            read,
+            mentions: MentionReads::open(txn)?,
+            memories: txn.open_table(MEMORIES_TABLE).map_err(index_error)?,
+            classes: txn
+                .open_table(CLASSES_BY_ENTITY_TABLE)
+                .map_err(index_error)?,
+            types: txn.open_table(ENTITY_TYPES_TABLE).map_err(index_error)?,
+            holds: HoldsPredicate::resolve(txn).map_err(index_error)?,
+            labels: ClaimLabels::default(),
+            admitted: HashMap::new(),
+        })
+    }
+
+    fn hit_claims<'h>(
+        &mut self,
+        hits: impl IntoIterator<Item = (&'h MemoryMetadata, &'h [MatchedStatement])>,
+        claims: &mut HashMap<StatementId, StatedClaim>,
+    ) -> RecallResult<()> {
+        for (row, matched) in hits {
+            if matched.is_empty() {
+                continue;
+            }
+            self.read.deadline().check()?;
+            let memory = row.memory_id();
+            self.admitted.insert(memory, true);
+            self.labels.ordinals.insert(memory, row.session_ordinal());
+            for statement in matched {
+                if claims.contains_key(&statement.statement) {
+                    continue;
+                }
+                if let Some(claim) = self.claim(statement.statement, memory)? {
+                    claims.insert(statement.statement, claim);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `id` as stored, its labels named as `citing` spells them; `None` when
+    /// it is gone or not in force at the read time.
+    fn claim(&mut self, id: StatementId, citing: MemoryId) -> RecallResult<Option<StatedClaim>> {
+        let txn = self.read.transaction();
+        let Some(statement) = statement_get(txn, id).map_err(index_error)? else {
+            return Ok(None);
+        };
+        let Some(currency) = MemberCurrency::of(&statement, self.read.read_at()) else {
+            return Ok(None);
+        };
+        let mut entries = match &statement.evidence {
+            EvidenceRef::Inline(entries) => entries.to_vec(),
+            EvidenceRef::Overflow(overflow) => {
+                evidence_overflow_load(txn, self.read.scope(), *overflow)
+                    .map_err(index_error)?
+                    .unwrap_or_default()
+            }
+        };
+        entries.sort_unstable_by_key(|entry| (entry.timestamp_unix_nanos, entry.memory_id));
+        let mut source_count = 0u32;
+        let mut sources = Vec::new();
+        let mut counted = HashSet::new();
+        for entry in entries.iter().take(MAX_SOURCE_READS) {
+            if !counted.insert(entry.memory_id) || !self.admits(entry.memory_id)? {
+                continue;
+            }
+            source_count += 1;
+            if sources.len() < MAX_LISTED_SOURCES {
+                sources.push(entry.memory_id);
+            }
+        }
+        let holder = statement.subject.as_entity();
+        if let Some(holder) = holder {
+            self.entity(holder, citing)?;
+        }
+        if let Some(value) = statement.object.as_entity() {
+            self.entity(value, citing)?;
+        }
+        self.relation(statement.predicate)?;
+        Ok(Some(StatedClaim {
+            statement: id,
+            holder,
+            predicate: statement.predicate,
+            value: statement.object,
+            kind: statement.kind,
+            polarity: statement.polarity,
+            modality: statement.modality,
+            event_at_unix_nanos: statement.event_at_unix_nanos,
+            currency,
+            source_count,
+            sources,
+        }))
+    }
+
+    /// Label every holder, relation and value entity `facets` lists, each
+    /// entity named as the first occurrence that cites it spells it, and read
+    /// the session ordinal of every listed occurrence.
+    fn facet_labels(&mut self, facets: &RecallFacets) -> RecallResult<()> {
+        for facet in facets.facets() {
+            match facet.key() {
+                FacetKey::Relation(senses) => {
+                    for sense in senses.senses() {
+                        self.relation(*sense)?;
+                    }
+                }
+                FacetKey::Holds(holds) => self.relation(holds.id())?,
+                FacetKey::Class(class) => {
+                    if let Some(definition) = self.types.get(class.raw()).map_err(index_error)? {
+                        self.labels.classes.insert(*class, definition.value().name);
+                    }
+                }
+            }
+            for member in facet.members() {
+                let Some(first) = member.occurrences.first().map(|o| o.memory) else {
+                    continue;
+                };
+                self.entity(facet.holder(), first)?;
+                self.relation(member.predicate)?;
+                if let Some(value) = member.value.as_entity() {
+                    self.entity(value, first)?;
+                }
+                for occurrence in &member.occurrences {
+                    self.admits(occurrence.memory)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the reader is admitted to `memory`, recording its session
+    /// ordinal when it is.
+    fn admits(&mut self, memory: MemoryId) -> RecallResult<bool> {
+        if let Some(&admitted) = self.admitted.get(&memory) {
+            return Ok(admitted);
+        }
+        let key = memory.to_be_bytes();
+        let row = self
+            .memories
+            .get(key)
+            .map_err(index_error)?
+            .map(|row| row.value())
+            .filter(|row| row.memory_id_bytes == key && self.read.admits_source(row));
+        if let Some(row) = &row {
+            self.labels.ordinals.insert(memory, row.session_ordinal());
+        }
+        self.admitted.insert(memory, row.is_some());
+        Ok(row.is_some())
+    }
+
+    /// Label `entity` once: its coarse kind, its first classes, and the
+    /// spelling `memory` cites it by, read again from a later memory while no
+    /// spelling was found.
+    fn entity(&mut self, entity: EntityId, memory: MemoryId) -> RecallResult<()> {
+        if self
+            .labels
+            .entities
+            .get(&entity)
+            .is_some_and(|label| label.name.is_some())
+        {
+            return Ok(());
+        }
+        let name = self.mentions.name(
+            self.read.scope(),
+            memory,
+            entity.to_bytes(),
+            self.read.entity_keys(),
+        )?;
+        if let Some(label) = self.labels.entities.get_mut(&entity) {
+            label.name = name;
+            return Ok(());
+        }
+        let txn = self.read.transaction();
+        let kind = entity_identity_get(txn, entity)
+            .map_err(index_error)?
+            .and_then(|row| row.kind);
+        let mut classes = Vec::new();
+        for class in classes_of_entity(&self.classes, self.read.scope(), entity, MAX_LABEL_CLASSES)
+            .map_err(index_error)?
+        {
+            if let Some(definition) = self.types.get(class.raw()).map_err(index_error)? {
+                classes.push(definition.value().name);
+            }
+        }
+        self.labels.entities.insert(
+            entity,
+            EntityLabel {
+                name,
+                kind,
+                classes,
+            },
+        );
+        Ok(())
+    }
+
+    fn relation(&mut self, predicate: PredicateId) -> RecallResult<()> {
+        if self.labels.relations.contains_key(&predicate) {
+            return Ok(());
+        }
+        let Some(stored) =
+            predicate_get(self.read.transaction(), predicate).map_err(index_error)?
+        else {
+            return Ok(());
+        };
+        let class = if self.holds.is_some_and(|holds| holds.id() == predicate) {
+            RelationClass::Holding
+        } else if files_property(&stored) {
+            RelationClass::Property(if stored.is_stateful {
+                PropertyValues::One
+            } else {
+                PropertyValues::Many
+            })
+        } else if stored.namespace == SYSTEM_SCHEMA_NAMESPACE {
+            RelationClass::Sense
+        } else {
+            RelationClass::Declared
+        };
+        self.labels.relations.insert(
+            predicate,
+            RelationLabel {
+                label: predicate_surface(&stored.name).replace('_', " "),
+                class,
+            },
+        );
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -2034,6 +2380,7 @@ mod tests {
                 calls.push(id);
                 Ok(Some(RenderedStatement {
                     matched: MatchedStatement {
+                        statement: id,
                         text: id.to_bytes()[0].to_string(),
                         subject: "Ana".to_owned(),
                         event_at_unix_nanos: None,
