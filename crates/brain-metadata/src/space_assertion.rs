@@ -309,6 +309,32 @@ pub fn subject_entity(assertion: &Assertion) -> Option<EntityId> {
     })
 }
 
+/// Every further referent a coordinated subject names beside the entity
+/// subject, with its filler's position among the assertion's roles: each
+/// distinct entity `subject` filler past the first. The fact holds of each as
+/// it holds of the first ("Priya and Tomasz have a book club call every first
+/// Monday" → Tomasz, beside Priya; "Ana and Kai married" → Kai, beside Ana).
+pub fn co_subjects(assertion: &Assertion) -> Vec<(u32, EntityId)> {
+    let mut seen: Vec<EntityId> = Vec::new();
+    let mut co = Vec::new();
+    for (position, role) in (0u32..).zip(assertion.roles()) {
+        let Role::Subject(filler) = role else {
+            continue;
+        };
+        let Some(id) = entity(filler) else {
+            continue;
+        };
+        if seen.contains(&id) {
+            continue;
+        }
+        if !seen.is_empty() {
+            co.push((position, id));
+        }
+        seen.push(id);
+    }
+    co
+}
+
 /// The qualifier label of a known entity merely named inside a fact's quote,
 /// which fills no participant role of the fact.
 pub const REFERENT_QUALIFIER: &str = "referent";
@@ -318,18 +344,25 @@ pub const REFERENT_QUALIFIER: &str = "referent";
 /// [`GenericRelationSlot`]), named by its qualifier label or bound schema
 /// role. A [`REFERENT_QUALIFIER`] names an entity the quote only mentions: it
 /// stays a mention and links nothing. The subject itself is never its own
-/// link. This is the one rule for which roles link entities; every projected
-/// relation reads it.
+/// link. The fact's entity subject links each of its [`co_subjects`] as a
+/// participant ("Ana and Kai married" → Ana links Kai); a co-subject links
+/// the fact's other participants, never another subject. This is the one rule
+/// for which roles link entities; every projected relation reads it.
 pub fn entity_links(
     assertion: &Assertion,
     subject: EntityId,
 ) -> Result<Vec<EntityLink>, ValueError> {
+    let primary = subject_entity(assertion) == Some(subject);
     let roles = assertion.roles().iter().map(|role| {
         let label = match role {
             Role::Qualifier { label, .. } => Some(label),
             _ => None,
         };
-        (role.slot(), label, role.filler())
+        let slot = match role.slot() {
+            StructuralSlot::Subject if primary => StructuralSlot::Participant,
+            slot => slot,
+        };
+        (slot, label, role.filler())
     });
     let circumstances = assertion
         .circumstances()

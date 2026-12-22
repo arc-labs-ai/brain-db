@@ -3723,14 +3723,17 @@ fn apply_prepared_assertion_set(
             None
         };
 
-        let mut fact_id = None;
+        let mut fact_ids = Vec::new();
         let mut event_id = None;
-        'statement: {
-            let Some(effect) = effects.statement else {
-                break 'statement;
-            };
-            let statement_id =
-                StatementId::from_bytes(projection_id(id, "brain:assertion-statement"));
+        // The fact's own statement, then the one each co-subject files
+        // beside it.
+        let filed = effects.statement.into_iter().chain(effects.shared);
+        'statement: for (index, effect) in filed.enumerate() {
+            let primary = index == 0;
+            let statement_id = StatementId::from_bytes(match index {
+                0 => projection_id(id, "brain:assertion-statement"),
+                index => shared_projection_id(id, index),
+            });
             let predicate_id = match effect.predicate {
                 ProjectedPredicate::Declared(id) => id,
                 ProjectedPredicate::Open | ProjectedPredicate::Property => {
@@ -3820,7 +3823,7 @@ fn apply_prepared_assertion_set(
                 )?,
                 Some(claims) => {
                     let Some(restated) = claims.restated(&statement) else {
-                        break 'statement;
+                        continue 'statement;
                     };
                     txn.restate_canonical_statement(scope, restated, &statement, &fact, keys, at)?
                 }
@@ -3846,7 +3849,7 @@ fn apply_prepared_assertion_set(
                 &mut rows.history,
                 &mut rows.supersessions,
             )?;
-            fact_id = Some(stored);
+            fact_ids.push(stored);
             AssertionProjection::Statement(stored).record(txn, memory, posting_time, at)?;
             rows.statements.push(stored);
             rows.counts.statements += 1;
@@ -3869,8 +3872,9 @@ fn apply_prepared_assertion_set(
                     session_id: derivation.session.raw(),
                 });
             }
-            // A self-report's event is posted by the fact that tells it.
-            if kind == AssertionKind::Event && !assertion.nested() {
+            // A self-report's event is posted by the fact that tells it; one
+            // event holds every participant of the fact.
+            if primary && kind == AssertionKind::Event && !assertion.nested() {
                 let event = EventId::from_source(
                     derivation.identity.generation(),
                     EventSourceKey::new(first, id.generation().get(), id.ordinal()),
@@ -4020,8 +4024,8 @@ fn apply_prepared_assertion_set(
 
         let mut primary = None;
         for edge in effects.edges {
-            let stated = edges.stated(id, edge.ordinal);
-            let id = RelationId::from_bytes(relation_projection_id(id, edge.ordinal));
+            let stated = edges.stated(id, edge.holder, edge.ordinal);
+            let id = RelationId::from_bytes(relation_projection_id(id, edge.holder, edge.ordinal));
             let (relation_type, open_label, is_primary, qualification, symmetric) =
                 match edge.relation {
                     ProjectedRelation::Declared(relation_type) => (
@@ -4127,7 +4131,7 @@ fn apply_prepared_assertion_set(
             assertion_document_id(id),
             proof,
             path,
-            fact_id.into_iter().collect(),
+            fact_ids,
             restatement.to_owned(),
         )?;
         documents::publish_document(
@@ -4682,7 +4686,7 @@ struct StatedEdge {
 /// ([`edge_plan`]).
 struct LabelledEdges {
     edges: Vec<StatedEdge>,
-    positions: HashMap<(u32, Option<u32>), usize>,
+    positions: HashMap<(u32, Option<u32>, Option<u32>), usize>,
     plan: Vec<Option<usize>>,
 }
 
@@ -4750,7 +4754,10 @@ impl LabelledEdges {
                 if replaced.shares(assertion, projected.row.id().ordinal(), role, edge.to) {
                     unstated.push(edges.len());
                 }
-                positions.insert((projected.row.id().ordinal(), edge.ordinal), edges.len());
+                positions.insert(
+                    (projected.row.id().ordinal(), edge.holder, edge.ordinal),
+                    edges.len(),
+                );
                 edges.push(StatedEdge {
                     edge: edge_plan::LabelledEdge {
                         from: edge.from,
@@ -4796,8 +4803,13 @@ impl LabelledEdges {
     /// The edge whose label and qualification the assertion's labelled edge
     /// projects: `Some(None)` when it projects none, `None` when the edge is
     /// unknown to the plan.
-    fn stated(&self, assertion: AssertionId, edge: Option<u32>) -> Option<Option<&StatedEdge>> {
-        let position = *self.positions.get(&(assertion.ordinal(), edge))?;
+    fn stated(
+        &self,
+        assertion: AssertionId,
+        holder: Option<u32>,
+        edge: Option<u32>,
+    ) -> Option<Option<&StatedEdge>> {
+        let position = *self.positions.get(&(assertion.ordinal(), holder, edge))?;
         Some(self.plan[position].map(|winner| &self.edges[winner]))
     }
 }
@@ -4897,14 +4909,19 @@ fn circumstance_name(role: &brain_core::nodes::relation::RelationRole) -> &str {
 }
 
 /// Each edge an assertion projects has its own identity: the declared
-/// relation, or the link keyed by its filler's position.
-fn relation_projection_id(id: AssertionId, link: Option<u32>) -> [u8; 16] {
+/// relation, or the link keyed by its filler's position and, for an edge
+/// leaving a co-subject, that co-subject's filler position.
+fn relation_projection_id(id: AssertionId, holder: Option<u32>, link: Option<u32>) -> [u8; 16] {
     let mut hash = blake3::Hasher::new_derive_key("brain:assertion-relation");
     hash.update(&id.memory_id().to_be_bytes());
     hash.update(&id.generation().get().to_le_bytes());
     hash.update(&id.ordinal().to_le_bytes());
     if let Some(link) = link {
         hash.update(&link.to_le_bytes());
+    }
+    if let Some(holder) = holder {
+        hash.update(b"holder");
+        hash.update(&holder.to_le_bytes());
     }
     let mut bytes = [0; 16];
     hash.finalize_xof().fill(&mut bytes);
@@ -4919,6 +4936,19 @@ fn assertion_document_id(id: AssertionId) -> StatementId {
 /// amount, in the order the assertion states them.
 fn amount_projection_id(id: AssertionId, index: usize) -> [u8; 16] {
     let mut hash = blake3::Hasher::new_derive_key("brain:assertion-amount");
+    hash.update(&id.memory_id().to_be_bytes());
+    hash.update(&id.generation().get().to_le_bytes());
+    hash.update(&id.ordinal().to_le_bytes());
+    hash.update(&(index as u64).to_le_bytes());
+    let mut bytes = [0; 16];
+    hash.finalize_xof().fill(&mut bytes);
+    bytes
+}
+
+/// The id of the statement the `index`-th co-subject of an assertion files
+/// beside the assertion's own statement (index 0).
+fn shared_projection_id(id: AssertionId, index: usize) -> [u8; 16] {
+    let mut hash = blake3::Hasher::new_derive_key("brain:assertion-shared-statement");
     hash.update(&id.memory_id().to_be_bytes());
     hash.update(&id.generation().get().to_le_bytes());
     hash.update(&id.ordinal().to_le_bytes());
@@ -9529,5 +9559,6 @@ mod tests {
     mod naming;
     mod one_fact_one_edge;
     mod own_account;
+    mod shared_subjects;
     mod supersession;
 }

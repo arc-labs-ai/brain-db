@@ -29,7 +29,7 @@ use crate::assertion_ports::{
     prepare_effects, AdmissionInput, OwnerRefusal, PreparedAssertionEffects,
 };
 use crate::space_assertion::{
-    entity, entity_links, fillers, subject_entity, validate_assertion_citations,
+    co_subjects, entity, entity_links, fillers, subject_entity, validate_assertion_citations,
 };
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -111,6 +111,9 @@ pub struct EdgeEffect {
     /// The edge's identity among the assertion's projections: the linking
     /// filler's position, or none for the declared relation.
     pub ordinal: Option<u32>,
+    /// The position of the co-subject filler the edge leaves from (see
+    /// [`co_subjects`]); none when it leaves the fact's entity subject.
+    pub holder: Option<u32>,
     pub relation: ProjectedRelation,
     pub from: EntityId,
     pub to: EntityId,
@@ -129,6 +132,11 @@ pub struct AssertionEffects<'a> {
     pub mentions: Vec<MentionEffect<'a>>,
     pub aliases: Cow<'a, [ResolvedAlias]>,
     pub statement: Option<StatementEffect>,
+    /// The statement each co-subject of the fact files beside `statement`
+    /// (see [`co_subjects`]): the same claim, held by another referent its
+    /// coordinated subject names, in subject order. Empty when `statement`
+    /// is none.
+    pub shared: Vec<StatementEffect>,
     /// The amounts the fact states beside its value ([`AmountEffect`]), each
     /// one no other fact of the memory already states for its holder.
     pub amounts: Vec<AmountEffect>,
@@ -412,11 +420,13 @@ fn project_row<'a>(
         }
     }
 
-    let (statement, edges) = match assertion
+    let (statement, shared, edges) = match assertion
         .predicate()
         .map(|predicate| predicate.resolution())
     {
-        _ if assertion.nested() && !matches!(telling, Telling::Told(_)) => (None, Vec::new()),
+        _ if assertion.nested() && !matches!(telling, Telling::Told(_)) => {
+            (None, Vec::new(), Vec::new())
+        }
         Some(PredicateResolution::Declared(id)) => {
             let predicate = input
                 .schema()
@@ -425,13 +435,18 @@ fn project_row<'a>(
             project_predicate(predicate, assertion, input.text())?
         }
         Some(PredicateResolution::Open) => project_open(assertion, input.text())?,
-        None => (None, Vec::new()),
+        None => (None, Vec::new(), Vec::new()),
     };
     // Only a fact the source asserts as holding files a statement. Content
     // its subject reports of itself files its statement and links nothing.
     let asserted = assertion.modality().is_asserted();
     // A fact that tells a self-report files no claim beside the told one.
     let statement = statement.filter(|_| asserted && telling != Telling::Teller);
+    let shared = if statement.is_some() {
+        shared
+    } else {
+        Vec::new()
+    };
     let edges = if assertion.nested() {
         Vec::new()
     } else {
@@ -453,6 +468,7 @@ fn project_row<'a>(
         mentions,
         aliases: Cow::Borrowed(candidate.aliases()),
         statement,
+        shared,
         amounts,
         told_by: match telling {
             Telling::Told(teller) => Some(teller),
@@ -545,7 +561,7 @@ fn project_predicate(
     predicate: &AssertionPredicateDef,
     assertion: &Assertion,
     text: &str,
-) -> Result<(Option<StatementEffect>, Vec<EdgeEffect>), AdmissionReason> {
+) -> Result<Projected, AdmissionReason> {
     let bound_role = |ordinal: usize| {
         let role = predicate.roles.get(ordinal)?;
         projected_filler(fillers(assertion).filter_map(|(slot, filler)| {
@@ -573,6 +589,7 @@ fn project_predicate(
         .filter(|((_, from), to)| from != to)
         .map(|((relation, from), to)| EdgeEffect {
             ordinal: None,
+            holder: None,
             relation: ProjectedRelation::Declared(relation.relation_type),
             from,
             to,
@@ -591,7 +608,49 @@ fn project_predicate(
             predicate: ProjectedPredicate::Declared(predicate.id),
             object,
         });
-    Ok((statement, edges))
+    // Only a predicate that names no relation takes its subject from the
+    // fact's subject role, which a coordinated subject fills several times.
+    let shared = match (&statement, object) {
+        (Some(statement), Some(object)) if predicate.relation.is_none() => {
+            shared_statements(assertion, statement, |co| object_about(co, object, text))
+        }
+        _ => Vec::new(),
+    };
+    Ok((statement, shared, edges))
+}
+
+/// A fact's projection: its statement, the statements its co-subjects file
+/// beside it, and its edges.
+type Projected = (
+    Option<StatementEffect>,
+    Vec<StatementEffect>,
+    Vec<EdgeEffect>,
+);
+
+/// The statement each co-subject of a fact files beside the fact's own
+/// statement about its entity subject: the same predicate, with the value
+/// the fact states for that co-subject ("Priya and Tomasz have a book club
+/// call every first Monday" → Tomasz has the book club call, as Priya does).
+/// A statement about any other entity than the fact's subject — an
+/// undergoer, a declared relation's endpoint — has no co-subjects.
+fn shared_statements(
+    assertion: &Assertion,
+    statement: &StatementEffect,
+    value: impl Fn(EntityId) -> Option<StatementObject>,
+) -> Vec<StatementEffect> {
+    if subject_entity(assertion) != Some(statement.subject) {
+        return Vec::new();
+    }
+    co_subjects(assertion)
+        .into_iter()
+        .filter_map(|(_, co)| {
+            Some(StatementEffect {
+                subject: co,
+                predicate: statement.predicate,
+                object: value(co)?,
+            })
+        })
+        .collect()
 }
 
 /// An open sense projects a statement about its entity subject (the one
@@ -613,15 +672,12 @@ fn project_predicate(
 /// property of one subject meets in one cell whatever verb stated it. The
 /// value is typed so two statements of one value compare equal however the
 /// source wrote it (see [`stated_value`]).
-fn project_open(
-    assertion: &Assertion,
-    text: &str,
-) -> Result<(Option<StatementEffect>, Vec<EdgeEffect>), AdmissionReason> {
+fn project_open(assertion: &Assertion, text: &str) -> Result<Projected, AdmissionReason> {
     let edges = related_edges(assertion, |_, _| false)?;
     let (subject, undergoer) = match (subject_entity(assertion), undergoer(assertion)) {
         (Some(subject), _) => (subject, false),
         (None, Some(undergoer)) => (undergoer, true),
-        (None, None) => return Ok((None, edges)),
+        (None, None) => return Ok((None, Vec::new(), edges)),
     };
     let property = assertion.property().is_some();
     let predicate = if property {
@@ -634,22 +690,27 @@ fn project_open(
             ordinal = assertion.id(),
             "a possessor phrase names the subject: no statement"
         );
-        return Ok((None, edges));
+        return Ok((None, Vec::new(), edges));
     }
     // A property's value is never the words of when it holds ("renew the
     // contract for 2 years" states no price); only a typed time is.
-    let statement = stated_value(assertion, subject, text, property, undergoer)
-        .or_else(|| {
+    let value = |subject| {
+        stated_value(assertion, subject, text, property, undergoer).or_else(|| {
             cited_time(assertion).filter(|object| {
                 !property || matches!(object, StatementObject::Value(StatementValue::Time(_)))
             })
         })
-        .map(|object| StatementEffect {
-            subject,
-            predicate,
-            object,
-        });
-    Ok((statement, edges))
+    };
+    let statement = value(subject).map(|object| StatementEffect {
+        subject,
+        predicate,
+        object,
+    });
+    let shared = statement
+        .as_ref()
+        .map(|statement| shared_statements(assertion, statement, value))
+        .unwrap_or_default();
+    Ok((statement, shared, edges))
 }
 
 /// The entity a fact that names no subject at all is about: what it affects
@@ -666,33 +727,50 @@ fn undergoer(assertion: &Assertion) -> Option<EntityId> {
     slot_filler(assertion, StructuralSlot::Object).and_then(entity)
 }
 
-/// One `related_to` edge from the entity subject to each entity link the
-/// caller has not already projected under a declared type.
+/// One `related_to` edge from the entity subject, and from each of its
+/// co-subjects ([`co_subjects`]), to each entity link the caller has not
+/// already projected under a declared type: every referent a coordinated
+/// subject names reaches the fact's participants ("Priya and Tomasz have a
+/// book club call" → Priya and Tomasz each reach the call, and Priya reaches
+/// Tomasz as a participant).
 fn related_edges(
     assertion: &Assertion,
     declared: impl Fn(EntityId, EntityId) -> bool,
 ) -> Result<Vec<EdgeEffect>, AdmissionReason> {
-    let Some(from) = subject_entity(assertion) else {
+    let Some(subject) = subject_entity(assertion) else {
         return Ok(Vec::new());
     };
-    Ok(entity_links(assertion, from)
-        .map_err(|_| AdmissionReason::InvalidRoleShape)?
-        .into_iter()
-        .filter(|link| !declared(from, link.entity))
-        .map(|link| EdgeEffect {
-            ordinal: Some(link.ordinal),
-            relation: ProjectedRelation::Related(link.role),
-            from,
-            to: link.entity,
-        })
-        .collect())
+    let holders = std::iter::once((None, subject)).chain(
+        co_subjects(assertion)
+            .into_iter()
+            .map(|(position, co)| (Some(position), co)),
+    );
+    let mut edges = Vec::new();
+    for (holder, from) in holders {
+        let links = entity_links(assertion, from).map_err(|_| AdmissionReason::InvalidRoleShape)?;
+        edges.extend(
+            links
+                .into_iter()
+                .filter(|link| !declared(from, link.entity))
+                .map(|link| EdgeEffect {
+                    ordinal: Some(link.ordinal),
+                    holder,
+                    relation: ProjectedRelation::Related(link.role),
+                    from,
+                    to: link.entity,
+                }),
+        );
+    }
+    Ok(edges)
 }
 
 /// The value a fact states for its subject, in this order:
 /// - the destination of a transition, where it ends ("Leah moved from Boston
 ///   to Denver" → Denver; "Acme cut the renewal to $45,000" → $45,000);
 /// - its object ("Mia adopted a cat" → a cat; "T-12 reads 36.1 C" → 36.1 C);
-/// - the recipient or another participant ("Mia called Ana" → Ana);
+/// - the recipient or another participant ("Mia called Ana" → Ana), else,
+///   for a fact stating no property, another referent its coordinated
+///   subject names ("Ana and Kai married" → Kai for Ana, Ana for Kai);
 /// - its stated amount ("the run took 5 hours" → 5 hours);
 /// - a time it states as a value rather than as when it holds ("the standup
 ///   moves to 10:00" → T10:00).
@@ -728,6 +806,11 @@ fn stated_value(
     .filter(|slot| !(undergoer && *slot == StructuralSlot::Object))
     .find_map(|slot| slot_filler(assertion, slot).and_then(value))
     .or_else(|| {
+        (!property)
+            .then(|| co_participant(assertion, subject))
+            .flatten()
+    })
+    .or_else(|| {
         fillers(assertion).find_map(|(slot, filler)| match (&filler.value, slot) {
             (Value::Quantity(_), StructuralSlot::Quantity) => value(filler),
             _ => None,
@@ -740,6 +823,16 @@ fn stated_value(
             }
             _ => None,
         })
+    })
+}
+
+/// The first referent of a fact's coordinated subject other than `subject`.
+fn co_participant(assertion: &Assertion, subject: EntityId) -> Option<StatementObject> {
+    assertion.roles().iter().find_map(|role| match role {
+        Role::Subject(filler) => entity(filler)
+            .filter(|id| *id != subject)
+            .map(StatementObject::Entity),
+        _ => None,
     })
 }
 
@@ -965,17 +1058,25 @@ fn projects_row_predicate(assertion: &Assertion, effects: &AssertionEffects<'_>)
             _ => false,
         }
     });
+    let shared = match &effects.statement {
+        Some(statement) => effects
+            .shared
+            .iter()
+            .all(|shared| shared.predicate == statement.predicate),
+        None => effects.shared.is_empty(),
+    };
     let edges = effects.edges.iter().all(|edge| {
         matches!(
-            (&edge.relation, edge.ordinal, resolution),
+            (&edge.relation, edge.ordinal, edge.holder, resolution),
             (
                 ProjectedRelation::Declared(_),
                 None,
+                None,
                 Some(PredicateResolution::Declared(_))
-            ) | (ProjectedRelation::Related(_), Some(_), Some(_))
+            ) | (ProjectedRelation::Related(_), Some(_), _, Some(_))
         )
     });
-    statement && edges
+    statement && shared && edges
 }
 
 /// The sealed assertion-set header supplies memory and generation for every row.
@@ -1543,7 +1644,7 @@ mod tests {
                 Some(time(text, when, day, TimePrecision::Day)),
                 None,
             );
-            let (statement, edges) = project_open(&passive, text).unwrap();
+            let (statement, _, edges) = project_open(&passive, text).unwrap();
             let statement = statement.expect(text);
             assert_eq!(statement.subject, PLACE, "{text}");
             assert_eq!(Some(statement.object), time_value(day), "{text}");
@@ -1725,6 +1826,7 @@ mod tests {
                 predicate: ProjectedPredicate::Open,
                 object: text_value(object).unwrap(),
             }),
+            shared: Vec::new(),
             amounts,
             told_by: None,
             edges: Vec::new(),

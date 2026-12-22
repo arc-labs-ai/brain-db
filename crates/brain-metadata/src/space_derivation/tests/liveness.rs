@@ -192,6 +192,7 @@ pub struct FixtureExtraction<'a> {
     symmetric: bool,
     modality: Modality,
     polarity: Polarity,
+    recurrence: Recurrence,
 }
 
 impl<'a> FixtureExtraction<'a> {
@@ -221,6 +222,7 @@ impl<'a> FixtureExtraction<'a> {
             symmetric: false,
             modality: Modality::Actual,
             polarity: Polarity::Positive,
+            recurrence: Recurrence::Single,
         }
     }
 
@@ -232,6 +234,12 @@ impl<'a> FixtureExtraction<'a> {
     /// Every candidate pushed from now on states its fact with `modality`.
     pub fn with_modality(mut self, modality: Modality) -> Self {
         self.modality = modality;
+        self
+    }
+
+    /// Every candidate pushed from now on states a fact that repeats.
+    pub fn recurring(mut self) -> Self {
+        self.recurrence = Recurrence::Recurring;
         self
     }
 
@@ -482,7 +490,7 @@ impl<'a> FixtureExtraction<'a> {
             circumstances,
             polarity,
             modality: self.modality,
-            recurrence: Recurrence::Single,
+            recurrence: self.recurrence,
             property,
             attribution: Vec::new(),
             links,

@@ -45,13 +45,15 @@ impl<'a> QuoteLocator<'a> {
             scopes
         };
         // Within each match mode the fact, window and memory scopes are searched in order.
-        // Multiple matches in the first matching scope are ambiguous.
+        // Multiple matches in the first matching scope are ambiguous unless exactly one of
+        // them stands as whole words ([`choose`]).
         for &scope in scopes {
             let text = scope
                 .slice(self.source)
                 .map_err(|_| ComposeReason::MalformedCitation)?;
             let offset = scope.start() as usize;
             if let Some(hit) = choose(
+                self.source,
                 occurrences(text, quote).map(|span| span.start + offset..span.end + offset),
                 false,
             )? {
@@ -68,7 +70,7 @@ impl<'a> QuoteLocator<'a> {
                 .filter(|span| {
                     scope.start() as usize <= span.start && span.end <= scope.end() as usize
                 });
-            if let Some(hit) = choose(matches, true)? {
+            if let Some(hit) = choose(self.source, matches, true)? {
                 return Ok(hit);
             }
         }
@@ -138,20 +140,44 @@ fn occurrences<'a>(text: &'a str, needle: &'a str) -> impl Iterator<Item = Range
     })
 }
 
+/// The one occurrence a quote cites among its `matches` in `source`: the
+/// only match, else the only match standing as whole words — not run into a
+/// letter or digit on either side the quote's own edge is one ("he is her
+/// colleague": the quote "he" is the first word, not the start of "her").
+/// Several whole-word matches, or several matches none of which is one, are
+/// ambiguous.
 fn choose(
-    mut matches: impl Iterator<Item = Range<usize>>,
+    source: &str,
+    matches: impl Iterator<Item = Range<usize>>,
     normalized: bool,
 ) -> Result<Option<LocatedQuote>, ComposeReason> {
-    let Some(first) = matches.next() else {
-        return Ok(None);
+    let matches: Vec<Range<usize>> = matches.collect();
+    let first = match matches.as_slice() {
+        [] => return Ok(None),
+        [only] => only.clone(),
+        _ => {
+            let mut whole = matches.iter().filter(|range| stands_alone(source, range));
+            match (whole.next(), whole.next()) {
+                (Some(only), None) => only.clone(),
+                _ => return Err(ComposeReason::QuoteAmbiguous),
+            }
+        }
     };
-    if matches.next().is_some() {
-        return Err(ComposeReason::QuoteAmbiguous);
-    }
     let start = u32::try_from(first.start).map_err(|_| ComposeReason::LimitExceeded)?;
     let end = u32::try_from(first.end).map_err(|_| ComposeReason::LimitExceeded)?;
     let span = Span::new(start, end).map_err(|_| ComposeReason::MalformedCitation)?;
     Ok(Some(LocatedQuote { span, normalized }))
+}
+
+/// Whether `range` of `source` is not run into a word character on either
+/// side where its own edge is a word character.
+fn stands_alone(source: &str, range: &Range<usize>) -> bool {
+    let quoted = &source[range.clone()];
+    let word = |ch: Option<char>| ch.is_some_and(char::is_alphanumeric);
+    let joins_before =
+        word(quoted.chars().next()) && word(source[..range.start].chars().next_back());
+    let joins_after = word(quoted.chars().next_back()) && word(source[range.end..].chars().next());
+    !joins_before && !joins_after
 }
 
 struct NormalizedText {
@@ -223,6 +249,33 @@ mod tests {
         let locator = QuoteLocator::new("aaa");
         assert!(matches!(
             locator.locate("aa", &[Span::new(0, 3).unwrap()]),
+            Err(ComposeReason::QuoteAmbiguous)
+        ));
+    }
+
+    #[test]
+    fn a_quote_found_again_only_inside_longer_words_cites_its_whole_word() {
+        // Chat, inventory and roster wording: the quote recurs only inside "her",
+        // "fits"/"its" and "Anabel".
+        for (text, quote, start) in [
+            ("he is her colleague at Halcyon Robotics", "he", 0),
+            ("the part fits its slot so it holds", "it", 26),
+            ("Anabel thanked Ana", "Ana", 15),
+        ] {
+            let locator = QuoteLocator::new(text);
+            let scope = Span::new(0, text.len() as u32).unwrap();
+            let located = locator.locate(quote, &[scope]).unwrap();
+            assert_eq!(located.span().start(), start, "{text}");
+            assert_eq!(located.span().end() as usize, start as usize + quote.len());
+        }
+    }
+
+    #[test]
+    fn a_quote_standing_as_whole_words_twice_stays_ambiguous() {
+        let text = "he said he left";
+        let locator = QuoteLocator::new(text);
+        assert!(matches!(
+            locator.locate("he", &[Span::new(0, text.len() as u32).unwrap()]),
             Err(ComposeReason::QuoteAmbiguous)
         ));
     }
