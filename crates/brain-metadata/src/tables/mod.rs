@@ -15,6 +15,7 @@ pub mod contradiction;
 pub mod counter_reconcile_cursor;
 pub mod edge;
 pub mod entity;
+pub mod entity_class;
 pub mod entity_mention;
 pub mod entity_type;
 pub mod extraction_queue;
@@ -300,6 +301,8 @@ pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::r
     let _ = wtxn.open_table(ENTITY_TRIGRAMS_TABLE)?;
     let _ = wtxn.open_table(ENTITY_BY_TYPE_TABLE)?;
     let _ = wtxn.open_table(ENTITY_MERGED_FROM_TABLE)?;
+    let _ = wtxn.open_table(entity_class::ENTITIES_BY_CLASS_TABLE)?;
+    let _ = wtxn.open_table(entity_class::CLASSES_BY_ENTITY_TABLE)?;
     let _ = wtxn.open_table(ENTITY_VECTORS_TABLE)?;
     let _ = wtxn.open_table(EXTRACTION_QUEUE_TABLE)?;
     let _ = wtxn.open_table(EXTRACTORS_TABLE)?;
