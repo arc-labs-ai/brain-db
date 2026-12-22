@@ -3649,6 +3649,13 @@ fn apply_prepared_assertion_set(
         .iter()
         .map(|projected| (projected.row.id().ordinal(), projected.row.assertion()))
         .collect();
+    // Every mention is written in fact order before any fact projects: an
+    // entity is created at its first mention, whichever fact uses it first.
+    for projected in &effects.assertions {
+        for mention in &projected.effects.mentions {
+            write_mention(&mut rows, mention, true)?;
+        }
+    }
     // A memory's affirmations are applied before its denials, so a denial
     // meets the cell as the memory's own account leaves it: never a value the
     // same memory replaces in another of its facts.
@@ -3665,9 +3672,6 @@ fn apply_prepared_assertion_set(
         let span = assertion.span();
         let first = EvidenceSpan::new(memory, text, span.start(), span.end())
             .map_err(|_| SpaceDerivationInvalid::SourceSpan)?;
-        for mention in &effects.mentions {
-            write_mention(&mut rows, mention, true)?;
-        }
         aliases.extend(effects.aliases.into_owned());
         // Nested content projects only the claim of a self-report.
         if assertion.nested() && effects.statement.is_none() {

@@ -377,3 +377,31 @@ fn a_denial_beside_many_valued_values_ends_none_of_them() {
         assert_eq!(row.valid_to_unix_nanos, None);
     }
 }
+
+/// A memory whose first fact naming a new entity is a denial still projects
+/// every fact: "Leah does not play the piano; she plays chess" creates Leah
+/// though its affirmation is applied first.
+#[test]
+fn a_denial_naming_a_new_entity_first_still_projects_the_affirmation_after_it() {
+    let (_dir, db, first) = fixture();
+    let vocabulary = vocabulary(&db);
+    let text = "Leah does not play the piano; Leah plays chess.";
+    let many = || StateProperty::new("instrument played", PropertyValues::Many).unwrap();
+    let mut input = FixtureExtraction::new(&vocabulary, text, &[("Leah", "person")]);
+    input.ingested_at(MOVE_SAID);
+    input.with_polarity(Polarity::Negative);
+    input.stated_value("play", &["Leah", "the piano"], None, many());
+    input.with_polarity(Polarity::Positive);
+    input.stated_value("plays", &["Leah", "chess"], None, many());
+    input.publish(&db, first, 10);
+
+    let rows = statements(&db);
+    assert_eq!(rows.len(), 2, "{rows:#?}");
+    let [denied, affirmed] = [ClaimPolarity::Denied, ClaimPolarity::Affirmed].map(|polarity| {
+        rows.iter()
+            .find(|s| s.polarity == polarity)
+            .unwrap_or_else(|| panic!("{polarity:?} claim: {rows:#?}"))
+    });
+    assert_eq!(subject_entity(denied), subject_entity(affirmed));
+    assert_eq!(affirmed.currency, Currency::Current, "{affirmed:#?}");
+}
