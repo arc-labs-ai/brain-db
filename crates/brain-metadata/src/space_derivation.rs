@@ -5744,11 +5744,13 @@ impl SpaceDerivation {
                     names_known_entity(input.text(), argument, &resolver)
                 })
             }) {
-                let path = FactFieldPath::new(row.ordinal - 1, &[])
-                    .and_then(|path| path.child(FactPathSegment::Field(FactField::Quote)))
-                    .map_err(|_| {
-                        OwnerRefusal::from(DerivationError::AssertionMembership(row.ordinal))
-                    })?;
+                let path = FactFieldPath::of_ordinal(
+                    row.ordinal,
+                    &[FactPathSegment::Field(FactField::Quote)],
+                )
+                .map_err(|_| {
+                    OwnerRefusal::from(DerivationError::AssertionMembership(row.ordinal))
+                })?;
                 admission_refusals.push((
                     row.ordinal,
                     ComposeRefusal::new(ComposeReason::NounPhraseDecomposition, path),
@@ -5775,11 +5777,13 @@ impl SpaceDerivation {
                         denies_unsourced(claims, candidate.assertion(), input.text())
                     }) =>
                 {
-                    let path = FactFieldPath::new(row.ordinal - 1, &[])
-                        .and_then(|path| path.child(FactPathSegment::Field(FactField::Polarity)))
-                        .map_err(|_| {
-                            OwnerRefusal::from(DerivationError::AssertionMembership(row.ordinal))
-                        })?;
+                    let path = FactFieldPath::of_ordinal(
+                        row.ordinal,
+                        &[FactPathSegment::Field(FactField::Polarity)],
+                    )
+                    .map_err(|_| {
+                        OwnerRefusal::from(DerivationError::AssertionMembership(row.ordinal))
+                    })?;
                     admission_refusals.push((
                         row.ordinal,
                         ComposeRefusal::new(ComposeReason::UnsourcedDenial, path),
@@ -9691,6 +9695,7 @@ mod tests {
     mod corrections;
     mod denial_in_time;
     mod described_subjects;
+    mod followup_window;
     mod kinded_identity;
     mod known_properties;
     mod liveness;

@@ -4,7 +4,8 @@ use brain_core::nodes::assertion_derivation::{
     AssertionSetRows, CandidateCitation, CandidateEntity, CandidateEntityRef, CandidateOutcome,
     CandidatePredicate, CandidateRole, CandidateSlot, CitationRef, ComposeLimits,
     ComposedAssertions, ComposedCandidate, DerivationAttemptContext, DerivationGeneration,
-    DerivationKey, DetectedMatch, DetectedSpans, ProposedTime, ProposedTimeUse, StageState,
+    DerivationKey, DetectedMatch, DetectedSpans, NounPhraseArguments, ProposedTime,
+    ProposedTimeUse, StageState,
 };
 use brain_core::nodes::{
     AssertionKind, AssertionPredicate, AssertionTime, Modality, Polarity, PredicateResolution,
@@ -193,6 +194,8 @@ pub struct FixtureExtraction<'a> {
     modality: Modality,
     polarity: Polarity,
     recurrence: Recurrence,
+    window: u32,
+    window_facts: u32,
 }
 
 impl<'a> FixtureExtraction<'a> {
@@ -223,7 +226,37 @@ impl<'a> FixtureExtraction<'a> {
             modality: Modality::Actual,
             polarity: Polarity::Positive,
             recurrence: Recurrence::Single,
+            window: 0,
+            window_facts: 0,
         }
+    }
+
+    /// Every candidate pushed from now on is a fact of compose window
+    /// `window` (the whole-memory follow-up is the window after the last),
+    /// numbered as the merged composition numbers it.
+    pub fn in_compose_window(&mut self, window: u32) {
+        if window != self.window {
+            self.window = window;
+            self.window_facts = 0;
+        }
+    }
+
+    /// Records the last pushed candidate as a noun-phrase internal fact over
+    /// `arguments`, each quote with whether compose evidence named it.
+    pub fn as_noun_phrase(&mut self, arguments: &[(&str, bool)]) {
+        let arguments = NounPhraseArguments::new(
+            arguments
+                .iter()
+                .map(|&(quote, named)| (citation(self.text, quote), named)),
+        );
+        let Some(ComposedCandidate {
+            outcome: CandidateOutcome::Decoded(candidate),
+            ..
+        }) = self.candidates.last_mut()
+        else {
+            panic!("a noun phrase records a decoded candidate");
+        };
+        candidate.associate_noun_phrase(arguments);
     }
 
     /// Every candidate pushed from now on states its fact with `polarity`.
@@ -479,7 +512,8 @@ impl<'a> FixtureExtraction<'a> {
             Vec<brain_core::nodes::assertion_derivation::CandidateLink>,
         ),
     ) {
-        let ordinal = self.candidates.len() as u32 + 1;
+        self.window_facts += 1;
+        let ordinal = self.window * MAX_DERIVATION_CANDIDATES as u32 + self.window_facts;
         let assertion = AssertionCandidate::new(AssertionCandidateParts {
             id: ordinal,
             text: self.text.into(),

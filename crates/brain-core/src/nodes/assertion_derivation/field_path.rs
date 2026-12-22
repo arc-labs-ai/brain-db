@@ -3,7 +3,7 @@ use std::{fmt, str::FromStr};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
-use super::{ComposeReason, MAX_DERIVATION_CANDIDATES};
+use super::{ComposeReason, COMPOSE_ORDINAL_STRIDE, MAX_DERIVATION_CANDIDATES};
 
 macro_rules! fields {
     ($($variant:ident => $name:literal),+ $(,)?) => {
@@ -71,6 +71,19 @@ impl FactFieldPath {
             u32::from(self.fact),
             segments.get(..=count).ok_or(InvalidFactFieldPath)?,
         )
+    }
+
+    /// The location `segments` in the fact a merged compose ordinal names,
+    /// addressed within its own window's response.
+    ///
+    /// - Ordinal 3 of the first window → `facts[2]`.
+    /// - Ordinal 513, the follow-up's first fact after one window → `facts[0]`.
+    pub fn of_ordinal(
+        ordinal: u32,
+        segments: &[FactPathSegment],
+    ) -> Result<Self, InvalidFactFieldPath> {
+        let fact = ordinal.checked_sub(1).ok_or(InvalidFactFieldPath)?;
+        Self::new(fact % COMPOSE_ORDINAL_STRIDE, segments)
     }
 
     pub fn new(fact: u32, segments: &[FactPathSegment]) -> Result<Self, InvalidFactFieldPath> {

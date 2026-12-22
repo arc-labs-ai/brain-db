@@ -780,10 +780,12 @@ fn admitted(rows: &AssertionSetRows) -> Vec<(u32, AdmissionDisposition)> {
 
 /// A summary narrating a change over time that denies the earlier value:
 /// its sources affirm that value, so the denial is refused, and the earlier
-/// value keeps its history as the value that held until the change.
+/// value keeps its history as the value that held until the change. The
+/// denial is refused the same whether the first window or the whole-memory
+/// follow-up composed it.
 #[test]
 fn a_summary_never_denies_the_earlier_value_of_a_change_its_sources_affirm() {
-    for domain in &DOMAINS {
+    for (domain, window) in DOMAINS.iter().flat_map(|domain| [(domain, 0), (domain, 1)]) {
         let (_dir, db, first) = fixture();
         let vocabulary = vocabulary(&db);
         let earlier = publish_source(&db, &vocabulary, first, 10, domain, &domain.earlier);
@@ -799,19 +801,47 @@ fn a_summary_never_denies_the_earlier_value_of_a_change_its_sources_affirm() {
         let [old, new] = &domain.restated;
         input.stated_value(new.surface, &[domain.subject, new.value], None, one(domain));
         input.with_polarity(brain_core::nodes::Polarity::Negative);
+        input.in_compose_window(window);
         input.stated_value(old.surface, &[domain.subject, old.value], None, one(domain));
         let (derivation, rows) = input.prepare_with_rows(&db, memory(3), AT);
 
+        let denial = if window == 0 {
+            2
+        } else {
+            window * MAX_DERIVATION_CANDIDATES as u32 + 1
+        };
         let outcomes = admitted(&rows);
         assert!(
             matches!(outcomes[0], (1, AdmissionDisposition::Admitted(_))),
             "{}: {outcomes:?}",
             domain.property
         );
+        let StageState::Completed(compose) = rows.receipt().compose() else {
+            panic!("{}: expected a completed compose stage", domain.property);
+        };
+        let refused = compose
+            .outcomes()
+            .iter()
+            .find(|row| row.ordinal == denial)
+            .unwrap();
+        let brain_core::nodes::assertion_derivation::ComposeDisposition::Refused(refusal) =
+            refused.outcome
+        else {
+            panic!("{}: {refused:?}", domain.property);
+        };
+        assert_eq!(
+            refusal.path().to_string(),
+            format!(
+                "facts[{}].polarity",
+                (denial - 1) % MAX_DERIVATION_CANDIDATES as u32
+            ),
+            "{}: the path addresses the fact in its own window's response",
+            domain.property
+        );
         assert_eq!(
             outcomes[1],
             (
-                2,
+                denial,
                 AdmissionDisposition::Dropped(
                     brain_core::nodes::assertion_derivation::AdmissionReason::ComposeRejected(
                         ComposeReason::UnsourcedDenial

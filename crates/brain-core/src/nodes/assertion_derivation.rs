@@ -37,6 +37,9 @@ pub const MAX_DERIVATION_CANDIDATES: usize = 512;
 pub const MAX_DETECTED_SPANS: usize = 4096;
 pub const MAX_SLOT_DOWNGRADES: usize = 4096;
 pub const MAX_COMPOSE_WINDOWS: usize = MAX_DERIVATION_CANDIDATES;
+/// Ordinals of a merged composition: fact `i` (from zero) of compose window
+/// `w`'s response is ordinal `w * COMPOSE_ORDINAL_STRIDE + i + 1`.
+pub const COMPOSE_ORDINAL_STRIDE: u32 = MAX_DERIVATION_CANDIDATES as u32;
 /// Receipt index for the whole-memory recall follow-up.
 pub const FOLLOWUP_COMPOSE_WINDOW: u32 = MAX_COMPOSE_WINDOWS as u32;
 

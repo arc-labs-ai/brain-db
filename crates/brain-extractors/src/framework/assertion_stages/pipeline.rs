@@ -24,7 +24,7 @@ mod identity;
 
 pub use action_roles::MisfiledObject;
 
-const ORDINAL_STRIDE: u32 = MAX_DERIVATION_CANDIDATES as u32;
+use brain_core::nodes::assertion_derivation::COMPOSE_ORDINAL_STRIDE;
 
 #[derive(Debug)]
 pub struct ComposeWindowsError {
@@ -722,7 +722,7 @@ impl Merged {
             || output
                 .as_slice()
                 .iter()
-                .any(|row| !(1..=ORDINAL_STRIDE).contains(&row.ordinal))
+                .any(|row| !(1..=COMPOSE_ORDINAL_STRIDE).contains(&row.ordinal))
         {
             return Err(ComposeFailure::InvalidOutput);
         }
@@ -740,7 +740,7 @@ impl Merged {
         {
             return Err(ComposeFailure::LimitExceeded);
         }
-        let base = window * ORDINAL_STRIDE;
+        let base = window * COMPOSE_ORDINAL_STRIDE;
         let diagnostics = output.diagnostics().to_vec();
         if self.diagnostics.len() + diagnostics.len()
             > brain_core::nodes::assertion_derivation::MAX_SLOT_DOWNGRADES
@@ -771,7 +771,7 @@ impl Merged {
                 candidate.remap(
                     NonZeroU32::new(row.ordinal).expect("bounded ordinal"),
                     |target| match target {
-                        CandidateRef::Local(id) if (1..=ORDINAL_STRIDE).contains(&id) => {
+                        CandidateRef::Local(id) if (1..=COMPOSE_ORDINAL_STRIDE).contains(&id) => {
                             CandidateRef::Local(base + id)
                         }
                         CandidateRef::Carried(id) => CandidateRef::Local(id),
