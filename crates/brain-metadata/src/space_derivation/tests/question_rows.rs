@@ -1,0 +1,103 @@
+//! A memory's answered questions are stored in the derivation record and in
+//! one sealed row each, as one byte per quantized value: a record keeps every
+//! question exactly, and a malformed record is refused, never half-read.
+
+use super::*;
+use crate::space_derivation::hype::{
+    decode_hype_questions, decode_vector_row, encode_hype_questions, encode_vector_row,
+    HypeQuestion, HypeVector,
+};
+use brain_core::nodes::assertion_derivation::AnsweredQuestion;
+use brain_core::time::Span;
+
+const WIDTH: usize = 256;
+
+fn values(seed: i32) -> Vec<i8> {
+    (0..WIDTH)
+        .map(|lane| i8::try_from((lane as i32 * 37 + seed * 11) % 255 - 127).unwrap())
+        .collect()
+}
+
+fn vector(contrast: usize) -> HypeVector {
+    HypeVector::new(
+        [7; 16],
+        values(1),
+        0.0071,
+        (0..contrast)
+            .map(|index| (values(index as i32 + 2), 0.0063 + index as f32 * 0.0001))
+            .collect(),
+    )
+    .unwrap()
+}
+
+fn question(text: &str, vector: Option<HypeVector>) -> HypeQuestion {
+    HypeQuestion::new(
+        &AnsweredQuestion::new(text, Span::new(0, 12).unwrap()).unwrap(),
+        vector,
+    )
+}
+
+fn questions() -> Vec<HypeQuestion> {
+    vec![
+        question("What role did Priya Raman take?", Some(vector(3)))
+            .with_entities(vec![
+                EntityId::from_bytes([3; 16]),
+                EntityId::from_bytes([4; 16]),
+            ])
+            .unwrap(),
+        question("When did Priya Raman join?", Some(vector(0))),
+        question("Who leads research?", None),
+    ]
+}
+
+#[test]
+fn a_derivation_record_keeps_every_question_its_vector_and_its_contrast_questions() {
+    let questions = questions();
+    let decoded = decode_hype_questions(&encode_hype_questions(&questions)).unwrap();
+    assert_eq!(decoded, questions);
+    let contrast: Vec<_> = decoded[0].vector().unwrap().contrast().collect();
+    assert_eq!(contrast.len(), 3);
+    assert_eq!(contrast[2], (values(4).as_slice(), 0.0065));
+}
+
+#[test]
+fn a_question_row_stores_one_byte_per_quantized_value() {
+    for contrast in 0..=3 {
+        let stored = encode_vector_row(Some(&vector(contrast)));
+        assert_eq!(
+            stored.len(),
+            1 + 16 + 2 + 4 + WIDTH + 2 + contrast * (4 + WIDTH)
+        );
+        assert_eq!(decode_vector_row(&stored).unwrap(), Some(vector(contrast)));
+    }
+    assert_eq!(encode_vector_row(None), vec![0]);
+    assert_eq!(decode_vector_row(&[0]).unwrap(), None);
+}
+
+#[test]
+fn a_truncated_padded_or_mismatched_question_record_is_refused() {
+    let record = encode_hype_questions(&questions());
+    assert!(decode_hype_questions(&record[..record.len() - 1]).is_err());
+    let mut padded = record.clone();
+    padded.push(0);
+    assert!(decode_hype_questions(&padded).is_err());
+
+    let row = encode_vector_row(Some(&vector(1)));
+    assert!(decode_vector_row(&row[..row.len() - 1]).is_err());
+    let mut padded = row.clone();
+    padded.push(0);
+    assert!(decode_vector_row(&padded).is_err());
+    let mut unknown_presence = row.clone();
+    unknown_presence[0] = 2;
+    assert!(decode_vector_row(&unknown_presence).is_err());
+    let mut negative_scale = row;
+    negative_scale[1 + 16 + 2..1 + 16 + 2 + 4].copy_from_slice(&(-1.0f32).to_bits().to_be_bytes());
+    assert!(decode_vector_row(&negative_scale).is_err());
+
+    let mut four_contrast = encode_vector_row(Some(&vector(3)));
+    let count = 1 + 16 + 2 + 4 + WIDTH;
+    four_contrast[count..count + 2].copy_from_slice(&4u16.to_be_bytes());
+    four_contrast.extend_from_slice(&0.006f32.to_bits().to_be_bytes());
+    four_contrast.extend(std::iter::repeat_n(0u8, WIDTH));
+    assert!(decode_vector_row(&four_contrast).is_err());
+}

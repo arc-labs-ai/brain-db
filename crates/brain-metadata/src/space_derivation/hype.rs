@@ -12,6 +12,14 @@
 //! replay rebuilds all three. The questions' entity edges live in
 //! [`super::hype_graph`].
 
+use super::documents::{publish_document, withdraw_document};
+use super::hype_graph::{check_question_entities, link_question, unlink_source};
+use super::{
+    open_source_bytes, put_bytes, put_len, seal_source_bytes, DerivedDocumentPath,
+    DerivedSearchDocument, Reader, SourceSpan, SpaceDerivationCorruption, SpaceDerivationError,
+    SpaceDerivationInvalid,
+};
+use crate::tables::{entity_mention::SubjectDataKeys, scope::RowScope};
 use brain_core::nodes::assertion_derivation::{
     AnsweredQuestion, MAX_ANSWERED_QUESTIONS, MAX_CONTRAST_QUESTIONS,
 };
@@ -21,15 +29,6 @@ use brain_storage::SpaceIdentity;
 use redb::{
     ReadTransaction, ReadableTable, ReadableTableMetadata, TableDefinition, WriteTransaction,
 };
-use serde::{Deserialize, Serialize};
-
-use super::documents::{publish_document, withdraw_document};
-use super::hype_graph::{check_question_entities, link_question, unlink_source};
-use super::{
-    open_source_row, seal_source_row, DerivedDocumentPath, DerivedSearchDocument, SourceSpan,
-    SpaceDerivationCorruption, SpaceDerivationError, SpaceDerivationInvalid,
-};
-use crate::tables::{entity_mention::SubjectDataKeys, scope::RowScope};
 
 type HypeKey = (u32, [u8; 16], [u8; 16], [u8; 16]);
 const HYPE_QUESTIONS: TableDefinition<HypeKey, &[u8]> =
@@ -44,7 +43,11 @@ const MIN_VECTOR_WIDTH: usize = 64;
 /// to INT8 with one scale, under the embedding model that produced it, with
 /// the source's contrast questions embedded alike: questions on subjects the
 /// source does not mention, which it does not answer.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+///
+/// Stored as model (16 bytes), width (u16), scale (f32), one byte per value,
+/// then the contrast count (u16) and each contrast question's scale and
+/// values: 1060 bytes for a 256-wide question with three contrast questions.
+#[derive(Clone, Debug, PartialEq)]
 pub struct HypeVector {
     model: [u8; 16],
     values: Vec<i8>,
@@ -53,7 +56,7 @@ pub struct HypeVector {
 }
 
 /// One contrast question's embedding at the question's width and model.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 struct ContrastVector {
     values: Vec<i8>,
     scale: f32,
@@ -96,6 +99,43 @@ impl HypeVector {
         Ok(())
     }
 
+    fn encode_into(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.model);
+        put_len(out, self.values.len());
+        put_quantized(out, &self.values, self.scale);
+        put_len(out, self.contrast.len());
+        for contrast in &self.contrast {
+            put_quantized(out, &contrast.values, contrast.scale);
+        }
+    }
+
+    /// Reads one vector and refuses it as [`Self::new`] would.
+    fn decode_from(reader: &mut Reader<'_>) -> Result<Self, SpaceDerivationError> {
+        let model = reader.array().ok_or_else(corrupt)?;
+        let width = reader.len().ok_or_else(corrupt)?;
+        if width > VECTOR_DIM {
+            return Err(SpaceDerivationInvalid::Question.into());
+        }
+        let (values, scale) = read_quantized(reader, width)?;
+        let count = reader.len().ok_or_else(corrupt)?;
+        if count > MAX_CONTRAST_QUESTIONS {
+            return Err(SpaceDerivationInvalid::Question.into());
+        }
+        let mut contrast = Vec::with_capacity(count);
+        for _ in 0..count {
+            let (values, scale) = read_quantized(reader, width)?;
+            contrast.push(ContrastVector { values, scale });
+        }
+        let vector = Self {
+            model,
+            values,
+            scale,
+            contrast,
+        };
+        vector.validate()?;
+        Ok(vector)
+    }
+
     /// The source's contrast questions, each as its quantized values and
     /// scale.
     pub fn contrast(&self) -> impl ExactSizeIterator<Item = (&[i8], f32)> {
@@ -119,7 +159,7 @@ impl HypeVector {
 
 /// One question a memory answers, the source bytes that answer it, its
 /// embedding when one was made and the in-space entities it asks about.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct HypeQuestion {
     text: String,
     answer: SourceSpan,
@@ -197,18 +237,118 @@ impl HypeQuestion {
     }
 }
 
-/// Encodes a source's questions for its derivation record.
-pub fn encode_hype_questions(questions: &[HypeQuestion]) -> Result<Vec<u8>, SpaceDerivationError> {
-    serde_json::to_vec(questions).map_err(|_| SpaceDerivationCorruption::BodyEncoding.into())
+/// Encodes a source's questions for its derivation record: the count, then
+/// each question's text, answer span, optional vector and entity ids.
+pub fn encode_hype_questions(questions: &[HypeQuestion]) -> Vec<u8> {
+    let mut out = Vec::new();
+    put_len(&mut out, questions.len());
+    for question in questions {
+        put_bytes(&mut out, question.text.as_bytes());
+        let answer = question.answer.byte_range();
+        out.extend_from_slice(&answer.start.to_be_bytes());
+        out.extend_from_slice(&answer.end.to_be_bytes());
+        put_vector(&mut out, question.vector.as_ref());
+        put_len(&mut out, question.entities.len());
+        for entity in &question.entities {
+            out.extend_from_slice(&entity.to_bytes());
+        }
+    }
+    out
 }
 
 /// Decodes and checks a derivation record's questions: at most
 /// [`MAX_ANSWERED_QUESTIONS`], each a valid question with distinct text.
 pub fn decode_hype_questions(bytes: &[u8]) -> Result<Vec<HypeQuestion>, SpaceDerivationError> {
-    let questions: Vec<HypeQuestion> =
-        serde_json::from_slice(bytes).map_err(|_| SpaceDerivationCorruption::BodyEncoding)?;
+    let mut reader = Reader::new(bytes);
+    let count = reader.len().ok_or_else(corrupt)?;
+    if count > MAX_ANSWERED_QUESTIONS {
+        return Err(SpaceDerivationInvalid::TooMany {
+            what: "answered questions",
+            limit: MAX_ANSWERED_QUESTIONS,
+        }
+        .into());
+    }
+    let mut questions = Vec::with_capacity(count);
+    for _ in 0..count {
+        let text = reader.string().ok_or_else(corrupt)?;
+        let start = reader.u32().ok_or_else(corrupt)?;
+        let end = reader.u32().ok_or_else(corrupt)?;
+        let answer = SourceSpan::new(start, end).map_err(|_| SpaceDerivationInvalid::SourceSpan)?;
+        let vector = read_vector(&mut reader)?;
+        let mut entities = Vec::new();
+        for _ in 0..reader.len().ok_or_else(corrupt)? {
+            entities.push(EntityId::from_bytes(reader.array().ok_or_else(corrupt)?));
+        }
+        questions.push(HypeQuestion {
+            text,
+            answer,
+            vector,
+            entities,
+        });
+    }
+    if !reader.is_done() {
+        return Err(corrupt());
+    }
     check_hype_questions(&questions)?;
     Ok(questions)
+}
+
+fn corrupt() -> SpaceDerivationError {
+    SpaceDerivationCorruption::BodyEncoding.into()
+}
+
+fn put_quantized(out: &mut Vec<u8>, values: &[i8], scale: f32) {
+    out.extend_from_slice(&scale.to_bits().to_be_bytes());
+    out.extend(values.iter().map(|value| value.to_be_bytes()[0]));
+}
+
+fn read_quantized(
+    reader: &mut Reader<'_>,
+    width: usize,
+) -> Result<(Vec<i8>, f32), SpaceDerivationError> {
+    let scale = reader.f32().ok_or_else(corrupt)?;
+    let values = reader
+        .take(width)
+        .ok_or_else(corrupt)?
+        .iter()
+        .map(|byte| i8::from_be_bytes([*byte]))
+        .collect();
+    Ok((values, scale))
+}
+
+/// Appends a presence byte and, when present, the vector.
+fn put_vector(out: &mut Vec<u8>, vector: Option<&HypeVector>) {
+    match vector {
+        Some(vector) => {
+            out.push(1);
+            vector.encode_into(out);
+        }
+        None => out.push(0),
+    }
+}
+
+fn read_vector(reader: &mut Reader<'_>) -> Result<Option<HypeVector>, SpaceDerivationError> {
+    match reader.u8().ok_or_else(corrupt)? {
+        0 => Ok(None),
+        1 => HypeVector::decode_from(reader).map(Some),
+        _ => Err(corrupt()),
+    }
+}
+
+/// A question's sealed row plaintext: its optional vector and nothing else.
+pub fn encode_vector_row(vector: Option<&HypeVector>) -> Vec<u8> {
+    let mut out = Vec::new();
+    put_vector(&mut out, vector);
+    out
+}
+
+pub fn decode_vector_row(bytes: &[u8]) -> Result<Option<HypeVector>, SpaceDerivationError> {
+    let mut reader = Reader::new(bytes);
+    let vector = read_vector(&mut reader)?;
+    if !reader.is_done() {
+        return Err(corrupt());
+    }
+    Ok(vector)
 }
 
 pub fn check_hype_questions(questions: &[HypeQuestion]) -> Result<(), SpaceDerivationInvalid> {
@@ -228,11 +368,6 @@ pub fn check_hype_questions(questions: &[HypeQuestion]) -> Result<(), SpaceDeriv
         }
     }
     Ok(())
-}
-
-#[derive(Serialize, Deserialize)]
-struct SealedVector {
-    vector: Option<HypeVector>,
 }
 
 fn key(scope: RowScope, source: MemoryId, id: StatementId) -> HypeKey {
@@ -298,16 +433,15 @@ pub fn replace_hype_questions(
             question.text.clone(),
         )?;
         publish_document(txn, identity, scope, &document, subject, keys)?;
-        let sealed = seal_source_row(
+        let plain = zeroize::Zeroizing::new(encode_vector_row(question.vector.as_ref()));
+        let sealed = seal_source_bytes(
             identity,
             source,
             &id.to_bytes(),
             HYPE_PURPOSE,
             subject,
             keys,
-            &SealedVector {
-                vector: question.vector.clone(),
-            },
+            &plain,
         )?;
         let mut row = Vec::with_capacity(17 + sealed.len());
         match subject {
@@ -501,7 +635,7 @@ pub fn hype_vector_page(
             )),
             _ => return Err(SpaceDerivationCorruption::BodyEncoding.into()),
         };
-        let sealed: SealedVector = match open_source_row(
+        let plain = match open_source_bytes(
             identity,
             source,
             &id.to_bytes(),
@@ -510,12 +644,11 @@ pub fn hype_vector_page(
             keys,
             &value[17..],
         ) {
-            Ok(sealed) => sealed,
+            Ok(plain) => plain,
             Err(SpaceDerivationError::Seal(_)) => continue,
             Err(error) => return Err(error),
         };
-        if let Some(vector) = sealed.vector {
-            vector.validate()?;
+        if let Some(vector) = decode_vector_row(&plain)? {
             rows.push(HypeVectorRow { source, id, vector });
         }
     }

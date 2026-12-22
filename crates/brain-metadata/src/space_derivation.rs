@@ -6318,17 +6318,29 @@ fn seal_source_row(
     keys: &dyn SubjectDataKeys,
     row: &impl serde::Serialize,
 ) -> Result<Vec<u8>, SpaceDerivationError> {
-    let aad = source_row_aad(identity, source, id, purpose);
     let plain = zeroize::Zeroizing::new(
         serde_json::to_vec(row).map_err(|_| SpaceDerivationCorruption::BodyEncoding)?,
     );
+    seal_source_bytes(identity, source, id, purpose, subject, keys, &plain)
+}
+
+/// Seals a source row's encoded plaintext under the subject's key, or the
+/// space's when the row has no subject, bound to its source, id and purpose.
+fn seal_source_bytes(
+    identity: SpaceIdentity,
+    source: MemoryId,
+    id: &[u8],
+    purpose: &'static str,
+    subject: Option<SubjectId>,
+    keys: &dyn SubjectDataKeys,
+    plain: &[u8],
+) -> Result<Vec<u8>, SpaceDerivationError> {
+    let aad = source_row_aad(identity, source, id, purpose);
     let seal = match subject {
         Some(subject) => keys
-            .seal_subject_payload(subject, &aad, &plain)
+            .seal_subject_payload(subject, &aad, plain)
             .map(MentionSeal::Subject),
-        None => keys
-            .seal_space_payload(&aad, &plain)
-            .map(MentionSeal::Space),
+        None => keys.seal_space_payload(&aad, plain).map(MentionSeal::Space),
     }
     .map_err(SpaceDerivationError::Seal)?;
     Ok(rkyv::to_bytes::<rkyv::rancor::Error>(&seal)
@@ -6345,20 +6357,34 @@ fn open_source_row<T: serde::de::DeserializeOwned>(
     keys: &dyn SubjectDataKeys,
     row: &[u8],
 ) -> Result<T, SpaceDerivationError> {
+    let plain = open_source_bytes(identity, source, id, purpose, subject, keys, row)?;
+    serde_json::from_slice(&plain).map_err(|_| SpaceDerivationCorruption::BodyEncoding.into())
+}
+
+/// Opens a sealed source row to its encoded plaintext; refuses a row sealed
+/// for another source, id, purpose or key.
+fn open_source_bytes(
+    identity: SpaceIdentity,
+    source: MemoryId,
+    id: &[u8],
+    purpose: &'static str,
+    subject: Option<SubjectId>,
+    keys: &dyn SubjectDataKeys,
+    row: &[u8],
+) -> Result<zeroize::Zeroizing<Vec<u8>>, SpaceDerivationError> {
     let aad = source_row_aad(identity, source, id, purpose);
     let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(row.len());
     aligned.extend_from_slice(row);
     let seal = rkyv::from_bytes::<MentionSeal, rkyv::rancor::Error>(&aligned)
         .map_err(|_| SpaceDerivationCorruption::BodyEncoding)?;
-    let plain = match (subject, &seal) {
+    match (subject, &seal) {
         (Some(subject), MentionSeal::Subject(sealed)) => {
             keys.open_subject_payload(subject, &aad, sealed)
         }
         (None, MentionSeal::Space(sealed)) => keys.open_space_payload(&aad, sealed),
         _ => Err(MentionKeyError::VariantMismatch),
     }
-    .map_err(SpaceDerivationError::Seal)?;
-    serde_json::from_slice(&plain).map_err(|_| SpaceDerivationCorruption::BodyEncoding.into())
+    .map_err(SpaceDerivationError::Seal)
 }
 
 fn body_aad(identity: SpaceIdentity, origin: DerivationOrigin) -> RowAad {
@@ -6561,7 +6587,7 @@ fn encode_body(session: SessionId, body: &DerivationBody) -> Result<Vec<u8>, Spa
             );
             put_bytes(&mut out, &set.effects);
             out.push(u8::from(set.ticket.is_some()));
-            put_bytes(&mut out, &hype::encode_hype_questions(&set.questions)?);
+            put_bytes(&mut out, &hype::encode_hype_questions(&set.questions));
         }
         DerivationBody::Graph(graph) => {
             out.push(SETTLE_GRAPH);
@@ -9668,6 +9694,7 @@ mod tests {
     mod naming;
     mod one_fact_one_edge;
     mod own_account;
+    mod question_rows;
     mod shared_subjects;
     mod supersession;
 }
