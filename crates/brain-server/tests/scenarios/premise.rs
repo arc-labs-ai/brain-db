@@ -32,8 +32,9 @@
 //!   "When does Globex's Riverside warehouse open?") is contradicted when
 //!   another of the possessor's kind alone keeps the thing as a property
 //!   value and the possessor holds no claim about it, found the keeper;
-//!   loving and feeding turtles another person has is no evidence they are
-//!   one's own; two people each keeping a dog are each supported.
+//!   loving and feeding turtles another person has, neither kept as a
+//!   property, leaves both people's questions supported; two people each
+//!   keeping a dog are each supported.
 
 use brain_protocol::ops::memory::recall_hit_flags::{CONTESTED, STALE};
 use brain_protocol::ops::memory::{PremiseStateWire, PremiseWire};
@@ -884,7 +885,8 @@ async fn a_question_giving_another_persons_pets_to_the_named_person_is_contradic
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn loving_and_feeding_turtles_another_person_has_never_makes_them_the_persons_own() {
+async fn loving_and_feeding_turtles_another_person_has_leaves_either_possessive_question_supported()
+{
     let mut lab = Lab::boot(Setup::default()).await;
     let writes = [
         turtles(),
@@ -926,15 +928,16 @@ async fn loving_and_feeding_turtles_another_person_has_never_makes_them_the_pers
     for (memory, composition) in writes {
         lab.write(&memory, &composition).await.settled();
     }
-    let recalled = lab.recall(TURTLES_CUE).await;
-    let given = premise(&recalled, TURTLES_CUE);
-    assert_eq!(given.state, PremiseStateWire::NoEvidence, "{given:?}");
-    assert!(given.found.is_empty(), "{given:?}");
-    // Nate only has the turtles too, by no property: never contradicted.
-    let cue = "What do Nate's turtles eat?";
-    let recalled = lab.recall(cue).await;
-    if let Some(premise) = recalled.premise() {
-        assert_ne!(premise.state, PremiseStateWire::Contradicted, "{premise:?}");
+    // Joanna loves and feeds the turtles, Nate has them, neither as a
+    // property: no claim tells owner from admirer, so both stay supported.
+    for cue in [TURTLES_CUE, "What do Nate's turtles eat?"] {
+        let recalled = lab.recall(cue).await;
+        let premise = premise(&recalled, cue);
+        assert_eq!(
+            premise.state,
+            PremiseStateWire::Supported,
+            "{cue:?} {premise:?}"
+        );
     }
     lab.stop().await;
 }

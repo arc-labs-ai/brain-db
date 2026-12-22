@@ -58,15 +58,13 @@
 //! meeting, writing the thing) relates its subject to the thing without
 //! holding it. Only entities of the possessor's recorded kind are its
 //! rivals: a story whose subject matter is turtles keeps no one's pets.
-//! - The possessor holding the thing leaves the judgement as it is.
 //! - One rival the only holder, while the possessor has no claim about the
 //!   thing, contradicts the premise, found that rival.
-//! - The possessor related to the thing, holding it by no claim, while a
-//!   rival is related to it too: whose the thing is is unknown, and a premise
-//!   otherwise supported has no evidence.
-//! - The possessor the thing's only related entity of its kind: no stored
-//!   class tells holding the thing from only relating to it, so the
-//!   judgement stands as it is; so does a thing no one holds or relates to.
+//! - Anything else leaves the judgement as it is: the possessor holding the
+//!   thing, several rival holders, or only relating claims. Without a
+//!   holding claim no stored class tells an owner from an admirer, so
+//!   loving or feeding the thing neither supports nor refutes that it is
+//!   the possessor's.
 
 use brain_core::{EntityId, MemoryId, PredicateId};
 use brain_metadata::attribution::{object_claims, MemoryClaim, MemoryClaims};
@@ -412,45 +410,23 @@ impl Possession {
         ties
     }
 
-    /// Whose the space's claims show the thing is.
-    fn judge(&self) -> Possessed {
-        let own = self.ties.iter().find(|tie| tie.entity == self.possessor);
-        if own.is_some_and(|tie| tie.holds) {
-            return Possessed::Held;
+    /// The rival that alone holds the thing while the possessor has no
+    /// claim about it: whose the thing is instead of the possessor's.
+    /// `None` when the possessor holds it or is tied to it at all, when no
+    /// rival or several rivals hold it, or when only relating claims tie
+    /// anyone to it.
+    fn held_by_rival(&self) -> Option<EntityId> {
+        if self.ties.iter().any(|tie| tie.entity == self.possessor) {
+            return None;
         }
-        let rivals: Vec<&Tie> = self
-            .ties
-            .iter()
-            .filter(|tie| {
-                tie.entity != self.possessor && tie.kind.is_some() && tie.kind == self.kind
-            })
-            .collect();
-        let holders: Vec<EntityId> = rivals
-            .iter()
-            .filter(|tie| tie.holds)
-            .map(|tie| tie.entity)
-            .collect();
-        match (own, holders.as_slice()) {
-            (None, [holder]) => Possessed::HeldBy(*holder),
-            (Some(_), _) if !rivals.is_empty() => Possessed::Unknown,
-            _ => Possessed::Unjudged,
+        let mut holders = self.ties.iter().filter(|tie| {
+            tie.holds && tie.entity != self.possessor && tie.kind.is_some() && tie.kind == self.kind
+        });
+        match (holders.next(), holders.next()) {
+            (Some(holder), None) => Some(holder.entity),
+            _ => None,
         }
     }
-}
-
-/// Whose the space's claims show a possessed thing is.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Possessed {
-    /// The possessor holds it.
-    Held,
-    /// One rival is its only holder, and the possessor has no claim about
-    /// it.
-    HeldBy(EntityId),
-    /// The possessor and a rival are both related to it and the possessor
-    /// holds it by no claim.
-    Unknown,
-    /// The claims tell nothing of whose it is.
-    Unjudged,
 }
 
 /// The checkable elements of a premise: where it places its named entities,
@@ -511,29 +487,27 @@ impl Elements {
     }
 
     /// `judged` as the premise's possessions leave it: a possessed thing a
-    /// rival alone holds contradicts it, found that holder; a possessed
-    /// thing whose holder is unknown leaves a supported premise without
-    /// evidence. A contested premise stays contested.
+    /// rival alone holds contradicts it, found that holder; any other
+    /// possession leaves it as it is. A contested premise stays contested.
     fn possessed(&self, judged: Judged) -> Judged {
-        if judged.0 == PremiseState::Contested || self.possessions.is_empty() {
+        if judged.0 == PremiseState::Contested {
             return judged;
         }
-        let verdicts: Vec<Possessed> = self.possessions.iter().map(Possession::judge).collect();
         let mut holders: Vec<EntityId> = Vec::new();
-        for verdict in &verdicts {
-            if let Possessed::HeldBy(holder) = verdict {
-                if !holders.contains(holder) {
-                    holders.push(*holder);
-                }
+        for holder in self
+            .possessions
+            .iter()
+            .filter_map(Possession::held_by_rival)
+        {
+            if !holders.contains(&holder) {
+                holders.push(holder);
             }
         }
-        if !holders.is_empty() {
-            return (PremiseState::Contradicted, holders, Vec::new());
+        if holders.is_empty() {
+            judged
+        } else {
+            (PremiseState::Contradicted, holders, Vec::new())
         }
-        if judged.0 == PremiseState::Supported && verdicts.contains(&Possessed::Unknown) {
-            return (PremiseState::NoEvidence, Vec::new(), Vec::new());
-        }
-        judged
     }
 
     /// Whether the premise gives something beyond one name to check by: an
@@ -695,8 +669,8 @@ impl PremiseCheck {
     ///   integrate the login module" held → no evidence.
     /// - "What do Joanna's turtles eat?", Nate holding the turtles as his
     ///   pets and Joanna holding no claim about them → contradicted, found
-    ///   Nate; Joanna loving and feeding them while Nate keeps them → no
-    ///   evidence.
+    ///   Nate; Joanna loving them while Nate keeps them → judged as without
+    ///   the possessive.
     #[must_use]
     pub fn of_slots<H>(
         cue: &PremiseCue,

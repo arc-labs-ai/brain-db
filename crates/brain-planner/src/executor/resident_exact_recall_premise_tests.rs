@@ -3,7 +3,7 @@ use brain_metadata::attribution::{MemoryClaim, MemoryClaims};
 use brain_protocol::ops::memory::{PremiseStateWire, PremiseWire};
 
 use super::{
-    Elements, Evidence, Placement, Possessed, Possession, PremiseCheck, PremiseCue, PremiseLexicon,
+    Elements, Evidence, Placement, Possession, PremiseCheck, PremiseCue, PremiseLexicon,
     PremiseState, Tie,
 };
 use crate::plan::recall::{RecallSlots, SpelledRelation};
@@ -916,23 +916,31 @@ fn a_thing_another_person_alone_holds_contradicts_a_possessive_question_and_name
 }
 
 #[test]
-fn loving_or_feeding_a_thing_another_person_keeps_never_supports_that_it_is_the_possessors() {
-    // "What do Joanna's turtles eat?" when Joanna loves and feeds the
-    // turtles Nate keeps, and when Nate only relates to them too.
+fn loving_or_feeding_a_thing_others_keep_or_love_leaves_the_judgement_as_without_the_possessive() {
+    // "What do Joanna's turtles eat?" when Joanna loves and feeds turtles
+    // that Nate keeps, or that Nate only loves too: tied to them herself,
+    // Joanna is never contradicted, and the claims are judged as they would
+    // be without the possessive.
+    let evidence = [
+        memory(vec![about(JOANNA, LOVE, TURTLES)]),
+        memory(vec![
+            about(JOANNA, FEED, TURTLES),
+            about(TURTLES, EAT, INSECTS),
+        ]),
+    ];
+    let plain = judged(
+        &cue(&[JOANNA, TURTLES]),
+        &role(&[JOANNA], &[TURTLES], None),
+        &evidence,
+    );
+    assert_eq!(plain.state(), PremiseState::Supported);
     for nate in [tie(NATE, true, PERSON), tie(NATE, false, PERSON)] {
         let check = judged(
             &cue(&[JOANNA, TURTLES]),
             &possessive(JOANNA, TURTLES, vec![tie(JOANNA, false, PERSON), nate]),
-            &[
-                memory(vec![about(JOANNA, LOVE, TURTLES)]),
-                memory(vec![
-                    about(JOANNA, FEED, TURTLES),
-                    about(TURTLES, EAT, INSECTS),
-                ]),
-            ],
+            &evidence,
         );
-        assert_eq!(check.state(), PremiseState::NoEvidence);
-        assert!(check.found().is_empty());
+        assert_eq!(check, plain);
     }
 }
 
@@ -1050,12 +1058,9 @@ fn a_possessions_ties_are_the_affirmed_acts_about_the_thing_and_hold_only_by_a_p
         thing: entity(TURTLES),
         ties: ties.clone(),
     };
-    assert_eq!(possession(NATE).judge(), Possessed::Held);
-    assert_eq!(possession(JOANNA).judge(), Possessed::Unknown);
-    assert_eq!(
-        possession(CAROLINE).judge(),
-        Possessed::HeldBy(entity(NATE))
-    );
+    assert_eq!(possession(NATE).held_by_rival(), None);
+    assert_eq!(possession(JOANNA).held_by_rival(), None);
+    assert_eq!(possession(CAROLINE).held_by_rival(), Some(entity(NATE)));
 }
 
 #[test]
