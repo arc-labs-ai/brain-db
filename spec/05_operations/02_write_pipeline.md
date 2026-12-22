@@ -212,6 +212,14 @@ extraction queues (a fresh memory sits in both), measured after every commit. It
 the disk that holds the queues: the free bytes of the data volume divided by
 64 KiB per queued write, within 1 024 ..= 1 000 000.
 
+Extraction is also held to the space's own pace. Once its extraction queue
+has been seen draining, the space may hold no more extraction entries than
+600 s of work at its measured drain rate (four provider read-idle bounds of
+150 s), and never fewer than the memories the shard's extraction holds
+resident at once. A space whose extraction was never seen draining keeps the
+disk budget alone. The budget the space lags against is the smaller of the
+two, with its embedding entries counted on top of its extraction budget.
+
 - Lag within budget is not an error: the write is admitted at once.
 - Above the budget the write waits for the space to drain, up to its deadline
   (30 s when the request names none).
@@ -220,7 +228,8 @@ the disk that holds the queues: the free bytes of the data volume divided by
   been draining (100 ms ..= 60 s). Nothing was read or written.
 
 Each ack reports `processing_lag`; SPACE_STATUS reports `processing_lag`,
-`processing_lag_budget` and `embedding_pending`.
+`processing_lag_budget` (the space's effective budget above) and
+`embedding_pending`.
 
 ### 3c. Derived commits and client writes
 

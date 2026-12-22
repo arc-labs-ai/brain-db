@@ -52,7 +52,7 @@ use super::encode::ContentHitWrite;
 use super::encode::{EncodeAnswer, EncodeStages, EncodeWrite, PendingEncode};
 use super::erasure::{PendingSubjectErase, SpaceSubjectErasure, SubjectEraseWrite};
 use super::errors::{owner_faulted, unavailable};
-use super::flow::ProcessingFlow;
+use super::flow::{ProcessingBacklog, ProcessingFlow};
 use super::history_expiry::HistoryExpiry;
 use super::memory_vectors::{MemoryVectorsWrite, PendingMemoryVectors};
 use super::now_unix_nanos;
@@ -570,11 +570,14 @@ impl<'s> LaneCtx<'s> {
     /// write applied.
     pub fn measure_backlog(&self) {
         self.env.backlog.measure(self.namespace(), self.records);
-        let lag = self.records.derivation_queue_len().and_then(|derivation| {
-            Ok(derivation.saturating_add(self.records.memory_embed_queue_len()?))
+        let backlog = self.records.derivation_queue_len().and_then(|extraction| {
+            Ok(ProcessingBacklog {
+                extraction,
+                embedding: self.records.memory_embed_queue_len()?,
+            })
         });
-        match lag {
-            Ok(lag) => self.env.flow.record(self.key, lag),
+        match backlog {
+            Ok(backlog) => self.env.flow.record(self.key, backlog),
             Err(error) => {
                 tracing::warn!(space = %self.key.space().0, %error, "space processing lag read failed")
             }

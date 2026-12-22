@@ -67,7 +67,7 @@ The ExtractorWorker runs in the shard's `brain-workers` task queue — 250 share
 
 The cooperative-yield model applies between memories, so a cycle does not monopolise the worker lane. It does **not** apply inside a single unit of work, and one tier breaks that: the classifier's model forward pass is seconds of uninterruptible CPU with no await in it, so it is offloaded to Glommio's blocking pool rather than run on the reactor thread. Share accounting cannot preempt work that never yields, which is why that offload exists. See [11.01 Extractor tiers](../11_extractors/01_extractor_tiers.md).
 
-A cycle is bounded by `[workers.extractor] drain_per_cycle` (32 memories) and `max_runtime` (5 s), the latter capping how long one stuck provider call can hold the lane.
+A run splits the shard's resident bound (the memories its extraction holds at once) evenly between the spaces with queued work. A space that has scheduled its share while others wait ends its lane and is served again behind them, so every waiting space is served before any space is served twice; a space alone keeps refilling. Each space commits in LSN order, and a slow memory holds only its own space's commits. One composition is bounded by two provider read-idle bounds (300 s); past it the memory backs off and its permit is freed. A run lists new work on every hint and every worker interval, and ends at its horizon of two composition bounds (600 s): preparations admitted less than one composition bound earlier are cancelled and stay queued uncharged, the rest run to their own deadline.
 
 ### Dispatch eligibility check
 

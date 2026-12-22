@@ -189,11 +189,6 @@ impl SpacePermits {
         self.compositions.is_closed()
     }
 
-    /// Attempts admitted and not yet settled, preparing or prepared.
-    pub fn resident(&self) -> usize {
-        self.resident.get()
-    }
-
     pub fn recover(&self) {
         if self.probing.replace(false) && !self.compositions.is_closed() {
             self.compositions.add_permits(self.capacity - 1);

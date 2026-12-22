@@ -67,6 +67,11 @@ impl SpaceWants {
         self.waiting.is_empty()
     }
 
+    /// Waiting spaces that `holds` accepts.
+    pub fn count(&self, holds: impl Fn(&SpaceDerivationTarget) -> bool) -> usize {
+        self.waiting.iter().filter(|target| holds(target)).count()
+    }
+
     /// Every waiting space, in serving order.
     pub fn drain(&mut self) -> impl Iterator<Item = SpaceDerivationTarget> + '_ {
         std::iter::from_fn(move || self.pop())

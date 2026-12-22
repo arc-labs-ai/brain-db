@@ -7,6 +7,12 @@
 //! held within [`MIN_LAG_BUDGET`]..=[`MAX_LAG_BUDGET`]. Memory is bounded
 //! separately, by the shard's write byte budget.
 //!
+//! Extraction is also held to the space's own pace: once the space's
+//! extraction queue has been seen draining, it may hold no more than
+//! [`EXTRACTION_LAG_HORIZON`] of work at the measured rate, and never less
+//! than one resident window of the shard's extraction. A space never seen
+//! draining keeps the disk budget alone.
+//!
 //! An ENCODE whose space lags within budget is admitted at once. Above it,
 //! the writer waits — flow control, not an error — until the space's lag
 //! falls within budget or the write's deadline passes; only then is it
@@ -46,14 +52,50 @@ const RETRY_AFTER_FLOOR_MS: u64 = 100;
 const RETRY_AFTER_CEILING_MS: u64 = 60_000;
 /// Each drain sample moves the drain-rate average by 1/4 of its distance.
 const RATE_WEIGHT: f64 = 0.25;
+/// The extraction work a space may hold queued, in time at its measured
+/// drain rate: two composition request bounds (each two provider read-idle
+/// bounds), so one straggling provider request never refuses writes, and a
+/// write admitted now starts its extraction within about ten minutes.
+pub const EXTRACTION_LAG_HORIZON: Duration = brain_llm::PROVIDER_READ_IDLE.saturating_mul(4);
 
-/// One space's lag: its queued memories and how fast they drain.
+/// A space's derived work still queued after a commit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProcessingBacklog {
+    /// Memories queued for extraction.
+    pub extraction: u64,
+    /// Memories queued for their embedding.
+    pub embedding: u64,
+}
+
+impl ProcessingBacklog {
+    /// The space's processing lag: both queues' entries.
+    pub fn lag(self) -> u64 {
+        self.extraction.saturating_add(self.embedding)
+    }
+}
+
+/// One space's lag: its queued work and how fast its extraction drains.
 #[derive(Clone, Copy, Debug)]
 struct SpaceLag {
-    queued: u64,
+    backlog: ProcessingBacklog,
+    /// When the extraction queue last fell, or first held work.
     measured_at: Instant,
-    /// Memories drained per second; zero before the first drain.
+    /// Extraction queue entries drained per second; zero before the first
+    /// drain.
     drain_per_sec: f64,
+}
+
+impl SpaceLag {
+    /// The extraction entries this space may hold queued: its drain over
+    /// [`EXTRACTION_LAG_HORIZON`], at least `window`; unbounded before any
+    /// drain was measured.
+    fn extraction_budget(&self, window: u64) -> u64 {
+        if self.drain_per_sec <= 0.0 {
+            return u64::MAX;
+        }
+        let paced = self.drain_per_sec * EXTRACTION_LAG_HORIZON.as_secs_f64();
+        (paced as u64).max(window)
+    }
 }
 
 /// A shard's processing lag per space, its disk-derived budget, and the
@@ -61,6 +103,9 @@ struct SpaceLag {
 pub struct ProcessingFlow {
     data_dir: Option<PathBuf>,
     budget: AtomicU64,
+    /// Extraction entries every space may hold whatever its pace: the
+    /// memories the shard's extraction holds resident at once.
+    window: u64,
     budget_measured: Mutex<Option<Instant>>,
     spaces: Mutex<HashMap<SlotKey, SpaceLag>>,
     drained: ResidencySignal,
@@ -77,6 +122,7 @@ impl ProcessingFlow {
         let flow = Self {
             data_dir: Some(data_dir),
             budget: AtomicU64::new(MIN_LAG_BUDGET),
+            window: brain_core::bounds::active().inflight_memories.max(1) as u64,
             budget_measured: Mutex::new(Some(Instant::now())),
             spaces: Mutex::new(HashMap::new()),
             drained: ResidencySignal::default(),
@@ -86,13 +132,15 @@ impl ProcessingFlow {
         flow
     }
 
-    /// A flow whose budget is fixed at `budget`. Writes wait at most `wait`
-    /// for their space to drain.
+    /// A flow whose budget is fixed at `budget` and whose spaces may always
+    /// queue `window` extractions. Writes wait at most `wait` for their space
+    /// to drain.
     #[cfg(test)]
-    pub fn fixed(budget: u64, wait: Duration) -> Self {
+    pub fn fixed(budget: u64, window: u64, wait: Duration) -> Self {
         Self {
             data_dir: None,
             budget: AtomicU64::new(budget.clamp(1, MAX_LAG_BUDGET)),
+            window,
             budget_measured: Mutex::new(None),
             spaces: Mutex::new(HashMap::new()),
             drained: ResidencySignal::default(),
@@ -107,33 +155,50 @@ impl ProcessingFlow {
 
     /// `key`'s last measured lag; zero for a space never measured.
     pub fn lag(&self, key: SlotKey) -> u64 {
-        self.spaces.lock().get(&key).map_or(0, |space| space.queued)
+        self.spaces
+            .lock()
+            .get(&key)
+            .map_or(0, |space| space.backlog.lag())
     }
 
-    /// Record `key`'s queued memories after a commit. A fall wakes waiting
-    /// writers and updates the space's drain rate.
-    pub fn record(&self, key: SlotKey, queued: u64) {
+    /// The lag at which `key`'s writes start waiting: the disk budget, or
+    /// less once the space's extraction pace holds it to
+    /// [`EXTRACTION_LAG_HORIZON`] of work.
+    pub fn budget_for(&self, key: SlotKey) -> u64 {
+        let disk = self.budget();
+        let Some(space) = self.spaces.lock().get(&key).copied() else {
+            return disk;
+        };
+        space
+            .extraction_budget(self.window)
+            .saturating_add(space.backlog.embedding)
+            .min(disk)
+    }
+
+    /// Record `key`'s queued work after a commit. A fall wakes waiting
+    /// writers; a fall of the extraction queue updates its drain rate.
+    pub fn record(&self, key: SlotKey, backlog: ProcessingBacklog) {
         let now = Instant::now();
         let drained = {
             let mut spaces = self.spaces.lock();
             let tracked = spaces.len();
             let space = match spaces.entry(key) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::hash_map::Entry::Vacant(_) if queued == 0 => return,
+                std::collections::hash_map::Entry::Vacant(_) if backlog.lag() == 0 => return,
                 std::collections::hash_map::Entry::Vacant(_) if tracked >= MAX_TRACKED_SPACES => {
                     return
                 }
                 std::collections::hash_map::Entry::Vacant(entry) => entry.insert(SpaceLag {
-                    queued,
+                    backlog,
                     measured_at: now,
                     drain_per_sec: 0.0,
                 }),
             };
-            let previous = space.queued;
-            if queued < previous {
+            let previous = space.backlog;
+            if backlog.extraction < previous.extraction {
                 let elapsed = now.duration_since(space.measured_at).as_secs_f64();
                 if elapsed > 0.0 {
-                    let rate = (previous - queued) as f64 / elapsed;
+                    let rate = (previous.extraction - backlog.extraction) as f64 / elapsed;
                     space.drain_per_sec = if space.drain_per_sec == 0.0 {
                         rate
                     } else {
@@ -141,11 +206,11 @@ impl ProcessingFlow {
                     };
                 }
                 space.measured_at = now;
-            } else if previous == 0 {
+            } else if previous.extraction == 0 {
                 space.measured_at = now;
             }
-            space.queued = queued;
-            queued < previous
+            space.backlog = backlog;
+            backlog.lag() < previous.lag()
         };
         if drained {
             self.drained.notify();
@@ -163,20 +228,34 @@ impl ProcessingFlow {
         Instant::now() + self.wait
     }
 
+    /// The entries `key` must drain before its writes are admitted; zero
+    /// when within budget.
+    fn excess(&self, key: SlotKey) -> u64 {
+        let disk = self.budget();
+        let Some(space) = self.spaces.lock().get(&key).copied() else {
+            return 0;
+        };
+        let over_disk = space.backlog.lag().saturating_sub(disk);
+        let over_pace = space
+            .backlog
+            .extraction
+            .saturating_sub(space.extraction_budget(self.window));
+        over_disk.max(over_pace)
+    }
+
     /// Wait until `key` lags within budget, or refuse at `deadline`.
     pub async fn admit(&self, key: SlotKey, deadline: Instant) -> Result<(), OpError> {
         loop {
             let seen = self.drained.epoch();
-            let lag = self.lag(key);
-            let budget = self.budget();
-            if lag <= budget {
+            let excess = self.excess(key);
+            if excess == 0 {
                 return Ok(());
             }
             let now = Instant::now();
             if now >= deadline {
                 return Err(OpError::SpaceWriteBackpressure {
                     cause: BackpressureCause::ProcessingLag,
-                    retry_after_ms: self.retry_after(key, lag - budget),
+                    retry_after_ms: self.retry_after(key, excess),
                 });
             }
             if let Some(drained) = self.drained.listen(seen) {
@@ -290,6 +369,39 @@ mod tests {
         SlotKey::new(NamespaceId(7), SpaceId(uuid::Uuid::from_u128(9))).unwrap()
     }
 
+    fn extracting(extraction: u64) -> ProcessingBacklog {
+        ProcessingBacklog {
+            extraction,
+            embedding: 0,
+        }
+    }
+
+    /// A flow whose one space holds `extraction` queued extractions and has
+    /// been draining them at `drain_per_sec`.
+    fn paced(disk: u64, window: u64, extraction: u64, drain_per_sec: f64) -> ProcessingFlow {
+        let flow = ProcessingFlow::fixed(disk, window, Duration::from_secs(5));
+        flow.spaces.lock().insert(
+            key(),
+            SpaceLag {
+                backlog: extracting(extraction),
+                measured_at: Instant::now(),
+                drain_per_sec,
+            },
+        );
+        flow
+    }
+
+    fn refusal_hint(flow: &ProcessingFlow) -> Option<u64> {
+        match futures_lite::future::block_on(flow.admit(key(), Instant::now())) {
+            Ok(()) => None,
+            Err(OpError::SpaceWriteBackpressure {
+                cause: BackpressureCause::ProcessingLag,
+                retry_after_ms,
+            }) => Some(u64::from(retry_after_ms.get())),
+            Err(other) => panic!("a lag refusal is space write backpressure, got {other:?}"),
+        }
+    }
+
     #[test]
     fn the_lag_budget_is_a_share_of_the_free_disk_within_its_bounds() {
         assert_eq!(budget_for_free_bytes(0), MIN_LAG_BUDGET);
@@ -319,18 +431,18 @@ mod tests {
 
     #[test]
     fn a_space_within_budget_is_admitted_at_once() {
-        let flow = ProcessingFlow::fixed(10, Duration::from_secs(5));
-        flow.record(key(), 10);
+        let flow = ProcessingFlow::fixed(10, 1, Duration::from_secs(5));
+        flow.record(key(), extracting(10));
         let admitted = futures_lite::future::block_on(flow.admit(key(), Instant::now()));
         assert!(admitted.is_ok(), "a lag at the budget is not an error");
     }
 
     #[test]
     fn a_lagging_space_refuses_at_the_deadline_with_its_drain_estimate() {
-        let flow = ProcessingFlow::fixed(10, Duration::from_secs(5));
-        flow.record(key(), 50);
+        let flow = ProcessingFlow::fixed(10, 1, Duration::from_secs(5));
+        flow.record(key(), extracting(50));
         std::thread::sleep(Duration::from_millis(20));
-        flow.record(key(), 30);
+        flow.record(key(), extracting(30));
         let refused = futures_lite::future::block_on(flow.admit(key(), Instant::now()))
             .expect_err("over budget at its deadline");
         let OpError::SpaceWriteBackpressure {
@@ -349,13 +461,70 @@ mod tests {
 
     #[test]
     fn a_drain_wakes_a_writer_waiting_on_a_lagging_space() {
-        let flow = Arc::new(ProcessingFlow::fixed(10, Duration::from_secs(5)));
-        flow.record(key(), 11);
+        let flow = Arc::new(ProcessingFlow::fixed(10, 1, Duration::from_secs(5)));
+        flow.record(key(), extracting(11));
         let seen = flow.drained.epoch();
         let waiting = flow.drained.listen(seen).expect("no drain yet");
-        flow.record(key(), 10);
+        flow.record(key(), extracting(10));
         assert!(waiting.recv().is_err(), "the drain disconnects the wait");
         let admitted = futures_lite::future::block_on(flow.admit(key(), Instant::now()));
         assert!(admitted.is_ok());
+    }
+
+    /// Extraction pace bounds a draining space's queue: ten minutes of its
+    /// own drain, far below what the disk allows.
+    #[test]
+    fn a_space_queuing_more_than_ten_minutes_of_its_drain_waits_and_is_refused() {
+        assert_eq!(EXTRACTION_LAG_HORIZON, Duration::from_secs(600));
+        let flow = paced(MAX_LAG_BUDGET, 4, 700, 1.0);
+        let hint = refusal_hint(&flow).expect("700 queued at 1/s is past 600 s of drain");
+        assert_eq!(hint, 100_000.min(RETRY_AFTER_CEILING_MS));
+        assert_eq!(flow.budget_for(key()), 600);
+    }
+
+    #[test]
+    fn a_draining_space_within_its_drain_budget_is_admitted_at_once() {
+        let flow = paced(MAX_LAG_BUDGET, 4, 600, 1.0);
+        assert_eq!(refusal_hint(&flow), None);
+    }
+
+    /// However slowly a space drains, it may queue one resident window of
+    /// extraction.
+    #[test]
+    fn a_slowly_draining_space_may_always_queue_one_resident_window() {
+        let flow = paced(MAX_LAG_BUDGET, 60, 60, 0.001);
+        assert_eq!(refusal_hint(&flow), None);
+        let flow = paced(MAX_LAG_BUDGET, 60, 61, 0.001);
+        assert!(refusal_hint(&flow).is_some());
+    }
+
+    /// A space whose extraction was never seen draining keeps the disk
+    /// budget: no pace is known to hold it to.
+    #[test]
+    fn a_space_never_drained_keeps_the_disk_budget() {
+        let flow = ProcessingFlow::fixed(1_000, 4, Duration::from_secs(5));
+        flow.record(key(), extracting(900));
+        flow.record(key(), extracting(1_000));
+        assert_eq!(refusal_hint(&flow), None);
+        assert_eq!(flow.budget_for(key()), 1_000);
+        flow.record(key(), extracting(1_001));
+        assert!(refusal_hint(&flow).is_some());
+    }
+
+    /// Embedding entries count toward the lag the status reports beside its
+    /// budget, but only extraction is held to the space's pace.
+    #[test]
+    fn the_status_budget_is_the_lag_at_which_writes_wait() {
+        let flow = paced(MAX_LAG_BUDGET, 4, 100, 1.0);
+        flow.spaces
+            .lock()
+            .get_mut(&key())
+            .unwrap()
+            .backlog
+            .embedding = 50;
+        assert_eq!(flow.budget_for(key()), 650);
+        assert_eq!(refusal_hint(&flow), None);
+        let flow = paced(500, 4, 100, 1.0);
+        assert_eq!(flow.budget_for(key()), 500);
     }
 }

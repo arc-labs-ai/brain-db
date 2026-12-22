@@ -323,7 +323,7 @@ impl SpaceOperations {
             .registry
             .acquire_read(key, JobClass::Foreground, self.wait_until(None), None)
             .await?;
-        let budget = self.processing_flow().budget();
+        let budget = self.processing_flow().budget_for(key);
         blocking_storage(move || {
             read.records()
                 .with_scoped_snapshot(unavailable, |txn, scope| {

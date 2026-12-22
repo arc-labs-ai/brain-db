@@ -8,7 +8,6 @@ mod tests;
 use std::collections::{hash_map::RandomState, HashMap};
 use std::num::NonZeroU32;
 use std::sync::Arc;
-use std::time::Duration;
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -20,7 +19,7 @@ use crate::error::LlmError;
 use crate::pricing::ModelPricing;
 use crate::provider_http::{
     parse_retry_after, retry_delay, run_on_provider_runtime, run_schema_work,
-    transient_http_status, ReadIdle,
+    transient_http_status, ReadIdle, PROVIDER_READ_IDLE,
 };
 use crate::providers::limiter::{
     estimated_tokens, AdmittedCall, CallAdmission, CallWindow, RateSignal, Throttle,
@@ -37,7 +36,7 @@ const ERROR_LIMIT: usize = 64 * 1024;
 /// them.
 const MAX_RETRIES: usize = 3;
 const CACHE_BREAKPOINTS: usize = 4;
-const READ_IDLE: ReadIdle = ReadIdle::new(Duration::from_secs(150));
+const READ_IDLE: ReadIdle = ReadIdle::new(PROVIDER_READ_IDLE);
 const TOOL_NAME: &str = "emit_result";
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]

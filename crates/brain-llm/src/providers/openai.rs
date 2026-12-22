@@ -56,7 +56,7 @@ use serde::{Deserialize, Serialize};
 use crate::client::{model_id_hash, LlmClient, LlmFuture, ProviderCallDiagnostics};
 use crate::error::LlmError;
 use crate::pricing::ModelPricing;
-use crate::provider_http::{run_on_provider_runtime, ReadIdle};
+use crate::provider_http::{run_on_provider_runtime, ReadIdle, PROVIDER_READ_IDLE};
 use crate::providers::limiter::{
     estimated_tokens, CallAdmission, CallWindow, RateSignal, Throttle,
 };
@@ -75,7 +75,7 @@ const MAX_ERROR_BODY_BYTES: usize = 16 * 1024;
 /// them reaches the caller, whose queue defers the work.
 const MAX_THROTTLE_RETRIES: usize = 3;
 const RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
-const READ_IDLE: ReadIdle = ReadIdle::new(std::time::Duration::from_secs(150));
+const READ_IDLE: ReadIdle = ReadIdle::new(PROVIDER_READ_IDLE);
 
 mod stream;
 

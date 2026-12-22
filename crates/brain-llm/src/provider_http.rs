@@ -36,6 +36,10 @@ use tokio::time::{self, Instant};
 
 use crate::error::LlmError;
 
+/// The longest a provider response may go without a byte before its call
+/// fails: every chat provider reads its response under this bound.
+pub const PROVIDER_READ_IDLE: Duration = Duration::from_secs(150);
+
 /// Bounds one transport read while the caller's deadline bounds the call.
 #[derive(Clone, Copy)]
 pub struct ReadIdle(Duration);

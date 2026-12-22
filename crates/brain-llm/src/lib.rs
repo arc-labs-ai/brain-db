@@ -74,6 +74,7 @@ pub use embedding::{
 };
 pub use error::{FailureClass, LlmError};
 pub use pricing::ModelPricing;
+pub use provider_http::PROVIDER_READ_IDLE;
 pub use providers::{AnthropicClient, ClientPool, OpenAIClient, TenantGate, TenantSlot};
 pub use resolver::{
     CredentialFuture, CredentialOutcome, CredentialScope, FixedResolver, LlmCredentialResolver,
