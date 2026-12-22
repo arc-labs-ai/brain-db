@@ -74,7 +74,6 @@ use super::space_entity_index::{SpaceEntityIndexPort, SpaceEntityPhase};
 use super::{
     DerivationMemberOutcome, SpaceDerivationCommitted, SpaceDerivationInput, SpaceDerivationMember,
     SpaceDerivationPort, SpaceDerivationPortError, SpaceDerivationStages, SpaceDerivationTarget,
-    SPACE_TARGETS_PER_CYCLE,
 };
 use brain_core::nodes::assertion_derivation::{
     AdmitFailure, ComposeFailure, ComposeLimits, ComposedAssertions, DerivationError,
@@ -1394,7 +1393,6 @@ async fn run_space_phase(
         let next = (index + 1) % targets.len();
         targets.rotate_left(next);
     }
-    let rest = targets.split_off(SPACE_TARGETS_PER_CYCLE.min(targets.len()));
     let omitted = {
         let mut retries = worker.space_retries.lock();
         let prefer_discovery = retries.prefer_discovery;
@@ -1414,11 +1412,11 @@ async fn run_space_phase(
         retries.prefer_discovery = !prefer_discovery;
         omitted
     };
-    for target in rest.iter().filter(|target| Some(**target) != omitted) {
-        skipped_space(*target, SpaceSkip::NotReached);
-        report.unvisited += 1;
-    }
-
+    // Spaces are visited in turn until the loaded memories reach the shard's
+    // resident bound; the rest wait for the next phase, which starts after the
+    // last space visited. The omitted retry target keeps its one visit.
+    let phase_rows = worker.space_permit_limits.phase_rows();
+    let mut loaded = 0;
     let mut lanes = Vec::new();
     for target in targets {
         if stop() || report.queue_full {
@@ -1426,11 +1424,19 @@ async fn run_space_phase(
             skipped_space(target, SpaceSkip::Stopped);
             continue;
         }
+        if loaded >= phase_rows && Some(target) != omitted {
+            report.unvisited += 1;
+            skipped_space(target, SpaceSkip::NotReached);
+            continue;
+        }
         report.spaces += 1;
         worker.space_retries.lock().last_visited = Some(target);
         let backing_off = report.backing_off;
         match load_space(worker, port, target, &now, &mut report).await {
-            Ok(inputs) if !inputs.is_empty() => lanes.push(SpaceLane::new(target, inputs)),
+            Ok(inputs) if !inputs.is_empty() => {
+                loaded += inputs.len();
+                lanes.push(SpaceLane::new(target, inputs));
+            }
             Ok(_) if backing_off == report.backing_off => {
                 skipped_space(target, SpaceSkip::Empty);
                 worker.space_backoff.lock().forget(target)
@@ -15750,6 +15756,8 @@ define kind audit_entry {
                 RefCell<HashMap<MemoryId, (MemoryId, brain_core::nodes::KnownProperties)>>,
             /// The property names each committed composition stated, in commit order.
             committed_properties: RefCell<Vec<(MemoryId, Vec<String>)>>,
+            /// When each committed member reached the owner, in commit order.
+            committed_at: RefCell<Vec<Instant>>,
         }
 
         impl FakePort {
@@ -15781,6 +15789,7 @@ define kind audit_entry {
                     stale_inputs: RefCell::new(HashMap::new()),
                     offers_after_commit: RefCell::new(HashMap::new()),
                     committed_properties: RefCell::new(Vec::new()),
+                    committed_at: RefCell::new(Vec::new()),
                 })
             }
 
@@ -15973,6 +15982,10 @@ define kind audit_entry {
                         })
                         .collect();
                     self.record(Call::CommitBatch(target, members.clone()));
+                    let at = Instant::now();
+                    self.committed_at
+                        .borrow_mut()
+                        .extend(members.iter().map(|_| at));
                     if let Some(answer) = self.commit_answers.borrow_mut().pop_front() {
                         return Err(answer);
                     }
@@ -17383,6 +17396,116 @@ define kind audit_entry {
                 "wall {wall:?}"
             );
             assert!(port.queued(target()).is_empty());
+        }
+
+        fn spaces(count: u8) -> Vec<SpaceDerivationTarget> {
+            (1..=count)
+                .map(|n| SpaceDerivationTarget::new(NamespaceId::from(7), SpaceId::from([n; 16])))
+                .collect()
+        }
+
+        /// `per_space` queued memories in each of `targets`, every slot distinct.
+        fn queues_over(
+            targets: &[SpaceDerivationTarget],
+            per_space: u64,
+        ) -> Vec<(SpaceDerivationTarget, Vec<SpaceDerivationInput>)> {
+            targets
+                .iter()
+                .zip(0u64..)
+                .map(|(target, index)| {
+                    let first = index * per_space + 1;
+                    (*target, (first..first + per_space).map(input).collect())
+                })
+                .collect()
+        }
+
+        fn percentile(sorted: &[Duration], pct: usize) -> Duration {
+            sorted[(sorted.len() * pct / 100).min(sorted.len() - 1)]
+        }
+
+        /// Memories queued across many spaces of one namespace keep the
+        /// provider at its permit limit: the phase loads as many spaces as the
+        /// shard's resident bound holds, so the calls run wave after wave
+        /// instead of one small burst per pair of spaces.
+        #[test]
+        fn memories_queued_across_many_spaces_keep_the_provider_at_its_permit_limit() {
+            const LATENCY: Duration = Duration::from_millis(300);
+            const SPACES: u8 = 16;
+            const PER_SPACE: u64 = 5;
+            const PERMITS: usize = 16;
+            let pending = u64::from(SPACES) * PER_SPACE;
+            let mut env = setup(None);
+            env.worker.space_permit_limits =
+                SpacePermitLimits::fixture(64, PERMITS, memories(pending))
+                    .with_phase_rows(pending as usize);
+            let composer = DelayedComposer::install(&mut env, LATENCY);
+            let targets = spaces(SPACES);
+            let port = FakePort::new(env.running.clone(), queues_over(&targets, PER_SPACE));
+            let (phases, wall) = glommio::LocalExecutor::default().run(async {
+                let started = Instant::now();
+                let mut phases = 0;
+                while targets
+                    .iter()
+                    .any(|target| !port.queued(*target).is_empty())
+                {
+                    assert!(phases < 64, "the queues never drained");
+                    run_phase(&env, &port, PERMITS, now_unix_nanos).await;
+                    phases += 1;
+                }
+                (phases, started.elapsed())
+            });
+            let started = composer.started;
+            let mut settle: Vec<_> = port
+                .committed_at
+                .borrow()
+                .iter()
+                .map(|at| at.duration_since(started))
+                .collect();
+            settle.sort_unstable();
+            let waves = pending.div_ceil(PERMITS as u64) as u32;
+            eprintln!(
+                "spread: spaces={SPACES} per_space={PER_SPACE} permits={PERMITS} phases={phases} \
+                 peak={} wall_ms={} ideal_ms={} settle_p50_ms={} settle_p95_ms={}",
+                composer.peak.get(),
+                wall.as_millis(),
+                (LATENCY * waves).as_millis(),
+                percentile(&settle, 50).as_millis(),
+                percentile(&settle, 95).as_millis(),
+            );
+            assert_eq!(settle.len(), pending as usize, "every memory settles once");
+            assert_eq!(composer.peak.get(), PERMITS, "calls reach the permit limit");
+            assert!(
+                wall < LATENCY * waves + Duration::from_millis(500),
+                "{pending} memories settle in {waves} provider latencies: {wall:?}"
+            );
+        }
+
+        /// A phase stops visiting spaces once the memories it loaded reach the
+        /// shard's resident bound; the spaces it did not reach are the next
+        /// phase's first visits. A space longer than the bound is loaded whole.
+        #[test]
+        fn a_phase_stops_visiting_spaces_once_its_loaded_memories_reach_the_resident_bound() {
+            let mut env = setup(None);
+            env.worker.space_permit_limits =
+                SpacePermitLimits::fixture(64, 64, memories(64)).with_phase_rows(10);
+            let targets = spaces(4);
+            let port = FakePort::new(env.running.clone(), queues_over(&targets, 5));
+            glommio::LocalExecutor::default().run(async {
+                let first = run_phase(&env, &port, 8, || 0).await;
+                assert_eq!((first.spaces, first.unvisited, first.settled), (2, 2, 10));
+                assert!(port.queued(targets[0]).is_empty() && port.queued(targets[1]).is_empty());
+                let second = run_phase(&env, &port, 8, || 0).await;
+                assert_eq!((second.spaces, second.settled), (2, 10));
+                for target in &targets {
+                    assert!(port.queued(*target).is_empty());
+                }
+            });
+
+            let mut env = setup(None);
+            env.worker.space_permit_limits =
+                SpacePermitLimits::fixture(64, 64, memories(64)).with_phase_rows(3);
+            let port = FakePort::new(env.running.clone(), queues_over(&spaces(1), 5));
+            assert_eq!(phase(&env, &port, 8).settled, 5);
         }
 
         /// A byte budget that holds one memory admits one at a time, and a

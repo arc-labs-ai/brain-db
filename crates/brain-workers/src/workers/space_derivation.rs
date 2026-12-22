@@ -21,9 +21,6 @@ use brain_metadata::{CommittedObjects, DerivationUsage, DerivedCounts, SpaceStat
 pub type PortFuture<'a, T> =
     Pin<Box<dyn Future<Output = Result<T, SpaceDerivationPortError>> + 'a>>;
 
-/// Maximum cached hint targets per call, with up to one additional durable target.
-pub const SPACE_TARGETS_PER_CYCLE: usize = 2;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SpaceDerivationTarget {
     namespace: NamespaceId,

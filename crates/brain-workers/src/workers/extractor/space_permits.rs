@@ -1,9 +1,12 @@
 //! Permits for one shard's exact-space derivations.
 //!
 //! What bounds in-flight work is data and external capacity, never a count of
-//! memories: each attempt reserves the bytes its derivation state occupies
-//! from the shard's share of the machine's derivation budget, then waits for
-//! its tenant's and the shard's provider call permits.
+//! memories or spaces: each attempt reserves the bytes its derivation state
+//! occupies from the shard's share of the machine's derivation budget, then
+//! waits for its tenant's and the shard's provider call permits. A phase loads
+//! queued memories from as many spaces as it takes to hold the shard's
+//! resident-memory bound, so the provider permits stay busy however the
+//! pending work is spread over spaces.
 
 use std::cell::Cell;
 
@@ -15,11 +18,13 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 /// fits its `u32` acquisitions.
 const BYTE_UNIT: u64 = 1024;
 
-/// Machine capacities of the three resources an attempt acquires.
+/// Machine capacities of the three resources an attempt acquires, and the
+/// queued memories one phase loads before it stops visiting further spaces.
 pub struct SpacePermitLimits {
     tenant: usize,
     shard: usize,
     bytes: u64,
+    phase_rows: usize,
 }
 
 impl SpacePermitLimits {
@@ -28,7 +33,15 @@ impl SpacePermitLimits {
             tenant: bounds.tenant_llm_calls,
             shard: bounds.llm_fanout.min(bounds.requests_per_shard),
             bytes: bounds.derivation_preparation_bytes,
+            phase_rows: bounds.inflight_memories.max(1),
         }
+    }
+
+    /// Queued memories a phase loads before it stops visiting further
+    /// spaces: the shard's resident-memory bound. A space is loaded whole, so
+    /// the first space visited is always loaded however long its queue.
+    pub fn phase_rows(&self) -> usize {
+        self.phase_rows
     }
 
     pub fn new_pool(&self, batch_size: usize, probing: bool) -> SpacePermits {
@@ -45,7 +58,13 @@ impl SpacePermitLimits {
             tenant,
             shard,
             bytes,
+            phase_rows: usize::MAX,
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_phase_rows(self, phase_rows: usize) -> Self {
+        Self { phase_rows, ..self }
     }
 }
 

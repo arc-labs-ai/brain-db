@@ -201,10 +201,10 @@ async fn send_frame(stream: &mut TcpStream, opcode: Opcode, stream_id: u32, payl
     stream.write_all(&frame.encode()).await.expect("send");
 }
 
-fn act_as() -> Option<ActAs> {
+fn act_as_in(space: &str) -> Option<ActAs> {
     Some(ActAs {
         namespace: NAMESPACE.to_owned(),
-        space: SPACE.to_owned(),
+        space: space.to_owned(),
         subject: SUBJECT.to_owned(),
         grant: bits::STANDARD_SPACE,
     })
@@ -284,10 +284,14 @@ impl Client {
     }
 
     async fn create_space(&mut self) {
+        self.create_space_named(SPACE).await;
+    }
+
+    async fn create_space_named(&mut self, space: &str) {
         let created = self
             .call(RequestBody::SpaceCreate(SpaceCreateRequest {
                 metadata: None,
-                act_as: act_as(),
+                act_as: act_as_in(space),
                 extraction: Default::default(),
             }))
             .await;
@@ -296,19 +300,23 @@ impl Client {
             "SPACE_CREATE: {created:?}"
         );
         let declared = self
-            .call(support_compose::declare(NAMESPACE, act_as()))
+            .call(support_compose::declare(NAMESPACE, act_as_in(space)))
             .await;
         support_compose::assert_declared(&declared);
     }
 
     async fn encode(&mut self, text: String) {
+        self.encode_in(SPACE, text).await;
+    }
+
+    async fn encode_in(&mut self, space: &str, text: String) {
         let encoded = self
             .call(RequestBody::Encode(EncodeRequest {
                 text,
                 session_id: 0,
                 txn_id: None,
                 source_context: None,
-                act_as: act_as(),
+                act_as: act_as_in(space),
                 wait: brain_protocol::WaitMode::Ack,
                 allow_duplicates: false,
             }))
@@ -476,6 +484,57 @@ async fn pending_memories_run_wave_after_wave_at_the_admission_limit_without_gap
     assert!(
         wall < LATENCY * waves + Duration::from_secs(2),
         "{pending} memories settle in {waves} provider latencies: {wall:?}"
+    );
+    drop(client);
+    server.stop().await;
+}
+
+/// Memories queued in many spaces of one namespace share the provider's
+/// admission limit in one derivation phase: the phase loads every space the
+/// shard's resident bound holds, not a fixed pair of them. One memory is
+/// written into each of twice as many spaces as there are permits, plus one;
+/// whichever spaces the first phase did not load start together in the next,
+/// one memory per space, up to the admission limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_memory_in_each_of_many_spaces_fills_the_admission_limit_in_one_phase() {
+    let _alone = ONE_DEPLOYMENT.lock().await;
+    let data_dir = tempfile::tempdir().expect("data directory");
+    let provider = SlowProvider::start(LATENCY).await;
+    let server = boot(data_dir.path(), &provider).await;
+    let permits = provider_permits();
+    let mut client = Client::connect(&server).await;
+    let spaces: Vec<String> = (0..=2 * permits)
+        .map(|n| format!("space-spread-{n}"))
+        .collect();
+    for space in &spaces {
+        client.create_space_named(space).await;
+    }
+
+    let written = provider.started.elapsed();
+    for (index, space) in spaces.iter().enumerate() {
+        client.encode_in(space, note(index)).await;
+    }
+    let settled = wait_for_compose_calls(&provider, spaces.len()).await;
+
+    let calls = provider.calls.lock().expect("calls").clone();
+    let wall = settled - written;
+    let waves = 1 + spaces.len().div_ceil(permits) as u32;
+    eprintln!(
+        "throughput.spaces: spaces={} permits={permits} peak={} wall_ms={} bound_ms={}",
+        spaces.len(),
+        calls.peak,
+        wall.as_millis(),
+        (LATENCY * waves).as_millis()
+    );
+    eprintln!("throughput.spaces: {}", timeline(&calls));
+    assert_eq!(
+        calls.peak, permits,
+        "one memory in each of the spaces a phase loads fills the admission limit"
+    );
+    assert!(
+        wall < LATENCY * waves + Duration::from_secs(2),
+        "{} spaces' memories settle in {waves} provider latencies: {wall:?}",
+        spaces.len()
     );
     drop(client);
     server.stop().await;
