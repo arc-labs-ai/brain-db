@@ -4,7 +4,7 @@
 
 #![deny(clippy::await_holding_lock)]
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::num::{NonZeroU64, NonZeroUsize};
 #[cfg(feature = "wal-crash-test-hooks")]
 use std::path::PathBuf;
@@ -406,7 +406,7 @@ impl SpaceOperations {
         watermark: RedbCommittedWatermark,
         bounds: RegistryBounds,
         reconciled: Option<ReconciledSpaceWal>,
-        lexical_repair_faults: HashSet<SpaceIdentity>,
+        lexical_repair_faults: HashMap<SpaceIdentity, String>,
         stats_scans: Arc<StatsScanExecutor>,
         gate: Option<Arc<dyn StoreGate>>,
     ) -> Result<Self, OpError> {
@@ -432,7 +432,7 @@ impl SpaceOperations {
         watermark: RedbCommittedWatermark,
         bounds: RegistryBounds,
         reconciled: Option<ReconciledSpaceWal>,
-        lexical_repair_faults: HashSet<SpaceIdentity>,
+        lexical_repair_faults: HashMap<SpaceIdentity, String>,
         stats_scans: Option<Arc<StatsScanExecutor>>,
         gate: Option<Arc<dyn StoreGate>>,
     ) -> Result<Self, OpError> {
@@ -461,7 +461,7 @@ impl SpaceOperations {
         watermark: RedbCommittedWatermark,
         bounds: RegistryBounds,
         reconciled: Option<ReconciledSpaceWal>,
-        lexical_repair_faults: HashSet<SpaceIdentity>,
+        lexical_repair_faults: HashMap<SpaceIdentity, String>,
         stats_scans: impl Into<Option<Arc<StatsScanExecutor>>>,
     ) -> Result<Self, OpError> {
         let source = SlotSource::new(stores.clone(), watermark.clone())

@@ -12,7 +12,7 @@
 //! own repair intent, so slots repair independently. Nothing an open fails on
 //! stays open: its records and custody handle drop with it.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
@@ -48,7 +48,7 @@ pub struct SlotSource {
     stores: NamespaceStores,
     watermark: RedbCommittedWatermark,
     reconciled: Option<ReconciledSpaceWal>,
-    lexical_repair_faults: HashSet<SpaceIdentity>,
+    lexical_repair_faults: HashMap<SpaceIdentity, String>,
 }
 
 impl SlotSource {
@@ -57,7 +57,7 @@ impl SlotSource {
             stores,
             watermark,
             reconciled: None,
-            lexical_repair_faults: HashSet::new(),
+            lexical_repair_faults: HashMap::new(),
         }
     }
 
@@ -72,7 +72,12 @@ impl SlotSource {
         self
     }
 
-    pub fn with_lexical_repair_faults(mut self, generations: HashSet<SpaceIdentity>) -> Self {
+    /// Generations startup recovery could not admit, each with the failed
+    /// check that refuses it until the shard restarts.
+    pub fn with_lexical_repair_faults(
+        mut self,
+        generations: HashMap<SpaceIdentity, String>,
+    ) -> Self {
         self.lexical_repair_faults = generations;
         self
     }
@@ -210,10 +215,8 @@ pub fn open_slot(
     revert_unlogged_retirement(&control, paths.uuid(), key.space()).map_err(unavailable)?;
     let selected = select(source, &custody, key)?;
     let identity = selected.pin.identity();
-    if source.lexical_repair_faults.contains(&identity) {
-        return Err(OpenFailure::RepairFault(
-            SpaceRecordsError::RepairRequired.to_string(),
-        ));
+    if let Some(detail) = source.lexical_repair_faults.get(&identity) {
+        return Err(OpenFailure::RepairFault(detail.clone()));
     }
     let (placement, binding) = (selected.placement, selected.binding);
     admit(identity)?;

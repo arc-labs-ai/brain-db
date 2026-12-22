@@ -19,7 +19,9 @@ pub struct HistoryExpiry {
 
 impl SpaceOperations {
     /// Expire one page in the active generation. A missing or retiring space
-    /// has no history eligible for maintenance.
+    /// has no history eligible for maintenance, and neither has a space whose
+    /// storage failed its repair check: that space refuses every operation,
+    /// its fault was reported when it was recorded, and its history waits.
     pub async fn expire_history(
         self: &Arc<Self>,
         namespace: NamespaceId,
@@ -38,6 +40,15 @@ impl SpaceOperations {
             .await
         {
             Err(OpError::NotFound { what: "space", .. }) => Ok(0),
+            Err(OpError::SpaceRepairFaulted { detail }) => {
+                tracing::debug!(
+                    namespace = namespace.raw(),
+                    space = %space.0,
+                    detail = %detail,
+                    "history expiry skipped a space that failed its repair check"
+                );
+                Ok(0)
+            }
             Err(error @ OpError::NamespaceStorageUnavailable { .. }) => {
                 let stores = self.stores.clone();
                 let span = tracing::Span::current();
@@ -331,6 +342,86 @@ mod tests {
                     drop((slot, published));
                     owner.close().await;
                     assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
+                    Ok(())
+                })
+                .await
+                .expect("history expiry fixture timed out");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn history_expiry_skips_a_space_that_failed_its_repair_check_and_the_space_refuses_with_its_cause(
+    ) {
+        let (root, keys, caller) = published_encode_fixture();
+        glommio::LocalExecutorBuilder::default()
+            .spawn(move || async move {
+                glommio::timer::timeout(Duration::from_secs(15), async move {
+                    let shard_root = root.path().join("0");
+                    let paths = ShardPaths::at(&shard_root);
+                    let shared = Arc::new(MetadataDb::open(paths.metadata_db()).unwrap());
+                    let stores = NamespaceStores::try_new(shared, &shard_root).unwrap();
+                    let (wal, drain) = channel_wal_sink();
+                    let seed_owner = Arc::new(
+                        SpaceOperations::new(
+                            stores.clone(),
+                            Some(Arc::clone(&keys)),
+                            wal.clone(),
+                            RedbCommittedWatermark::new(),
+                        )
+                        .unwrap(),
+                    );
+                    let key = seed_owner.slot_key(&caller).await.unwrap();
+                    let seed = seed_owner
+                        .published(key, JobClass::Foreground, None)
+                        .await
+                        .unwrap();
+                    let identity = seed.identity();
+                    drop(seed);
+                    seed_owner.close().await;
+
+                    let cause = "generation lexical custody unavailable: fixture";
+                    let machine = brain_core::bounds::active();
+                    let owner = Arc::new(
+                        SpaceOperations::with_bounds(
+                            stores,
+                            Some(Arc::clone(&keys)),
+                            wal,
+                            RedbCommittedWatermark::new(),
+                            super::super::RegistryBounds::for_shard(
+                                machine,
+                                machine.requests_per_shard,
+                            ),
+                            None,
+                            std::collections::HashMap::from([(identity, cause.to_owned())]),
+                            super::super::stats_rebuild::test_executor(),
+                            None,
+                        )
+                        .unwrap(),
+                    );
+                    let budget = NonZeroUsize::new(2).unwrap();
+                    for _cycle in 0..2 {
+                        assert_eq!(
+                            owner
+                                .expire_history(key.namespace(), key.space(), 20, budget)
+                                .await
+                                .unwrap(),
+                            0
+                        );
+                    }
+                    let refused = owner
+                        .published(key, JobClass::Foreground, None)
+                        .await
+                        .err()
+                        .expect("the faulted space refuses");
+                    assert!(
+                        matches!(&refused, OpError::SpaceRepairFaulted { detail } if detail == cause),
+                        "{refused:?}"
+                    );
+                    owner.close().await;
+                    drop(drain);
                     Ok(())
                 })
                 .await

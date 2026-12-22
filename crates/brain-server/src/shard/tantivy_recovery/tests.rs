@@ -83,6 +83,16 @@ impl Shard {
     }
 
     fn provision(&self, space: SpaceId) -> brain_metadata::SpacePlacement {
+        self.provision_admitting(space, true)
+    }
+
+    /// Publishes `space`; its payload keys are admitted only when
+    /// `admit_payload_keys`, as a generation's first lexical write admits them.
+    fn provision_admitting(
+        &self,
+        space: SpaceId,
+        admit_payload_keys: bool,
+    ) -> brain_metadata::SpacePlacement {
         let sources = self.lexical.custody.sources().unwrap();
         let (_, mut keystore, ring) = sources
             .initialize_generation_custody(&self.namespace)
@@ -126,11 +136,33 @@ impl Shard {
         else {
             panic!("expected live generation key");
         };
-        roots.admit_payload_key(snapshot.binding(), None).unwrap();
-        roots
-            .admit_payload_key(snapshot.binding(), Some(FIXTURE_SUBJECT))
-            .unwrap();
+        if admit_payload_keys {
+            roots.admit_payload_key(snapshot.binding(), None).unwrap();
+            roots
+                .admit_payload_key(snapshot.binding(), Some(FIXTURE_SUBJECT))
+                .unwrap();
+        }
         placement
+    }
+
+    /// Commits `write` into the generation's records, as an applied record does.
+    fn commit_records(
+        &self,
+        placement: brain_metadata::SpacePlacement,
+        write: impl FnOnce(&redb::WriteTransaction),
+    ) {
+        let custody = self.lexical.custody(home(), &self.namespace).unwrap();
+        let (records, pin) = self
+            .lexical
+            .pin(home(), &self.metadata, placement, &custody)
+            .unwrap()
+            .open_clean_pinned(NonZeroUsize::new(4 * 1024 * 1024).unwrap())
+            .unwrap();
+        let txn = records.write_txn().unwrap();
+        write(&txn);
+        txn.commit().unwrap();
+        drop(records);
+        drop(pin);
     }
 
     fn recover(&self) -> Result<super::RecoverySummary, RecoveryError> {
@@ -449,6 +481,100 @@ fn recover_rebuilds_statements_with_join() {
         1,
         "the rebuilt statement index finds the canonical fact"
     );
+}
+
+/// An applied record that seals nothing under a payload key: it moves the
+/// generation's durable LSN and leaves its lexical sources empty.
+fn commit_checkpoint(txn: &redb::WriteTransaction) {
+    use brain_metadata::tables::checkpoint::{CheckpointMeta, CHECKPOINTS_TABLE};
+    txn.open_table(CHECKPOINTS_TABLE)
+        .unwrap()
+        .insert(1, CheckpointMeta::new(1, 7, 0, 0, 0))
+        .unwrap();
+}
+
+fn commit_memory_row(txn: &redb::WriteTransaction) {
+    let memory = MemoryId::pack(NS.raw(), 1, 1);
+    let row = MemoryMetadata::new_active(
+        memory,
+        NS,
+        home().space(),
+        SessionId::DEFAULT,
+        1,
+        1,
+        None,
+        TrustTier::Observed,
+        MemoryKind::Episodic,
+        [1; 16],
+        0.5,
+        4,
+        1,
+    );
+    txn.open_table(MEMORIES_TABLE)
+        .unwrap()
+        .insert(memory.to_be_bytes(), &row)
+        .unwrap();
+}
+
+fn lexical_dirs_absent(shard: &Shard) -> bool {
+    [LexicalScope::MemoryText, LexicalScope::StatementText]
+        .into_iter()
+        .all(|scope| !shard.dirs.dir(home(), scope).unwrap().exists())
+}
+
+#[test]
+fn a_generation_with_applied_records_and_no_lexical_write_waits_for_its_first_write_across_restarts(
+) {
+    let shard = Shard::open();
+    let placement = shard.provision_admitting(home().space(), false);
+    shard.commit_records(placement, commit_checkpoint);
+
+    for _restart in 0..2 {
+        let summary = shard.recover().unwrap();
+        assert_eq!(summary.readiness().deferred_empty(), 1);
+        assert_eq!(summary.readiness().custody_faults(), 0);
+        assert_eq!(summary.index_count(), 0);
+        assert!(summary.into_repair_faults().is_empty());
+        assert!(lexical_dirs_absent(&shard));
+    }
+}
+
+#[test]
+fn a_generation_holding_a_memory_without_its_lexical_key_is_refused_as_a_custody_fault() {
+    let shard = Shard::open();
+    let placement = shard.provision_admitting(home().space(), false);
+    shard.commit_records(placement, commit_checkpoint);
+    shard.commit_records(placement, commit_memory_row);
+
+    let refused = shard
+        .recover()
+        .err()
+        .expect("an absent key over a memory row");
+    assert!(
+        matches!(
+            &refused,
+            RecoveryError::GenerationKey {
+                source: brain_metadata::GenerationKeyError::Custody(
+                    brain_crypto::KeystoreError::UnknownDataKey { .. }
+                ),
+                ..
+            }
+        ),
+        "{refused}"
+    );
+    assert!(lexical_dirs_absent(&shard));
+}
+
+#[test]
+fn a_generation_whose_lexical_key_was_admitted_before_its_write_committed_opens_empty_indexes() {
+    let shard = Shard::open();
+    let placement = shard.provision_admitting(home().space(), true);
+    shard.commit_records(placement, commit_checkpoint);
+
+    let summary = shard.recover().unwrap();
+    assert_eq!(summary.readiness().deferred_empty(), 0);
+    assert_eq!(summary.index_count(), 2);
+    assert_eq!(summary.initialised_count(), 2);
 }
 
 /// A space with no placement whose directory holds only derived indexes.

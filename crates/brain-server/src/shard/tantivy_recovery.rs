@@ -1,6 +1,6 @@
 //! Keyed lexical admission and startup recovery of active space generations.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 
@@ -169,7 +169,7 @@ pub struct RecoverySummary {
     initialised: usize,
     rebuilt: usize,
     sweep: SweepSummary,
-    repair_faults: HashSet<SpaceIdentity>,
+    repair_faults: HashMap<SpaceIdentity, String>,
     records_repairs: HashSet<SpaceIdentity>,
 }
 
@@ -189,7 +189,9 @@ impl RecoverySummary {
     pub fn records_repaired_count(&self) -> usize {
         self.records_repairs.len()
     }
-    pub fn into_repair_faults(self) -> HashSet<SpaceIdentity> {
+    /// Every generation recovery could not admit, with the failed check that
+    /// refuses it.
+    pub fn into_repair_faults(self) -> HashMap<SpaceIdentity, String> {
         self.repair_faults
     }
 
@@ -508,12 +510,18 @@ impl GenerationLexical {
                         if recovery.startup.is_some() =>
                     {
                         recovery.summary.readiness.custody_faults += 1;
-                        recovery.summary.repair_faults.insert(identity);
+                        recovery.summary.repair_faults.insert(
+                            identity,
+                            format!("generation lexical custody unavailable: {source}"),
+                        );
                         tracing::warn!(namespace = namespace.raw(), space = %space.space().0, generation = %identity.generation(), error = %source, "generation lexical custody unavailable");
                     }
                     Err(RecoveryError::Records { source, .. }) if recovery.startup.is_some() => {
                         recovery.summary.readiness.records_faults += 1;
-                        recovery.summary.repair_faults.insert(identity);
+                        recovery
+                            .summary
+                            .repair_faults
+                            .insert(identity, format!("space records recovery failed: {source}"));
                         tracing::warn!(namespace = namespace.raw(), space = %space.space().0, generation = %identity.generation(), error = %source, "space records recovery failed");
                     }
                     Err(error @ RecoveryError::Authentication(_)) => {
@@ -575,17 +583,18 @@ impl GenerationLexical {
 
         let keys = self.read_keys(space, placement, &custody)?;
         if let Err(source) = keys.lexical_key() {
-            let never_written = matches!(
+            // The space payload key is admitted before the generation's first
+            // memory or statement row is sealed. A generation that never
+            // admitted it holds nothing a lexical index is built from, however
+            // many other records it committed, so its indexes wait for that
+            // first write. A key that is absent while such a row exists is a
+            // custody fault.
+            let never_admitted = matches!(
                 &source,
                 GenerationKeyError::Custody(KeystoreError::UnknownDataKey { .. })
-            ) && !records_reconciled
-                && lexical_paths_absent(recovery.dirs, space)?
-                && self
-                    .pin(space, control, placement, &custody)?
-                    .probe_clean(self.bounds.page_cache_bytes())
-                    .map_err(|error| records_error(space, identity, error.into()))?
-                    == 0;
-            if never_written {
+            ) && lexical_paths_absent(recovery.dirs, space)?
+                && !self.holds_lexical_rows(space, control, placement, &custody)?;
+            if never_admitted {
                 recovery.summary.readiness.deferred_empty += 1;
                 return Ok(());
             }
@@ -646,6 +655,54 @@ impl GenerationLexical {
             .record_scope(LexicalScope::StatementText);
         Ok(())
     }
+
+    /// Whether the generation's records hold a memory or a statement row:
+    /// the rows its lexical indexes are built from.
+    fn holds_lexical_rows(
+        &self,
+        space: SpaceAddress,
+        control: &MetadataDb,
+        placement: SpacePlacement,
+        custody: &NamespaceCustody,
+    ) -> Result<bool, RecoveryError> {
+        let identity = placement.intent().identity();
+        let (records, pin) = self
+            .pin(space, control, placement, custody)?
+            .open_clean_pinned(self.bounds.page_cache_bytes())
+            .map_err(|error| records_error(space, identity, error.into()))?;
+        let held = lexical_rows_present(&records).map_err(|error| {
+            records_error(
+                space,
+                identity,
+                brain_metadata::SpaceRecordsError::from(error).into(),
+            )
+        });
+        drop(records);
+        drop(pin);
+        held
+    }
+}
+
+fn lexical_rows_present(records: &MetadataDb) -> Result<bool, brain_metadata::MetadataDbError> {
+    use brain_metadata::tables::memory::MEMORIES_TABLE;
+    use brain_metadata::tables::statement::OpenStatementRows;
+    use redb::{ReadableTableMetadata, TableError};
+
+    let txn = records.read_txn()?;
+    let memories = match txn.open_table(MEMORIES_TABLE) {
+        Ok(table) => !table.is_empty()?,
+        Err(TableError::TableDoesNotExist(_)) => false,
+        Err(error) => return Err(error.into()),
+    };
+    if memories {
+        return Ok(true);
+    }
+    let statements = match txn.open_statement_rows() {
+        Ok(table) => !table.is_empty()?,
+        Err(TableError::TableDoesNotExist(_)) => false,
+        Err(error) => return Err(error.into()),
+    };
+    Ok(statements)
 }
 
 impl ShardLexicalKeys for GenerationLexical {
