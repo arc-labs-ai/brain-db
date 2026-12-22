@@ -665,6 +665,11 @@ impl Subscription {
         .unwrap_or_else(|_| panic!("write {lsn} did not settle"));
     }
 
+    /// The next lifecycle event of the space, whatever its write.
+    pub async fn next_lifecycle(&mut self) -> LifecycleEvent {
+        self.lifecycle().await
+    }
+
     async fn lifecycle(&mut self) -> LifecycleEvent {
         loop {
             let frame = read_one_frame(&mut self.stream).await;

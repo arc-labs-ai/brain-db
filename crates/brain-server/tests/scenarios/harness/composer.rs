@@ -1,0 +1,194 @@
+//! The chat provider a scenario's space composes through: a loopback HTTP
+//! endpoint that answers each compose call with the reply recorded for its
+//! memory text. No model is in the loop; every reply is a fixture.
+//!
+//! A follow-up call (the recall of target mentions) is answered with no
+//! further facts, so a memory's facts are exactly its recorded composition.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tracing::Instrument;
+
+/// What the provider answers a compose call for one memory.
+#[derive(Clone, Debug)]
+pub enum Reply {
+    /// A compose document: the assistant message carries it as JSON text.
+    Document(Value),
+    /// An assistant message whose content is this text, verbatim.
+    Content(String),
+    /// An HTTP error status with an error body and no completion.
+    Status(u16),
+}
+
+#[derive(Default)]
+struct Book {
+    replies: HashMap<String, Reply>,
+    calls: HashMap<String, usize>,
+    unscripted: Vec<String>,
+}
+
+/// The loopback provider and the replies it holds.
+pub struct Composer {
+    pub base_url: String,
+    book: Arc<Mutex<Book>>,
+    listener: tokio::task::JoinHandle<()>,
+}
+
+impl Composer {
+    pub async fn start() -> Self {
+        brain_llm::egress::configure(brain_llm::EgressPolicy::Development);
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the scenario provider");
+        let base_url = format!(
+            "http://{}/v1",
+            listener.local_addr().expect("provider address")
+        );
+        let book = Arc::new(Mutex::new(Book::default()));
+        let shared = Arc::clone(&book);
+        let listener = tokio::spawn(
+            async move {
+                loop {
+                    let (stream, _) = listener.accept().await.expect("accept a provider call");
+                    let book = Arc::clone(&shared);
+                    tokio::spawn(answer(stream, book).in_current_span());
+                }
+            }
+            .in_current_span(),
+        );
+        Self {
+            base_url,
+            book,
+            listener,
+        }
+    }
+
+    /// Records `reply` as the answer to every compose call for `text`.
+    pub fn record(&self, text: &str, reply: Reply) {
+        self.book
+            .lock()
+            .expect("provider book")
+            .replies
+            .insert(text.to_owned(), reply);
+    }
+
+    /// Compose calls (follow-ups excluded) made for `text` so far.
+    pub fn calls_for(&self, text: &str) -> usize {
+        self.book
+            .lock()
+            .expect("provider book")
+            .calls
+            .get(text)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Memory texts a compose call named that no reply was recorded for.
+    pub fn unscripted(&self) -> Vec<String> {
+        self.book.lock().expect("provider book").unscripted.clone()
+    }
+}
+
+impl Drop for Composer {
+    fn drop(&mut self) {
+        self.listener.abort();
+    }
+}
+
+/// The memory text and whether the call is a follow-up, from a chat request.
+fn compose_call(request: &Value) -> Option<(String, bool)> {
+    let parts: Vec<Value> = request["messages"]
+        .as_array()?
+        .iter()
+        .filter_map(|message| serde_json::from_str(message["content"].as_str()?).ok())
+        .collect();
+    let text = parts.iter().find(|part| part["sentences"].is_array())?["text"].as_str()?;
+    let task = parts.iter().find(|part| part["instruction"].is_string())?;
+    Some((text.to_owned(), task["target_mentions"].is_array()))
+}
+
+fn empty_document() -> Value {
+    json!({"assertions": [], "questions": [], "contrast_questions": [], "names": []})
+}
+
+async fn answer(mut stream: TcpStream, book: Arc<Mutex<Book>>) {
+    let request = read_request(&mut stream).await;
+    let reply = match compose_call(&request) {
+        Some((_, true)) => Reply::Document(json!({"assertions": []})),
+        Some((text, false)) => {
+            let mut book = book.lock().expect("provider book");
+            *book.calls.entry(text.clone()).or_default() += 1;
+            match book.replies.get(&text).cloned() {
+                Some(reply) => reply,
+                None => {
+                    book.unscripted.push(text);
+                    Reply::Document(empty_document())
+                }
+            }
+        }
+        None => Reply::Document(empty_document()),
+    };
+    let (status, body) = match reply {
+        Reply::Document(document) => (200, completion(&document.to_string())),
+        Reply::Content(content) => (200, completion(&content)),
+        Reply::Status(status) => (
+            status,
+            json!({"error": {"message": "the scenario provider refuses this call", "type": "server_error"}})
+                .to_string(),
+        ),
+    };
+    let response = format!(
+        "HTTP/1.1 {status} {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        if status == 200 { "OK" } else { "Error" },
+        body.len()
+    );
+    // A client that gave up on the call has closed its side; nothing waits
+    // on this reply then.
+    if stream.write_all(response.as_bytes()).await.is_ok() {
+        stream.flush().await.ok();
+    }
+}
+
+fn completion(content: &str) -> String {
+    json!({
+        "model": "scenario-chat",
+        "choices": [{
+            "message": {"role": "assistant", "content": content},
+            "finish_reason": "stop"
+        }],
+        "usage": {"prompt_tokens": 100, "completion_tokens": 50}
+    })
+    .to_string()
+}
+
+async fn read_request(stream: &mut TcpStream) -> Value {
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .await
+        .expect("read the request line");
+    let mut length = 0;
+    loop {
+        line.clear();
+        assert_ne!(reader.read_line(&mut line).await.expect("read a header"), 0);
+        if line == "\r\n" {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                length = value.trim().parse().expect("numeric content length");
+            }
+        }
+    }
+    let mut body = vec![0; length];
+    reader
+        .read_exact(&mut body)
+        .await
+        .expect("read the request body");
+    serde_json::from_slice(&body).unwrap_or(Value::Null)
+}

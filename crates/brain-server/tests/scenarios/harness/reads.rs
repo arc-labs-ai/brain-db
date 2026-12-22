@@ -1,0 +1,482 @@
+//! Reads of a scenario's space and the structural views assertions use:
+//! entities by name, claims by the entities they join, relations, graph
+//! walks, stored assertions and traced recalls. Nothing here compares the
+//! wording a composer chose for a predicate.
+
+use std::collections::BTreeSet;
+
+use brain_core::nodes::Polarity;
+use brain_protocol::ops::memory::{RecallRelevanceWire, RecallTraceLane};
+use brain_protocol::{
+    ClaimStateWire, EntityListRequest, EntityView, MemoryInspectRequest, RecallDegradedWire,
+    RecallRequest, RecallResponseFrame, RecallScopeWire, RelationListFromRequest,
+    RelationTraverseRequest, RelationTraverseResponseFrame, RelationView, RequestBody,
+    ResponseBody, StatementHistoryRequest, StatementListRequest, StatementObjectWire,
+    StatementView, ValidityFilterWire,
+};
+use serde_json::Value;
+
+use super::lab::{Lab, SPACE, SUBJECT};
+use crate::support_derived::Space;
+
+pub type EntityId = [u8; 16];
+
+/// Which way a graph walk follows relations from its start.
+#[derive(Clone, Copy, Debug)]
+pub enum Direction {
+    Outgoing = 0,
+    Incoming = 1,
+    Both = 2,
+}
+
+/// A graph walk's answer: every path as the entities it visits in order.
+#[derive(Debug)]
+pub struct Walk {
+    pub frame: RelationTraverseResponseFrame,
+}
+
+impl Walk {
+    /// Every entity the walk reached, its start excluded.
+    pub fn reached(&self) -> BTreeSet<EntityId> {
+        self.frame
+            .paths
+            .iter()
+            .flat_map(|path| path.steps.iter())
+            .flat_map(|step| [step.from, step.to])
+            .collect()
+    }
+
+    /// Each path as the sequence of entities it visits from the start.
+    pub fn paths(&self, start: EntityId) -> Vec<Vec<EntityId>> {
+        self.frame
+            .paths
+            .iter()
+            .map(|path| {
+                let mut at = start;
+                let mut visited = vec![start];
+                for step in &path.steps {
+                    let next = if step.from == at { step.to } else { step.from };
+                    visited.push(next);
+                    at = next;
+                }
+                visited
+            })
+            .collect()
+    }
+
+    /// Whether some path visits `hops` in order right after the start.
+    pub fn has_path(&self, start: EntityId, hops: &[EntityId]) -> bool {
+        self.paths(start)
+            .iter()
+            .any(|path| path.len() > hops.len() && path[1..=hops.len()] == *hops)
+    }
+}
+
+/// A traced recall's answer.
+#[derive(Debug)]
+pub struct Recalled {
+    pub frame: RecallResponseFrame,
+}
+
+impl Recalled {
+    pub fn ids(&self) -> Vec<u128> {
+        self.frame
+            .memories
+            .iter()
+            .map(|hit| hit.memory_id)
+            .collect()
+    }
+
+    /// The one-based rank of `memory`, if returned.
+    pub fn rank(&self, memory: u128) -> Option<usize> {
+        self.ids()
+            .iter()
+            .position(|id| *id == memory)
+            .map(|index| index + 1)
+    }
+
+    pub fn relevance(&self) -> RecallRelevanceWire {
+        self.frame.relevance
+    }
+
+    pub fn degraded(&self) -> Option<RecallDegradedWire> {
+        self.frame.degraded
+    }
+
+    /// The lanes whose candidates ranked `memory`, by the trace.
+    pub fn lanes_of(&self, memory: u128) -> BTreeSet<String> {
+        self.frame
+            .trace
+            .as_ref()
+            .and_then(|trace| trace.diagnostics.multihop.as_ref())
+            .and_then(|multihop| multihop.ranks.as_ref())
+            .map(|ranks| {
+                ranks
+                    .rows
+                    .iter()
+                    .filter(|row| row.memory_id == memory && row.raw_rank.is_some())
+                    .filter_map(|row| row.lane.map(lane_name))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Whether `lane` ranked `memory` in this recall.
+    pub fn lane_ranked(&self, lane: RecallTraceLane, memory: u128) -> bool {
+        self.lanes_of(memory).contains(&lane_name(lane))
+    }
+
+    /// Panics unless `memory` is returned within the first `top`.
+    pub fn assert_within(&self, memory: u128, top: usize) {
+        assert!(
+            self.rank(memory).is_some_and(|rank| rank <= top),
+            "memory {memory} is not in the top {top}: {:?}\nlanes: {:?}\nrelevance: {:?}",
+            self.ids(),
+            self.lanes_of(memory),
+            self.frame.relevance
+        );
+    }
+
+    /// Panics if `memory` is returned at all.
+    pub fn assert_absent(&self, memory: u128) {
+        assert!(
+            self.rank(memory).is_none(),
+            "memory {memory} is returned: {:?}",
+            self.ids()
+        );
+    }
+}
+
+pub fn lane_name(lane: RecallTraceLane) -> String {
+    format!("{lane:?}")
+}
+
+/// A recall request for `cue` in `space`, traced, as a client sends it.
+pub fn recall_request(space: Space, cue: &str) -> RecallRequest {
+    RecallRequest {
+        scope: RecallScopeWire::Space,
+        trace: true,
+        cue_text: cue.into(),
+        subject_name: String::new(),
+        max_results: 10,
+        confidence_threshold: 0.0,
+        session_filter: None,
+        age_bound_unix_nanos: None,
+        as_of_record_time_unix_nanos: None,
+        kinds: Vec::new(),
+        speaker: None,
+        entity: None,
+        state: Default::default(),
+        salience_floor: 0.0,
+        include_edges: false,
+        include_graph: false,
+        include_text: true,
+        txn_id: None,
+        act_as: space.act_as(SUBJECT),
+        want: None,
+        resolved_cell: None,
+        claims_cursor: Vec::new(),
+        event_operator: None,
+    }
+}
+
+/// Whether `entity` is named `name` by its canonical name or an alias,
+/// ignoring case. A name that only contains `name` is another entity.
+pub fn is_named(entity: &EntityView, name: &str) -> bool {
+    entity
+        .canonical_name
+        .iter()
+        .chain(entity.aliases.iter())
+        .any(|spelling| spelling.eq_ignore_ascii_case(name))
+}
+
+/// The entity a statement's object names, if it names one.
+pub fn object_entity(statement: &StatementView) -> Option<EntityId> {
+    match &statement.object {
+        StatementObjectWire::EntityRef(entity) => Some(*entity),
+        _ => None,
+    }
+}
+
+/// Whether a statement is the current, affirmed value of its cell.
+pub fn is_current(statement: &StatementView) -> bool {
+    statement.state == ClaimStateWire::Current && !statement.tombstoned
+}
+
+pub fn is_affirmed(statement: &StatementView) -> bool {
+    statement.polarity == Polarity::Positive
+}
+
+/// Whether a relation's validity window is still open.
+pub fn is_open(relation: &RelationView) -> bool {
+    matches!(relation.valid_to_unix_nanos, 0 | u64::MAX)
+}
+
+impl Lab {
+    /// Every live entity of the space.
+    pub async fn entities(&mut self) -> Vec<EntityView> {
+        self.entities_in(SPACE).await
+    }
+
+    pub async fn entities_in(&mut self, space: Space) -> Vec<EntityView> {
+        let mut out = Vec::new();
+        let mut cursor = Vec::new();
+        loop {
+            let (_, body) = self
+                .client
+                .call(RequestBody::EntityList(EntityListRequest {
+                    entity_type_id: 0,
+                    name_prefix: String::new(),
+                    kind: String::new(),
+                    mention_count_min: 0,
+                    include_tombstoned: false,
+                    include_merged: false,
+                    limit: 200,
+                    cursor,
+                    act_as: space.act_as(SUBJECT),
+                }))
+                .await;
+            let ResponseBody::EntityList(page) = body else {
+                panic!("ENTITY_LIST {space:?} failed: {body:?}");
+            };
+            out.extend(page.items.into_iter().map(|item| item.entity));
+            if page.next_cursor.is_empty() {
+                return out;
+            }
+            cursor = page.next_cursor;
+        }
+    }
+
+    /// The live entities named `name`.
+    pub async fn entities_named(&mut self, name: &str) -> Vec<EntityView> {
+        self.entities()
+            .await
+            .into_iter()
+            .filter(|entity| is_named(entity, name))
+            .collect()
+    }
+
+    /// The one live entity named `name`; panics on none or several.
+    pub async fn entity(&mut self, name: &str) -> EntityView {
+        let named = self.entities_named(name).await;
+        assert_eq!(
+            named.len(),
+            1,
+            "exactly one entity is named {name:?}: {named:?}\nall: {:?}",
+            self.entities()
+                .await
+                .iter()
+                .map(|entity| (&entity.canonical_name, &entity.aliases, &entity.kind))
+                .collect::<Vec<_>>()
+        );
+        named.into_iter().next().expect("one entity")
+    }
+
+    /// Every claim of the space, superseded, contested and retracted ones
+    /// included.
+    pub async fn statements(&mut self) -> Vec<StatementView> {
+        self.statements_in(SPACE).await
+    }
+
+    pub async fn statements_in(&mut self, space: Space) -> Vec<StatementView> {
+        let mut out = Vec::new();
+        let mut cursor = Vec::new();
+        loop {
+            let (_, body) = self
+                .client
+                .call(RequestBody::StatementList(StatementListRequest {
+                    subject: [0; 16],
+                    predicate: String::new(),
+                    kind: 0,
+                    min_confidence: 0.0,
+                    time_range_start_unix_nanos: 0,
+                    time_range_end_unix_nanos: 0,
+                    only_current: false,
+                    include_tombstoned: true,
+                    limit: 200,
+                    cursor,
+                    act_as: space.act_as(SUBJECT),
+                }))
+                .await;
+            let ResponseBody::StatementList(page) = body else {
+                panic!("STATEMENT_LIST {space:?} failed: {body:?}");
+            };
+            out.extend(page.items);
+            if page.next_cursor.is_empty() {
+                return out;
+            }
+            cursor = page.next_cursor;
+        }
+    }
+
+    /// The claims whose subject is `subject` and whose object is the
+    /// entity `object`.
+    pub async fn claims_between(
+        &mut self,
+        subject: EntityId,
+        object: EntityId,
+    ) -> Vec<StatementView> {
+        self.statements()
+            .await
+            .into_iter()
+            .filter(|statement| {
+                statement.subject == subject && object_entity(statement) == Some(object)
+            })
+            .collect()
+    }
+
+    /// The claims whose subject is `subject`.
+    pub async fn claims_of(&mut self, subject: EntityId) -> Vec<StatementView> {
+        self.statements()
+            .await
+            .into_iter()
+            .filter(|statement| statement.subject == subject)
+            .collect()
+    }
+
+    /// The versions of the chain `anchor` belongs to.
+    pub async fn history(&mut self, anchor: [u8; 16]) -> Vec<StatementView> {
+        let (_, body) = self
+            .client
+            .call(RequestBody::StatementHistory(StatementHistoryRequest {
+                anchor_id: anchor,
+                include_tombstoned: true,
+                limit: 64,
+                cursor: Vec::new(),
+                act_as: SPACE.act_as(SUBJECT),
+            }))
+            .await;
+        match body {
+            ResponseBody::StatementHistory(page) => page.items,
+            other => panic!("STATEMENT_HISTORY failed: {other:?}"),
+        }
+    }
+
+    /// The relations stored from `entity`, superseded ones included.
+    pub async fn relations_from(&mut self, entity: EntityId) -> Vec<RelationView> {
+        let (_, body) = self
+            .client
+            .call(RequestBody::RelationListFrom(RelationListFromRequest {
+                from_entity: entity,
+                relation_type_filter: String::new(),
+                label_filter: String::new(),
+                validity: ValidityFilterWire::Any,
+                include_superseded: true,
+                include_tombstoned: false,
+                limit: 200,
+                cursor: Vec::new(),
+                act_as: SPACE.act_as(SUBJECT),
+            }))
+            .await;
+        match body {
+            ResponseBody::RelationListFrom(page) => page.items,
+            other => panic!("RELATION_LIST_FROM failed: {other:?}"),
+        }
+    }
+
+    /// The relations stored between `a` and `b`, either way round.
+    pub async fn relations_between(&mut self, a: EntityId, b: EntityId) -> Vec<RelationView> {
+        let mut out: Vec<_> = self
+            .relations_from(a)
+            .await
+            .into_iter()
+            .filter(|relation| relation.to_entity == b)
+            .collect();
+        out.extend(
+            self.relations_from(b)
+                .await
+                .into_iter()
+                .filter(|relation| relation.to_entity == a),
+        );
+        out
+    }
+
+    /// A walk of current relations from `start`.
+    pub async fn walk(&mut self, start: EntityId, direction: Direction, depth: u32) -> Walk {
+        self.walk_in(SPACE, start, direction, depth).await
+    }
+
+    pub async fn walk_in(
+        &mut self,
+        space: Space,
+        start: EntityId,
+        direction: Direction,
+        depth: u32,
+    ) -> Walk {
+        let (_, body) = self
+            .client
+            .call(RequestBody::RelationTraverse(RelationTraverseRequest {
+                start_entity: start,
+                relation_types: Vec::new(),
+                labels: Vec::new(),
+                direction: direction as u8,
+                max_depth: depth,
+                max_nodes: 200,
+                validity: ValidityFilterWire::Any,
+                include_superseded: false,
+                include_qualified: false,
+                act_as: space.act_as(SUBJECT),
+            }))
+            .await;
+        match body {
+            ResponseBody::RelationTraverse(frame) => Walk { frame },
+            other => panic!("RELATION_TRAVERSE failed: {other:?}"),
+        }
+    }
+
+    /// The memory's stored assertions, each as its wire JSON.
+    pub async fn assertions(&mut self, memory: u128) -> Vec<Value> {
+        let (_, body) = self
+            .client
+            .call(RequestBody::MemoryInspect(MemoryInspectRequest {
+                limit: None,
+                cursors: Default::default(),
+                memory_id: memory,
+                act_as: SPACE.act_as(SUBJECT),
+                trace: true,
+                section_limit: None,
+                as_of: None,
+                include: Vec::new(),
+            }))
+            .await;
+        let ResponseBody::MemoryInspect(inspected) = body else {
+            panic!("MEMORY_INSPECT {memory} failed: {body:?}");
+        };
+        inspected
+            .assertion_inspect
+            .as_ref()
+            .map(|view| {
+                view.assertions()
+                    .iter()
+                    .map(|row| {
+                        // Assertion ids hold u128 memory ids, which a JSON
+                        // value holds only as text read back as a float.
+                        let text = serde_json::to_string(row).expect("an assertion row serializes");
+                        serde_json::from_str(&text).expect("an assertion row reads back")
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// A traced recall of `cue` in the scenario's space.
+    pub async fn recall(&mut self, cue: &str) -> Recalled {
+        self.recall_with(recall_request(SPACE, cue)).await
+    }
+
+    /// A traced recall of `cue` as the record stood at `as_of`.
+    pub async fn recall_as_of(&mut self, cue: &str, as_of: u64) -> Recalled {
+        let mut request = recall_request(SPACE, cue);
+        request.as_of_record_time_unix_nanos = Some(as_of);
+        self.recall_with(request).await
+    }
+
+    pub async fn recall_with(&mut self, request: RecallRequest) -> Recalled {
+        let cue = request.cue_text.clone();
+        let (_, body) = self.client.call(RequestBody::Recall(request)).await;
+        match body {
+            ResponseBody::Recall(frame) => Recalled { frame },
+            other => panic!("RECALL {cue:?} failed: {other:?}"),
+        }
+    }
+}
