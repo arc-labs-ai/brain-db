@@ -36,10 +36,10 @@ use super::{
 };
 use crate::framework::{
     assertion_stages::{ComposeInput, StageOutput},
-    fact_validation::{fact_path, ValidationPath},
+    fact_validation::{compose_failure, fact_path, ValidationPath},
 };
 use FactField::{
-    BaseForm, Circumstances, Definition, Links, Name, Predicate as PredicateField, Quote,
+    Anchor, BaseForm, Circumstances, Definition, Links, Name, Predicate as PredicateField, Quote,
     RelayedBy, Roles, Source, Target, Time, ValueTime, Who,
 };
 
@@ -218,9 +218,9 @@ fn decode_document(
         for (link_index, link) in subsets {
             let path = fact_path(index as u32)
                 .field(Links)
-                .item(link_index)
-                .map_err(|_| ComposeFailure::LimitExceeded)?
-                .field(Target);
+                .and_then(|links| links.item(link_index))
+                .and_then(|link| link.field(Target))
+                .map_err(compose_failure)?;
             if conflicting
                 || bind_quantity_subset(
                     input,
@@ -624,7 +624,7 @@ impl Surface {
     ) -> Result<CandidateSlot, ComposeRefusal> {
         let (text, citation) = match self {
             Self::Quote(text) => {
-                let path = path.field(Quote);
+                let path = path.field(Quote)?;
                 let span = evidence.locate(&text, path)?;
                 (
                     span.slice(evidence.text)
@@ -730,7 +730,7 @@ impl Fact {
         id: u32,
         diagnostics: &mut Vec<(AdmissionDiagnosticKind, FactFieldPath)>,
     ) -> Result<BoundFact, ComposeRefusal> {
-        let quote = path.field(Quote);
+        let quote = path.field(Quote)?;
         let (full, scope) = scopes.ok_or_else(|| quote.refuse(ComposeReason::QuoteNotFound))?;
         let found = locator
             .locate(&self.quote, &[scope])
@@ -765,7 +765,7 @@ impl Fact {
         let surface_text = surface
             .and_then(|span| span.slice(input.memory_text()).ok())
             .map(Into::into);
-        let predicate_path = path.field(PredicateField);
+        let predicate_path = path.field(PredicateField)?;
         let predicate_field = if self.predicate.base_form.trim().is_empty() {
             BaseForm
         } else {
@@ -784,11 +784,7 @@ impl Fact {
             PredicateResolution::Open,
             input.memory_text(),
         )
-        .map_err(|_| {
-            predicate_path
-                .field(predicate_field)
-                .refuse(ComposeReason::InvalidPredicate)
-        })?
+        .map_err(|_| predicate_path.refuse_at(predicate_field, ComposeReason::InvalidPredicate))?
         .with_symmetric(self.predicate.symmetric);
         let declared = input.declared_predicate(sense.base_form(), sense.definition());
         let residual = declared.is_none()
@@ -803,22 +799,18 @@ impl Fact {
             input.source(),
             span,
             &evidence,
-            path.field(Source),
+            path.field(Source)?,
         )?;
         let modality = self.modality.into();
-        let time_path = path.field(Time);
+        let time_path = path.field(Time)?;
         let time_span = match self.time.quote.as_deref() {
-            Some(quote) => evidence.locate_optional(quote, time_path.field(Quote))?,
+            Some(quote) => evidence.locate_optional(quote, time_path.field(Quote)?)?,
             None => None,
         };
         let time_quote = time_span
             .map(|span| span.slice(evidence.text).map(|text| (text, span)))
             .transpose()
-            .map_err(|_| {
-                time_path
-                    .field(Quote)
-                    .refuse(ComposeReason::MalformedCitation)
-            })?;
+            .map_err(|_| time_path.refuse_at(Quote, ComposeReason::MalformedCitation))?;
         let reference = input.reference_time_for(span);
         let kind = if let Some([kind]) = declared.map(|definition| definition.kinds.as_ref()) {
             *kind
@@ -830,7 +822,7 @@ impl Fact {
         } else {
             AssertionKind::Event
         };
-        let circumstances_path = path.field(Circumstances);
+        let circumstances_path = path.field(Circumstances)?;
         let mut bound_circumstances = Vec::with_capacity(self.circumstances.len());
         let mut dropped = Vec::new();
         for (index, Circumstance { kind, surface }) in self.circumstances.into_iter().enumerate() {
@@ -863,28 +855,24 @@ impl Fact {
                     _ => None,
                 }),
         )
-        .map_err(|reason| time_path.field(Quote).refuse(reason))?
+        .map_err(|reason| time_path.refuse_at(Quote, reason))?
         .into_parts();
         for note in time_notes {
             evidence
                 .diagnostics
-                .push((note.kind, time_path.field(note.field)));
+                .push((note.kind, time_path.field(note.field)?));
         }
         let value_time = match self.value_time {
             Some(stated) => {
-                let value_path = path.field(ValueTime);
+                let value_path = path.field(ValueTime)?;
                 let value_span = match stated.quote.as_deref() {
-                    Some(quote) => evidence.locate_optional(quote, value_path.field(Quote))?,
+                    Some(quote) => evidence.locate_optional(quote, value_path.field(Quote)?)?,
                     None => None,
                 };
                 let value_quote = value_span
                     .map(|span| span.slice(evidence.text).map(|text| (text, span)))
                     .transpose()
-                    .map_err(|_| {
-                        value_path
-                            .field(Quote)
-                            .refuse(ComposeReason::MalformedCitation)
-                    })?;
+                    .map_err(|_| value_path.refuse_at(Quote, ComposeReason::MalformedCitation))?;
                 // A time a fact states as its value is the value as written:
                 // a yearless date keeps no year, since a value is not dated
                 // by when the fact holds. A value that repeats with its fact
@@ -898,12 +886,18 @@ impl Fact {
                     Occurrence::new(Modality::Actual, self.recurrence.into(), stated.rule),
                     std::iter::empty(),
                 )
-                .map_err(|reason| value_path.field(Quote).refuse(reason))?
+                .map_err(|reason| value_path.refuse_at(Quote, reason))?
                 .into_parts();
                 for note in notes {
+                    // A stated value time carries no anchor: a value it
+                    // cannot place without one is reported at its value.
+                    let field = match note.field {
+                        Anchor => FactField::Value,
+                        field => field,
+                    };
                     evidence
                         .diagnostics
-                        .push((note.kind, value_path.field(note.field)));
+                        .push((note.kind, value_path.field(field)?));
                 }
                 (value.value().is_some() || value.rule().is_some()).then_some((value, value_span))
             }
@@ -960,7 +954,7 @@ impl Fact {
                 .and_then(|definition| definition.roles.iter().find(|binding| binding.name == role))
                 .map(|role| role.structural_slot());
             let slot = role_slot(&role, declared_slot);
-            let role_path = path.field(Roles).item(index)?;
+            let role_path = path.field(Roles)?.item(index)?;
             if let Some(reference) = reference.filter(|reference| reference.is_deictic()) {
                 if let Surface::Quote(quote) = &surface {
                     deictic.extend(quoted_span(
@@ -1024,7 +1018,7 @@ impl Fact {
                 ParticipantValue::Ungrounded => {
                     evidence.diagnostics.push((
                         AdmissionDiagnosticKind::UngroundedValue,
-                        role_path.field(FactField::Value),
+                        role_path.field(FactField::Value)?,
                     ));
                     continue;
                 }
@@ -1052,7 +1046,7 @@ impl Fact {
                 }
             };
             if let Some(name) = name {
-                let name_path = path.field(Roles).item(index)?.field(Name);
+                let name_path = path.field(Roles)?.item(index)?.field(Name)?;
                 match value {
                     CandidateSlot::Literal {
                         citation: CandidateCitation::Quote(CitationRef::Text(quote)),
@@ -1148,7 +1142,7 @@ impl Fact {
                         ProposedTimeUse::Standalone,
                         span.map(CitationRef::Text),
                     )
-                    .map_err(|reason| path.field(ValueTime).refuse(reason))?,
+                    .map_err(|reason| path.refuse_at(ValueTime, reason))?,
                 )),
             });
         }
@@ -1691,7 +1685,7 @@ impl Attribution {
         };
         let (Some(who), Some(spoken)) = (who, self.who.filter(|who| !unnamed_creator(who))) else {
             if relayed {
-                return Err(path.field(Who).refuse(ComposeReason::InvalidSource));
+                return Err(path.refuse_at(Who, ComposeReason::InvalidSource));
             }
             return Ok(vec![CandidateAttribution {
                 agent: CandidateAttributionAgent::Source(CandidateSourceRole::Creator),
@@ -1745,7 +1739,7 @@ impl Attribution {
             }
         };
         let mut chain = vec![step(spoken, &who, basis)];
-        let relay_path = path.field(RelayedBy);
+        let relay_path = path.field(RelayedBy)?;
         let relays = match self.relayed_by {
             Some(Relay::Single(relay)) => vec![relay],
             Some(Relay::Chain(relays)) if !relays.is_empty() => relays,

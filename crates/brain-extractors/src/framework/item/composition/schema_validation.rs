@@ -1,5 +1,5 @@
 use brain_core::nodes::assertion_derivation::{
-    ComposeReason, ComposeRefusal, FactField, FactFieldPath, FactPathSegment, MAX_SLOT_DOWNGRADES,
+    ComposeReason, ComposeRefusal, FactField, FactFieldPath, MAX_SLOT_DOWNGRADES,
 };
 use serde_json::Value;
 
@@ -23,9 +23,10 @@ pub fn check(
 ) -> Result<(), ComposeRefusal> {
     let invalid = || path.refuse(ComposeReason::InvalidSchema);
     if let Some(reference) = schema["$ref"].as_str() {
-        let target = response_schema()
-            .pointer(reference.strip_prefix('#').expect("local schema ref"))
-            .expect("embedded schema reference");
+        let target = reference
+            .strip_prefix('#')
+            .and_then(|pointer| response_schema().pointer(pointer))
+            .ok_or_else(invalid)?;
         return check(target, value, path, named, repairs);
     }
     if let Some(choices) = schema["anyOf"].as_array() {
@@ -61,13 +62,15 @@ pub fn check(
         return Err(fault);
     }
     if let Some(kind) = schema["type"].as_str() {
+        if !matches!(kind, "string" | "object" | "array" | "null" | "boolean") {
+            return Err(invalid());
+        }
         let matches = |value: &Value| match kind {
             "string" => value.is_string(),
             "object" => value.is_object(),
             "array" => value.is_array(),
             "null" => value.is_null(),
-            "boolean" => value.is_boolean(),
-            _ => unreachable!("embedded compose schema type"),
+            _ => value.is_boolean(),
         };
         if !matches(value) {
             let Some(repairs) = repairs.as_mut().filter(|_| named) else {
@@ -118,7 +121,7 @@ pub fn check(
             let item_path = if item_schema["type"] == "string" {
                 path
             } else {
-                item_path(path, index)?
+                path.item(index)?
             };
             check(item_schema, value, item_path, false, repairs)?;
         }
@@ -132,20 +135,7 @@ fn property_path(
     path: FactFieldPath,
     name: &str,
 ) -> Result<(FactField, FactFieldPath), ComposeRefusal> {
-    FactField::from_name(name)
-        .and_then(|field| {
-            path.child(FactPathSegment::Field(field))
-                .ok()
-                .map(|child| (field, child))
-        })
-        .ok_or_else(|| path.refuse(ComposeReason::InvalidSchema))
-}
-
-/// The location of array item `index` under `path`. An index past the path
-/// bound is over the limit; an array where no fact field path can hold an
-/// index refuses the fact as an invalid schema at `path`.
-fn item_path(path: FactFieldPath, index: usize) -> Result<FactFieldPath, ComposeRefusal> {
-    let index = u16::try_from(index).map_err(|_| path.refuse(ComposeReason::LimitExceeded))?;
-    path.child(FactPathSegment::Index(index))
-        .map_err(|_| path.refuse(ComposeReason::InvalidSchema))
+    let field =
+        FactField::from_name(name).ok_or_else(|| path.refuse(ComposeReason::InvalidSchema))?;
+    Ok((field, path.field(field)?))
 }

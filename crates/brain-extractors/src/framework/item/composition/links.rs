@@ -1,7 +1,7 @@
 use super::{
-    fact_path, AdmissionDiagnostic, AdmissionDiagnosticKind, CandidateCitation, CandidateOutcome,
-    CandidateRef, CandidateRole, CandidateSlot, ComposeFailure, ComposeInput, ComposedCandidate,
-    FactFieldPath, Links, Target, ValidationPath, WireLink, MAX_SLOT_DOWNGRADES,
+    compose_failure, fact_path, AdmissionDiagnostic, AdmissionDiagnosticKind, CandidateCitation,
+    CandidateOutcome, CandidateRef, CandidateRole, CandidateSlot, ComposeFailure, ComposeInput,
+    ComposedCandidate, FactFieldPath, Links, Target, ValidationPath, WireLink, MAX_SLOT_DOWNGRADES,
 };
 use brain_core::nodes::assertion_derivation::{
     AssertionCandidate, CandidateLink, FactField, FactLinkKind,
@@ -22,14 +22,14 @@ pub fn bind(
     let mut replaced = Vec::new();
     for (index, links) in pending {
         let mut bound = Vec::new();
-        let path = fact_path(index as u32).field(Links);
+        let path = fact_path(index as u32)
+            .field(Links)
+            .map_err(compose_failure)?;
         if let CandidateOutcome::Decoded(source) = &mut candidates[index].outcome {
             let affirmed = source.parts().polarity == Polarity::Positive;
             for (link_index, link) in links.into_iter().enumerate() {
-                let field = path
-                    .item(link_index)
-                    .map_err(|_| ComposeFailure::LimitExceeded)?;
-                let target_path = field.field(Target);
+                let field = path.item(link_index).map_err(compose_failure)?;
+                let target_path = field.field(Target).map_err(compose_failure)?;
                 let target = match identities.get(link.target.as_ref()) {
                     Some(Some(id)) => Some(CandidateRef::Local(*id)),
                     Some(None) => None,
@@ -44,7 +44,9 @@ pub fn bind(
                 };
                 match (relation, target) {
                     (Some(Relation::QuantitySubset), _) => {}
-                    (None, _) => diagnostics.push(diagnostic(field.field(FactField::Relation))),
+                    (None, _) => diagnostics.push(diagnostic(
+                        field.field(FactField::Relation).unwrap_or(field),
+                    )),
                     (Some(Relation::Link(kind)), Some(target)) => {
                         if let (true, true, CandidateRef::Local(id)) =
                             (affirmed, kind.replaces_target(), target)
@@ -120,7 +122,10 @@ fn deny_replaced_values(
             diagnostics.push(AdmissionDiagnostic {
                 ordinal: index as u32 + 1,
                 kind: AdmissionDiagnosticKind::ReplacedValueDenied,
-                path: Some(fact_path(index as u32).field(FactField::Polarity)),
+                path: Some({
+                    let fact = fact_path(index as u32);
+                    fact.field(FactField::Polarity).unwrap_or(fact)
+                }),
             });
         }
     }
@@ -317,7 +322,7 @@ mod tests {
     #[test]
     fn compose_link_shape_leaves_relation_labels_to_the_binder() {
         let schema = &response_schema()["$defs"]["link"];
-        let path = fact_path(0).field(Links).item(0).unwrap();
+        let path = fact_path(0).field(Links).unwrap().item(0).unwrap();
         for label in ["within_content_of", "correction"] {
             let mut value = json!({"relation": label, "target": "parent"});
             schema_validation::check(schema, &mut value, path, false, &mut None).unwrap();

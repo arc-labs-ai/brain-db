@@ -2445,6 +2445,39 @@ fn a_time_valued_value_is_typed_beside_the_time_it_holds_from() {
     }
 }
 
+/// A stated value time with neither a value nor a rule states nothing: the
+/// fact is kept without it, and the receipt names the value, since a value
+/// time has no anchor.
+#[test]
+fn a_value_time_without_value_or_rule_is_receipted_at_its_value_never_a_panic() {
+    let text = "Ana arrived in Lima.";
+    for precision in ["unknown", "day", ""] {
+        let mut row = fact(text);
+        row["value_time"] =
+            json!({"value": null, "precision": precision, "quote": null, "rule": null});
+        let output = fixture(text, json!({"assertions": [row]}));
+        assert!(rejections(&output).is_empty(), "{precision}: {output:?}");
+        let CandidateOutcome::Decoded(candidate) = &output.as_slice()[0].outcome else {
+            panic!("{precision}: admitted");
+        };
+        assert!(!candidate.parts().roles.iter().any(
+            |role| matches!(role, CandidateRole::Qualifier { label, .. } if label.as_ref() == STATED_TIME_VALUE)
+        ), "{precision}: no value qualifier");
+        let paths: Vec<_> = output
+            .diagnostics()
+            .iter()
+            .filter(|row| row.kind == AdmissionDiagnosticKind::TimePrecisionMismatch)
+            .filter_map(|row| row.path.map(|path| path.to_string()))
+            .collect();
+        let expected = if precision == "unknown" {
+            "facts[0].value_time.value"
+        } else {
+            "facts[0].value_time.precision"
+        };
+        assert_eq!(paths, [expected], "{precision}");
+    }
+}
+
 /// A fact whose value is no time states none: `value_time` null adds nothing.
 #[test]
 fn a_fact_without_a_time_value_has_no_value_qualifier() {

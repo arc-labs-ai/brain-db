@@ -411,9 +411,7 @@ impl<'a> ComposeInput<'a> {
             if let CandidateOutcome::Decoded(candidate) = &row.outcome {
                 let path = fact_path(row.ordinal);
                 let result = if duplicates.contains(&candidate.id()) {
-                    Err(path
-                        .field(FactField::Id)
-                        .refuse(ComposeReason::DuplicateIdentity))
+                    Err(path.refuse_at(FactField::Id, ComposeReason::DuplicateIdentity))
                 } else {
                     self.check_candidate(candidate, path)
                 };
@@ -461,27 +459,28 @@ impl<'a> ComposeInput<'a> {
             return Err(path.refuse(ComposeReason::SchemaMismatch));
         }
         self.verify_local_citation(parts.span)
-            .map_err(|reason| path.field(FactField::Quote).refuse(reason))?;
+            .map_err(|reason| path.refuse_at(FactField::Quote, reason))?;
         if let Some(predicate) = &parts.predicate {
             self.check_predicate(predicate)
-                .map_err(|reason| path.field(FactField::Predicate).refuse(reason))?;
+                .map_err(|reason| path.refuse_at(FactField::Predicate, reason))?;
         }
         for (group, fields) in [
             (FactField::Roles, &parts.roles),
             (FactField::Circumstances, &parts.circumstances),
         ] {
             for (index, field) in fields.iter().enumerate() {
-                let slot_path = path.field(group).item(index)?;
+                let slot_path = path.field(group)?.item(index)?;
                 let value = field.value();
                 match value {
                     CandidateSlot::Entity(entity) => self
                         .check_entity(entity.reference)
-                        .map_err(|reason| slot_path.field(FactField::Quote).refuse(reason))?,
+                        .map_err(|reason| slot_path.refuse_at(FactField::Quote, reason))?,
                     CandidateSlot::Time(time) => {
-                        let malformed = || {
-                            path.field(FactField::Time)
-                                .field(FactField::Quote)
-                                .refuse(ComposeReason::MalformedTime)
+                        let malformed = || match path.field(FactField::Time) {
+                            Ok(time) => {
+                                time.refuse_at(FactField::Quote, ComposeReason::MalformedTime)
+                            }
+                            Err(refusal) => refusal,
                         };
                         let span = time
                             .citation()
@@ -505,9 +504,8 @@ impl<'a> ComposeInput<'a> {
                     }
                     _ => {
                         if let Some(citation) = value.citation() {
-                            self.verify_citation(citation).map_err(|reason| {
-                                slot_path.field(FactField::Quote).refuse(reason)
-                            })?;
+                            self.verify_citation(citation)
+                                .map_err(|reason| slot_path.refuse_at(FactField::Quote, reason))?;
                         }
                     }
                 }
@@ -518,7 +516,7 @@ impl<'a> ComposeInput<'a> {
             }
         }
         for step in &parts.attribution {
-            let source = path.field(FactField::Source);
+            let source = path.field(FactField::Source)?;
             if let Some(span) = step.span {
                 self.verify_citation(span)
                     .map_err(|reason| source.refuse(reason))?;
@@ -531,18 +529,14 @@ impl<'a> ComposeInput<'a> {
         for target in candidate.references() {
             match target {
                 CandidateRef::Local(0) => {
-                    return Err(path
-                        .field(FactField::Links)
-                        .refuse(ComposeReason::InvalidReference))
+                    return Err(path.refuse_at(FactField::Links, ComposeReason::InvalidReference))
                 }
                 CandidateRef::Carried(id)
                     if !self.followup.is_some_and(|followup| {
                         followup.prior.iter().any(|row| row.ordinal == id)
                     }) =>
                 {
-                    return Err(path
-                        .field(FactField::Links)
-                        .refuse(ComposeReason::InvalidReference));
+                    return Err(path.refuse_at(FactField::Links, ComposeReason::InvalidReference));
                 }
                 _ => {}
             }

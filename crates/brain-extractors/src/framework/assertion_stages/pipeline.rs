@@ -823,9 +823,13 @@ impl Merged {
                     self.diagnostics.push(AdmissionDiagnostic {
                         ordinal: candidate.id(),
                         kind: brain_core::nodes::assertion_derivation::AdmissionDiagnosticKind::InvalidFactLink,
-                        path: Some(super::super::fact_validation::ValidationPath::field(
-                            path, brain_core::nodes::assertion_derivation::FactField::Links,
-                        )),
+                        path: Some(
+                            super::super::fact_validation::ValidationPath::field(
+                                path,
+                                brain_core::nodes::assertion_derivation::FactField::Links,
+                            )
+                            .unwrap_or(path),
+                        ),
                     });
                 }
             }
