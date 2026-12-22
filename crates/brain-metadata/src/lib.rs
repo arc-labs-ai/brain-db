@@ -29,6 +29,7 @@ pub mod erasure_receipt;
 mod evidence_reclaim;
 pub mod extraction;
 pub mod extractor;
+pub mod facet;
 pub mod frame_crypto;
 pub mod frames;
 mod generation_keys;
