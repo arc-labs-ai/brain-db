@@ -14,16 +14,21 @@
 //!   with one class ("tournament", "dog"), read from whichever side is cheaper;
 //! - [`FacetKey::Holds`] — the holder's `brain:holds` claims.
 //!
-//! A **member** is one affirming, non-tombstoned claim of the holder under the
-//! key. Its currency and modality are returned, never filtered on, so a claim
-//! that ended or an intended one is marked rather than counted silently. A
-//! claim the store withdrew, voided, left unsupported or holds as stale is not a
-//! member, and neither is one whose validity window has not opened yet.
+//! A **member** is one distinct value the holder has under the key: the value
+//! entity, followed to the end of its merge chain, or the literal with case and
+//! spacing folded. Every affirming, non-tombstoned claim of the holder about
+//! that value is grouped under it, so a turtle the holder holds and also fed is
+//! one member, and [`FacetView::total`] counts members, never claims. A member
+//! carries its most current claim's currency and modality, returned rather than
+//! filtered on, so a claim that ended or an intended one is marked rather than
+//! counted silently. A claim the store withdrew, voided, left unsupported or
+//! holds as stale is not grouped, and neither is one whose validity window has
+//! not opened yet.
 //!
-//! An **occurrence** is one dated telling of a member: its identity is the
-//! statement plus the event day, or, for a claim with no event time, the day a
-//! citing memory was recorded. A win retold twice on one day is one occurrence;
-//! wins on nine days are nine.
+//! An **occurrence** is one dated telling of a member: per claim, the event day,
+//! or, for a claim with no event time, the day a citing memory was recorded; a
+//! memory citing several of a member's claims is one occurrence of it. A win
+//! retold twice on one day is one occurrence; wins on nine days are nine.
 //!
 //! Every read is bounded. [`FacetBudget`] meters row reads, listed occurrences
 //! and an optional deadline across every facet of one request; a facet lists at
@@ -32,15 +37,17 @@
 //! in [`FacetView::truncation`] and keeps the count it scanned. Work is
 //! proportional to the rows touched, never to the size of the space.
 
+use std::collections::HashMap;
 use std::time::Instant;
 
 use brain_core::{
     ClaimModality, Currency, EntityId, EntityTypeId, EvidenceEntry, EvidenceRef, MemoryId,
-    PredicateId, Statement, StatementId, StatementKind, StatementObject,
+    PredicateId, Statement, StatementId, StatementKind, StatementObject, StatementValue,
 };
 use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 use smallvec::SmallVec;
 
+use crate::entity::ops::{entity_identity_get, EntityOpError};
 use crate::schema::predicate::{
     predicate_id_by_qname, predicate_lookup_by_qname, PredicateOpError,
 };
@@ -74,6 +81,10 @@ const SUBJECT_SIDE_ROWS: u32 = 3;
 /// Estimated rows the class side reads per class member: the class row, an
 /// object-index range holding about two claims, and their primary rows.
 const CLASS_SIDE_ROWS: u32 = 5;
+/// The side choice of a class read spends at most one in this many of the
+/// rows left to the read, so a read whose both sides exceed its budget still
+/// has rows to list members with.
+const CLASS_PROBE_SHARE: u32 = 4;
 
 /// The system predicate holdings are filed under, `brain:holds`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -213,19 +224,26 @@ pub struct Occurrence {
     pub citations: u32,
 }
 
-/// One claim of the holder under the facet's key.
+/// Most merge redirects a member's value entity is followed through.
+const MAX_VALUE_HOPS: usize = 8;
+
+/// One distinct value of the holder under the facet's key, with every claim
+/// about it grouped. `statement` and the claim fields are the most current
+/// grouped claim's.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FacetMember {
     pub statement: StatementId,
+    /// Every grouped claim, `statement` first.
+    pub claims: Vec<StatementId>,
     pub predicate: PredicateId,
     pub value: StatementObject,
     pub kind: StatementKind,
     pub modality: ClaimModality,
     pub currency: MemberCurrency,
     pub event_at_unix_nanos: Option<u64>,
-    /// At most [`MAX_MEMBER_OCCURRENCES`], earliest first.
+    /// At most [`MAX_MEMBER_OCCURRENCES`], earliest first, one per memory.
     pub occurrences: Vec<Occurrence>,
-    /// Distinct occurrences of this member, listed or not.
+    /// Distinct occurrences of this member over its claims, listed or not.
     pub occurrence_total: u32,
     /// The other holder of a two-holder read holds the same value entity.
     pub shared: bool,
@@ -404,6 +422,8 @@ pub enum FacetReadError {
     Storage(#[from] redb::StorageError),
     #[error("facet statement: {0}")]
     Statement(#[from] StatementOpError),
+    #[error("facet value entity: {0}")]
+    Entity(#[from] EntityOpError),
 }
 
 /// Read the facet of `holder` under `key` in `scope` at `now`, spending from
@@ -428,6 +448,7 @@ pub fn read_facet(
         members: Vec::new(),
         total: 0,
         budget,
+        grouping: Grouping::default(),
     };
     match key {
         FacetKey::Relation(senses) => {
@@ -441,6 +462,7 @@ pub fn read_facet(
             ClassSide::Class => scan.class_side(*class)?,
         },
     }
+    scan.list_occurrences();
     let truncation = scan
         .budget
         .exhausted()
@@ -470,6 +492,39 @@ struct Scan<'a, 'b> {
     members: Vec<FacetMember>,
     total: u32,
     budget: &'b mut FacetBudget,
+    grouping: Grouping,
+}
+
+/// What a scan knows of the values it met.
+#[derive(Default)]
+struct Grouping {
+    /// The value of each listed member, by index.
+    listed: Vec<MemberValue>,
+    /// Every distinct occurrence of each listed member, by index.
+    told: Vec<Vec<Occurrence>>,
+    /// Values counted past the member cap.
+    unlisted: Vec<MemberValue>,
+    /// Each value entity met, resolved to the end of its merge chain.
+    survivors: HashMap<EntityId, EntityId>,
+}
+
+/// The identity of a member.
+#[derive(Clone, Debug, PartialEq)]
+enum MemberValue {
+    Entity(EntityId),
+    /// A text literal with case folded and runs of whitespace collapsed.
+    Text(String),
+    Other(StatementObject),
+}
+
+/// How current a grouped claim is; the member shows its most current claim.
+const fn currency_rank(currency: MemberCurrency) -> u8 {
+    match currency {
+        MemberCurrency::Current => 4,
+        MemberCurrency::Contested => 3,
+        MemberCurrency::Ended => 2,
+        MemberCurrency::Superseded => 1,
+    }
 }
 
 impl Scan<'_, '_> {
@@ -553,7 +608,9 @@ impl Scan<'_, '_> {
     /// Choose the side of a class read by walking the holder's claim index and
     /// the class's entity index in step, weighted by the rows each side reads
     /// per index row, until one side ends no dearer than the other has already
-    /// cost. The probe reads at most twice the cheaper side's index rows.
+    /// cost. The probe reads at most twice the cheaper side's index rows and
+    /// at most [`CLASS_PROBE_SHARE`]'s share of the rows left; a probe that
+    /// reaches its share takes the side that has cost less so far.
     fn cheaper_class_side(&mut self, class: EntityTypeId) -> Result<ClassSide, FacetReadError> {
         let by_subject = self.rtxn.open_table(STATEMENTS_BY_SUBJECT_ID_TABLE)?;
         let by_class = self.rtxn.open_table(ENTITIES_BY_CLASS_TABLE)?;
@@ -563,6 +620,7 @@ impl Scan<'_, '_> {
         let mut class_rows = by_class.range(c_lo..=c_hi)?;
         let (mut subject_cost, mut class_cost) = (0u32, 0u32);
         let (mut subject_done, mut class_done) = (false, false);
+        let mut probe_left = (self.budget.rows_left() / CLASS_PROBE_SHARE).max(1);
         loop {
             if subject_done && subject_cost <= class_cost {
                 return Ok(ClassSide::Subject);
@@ -570,13 +628,14 @@ impl Scan<'_, '_> {
             if class_done && class_cost <= subject_cost {
                 return Ok(ClassSide::Class);
             }
-            if !self.budget.charge() {
+            if probe_left == 0 || !self.budget.charge() {
                 return Ok(if class_cost < subject_cost {
                     ClassSide::Class
                 } else {
                     ClassSide::Subject
                 });
             }
+            probe_left -= 1;
             let advance_subject = !subject_done && (class_done || subject_cost <= class_cost);
             if advance_subject {
                 match subject_rows.next() {
@@ -605,8 +664,9 @@ impl Scan<'_, '_> {
         Ok(statement_get(self.rtxn, id)?)
     }
 
-    /// Count `statement` when it is a member, and list it while the facet has
-    /// room. A member past the cap is counted without reading its evidence.
+    /// Group `statement` under its value when it qualifies: a new value is
+    /// counted and listed while the facet has room; a value already met keeps
+    /// one member. A value past the cap is counted without reading evidence.
     fn consider(&mut self, statement: Statement) -> Result<(), FacetReadError> {
         if statement.polarity.is_denied() {
             return Ok(());
@@ -614,10 +674,27 @@ impl Scan<'_, '_> {
         let Some(currency) = MemberCurrency::of(&statement, self.now_unix_nanos) else {
             return Ok(());
         };
-        self.total = self.total.saturating_add(1);
-        if self.members.len() == MAX_FACET_MEMBERS {
+        let Some(value) = self.member_value(&statement.object)? else {
             return Ok(());
+        };
+        let listed = self
+            .grouping
+            .listed
+            .iter()
+            .position(|known| *known == value);
+        if listed.is_none() {
+            if self.grouping.unlisted.contains(&value) {
+                return Ok(());
+            }
+            self.total = self.total.saturating_add(1);
+            if self.members.len() == MAX_FACET_MEMBERS {
+                self.grouping.unlisted.push(value);
+                return Ok(());
+            }
         }
+        let Some(told) = self.told(&statement)? else {
+            return Ok(());
+        };
         let Statement {
             id,
             kind,
@@ -625,52 +702,133 @@ impl Scan<'_, '_> {
             object,
             modality,
             event_at_unix_nanos,
-            evidence,
             ..
         } = statement;
-        let (occurrences, occurrence_total) = match evidence {
-            EvidenceRef::Inline(mut entries) => {
-                self.occurrences(entries.as_mut_slice(), event_at_unix_nanos)
-            }
-            EvidenceRef::Overflow(overflow) => {
-                if self.budget.charge() {
-                    let mut entries = evidence_overflow_load(self.rtxn, self.scope, overflow)?
-                        .unwrap_or_default();
-                    self.occurrences(&mut entries, event_at_unix_nanos)
-                } else {
-                    (Vec::new(), 0)
-                }
-            }
+        let object = match &value {
+            MemberValue::Entity(survivor) => StatementObject::Entity(*survivor),
+            MemberValue::Text(_) | MemberValue::Other(_) => object,
         };
-        self.members.push(FacetMember {
-            statement: id,
-            predicate,
-            value: object,
-            kind,
-            modality,
-            currency,
-            event_at_unix_nanos,
-            occurrences,
-            occurrence_total,
-            shared: false,
-        });
+        let Some(at) = listed else {
+            self.grouping.listed.push(value);
+            self.grouping.told.push(told);
+            self.members.push(FacetMember {
+                statement: id,
+                claims: vec![id],
+                predicate,
+                value: object,
+                kind,
+                modality,
+                currency,
+                event_at_unix_nanos,
+                occurrences: Vec::new(),
+                occurrence_total: 0,
+                shared: false,
+            });
+            return Ok(());
+        };
+        let member = &mut self.members[at];
+        if currency_rank(currency) > currency_rank(member.currency) {
+            member.statement = id;
+            member.claims.insert(0, id);
+            member.predicate = predicate;
+            member.kind = kind;
+            member.modality = modality;
+            member.currency = currency;
+            member.event_at_unix_nanos = event_at_unix_nanos;
+        } else {
+            member.claims.push(id);
+        }
+        let known = &mut self.grouping.told[at];
+        for occurrence in told {
+            match known
+                .iter_mut()
+                .find(|seen| seen.memory == occurrence.memory)
+            {
+                Some(seen) => {
+                    seen.at_unix_nanos = seen.at_unix_nanos.min(occurrence.at_unix_nanos);
+                    seen.citations = seen.citations.max(occurrence.citations);
+                }
+                None => known.push(occurrence),
+            }
+        }
         Ok(())
     }
 
-    fn occurrences(
+    /// The member `object` belongs to; `None` once the budget stops the
+    /// read of its merge chain.
+    fn member_value(
         &mut self,
-        entries: &mut [EvidenceEntry],
-        event_at_unix_nanos: Option<u64>,
-    ) -> (Vec<Occurrence>, u32) {
-        let reserved = self.budget.take_occurrences(MAX_MEMBER_OCCURRENCES);
-        let mut listed = Vec::new();
-        let total = occurrences_of(entries, event_at_unix_nanos, &mut |occurrence| {
-            if listed.len() < reserved {
-                listed.push(occurrence);
+        object: &StatementObject,
+    ) -> Result<Option<MemberValue>, FacetReadError> {
+        Ok(Some(match object {
+            StatementObject::Entity(entity) => match self.survivor(*entity)? {
+                Some(survivor) => MemberValue::Entity(survivor),
+                None => return Ok(None),
+            },
+            StatementObject::Value(StatementValue::Text(text)) => MemberValue::Text(
+                text.split_whitespace()
+                    .map(str::to_lowercase)
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            ),
+            other => MemberValue::Other(other.clone()),
+        }))
+    }
+
+    /// `entity` at the end of its merge chain, one row per hop, read once per
+    /// scan. An entity without a row is its own end.
+    fn survivor(&mut self, entity: EntityId) -> Result<Option<EntityId>, FacetReadError> {
+        if let Some(survivor) = self.grouping.survivors.get(&entity) {
+            return Ok(Some(*survivor));
+        }
+        let mut current = entity;
+        for _ in 0..MAX_VALUE_HOPS {
+            if !self.budget.charge() {
+                return Ok(None);
             }
-        });
-        self.budget.refund_occurrences(reserved - listed.len());
-        (listed, total)
+            match entity_identity_get(self.rtxn, current)?.and_then(|row| row.merged_into()) {
+                Some(next) => current = next,
+                None => break,
+            }
+        }
+        self.grouping.survivors.insert(entity, current);
+        Ok(Some(current))
+    }
+
+    /// Every distinct occurrence `statement`'s evidence tells; `None` once
+    /// the budget stops the read of overflowed evidence.
+    fn told(&mut self, statement: &Statement) -> Result<Option<Vec<Occurrence>>, FacetReadError> {
+        let mut entries = match &statement.evidence {
+            EvidenceRef::Inline(entries) => entries.to_vec(),
+            EvidenceRef::Overflow(overflow) => {
+                if !self.budget.charge() {
+                    return Ok(None);
+                }
+                evidence_overflow_load(self.rtxn, self.scope, *overflow)?.unwrap_or_default()
+            }
+        };
+        let mut told = Vec::new();
+        occurrences_of(
+            &mut entries,
+            statement.event_at_unix_nanos,
+            &mut |occurrence| {
+                told.push(occurrence);
+            },
+        );
+        Ok(Some(told))
+    }
+
+    /// List each member's earliest occurrences, member by member, from the
+    /// request's occurrence pool, and count every distinct one.
+    fn list_occurrences(&mut self) {
+        for (member, told) in self.members.iter_mut().zip(&mut self.grouping.told) {
+            told.sort_unstable_by_key(|occurrence| (occurrence.at_unix_nanos, occurrence.memory));
+            member.occurrence_total = u32::try_from(told.len()).unwrap_or(u32::MAX);
+            let reserved = self.budget.take_occurrences(MAX_MEMBER_OCCURRENCES);
+            member.occurrences = told.iter().take(reserved).copied().collect();
+            self.budget
+                .refund_occurrences(reserved - member.occurrences.len());
+        }
     }
 }
 
@@ -885,6 +1043,7 @@ mod tests {
             members: Vec::new(),
             total: 0,
             budget: &mut budget,
+            grouping: Grouping::default(),
         };
         let class = EntityTypeId::from(class);
         match side {
@@ -1013,7 +1172,8 @@ mod tests {
 
         let rtxn = db.read_txn().unwrap();
         let key = relation(&[10]);
-        let mut budget = FacetBudget::new(7, MAX_REQUEST_OCCURRENCES, None);
+        // Each member reads its cell row, its primary row and its value entity.
+        let mut budget = FacetBudget::new(10, MAX_REQUEST_OCCURRENCES, None);
         let view = read_facet(&rtxn, scope(), nate, &key, NOW, &mut budget).unwrap();
         assert_eq!(view.truncation(), Some(Truncation::Budget));
         assert_eq!(view.members().len(), 3);
@@ -1023,6 +1183,46 @@ mod tests {
         let next = read_facet(&rtxn, scope(), nate, &key, NOW, &mut budget).unwrap();
         assert!(next.members().is_empty());
         assert_eq!(next.truncation(), Some(Truncation::Budget));
+    }
+
+    #[test]
+    fn a_class_read_larger_than_the_budget_on_both_sides_still_lists_members() {
+        const GAME: u32 = 901;
+        let (_dir, db) = open();
+        let nate = entity(1);
+        let games: Vec<EntityId> = (0..300u32)
+            .map(|i| {
+                let mut bytes = [0x40; 16];
+                bytes[12..].copy_from_slice(&i.to_be_bytes());
+                EntityId::from_bytes(bytes)
+            })
+            .collect();
+        for game in &games {
+            tag(&db, scope(), *game, GAME);
+        }
+        let claims: Vec<Statement> = games
+            .iter()
+            .map(|game| claim(nate, 10, StatementObject::Entity(*game)))
+            .collect();
+        put(&db, scope(), &claims);
+
+        let rtxn = db.read_txn().unwrap();
+        let mut budget = FacetBudget::new(200, MAX_REQUEST_OCCURRENCES, None);
+        let view = read_facet(
+            &rtxn,
+            scope(),
+            nate,
+            &FacetKey::Class(EntityTypeId::from(GAME)),
+            NOW,
+            &mut budget,
+        )
+        .unwrap();
+        assert_eq!(view.truncation(), Some(Truncation::Budget));
+        assert!(
+            !view.members().is_empty(),
+            "choosing a side leaves rows to read members with"
+        );
+        assert!(view.total() as usize >= view.members().len());
     }
 
     #[test]
@@ -1207,6 +1407,86 @@ mod tests {
         );
         assert!(holds_claims(&rtxn, other_space(), turtles, holds, NOW, 16).is_empty());
         assert!(holds_claims(&rtxn, scope(), turtles, holds, NOW, 0).is_empty());
+    }
+
+    #[test]
+    fn a_thing_the_holder_holds_and_acts_on_is_one_member_with_every_claims_occurrences() {
+        const TURTLE: u32 = 903;
+        let (_dir, db) = open();
+        let holds = {
+            let rtxn = db.read_txn().unwrap();
+            HoldsPredicate::resolve(&rtxn)
+                .unwrap()
+                .expect("brain:holds seeded")
+        };
+        let (nate, shell0, shell1) = (entity(1), entity(30), entity(31));
+        tag(&db, scope(), shell0, TURTLE);
+        tag(&db, scope(), shell1, TURTLE);
+        // "I fed my turtle Shell0": one memory files the feeding and the holding.
+        let mut held0 = claim(nate, holds.id().raw(), StatementObject::Entity(shell0));
+        held0.evidence = cite(&[(1, NOW)]);
+        let mut fed0 = claim(nate, 10, StatementObject::Entity(shell0));
+        fed0.evidence = cite(&[(1, NOW)]);
+        // Shell1 is held as told one day and fed as told the next.
+        let mut held1 = claim(nate, holds.id().raw(), StatementObject::Entity(shell1));
+        held1.evidence = cite(&[(3, NOW + DAY)]);
+        let mut fed1 = claim(nate, 10, StatementObject::Entity(shell1));
+        fed1.evidence = cite(&[(4, NOW + 2 * DAY)]);
+        let claims = [held0.id, fed0.id, held1.id, fed1.id];
+        put(&db, scope(), &[held0, fed0, held1, fed1]);
+
+        let view = read(&db, nate, &FacetKey::Class(EntityTypeId::from(TURTLE)));
+        assert_eq!(view.total(), 2, "two turtles, four claims");
+        assert_eq!(view.truncation(), None);
+        let member = |turtle: EntityId| {
+            view.members()
+                .iter()
+                .find(|member| member.value.as_entity() == Some(turtle))
+                .expect("each turtle is a member")
+        };
+        let (first, second) = (member(shell0), member(shell1));
+        let mut grouped = first.claims.clone();
+        grouped.sort_unstable();
+        let mut expected = vec![claims[0], claims[1]];
+        expected.sort_unstable();
+        assert_eq!(grouped, expected);
+        assert_eq!(first.occurrence_total, 1, "one memory telling both claims");
+        assert_eq!(first.occurrences[0].memory, memory(1));
+        assert_eq!(second.claims.len(), 2);
+        assert_eq!(second.occurrence_total, 2);
+        assert_eq!(
+            second
+                .occurrences
+                .iter()
+                .map(|occurrence| occurrence.memory)
+                .collect::<Vec<_>>(),
+            [memory(3), memory(4)]
+        );
+    }
+
+    #[test]
+    fn literals_differing_only_in_case_and_spacing_are_one_member() {
+        let (_dir, db) = open();
+        let nate = entity(1);
+        let text = |value: &str| StatementObject::Value(StatementValue::Text(value.into()));
+        let mut first = claim(nate, 10, text("Rock  climbing"));
+        first.evidence = cite(&[(1, NOW)]);
+        let mut second = claim(nate, 10, text("rock climbing"));
+        second.evidence = cite(&[(2, NOW + DAY)]);
+        put(
+            &db,
+            scope(),
+            &[first, second, claim(nate, 10, text("chess"))],
+        );
+
+        let view = read(&db, nate, &relation(&[10]));
+        assert_eq!(view.total(), 2);
+        let climbing = view
+            .members()
+            .iter()
+            .find(|member| member.claims.len() == 2)
+            .expect("both spellings grouped");
+        assert_eq!(climbing.occurrence_total, 2);
     }
 
     #[test]

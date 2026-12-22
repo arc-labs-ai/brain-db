@@ -1,0 +1,417 @@
+//! A holder's facet through RECALL: every member under a relation or class
+//! key past the ranked page, dated occurrences and an exact total, kept in
+//! step with supersession, FORGET and entity merges, and bounded by the
+//! request's row budget.
+
+use brain_core::EntityTypeId;
+use brain_metadata::entity::merge::{merge_entity, MergeActor};
+use brain_metadata::facet::MAX_REQUEST_ROW_READS;
+use brain_metadata::MetadataDb;
+use brain_protocol::ops::memory::FacetView;
+
+use super::*;
+
+const HOLDER: &str = "Nate";
+const RIVAL: &str = "Joanna";
+const WON: &str = "won";
+const WINS: usize = 9;
+const DAY: u64 = 86_400_000_000_000;
+/// 2026-01-01T00:00:00Z.
+const FIRST_DAY: u64 = 1_767_225_600_000_000_000;
+
+/// The open class `label`, interned in `space`.
+fn class(corpus: &Corpus, txn: &StatementWriteTransaction, label: &str) -> EntityTypeId {
+    intern_open_class_type(
+        txn,
+        corpus.scope(corpus.0.space),
+        &OpenClassName::parse(label).unwrap(),
+        1,
+    )
+    .unwrap()
+}
+
+fn tag(corpus: &Corpus, txn: &StatementWriteTransaction, entity: EntityId, class: EntityTypeId) {
+    tag_entity_class(
+        &mut txn.open_table(ENTITIES_BY_CLASS_TABLE).unwrap(),
+        &mut txn.open_table(CLASSES_BY_ENTITY_TABLE).unwrap(),
+        corpus.scope(corpus.0.space),
+        entity,
+        class,
+    )
+    .unwrap();
+}
+
+/// `holder` won `thing` on `day`, as `source` tells it.
+fn win(
+    corpus: &Corpus,
+    txn: &StatementWriteTransaction,
+    (holder, won): (EntityId, PredicateId),
+    thing: EntityId,
+    source: MemoryId,
+    day: u64,
+) -> StatementId {
+    let recorded_at = Corpus::source(txn, source).ingested_at;
+    let mut statement = Corpus::statement(holder, won, source, "", recorded_at, Some(day));
+    statement.object = StatementObject::Entity(thing);
+    corpus.insert(txn, &statement, source)
+}
+
+/// Nate's wins: one tournament per memory, each memory in its own session
+/// and each win on its own day; and one tournament Joanna won.
+struct Tournaments {
+    holder: EntityId,
+    sources: Vec<MemoryId>,
+    tournaments: Vec<EntityId>,
+    rival_source: MemoryId,
+}
+
+fn tournaments(corpus: &Corpus) -> Tournaments {
+    let space = corpus.0.space;
+    let sources: Vec<MemoryId> = (0..WINS)
+        .map(|index| {
+            corpus.seed(
+                &format!("{HOLDER} won the Harbor Open {index} this weekend!"),
+                100 + index as u64,
+            )
+        })
+        .collect();
+    let rival_source = corpus.seed(&format!("{RIVAL} won the Valley Cup."), 200);
+    let db = redb::Database::open(corpus.0.paths.records()).unwrap();
+    let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+    let won = Corpus::predicate(&txn, corpus.scope(space), WON);
+    let tournament = class(corpus, &txn, "tournament");
+    let holder = corpus.entity(&txn, space, HOLDER, sources[0]);
+    let mut tournaments = Vec::new();
+    for (index, source) in sources.iter().enumerate() {
+        corpus.mention(&txn, holder, *source, HOLDER);
+        let thing = corpus.entity(&txn, space, &format!("Harbor Open {index}"), *source);
+        tag(corpus, &txn, thing, tournament);
+        win(
+            corpus,
+            &txn,
+            (holder, won),
+            thing,
+            *source,
+            FIRST_DAY + index as u64 * DAY,
+        );
+        tournaments.push(thing);
+    }
+    let rival = corpus.entity(&txn, space, RIVAL, rival_source);
+    let valley = corpus.entity(&txn, space, "Valley Cup", rival_source);
+    tag(corpus, &txn, valley, tournament);
+    win(corpus, &txn, (rival, won), valley, rival_source, FIRST_DAY);
+    txn.commit().unwrap();
+    Tournaments {
+        holder,
+        sources,
+        tournaments,
+        rival_source,
+    }
+}
+
+fn how_many_won(max_results: u32) -> RecallRequest {
+    RecallRequest {
+        max_results,
+        ..request(&format!("How many tournaments has {HOLDER} won?"), "")
+    }
+}
+
+/// The frame's facet of `holder` under the key labelled `label`.
+fn facet<'a>(
+    frame: &'a RecallResponseFrame,
+    holder: EntityId,
+    kind: FacetKeyKindWire,
+    label: &str,
+) -> Option<&'a FacetView> {
+    frame.facets.iter().find(|facet| {
+        facet.holder().id == holder.to_bytes()
+            && facet.key().kind == kind
+            && facet.key().label == label
+    })
+}
+
+/// The entity ids a facet's members are valued by, sorted.
+fn member_values(facet: &FacetView) -> Vec<[u8; 16]> {
+    let mut values: Vec<[u8; 16]> = facet
+        .members()
+        .iter()
+        .map(|member| match &member.claim.value {
+            ClaimValueWire::Entity { entity, .. } => entity.id,
+            other => panic!("a win is valued by the tournament: {other:?}"),
+        })
+        .collect();
+    values.sort_unstable();
+    values
+}
+
+fn sorted_ids(entities: &[EntityId]) -> Vec<[u8; 16]> {
+    let mut ids: Vec<[u8; 16]> = entities.iter().map(|entity| entity.to_bytes()).collect();
+    ids.sort_unstable();
+    ids
+}
+
+#[test]
+fn how_many_tournaments_a_holder_won_lists_every_win_past_the_page_dated_with_an_exact_total() {
+    run_in_glommio(|| async {
+        let corpus = Corpus::new();
+        let told = tournaments(&corpus);
+
+        let frame = corpus.recall(how_many_won(3), None).await.unwrap();
+        assert!(frame.memories.len() <= 3, "the ranked page keeps its size");
+        let facet = facet(&frame, told.holder, FacetKeyKindWire::Class, "tournament")
+            .expect("the plural answer type binds the tournament class for the holder");
+        assert_eq!(facet.holder().name.as_deref(), Some(HOLDER));
+        assert_eq!(facet.total() as usize, WINS, "the total is exact");
+        assert!(!facet.truncated());
+        assert_eq!(member_values(facet), sorted_ids(&told.tournaments));
+        let mut dated: Vec<(u128, u64)> = Vec::new();
+        for member in facet.members() {
+            assert_eq!(member.claim.currency, ClaimCurrencyWire::Current);
+            assert_eq!(member.claim.kind, ClaimKindWire::Event);
+            assert_eq!(member.occurrences.len(), 1, "one telling is one occurrence");
+            let occurrence = &member.occurrences[0];
+            assert_eq!(
+                Some(occurrence.at_unix_nanos),
+                member.claim.event_at_unix_nanos,
+                "an occurrence is dated by the win"
+            );
+            assert!(occurrence.quote.as_str().contains("Harbor Open"));
+            dated.push((occurrence.memory_id, occurrence.at_unix_nanos));
+        }
+        dated.sort_unstable();
+        let mut expected: Vec<(u128, u64)> = told
+            .sources
+            .iter()
+            .enumerate()
+            .map(|(index, source)| (source.raw(), FIRST_DAY + index as u64 * DAY))
+            .collect();
+        expected.sort_unstable();
+        assert_eq!(dated, expected, "every win occurred once, on its own day");
+        assert!(
+            frame
+                .facets
+                .iter()
+                .all(|facet| facet.holder().id == told.holder.to_bytes()),
+            "the other person's wins are never a facet of the holder"
+        );
+        let cited: Vec<u128> = frame
+            .facets
+            .iter()
+            .flat_map(|facet| facet.members())
+            .flat_map(|member| member.occurrences.iter())
+            .map(|occurrence| occurrence.memory_id)
+            .collect();
+        assert!(
+            !cited.contains(&told.rival_source.raw()),
+            "the other person's win is never a member"
+        );
+    });
+}
+
+#[test]
+fn forgetting_the_memory_that_told_one_win_drops_that_win_from_the_facet() {
+    run_in_glommio(|| async {
+        let corpus = Corpus::new();
+        let told = tournaments(&corpus);
+
+        corpus.hard_forget(told.sources[4]);
+
+        let frame = corpus.recall(how_many_won(3), None).await.unwrap();
+        let facet = facet(&frame, told.holder, FacetKeyKindWire::Class, "tournament")
+            .expect("the remaining wins are still a facet");
+        assert_eq!(facet.total() as usize, WINS - 1);
+        assert!(!facet.truncated());
+        let mut remaining = told.tournaments.clone();
+        remaining.remove(4);
+        assert_eq!(member_values(facet), sorted_ids(&remaining));
+        assert!(facet
+            .members()
+            .iter()
+            .flat_map(|member| member.occurrences.iter())
+            .all(|occurrence| occurrence.memory_id != told.sources[4].raw()));
+    });
+}
+
+#[test]
+fn a_holders_superseded_value_is_listed_as_superseded_beside_its_current_successor() {
+    run_in_glommio(|| async {
+        let corpus = Corpus::new();
+        let space = corpus.0.space;
+        let earlier_source = corpus.seed("Avery North works in receiving.", 1);
+        let later_source = corpus.seed("Avery North moved to shipping.", 2);
+        let db = redb::Database::open(corpus.0.paths.records()).unwrap();
+        let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+        let assignment = predicate_intern(
+            &txn,
+            DeclScope::space("facts", corpus.scope(space).space_id_bytes),
+            "assignment",
+            Some(StatementKind::Fact),
+            ObjectConstraint::ANY,
+            1,
+            "",
+            true,
+            1,
+        )
+        .unwrap();
+        let holder = corpus.entity(&txn, space, NAME, earlier_source);
+        corpus.mention(&txn, holder, later_source, NAME);
+        let mut earlier =
+            Corpus::statement(holder, assignment, earlier_source, "receiving", 2, None);
+        earlier.valid_from_unix_nanos = Some(2);
+        let mut later = Corpus::statement(holder, assignment, later_source, "shipping", 4, None);
+        later.valid_from_unix_nanos = Some(4);
+        corpus.insert(&txn, &earlier, earlier_source);
+        corpus.insert(&txn, &later, later_source);
+        txn.commit().unwrap();
+        drop(db);
+
+        let frame = corpus
+            .recall(request("Avery North assignment", ""), None)
+            .await
+            .unwrap();
+        let facet = facet(&frame, holder, FacetKeyKindWire::Relation, "assignment")
+            .expect("a holder's two values under one relation are a facet");
+        assert_eq!(facet.total(), 2);
+        let mut currencies: Vec<(String, ClaimCurrencyWire)> = facet
+            .members()
+            .iter()
+            .map(|member| {
+                let ClaimValueWire::Literal { text } = &member.claim.value else {
+                    panic!("an assignment is a literal");
+                };
+                (text.clone(), member.claim.currency)
+            })
+            .collect();
+        currencies.sort_by(|left, right| left.0.cmp(&right.0));
+        assert_eq!(
+            currencies,
+            [
+                ("receiving".to_owned(), ClaimCurrencyWire::Superseded),
+                ("shipping".to_owned(), ClaimCurrencyWire::Current),
+            ]
+        );
+    });
+}
+
+/// Nate's tournaments and two championship entities, each the same thing as
+/// one of his first two wins; merged into those wins when `merged`.
+fn championships(merged: bool) -> (Corpus, Tournaments) {
+    let corpus = Corpus::new();
+    let told = tournaments(&corpus);
+    let space = corpus.0.space;
+    let source = corpus.seed("The Harbor Opens are championships too.", 300);
+    let db = MetadataDb::open(corpus.0.paths.records()).unwrap();
+    let txn = db.statement_write_txn().unwrap();
+    let championship = class(&corpus, &txn, "championship");
+    for (index, survivor) in told.tournaments[..2].iter().enumerate() {
+        let alias = corpus.entity(&txn, space, &format!("Harbor Championship {index}"), source);
+        tag(&corpus, &txn, alias, championship);
+        if merged {
+            merge_entity(
+                &txn,
+                *survivor,
+                alias,
+                0.99,
+                "same tournament".into(),
+                MergeActor::Space([1; 16]),
+                3_600,
+                corpus.0.ingested_at + DAY,
+            )
+            .unwrap();
+        }
+    }
+    txn.commit().unwrap();
+    drop(db);
+    (corpus, told)
+}
+
+#[test]
+fn merging_an_entity_into_a_holders_win_lists_the_win_under_the_merged_entitys_class() {
+    run_in_glommio(|| async {
+        let ask = || RecallRequest {
+            max_results: 3,
+            ..request(&format!("How many championships has {HOLDER} won?"), "")
+        };
+
+        let (unmerged, told) = championships(false);
+        let before = unmerged.recall(ask(), None).await.unwrap();
+        assert!(
+            facet(
+                &before,
+                told.holder,
+                FacetKeyKindWire::Class,
+                "championship"
+            )
+            .is_none(),
+            "no win of the holder is a championship before the merge"
+        );
+
+        let (merged, told) = championships(true);
+        let after = merged.recall(ask(), None).await.unwrap();
+        let facet = facet(&after, told.holder, FacetKeyKindWire::Class, "championship")
+            .expect("the survivors carry the merged entities' class");
+        assert_eq!(facet.total(), 2);
+        assert_eq!(member_values(facet), sorted_ids(&told.tournaments[..2]));
+    });
+}
+
+#[test]
+fn a_holder_past_the_row_budget_gets_a_truncated_facet_with_a_lower_bound_and_an_unchanged_page() {
+    run_in_glommio(|| async {
+        let corpus = Corpus::new();
+        let space = corpus.0.space;
+        let members = MAX_REQUEST_ROW_READS as usize;
+        let sources: Vec<MemoryId> = (0..4)
+            .map(|index| corpus.seed(&format!("He listed interests, part {index}."), 42))
+            .collect();
+        let db = redb::Database::open(corpus.0.paths.records()).unwrap();
+        let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+        let predicate = Corpus::predicate(&txn, corpus.scope(space), RELATION);
+        let holder = corpus.entity(&txn, space, NAME, sources[0]);
+        for (index, source) in sources.iter().enumerate() {
+            corpus.mention(&txn, holder, *source, NAME);
+            for member in (index..members).step_by(sources.len()) {
+                corpus.fact(&txn, holder, predicate, *source, &format!("topic {member}"));
+            }
+        }
+        txn.commit().unwrap();
+        drop(db);
+
+        let max_results = 3;
+        let frame = corpus
+            .recall(
+                RecallRequest {
+                    max_results,
+                    ..request(QUESTION, "")
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let facet = facet(&frame, holder, FacetKeyKindWire::Relation, RELATION)
+            .expect("a facet the budget stopped is still returned");
+        assert!(facet.truncated(), "the row budget stops the read");
+        assert!(
+            (facet.total() as usize) < members,
+            "the scanned total is a lower bound"
+        );
+        assert!(facet.total() as usize >= facet.members().len());
+        assert_eq!(facet.members().len(), MAX_FACET_MEMBERS);
+
+        let ranked: BTreeSet<u128> = multihop(&frame)
+            .ranks
+            .iter()
+            .flat_map(|section| &section.rows)
+            .filter(|rank| rank.raw_rank.is_some())
+            .map(|rank| rank.memory_id)
+            .collect();
+        assert!(frame.memories.len() <= max_results as usize);
+        assert!(
+            frame
+                .memories
+                .iter()
+                .all(|hit| ranked.contains(&hit.memory_id)),
+            "every hit is one the lanes ranked; no facet occurrence is admitted as a hit"
+        );
+    });
+}

@@ -82,3 +82,7 @@ harness = false
 [[bench]]
 name = "memory_frame_append"
 harness = false
+
+[[bench]]
+name = "facet_read"
+harness = false

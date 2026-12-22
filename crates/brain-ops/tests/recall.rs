@@ -2741,3 +2741,39 @@ fn a_facet_lists_at_most_its_member_cap_and_counts_every_member() {
         assert!(occurrences <= MAX_FRAME_OCCURRENCES);
     });
 }
+
+impl Corpus {
+    /// Hard-forget `memory` as its committed FORGET applies to the records,
+    /// cascade included.
+    fn hard_forget(&self, memory: MemoryId) {
+        use brain_storage::wal::payload::{ForgetMode, ForgetPayload, ForgetReason};
+
+        let db = brain_metadata::MetadataDb::open(self.0.paths.records()).unwrap();
+        let payload = ForgetPayload {
+            memory_id: memory,
+            request_id: brain_core::RequestId::from([3; 16]),
+            space_id: self.0.space,
+            namespace_id: self.0.published.namespace(),
+            mode: ForgetMode::Hard,
+            reason: ForgetReason::ClientRequest,
+        };
+        let (lsn, at) = (1_000_000, self.0.ingested_at + 1);
+        let txn = db.statement_write_txn().unwrap();
+        let prior = db.forget_memory_in_txn(&txn, lsn, at, &payload).unwrap();
+        brain_metadata::recovery::memory::cascade_space_forget(
+            &txn,
+            &payload,
+            lsn,
+            prior,
+            at,
+            db.forget_grace(),
+        )
+        .unwrap();
+        txn.commit().unwrap();
+    }
+}
+
+#[path = "recall/derived_terms.rs"]
+mod derived_terms;
+#[path = "recall/facets.rs"]
+mod facets;
