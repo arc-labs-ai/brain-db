@@ -41,8 +41,19 @@
 //! however few pairs each holds. A hit's confidence scales each kind of
 //! evidence so that one half is that decision point and takes the largest; a structured hit has
 //! confidence one. A recall is a match when a hit's confidence reaches one
-//! half; it is no match when none does and the space measured at least one
-//! pair of cosine populations; otherwise it is unjudged and keeps its hits.
+//! half.
+//!
+//! A recall is no match only when the space measured at least one pair of
+//! cosine populations and every hit is refuted: no measured cosine of the
+//! hit could belong to the answering population. A cosine is refuted when it
+//! lies below that population's one-sided 95% lower prediction bound
+//! ([`CosineScale::refutes`]), the Student-t bound for one more pair drawn
+//! from a normal population whose mean and spread are both estimated from the
+//! pairs measured. The bound widens as the sample shrinks, so a space of one
+//! memory and two answered questions refutes only a cosine far below its
+//! answering pair, and a scale with fewer than three pairs refutes nothing.
+//! A recall whose hits are neither matched nor refuted is unjudged and keeps
+//! its hits: the evidence cannot separate them.
 
 use std::collections::{HashMap, HashSet};
 
@@ -73,6 +84,9 @@ pub struct CosineScale {
     /// cosine is read like the answering share at or below one.
     other: Pool,
     bandwidth: f64,
+    /// The one-sided 95% lower prediction bound of the answering population;
+    /// `None` when the pairs leave no degree of freedom to estimate a spread.
+    lowest_answering: Option<f64>,
 }
 
 /// Kernel widths beyond which a pair's share is taken as whole or none.
@@ -81,6 +95,10 @@ const KERNEL_REACH: f64 = 5.0;
 const POOL_STEPS: f64 = 256.0;
 /// The narrowest kernel, far below the pooling step.
 const MIN_BANDWIDTH: f64 = 1e-6;
+/// The one-sided level of the answering population's lower prediction bound.
+const PREDICTION_LEVEL: f64 = 0.95;
+/// The standard normal quantile at [`PREDICTION_LEVEL`].
+const PREDICTION_Z: f64 = 1.644_853_626_951_472_2;
 
 impl CosineScale {
     /// `None` unless both populations hold a finite cosine.
@@ -94,11 +112,32 @@ impl CosineScale {
         let squares = squares_about_mean(&answering) + squares_about_mean(&other);
         let spread = (squares / (pairs - 2.0).max(1.0)).sqrt();
         let bandwidth = (1.06 * spread * pairs.powf(-0.2)).max(MIN_BANDWIDTH);
+        let freedom = answering.len() + other.len() - 2;
+        let lowest_answering = (freedom > 0).then(|| {
+            let held = answering.len() as f64;
+            let mean = answering.iter().sum::<f64>() / held;
+            mean - student_t_quantile(freedom)
+                * spread.max(1.0 / POOL_STEPS)
+                * (1.0 + 1.0 / held).sqrt()
+        });
         Some(Self {
             answering: Pool::new(answering),
             other: Pool::new(other),
             bandwidth,
+            lowest_answering,
         })
+    }
+
+    /// Whether `cosine` lies below where one more answering pair falls with
+    /// probability [`PREDICTION_LEVEL`]: `m - t · s · sqrt(1 + 1/n)`, where
+    /// `m` is the mean of the `n` answering pairs, `s` the spread of both
+    /// populations about their own means (never narrower than the pooling
+    /// step) and `t` the Student-t quantile at `n + k - 2` degrees of freedom
+    /// for `k` other pairs. A scale of two pairs refutes nothing, and a
+    /// non-finite cosine is never refuted.
+    pub fn refutes(&self, cosine: f32) -> bool {
+        self.lowest_answering
+            .is_some_and(|bound| f64::from(cosine) < bound)
     }
 
     /// How typical `cosine` is of the answering pairs against the others,
@@ -219,6 +258,31 @@ impl Pool {
         (self.held[nearest] - self.held_before(nearest)).ln()
             + ln_normal_cdf((cosine - self.at[nearest]) / bandwidth)
             - pairs
+    }
+}
+
+/// The Student-t quantile at [`PREDICTION_LEVEL`] for `freedom >= 1`
+/// degrees of freedom: exact at one (`tan(π(p - 1/2))`) and two
+/// (`(2p - 1) / sqrt(2p(1 - p))`), and the Cornish–Fisher expansion of
+/// Abramowitz & Stegun 26.7.5 from three, within `1.1e-3` of the exact
+/// quantile there and closer as the freedom grows.
+fn student_t_quantile(freedom: usize) -> f64 {
+    let level = PREDICTION_LEVEL;
+    match freedom {
+        1 => (std::f64::consts::PI * (level - 0.5)).tan(),
+        2 => (2.0 * level - 1.0) / (2.0 * level * (1.0 - level)).sqrt(),
+        _ => {
+            let z = PREDICTION_Z;
+            let n = freedom as f64;
+            let g1 = (z.powi(3) + z) / 4.0;
+            let g2 = (5.0 * z.powi(5) + 16.0 * z.powi(3) + 3.0 * z) / 96.0;
+            let g3 = (3.0 * z.powi(7) + 19.0 * z.powi(5) + 17.0 * z.powi(3) - 15.0 * z) / 384.0;
+            let g4 = (79.0 * z.powi(9) + 776.0 * z.powi(7) + 1482.0 * z.powi(5)
+                - 1920.0 * z.powi(3)
+                - 945.0 * z)
+                / 92160.0;
+            z + g1 / n + g2 / n.powi(2) + g3 / n.powi(3) + g4 / n.powi(4)
+        }
     }
 }
 
@@ -412,6 +476,9 @@ pub struct HitEvidence {
     pub terms: Option<f32>,
     /// The reverse index admitted the hit.
     pub structured: bool,
+    /// A measured cosine of the hit lies where its scale cannot rule out
+    /// that the hit answers ([`CosineScale::refutes`]).
+    pub uncertain: bool,
 }
 
 impl HitEvidence {
@@ -426,6 +493,11 @@ impl HitEvidence {
     ) -> Self {
         let cosine = semantic.cosines.get(&memory).copied();
         let held: HashSet<String> = text.iter().flat_map(|text| lexical_terms(text)).collect();
+        let unrefuted = |cosine: Option<f32>, scale: Option<&CosineScale>| {
+            cosine
+                .zip(scale)
+                .is_some_and(|(cosine, scale)| !scale.refutes(cosine))
+        };
         Self {
             cosine,
             memory: cosine
@@ -437,6 +509,8 @@ impl HitEvidence {
                 .map(|(cosine, scale)| scale.confidence(cosine)),
             terms: cue.coverage(&held),
             structured,
+            uncertain: unrefuted(cosine, semantic.memory_scale.as_ref())
+                || unrefuted(question_cosine, semantic.question_scale.as_ref()),
         }
     }
 
@@ -455,18 +529,25 @@ impl HitEvidence {
     pub fn clears(&self) -> bool {
         self.confidence() >= DECISION
     }
+
+    /// The hit holds no evidence that it answers and no measured cosine of
+    /// it could belong to an answering pair.
+    pub fn refuted(&self) -> bool {
+        !self.clears() && !self.uncertain
+    }
 }
 
 /// Whether a passage recall found anything that answers its cue.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Relevance {
-    /// Nothing was judged: the recall is not a passage recall, or no hit
-    /// holds evidence and the space measured no cosine populations.
+    /// Nothing was judged: the recall is not a passage recall, the space
+    /// measured no cosine populations, or a hit is neither matched nor
+    /// refuted.
     #[default]
     Unjudged,
     /// At least one hit holds evidence.
     Matched,
-    /// No hit holds evidence against populations the space measured.
+    /// Every hit is refuted against populations the space measured.
     NoMatch,
 }
 
@@ -474,7 +555,7 @@ impl Relevance {
     pub fn of(evidence: &[HitEvidence], semantic: &SemanticRelevance) -> Self {
         if evidence.iter().any(HitEvidence::clears) {
             Self::Matched
-        } else if semantic.calibrated() {
+        } else if semantic.calibrated() && evidence.iter().all(HitEvidence::refuted) {
             Self::NoMatch
         } else {
             Self::Unjudged

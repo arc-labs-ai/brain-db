@@ -210,7 +210,8 @@ async fn a_paraphrase_of_an_answered_question_is_ranked_by_the_hype_lane() {
 
 /// A contrast question names a subject the memory does not mention: asking
 /// it is never question evidence for the memory and never makes the recall a
-/// match.
+/// match. Whether the recall is no match or unjudged rests on whether the
+/// space's few question pairs can separate the cue from an answering pair.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_contrast_question_is_never_answered_by_its_memory() {
     let mut lab = Lab::boot(Setup::default()).await;
@@ -238,7 +239,6 @@ async fn a_contrast_question_is_never_answered_by_its_memory() {
         "nothing in the space answers the contrast question: {:?}",
         recalled.ids()
     );
-    recalled.assert_absent(apiary.memory);
     lab.stop().await;
 }
 

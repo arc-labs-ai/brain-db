@@ -246,3 +246,105 @@ fn a_few_memory_space_judges_a_cosine_between_its_populations_by_where_it_lies()
         assert!(scale.confidence(floor) >= 0.5);
     }
 }
+
+/// One recall judged against a question scale alone: one hit whose closest
+/// answered question lies at `cosine`.
+fn judged_on_questions(scale: CosineScale, cosine: f32) -> (Relevance, HitEvidence) {
+    let semantic = super::SemanticRelevance {
+        memory_scale: None,
+        question_scale: Some(scale),
+        cosines: HashMap::new(),
+    };
+    let hit = HitEvidence::judge(
+        &semantic,
+        &WeightedCue::unweighed(""),
+        (memory(1), Some(cosine), false),
+        &[],
+    );
+    (Relevance::of(&[hit], &semantic), hit)
+}
+
+/// The answering pairs of a space with `count` same-memory question pairs,
+/// spread about 0.86.
+fn answering_pairs(count: usize) -> Vec<f32> {
+    [0.86_f32, 0.9, 0.82, 0.88, 0.84, 0.87][..count].to_vec()
+}
+
+/// A space whose contrast questions sit as close to its answered questions
+/// as those questions sit to each other cannot tell a paraphrase below its
+/// answering pairs from a question it does not answer: at one, two, three or
+/// six answering pairs the paraphrase keeps its hit unjudged, never no match.
+#[test]
+fn a_paraphrase_below_a_tiny_answering_sample_overlapped_by_contrast_questions_is_unjudged() {
+    let contrast = vec![0.95_f32, 0.88, 0.8, 0.62];
+    for count in [1, 2, 3, 6] {
+        let scale = CosineScale::new(answering_pairs(count), contrast.clone()).expect("scale");
+        let (paraphrase, hit) = judged_on_questions(scale, 0.6985);
+        assert!(!hit.clears(), "{count}: {hit:?}");
+        assert!(hit.uncertain, "{count}: {hit:?}");
+        assert_eq!(paraphrase, Relevance::Unjudged, "{count}: {hit:?}");
+    }
+}
+
+/// A space whose answered questions sit far from its contrast questions
+/// separates a cue unlike every answered question from one like them, at one,
+/// two, three or six answering pairs: the unlike cue is no match, the like
+/// one a match.
+#[test]
+fn a_cue_far_below_separated_populations_is_no_match_at_every_small_sample() {
+    let contrast = vec![0.08_f32, 0.12, 0.1, 0.14];
+    for count in [1, 2, 3, 6] {
+        let scale = CosineScale::new(answering_pairs(count), contrast.clone()).expect("scale");
+        let (unrelated, hit) = judged_on_questions(scale.clone(), 0.13);
+        assert!(scale.refutes(0.13), "{count}: {hit:?}");
+        assert_eq!(unrelated, Relevance::NoMatch, "{count}: {hit:?}");
+        let (paraphrase, hit) = judged_on_questions(scale, 0.8);
+        assert_eq!(paraphrase, Relevance::Matched, "{count}: {hit:?}");
+    }
+}
+
+/// A scale of one answering pair and one other pair holds no degree of
+/// freedom to estimate a spread, so it refutes no cosine and its recall stays
+/// unjudged however far the cue lies.
+#[test]
+fn a_scale_of_two_pairs_refutes_no_cosine() {
+    let scale = CosineScale::new(vec![0.9], vec![0.1]).expect("scale");
+    assert!(!scale.refutes(-1.0));
+    let (relevance, hit) = judged_on_questions(scale, 0.0);
+    assert_eq!(relevance, Relevance::Unjudged, "{hit:?}");
+}
+
+/// Answering and contrast pairs at one identical cosine, as an embedder
+/// near-tie gives: a cue just below them is not refuted, since cosines
+/// closer than the pooling step are not told apart, while a cue far below
+/// every pair is no match. A non-finite cosine is never refuted.
+#[test]
+fn identical_answering_and_contrast_cosines_refute_only_a_cue_far_below_them() {
+    let scale = CosineScale::new(vec![0.8; 3], vec![0.8; 3]).expect("scale");
+    let (near, hit) = judged_on_questions(scale.clone(), 0.795);
+    assert_eq!(near, Relevance::Unjudged, "{hit:?}");
+    let (far, hit) = judged_on_questions(scale.clone(), 0.3);
+    assert_eq!(far, Relevance::NoMatch, "{hit:?}");
+    assert!(!scale.refutes(f32::NAN));
+}
+
+/// The lower prediction bound widens as the answering sample shrinks: the
+/// least cosine a scale refutes never rises when pairs are removed.
+#[test]
+fn the_refuted_region_shrinks_as_the_answering_sample_shrinks() {
+    let contrast = vec![0.1_f32, 0.2, 0.15, 0.25];
+    let highest_refuted = |count: usize| {
+        let scale = CosineScale::new(answering_pairs(count), contrast.clone()).expect("scale");
+        (0..=1000)
+            .map(|step| step as f32 / 1000.0)
+            .take_while(|&cosine| scale.refutes(cosine))
+            .last()
+            .unwrap_or(-1.0)
+    };
+    let mut previous = f32::MAX;
+    for count in [6, 3, 2, 1] {
+        let highest = highest_refuted(count);
+        assert!(highest <= previous, "{count}: {highest} > {previous}");
+        previous = highest;
+    }
+}

@@ -128,6 +128,61 @@ fn crates(count: usize) -> Vec<(Memory, Composition)> {
         .collect()
 }
 
+const JOINED: &str =
+    "On 14 March 2026, Priya Raman joined Halcyon Robotics as its head of research.";
+
+/// One memory answering two questions, with contrast questions that share
+/// more words with those questions than the questions share with each other,
+/// as a composer proposes contrast questions about the same person and
+/// organisation: the space's answering pair sits no higher than the pairs that
+/// do not answer.
+fn joined() -> (Memory, Composition) {
+    (
+        Memory::new(JOINED),
+        Composition::new()
+            .fact(
+                Fact::new(
+                    "Priya Raman joined Halcyon Robotics",
+                    "join",
+                    "become a member of",
+                )
+                .subject(Role::named("Priya Raman", Kind::Person))
+                .object(Role::named("Halcyon Robotics", Kind::Organization)),
+            )
+            .name("Priya Raman", Kind::Person)
+            .name("Halcyon Robotics", Kind::Organization)
+            .question(
+                "When did Priya Raman join Halcyon Robotics?",
+                "14 March 2026",
+            )
+            .question(
+                "What role did Priya Raman take at Halcyon Robotics?",
+                "head of research",
+            )
+            .contrast("When did Priya Raman leave Halcyon Robotics?")
+            .contrast("What role did Priya Raman take at Vireo Labs?"),
+    )
+}
+
+/// One memory per question: no memory holds two answered questions, so the
+/// space measures no question pair that answers alike.
+fn one_question_each() -> Vec<(Memory, Composition)> {
+    let (memory, _) = recital();
+    let recital_composition = Composition::new()
+        .fact(
+            Fact::new(
+                "The string quartet performs in Hall C",
+                "perform",
+                "give a concert",
+            )
+            .subject(Role::literal("The string quartet"))
+            .role("location", Role::named("Hall C", Kind::Place)),
+        )
+        .name("Hall C", Kind::Place)
+        .question("Where does the string quartet perform?", "Hall C");
+    vec![(memory, recital_composition), orchard(), library(), ferry()]
+}
+
 async fn write_each(lab: &mut Lab, steps: &[(Memory, Composition)]) -> Vec<u128> {
     let mut ids = Vec::with_capacity(steps.len());
     for (memory, composition) in steps {
@@ -362,5 +417,69 @@ async fn a_question_about_a_person_never_written_is_not_a_match() {
         .recall("What instrument does Ingrid Solberg play?")
         .await;
     assert_no_match(&recalled);
+    lab.stop().await;
+}
+
+/// A paraphrase of what a one-memory space answers, whose contrast questions
+/// sit as close to its answered questions as those questions sit to each
+/// other, is never no match: the evidence cannot separate it, so the recall
+/// keeps the memory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paraphrase_in_a_one_memory_space_with_close_contrast_questions_keeps_the_memory() {
+    let mut lab = Lab::boot(Setup::default()).await;
+    let ids = write_each(&mut lab, &[joined()]).await;
+    let recalled = lab.recall("Where does Priya Raman work?").await;
+    assert_ne!(
+        recalled.relevance(),
+        RecallRelevanceWire::NoMatch,
+        "a paraphrase is never refuted by a two-question sample: {:?}",
+        recalled
+            .frame
+            .trace
+            .as_ref()
+            .map(|t| &t.diagnostics.relevance)
+    );
+    recalled.assert_within(ids[0], 1);
+    lab.stop().await;
+}
+
+/// The same one-memory space answers no match, and no memory, to a question
+/// on a subject it never mentions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unrelated_question_in_a_one_memory_space_with_close_contrast_questions_is_no_match() {
+    let mut lab = Lab::boot(Setup::default()).await;
+    write_each(&mut lab, &[joined()]).await;
+    assert_no_match(&lab.recall(UNRELATED).await);
+    lab.stop().await;
+}
+
+/// In a space where every memory answers one question, a paraphrase of one
+/// of them is never no match and ranks its memory first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paraphrase_in_a_space_of_one_question_per_memory_keeps_its_memory_first() {
+    let mut lab = Lab::boot(Setup::default()).await;
+    let ids = write_each(&mut lab, &one_question_each()).await;
+    let recalled = lab.recall("Where does the boat to Lindholm leave?").await;
+    assert_ne!(
+        recalled.relevance(),
+        RecallRelevanceWire::NoMatch,
+        "a paraphrase is never refuted: {:?}",
+        recalled
+            .frame
+            .trace
+            .as_ref()
+            .map(|t| &t.diagnostics.relevance)
+    );
+    recalled.assert_within(ids[3], 1);
+    lab.stop().await;
+}
+
+/// In a space where every memory answers one question, an unrelated
+/// question is no match.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unrelated_question_in_a_space_of_one_question_per_memory_is_no_match() {
+    let mut lab = Lab::boot(Setup::default()).await;
+    write_each(&mut lab, &one_question_each()).await;
+    assert_no_match(&lab.recall(UNRELATED).await);
     lab.stop().await;
 }
