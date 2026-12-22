@@ -9,24 +9,29 @@
 //! - The holders are the named entities in the subject role: by the asked
 //!   relation's operand directions, else the ones the cue marks as
 //!   possessors (`Nate's screenplay`). The named entities outside that role
-//!   are the premise's things. A cue that places no named entity in the
-//!   subject role makes every named entity a holder, and with two or more of
-//!   them the premise is their link: a claim of one about another.
-//! - A fact bears on the premise when it is a live claim of one of the
+//!   are the premise's things.
+//! - A cue that places no named entity in the subject role asks about named
+//!   entities someone unnamed holds (`my visit to MoMA and the Met`): the
+//!   premise presupposes each of them is held. It is supported when every one
+//!   is the subject or object of a live claim, or is mentioned, in an
+//!   answering memory; the memories read are the strongest
+//!   [`PREMISE_HITS`] and one more for each further named entity.
+//! - A fact bears on a holder's premise when it is a live claim of one of the
 //!   strongest answering memories, of the asked relation when there is one,
 //!   and about one of the premise's things when it has any.
 //! - A holder's affirming bearing claim supports the premise, and so does a
 //!   thing's own claim of the asked relation in a memory that mentions a
 //!   holder (`Zane's firstborn arrived`). When the strongest answering
 //!   memory supports it, nothing contradicts it.
-//! - Contradiction needs corroboration: the holders' denying bearing claims,
-//!   in at least [`CORROBORATION`] memories, outnumber their supporting ones;
-//!   or nothing supports the premise and another subject holds claims about
-//!   exactly the premise's thing in at least [`CORROBORATION`] memories that
-//!   mention no holder. One claim of another subject never contradicts, and
-//!   neither do other subjects' claims when the premise names no thing.
-//! - A premise the slots give nothing to check by — no named entity, or
-//!   neither an asked relation nor a thing — is not judged.
+//! - Contradiction needs corroboration: the named entities' denying bearing
+//!   claims, in at least [`CORROBORATION`] memories, outnumber their
+//!   supporting ones; or nothing supports a holder's premise and another
+//!   subject holds claims about exactly the premise's thing in at least
+//!   [`CORROBORATION`] memories that mention no holder. One claim of another
+//!   subject never contradicts, and neither do other subjects' claims when
+//!   the premise names no thing or no holder.
+//! - A premise the slots give nothing to check by — no named entity, or one
+//!   named entity with neither an asked relation nor a thing — is not judged.
 
 use brain_core::{EntityId, PredicateId};
 use brain_metadata::attribution::{MemoryClaim, MemoryClaims};
@@ -104,15 +109,24 @@ impl From<MemoryClaims> for Evidence {
     }
 }
 
-/// The checkable elements of a premise: who holds it, what it is about and
-/// the relation it asks.
+/// Where the cue places its named entities.
+enum Placement {
+    /// Some named entities hold what the cue asks; the others are the things
+    /// the premise puts beside them.
+    Held {
+        holders: Vec<EntityId>,
+        things: Vec<EntityId>,
+    },
+    /// No named entity holds what the cue asks: each one is presupposed to be
+    /// held by someone the cue does not name.
+    Presupposed(Vec<EntityId>),
+}
+
+/// The checkable elements of a premise: where it places its named entities
+/// and the relation it asks.
 struct Elements {
-    holders: Vec<EntityId>,
-    things: Vec<EntityId>,
+    placement: Placement,
     relation: Vec<PredicateId>,
-    /// Whether the things are the holders themselves: the premise is the
-    /// link between named entities no role tells apart.
-    linked: bool,
 }
 
 impl Elements {
@@ -144,8 +158,8 @@ impl Elements {
                 (relation, spellings)
             }
         };
-        match subject_role(slots, spellings.into_iter()) {
-            Some(holders) => Self {
+        let placement = match subject_role(slots, spellings.into_iter()) {
+            Some(holders) => Placement::Held {
                 things: cue
                     .asked
                     .iter()
@@ -153,32 +167,47 @@ impl Elements {
                     .copied()
                     .collect(),
                 holders,
-                relation,
-                linked: false,
             },
-            None => Self {
-                holders: cue.asked.clone(),
-                things: if cue.asked.len() > 1 {
-                    cue.asked.clone()
-                } else {
-                    Vec::new()
-                },
-                relation,
-                linked: cue.asked.len() > 1,
-            },
+            None => Placement::Presupposed(cue.asked.clone()),
+        };
+        Self {
+            placement,
+            relation,
         }
     }
 
-    /// Whether the premise gives something beyond its names to check by.
+    /// Whether the premise gives something beyond one name to check by.
     fn checkable(&self) -> bool {
-        !self.relation.is_empty() || !self.things.is_empty()
+        !self.relation.is_empty()
+            || match &self.placement {
+                Placement::Held { things, .. } => !things.is_empty(),
+                Placement::Presupposed(named) => named.len() > 1,
+            }
+    }
+
+    /// How many answering memories the judgement reads.
+    fn memories_read(&self) -> usize {
+        match &self.placement {
+            Placement::Held { .. } => PREMISE_HITS,
+            Placement::Presupposed(named) => PREMISE_HITS + named.len().saturating_sub(1),
+        }
     }
 
     /// Whether `claim` is of the asked relation, when the cue asks one.
     fn of_relation(&self, claim: &MemoryClaim) -> bool {
         self.relation.is_empty() || self.relation.contains(&claim.predicate)
     }
+}
 
+/// The holders, the things beside them and the asked relation of a premise
+/// whose named entities are placed.
+struct HeldPremise<'a> {
+    holders: &'a [EntityId],
+    things: &'a [EntityId],
+    elements: &'a Elements,
+}
+
+impl HeldPremise<'_> {
     /// Whether `claim` is about one of the premise's things, when it has any.
     fn about_thing(&self, claim: &MemoryClaim) -> bool {
         self.things.is_empty()
@@ -187,18 +216,15 @@ impl Elements {
                 .is_some_and(|object| object != claim.subject && self.things.contains(&object))
     }
 
+    /// Whether `claim` bears on a holder's premise.
+    fn bears(&self, claim: &MemoryClaim) -> bool {
+        self.elements.of_relation(claim) && self.about_thing(claim)
+    }
+
     /// Whether `claim` is a thing's own claim of the asked relation: the
     /// thing the premise puts beside its holders acts or is described.
     fn of_thing(&self, claim: &MemoryClaim) -> bool {
-        self.things_apart_from_holders()
-            && self.things.contains(&claim.subject)
-            && self.of_relation(claim)
-    }
-
-    /// Whether the premise's things stand apart from its holders, so that
-    /// another subject holding one conflicts with the premise.
-    fn things_apart_from_holders(&self) -> bool {
-        !self.linked && !self.things.is_empty()
+        self.things.contains(&claim.subject) && self.elements.of_relation(claim)
     }
 }
 
@@ -279,6 +305,9 @@ impl PremiseCheck {
     /// - "On what date was Yara's child born?", the answering memories
     ///   holding claims of a firstborn only → not judged: the slots name no
     ///   thing and no relation.
+    /// - "How many days passed between my visit to MoMA and the Met?", the
+    ///   speaker's claims of visiting each museum in two answering memories →
+    ///   supported, found both museums.
     #[must_use]
     pub fn of_slots<H>(
         cue: &PremiseCue,
@@ -290,13 +319,13 @@ impl PremiseCheck {
         if cue.asked.is_empty() {
             return None;
         }
-        let evidence: Vec<Evidence> = hits
+        let mut answering = hits
             .into_iter()
             .filter(|(confidence, _)| *confidence >= ANSWERS_CUE)
-            .take(PREMISE_HITS)
-            .map(|(_, hit)| Evidence::from(claims(hit)))
-            .collect();
+            .map(|(_, hit)| Evidence::from(claims(hit)));
+        let mut evidence: Vec<Evidence> = answering.by_ref().take(PREMISE_HITS).collect();
         let elements = Elements::of(cue, slots, spelled, &evidence);
+        evidence.extend(answering.take(elements.memories_read().saturating_sub(PREMISE_HITS)));
         Self::judge(cue, &elements, &evidence)
     }
 
@@ -329,19 +358,44 @@ impl PremiseCheck {
     }
 
     /// Judges `cue` by `elements` against `evidence`, one entry per memory,
-    /// strongest first. A fact held by a named entity that is not a holder
-    /// supports only as a thing's own claim in a memory mentioning a holder;
-    /// another subject's claims count against the premise only in memories
-    /// that mention no holder.
+    /// strongest first.
     fn judge(cue: &PremiseCue, elements: &Elements, evidence: &[Evidence]) -> Option<Self> {
         if cue.asked.is_empty() || !elements.checkable() {
             return None;
         }
+        let (state, found) = match &elements.placement {
+            Placement::Held { holders, things } => Self::judge_held(
+                cue,
+                &HeldPremise {
+                    holders,
+                    things,
+                    elements,
+                },
+                evidence,
+            ),
+            Placement::Presupposed(named) => Self::judge_presupposed(named, elements, evidence),
+        };
+        Some(Self {
+            state,
+            asked: cue.asked.clone(),
+            found,
+        })
+    }
+
+    /// The judgement of a premise whose holders the cue names. A fact held
+    /// by a named entity that is not a holder supports only as a thing's own
+    /// claim in a memory mentioning a holder; another subject's claims count
+    /// against the premise only in memories that mention no holder.
+    fn judge_held(
+        cue: &PremiseCue,
+        premise: &HeldPremise<'_>,
+        evidence: &[Evidence],
+    ) -> (PremiseState, Vec<EntityId>) {
         let mut support = Holdings::default();
         let mut denial = Holdings::default();
         let mut others = Holdings::default();
-        for (memory, evidence) in evidence.iter().enumerate() {
-            let mentioned: Vec<EntityId> = elements
+        for (memory, evidence) in evidence.iter().take(PREMISE_HITS).enumerate() {
+            let mentioned: Vec<EntityId> = premise
                 .holders
                 .iter()
                 .filter(|holder| evidence.mentions.contains(holder))
@@ -349,8 +403,8 @@ impl PremiseCheck {
                 .collect();
             for claim in &evidence.claims {
                 let subject = claim.subject;
-                if elements.holders.contains(&subject) {
-                    if !(elements.of_relation(claim) && elements.about_thing(claim)) {
+                if premise.holders.contains(&subject) {
+                    if !premise.bears(claim) {
                         continue;
                     }
                     if claim.denied {
@@ -358,7 +412,7 @@ impl PremiseCheck {
                     } else {
                         support.add(subject, memory);
                     }
-                } else if elements.of_thing(claim) {
+                } else if premise.of_thing(claim) {
                     if !claim.denied {
                         for holder in &mentioned {
                             support.add(*holder, memory);
@@ -367,9 +421,8 @@ impl PremiseCheck {
                 } else if !cue.asked.contains(&subject)
                     && !claim.denied
                     && mentioned.is_empty()
-                    && elements.things_apart_from_holders()
-                    && elements.of_relation(claim)
-                    && elements.about_thing(claim)
+                    && !premise.things.is_empty()
+                    && premise.bears(claim)
                 {
                     others.add(subject, memory);
                 }
@@ -378,21 +431,79 @@ impl PremiseCheck {
         let supporting = support.memories();
         let denying = denial.memories().len();
         let strongest_supports = supporting.first() == Some(&0);
-        let (state, found) =
-            if !strongest_supports && denying >= CORROBORATION && denying > supporting.len() {
-                (PremiseState::Contradicted, Vec::new())
-            } else if !supporting.is_empty() {
-                (PremiseState::Supported, support.subjects())
-            } else if !others.corroborated().is_empty() {
-                (PremiseState::Contradicted, others.corroborated())
-            } else {
-                (PremiseState::NoEvidence, Vec::new())
+        if !strongest_supports && denying >= CORROBORATION && denying > supporting.len() {
+            (PremiseState::Contradicted, Vec::new())
+        } else if !supporting.is_empty() {
+            (PremiseState::Supported, support.subjects())
+        } else if !others.corroborated().is_empty() {
+            (PremiseState::Contradicted, others.corroborated())
+        } else {
+            (PremiseState::NoEvidence, Vec::new())
+        }
+    }
+
+    /// The judgement of a premise presupposing each of `named` is held. A
+    /// named entity is held in a memory where it is the subject or object of
+    /// an affirming live claim, or where it is mentioned and no claim of the
+    /// memory denies the premise. A denying claim bears on the premise when a
+    /// named entity holds it, of the asked relation when there is one, and
+    /// about another named entity when the cue names several. Supported
+    /// names every named entity, in cue order.
+    fn judge_presupposed(
+        named: &[EntityId],
+        elements: &Elements,
+        evidence: &[Evidence],
+    ) -> (PremiseState, Vec<EntityId>) {
+        let mut held: Vec<EntityId> = Vec::new();
+        let mut holding: Vec<usize> = Vec::new();
+        let mut denial = Holdings::default();
+        for (memory, evidence) in evidence.iter().enumerate() {
+            let mut denies = false;
+            let mut holds = false;
+            let mut hold = |entity: EntityId| {
+                if named.contains(&entity) {
+                    holds = true;
+                    if !held.contains(&entity) {
+                        held.push(entity);
+                    }
+                }
             };
-        Some(Self {
-            state,
-            asked: cue.asked.clone(),
-            found,
-        })
+            for claim in &evidence.claims {
+                if claim.denied {
+                    let about_named = named.len() == 1
+                        || claim.object.is_some_and(|object| {
+                            object != claim.subject && named.contains(&object)
+                        });
+                    if named.contains(&claim.subject) && elements.of_relation(claim) && about_named
+                    {
+                        denial.add(claim.subject, memory);
+                        denies = true;
+                    }
+                } else {
+                    hold(claim.subject);
+                    if let Some(object) = claim.object {
+                        hold(object);
+                    }
+                }
+            }
+            if !denies {
+                for mention in &evidence.mentions {
+                    hold(*mention);
+                }
+            }
+            if holds {
+                holding.push(memory);
+            }
+        }
+        let denying = denial.memories().len();
+        let strongest_holds = holding.first() == Some(&0);
+        if !strongest_holds && denying >= CORROBORATION && denying > holding.len() {
+            (PremiseState::Contradicted, Vec::new())
+        } else if named.iter().all(|entity| held.contains(entity)) {
+            (PremiseState::Supported, named.to_vec())
+        } else {
+            (PremiseState::NoEvidence, Vec::new())
+        }
     }
 }
 

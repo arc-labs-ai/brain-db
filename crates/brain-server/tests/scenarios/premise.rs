@@ -11,6 +11,10 @@
 //!   thing or relation (snakes no memory mentions, a role "now", a child
 //!   memory calls a firstborn) — the check never turns those words into a
 //!   verdict.
+//! - Supported, presupposed: a question in the speaker's own words naming
+//!   things they visited ("my visit to the Museum of Modern Art and the
+//!   Metropolitan Museum of Art") is supported when the answering memories
+//!   hold every named thing.
 //! - Guards: one claim about another person never contradicts a question;
 //!   another thing's claims in a memory about the named person never do; a
 //!   question naming no stored entity is not judged.
@@ -32,6 +36,10 @@ const MOVED: &str = "Diego has since moved to Porto.";
 const YARA_BIRTH: &str = "Yara's firstborn arrived on the night the year turns over.";
 const XENIA_BIRTH: &str = "Xenia's firstborn arrived on the longest day of the year.";
 const ZANE_BIRTH: &str = "Zane's firstborn arrived on the first stroke of the new year.";
+const MOMA_TOUR: &str =
+    "I just got back from a guided tour at the Museum of Modern Art focused on cubism.";
+const MET_EXHIBIT: &str =
+    "I attended the Ancient Civilizations exhibit at the Metropolitan Museum of Art today.";
 
 fn person(name: &str) -> Role {
     Role::named(name, Kind::Person)
@@ -263,6 +271,64 @@ async fn births() -> Lab {
     lab
 }
 
+/// The speaker, as a fact in their own words fills a role with them.
+fn speaker(quote: &str) -> Role {
+    Role::raw(serde_json::json!({"quote": quote, "ref": "speaker"}))
+}
+
+/// Two museum visits the speaker tells in their own words, a week apart.
+async fn visits() -> Lab {
+    let mut lab = Lab::boot(Setup::default()).await;
+    let writes = [
+        (
+            Memory::new(MOMA_TOUR)
+                .turn("Sam", "Ada")
+                .said_on("2023-01-08"),
+            Composition::new()
+                .fact(
+                    Fact::new(
+                        "I just got back from a guided tour at the Museum of Modern Art",
+                        "tour",
+                        "visit with a guide",
+                    )
+                    .subject(speaker("I"))
+                    .object(Role::named("Museum of Modern Art", Kind::Place)),
+                )
+                .name("Museum of Modern Art", Kind::Place)
+                .question(
+                    "Where did I take a guided tour?",
+                    "the Museum of Modern Art",
+                )
+                .contrast("What did Joanna write?"),
+        ),
+        (
+            Memory::new(MET_EXHIBIT)
+                .turn("Sam", "Ada")
+                .said_on("2023-01-15"),
+            Composition::new()
+                .fact(
+                    Fact::new(
+                        "I attended the Ancient Civilizations exhibit at the Metropolitan Museum of Art",
+                        "attend",
+                        "be present at",
+                    )
+                    .subject(speaker("I"))
+                    .object(Role::named("Metropolitan Museum of Art", Kind::Place)),
+                )
+                .name("Metropolitan Museum of Art", Kind::Place)
+                .question(
+                    "Which exhibit did I attend?",
+                    "the Ancient Civilizations exhibit",
+                )
+                .contrast("What did Joanna write?"),
+        ),
+    ];
+    for (memory, composition) in writes {
+        lab.write(&memory, &composition).await.settled();
+    }
+    lab
+}
+
 fn premise<'a>(recalled: &'a Recalled, cue: &str) -> &'a PremiseWire {
     recalled.premise().unwrap_or_else(|| {
         panic!(
@@ -288,7 +354,7 @@ async fn a_question_linking_the_named_person_to_their_stored_thing_is_supported(
             "{cue:?} {premise:?}"
         );
         assert!(premise.asked.contains(&nate), "{cue:?} {premise:?}");
-        assert_eq!(premise.found, [nate], "{cue:?} {premise:?}");
+        assert!(premise.found.contains(&nate), "{cue:?} {premise:?}");
     }
     lab.stop().await;
 }
@@ -368,5 +434,38 @@ async fn a_birth_told_of_the_named_parents_firstborn_never_contradicts_a_questio
     let premise = premise(&recalled, cue);
     assert_eq!(premise.state, PremiseStateWire::Supported, "{premise:?}");
     assert_eq!(premise.found, [firstborn], "{premise:?}");
+    lab.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_question_in_the_speakers_words_about_places_they_visited_is_supported() {
+    let mut lab = visits().await;
+    let moma = lab.entity("Museum of Modern Art").await.entity_id;
+    let met = lab.entity("Metropolitan Museum of Art").await.entity_id;
+    for cue in [
+        "How many days passed between my visit to the Museum of Modern Art and the Ancient Civilizations exhibit at the Metropolitan Museum of Art?",
+        "Which did I visit first, the Museum of Modern Art or the Metropolitan Museum of Art?",
+    ] {
+        let recalled = lab.recall(cue).await;
+        let premise = premise(&recalled, cue);
+        assert_eq!(
+            premise.state,
+            PremiseStateWire::Supported,
+            "{cue:?} {premise:?}"
+        );
+        for museum in [moma, met] {
+            assert!(premise.asked.contains(&museum), "{cue:?} {premise:?}");
+            assert!(premise.found.contains(&museum), "{cue:?} {premise:?}");
+        }
+    }
+    lab.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_question_in_the_speakers_words_about_places_never_stored_is_never_supported() {
+    let mut lab = visits().await;
+    let cue = "How many days passed between my visit to the Louvre and the Prado?";
+    let recalled = lab.recall(cue).await;
+    assert_eq!(recalled.premise(), None, "{cue:?} names no stored place");
     lab.stop().await;
 }
