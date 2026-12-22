@@ -8,15 +8,17 @@
 //!   never says so.
 //! - Record time: a recall as of an earlier moment returns what was recorded
 //!   by then and nothing recorded after.
-//! - Current state and multi-hop: the newest residence ranks first for a
-//!   question about where someone lives now, and a question through a
-//!   colleague reaches the colleague's memory.
+//! - Current state, history and multi-hop: the newest residence ranks first
+//!   for a question about where someone lives now, the residence a move
+//!   replaced follows the move for a question about where they lived
+//!   before, and a question through a colleague reaches the colleague's
+//!   memory.
 
 use brain_protocol::ops::memory::{RecallRelevanceWire, RecallTraceLane};
 use brain_protocol::RecallDegradedWire;
 
 use crate::fixtures;
-use crate::harness::{Composition, Fact, Kind, Lab, Memory, Recalled, Role, Setup};
+use crate::harness::{Composition, Fact, Kind, Lab, Memory, Recalled, Role, Setup, Time, Values};
 
 const UNRELATED: &str = "What is the warranty period of the dishwasher?";
 
@@ -386,6 +388,134 @@ async fn the_newest_residence_ranks_first_for_where_someone_lives_now() {
         recalled.rank(earlier.memory).is_none_or(|rank| rank > 1),
         "the replaced residence never ranks first: {:?}",
         recalled.ids()
+    );
+    lab.stop().await;
+}
+
+/// The recall flag of a memory whose claims no longer hold.
+const STALE: u32 = 0x8;
+
+/// Memories that mention Priya beside a question's words about where she
+/// lived, and say nothing of where she lives.
+const NEAR_MISSES: [(&str, &str); 5] = [
+    (
+        "Before the review, Priya watched the live demo of the arm twice.",
+        "2025-07-01",
+    ),
+    (
+        "Priya streamed the robotics final live before lunch.",
+        "2025-07-02",
+    ),
+    (
+        "Priya said the live recording sounded better than it did before.",
+        "2025-07-03",
+    ),
+    (
+        "Where did the live feed go? Priya asked, as she had the week before.",
+        "2025-07-04",
+    ),
+    (
+        "Priya had never seen a live launch before the one in July.",
+        "2025-07-05",
+    ),
+];
+
+/// Priya's first residence, stated on its own, her move, and memories that
+/// match questions about her home better by wording alone. Returns the
+/// memory of the first residence and the memory of the move.
+async fn moved_among_near_misses(lab: &mut Lab) -> (u128, u128) {
+    let first = "Priya Raman lives in Berlin.";
+    let composition = Composition::new()
+        .fact(
+            Fact::new(first, "live in", "reside in a place")
+                .subject(Role::resolved("Priya Raman", fixtures::PRIYA, Kind::Person))
+                .object(Role::named(fixtures::BERLIN, Kind::Place))
+                .property(fixtures::RESIDENCE, Values::One)
+                .at(Time::as_of("2025-01-06")),
+        )
+        .name(fixtures::PRIYA, Kind::Person)
+        .name(fixtures::BERLIN, Kind::Place);
+    let earlier = lab
+        .write(&Memory::new(first).said_on("2025-01-06"), &composition)
+        .await
+        .settled()
+        .memory;
+    let (memory, composition) = fixtures::moved();
+    let later = lab.write(&memory, &composition).await.settled().memory;
+    for (text, day) in NEAR_MISSES {
+        lab.write(&Memory::new(text).said_on(day), &Composition::new())
+            .await
+            .settled();
+    }
+    (earlier, later)
+}
+
+/// A question about where someone lived before reaches the memory of the
+/// residence a move replaced, marked as no longer holding, right behind the
+/// memory of the move, above memories that match the question's words better
+/// but say nothing of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_question_about_the_previous_residence_reaches_it_behind_the_move() {
+    let mut lab = Lab::boot(Setup::default()).await;
+    let (earlier, later) = moved_among_near_misses(&mut lab).await;
+
+    let recalled = lab.recall("Where did Priya live before?").await;
+    let moved_at = recalled.rank(later).unwrap_or_else(|| {
+        panic!(
+            "the move is returned for the earlier residence: {:?}",
+            recalled.ids()
+        )
+    });
+    assert_eq!(
+        recalled.rank(earlier),
+        Some(moved_at + 1),
+        "the replaced residence follows the move: {:?}",
+        recalled.ids()
+    );
+    let replaced = recalled
+        .frame
+        .memories
+        .iter()
+        .find(|hit| hit.memory_id == earlier)
+        .expect("the replaced residence is returned");
+    assert_eq!(
+        replaced.flags & STALE,
+        STALE,
+        "the replaced residence is marked as no longer holding"
+    );
+    lab.stop().await;
+}
+
+/// A question about where someone lives now never ranks the residence a
+/// move replaced ahead of the move, and the memory of the move is not
+/// marked stale.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_question_about_the_current_residence_puts_the_move_ahead_of_the_replaced_one() {
+    let mut lab = Lab::boot(Setup::default()).await;
+    let (earlier, later) = moved_among_near_misses(&mut lab).await;
+
+    let recalled = lab.recall("Where does Priya live now?").await;
+    let moved_at = recalled.rank(later).unwrap_or_else(|| {
+        panic!(
+            "the move is returned for the current residence: {:?}",
+            recalled.ids()
+        )
+    });
+    assert!(
+        recalled.rank(earlier).is_none_or(|rank| rank > moved_at),
+        "the replaced residence never ranks ahead of the move: {:?}",
+        recalled.ids()
+    );
+    let moved = recalled
+        .frame
+        .memories
+        .iter()
+        .find(|hit| hit.memory_id == later)
+        .expect("the move is returned");
+    assert_eq!(
+        moved.flags & STALE,
+        0,
+        "the move holds the current residence"
     );
     lab.stop().await;
 }

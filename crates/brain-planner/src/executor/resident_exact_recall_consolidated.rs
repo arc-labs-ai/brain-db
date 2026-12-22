@@ -16,16 +16,24 @@ type EdgeTable = redb::ReadOnlyTable<&'static [u8], EdgeData>;
 /// with the sources it holds when recall reads them, in the order they were
 /// noted.
 ///
-/// A summary never outranks a source of its own that ranks on the recall's
-/// page: the source states the fact first-hand, so the summary is placed just
-/// behind the lowest such source. A summary none of whose sources ranks on
-/// the page keeps its own score, so it stays reachable. It is withheld only
-/// when every source it holds already ranks ahead of it, so it would add
-/// nothing the reader has not already been given; a source is never removed
-/// in favour of its summary.
+/// A summary is written by a model from its sources and states nothing first
+/// hand, so it stands in for its sources and never competes with them: it
+/// ranks no higher than the strongest of its sources that is a candidate of
+/// the recall, and every such source is weighed. A summary ahead of a source
+/// of its own that ranks on the recall's page is placed just behind the lowest
+/// such source; one none of whose sources ranks on the page is placed just
+/// behind its strongest candidate source. A summary none of whose sources is a
+/// candidate keeps its own score. It is withheld when every source it holds
+/// already ranks ahead of it, so it would add nothing the reader has not
+/// already been given; a source is never removed in favour of its summary.
 #[derive(Default)]
 pub struct ConsolidatedHits {
-    summaries: Vec<(MemoryId, Option<Vec<MemoryId>>)>,
+    summaries: Vec<NotedSummary>,
+}
+
+struct NotedSummary {
+    id: MemoryId,
+    sources: Option<Vec<MemoryId>>,
 }
 
 impl ConsolidatedHits {
@@ -33,13 +41,39 @@ impl ConsolidatedHits {
     /// weight, with the sources [`DerivedFromReads::sources`] read for it
     /// (`None` when it holds more than recall reads).
     pub fn note(&mut self, summary: MemoryId, sources: Option<Vec<MemoryId>>) {
-        self.summaries.push((summary, sources));
+        self.summaries.push(NotedSummary {
+            id: summary,
+            sources,
+        });
+    }
+
+    /// How many summaries were noted.
+    pub fn noted(&self) -> usize {
+        self.summaries.len()
+    }
+
+    /// Every source the summaries noted from the `from`-th on hold, other
+    /// than a summary itself.
+    pub fn sources_from(&self, from: usize) -> Vec<MemoryId> {
+        self.summaries
+            .iter()
+            .skip(from)
+            .flat_map(|noted| {
+                noted
+                    .sources
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .filter(move |source| *source != noted.id)
+            })
+            .collect()
     }
 
     /// Places every noted summary in `ranks`, which is in weighted order,
     /// behind its sources among the first `page` hits that are not
-    /// summaries; then removes every summary whose sources all rank ahead
-    /// of it, and returns the removed summaries in rank order.
+    /// summaries, else behind its strongest source in `ranks`; then removes
+    /// every summary whose sources all rank ahead of it, and returns the
+    /// removed summaries in rank order.
     pub fn place(
         &self,
         ranks: &mut Vec<FusedItem>,
@@ -49,7 +83,7 @@ impl ConsolidatedHits {
         if self.summaries.is_empty() {
             return Ok(Vec::new());
         }
-        let summaries: HashSet<MemoryId> = self.summaries.iter().map(|(id, _)| *id).collect();
+        let summaries: HashSet<MemoryId> = self.summaries.iter().map(|noted| noted.id).collect();
         let mut scores = HashMap::with_capacity(ranks.len());
         let mut paged = HashMap::new();
         for (at, item) in ranks.iter().enumerate() {
@@ -64,18 +98,26 @@ impl ConsolidatedHits {
             }
         }
         let mut placed = HashMap::new();
-        for (summary, sources) in &self.summaries {
+        for NotedSummary {
+            id: summary,
+            sources,
+        } in &self.summaries
+        {
             checkpoint()?;
             let (Some(&own), Some(sources)) = (scores.get(summary), sources) else {
                 continue;
             };
-            let lowest = sources
-                .iter()
-                .filter(|source| *source != summary)
+            let readable = || sources.iter().filter(|source| *source != summary);
+            let lowest_paged = readable()
                 .filter_map(|source| paged.get(source).copied())
                 .min_by(f64::total_cmp);
-            if let Some(lowest) = lowest.filter(|lowest| *lowest <= own) {
-                placed.insert(RankedItemId::Memory(*summary), lowest.next_down());
+            let strongest = readable()
+                .filter_map(|source| scores.get(source).copied())
+                .max_by(f64::total_cmp);
+            if let Some(bound) = lowest_paged.or(strongest) {
+                if bound <= own {
+                    placed.insert(RankedItemId::Memory(*summary), bound.next_down());
+                }
             }
         }
         if !placed.is_empty() {
@@ -96,7 +138,11 @@ impl ConsolidatedHits {
             }
         }
         let mut withheld = HashSet::new();
-        for (summary, sources) in &self.summaries {
+        for NotedSummary {
+            id: summary,
+            sources,
+        } in &self.summaries
+        {
             checkpoint()?;
             let (Some(&at), Some(sources)) = (positions.get(summary), sources) else {
                 continue;
@@ -525,15 +571,17 @@ mod tests {
         assert_eq!(page(&ranks), [at(&first, 0.8), at(&second, 0.7)]);
     }
 
-    /// A summary none of whose sources ranks on the page keeps its own score
-    /// and rank: it is how the reader reaches those facts.
+    /// A summary ranks no higher than its strongest source among the
+    /// recall's candidates: with every source off the page, it falls just
+    /// behind that source, and is kept because another of its sources is not
+    /// ahead of it.
     #[test]
-    fn a_summary_whose_sources_are_off_the_page_stays_reachable() {
+    fn a_summary_ranks_no_higher_than_its_strongest_source_off_the_page() {
         let space = Space::new();
-        let [source, other, another] =
-            [1, 2, 3].map(|slot| space.memory(slot, MemoryKind::Episodic));
-        let summary = space.memory(4, MemoryKind::Consolidated);
-        space.derive(&summary, &[&source]);
+        let [source, unweighed, other, another] =
+            [1, 2, 3, 4].map(|slot| space.memory(slot, MemoryKind::Episodic));
+        let summary = space.memory(5, MemoryKind::Consolidated);
+        space.derive(&summary, &[&source, &unweighed]);
 
         let mut ranks = vec![
             fused(&summary, 0.9),
@@ -542,6 +590,30 @@ mod tests {
             fused(&source, 0.1),
         ];
         let rows = [&summary, &other, &another, &source];
+        assert_eq!(space.filter_summaries(&rows, None, &mut ranks, 10), 0);
+        assert_eq!(
+            page(&ranks),
+            [
+                at(&other, 0.8),
+                at(&another, 0.7),
+                at(&source, 0.1),
+                at(&summary, 0.1_f64.next_down())
+            ]
+        );
+    }
+
+    /// A summary that matched only through its own wording, with none of
+    /// its sources among the recall's candidates, keeps its own score: it is
+    /// the only memory that answers the cue.
+    #[test]
+    fn a_summary_none_of_whose_sources_is_a_candidate_keeps_its_own_score() {
+        let space = Space::new();
+        let [first, second, other] = [1, 2, 3].map(|slot| space.memory(slot, MemoryKind::Episodic));
+        let summary = space.memory(4, MemoryKind::Consolidated);
+        space.derive(&summary, &[&first, &second]);
+
+        let mut ranks = vec![fused(&summary, 0.9), fused(&other, 0.8)];
+        let rows = [&summary, &other];
         assert_eq!(space.filter_summaries(&rows, None, &mut ranks, 2), 0);
         assert_eq!(page(&ranks), [at(&summary, 0.9), at(&other, 0.8)]);
     }

@@ -6,6 +6,13 @@
 //! statement in the cell, the successor ranks ahead of its predecessor: it
 //! takes the predecessor's place, and the predecessor takes the successor's.
 //! A cell no candidate holds currently (a contested cell) names no successor.
+//!
+//! A cell's history follows its current state: a candidate evidencing a claim
+//! that the current claim the recall matched displaced, along the claim's
+//! `supersedes` chain, ranks just behind the candidate holding the current
+//! claim, newest first. A question about the earlier value reaches it beside
+//! the value that replaced it, and a question about the current value gets
+//! the current value first.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -13,6 +20,13 @@ use brain_core::MemoryId;
 use brain_index::RankedItemId;
 
 use crate::retrieval::fusion::FusedItem;
+
+/// The most claims recall reads back along one current claim's `supersedes`
+/// chain.
+pub const HISTORY_CLAIMS: usize = 3;
+
+/// The most memories recall reads as evidence of one displaced claim.
+pub const HISTORY_EVIDENCE: usize = 4;
 
 /// A statement cell: the subject entity and the predicate a claim fills.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -54,6 +68,11 @@ impl CellClaim {
 
     pub fn cell(&self) -> Cell {
         self.cell
+    }
+
+    /// Whether the claim holds its cell at the recall's read time.
+    pub fn is_current(&self) -> bool {
+        self.standing == Standing::Current
     }
 }
 
@@ -108,6 +127,81 @@ impl SuccessionEvidence {
             }
         }
         pairs.into_iter().collect()
+    }
+}
+
+/// What one recall's candidates say about the cells it matched.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Successions {
+    displaced: Vec<(MemoryId, MemoryId)>,
+    history: Vec<(MemoryId, MemoryId)>,
+}
+
+impl Successions {
+    /// `displaced` are the `(successor, predecessor)` pairs of
+    /// [`SuccessionEvidence::pairs`]; `history` the `(holder, earlier)` pairs
+    /// of a current claim's holder and each memory evidencing a claim it
+    /// displaced, in chain order, newest first.
+    pub fn new(displaced: Vec<(MemoryId, MemoryId)>, history: Vec<(MemoryId, MemoryId)>) -> Self {
+        Self { displaced, history }
+    }
+
+    pub fn displaced(&self) -> &[(MemoryId, MemoryId)] {
+        &self.displaced
+    }
+
+    pub fn history(&self) -> &[(MemoryId, MemoryId)] {
+        &self.history
+    }
+
+    /// The memories of [`Self::history`] behind their holders, each once.
+    pub fn earlier(&self) -> impl Iterator<Item = MemoryId> + '_ {
+        let mut seen = HashSet::new();
+        self.history
+            .iter()
+            .map(|&(_, earlier)| earlier)
+            .filter(move |earlier| seen.insert(*earlier))
+    }
+}
+
+/// Places every earlier memory in `history`, in weighted `items`, just behind
+/// the holder of the current claim that displaced its claim, when it ranks
+/// lower: the earlier memories of one holder follow it in `history` order.
+/// Scores only rise, so a memory already ahead of its holder keeps its place.
+pub fn follow(items: &mut [FusedItem], history: &[(MemoryId, MemoryId)]) {
+    if history.is_empty() {
+        return;
+    }
+    let positions: HashMap<MemoryId, usize> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(at, item)| match item.id {
+            RankedItemId::Memory(id) => Some((id, at)),
+            _ => None,
+        })
+        .collect();
+    let mut behind: HashMap<MemoryId, f64> = HashMap::new();
+    let mut placed = HashSet::new();
+    let mut moved = false;
+    for &(holder, earlier) in history {
+        let (Some(&holder_at), Some(&earlier_at)) =
+            (positions.get(&holder), positions.get(&earlier))
+        else {
+            continue;
+        };
+        if holder == earlier || !placed.insert(earlier) {
+            continue;
+        }
+        let last = *behind.entry(holder).or_insert(items[holder_at].fused_score);
+        let score = last.next_down();
+        if items[earlier_at].fused_score < score {
+            items[earlier_at].fused_score = score;
+            moved = true;
+        }
+        behind.insert(holder, items[earlier_at].fused_score.min(last));
+    }
+    if moved {
+        items.sort_by(|left, right| right.fused_score.total_cmp(&left.fused_score));
     }
 }
 
@@ -298,6 +392,54 @@ mod tests {
         order(&mut ahead, &[(newest, oldest)]);
         assert_eq!(ids(&ahead), [newest, oldest]);
         assert_eq!(ahead[1].fused_score, 0.5);
+    }
+
+    /// The memory of an earlier value (a city someone moved away from, a
+    /// price a renegotiation replaced) ranks just behind the memory of the
+    /// value that replaced it, above memories that matched the question
+    /// better on their own, whatever each scored.
+    #[test]
+    fn an_earlier_value_ranks_just_behind_the_value_that_replaced_it() {
+        for (earlier_score, unrelated_score) in [(0.1, 0.5), (0.2, 0.8), (0.05, 0.3)] {
+            let (current, unrelated, earlier) = (id(1), id(2), id(3));
+            let mut items = vec![
+                fused(current, 0.9),
+                fused(unrelated, unrelated_score),
+                fused(earlier, earlier_score),
+            ];
+            follow(&mut items, &[(current, earlier)]);
+            assert_eq!(ids(&items), [current, earlier, unrelated]);
+            assert_eq!(items[0].fused_score, 0.9);
+            assert!(items[1].fused_score < 0.9);
+        }
+    }
+
+    /// Two earlier values of one cell follow the current one in chain
+    /// order, newest first, whatever their own scores.
+    #[test]
+    fn a_chain_of_earlier_values_follows_the_current_one_newest_first() {
+        let (current, previous, oldest, unrelated) = (id(1), id(2), id(3), id(4));
+        let mut items = vec![
+            fused(current, 0.9),
+            fused(unrelated, 0.6),
+            fused(oldest, 0.3),
+            fused(previous, 0.1),
+        ];
+        follow(&mut items, &[(current, previous), (current, oldest)]);
+        assert_eq!(ids(&items), [current, previous, oldest, unrelated]);
+    }
+
+    /// History never lowers a memory: one already ranked ahead of the holder
+    /// of the current claim keeps its place, and a memory not among the
+    /// candidates moves nothing.
+    #[test]
+    fn history_never_lowers_a_memory_or_reaches_past_the_candidates() {
+        let (current, earlier, absent) = (id(1), id(2), id(3));
+        let mut items = vec![fused(earlier, 0.9), fused(current, 0.5)];
+        follow(&mut items, &[(current, earlier), (current, absent)]);
+        assert_eq!(ids(&items), [earlier, current]);
+        assert_eq!(items[0].fused_score, 0.9);
+        assert_eq!(items[1].fused_score, 0.5);
     }
 
     /// Equal scores still put the successor first.

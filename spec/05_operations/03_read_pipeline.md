@@ -174,11 +174,26 @@ successor's. A cell with no current claim (a contested cell) names no
 successor, and a cell nothing asked reorders nothing. The signal is the
 stored claim state; no model runs on the read path.
 
-**A summary never outranks its own sources on the page.** After weighing, a
-`Consolidated` candidate ahead of any of its sources among the first `limit`
-hits that are not summaries is placed just behind the lowest of those sources:
-the sources state each fact first-hand. A summary none of whose sources ranks
-there keeps its own score and stays reachable. A summary is then withheld when
+**A cell's history follows its current claim.** Each current claim the
+statement or reverse lanes matched for a candidate brings the claims it
+displaced, up to three back along its `supersedes` chain, stopping at a claim
+outside the recall's space or not yet recorded at its as-of instant. Every
+candidate evidencing one of them (up to four per claim) is weighed whatever
+its score and ranks just behind the candidate holding the current claim,
+newest first; a candidate already ahead keeps its place. A question about the
+earlier value reaches it beside the value that replaced it, the earlier one
+flagged `STALE`, and a question about the current value gets the current value
+first.
+
+**A summary stands in for its sources and never outranks them.** A
+`Consolidated` memory is written by a model from its sources and states
+nothing first-hand, so it ranks no higher than the strongest of its sources
+among the recall's candidates, and every such source is weighed. After
+weighing, a summary ahead of any of its sources among the first `limit` hits
+that are not summaries is placed just behind the lowest of those sources; a
+summary none of whose sources ranks there is placed just behind its strongest
+candidate source. A summary none of whose sources is a candidate keeps its own
+score: it is the only memory that answers the cue. A summary is withheld when
 every memory it holds a `DerivedFrom` edge to ranks ahead of it: it would add
 nothing the reader has not been given. A source is never removed in favour of
 its summary, and a summary never takes a source's score. A summary with no

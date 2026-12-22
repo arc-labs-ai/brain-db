@@ -1415,6 +1415,50 @@ impl RecallWeigher {
         Ok(claims)
     }
 
+    /// The memories evidencing the claims `statement` displaced, newest
+    /// first: up to [`succession::HISTORY_CLAIMS`] claims back along its
+    /// `supersedes` chain, up to [`succession::HISTORY_EVIDENCE`] memories
+    /// each. The chain ends at a claim outside this recall's scope or not yet
+    /// recorded at its [`RecordView`].
+    fn displaced_evidence(&self, statement: &[u8; 16]) -> RecallResult<Vec<MemoryId>> {
+        let mut memories = Vec::new();
+        let mut at = *statement;
+        for _ in 0..succession::HISTORY_CLAIMS {
+            let Some(row) = self
+                .statements
+                .get(&at)
+                .map_err(ResidentSpaceRecordsError::from)?
+            else {
+                break;
+            };
+            let Some(earlier) = row.value().supersedes_bytes else {
+                break;
+            };
+            let Some(row) = self
+                .statements
+                .get(&earlier)
+                .map_err(ResidentSpaceRecordsError::from)?
+            else {
+                break;
+            };
+            let row = row.value();
+            if row.namespace_id != self.scope.namespace_id
+                || row.space_id_bytes != self.scope.space_id_bytes
+                || !self.view.holds(&row)
+            {
+                break;
+            }
+            memories.extend(
+                row.evidence_inline
+                    .iter()
+                    .take(succession::HISTORY_EVIDENCE)
+                    .map(|entry| MemoryId::from_be_bytes(entry.memory_id_bytes)),
+            );
+            at = earlier;
+        }
+        Ok(memories)
+    }
+
     /// The share of the claims `memory` evidences that were withdrawn by an
     /// operation, when it evidences between one and [`STALE_EVIDENCE_CLAIMS`]
     /// claims; 0 otherwise. Claims and withdrawals are read at the recall's
@@ -4133,9 +4177,9 @@ impl CandidateReads for SnapshotReads<'_> {
 
     fn successions(
         &mut self,
-        ranked: &[FusedItem],
+        ranked: &[MemoryId],
         page: usize,
-    ) -> RecallResult<Vec<(MemoryId, MemoryId)>> {
+    ) -> RecallResult<succession::Successions> {
         let overlay = self.overlay;
         let context = self.read.context;
         read_successions(
@@ -4153,24 +4197,25 @@ impl CandidateReads for SnapshotReads<'_> {
     }
 }
 
-/// The `(successor, predecessor)` pairs among `ranked`, in weighted order:
-/// the cells of every statement `matched` holds for a candidate are asked;
-/// the claims of every committed hit among the first `page` are read, and a
-/// memory whose claim in an asked cell is retired is succeeded by each
-/// candidate holding that cell's current claim.
+/// The successions among `ranked`, every candidate with the weighed ones
+/// first in weighted order: the cells of every statement `matched` holds for
+/// a candidate are asked; the claims of every committed hit among the first
+/// `page` are read, and a memory whose claim in an asked cell is retired is
+/// succeeded by each candidate holding that cell's current claim. Each
+/// current claim `matched` holds for a candidate brings its history: the
+/// candidates evidencing the claims it displaced, newest first.
 fn read_successions(
     weigher: &RecallWeigher,
     matched: &HashMap<MemoryId, Vec<StatementId>>,
-    ranked: &[FusedItem],
+    ranked: &[MemoryId],
     page: usize,
     pending: impl Fn(MemoryId) -> bool,
     mut check: impl FnMut() -> RecallResult<()>,
-) -> RecallResult<Vec<(MemoryId, MemoryId)>> {
+) -> RecallResult<succession::Successions> {
     let mut evidence = succession::SuccessionEvidence::default();
-    let mut candidates = HashSet::with_capacity(ranked.len());
-    for item in ranked {
-        candidates.insert(memory_id_for_hydration(item.id)?);
-    }
+    let candidates: HashSet<MemoryId> = ranked.iter().copied().collect();
+    let mut history = Vec::new();
+    let mut traced = HashSet::new();
     for (at, (memory, statements)) in matched.iter().enumerate() {
         if at.is_multiple_of(CHECKPOINT_INTERVAL) {
             check()?;
@@ -4179,16 +4224,24 @@ fn read_successions(
             continue;
         }
         for &statement in statements {
-            if let Some(claim) = weigher.cell_claim(&statement.to_bytes())? {
-                evidence.ask(claim.cell());
-                evidence.hold(*memory, claim);
+            let statement = statement.to_bytes();
+            let Some(claim) = weigher.cell_claim(&statement)? else {
+                continue;
+            };
+            evidence.ask(claim.cell());
+            evidence.hold(*memory, claim);
+            if claim.is_current() && traced.insert(statement) {
+                for earlier in weigher.displaced_evidence(&statement)? {
+                    if earlier != *memory && candidates.contains(&earlier) {
+                        history.push((*memory, earlier));
+                    }
+                }
             }
         }
     }
     let mut page_claims = Vec::new();
-    for item in ranked.iter().take(page) {
+    for &memory in ranked.iter().take(page) {
         check()?;
-        let memory = memory_id_for_hydration(item.id)?;
         if pending(memory) {
             continue;
         }
@@ -4210,13 +4263,13 @@ fn read_successions(
             }
         }
         if evidence.is_empty() {
-            return Ok(Vec::new());
+            return Ok(succession::Successions::new(Vec::new(), history));
         }
     }
     for (memory, claim) in page_claims {
         evidence.hold(memory, claim);
     }
-    Ok(evidence.pairs())
+    Ok(succession::Successions::new(evidence.pairs(), history))
 }
 
 fn admit_fusion(
@@ -5375,6 +5428,21 @@ mod weight_tests {
             wtxn.commit().unwrap();
         }
 
+        /// Records that `later` displaced `earlier` in its cell.
+        fn chain(&self, later: StatementId, earlier: StatementId) {
+            let wtxn = self.db.statement_write_txn().unwrap();
+            {
+                let mut rows = wtxn.open_statement_rows_mut().unwrap();
+                let mut row = rows.get(later.to_bytes()).unwrap().unwrap().value();
+                row.supersedes_bytes = Some(earlier.to_bytes());
+                rows.put_graph_row(&later.to_bytes(), &row).unwrap();
+                let mut row = rows.get(earlier.to_bytes()).unwrap().unwrap().value();
+                row.superseded_by_bytes = Some(later.to_bytes());
+                rows.put_graph_row(&earlier.to_bytes(), &row).unwrap();
+            }
+            wtxn.commit().unwrap();
+        }
+
         /// The share of `memory`'s claims withdrawn as a recall reading the
         /// record at `as_of` sees it, judged on `matched`.
         fn withdrawn_share(
@@ -5596,19 +5664,22 @@ mod weight_tests {
             let txn = space.db.read_txn().unwrap();
             let inputs = ExactRecallInputs::new("cue", None, 0.0).read_at(T0);
             let weigher = RecallWeigher::open(&txn, space.scope, &inputs).unwrap();
+            let ids = ranked
+                .each_ref()
+                .map(|item| memory_id_for_hydration(item.id).unwrap());
             let successions = |matched: &HashMap<MemoryId, Vec<StatementId>>| {
-                read_successions(&weigher, matched, &ranked, 10, |_| false, || Ok(())).unwrap()
+                read_successions(&weigher, matched, &ids, 10, |_| false, || Ok(())).unwrap()
             };
 
             let asked = HashMap::from([(later.memory_id(), vec![current])]);
-            let pairs = successions(&asked);
+            let found = successions(&asked);
             assert_eq!(
-                pairs,
+                found.displaced(),
                 [(later.memory_id(), earlier.memory_id())],
                 "{domain}"
             );
             let mut ordered = ranked.to_vec();
-            succession::order(&mut ordered, &pairs);
+            succession::order(&mut ordered, found.displaced());
             assert_eq!(
                 ordered.iter().map(|item| item.id).collect::<Vec<_>>(),
                 [&later, &unrelated, &earlier].map(|row| RankedItemId::Memory(row.memory_id())),
@@ -5616,7 +5687,7 @@ mod weight_tests {
             );
 
             let unasked = HashMap::from([(unrelated.memory_id(), vec![elsewhere])]);
-            assert!(successions(&unasked).is_empty(), "{domain}");
+            assert!(successions(&unasked).displaced().is_empty(), "{domain}");
         }
     }
 
@@ -5656,12 +5727,7 @@ mod weight_tests {
             1.0
         );
 
-        let ranked = [&stated, &moved].map(|row| FusedItem {
-            id: RankedItemId::Memory(row.memory_id()),
-            fused_score: 0.5,
-            contributing: Vec::new(),
-            rerank_score: None,
-        });
+        let ranked = [&stated, &moved].map(|row| row.memory_id());
         let successions = |as_of: Option<u64>| {
             let txn = space.db.read_txn().unwrap();
             let inputs = ExactRecallInputs::new("cue", None, 0.0)
@@ -5671,8 +5737,63 @@ mod weight_tests {
             let asked = HashMap::from([(stated.memory_id(), vec![residence])]);
             read_successions(&weigher, &asked, &ranked, 10, |_| false, || Ok(())).unwrap()
         };
-        assert_eq!(successions(None), [(moved.memory_id(), stated.memory_id())]);
-        assert!(successions(before_the_move).is_empty());
+        assert_eq!(
+            successions(None).displaced(),
+            [(moved.memory_id(), stated.memory_id())]
+        );
+        assert!(successions(before_the_move).displaced().is_empty());
+    }
+
+    /// A current claim the recall matched brings the memories of the claims
+    /// it displaced, newest first, along its `supersedes` chain: where
+    /// someone lived before the move, the price before the renegotiation.
+    /// The history stops at a claim not yet recorded at an as-of read, and a
+    /// matched claim that displaced nothing brings no history.
+    #[test]
+    fn a_matched_current_claim_brings_the_memories_of_the_claims_it_displaced() {
+        let space = Space::new();
+        let [oldest, previous, current, unrelated] =
+            [1, 2, 3, 4].map(|slot| space.memory(slot, 0.6));
+        let first = space.fact(oldest.memory_id(), 1, 10, currency_byte::SUPERSEDED, None);
+        let second = space.fact(previous.memory_id(), 1, 10, currency_byte::SUPERSEDED, None);
+        let now = space.fact(current.memory_id(), 1, 10, currency_byte::CURRENT, None);
+        let alone = space.fact(unrelated.memory_id(), 2, 20, currency_byte::CURRENT, None);
+        space.chain(second, first);
+        space.chain(now, second);
+        space.restamp(first, T0, Some(T0 + 20));
+        space.restamp(second, T0 + 10, Some(T0 + 30));
+        space.restamp(now, T0 + 30, None);
+
+        let ranked = [&unrelated, &current, &previous, &oldest].map(|row| row.memory_id());
+        let history = |as_of: Option<u64>, matched: (MemoryId, StatementId)| {
+            let txn = space.db.read_txn().unwrap();
+            let inputs = ExactRecallInputs::new("cue", None, 0.0)
+                .read_at(T0 + 100)
+                .with_record_as_of(as_of);
+            let weigher = RecallWeigher::open(&txn, space.scope, &inputs).unwrap();
+            let asked = HashMap::from([(matched.0, vec![matched.1])]);
+            read_successions(&weigher, &asked, &ranked, 10, |_| false, || Ok(()))
+                .unwrap()
+                .history()
+                .to_vec()
+        };
+        assert_eq!(
+            history(None, (current.memory_id(), now)),
+            [
+                (current.memory_id(), previous.memory_id()),
+                (current.memory_id(), oldest.memory_id())
+            ]
+        );
+        assert_eq!(
+            history(Some(T0 + 35), (current.memory_id(), now)),
+            [
+                (current.memory_id(), previous.memory_id()),
+                (current.memory_id(), oldest.memory_id())
+            ]
+        );
+        assert!(history(Some(T0 + 5), (current.memory_id(), now)).is_empty());
+        assert!(history(None, (unrelated.memory_id(), alone)).is_empty());
+        assert!(history(None, (previous.memory_id(), second)).is_empty());
     }
 
     /// A claim extracted after a recall's as-of instant never counts toward

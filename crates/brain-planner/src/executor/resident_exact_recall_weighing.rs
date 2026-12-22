@@ -57,17 +57,19 @@ pub trait CandidateReads {
     /// holds more than recall reads.
     fn sources(&mut self, summary: MemoryId) -> RecallResult<Option<Vec<MemoryId>>>;
 
-    /// The `(successor, predecessor)` pairs among `ranked`, which is in
-    /// weighted order and holds `page` hits on the recall's page: a
-    /// predecessor's claim in a statement cell the recall matched is no
-    /// longer current, and its successor holds that cell's current claim.
+    /// The successions among `ranked`, every candidate with the weighed ones
+    /// first in weighted order, whose first `page` are the recall's page: the
+    /// `(successor, predecessor)` pairs where a predecessor's claim in a
+    /// statement cell the recall matched is no longer current and its
+    /// successor holds that cell's current claim; and the history of every
+    /// current claim the recall matched.
     fn successions(
         &mut self,
-        ranked: &[FusedItem],
+        ranked: &[MemoryId],
         page: usize,
-    ) -> RecallResult<Vec<(MemoryId, MemoryId)>> {
+    ) -> RecallResult<succession::Successions> {
         let _ = (ranked, page);
-        Ok(Vec::new())
+        Ok(succession::Successions::default())
     }
 
     /// Fails once the recall's deadline or budget is spent.
@@ -161,18 +163,44 @@ impl BoundedWeighing {
     }
 
     /// The weighed hits ordered by weighted score, ties in fused order, each
-    /// successor ahead of the predecessors it succeeds, each summary behind
-    /// its sources on the page and summaries that trail all their sources
-    /// withheld; then every hit not weighed, in fused order. Returns them with
-    /// each weighed hit's weight and every candidate weighing removed.
+    /// successor ahead of the predecessors it succeeds, the history of each
+    /// current claim the recall matched just behind its holder, each summary
+    /// behind its sources and summaries that trail all their sources
+    /// withheld; then every hit not weighed, in fused order. A candidate in a
+    /// matched claim's history, or a source of a weighed summary, is weighed
+    /// whatever its score. Returns them
+    /// with each weighed hit's weight and every candidate weighing removed.
     pub fn finish(
-        self,
+        mut self,
         reads: &mut impl CandidateReads,
     ) -> RecallResult<(
         Vec<FusedItem>,
         HashMap<MemoryId, RecallWeight>,
         WeighingDrops,
     )> {
+        let successions = reads.successions(&self.candidates(), self.limit)?;
+        let positions: HashMap<MemoryId, usize> = self
+            .ids
+            .iter()
+            .enumerate()
+            .map(|(at, id)| (*id, at))
+            .collect();
+        let earlier: Vec<MemoryId> = successions.earlier().collect();
+        for memory in earlier {
+            if let Some(&at) = positions.get(&memory) {
+                self.weigh_now(reads, at)?;
+            }
+        }
+        let mut noted = 0;
+        while noted < self.summaries.noted() {
+            let sources = self.summaries.sources_from(noted);
+            noted = self.summaries.noted();
+            for memory in sources {
+                if let Some(&at) = positions.get(&memory) {
+                    self.weigh_now(reads, at)?;
+                }
+            }
+        }
         let mut head = Vec::with_capacity(self.weighed.len());
         let mut tail = Vec::new();
         let mut under_salience = Vec::new();
@@ -184,8 +212,8 @@ impl BoundedWeighing {
             }
         }
         order_weighted(&mut head);
-        let successions = reads.successions(&head, self.limit)?;
-        succession::order(&mut head, &successions);
+        succession::order(&mut head, successions.displaced());
+        succession::follow(&mut head, successions.history());
         let trailing_summaries = self
             .summaries
             .place(&mut head, self.limit, || reads.check())?;
@@ -198,6 +226,49 @@ impl BoundedWeighing {
                 trailing_summaries,
             },
         ))
+    }
+
+    /// Every candidate not under the salience floor: the weighed ones in
+    /// weighted order, then the rest in fused order.
+    fn candidates(&self) -> Vec<MemoryId> {
+        let mut weighed: Vec<usize> = self.weighed.clone();
+        weighed.sort_by(|&left, &right| {
+            self.items[right]
+                .fused_score
+                .total_cmp(&self.items[left].fused_score)
+                .then(left.cmp(&right))
+        });
+        let mut candidates: Vec<MemoryId> = weighed.into_iter().map(|at| self.ids[at]).collect();
+        candidates.extend(
+            self.ids
+                .iter()
+                .zip(&self.visits)
+                .filter(|(_, visit)| matches!(visit, Visit::Unread | Visit::Deferred))
+                .map(|(id, _)| *id),
+        );
+        candidates
+    }
+
+    /// Weighs the candidate at `at` whatever its score; a summary is noted
+    /// with its sources.
+    fn weigh_now(&mut self, reads: &mut impl CandidateReads, at: usize) -> RecallResult<()> {
+        if !matches!(self.visits[at], Visit::Unread | Visit::Deferred) {
+            return Ok(());
+        }
+        let id = self.ids[at];
+        let Some((weight, kind)) = reads.weigh(id)? else {
+            self.visits[at] = Visit::Dropped;
+            return Ok(());
+        };
+        let weight = reads.evidence(id, weight)?;
+        self.items[at].fused_score *= weight.factor();
+        self.visits[at] = Visit::Weighed;
+        self.weights.insert(id, weight);
+        self.weighed.push(at);
+        if kind == MemoryKind::Consolidated {
+            self.summaries.note(id, reads.sources(id)?);
+        }
+        Ok(())
     }
 
     fn append(
