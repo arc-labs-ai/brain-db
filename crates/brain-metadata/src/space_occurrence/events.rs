@@ -951,6 +951,21 @@ fn update_time_sources(
     Ok(())
 }
 
+/// A table of the event store as a reader sees it: absent until a write
+/// creates it. Each table is created by its own first write, and a write may
+/// create one without another, so a reader takes an absent table as holding
+/// no rows whichever of the others exist.
+fn open_written<K: redb::Key + 'static, V: redb::Value + 'static>(
+    txn: &ReadTransaction,
+    table: TableDefinition<'_, K, V>,
+) -> StorageResult<Option<redb::ReadOnlyTable<K, V>>> {
+    match txn.open_table(table) {
+        Ok(table) => Ok(Some(table)),
+        Err(TableError::TableDoesNotExist(_)) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Publish checked event witnesses after their fact revisions have been applied.
 pub fn publish_event(
     txn: &WriteTransaction,
@@ -1343,10 +1358,8 @@ impl EventPosting {
         txn: &ReadTransaction,
         time: Option<EventTimeSource>,
     ) -> StorageResult<bool> {
-        let members = match txn.open_table(MEMBERS) {
-            Ok(members) => members,
-            Err(TableError::TableDoesNotExist(_)) => return Ok(false),
-            Err(error) => return Err(error.into()),
+        let Some(members) = open_written(txn, MEMBERS)? else {
+            return Ok(false);
         };
         let Some(row) = members.get(self.key)? else {
             return Ok(false);
@@ -1483,17 +1496,14 @@ pub fn event_postings(
     start: EventPostingStart<'_>,
     max_visits: usize,
 ) -> StorageResult<EventPostingPage> {
-    let postings = match txn.open_table(POSTINGS) {
-        Ok(table) => table,
-        Err(TableError::TableDoesNotExist(_)) => {
-            return Ok(EventPostingPage {
-                complete: true,
-                ..EventPostingPage::default()
-            });
-        }
-        Err(error) => return Err(error.into()),
+    let (Some(postings), Some(members)) =
+        (open_written(txn, POSTINGS)?, open_written(txn, MEMBERS)?)
+    else {
+        return Ok(EventPostingPage {
+            complete: true,
+            ..EventPostingPage::default()
+        });
     };
-    let members = txn.open_table(MEMBERS)?;
     let (kind, prefix) = lookup.prefix();
     let dimension = kind.key(&prefix);
     let order;
@@ -1578,17 +1588,13 @@ pub fn event_time_postings(
     resume: Option<EventTimePostingCursor>,
     max_visits: usize,
 ) -> StorageResult<EventTimePostingPage> {
-    let times = match txn.open_table(TIMES) {
-        Ok(table) => table,
-        Err(TableError::TableDoesNotExist(_)) => {
-            return Ok(EventTimePostingPage {
-                complete: true,
-                ..EventTimePostingPage::default()
-            });
-        }
-        Err(error) => return Err(error.into()),
+    let (Some(times), Some(members)) = (open_written(txn, TIMES)?, open_written(txn, MEMBERS)?)
+    else {
+        return Ok(EventTimePostingPage {
+            complete: true,
+            ..EventTimePostingPage::default()
+        });
     };
-    let members = txn.open_table(MEMBERS)?;
     let lower = resume.map_or(Included((0, FIRST_MEMBER)), |cursor| {
         Excluded((cursor.start, cursor.member))
     });
