@@ -18,9 +18,10 @@ pub use aggregate::{
 };
 pub use said_at_window::{SaidAtSpan, SaidAtWindow, MAX_SAID_AT_SPANS};
 pub use slots::{
-    text_subjects, AnswerSlot, AnswerTypeCandidate, RecallSlotInput, RecallSlotStatus, RecallSlots,
-    RecallTimeConstraint, RelationSlot, ScopedRecallInventory, SlotInventory, SlotResolution,
-    SlotStage, SlotStop, SpelledRelation, SubjectOperand, TraversalDirection, MAX_RELATION_SENSES,
+    text_subjects, AnswerSlot, AnswerTypeCandidate, LinkEnd, RecallSlotInput, RecallSlotStatus,
+    RecallSlots, RecallTimeConstraint, RelationLink, RelationSlot, RelationSpan,
+    ScopedRecallInventory, SlotInventory, SlotResolution, SlotStage, SlotStop, SpelledRelation,
+    StoredEntityClass, StoredValue, SubjectOperand, TraversalDirection, MAX_RELATION_SENSES,
 };
 
 pub use crate::recall_limits::{

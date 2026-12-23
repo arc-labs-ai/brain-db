@@ -1478,7 +1478,8 @@ struct OpenVocabulary {
 }
 
 impl OpenVocabulary {
-    /// The space's predicate for this open sense, coined on first use.
+    /// The space's predicate for this open sense, coined on first use, with
+    /// the words the source wrote for it recorded as one of its surfaces.
     fn predicate(
         &self,
         txn: &WriteTransaction,
@@ -1487,14 +1488,25 @@ impl OpenVocabulary {
         lsn: Lsn,
         at: u64,
     ) -> Result<PredicateId, SpaceDerivationError> {
-        Ok(crate::schema::predicate::predicate_intern_open(
+        let space = derivation.scope().space_id_bytes;
+        let id = crate::schema::predicate::predicate_intern_open(
             txn,
-            derivation.scope().space_id_bytes,
+            space,
             sense.base_form(),
             sense.definition(),
             lsn.raw(),
             at,
-        )?)
+        )?;
+        if let Some(words) = sense.text() {
+            crate::schema::predicate::predicate_record_surface(
+                txn,
+                space,
+                id,
+                sense.base_form(),
+                words,
+            )?;
+        }
+        Ok(id)
     }
 
     /// The space's predicate for a stated property, coined on first use with

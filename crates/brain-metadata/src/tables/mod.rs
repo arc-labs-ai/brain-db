@@ -249,7 +249,7 @@ pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::r
     use next_lsn::NEXT_LSN_TABLE;
     use predicate::{
         PREDICATES_BY_SCOPE_TABLE, PREDICATES_TABLE, PREDICATE_EMBEDDINGS_TABLE,
-        PREDICATE_ID_HIGH_WATER_TABLE,
+        PREDICATE_ID_HIGH_WATER_TABLE, PREDICATE_SURFACES_TABLE,
     };
     use relation::{
         RELATION_BY_EVIDENCE_TABLE, RELATION_METADATA_TABLE, RELATION_TYPE_EMBEDDINGS_TABLE,
@@ -344,6 +344,7 @@ pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::r
     let _ = wtxn.open_table(PREDICATES_BY_SCOPE_TABLE)?;
     let _ = wtxn.open_table(PREDICATE_EMBEDDINGS_TABLE)?;
     let _ = wtxn.open_table(PREDICATE_ID_HIGH_WATER_TABLE)?;
+    let _ = wtxn.open_table(PREDICATE_SURFACES_TABLE)?;
     let _ = wtxn.open_table(RELATION_METADATA_TABLE)?;
     let _ = wtxn.open_table(RELATION_BY_EVIDENCE_TABLE)?;
     let _ = wtxn.open_table(RELATION_TYPES_TABLE)?;

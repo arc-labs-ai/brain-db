@@ -88,9 +88,10 @@ fn a_relation_lookup_costs_the_same_few_probes_per_span_however_many_predicates_
 
     let (found, probes) = lookup(&db, &spans);
     assert!(found.iter().all(|found| *found == InventoryMatch::Unknown));
-    // Reading the declared labels once, then a map probe and one empty key
-    // range per span; a scan of the coined labels would charge 300 per span.
-    assert!(probes <= 16 + 3 * spans.len(), "{probes} probes");
+    // Reading the declared labels once, then a map probe and two empty key
+    // ranges per span, its stem's and its surface's, each opened and stepped
+    // once; a scan of the coined labels would charge 300 per span.
+    assert!(probes <= 16 + 5 * spans.len(), "{probes} probes");
 }
 
 #[test]
@@ -510,4 +511,257 @@ fn fresh_db_in() -> (tempfile::TempDir, redb::Database) {
     let dir = tempfile::tempdir().unwrap();
     let db = fresh_db(&dir);
     (dir, db)
+}
+
+/// A clinical space: Maria was prescribed metformin, Dr Lee treats Maria,
+/// and Dr Lee has a pager. Its claims were stated directly.
+struct Clinic {
+    _dir: tempfile::TempDir,
+    db: crate::MetadataDb,
+    scope: RowScope,
+    maria: brain_core::EntityId,
+    drug: brain_core::EntityTypeId,
+    prescribe: brain_core::PredicateId,
+    treat: brain_core::PredicateId,
+    have: brain_core::PredicateId,
+}
+
+impl Clinic {
+    fn new() -> Self {
+        use brain_core::{
+            Entity, EntityType, EvidenceRef, ExtractorId, Statement, StatementKind,
+            StatementObject, StatementValue, SubjectRef,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::MetadataDb::open(dir.path().join("m.redb"))
+            .unwrap()
+            .with_entity_keys(std::sync::Arc::new(fixture_entity_keys()))
+            .with_space_keys(std::sync::Arc::new(
+                crate::registry::keys::InMemorySpaceKeys::new(),
+            ));
+        let wtxn = db.statement_write_txn().unwrap();
+        let namespace_id = crate::namespace::namespace_intern_or_get(&wtxn, "clinic", T0)
+            .unwrap()
+            .raw();
+        let scope = RowScope::from_bytes(namespace_id, SPACE);
+        crate::registry::space_create(
+            &wtxn,
+            db.space_keys(),
+            namespace_id,
+            SPACE,
+            "ward".into(),
+            T0,
+            None,
+        )
+        .unwrap();
+        crate::registry::create_generation_session(&wtxn, scope, 1, T0, None).unwrap();
+        let drug = entity_type_intern(
+            &wtxn,
+            TypeScope::space(namespace_id, SPACE),
+            "drug",
+            vec![1],
+            T0,
+        )
+        .unwrap();
+        let entity = |name: &str, class| {
+            let id = brain_core::EntityId::new();
+            let entity = Entity::new_active(
+                id,
+                class,
+                name.to_owned(),
+                crate::entity::ops::normalize_name(name),
+                T0,
+            );
+            crate::entity::ops::entity_put_named(
+                &wtxn,
+                &fixture_entity_keys(),
+                scope,
+                &entity,
+                Some(crate::tables::entity_mention::FIXTURE_SUBJECT),
+                brain_core::SessionId(1),
+                brain_core::MemoryId::from_raw(0),
+                T0,
+            )
+            .unwrap();
+            id
+        };
+        let maria = entity("Maria", EntityType::PERSON_ID);
+        let lee = entity("Dr Lee", EntityType::PERSON_ID);
+        let metformin = entity("metformin", drug);
+        let open = |base: &str, definition: &str| {
+            predicate_intern_open(&wtxn, SPACE, base, definition, 7, T0).unwrap()
+        };
+        let prescribe = open("prescribe", "order a medicine for a patient");
+        let treat = open("treat", "give medical care to");
+        let have = open("have", "possess");
+        for (subject, predicate, object) in [
+            (maria, prescribe, StatementObject::Entity(metformin)),
+            (lee, treat, StatementObject::Entity(maria)),
+            (
+                lee,
+                have,
+                StatementObject::Value(StatementValue::Text("a pager".into())),
+            ),
+        ] {
+            let claim = Statement::new_root(
+                brain_core::StatementId::new(),
+                StatementKind::Fact,
+                SubjectRef::Entity(subject),
+                predicate,
+                object,
+                brain_core::Polarity::Affirmed,
+                brain_core::TrustTier::Observed,
+                brain_core::WriterChannel::first_party(1),
+                0.9,
+                EvidenceRef::default(),
+                ExtractorId::from(0),
+                T0,
+                1,
+            );
+            crate::statement::crud::statement_create(
+                &wtxn,
+                scope,
+                brain_core::SessionId(1),
+                &claim,
+                T0,
+            )
+            .unwrap();
+        }
+        wtxn.commit().unwrap();
+        Self {
+            _dir: dir,
+            db,
+            scope,
+            maria,
+            drug,
+            prescribe,
+            treat,
+            have,
+        }
+    }
+
+    fn links(
+        &self,
+        senses: &[brain_core::PredicateId],
+        entity: brain_core::EntityId,
+    ) -> Vec<super::RelationLink> {
+        let rtxn = self.db.read_txn().unwrap();
+        let keys = fixture_entity_keys();
+        let admits_mention = |_: Option<_>, _| true;
+        let admits_source = |_: &_| true;
+        let inventory =
+            ScopedRecallInventory::new(&rtxn, self.scope, &keys, &admits_mention, &admits_source);
+        let mut budget = InventoryBudget::new(256, PROBES, 128);
+        inventory
+            .lookup_relation_links(senses, entity, &mut budget)
+            .unwrap()
+    }
+}
+
+#[test]
+fn a_relation_links_an_entity_only_through_a_claim_stored_at_either_of_its_ends() {
+    use super::{LinkEnd, RelationLink, StoredEntityClass, StoredValue};
+    let clinic = Clinic::new();
+    let links = clinic.links(&[clinic.prescribe, clinic.treat, clinic.have], clinic.maria);
+    let mut expected = vec![
+        RelationLink::new(
+            clinic.prescribe,
+            LinkEnd::Subject,
+            vec![StoredValue::Entity(StoredEntityClass::new(
+                clinic.drug,
+                None,
+            ))],
+        ),
+        RelationLink::new(
+            clinic.treat,
+            LinkEnd::Object,
+            vec![StoredValue::Entity(StoredEntityClass::new(
+                brain_core::EntityType::PERSON_ID,
+                None,
+            ))],
+        ),
+    ];
+    expected.sort_by_key(RelationLink::predicate);
+    assert_eq!(
+        links, expected,
+        "`have` is stored, but never with Maria at either end"
+    );
+    assert!(clinic.links(&[clinic.have], clinic.maria).is_empty());
+}
+
+#[test]
+fn the_words_a_source_wrote_for_a_predicate_name_it_beside_its_stem() {
+    let (_dir, db) = fresh_db_in();
+    let [win, make] = coin(
+        &db,
+        SPACE,
+        &[
+            ("win", "be victorious in a contest"),
+            ("make", "create or prepare"),
+        ],
+    )[..] else {
+        unreachable!()
+    };
+    let wtxn = db.begin_write().unwrap();
+    for (id, base, words) in [
+        (win, "win", "won"),
+        (win, "win", "Win"),
+        (make, "make", "made"),
+    ] {
+        crate::schema::predicate::predicate_record_surface(&wtxn, SPACE, id, base, words).unwrap();
+    }
+    wtxn.commit().unwrap();
+    {
+        let rtxn = db.begin_read().unwrap();
+        let surfaces = rtxn
+            .open_table(crate::tables::predicate::PREDICATE_SURFACES_TABLE)
+            .unwrap();
+        assert_eq!(
+            redb::ReadableTableMetadata::len(&surfaces).unwrap(),
+            2,
+            "words that fold to the base form are found by its name"
+        );
+    }
+    let rtxn = db.begin_read().unwrap();
+    let keys = fixture_entity_keys();
+    let admits_mention = |_: Option<_>, _| true;
+    let admits_source = |_: &_| true;
+    let inventory = ScopedRecallInventory::new(
+        &rtxn,
+        RowScope::from_bytes(1, SPACE),
+        &keys,
+        &admits_mention,
+        &admits_source,
+    );
+    let other = ScopedRecallInventory::new(
+        &rtxn,
+        RowScope::from_bytes(1, OTHER_SPACE),
+        &keys,
+        &admits_mention,
+        &admits_source,
+    );
+    let mut budget = InventoryBudget::new(256, PROBES, 128);
+    for (span, expected) in [
+        ("won", InventoryMatch::Unique(win)),
+        ("Won", InventoryMatch::Unique(win)),
+        ("win", InventoryMatch::Unique(win)),
+        ("wins", InventoryMatch::Unique(win)),
+        ("made", InventoryMatch::Unique(make)),
+        ("wan", InventoryMatch::Unknown),
+    ] {
+        assert_eq!(
+            inventory
+                .lookup_relations(span, &SuffixFold, &mut budget)
+                .unwrap(),
+            expected,
+            "{span}"
+        );
+    }
+    assert_eq!(
+        other
+            .lookup_relations("won", &SuffixFold, &mut budget)
+            .unwrap(),
+        InventoryMatch::Unknown,
+        "a surface names a predicate only in the space that wrote it"
+    );
 }

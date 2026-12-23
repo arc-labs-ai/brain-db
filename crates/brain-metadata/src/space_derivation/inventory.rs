@@ -8,6 +8,7 @@ use brain_core::nodes::assertion_derivation::{
     AdmissionReason, CandidateSourceRole, CitationRef, DetectedSpan, LabelGroupKind,
     VerifiedCitation,
 };
+use brain_core::nodes::statement::{StatementObject, StatementValue};
 use brain_core::time::Span;
 use brain_core::{
     EntityId, EntityTypeId, MemoryId, NamespaceId, PredicateId, RelationTypeId, SessionId,
@@ -20,19 +21,27 @@ use redb::{ReadOnlyTable, ReadTransaction, ReadableTable, TableDefinition};
 use crate::entity::ops::{fold_name, EntityOpError};
 use crate::entity::subject_names::{subject_name_tag_normalized, SubjectNames};
 use crate::schema::declared::{ActiveVocabulary, DeclaredSchemaIds};
-use crate::schema::predicate::{open_predicate_prefix, predicate_stem, predicate_surface};
+use crate::schema::predicate::{
+    open_predicate_prefix, predicate_stem, predicate_surface, surface_label,
+};
 use crate::space_schema::{
     read_space_schema, ActiveSchemaSnapshot, PredicateDecl, RelationTypeDecl, SchemaSnapshotLimits,
     SpaceSchemaCorruption, SpaceSchemaError,
 };
 use crate::system_schema::{system_declarations, SYSTEM_SCHEMA_NAMESPACE};
-use crate::tables::entity::ENTITIES_TABLE;
+use crate::tables::entity::{EntityMetadata, ENTITIES_TABLE};
 use crate::tables::entity_type::{ENTITY_TYPES_BY_SCOPE_TABLE, ENTITY_TYPES_TABLE};
 use crate::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use crate::tables::namespace::NAMESPACES_TABLE;
-use crate::tables::predicate::{PREDICATES_BY_SCOPE_TABLE, PREDICATES_TABLE};
+use crate::tables::predicate::{
+    PREDICATES_BY_SCOPE_TABLE, PREDICATES_TABLE, PREDICATE_SURFACES_TABLE,
+};
 use crate::tables::relation_type::{RELATION_TYPES_BY_SCOPE_TABLE, RELATION_TYPES_TABLE};
 use crate::tables::scope::{RowScope, TypeScope, SPACE_BASE};
+use crate::tables::statement::{
+    cell_index_bounds, decode_object, subject_kind_byte, OpenStatementRows, StatementMetadata,
+    STATEMENTS_BY_CELL_TABLE, STATEMENTS_BY_OBJECT_ENTITY_TABLE,
+};
 use crate::{AdmissionInput, MetadataDb, SpaceRecordsError};
 
 use super::{
@@ -172,6 +181,104 @@ pub trait LabelFold {
     /// `label` folded. The label arrives lowercased, with `_` and `-` read
     /// as spaces; an empty result leaves the label as it is.
     fn fold(&self, label: &str) -> String;
+}
+
+/// Which end of a stored claim an entity holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LinkEnd {
+    Subject,
+    Object,
+}
+
+/// The class of an entity a claim holds: its entity type and, when labelled
+/// evidence gave it one, its open kind (`person`, `drug`, `repository`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StoredEntityClass {
+    entity_type: EntityTypeId,
+    kind: Option<Box<str>>,
+}
+
+impl StoredEntityClass {
+    #[must_use]
+    pub fn new(entity_type: EntityTypeId, kind: Option<&str>) -> Self {
+        Self {
+            entity_type,
+            kind: kind.map(Into::into),
+        }
+    }
+
+    #[must_use]
+    pub const fn entity_type(&self) -> EntityTypeId {
+        self.entity_type
+    }
+
+    #[must_use]
+    pub fn kind(&self) -> Option<&str> {
+        self.kind.as_deref()
+    }
+}
+
+/// The kind of value a stored claim holds at one end: an entity of a class,
+/// a time (a stated time or the time the event happened), an amount, or
+/// other words.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum StoredValue {
+    Entity(StoredEntityClass),
+    Time,
+    Quantity,
+    Literal,
+}
+
+impl StoredValue {
+    /// The kind of a typed literal object.
+    #[must_use]
+    pub fn of(value: &StatementValue) -> Self {
+        match value {
+            StatementValue::Time(_) | StatementValue::UnixNanos(_) => Self::Time,
+            StatementValue::Integer(_) | StatementValue::Float(_) => Self::Quantity,
+            StatementValue::Text(_) | StatementValue::Bool(_) | StatementValue::Blob(_) => {
+                Self::Literal
+            }
+        }
+    }
+}
+
+/// A relation sense the space links to an entity: at least one live claim
+/// under `predicate` holds the entity at `end`, and the claims hold values
+/// of `values` at the other end, each kind once, in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelationLink {
+    predicate: PredicateId,
+    end: LinkEnd,
+    values: Vec<StoredValue>,
+}
+
+impl RelationLink {
+    #[must_use]
+    pub fn new(predicate: PredicateId, end: LinkEnd, mut values: Vec<StoredValue>) -> Self {
+        values.sort_unstable();
+        values.dedup();
+        Self {
+            predicate,
+            end,
+            values,
+        }
+    }
+
+    #[must_use]
+    pub const fn predicate(&self) -> PredicateId {
+        self.predicate
+    }
+
+    #[must_use]
+    pub const fn end(&self) -> LinkEnd {
+        self.end
+    }
+
+    #[must_use]
+    pub fn values(&self) -> &[StoredValue] {
+        &self.values
+    }
 }
 
 /// The registry identity of an exact schema answer label.
@@ -539,9 +646,193 @@ impl<'a> ScopedRecallInventory<'a> {
             }
             if !query.contains(':') {
                 self.lookup_open_predicates(&query, budget, matches)?;
+                self.lookup_surfaces(&query, budget, matches)?;
             }
             Ok(())
         })
+    }
+
+    /// The open predicates coined in this exact space whose sources wrote
+    /// `query` for them ("won" for `win`): one key range under the folded
+    /// words.
+    fn lookup_surfaces(
+        &self,
+        query: &str,
+        budget: &mut InventoryBudget,
+        matches: &mut BTreeSet<PredicateId>,
+    ) -> Result<(), InventoryLookupError> {
+        let words = surface_label(query);
+        let space = self.scope.space_id_bytes;
+        let surfaces = self.txn.open_table(PREDICATE_SURFACES_TABLE)?;
+        budget.probe()?;
+        let mut entries =
+            surfaces.range((space, words.as_str(), 0)..=(space, words.as_str(), u32::MAX))?;
+        while let Some(entry) = budget.next(&mut entries)? {
+            let (key, _) = entry?;
+            budget.admit(matches, PredicateId::from(key.value().2))?;
+        }
+        Ok(())
+    }
+
+    /// The senses of `senses` the space links to `entity`, each with the
+    /// kinds of value its claims hold at the other end: a live claim under
+    /// the sense with `entity` as its subject (one key range of the cell
+    /// index per sense), or with `entity` as its object (one key range of
+    /// the object index). A claim counts only when it is readable, in this
+    /// exact space, and cites a source memory the reader is admitted to or
+    /// was stated directly.
+    ///
+    /// # Errors
+    /// [`InventoryLookupError::Exhausted`] once the allowance runs out, and
+    /// storage errors.
+    pub fn lookup_relation_links(
+        &self,
+        senses: &[PredicateId],
+        entity: EntityId,
+        budget: &mut InventoryBudget,
+    ) -> Result<Vec<RelationLink>, InventoryLookupError> {
+        let mut links: BTreeMap<(PredicateId, LinkEnd), BTreeSet<StoredValue>> = BTreeMap::new();
+        if senses.is_empty() {
+            return Ok(Vec::new());
+        }
+        let claims = self.txn.open_statement_rows()?;
+        let cells = self.txn.open_table(STATEMENTS_BY_CELL_TABLE)?;
+        let objects = self.txn.open_table(STATEMENTS_BY_OBJECT_ENTITY_TABLE)?;
+        let entities = self.txn.open_table(ENTITIES_TABLE)?;
+        let memories = self.txn.open_table(MEMORIES_TABLE)?;
+        for sense in senses {
+            let (lo, hi) = cell_index_bounds(self.scope, entity.to_bytes(), sense.raw());
+            budget.probe()?;
+            let mut rows = cells.range(lo..=hi)?;
+            while let Some(entry) = budget.next(&mut rows)? {
+                let (_, id) = entry?;
+                budget.probe()?;
+                let Some(claim) = claims.get(id.value())?.map(|row| row.value()) else {
+                    continue;
+                };
+                if claim.predicate_id != sense.raw()
+                    || claim.subject_entity_bytes != entity.to_bytes()
+                    || !self.live_claim(&claim, &memories, budget)?
+                {
+                    continue;
+                }
+                let values = links.entry((*sense, LinkEnd::Subject)).or_default();
+                if let Some(value) = self.object_value(&claim, &entities, budget)? {
+                    values.insert(value);
+                }
+                if claim.event_at_unix_nanos.is_some() {
+                    values.insert(StoredValue::Time);
+                }
+            }
+        }
+        let owner = (self.scope.namespace_id, self.scope.space_id_bytes);
+        let id = entity.to_bytes();
+        budget.probe()?;
+        let mut rows = objects.range(
+            (owner.0, owner.1, id, 0, [0; 16])..=(owner.0, owner.1, id, u8::MAX, [0xff; 16]),
+        )?;
+        while let Some(entry) = budget.next(&mut rows)? {
+            let (_, claim_id) = entry?;
+            budget.probe()?;
+            let Some(claim) = claims.get(claim_id.value())?.map(|row| row.value()) else {
+                continue;
+            };
+            let sense = PredicateId::from(claim.predicate_id);
+            if !senses.contains(&sense)
+                || claim.subject_kind != subject_kind_byte::ENTITY
+                || decode_object(&claim.object_blob).and_then(|object| object.as_entity())
+                    != Some(entity)
+                || !self.live_claim(&claim, &memories, budget)?
+            {
+                continue;
+            }
+            let values = links.entry((sense, LinkEnd::Object)).or_default();
+            let subject = EntityId::from_bytes(claim.subject_entity_bytes);
+            if let Some(class) = self.entity_class(subject, &entities, budget)? {
+                values.insert(StoredValue::Entity(class));
+            }
+        }
+        Ok(links
+            .into_iter()
+            .map(|((predicate, end), values)| RelationLink {
+                predicate,
+                end,
+                values: values.into_iter().collect(),
+            })
+            .collect())
+    }
+
+    /// Whether `claim` is readable in this exact space and cites a source
+    /// memory the reader is admitted to; a claim that cites none was stated
+    /// directly.
+    fn live_claim(
+        &self,
+        claim: &StatementMetadata,
+        memories: &ReadOnlyTable<[u8; 16], MemoryMetadata>,
+        budget: &mut InventoryBudget,
+    ) -> Result<bool, InventoryLookupError> {
+        if claim.scope() != self.scope || !claim.is_readable() {
+            return Ok(false);
+        }
+        let mut cited = false;
+        for citation in claim.canonical_citations() {
+            cited = true;
+            let source = citation.memory_id();
+            budget.probe()?;
+            let Some(memory) = memories.get(source.to_be_bytes())?.map(|row| row.value()) else {
+                continue;
+            };
+            if memory.memory_id() == source
+                && memory.namespace() == self.scope.namespace()
+                && memory.space_id() == self.scope.space()
+                && memory.is_active()
+                && (self.admits_source)(&memory)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(!cited)
+    }
+
+    /// The kind of value `claim` holds as its object.
+    fn object_value(
+        &self,
+        claim: &StatementMetadata,
+        entities: &ReadOnlyTable<[u8; 16], EntityMetadata>,
+        budget: &mut InventoryBudget,
+    ) -> Result<Option<StoredValue>, InventoryLookupError> {
+        Ok(match decode_object(&claim.object_blob) {
+            Some(StatementObject::Entity(object)) => self
+                .entity_class(object, entities, budget)?
+                .map(StoredValue::Entity),
+            Some(StatementObject::Value(value)) => Some(StoredValue::of(&value)),
+            Some(StatementObject::Memory(_) | StatementObject::Statement(_)) | None => None,
+        })
+    }
+
+    /// The class of a live entity of this exact space.
+    fn entity_class(
+        &self,
+        entity: EntityId,
+        entities: &ReadOnlyTable<[u8; 16], EntityMetadata>,
+        budget: &mut InventoryBudget,
+    ) -> Result<Option<StoredEntityClass>, InventoryLookupError> {
+        budget.probe()?;
+        let Some(row) = entities.get(entity.to_bytes())?.map(|row| row.value()) else {
+            return Ok(None);
+        };
+        if row.entity_id() != entity
+            || row.scope() != self.scope
+            || row.is_tombstoned()
+            || row.is_orphaned()
+            || row.merged_into().is_some()
+        {
+            return Ok(None);
+        }
+        Ok(Some(StoredEntityClass {
+            entity_type: row.entity_type(),
+            kind: row.kind().map(|kind| kind.as_str().into()),
+        }))
     }
 
     fn relation_labels(
@@ -659,23 +950,78 @@ impl<'a> ScopedRecallInventory<'a> {
             }
             let query = class_label(fold, span);
             budget.probe()?;
-            let read;
-            let labels = match self.folded_relations.get() {
-                Some(labels) if labels.analyzer == fold.analyzer() => labels,
-                Some(_) => {
-                    read = self.read_folded_relations(fold, budget)?;
-                    &read
+            self.with_folded_relations(fold, budget, |labels, budget| {
+                for id in labels.get(&query) {
+                    budget.admit(matches, *id)?;
                 }
-                None => {
-                    let labels = self.read_folded_relations(fold, budget)?;
-                    self.folded_relations.get_or_init(|| labels)
-                }
-            };
+                Ok(())
+            })?;
+            self.lookup_folded_open_predicates(&query, fold, budget, matches)
+                .map(|_| ())
+        })
+    }
+
+    /// The predicates a cue span names as a relation in any form: a
+    /// declared or system label it spells or folds alike with under `fold`,
+    /// an open predicate coined in this exact space whose stem it spells or
+    /// folds alike with, and an open predicate whose sources wrote the span's
+    /// words for it ("won" for `win`). A span with an owner names only the
+    /// declared label it spells. Each span costs the map probes and at most
+    /// two key ranges: one over the stems sharing its folded first letters
+    /// (or, for a fold too short to range on, its own stem) and one over its
+    /// surface.
+    pub fn lookup_relations(
+        &self,
+        span: &str,
+        fold: &dyn LabelFold,
+        budget: &mut InventoryBudget,
+    ) -> Result<InventoryMatch<PredicateId>, InventoryLookupError> {
+        lookup(span, budget, |span, budget, matches| {
+            let query = schema_label(span);
+            let labels = self.relation_labels(budget)?;
+            budget.probe()?;
             for id in labels.get(&query) {
                 budget.admit(matches, *id)?;
             }
-            self.lookup_folded_open_predicates(&query, fold, budget, matches)
+            if query.contains(':') {
+                return Ok(());
+            }
+            let folded = class_label(fold, span);
+            self.with_folded_relations(fold, budget, |labels, budget| {
+                for id in labels.get(&folded) {
+                    budget.admit(matches, *id)?;
+                }
+                Ok(())
+            })?;
+            if !self.lookup_folded_open_predicates(&folded, fold, budget, matches)? {
+                self.lookup_open_predicates(&query, budget, matches)?;
+            }
+            self.lookup_surfaces(&query, budget, matches)
         })
+    }
+
+    /// Run `visit` over the declared and system predicate labels folded by
+    /// `fold`, read once per inventory for its analyzer.
+    fn with_folded_relations(
+        &self,
+        fold: &dyn LabelFold,
+        budget: &mut InventoryBudget,
+        visit: impl FnOnce(
+            &FoldedLabels<PredicateId>,
+            &mut InventoryBudget,
+        ) -> Result<(), InventoryLookupError>,
+    ) -> Result<(), InventoryLookupError> {
+        match self.folded_relations.get() {
+            Some(labels) if labels.analyzer == fold.analyzer() => visit(labels, budget),
+            Some(_) => {
+                let labels = self.read_folded_relations(fold, budget)?;
+                visit(&labels, budget)
+            }
+            None => {
+                let labels = self.read_folded_relations(fold, budget)?;
+                visit(self.folded_relations.get_or_init(|| labels), budget)
+            }
+        }
     }
 
     /// The declared and system predicate labels the space admits, each under
@@ -695,14 +1041,15 @@ impl<'a> ScopedRecallInventory<'a> {
     }
 
     /// The open predicates coined in this exact space whose readable stem
-    /// folds, under `fold`, to the folded `query`.
+    /// folds, under `fold`, to the folded `query`; `false` when the fold is
+    /// too short to range on and nothing was read.
     fn lookup_folded_open_predicates(
         &self,
         query: &str,
         fold: &dyn LabelFold,
         budget: &mut InventoryBudget,
         matches: &mut BTreeSet<PredicateId>,
-    ) -> Result<(), InventoryLookupError> {
+    ) -> Result<bool, InventoryLookupError> {
         let first = query.split(' ').next().unwrap_or_default();
         let mut kept = first.chars();
         kept.next_back();
@@ -710,7 +1057,7 @@ impl<'a> ScopedRecallInventory<'a> {
         if prefix.chars().count() < MIN_FOLDED_PREFIX_CHARS
             || !prefix.chars().all(char::is_alphanumeric)
         {
-            return Ok(());
+            return Ok(false);
         }
         let start = format!("{SYSTEM_SCHEMA_NAMESPACE}:{prefix}");
         let end = format!("{start}\u{10FFFF}");
@@ -741,7 +1088,7 @@ impl<'a> ScopedRecallInventory<'a> {
                 budget.admit(matches, row.id())?;
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     pub fn lookup_answer_types(

@@ -92,7 +92,7 @@ use crate::tables::merge_review_queue::{
 };
 use crate::tables::predicate::{
     PREDICATES_BY_SCOPE_TABLE, PREDICATES_TABLE, PREDICATE_EMBEDDINGS_TABLE,
-    PREDICATE_REVIEW_QUEUE_TABLE,
+    PREDICATE_REVIEW_QUEUE_TABLE, PREDICATE_SURFACES_TABLE,
 };
 use crate::tables::relation::{
     RELATIONS_BY_SESSION_TABLE, RELATION_BY_EVIDENCE_TABLE, RELATION_METADATA_TABLE,
@@ -1335,6 +1335,25 @@ fn purge_declarations(
         wtxn.open_table(PREDICATE_EMBEDDINGS_TABLE)?.remove(id)?;
         wtxn.open_table(PREDICATES_BY_SCOPE_TABLE)?
             .remove(&(space_id, qname.as_str()))?;
+    }
+    // The words the space's sources wrote for its open predicates.
+    let mut surfaces: Vec<(String, u32)> = Vec::new();
+    {
+        let table = wtxn.open_table(PREDICATE_SURFACES_TABLE)?;
+        for entry in table.range((space_id, "", 0)..)? {
+            let (key, _) = entry?;
+            let key = key.value();
+            if key.0 != space_id {
+                break;
+            }
+            surfaces.push((key.1.to_owned(), key.2));
+        }
+    }
+    {
+        let mut table = wtxn.open_table(PREDICATE_SURFACES_TABLE)?;
+        for (surface, id) in &surfaces {
+            table.remove(&(space_id, surface.as_str(), *id))?;
+        }
     }
 
     let mut relation_types: Vec<(String, u32)> = Vec::new();

@@ -1670,7 +1670,8 @@ fn subject_recall_resolves_names() {
 }
 
 /// A space naming Avery North and Blair Frost, with `coined` open predicates
-/// no question word spells and the sense `sign up for`.
+/// no question word spells and the sense `sign up for`, which Avery is stated
+/// to have done.
 fn coined_vocabulary_corpus(coined: usize) -> (Corpus, [EntityId; 2], PredicateId) {
     let corpus = Corpus::new();
     let space = corpus.0.space;
@@ -1705,6 +1706,7 @@ fn coined_vocabulary_corpus(coined: usize) -> (Corpus, [EntityId; 2], PredicateI
         1,
     )
     .unwrap();
+    corpus.fact(&txn, people[0], sign_up_for, sources[0], "pottery");
     txn.commit().unwrap();
     drop(db);
     (corpus, people, sign_up_for)

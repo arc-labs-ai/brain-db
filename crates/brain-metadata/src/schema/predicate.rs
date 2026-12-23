@@ -15,7 +15,7 @@ use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 use crate::tables::contradiction::STATEMENT_CONTRADICTION_AUDIT_TABLE;
 use crate::tables::predicate::{
     PredicateDefinition, SchemaOrigin, PREDICATES_BY_SCOPE_TABLE, PREDICATES_TABLE,
-    PREDICATE_EMBEDDINGS_TABLE, PREDICATE_ID_HIGH_WATER_TABLE,
+    PREDICATE_EMBEDDINGS_TABLE, PREDICATE_ID_HIGH_WATER_TABLE, PREDICATE_SURFACES_TABLE,
 };
 use crate::tables::scope::{space_chain, DeclScope, SPACE_BASE};
 use crate::tables::statement::STATEMENTS_BY_PREDICATE_ID_TABLE;
@@ -1333,6 +1333,37 @@ pub fn predicate_intern_open(
     wtxn.open_table(PREDICATES_BY_SCOPE_TABLE)?
         .insert(&(space, q.as_str()), &row.predicate_id)?;
     Ok(pred.id)
+}
+
+/// Record the words a source wrote for the open predicate `id` of
+/// `base_form` in `space` ("won" for `win`), case-folded with `_` and `-`
+/// read as spaces, the form a recall cue's span is looked up in. Words that
+/// fold to the base form itself are found by the predicate's own name and
+/// are not recorded. Recording the same words again changes nothing.
+///
+/// # Errors
+/// Storage errors.
+pub fn predicate_record_surface(
+    wtxn: &WriteTransaction,
+    space: [u8; 16],
+    id: PredicateId,
+    base_form: &str,
+    surface: &str,
+) -> Result<(), PredicateOpError> {
+    let folded = surface_label(surface);
+    if folded.is_empty() || folded == surface_label(base_form) {
+        return Ok(());
+    }
+    wtxn.open_table(PREDICATE_SURFACES_TABLE)?
+        .insert(&(space, folded.as_str(), id.raw()), &())?;
+    Ok(())
+}
+
+/// `words` as a predicate surface is keyed and looked up: case-folded, with
+/// `_` and `-` read as spaces and runs of space collapsed.
+#[must_use]
+pub fn surface_label(words: &str) -> String {
+    crate::entity::ops::fold_name(&words.replace(['_', '-'], " "))
 }
 
 /// The predicate a stated property projects under in one exact space.

@@ -10,7 +10,10 @@ use brain_metadata::tables::entity_mention::{
 use crate::query::{BoundQuery, QueryScope, RowPredicateSummary};
 
 pub use brain_metadata::relation::traversal::TraversalDirection;
-pub use brain_metadata::tables::entity_mention::{AnswerTypeCandidate, ScopedRecallInventory};
+pub use brain_metadata::tables::entity_mention::{
+    AnswerTypeCandidate, LinkEnd, RelationLink, ScopedRecallInventory, StoredEntityClass,
+    StoredValue,
+};
 
 const MAX_CUE_BYTES: usize = 4096;
 const MAX_CUE_TOKENS: usize = 32;
@@ -147,39 +150,70 @@ pub struct RecallTimeConstraint {
     pub record_as_of_unix_nanos: Option<u64>,
 }
 
-/// The relation a cue asks about: every predicate its relation spans name,
-/// as spelled or as the space's lexical analyzer folds them. Structured lanes
-/// read each sense; at least one, at most [`MAX_RELATION_SENSES`], sorted,
-/// each once.
+/// One cue span that names a relation the space links to a bound operand:
+/// the span's words and the senses it names for which the space stores a
+/// claim holding a bound operand at either end. A span is its own key; the
+/// senses of two spans are never merged into one.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RelationSpan {
+    tokens: Range<usize>,
+    senses: Vec<PredicateId>,
+}
+
+impl RelationSpan {
+    /// Zero-based cue tokens of the span.
+    #[must_use]
+    pub fn tokens(&self) -> &Range<usize> {
+        &self.tokens
+    }
+
+    /// The joined senses, sorted, each once.
+    #[must_use]
+    pub fn senses(&self) -> &[PredicateId] {
+        &self.senses
+    }
+}
+
+/// The relation a cue asks about: each span that names a predicate — as
+/// spelled, as the space's lexical analyzer folds it, or as a source wrote
+/// it — and whose sense the space links to a bound operand by a stored
+/// claim. A span no stored claim joins is no key. Structured lanes read each
+/// joined sense; at least one, at most [`MAX_RELATION_SENSES`] in all.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RelationSlot {
     senses: Vec<PredicateId>,
+    spans: Vec<RelationSpan>,
     tokens: Vec<Range<usize>>,
 }
 
 impl RelationSlot {
-    /// The slot of the senses every span of `matches` bound; `None` for no
-    /// sense or more than [`MAX_RELATION_SENSES`].
-    fn new(matches: &[CueMatch<PredicateId>]) -> Option<Self> {
-        let mut senses = Vec::new();
-        for (_, found) in matches {
-            match found {
-                SlotResolution::Unknown => {}
-                SlotResolution::Resolved(sense) => senses.push(*sense),
-                SlotResolution::Ambiguous(found) => senses.extend_from_slice(found),
-            }
-        }
+    /// The slot of the joined `spans`, in cue order; `None` for none or for
+    /// more than [`MAX_RELATION_SENSES`] senses in all.
+    fn new(spans: Vec<RelationSpan>) -> Option<Self> {
+        let mut senses: Vec<PredicateId> = spans
+            .iter()
+            .flat_map(|span| span.senses.iter().copied())
+            .collect();
         senses.sort_unstable();
         senses.dedup();
         (!senses.is_empty() && senses.len() <= MAX_RELATION_SENSES).then(|| Self {
             senses,
-            tokens: matches.iter().map(|(tokens, _)| tokens.clone()).collect(),
+            tokens: spans.iter().map(|span| span.tokens.clone()).collect(),
+            spans,
         })
     }
 
+    /// Every joined sense of every span, sorted, each once: what the
+    /// structured lanes read.
     #[must_use]
     pub fn senses(&self) -> &[PredicateId] {
         &self.senses
+    }
+
+    /// Each joined span with its own senses, in cue order.
+    #[must_use]
+    pub fn spans(&self) -> &[RelationSpan] {
+        &self.spans
     }
 
     /// Whether `predicate` is one of the slot's senses.
@@ -195,17 +229,28 @@ impl RelationSlot {
     }
 }
 
-/// The class a cue's answer belongs to: the first cue span, outside the
-/// subjects and the relation, that names one of the space's entity classes
-/// or hierarchies, and every class such spans name.
+/// What a cue's answer is. Its stored values are the kinds of value the
+/// space's claims hold, under the joined relation, at the end opposite a
+/// bound operand: an entity of a class, a time, an amount or other words.
+/// Its class is the first cue span, outside the subjects and the relation,
+/// that names one of the space's entity classes or hierarchies, and every
+/// class such spans name.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct AnswerSlot {
+    values: Vec<StoredValue>,
     head: Option<Range<usize>>,
     head_terms: Vec<String>,
     class: SlotResolution<AnswerTypeCandidate>,
 }
 
 impl AnswerSlot {
+    /// The kinds of value the joined relation's claims hold opposite the
+    /// bound operands, sorted, each once; empty when no relation joined.
+    #[must_use]
+    pub fn stored_values(&self) -> &[StoredValue] {
+        &self.values
+    }
+
     /// Zero-based cue tokens of the first span that named a class; `None`
     /// when no span did.
     #[must_use]
@@ -325,6 +370,7 @@ impl RecallSlots {
             subjects: Vec::new(),
             relation: None,
             answer: AnswerSlot {
+                values: Vec::new(),
                 head: None,
                 head_terms: Vec::new(),
                 class: SlotResolution::Unknown,
@@ -342,8 +388,8 @@ impl RecallSlots {
         &self.subjects
     }
 
-    /// The senses the cue's relation spans name; `None` when no span of the
-    /// cue names a relation.
+    /// The relation spans the space joins to a bound operand; `None` when no
+    /// span of the cue names such a relation.
     #[must_use]
     pub fn relation(&self) -> Option<&RelationSlot> {
         self.relation.as_ref()
@@ -437,26 +483,26 @@ pub trait SlotInventory {
         budget: &mut InventoryBudget,
     ) -> Result<InventoryMatch<EntityId>, InventoryLookupError>;
 
+    /// The predicates `span` names as a relation in any form: a label it
+    /// spells, a label the space's lexical analyzer folds as it folds the
+    /// span (an inflected verb, "visited", names the relation it inflects,
+    /// "visit"), and a predicate whose sources wrote the span's words for it
+    /// (an irregular form, "won", names `win`). One lookup.
     fn relations(
         &self,
         span: &str,
         budget: &mut InventoryBudget,
     ) -> Result<InventoryMatch<PredicateId>, InventoryLookupError>;
 
-    /// The predicates whose label the space's lexical analyzer folds as it
-    /// folds `span`, so an inflected verb ("visited") names the relation it
-    /// inflects ("visit"). An inventory that holds its labels already folded
-    /// looks the folded span up as a label.
-    fn folded_relations(
+    /// The senses of `senses` the space links to `entity` by a stored claim
+    /// holding it at either end, each with the kinds of value its claims
+    /// hold at the other end.
+    fn relation_links(
         &self,
-        span: &str,
+        senses: &[PredicateId],
+        entity: EntityId,
         budget: &mut InventoryBudget,
-    ) -> Result<InventoryMatch<PredicateId>, InventoryLookupError> {
-        match folded_label(span) {
-            Some(folded) => self.relations(&folded, budget),
-            None => Ok(InventoryMatch::Unknown),
-        }
-    }
+    ) -> Result<Vec<RelationLink>, InventoryLookupError>;
 
     fn answer_types(
         &self,
@@ -508,15 +554,16 @@ impl SlotInventory for ScopedRecallInventory<'_> {
         span: &str,
         budget: &mut InventoryBudget,
     ) -> Result<InventoryMatch<PredicateId>, InventoryLookupError> {
-        self.lookup_predicates(span, budget)
+        self.lookup_relations(span, &LexicalFold, budget)
     }
 
-    fn folded_relations(
+    fn relation_links(
         &self,
-        span: &str,
+        senses: &[PredicateId],
+        entity: EntityId,
         budget: &mut InventoryBudget,
-    ) -> Result<InventoryMatch<PredicateId>, InventoryLookupError> {
-        self.lookup_folded_predicates(span, &LexicalFold, budget)
+    ) -> Result<Vec<RelationLink>, InventoryLookupError> {
+        self.lookup_relation_links(senses, entity, budget)
     }
 
     fn answer_types(
@@ -613,6 +660,7 @@ impl<'a> RecallSlotInput<'a> {
         slots.subjects = resolved.subjects;
         slots.relation = resolved.relation;
         slots.answer = AnswerSlot {
+            values: resolved.values,
             head_terms: resolved
                 .head
                 .as_ref()
@@ -638,10 +686,15 @@ impl<'a> RecallSlotInput<'a> {
             probe_allowance = INVENTORY_PROBES as u64,
             cue_words = cue.tokens.len() as u64,
             subjects = slots.subjects.len() as u64,
+            relation_spans = slots
+                .relation
+                .as_ref()
+                .map_or(0, |relation| relation.spans.len()) as u64,
             relation_senses = slots
                 .relation
                 .as_ref()
                 .map_or(0, |relation| relation.senses.len()) as u64,
+            answer_values = slots.answer.values.len() as u64,
             "recall slots bound"
         );
         Ok(slots)
@@ -714,17 +767,46 @@ impl Binding<'_, '_> {
             return Ok(None);
         }
 
+        let operands: Vec<EntityId> = subject_spans
+            .matches
+            .iter()
+            .map(|(_, entity)| entity)
+            .chain(hint.as_ref())
+            .filter_map(SlotResolution::resolved)
+            .fold(Vec::new(), |mut operands, entity| {
+                if !operands.contains(entity) {
+                    operands.push(*entity);
+                }
+                operands
+            });
+        let mut values = BTreeSet::new();
+        let mut unjoined = 0;
         let relation = match stopped {
+            // With no bound operand no claim can join a relation span.
+            None if operands.is_empty() => None,
             None => {
                 let found = cue.find(&mut occupied, deadline, |span| {
-                    self.relation_senses(span, budget)
+                    inventory.relations(span, budget)
                 })?;
                 match found.stop {
                     Some(stop) => {
                         stopped = Some((SlotStage::Relation, stop));
                         None
                     }
-                    None => RelationSlot::new(&found.matches),
+                    None => match self.join(found.matches, &operands, budget)? {
+                        Joined::Spans(spans, joined, free) => {
+                            unjoined = free;
+                            let relation = RelationSlot::new(spans);
+                            if relation.is_some() {
+                                values = joined;
+                            }
+                            relation
+                        }
+                        Joined::Stopped(stop) => {
+                            stopped = Some((SlotStage::Relation, stop));
+                            None
+                        }
+                    },
                 }
             }
             Some(_) => None,
@@ -777,25 +859,66 @@ impl Binding<'_, '_> {
         Ok(Some(ResolvedSpans {
             subjects,
             relation,
+            values: values.into_iter().collect(),
             head,
             class,
-            bound: occupied,
+            bound: occupied & !unjoined,
             stopped,
         }))
     }
 
-    /// The predicates `span` names: as spelled, then as the space's lexical
-    /// analyzer folds it ("visited" as "visit").
-    fn relation_senses(
+    /// Keep each relation span whose senses the space links to one of
+    /// `operands` by a stored claim, with only the senses that join, and the
+    /// kinds of value those claims hold opposite the operand. A span that no
+    /// claim joins is no key: its words, as a word mask, are values the cue
+    /// presupposes, never a class. One link lookup per span and operand.
+    fn join(
         &self,
-        span: &str,
+        matches: Vec<CueMatch<PredicateId>>,
+        operands: &[EntityId],
         budget: &mut InventoryBudget,
-    ) -> Result<InventoryMatch<PredicateId>, InventoryLookupError> {
+    ) -> Result<Joined, InventoryLookupError> {
         let inventory = self.input.inventory;
-        match inventory.relations(span, budget)? {
-            InventoryMatch::Unknown => inventory.folded_relations(span, budget),
-            found => Ok(found),
+        let mut spans = Vec::new();
+        let mut values = BTreeSet::new();
+        let mut unjoined = 0;
+        for (tokens, found) in matches {
+            let senses = match found {
+                SlotResolution::Unknown => Vec::new(),
+                SlotResolution::Resolved(sense) => vec![sense],
+                SlotResolution::Ambiguous(senses) => senses,
+            };
+            let mut joined = BTreeSet::new();
+            for &operand in operands {
+                if senses.is_empty() {
+                    break;
+                }
+                if past(self.deadline) {
+                    return Ok(Joined::Stopped(SlotStop::Deadline));
+                }
+                let links = match inventory.relation_links(&senses, operand, budget) {
+                    Err(InventoryLookupError::Exhausted) => {
+                        return Ok(Joined::Stopped(SlotStop::WorkLimit))
+                    }
+                    found => found?,
+                };
+                for link in links {
+                    if senses.contains(&link.predicate()) {
+                        joined.insert(link.predicate());
+                        values.extend(link.values().iter().cloned());
+                    }
+                }
+            }
+            if joined.is_empty() {
+                unjoined |= mask(&tokens);
+            } else {
+                spans.push(RelationSpan {
+                    tokens,
+                    senses: joined.into_iter().collect(),
+                });
+            }
         }
+        Ok(Joined::Spans(spans, values, unjoined))
     }
 }
 
@@ -934,9 +1057,17 @@ fn without_clitic(span: &str) -> Option<&str> {
     (attached && !clitic.is_empty() && clitic.chars().all(char::is_alphabetic)).then_some(host)
 }
 
+/// The relation spans a stored claim joins, the kinds of value those claims
+/// hold and the word mask of the spans none joins; or what stopped the join.
+enum Joined {
+    Spans(Vec<RelationSpan>, BTreeSet<StoredValue>, u64),
+    Stopped(SlotStop),
+}
+
 struct ResolvedSpans {
     subjects: Vec<SubjectOperand>,
     relation: Option<RelationSlot>,
+    values: Vec<StoredValue>,
     head: Option<Range<usize>>,
     class: SlotResolution<AnswerTypeCandidate>,
     /// The words a slot bound, as a word mask.
@@ -1222,6 +1353,19 @@ mod tests {
             })
         }
 
+        fn relation_links(
+            &self,
+            senses: &[PredicateId],
+            _entity: EntityId,
+            budget: &mut InventoryBudget,
+        ) -> Result<Vec<super::RelationLink>, InventoryLookupError> {
+            budget.probe()?;
+            Ok(senses
+                .iter()
+                .map(|sense| super::RelationLink::new(*sense, super::LinkEnd::Subject, Vec::new()))
+                .collect())
+        }
+
         fn answer_types(
             &self,
             _span: &str,
@@ -1380,6 +1524,19 @@ mod tests {
             Ok(InventoryMatch::Unknown)
         }
 
+        fn relation_links(
+            &self,
+            senses: &[PredicateId],
+            _entity: EntityId,
+            budget: &mut InventoryBudget,
+        ) -> Result<Vec<super::RelationLink>, InventoryLookupError> {
+            budget.probe()?;
+            Ok(senses
+                .iter()
+                .map(|sense| super::RelationLink::new(*sense, super::LinkEnd::Subject, Vec::new()))
+                .collect())
+        }
+
         fn answer_types(
             &self,
             span: &str,
@@ -1535,26 +1692,91 @@ mod tests {
     const SERVICE_CLASS: u32 = 43;
     const DRUG_CLASS: u32 = 45;
 
+    const MARIA: EntityId = EntityId::from_bytes([8; 16]);
+    const CHESS_OPEN: EntityId = EntityId::from_bytes([9; 16]);
+    const BILLING: EntityId = EntityId::from_bytes([10; 16]);
+    const METFORMIN: EntityId = EntityId::from_bytes([11; 16]);
+    const IBUPROFEN: EntityId = EntityId::from_bytes([12; 16]);
+    const BOARD: EntityId = EntityId::from_bytes([13; 16]);
+    const TOURNAMENT_CLASS: u32 = 46;
+    const PERSON_CLASS: u32 = 1;
+
+    /// What one stored claim holds at its object end.
+    #[derive(Clone, Copy)]
+    enum Object {
+        Entity(EntityId),
+        Words,
+        Time,
+    }
+
     /// A space whose relations are stored under their base labels, some with
-    /// several senses, beside a space written in German about prescriptions.
+    /// several senses, and whose claims join some senses to the people asked
+    /// about: a chat about games, a deploy log, a clinical note, and a German
+    /// note about prescriptions. Relations are found as spelled, folded by the
+    /// lexical analyzer, or by the words a source wrote for them ("won").
     struct Vocabulary;
 
     impl Vocabulary {
-        const CLASSES: [(&'static str, u32); 3] = [
+        const CLASSES: [(&'static str, u32); 4] = [
             ("recipe", RECIPE_CLASS),
             ("service", SERVICE_CLASS),
             ("medikament", DRUG_CLASS),
+            ("drug", DRUG_CLASS),
         ];
 
-        fn senses(label: &str) -> &'static [u32] {
-            match label {
-                "win" => &[11, 12],
-                "make" => &[21, 22, 23],
-                "deploy" => &[51],
-                "cook" => &[61],
-                "play" => &[81],
-                "verschrieben" => &[101],
-                _ => &[],
+        const LABELS: [(&'static str, &'static [u32]); 11] = [
+            ("win", &[11, 12]),
+            ("make", &[21, 22, 23]),
+            ("deploy", &[51]),
+            ("cook", &[61]),
+            ("play", &[81]),
+            ("have", &[91, 92]),
+            ("with", &[93]),
+            ("prescribe", &[71]),
+            ("verschrieben", &[101]),
+            // The words a source wrote for `win`.
+            ("won", &[11]),
+            ("merge", &[52]),
+        ];
+
+        /// (subject, sense, object) of every stored claim.
+        const CLAIMS: [(EntityId, u32, Object); 13] = [
+            (NATE, 11, Object::Entity(CHESS_OPEN)),
+            (NATE, 11, Object::Time),
+            (NATE, 81, Object::Entity(BOARD)),
+            (NATE, 21, Object::Words),
+            (NATE, 23, Object::Words),
+            (JOANNA, 61, Object::Words),
+            (PRIYA, 51, Object::Entity(BILLING)),
+            (MARIA, 71, Object::Entity(METFORMIN)),
+            (MARIA, 71, Object::Entity(IBUPROFEN)),
+            (WEBER, 101, Object::Entity(METFORMIN)),
+            // `have` and `with` are stored, never with anyone asked about.
+            (BOARD, 91, Object::Words),
+            (CHESS_OPEN, 93, Object::Entity(BOARD)),
+            (BILLING, 52, Object::Entity(PRIYA)),
+        ];
+
+        fn class_of(entity: EntityId) -> super::StoredEntityClass {
+            let (class, kind) = match entity {
+                CHESS_OPEN => (TOURNAMENT_CLASS, "tournament"),
+                BILLING => (SERVICE_CLASS, "service"),
+                METFORMIN | IBUPROFEN => (DRUG_CLASS, "drug"),
+                NATE | JOANNA | PRIYA | MARIA | WEBER => (PERSON_CLASS, "person"),
+                _ => (0, "thing"),
+            };
+            super::StoredEntityClass::new(brain_core::EntityTypeId::from(class), Some(kind))
+        }
+
+        fn found(senses: &[u32]) -> InventoryMatch<PredicateId> {
+            let mut ids: Vec<PredicateId> =
+                senses.iter().map(|id| PredicateId::from(*id)).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            match ids.len() {
+                0 => InventoryMatch::Unknown,
+                1 => InventoryMatch::Unique(ids.remove(0)),
+                _ => InventoryMatch::Ambiguous(ids),
             }
         }
     }
@@ -1571,6 +1793,7 @@ mod tests {
                 "joanna" => InventoryMatch::Unique(JOANNA),
                 "priya" => InventoryMatch::Unique(PRIYA),
                 "frau weber" => InventoryMatch::Unique(WEBER),
+                "maria" => InventoryMatch::Unique(MARIA),
                 _ => InventoryMatch::Unknown,
             })
         }
@@ -1581,15 +1804,62 @@ mod tests {
             budget: &mut InventoryBudget,
         ) -> Result<InventoryMatch<PredicateId>, InventoryLookupError> {
             budget.probe()?;
-            let mut ids: Vec<PredicateId> = Self::senses(span)
+            let folded = LexicalFold.fold(span);
+            let senses: Vec<u32> = Self::LABELS
                 .iter()
-                .map(|id| PredicateId::from(*id))
+                .filter(|(label, _)| *label == span || LexicalFold.fold(label) == folded)
+                .flat_map(|(_, senses)| senses.iter().copied())
                 .collect();
-            Ok(match ids.len() {
-                0 => InventoryMatch::Unknown,
-                1 => InventoryMatch::Unique(ids.remove(0)),
-                _ => InventoryMatch::Ambiguous(ids),
-            })
+            Ok(Self::found(&senses))
+        }
+
+        fn relation_links(
+            &self,
+            senses: &[PredicateId],
+            entity: EntityId,
+            budget: &mut InventoryBudget,
+        ) -> Result<Vec<super::RelationLink>, InventoryLookupError> {
+            budget.probe()?;
+            let mut links = Vec::new();
+            for sense in senses {
+                let mut subject_values = Vec::new();
+                let mut object_values = Vec::new();
+                let (mut as_subject, mut as_object) = (false, false);
+                for (subject, claimed, object) in Self::CLAIMS {
+                    if PredicateId::from(claimed) != *sense {
+                        continue;
+                    }
+                    if subject == entity {
+                        as_subject = true;
+                        subject_values.push(match object {
+                            Object::Entity(object) => {
+                                super::StoredValue::Entity(Self::class_of(object))
+                            }
+                            Object::Words => super::StoredValue::Literal,
+                            Object::Time => super::StoredValue::Time,
+                        });
+                    }
+                    if matches!(object, Object::Entity(object) if object == entity) {
+                        as_object = true;
+                        object_values.push(super::StoredValue::Entity(Self::class_of(subject)));
+                    }
+                }
+                if as_subject {
+                    links.push(super::RelationLink::new(
+                        *sense,
+                        super::LinkEnd::Subject,
+                        subject_values,
+                    ));
+                }
+                if as_object {
+                    links.push(super::RelationLink::new(
+                        *sense,
+                        super::LinkEnd::Object,
+                        object_values,
+                    ));
+                }
+            }
+            Ok(links)
         }
 
         fn answer_types(
@@ -1650,20 +1920,117 @@ mod tests {
     }
 
     #[test]
-    fn every_sense_the_cue_spans_name_is_one_bound_relation() {
-        assert_eq!(relation("Did Nate make it?"), [21, 22, 23]);
+    fn a_relation_span_keeps_only_the_senses_a_stored_claim_joins_to_a_bound_operand() {
+        // `make` has three senses; the space stores claims of Nate under two.
+        assert_eq!(relation("Did Nate make it?"), [21, 23]);
         let slots = bind(&Vocabulary, "Did Nate play and win the final?");
-        let relation = slots.relation().expect("two spans name relations");
+        let relation = slots.relation().expect("two spans name joined relations");
+        let spans: Vec<(Range<usize>, Vec<u32>)> = relation
+            .spans()
+            .iter()
+            .map(|span| {
+                (
+                    span.tokens().clone(),
+                    span.senses().iter().map(|id| id.raw()).collect(),
+                )
+            })
+            .collect();
         assert_eq!(
-            relation.senses(),
-            [11, 12, 81].map(PredicateId::from),
-            "the senses of both spans, once each"
+            spans,
+            [(2..3, vec![81]), (4..5, vec![11])],
+            "each span keeps its own joined senses; `win`'s unstored sense drops"
         );
+        assert_eq!(relation.senses(), [11, 81].map(PredicateId::from));
         assert_eq!(relation.tokens(), [2..3, 4..5]);
         assert_eq!(
             slots.subjects()[0].direction(),
             Some(TraversalDirection::Outgoing)
         );
+    }
+
+    #[test]
+    fn a_filler_verb_no_claim_joins_to_the_asked_operand_binds_no_relation() {
+        for cue in [
+            "What does Nate have with him?",
+            "Which games does Nate have?",
+            "Does Priya have a deploy key?",
+        ] {
+            let slots = bind(&Vocabulary, cue);
+            let senses: Vec<u32> = slots
+                .relation()
+                .map(|relation| relation.senses().iter().map(|id| id.raw()).collect())
+                .unwrap_or_default();
+            assert!(
+                !senses.iter().any(|sense| [91, 92, 93].contains(sense)),
+                "{cue}: {senses:?}"
+            );
+            assert!(
+                slots.value_terms().iter().any(|term| term == "have"),
+                "an unjoined span's words stay value terms: {cue}"
+            );
+        }
+        assert!(relation("What does Nate have with him?").is_empty());
+    }
+
+    #[test]
+    fn a_relation_span_with_no_bound_operand_is_no_key() {
+        assert!(relation("Who won the chess open?").is_empty());
+        assert!(relation("Which drugs were prescribed?").is_empty());
+    }
+
+    #[test]
+    fn an_irregular_verb_binds_through_the_words_a_source_wrote_for_it() {
+        let slots = bind(&Vocabulary, "What has Nate won?");
+        assert_eq!(relation("What has Nate won?"), [11]);
+        assert_eq!(
+            slots.answer().stored_values(),
+            [
+                super::StoredValue::Entity(Vocabulary::class_of(CHESS_OPEN)),
+                super::StoredValue::Time,
+            ]
+        );
+    }
+
+    #[test]
+    fn the_answer_kind_is_what_the_joined_relation_stores_opposite_the_operand() {
+        // Clinical note.
+        let slots = bind(&Vocabulary, "Which drugs was Maria prescribed?");
+        assert_eq!(subjects(&slots), [Some(MARIA)]);
+        assert_eq!(relation("Which drugs was Maria prescribed?"), [71]);
+        let drug = Vocabulary::class_of(METFORMIN);
+        assert_eq!(drug.kind(), Some("drug"));
+        assert_eq!(
+            slots.answer().stored_values(),
+            [super::StoredValue::Entity(drug)]
+        );
+        // Deploy log: the service is the answer whichever word asks for it.
+        for cue in [
+            "Which services has Priya deployed?",
+            "What did Priya deploy last week?",
+        ] {
+            let slots = bind(&Vocabulary, cue);
+            assert_eq!(
+                slots.answer().stored_values(),
+                [super::StoredValue::Entity(Vocabulary::class_of(BILLING))],
+                "{cue}"
+            );
+        }
+        // The operand stands at the claim's object end: the answer is its subject.
+        let slots = bind(&Vocabulary, "Who merged Priya?");
+        assert_eq!(relation("Who merged Priya?"), [52]);
+        assert_eq!(
+            slots.answer().stored_values(),
+            [super::StoredValue::Entity(Vocabulary::class_of(BILLING))]
+        );
+        // Words stored as a literal.
+        let slots = bind(&Vocabulary, "What did Joanna cook?");
+        assert_eq!(
+            slots.answer().stored_values(),
+            [super::StoredValue::Literal]
+        );
+        // Nothing joined: the answer kind stays open.
+        let slots = bind(&Vocabulary, "What does Nate have?");
+        assert!(slots.answer().stored_values().is_empty());
     }
 
     #[test]
@@ -1715,6 +2082,10 @@ mod tests {
         assert_eq!(
             relation("Welche Medikament wurden Frau Weber verschrieben?"),
             [101]
+        );
+        assert_eq!(
+            slots.answer().stored_values(),
+            [super::StoredValue::Entity(Vocabulary::class_of(METFORMIN))]
         );
         assert_eq!(
             slots.answer_type(),

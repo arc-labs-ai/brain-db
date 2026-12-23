@@ -63,6 +63,18 @@ pub const PREDICATE_ID_HIGH_WATER_TABLE: TableDefinition<'static, (), u32> =
 pub const PREDICATES_BY_SCOPE_TABLE: TableDefinition<'static, ([u8; 16], &str), u32> =
     TableDefinition::new("predicates_by_scope");
 
+/// `predicate_surfaces` — the words a source wrote for an open predicate
+/// where they differ from its base form ("won" for `win`, "ganó" for
+/// `ganar`), keyed `(space, folded words, predicate id)`. Written when a fact
+/// citing those words is applied in the space; a recall cue that spells the
+/// words names the predicate, however irregularly they inflect it.
+///
+/// `space` leads the key so one space's surfaces are a contiguous range a
+/// space erase removes; the trailing id keeps one row per predicate the same
+/// words were written for.
+pub const PREDICATE_SURFACES_TABLE: TableDefinition<'static, ([u8; 16], &str, u32), ()> =
+    TableDefinition::new("predicate_surfaces");
+
 /// `predicate_review_queue` — durable record of predicate qnames the
 /// extractor coined that NO schema declared. Key is the coining space and
 /// the canonical `"namespace:name"`; value is the number of times that

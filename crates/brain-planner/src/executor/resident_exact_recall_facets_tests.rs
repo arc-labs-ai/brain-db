@@ -69,6 +69,25 @@ impl SlotInventory for Inventory {
         })
     }
 
+    fn relation_links(
+        &self,
+        senses: &[PredicateId],
+        _entity: EntityId,
+        budget: &mut InventoryBudget,
+    ) -> Result<Vec<crate::plan::recall::RelationLink>, InventoryLookupError> {
+        budget.probe()?;
+        Ok(senses
+            .iter()
+            .map(|sense| {
+                crate::plan::recall::RelationLink::new(
+                    *sense,
+                    crate::plan::recall::LinkEnd::Subject,
+                    Vec::new(),
+                )
+            })
+            .collect())
+    }
+
     fn answer_types(
         &self,
         span: &str,
