@@ -1161,15 +1161,18 @@ async fn check_view(
                     .iter()
                     .filter(|slot| slot.label.as_deref() == Some("referent"))
                 {
+                    // A referent no role cites is kept as a mention of its
+                    // quoted words rather than an entity.
                     let (
                         AssertionValueView::Entity {
                             text: Some(surface),
                             ..
-                        },
+                        }
+                        | AssertionValueView::Literal(surface),
                         Citation::Span(citation),
                     ) = (&extra.value, extra.citation)
                     else {
-                        panic!("expected a cited grounded referent: {extra:?}");
+                        panic!("expected a cited referent or mention: {extra:?}");
                     };
                     assert_eq!(extra.slot, StructuralSlot::Qualifiers);
                     assert_eq!(surface.as_ref(), citation.slice(text).unwrap());

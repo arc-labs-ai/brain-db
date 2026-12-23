@@ -365,6 +365,13 @@ async fn assertion_times_anchor_on_source_creation() {
         .iter()
         .find(|finding| finding.span == quote(BEACH_TRIP_TURN, "yesterday"))
         .unwrap();
+    // No role cites the detected "Tampa": it is kept as a mention of its
+    // quoted words, so its finding is unused like the time's.
+    let mention = findings
+        .rows()
+        .iter()
+        .find(|finding| finding.span == quote(BEACH_TRIP_TURN, "Tampa"))
+        .unwrap();
     let ComposeReceiptView::Completed {
         used,
         unused,
@@ -373,8 +380,10 @@ async fn assertion_times_anchor_on_source_creation() {
     else {
         panic!("expected completed composition");
     };
-    assert_eq!(used.rows().len(), 3);
-    assert_eq!(unused.rows(), &[time_finding.id]);
+    assert_eq!(used.rows().len(), 2);
+    let mut expected_unused = [mention.id, time_finding.id];
+    expected_unused.sort_unstable();
+    assert_eq!(unused.rows(), &expected_unused);
     assert_eq!(
         time.explanation.as_ref().unwrap().anchor.as_deref(),
         Some("one day before source creation")
@@ -536,8 +545,12 @@ async fn every_candidate_is_admitted_or_receipted() {
             .unwrap()
             .id
     };
-    assert_eq!(used.rows(), &[finding("awning")]);
-    assert_eq!(unused.rows(), &[finding("yesterday")]);
+    // No role cites the detected "awning": it is kept as a mention of its
+    // quoted words, so its finding is unused like the time's.
+    assert!(used.rows().is_empty(), "{used:?}");
+    let mut expected_unused = [finding("yesterday"), finding("awning")];
+    expected_unused.sort_unstable();
+    assert_eq!(unused.rows(), &expected_unused);
     let actual = outcomes.rows();
     assert_eq!(actual.len(), 4);
     assert_eq!(actual[0].outcome, ComposeDisposition::Decoded);
@@ -1014,7 +1027,9 @@ async fn derivations_follow_assertion_lifecycle() {
     let memory = encode(&mut client, BEACH_TRIP_TURN, Some(beach_trip_source())).await;
     let before = settled(&mut client, &mut events, memory).await;
     assert_eq!(assertions(&before).assertions.total(), 2);
-    let tampa = client.extracted_entity(SPACE, "Tampa").await.0;
+    // The movement's destination role cites "beach", so it is an entity; the
+    // uncited "Tampa" stays a mention.
+    let beach = client.extracted_entity(SPACE, "beach").await.0;
     assert_eq!(
         assertions(&before).assertions()[0]
             .assertion_id
@@ -1042,7 +1057,7 @@ async fn derivations_follow_assertion_lifecycle() {
     let (server, mut client) = script.boot(dir.path()).await;
     let recovered = inspect(&mut client, memory).await;
     assert_eq!(assertions(&recovered), assertions(&before));
-    assert_eq!(client.extracted_entity(SPACE, "Tampa").await.0, tampa);
+    assert_eq!(client.extracted_entity(SPACE, "beach").await.0, beach);
     assert_eq!(script.calls(), calls);
 
     server.stop().await;

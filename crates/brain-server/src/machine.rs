@@ -350,6 +350,10 @@ pub struct BootMemory {
     bounds: MachineBounds,
 }
 
+/// Preparation bytes a schema validation holds per byte of the document it
+/// parses: the source and its parser, AST and verification allocations.
+const PREPARATION_BYTES_PER_SOURCE_BYTE: usize = 16;
+
 /// Limits resolved from the installed detector and composer.
 #[derive(Clone, Copy, Debug)]
 pub struct SchemaExtractorLimits {
@@ -495,14 +499,6 @@ impl BootMemory {
             .ok_or(SchemaBudgetError::Allocation)?;
         let worker_admits =
             NonZeroUsize::new(bounds.inflight_memories).ok_or(SchemaBudgetError::Allocation)?;
-        let validation_slots = NonZeroUsize::new(
-            bounds
-                .blocking_lanes_min
-                .saturating_sub(1)
-                .max(1)
-                .min(worker_admits.get()),
-        )
-        .ok_or(SchemaBudgetError::Allocation)?;
 
         let derivation_bytes = self.granted(CacheConsumer::DerivationInFlight);
         let worker_share = derivation_bytes / shards;
@@ -517,6 +513,23 @@ impl BootMemory {
             .ok_or(SchemaBudgetError::Allocation)?;
         let shard_bytes =
             usize::try_from(schema_share.get()).map_err(|_| SchemaBudgetError::Allocation)?;
+        // Half the shard's share prepares validations. Every preparation can
+        // hold the embedded system schema, so the concurrent validations are
+        // the blocking lanes a shard keeps less one, as many as that half
+        // holds preparations of the system schema, and never fewer than one.
+        let baseline_preparation_bytes = SYSTEM_SCHEMA_SOURCE
+            .len()
+            .checked_mul(PREPARATION_BYTES_PER_SOURCE_BYTE)
+            .ok_or(SchemaBudgetError::Allocation)?;
+        let validation_slots = NonZeroUsize::new(
+            bounds
+                .blocking_lanes_min
+                .saturating_sub(1)
+                .min(worker_admits.get())
+                .min(shard_bytes / 2 / baseline_preparation_bytes)
+                .max(1),
+        )
+        .ok_or(SchemaBudgetError::Allocation)?;
         let preparation_bytes = shard_bytes / 2 / validation_slots;
         let retained_slots = residents
             .checked_add(2)
@@ -536,7 +549,7 @@ impl BootMemory {
         parser.max_bytes = parser
             .max_bytes
             .min(brain_ops::handlers::limits::SCHEMA_DOCUMENT_MAX_BYTES)
-            .min(preparation_bytes / 16);
+            .min(preparation_bytes / PREPARATION_BYTES_PER_SOURCE_BYTE);
         parser.max_work = parser.max_work.min(preparation_bytes / 64);
 
         let wal_payload_bytes = bounds
@@ -2487,5 +2500,32 @@ mod tests {
     #[test]
     fn a_shard_count_of_zero_does_not_divide_by_it() {
         assert_eq!(model_thread_width_for(Some(10), 0), 10);
+    }
+
+    /// However many blocking lanes a shard keeps, every concurrent schema
+    /// validation can parse the embedded system schema.
+    #[test]
+    fn every_schema_validation_holds_the_system_schema_whatever_the_lanes() {
+        let limit = NonZeroUsize::new(256).unwrap();
+        let extractor = SchemaExtractorLimits {
+            label_groups: limit,
+            labels: limit,
+            labels_per_group: limit,
+            prompt_tokens: NonZeroUsize::new(32768).unwrap(),
+        };
+        for lanes in [1, 2, 16, 256] {
+            let mut bounds = resolved(None, 1);
+            bounds.blocking_lanes_min = lanes;
+            bounds.blocking_lanes_ceiling = bounds.blocking_lanes_ceiling.max(lanes);
+            let boot = reserve_boot_memory(None, &bounds).expect("layout fits");
+            let (_, shards) = boot
+                .schema_budget(extractor)
+                .expect("the system schema fits")
+                .into_parts();
+            for shard in shards {
+                assert!(shard.limits().parser().max_bytes >= SYSTEM_SCHEMA_SOURCE.len());
+                assert!(shard.validation_slots().get() <= lanes.saturating_sub(1).max(1));
+            }
+        }
     }
 }
