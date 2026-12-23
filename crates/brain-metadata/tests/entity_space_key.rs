@@ -507,25 +507,35 @@ fn a_rotation_keeps_a_person_and_a_place_spelled_alike_as_two_entities() {
     // person holds the plain one; the reindex re-derives each the same way,
     // so neither claims the other's tag and the plain spelling still names
     // both.
-    use brain_metadata::entity::ops::{put_assertion_entity, OPEN_ASSERTION_ENTITY_TYPE};
+    use brain_metadata::entity::ops::{
+        put_assertion_entity, put_kind_qualified_entity, OPEN_ASSERTION_ENTITY_TYPE,
+    };
     let d = Deployment::new();
     let keys = d.keyed(SPACE, &[alice()]);
     let (_dir, db) = store(&keys);
     let (person_id, place_id) = (EntityId::new(), EntityId::new());
     {
         let wtxn = db.write_txn().unwrap();
-        for (id, kind, memory) in [(person_id, "person", 1), (place_id, "place", 2)] {
-            put_assertion_entity(
-                &wtxn,
-                keys.as_ref(),
-                scope(),
-                id,
-                OPEN_ASSERTION_ENTITY_TYPE,
-                brain_core::EntityKind::new(kind).as_ref(),
-                &mention(alice(), memory, NOW, "Paris"),
-            )
-            .unwrap();
-        }
+        put_assertion_entity(
+            &wtxn,
+            keys.as_ref(),
+            scope(),
+            person_id,
+            OPEN_ASSERTION_ENTITY_TYPE,
+            brain_core::EntityKind::new("person").as_ref(),
+            &mention(alice(), 1, NOW, "Paris"),
+        )
+        .unwrap();
+        put_kind_qualified_entity(
+            &wtxn,
+            keys.as_ref(),
+            scope(),
+            place_id,
+            OPEN_ASSERTION_ENTITY_TYPE,
+            &brain_core::EntityKind::new("place").unwrap(),
+            &mention(alice(), 2, NOW, "Paris"),
+        )
+        .unwrap();
         wtxn.commit().unwrap();
     }
 

@@ -75,7 +75,7 @@ use crate::tables::edge::EdgeOpError;
 use crate::tables::edge::{EDGES_REVERSE_TABLE, EDGES_TABLE};
 use crate::tables::entity::{ENTITIES_TABLE, ENTITY_BY_NAME_TAG_TABLE, ENTITY_BY_TYPE_TABLE};
 use crate::tables::entity_mention::{
-    AttributeIntent, EntityKeys, MentionKeyError, MentionPayload, MentionSeal, RowAad,
+    AttributeIntent, EntityKeys, MentionKeyError, MentionPayload, MentionSeal, NameTag, RowAad,
     SubjectDataKeys, SubjectId,
 };
 use crate::tables::entity_type::{ENTITY_TYPES_BY_SCOPE_TABLE, ENTITY_TYPES_TABLE};
@@ -3477,7 +3477,21 @@ fn tag_holder(
     entity_type: EntityTypeId,
     spelling: &str,
 ) -> Result<TagHolder, SpaceDerivationError> {
-    let tag = name_tag_of(keys, entity_type, spelling)?;
+    holder_of_tag(
+        txn,
+        scope,
+        entity_type,
+        name_tag_of(keys, entity_type, spelling)?,
+    )
+}
+
+/// What holds the identity tag `tag` of `entity_type` in `scope`.
+fn holder_of_tag(
+    txn: &WriteTransaction,
+    scope: RowScope,
+    entity_type: EntityTypeId,
+    tag: NameTag,
+) -> Result<TagHolder, SpaceDerivationError> {
     let found = txn
         .open_table(ENTITY_BY_NAME_TAG_TABLE)?
         .get(&(

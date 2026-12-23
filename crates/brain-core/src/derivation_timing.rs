@@ -599,7 +599,8 @@ pub enum IdentityPath {
     /// so it bound none.
     Ambiguous,
     /// A name several live entities hold, bound to the one of the mention's
-    /// kind.
+    /// kind; or a declared individual resolved by, or kept apart under, its
+    /// spelling qualified by its declared kind.
     KindQualified,
     /// An existing entity with no kind takes its kind from this memory.
     KindSettle,

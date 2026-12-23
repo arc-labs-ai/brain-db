@@ -19,9 +19,9 @@ use brain_core::{EntityId, EntityTypeId, PredicateId};
 
 use crate::assertion_ports::{prepare_set, AdmissionInput, OwnerRefusal, PreparedAssertionSet};
 use crate::entity::ops::{
-    entity_identity_get_inside_wtxn, name_tag_of, normalize_name, resolve_assertion_entity,
-    resolve_assertion_spelling, AssertionEntityEvidence, AssertionEntityResolution, NamedBy,
-    OPEN_ASSERTION_ENTITY_TYPE,
+    entity_identity_get_inside_wtxn, kind_qualified_tag, name_tag_of, normalize_name,
+    resolve_assertion_entity, resolve_assertion_spelling, AssertionEntityEvidence,
+    AssertionEntityResolution, NamedBy, OPEN_ASSERTION_ENTITY_TYPE,
 };
 use crate::entity::partial_names::{entity_named_in_part, PartialName};
 use crate::facet::HoldsPredicate;
@@ -38,8 +38,9 @@ use super::assertion_projection::{
 };
 use super::{
     active_memory, admission_graph, assertion_projection, check_active_schema, citation_text_error,
-    live_entity_in, open_source_text, receipts, restatement, schema_ticket_for_attempt, source_str,
-    tag_holder, SpaceDerivation, SpaceDerivationError, TagHolder, ASSERTION_LIMITS,
+    holder_of_tag, live_entity_in, open_source_text, receipts, restatement,
+    schema_ticket_for_attempt, source_str, tag_holder, SpaceDerivation, SpaceDerivationError,
+    TagHolder, ASSERTION_LIMITS,
 };
 
 /// A known name's entity and its declared type, when it has one.
@@ -343,12 +344,8 @@ impl OwnerAdmission<'_> {
 
     /// The entities of the individuals the memory's source context declares
     /// as taking part ([`brain_core::nodes::SourceContext::declared_actors`]),
-    /// each with its declared spelling. An actor resolves by that spelling: to
-    /// the one entity of any type already holding it as a name or alias whose
-    /// kind may be the same individual, else through the open type's
-    /// resolution (an entity of its kind the name is a part of, or a new one
-    /// staged with the declared agent kind). A spelling several entities hold
-    /// names none, and a derived memory registers none.
+    /// each with its declared spelling, as [`Self::declared_actor`] resolves
+    /// it. A derived memory registers none.
     fn declared_actors(&self) -> Vec<ParticipantMention> {
         let Some(context) = self.input.source_context() else {
             return Vec::new();
@@ -360,22 +357,7 @@ impl OwnerAdmission<'_> {
         for (identity, agent_kind) in context.declared_actors() {
             let spelling = identity.name();
             let kind = agent_kind.and_then(|kind| EntityKind::new(kind.as_str()));
-            let held = match self.known_name(spelling) {
-                Some(KnownName::One((id, _))) => Some(Some(id)),
-                Some(KnownName::Absent) => Some(None),
-                Some(KnownName::Several) | None => None,
-            };
-            let entity = match held {
-                Some(Some(id)) => {
-                    self.settle_kind(id, kind.as_ref());
-                    Some(id)
-                }
-                Some(None) => {
-                    self.resolve_spelling(OPEN_ASSERTION_ENTITY_TYPE, spelling, kind, true)
-                }
-                None => None,
-            };
-            if let Some(entity) = entity {
+            if let Some(entity) = self.declared_actor(spelling, kind) {
                 if !mentions.iter().any(|mention| mention.entity == entity) {
                     mentions.push(ParticipantMention {
                         entity,
@@ -389,6 +371,112 @@ impl OwnerAdmission<'_> {
 }
 
 impl OwnerAdmission<'_> {
+    /// The entity of an individual the source context declares, spelled
+    /// `spelling`, of the declared `kind`. A declared identity wins over name
+    /// merging: an entity holding the spelling with another kind is not this
+    /// individual, which is its own entity under its spelling qualified by its
+    /// kind ([`kind_qualified_tag`]); the individual declared again resolves
+    /// to that entity. Otherwise the actor resolves by its spelling to the one
+    /// entity of any type holding it as a name or alias, else through the open
+    /// type's resolution (an entity of its kind the name is a part of, or a
+    /// new one staged with the declared kind). A spelling several entities
+    /// hold names none.
+    /// - Chat: "Jordan hired two engineers." names the organization Jordan;
+    ///   a later turn by the declared person Jordan is a second entity.
+    fn declared_actor(&self, spelling: &str, kind: Option<EntityKind>) -> Option<EntityId> {
+        let qualified = match &kind {
+            Some(kind) => {
+                match kind_qualified_tag(self.keys, OPEN_ASSERTION_ENTITY_TYPE, spelling, kind) {
+                    Ok(tag) => Some(tag),
+                    Err(error) => {
+                        self.error.set(Some(error.into()));
+                        return None;
+                    }
+                }
+            }
+            None => None,
+        };
+        if let Some(tag) = qualified {
+            if let Some(id) = self.qualified_holder(tag) {
+                self.note(IdentityPath::KindQualified);
+                return Some(id);
+            }
+        }
+        match self.known_name(spelling)? {
+            KnownName::One((id, _)) => {
+                match (qualified, self.holds_other_kind(id, kind.as_ref())) {
+                    (Some(tag), true) => {
+                        self.note(IdentityPath::KindQualified);
+                        let qualifier = kind.clone();
+                        self.stage_identity(
+                            OPEN_ASSERTION_ENTITY_TYPE,
+                            Ok(AssertionEntityResolution::Vacant { tag, spelling }),
+                            kind,
+                            true,
+                            qualifier,
+                        )
+                    }
+                    _ => {
+                        self.settle_kind(id, kind.as_ref());
+                        Some(id)
+                    }
+                }
+            }
+            KnownName::Absent => {
+                self.resolve_spelling(OPEN_ASSERTION_ENTITY_TYPE, spelling, kind, true)
+            }
+            KnownName::Several => None,
+        }
+    }
+
+    /// The entity holding the kind-qualified identity tag `tag` of the open
+    /// type: one this admission staged, else the space's live holder.
+    fn qualified_holder(&self, tag: NameTag) -> Option<EntityId> {
+        let staged = self
+            .names
+            .borrow()
+            .get(&(OPEN_ASSERTION_ENTITY_TYPE, tag))
+            .and_then(|staged| staged.first().map(|&(_, id)| id));
+        if staged.is_some() {
+            return staged;
+        }
+        let scope = self.input.scope();
+        let holder =
+            holder_of_tag(self.txn, scope, OPEN_ASSERTION_ENTITY_TYPE, tag).and_then(|holder| {
+                Ok(match holder {
+                    TagHolder::Direct(id) => Some(id),
+                    TagHolder::Merged { into, .. } if live_entity_in(self.txn, scope, into)? => {
+                        Some(into)
+                    }
+                    _ => None,
+                })
+            });
+        holder.unwrap_or_else(|error| {
+            self.error.set(Some(error));
+            None
+        })
+    }
+
+    /// Whether the entity `id` holds a kind other than `kind`: the kind it was
+    /// staged with in this admission, else the kind the space holds for it.
+    fn holds_other_kind(&self, id: EntityId, kind: Option<&EntityKind>) -> bool {
+        let Some(kind) = kind else {
+            return false;
+        };
+        if let Some(creation) = self.creations.borrow().get(&id) {
+            return creation.kind.as_ref().is_some_and(|held| held != kind);
+        }
+        match entity_identity_get_inside_wtxn(self.txn, id) {
+            Ok(row) => row
+                .and_then(|row| row.kind)
+                .is_some_and(|held| held != kind.as_str()),
+            Err(error) => {
+                self.error.set(Some(error.into()));
+                false
+            }
+        }
+    }
+
     /// The space's entity of `entity_type` holding `spelling` as its name, else
     /// the one live entity a memory recorded `spelling` for as another
     /// spelling ("T-12" for the entity named "Sensor T-12"), or a new one
@@ -463,7 +551,7 @@ impl OwnerAdmission<'_> {
                     _ => AssertionEntityResolution::Unresolved,
                 })
             });
-        self.stage_identity(entity_type, resolved, kind, sourced)
+        self.stage_identity(entity_type, resolved, kind, sourced, None)
     }
 
     fn resolve_identity(
@@ -483,7 +571,7 @@ impl OwnerAdmission<'_> {
             kind.as_ref(),
         )
         .map_err(SpaceDerivationError::from);
-        self.stage_identity(entity_type, resolved, kind, sourced)
+        self.stage_identity(entity_type, resolved, kind, sourced, None)
     }
 
     /// The entity the evidence resolved to, or, when the name is vacant, the
@@ -503,6 +591,7 @@ impl OwnerAdmission<'_> {
         evidence: Result<AssertionEntityResolution<'_>, SpaceDerivationError>,
         kind: Option<EntityKind>,
         sourced: bool,
+        qualified_by: Option<EntityKind>,
     ) -> Option<EntityId> {
         match evidence {
             Ok(AssertionEntityResolution::Existing(id, by)) => {
@@ -594,6 +683,7 @@ impl OwnerAdmission<'_> {
                         entity_type,
                         spelling: spelling.to_owned(),
                         kind: kind.clone(),
+                        qualified_by,
                         candidates,
                     },
                 );

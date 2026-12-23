@@ -26,8 +26,8 @@ use crate::entity::duplicates::{
 };
 use crate::entity::ops::{
     entity_identity_get_inside_wtxn, entity_mention_record, entity_record_kind_evidence,
-    entity_record_resolved_alias, normalize_name, put_assertion_entity, EntityOpError,
-    MentionWrite,
+    entity_record_resolved_alias, normalize_name, put_assertion_entity, put_kind_qualified_entity,
+    EntityOpError, MentionWrite,
 };
 use crate::relation::ops::relation_create_with_supersession;
 use crate::relation::types::relation_type_system_declared;
@@ -175,15 +175,28 @@ pub fn apply_prepared_assertion_set(
         };
         if let Some(creation) = &mention.creation {
             created_here.insert(mention.entity);
-            match put_assertion_entity(
-                txn,
-                keys,
-                scope,
-                mention.entity,
-                creation.entity_type,
-                creation.kind.as_ref(),
-                &mention_write(&creation.spelling),
-            ) {
+            let mention_spelling = mention_write(&creation.spelling);
+            let created = match &creation.qualified_by {
+                Some(kind) => put_kind_qualified_entity(
+                    txn,
+                    keys,
+                    scope,
+                    mention.entity,
+                    creation.entity_type,
+                    kind,
+                    &mention_spelling,
+                ),
+                None => put_assertion_entity(
+                    txn,
+                    keys,
+                    scope,
+                    mention.entity,
+                    creation.entity_type,
+                    creation.kind.as_ref(),
+                    &mention_spelling,
+                ),
+            };
+            match created {
                 Ok(()) => {
                     rows.objects.push(CommittedObject::EntityCreated {
                         id: mention.entity,
@@ -197,7 +210,7 @@ pub fn apply_prepared_assertion_set(
                 Err(EntityOpError::DuplicateNameTag { existing, .. })
                     if existing == mention.entity && live_entity_in(txn, scope, existing)? =>
                 {
-                    entity_mention_record(txn, keys, existing, &mention_write(&creation.spelling))?;
+                    entity_mention_record(txn, keys, existing, &mention_spelling)?;
                 }
                 Err(error) => return Err(error.into()),
             }

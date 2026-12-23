@@ -2460,6 +2460,58 @@ pub fn put_assertion_entity(
     )
 }
 
+/// Create the assertion entity of a declared individual of `kind` whose
+/// spelling an entity of another kind holds: its identity tag is the spelling
+/// qualified by the kind ([`kind_qualified_tag`]), and the plain spelling is
+/// its alias.
+pub fn put_kind_qualified_entity(
+    wtxn: &WriteTransaction,
+    keys: &dyn EntityKeys,
+    scope: RowScope,
+    entity_id: EntityId,
+    entity_type: EntityTypeId,
+    kind: &brain_core::EntityKind,
+    mention: &MentionWrite,
+) -> Result<(), EntityOpError> {
+    if entity_type != OPEN_ASSERTION_ENTITY_TYPE {
+        require_entity_type_exists(wtxn, entity_type)?;
+    }
+    let tag = kind_qualified_tag(keys, entity_type, &mention.payload.spelling, kind)?;
+    put_tagged_identity(
+        wtxn,
+        keys,
+        scope,
+        entity_id,
+        entity_type,
+        Some(kind),
+        mention,
+        tag,
+    )
+}
+
+/// The identity tag of a declared individual of `kind` spelled `spelling`
+/// whose plain tag an entity of another kind holds: the spelling qualified by
+/// the kind. Its plain spelling is an alias, so an untyped lookup of the
+/// spelling sees both entities and a lookup of either kind picks its own.
+pub fn kind_qualified_tag(
+    keys: &dyn EntityKeys,
+    entity_type: EntityTypeId,
+    spelling: &str,
+    kind: &brain_core::EntityKind,
+) -> Result<NameTag, EntityOpError> {
+    Ok(keys.name_tag(
+        entity_type,
+        &kind_qualified_name(&normalize_name(spelling), kind.as_str()),
+    )?)
+}
+
+/// The preimage of a kind-qualified identity tag: the normalised spelling
+/// and the kind, joined by a separator no normalised spelling holds.
+#[must_use]
+pub fn kind_qualified_name(normalized: &str, kind: &str) -> String {
+    format!("{normalized}\u{1f}{kind}")
+}
+
 fn put_identity(
     wtxn: &WriteTransaction,
     keys: &dyn EntityKeys,

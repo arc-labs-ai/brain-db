@@ -42,6 +42,11 @@ pub struct EntityCreation {
     /// first kind evidence; later memories add theirs and the entity takes
     /// the kind most of them gave.
     pub kind: Option<EntityKind>,
+    /// The kind qualifying the entity's identity tag: a declared individual
+    /// whose spelling an entity of another kind holds stays its own entity
+    /// under its spelling qualified by its declared kind. `None` holds the
+    /// spelling's own tag.
+    pub qualified_by: Option<EntityKind>,
     /// Entities the spelling, a part of each of their names, could also
     /// designate: proposed for merging with the new entity.
     pub candidates: Vec<EntityId>,
