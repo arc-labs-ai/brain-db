@@ -7061,7 +7061,6 @@ fn spawn_shard_with_bounds(
                             &space_operations,
                         ))),
                         ops.clone(),
-                        memory_vector_permits(),
                     );
                     let handle = glommio::spawn_local_into(
                         task.run(stop_rx, space_operations.memory_vector_input())
@@ -8771,14 +8770,6 @@ const _: fn() = || {
 // ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
-
-/// Provider calls one shard's memory embedding task runs at once: the
-/// machine's parallelism, at most eight.
-fn memory_vector_permits() -> NonZeroUsize {
-    std::thread::available_parallelism().map_or(NonZeroUsize::MIN, |cores| {
-        cores.min(NonZeroUsize::new(8).unwrap_or(NonZeroUsize::MIN))
-    })
-}
 
 #[cfg(test)]
 mod tests {

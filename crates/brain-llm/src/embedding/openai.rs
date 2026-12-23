@@ -79,14 +79,29 @@
 
 use serde::{Deserialize, Serialize};
 
-use brain_embed::EmbedError;
+use std::num::{NonZeroU64, NonZeroUsize};
+
+use brain_embed::{BatchLimits, EmbedError};
 
 use crate::embedding::dispatcher::EmbeddingProvider;
 use crate::embedding::endpoint::{AuthScheme, EmbedEndpoint};
 use crate::router::PROVIDER_OPENAI;
 
-/// Inputs one request may carry. The provider's own array limit.
-const MAX_INPUTS: usize = 2048;
+/// What one request to OpenAI's embeddings endpoint may carry: 1 to 2,048
+/// inputs, summing to at most 300,000 tokens
+/// (<https://developers.openai.com/api/reference/resources/embeddings/methods/create>).
+/// An operator overrides it per endpoint and model for a host that accepts
+/// other limits.
+pub const OPENAI_REQUEST_LIMITS: BatchLimits = BatchLimits::new(
+    match NonZeroUsize::new(2048) {
+        Some(inputs) => inputs,
+        None => NonZeroUsize::MIN,
+    },
+    match NonZeroU64::new(300_000) {
+        Some(tokens) => tokens,
+        None => NonZeroU64::MIN,
+    },
+);
 
 /// How long one embeddings round trip may take.
 ///
@@ -101,6 +116,7 @@ const BYTES_PER_LANE: usize = 4;
 pub struct OpenAiEmbeddings {
     endpoint: EmbedEndpoint,
     api_key: String,
+    request_limits: BatchLimits,
 }
 
 impl OpenAiEmbeddings {
@@ -119,7 +135,18 @@ impl OpenAiEmbeddings {
         if api_key.is_empty() {
             return None;
         }
-        Some(Self { endpoint, api_key })
+        Some(Self {
+            endpoint,
+            api_key,
+            request_limits: OPENAI_REQUEST_LIMITS,
+        })
+    }
+
+    /// This client, holding each request to `limits` instead of OpenAI's.
+    #[must_use]
+    pub fn with_request_limits(mut self, limits: BatchLimits) -> Self {
+        self.request_limits = limits;
+        self
     }
 
     /// The endpoint this client serves.
@@ -180,8 +207,8 @@ impl EmbeddingProvider for OpenAiEmbeddings {
         REQUEST_TIMEOUT
     }
 
-    fn max_inputs(&self) -> usize {
-        MAX_INPUTS
+    fn request_limits(&self) -> BatchLimits {
+        self.request_limits
     }
 
     fn body(&self, texts: &[&str]) -> Result<Vec<u8>, EmbedError> {

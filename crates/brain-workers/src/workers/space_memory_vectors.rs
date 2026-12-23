@@ -9,11 +9,12 @@
 //! embeds them in provider calls shared across spaces, and commits each
 //! space's vectors as that space's own record. One provider call carries the
 //! memories of spaces of one namespace whose provider embeds under the same
-//! credential and model, at most [`MEMORY_VECTOR_CALL_TEXTS`] texts and at
-//! most [`MEMORY_VECTOR_CALL_BYTES`] text bytes (a single larger text goes
-//! alone); its vectors are routed back to their own (namespace, space).
-//! Provider calls run concurrently up to the task's permits; a space has at
-//! most one commit in flight, and its rounds run in order.
+//! credential and model, within what the provider says one request may carry
+//! ([`Dispatcher::batch_limits`]: inputs, and tokens counted as text bytes; a
+//! single larger text goes alone); its vectors are routed back to their own
+//! (namespace, space). A round's provider calls are sent at once and the
+//! provider admits them to its key's adaptive window; a space has at most one
+//! commit in flight, and its rounds run in order.
 //!
 //! A call the provider refuses for its input ([`EmbedError::is_permanent`])
 //! is split in halves until the refused memory stands alone, so it fails only
@@ -40,20 +41,14 @@ use brain_embed::{Dispatcher, EmbedError};
 use brain_ops::OpsContext;
 use futures_lite::future::or;
 use futures_util::{stream::FuturesUnordered, FutureExt, StreamExt};
-use glommio::sync::Semaphore;
 use tracing::{debug, warn};
 
 use super::space_backoff::{SpaceBackoff, FAULT_BACKOFF_BASE_MS, FAULT_BACKOFF_MAX_MS};
 use super::space_derivation::{PortFuture, SpaceDerivationPortError, SpaceDerivationTarget};
 
-/// Queued memories one space loads per round, and so the most vectors one
-/// space commits as one record.
-pub const MEMORY_VECTORS_PER_LOAD: usize = 32;
-/// The most texts one provider call embeds.
-pub const MEMORY_VECTOR_CALL_TEXTS: usize = 32;
-/// The most text bytes one provider call carries; a single text larger than
-/// this is embedded alone.
-pub const MEMORY_VECTOR_CALL_BYTES: usize = 256 * 1024;
+/// Queued memories one space loads per round: the most one memory vector
+/// record settles.
+pub const MEMORY_VECTORS_PER_LOAD: usize = brain_metadata::MAX_MEMORY_VECTORS_PER_RECORD;
 /// Spaces one turn lists.
 pub const MEMORY_VECTOR_TARGETS_PER_TURN: usize = 16;
 /// Rounds one turn runs before the task lists spaces again.
@@ -346,9 +341,8 @@ enum CallOutcome {
     Stopped,
 }
 
-/// Pack the round's texts into provider calls: one provider key per call, at
-/// most [`MEMORY_VECTOR_CALL_TEXTS`] texts and [`MEMORY_VECTOR_CALL_BYTES`]
-/// bytes each, never empty.
+/// Pack the round's texts into provider calls: one provider key per call,
+/// each within its provider's [`Dispatcher::batch_limits`], never empty.
 fn pack(spaces: &[SpaceRound], texts: Vec<Vec<String>>) -> Vec<ProviderCall> {
     let mut order: Vec<usize> = (0..spaces.len())
         .filter(|&index| spaces[index].provider.is_some())
@@ -356,7 +350,7 @@ fn pack(spaces: &[SpaceRound], texts: Vec<Vec<String>>) -> Vec<ProviderCall> {
     order.sort_by_key(|&index| spaces[index].provider.as_ref().map(|(key, _)| *key));
     let mut texts: Vec<Option<Vec<String>>> = texts.into_iter().map(Some).collect();
     let mut calls = Vec::new();
-    let mut open: Option<(ProviderKey, ProviderCall, usize)> = None;
+    let mut open: Option<(ProviderKey, ProviderCall, u64)> = None;
     for index in order {
         let Some((key, provider)) = spaces[index].provider.as_ref() else {
             continue;
@@ -364,11 +358,11 @@ fn pack(spaces: &[SpaceRound], texts: Vec<Vec<String>>) -> Vec<ProviderCall> {
         let Some(space_texts) = texts[index].take() else {
             continue;
         };
+        let limits = provider.batch_limits();
         for (position, text) in space_texts.into_iter().enumerate() {
+            let len = u64::try_from(text.len()).unwrap_or(u64::MAX);
             let fits = open.as_ref().is_some_and(|(open_key, call, bytes)| {
-                open_key == key
-                    && call.texts.len() < MEMORY_VECTOR_CALL_TEXTS
-                    && bytes.saturating_add(text.len()) <= MEMORY_VECTOR_CALL_BYTES
+                open_key == key && limits.admits(call.texts.len(), *bytes, 1, len)
             });
             if !fits {
                 if let Some((_, call, _)) = open.take() {
@@ -378,14 +372,14 @@ fn pack(spaces: &[SpaceRound], texts: Vec<Vec<String>>) -> Vec<ProviderCall> {
                     *key,
                     ProviderCall {
                         provider: Arc::clone(provider),
-                        members: Vec::with_capacity(MEMORY_VECTOR_CALL_TEXTS),
-                        texts: Vec::with_capacity(MEMORY_VECTOR_CALL_TEXTS),
+                        members: Vec::new(),
+                        texts: Vec::new(),
                     },
                     0,
                 ));
             }
             if let Some((_, call, bytes)) = open.as_mut() {
-                *bytes = bytes.saturating_add(text.len());
+                *bytes = bytes.saturating_add(len);
                 call.members.push((index, position));
                 call.texts.push(text);
             }
@@ -413,21 +407,14 @@ async fn embed_texts(
 pub struct MemoryVectorTask {
     port: Rc<dyn SpaceMemoryVectorPort>,
     embedder: Rc<dyn MemoryEmbedder>,
-    permits: Rc<Semaphore>,
     backoff: RefCell<SpaceBackoff>,
 }
 
 impl MemoryVectorTask {
-    /// `permits` bounds how many provider calls run at once.
-    pub fn new(
-        port: Rc<dyn SpaceMemoryVectorPort>,
-        embedder: Rc<dyn MemoryEmbedder>,
-        permits: NonZeroUsize,
-    ) -> Self {
+    pub fn new(port: Rc<dyn SpaceMemoryVectorPort>, embedder: Rc<dyn MemoryEmbedder>) -> Self {
         Self {
             port,
             embedder,
-            permits: Rc::new(Semaphore::new(permits.get() as u64)),
             backoff: RefCell::new(SpaceBackoff::default()),
         }
     }
@@ -650,7 +637,7 @@ impl MemoryVectorTask {
         true
     }
 
-    /// Run one provider call under a permit, cut at `deadline` or `stop`.
+    /// Run one provider call, cut at `deadline` or `stop`.
     async fn call(
         &self,
         call: ProviderCall,
@@ -658,15 +645,6 @@ impl MemoryVectorTask {
         stop: impl Future<Output = Result<(), flume::RecvError>> + Clone,
         report: &RefCell<MemoryVectorReport>,
     ) -> (ProviderCall, CallOutcome) {
-        let Some(permit) = or(
-            stop.clone().map(|_| None),
-            self.permits.acquire_permit(1).map(Some),
-        )
-        .await
-        else {
-            return (call, CallOutcome::Stopped);
-        };
-        let _permit = permit.expect("memory vector semaphore stays open");
         report.borrow_mut().calls += 1;
         let expected = call.texts.len();
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -833,17 +811,37 @@ mod tests {
     use std::sync::Mutex;
 
     use brain_core::SpaceId;
+    use brain_embed::BatchLimits;
 
     use super::*;
 
     /// Embeds `memory <n>` as a vector whose first component is `n`, and
     /// refuses as a client error any batch holding a text marked `refused`.
-    #[derive(Default)]
     struct StubProvider {
+        limits: BatchLimits,
         batches: Mutex<Vec<Vec<String>>>,
     }
 
+    /// The limits OpenAI documents for its embeddings endpoint.
+    fn documented() -> BatchLimits {
+        limited(2048, 300_000)
+    }
+
+    fn limited(inputs: usize, tokens: u64) -> BatchLimits {
+        BatchLimits::new(
+            NonZeroUsize::new(inputs).unwrap(),
+            std::num::NonZeroU64::new(tokens).unwrap(),
+        )
+    }
+
     impl StubProvider {
+        fn new(limits: BatchLimits) -> Arc<Self> {
+            Arc::new(Self {
+                limits,
+                batches: Mutex::new(Vec::new()),
+            })
+        }
+
         fn calls(&self) -> usize {
             self.batches.lock().unwrap().len()
         }
@@ -897,6 +895,10 @@ mod tests {
 
         fn occupies_calling_thread(&self) -> bool {
             false
+        }
+
+        fn batch_limits(&self) -> BatchLimits {
+            self.limits
         }
 
         fn fingerprint(&self) -> [u8; 16] {
@@ -1013,11 +1015,7 @@ mod tests {
 
     /// Run `turns` turns of a task over `owner` and `provider`.
     async fn drain(owner: Rc<StubOwner>, provider: Arc<StubProvider>, turns: usize) {
-        let task = MemoryVectorTask::new(
-            owner.clone(),
-            Rc::new(StubEmbedder { provider }),
-            NonZeroUsize::new(4).unwrap(),
-        );
+        let task = MemoryVectorTask::new(owner.clone(), Rc::new(StubEmbedder { provider }));
         let (_stop_tx, stop_rx) = flume::bounded::<()>(1);
         let stop = stop_rx.recv_async().shared();
         for _ in 0..turns {
@@ -1043,7 +1041,7 @@ mod tests {
     fn memories_of_several_spaces_share_one_provider_call_and_each_gets_its_own_vector() {
         brain_ops::test_support::run_in_glommio(|| async {
             let owner = owner_with(3, 5, |n| format!("memory {n}"));
-            let provider = Arc::new(StubProvider::default());
+            let provider = StubProvider::new(documented());
             drain(owner.clone(), provider.clone(), 1).await;
 
             assert_eq!(
@@ -1076,7 +1074,7 @@ mod tests {
                     format!("memory {n}")
                 }
             });
-            let provider = Arc::new(StubProvider::default());
+            let provider = StubProvider::new(documented());
             drain(owner.clone(), provider.clone(), 1).await;
 
             for space in [0, 2] {
@@ -1101,26 +1099,24 @@ mod tests {
     }
 
     #[test]
-    fn a_provider_call_carries_at_most_the_text_and_byte_caps() {
+    fn a_provider_call_carries_at_most_the_providers_input_and_token_limits() {
         brain_ops::test_support::run_in_glommio(|| async {
+            const TOKENS: usize = 3_000;
             let owner = owner_with(3, 32, |n| format!("memory {n}"));
-            let provider = Arc::new(StubProvider::default());
+            let provider = StubProvider::new(limited(32, TOKENS as u64));
             drain(owner.clone(), provider.clone(), 1).await;
-            assert_eq!(provider.batch_sizes(), vec![MEMORY_VECTOR_CALL_TEXTS; 3]);
+            assert_eq!(provider.batch_sizes(), vec![32; 3]);
             assert!(owner.queues.borrow().values().all(Vec::is_empty));
 
-            let third = MEMORY_VECTOR_CALL_BYTES / 3;
+            let third = TOKENS / 3;
             let owner = owner_with(2, 3, |n| {
                 let mut text = format!("memory {n} ");
                 text.push_str(&"x".repeat(third - text.len()));
                 text
             });
-            let provider = Arc::new(StubProvider::default());
+            let provider = StubProvider::new(limited(32, TOKENS as u64));
             drain(owner.clone(), provider.clone(), 1).await;
-            assert!(provider
-                .batch_bytes()
-                .iter()
-                .all(|&bytes| bytes <= MEMORY_VECTOR_CALL_BYTES));
+            assert!(provider.batch_bytes().iter().all(|&bytes| bytes <= TOKENS));
             assert_eq!(
                 provider.batch_sizes(),
                 vec![3, 3],
@@ -1130,15 +1126,15 @@ mod tests {
 
             let owner = owner_with(1, 2, |n| {
                 let mut text = format!("memory {n} ");
-                text.push_str(&"x".repeat(MEMORY_VECTOR_CALL_BYTES));
+                text.push_str(&"x".repeat(TOKENS));
                 text
             });
-            let provider = Arc::new(StubProvider::default());
+            let provider = StubProvider::new(limited(32, TOKENS as u64));
             drain(owner.clone(), provider.clone(), 1).await;
             assert_eq!(
                 provider.batch_sizes(),
                 vec![1, 1],
-                "a text over the byte cap is embedded alone"
+                "a text over the token limit is embedded alone"
             );
             assert!(owner.queues.borrow().values().all(Vec::is_empty));
         });
@@ -1148,18 +1144,14 @@ mod tests {
     fn ten_spaces_of_a_hundred_memories_fill_calls_across_spaces() {
         brain_ops::test_support::run_in_glommio(|| async {
             let owner = owner_with(10, 100, |n| format!("memory {n}"));
-            let provider = Arc::new(StubProvider::default());
+            let provider = StubProvider::new(documented());
             drain(owner.clone(), provider.clone(), 1).await;
             assert!(owner.queues.borrow().values().all(Vec::is_empty));
             assert_each_memory_got_its_own_vector(&owner);
-            // Per-space calls take ceil(100 / 32) = 4 calls each, 40 in all.
-            // Across spaces: three rounds of ten full calls, then 40 texts
-            // in two calls.
-            assert_eq!(provider.calls(), 32, "sizes {:?}", provider.batch_sizes());
-            assert!(provider
-                .batch_sizes()
-                .iter()
-                .all(|&size| size <= MEMORY_VECTOR_CALL_TEXTS));
+            // Per-space batches of 32 take ceil(100 / 32) = 4 calls each, 40
+            // in all. Across spaces each round is one call: three of 320
+            // texts, then one of 40.
+            assert_eq!(provider.batch_sizes(), vec![320, 320, 320, 40]);
         });
     }
 }

@@ -45,8 +45,8 @@ pub mod usage;
 pub mod vector;
 
 pub use dispatcher::{
-    entries_for_bytes, CueBilling, CueCache, CueCacheError, CueCounts, CueStats, Dispatcher,
-    EmbedBatchFuture, EmbedFuture, BGE_QUERY_PREFIX, ENTRY_BYTES,
+    entries_for_bytes, BatchLimits, CueBilling, CueCache, CueCacheError, CueCounts, CueStats,
+    Dispatcher, EmbedBatchFuture, EmbedFuture, BGE_QUERY_PREFIX, ENTRY_BYTES,
 };
 pub use error::EmbedError;
 pub use fingerprint::{blake3_hash_file, compute_api_fingerprint, compute_fingerprint, EmbedRole};

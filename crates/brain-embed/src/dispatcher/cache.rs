@@ -46,7 +46,7 @@ use parking_lot::Mutex;
 use tracing::Instrument as _;
 use zeroize::Zeroizing;
 
-use crate::dispatcher::surface::{EmbedBatchFuture, EmbedFuture};
+use crate::dispatcher::surface::{BatchLimits, EmbedBatchFuture, EmbedFuture};
 use crate::dispatcher::Dispatcher;
 use crate::error::EmbedError;
 use crate::fingerprint::EmbedRole;
@@ -1007,6 +1007,10 @@ impl Dispatcher for ScopedCues {
     /// provider's pass.
     fn occupies_calling_thread(&self) -> bool {
         self.inner.occupies_calling_thread()
+    }
+
+    fn batch_limits(&self) -> BatchLimits {
+        self.inner.batch_limits()
     }
 
     fn credential_identity(&self) -> Option<[u8; 16]> {

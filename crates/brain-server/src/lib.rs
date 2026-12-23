@@ -517,8 +517,18 @@ mod linux_main {
         let extraction = &cfg.extractors.llm;
         let pool = brain_llm::ClientPool::for_bounds(brain_core::bounds::active())
             .with_extraction_settings(extraction.provider_settings().clone())
-            .with_key_ceilings(cfg.llm.call_ceilings.clone());
+            .with_key_ceilings(cfg.llm.call_ceilings.clone())
+            .with_embed_request_limits(cfg.llm.embed_request_limits.clone());
         extraction.log_provider_summary();
+        for (endpoint, model, limits) in cfg.llm.embed_request_limits.entries() {
+            tracing::info!(
+                endpoint,
+                model,
+                inputs = limits.inputs.map(std::num::NonZeroUsize::get),
+                tokens = limits.tokens.map(std::num::NonZeroU64::get),
+                "embedding request limits configured"
+            );
+        }
         for (endpoint, model, calls) in cfg.llm.call_ceilings.entries() {
             tracing::info!(
                 endpoint,
@@ -680,9 +690,17 @@ mod linux_main {
         let embedding = to_client(endpoint.clone())?;
         let probing = to_client(endpoint)?;
 
+        let (window, request_limits) = brain_llm::providers::pool::embed_key(
+            embedding.endpoint().base_url(),
+            &api_key,
+            embedding.endpoint().model(),
+            brain_llm::OPENAI_REQUEST_LIMITS,
+        );
+        let embedding = embedding.with_request_limits(request_limits);
         let gate = Arc::new(brain_embed::EmbedderGate::pending());
         let api =
-            brain_llm::ApiDispatcher::with_transport(embedding, transport.clone(), &vector_space);
+            brain_llm::ApiDispatcher::with_transport(embedding, transport.clone(), &vector_space)
+                .with_admission(window, brain_llm::CredentialScope::HOUSE);
         let dispatcher: Arc<dyn brain_embed::Dispatcher> = Arc::new(
             brain_embed::GatedDispatcher::new(Arc::new(api), gate.clone()),
         );

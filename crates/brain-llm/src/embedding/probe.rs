@@ -417,8 +417,8 @@ mod tests {
         fn timeout(&self) -> Duration {
             Duration::from_secs(5)
         }
-        fn max_inputs(&self) -> usize {
-            2048
+        fn request_limits(&self) -> brain_embed::BatchLimits {
+            brain_embed::BatchLimits::UNBOUNDED
         }
         fn body(&self, texts: &[&str]) -> Result<Vec<u8>, EmbedError> {
             Ok(serde_json::to_vec(&Sent {

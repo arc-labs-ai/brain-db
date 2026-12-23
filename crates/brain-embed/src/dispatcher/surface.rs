@@ -25,6 +25,7 @@
 //! `false` and is polled on the reactor itself.
 
 use std::future::Future;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -195,10 +196,62 @@ pub trait Dispatcher: Send + Sync {
         None
     }
 
+    /// What one request to this provider's model may carry. A caller that
+    /// assembles its own batches keeps each one within these limits; a
+    /// provider whose model runs in this process states none.
+    fn batch_limits(&self) -> BatchLimits {
+        BatchLimits::UNBOUNDED
+    }
+
     /// 16-byte BLAKE3-truncated model fingerprint.
     /// Stable for the process lifetime; used by the cache key and
     /// the ENCODE path to stamp stored vectors.
     fn fingerprint(&self) -> [u8; 16];
+}
+
+/// The most one embedding request may carry: input texts, and tokens summed
+/// across every input.
+///
+/// No tokenizer runs on this side, so a caller counts a text's bytes against
+/// the token limit: every token a model reads covers at least one byte of the
+/// text, so texts whose bytes fit the limit fit its tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BatchLimits {
+    inputs: NonZeroUsize,
+    tokens: NonZeroU64,
+}
+
+impl BatchLimits {
+    /// No limit stated by the provider.
+    pub const UNBOUNDED: Self = Self {
+        inputs: NonZeroUsize::MAX,
+        tokens: NonZeroU64::MAX,
+    };
+
+    #[must_use]
+    pub const fn new(inputs: NonZeroUsize, tokens: NonZeroU64) -> Self {
+        Self { inputs, tokens }
+    }
+
+    /// The most input texts one request may carry.
+    #[must_use]
+    pub const fn inputs(self) -> NonZeroUsize {
+        self.inputs
+    }
+
+    /// The most tokens one request may carry, summed across its inputs.
+    #[must_use]
+    pub const fn tokens(self) -> NonZeroU64 {
+        self.tokens
+    }
+
+    /// Whether `texts` more texts of `bytes` in all may join a request already
+    /// carrying `held_texts` texts of `held_bytes`.
+    #[must_use]
+    pub fn admits(self, held_texts: usize, held_bytes: u64, texts: usize, bytes: u64) -> bool {
+        held_texts.saturating_add(texts) <= self.inputs.get()
+            && held_bytes.saturating_add(bytes) <= self.tokens.get()
+    }
 }
 
 /// Asymmetric-retrieval prefix the `bge` model family requires in front of a

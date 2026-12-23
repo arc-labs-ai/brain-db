@@ -14,6 +14,8 @@
 //! - [`openai`] — the OpenAI-shaped wire protocol. The protocol, not the host:
 //!   OpenAI itself, a forwarding proxy, a gateway, vLLM and Ollama all answer
 //!   it.
+//! - [`request_limits`] — the operator's overrides of what one request may
+//!   carry, per endpoint and model.
 //! - [`transport`] — the HTTP round trip, behind a trait so the rest can be
 //!   driven without a socket.
 //!
@@ -43,6 +45,7 @@ pub mod endpoint;
 pub mod identity;
 pub mod openai;
 pub mod probe;
+pub mod request_limits;
 pub mod transport;
 
 pub use dispatcher::{ApiDispatcher, EmbeddingProvider};
@@ -51,9 +54,10 @@ pub use identity::{
     IdentityError, SpaceAgreement, VectorSpaceIdentity, VectorSpaceReference,
     IDENTITY_COSINE_FLOOR, IDENTITY_PROBE_INPUTS,
 };
-pub use openai::OpenAiEmbeddings;
+pub use openai::{OpenAiEmbeddings, OPENAI_REQUEST_LIMITS};
 pub use probe::{
     probe_endpoint, probe_statement_prefix, KeyCheck, ProbedCapabilities, StatementPrefixAgreement,
     StatementPrefixProbeError,
 };
+pub use request_limits::{EmbedRequestLimits, RequestLimitOverride};
 pub use transport::{EmbedHttpRequest, EmbedHttpResponse, EmbedTransport, ReqwestTransport};

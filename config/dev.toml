@@ -469,6 +469,13 @@ max_summary_chars = 4096
 # its keys below (or above) that ceiling:
 # [llm.call_ceilings."https://api.openai.com/v1"]
 # "gpt-4.1-mini" = 400
+#
+# One embedding request carries at most what its provider documents (OpenAI:
+# 2,048 inputs summing to 300,000 tokens). Name another host's limits per
+# endpoint and model; a limit left out keeps the documented one:
+# [llm.embed_request_limits."http://127.0.0.1:8000/v1"."bge-m3"]
+# inputs = 64
+# tokens = 32768
 
 [rerank]
 # Off by default: rerank only reorders already-retrieved candidates and

@@ -47,7 +47,8 @@ use crate::client::LlmClient;
 use crate::embedding::transport::{EmbedHttpFuture, EmbedHttpRequest, EmbedTransport};
 use crate::providers::anthropic::{AnthropicClient, AnthropicConfig, AnthropicEffort, ModelCaps};
 use crate::providers::limiter::{
-    CallAdmission, KeyCeilings, LimitBounds, LimiterSummary, Limiters, ProviderSlots,
+    CallAdmission, KeyCeilings, LimitBounds, LimiterSummary, Limiters, ProviderLimiter,
+    ProviderSlots,
 };
 use crate::providers::negotiation::RefusalMemo;
 use crate::providers::openai::{OpenAIClient, OpenAiReasoningEffort};
@@ -188,6 +189,24 @@ fn process_limiters(bounds: &brain_core::bounds::MachineBounds) -> Arc<Limiters>
     )
 }
 
+/// One embedding key's adaptive window, shared process-wide with every
+/// client on the same endpoint, credential and model, and what one request
+/// on it may carry: `documented`, or the operator's override for the
+/// endpoint and model.
+#[must_use]
+pub fn embed_key(
+    endpoint: &str,
+    api_key: &str,
+    model: &str,
+    documented: brain_embed::BatchLimits,
+) -> (Arc<ProviderLimiter>, brain_embed::BatchLimits) {
+    let limiters = process_limiters(brain_core::bounds::active());
+    (
+        limiters.for_key(Provider::OpenAi, endpoint, api_key, model),
+        limiters.embed_request_limits(endpoint, model, documented),
+    )
+}
+
 /// A scheduler's provider call slots for the namespace `namespace`, sized
 /// from its share of the adaptive window of the key its completions resolve
 /// to, process-wide. The count moves with the window.
@@ -235,6 +254,15 @@ impl ClientPool {
             self.gates_max,
             self.idle_ttl,
         ));
+        self
+    }
+
+    /// Hold every embedding request on a listed endpoint and model to the
+    /// operator's limits instead of the provider's documented ones. Applies
+    /// to embedders built from now on.
+    #[must_use]
+    pub fn with_embed_request_limits(self, limits: crate::embedding::EmbedRequestLimits) -> Self {
+        self.limiters.configure_embed_request_limits(limits);
         self
     }
 

@@ -449,6 +449,10 @@ pub struct LlmConfig {
     /// A key with none grows its window to the ceiling derived from the
     /// machine's derivation budget.
     pub call_ceilings: brain_llm::providers::limiter::KeyCeilings,
+    /// `[llm.embed_request_limits."<endpoint>"."<model>"]` — `inputs` and
+    /// `tokens`: what one embedding request on that endpoint and model may
+    /// carry. A limit not named keeps the provider's documented one.
+    pub embed_request_limits: brain_llm::EmbedRequestLimits,
 }
 
 impl Default for LlmConfig {
@@ -461,6 +465,7 @@ impl Default for LlmConfig {
             )
             .expect("positive provider idle timeout"),
             call_ceilings: brain_llm::providers::limiter::KeyCeilings::default(),
+            embed_request_limits: brain_llm::EmbedRequestLimits::default(),
         }
     }
 }
@@ -3006,6 +3011,30 @@ mod tests {
         );
         assert!(toml::from_str::<super::LlmConfig>(
             "[call_ceilings.\"https://api.openai.com/v1\"]\n\"gpt-4.1-mini\" = 0\n"
+        )
+        .is_err());
+    }
+
+    /// An operator names an embedding host's request limits by endpoint and
+    /// model; a limit left out keeps the provider's documented one, and a
+    /// zero limit is refused.
+    #[test]
+    fn embedding_request_limits_are_configured_per_endpoint_and_model() {
+        let default: super::LlmConfig = toml::from_str("").unwrap();
+        assert!(default.embed_request_limits.is_empty());
+        let configured: super::LlmConfig = toml::from_str(
+            "[embed_request_limits.\"http://127.0.0.1:8000/v1\".\"bge-m3\"]\ninputs = 64\n",
+        )
+        .unwrap();
+        let limits = configured.embed_request_limits.limits(
+            "http://127.0.0.1:8000/v1/",
+            "bge-m3",
+            brain_llm::OPENAI_REQUEST_LIMITS,
+        );
+        assert_eq!(limits.inputs().get(), 64);
+        assert_eq!(limits.tokens(), brain_llm::OPENAI_REQUEST_LIMITS.tokens());
+        assert!(toml::from_str::<super::LlmConfig>(
+            "[embed_request_limits.\"http://127.0.0.1:8000/v1\".\"bge-m3\"]\ntokens = 0\n"
         )
         .is_err());
     }

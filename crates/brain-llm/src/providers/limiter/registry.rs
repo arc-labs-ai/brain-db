@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use super::adaptive::LimitBounds;
 use super::provider::{LimiterLabel, LimiterSummary, ProviderLimiter};
+use crate::embedding::EmbedRequestLimits;
 use crate::resolver::CredentialScope;
 use crate::router::Provider;
 
@@ -93,6 +94,8 @@ pub struct Limiters {
     tenants: Mutex<HashMap<CredentialScope, Weak<ProviderLimiter>>>,
     bounds: LimitBounds,
     ceilings: Mutex<KeyCeilings>,
+    /// The operator's overrides of what one embedding request may carry.
+    embed_request_limits: Mutex<EmbedRequestLimits>,
     max: usize,
     idle_ttl: Duration,
 }
@@ -113,6 +116,7 @@ impl Limiters {
             tenants: Mutex::new(HashMap::new()),
             bounds,
             ceilings: Mutex::new(KeyCeilings::default()),
+            embed_request_limits: Mutex::new(EmbedRequestLimits::default()),
             max: max.max(1),
             idle_ttl,
         }
@@ -125,6 +129,25 @@ impl Limiters {
     /// Hold the keys resolved from now on to the operator's ceilings.
     pub fn configure_ceilings(&self, ceilings: KeyCeilings) {
         *self.ceilings.lock() = ceilings;
+    }
+
+    /// Hold embedding requests resolved from now on to the operator's
+    /// per-endpoint and per-model request limits.
+    pub fn configure_embed_request_limits(&self, limits: EmbedRequestLimits) {
+        *self.embed_request_limits.lock() = limits;
+    }
+
+    /// What one embedding request on `endpoint` and `model` may carry: the
+    /// provider's `documented` limits, or the operator's override of them.
+    pub fn embed_request_limits(
+        &self,
+        endpoint: &str,
+        model: &str,
+        documented: brain_embed::BatchLimits,
+    ) -> brain_embed::BatchLimits {
+        self.embed_request_limits
+            .lock()
+            .limits(endpoint, model, documented)
     }
 
     /// The bounds a key on `endpoint` and `model` runs at: the operator's

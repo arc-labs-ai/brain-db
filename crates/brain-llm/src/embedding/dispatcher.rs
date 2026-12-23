@@ -23,6 +23,14 @@
 //! a retry here would hold the ack open for the provider's backoff rather than
 //! telling the client what happened.
 //!
+//! ## Admission
+//!
+//! A dispatcher built [`ApiDispatcher::with_admission`] sends each request
+//! only once it holds a slot in its provider key's adaptive window
+//! ([`ProviderLimiter`]): the window grows while requests succeed and
+//! callers wait, and shrinks on the provider's capacity refusals. A request
+//! that cannot be admitted before its timeout is refused as rate limited.
+//!
 //! It does not draw on [`crate::admission`]. That budget governs what
 //! *derivation* holds, and it is backed by the durable extraction queue, so
 //! parking there defers work rather than losing it. An embed has no such queue
@@ -30,13 +38,19 @@
 //! derivation's budget would make a derivation backlog stall every ack.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use brain_embed::{
-    compute_api_fingerprint, Dispatcher, EmbedBatchFuture, EmbedError, EmbedFuture, VECTOR_DIM,
+    compute_api_fingerprint, BatchLimits, Dispatcher, EmbedBatchFuture, EmbedError, EmbedFuture,
+    VECTOR_DIM,
 };
 
 use crate::embedding::identity::VectorSpaceIdentity;
 use crate::embedding::transport::{EmbedHttpRequest, EmbedTransport};
+use crate::error::LlmError;
+use crate::provider_http::run_on_provider_runtime;
+use crate::providers::limiter::{LimitPermit, ProviderLimiter, RateSignal, Throttle};
+use crate::resolver::CredentialScope;
 
 /// Largest magnitude a correctly decoded embedding row may have before
 /// normalisation, and the reciprocal of the smallest.
@@ -73,8 +87,8 @@ pub trait EmbeddingProvider: Send + Sync {
     /// How long one request may take before it is abandoned.
     fn timeout(&self) -> std::time::Duration;
 
-    /// Most inputs this provider accepts in one request.
-    fn max_inputs(&self) -> usize;
+    /// What one request may carry: inputs, and tokens summed across them.
+    fn request_limits(&self) -> BatchLimits;
 
     /// Serialise a request body for `texts`.
     fn body(&self, texts: &[&str]) -> Result<Vec<u8>, EmbedError>;
@@ -114,6 +128,88 @@ pub struct ApiDispatcher<P: EmbeddingProvider> {
     transport: Arc<dyn EmbedTransport>,
     fingerprint: [u8; 16],
     max_concurrent_passes: usize,
+    admission: Option<EmbedAdmission>,
+}
+
+/// A request's way into its provider key's adaptive window.
+#[derive(Clone)]
+struct EmbedAdmission {
+    limiter: Arc<ProviderLimiter>,
+    tenant: CredentialScope,
+}
+
+impl EmbedAdmission {
+    /// Wait on the provider runtime, where the window's timers run, until a
+    /// request of `bytes` may be sent; give up at `timeout`.
+    async fn enter(
+        &self,
+        provider: &'static str,
+        bytes: usize,
+        timeout: Duration,
+    ) -> Result<LimitPermit, EmbedError> {
+        let limiter = Arc::clone(&self.limiter);
+        let tenant = self.tenant;
+        let tokens = u64::try_from(bytes).unwrap_or(u64::MAX).div_ceil(4);
+        let deadline = Instant::now().checked_add(timeout);
+        run_on_provider_runtime(
+            timeout,
+            async move {
+                limiter
+                    .acquire(tenant, tokens, deadline)
+                    .await
+                    .map_err(|error| admission_refused(provider, &error))
+            },
+            move || EmbedError::ProviderTimeout { provider },
+            || EmbedError::ProviderRuntimeUnavailable { provider },
+            |error| EmbedError::ProviderTransport {
+                provider,
+                detail: format!("embedding admission task failed: {error}"),
+            },
+        )
+        .await
+    }
+}
+
+/// The window refused or could not admit a request in time: the caller
+/// backs off as it would for the provider's own rate limit.
+fn admission_refused(provider: &'static str, error: &LlmError) -> EmbedError {
+    match error {
+        LlmError::Overloaded { retry_after_ms } | LlmError::RateLimit { retry_after_ms } => {
+            EmbedError::ProviderRateLimit {
+                provider,
+                retry_after_ms: *retry_after_ms,
+            }
+        }
+        LlmError::QuotaExhausted => EmbedError::ProviderRateLimit {
+            provider,
+            retry_after_ms: 0,
+        },
+        other => EmbedError::ProviderTransport {
+            provider,
+            detail: format!("embedding admission: {other}"),
+        },
+    }
+}
+
+/// Split `texts` into consecutive runs each within `limits`; a text alone
+/// over the token limit is a run of its own, refused by the provider.
+fn request_runs<'a, 'b>(texts: &'b [&'a str], limits: BatchLimits) -> Vec<&'b [&'a str]> {
+    let mut runs = Vec::new();
+    let mut start = 0;
+    let mut bytes = 0_u64;
+    for (index, text) in texts.iter().enumerate() {
+        let len = u64::try_from(text.len()).unwrap_or(u64::MAX);
+        if index > start && !limits.admits(index - start, bytes, 1, len) {
+            runs.push(&texts[start..index]);
+            start = index;
+            bytes = 0;
+        }
+        bytes = bytes.saturating_add(len);
+    }
+    if start < texts.len() {
+        runs.push(&texts[start..]);
+    }
+    runs
 }
 
 impl<P: EmbeddingProvider> ApiDispatcher<P> {
@@ -148,7 +244,20 @@ impl<P: EmbeddingProvider> ApiDispatcher<P> {
             model: Arc::from(provider.model()),
             provider,
             transport,
+            admission: None,
         }
+    }
+
+    /// Send each request only once it holds a slot of `limiter`'s window,
+    /// counted against `tenant`'s share of it.
+    #[must_use]
+    pub fn with_admission(
+        mut self,
+        limiter: Arc<ProviderLimiter>,
+        tenant: CredentialScope,
+    ) -> Self {
+        self.admission = Some(EmbedAdmission { limiter, tenant });
+        self
     }
 
     /// The provider this dispatcher serves.
@@ -168,7 +277,33 @@ impl<P: EmbeddingProvider> ApiDispatcher<P> {
         if request.api_key.is_empty() {
             return Err(EmbedError::ProviderAuth { provider: name });
         }
+        let permit = match &self.admission {
+            Some(admission) => Some(
+                admission
+                    .enter(name, request.body.len(), request.timeout)
+                    .await?,
+            ),
+            None => None,
+        };
         let response = self.transport.post(request).await?;
+        if let Some(permit) = &permit {
+            let signal = RateSignal::new(
+                None,
+                None,
+                (response.retry_after_ms > 0)
+                    .then(|| Duration::from_millis(response.retry_after_ms)),
+                false,
+            );
+            match Throttle::classify(response.status, &signal, &response.body) {
+                Some(throttle) => {
+                    // The caller decides whether and when to resend.
+                    let _resend_at = permit.throttled(throttle, &signal);
+                }
+                None if (200..=299).contains(&response.status) => permit.succeeded(&signal),
+                None => {}
+            }
+        }
+        drop(permit);
         match response.status {
             200..=299 => {}
             401 | 403 => return Err(EmbedError::ProviderAuth { provider: name }),
@@ -260,15 +395,15 @@ impl<P: EmbeddingProvider> Dispatcher for ApiDispatcher<P> {
         })
     }
 
-    /// One request per [`EmbeddingProvider::max_inputs`] inputs, in input
+    /// One request per run of inputs within
+    /// [`EmbeddingProvider::request_limits`], in input
     /// order. A batch wider than the provider accepts is split rather than
     /// refused: the caller's rows are already durable work, and the width a
     /// provider accepts is not something the caller can be expected to know.
     fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> EmbedBatchFuture<'a> {
         Box::pin(async move {
-            let chunk = self.provider.max_inputs().max(1);
             let mut out = Vec::with_capacity(texts.len());
-            for slice in texts.chunks(chunk) {
+            for slice in request_runs(texts, self.provider.request_limits()) {
                 out.extend(self.round_trip(slice).await?);
             }
             Ok(out)
@@ -285,6 +420,10 @@ impl<P: EmbeddingProvider> Dispatcher for ApiDispatcher<P> {
 
     fn max_concurrent_passes(&self) -> usize {
         self.max_concurrent_passes
+    }
+
+    fn batch_limits(&self) -> BatchLimits {
+        self.provider.request_limits()
     }
 
     /// A hosted pass is a round trip, not work: the request is written, the
@@ -356,8 +495,11 @@ mod tests {
         fn timeout(&self) -> std::time::Duration {
             std::time::Duration::from_secs(5)
         }
-        fn max_inputs(&self) -> usize {
-            self.max_inputs
+        fn request_limits(&self) -> BatchLimits {
+            BatchLimits::new(
+                std::num::NonZeroUsize::new(self.max_inputs).expect("a fake accepts an input"),
+                std::num::NonZeroU64::MAX,
+            )
         }
         fn body(&self, texts: &[&str]) -> Result<Vec<u8>, EmbedError> {
             Ok(serde_json::to_vec(&texts).expect("texts serialise"))
@@ -489,6 +631,51 @@ mod tests {
 
     fn block_on<F: std::future::Future>(fut: F) -> F::Output {
         futures_lite::future::block_on(fut)
+    }
+
+    /// An admitted embed holds a slot of its key's window only while it is
+    /// in flight, and a capacity refusal shrinks the window it was sent in.
+    #[test]
+    fn an_admitted_embed_holds_its_keys_window_and_a_refusal_shrinks_it() {
+        use crate::providers::limiter::{LimitBounds, LimiterLabel};
+
+        let window = Arc::new(ProviderLimiter::new(
+            LimiterLabel {
+                provider: "fake",
+                model: Arc::from("fake-embed-1"),
+            },
+            LimitBounds::new(1, 8, 64),
+        ));
+        let (d, _t) = dispatcher(
+            FakeProvider::new(),
+            vec![
+                ScriptedTransport::ok(&[unit_row(1.0)]),
+                ScriptedTransport::status(429, 0, "slow down"),
+            ],
+        );
+        let d = d.with_admission(Arc::clone(&window), CredentialScope::HOUSE);
+        block_on(d.embed("x")).expect("admitted and answered");
+        assert_eq!(window.in_flight(), 0, "a finished embed holds no slot");
+        let before = window.window();
+        let err = block_on(d.embed("y")).expect_err("throttled");
+        assert!(matches!(err, EmbedError::ProviderRateLimit { .. }), "{err}");
+        assert_eq!(window.in_flight(), 0);
+        assert!(window.window() < before, "{} !< {before}", window.window());
+    }
+
+    /// A batch is split into requests within both of the provider's limits.
+    #[test]
+    fn a_batch_is_split_within_the_providers_input_and_token_limits() {
+        let limits = BatchLimits::new(
+            std::num::NonZeroUsize::new(3).unwrap(),
+            std::num::NonZeroU64::new(10).unwrap(),
+        );
+        let texts = ["aaaa", "bbbb", "ccc", "d", "e", "f", "gggggggggggg"];
+        let runs: Vec<usize> = request_runs(&texts, limits)
+            .iter()
+            .map(|run| run.len())
+            .collect();
+        assert_eq!(runs, vec![2, 3, 1, 1]);
     }
 
     #[test]

@@ -67,10 +67,11 @@ pub use client::LlmClient;
 pub use credential_probe::{probe_chat_credential, ChatProbeDialect, CredentialProbeOutcome};
 pub use egress::{EgressDenied, EgressPolicy, EgressResolver};
 pub use embedding::{
-    probe_endpoint, ApiDispatcher, AuthScheme, CheckedBaseUrl, EmbedEndpoint, EmbedTransport,
-    EmbeddingProvider, EndpointError, IdentityError, KeyCheck, OpenAiEmbeddings,
-    ProbedCapabilities, ReqwestTransport, SpaceAgreement, VectorSpaceIdentity,
-    VectorSpaceReference, IDENTITY_COSINE_FLOOR, IDENTITY_PROBE_INPUTS,
+    probe_endpoint, ApiDispatcher, AuthScheme, CheckedBaseUrl, EmbedEndpoint, EmbedRequestLimits,
+    EmbedTransport, EmbeddingProvider, EndpointError, IdentityError, KeyCheck, OpenAiEmbeddings,
+    ProbedCapabilities, RequestLimitOverride, ReqwestTransport, SpaceAgreement,
+    VectorSpaceIdentity, VectorSpaceReference, IDENTITY_COSINE_FLOOR, IDENTITY_PROBE_INPUTS,
+    OPENAI_REQUEST_LIMITS,
 };
 pub use error::{FailureClass, LlmError};
 pub use pricing::ModelPricing;

@@ -30,7 +30,7 @@ use std::task::{Context, Poll, Waker};
 
 use parking_lot::Mutex;
 
-use crate::dispatcher::{Dispatcher, EmbedBatchFuture, EmbedFuture};
+use crate::dispatcher::{BatchLimits, Dispatcher, EmbedBatchFuture, EmbedFuture};
 use crate::error::EmbedError;
 
 /// What the background probe last established about the operator endpoint.
@@ -312,6 +312,10 @@ impl Dispatcher for GatedDispatcher {
 
     fn occupies_calling_thread(&self) -> bool {
         self.inner.occupies_calling_thread()
+    }
+
+    fn batch_limits(&self) -> BatchLimits {
+        self.inner.batch_limits()
     }
 
     fn credential_identity(&self) -> Option<[u8; 16]> {

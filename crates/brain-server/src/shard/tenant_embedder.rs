@@ -360,9 +360,21 @@ impl StoreTenantEmbedderResolver {
             return Err(Error::CredentialChanged);
         }
         let api_key = std::str::from_utf8(&key).map_err(Error::InvalidCredential)?;
-        let provider = OpenAiEmbeddings::new(endpoint, api_key).ok_or(Error::DispatcherBuild)?;
+        let (window, request_limits) = brain_llm::providers::pool::embed_key(
+            &status.base_url,
+            api_key,
+            &status.model,
+            brain_llm::OPENAI_REQUEST_LIMITS,
+        );
+        let provider = OpenAiEmbeddings::new(endpoint, api_key)
+            .ok_or(Error::DispatcherBuild)?
+            .with_request_limits(request_limits);
         Ok(Arc::new(ShardBoundEmbedder {
-            inner: ApiDispatcher::with_transport(provider, transport, &self.bound_identity),
+            inner: ApiDispatcher::with_transport(provider, transport, &self.bound_identity)
+                .with_admission(
+                    window,
+                    brain_llm::CredentialScope::from_identifier(namespace),
+                ),
             fingerprint: self.shard_embedding_model_fp,
             credential_identity: credential_identity(namespace, status),
         }))
@@ -514,6 +526,11 @@ impl Dispatcher for ShardBoundEmbedder {
     /// passage vector to a query.
     fn query_is_symmetric(&self) -> bool {
         self.inner.query_is_symmetric()
+    }
+
+    /// Returns what one request to the tenant's embedder may carry.
+    fn batch_limits(&self) -> brain_embed::BatchLimits {
+        self.inner.batch_limits()
     }
 
     /// Returns the tenant embedder's concurrency limit.
