@@ -150,9 +150,9 @@ pub struct AmountEffect {
     pub object: StatementObject,
 }
 
-/// A holding the fact's words state or mark: the holder has, keeps, owns,
-/// is related to or includes the object, filed under the system `brain:holds`
-/// beside the fact's own statement.
+/// A holding the fact's words state or mark: the holder stands in a lasting
+/// relation to the object (a possession, a kinship, a membership or a part),
+/// filed under the system `brain:holds` beside the fact's own statement.
 ///
 /// - Chat "I took my turtles out" by Nate → Nate holds turtles.
 /// - Chat "I don't have a dog" by Nate → Nate holds a dog, denied.

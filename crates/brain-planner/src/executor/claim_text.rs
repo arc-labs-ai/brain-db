@@ -56,7 +56,8 @@ pub const MAX_SOURCE_READS: usize = 16;
 /// What a relation is, as a claim reports it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RelationClass {
-    /// `brain:holds`: the holder has, keeps, owns or includes the value.
+    /// `brain:holds`: the holder stands in a lasting relation to the value: a
+    /// possession, a kinship, a membership or a part.
     Holding,
     /// A stated property of the holder, one value at a time or many.
     Property(PropertyValues),

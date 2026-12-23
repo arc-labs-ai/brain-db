@@ -191,8 +191,8 @@ impl BoundCandidate {
         &self.classes
     }
 
-    /// Whether the fact states that its subject has, keeps, owns, is related
-    /// to or includes its object.
+    /// Whether the fact states that its subject stands in a lasting relation
+    /// to its object: a possession, a kinship, a membership or a part.
     pub const fn holding(&self) -> bool {
         self.holding
     }

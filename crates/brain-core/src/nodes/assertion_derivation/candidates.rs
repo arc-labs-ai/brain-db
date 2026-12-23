@@ -1162,11 +1162,12 @@ impl AssertionCandidate {
             .find(|known| known.agent.is_none() && known.span == Some(cited))
     }
 
-    /// Records that the fact states its subject has, keeps, owns, is related
-    /// to or includes its object; admission files a holding beside the fact.
+    /// Records that the fact states its subject stands in a lasting relation
+    /// to its object (a possession, a kinship, a membership or a part);
+    /// admission files a holding beside the fact.
     ///
-    /// - Chat "I have two turtles" → holding.
-    /// - Chat "I love turtles" → not holding.
+    /// - Clinical note "The patient has two stents" → holding.
+    /// - Clinical note "The patient fears needles" → not holding.
     pub fn mark_holding(&mut self) {
         self.holding = true;
     }

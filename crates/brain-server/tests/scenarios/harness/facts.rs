@@ -238,8 +238,8 @@ impl Fact {
         self
     }
 
-    /// The fact states that its subject has, keeps, owns, is related to or
-    /// includes its object.
+    /// The fact states that its subject stands in a lasting relation to its
+    /// object: a possession, a kinship, a membership or a part.
     pub fn holding(mut self) -> Self {
         self.value["holding"] = json!(true);
         self
