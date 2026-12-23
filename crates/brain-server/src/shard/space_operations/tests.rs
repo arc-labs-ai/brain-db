@@ -6065,8 +6065,9 @@ mod links {
         });
     }
 
-    /// A second derived-index write while one holds the space's background
-    /// seat is refused at once with the lane's retry estimate.
+    /// A second derived-index write whose deadline arrives while another
+    /// holds the space's background seat is refused with the lane's retry
+    /// estimate and never runs.
     #[test]
     fn links_full_queue_gives_queue_full() {
         let fixture = Fixture::new();
@@ -6081,9 +6082,15 @@ mod links {
             );
             let message = drain.recv_async().await.unwrap();
 
+            // Each competing write's caller stops waiting now; the held write
+            // keeps the seat until its WAL record is delivered below.
             let refused = owner
                 .clone()
-                .commit_links(first, batch(&fixture, [0x4D; 16], 0.9))
+                .commit_links_by(
+                    first,
+                    batch(&fixture, [0x4D; 16], 0.9),
+                    Some(Instant::now()),
+                )
                 .await
                 .unwrap_err();
             assert!(
@@ -6092,7 +6099,7 @@ mod links {
             );
             let refused = owner
                 .clone()
-                .commit_entity_vectors(first, Vec::new())
+                .commit_entity_vectors_by(first, Vec::new(), Some(Instant::now()))
                 .await
                 .unwrap_err();
             assert!(

@@ -3,6 +3,7 @@
 //! background work of the space's lane and commits as one WAL record.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use brain_core::{EntityId, RequestId};
 use brain_metadata::{
@@ -58,8 +59,19 @@ impl SpaceOperations {
         target: SpaceDerivationTarget,
         planned: PlannedSpaceLinks,
     ) -> Result<LinkCommit<SpaceLinkApplied>, SpaceDerivationPortError> {
+        self.submit_link_proposal(target, planned, None).await
+    }
+
+    /// [`Self::commit_link_proposal`] waiting for the lane's background seat
+    /// until `deadline` at most, or the service deadline when it is `None`.
+    async fn submit_link_proposal(
+        self: Arc<Self>,
+        target: SpaceDerivationTarget,
+        planned: PlannedSpaceLinks,
+        deadline: Option<Instant>,
+    ) -> Result<LinkCommit<SpaceLinkApplied>, SpaceDerivationPortError> {
         let key = SlotKey::new(target.namespace(), target.space()).map_err(port_error)?;
-        self.submit(key, LinkWrite { planned }, JobClass::Background, None)
+        self.submit(key, LinkWrite { planned }, JobClass::Background, deadline)
             .await
             .map_err(port_error)
     }
@@ -70,6 +82,18 @@ impl SpaceOperations {
         self: Arc<Self>,
         target: SpaceDerivationTarget,
         batch: SpaceLinkBatch,
+    ) -> Result<SpaceLinkApplied, SpaceDerivationPortError> {
+        self.commit_links_by(target, batch, None).await
+    }
+
+    /// [`Self::commit_links`] by a caller that waits for the lane's
+    /// background seat until `deadline` at most.
+    #[cfg(test)]
+    pub async fn commit_links_by(
+        self: Arc<Self>,
+        target: SpaceDerivationTarget,
+        batch: SpaceLinkBatch,
+        deadline: Option<Instant>,
     ) -> Result<SpaceLinkApplied, SpaceDerivationPortError> {
         let key = SlotKey::new(target.namespace(), target.space()).map_err(port_error)?;
         let published = self
@@ -82,7 +106,7 @@ impl SpaceOperations {
             .expect("fixture transition");
         let planned = PlannedSpaceLinks::new(batch, revision);
         drop(published);
-        match self.commit_link_proposal(target, planned).await? {
+        match self.submit_link_proposal(target, planned, deadline).await? {
             LinkCommit::Committed(applied) => Ok(applied),
             LinkCommit::Retry => panic!("synthetic batch invalidated in fixture"),
         }
@@ -101,12 +125,35 @@ impl SpaceOperations {
         target: SpaceDerivationTarget,
         entries: Vec<EntityVectorEntry>,
     ) -> Result<SpaceEntityVectorsApplied, SpaceDerivationPortError> {
+        self.submit_entity_vectors(target, entries, None).await
+    }
+
+    /// [`Self::commit_entity_vectors`] by a caller that waits for the lane's
+    /// background seat until `deadline` at most.
+    #[cfg(test)]
+    pub async fn commit_entity_vectors_by(
+        self: Arc<Self>,
+        target: SpaceDerivationTarget,
+        entries: Vec<EntityVectorEntry>,
+        deadline: Option<Instant>,
+    ) -> Result<SpaceEntityVectorsApplied, SpaceDerivationPortError> {
+        self.submit_entity_vectors(target, entries, deadline).await
+    }
+
+    /// [`Self::commit_entity_vectors`] waiting for the lane's background seat
+    /// until `deadline` at most, or the service deadline when it is `None`.
+    async fn submit_entity_vectors(
+        self: Arc<Self>,
+        target: SpaceDerivationTarget,
+        entries: Vec<EntityVectorEntry>,
+        deadline: Option<Instant>,
+    ) -> Result<SpaceEntityVectorsApplied, SpaceDerivationPortError> {
         let key = SlotKey::new(target.namespace(), target.space()).map_err(port_error)?;
         self.submit(
             key,
             EntityVectorsWrite { entries },
             JobClass::Background,
-            None,
+            deadline,
         )
         .await
         .map_err(port_error)
