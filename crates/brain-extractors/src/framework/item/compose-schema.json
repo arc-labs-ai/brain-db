@@ -251,6 +251,10 @@
                   "type": "null"
                 }
               ]
+            },
+            "approximate": {
+              "type": "boolean",
+              "description": "True when the source states the time only roughly, judged by meaning in any language; false when it states the time as such."
             }
           },
           "required": [
@@ -258,7 +262,8 @@
             "precision",
             "anchor",
             "quote",
-            "rule"
+            "rule",
+            "approximate"
           ],
           "additionalProperties": false
         },
@@ -353,13 +358,18 @@
                       "type": "null"
                     }
                   ]
+                },
+                "approximate": {
+                  "type": "boolean",
+                  "description": "True when the source states the time only roughly, judged by meaning in any language; false when it states the time as such."
                 }
               },
               "required": [
                 "value",
                 "precision",
                 "quote",
-                "rule"
+                "rule",
+                "approximate"
               ],
               "additionalProperties": false
             },
@@ -535,6 +545,46 @@
             "ref"
           ],
           "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "description": "A role whose filler is an amount the quote states: an amount or duration that is the fact's object or a qualifier's value.",
+          "properties": {
+            "role": {
+              "type": "string",
+              "description": "The part the filler plays in the fact: subject, object, recipient, participant, origin, destination, content, or a short label for any other part. The object of an action is the thing it acts on; the party that receives that thing is the recipient, the place where it ends up the destination, and the party or place it comes from the origin, never the object. A party or place is the object only when the action acts on it itself, as visiting or leaving it does. Examples: “I shipped the cracked rotor back to Kestrel Instruments” → object the cracked rotor, recipient Kestrel Instruments; “We borrowed two projectors from the Linden school” → object two projectors, origin Linden school."
+            },
+            "quote": {
+              "type": "string"
+            },
+            "quantity": {
+              "$ref": "#/$defs/quantity"
+            }
+          },
+          "required": [
+            "role",
+            "quote",
+            "quantity"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "description": "A role whose filler is a truth value the fact states (yes or no, on or off, done or not), typed as a JSON boolean.",
+          "properties": {
+            "role": {
+              "type": "string",
+              "description": "The part the filler plays in the fact: subject, object, recipient, participant, origin, destination, content, or a short label for any other part. The object of an action is the thing it acts on; the party that receives that thing is the recipient, the place where it ends up the destination, and the party or place it comes from the origin, never the object. A party or place is the object only when the action acts on it itself, as visiting or leaving it does. Examples: “I shipped the cracked rotor back to Kestrel Instruments” → object the cracked rotor, recipient Kestrel Instruments; “We borrowed two projectors from the Linden school” → object two projectors, origin Linden school."
+            },
+            "flag": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "role",
+            "flag"
+          ],
+          "additionalProperties": false
         }
       ]
     },
@@ -544,7 +594,8 @@
           "type": "object",
           "properties": {
             "kind": {
-              "type": "string"
+              "type": "string",
+              "description": "The part the circumstance plays: location, manner, condition, reason, purpose, or for an amount quantity, measurement, derived_quantity (a calculated amount given as a resolved value), duration or total_duration; or a short label for any other part."
             },
             "quote": {
               "type": "string"
@@ -560,7 +611,8 @@
           "type": "object",
           "properties": {
             "kind": {
-              "type": "string"
+              "type": "string",
+              "description": "The part the circumstance plays: location, manner, condition, reason, purpose, or for an amount quantity, measurement, derived_quantity (a calculated amount given as a resolved value), duration or total_duration; or a short label for any other part."
             },
             "value": {
               "type": "string"
@@ -569,6 +621,48 @@
           "required": [
             "kind",
             "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "description": "The part the circumstance plays: location, manner, condition, reason, purpose, or for an amount quantity, measurement, derived_quantity (a calculated amount given as a resolved value), duration or total_duration; or a short label for any other part."
+            },
+            "quote": {
+              "type": "string"
+            },
+            "quantity": {
+              "$ref": "#/$defs/quantity"
+            }
+          },
+          "required": [
+            "kind",
+            "quote",
+            "quantity"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "description": "The part the circumstance plays: location, manner, condition, reason, purpose, or for an amount quantity, measurement, derived_quantity (a calculated amount given as a resolved value), duration or total_duration; or a short label for any other part."
+            },
+            "value": {
+              "type": "string"
+            },
+            "quantity": {
+              "$ref": "#/$defs/quantity"
+            }
+          },
+          "required": [
+            "kind",
+            "value",
+            "quantity"
           ],
           "additionalProperties": false
         }
@@ -665,6 +759,73 @@
           "type": "null"
         }
       ]
+    },
+    "quantity": {
+      "type": "object",
+      "description": "The amount the quote states, typed by meaning in any language and numeral system: its number in digits, its unit as written, how it bounds the value, and its length when it is a span of time. Give it only for an amount; a place, address, name, code or identifier that contains digits (12 Harbor Road, Bay 12, RTX4090) is no amount.",
+      "properties": {
+        "value": {
+          "type": "string",
+          "description": "The amount in decimal digits with an optional leading minus and a full stop as decimal mark, without group separators or words (1850, 0.250, -8.5; 2 for “two”); a range's low end."
+        },
+        "high": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "A range's high end in the same digits; null for every other bound."
+        },
+        "unit": {
+          "type": "string",
+          "description": "The unit, currency or counted noun exactly as the quote writes it (mg, °C, $, Tage, pallets)."
+        },
+        "bound": {
+          "type": "string",
+          "enum": [
+            "exact",
+            "approx",
+            "min",
+            "max",
+            "range"
+          ],
+          "description": "exact: the amount as stated. approx: stated as roughly that amount. min: stated as the least the value is. max: stated as the most the value is. range: the value lies between value and high."
+        },
+        "property": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What the amount measures, as the plainest generic noun phrase, when the quote states it beside the amount (written notice, activity); null when only the role or kind names it."
+        },
+        "duration": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The amount as an ISO 8601 duration (P3D, PT10M, P2W, P1Y) when it is a span of time; null otherwise."
+        }
+      },
+      "required": [
+        "value",
+        "high",
+        "unit",
+        "bound",
+        "property",
+        "duration"
+      ],
+      "additionalProperties": false
     }
   }
 }

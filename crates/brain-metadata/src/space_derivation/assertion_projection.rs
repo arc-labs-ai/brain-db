@@ -1987,7 +1987,7 @@ mod tests {
                         },
                         property: property.into(),
                         of: None,
-                        approximate: false,
+                        bound: brain_core::nodes::QuantityBound::Exact,
                         subset_of: None,
                         inferred,
                         derived: false,

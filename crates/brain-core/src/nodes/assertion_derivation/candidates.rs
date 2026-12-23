@@ -10,8 +10,8 @@ use super::{AnsweredQuestions, AssertionId, ContrastQuestions, FactFieldPath, Pr
 use crate::nodes::assertion::{MAX_QUANTITIES, MAX_SLOT_SPAN_BYTES};
 use crate::nodes::{
     AssertionEntityType, AssertionKind, AssertionPredicate, AssertionTime, AttributionBasis,
-    DeclaredAgent, IdentityRule, LinkKind, Modality, Polarity, QuantityUnit, QuantityValue,
-    Question, Recurrence, ReferenceLabel, StateProperty, StructuralSlot,
+    DeclaredAgent, IdentityRule, LinkKind, Modality, Polarity, QuantityBound, QuantityUnit,
+    QuantityValue, Question, Recurrence, ReferenceLabel, StateProperty, StructuralSlot,
 };
 use crate::time::{Span, SpanError};
 
@@ -349,7 +349,7 @@ pub struct CandidateQuantityParts {
     pub unit: QuantityUnit,
     pub property: Box<str>,
     pub of: Option<CandidateQuantityOf>,
-    pub approximate: bool,
+    pub bound: QuantityBound,
     pub subset_of: Option<CandidateQuantityRef>,
     pub inferred: bool,
     pub derived: bool,
@@ -364,6 +364,7 @@ impl CandidateQuantity {
         };
         let ordered = QuantityValue::compare_decimals(low, high).is_ok_and(|order| !order.is_gt());
         if !ordered
+            || !parts.bound.admits(&parts.value)
             || parts
                 .subset_of
                 .is_some_and(|reference| usize::from(reference.ordinal) >= MAX_QUANTITIES)

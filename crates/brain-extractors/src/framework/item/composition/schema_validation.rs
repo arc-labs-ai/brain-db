@@ -10,9 +10,10 @@ use crate::framework::fact_validation::ValidationPath;
 mod tests;
 
 /// Labels the provider schema requires but a decoded fact may omit: an absent
-/// `ref` leaves the role unlabelled (grounding resolves its words) and an
-/// absent `speech_act` reads as a claim.
-const UNLABELLED_WHEN_ABSENT: [&str; 2] = ["ref", "speech_act"];
+/// `ref` leaves the role unlabelled (grounding resolves its words), an absent
+/// `speech_act` reads as a claim and an absent time `approximate` reads as a
+/// time stated as such.
+const UNLABELLED_WHEN_ABSENT: [&str; 3] = ["ref", "speech_act", "approximate"];
 
 /// What the composer may add to a fact or a role beyond its claim: a role's
 /// holder and class, whether the fact states a holding, and the predicate's
@@ -20,6 +21,11 @@ const UNLABELLED_WHEN_ABSENT: [&str; 2] = ["ref", "speech_act"];
 /// dropped and the fact decodes as one without it; a hint never refuses its
 /// fact.
 pub const HINTS: [&str; 4] = ["holder", "class", "holding", "text"];
+
+/// Labels checked whole against their schema, whose inner fields have no fact
+/// field path of their own: a typed quantity. One that does not fit refuses
+/// its role or circumstance at the label.
+pub const CHECKED_WHOLE: [&str; 1] = ["quantity"];
 
 pub fn check(
     schema: &Value,
@@ -110,6 +116,12 @@ pub fn check(
                     if !fits(child, value) {
                         tracing::debug!(path = %field_path, "compose hint dropped");
                         unfit.push(name.clone());
+                    }
+                    continue;
+                }
+                if CHECKED_WHOLE.contains(&name.as_str()) {
+                    if !fits(child, value) {
+                        return Err(field_path.refuse(ComposeReason::InvalidSchema));
                     }
                     continue;
                 }

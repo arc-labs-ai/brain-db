@@ -9320,9 +9320,10 @@ fn resolve_extracted_relation_type<'a>(
 /// Coerce a literal statement object to the value sub-type its DECLARED
 /// predicate specifies. The predicate registry row only records "Value", so
 /// the sub-type is read from the active schema AST: `Value<number>` turns a
-/// parseable `"0.74"` into `Float(0.74)`, `Value<bool>` turns `"true"` into
-/// `Bool(true)`. Anything that does not parse is kept as text — a type
-/// mismatch never loses the captured fact.
+/// parseable `"0.74"` into `Float(0.74)`, and `Value<bool>` reads only the
+/// JSON boolean literals `"true"` and `"false"`: no word of any language is
+/// read as a truth value. A value that does not parse as the declared type
+/// is refused.
 fn coerce_declared_value(
     object: StatementObject,
     declared: Option<&brain_protocol::schema::PredicateDef>,
@@ -9345,11 +9346,10 @@ fn coerce_declared_value(
             // "medium"` reads as a fact when it is a misparse. `None` = reject.
             _ => None,
         },
-        AttrType::Bool => match t.to_ascii_lowercase().as_str() {
-            "true" | "yes" => Some(StatementObject::Value(StatementValue::Bool(true))),
-            "false" | "no" => Some(StatementObject::Value(StatementValue::Bool(false))),
-            _ => None,
-        },
+        AttrType::Bool => t
+            .parse::<bool>()
+            .ok()
+            .map(|flag| StatementObject::Value(StatementValue::Bool(flag))),
         // A declared variant set is a closed vocabulary — the whole point of
         // writing `enum [draft, building, ready, failed, archived]` instead
         // of `text`. Letting anything through made the declaration
@@ -9358,8 +9358,7 @@ fn coerce_declared_value(
         // and a reader filtering on `ready` silently skipped the row.
         //
         // Matching is case-insensitive and normalises to the DECLARED
-        // spelling, so "Ready" stores as "ready". That is coercion in the
-        // same spirit as "yes" -> true above: the model's casing is not a
+        // spelling, so "Ready" stores as "ready": the model's casing is not a
         // semantic difference, but two spellings of one status would split
         // every aggregate over it.
         AttrType::Enum { variants } => variants
@@ -14772,10 +14771,47 @@ mod tests {
     }
 
     #[test]
+    fn a_declared_boolean_reads_only_the_json_boolean_literals_never_words() {
+        let schema = brain_protocol::schema::parse_schema(
+            "namespace mirror\ndefine predicate on_call {\n kind: Fact\n object: Value<bool>\n}\n",
+        )
+        .unwrap();
+        let declared = schema
+            .items
+            .iter()
+            .find_map(|item| match item {
+                brain_protocol::schema::SchemaItem::Predicate(predicate) => Some(predicate),
+                _ => None,
+            })
+            .unwrap();
+        let read = |text: &str| {
+            coerce_declared_value(
+                StatementObject::Value(StatementValue::Text(text.into())),
+                Some(declared),
+            )
+        };
+        assert_eq!(
+            read("true"),
+            Some(StatementObject::Value(StatementValue::Bool(true)))
+        );
+        assert_eq!(
+            read("false"),
+            Some(StatementObject::Value(StatementValue::Bool(false)))
+        );
+        for words in ["yes", "no", "Yes", "ja", "oui", "TRUE"] {
+            assert_eq!(read(words), None, "{words}");
+        }
+        let typed = StatementObject::Value(StatementValue::Bool(true));
+        assert_eq!(
+            coerce_declared_value(typed.clone(), Some(declared)),
+            Some(typed)
+        );
+    }
+
+    #[test]
     fn enum_matching_normalises_to_the_declared_spelling() {
         // "Ready" and "ready" are one status. Storing both would split every
-        // aggregate over the predicate, so the declared spelling wins —
-        // coercion in the same spirit as "yes" -> true.
+        // aggregate over the predicate, so the declared spelling wins.
         use brain_core::{MemoryId, StatementKind};
 
         let (worker, ctx, metadata) = __join_env();

@@ -1,12 +1,10 @@
 #![cfg(target_os = "linux")]
 
-use brain_core::nodes::assertion_derivation::{
-    AdmissionDiagnosticKind, AdmissionDisposition, AdmissionReason, ComposeReason,
-};
+use brain_core::nodes::assertion_derivation::{AdmissionDiagnosticKind, AdmissionDisposition};
 use brain_core::nodes::{Citation, QuantityValue, StructuralSlot};
 use brain_protocol::ops::assertion_read::{
-    AdmitReceiptView, AssertionInspectRow, AssertionValueView, ComposeReceiptView, QuantityOfView,
-    QuantityRefView, QuantityView,
+    AdmitReceiptView, AssertionInspectRow, AssertionValueView, ComposeReceiptView,
+    QuantityBoundView, QuantityOfView, QuantityRefView, QuantityView,
 };
 use brain_server::config;
 use serde_json::{json, Value};
@@ -33,6 +31,23 @@ fn fact(text: &str, predicate: &str, circumstances: Value) -> Value {
         "basis": "stated",
         "links": [], "value_time": null,
     })
+}
+
+/// The composer's typed reading of an amount.
+fn amount(
+    value: &str,
+    high: Option<&str>,
+    unit: &str,
+    bound: &str,
+    property: Option<&str>,
+) -> Value {
+    json!({"value": value, "high": high, "unit": unit, "bound": bound, "property": property, "duration": null})
+}
+
+/// "<value> <unit> of <property>" typed as the composer reads it.
+fn measured(text: &str) -> Value {
+    let words: Vec<_> = text.split_whitespace().collect();
+    amount(words[0], None, words[1], "exact", words.get(3).copied())
 }
 
 fn inspected_quantity(row: &AssertionInspectRow) -> (&QuantityView, Citation) {
@@ -66,20 +81,23 @@ async fn quantity_preserves_n_of_m() {
         let mut total = fact(
             TOTAL,
             "exist",
-            json!([{"kind": "quantity", "quote": "1,200 tenants"}]),
+            json!([{"kind": "quantity", "quote": "1,200 tenants",
+                "quantity": amount("1200", None, "tenants", "exact", None)}]),
         );
         total["id"] = json!("all-tenants");
         let mut subset = fact(
             RENEWED,
             "renew",
-            json!([{"kind": "quantity", "value": "46 tenants"}]),
+            json!([{"kind": "quantity", "value": "46 tenants",
+                "quantity": amount("46", None, "tenants", "exact", None)}]),
         );
         subset["links"] = json!([{"relation": "subset_of", "target": "all-tenants"}]);
         let mut range = fact(
             CLEARANCE,
             "have",
             json!([
-                {"kind": "quantity", "quote": "about 0.125–0.250 millimetres of clearance"},
+                {"kind": "quantity", "quote": "about 0.125–0.250 millimetres of clearance",
+                    "quantity": amount("0.125", Some("0.250"), "millimetres", "range", Some("clearance"))},
                 {"kind": "quantity_of", "value": "subject"},
                 {"kind": "quantity_referent", "quote": "Rotor R4"},
             ]),
@@ -92,12 +110,14 @@ async fn quantity_preserves_n_of_m() {
             fact(
                 ALERT,
                 "sound",
-                json!([{"kind": "quantity", "value": "2 alerts"}]),
+                json!([{"kind": "quantity", "value": "2 alerts",
+                    "quantity": amount("2", None, "alerts", "exact", None)}]),
             ),
             fact(
                 REMAINING,
                 "remain",
-                json!([{"kind": "derived_quantity", "value": "800 seats"}]),
+                json!([{"kind": "derived_quantity", "value": "800 seats",
+                    "quantity": amount("800", None, "seats", "exact", None)}]),
             ),
         ]
     });
@@ -181,7 +201,7 @@ async fn quantity_preserves_n_of_m() {
     assert_eq!(range.spans.value, Some(quote(TEXT, "0.125–0.250")));
     assert_eq!(range.spans.unit, Some(quote(TEXT, "millimetres")));
     assert_eq!(range.spans.of, Some(quote(TEXT, "Rotor R4")));
-    assert!(range.approximate);
+    assert_eq!(range.bound, QuantityBoundView::Exact);
 
     let (inferred, _) = inspected_quantity(inferred);
     assert_eq!(inferred.value, QuantityValue::Value("2".into()));
@@ -210,14 +230,15 @@ async fn quantity_rejects_bad_subset_reference() {
         let mut total = fact(
             TOTAL,
             "record",
-            json!([{"kind": "quantity", "quote": "100 metres of cable"}]),
+            json!([{"kind": "quantity", "quote": "100 metres of cable",
+                "quantity": measured("100 metres of cable")}]),
         );
         total["id"] = json!("total");
         let subset = |text: &str, target: &str| {
             let mut row = fact(
                 text,
                 "measure",
-                json!([{"kind": "quantity", "quote": text}]),
+                json!([{"kind": "quantity", "quote": text, "quantity": measured(text)}]),
             );
             row["links"] = json!([{"relation": "subset_of", "target": target}]);
             row
@@ -242,12 +263,14 @@ async fn quantity_rejects_bad_subset_reference() {
             fact(
                 "20–10 metres",
                 "occupy",
-                json!([{"kind": "quantity", "quote": "20–10 metres"}]),
+                json!([{"kind": "quantity", "quote": "20–10 metres",
+                    "quantity": amount("20", Some("10"), "metres", "range", None)}]),
             ),
             fact(
                 "lan recorded",
                 "record",
-                json!([{"kind": "quantity", "quote": "Élan split"}]),
+                json!([{"kind": "quantity", "quote": "Élan split",
+                    "quantity": amount("1", None, "split", "exact", None)}]),
             ),
             without_amount,
         ]
@@ -285,12 +308,6 @@ async fn quantity_rejects_bad_subset_reference() {
             AdmissionDisposition::Admitted(total_id.key().assertion_id(ordinal)),
         )
     };
-    let rejected = |reason| {
-        (
-            Some(reason),
-            AdmissionDisposition::Dropped(AdmissionReason::ComposeRejected(reason)),
-        )
-    };
     let expected = [
         (
             "valid total",
@@ -304,7 +321,7 @@ async fn quantity_rejects_bad_subset_reference() {
         ("mismatched unit text", admitted(7)),
         ("first member of cycle", admitted(8)),
         ("second member of cycle", admitted(9)),
-        ("reversed range", rejected(ComposeReason::MalformedQuantity)),
+        ("reversed range kept as its words", admitted(10)),
         ("missing optional Unicode value quote", admitted(11)),
         ("ordinary fact without an amount", admitted(12)),
     ];
@@ -347,13 +364,15 @@ async fn quantity_rejects_bad_subset_reference() {
             && row.0.kind == AdmissionDiagnosticKind::SlotQuoteNotFound
             && row.0.path == Some("facts[10].circumstances[0].quote".parse().unwrap())
     }));
-    let missing_quantity = &view.assertions()[9];
-    assert_eq!(missing_quantity.assertion_id.ordinal(), 11);
-    assert!(missing_quantity
-        .circumstances()
-        .iter()
-        .all(|filler| filler.slot != StructuralSlot::Quantity));
-    assert_eq!(view.assertions.total(), 11);
+    for (index, ordinal) in [(9, 10), (10, 11)] {
+        let unquantified = &view.assertions()[index];
+        assert_eq!(unquantified.assertion_id.ordinal(), ordinal);
+        assert!(unquantified
+            .circumstances()
+            .iter()
+            .all(|filler| filler.slot != StructuralSlot::Quantity));
+    }
+    assert_eq!(view.assertions.total(), 12);
     assert!(view.assertions.next().is_none());
     server.stop().await;
 }

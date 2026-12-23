@@ -919,6 +919,18 @@ mod tests {
         }
     }
 
+    /// A namespace id wider than 16 bits keeps every bit through packing and
+    /// the wire bytes, and never spills into the slot or version fields.
+    #[test]
+    fn a_namespace_above_sixteen_bits_survives_pack_and_bytes() {
+        let id = MemoryId::pack(65_536, 0, 0);
+        assert_eq!(id.namespace(), NamespaceId::from(65_536));
+        assert_eq!(id.slot(), 0);
+        assert_eq!(id.version(), 0);
+        assert_eq!(id.reserved(), 0);
+        assert_eq!(MemoryId::from_be_bytes(id.to_be_bytes()), id);
+    }
+
     #[test]
     fn graph_uuid_round_trip_through_bytes() {
         let id = EntityId::new();

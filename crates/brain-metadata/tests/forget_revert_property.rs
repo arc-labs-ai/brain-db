@@ -528,41 +528,60 @@ proptest! {
 
     #[test]
     fn soft_forget_revert_round_trip_and_idempotent(spec in arb_graph()) {
-        let (_dir, db) = open_db();
-        let (mems, stmts, rels, forget) = build_graph(&db, &spec);
-
-        // Pre-FORGET snapshot of every dependent.
-        let stmt_before: Vec<StmtObs> = stmts.iter().map(|s| stmt_obs(&db, *s, &mems)).collect();
-        let rel_before: Vec<RelObs> = rels.iter().map(|r| rel_obs(&db, *r, &mems)).collect();
-
-        soft_forget(&db, forget);
-        revert(&db, forget);
-
-        // (a) Every dependent is bit-for-bit back to its pre-FORGET shape.
-        for (s, before) in stmts.iter().zip(&stmt_before) {
-            let after = stmt_obs(&db, *s, &mems);
-            prop_assert_eq!(&after, before, "statement {:?} did not round-trip", s);
-        }
-        for (r, before) in rels.iter().zip(&rel_before) {
-            let after = rel_obs(&db, *r, &mems);
-            prop_assert_eq!(&after, before, "relation {:?} did not round-trip", r);
-        }
-        // Undo log fully drained by the revert.
-        prop_assert_eq!(undo_rows(&db, forget), 0, "undo rows must be consumed by revert");
-
-        // (b) A second revert is a structural no-op.
-        let again = revert(&db, forget);
-        prop_assert_eq!(again.scanned, 0, "second revert must scan no undo rows");
-        prop_assert_eq!(again.statements_reverted, 0);
-        prop_assert_eq!(again.relations_reverted, 0);
-        prop_assert_eq!(undo_rows(&db, forget), 0);
-        for (s, before) in stmts.iter().zip(&stmt_before) {
-            prop_assert_eq!(&stmt_obs(&db, *s, &mems), before, "state changed on 2nd revert");
-        }
-        for (r, before) in rels.iter().zip(&rel_before) {
-            prop_assert_eq!(&rel_obs(&db, *r, &mems), before, "state changed on 2nd revert");
-        }
+        soft_forget_reverts_to_identity(&spec)?;
     }
+}
+
+/// A soft FORGET then revert restores every dependent exactly and drains
+/// the undo log; a second revert changes nothing.
+fn soft_forget_reverts_to_identity(spec: &GraphSpec) -> Result<(), TestCaseError> {
+    let (_dir, db) = open_db();
+    let (mems, stmts, rels, forget) = build_graph(&db, spec);
+
+    // Pre-FORGET snapshot of every dependent.
+    let stmt_before: Vec<StmtObs> = stmts.iter().map(|s| stmt_obs(&db, *s, &mems)).collect();
+    let rel_before: Vec<RelObs> = rels.iter().map(|r| rel_obs(&db, *r, &mems)).collect();
+
+    soft_forget(&db, forget);
+    revert(&db, forget);
+
+    // (a) Every dependent is bit-for-bit back to its pre-FORGET shape.
+    for (s, before) in stmts.iter().zip(&stmt_before) {
+        let after = stmt_obs(&db, *s, &mems);
+        prop_assert_eq!(&after, before, "statement {:?} did not round-trip", s);
+    }
+    for (r, before) in rels.iter().zip(&rel_before) {
+        let after = rel_obs(&db, *r, &mems);
+        prop_assert_eq!(&after, before, "relation {:?} did not round-trip", r);
+    }
+    // Undo log fully drained by the revert.
+    prop_assert_eq!(
+        undo_rows(&db, forget),
+        0,
+        "undo rows must be consumed by revert"
+    );
+
+    // (b) A second revert is a structural no-op.
+    let again = revert(&db, forget);
+    prop_assert_eq!(again.scanned, 0, "second revert must scan no undo rows");
+    prop_assert_eq!(again.statements_reverted, 0);
+    prop_assert_eq!(again.relations_reverted, 0);
+    prop_assert_eq!(undo_rows(&db, forget), 0);
+    for (s, before) in stmts.iter().zip(&stmt_before) {
+        prop_assert_eq!(
+            &stmt_obs(&db, *s, &mems),
+            before,
+            "state changed on 2nd revert"
+        );
+    }
+    for (r, before) in rels.iter().zip(&rel_before) {
+        prop_assert_eq!(
+            &rel_obs(&db, *r, &mems),
+            before,
+            "state changed on 2nd revert"
+        );
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -577,76 +596,90 @@ proptest! {
         n_mem in 2usize..=5,
         extra in proptest::collection::vec(arb_mask_dyn(), 0..=3),
     ) {
-        let (_dir, db) = open_db();
-        let mems = put_memories(&db, n_mem);
-        let forget = mems[0];
-        let subject = put_entity(&db, "subject");
-        let pred = intern_fact_pred(&db, "cites");
-
-        // Two sole-evidence statements on the forget target — both will be
-        // tombstoned SourceMemoryForgotten by the soft FORGET.
-        let s_guarded = create_fact(&db, subject, pred, "guarded", &[forget]);
-        let s_sibling = create_fact(&db, subject, pred, "sibling", &[forget]);
-
-        // Some extra multi-evidence statements citing random subsets that
-        // include the forget target.
-        for (i, mask) in extra.iter().enumerate() {
-            let mut ev: Vec<MemoryId> = mask
-                .iter()
-                .take(n_mem)
-                .enumerate()
-                .filter_map(|(j, &on)| if on { Some(mems[j]) } else { None })
-                .collect();
-            if !ev.contains(&forget) {
-                ev.push(forget);
-            }
-            create_fact(&db, subject, pred, &format!("extra-{i}"), &ev);
-        }
-
-        soft_forget(&db, forget);
-        // Both sole-evidence statements are tombstoned for FORGET.
-        prop_assert_eq!(
-            stmt_row(&db, s_guarded).tombstone_reason,
-            tombstone_reason::SOURCE_MEMORY_FORGOTTEN
-        );
-
-        // Rewrite the guarded statement's reason to a foreign one — as if
-        // the operator deleted it for an unrelated reason after the FORGET.
-        {
-            let wtxn = db.statement_write_txn().unwrap();
-            {
-                let mut t = wtxn.open_statement_rows_mut().unwrap();
-                let mut row = t.get(s_guarded.to_bytes()).unwrap().unwrap().value();
-                row.tombstone_reason = tombstone_reason::USER_REQUEST;
-                t.put_graph_row(&s_guarded.to_bytes(), &row).unwrap();
-            }
-            wtxn.commit().unwrap();
-        }
-
-        revert(&db, forget);
-
-        // Guarded row: evidence restored, but tombstone respected.
-        let g = stmt_obs(&db, s_guarded, &mems);
-        prop_assert_eq!(g.tombstoned, 1, "foreign-reason row must stay tombstoned");
-        prop_assert_eq!(
-            g.tombstone_reason,
-            tombstone_reason::USER_REQUEST,
-            "foreign reason must be preserved"
-        );
-        prop_assert_eq!(g.evidence, vec![forget.to_be_bytes()], "evidence still re-attached");
-        prop_assert_eq!(
-            g.by_evidence,
-            vec![forget.to_be_bytes()],
-            "reverse-index row still restored"
-        );
-
-        // Sibling row: FORGET reason intact → fully revived.
-        let sib = stmt_obs(&db, s_sibling, &mems);
-        prop_assert_eq!(sib.tombstoned, 0, "sibling must be un-tombstoned");
-        prop_assert_eq!(sib.tombstone_reason, tombstone_reason::NOT_TOMBSTONED);
-        prop_assert_eq!(sib.is_current, 1);
-        prop_assert_eq!(sib.evidence, vec![forget.to_be_bytes()]);
+        foreign_tombstone_reason_survives_revert(n_mem, &extra)?;
     }
+}
+
+/// Revert re-attaches evidence to a row tombstoned for a foreign reason but
+/// leaves it tombstoned, while a sibling tombstoned by the FORGET revives.
+fn foreign_tombstone_reason_survives_revert(
+    n_mem: usize,
+    extra: &[Vec<bool>],
+) -> Result<(), TestCaseError> {
+    let (_dir, db) = open_db();
+    let mems = put_memories(&db, n_mem);
+    let forget = mems[0];
+    let subject = put_entity(&db, "subject");
+    let pred = intern_fact_pred(&db, "cites");
+
+    // Two sole-evidence statements on the forget target — both will be
+    // tombstoned SourceMemoryForgotten by the soft FORGET.
+    let s_guarded = create_fact(&db, subject, pred, "guarded", &[forget]);
+    let s_sibling = create_fact(&db, subject, pred, "sibling", &[forget]);
+
+    // Some extra multi-evidence statements citing random subsets that
+    // include the forget target.
+    for (i, mask) in extra.iter().enumerate() {
+        let mut ev: Vec<MemoryId> = mask
+            .iter()
+            .take(n_mem)
+            .enumerate()
+            .filter_map(|(j, &on)| if on { Some(mems[j]) } else { None })
+            .collect();
+        if !ev.contains(&forget) {
+            ev.push(forget);
+        }
+        create_fact(&db, subject, pred, &format!("extra-{i}"), &ev);
+    }
+
+    soft_forget(&db, forget);
+    // Both sole-evidence statements are tombstoned for FORGET.
+    prop_assert_eq!(
+        stmt_row(&db, s_guarded).tombstone_reason,
+        tombstone_reason::SOURCE_MEMORY_FORGOTTEN
+    );
+
+    // Rewrite the guarded statement's reason to a foreign one — as if
+    // the operator deleted it for an unrelated reason after the FORGET.
+    {
+        let wtxn = db.statement_write_txn().unwrap();
+        {
+            let mut t = wtxn.open_statement_rows_mut().unwrap();
+            let mut row = t.get(s_guarded.to_bytes()).unwrap().unwrap().value();
+            row.tombstone_reason = tombstone_reason::USER_REQUEST;
+            t.put_graph_row(&s_guarded.to_bytes(), &row).unwrap();
+        }
+        wtxn.commit().unwrap();
+    }
+
+    revert(&db, forget);
+
+    // Guarded row: evidence restored, but tombstone respected.
+    let g = stmt_obs(&db, s_guarded, &mems);
+    prop_assert_eq!(g.tombstoned, 1, "foreign-reason row must stay tombstoned");
+    prop_assert_eq!(
+        g.tombstone_reason,
+        tombstone_reason::USER_REQUEST,
+        "foreign reason must be preserved"
+    );
+    prop_assert_eq!(
+        g.evidence,
+        vec![forget.to_be_bytes()],
+        "evidence still re-attached"
+    );
+    prop_assert_eq!(
+        g.by_evidence,
+        vec![forget.to_be_bytes()],
+        "reverse-index row still restored"
+    );
+
+    // Sibling row: FORGET reason intact → fully revived.
+    let sib = stmt_obs(&db, s_sibling, &mems);
+    prop_assert_eq!(sib.tombstoned, 0, "sibling must be un-tombstoned");
+    prop_assert_eq!(sib.tombstone_reason, tombstone_reason::NOT_TOMBSTONED);
+    prop_assert_eq!(sib.is_current, 1);
+    prop_assert_eq!(sib.evidence, vec![forget.to_be_bytes()]);
+    Ok(())
 }
 
 /// A dynamic-length evidence mask (up to 5 memories) for property (c),
@@ -664,32 +697,91 @@ proptest! {
 
     #[test]
     fn hard_forget_writes_no_undo_log(spec in arb_graph()) {
-        let (_dir, db) = open_db();
-        let (mems, stmts, rels, forget) = build_graph(&db, &spec);
-
-        hard_forget(&db, forget);
-
-        // No undo rows anywhere.
-        prop_assert_eq!(undo_rows(&db, forget), 0, "hard FORGET must journal no undo rows");
-        prop_assert_eq!(undo_rows_total(&db), 0, "undo table must be empty after hard FORGET");
-
-        // Snapshot the post-hard-FORGET state.
-        let stmt_post: Vec<StmtObs> = stmts.iter().map(|s| stmt_obs(&db, *s, &mems)).collect();
-        let rel_post: Vec<RelObs> = rels.iter().map(|r| rel_obs(&db, *r, &mems)).collect();
-
-        // Revert restores nothing — no undo rows to replay.
-        let summary = revert(&db, forget);
-        prop_assert_eq!(summary.scanned, 0);
-        prop_assert_eq!(summary.statements_reverted, 0);
-        prop_assert_eq!(summary.relations_reverted, 0);
-
-        for (s, post) in stmts.iter().zip(&stmt_post) {
-            prop_assert_eq!(&stmt_obs(&db, *s, &mems), post, "hard-forgotten statement changed");
-        }
-        for (r, post) in rels.iter().zip(&rel_post) {
-            prop_assert_eq!(&rel_obs(&db, *r, &mems), post, "hard-forgotten relation changed");
-        }
+        hard_forget_leaves_nothing_to_revert(&spec)?;
     }
+}
+
+/// A hard FORGET journals no undo rows, so a later revert leaves the
+/// post-FORGET state untouched.
+fn hard_forget_leaves_nothing_to_revert(spec: &GraphSpec) -> Result<(), TestCaseError> {
+    let (_dir, db) = open_db();
+    let (mems, stmts, rels, forget) = build_graph(&db, spec);
+
+    hard_forget(&db, forget);
+
+    // No undo rows anywhere.
+    prop_assert_eq!(
+        undo_rows(&db, forget),
+        0,
+        "hard FORGET must journal no undo rows"
+    );
+    prop_assert_eq!(
+        undo_rows_total(&db),
+        0,
+        "undo table must be empty after hard FORGET"
+    );
+
+    // Snapshot the post-hard-FORGET state.
+    let stmt_post: Vec<StmtObs> = stmts.iter().map(|s| stmt_obs(&db, *s, &mems)).collect();
+    let rel_post: Vec<RelObs> = rels.iter().map(|r| rel_obs(&db, *r, &mems)).collect();
+
+    // Revert restores nothing — no undo rows to replay.
+    let summary = revert(&db, forget);
+    prop_assert_eq!(summary.scanned, 0);
+    prop_assert_eq!(summary.statements_reverted, 0);
+    prop_assert_eq!(summary.relations_reverted, 0);
+
+    for (s, post) in stmts.iter().zip(&stmt_post) {
+        prop_assert_eq!(
+            &stmt_obs(&db, *s, &mems),
+            post,
+            "hard-forgotten statement changed"
+        );
+    }
+    for (r, post) in rels.iter().zip(&rel_post) {
+        prop_assert_eq!(
+            &rel_obs(&db, *r, &mems),
+            post,
+            "hard-forgotten relation changed"
+        );
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Named examples: the smallest shapes each property has failed on.
+// ---------------------------------------------------------------------------
+
+/// The smallest graph: two memories, one statement citing neither (so it
+/// falls back to the forget target alone), no relations.
+fn two_memories_one_sole_evidence_statement() -> GraphSpec {
+    GraphSpec {
+        n_mem: 2,
+        stmts: vec![vec![false, false]],
+        rels: vec![],
+        forget: 0,
+    }
+}
+
+/// A statement whose sole evidence is the forgotten memory tombstones and
+/// then revives bit-for-bit, with nothing else in the graph.
+#[test]
+fn a_sole_evidence_statement_round_trips_through_soft_forget_and_revert() {
+    soft_forget_reverts_to_identity(&two_memories_one_sole_evidence_statement()).unwrap();
+}
+
+/// Hard-forgetting a statement's sole evidence journals no undo, and revert
+/// leaves its tombstone in place.
+#[test]
+fn a_hard_forgotten_sole_evidence_statement_stays_forgotten_after_revert() {
+    hard_forget_leaves_nothing_to_revert(&two_memories_one_sole_evidence_statement()).unwrap();
+}
+
+/// With only the two sole-evidence statements and the smallest memory pool,
+/// the foreign-reason row stays tombstoned and its sibling revives.
+#[test]
+fn a_foreign_tombstone_reason_survives_revert_with_no_other_statements() {
+    foreign_tombstone_reason_survives_revert(2, &[]).unwrap();
 }
 
 // ---------------------------------------------------------------------------

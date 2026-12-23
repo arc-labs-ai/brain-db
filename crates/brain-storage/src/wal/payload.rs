@@ -2869,6 +2869,74 @@ mod tests {
         }
     }
 
+    /// A symmetric relation from the null memory to a memory id outside the
+    /// packed layout, with a confidence far above 1, several evidence ids and
+    /// sealed properties, decodes to exactly what was encoded.
+    #[test]
+    fn a_symmetric_relation_link_with_extreme_confidence_round_trips() {
+        let extractor_id = 2_521_023_648;
+        let p = WalPayload::RelationLink(RelationLinkPayload {
+            relation_id: relid(0x01),
+            from: NodeRef::Memory(MemoryId::from_raw(0)),
+            to: NodeRef::Memory(MemoryId::from_raw(364_711_200_372_463_690_025_112_988_796)),
+            relation_type_id: RelationTypeId::from(1_133_287_534),
+            chain_root: relid(0x02),
+            confidence: 2.027_573_6e29,
+            polarity: Polarity::Affirmed,
+            modality: Modality::Habitual,
+            valid_from_unix_nanos: None,
+            valid_to_unix_nanos: None,
+            supersedes: None,
+            evidence: [
+                5_256_391_269_117_201_619,
+                3_957_457_982_000_102_523,
+                720_699_959_740_759_175,
+            ]
+            .into_iter()
+            .map(mid)
+            .collect(),
+            extractor_id,
+            is_symmetric: true,
+            sealed_properties: vec![30, 5, 84, 9, 19, 193, 85, 15, 225, 65, 65, 188, 2, 58, 74],
+            subject: Some([7; 16]),
+            extracted_at_unix_nanos: 123,
+            space_id: aid(0x09),
+            namespace_id: NamespaceId::from(3),
+            session_id: SessionId::from(u64::from(extractor_id)),
+            relation_type_intern_hint: None,
+        });
+        let bytes = p.encode_to_bytes();
+        assert_eq!(
+            WalPayload::decode(WalRecordKind::RelationCreate, &bytes).unwrap(),
+            p
+        );
+    }
+
+    /// Superseding a relation with a memory-to-entity link that has no
+    /// evidence but carries sealed properties preserves the old relation id
+    /// and every field of the new link.
+    #[test]
+    fn an_evidence_free_memory_to_entity_supersession_round_trips() {
+        let mut new_link = sample_relation_link();
+        new_link.from = NodeRef::Memory(MemoryId::from_raw(0));
+        new_link.to = NodeRef::Entity(EntityId::from_bytes([
+            0x00, 0x00, 0x00, 0x00, 0x03, 0x47, 0x18, 0xf5, 0x22, 0xd2, 0x30, 0x9d, 0xa7, 0x21,
+            0xa4, 0x0c,
+        ]));
+        new_link.evidence = Vec::new();
+        new_link.sealed_properties = vec![251, 133, 205, 158, 169, 193, 184];
+        new_link.relation_id = relid(216);
+        let p = WalPayload::RelationSupersede(RelationSupersedePayload {
+            old_relation_id: relid(227),
+            new: new_link,
+        });
+        let bytes = p.encode_to_bytes();
+        assert_eq!(
+            WalPayload::decode(WalRecordKind::RelationSupersede, &bytes).unwrap(),
+            p
+        );
+    }
+
     #[test]
     fn link_payload_scope_round_trips() {
         // The `(namespace, space)` a LINK ran under must survive

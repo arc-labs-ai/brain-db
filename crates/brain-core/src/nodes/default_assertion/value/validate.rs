@@ -12,8 +12,8 @@ use crate::time::{Span, SpanError};
 
 use super::{
     Alias, Citation, CitedValue, Entity, EntityType, EntityTypeResolution, Predicate,
-    PredicateResolution, Quantity, QuantityOf, QuantityParts, QuantityRef, QuantitySpans,
-    QuantityUnit, QuantityValue, RoleReference, Value,
+    PredicateResolution, Quantity, QuantityBound, QuantityOf, QuantityParts, QuantityRef,
+    QuantitySpans, QuantityUnit, QuantityValue, RoleReference, Value,
 };
 
 /// The base form of the association sense: the name of the system schema's generic
@@ -62,6 +62,8 @@ pub enum ValueError {
     Decimal,
     #[error("quantity range low endpoint exceeds its high endpoint")]
     QuantityRange,
+    #[error("a lower or upper quantity bound qualifies a single amount, never a range")]
+    QuantityBound,
     #[error("quantity subset reference ordinal exceeds the quantity limit")]
     QuantityReference,
     #[error(
@@ -362,6 +364,9 @@ impl CitedValue {
 impl Quantity {
     pub fn new(parts: QuantityParts, memory_text: &str) -> Result<Self, ValueError> {
         parts.value.validate()?;
+        if !parts.bound.admits(&parts.value) {
+            return Err(ValueError::QuantityBound);
+        }
         check_text(&parts.unit.text, "quantity unit", MAX_QUANTITY_UNIT_BYTES)?;
         if let Some(code) = &parts.unit.code {
             term(code, "quantity unit code", MAX_QUANTITY_UNIT_BYTES)?;
@@ -425,8 +430,8 @@ impl Quantity {
     }
 
     #[must_use]
-    pub const fn approximate(&self) -> bool {
-        self.parts.approximate
+    pub const fn bound(&self) -> QuantityBound {
+        self.parts.bound
     }
 
     #[must_use]

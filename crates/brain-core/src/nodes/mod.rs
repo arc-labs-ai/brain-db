@@ -24,11 +24,12 @@ pub use default_assertion::{
     EntityType as AssertionEntityType, EntityTypeResolution, Fallback, IdentityRule, IngestedAt,
     KnownProperties, KnownProperty, Link, LinkKind, Modality, Polarity, PrecedingTurn,
     PrecedingTurns, Predicate as AssertionPredicate, PredicateResolution, PropertyError,
-    PropertyValues, Quantity, QuantityOf, QuantityParts, QuantityRef, QuantitySpans, QuantityUnit,
-    QuantityValue, Question, Recurrence, ReferenceBasis, ReferenceLabel, ReferenceResolution,
-    ReferenceTime, Role, RoleReference, SegmentSource, Source, SourceContext, SourceContextError,
-    SourceContextParts, StateProperty, StructuralSlot, TimeAnchor, TimeExplanationRef, Value,
-    ValueError, YearSide, Zone, STATED_TIME_VALUE, UNNAMED_QUANTITY_KINDS,
+    PropertyValues, Quantity, QuantityBound, QuantityOf, QuantityParts, QuantityRef, QuantitySpans,
+    QuantityUnit, QuantityValue, Question, Recurrence, ReferenceBasis, ReferenceLabel,
+    ReferenceResolution, ReferenceTime, Role, RoleReference, SegmentSource, Source, SourceContext,
+    SourceContextError, SourceContextParts, StateProperty, StructuralSlot, TimeAnchor,
+    TimeExplanationRef, Value, ValueError, YearSide, Zone, STATED_TIME_VALUE,
+    UNNAMED_QUANTITY_KINDS,
 };
 pub use entity::{Entity, EntityAttributes, EntityKind, EntityType};
 pub use event::{

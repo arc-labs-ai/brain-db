@@ -622,7 +622,14 @@ fn compose_response_schema_requires_quotes_and_fact_provenance() {
     assert_eq!(assertion["quote"]["type"], "string");
     assert_eq!(
         assertion["time"]["required"],
-        serde_json::json!(["value", "precision", "anchor", "quote", "rule"])
+        serde_json::json!([
+            "value",
+            "precision",
+            "anchor",
+            "quote",
+            "rule",
+            "approximate"
+        ])
     );
     assert_eq!(
         assertion["source"]["required"],
@@ -2813,7 +2820,14 @@ fn the_compose_task_offers_the_sessions_earlier_turns_oldest_first_and_none_with
 #[test]
 fn the_compose_schema_and_prompt_state_the_meaning_of_pro_forms_modality_and_kinds() {
     let schema = crate::framework::item::composition::response_schema();
-    for variant in schema["$defs"]["role"]["anyOf"].as_array().unwrap() {
+    let labelled: Vec<_> = schema["$defs"]["role"]["anyOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|variant| variant["properties"].get("ref").is_some())
+        .collect();
+    assert_eq!(labelled.len(), 3, "every referent role shape carries ref");
+    for variant in labelled {
         let labels: Vec<_> = variant["properties"]["ref"]["enum"]
             .as_array()
             .unwrap()

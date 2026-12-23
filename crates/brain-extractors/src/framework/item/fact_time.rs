@@ -63,13 +63,28 @@ impl Occurrence {
     }
 }
 
+/// The words a time cites in the source, and whether the source states it as
+/// roughly that time, as the composer labels it in any language.
+#[derive(Clone, Copy)]
+pub struct TimeWording<'a> {
+    quote: Option<(&'a str, Span)>,
+    approximate: bool,
+}
+
+impl<'a> TimeWording<'a> {
+    #[must_use]
+    pub const fn new(quote: Option<(&'a str, Span)>, approximate: bool) -> Self {
+        Self { quote, approximate }
+    }
+}
+
 impl FactTime {
     /// Refuses only a time quote that cannot be stored as a citation.
     pub fn new(
         value: Option<Box<str>>,
         precision: Box<str>,
         anchor: Option<Box<str>>,
-        quote: Option<(&str, Span)>,
+        wording: TimeWording<'_>,
         reference: Option<&ReferenceTime>,
         occurrence: Occurrence,
         durations: impl Iterator<Item = i128>,
@@ -133,7 +148,7 @@ impl FactTime {
             value,
             &precision,
             anchor.as_deref(),
-            quote,
+            wording,
             &zone,
             reference.map(ReferenceTime::at),
             modality,
@@ -151,7 +166,7 @@ impl FactTime {
                 match explained {
                     Ok(value) => Ok(Self { value, notes }),
                     Err(_) => degraded(
-                        quote,
+                        wording,
                         zone,
                         anchor_explanation(None),
                         rule,
@@ -162,7 +177,7 @@ impl FactTime {
             }
             Err(Fault::Citation) => Err(ComposeReason::MalformedCitation),
             Err(Fault::Time(kind, field)) => degraded(
-                quote,
+                wording,
                 zone,
                 anchor_explanation(anchor),
                 rule,
@@ -186,20 +201,21 @@ enum Fault {
 /// and the model's explanation. A year taken from the reference time is no longer part of
 /// the time, so its note is dropped.
 fn degraded(
-    quote: Option<(&str, Span)>,
+    wording: TimeWording<'_>,
     zone: Zone,
     anchor: Option<Box<str>>,
     rule: Option<RecurrenceRule>,
     mut notes: Vec<TimeNote>,
     note: TimeNote,
 ) -> Result<FactTime, ComposeReason> {
+    let TimeWording { quote, approximate } = wording;
     let value = AssertionTime::new(
         quote.map(|(text, _)| text.into()),
         quote.map(|(_, span)| span),
         None,
         TimePrecision::Unknown,
         zone,
-        quote.is_some_and(|(text, _)| super::fact_quantity::is_approximate(text)),
+        approximate,
         None,
     )
     .and_then(|time| time.with_explanation("unknown".into(), anchor, None))
@@ -223,7 +239,7 @@ fn checked(
     value: Option<Box<str>>,
     precision: &str,
     anchor: Option<&str>,
-    quote: Option<(&str, Span)>,
+    wording: TimeWording<'_>,
     zone: &Zone,
     reference: Option<&CreatedAt>,
     modality: Modality,
@@ -262,13 +278,14 @@ fn checked(
         "nanosecond" | "nanos" => TimePrecision::Nanos,
         _ => endpoint_precision(value.as_deref().unwrap_or_default()),
     };
+    let TimeWording { quote, approximate } = wording;
     let time = AssertionTime::new(
         quote.map(|(text, _)| text.into()),
         quote.map(|(_, span)| span),
         value.clone(),
         granularity,
         zone.clone(),
-        quote.is_some_and(|(text, _)| super::fact_quantity::is_approximate(text)),
+        approximate,
         None,
     )
     .map_err(|error| match error {
@@ -285,22 +302,19 @@ fn checked(
 
     if let (Some(first), Some(last)) = (first, last) {
         if !bounding {
+            // Whole days count either inclusively ("June 22–26" is five
+            // days) or as elapsed time ("within 3 days" of June 1 ends June
+            // 4); a duration matching either count agrees with the interval.
             let observed = if start.is_some_and(is_day) && end.is_some_and(is_day) {
-                let inclusive = !anchor.is_some_and(|anchor| {
-                    anchor
-                        .split(|ch: char| !ch.is_alphanumeric())
-                        .any(|word| word.eq_ignore_ascii_case("within"))
-                });
-                difference(last.lower, first.lower)
-                    .map(|elapsed| elapsed + i128::from(inclusive) * DAY)
+                difference(last.lower, first.lower).map(|elapsed| [elapsed, elapsed + DAY])
             } else if start.is_some_and(is_timestamp) && end.is_some_and(is_timestamp) {
-                difference(last.lower, first.lower)
+                difference(last.lower, first.lower).map(|elapsed| [elapsed, elapsed])
             } else {
                 None
             };
             let mut durations = durations;
             if let (Some(observed), Some(expected)) = (observed, durations.next()) {
-                if durations.all(|other| other == expected) && observed != expected {
+                if durations.all(|other| other == expected) && !observed.contains(&expected) {
                     return degrade(TimeDurationMismatch);
                 }
             }

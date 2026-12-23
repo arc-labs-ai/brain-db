@@ -1022,7 +1022,7 @@ impl<'a> AdmissionBindings<'a> {
                 unit: parts.unit.clone(),
                 property: parts.property.clone(),
                 of,
-                approximate: parts.approximate,
+                bound: parts.bound,
                 subset_of,
                 inferred: parts.inferred,
                 derived: parts.derived,

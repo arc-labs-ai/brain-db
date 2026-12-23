@@ -3,7 +3,7 @@ use brain_core::nodes::assertion_derivation::{
 };
 use serde_json::{json, Value};
 
-use super::{check, response_schema, HINTS};
+use super::{check, response_schema, CHECKED_WHOLE, HINTS};
 use crate::framework::fact_validation::{fact_path, ValidationPath};
 
 /// Walks `schema` the way `check` does, recording the path of every property
@@ -28,9 +28,9 @@ fn walk(schema: &Value, segments: &mut Vec<FactPathSegment>, visited: &mut Vec<S
             .field(field)
             .unwrap_or_else(|_| panic!("compose property {name} under {parent} has a field path"));
         visited.push(path.to_string());
-        // A hint is checked whole and dropped when it does not fit, so its
-        // inner properties need no path of their own.
-        if HINTS.contains(&name.as_str()) {
+        // A hint or a typed quantity is checked whole, so its inner
+        // properties need no path of their own.
+        if HINTS.contains(&name.as_str()) || CHECKED_WHOLE.contains(&name.as_str()) {
             continue;
         }
         segments.push(FactPathSegment::Field(field));

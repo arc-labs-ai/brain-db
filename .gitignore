@@ -48,6 +48,10 @@ CLAUDE.md
 *.log
 /logs/
 
+# Proptest failure seeds: a found failure becomes a named example test
+proptest-regressions/
+*.proptest-regressions
+
 # Fuzz
 /fuzz/target/
 /fuzz/corpus/

@@ -833,9 +833,9 @@ mod row {
         AssertionPredicate, AssertionTime, Attribution, AttributionAgent, AttributionBasis,
         Circumstance, Citation, CitedValue, CreatedAt, DeclaredAgent, EntityTypeResolution,
         Fallback, IdentityRule, Link, LinkKind, Modality, Polarity, PredicateResolution,
-        PropertyValues, Quantity, QuantityOf, QuantityParts, QuantityRef, QuantitySpans,
-        QuantityUnit, QuantityValue, Question, Recurrence, ReferenceBasis, ReferenceLabel,
-        ReferenceResolution, Role, RoleReference, StateProperty, TimeAnchor, Zone,
+        PropertyValues, Quantity, QuantityBound, QuantityOf, QuantityParts, QuantityRef,
+        QuantitySpans, QuantityUnit, QuantityValue, Question, Recurrence, ReferenceBasis,
+        ReferenceLabel, ReferenceResolution, Role, RoleReference, StateProperty, TimeAnchor, Zone,
     };
     use brain_core::time::{
         CivilDateTime, RecurrenceRule, TimePoint, TimePrecision, ZoneOffset, MAX_RULE_BYTES,
@@ -1181,7 +1181,12 @@ mod row {
                 out.text(role)
             }
         })?;
-        out.boolean(quantity.approximate())?;
+        out.byte(match quantity.bound() {
+            QuantityBound::Exact => 0,
+            QuantityBound::Approximate => 1,
+            QuantityBound::AtLeast => 2,
+            QuantityBound::AtMost => 3,
+        })?;
         out.optional(quantity.subset_of(), |out, reference| {
             out.assertion_id(reference.assertion)?;
             out.put(&reference.ordinal.to_le_bytes())
@@ -1553,7 +1558,13 @@ mod row {
                     1 => Ok(QuantityOf::Role(input.text(MAX_PREDICATE_LEMMA_BYTES)?)),
                     tag => Err(invalid_tag("quantity referent", tag)),
                 })?,
-                approximate: self.boolean()?,
+                bound: match self.bytes.u8()? {
+                    0 => QuantityBound::Exact,
+                    1 => QuantityBound::Approximate,
+                    2 => QuantityBound::AtLeast,
+                    3 => QuantityBound::AtMost,
+                    tag => return Err(invalid_tag("quantity bound", tag)),
+                },
                 subset_of: self.optional(|input| {
                     Ok(QuantityRef {
                         assertion: input.assertion_id()?,
@@ -1684,6 +1695,55 @@ mod row {
                 );
             }
             assert!(read_modality(&mut Reader::new(&[modalities.len() as u8])).is_err());
+        }
+    }
+
+    #[cfg(test)]
+    mod quantity_tests {
+        use super::*;
+
+        #[test]
+        fn every_quantity_bound_is_stored_under_its_own_tag_and_reads_back() {
+            let bounds = [
+                QuantityBound::Exact,
+                QuantityBound::Approximate,
+                QuantityBound::AtLeast,
+                QuantityBound::AtMost,
+            ];
+            for bound in bounds {
+                let quantity = Quantity::new(
+                    QuantityParts {
+                        value: QuantityValue::Value("3".into()),
+                        unit: QuantityUnit {
+                            text: "Tage".into(),
+                            code: None,
+                        },
+                        property: "notice".into(),
+                        of: None,
+                        bound,
+                        subset_of: None,
+                        inferred: false,
+                        derived: false,
+                        spans: QuantitySpans {
+                            value: None,
+                            unit: None,
+                            of: None,
+                        },
+                    },
+                    "",
+                )
+                .unwrap();
+                let mut out = Writer {
+                    bytes: Vec::new(),
+                    max: 256,
+                };
+                write_quantity(&mut out, &quantity).unwrap();
+                let mut input = Decoder {
+                    bytes: Reader::new(&out.bytes),
+                    memory_text: "",
+                };
+                assert_eq!(input.quantity().unwrap(), quantity, "{bound:?}");
+            }
         }
     }
 

@@ -14,9 +14,9 @@ use brain_core::nodes::{
     AnchorOffset, AnchorRelation, AssertionKind, AssertionTime, AssertionTimeBound,
     AssertionTimeBounds, Attachment, AttributionAgent, AttributionBasis, AudienceMember,
     Circumstance, Citation, CitedValue, CreatedAt, DeclaredAgent, Fallback, IdentityRule, LinkKind,
-    Modality, Polarity, PredicateResolution, PropertyValues, Quantity, QuantityOf, QuantitySpans,
-    QuantityUnit, QuantityValue, Question, Recurrence, ReferenceBasis, ReferenceLabel,
-    ReferenceResolution, Role, RoleReference, SegmentSource, Source, SourceContext,
+    Modality, Polarity, PredicateResolution, PropertyValues, Quantity, QuantityBound, QuantityOf,
+    QuantitySpans, QuantityUnit, QuantityValue, Question, Recurrence, ReferenceBasis,
+    ReferenceLabel, ReferenceResolution, Role, RoleReference, SegmentSource, Source, SourceContext,
     SourceContextError, SourceContextParts, StructuralSlot, Value, Zone,
 };
 use brain_core::time::{Span, SpanError, TimePoint, TimePrecision, ZoneOffset};
@@ -464,7 +464,7 @@ pub struct QuantityView {
     pub unit: QuantityUnit,
     pub property: Box<str>,
     pub of: Option<QuantityOfView>,
-    pub approximate: bool,
+    pub bound: QuantityBoundView,
     pub subset_of: Option<QuantityRefView>,
     pub inferred: bool,
     pub derived: bool,
@@ -482,7 +482,7 @@ impl From<&Quantity> for QuantityView {
                 QuantityOf::Entity(id) => QuantityOfView::Entity(*id),
                 QuantityOf::Role(role) => QuantityOfView::Role(role.clone()),
             }),
-            approximate: quantity.approximate(),
+            bound: quantity.bound().into(),
             subset_of: quantity.subset_of().map(|target| QuantityRefView {
                 assertion: target.assertion,
                 ordinal: target.ordinal,
@@ -499,6 +499,27 @@ impl From<&Quantity> for QuantityView {
 pub enum QuantityOfView {
     Entity(#[serde(with = "entity_id")] EntityId),
     Role(Box<str>),
+}
+
+/// How a quantity's stated amount bounds its value.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuantityBoundView {
+    Exact,
+    Approximate,
+    AtLeast,
+    AtMost,
+}
+
+impl From<QuantityBound> for QuantityBoundView {
+    fn from(bound: QuantityBound) -> Self {
+        match bound {
+            QuantityBound::Exact => Self::Exact,
+            QuantityBound::Approximate => Self::Approximate,
+            QuantityBound::AtLeast => Self::AtLeast,
+            QuantityBound::AtMost => Self::AtMost,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

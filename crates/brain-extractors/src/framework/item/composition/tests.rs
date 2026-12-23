@@ -16,6 +16,7 @@ use crate::framework::assertion_stages::{ComposeStageLimits, DetectInput, Detect
 
 mod antecedent_words;
 mod asked;
+mod typed_values;
 
 fn fact(quote: &str) -> Value {
     json!({
@@ -404,28 +405,31 @@ fn source_inference_and_the_time_quote_are_preserved_and_an_unlocated_time_quote
 #[test]
 fn a_time_disagreeing_with_its_duration_or_modality_degrades_and_keeps_the_fact() {
     let rows: Vec<_> = [
-        ("2025-05-01/2025-05-02", "actual", "2 days"),
-        ("2025-05-01/2025-05-03", "actual", "2 days"),
-        ("2025-05-01/2025-05-03", "actual", "around 2 days"),
-        ("2025-02-30", "actual", "2 days"),
-        ("2025-06-13/2025-06-14", "actual", "2 days"),
+        ("2025-05-01/2025-05-02", "actual", ("2", "days", "exact", "P2D")),
+        ("2025-05-01/2025-05-04", "actual", ("2", "days", "exact", "P2D")),
+        ("2025-05-01/2025-05-03", "actual", ("2", "days", "approx", "P2D")),
+        ("2025-02-30", "actual", ("2", "days", "exact", "P2D")),
+        ("2025-06-13/2025-06-14", "actual", ("2", "days", "exact", "P2D")),
         (
             "2025-06-12T08:00Z/2025-06-12T10:00Z",
             "scheduled",
-            "2 hours",
+            ("2", "hours", "exact", "PT2H"),
         ),
         (
             "2025-06-12T09:40Z/2025-06-12T10:00Z",
             "intended",
-            "20 minutes",
+            ("20", "minutes", "exact", "PT20M"),
         ),
     ]
     .into_iter()
-    .map(|(value, modality, duration)| {
+    .map(|(value, modality, (amount, unit, bound, duration))| {
         let mut row = fact("Ana worked");
         row["modality"] = json!(modality);
         row["time"] = json!({"value": value, "precision": "day", "anchor": null, "quote": null, "rule": null});
-        row["circumstances"] = json!([{"kind": "quantity", "value": duration}]);
+        row["circumstances"] = json!([{
+            "kind": "duration", "value": format!("{amount} {unit}"),
+            "quantity": {"value": amount, "high": null, "unit": unit, "bound": bound, "property": null, "duration": duration}
+        }]);
         row
     })
     .collect();
@@ -485,7 +489,10 @@ fn duration_ranges_are_preserved_without_asserting_an_exact_elapsed_amount() {
     let text = "Ana worked for 2–4 days.";
     let mut row = fact(text);
     row["time"] = json!({"value": "2025-05-01/2025-05-03", "precision": "day", "anchor": null, "quote": null, "rule": null});
-    row["circumstances"] = json!([{"kind": "quantity", "quote": "2–4 days"}]);
+    row["circumstances"] = json!([{
+        "kind": "duration", "quote": "2–4 days",
+        "quantity": {"value": "2", "high": "4", "unit": "days", "bound": "range", "property": null, "duration": null}
+    }]);
     let output = fixture(text, json!({"assertions": [row]}));
     let CandidateOutcome::Decoded(candidate) = &output.as_slice()[0].outcome else {
         panic!()
@@ -507,7 +514,10 @@ fn measurement_quote_cites_amount_and_unit_after_multibyte_text() {
     let text = "The café measured roughly −8.5 °C exhaust temperature.";
     let quote = "roughly −8.5 °C exhaust temperature";
     let mut row = fact(text);
-    row["circumstances"] = json!([{"kind": "measurement", "quote": quote}]);
+    row["circumstances"] = json!([{
+        "kind": "measurement", "quote": quote,
+        "quantity": {"value": "-8.5", "high": null, "unit": "°C", "bound": "approx", "property": "exhaust temperature", "duration": null}
+    }]);
     let output = fixture(text, json!({"assertions": [row]}));
     let CandidateOutcome::Decoded(candidate) = &output.as_slice()[0].outcome else {
         panic!("the cited measurement should decode");
@@ -527,7 +537,7 @@ fn measurement_quote_cites_amount_and_unit_after_multibyte_text() {
     );
     assert_eq!(parts.unit.text.as_ref(), "°C");
     assert_eq!(parts.property.as_ref(), "exhaust temperature");
-    assert!(parts.approximate);
+    assert_eq!(parts.bound, brain_core::nodes::QuantityBound::Approximate);
     assert_eq!(cited(parts.spans.value), "−8.5");
     assert_eq!(cited(parts.spans.unit), "°C");
     assert!(
@@ -894,14 +904,14 @@ fn bad_required_role_quotes_refuse_the_fact() {
 }
 
 #[test]
-fn aliases_for_required_slots_cannot_lose_their_only_filler() {
+fn a_required_slot_cannot_lose_its_only_filler() {
     let text = "Ana arrived.";
     for (field, label_field, label, name, slot) in [
-        ("roles", "role", "from", "origin", StructuralSlot::Origin),
+        ("roles", "role", "origin", "origin", StructuralSlot::Origin),
         (
             "circumstances",
             "kind",
-            "place",
+            "location",
             "location",
             StructuralSlot::Location,
         ),

@@ -38,6 +38,7 @@ fields! {
     Property => "property", Name => "name", Values => "values", Known => "known", Symmetric => "symmetric",
     ValueTime => "value_time", Ref => "ref", SpeechAct => "speech_act", Rule => "rule",
     Holder => "holder", Holding => "holding", Class => "class", Text => "text",
+    Quantity => "quantity", Flag => "flag", Approximate => "approximate",
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -89,10 +90,10 @@ impl FactFieldPath {
 
     pub fn new(fact: u32, segments: &[FactPathSegment]) -> Result<Self, InvalidFactFieldPath> {
         use FactField::{
-            Anchor, BaseForm, Basis, Circumstances, Class, Definition, Holder, Holding, Id, Kind,
-            Known, Links, Modality, Name, Polarity, Precision, Predicate, Property, Quote,
-            Recurrence, Ref, Relation, RelayedBy, Role, Roles, Rule, Source, SpeechAct, Symmetric,
-            Target, Text, Time, Value, ValueTime, Values, Who,
+            Anchor, Approximate, BaseForm, Basis, Circumstances, Class, Definition, Flag, Holder,
+            Holding, Id, Kind, Known, Links, Modality, Name, Polarity, Precision, Predicate,
+            Property, Quantity, Quote, Recurrence, Ref, Relation, RelayedBy, Role, Roles, Rule,
+            Source, SpeechAct, Symmetric, Target, Text, Time, Value, ValueTime, Values, Who,
         };
         use FactPathSegment::{Field, Index};
         let valid = matches!(
@@ -119,17 +120,26 @@ impl FactFieldPath {
             ] | [Field(Property), Field(Name | Values | Known)]
                 | [
                     Field(Time),
-                    Field(Value | Precision | Anchor | Quote | Rule)
+                    Field(Value | Precision | Anchor | Quote | Rule | Approximate)
                 ]
-                | [Field(ValueTime), Field(Value | Precision | Quote | Rule)]
+                | [
+                    Field(ValueTime),
+                    Field(Value | Precision | Quote | Rule | Approximate)
+                ]
                 | [Field(Source), Field(Who | RelayedBy)]
                 | [Field(Roles | Circumstances | Links), Index(_)]
                 | [
                     Field(Roles),
                     Index(_),
-                    Field(Role | Quote | Value | Name | Kind | Ref | Holder | Class)
+                    Field(
+                        Role | Quote | Value | Name | Kind | Ref | Holder | Class | Quantity | Flag
+                    )
                 ]
-                | [Field(Circumstances), Index(_), Field(Kind | Quote | Value)]
+                | [
+                    Field(Circumstances),
+                    Index(_),
+                    Field(Kind | Quote | Value | Quantity)
+                ]
                 | [Field(Links), Index(_), Field(Relation | Target)]
         );
         if !valid || fact as usize >= MAX_DERIVATION_CANDIDATES {
@@ -261,6 +271,28 @@ mod tests {
             "facts[0].circumstances[0].holder",
             "facts[0].roles[0].holding",
             "facts[0].roles[0].holder.quote",
+        ] {
+            assert_eq!(text.parse::<FactFieldPath>(), Err(InvalidFactFieldPath));
+        }
+    }
+
+    #[test]
+    fn typed_amounts_flags_and_rough_times_have_paths_only_where_the_schema_puts_them() {
+        for text in [
+            "facts[1].roles[0].quantity",
+            "facts[1].roles[0].flag",
+            "facts[1].circumstances[2].quantity",
+            "facts[0].time.approximate",
+            "facts[0].value_time.approximate",
+        ] {
+            let path: FactFieldPath = text.parse().unwrap();
+            assert_eq!(path.to_string(), text);
+        }
+        for text in [
+            "facts[0].quantity",
+            "facts[0].circumstances[0].flag",
+            "facts[0].roles[0].approximate",
+            "facts[0].roles[0].quantity.value",
         ] {
             assert_eq!(text.parse::<FactFieldPath>(), Err(InvalidFactFieldPath));
         }

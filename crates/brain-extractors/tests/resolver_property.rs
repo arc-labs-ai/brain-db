@@ -24,6 +24,7 @@ use brain_metadata::entity::ops::normalize_name;
 use brain_metadata::MetadataDb;
 use proptest::collection::vec as pvec;
 use proptest::prelude::*;
+use proptest::test_runner::TestCaseError;
 use tempfile::TempDir;
 
 /// The key source these tests name entities under: a fixed name-tag key, so a
@@ -167,35 +168,84 @@ proptest! {
         leading_pad in 0usize..4,
         trailing_pad in 0usize..4,
     ) {
-        let (_dir, db) = open_db();
-        let base = format!("{first} {second}");
-        let mut variants = vec![
-            base.clone(),
-            base.to_uppercase(),
-            base.to_lowercase(),
-            // Extra whitespace between the two words (collapses to one).
-            format!("{first}{}{second}", " ".repeat(extra_spaces)),
-            // Leading + trailing whitespace.
-            format!("{}{base}{}", " ".repeat(leading_pad), " ".repeat(trailing_pad)),
-            // Mixed case on the second word.
-            format!("{first} {}", second.to_uppercase()),
-        ];
-        // De-dup the input variants but preserve order.
-        variants.dedup();
-
-        let wtxn = db.write_txn().unwrap();
-        let mut ids = Vec::new();
-        for (i, v) in variants.iter().enumerate() {
-            if normalize_name(v).is_empty() { continue; }
-            let r = resolve_or_create(&wtxn, &mctx(&keys()), test_scope(), v, "fixture:Person", 0.9, NOW + i as u64).unwrap();
-            ids.push(r.entity_id);
-        }
-        wtxn.commit().unwrap();
-        let first_id = ids[0];
-        for id in &ids[1..] {
-            prop_assert_eq!(*id, first_id);
-        }
+        variants_collide(&first, &second, extra_spaces, leading_pad, trailing_pad)?;
     }
+}
+
+/// Every case, spacing and padding variant of `first second` resolves to the
+/// entity the first variant created.
+fn variants_collide(
+    first: &str,
+    second: &str,
+    extra_spaces: usize,
+    leading_pad: usize,
+    trailing_pad: usize,
+) -> Result<(), TestCaseError> {
+    let (_dir, db) = open_db();
+    let base = format!("{first} {second}");
+    let mut variants = vec![
+        base.clone(),
+        base.to_uppercase(),
+        base.to_lowercase(),
+        // Extra whitespace between the two words (collapses to one).
+        format!("{first}{}{second}", " ".repeat(extra_spaces)),
+        // Leading + trailing whitespace.
+        format!(
+            "{}{base}{}",
+            " ".repeat(leading_pad),
+            " ".repeat(trailing_pad)
+        ),
+        // Mixed case on the second word.
+        format!("{first} {}", second.to_uppercase()),
+    ];
+    // De-dup the input variants but preserve order.
+    variants.dedup();
+
+    let wtxn = db.write_txn().unwrap();
+    let mut ids = Vec::new();
+    for (i, v) in variants.iter().enumerate() {
+        if normalize_name(v).is_empty() {
+            continue;
+        }
+        let r = resolve_or_create(
+            &wtxn,
+            &mctx(&keys()),
+            test_scope(),
+            v,
+            "fixture:Person",
+            0.9,
+            NOW + i as u64,
+        )
+        .unwrap();
+        ids.push(r.entity_id);
+    }
+    wtxn.commit().unwrap();
+    let first_id = ids[0];
+    for id in &ids[1..] {
+        prop_assert_eq!(*id, first_id);
+    }
+    Ok(())
+}
+
+/// A name whose words repeat one letter, all lower case, with one extra
+/// space between the words, still lands every variant on one entity.
+#[test]
+fn a_repeated_letter_lowercase_name_collides_across_spacing_variants() {
+    variants_collide("aaa", "aaa", 1, 0, 0).unwrap();
+}
+
+/// A replay whose only surface form is whitespace records nothing, and does
+/// so identically on every fresh database.
+#[test]
+fn a_whitespace_only_replay_is_deterministic_and_empty() {
+    let seq = vec![("  ".to_owned(), "fixture:Person")];
+    let a = replay(&seq);
+    let b = replay(&seq);
+    assert!(
+        a.is_empty(),
+        "a whitespace-only surface form resolves to nothing"
+    );
+    assert_eq!(equivalence_classes(&a), equivalence_classes(&b));
 }
 
 // ---------------------------------------------------------------------------

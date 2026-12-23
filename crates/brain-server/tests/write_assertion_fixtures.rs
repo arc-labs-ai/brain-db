@@ -34,7 +34,7 @@ use brain_metadata::relation::ops::{relation_list_from, RelationListFilter};
 use brain_metadata::{AssertionProjection, MetadataDb, RowScope};
 use brain_protocol::ops::assertion_read::{
     AdmitReceiptView, AssertionFallbackView, AssertionFillerView, AssertionInspectView,
-    AssertionValueView, ComposeReceiptView, DetectReceiptView, InspectPage,
+    AssertionValueView, ComposeReceiptView, DetectReceiptView, InspectPage, QuantityBoundView,
 };
 use brain_protocol::ops::relation::typed_relation_qualification;
 use brain_protocol::{
@@ -139,6 +139,18 @@ struct Quantity {
     /// absent for a quantity circumstance.
     #[serde(default)]
     role: Option<(String, Option<String>)>,
+}
+
+impl Quantity {
+    /// The composer's typed label for this amount.
+    fn typed(&self) -> Value {
+        json!({
+            "value": self.decimal, "high": null, "unit": self.unit,
+            "bound": if self.approximate { "approx" } else { "exact" },
+            "property": (self.property != "quantity").then_some(&self.property),
+            "duration": null,
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -433,21 +445,24 @@ fn compose(case: &Case, prompt: &Value) -> Value {
         let mut roles: Vec<_> = row.roles.iter()
             .map(|filler| compose_filler(prompt, text, filler)).collect();
         for quantity in &row.quantities {
+            let typed = quantity.typed();
             if let (Some((slot, label)), QuantitySurface::Quote { quote, .. }) =
                 (&quantity.role, &quantity.surface)
             {
-                roles.push(compose_filler(prompt, text, &Filler {
+                let mut filler = compose_filler(prompt, text, &Filler {
                     slot: slot.clone(),
                     value: Slot(ValueKind::Literal, quote.clone(), None),
                     label: label.clone(),
-                }));
+                });
+                filler["value"]["typed"] = typed;
+                roles.push(filler);
                 continue;
             }
             let literal = match &quantity.surface {
                 QuantitySurface::Quote { quote, .. } => json!({"citation": {"quote": quote}}),
                 QuantitySurface::Value { normalized } => json!({"text": normalized}),
             };
-            circumstances.push(json!({"slot": "quantity", "value": {"literal": literal}}));
+            circumstances.push(json!({"slot": "quantity", "value": {"literal": literal, "typed": typed}}));
         }
         if let Some(time) = &row.time {
             let mut time = time.clone();
@@ -1244,7 +1259,10 @@ async fn check_view(
                     assert_eq!(decimal.as_ref(), expected.decimal);
                     assert_eq!(actual.unit.text.as_ref(), expected.unit);
                     assert_eq!(actual.property.as_ref(), expected.property);
-                    assert_eq!(actual.approximate, expected.approximate);
+                    assert_eq!(
+                        actual.bound == QuantityBoundView::Approximate,
+                        expected.approximate
+                    );
                     match &expected.surface {
                         QuantitySurface::Quote { quote, amount } => {
                             let citation = span(text, quote);

@@ -25,6 +25,7 @@ use brain_metadata::schema::predicate::{
     predicate_intern_or_get, predicate_list, predicate_lookup_by_qname,
 };
 use proptest::prelude::*;
+use proptest::test_runner::TestCaseError;
 use redb::ReadableDatabase;
 
 /// Open a fresh, *unseeded* redb database. These property tests want
@@ -50,37 +51,50 @@ proptest! {
             1..=20,
         ),
     ) {
-        // Order of first appearance in `qnames` determines id allocation:
-        // each unique qname gets id = (rank of first appearance) starting
-        // at 1. Build the expected map up front.
-        let mut expected: BTreeMap<(String, String), u32> = BTreeMap::new();
-        let mut next_id: u32 = 1;
-        for q in &qnames {
-            if !expected.contains_key(q) {
-                expected.insert(q.clone(), next_id);
-                next_id += 1;
-            }
-        }
+        ids_follow_first_appearance(&qnames)?;
+    }
+}
 
-        let dir = tempfile::tempdir().unwrap();
-        let db = fresh_db(&dir);
-        let wtxn = db.begin_write().unwrap();
-        let mut got: BTreeMap<(String, String), u32> = BTreeMap::new();
-        for (ns, name) in &qnames {
-            let id = predicate_intern_or_get(&wtxn, DeclScope::base(ns), name, 0, 0).unwrap();
-            // First call for this qname wins the id.
-            got.entry((ns.clone(), name.clone())).or_insert(id.raw());
-            // Subsequent calls must return that id.
-            prop_assert_eq!(got[&(ns.clone(), name.clone())], id.raw());
-        }
-        wtxn.commit().unwrap();
-
-        prop_assert_eq!(got.len(), expected.len(),
-            "unique qname count must match");
-        for (k, want_id) in expected {
-            prop_assert_eq!(got[&k], want_id);
+/// Interning `qnames` in order on a fresh database gives each distinct
+/// qname the id of its rank of first appearance, starting at 1.
+fn ids_follow_first_appearance(qnames: &[(String, String)]) -> Result<(), TestCaseError> {
+    // Order of first appearance in `qnames` determines id allocation:
+    // each unique qname gets id = (rank of first appearance) starting
+    // at 1. Build the expected map up front.
+    let mut expected: BTreeMap<(String, String), u32> = BTreeMap::new();
+    let mut next_id: u32 = 1;
+    for q in qnames {
+        if !expected.contains_key(q) {
+            expected.insert(q.clone(), next_id);
+            next_id += 1;
         }
     }
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = fresh_db(&dir);
+    let wtxn = db.begin_write().unwrap();
+    let mut got: BTreeMap<(String, String), u32> = BTreeMap::new();
+    for (ns, name) in qnames {
+        let id = predicate_intern_or_get(&wtxn, DeclScope::base(ns), name, 0, 0).unwrap();
+        // First call for this qname wins the id.
+        got.entry((ns.clone(), name.clone())).or_insert(id.raw());
+        // Subsequent calls must return that id.
+        prop_assert_eq!(got[&(ns.clone(), name.clone())], id.raw());
+    }
+    wtxn.commit().unwrap();
+
+    prop_assert_eq!(got.len(), expected.len(), "unique qname count must match");
+    for (k, want_id) in expected {
+        prop_assert_eq!(got[&k], want_id);
+    }
+    Ok(())
+}
+
+/// A predicate whose name equals its namespace, both one letter long, is
+/// allocated the first id.
+#[test]
+fn a_one_letter_predicate_named_like_its_namespace_gets_the_first_id() {
+    ids_follow_first_appearance(&[("a".to_owned(), "a".to_owned())]).unwrap();
 }
 
 // ---------------------------------------------------------------------------

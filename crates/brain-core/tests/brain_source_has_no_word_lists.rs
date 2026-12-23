@@ -393,48 +393,7 @@ struct Debt {
     shard: &'static str,
 }
 
-const KNOWN_DEBT: &[Debt] = &[
-    Debt {
-        path: "brain-extractors/src/framework/item/fact_quantity.rs",
-        first: "about",
-        shard: "L5/R13 typed quantities from the composer (later task)",
-    },
-    Debt {
-        path: "brain-extractors/src/framework/item/fact_quantity.rs",
-        first: "at least",
-        shard: "L5/R13 typed quantities from the composer (later task)",
-    },
-    Debt {
-        path: "brain-extractors/src/framework/item/composition.rs",
-        first: "location",
-        shard: "L8/R13 one label spelling per schema role (later task)",
-    },
-    Debt {
-        path: "brain-extractors/src/framework/item/composition.rs",
-        first: "reason",
-        shard: "L8/R13 one label spelling per schema role (later task)",
-    },
-    Debt {
-        path: "brain-extractors/src/framework/item/composition.rs",
-        first: "origin",
-        shard: "L8/R13 one label spelling per schema role (later task)",
-    },
-    Debt {
-        path: "brain-extractors/src/framework/item/composition.rs",
-        first: "destination",
-        shard: "L8/R13 one label spelling per schema role (later task)",
-    },
-    Debt {
-        path: "brain-workers/src/workers/extractor.rs",
-        first: "true",
-        shard: "L9/D9 a declared boolean is a JSON boolean (later task)",
-    },
-    Debt {
-        path: "brain-workers/src/workers/extractor.rs",
-        first: "false",
-        shard: "L9/D9 a declared boolean is a JSON boolean (later task)",
-    },
-];
+const KNOWN_DEBT: &[Debt] = &[];
 
 /// One string literal: its content and its byte span in the source.
 struct Literal {

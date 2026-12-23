@@ -76,6 +76,7 @@ pub fn quote_reply(prompt: &Value, candidates: Vec<Value>) -> Value {
                     "anchor": source["anchor"].as_str().or_else(|| source["value"].is_null().then_some("time unstated")),
                     "quote": source["text"].as_str().or_else(|| reference_text(prompt, text, &source["span"])),
                     "rule": null,
+                    "approximate": source["approximate"].as_bool().unwrap_or(false),
                 });
             } else if let (Some(kind), Some(mut value)) = (slot["slot"].as_str(), surface(prompt, text, &slot["value"])) {
                 value["kind"] = json!(kind);
@@ -149,18 +150,46 @@ fn surface(prompt: &Value, text: &str, slot: &Value) -> Option<Value> {
         return reference_text(prompt, text, entity).map(|name| json!({"quote": name}));
     }
     if let Some(literal) = slot.get("literal") {
-        return reference_text(prompt, text, &literal["citation"])
+        let mut surface = reference_text(prompt, text, &literal["citation"])
             .map(|quote| json!({"quote": quote}))
             .or_else(|| {
                 literal["text"]
                     .as_str()
                     .map(|value| json!({"value": value}))
-            });
+            })?;
+        // A fixture types an amount the way the composer labels it.
+        if let Some(typed) = slot.get("typed") {
+            surface["quantity"] = typed.clone();
+        }
+        return Some(surface);
     }
     if let Some(quantity) = slot.get("quantity") {
-        return reference_text(prompt, text, &quantity["citation"])
+        let mut surface = reference_text(prompt, text, &quantity["citation"])
             .map(|quote| json!({"quote": quote}))
-            .or_else(|| Some(json!({"value": format!("{} {}", quantity["value"].as_str()?, quantity["unit"]["text"].as_str()?)})));
+            .or_else(|| Some(json!({"value": format!("{} {}", quantity["value"].as_str()?, quantity["unit"]["text"].as_str()?)})))?;
+        surface["quantity"] = typed_quantity(quantity)?;
+        return Some(surface);
     }
     None
+}
+
+/// The composer's typed label for a native quantity value.
+fn typed_quantity(quantity: &Value) -> Option<Value> {
+    let amount = &quantity["value"];
+    let range = amount.get("range").unwrap_or(amount);
+    let (value, high) = match amount.as_str().or_else(|| amount["value"].as_str()) {
+        Some(value) => (value, None),
+        None => (range["low"].as_str()?, Some(range["high"].as_str()?)),
+    };
+    let bound = match (high, quantity["bound"].as_str()) {
+        (Some(_), _) => "range",
+        (None, Some("approximate")) => "approx",
+        (None, Some("at_least")) => "min",
+        (None, Some("at_most")) => "max",
+        (None, _) => "exact",
+    };
+    Some(json!({
+        "value": value, "high": high, "unit": quantity["unit"]["text"], "bound": bound,
+        "property": quantity["property"], "duration": null,
+    }))
 }

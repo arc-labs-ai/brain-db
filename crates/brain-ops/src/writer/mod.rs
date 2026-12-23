@@ -463,6 +463,7 @@ mod tests {
     use super::RedbCommittedWatermark;
     use proptest::collection::vec as pvec;
     use proptest::prelude::*;
+    use proptest::test_runner::TestCaseError;
 
     /// The WAL drain reserves one range per append; the lane resolves each
     /// record of it separately as it publishes it.
@@ -589,64 +590,83 @@ mod tests {
             seed in 0u64..64,
             spec in pvec((0u64..4, 0u64..3, 0u64..64, any::<bool>()), 1..12),
         ) {
-            let watermark = RedbCommittedWatermark::sealed_through(seed);
-
-            // Ascending, gapped reservations. `gap` stands for the LSNs
-            // consumed by records that never reserve at all.
-            let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(spec.len());
-            let mut next = seed + 1;
-            for &(span, gap, _, _) in &spec {
-                let first = next + gap;
-                let last = first + span;
-                watermark.reserve(first, last);
-                ranges.push((first, last));
-                next = last + 1;
-            }
-
-            // Resolution order: scrambled by the generated sort keys.
-            let mut order: Vec<usize> = (0..ranges.len()).collect();
-            order.sort_by_key(|&i| (spec[i].2, i));
-
-            let mut outstanding = ranges.clone();
-            let mut highest_committed = seed;
-            let mut previous = watermark.load();
-
-            for &i in &order {
-                let (first, last) = ranges[i];
-                if spec[i].3 {
-                    watermark.commit(first, last);
-                    highest_committed = highest_committed.max(last);
-                } else {
-                    watermark.abandon(first, last);
-                }
-                outstanding.retain(|&range| range != (first, last));
-
-                let frontier = watermark.load();
-                prop_assert!(
-                    frontier >= previous,
-                    "frontier regressed from {previous} to {frontier}: a published \
-                     durability claim can never be withdrawn"
-                );
-                previous = frontier;
-                prop_assert!(
-                    frontier <= highest_committed,
-                    "frontier {frontier} claims durability past the highest commit \
-                     {highest_committed}"
-                );
-                for &(out_first, out_last) in &outstanding {
-                    prop_assert!(
-                        frontier < out_first,
-                        "frontier {frontier} covers outstanding range \
-                         {out_first}..={out_last}, which recovery would then skip"
-                    );
-                }
-            }
-
-            // The other half: nothing may pin the frontier once every
-            // range has resolved — neither the never-reserved gaps nor
-            // the abandoned ranges.
-            prop_assert_eq!(watermark.load(), highest_committed);
+            frontier_claims_only_committed_records(seed, &spec)?;
         }
+    }
+
+    /// Resolves gapped reservations after `seed` in the order `spec` scrambles
+    /// them, and checks after every resolution that the frontier never
+    /// regresses, never passes the highest commit and never covers an
+    /// outstanding range; once all resolve it sits at the highest commit.
+    fn frontier_claims_only_committed_records(
+        seed: u64,
+        spec: &[(u64, u64, u64, bool)],
+    ) -> Result<(), TestCaseError> {
+        let watermark = RedbCommittedWatermark::sealed_through(seed);
+
+        // Ascending, gapped reservations. `gap` stands for the LSNs
+        // consumed by records that never reserve at all.
+        let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(spec.len());
+        let mut next = seed + 1;
+        for &(span, gap, _, _) in spec {
+            let first = next + gap;
+            let last = first + span;
+            watermark.reserve(first, last);
+            ranges.push((first, last));
+            next = last + 1;
+        }
+
+        // Resolution order: scrambled by the generated sort keys.
+        let mut order: Vec<usize> = (0..ranges.len()).collect();
+        order.sort_by_key(|&i| (spec[i].2, i));
+
+        let mut outstanding = ranges.clone();
+        let mut highest_committed = seed;
+        let mut previous = watermark.load();
+
+        for &i in &order {
+            let (first, last) = ranges[i];
+            if spec[i].3 {
+                watermark.commit(first, last);
+                highest_committed = highest_committed.max(last);
+            } else {
+                watermark.abandon(first, last);
+            }
+            outstanding.retain(|&range| range != (first, last));
+
+            let frontier = watermark.load();
+            prop_assert!(
+                frontier >= previous,
+                "frontier regressed from {previous} to {frontier}: a published \
+                 durability claim can never be withdrawn"
+            );
+            previous = frontier;
+            prop_assert!(
+                frontier <= highest_committed,
+                "frontier {frontier} claims durability past the highest commit \
+                 {highest_committed}"
+            );
+            for &(out_first, out_last) in &outstanding {
+                prop_assert!(
+                    frontier < out_first,
+                    "frontier {frontier} covers outstanding range \
+                     {out_first}..={out_last}, which recovery would then skip"
+                );
+            }
+        }
+
+        // The other half: nothing may pin the frontier once every
+        // range has resolved — neither the never-reserved gaps nor
+        // the abandoned ranges.
+        prop_assert_eq!(watermark.load(), highest_committed);
+        Ok(())
+    }
+
+    /// Record 2 commits while record 1 is still reserved, so the frontier
+    /// holds at the seed; abandoning record 1 then releases it to 2.
+    #[test]
+    fn a_commit_past_an_earlier_reservation_publishes_only_once_that_reservation_is_abandoned() {
+        frontier_claims_only_committed_records(0, &[(0, 0, 30, false), (0, 0, 0, true)]).unwrap();
     }
 }
 

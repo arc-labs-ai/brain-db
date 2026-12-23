@@ -21,7 +21,7 @@ use brain_core::nodes::assertion_derivation::{DetectionLabelId, NamedMention, MA
 use brain_core::nodes::{
     AssertionKind, AssertionPredicate, AssertionTime, AttributionBasis, KnownProperties, Modality,
     Polarity, PredicateResolution, PropertyValues, Recurrence, SourceContext, StateProperty,
-    StructuralSlot, STATED_TIME_VALUE, UNNAMED_QUANTITY_KINDS,
+    StructuralSlot, STATED_TIME_VALUE,
 };
 use brain_core::time::Span;
 use serde::Deserialize;
@@ -31,8 +31,8 @@ use unicode_segmentation::UnicodeSegmentation;
 use deixis::{Reference, Resolution};
 
 use super::{
-    fact_quantity,
-    fact_time::{FactTime, Occurrence},
+    fact_quantity::TypedQuantity,
+    fact_time::{FactTime, Occurrence, TimeWording},
     quote_locator::{QuoteLocator, SharedRoleQuotes},
 };
 use crate::framework::{
@@ -604,6 +604,9 @@ struct WireValueTime {
     quote: Option<Box<str>>,
     /// How the value repeats, as an RFC 5545 recurrence rule.
     rule: Option<Box<str>>,
+    /// Whether the source states the value as roughly that time.
+    #[serde(default)]
+    approximate: bool,
 }
 
 #[derive(Deserialize)]
@@ -641,6 +644,9 @@ struct WireTime {
     quote: Option<Box<str>>,
     /// How the fact repeats, as an RFC 5545 recurrence rule.
     rule: Option<Box<str>>,
+    /// Whether the source states the time as roughly that time.
+    #[serde(default)]
+    approximate: bool,
 }
 
 #[derive(Deserialize)]
@@ -663,6 +669,9 @@ struct Role {
     /// The plainest generic noun for what the role's referent is.
     #[serde(default)]
     class: Option<Box<str>>,
+    /// The composer's typed reading of an amount the role quotes.
+    #[serde(default)]
+    quantity: Option<TypedQuantity>,
 }
 
 /// A role's possessor as the composer marks it: its words, what they refer
@@ -689,6 +698,9 @@ struct Circumstance {
     kind: Box<str>,
     #[serde(flatten)]
     surface: Surface,
+    /// The composer's typed reading of the amount the circumstance states.
+    #[serde(default)]
+    quantity: Option<TypedQuantity>,
 }
 
 #[derive(Deserialize)]
@@ -696,6 +708,8 @@ struct Circumstance {
 enum Surface {
     Quote(Box<str>),
     Value(Box<str>),
+    /// A truth value the composer types as a JSON boolean; it cites no words.
+    Flag(bool),
 }
 
 impl Surface {
@@ -716,6 +730,7 @@ impl Surface {
                 )
             }
             Self::Value(text) => (text, CandidateCitation::Inferred),
+            Self::Flag(flag) => (flag.to_string().into(), CandidateCitation::Inferred),
         };
         Ok(CandidateSlot::Literal { text, citation })
     }
@@ -885,6 +900,9 @@ impl Fact {
         .map_err(|_| predicate_path.refuse_at(predicate_field, ComposeReason::InvalidPredicate))?
         .with_symmetric(self.predicate.symmetric);
         let declared = input.declared_predicate(sense.base_form(), sense.definition());
+        // The compose instruction's output convention names this exact sense
+        // for quoted material kept without asserting a predicate: a token of
+        // Brain's own prompt protocol, so the fact is kept with no predicate.
         let residual = declared.is_none()
             && sense.base_form() == "mention"
             && sense.definition() == "mention a subject";
@@ -923,12 +941,20 @@ impl Fact {
         let circumstances_path = path.field(Circumstances)?;
         let mut bound_circumstances = Vec::with_capacity(self.circumstances.len());
         let mut dropped = Vec::new();
-        for (index, Circumstance { kind, surface }) in self.circumstances.into_iter().enumerate() {
+        for (
+            index,
+            Circumstance {
+                kind,
+                surface,
+                quantity,
+            },
+        ) in self.circumstances.into_iter().enumerate()
+        {
             let slot_path = circumstances_path.item(index)?;
             match evidence.bind_slot(surface, slot_path)? {
-                Ok(value) => bound_circumstances.push((kind, slot_path, value)),
+                Ok(value) => bound_circumstances.push((kind, slot_path, value, quantity)),
                 Err(refusal) => {
-                    let slot = if is_quantity(&kind) {
+                    let slot = if quantity.is_some() {
                         StructuralSlot::Quantity
                     } else {
                         circumstance_slot(&kind)
@@ -941,17 +967,12 @@ impl Fact {
             self.time.value,
             self.time.precision,
             self.time.anchor,
-            time_quote,
+            TimeWording::new(time_quote, self.time.approximate),
             reference.as_ref(),
             Occurrence::new(modality, self.recurrence.into(), self.time.rule),
             bound_circumstances
                 .iter()
-                .filter_map(|(kind, _, value)| match value {
-                    CandidateSlot::Literal { text, .. } => {
-                        fact_quantity::duration_nanos(kind, text)
-                    }
-                    _ => None,
-                }),
+                .filter_map(|(kind, _, _, quantity)| quantity.as_ref()?.duration_nanos(kind)),
         )
         .map_err(|reason| time_path.refuse_at(Quote, reason))?
         .into_parts();
@@ -979,7 +1000,7 @@ impl Fact {
                     stated.value,
                     stated.precision,
                     None,
-                    value_quote,
+                    TimeWording::new(value_quote, stated.approximate),
                     None,
                     Occurrence::new(Modality::Actual, self.recurrence.into(), stated.rule),
                     std::iter::empty(),
@@ -1012,7 +1033,7 @@ impl Fact {
             quantity_room: MAX_QUANTITIES.saturating_sub(
                 bound_circumstances
                     .iter()
-                    .filter(|(kind, _, _)| is_quantity(kind))
+                    .filter(|(_, _, _, quantity)| quantity.is_some())
                     .count(),
             ),
         };
@@ -1030,7 +1051,7 @@ impl Fact {
                 .filter(|(index, _)| !paired_values.contains(index))
                 .filter_map(|(_, role)| match &role.surface {
                     Surface::Quote(quote) => Some(quote.as_ref()),
-                    Surface::Value(_) => None,
+                    Surface::Value(_) | Surface::Flag(_) => None,
                 }),
         );
         let mut deictic = Vec::new();
@@ -1046,6 +1067,7 @@ impl Fact {
                 reference,
                 holder,
                 class,
+                quantity,
             },
         ) in self.roles.into_iter().enumerate()
         {
@@ -1063,7 +1085,7 @@ impl Fact {
                     Surface::Quote(quote) => {
                         quoted_span(evidence.text, evidence.locator, &evidence.scopes, quote)
                     }
-                    Surface::Value(_) => None,
+                    Surface::Value(_) | Surface::Flag(_) => None,
                 };
                 deictic.extend(words);
                 let resolution = match &surface {
@@ -1099,6 +1121,7 @@ impl Fact {
             if reference == Some(Reference::ProForm) {
                 let words = match &surface {
                     Surface::Quote(words) | Surface::Value(words) => words.as_ref(),
+                    Surface::Flag(_) => continue,
                 };
                 if !name
                     .as_deref()
@@ -1160,7 +1183,9 @@ impl Fact {
                     *text = alternate;
                 }
             }
-            let mut value = match values.type_filler(&role, slot, value) {
+            // A named referent is never an amount.
+            let quantity = quantity.filter(|_| name.is_none());
+            let mut value = match values.type_filler(&role, slot, value, quantity.as_ref()) {
                 Typed::Slot(value) => value,
                 Typed::Qualifier(value) => {
                     roles.push(CandidateRole::Qualifier { label: role, value });
@@ -1224,11 +1249,11 @@ impl Fact {
         }
         let mut quantities = bound_circumstances
             .iter()
-            .filter(|(kind, _, _)| is_quantity(kind));
+            .filter(|(_, _, _, quantity)| quantity.is_some());
         let target = if quantities.next().is_some() && quantities.next().is_none() {
             bound_circumstances
                 .iter()
-                .find_map(|(kind, _, value)| match value {
+                .find_map(|(kind, _, value, _)| match value {
                     CandidateSlot::Literal {
                         text,
                         citation: CandidateCitation::Inferred,
@@ -1242,30 +1267,29 @@ impl Fact {
         };
         let target_span = bound_circumstances
             .iter()
-            .find(|(kind, _, _)| kind.as_ref() == "quantity_referent")
-            .and_then(|(_, _, value)| value.citation());
+            .find(|(kind, _, _, _)| kind.as_ref() == "quantity_referent")
+            .and_then(|(_, _, value, _)| value.citation());
         let mut bound_quantity = false;
-        for (kind, slot_path, value) in bound_circumstances {
-            if is_quantity(&kind) {
-                if let Some(quantity) = fact_quantity::bind(
+        for (kind, _, value, quantity) in bound_circumstances {
+            let typed = quantity.and_then(|quantity| {
+                quantity.bind(
                     &kind,
                     &value,
                     target.as_deref().map(|role| (role, target_span)),
                 )
-                .map_err(|reason| slot_path.refuse(reason))?
-                {
-                    bound_quantity = true;
-                    circumstances.push(CandidateRole::Slot {
-                        slot: StructuralSlot::Quantity,
-                        value: quantity,
-                    });
-                    continue;
-                }
+            });
+            if let Some(quantity) = typed {
+                bound_quantity = true;
+                circumstances.push(CandidateRole::Slot {
+                    slot: StructuralSlot::Quantity,
+                    value: quantity,
+                });
+                continue;
             }
             match circumstance_slot(&kind) {
                 StructuralSlot::Qualifiers => {
                     let (Typed::Slot(value) | Typed::Qualifier(value)) =
-                        values.type_filler(&kind, StructuralSlot::Qualifiers, value);
+                        values.type_filler(&kind, StructuralSlot::Qualifiers, value, None);
                     roles.push(CandidateRole::Qualifier { label: kind, value })
                 }
                 StructuralSlot::Reason => circumstances.push(CandidateRole::Reason {
@@ -1391,7 +1415,7 @@ impl Fact {
             .filter(|role| role.reference.is_some_and(Reference::is_deictic))
             .filter_map(|role| match &role.surface {
                 Surface::Quote(quote) => quoted_span(text, &locator, &scopes, quote),
-                Surface::Value(_) => None,
+                Surface::Value(_) | Surface::Flag(_) => None,
             })
             .collect()
     }
@@ -1652,14 +1676,15 @@ enum Typed {
 }
 
 /// Types the fillers of one fact that are values rather than referents: a time,
-/// date or duration expression, or an amount with its unit, is never grounded
-/// as an entity.
+/// date or duration expression, or an amount the composer types with its unit,
+/// is never grounded as an entity. Words the composer did not type as an amount
+/// stay what they are: "12 Harbor Road" named as a place is a place.
 /// - Ticket "Retry is at 14:00." with object `14:00` and fact time `14:00` →
 ///   qualifier `object` holding the fact's typed time.
-/// - Transaction "The invoice was 420 EUR." with object `420 EUR` → a quantity
-///   of 420 with unit `EUR`.
-/// - Sensor "Probe T2 read 37.5 C." with qualifier `reading` = `37.5 C` → a
-///   quantity of 37.5 with unit `C`.
+/// - Transaction "The invoice was 420 EUR." with object `420 EUR` typed
+///   `{value 420, unit EUR, exact}` → a quantity of 420 with unit `EUR`.
+/// - Sensor "Probe T2 read 37.5 C." with qualifier `reading` = `37.5 C` typed
+///   `{value 37.5, unit C, exact}` → a quantity of 37.5 with unit `C`.
 ///
 /// A role the matched user predicate declares keeps the value kinds it declares.
 /// - Clinical note "prescribes cetirizine 5 mg" with `dose: required text` →
@@ -1691,7 +1716,13 @@ impl ValueFillers<'_> {
         admitted || !matched
     }
 
-    fn type_filler(&mut self, label: &str, slot: StructuralSlot, value: CandidateSlot) -> Typed {
+    fn type_filler(
+        &mut self,
+        label: &str,
+        slot: StructuralSlot,
+        value: CandidateSlot,
+        quantity: Option<&TypedQuantity>,
+    ) -> Typed {
         let CandidateSlot::Literal {
             citation: CandidateCitation::Quote(CitationRef::Text(span)),
             ..
@@ -1720,6 +1751,9 @@ impl ValueFillers<'_> {
                 Err(_) => Typed::Slot(value),
             };
         }
+        let Some(quantity) = quantity else {
+            return Typed::Slot(value);
+        };
         let holds_quantity = matches!(
             slot,
             StructuralSlot::Object
@@ -1738,38 +1772,41 @@ impl ValueFillers<'_> {
         } else {
             "quantity"
         };
-        match fact_quantity::bind(property, &value, None) {
-            Ok(Some(quantity)) => {
+        match quantity.bind(property, &value, None) {
+            Some(quantity) => {
                 self.quantity_room -= 1;
                 Typed::Slot(quantity)
             }
-            _ => Typed::Slot(value),
+            None => Typed::Slot(value),
         }
     }
 }
 
-fn is_quantity(kind: &str) -> bool {
-    UNNAMED_QUANTITY_KINDS.contains(&kind) || kind.contains("duration")
-}
-
+/// The structural slot a circumstance's kind names: one schema label per
+/// slot. A purpose is a reason the fact is meant to serve, filed in the reason
+/// slot with its purpose marked. Any other label is a qualifier of its own.
 fn circumstance_slot(kind: &str) -> StructuralSlot {
     match kind {
-        "location" | "place" => StructuralSlot::Location,
+        "location" => StructuralSlot::Location,
         "manner" => StructuralSlot::Manner,
         "condition" => StructuralSlot::Condition,
-        "reason" | "cause" | "purpose" => StructuralSlot::Reason,
+        "reason" => StructuralSlot::Reason,
+        "purpose" => StructuralSlot::Reason,
         _ => StructuralSlot::Qualifiers,
     }
 }
 
+/// The structural slot a role label names: the compose schema's role names
+/// are the only keys, one per slot. Any other label takes the slot its
+/// declared role binds, or is a qualifier of its own.
 fn role_slot(label: &str, declared: Option<StructuralSlot>) -> StructuralSlot {
     match label {
         "subject" => StructuralSlot::Subject,
         "object" => StructuralSlot::Object,
         "recipient" => StructuralSlot::Recipient,
-        "participant" | "co_participant" => StructuralSlot::Participant,
-        "origin" | "from" => StructuralSlot::Origin,
-        "destination" | "to" => StructuralSlot::Destination,
+        "participant" => StructuralSlot::Participant,
+        "origin" => StructuralSlot::Origin,
+        "destination" => StructuralSlot::Destination,
         "content" => StructuralSlot::Content,
         _ => match declared {
             Some(

@@ -334,7 +334,7 @@ fn open_proposal(prompt: &Value, surface: &str, entities: [&str; 3]) -> Value {
             "unit": {"text": "mL", "code": "mL"},
             "property": "dose",
             "of": {"role": "material"},
-            "approximate": false,
+            "bound": "exact",
             "subset_of": null,
             "inferred": false,
             "derived": false,

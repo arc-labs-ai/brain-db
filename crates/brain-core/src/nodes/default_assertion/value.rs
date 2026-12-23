@@ -363,11 +363,12 @@ pub struct QuantityParts {
     /// - Research note "Each subject received 4 mL" → `of=role(recipient)`.
     pub of: Option<QuantityOf>,
 
-    /// Whether the quantity is stated as approximate.
+    /// How the stated amount bounds the measured value.
     ///
-    /// - Research note "About 8 trials" → `approximate=true`.
-    /// - Transaction "Fee $5" → `approximate=false`.
-    pub approximate: bool,
+    /// - Research note "About 8 trials" → `bound=approximate`.
+    /// - Lease "at least 60 days' notice" → `bound=at_least`.
+    /// - Transaction "Fee $5" → `bound=exact`.
+    pub bound: QuantityBound,
 
     /// The reference to a compatible total of which this quantity is a subset.
     ///
@@ -392,6 +393,37 @@ pub struct QuantityParts {
     /// - Sensor "Flow 2.5 L/s" → `spans.value=5..8, spans.unit=9..12`.
     /// - Clinical note "HR 80 for Ana" → `spans.value=3..5, spans.of=10..13`.
     pub spans: QuantitySpans,
+}
+
+/// How a stated amount bounds the value it measures. A lower or upper bound
+/// states one endpoint, so it bounds a single decimal and never a range.
+///
+/// - Sensor "Flow 2.5 L/s" → `exact`.
+/// - Research note "About 8 trials" → `approximate`.
+/// - Lease "at least 60 days' notice" → `at_least`.
+/// - Clinical note "no more than 4 g a day" → `at_most`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum QuantityBound {
+    /// The amount as stated.
+    Exact,
+    /// Roughly the stated amount.
+    Approximate,
+    /// The value is the stated amount or more.
+    AtLeast,
+    /// The value is the stated amount or less.
+    AtMost,
+}
+
+impl QuantityBound {
+    /// Whether this bound may qualify `value`: an endpoint bound qualifies
+    /// a single decimal only.
+    #[must_use]
+    pub const fn admits(self, value: &QuantityValue) -> bool {
+        !matches!(
+            (self, value),
+            (Self::AtLeast | Self::AtMost, QuantityValue::Range { .. })
+        )
+    }
 }
 
 /// The exclusive choice of a single decimal or an ordered range.

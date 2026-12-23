@@ -1185,13 +1185,15 @@ fn value_facts(text: &str) -> Vec<Value> {
         "The invoice was 420 EUR." => vec![value_fact(
             "The invoice was 420 EUR",
             json!([{"role": "subject", "quote": "The invoice"},
-                   {"role": "object", "quote": "420 EUR"}]),
+                   {"role": "object", "quote": "420 EUR", "quantity": {"value": "420", "high": null,
+                       "unit": "EUR", "bound": "exact", "property": null, "duration": null}}]),
             unstated,
         )],
         "Probe T2 read 37.5 C at 06:15." => vec![value_fact(
             "Probe T2 read 37.5 C at 06:15",
             json!([{"role": "subject", "quote": "Probe T2"},
-                   {"role": "object", "quote": "37.5 C"}]),
+                   {"role": "object", "quote": "37.5 C", "quantity": {"value": "37.5", "high": null,
+                       "unit": "C", "bound": "exact", "property": null, "duration": null}}]),
             clock("T06:15", "06:15"),
         )],
         other => panic!("unexpected compose input {other:?}"),

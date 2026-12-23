@@ -8,9 +8,9 @@ use brain_core::nodes::{
     Assertion, AssertionError, AssertionKind, AssertionParts, AssertionPredicate, AssertionTime,
     AssertionTimeBound, AssertionTimeError, Attribution, AttributionAgent, AttributionBasis,
     Circumstance, Citation, CitedValue, CreatedAt, Fallback, IngestedAt, Link, LinkKind, Modality,
-    Polarity, PredicateResolution, Quantity, QuantityParts, QuantitySpans, QuantityUnit,
-    QuantityValue, Recurrence, ReferenceBasis, ReferenceTime, Role, SegmentSource, SourceContext,
-    SourceContextParts, StructuralSlot, Value, ValueError, Zone,
+    Polarity, PredicateResolution, Quantity, QuantityBound, QuantityParts, QuantitySpans,
+    QuantityUnit, QuantityValue, Recurrence, ReferenceBasis, ReferenceTime, Role, SegmentSource,
+    SourceContext, SourceContextParts, StructuralSlot, Value, ValueError, Zone,
 };
 use brain_core::time::{
     resolve, resolve_absolute, resolve_in_calendar, Alignment, AnchorFailure, Bound, CivilDateTime,
@@ -1225,7 +1225,7 @@ fn quantity_parts(value: &str, unit: &str, spans: QuantitySpans) -> QuantityPart
         },
         property: "measurement".into(),
         of: None,
-        approximate: false,
+        bound: QuantityBound::Exact,
         subset_of: None,
         inferred: false,
         derived: false,

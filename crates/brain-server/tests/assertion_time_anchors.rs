@@ -50,9 +50,12 @@ fn bounds(start: Bound, end: Bound) -> AssertionTimeBounds {
     AssertionTimeBounds::new(start, end).unwrap()
 }
 
+/// A time slot as the composer gives it; it labels "around January" as stated
+/// only roughly.
 fn time_slot(text: Option<&str>, value: Option<&str>, precision: &str, anchor: &str) -> Value {
     json!({"slot": "time", "value": {"time": {
-        "text": text, "value": value, "precision": precision, "anchor": anchor
+        "text": text, "value": value, "precision": precision, "anchor": anchor,
+        "approximate": text == Some("around January")
     }}})
 }
 
