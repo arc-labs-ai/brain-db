@@ -99,20 +99,7 @@ pub struct AutoEdgeKnobs {
 /// Knob defaults. Override via [`AutoEdgeWorker::with_knobs`] from
 /// the server's config materialiser.
 pub const DEFAULT_TOP_K: usize = 5;
-/// Cosine similarity floor for auto-derived `SimilarTo` edges.
-///
-/// 0.85 is the classical "near-duplicate" floor — paraphrases of the
-/// same sentence, or a space restating itself. Below it, embedding
-/// models can assign high similarity to pairs that are merely
-/// topically near but semantically distinct ("Priya works at Stripe"
-/// vs. "Priya now works at OpenAI" — same entity, contradictory
-/// fact); admitting those manufactures false `SimilarTo` edges and
-/// turns popular memories into hub nodes that drown the graph
-/// retriever. We keep the floor at the near-duplicate boundary so an
-/// edge means "these say the same thing." Operators who want a looser
-/// topical clustering lower it via `[workers.auto_edge]
-/// similarity_threshold` in the server config.
-pub const DEFAULT_AUTO_EDGE_SIMILARITY_THRESHOLD: f32 = 0.85;
+pub use brain_core::worker_defaults::AUTO_EDGE_SIMILARITY_THRESHOLD as DEFAULT_AUTO_EDGE_SIMILARITY_THRESHOLD;
 pub const DEFAULT_EF_SEARCH: usize = 64;
 
 /// Maximum cumulative `SimilarTo` out-edges any one memory may

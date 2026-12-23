@@ -95,10 +95,12 @@ pub struct CausalEdgeKnobs {
     pub max_related_statements_per_entity: usize,
 }
 
-pub const DEFAULT_MIN_CONFIDENCE: f32 = 0.6;
-pub const DEFAULT_MAX_EFFECT_MEMORIES: usize = 3;
-pub const DEFAULT_MAX_CAUSE_MEMORIES: usize = 3;
-pub const DEFAULT_MAX_RELATED_STATEMENTS: usize = 5;
+pub use brain_core::worker_defaults::{
+    CAUSAL_MAX_CAUSE_MEMORIES as DEFAULT_MAX_CAUSE_MEMORIES,
+    CAUSAL_MAX_EFFECT_MEMORIES as DEFAULT_MAX_EFFECT_MEMORIES,
+    CAUSAL_MAX_RELATED_STATEMENTS as DEFAULT_MAX_RELATED_STATEMENTS,
+    CAUSAL_MIN_CONFIDENCE as DEFAULT_MIN_CONFIDENCE,
+};
 
 impl Default for CausalEdgeKnobs {
     fn default() -> Self {

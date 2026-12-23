@@ -94,17 +94,12 @@ pub struct TemporalEdgeKnobs {
     pub topical_threshold: f32,
 }
 
-/// Maximum gap between two memories for the later one to be linked as
-/// `FollowedBy` the earlier. 30 minutes, not 5: a single conversational
-/// session has natural pauses — the space reads a doc, the human steps
-/// away — and a 5-minute window slices that one session into
-/// disconnected fragments, breaking the narrative chain the retriever
-/// walks. 30 minutes keeps a session's turns linked while still cutting
-/// the thread between genuinely separate sittings.
-pub const DEFAULT_WINDOW_SECONDS: u64 = 1800;
-pub const DEFAULT_WEIGHT_MIN: f32 = 0.1;
+pub use brain_core::worker_defaults::{
+    TEMPORAL_EDGE_TOPICAL_THRESHOLD as DEFAULT_TEMPORAL_EDGE_TOPICAL_THRESHOLD,
+    TEMPORAL_EDGE_WEIGHT_MIN as DEFAULT_WEIGHT_MIN,
+    TEMPORAL_EDGE_WINDOW_SECONDS as DEFAULT_WINDOW_SECONDS,
+};
 pub const DEFAULT_CROSS_SESSION: bool = false;
-pub const DEFAULT_TEMPORAL_EDGE_TOPICAL_THRESHOLD: f32 = 0.4;
 
 impl Default for TemporalEdgeKnobs {
     fn default() -> Self {

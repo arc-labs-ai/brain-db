@@ -24,7 +24,7 @@ use super::{
     RecallResult, RecallTxnOverlay, ResidentSpaceUse, SpeakerCue, SubjectDataKeys, SubjectId,
 };
 
-const MAX_CONTENT_TERMS: usize = 16;
+use brain_index::tantivy_shard::{MAX_CONTENT_TERMS, MAX_CONTENT_TERM_BYTES};
 
 /// The committed memories a pending encode of `overlay` rewrites: their
 /// committed text no longer counts in the transaction's view.
@@ -44,8 +44,6 @@ pub fn pending_replacements(
     }
     Ok(replacements)
 }
-const MAX_CONTENT_TERM_BYTES: usize = 256;
-
 pub fn selects_assertion_posting(item: &FusedItem, slots: &RecallSlots) -> bool {
     slots
         .time()

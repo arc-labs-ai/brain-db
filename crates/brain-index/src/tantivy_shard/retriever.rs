@@ -1290,13 +1290,17 @@ fn memory_filters(
     Ok(())
 }
 
+/// The most distinct analyzed terms one query adds as body clauses; a
+/// recall trace that replays the clauses applies the same bound.
+pub const MAX_CONTENT_TERMS: usize = 16;
+/// Content surfaces longer than this add no clause.
+pub const MAX_CONTENT_TERM_BYTES: usize = 256;
+
 fn add_content_clauses(
     field: Field,
     content: &[String],
     clauses: &mut Vec<(Occur, Box<dyn Query>)>,
 ) {
-    const MAX_CONTENT_TERMS: usize = 16;
-    const MAX_CONTENT_TERM_BYTES: usize = 256;
     let mut analyzer = BrainTokenizer::new();
     let mut seen_terms = HashSet::new();
     let mut seen_pairs = HashSet::new();

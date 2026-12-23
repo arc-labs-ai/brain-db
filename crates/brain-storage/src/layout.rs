@@ -1126,6 +1126,10 @@ pub struct SpaceGenerationPaths {
 }
 
 impl SpaceGenerationPaths {
+    /// The entries a generation directory holds: its publication record,
+    /// records file, tip, vectors directory and derived directory.
+    pub const MEMBERS: usize = 5;
+
     pub fn new(
         shard_root: &Path,
         namespace: &NamespacePaths,

@@ -25,6 +25,6 @@ pub const NER_MODEL_REQUIRED_FILES: &[&str] = &[
 ];
 
 const WEIGHTS_FILE: &str = "model.safetensors";
-const DEFAULT_MAX_SEQ_LEN: usize = 384;
+use brain_core::extraction_worker::WINDOW_TOKENS as DEFAULT_MAX_SEQ_LEN;
 /// Default post-sigmoid acceptance threshold for the classifier.
 pub const DEFAULT_CLASSIFIER_THRESHOLD: f32 = 0.75;

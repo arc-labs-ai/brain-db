@@ -41,6 +41,7 @@ pub mod derivation_order;
 pub mod derivation_timing;
 pub mod edges;
 pub mod error;
+pub mod extraction_worker;
 mod fault_containment;
 pub mod ids;
 mod leading_zero_lanes;
@@ -52,6 +53,7 @@ pub mod retrieval_config;
 mod text;
 pub mod time;
 pub mod truth;
+pub mod worker_defaults;
 pub mod worker_state;
 
 pub use fault_containment::{abort_on_uncontained_panics, contain, ContainedPanic, PanicSite};

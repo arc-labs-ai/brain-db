@@ -68,8 +68,7 @@ use crate::worker::Worker;
 // Knobs.
 // ---------------------------------------------------------------------------
 
-/// Default cadence: 1 h.
-pub const DEFAULT_INTERVAL_SECS: u64 = 3600;
+pub use brain_core::worker_defaults::CONFIDENCE_SWEEP_INTERVAL_SECS as DEFAULT_INTERVAL_SECS;
 pub const DEFAULT_BATCH_SIZE: usize = 256;
 pub const DEFAULT_MAX_PER_TICK: usize = 4_096;
 pub const DEFAULT_MIN_AGE_SECONDS: u64 = 86_400;

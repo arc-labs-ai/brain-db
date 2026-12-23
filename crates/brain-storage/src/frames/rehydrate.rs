@@ -42,16 +42,6 @@ pub struct EvictionPolicy {
     pub max_rebuild_rows: u64,
 }
 
-impl Default for EvictionPolicy {
-    fn default() -> Self {
-        Self {
-            cold_after: 1_000,
-            min_derived_bytes: 1_048_576,
-            max_rebuild_rows: 100_000,
-        }
-    }
-}
-
 /// Evict only cold spaces whose reclaimed bytes justify an affordable rebuild.
 ///
 /// Never-read spaces are cold even at ordinal zero. A read beyond `now`
@@ -222,18 +212,6 @@ mod tests {
             reclaims_bytes: bytes,
             rebuild_rows: 500,
         }
-    }
-
-    #[test]
-    fn defaults_bound_idle_time_bytes_and_rebuild_rows() {
-        assert_eq!(
-            EvictionPolicy::default(),
-            EvictionPolicy {
-                cold_after: 1_000,
-                min_derived_bytes: 1_048_576,
-                max_rebuild_rows: 100_000,
-            },
-        );
     }
 
     #[test]

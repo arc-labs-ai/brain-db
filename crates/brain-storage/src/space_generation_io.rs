@@ -23,7 +23,6 @@ use crate::layout::{SpacePaths, SPACE_VECTORS_DIR};
 use crate::{SpaceCatalogError, SpaceGenerationPaths, SpaceIdentity, SpacePublicationRecord};
 
 const MAX_COMPONENTS: usize = 80;
-const MAX_MEMBERS: usize = 5;
 const MAX_REMOVAL_DEPTH: usize = 16;
 const REMOVAL_BATCH: usize = 1024;
 
@@ -529,7 +528,7 @@ fn inspect_members(
         if is_tip_staging(&name) {
             continue;
         }
-        if count >= MAX_MEMBERS {
+        if count >= SpaceGenerationPaths::MEMBERS {
             return Err(GenerationIoError::Membership);
         }
         count += 1;

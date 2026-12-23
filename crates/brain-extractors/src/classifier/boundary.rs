@@ -10,6 +10,7 @@ use std::thread;
 use std::time::Instant;
 
 use brain_core::bounds::CLASSIFIER_GEMM_SATURATION;
+use brain_core::extraction_worker::window_overlap_words;
 use candle_core::{DType, Device};
 use gliner_rs::{model::BoundaryModel, ExtractOptions, OverlapPolicy, Schema, WordSplitter};
 use serde::Deserialize;
@@ -32,7 +33,6 @@ const TOKENIZER_LIMIT: u64 = 64 * 1024 * 1024;
 const WEIGHTS_HEADER_LIMIT: u64 = 16 * 1024 * 1024;
 const MAX_WINDOW_BYTES: usize = 4096;
 const MAX_WORD_BYTES: usize = 1024;
-const OVERLAP_WORDS: usize = 32;
 const MAX_PAIR_POSITIONS: usize = 2 * DEFAULT_MAX_SEQ_LEN * DEFAULT_MAX_SEQ_LEN;
 const RESERVED_TEXT_TOKENS: usize = 32;
 
@@ -948,7 +948,6 @@ fn progress_identity(weights: &str, threshold: f32, max_tokens: usize, splitter:
     hasher.update(&(CLASSIFIER_MAX_INPUT_BYTES as u64).to_le_bytes());
     hasher.update(&(MAX_WINDOW_BYTES as u64).to_le_bytes());
     hasher.update(&(MAX_WORD_BYTES as u64).to_le_bytes());
-    hasher.update(&(OVERLAP_WORDS as u64).to_le_bytes());
     hasher.finalize().to_hex().to_string()
 }
 
@@ -1064,7 +1063,7 @@ fn visit_windows(
                     if visit(range, tokens)? == ClassifyCompletion::Partial {
                         return Ok(ClassifyCompletion::Partial);
                     }
-                    break OVERLAP_WORDS.min(count / 2);
+                    break window_overlap_words(count);
                 }
                 if count == 1 {
                     if visit_word_pieces(text, range, max_tokens, budget, &encoded_len, &mut visit)?
@@ -1327,7 +1326,7 @@ mod tests {
             windows
         };
         let windows = count_windows(1024 * 1024);
-        // The fixture packs 64 words per full window with at most 32 words of overlap.
+        // The fixture packs 64 words per full window, each re-reading half of the one before.
         assert!((1..=32).contains(&windows));
         assert_eq!(windows, count_windows(2 * 1024 * 1024));
     }

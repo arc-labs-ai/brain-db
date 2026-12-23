@@ -132,15 +132,9 @@ pub struct LlmCandidateView {
 /// transposition halves the score.
 pub const DEFAULT_FUZZY_THRESHOLD: f32 = 0.75;
 
-/// Default cosine floor for the embedding tier. A surface form whose top
-/// embedding-HNSW neighbour scores at or above this is accepted as an
-/// alias of that entity, subject to the digit-run guard and to the
-/// disambiguator's verdict when one is wired.
-///
-/// This is only the default: the live value is
-/// [`EmbeddingDeps::embed_threshold`], which the shard fills from
-/// `[extractors.resolver] embed_threshold`.
-pub const EMBED_RESOLVE_THRESHOLD: f32 = 0.78;
+/// Default cosine floor for the embedding tier; the live value is
+/// [`EmbeddingDeps::embed_threshold`].
+pub use brain_core::worker_defaults::EMBED_RESOLVE_THRESHOLD;
 
 /// Floor of the ambiguous partial-match band. A surface form whose top
 /// embedding-HNSW neighbour scores in

@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 anyhow = "1"
+brain-core = { path = "../brain-core" }
 candle-core.workspace = true
 ciborium.workspace = true
 gliner-rs = { version = "=0.3.1", default-features = false }

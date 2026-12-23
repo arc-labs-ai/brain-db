@@ -42,13 +42,10 @@ use crate::context::WorkerContext;
 use crate::error::WorkerError;
 use crate::worker::Worker;
 
-/// 30 days. Matches `RETRACT_GRACE_NANOS` (the retract handler's
-/// `will_zero_at` promise) and the retention-table default.
-pub const DEFAULT_GRACE_SECONDS: u64 = 30 * 24 * 60 * 60;
-
-/// 1 day default cadence. Mirrors the `WorkerKind::StatementReclaim`
-/// default in `WorkerConfig`.
-pub const DEFAULT_PERIOD_SECONDS: u64 = 86_400;
+pub use brain_core::worker_defaults::{
+    STATEMENT_RECLAIM_GRACE_SECONDS as DEFAULT_GRACE_SECONDS,
+    STATEMENT_RECLAIM_PERIOD_SECONDS as DEFAULT_PERIOD_SECONDS,
+};
 
 pub struct StatementReclaimWorker {
     config: WorkerConfig,

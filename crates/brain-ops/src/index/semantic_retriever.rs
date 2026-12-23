@@ -249,8 +249,9 @@ const SPACE_HNSW_MIN_BUDGET_BYTES: usize =
 /// Bytes one graph node occupies: the full-precision vector it stores plus
 /// its edge lists, at the shipped `m` of 16. The edge allowance is rounded up,
 /// so the derived ceiling is reached before the budget is spent rather than
-/// after.
-const SPACE_HNSW_BYTES_PER_NODE: usize = VECTOR_DIM * 4 + 1024;
+/// after. The shard's residency accounting charges a resident vector at this
+/// size.
+pub const SPACE_HNSW_BYTES_PER_NODE: usize = VECTOR_DIM * 4 + 1024;
 
 /// Spaces that may hold a graph at once.
 ///

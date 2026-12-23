@@ -29,9 +29,7 @@ use crate::metrics::counter::Counter;
 use crate::metrics::exposition::{emit_header, emit_histogram, emit_scalar};
 use crate::metrics::histogram::Histogram;
 
-const MAX_FRAME: usize = 2 * 1024 * 1024;
-const MAX_MEMORY_LABELS: usize = 256;
-const MAX_BATCH_LABELS: usize = 4096;
+use brain_core::extraction_worker::{MAX_BATCH_LABELS, MAX_FRAME, MAX_MEMORY_LABELS};
 const LIVENESS_TIMEOUT: Duration = Duration::from_secs(1);
 const RESTART_BACKOFF: Duration = Duration::from_millis(250);
 const MAX_RESTART_BACKOFF: Duration = Duration::from_secs(8);

@@ -5,10 +5,10 @@ use gliner_rs::{model::BoundaryModel, Schema};
 use super::inference_failure;
 use crate::protocol::Failure;
 
-pub const MAX_TOKENS: usize = 384;
+use brain_core::extraction_worker::{window_overlap_words, WINDOW_TOKENS as MAX_TOKENS};
+
 const MAX_INPUT_BYTES: usize = 64 * 1024;
 const MAX_WINDOW_BYTES: usize = 4096;
-const OVERLAP_WORDS: usize = 32;
 
 pub struct Planner<'a>(&'a BoundaryModel);
 
@@ -77,7 +77,7 @@ impl<'a> Planner<'a> {
             } else if next + count == words.len() {
                 break;
             } else {
-                next += count - OVERLAP_WORDS.min(count / 2);
+                next += count - window_overlap_words(count);
             }
         }
         Ok(())

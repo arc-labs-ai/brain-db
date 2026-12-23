@@ -31,7 +31,8 @@ pub mod tokenizer;
 pub use encrypted_directory::EncryptedDirectory;
 pub use retriever::{
     LexicalError, LexicalFilters, LexicalQuery, LexicalRetriever, LexicalRetrieverConfig,
-    MemoryLexicalResult, RankedItem, RankedItemId, TantivyLexicalRetriever,
+    MemoryLexicalResult, RankedItem, RankedItemId, TantivyLexicalRetriever, MAX_CONTENT_TERMS,
+    MAX_CONTENT_TERM_BYTES,
 };
 pub use tokenizer::{
     active_lexical_language, build_analyzer, is_unsegmented_script, lexical_terms, BrainTokenizer,

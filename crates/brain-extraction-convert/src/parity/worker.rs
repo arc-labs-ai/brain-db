@@ -9,7 +9,7 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 
 const MODEL: &str = "gliner2.5-multi-v1";
-const MAX_FRAME: usize = 2 * 1024 * 1024;
+use brain_core::extraction_worker::MAX_FRAME;
 const DEADLINE: Duration = Duration::from_secs(120);
 
 #[derive(Serialize)]

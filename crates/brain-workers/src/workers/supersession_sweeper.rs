@@ -19,11 +19,9 @@ use crate::context::WorkerContext;
 use crate::error::WorkerError;
 use crate::worker::Worker;
 
-/// Default sweep cadence in seconds (1 day) for an operator who opts in
-/// by setting a non-zero retention. Mirrors the statement-reclaim
-/// worker's daily cadence — both are low-priority physical-reclamation
-/// passes where once-a-day is ample.
-pub const DEFAULT_PERIOD_SECONDS: u64 = 86_400;
+/// Default sweep cadence for an operator who opts in by setting a non-zero
+/// retention.
+pub use brain_core::worker_defaults::SUPERSESSION_PERIOD_SECONDS as DEFAULT_PERIOD_SECONDS;
 
 pub struct SupersessionSweeper {
     config: WorkerConfig,

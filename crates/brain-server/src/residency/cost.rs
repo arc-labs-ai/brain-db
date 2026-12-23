@@ -8,20 +8,14 @@
 //! is comparable only to a limit set under the same model, so the model version
 //! travels with every charge.
 
-use brain_embed::VECTOR_DIM;
+use brain_ops::index::semantic_retriever::SPACE_HNSW_BYTES_PER_NODE;
 
 /// The cost model this build charges under.
 pub const COST_MODEL: u16 = 1;
 
-/// Bytes one resident vector occupies in a space's own graph: the
-/// full-precision vector plus that node's edge lists at the shipped graph
-/// degree.
-///
-/// This is the shard's own per-node accounting unit. `brain-ops`'s
-/// `semantic_retriever` module holds the same quantity as a private
-/// `SPACE_HNSW_BYTES_PER_NODE`; the two must stay equal, and the next change to
-/// either makes this one the single definition.
-pub const BYTES_PER_RESIDENT_VECTOR: u64 = (VECTOR_DIM as u64) * 4 + 1024;
+/// Bytes one resident vector occupies in a space's own graph: the graph's own
+/// per-node size, the full-precision vector plus that node's edge lists.
+pub const BYTES_PER_RESIDENT_VECTOR: u64 = SPACE_HNSW_BYTES_PER_NODE as u64;
 
 /// The per-space cost that is not proportional to its vectors — the graph's
 /// own allocation overhead and the handles held open for it.
@@ -79,12 +73,6 @@ mod tests {
             space_resident_bytes(2) - space_resident_bytes(1),
             BYTES_PER_RESIDENT_VECTOR
         );
-    }
-
-    #[test]
-    fn the_per_node_cost_matches_the_shards_own_graph_accounting() {
-        // This is VECTOR_DIM * 4 + 1024 at the production 1024-dimension embedder and must be re-derived if the embedding width changes.
-        assert_eq!(BYTES_PER_RESIDENT_VECTOR, 5120);
     }
 
     /// This pins an intended absence. Setting it to a guessed non-zero value is

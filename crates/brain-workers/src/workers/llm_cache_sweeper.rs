@@ -22,9 +22,7 @@ use crate::context::WorkerContext;
 use crate::error::WorkerError;
 use crate::worker::Worker;
 
-/// 1 h default cadence. Mirrors the `WorkerKind::LlmCacheSweeper`
-/// default in `WorkerConfig`.
-pub const DEFAULT_INTERVAL_SECS: u64 = 3600;
+pub use brain_core::worker_defaults::LLM_CACHE_SWEEP_INTERVAL_SECS as DEFAULT_INTERVAL_SECS;
 
 pub struct LlmCacheSweeper {
     config: WorkerConfig,

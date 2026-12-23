@@ -247,11 +247,9 @@ pub struct IndexerClosed;
 /// capacity 4096 by default.
 pub const DEFAULT_QUEUE_CAPACITY: usize = 4096;
 
-/// Default commit cadence — group commit every
-/// 256 writes or 1 second, whichever first. A statement publication whose
-/// caller waits for it to be searchable commits its space at once.
-pub const DEFAULT_COMMIT_N: usize = 256;
-pub const DEFAULT_COMMIT_MS: u64 = 1000;
+pub use brain_core::worker_defaults::{
+    TEXT_INDEX_COMMIT_MS as DEFAULT_COMMIT_MS, TEXT_INDEX_COMMIT_N as DEFAULT_COMMIT_N,
+};
 
 /// Commit cadence config. Built from `[index]` config at shard
 /// startup via [`CommitPolicy::new`].

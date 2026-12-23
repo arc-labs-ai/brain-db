@@ -6,9 +6,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const MAX_FRAME: usize = 2 * 1024 * 1024;
-const MAX_MEMORY_LABELS: usize = 256;
-const MAX_BATCH_LABELS: usize = 4096;
+pub use brain_core::extraction_worker::MAX_FRAME;
+use brain_core::extraction_worker::{MAX_BATCH_LABELS, MAX_MEMORY_LABELS};
 const MAX_LABEL_BYTES: usize = 1024;
 
 #[derive(Deserialize, Serialize)]

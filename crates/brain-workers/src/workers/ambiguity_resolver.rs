@@ -77,10 +77,7 @@ use crate::worker::Worker;
 // Knobs.
 // ---------------------------------------------------------------------------
 
-/// 1 hour default tick. Slow on purpose: a proposal's confidence shifts
-/// as the HNSW absorbs new aliases / paraphrases, which happens on the
-/// order of hours, not seconds.
-pub const DEFAULT_INTERVAL_SECS: u64 = 3600;
+pub use brain_core::worker_defaults::AMBIGUITY_RESOLVER_INTERVAL_SECS as DEFAULT_INTERVAL_SECS;
 
 /// Hard cap on proposals visited per tick. 64 trades wide-fanout
 /// against per-tick wall-clock (each visit costs one embed + one HNSW

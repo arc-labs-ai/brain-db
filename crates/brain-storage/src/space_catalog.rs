@@ -22,7 +22,6 @@ use crate::{
 };
 
 const MAX_PUBLICATION_BYTES: usize = 1024;
-const MAX_GENERATION_MEMBERS: usize = 5;
 const MAX_PATH_COMPONENTS: usize = 80;
 
 #[derive(Debug, thiserror::Error)]
@@ -312,7 +311,7 @@ fn inspect_members(paths: &SpaceGenerationPaths) -> Result<(), SpaceCatalogError
         .map_err(|source| io_error(paths.root(), source))?
         .enumerate()
     {
-        if count >= MAX_GENERATION_MEMBERS {
+        if count >= SpaceGenerationPaths::MEMBERS {
             return Err(SpaceCatalogError::TooManyMembers);
         }
         let entry = entry.map_err(|source| io_error(paths.root(), source))?;

@@ -11,16 +11,6 @@ pub struct TailBound {
     pub max_bytes: u64,
 }
 
-impl Default for TailBound {
-    /// 10,000 rows or 64 MiB, whichever binds first.
-    fn default() -> Self {
-        Self {
-            max_rows: 10_000,
-            max_bytes: 67_108_864,
-        }
-    }
-}
-
 /// How far behind a space's index is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Tail {
@@ -116,19 +106,11 @@ mod tests {
     };
 
     #[test]
-    fn default_bound_limits_rows_and_bytes() {
-        assert_eq!(
-            TailBound::default(),
-            TailBound {
-                max_rows: 10_000,
-                max_bytes: 67_108_864,
-            }
-        );
-    }
-
-    #[test]
     fn equal_tips_have_no_tail_and_full_headroom() {
-        let bound = TailBound::default();
+        let bound = TailBound {
+            max_rows: 10_000,
+            max_bytes: 67_108_864,
+        };
         for tip in [
             Tip::empty(),
             Tip {

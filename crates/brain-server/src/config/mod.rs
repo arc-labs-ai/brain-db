@@ -34,32 +34,23 @@ use brain_planner::executor::StatementVectorWidth;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 
 // The built-in cadence table and the worker kinds it is keyed on. Linux-only
-// for the same reason as `worker_defaults` below: the worker crate runs on
-// Glommio.
+// because the worker crate runs on Glommio.
 #[cfg(target_os = "linux")]
 use brain_workers::{WorkerConfig, WorkerKind};
 
-// The worker implementation is Linux-only because it runs on Glommio. Keep
-// the configuration defaults available on other hosts so the portable config
-// parser and CLI can still be checked and used there.
-#[cfg(target_os = "linux")]
+// The shipped worker defaults, owned by `brain_core::worker_defaults` so the
+// portable config parser and CLI read the same values on every host.
 mod worker_defaults {
+    pub use brain_core::worker_defaults::*;
     pub const FRAME_RECLAIM_ENABLED: bool = true;
     pub const FRAME_RECLAIM_PERIOD_SECONDS: u64 = 86_400;
     pub const FRAME_RECLAIM_BATCH_SIZE: usize = 16;
-    pub use brain_extractors::resolver::EMBED_RESOLVE_THRESHOLD;
+}
+
+#[cfg(target_os = "linux")]
+mod worker_retry_defaults {
     use brain_metadata::tables::extractor_audit::TransientRetryBudget;
-    pub use brain_ops::index::text_indexer::DEFAULT_COMMIT_MS as TEXT_INDEX_COMMIT_MS;
-    pub use brain_ops::index::text_indexer::DEFAULT_COMMIT_N as TEXT_INDEX_COMMIT_N;
-    pub use brain_workers::workers::ambiguity_resolver::DEFAULT_INTERVAL_SECS as AMBIGUITY_RESOLVER_INTERVAL_SECS;
-    pub use brain_workers::workers::confidence_sweep::DEFAULT_INTERVAL_SECS as CONFIDENCE_SWEEP_INTERVAL_SECS;
     use brain_workers::workers::extractor::ExtractorRetryPolicy;
-    pub use brain_workers::workers::llm_cache_sweeper::DEFAULT_INTERVAL_SECS as LLM_CACHE_SWEEP_INTERVAL_SECS;
-    pub use brain_workers::workers::statement_reclaim::{
-        DEFAULT_GRACE_SECONDS as STATEMENT_RECLAIM_GRACE_SECONDS,
-        DEFAULT_PERIOD_SECONDS as STATEMENT_RECLAIM_PERIOD_SECONDS,
-    };
-    pub use brain_workers::workers::supersession_sweeper::DEFAULT_PERIOD_SECONDS as SUPERSESSION_PERIOD_SECONDS;
 
     pub fn extractor_max_apply_attempts_per_memory() -> u32 {
         ExtractorRetryPolicy::default().max_apply_attempts_per_memory
@@ -73,35 +64,10 @@ mod worker_defaults {
     pub fn extractor_max_transient_attempts() -> u8 {
         TransientRetryBudget::default().max_attempts
     }
-
-    pub use brain_workers::{
-        DEFAULT_AUTO_EDGE_SIMILARITY_THRESHOLD as AUTO_EDGE_SIMILARITY_THRESHOLD,
-        DEFAULT_MAX_CAUSE_MEMORIES as MAX_CAUSE_MEMORIES,
-        DEFAULT_MAX_EFFECT_MEMORIES as MAX_EFFECT_MEMORIES,
-        DEFAULT_MAX_RELATED_STATEMENTS as MAX_RELATED_STATEMENTS,
-        DEFAULT_TEMPORAL_EDGE_TOPICAL_THRESHOLD as TEMPORAL_EDGE_TOPICAL_THRESHOLD,
-    };
 }
 
 #[cfg(not(target_os = "linux"))]
-mod worker_defaults {
-    pub const FRAME_RECLAIM_ENABLED: bool = true;
-    pub const FRAME_RECLAIM_PERIOD_SECONDS: u64 = 86_400;
-    pub const FRAME_RECLAIM_BATCH_SIZE: usize = 16;
-    pub const EMBED_RESOLVE_THRESHOLD: f32 = 0.78;
-    pub const TEXT_INDEX_COMMIT_MS: u64 = 1000;
-    pub const TEXT_INDEX_COMMIT_N: usize = 256;
-    pub const AMBIGUITY_RESOLVER_INTERVAL_SECS: u64 = 3600;
-    pub const CONFIDENCE_SWEEP_INTERVAL_SECS: u64 = 3600;
-    pub const LLM_CACHE_SWEEP_INTERVAL_SECS: u64 = 3600;
-    pub const STATEMENT_RECLAIM_GRACE_SECONDS: u64 = 30 * 24 * 60 * 60;
-    pub const STATEMENT_RECLAIM_PERIOD_SECONDS: u64 = 86_400;
-    pub const SUPERSESSION_PERIOD_SECONDS: u64 = 86_400;
-    pub const AUTO_EDGE_SIMILARITY_THRESHOLD: f32 = 0.85;
-    pub const MAX_CAUSE_MEMORIES: usize = 3;
-    pub const MAX_EFFECT_MEMORIES: usize = 3;
-    pub const MAX_RELATED_STATEMENTS: usize = 5;
-    pub const TEMPORAL_EDGE_TOPICAL_THRESHOLD: f32 = 0.4;
+mod worker_retry_defaults {
     // Stand-ins for the extraction retry policy, which lives in the worker
     // crate and so is unreachable here. A host without the workers never runs
     // the pipeline these bound; it only parses and prints the config.
@@ -1869,13 +1835,10 @@ fn default_temporal_edge_batch_size() -> usize {
     256
 }
 fn default_temporal_edge_window_seconds() -> u64 {
-    // 30 minutes. A short 5-minute window split a single conversational
-    // session into disconnected fragments, so consecutive turns never
-    // linked; 30 minutes keeps one session's turns chained.
-    1800
+    worker_defaults::TEMPORAL_EDGE_WINDOW_SECONDS
 }
 fn default_temporal_edge_weight_min() -> f32 {
-    0.1
+    worker_defaults::TEMPORAL_EDGE_WEIGHT_MIN
 }
 fn default_temporal_edge_channel_capacity() -> usize {
     1024
@@ -1956,16 +1919,16 @@ fn default_causal_edge_batch_size() -> usize {
     64
 }
 fn default_causal_edge_min_confidence() -> f32 {
-    0.6
+    worker_defaults::CAUSAL_MIN_CONFIDENCE
 }
 fn default_causal_edge_max_effect_memories() -> usize {
-    worker_defaults::MAX_EFFECT_MEMORIES
+    worker_defaults::CAUSAL_MAX_EFFECT_MEMORIES
 }
 fn default_causal_edge_max_cause_memories() -> usize {
-    worker_defaults::MAX_CAUSE_MEMORIES
+    worker_defaults::CAUSAL_MAX_CAUSE_MEMORIES
 }
 fn default_causal_edge_max_related_statements() -> usize {
-    worker_defaults::MAX_RELATED_STATEMENTS
+    worker_defaults::CAUSAL_MAX_RELATED_STATEMENTS
 }
 fn default_causal_edge_channel_capacity() -> usize {
     1024
@@ -2065,16 +2028,16 @@ fn default_extractor_skip_audited() -> bool {
     true
 }
 fn default_extractor_max_apply_attempts_per_memory() -> u32 {
-    worker_defaults::extractor_max_apply_attempts_per_memory()
+    worker_retry_defaults::extractor_max_apply_attempts_per_memory()
 }
 fn default_extractor_provider_reachable_window_ms() -> u64 {
-    worker_defaults::extractor_provider_reachable_window_ms()
+    worker_retry_defaults::extractor_provider_reachable_window_ms()
 }
 fn default_extractor_max_item_attributable_failures() -> u8 {
-    worker_defaults::extractor_max_item_attributable_failures()
+    worker_retry_defaults::extractor_max_item_attributable_failures()
 }
 fn default_extractor_max_transient_attempts() -> u8 {
-    worker_defaults::extractor_max_transient_attempts()
+    worker_retry_defaults::extractor_max_transient_attempts()
 }
 /// `[monitoring]` TOML section. Groups logging and distributed-tracing
 /// configuration. All sub-sections default so existing configs that

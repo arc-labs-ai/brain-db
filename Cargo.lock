@@ -374,6 +374,7 @@ name = "brain-extraction-convert"
 version = "0.4.3"
 dependencies = [
  "anyhow",
+ "brain-core",
  "candle-core",
  "ciborium",
  "gliner-rs",
@@ -389,6 +390,7 @@ name = "brain-extraction-worker"
 version = "0.4.3"
 dependencies = [
  "anyhow",
+ "brain-core",
  "candle-core",
  "ciborium",
  "gliner-rs",
