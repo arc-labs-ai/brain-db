@@ -969,6 +969,15 @@ fn purge_scoped_indexes(
         purge_range!(wtxn, crate::relation::EDGE_LOG_TABLE, lo, hi);
     }
 
+    {
+        let (lo, hi) = crate::statement::cell_by_origin_scope_bounds(scope);
+        purge_range!(wtxn, crate::statement::CELL_LOG_BY_ORIGIN_TABLE, lo, hi);
+        let (lo, hi) = crate::relation::edge_by_origin_scope_bounds(scope);
+        purge_range!(wtxn, crate::relation::EDGE_LOG_BY_ORIGIN_TABLE, lo, hi);
+        let (lo, hi) = crate::tables::entity::kind_votes_scope_bounds(scope);
+        purge_range!(wtxn, crate::tables::entity::ENTITY_KIND_VOTES_TABLE, lo, hi);
+    }
+
     purge_range!(
         wtxn,
         crate::tables::statement::STATEMENTS_BY_CELL_TABLE,
@@ -2290,6 +2299,19 @@ mod tests {
         )
         .expect("relation create");
 
+        // A kind the subject's derivation gave it, so the kind votes carry a
+        // row.
+        crate::entity::ops::entity_record_kind_evidence(
+            &wtxn,
+            subject,
+            &brain_core::EntityKind::new(brain_core::EntityKind::PERSON).expect("kind"),
+            Some((
+                brain_core::derivation_order::OriginKey::new(1).expect("origin"),
+                MemoryId::from_be_bytes(memories[0]),
+            )),
+        )
+        .expect("kind vote");
+
         // A memory-anchored edge, so the purge must reach edges from a memory
         // node as well as from an entity node.
         {
@@ -3326,6 +3348,10 @@ mod tests {
             count!("entity_trigrams", ENTITY_TRIGRAMS_TABLE),
             count!("entity_by_type", ENTITY_BY_TYPE_TABLE),
             count!("entity_merged_from", ENTITY_MERGED_FROM_TABLE),
+            count!(
+                "entity_kind_votes",
+                crate::tables::entity::ENTITY_KIND_VOTES_TABLE
+            ),
             count!("entities_by_class", ENTITIES_BY_CLASS_TABLE),
             count!("classes_by_entity", CLASSES_BY_ENTITY_TABLE),
             count!("set_members", crate::tables::set_members::SET_MEMBERS_TABLE),
@@ -3356,6 +3382,10 @@ mod tests {
                 crate::tables::statement::STATEMENTS_BY_CELL_TABLE
             ),
             count!("statement_cell_log", crate::statement::CELL_LOG_TABLE),
+            count!(
+                "statement_cell_log_by_origin",
+                crate::statement::CELL_LOG_BY_ORIGIN_TABLE
+            ),
             count!("statements_by_subject_id", STATEMENTS_BY_SUBJECT_ID_TABLE),
             count!("statements_by_predicate", STATEMENTS_BY_PREDICATE_TABLE),
             count!(
@@ -3376,6 +3406,10 @@ mod tests {
             ),
             count!("relation_metadata", RELATION_METADATA_TABLE),
             count!("relation_edge_log", crate::relation::EDGE_LOG_TABLE),
+            count!(
+                "relation_edge_log_by_origin",
+                crate::relation::EDGE_LOG_BY_ORIGIN_TABLE
+            ),
             count!("relations_by_session", RELATIONS_BY_SESSION_TABLE),
             count!("relation_by_evidence", RELATION_BY_EVIDENCE_TABLE),
             count!("current_relations_by_memory", CURRENT_RELATIONS_BY_MEMORY),

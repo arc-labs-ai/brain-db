@@ -58,9 +58,10 @@ use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 
 use crate::assertion_ports::AdmissionInput;
 use crate::tables::entity::{
-    flags, merged_from_bounds, AliasTagKey, ByNameTagKey, ByTypeKey, EntityMetadata, MergedFromKey,
-    RenderedName, ENTITIES_TABLE, ENTITY_ALIAS_TAGS_TABLE, ENTITY_BY_NAME_TAG_TABLE,
-    ENTITY_BY_TYPE_TABLE, ENTITY_MERGED_FROM_TABLE, ENTITY_VECTORS_TABLE, ENTITY_VECTOR_BYTES,
+    flags, kind_vote_key, merged_from_bounds, AliasTagKey, ByNameTagKey, ByTypeKey, EntityMetadata,
+    KindEvidence, MergedFromKey, RenderedName, ENTITIES_TABLE, ENTITY_ALIAS_TAGS_TABLE,
+    ENTITY_BY_NAME_TAG_TABLE, ENTITY_BY_TYPE_TABLE, ENTITY_KIND_VOTES_TABLE,
+    ENTITY_MERGED_FROM_TABLE, ENTITY_VECTORS_TABLE, ENTITY_VECTOR_BYTES,
 };
 use crate::tables::entity_mention::{
     citation_key_of_by_session, citations_for_mention_bounds, citations_of_entity_bounds,
@@ -552,6 +553,10 @@ fn record_mention(
             &attributes_payload.encode(),
         )?,
     );
+    let own = previous
+        .as_ref()
+        .map_or(sighting, |old| old.sighting().min(sighting));
+    citation = citation.with_sighting(own);
     if previous.as_ref().is_some_and(|old| old.is_archived()) {
         citation = citation.with_archived(false);
     }
@@ -2672,7 +2677,10 @@ fn put_tagged_identity(
 
     let mut row = EntityMetadata::new_identity(entity_id, scope, entity_type, tag);
     if let Some(kind) = kind {
-        row.record_kind_evidence(kind, order.origin());
+        if row.record_kind_evidence(kind, order.origin()) {
+            let vote = order.origin().map(|origin| (origin, mention.memory_id));
+            record_kind_vote(wtxn, scope, entity_id, kind, vote)?;
+        }
     }
     {
         let mut t = wtxn.open_table(ENTITIES_TABLE)?;
@@ -3319,17 +3327,96 @@ pub fn entity_record_kind_evidence(
     wtxn: &WriteTransaction,
     id: EntityId,
     kind: &brain_core::EntityKind,
-    origin: Option<brain_core::derivation_order::OriginKey>,
+    vote: Option<KindVote>,
 ) -> Result<(), EntityOpError> {
     let Some(mut row) = read_entity_inside_wtxn(wtxn, id)? else {
         return Ok(());
     };
-    if row.merged_into_bytes.is_some() || !row.record_kind_evidence(kind, origin) {
+    if row.merged_into_bytes.is_some() {
         return Ok(());
     }
+    if let Some((origin, memory)) = vote {
+        let key = kind_vote_key(row.scope(), id, kind.as_str(), origin.lsn(), memory);
+        if wtxn
+            .open_table(ENTITY_KIND_VOTES_TABLE)?
+            .get(&key)?
+            .is_some()
+        {
+            return Ok(());
+        }
+    }
+    if !row.record_kind_evidence(kind, vote.map(|(origin, _)| origin)) {
+        return Ok(());
+    }
+    record_kind_vote(wtxn, row.scope(), id, kind, vote)?;
     let mut t = wtxn.open_table(ENTITIES_TABLE)?;
     t.put_graph_row(wtxn, &row.entity_id_bytes, &row)?;
     Ok(())
+}
+
+/// The derived memory that casts a kind vote, with the origin of the write
+/// it came from.
+pub type KindVote = (brain_core::derivation_order::OriginKey, MemoryId);
+
+/// Records the vote a derived memory cast for `kind` on `entity`; evidence
+/// with no derived memory casts no vote row.
+fn record_kind_vote(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    entity: EntityId,
+    kind: &brain_core::EntityKind,
+    vote: Option<KindVote>,
+) -> Result<(), EntityOpError> {
+    if let Some((origin, memory)) = vote {
+        wtxn.open_table(ENTITY_KIND_VOTES_TABLE)?.insert(
+            &kind_vote_key(scope, entity, kind.as_str(), origin.lsn(), memory),
+            &(),
+        )?;
+    }
+    Ok(())
+}
+
+/// Withdraws every kind vote `memory`, derived from the write at `origin`,
+/// cast on the live entity `id`, so its kind is the one the remaining
+/// evidence gives it, as if the memory had never been written ([`EntityMetadata::withdraw_kind_evidence`]).
+/// A missing or merged entity is left as it is. Returns whether the entity's
+/// row changed.
+pub fn entity_withdraw_kind_votes(
+    wtxn: &WriteTransaction,
+    id: EntityId,
+    (origin, memory): KindVote,
+) -> Result<bool, EntityOpError> {
+    let Some(mut row) = read_entity_inside_wtxn(wtxn, id)? else {
+        return Ok(false);
+    };
+    if row.merged_into_bytes.is_some() {
+        return Ok(false);
+    }
+    let scope = row.scope();
+    let kinds: Vec<String> = row.kind_evidence().iter().map(|e| e.kind.clone()).collect();
+    let mut changed = false;
+    let mut votes = wtxn.open_table(ENTITY_KIND_VOTES_TABLE)?;
+    for kind in kinds {
+        let key = kind_vote_key(scope, id, &kind, origin.lsn(), memory);
+        if votes.remove(&key)?.is_none() {
+            continue;
+        }
+        let first_origin = votes
+            .range(
+                (key.0, key.1, key.2, key.3, 0, [0; 16])
+                    ..=(key.0, key.1, key.2, key.3, u64::MAX, [0xFF; 16]),
+            )?
+            .next()
+            .transpose()?
+            .map_or(KindEvidence::NO_ORIGIN, |(vote, _)| vote.value().4);
+        changed |= row.withdraw_kind_evidence(&kind, first_origin);
+    }
+    drop(votes);
+    if changed {
+        wtxn.open_table(ENTITIES_TABLE)?
+            .put_graph_row(wtxn, &row.entity_id_bytes, &row)?;
+    }
+    Ok(changed)
 }
 
 /// The identity row for `id` inside a write transaction, with no name

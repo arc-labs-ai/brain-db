@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use brain_core::derivation_order::OriginKey;
 use brain_core::derivation_timing::ClaimRefusal;
 use brain_core::nodes::assertion_derivation::{AdmissionDisposition, AssertionId, StageState};
 use brain_core::nodes::relation::{GenericRelationSlot, OpenRelationLabel, RelationQualification};
@@ -17,7 +18,7 @@ use brain_core::nodes::{
 use brain_core::truth::{ClaimModality, Polarity, WriterChannel};
 use brain_core::{
     EntityId, ExtractorId, MemoryId, PredicateId, Relation, RelationId, RelationTypeId, Statement,
-    StatementId, StatementKind, StatementObject, SubjectRef,
+    StatementId, StatementKind, StatementObject, SubjectRef, TombstoneReason,
 };
 use brain_storage::wal::Lsn;
 use redb::{ReadableTable, WriteTransaction};
@@ -37,7 +38,8 @@ use crate::relation::types::relation_type_system_declared;
 use crate::relation::RelationOrder;
 use crate::space_assertion::{AssertionProjection, SpaceAssertionTable};
 use crate::space_forget_cascade::{
-    AssertionMentionWrites, AssertionProjectionSource, StatementWithdrawal,
+    withdraw_origin_order, withdraw_origin_votes, AssertionMentionWrites,
+    AssertionProjectionSource, RelationWithdrawal, StatementWithdrawal,
 };
 use crate::space_history::HistoryChange;
 use crate::space_schema::{SchemaRebuildState, SchemaTicketOutcome};
@@ -105,6 +107,13 @@ pub fn apply_prepared_assertion_set(
     AssertionProjection::remove_for_source(txn, memory)?;
     let source_claims = restatement::SourceClaims::load(txn, scope, memory, &source)?;
     if let Some(previous) = previous {
+        // The previous set leaves write order with its evidence: its kind
+        // votes now, while its citations still name their entities, and its
+        // claims and relations once its evidence is withdrawn.
+        let previous_origin = OriginKey::new(previous.source_revision());
+        if let Some(previous_origin) = previous_origin {
+            withdraw_origin_votes(txn, scope, memory, previous_origin)?;
+        }
         let mut facts = HashSet::new();
         for row in previous.rows() {
             if row.assertion().nested() {
@@ -144,6 +153,32 @@ pub fn apply_prepared_assertion_set(
         let withdrawal = projections.withdraw(txn, at)?;
         rows.previous.relations = withdrawal.relations;
         rows.previous.entities = withdrawal.entities;
+        if let Some(previous_origin) = previous_origin {
+            let ordered = withdraw_origin_order(
+                txn,
+                scope,
+                memory,
+                previous_origin,
+                TombstoneReason::ExtractorRetraction,
+                at,
+            )?;
+            for before in ordered.statements_retired {
+                let fact = StatementId::from_bytes(before.id);
+                rows.retracted.push(fact);
+                rows.counts.retracted += 1;
+                rows.objects
+                    .push(CommittedObject::StatementRetracted { id: fact });
+                rows.previous
+                    .facts
+                    .push((fact, StatementWithdrawal::Retired(before)));
+            }
+            rows.previous.relations.extend(
+                ordered
+                    .relations_tombstoned
+                    .into_iter()
+                    .map(RelationWithdrawal::Tombstoned),
+            );
+        }
     }
     let mut ownership = AssertionMentionWrites::new(projections);
     let mut entities = HashSet::new();
@@ -229,7 +264,7 @@ pub fn apply_prepared_assertion_set(
                 {
                     let kind = creation.qualified_by.as_ref().or(creation.kind.as_ref());
                     if let (true, Some(kind)) = (first_here, kind) {
-                        entity_record_kind_evidence(txn, existing, kind, Some(origin))?;
+                        entity_record_kind_evidence(txn, existing, kind, Some((origin, memory)))?;
                     }
                     entity_mention_record_ordered(
                         txn,
@@ -263,7 +298,7 @@ pub fn apply_prepared_assertion_set(
                 return Err(SpaceDerivationError::EntityNotFound(mention.entity));
             }
             if let Some(kind) = &mention.kind {
-                entity_record_kind_evidence(txn, mention.entity, kind, Some(origin))?;
+                entity_record_kind_evidence(txn, mention.entity, kind, Some((origin, memory)))?;
             }
             let (other, order) = other_spelling(mention.entity, &mention.text, &created_here);
             entity_mention_record_ordered(txn, keys, mention.entity, &other, order)?;

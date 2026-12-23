@@ -29,6 +29,7 @@ use super::row_write::{close_validity, flip_by_subject_to_noncurrent, insert_new
 use super::StatementOpError;
 
 mod refold;
+pub use refold::CellWithdrawn;
 
 // ---------------------------------------------------------------------------
 // The verdict over a whole cell.
@@ -369,6 +370,47 @@ pub fn resolve_cell(
     };
     cell_log::put(wtxn, scope, subject, claim, &entry)?;
     Ok(ending)
+}
+
+/// Withdraw every claim `memory`, derived from the write at `origin`, logged
+/// in `scope`'s cells,
+/// after the write's evidence was withdrawn from their rows, so each cell
+/// ends as if the write had never been made: a cell whose remaining rows are
+/// a fold of its remaining log is folded again without the write's claims,
+/// and the rows they held are retired with `reason` at `at_unix_nanos`; any
+/// other cell only loses the write's log entries.
+pub fn withdraw_origin_claims(
+    wtxn: &StatementWriteTransaction,
+    scope: RowScope,
+    origin: brain_core::derivation_order::OriginKey,
+    memory: brain_core::MemoryId,
+    reason: brain_core::TombstoneReason,
+    at_unix_nanos: u64,
+) -> Result<refold::CellWithdrawn, StatementOpError> {
+    let mut out = refold::CellWithdrawn::default();
+    for (subject, predicate) in cell_log::origin_cells(wtxn, scope, origin)? {
+        let pred = {
+            use crate::tables::predicate::{PredicateDefinition, PREDICATES_TABLE};
+            let t = wtxn.open_table(PREDICATES_TABLE)?;
+            let row: Option<PredicateDefinition> = t.get(&predicate.raw())?.map(|g| g.value());
+            row.as_ref()
+                .map(PredicateDefinition::to_predicate)
+                .ok_or(StatementOpError::UnknownPredicate(predicate.raw()))?
+        };
+        let pred = crate::space_schema::space_declared_predicate(wtxn, scope, pred)?;
+        let cell = refold::withdraw(
+            wtxn,
+            scope,
+            subject,
+            &pred,
+            (origin, memory),
+            reason,
+            at_unix_nanos,
+        )?;
+        out.retired.extend(cell.retired);
+        out.refolded += cell.refolded;
+    }
+    Ok(out)
 }
 
 /// Settle `incoming` against the cell's rows as they stand.

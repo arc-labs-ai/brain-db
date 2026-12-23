@@ -6,13 +6,17 @@
 //! folded evidence, citations and contest row are rewritten to the result. A
 //! claim the fold makes evidence but that already has a row keeps it,
 //! superseded by the claim it folds into, with its world-time interval open.
+//!
+//! A withdrawn write leaves its cells as if it had never been written: its
+//! claims leave the log, the remaining claims are folded again in origin
+//! order, and every row the write's claims held is retired.
 
 use std::collections::BTreeMap;
 
-use brain_core::derivation_order::ClaimOrigin;
+use brain_core::derivation_order::{ClaimOrigin, OriginKey};
 use brain_core::{
-    AuditId, Currency, EntityId, EvidenceEntry, EvidenceRef, NoHierarchy, Predicate,
-    PredicateFacts, Refinement, SessionId, Statement, StatementId, StatementKind,
+    AuditId, Currency, EntityId, EvidenceEntry, EvidenceRef, MemoryId, NoHierarchy, Predicate,
+    PredicateFacts, Refinement, SessionId, Statement, StatementId, StatementKind, TombstoneReason,
 };
 use redb::ReadableTable;
 
@@ -49,6 +53,17 @@ pub struct Arriving<'a> {
 pub struct Refolded {
     pub ending: CellEnding,
     pub folded_into: Option<StatementId>,
+}
+
+/// What withdrawing one write's claims did to a cell.
+#[derive(Default)]
+pub struct CellWithdrawn {
+    /// Each live row a withdrawn claim held, as it stood with its evidence
+    /// before it was retired.
+    pub retired: Vec<(StatementMetadata, Vec<EvidenceEntry>)>,
+    /// Cells folded again without the write's claims; the others only lost
+    /// the write's log entries.
+    pub refolded: u32,
 }
 
 /// One claim of the fold.
@@ -113,20 +128,7 @@ pub fn refold(
         },
     );
 
-    let mut kinds: BTreeMap<u8, PredicateFacts> = BTreeMap::new();
-    for step in &steps {
-        if let std::collections::btree_map::Entry::Vacant(slot) = kinds.entry(step.entered.kind) {
-            let single = crate::schema::kind::kind_supersedes_w(
-                wtxn,
-                StatementKind::from_u8(step.entered.kind),
-            )?;
-            slot.insert(predicate_facts(single, pred));
-        }
-    }
-    let contest = match crate::schema::hierarchy::DeclaredHierarchyW::open(wtxn, scope) {
-        Ok(h) => run(&mut steps, &kinds, &h, subject),
-        Err(_) => run(&mut steps, &kinds, &NoHierarchy, subject),
-    };
+    let contest = fold(wtxn, scope, subject, pred, &mut steps)?;
 
     if contest_before.is_some() {
         wtxn.open_table(STATEMENT_CONTRADICTION_AUDIT_TABLE)?
@@ -197,6 +199,244 @@ pub fn refold(
     }))
 }
 
+/// Withdraw the claims a memory, derived from the write at an origin, logged
+/// in the cell `(subject, predicate)`, after the memory's evidence was withdrawn from the
+/// cell's rows. When the remaining claims' rows are a fold of the remaining
+/// log, those claims are folded again in origin order and their rows,
+/// evidence, chain links and contest are rewritten to the result, and every
+/// live row of a withdrawn claim is retired with `reason` at `at_unix_nanos`,
+/// holding only its own evidence. Otherwise the claims only leave the log.
+pub fn withdraw(
+    wtxn: &StatementWriteTransaction,
+    scope: RowScope,
+    subject: EntityId,
+    pred: &Predicate,
+    (origin, memory): (OriginKey, MemoryId),
+    reason: TombstoneReason,
+    at_unix_nanos: u64,
+) -> Result<CellWithdrawn, StatementOpError> {
+    let predicate = pred.id;
+    let logged = cell_log::cell_claims(wtxn, scope, subject, predicate)?;
+    let is_write = |l: &LoggedClaim| l.claim.origin() == origin && l.derived_from(memory);
+    if !logged.iter().any(is_write) {
+        return Ok(CellWithdrawn::default());
+    }
+    let contest_key = contest_index_key(scope, subject, predicate);
+    let contest_before: Option<ContradictionAudit> = {
+        let t = wtxn.open_table(STATEMENT_CONTRADICTION_AUDIT_TABLE)?;
+        let found = t.get(&contest_key)?.map(|g| g.value());
+        found
+    };
+    let rows = cell_rows(wtxn, scope, subject, predicate)?;
+    let withdrawn = cell_log::take_origin(wtxn, scope, subject, predicate, origin, memory)?;
+    let mut remaining: Vec<LoggedClaim> = logged.into_iter().filter(|l| !is_write(l)).collect();
+    let heirs = inherit_rows(&mut remaining, &withdrawn, &rows);
+    for (claim, own) in &heirs {
+        cell_log::remove(wtxn, scope, subject, predicate, *claim, *own)?;
+    }
+    // A statement id names a claim's content, so a remaining claim may enter
+    // the same id as a withdrawn one; that row is the remaining claim's.
+    let is_withdrawn = |id: &StatementId| {
+        withdrawn.iter().any(|w| w.statement_id() == *id)
+            && !remaining.iter().any(|r| r.statement_id() == *id)
+    };
+    let standing: BTreeMap<StatementId, StatementMetadata> = rows
+        .iter()
+        .filter(|(id, _)| !is_withdrawn(id))
+        .map(|(id, row)| (*id, row.clone()))
+        .collect();
+    let contest_standing = contest_before.clone().map(|mut contest| {
+        contest
+            .contradicting_statement_ids
+            .retain(|id| !is_withdrawn(&StatementId::from_bytes(*id)));
+        contest
+    });
+    if !is_fold_of_log(
+        wtxn,
+        scope,
+        &remaining,
+        &standing,
+        contest_standing.as_ref(),
+    )? {
+        return Ok(CellWithdrawn::default());
+    }
+    let mut steps = Vec::with_capacity(remaining.len());
+    for logged in &remaining {
+        steps.push(step_of(
+            logged.claim,
+            logged.entry.at_unix_nanos,
+            logged.entry.entered.clone(),
+        )?);
+    }
+    let contest = fold(wtxn, scope, subject, pred, &mut steps)?;
+    if contest_before.is_some() {
+        wtxn.open_table(STATEMENT_CONTRADICTION_AUDIT_TABLE)?
+            .remove(&contest_key)?;
+    }
+    let mut out = CellWithdrawn {
+        refolded: 1,
+        ..CellWithdrawn::default()
+    };
+    for i in 0..steps.len() {
+        let stored = rows.get(&steps[i].state.id);
+        write_step(wtxn, scope, &steps, i, stored)?;
+    }
+    if let Some(audit) = contest.audit {
+        let row = ContradictionAudit {
+            audit_id_bytes: audit.to_bytes(),
+            subject_bytes: subject.to_bytes(),
+            predicate_id: predicate.raw(),
+            contradicting_statement_ids: contest.members.iter().map(|id| id.to_bytes()).collect(),
+            detected_at_unix_nanos: contest.detected_at,
+            resolved_at_unix_nanos: None,
+            outcome: contradiction_outcome::PENDING,
+        };
+        wtxn.open_table(STATEMENT_CONTRADICTION_AUDIT_TABLE)?
+            .insert(&contest_key, &row)?;
+    }
+    for (step, logged) in steps.iter().zip(&remaining) {
+        let folded_into = step.folded_into.map(|into| steps[into].state.id.to_bytes());
+        if logged.entry.folded_into_bytes != folded_into
+            || heirs.iter().any(|(claim, _)| *claim == step.claim)
+        {
+            cell_log::put(
+                wtxn,
+                scope,
+                subject,
+                step.claim,
+                &CellLogEntry {
+                    entered: step.entered.clone(),
+                    at_unix_nanos: step.at,
+                    folded_into_bytes: folded_into,
+                },
+            )?;
+        }
+    }
+    for claim in &withdrawn {
+        if !is_withdrawn(&claim.statement_id()) {
+            continue;
+        }
+        let Some(row) = rows.get(&claim.statement_id()) else {
+            continue;
+        };
+        if row.is_tombstoned() {
+            continue;
+        }
+        out.retired.push(retire_withdrawn(
+            wtxn,
+            scope,
+            row,
+            &claim.entry.entered,
+            reason,
+            at_unix_nanos,
+        )?);
+    }
+    tracing::debug!(
+        target: "brain_metadata::statement",
+        claims = steps.len(),
+        withdrawn = withdrawn.len(),
+        "cell re-folded without a withdrawn write",
+    );
+    Ok(out)
+}
+
+/// Hand each live row a withdrawn claim held to its heir: the earliest
+/// remaining claim folded into it that has no row of its own. The heir enters
+/// under the row's id, so the row, and every reference to it, carries on as
+/// the heir's. Returns each heir and its own id.
+fn inherit_rows(
+    remaining: &mut [LoggedClaim],
+    withdrawn: &[LoggedClaim],
+    rows: &BTreeMap<StatementId, StatementMetadata>,
+) -> Vec<(ClaimOrigin, StatementId)> {
+    let mut heirs = Vec::new();
+    for claim in withdrawn {
+        let held = claim.statement_id();
+        if rows.get(&held).is_none_or(StatementMetadata::is_tombstoned)
+            || remaining.iter().any(|r| r.statement_id() == held)
+        {
+            continue;
+        }
+        let Some(heir) = remaining.iter_mut().find(|r| {
+            r.entry.folded_into_bytes == Some(held.to_bytes())
+                && !rows.contains_key(&r.statement_id())
+        }) else {
+            continue;
+        };
+        let own = heir.entry.entered.statement_id_bytes;
+        heir.entry.entered.statement_id_bytes = held.to_bytes();
+        if heir.entry.entered.chain_root_bytes == own {
+            heir.entry.entered.chain_root_bytes = held.to_bytes();
+        }
+        heir.entry.folded_into_bytes = None;
+        heirs.push((heir.claim, StatementId::from_bytes(own)));
+    }
+    heirs
+}
+
+/// Retire the live row of a withdrawn claim: it keeps only its own evidence,
+/// leaves the indexes a current claim is listed in and is tombstoned. Returns
+/// the row and its evidence as they stood before.
+fn retire_withdrawn(
+    wtxn: &StatementWriteTransaction,
+    scope: RowScope,
+    row: &StatementMetadata,
+    entered: &StatementMetadata,
+    reason: TombstoneReason,
+    at_unix_nanos: u64,
+) -> Result<(StatementMetadata, Vec<EvidenceEntry>), StatementOpError> {
+    let reference = statement_from_metadata(row)
+        .ok_or(StatementOpError::DecodeFailed)?
+        .evidence;
+    let had = super::super::evidence::read_evidence_entries_w(wtxn, scope, &reference)?;
+    let own = own_entries(entered)?;
+    let mut m = row.clone();
+    let mut restored =
+        super::restore_evidence(wtxn, &mut m, own.clone(), &reference, at_unix_nanos)?;
+    restored.confidence = m.confidence;
+    wtxn.open_statement_rows_mut()?
+        .put_graph_row(&m.statement_id_bytes, &m)?;
+    for entry in &had {
+        if !own.iter().any(|e| e.memory_id == entry.memory_id) {
+            wtxn.set_statement_evidence(&m, entry.memory_id.to_be_bytes(), false)?;
+        }
+    }
+    super::super::tombstone::statement_tombstone(
+        wtxn,
+        StatementId::from_bytes(m.statement_id_bytes),
+        reason,
+        at_unix_nanos,
+    )?;
+    Ok((row.clone(), had))
+}
+
+/// Run the fold over `steps` in origin order with each claim kind's facts
+/// and the scope's declared hierarchy, and return its contest.
+fn fold(
+    wtxn: &StatementWriteTransaction,
+    scope: RowScope,
+    subject: EntityId,
+    pred: &Predicate,
+    steps: &mut [Step],
+) -> Result<Contest, StatementOpError> {
+    let mut kinds: BTreeMap<u8, PredicateFacts> = BTreeMap::new();
+    for step in steps.iter() {
+        if let std::collections::btree_map::Entry::Vacant(slot) = kinds.entry(step.entered.kind) {
+            let single = crate::schema::kind::kind_supersedes_w(
+                wtxn,
+                StatementKind::from_u8(step.entered.kind),
+            )?;
+            slot.insert(predicate_facts(single, pred));
+        }
+    }
+    Ok(
+        match crate::schema::hierarchy::DeclaredHierarchyW::open(wtxn, scope) {
+            Ok(h) => run(steps, &kinds, &h, subject),
+            Err(_) => run(steps, &kinds, &NoHierarchy, subject),
+        },
+    )
+}
+
 fn step_of(
     claim: ClaimOrigin,
     at: u64,
@@ -240,9 +480,10 @@ fn cell_rows(
 }
 
 /// Whether the cell's rows, evidence and contest are exactly what its logged
-/// claims folded to: every row logged and live, every logged row present,
-/// any contest pending over logged claims only, and every row's evidence its
-/// own entries and those of the claims folded into it.
+/// claims folded to: every live row logged, every logged row present and
+/// live, any contest pending over logged claims only, and every row's
+/// evidence its own entries and those of the claims folded into it. A
+/// retired row no logged claim holds (a withdrawn write's) takes no part.
 fn is_fold_of_log(
     wtxn: &StatementWriteTransaction,
     scope: RowScope,
@@ -262,8 +503,12 @@ fn is_fold_of_log(
         }
     }
     for (id, row) in rows {
-        if !is_logged(*id) || row.is_tombstoned() || row.scope() != scope {
+        if row.scope() != scope {
             return Ok(false);
+        }
+        match (is_logged(*id), row.is_tombstoned()) {
+            (true, false) | (false, true) => {}
+            (true, true) | (false, false) => return Ok(false),
         }
     }
     for claim in logged {

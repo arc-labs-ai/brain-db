@@ -36,8 +36,8 @@ use crate::impl_redb_rkyv_value;
 use crate::tables::entity_mention::{NameTag, NAME_TAG_LEN, NO_NAME_TAG};
 use crate::tables::scope::RowScope;
 use brain_core::{
-    Entity, EntityAttributes, EntityId, EntityKind, EntityType, EntityTypeId, NamespaceId, SpaceId,
-    SubjectId,
+    Entity, EntityAttributes, EntityId, EntityKind, EntityType, EntityTypeId, MemoryId,
+    NamespaceId, SpaceId, SubjectId,
 };
 use redb::TableDefinition;
 
@@ -68,6 +68,50 @@ type TrigramKey = (u32, [u8; 16], u32, [u8; 3], [u8; 16]);
 
 pub const ENTITIES_TABLE: TableDefinition<'static, [u8; 16], EntityMetadata> =
     TableDefinition::new("entities");
+
+/// `(namespace_id, space_id_bytes, EntityId, kind digest, origin LSN,
+/// MemoryId)`.
+pub type KindVoteKey = (u32, [u8; 16], [u8; 16], [u8; 16], u64, [u8; 16]);
+
+/// One row per derived memory that gave an entity a kind: the entity, the
+/// kind's digest, the origin of the write the memory came from and the
+/// memory. A memory votes once per entity and kind; the earliest remaining
+/// vote of a kind is the kind's first origin, so withdrawing a memory's vote
+/// leaves the kind as the remaining votes decide it.
+pub const ENTITY_KIND_VOTES_TABLE: TableDefinition<'static, KindVoteKey, ()> =
+    TableDefinition::new("entity_kind_votes");
+
+/// The vote `memory`, written at origin LSN `origin`, cast for `kind` on
+/// `entity`.
+#[must_use]
+pub fn kind_vote_key(
+    scope: RowScope,
+    entity: EntityId,
+    kind: &str,
+    origin: u64,
+    memory: MemoryId,
+) -> KindVoteKey {
+    let mut digest = [0; 16];
+    digest.copy_from_slice(&blake3::hash(kind.as_bytes()).as_bytes()[..16]);
+    (
+        scope.namespace_id,
+        scope.space_id_bytes,
+        entity.to_bytes(),
+        digest,
+        origin,
+        memory.to_be_bytes(),
+    )
+}
+
+/// Every vote of one scope, for a space purge.
+#[must_use]
+pub fn kind_votes_scope_bounds(scope: RowScope) -> (KindVoteKey, KindVoteKey) {
+    let (ns, sp) = (scope.namespace_id, scope.space_id_bytes);
+    (
+        (ns, sp, [0; 16], [0; 16], 0, [0; 16]),
+        (ns, sp, [0xFF; 16], [0xFF; 16], u64::MAX, [0xFF; 16]),
+    )
+}
 
 /// `(namespace_id, space_id_bytes, entity_type_id, name_tag)` →
 /// `EntityId.to_bytes()`.
@@ -344,6 +388,43 @@ impl EntityMetadata {
             .expect("the kind just recorded");
         if held.is_none_or(|held| held.rank() < best.rank()) {
             self.kind = Some(best.kind.clone());
+        }
+        true
+    }
+
+    /// Withdraws one memory's evidence for `kind`, leaving `first_origin` as
+    /// the kind's earliest remaining derived write ([`KindEvidence::NO_ORIGIN`]
+    /// when none remains). A kind no memory gives any more leaves the
+    /// evidence. The entity takes the kind the remaining evidence ranks first;
+    /// its held kind stays on a tie, and an entity no evidence names has no
+    /// kind from it. Returns whether the row changed.
+    pub fn withdraw_kind_evidence(&mut self, kind: &str, first_origin: u64) -> bool {
+        let Some(at) = self.kind_evidence.iter().position(|held| held.kind == kind) else {
+            return false;
+        };
+        let evidence = &mut self.kind_evidence[at];
+        evidence.memories = evidence.memories.saturating_sub(1);
+        evidence.first_origin = first_origin;
+        if evidence.memories == 0 {
+            self.kind_evidence.remove(at);
+        }
+        let held = self.kind.as_deref().and_then(|held| {
+            self.kind_evidence
+                .iter()
+                .find(|evidence| evidence.kind == held)
+        });
+        let best = self
+            .kind_evidence
+            .iter()
+            .max_by_key(|evidence| evidence.rank());
+        match (held, best) {
+            (_, None) => {
+                if self.kind.as_deref() == Some(kind) {
+                    self.kind = None;
+                }
+            }
+            (Some(held), Some(best)) if held.rank() >= best.rank() => {}
+            (_, Some(best)) => self.kind = Some(best.kind.clone()),
         }
         true
     }

@@ -12,9 +12,9 @@
 //! contributed is no longer a fold of its log, and a late claim there settles
 //! in arrival order.
 
-use brain_core::derivation_order::ClaimOrigin;
+use brain_core::derivation_order::{ClaimOrigin, OriginKey};
 use brain_core::nodes::statement::EvidenceSpan;
-use brain_core::{EntityId, EvidenceRef, PredicateId, StatementId};
+use brain_core::{EntityId, EvidenceRef, MemoryId, PredicateId, StatementId};
 use redb::{ReadableTable, TableDefinition, WriteTransaction};
 
 use crate::tables::scope::RowScope;
@@ -30,6 +30,15 @@ pub type CellLogKey = (u32, [u8; 16], [u8; 16], u32, [u8; 12], [u8; 16]);
 #[allow(clippy::type_complexity)] // a redb composite-key tuple
 pub const CELL_LOG_TABLE: TableDefinition<'static, CellLogKey, CellLogEntry> =
     TableDefinition::new("statement_cell_log");
+
+/// One key of [`CELL_LOG_BY_ORIGIN_TABLE`]: scope, the origin LSN of a
+/// write, then a cell it logged a claim in.
+pub type CellByOriginKey = (u32, [u8; 16], u64, [u8; 16], u32);
+
+/// The cells each write logged claims in, so a withdrawal of the write finds
+/// them without reading the cells it never entered.
+pub const CELL_LOG_BY_ORIGIN_TABLE: TableDefinition<'static, CellByOriginKey, ()> =
+    TableDefinition::new("statement_cell_log_by_origin");
 
 /// A claim as it entered its cell, and where it stands in the cell's fold.
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
@@ -88,6 +97,16 @@ impl LoggedClaim {
     pub fn folded_into(&self) -> Option<StatementId> {
         self.entry.folded_into_bytes.map(StatementId::from_bytes)
     }
+
+    /// Whether the claim was derived from `memory`: its own evidence cites it.
+    #[must_use]
+    pub fn derived_from(&self, memory: MemoryId) -> bool {
+        self.entry
+            .entered
+            .evidence_inline
+            .iter()
+            .any(|e| e.memory_id_bytes == memory.to_be_bytes())
+    }
 }
 
 fn cell_bounds(
@@ -115,6 +134,70 @@ pub fn cell_log_scope_bounds(scope: RowScope) -> (CellLogKey, CellLogKey) {
         (ns, sp, [0; 16], 0, [0; 12], [0; 16]),
         (ns, sp, [0xFF; 16], u32::MAX, [0xFF; 12], [0xFF; 16]),
     )
+}
+
+/// Every key of one scope in [`CELL_LOG_BY_ORIGIN_TABLE`], for a space purge.
+#[must_use]
+pub fn cell_by_origin_scope_bounds(scope: RowScope) -> (CellByOriginKey, CellByOriginKey) {
+    let (ns, sp) = (scope.namespace_id, scope.space_id_bytes);
+    (
+        (ns, sp, 0, [0; 16], 0),
+        (ns, sp, u64::MAX, [0xFF; 16], u32::MAX),
+    )
+}
+
+/// The cells the write at `origin` logged claims in.
+pub fn origin_cells(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    origin: OriginKey,
+) -> Result<Vec<(EntityId, PredicateId)>, StatementOpError> {
+    let (ns, sp, lsn) = (scope.namespace_id, scope.space_id_bytes, origin.lsn());
+    let t = wtxn.open_table(CELL_LOG_BY_ORIGIN_TABLE)?;
+    let mut out = Vec::new();
+    for row in t.range((ns, sp, lsn, [0; 16], 0)..=(ns, sp, lsn, [0xFF; 16], u32::MAX))? {
+        let key = row?.0.value();
+        out.push((EntityId::from_bytes(key.3), PredicateId::from(key.4)));
+    }
+    Ok(out)
+}
+
+/// Remove the claims `memory`, derived from the write at `origin`, logged in
+/// one cell, and return them in origin order.
+pub fn take_origin(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    subject: EntityId,
+    predicate: PredicateId,
+    origin: OriginKey,
+    memory: MemoryId,
+) -> Result<Vec<LoggedClaim>, StatementOpError> {
+    let (taken, kept): (Vec<LoggedClaim>, Vec<LoggedClaim>) =
+        cell_claims(wtxn, scope, subject, predicate)?
+            .into_iter()
+            .filter(|logged| logged.claim.origin() == origin)
+            .partition(|logged| logged.derived_from(memory));
+    let mut log = wtxn.open_table(CELL_LOG_TABLE)?;
+    for logged in &taken {
+        log.remove(&(
+            scope.namespace_id,
+            scope.space_id_bytes,
+            subject.to_bytes(),
+            predicate.raw(),
+            logged.claim.to_be_bytes(),
+            logged.entry.entered.statement_id_bytes,
+        ))?;
+    }
+    if kept.is_empty() {
+        wtxn.open_table(CELL_LOG_BY_ORIGIN_TABLE)?.remove(&(
+            scope.namespace_id,
+            scope.space_id_bytes,
+            origin.lsn(),
+            subject.to_bytes(),
+            predicate.raw(),
+        ))?;
+    }
+    Ok(taken)
 }
 
 /// Whether the cell logs a claim derived from a write after `claim`'s. A
@@ -182,6 +265,27 @@ pub fn entered(
     Some(entered)
 }
 
+/// Remove one claim's log entry, leaving the write's place in the
+/// by-origin index.
+pub fn remove(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    subject: EntityId,
+    predicate: PredicateId,
+    claim: ClaimOrigin,
+    id: StatementId,
+) -> Result<(), StatementOpError> {
+    wtxn.open_table(CELL_LOG_TABLE)?.remove(&(
+        scope.namespace_id,
+        scope.space_id_bytes,
+        subject.to_bytes(),
+        predicate.raw(),
+        claim.to_be_bytes(),
+        id.to_bytes(),
+    ))?;
+    Ok(())
+}
+
 /// Write or rewrite one claim's log entry.
 pub fn put(
     wtxn: &WriteTransaction,
@@ -199,5 +303,15 @@ pub fn put(
         entry.entered.statement_id_bytes,
     );
     wtxn.open_table(CELL_LOG_TABLE)?.insert(&key, entry)?;
+    wtxn.open_table(CELL_LOG_BY_ORIGIN_TABLE)?.insert(
+        &(
+            scope.namespace_id,
+            scope.space_id_bytes,
+            claim.origin().lsn(),
+            subject.to_bytes(),
+            entry.entered.predicate_id,
+        ),
+        &(),
+    )?;
     Ok(())
 }

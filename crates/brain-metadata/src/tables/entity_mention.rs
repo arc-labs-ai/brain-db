@@ -1318,8 +1318,42 @@ pub fn set_citation_archived(
         return Err(MentionStorageError::RowKeyMismatch);
     }
     validate_citation_indexes(wtxn, row.scope(), &row)?;
+    let stable_key = row.stable_key();
     table.insert(&key, &row.with_archived(archived))?;
+    drop(table);
+    resight_spelling(wtxn, stable_key)?;
     Ok(true)
+}
+
+/// Make a spelling's sighting the earliest sighting of its citations that
+/// are not archived, so a spelling whose earliest contributor left is
+/// sighted where it would be had that memory never cited it. A spelling no
+/// readable citation holds keeps its sighting.
+fn resight_spelling(wtxn: &WriteTransaction, key: MentionKey) -> Result<(), MentionStorageError> {
+    let earliest = {
+        let citations = wtxn.open_table(ENTITY_MENTION_CITATIONS_TABLE)?;
+        let (lo, hi) = citations_for_mention_bounds(key);
+        let mut earliest: Option<MentionSighting> = None;
+        for entry in citations.range(lo..=hi)? {
+            let citation = entry?.1.value();
+            if !citation.is_archived() {
+                earliest =
+                    Some(earliest.map_or(citation.sighting(), |e| e.min(citation.sighting())));
+            }
+        }
+        earliest
+    };
+    let Some(earliest) = earliest else {
+        return Ok(());
+    };
+    let mut mentions = wtxn.open_table(ENTITY_MENTIONS_TABLE)?;
+    let Some(spelling) = mentions.get(&key)?.map(|guard| guard.value()) else {
+        return Ok(());
+    };
+    if spelling.sighting() != earliest {
+        mentions.insert(&key, &spelling.with_sighting(earliest))?;
+    }
+    Ok(())
 }
 
 /// Remove one citation and its indexes. Remove its stable spelling and
@@ -1367,6 +1401,7 @@ pub fn remove_citation(
     };
     drop(citations);
     let spelling_removed = if has_more {
+        resight_spelling(wtxn, citation.stable_key())?;
         false
     } else {
         let mut mentions = wtxn.open_table(ENTITY_MENTIONS_TABLE)?;
@@ -1942,6 +1977,10 @@ pub struct MentionCitationRow {
     recorded_at_unix_nanos: u64,
     sealed_attributes: MentionSeal,
     flags: u32,
+    /// The instant of [`Self::sighting`].
+    sighted_at_unix_nanos: u64,
+    /// The claim place of [`Self::sighting`].
+    sighted_claim: [u8; ClaimOrigin::ENCODED_LEN],
 }
 
 impl MentionCitationRow {
@@ -1964,6 +2003,26 @@ impl MentionCitationRow {
             recorded_at_unix_nanos: citation.recorded_at_unix_nanos,
             sealed_attributes,
             flags: 0,
+            sighted_at_unix_nanos: stable.sighted_at_unix_nanos,
+            sighted_claim: stable.sighted_claim,
+        }
+    }
+
+    /// The citation whose memory sighted its spelling at `sighting`.
+    #[must_use]
+    pub fn with_sighting(mut self, sighting: MentionSighting) -> Self {
+        self.sighted_at_unix_nanos = sighting.at_unix_nanos;
+        self.sighted_claim = sighting.claim;
+        self
+    }
+
+    /// Where this citation's memory sighted the spelling in its space's write
+    /// order.
+    #[must_use]
+    pub const fn sighting(&self) -> MentionSighting {
+        MentionSighting {
+            at_unix_nanos: self.sighted_at_unix_nanos,
+            claim: self.sighted_claim,
         }
     }
 

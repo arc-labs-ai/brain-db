@@ -991,6 +991,34 @@ pub fn relation_create_ordered(
     Ok(settled)
 }
 
+/// Withdraw every relation `memory`, derived from the write at `origin`,
+/// logged in `scope`'s edge groups, so each group ends as if the memory had
+/// never been written: a group
+/// that is a fold of its log is folded again without the write's relations,
+/// and the rows they held are unlinked and tombstoned at `at_unix_nanos`;
+/// any other group only loses the write's log entries. Returns each row
+/// tombstoned, as it stood before.
+pub fn relation_withdraw_origin(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    origin: brain_core::derivation_order::OriginKey,
+    memory: MemoryId,
+    at_unix_nanos: u64,
+) -> Result<Vec<HistoryRelation>, RelationOpError> {
+    let mut tombstoned = Vec::new();
+    for group in edge_log::origin_groups(wtxn, scope, origin)? {
+        tombstoned.extend(edge_refold::withdraw(
+            wtxn,
+            scope,
+            group,
+            origin,
+            memory,
+            at_unix_nanos,
+        )?);
+    }
+    Ok(tombstoned)
+}
+
 /// Settle the prepared `to_insert` (the caller's `r` with its endpoints
 /// oriented and ordered) against the relations as they stand: fold it into
 /// the same qualified relation, requalify one stated with another modality,

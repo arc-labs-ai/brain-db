@@ -79,7 +79,9 @@ fn commit(db: &MetadataDb, id: EntityId, name: &str, c: &Contribution, committed
         Ok(()) => {}
         Err(EntityOpError::DuplicateNameTag { existing, .. }) if existing == id => {
             if let Some(kind) = &kind {
-                entity_record_kind_evidence(&wtxn, id, kind, OriginKey::new(c.origin)).unwrap();
+                let vote = OriginKey::new(c.origin)
+                    .map(|origin| (origin, MemoryId::from_raw(u128::from(c.origin))));
+                entity_record_kind_evidence(&wtxn, id, kind, vote).unwrap();
             }
             entity_mention_record_ordered(&wtxn, keys, id, &mention(name), order(c.origin, 0))
                 .unwrap();

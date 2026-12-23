@@ -7,13 +7,25 @@
 //! derivation time, and the group's rows are rewritten to the result. A
 //! relation the fold makes a contribution to another but that already has a
 //! row keeps it, superseded by the relation it folds into, as it was entered.
+//!
+//! A withdrawn write leaves its groups as if it had never been written: its
+//! relations leave the log, the remaining relations are folded again in
+//! origin order, each row's evidence becomes its own and that of the
+//! relations folded into it, and every row the write's relations held is
+//! unlinked and tombstoned.
 
-use brain_core::derivation_order::ClaimOrigin;
-use brain_core::{canonical_pair, EntityId, RelationId};
+use brain_core::derivation_order::{ClaimOrigin, OriginKey};
+use brain_core::{
+    canonical_pair, EdgeKindRef, EntityId, MemoryId, NodeRef, RelationId, RelationTypeId,
+};
 use redb::{ReadableTable, WriteTransaction};
 
+use crate::space_history::HistoryRelation;
 use crate::space_stats::GraphRowTable;
-use crate::tables::relation::{RelationMetadata, RELATION_METADATA_TABLE};
+use crate::tables::edge::{unlink, EDGES_REVERSE_TABLE, EDGES_TABLE};
+use crate::tables::relation::{
+    RelationMetadata, RELATION_BY_EVIDENCE_TABLE, RELATION_METADATA_TABLE,
+};
 use crate::tables::scope::RowScope;
 
 use super::super::edge_log::{self, EdgeGroup, EdgeLogEntry};
@@ -76,7 +88,7 @@ pub fn refold(
             });
         }
     }
-    if !is_fold_of_log(wtxn, scope, group, &steps)? {
+    if !is_fold_of_log(wtxn, scope, group, &steps, &[])? {
         return Ok(None);
     }
     let incoming = steps.partition_point(|s| s.claim < arriving.claim);
@@ -95,8 +107,11 @@ pub fn refold(
     );
 
     run(&mut steps);
+    // The arriving relation's own evidence joins the row it lands in when
+    // its derivation records it.
+    let arriving_id = steps[incoming].id;
     for step in &steps {
-        write_step(wtxn, scope, &steps, step)?;
+        write_step_with_evidence(wtxn, scope, &steps, step, Some(arriving_id), &[])?;
     }
     for step in &steps {
         let Some(was) = step.logged_into else {
@@ -124,15 +139,262 @@ pub fn refold(
     ))
 }
 
+/// Withdraw the relations the write at `origin` logged in `group`, after the
+/// write's evidence was withdrawn from the group's rows. When the remaining
+/// relations' rows are a fold of the remaining log, they are folded again in
+/// origin order with each row's evidence its own and that of the relations
+/// folded into it, and every live row of a withdrawn relation is unlinked and
+/// tombstoned at `at_unix_nanos` with only its own evidence; each is returned
+/// as it stood before. Otherwise the relations only leave the log.
+pub fn withdraw(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    group: EdgeGroup,
+    origin: OriginKey,
+    memory: MemoryId,
+    at_unix_nanos: u64,
+) -> Result<Vec<HistoryRelation>, RelationOpError> {
+    let logged = edge_log::group_relations(wtxn, scope, group)?;
+    let is_write =
+        |l: &edge_log::LoggedRelation| l.claim.origin() == origin && l.derived_from(memory);
+    if !logged.iter().any(is_write) {
+        return Ok(Vec::new());
+    }
+    let written: Vec<ClaimOrigin> = logged
+        .iter()
+        .filter(|l| is_write(l))
+        .map(|l| l.claim)
+        .collect();
+    let mut steps = Vec::with_capacity(logged.len());
+    {
+        let rows = wtxn.open_table(RELATION_METADATA_TABLE)?;
+        for relation in logged {
+            let stored = rows.get(&relation.id.to_bytes())?.map(|g| g.value());
+            let logged_into = Some(relation.folded_into());
+            steps.push(Step {
+                claim: relation.claim,
+                id: relation.id,
+                at: relation.entry.at_unix_nanos,
+                state: relation.entry.entered.clone(),
+                entered: relation.entry.entered,
+                stored,
+                folded_into: None,
+                logged_into,
+            });
+        }
+    }
+    edge_log::take_origin(wtxn, scope, group, origin, memory)?;
+    let (withdrawn, mut steps): (Vec<Step>, Vec<Step>) =
+        steps.into_iter().partition(|s| written.contains(&s.claim));
+    let heirs = inherit_rows(&mut steps, &withdrawn);
+    for &(heir, own) in &heirs {
+        edge_log::remove(wtxn, scope, group, steps[heir].claim, own)?;
+    }
+    let renewed: Vec<RelationId> = heirs.iter().map(|&(heir, _)| steps[heir].id).collect();
+    if !is_fold_of_log(wtxn, scope, group, &steps, &withdrawn)? {
+        return Ok(Vec::new());
+    }
+    run(&mut steps);
+    for step in &steps {
+        write_step_with_evidence(wtxn, scope, &steps, step, None, &renewed)?;
+    }
+    for step in &steps {
+        let Some(was) = step.logged_into else {
+            continue;
+        };
+        let now = step.folded_into.map(|into| steps[into].id);
+        if was != now {
+            let entry = EdgeLogEntry {
+                entered: step.entered.clone(),
+                at_unix_nanos: step.at,
+                folded_into_bytes: now.map(RelationId::to_bytes),
+            };
+            edge_log::put(wtxn, scope, group, step.claim, step.id, &entry)?;
+        }
+    }
+    let mut tombstoned = Vec::new();
+    for step in &withdrawn {
+        // A remaining relation that entered the same id holds the row.
+        if steps.iter().any(|s| s.id == step.id) {
+            continue;
+        }
+        let Some(stored) = &step.stored else {
+            continue;
+        };
+        if stored.is_tombstoned() {
+            continue;
+        }
+        tombstoned.push(super::relation_before_image(step.id, stored)?);
+        retire_withdrawn(wtxn, scope, step, stored, at_unix_nanos)?;
+    }
+    tracing::debug!(
+        target: "brain_metadata::relation",
+        relations = steps.len(),
+        withdrawn = withdrawn.len(),
+        "edge group re-folded without a withdrawn write",
+    );
+    Ok(tombstoned)
+}
+
+/// Hand each live row a withdrawn relation held to its heir: the earliest
+/// remaining relation folded into it that has no row of its own. The heir
+/// enters under the row's id, so the row, its edges and every reference to it
+/// carry on as the heir's. Returns each heir's position and its own id.
+fn inherit_rows(steps: &mut [Step], withdrawn: &[Step]) -> Vec<(usize, RelationId)> {
+    let mut heirs = Vec::new();
+    for gone in withdrawn {
+        let Some(stored) = gone.stored.as_ref().filter(|row| !row.is_tombstoned()) else {
+            continue;
+        };
+        if steps.iter().any(|s| s.id == gone.id) {
+            continue;
+        }
+        let Some(at) = steps
+            .iter()
+            .position(|s| s.logged_into == Some(Some(gone.id)) && s.stored.is_none())
+        else {
+            continue;
+        };
+        let heir = &mut steps[at];
+        let own = heir.id;
+        heir.id = gone.id;
+        heir.stored = Some(stored.clone());
+        if heir.entered.chain_root_bytes == own.to_bytes() {
+            heir.entered.chain_root_bytes = gone.id.to_bytes();
+        }
+        heirs.push((at, own));
+    }
+    heirs
+}
+
+/// Unlink and tombstone the live row of a withdrawn relation, leaving it only
+/// its own evidence.
+fn retire_withdrawn(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    step: &Step,
+    stored: &RelationMetadata,
+    at_unix_nanos: u64,
+) -> Result<(), RelationOpError> {
+    let mut row = stored.clone();
+    set_evidence(
+        wtxn,
+        scope,
+        step.id,
+        &mut row,
+        &step.entered.evidence_inline,
+    )?;
+    wtxn.open_table(RELATION_METADATA_TABLE)?
+        .put_graph_row(wtxn, &step.id.to_bytes(), &row)?;
+    let (from, to) = endpoints(&row);
+    let kind = EdgeKindRef::Typed(RelationTypeId::from(row.relation_type_id));
+    let mut edges = wtxn.open_table(EDGES_TABLE)?;
+    let mut reverse = wtxn.open_table(EDGES_REVERSE_TABLE)?;
+    unlink(
+        &mut edges,
+        &mut reverse,
+        NodeRef::Entity(from),
+        kind,
+        NodeRef::Entity(to),
+        step.id.to_bytes(),
+    )?;
+    if row.is_symmetric() && from != to {
+        unlink(
+            &mut edges,
+            &mut reverse,
+            NodeRef::Entity(to),
+            kind,
+            NodeRef::Entity(from),
+            step.id.to_bytes(),
+        )?;
+    }
+    drop((edges, reverse));
+    super::relation_tombstone(wtxn, step.id, at_unix_nanos)
+}
+
+/// Make `row`'s evidence exactly `evidence`, keeping the evidence index in
+/// step.
+fn set_evidence(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    id: RelationId,
+    row: &mut RelationMetadata,
+    evidence: &[[u8; 16]],
+) -> Result<(), RelationOpError> {
+    let mut index = wtxn.open_table(RELATION_BY_EVIDENCE_TABLE)?;
+    let (ns, sp) = (scope.namespace_id, scope.space_id_bytes);
+    for memory in &row.evidence_inline {
+        if !evidence.contains(memory) {
+            index.remove(&(ns, sp, *memory, id.to_bytes()))?;
+        }
+    }
+    for memory in evidence {
+        if !row.evidence_inline.contains(memory) {
+            index.insert(&(ns, sp, *memory, id.to_bytes()), &())?;
+        }
+    }
+    row.evidence_inline = evidence.to_vec();
+    Ok(())
+}
+
+/// [`write_step`], with a row's evidence its own and that of the relations
+/// the fold folded into it, `pending` aside.
+fn write_step_with_evidence(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    steps: &[Step],
+    step: &Step,
+    pending: Option<RelationId>,
+    renewed: &[RelationId],
+) -> Result<(), RelationOpError> {
+    write_step(wtxn, scope, steps, step, renewed)?;
+    let Some(at) = steps.iter().position(|s| s.id == step.id) else {
+        return Ok(());
+    };
+    let mut evidence: Vec<[u8; 16]> = step.entered.evidence_inline.clone();
+    if step.folded_into.is_none() {
+        let memories = wtxn.open_table(crate::tables::memory::MEMORIES_TABLE)?;
+        for folded in steps
+            .iter()
+            .filter(|s| s.folded_into == Some(at) && Some(s.id) != pending)
+        {
+            for memory in &folded.entered.evidence_inline {
+                // A forgotten memory witnesses nothing until it is restored.
+                let active = memories.get(memory)?.is_some_and(|row| {
+                    row.value().flags & crate::tables::memory::flags::ACTIVE != 0
+                });
+                if active && !evidence.contains(memory) {
+                    evidence.push(*memory);
+                }
+            }
+        }
+    }
+    let row = wtxn
+        .open_table(RELATION_METADATA_TABLE)?
+        .get(&step.id.to_bytes())?
+        .map(|g| g.value());
+    let Some(mut row) = row else {
+        return Ok(());
+    };
+    if row.evidence_inline == evidence {
+        return Ok(());
+    }
+    set_evidence(wtxn, scope, step.id, &mut row, &evidence)?;
+    wtxn.open_table(RELATION_METADATA_TABLE)?
+        .put_graph_row(wtxn, &step.id.to_bytes(), &row)?;
+    Ok(())
+}
+
 /// Whether the group's rows are exactly what its logged relations folded to:
 /// every logged relation that is a row of its own present and live, and
 /// every current relation of the type between the pair, either way round,
-/// logged.
+/// logged or one of the `withdrawn` relations about to be retired.
 fn is_fold_of_log(
     wtxn: &WriteTransaction,
     scope: RowScope,
     group: EdgeGroup,
     steps: &[Step],
+    withdrawn: &[Step],
 ) -> Result<bool, RelationOpError> {
     for step in steps {
         match &step.stored {
@@ -145,7 +407,7 @@ fn is_fold_of_log(
     let (from, to) = group.pair();
     for (a, b) in [(from, to), (to, from)] {
         for (id, _) in current_relations_keyed(wtxn, scope, group.relation_type(), a, b)? {
-            if !steps.iter().any(|step| step.id == id) {
+            if !steps.iter().chain(withdrawn).any(|step| step.id == id) {
                 return Ok(false);
             }
         }
@@ -245,12 +507,14 @@ fn standing(row: &RelationMetadata) -> Standing {
 }
 
 /// Write one step's row as the fold left it. A row whose standing did not
-/// change keeps its window.
+/// change keeps its window, unless its successor is one of the `renewed`
+/// rows a withdrawn relation handed to an heir.
 fn write_step(
     wtxn: &WriteTransaction,
     scope: RowScope,
     steps: &[Step],
     step: &Step,
+    renewed: &[RelationId],
 ) -> Result<(), RelationOpError> {
     let desired = match step.folded_into {
         Some(into) => {
@@ -276,7 +540,10 @@ fn write_step(
     let mut desired = desired;
     desired.flags = stored.flags;
     desired.evidence_inline.clone_from(&stored.evidence_inline);
-    if standing(&desired) == standing(stored) {
+    let successor_renewed = desired
+        .superseded_by_bytes
+        .is_some_and(|next| renewed.iter().any(|id| id.to_bytes() == next));
+    if standing(&desired) == standing(stored) && !successor_renewed {
         desired.valid_to_unix_nanos = stored.valid_to_unix_nanos;
     }
     if &desired != stored {

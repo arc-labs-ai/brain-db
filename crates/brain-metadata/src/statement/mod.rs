@@ -20,8 +20,12 @@
 //! - [`embed_text`]: the canonical text the Statement HNSW embeds.
 
 mod cell;
+pub use cell::{withdraw_origin_claims, CellWithdrawn};
 mod cell_log;
-pub use cell_log::{cell_log_scope_bounds, CellLogEntry, CellLogKey, CellOrder, CELL_LOG_TABLE};
+pub use cell_log::{
+    cell_by_origin_scope_bounds, cell_log_scope_bounds, CellLogEntry, CellLogKey, CellOrder,
+    CELL_LOG_BY_ORIGIN_TABLE, CELL_LOG_TABLE,
+};
 pub mod crud;
 pub mod embed_text;
 pub mod evidence;

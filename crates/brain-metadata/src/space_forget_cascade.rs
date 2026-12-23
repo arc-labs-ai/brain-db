@@ -22,6 +22,12 @@
 //! - its pending schema rebuild ticket is canceled. The extraction queue row
 //!   survives only while the original write still owes extraction settlement.
 //!
+//! A hard FORGET also withdraws the memory's place in write order: its claims
+//! leave the cell log and its relations the edge log, the cells and edge
+//! groups they entered are folded again without them, and its kind votes
+//! leave the entities it named, so those end as if it had never been
+//! written. A re-derivation withdraws its previous set the same way.
+//!
 //! A hard FORGET also removes the memory from every shared related group
 //! (shared entity, relation pair, exchange); a soft FORGET keeps those
 //! memberships so a restore lists the memory again.
@@ -39,6 +45,7 @@
 use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 
 use crate::StatementWriteTransaction;
+use brain_core::derivation_order::OriginKey;
 use brain_core::truth::WriterChannel;
 use brain_core::{
     EdgeKindRef, EntityId, EntityTypeId, EvidenceEntry, EvidenceOverflowId, EvidenceRef, MemoryId,
@@ -53,12 +60,12 @@ use crate::cascade::{
 };
 use crate::entity::lifecycle::{entity_archive_memory, entity_forget_revert};
 use crate::entity::ops::{
-    entity_identity_get_inside_wtxn, entity_merged_from_inside_wtxn, EntityOpError,
-    MERGE_REDIRECT_MAX_HOPS,
+    entity_identity_get_inside_wtxn, entity_merged_from_inside_wtxn, entity_withdraw_kind_votes,
+    EntityOpError, MERGE_REDIRECT_MAX_HOPS,
 };
 use crate::evidence_reclaim::{read_statement_evidence_entries_w, rescore_after_evidence_removal};
 use crate::extraction::queue::{extraction_queue_remove, ExtractionQueueError};
-use crate::relation::ops::{relation_before_image, relation_tombstone};
+use crate::relation::ops::{relation_before_image, relation_tombstone, relation_withdraw_origin};
 use crate::space_assertion::AssertionProjection;
 use crate::space_derivation::{
     discard_document, outstanding_extraction_write, SpaceDerivationCorruption, SpaceDerivationError,
@@ -69,7 +76,8 @@ use crate::space_schema::{SchemaRebuildError, SchemaRebuildState};
 use crate::space_settlement::SettlementError;
 use crate::space_stats::GraphRowTable;
 use crate::statement::{
-    pack_evidence_entries, reclaim_evidence_overflow, statement_tombstone, StatementOpError,
+    pack_evidence_entries, reclaim_evidence_overflow, statement_tombstone, withdraw_origin_claims,
+    StatementOpError,
 };
 use crate::tables::edge::{
     derived_by, link, origin, unlink, zero_disambiguator, EdgeData, EdgeKey, EDGES_REVERSE_TABLE,
@@ -131,6 +139,82 @@ fn forgotten_class_tags_memory_bounds(
         (ns, space, memory, [0; 16], 0),
         (ns, space, memory, [0xff; 16], u32::MAX),
     )
+}
+
+/// What withdrawing a write's place in write order did beyond withdrawing its
+/// evidence.
+#[derive(Default)]
+pub struct OriginWithdrawal {
+    /// Rows of the write's claims a re-folded cell retired, each as it stood
+    /// before.
+    pub statements_retired: Vec<HistoryStatement>,
+    /// Rows of the write's relations a re-folded group tombstoned, each as it
+    /// stood before.
+    pub relations_tombstoned: Vec<HistoryRelation>,
+}
+
+/// Withdraw the kind votes the write at `origin` cast on the entities
+/// `memory` cites, so each entity holds the kind the remaining evidence gives
+/// it. Runs while the memory's citations still name those entities.
+pub fn withdraw_origin_votes(
+    txn: &WriteTransaction,
+    scope: RowScope,
+    memory: MemoryId,
+    origin: OriginKey,
+) -> Result<(), SpaceDerivationError> {
+    let entities: BTreeSet<EntityId> = {
+        let index = txn.open_table(ENTITY_MENTIONS_BY_MEMORY_TABLE)?;
+        let (lo, hi) = mentions_of_memory_bounds(scope, memory);
+        let mut entities = BTreeSet::new();
+        for entry in index.range(lo..=hi)? {
+            entities.insert(EntityId::from_bytes(entry?.0.value().3));
+        }
+        entities
+    };
+    for entity in entities {
+        entity_withdraw_kind_votes(txn, entity, (origin, memory))?;
+    }
+    Ok(())
+}
+
+/// Withdraw the claims and relations `memory`, derived from the write at
+/// `origin`, logged, after its evidence was withdrawn: every cell and edge group they entered is folded
+/// again without them where its rows are a fold of its log, and their rows
+/// are retired with `reason` at `at`.
+pub fn withdraw_origin_order(
+    txn: &StatementWriteTransaction,
+    scope: RowScope,
+    memory: MemoryId,
+    origin: OriginKey,
+    reason: TombstoneReason,
+    at: u64,
+) -> Result<OriginWithdrawal, SpaceDerivationError> {
+    let cells = withdraw_origin_claims(txn, scope, origin, memory, reason, at)?;
+    let relations_tombstoned = relation_withdraw_origin(txn, scope, origin, memory, at)?;
+    tracing::debug!(
+        target: "brain_metadata::statement",
+        origin = origin.lsn(),
+        cells_refolded = cells.refolded,
+        statements_retired = cells.retired.len(),
+        relations_tombstoned = relations_tombstoned.len(),
+        "write withdrawn from write order",
+    );
+    Ok(OriginWithdrawal {
+        statements_retired: cells
+            .retired
+            .iter()
+            .map(|(row, evidence)| HistoryStatement {
+                id: row.statement_id_bytes,
+                confidence: row.confidence,
+                valid_from: row.valid_from_unix_nanos,
+                valid_to: row.valid_to_unix_nanos,
+                superseded_by: row.superseded_by_bytes,
+                tombstoned_at: row.tombstoned_at_unix_nanos,
+                evidence: evidence.clone(),
+            })
+            .collect(),
+        relations_tombstoned,
+    })
 }
 
 /// What withdrawing one source's evidence did to a statement.
@@ -631,6 +715,8 @@ pub enum SpaceForgetCascadeError {
     Settlement(#[from] SettlementError),
     #[error("related index: {0}")]
     Related(#[from] RelatedIndexError),
+    #[error("write-order withdrawal: {0}")]
+    Order(#[from] SpaceDerivationError),
     #[error("redb table: {0}")]
     Table(#[from] redb::TableError),
     #[error("redb storage: {0}")]
@@ -667,13 +753,35 @@ pub fn apply_space_forget_cascade(
         }
     };
     if transition == SpaceForgetTransition::HardFromSoft {
-        return Ok(SpaceForgetCascade {
+        let mut cascade = SpaceForgetCascade {
             undo_discarded: discard_forget_undo(wtxn, scope, memory_id)?,
             ..SpaceForgetCascade::default()
-        });
+        };
+        if let Some(origin) = memory_origin(wtxn, memory_id)? {
+            withdraw_origin_votes(wtxn, scope, memory_id, origin)?;
+            let ordered = withdraw_origin_order(
+                wtxn,
+                scope,
+                memory_id,
+                origin,
+                TombstoneReason::SourceMemoryForgotten,
+                forgot_at_unix_nanos,
+            )?;
+            record_order_withdrawal(&mut cascade, memory_id, ordered);
+        }
+        return Ok(cascade);
     }
     if let Some(undo) = undo {
         archive_assertions(wtxn, scope, memory_id, undo.grace_expiry_unix_nanos)?;
+    }
+    // A hard FORGET is final, so the memory leaves write order too; a soft
+    // one keeps its place for a restore.
+    let origin = match undo {
+        Some(_) => None,
+        None => memory_origin(wtxn, memory_id)?,
+    };
+    if let Some(origin) = origin {
+        withdraw_origin_votes(wtxn, scope, memory_id, origin)?;
     }
     let mut statements = cascade_forget_to_cited_statements(
         wtxn,
@@ -688,11 +796,22 @@ pub fn apply_space_forget_cascade(
     untag_unsupported_classes(wtxn, scope, memory_id, &cited, undo.is_some())?;
     let relations =
         cascade_forget_to_relations(wtxn, scope, memory_id, forgot_at_unix_nanos, undo)?;
+    let ordered = match origin {
+        Some(origin) => Some(withdraw_origin_order(
+            wtxn,
+            scope,
+            memory_id,
+            origin,
+            TombstoneReason::SourceMemoryForgotten,
+            forgot_at_unix_nanos,
+        )?),
+        None => None,
+    };
     let mut archive_history = archived.history_events;
     retain_standing_archives(wtxn, &mut archive_history)?;
     merge_history(&mut statements.history_events, archive_history);
     merge_history(&mut statements.history_events, relations.history_events);
-    Ok(SpaceForgetCascade {
+    let mut cascade = SpaceForgetCascade {
         history_events: statements.history_events,
         statements_tombstoned: statements.tombstoned_statement_ids,
         statements_evidence_dropped: statements.evidence_dropped,
@@ -701,7 +820,40 @@ pub fn apply_space_forget_cascade(
         relations_tombstoned: relations.relations_tombstoned,
         relations_evidence_dropped: relations.relations_evidence_dropped,
         undo_discarded: 0,
-    })
+    };
+    if let Some(ordered) = ordered {
+        record_order_withdrawal(&mut cascade, memory_id, ordered);
+    }
+    Ok(cascade)
+}
+
+/// Adds what withdrawing `memory`'s place in write order retired to the
+/// cascade's report and history.
+fn record_order_withdrawal(
+    cascade: &mut SpaceForgetCascade,
+    memory: MemoryId,
+    ordered: OriginWithdrawal,
+) {
+    for before in ordered.statements_retired {
+        cascade
+            .statements_tombstoned
+            .push(StatementId::from_bytes(before.id));
+        crate::cascade::record_cascade_change(
+            &mut cascade.history_events,
+            memory,
+            [],
+            crate::space_history::HistoryChange::FactRetracted(std::sync::Arc::new(before)),
+        );
+    }
+    for before in ordered.relations_tombstoned {
+        cascade.relations_tombstoned += 1;
+        crate::cascade::record_cascade_change(
+            &mut cascade.history_events,
+            memory,
+            [],
+            crate::space_history::HistoryChange::RelationTombstoned(before),
+        );
+    }
 }
 
 /// Reverse the cascade of a soft FORGET of `memory_id` when the memory is
@@ -768,6 +920,18 @@ fn restore_assertions(
         }
     }
     Ok(())
+}
+
+/// The origin of `memory`'s current revision: the LSN that encoded it.
+fn memory_origin(
+    wtxn: &WriteTransaction,
+    memory: MemoryId,
+) -> Result<Option<OriginKey>, SpaceForgetCascadeError> {
+    let row = wtxn
+        .open_table(crate::tables::memory::MEMORIES_TABLE)?
+        .get(memory.to_be_bytes())?
+        .map(|row| row.value());
+    Ok(row.and_then(|row| OriginKey::new(row.encoded_at_lsn)))
 }
 
 /// Erase the sealed active set and any FORGET undo for an owned source.

@@ -16,8 +16,8 @@
 //! longer a fold of its log, and a late relation there settles in arrival
 //! order.
 
-use brain_core::derivation_order::ClaimOrigin;
-use brain_core::{canonical_pair, EntityId, RelationId, RelationTypeId};
+use brain_core::derivation_order::{ClaimOrigin, OriginKey};
+use brain_core::{canonical_pair, EntityId, MemoryId, RelationId, RelationTypeId};
 use redb::{ReadableTable, TableDefinition, WriteTransaction};
 
 use crate::relation::ops::RelationOpError;
@@ -40,6 +40,15 @@ pub type EdgeLogKey = (
 #[allow(clippy::type_complexity)] // a redb composite-key tuple
 pub const EDGE_LOG_TABLE: TableDefinition<'static, EdgeLogKey, EdgeLogEntry> =
     TableDefinition::new("relation_edge_log");
+
+/// One key of [`EDGE_LOG_BY_ORIGIN_TABLE`]: scope, the origin LSN of a
+/// write, then a group it logged a relation in: type and pair.
+pub type EdgeByOriginKey = (u32, [u8; 16], u64, u32, [u8; 16], [u8; 16]);
+
+/// The groups each write logged relations in, so a withdrawal of the write
+/// finds them without reading the groups it never entered.
+pub const EDGE_LOG_BY_ORIGIN_TABLE: TableDefinition<'static, EdgeByOriginKey, ()> =
+    TableDefinition::new("relation_edge_log_by_origin");
 
 /// A relation as it entered its group, and where it stands in the group's
 /// fold.
@@ -148,6 +157,16 @@ impl LoggedRelation {
     pub fn folded_into(&self) -> Option<RelationId> {
         self.entry.folded_into_bytes.map(RelationId::from)
     }
+
+    /// Whether the relation was derived from `memory`: its own evidence
+    /// cites it.
+    #[must_use]
+    pub fn derived_from(&self, memory: MemoryId) -> bool {
+        self.entry
+            .entered
+            .evidence_inline
+            .contains(&memory.to_be_bytes())
+    }
 }
 
 /// Every key of one scope, for a space purge.
@@ -166,6 +185,99 @@ pub fn edge_log_scope_bounds(scope: RowScope) -> (EdgeLogKey, EdgeLogKey) {
             [0xFF; 16],
         ),
     )
+}
+
+/// Every key of one scope in [`EDGE_LOG_BY_ORIGIN_TABLE`], for a space purge.
+#[must_use]
+pub fn edge_by_origin_scope_bounds(scope: RowScope) -> (EdgeByOriginKey, EdgeByOriginKey) {
+    let (ns, sp) = (scope.namespace_id, scope.space_id_bytes);
+    (
+        (ns, sp, 0, 0, [0; 16], [0; 16]),
+        (ns, sp, u64::MAX, u32::MAX, [0xFF; 16], [0xFF; 16]),
+    )
+}
+
+/// The groups the write at `origin` logged relations in.
+pub fn origin_groups(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    origin: OriginKey,
+) -> Result<Vec<EdgeGroup>, RelationOpError> {
+    let (ns, sp, lsn) = (scope.namespace_id, scope.space_id_bytes, origin.lsn());
+    let t = wtxn.open_table(EDGE_LOG_BY_ORIGIN_TABLE)?;
+    let mut out = Vec::new();
+    for row in t.range(
+        (ns, sp, lsn, 0, [0; 16], [0; 16])..=(ns, sp, lsn, u32::MAX, [0xFF; 16], [0xFF; 16]),
+    )? {
+        let key = row?.0.value();
+        out.push(EdgeGroup {
+            relation_type: RelationTypeId::from(key.3),
+            from: EntityId::from_bytes(key.4),
+            to: EntityId::from_bytes(key.5),
+        });
+    }
+    Ok(out)
+}
+
+/// Remove the relations `memory`, derived from the write at `origin`,
+/// logged in `group`, and return them in origin order.
+pub fn take_origin(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    group: EdgeGroup,
+    origin: OriginKey,
+    memory: MemoryId,
+) -> Result<Vec<LoggedRelation>, RelationOpError> {
+    let (taken, kept): (Vec<LoggedRelation>, Vec<LoggedRelation>) =
+        group_relations(wtxn, scope, group)?
+            .into_iter()
+            .filter(|logged| logged.claim.origin() == origin)
+            .partition(|logged| logged.derived_from(memory));
+    let (lo, _) = group.bounds(scope);
+    let mut log = wtxn.open_table(EDGE_LOG_TABLE)?;
+    for logged in &taken {
+        log.remove(&(
+            lo.0,
+            lo.1,
+            lo.2,
+            lo.3,
+            lo.4,
+            logged.claim.to_be_bytes(),
+            logged.id.to_bytes(),
+        ))?;
+    }
+    if kept.is_empty() {
+        wtxn.open_table(EDGE_LOG_BY_ORIGIN_TABLE)?.remove(&(
+            lo.0,
+            lo.1,
+            origin.lsn(),
+            lo.2,
+            lo.3,
+            lo.4,
+        ))?;
+    }
+    Ok(taken)
+}
+
+/// Remove one relation's log entry.
+pub fn remove(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    group: EdgeGroup,
+    claim: ClaimOrigin,
+    id: RelationId,
+) -> Result<(), RelationOpError> {
+    let (lo, _) = group.bounds(scope);
+    wtxn.open_table(EDGE_LOG_TABLE)?.remove(&(
+        lo.0,
+        lo.1,
+        lo.2,
+        lo.3,
+        lo.4,
+        claim.to_be_bytes(),
+        id.to_bytes(),
+    ))?;
+    Ok(())
 }
 
 /// Whether the group logs a relation derived from a write after `claim`'s. A
@@ -230,5 +342,7 @@ pub fn put(
         id.to_bytes(),
     );
     wtxn.open_table(EDGE_LOG_TABLE)?.insert(&key, entry)?;
+    wtxn.open_table(EDGE_LOG_BY_ORIGIN_TABLE)?
+        .insert(&(lo.0, lo.1, claim.origin().lsn(), lo.2, lo.3, lo.4), &())?;
     Ok(())
 }
