@@ -18,13 +18,16 @@
 //! Memory index mutations require the revision captured before the planning
 //! snapshot. The lane removes retired vectors before publishing its next
 //! revision. Callers re-check hits against their snapshot.
+//!
+//! [`MemoryAnn`] is the generation's approximate memory index for recall,
+//! built on demand and charged to the shard's [`AnnBudget`].
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use brain_core::bounds::SlotStoreBounds;
 use brain_core::{EntityId, MemoryId, NamespaceId, SubjectId, VECTOR_DIM};
-use brain_index::{FlatVectorIndex, SpaceVectorIndex, VectorTag};
+use brain_index::{FlatVectorIndex, IndexParams, SpaceVectorIndex, VectorTag};
 use brain_metadata::memory_frames::GenerationFrameReader;
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::{
@@ -39,10 +42,12 @@ use redb::{ReadTransaction, ReadableTable, ReadableTableMetadata};
 use super::{ResidentSpaceRead, ResidentSpaceRecordsError};
 
 mod hype;
+mod memory_ann;
 mod statements;
 mod warm_readiness;
 
 pub use hype::{HypeAdmission, HypeHit, HypeRow, ResidentHypeVectors, SampledQuestion};
+pub use memory_ann::{ann_bytes_per_node, AnnBudget, AnnBuildStep, AnnGraph, MemoryAnn, PinnedAnn};
 pub use statements::{
     ResidentStatementVectors, StatementSetState, StatementVectorAdmission, StatementVectorHits,
     StatementVectorRow, StatementVisibility, StatementWarmStep,
@@ -461,19 +466,26 @@ pub struct MemoryChange<'a> {
 
 impl MemoryChange<'_> {
     /// Reconcile the applied write and publish its memory revision.
-    pub fn finish(mut self, mut retired: impl Iterator<Item = MemoryId>, invalidate: bool) {
-        let first = retired.next();
+    /// Retired memories are tombstoned in the ANN index; an invalidating
+    /// write drops it.
+    pub fn finish(mut self, retired: impl Iterator<Item = MemoryId>, invalidate: bool) {
+        let retired: Vec<MemoryId> = retired.collect();
         {
             let mut memories = self.vectors.memories.lock();
-            if invalidate || first.is_some() {
+            if invalidate || !retired.is_empty() {
                 if let Some(index) = memories.index.index_mut() {
-                    for id in first.into_iter().chain(retired) {
-                        index.remove(id);
+                    for id in &retired {
+                        index.remove(*id);
                     }
                 }
                 memories.advance();
             }
             memories.changing = false;
+        }
+        if invalidate {
+            self.vectors.memory_ann.invalidate();
+        } else {
+            self.vectors.memory_ann.retire(&retired);
         }
         self.completed = true;
     }
@@ -490,6 +502,7 @@ impl Drop for MemoryChange<'_> {
                 discarded
             };
             drop(discarded);
+            self.vectors.memory_ann.invalidate();
         }
     }
 }
@@ -503,6 +516,7 @@ pub struct VectorFootprint {
     entity_bytes: usize,
     statement_bytes: usize,
     hype_bytes: usize,
+    memory_ann_bytes: usize,
 }
 
 impl VectorFootprint {
@@ -528,9 +542,18 @@ impl VectorFootprint {
         self.hype_bytes
     }
 
-    /// Heap bytes of all four sets.
+    /// Budget bytes the ANN memory index holds.
+    pub fn memory_ann_bytes(&self) -> usize {
+        self.memory_ann_bytes
+    }
+
+    /// Heap bytes of all four sets and the ANN memory index.
     pub fn bytes(&self) -> usize {
-        self.memory_bytes + self.entity_bytes + self.statement_bytes + self.hype_bytes
+        self.memory_bytes
+            + self.entity_bytes
+            + self.statement_bytes
+            + self.hype_bytes
+            + self.memory_ann_bytes
     }
 }
 
@@ -543,6 +566,7 @@ pub struct ResidentSpaceVectors {
     entities: Mutex<WarmIndex<EntityId>>,
     statements: ResidentStatementVectors,
     hype: ResidentHypeVectors,
+    memory_ann: MemoryAnn,
 }
 
 impl ResidentSpaceVectors {
@@ -562,6 +586,8 @@ impl ResidentSpaceVectors {
             entities: Mutex::new(WarmIndex::Cold),
             statements: ResidentStatementVectors::cold(),
             hype: ResidentHypeVectors::cold(),
+            memory_ann: MemoryAnn::new(identity, IndexParams::default())
+                .expect("the default index parameters are in range"),
         })
     }
 
@@ -583,6 +609,11 @@ impl ResidentSpaceVectors {
         &self.hype
     }
 
+    /// The generation's approximate memory index for recall.
+    pub fn memory_ann(&self) -> &MemoryAnn {
+        &self.memory_ann
+    }
+
     /// Whether `set` is ready for a recall; `None` while a change holds it.
     pub fn try_readiness(&self, set: ResidentVectorSet) -> Option<VectorSetReadiness> {
         match set {
@@ -600,7 +631,7 @@ impl ResidentSpaceVectors {
         }
     }
 
-    /// Heap bytes all four sets hold now.
+    /// Heap bytes all four sets and the ANN memory index hold now.
     pub fn bytes(&self) -> usize {
         self.footprint().bytes()
     }
@@ -622,6 +653,7 @@ impl ResidentSpaceVectors {
             entity_bytes: self.entities.lock().bytes(),
             statement_bytes: self.statements.bytes(),
             hype_bytes: self.hype.bytes(),
+            memory_ann_bytes: usize::try_from(self.memory_ann.bytes()).unwrap_or(usize::MAX),
         }
     }
 

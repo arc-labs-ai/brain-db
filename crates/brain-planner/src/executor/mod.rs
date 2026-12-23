@@ -60,12 +60,13 @@ pub use resident_space_records::{
     WalkReport, WalkStop, WeighingAccount,
 };
 pub use resident_space_vectors::{
-    ready_vector_sets, with_vector_snapshot, EntityHits, HypeAdmission, HypeHit, HypeRow,
-    MemoryChange, MemoryRevision, ResidentHypeVectors, ResidentSpaceVectors,
-    ResidentStatementVectors, ResidentVectorSet, SpaceVectorSnapshot, SpaceVectorsError,
-    StatementSetState, StatementVectorAdmission, StatementVectorHits, StatementVectorRow,
-    StatementVisibility, StatementWarmStep, VectorFootprint, VectorSetReadiness, VectorWarmWait,
-    WarmState, WarmStep, WarmVector, WARM_ROWS_PER_STEP,
+    ann_bytes_per_node, ready_vector_sets, with_vector_snapshot, AnnBudget, AnnBuildStep, AnnGraph,
+    EntityHits, HypeAdmission, HypeHit, HypeRow, MemoryAnn, MemoryChange, MemoryRevision,
+    PinnedAnn, ResidentHypeVectors, ResidentSpaceVectors, ResidentStatementVectors,
+    ResidentVectorSet, SpaceVectorSnapshot, SpaceVectorsError, StatementSetState,
+    StatementVectorAdmission, StatementVectorHits, StatementVectorRow, StatementVisibility,
+    StatementWarmStep, VectorFootprint, VectorSetReadiness, VectorWarmWait, WarmState, WarmStep,
+    WarmVector, WARM_ROWS_PER_STEP,
 };
 pub use resident_statement_vector_scorer::{statement_vector_cue, ResidentStatementVectorScorer};
 pub use result::{

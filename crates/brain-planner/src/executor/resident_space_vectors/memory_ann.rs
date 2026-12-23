@@ -1,0 +1,931 @@
+//! The approximate nearest-neighbour index over the memory vectors of one
+//! resident space generation.
+//!
+//! The index exists on demand: a plan that wants it moves it from `Absent` to
+//! `Wanted`, one builder moves it to `Building` and inserts the generation's
+//! active vectors in steps of [`WARM_ROWS_PER_STEP`] rows, and the last step
+//! leaves it `Ready`. Committed writes admit their vectors into a building or
+//! ready index; retired memories are tombstoned and a probe never returns a
+//! tombstoned node. An invalidation (a restore or a subject erase) drops the
+//! index, so no plaintext of an erased subject stays resident.
+//!
+//! Every node reserves [`ann_bytes_per_node`] bytes of the shard's
+//! [`AnnBudget`]. An insert the budget refuses moves the index to `OverBudget`
+//! and drops it; a dropped graph releases every byte it reserved. Plaintext
+//! vectors live only in memory and are never persisted; after a restart the
+//! generation starts `Absent`.
+//!
+//! The index can only miss a memory, never vouch for one: callers re-read and
+//! re-score every probed id from their own snapshot.
+
+use std::collections::BTreeSet;
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use brain_core::{MemoryId, VECTOR_DIM};
+use brain_index::{HnswError, HnswIndex, IndexParams, IndexParamsError};
+use brain_metadata::tables::memory::MEMORIES_TABLE;
+use brain_storage::SpaceIdentity;
+use parking_lot::{Mutex, RwLock};
+use redb::ReadableTable;
+
+use super::{SpaceVectorSnapshot, SpaceVectorsError, WARM_ROWS_PER_STEP};
+use crate::query::AnnState;
+
+/// Bytes one index node keeps resident: its full-precision vector
+/// (`VECTOR_DIM` `f32` lanes) plus its layer-0 neighbour list of `2·m`
+/// entries, each an id, a distance and the pointer that holds them, rounded
+/// to 16 bytes. Upper layers hold a geometrically shrinking share of nodes
+/// and are covered by that rounding.
+#[must_use]
+pub fn ann_bytes_per_node(params: IndexParams) -> u64 {
+    let vector = (VECTOR_DIM * std::mem::size_of::<f32>()) as u64;
+    let neighbours = 2 * params.m as u64 * NEIGHBOUR_ENTRY_BYTES;
+    vector + neighbours
+}
+
+/// One layer-0 neighbour entry: a 4-byte internal id, a 4-byte distance and
+/// an 8-byte pointer to the shared neighbour record.
+const NEIGHBOUR_ENTRY_BYTES: u64 = 16;
+
+/// Bytes one withheld id costs: a B-tree node keeps at least half its key
+/// slots filled, so each key costs at most twice its size.
+const WITHHELD_ID_BYTES: u64 = 2 * std::mem::size_of::<MemoryId>() as u64;
+
+/// The bytes a shard's memory indexes may keep resident, shared by every
+/// generation the shard holds.
+#[derive(Debug)]
+pub struct AnnBudget {
+    capacity: u64,
+    reserved: AtomicU64,
+}
+
+impl AnnBudget {
+    /// A budget of `bytes`, the shard's share of the machine's index memory.
+    #[must_use]
+    pub fn new(bytes: u64) -> Arc<Self> {
+        Arc::new(Self {
+            capacity: bytes,
+            reserved: AtomicU64::new(0),
+        })
+    }
+
+    pub fn capacity(&self) -> u64 {
+        self.capacity
+    }
+
+    /// Bytes the live indexes hold reserved now.
+    pub fn reserved(&self) -> u64 {
+        self.reserved.load(Ordering::Acquire)
+    }
+
+    /// Reserve `bytes`; `false`, reserving nothing, when they do not fit.
+    fn try_reserve(&self, bytes: u64) -> bool {
+        self.reserved
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                held.checked_add(bytes)
+                    .filter(|&next| next <= self.capacity)
+            })
+            .is_ok()
+    }
+
+    fn release(&self, bytes: u64) {
+        self.reserved.fetch_sub(bytes, Ordering::AcqRel);
+    }
+}
+
+/// The bytes one graph holds of a budget; released when the graph drops.
+#[derive(Debug)]
+struct Reservation {
+    budget: Arc<AnnBudget>,
+    bytes: AtomicU64,
+}
+
+impl Reservation {
+    fn new(budget: &Arc<AnnBudget>) -> Self {
+        Self {
+            budget: Arc::clone(budget),
+            bytes: AtomicU64::new(0),
+        }
+    }
+
+    fn grow(&self, bytes: u64) -> bool {
+        if !self.budget.try_reserve(bytes) {
+            return false;
+        }
+        self.bytes.fetch_add(bytes, Ordering::AcqRel);
+        true
+    }
+
+    fn shrink(&self, bytes: u64) {
+        self.bytes.fetch_sub(bytes, Ordering::AcqRel);
+        self.budget.release(bytes);
+    }
+
+    fn bytes(&self) -> u64 {
+        self.bytes.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.budget.release(*self.bytes.get_mut());
+    }
+}
+
+/// The budget refused an insert; the index must be dropped.
+#[derive(Debug)]
+struct OverBudget;
+
+struct GraphState {
+    index: HnswIndex,
+    /// While the index builds: ids retired before the build inserted them,
+    /// which no build step may insert. `None` once the build finished.
+    withheld: Option<BTreeSet<MemoryId>>,
+}
+
+/// One HNSW graph over a generation's memory vectors and the budget bytes its
+/// nodes hold.
+pub struct AnnGraph {
+    state: RwLock<GraphState>,
+    reservation: Reservation,
+    bytes_per_node: u64,
+    nodes: AtomicU64,
+    tombstoned: AtomicU64,
+}
+
+impl AnnGraph {
+    fn new(params: IndexParams, budget: &Arc<AnnBudget>) -> Result<Self, HnswError> {
+        let index = HnswIndex::new(params)?;
+        Ok(Self {
+            state: RwLock::new(GraphState {
+                index,
+                withheld: Some(BTreeSet::new()),
+            }),
+            reservation: Reservation::new(budget),
+            bytes_per_node: ann_bytes_per_node(params),
+            nodes: AtomicU64::new(0),
+            tombstoned: AtomicU64::new(0),
+        })
+    }
+
+    /// The ids of up to `ef` nodes nearest to `query`, nearest first;
+    /// tombstoned nodes are never returned.
+    pub fn probe(&self, query: &[f32; VECTOR_DIM], ef: NonZeroUsize) -> Vec<MemoryId> {
+        let state = self.state.read();
+        state
+            .index
+            .search(query, ef.get(), Some(ef.get()), |_| true)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    /// Vectors inserted, tombstoned or not.
+    pub fn nodes(&self) -> u64 {
+        self.nodes.load(Ordering::Acquire)
+    }
+
+    /// Inserted vectors retired since.
+    pub fn tombstoned(&self) -> u64 {
+        self.tombstoned.load(Ordering::Acquire)
+    }
+
+    /// Budget bytes this graph holds.
+    pub fn bytes(&self) -> u64 {
+        self.reservation.bytes()
+    }
+
+    /// Insert every vector the graph does not hold and the build does not
+    /// withhold. Vectors that cannot be scored are skipped.
+    fn insert<'v>(
+        &self,
+        rows: impl IntoIterator<Item = (MemoryId, &'v [f32; VECTOR_DIM])>,
+    ) -> Result<(), OverBudget> {
+        let mut state = self.state.write();
+        for (id, vector) in rows {
+            if state.index.contains(id)
+                || state.withheld.as_ref().is_some_and(|w| w.contains(&id))
+                || brain_index::cosine(vector, vector).is_none()
+            {
+                continue;
+            }
+            if !self.reservation.grow(self.bytes_per_node) {
+                return Err(OverBudget);
+            }
+            if state.index.insert(id, vector).is_err() {
+                // Only an exhausted internal id space refuses a new id: the
+                // graph cannot grow further.
+                self.reservation.shrink(self.bytes_per_node);
+                return Err(OverBudget);
+            }
+            self.nodes.fetch_add(1, Ordering::AcqRel);
+        }
+        Ok(())
+    }
+
+    /// Tombstone each held id; while building, withhold the others.
+    fn retire(&self, ids: &[MemoryId]) -> Result<(), OverBudget> {
+        let mut state = self.state.write();
+        let GraphState { index, withheld } = &mut *state;
+        for &id in ids {
+            if index.contains(id) {
+                if !index.is_tombstoned(id) && index.mark_tombstoned(id).is_ok() {
+                    self.tombstoned.fetch_add(1, Ordering::AcqRel);
+                }
+            } else if let Some(withheld) = withheld.as_mut() {
+                if !withheld.contains(&id) {
+                    if !self.reservation.grow(WITHHELD_ID_BYTES) {
+                        return Err(OverBudget);
+                    }
+                    withheld.insert(id);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Insert one build step's rows, read after `after` through `last`, and
+    /// forget withheld ids the build has passed; `done` ends the build.
+    fn absorb_step(
+        &self,
+        rows: &[(MemoryId, [f32; VECTOR_DIM])],
+        last: Option<MemoryId>,
+        done: bool,
+    ) -> Result<(), OverBudget> {
+        self.insert(rows.iter().map(|(id, vector)| (*id, vector)))?;
+        let mut state = self.state.write();
+        let Some(withheld) = state.withheld.as_mut() else {
+            return Ok(());
+        };
+        let before = withheld.len();
+        if done {
+            withheld.clear();
+            state.withheld = None;
+        } else if let Some(last) = last {
+            withheld.retain(|id| *id > last);
+        }
+        let passed = before - state.withheld.as_ref().map_or(0, BTreeSet::len);
+        self.reservation.shrink(passed as u64 * WITHHELD_ID_BYTES);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn holds_live(&self, id: MemoryId) -> bool {
+        let state = self.state.read();
+        state.index.contains(id) && !state.index.is_tombstoned(id)
+    }
+}
+
+impl std::fmt::Debug for AnnGraph {
+    /// Prints shape only; a vector reconstructs the text it embeds.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AnnGraph")
+            .field("nodes", &self.nodes())
+            .field("tombstoned", &self.tombstoned())
+            .field("bytes", &self.bytes())
+            .finish_non_exhaustive()
+    }
+}
+
+/// One read of the index's state; `graph` is `Some` exactly when the state is
+/// `Ready`, and stays usable for the pin's life whatever happens to the index.
+#[derive(Clone, Debug)]
+pub struct PinnedAnn {
+    state: AnnState,
+    graph: Option<Arc<AnnGraph>>,
+}
+
+impl PinnedAnn {
+    pub fn state(&self) -> AnnState {
+        self.state
+    }
+
+    pub fn graph(&self) -> Option<&Arc<AnnGraph>> {
+        self.graph.as_ref()
+    }
+}
+
+/// What one build step left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnnBuildStep {
+    /// More rows remain; this step visited `rows` stored rows.
+    Building { rows: u32 },
+    /// Every stored row was visited; the index answers probes.
+    Ready,
+    /// The budget refused a node; the index was dropped.
+    OverBudget,
+    /// The index is not building: never wanted, invalidated, or the step
+    /// raced an invalidation.
+    Idle,
+}
+
+enum Slot {
+    Absent,
+    Wanted,
+    Building {
+        graph: Arc<AnnGraph>,
+        after: Option<MemoryId>,
+    },
+    Ready(Arc<AnnGraph>),
+    OverBudget,
+}
+
+impl Slot {
+    fn graph(&self) -> Option<&Arc<AnnGraph>> {
+        match self {
+            Self::Building { graph, .. } | Self::Ready(graph) => Some(graph),
+            Self::Absent | Self::Wanted | Self::OverBudget => None,
+        }
+    }
+
+    /// Whether `graph` is still the one this slot holds.
+    fn holds(&self, graph: &Arc<AnnGraph>) -> bool {
+        self.graph().is_some_and(|held| Arc::ptr_eq(held, graph))
+    }
+}
+
+/// The ANN index of one space generation. The slot lock is held only to read
+/// or move the state; graph inserts and probes take the graph's own lock, and
+/// no code holds the graph lock while taking the slot lock.
+pub struct MemoryAnn {
+    identity: SpaceIdentity,
+    params: IndexParams,
+    slot: Mutex<Slot>,
+}
+
+impl MemoryAnn {
+    /// An absent index of generation `identity` built with `params`.
+    ///
+    /// # Errors
+    /// `params` out of the accepted ranges.
+    pub fn new(identity: SpaceIdentity, params: IndexParams) -> Result<Self, IndexParamsError> {
+        params.validate()?;
+        Ok(Self {
+            identity,
+            params,
+            slot: Mutex::new(Slot::Absent),
+        })
+    }
+
+    pub fn params(&self) -> IndexParams {
+        self.params
+    }
+
+    /// The index's state now, with the graph when it answers probes.
+    pub fn pin(&self) -> PinnedAnn {
+        let slot = self.slot.lock();
+        match &*slot {
+            Slot::Absent => PinnedAnn {
+                state: AnnState::Absent,
+                graph: None,
+            },
+            Slot::Wanted | Slot::Building { .. } => PinnedAnn {
+                state: AnnState::Building,
+                graph: None,
+            },
+            Slot::Ready(graph) => PinnedAnn {
+                state: AnnState::Ready {
+                    nodes: graph.nodes(),
+                    tombstoned: graph.tombstoned(),
+                },
+                graph: Some(Arc::clone(graph)),
+            },
+            Slot::OverBudget => PinnedAnn {
+                state: AnnState::OverBudget,
+                graph: None,
+            },
+        }
+    }
+
+    /// Ask for a build; only an absent index moves.
+    pub fn want(&self) {
+        let mut slot = self.slot.lock();
+        if matches!(*slot, Slot::Absent) {
+            *slot = Slot::Wanted;
+        }
+    }
+
+    /// Start the wanted build, charging `budget`; `true` for exactly one
+    /// caller per wanted build.
+    pub fn begin_build(&self, budget: &Arc<AnnBudget>) -> bool {
+        let mut slot = self.slot.lock();
+        if !matches!(*slot, Slot::Wanted) {
+            return false;
+        }
+        let graph = AnnGraph::new(self.params, budget)
+            .expect("parameters were validated when the index was created");
+        *slot = Slot::Building {
+            graph: Arc::new(graph),
+            after: None,
+        };
+        true
+    }
+
+    /// Read the next [`WARM_ROWS_PER_STEP`] memory rows after the build's
+    /// cursor and insert the active ones with a usable vector. Rows are read
+    /// and inserted outside the slot lock.
+    ///
+    /// # Errors
+    /// A foreign snapshot, or a row or frame that cannot be read.
+    pub fn build_step(
+        &self,
+        snapshot: &mut SpaceVectorSnapshot<'_, '_, '_>,
+    ) -> Result<AnnBuildStep, SpaceVectorsError> {
+        snapshot.require(self.identity)?;
+        let (graph, from) = match &*self.slot.lock() {
+            Slot::Building { graph, after } => (Arc::clone(graph), *after),
+            Slot::Ready(_) => return Ok(AnnBuildStep::Ready),
+            Slot::OverBudget => return Ok(AnnBuildStep::OverBudget),
+            Slot::Absent | Slot::Wanted => return Ok(AnnBuildStep::Idle),
+        };
+        let table = snapshot.txn.open_table(MEMORIES_TABLE)?;
+        let lower = from.map_or(std::ops::Bound::Unbounded, |id| {
+            std::ops::Bound::Excluded(id.to_be_bytes())
+        });
+        let upper: std::ops::Bound<[u8; 16]> = std::ops::Bound::Unbounded;
+        let mut rows = Vec::new();
+        let mut last = from;
+        let mut visited = 0;
+        let mut done = true;
+        for entry in table.range((lower, upper))? {
+            if visited == WARM_ROWS_PER_STEP {
+                done = false;
+                break;
+            }
+            let (key, row) = entry?;
+            let id = MemoryId::from_be_bytes(key.value());
+            let row = row.value();
+            snapshot.check_owner(id, &row)?;
+            visited += 1;
+            last = Some(id);
+            if !row.is_active() {
+                continue;
+            }
+            if let Some(vector) = snapshot.memory_vector(&row)? {
+                rows.push((id, vector));
+            }
+        }
+        drop(table);
+        let absorbed = graph.absorb_step(&rows, last, done);
+        drop(rows);
+        let mut slot = self.slot.lock();
+        if !slot.holds(&graph) {
+            return Ok(AnnBuildStep::Idle);
+        }
+        if absorbed.is_err() {
+            *slot = Slot::OverBudget;
+            return Ok(AnnBuildStep::OverBudget);
+        }
+        if done {
+            *slot = Slot::Ready(graph);
+            return Ok(AnnBuildStep::Ready);
+        }
+        if let Slot::Building { after, .. } = &mut *slot {
+            *after = (*after).max(last);
+        }
+        Ok(AnnBuildStep::Building {
+            rows: u32::try_from(visited).unwrap_or(u32::MAX),
+        })
+    }
+
+    /// Insert vectors a committed write produced into a building or ready
+    /// index, skipping ids it holds.
+    pub fn admit<'v>(&self, rows: impl IntoIterator<Item = (MemoryId, &'v [f32; VECTOR_DIM])>) {
+        let Some(graph) = self.slot.lock().graph().cloned() else {
+            return;
+        };
+        if graph.insert(rows).is_err() {
+            self.drop_over_budget(&graph);
+        }
+    }
+
+    /// Tombstone retired memories the index holds; a building index also
+    /// refuses to insert them later.
+    pub fn retire(&self, ids: &[MemoryId]) {
+        if ids.is_empty() {
+            return;
+        }
+        let Some(graph) = self.slot.lock().graph().cloned() else {
+            return;
+        };
+        if graph.retire(ids).is_err() {
+            self.drop_over_budget(&graph);
+        }
+    }
+
+    /// Drop the index; a later plan asks for a new one.
+    pub fn invalidate(&self) {
+        let discarded = std::mem::replace(&mut *self.slot.lock(), Slot::Absent);
+        drop(discarded);
+    }
+
+    /// Budget bytes the index holds now.
+    pub fn bytes(&self) -> u64 {
+        self.slot.lock().graph().map_or(0, |graph| graph.bytes())
+    }
+
+    fn drop_over_budget(&self, graph: &Arc<AnnGraph>) {
+        let discarded = {
+            let mut slot = self.slot.lock();
+            if !slot.holds(graph) {
+                return;
+            }
+            std::mem::replace(&mut *slot, Slot::OverBudget)
+        };
+        drop(discarded);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroUsize;
+    use std::sync::Arc;
+
+    use brain_core::bounds::SlotStoreBounds;
+    use brain_core::{MemoryId, VECTOR_DIM};
+    use brain_index::IndexParams;
+    use proptest::prelude::*;
+
+    use super::super::fixture::*;
+    use super::super::ResidentSpaceVectors;
+    use super::*;
+
+    /// The narrowest accepted graph, so debug builds insert quickly.
+    fn narrow() -> IndexParams {
+        IndexParams {
+            m: 4,
+            ef_construction: 50,
+            ..IndexParams::default()
+        }
+    }
+
+    fn node_bytes() -> u64 {
+        ann_bytes_per_node(narrow())
+    }
+
+    fn ann_of(g: &Generation) -> MemoryAnn {
+        MemoryAnn::new(g.identity, narrow()).unwrap()
+    }
+
+    /// A budget no test generation fills.
+    fn ample() -> Arc<AnnBudget> {
+        AnnBudget::new(u64::MAX)
+    }
+
+    /// Run build steps until the build leaves `Building`.
+    fn build(g: &Generation, ann: &MemoryAnn) -> Vec<AnnBuildStep> {
+        let mut steps = Vec::new();
+        loop {
+            let step = g.snapshot(|s| ann.build_step(s)).unwrap();
+            steps.push(step);
+            if !matches!(step, AnnBuildStep::Building { .. }) {
+                return steps;
+            }
+        }
+    }
+
+    fn start(ann: &MemoryAnn, budget: &Arc<AnnBudget>) {
+        ann.want();
+        assert!(ann.begin_build(budget));
+    }
+
+    fn graph(ann: &MemoryAnn) -> Arc<AnnGraph> {
+        ann.pin().graph().cloned().expect("index is ready")
+    }
+
+    fn ef(n: usize) -> NonZeroUsize {
+        NonZeroUsize::new(n.max(1)).unwrap()
+    }
+
+    #[test]
+    fn a_built_index_holds_every_active_vector_of_the_generation() {
+        let g = Generation::new(1);
+        let rows = WARM_ROWS_PER_STEP as u64 + 8;
+        let memories: Vec<_> = (1..=rows)
+            .map(|slot| {
+                let mut m = Memory::new(slot, random(slot));
+                if slot % 11 == 0 {
+                    m.vector = None;
+                }
+                m
+            })
+            .collect();
+        g.add(&memories);
+        for slot in (1..=rows).filter(|slot| slot % 7 == 0) {
+            g.forget(slot);
+        }
+        let ann = ann_of(&g);
+        let budget = ample();
+        assert_eq!(ann.pin().state(), AnnState::Absent);
+        start(&ann, &budget);
+        assert_eq!(ann.pin().state(), AnnState::Building);
+
+        assert_eq!(
+            build(&g, &ann),
+            [
+                AnnBuildStep::Building {
+                    rows: WARM_ROWS_PER_STEP as u32
+                },
+                AnnBuildStep::Ready
+            ]
+        );
+        let live: Vec<_> = (1..=rows)
+            .filter(|slot| slot % 7 != 0 && slot % 11 != 0)
+            .collect();
+        let graph = graph(&ann);
+        for slot in 1..=rows {
+            assert_eq!(graph.holds_live(id(slot)), live.contains(&slot), "{slot}");
+        }
+        assert_eq!(
+            ann.pin().state(),
+            AnnState::Ready {
+                nodes: live.len() as u64,
+                tombstoned: 0
+            }
+        );
+        assert_eq!(budget.reserved(), live.len() as u64 * node_bytes());
+        assert_eq!(ann.bytes(), budget.reserved());
+    }
+
+    #[test]
+    fn retired_memories_are_tombstoned_in_the_index() {
+        let g = Generation::new(1);
+        g.add(
+            &(1..=6)
+                .map(|lane| Memory::new(lane, axis(lane as usize)))
+                .collect::<Vec<_>>(),
+        );
+        let v = ResidentSpaceVectors::new(g.identity, SlotStoreBounds::default());
+        let budget = ample();
+        start(v.memory_ann(), &budget);
+        assert_eq!(build(&g, v.memory_ann()), [AnnBuildStep::Ready]);
+
+        let change = v.begin_memory_change();
+        g.forget(2);
+        change.finish(std::iter::once(id(2)), false);
+
+        assert_eq!(
+            v.memory_ann().pin().state(),
+            AnnState::Ready {
+                nodes: 6,
+                tombstoned: 1
+            }
+        );
+        let probed = graph(v.memory_ann()).probe(&axis(2), ef(6));
+        assert!(!probed.contains(&id(2)));
+        assert_eq!(probed.len(), 5);
+        assert_eq!(v.footprint().memory_ann_bytes() as u64, budget.reserved());
+    }
+
+    #[test]
+    fn an_invalidated_index_is_dropped_and_rebuilt_on_demand() {
+        let g = Generation::new(1);
+        g.add(
+            &(1..=4)
+                .map(|lane| Memory::new(lane, axis(lane as usize)))
+                .collect::<Vec<_>>(),
+        );
+        let v = ResidentSpaceVectors::new(g.identity, SlotStoreBounds::default());
+        let budget = ample();
+        start(v.memory_ann(), &budget);
+        assert_eq!(build(&g, v.memory_ann()), [AnnBuildStep::Ready]);
+        assert!(budget.reserved() > 0);
+
+        let change = v.begin_memory_change();
+        change.finish(std::iter::empty(), true);
+
+        assert_eq!(v.memory_ann().pin().state(), AnnState::Absent);
+        assert_eq!(budget.reserved(), 0);
+        assert_eq!(build(&g, v.memory_ann()), [AnnBuildStep::Idle]);
+        assert!(!v.memory_ann().begin_build(&budget));
+
+        start(v.memory_ann(), &budget);
+        assert_eq!(build(&g, v.memory_ann()), [AnnBuildStep::Ready]);
+        assert_eq!(
+            v.memory_ann().pin().state(),
+            AnnState::Ready {
+                nodes: 4,
+                tombstoned: 0
+            }
+        );
+    }
+
+    #[test]
+    fn an_abandoned_memory_change_drops_the_index() {
+        let g = Generation::new(1);
+        g.add(&[Memory::new(1, axis(1))]);
+        let v = ResidentSpaceVectors::new(g.identity, SlotStoreBounds::default());
+        let budget = ample();
+        start(v.memory_ann(), &budget);
+        assert_eq!(build(&g, v.memory_ann()), [AnnBuildStep::Ready]);
+
+        drop(v.begin_memory_change());
+
+        assert_eq!(v.memory_ann().pin().state(), AnnState::Absent);
+        assert_eq!(budget.reserved(), 0);
+    }
+
+    #[test]
+    fn an_index_past_its_budget_is_dropped_and_releases_its_bytes() {
+        let g = Generation::new(1);
+        g.add(
+            &(1..=5)
+                .map(|lane| Memory::new(lane, axis(lane as usize)))
+                .collect::<Vec<_>>(),
+        );
+        let ann = ann_of(&g);
+        let budget = AnnBudget::new(3 * node_bytes());
+        start(&ann, &budget);
+
+        assert_eq!(build(&g, &ann), [AnnBuildStep::OverBudget]);
+        assert_eq!(ann.pin().state(), AnnState::OverBudget);
+        assert!(ann.pin().graph().is_none());
+        assert_eq!(budget.reserved(), 0);
+        ann.want();
+        assert!(!ann.begin_build(&budget));
+        assert_eq!(ann.pin().state(), AnnState::OverBudget);
+    }
+
+    #[test]
+    fn an_admission_past_the_budget_drops_a_ready_index() {
+        let g = Generation::new(1);
+        g.add(&[Memory::new(1, axis(1))]);
+        let ann = ann_of(&g);
+        let budget = AnnBudget::new(2 * node_bytes());
+        start(&ann, &budget);
+        assert_eq!(build(&g, &ann), [AnnBuildStep::Ready]);
+
+        ann.admit([(id(2), &axis(2))]);
+        assert_eq!(budget.reserved(), 2 * node_bytes());
+        ann.admit([(id(3), &axis(3))]);
+
+        assert_eq!(ann.pin().state(), AnnState::OverBudget);
+        assert_eq!(budget.reserved(), 0);
+    }
+
+    #[test]
+    fn ann_bytes_per_node_counts_the_vector_and_its_neighbour_list() {
+        let params = IndexParams::default();
+        assert_eq!(
+            ann_bytes_per_node(params),
+            (VECTOR_DIM * 4) as u64 + 2 * params.m as u64 * 16
+        );
+    }
+
+    /// When a generated memory is retired relative to the index's build.
+    #[derive(Clone, Copy, Debug)]
+    enum Retire {
+        Never,
+        /// Before the build starts: the build reads the row inactive.
+        BeforeBuild,
+        /// While a build step holds a snapshot that still shows it active.
+        DuringBuild,
+        /// After the index is ready.
+        AfterReady,
+    }
+
+    fn retire_strategy() -> impl Strategy<Value = Retire> {
+        prop_oneof![
+            Just(Retire::Never),
+            Just(Retire::BeforeBuild),
+            Just(Retire::DuringBuild),
+            Just(Retire::AfterReady),
+        ]
+    }
+
+    fn forget_through(v: &ResidentSpaceVectors, g: &Generation, slots: &[u64]) {
+        if slots.is_empty() {
+            return;
+        }
+        let change = v.begin_memory_change();
+        for slot in slots {
+            g.forget(*slot);
+        }
+        change.finish(slots.iter().map(|slot| id(*slot)), false);
+    }
+
+    fn slots_of(plan: &[(u64, Retire)], when: fn(Retire) -> bool) -> Vec<u64> {
+        plan.iter()
+            .filter(|(_, retire)| when(*retire))
+            .map(|(slot, _)| *slot)
+            .collect()
+    }
+
+    proptest! {
+        // Each case opens a store on disk and builds a graph; this many
+        // generated generations cover every retirement order.
+        #![proptest_config(ProptestConfig::with_cases(32))]
+
+        #[test]
+        fn a_retired_memory_is_never_probed(
+            plan in prop::collection::vec(retire_strategy(), 1..24),
+            seed in any::<u64>(),
+        ) {
+            let plan: Vec<(u64, Retire)> =
+                plan.into_iter().enumerate().map(|(i, r)| (i as u64 + 1, r)).collect();
+            let vector = |slot: u64| random(seed ^ slot.wrapping_mul(0x9E37_79B9));
+            let g = Generation::new(1);
+            g.add(&plan.iter().map(|(slot, _)| Memory::new(*slot, vector(*slot))).collect::<Vec<_>>());
+            let v = ResidentSpaceVectors::new(g.identity, SlotStoreBounds::default());
+            let budget = ample();
+
+            v.memory_ann().want();
+            forget_through(&v, &g, &slots_of(&plan, |r| matches!(r, Retire::BeforeBuild)));
+            prop_assert!(v.memory_ann().begin_build(&budget));
+            let during = slots_of(&plan, |r| matches!(r, Retire::DuringBuild));
+            let step = g.snapshot(|stale| {
+                forget_through(&v, &g, &during);
+                v.memory_ann().build_step(stale).unwrap()
+            });
+            prop_assert_eq!(step, AnnBuildStep::Ready);
+            forget_through(&v, &g, &slots_of(&plan, |r| matches!(r, Retire::AfterReady)));
+
+            let graph = graph(v.memory_ann());
+            for (slot, _) in &plan {
+                let probed = graph.probe(&vector(*slot), ef(plan.len()));
+                for (retired, retire) in &plan {
+                    if !matches!(retire, Retire::Never) {
+                        prop_assert!(!probed.contains(&id(*retired)), "{retired} probed");
+                    }
+                }
+            }
+            let state = v.memory_ann().pin().state();
+            let never = slots_of(&plan, |r| matches!(r, Retire::Never)).len() as u64;
+            prop_assert_eq!(state.live_nodes(), never);
+        }
+
+        #[test]
+        fn the_index_stays_within_its_budget_and_releases_it_when_dropped(
+            rows in 1u64..16,
+            fit in 0u64..20,
+            spare in 0u64..4096,
+        ) {
+            let g = Generation::new(1);
+            g.add(&(1..=rows).map(|slot| Memory::new(slot, random(slot))).collect::<Vec<_>>());
+            let budget = AnnBudget::new(fit * node_bytes() + spare % node_bytes());
+            let ann = ann_of(&g);
+            start(&ann, &budget);
+            let steps = build(&g, &ann);
+            prop_assert!(budget.reserved() <= budget.capacity());
+            prop_assert_eq!(budget.reserved(), ann.bytes());
+            if rows <= fit {
+                prop_assert_eq!(steps, vec![AnnBuildStep::Ready]);
+                prop_assert_eq!(budget.reserved(), rows * node_bytes());
+                let pinned = ann.pin();
+                ann.invalidate();
+                prop_assert_eq!(budget.reserved(), rows * node_bytes());
+                drop(pinned);
+            } else {
+                prop_assert_eq!(steps, vec![AnnBuildStep::OverBudget]);
+            }
+            prop_assert_eq!(budget.reserved(), 0);
+
+            let again = ann_of(&g);
+            start(&again, &budget);
+            build(&g, &again);
+            drop(again);
+            prop_assert_eq!(budget.reserved(), 0);
+        }
+
+        #[test]
+        fn adds_and_removes_keep_the_index_to_the_live_rows(
+            initial in 0u64..12,
+            ops in prop::collection::vec((any::<bool>(), any::<u8>()), 0..24),
+        ) {
+            let g = Generation::new(1);
+            g.add(&(1..=initial).map(|slot| Memory::new(slot, random(slot))).collect::<Vec<_>>());
+            let v = ResidentSpaceVectors::new(g.identity, SlotStoreBounds::default());
+            let budget = ample();
+            start(v.memory_ann(), &budget);
+            prop_assert_eq!(build(&g, v.memory_ann()), vec![AnnBuildStep::Ready]);
+
+            let mut live: std::collections::BTreeSet<u64> = (1..=initial).collect();
+            let mut next = initial + 1;
+            for (add, pick) in ops {
+                if add || live.is_empty() {
+                    let memory = Memory::new(next, random(next));
+                    g.add(&[memory]);
+                    v.memory_ann().admit([(id(next), &memory.vector.unwrap())]);
+                    live.insert(next);
+                    next += 1;
+                } else {
+                    let slot = *live.iter().nth(usize::from(pick) % live.len()).unwrap();
+                    forget_through(&v, &g, &[slot]);
+                    live.remove(&slot);
+                }
+            }
+
+            let graph = graph(v.memory_ann());
+            for slot in 1..next {
+                prop_assert_eq!(graph.holds_live(id(slot)), live.contains(&slot));
+            }
+            prop_assert_eq!(v.memory_ann().pin().state().live_nodes(), live.len() as u64);
+            let probed: std::collections::BTreeSet<MemoryId> = (1..next)
+                .flat_map(|slot| graph.probe(&random(slot), ef(next as usize)))
+                .collect();
+            prop_assert!(probed.iter().all(|probed| live.iter().any(|slot| id(*slot) == *probed)));
+        }
+    }
+}
