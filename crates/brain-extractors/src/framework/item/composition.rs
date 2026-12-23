@@ -126,14 +126,12 @@ fn decode_document(
     let mut deictic = Vec::new();
     let mut diagnostics = Vec::new();
     let mut pending_links = Vec::with_capacity(assertions.len());
-    let mut candidates: Vec<_> = (0u32..)
+    let parsed: Vec<_> = (0u32..)
         .zip(assertions)
         .map(|(ordinal, row)| {
-            let id = ordinal + 1;
             let path = fact_path(ordinal);
-            let mut citations = Vec::new();
             let mut repaired = Vec::new();
-            let result = (|| {
+            let fact = (|| {
                 let fact_schema = &response_schema()["$defs"]["assertion"];
                 if schema_validation::check(fact_schema, row, path, false, &mut None).is_err() {
                     schema_validation::check(
@@ -144,8 +142,27 @@ fn decode_document(
                         &mut Some(&mut repaired),
                     )?;
                 }
-                let fact: Fact = serde_json::from_value(std::mem::take(row))
-                    .map_err(|_| path.refuse(ComposeReason::InvalidSchema))?;
+                serde_json::from_value::<Fact>(std::mem::take(row))
+                    .map_err(|_| path.refuse(ComposeReason::InvalidSchema))
+            })();
+            (fact, repaired)
+        })
+        .collect();
+    let conflicts = DeicticConflicts::of(parsed.iter().filter_map(|(fact, _)| fact.as_ref().ok()));
+    if conflicts.labelled > 0 {
+        tracing::debug!(
+            deixis_label_conflict = conflicts.labelled,
+            "compose deictic labels conflict"
+        );
+    }
+    let mut candidates: Vec<_> = (0u32..)
+        .zip(parsed)
+        .map(|(ordinal, (fact, mut repaired))| {
+            let id = ordinal + 1;
+            let path = fact_path(ordinal);
+            let mut citations = Vec::new();
+            let result = (|| {
+                let fact = fact?;
                 if fact.speech_act {
                     deictic.extend(fact.deictic_quotes(input.memory_text(), scope));
                     return Err(path.refuse(ComposeReason::SpeechAct));
@@ -155,7 +172,17 @@ fn decode_document(
                     local_id,
                     links,
                     deictic: quoted,
-                } = fact.bind(input, &locator, full.zip(scope), path, id, &mut citations)?;
+                } = fact.bind(
+                    input,
+                    Document {
+                        locator: &locator,
+                        conflicts: &conflicts,
+                    },
+                    full.zip(scope),
+                    path,
+                    id,
+                    &mut citations,
+                )?;
                 deictic.extend(quoted);
                 if let Some(local_id) = local_id {
                     identities
@@ -674,12 +701,22 @@ struct WireLink {
     target: Box<str>,
 }
 
+/// What every fact of one compose document reads: the locator of quotes in
+/// the memory text and the words the document labels as two different
+/// agents of the utterance.
+#[derive(Clone, Copy)]
+struct Document<'a, 'b> {
+    locator: &'b QuoteLocator<'a>,
+    conflicts: &'b DeicticConflicts,
+}
+
 struct Evidence<'a, 'b> {
     text: &'a str,
     locator: &'b QuoteLocator<'a>,
     scopes: [Span; 3],
     diagnostics: &'b mut Vec<(AdmissionDiagnosticKind, FactFieldPath)>,
     shared: SharedRoleQuotes,
+    conflicts: &'b DeicticConflicts,
 }
 
 impl Evidence<'_, '_> {
@@ -753,12 +790,13 @@ impl Fact {
     fn bind(
         self,
         input: ComposeInput<'_>,
-        locator: &QuoteLocator<'_>,
+        document: Document<'_, '_>,
         scopes: Option<(Span, Span)>,
         path: FactFieldPath,
         id: u32,
         diagnostics: &mut Vec<(AdmissionDiagnosticKind, FactFieldPath)>,
     ) -> Result<BoundFact, ComposeRefusal> {
+        let Document { locator, conflicts } = document;
         let quote = path.field(Quote)?;
         let (full, scope) = scopes.ok_or_else(|| quote.refuse(ComposeReason::QuoteNotFound))?;
         let found = locator
@@ -777,6 +815,7 @@ impl Fact {
             scopes: [span, scope, full],
             diagnostics,
             shared: SharedRoleQuotes::default(),
+            conflicts,
         };
 
         let surface = locator
@@ -996,7 +1035,13 @@ impl Fact {
                         quote,
                     ));
                 }
-                match reference.resolve(input.source(), span) {
+                let resolution = match &surface {
+                    Surface::Quote(quote) if evidence.conflicts.contains(quote) => {
+                        Resolution::Unresolved
+                    }
+                    _ => reference.resolve(input.source(), span),
+                };
+                match resolution {
                     Resolution::Agent(agent) => {
                         let value = CandidateSlot::Entity(deixis::agent_entity(agent));
                         let field = bind_role(role, value, &mut occupied, slot);
@@ -1252,6 +1297,26 @@ impl Fact {
         })
     }
 
+    /// The quoted words of this fact's roles and holders the composer labels
+    /// as references to an agent of the utterance, with each label.
+    fn deictic_labels(&self) -> impl Iterator<Item = (&str, Reference)> + '_ {
+        self.roles.iter().flat_map(|role| {
+            let own = match (&role.surface, role.reference) {
+                (Surface::Quote(quote), Some(reference)) if reference.is_deictic() => {
+                    Some((quote.as_ref(), reference))
+                }
+                _ => None,
+            };
+            let holder = role.holder.as_ref().and_then(|holder| {
+                holder
+                    .reference
+                    .filter(|reference| reference.is_deictic())
+                    .map(|reference| (holder.quote.as_ref(), reference))
+            });
+            own.into_iter().chain(holder)
+        })
+    }
+
     /// The quoted spans of this fact's roles that refer to an agent of the
     /// utterance, located inside `scope`.
     fn deictic_quotes(&self, text: &str, scope: Option<Span>) -> Vec<Span> {
@@ -1318,15 +1383,23 @@ fn bind_holder(
     };
     let quote = evidence.locator.locate(&wire.quote, scopes).ok()?.span();
     let words = quote.slice(evidence.text).ok()?;
-    let entity = match wire
-        .reference
-        .map(|reference| reference.resolve(input.source(), fact))
-    {
+    let entity = match wire.reference.map(|reference| {
+        if reference.is_deictic() && evidence.conflicts.contains(&wire.quote) {
+            Resolution::Unresolved
+        } else {
+            reference.resolve(input.source(), fact)
+        }
+    }) {
         Some(Resolution::Agent(agent)) => {
             deictic.push(quote);
             deixis::agent_entity(agent)
         }
-        Some(Resolution::Unresolved) => return None,
+        Some(Resolution::Unresolved) => {
+            if evidence.conflicts.contains(&wire.quote) {
+                deictic.push(quote);
+            }
+            return None;
+        }
         Some(Resolution::Mentioned) | None => {
             let name = wire
                 .name
@@ -1342,6 +1415,54 @@ fn bind_holder(
         }
     };
     CandidateHolder::new(filler, quote, entity).ok()
+}
+
+/// The words of one memory that its roles or holders label as references to
+/// two different agents of the utterance: "I" as the speaker in one fact and
+/// as the addressee in another. The composer contradicts itself about whom
+/// such words denote, so none of their deictic references resolves; each is
+/// left out as an unresolved reference and no entity is created.
+///
+/// - Chat by Nate to Joanna, "I" labelled speaker in one fact and addressee
+///   in another → both roles unresolved, `labelled` 2.
+/// - Ticket "you" labelled addressee in every fact → no conflict.
+struct DeicticConflicts {
+    /// The case-folded conflicting words.
+    words: HashSet<String>,
+    /// How many deictic roles and holders quote conflicting words.
+    labelled: usize,
+}
+
+impl DeicticConflicts {
+    fn of<'a>(facts: impl Iterator<Item = &'a Fact> + Clone) -> Self {
+        let mut first: HashMap<String, Reference> = HashMap::new();
+        let mut words = HashSet::new();
+        for (quote, reference) in facts.clone().flat_map(Fact::deictic_labels) {
+            let folded = fold_words(quote);
+            if folded.is_empty() {
+                continue;
+            }
+            if *first.entry(folded.clone()).or_insert(reference) != reference {
+                words.insert(folded);
+            }
+        }
+        let labelled = facts
+            .flat_map(Fact::deictic_labels)
+            .filter(|(quote, _)| words.contains(&fold_words(quote)))
+            .count();
+        Self { words, labelled }
+    }
+
+    /// Whether `quote` is words the memory labels as two different agents.
+    fn contains(&self, quote: &str) -> bool {
+        !self.words.is_empty() && self.words.contains(&fold_words(quote))
+    }
+}
+
+/// `words` trimmed and lower-cased, so spellings differing only in case
+/// compare equal.
+fn fold_words(words: &str) -> String {
+    words.trim().to_lowercase()
 }
 
 /// `filler` widened by the one word on each side of it, inside `scope`.

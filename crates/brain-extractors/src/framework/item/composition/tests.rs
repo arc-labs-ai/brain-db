@@ -2903,6 +2903,45 @@ fn a_pro_form_named_by_its_own_words_or_unnamed_is_never_a_referent() {
 }
 
 #[test]
+fn a_pro_form_whose_antecedent_no_memory_or_turn_spells_stays_unresolved_in_any_domain() {
+    // Ward note, service log and a Spanish chat: the composer names a referent
+    // that neither the memory nor its earlier turns spell.
+    for (text, words, name, turns) in [
+        (
+            "She reports less pain today.",
+            "She",
+            "Maria Lopez",
+            &["The ward round starts at nine."][..],
+        ),
+        ("We restarted it at noon.", "it", "payments-api", &[][..]),
+        (
+            "Ayer él perdió el tren.",
+            "él",
+            "Javier",
+            &["Llegó tarde a la oficina."][..],
+        ),
+    ] {
+        let quote = text.trim_end_matches('.');
+        let output = compose_after_turns(
+            text,
+            quote,
+            json!([{"role": "subject", "quote": words, "name": name, "kind": "person", "ref": "pro_form"}]),
+            turns,
+        );
+        assert!(rejections(&output).is_empty(), "{text}");
+        assert!(role_names(&output, 0).is_empty(), "{text}");
+        assert!(
+            has_diagnostic(
+                &output,
+                AdmissionDiagnosticKind::UnresolvedReference,
+                "facts[0].roles[0]"
+            ),
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn a_pro_form_may_name_a_referent_this_memory_spells_or_a_source_agent() {
     // The antecedent in the same memory; and the creator, Ana, in the third person.
     for (text, quote, words, name) in [

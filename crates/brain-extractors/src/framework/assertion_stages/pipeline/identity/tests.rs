@@ -1914,3 +1914,95 @@ fn a_short_form_stays_its_own_person_when_another_name_or_individual_conflicts()
         [("Jo".to_owned(), Some("person"))]
     );
 }
+
+#[test]
+fn a_detected_pronoun_never_renames_the_referent_the_composer_names() {
+    // The detector spans the pronoun as a person at full score; the composer
+    // names the referent it stands for, which the memory spells.
+    let text = "Max joined us in May; he is full of energy.";
+    let slots = ground(
+        text,
+        &[detected("he", 0, "person", 1.0)],
+        vec![
+            fact(
+                "Max joined us in May",
+                "join",
+                json!([kinded("subject", "Max", "Max", "thing")]),
+                None,
+            ),
+            fact(
+                "he is full of energy",
+                "be full of energy",
+                json!([{"role": "subject", "quote": "he", "name": "Max", "kind": "thing", "ref": "pro_form"}]),
+                None,
+            ),
+        ],
+        json!([]),
+    );
+    assert_eq!(
+        identities(&slots, |_| true),
+        [("Max".to_owned(), Some("thing"))],
+        "{slots:#?}"
+    );
+}
+
+#[test]
+fn a_pro_form_binds_the_referent_its_memory_or_an_earlier_turn_spells_in_any_domain() {
+    // Ward note, service log and a Spanish chat: the detector spans the
+    // pro-form, the composer names its antecedent.
+    let cases = [
+        (
+            "Maria Lopez was admitted on Monday; she reports less pain today.",
+            "she reports less pain today",
+            "report",
+            ("she", 0),
+            "Maria Lopez",
+            "person",
+            &[][..],
+        ),
+        (
+            "payments-api failed its health check, so we restarted it.",
+            "we restarted it",
+            "restart",
+            // The first "it" is inside "its".
+            ("it", 1),
+            "payments-api",
+            "thing",
+            &[][..],
+        ),
+        (
+            "Ayer él perdió el tren.",
+            "Ayer él perdió el tren",
+            "perder",
+            ("él", 0),
+            "Javier",
+            "person",
+            &["Javier llegó tarde a la oficina."][..],
+        ),
+    ];
+    for (text, quote, base_form, (words, nth), name, kind, turns) in cases {
+        let preceding = brain_core::nodes::PrecedingTurns::new(
+            turns
+                .iter()
+                .filter_map(|turn| brain_core::nodes::PrecedingTurn::new(Some("Nate"), turn)),
+        );
+        let slots = ground_in(
+            text,
+            None,
+            &preceding,
+            &[detected(words, nth, "person", 1.0)],
+            vec![fact(
+                quote,
+                base_form,
+                json!([{"role": "subject", "quote": words, "name": name, "kind": kind, "ref": "pro_form"}]),
+                None,
+            )],
+            json!([]),
+        );
+        assert_eq!(
+            identities(&slots, |cited| cited == words),
+            [(name.to_owned(), Some(kind))],
+            "{text}: {slots:#?}"
+        );
+    }
+}

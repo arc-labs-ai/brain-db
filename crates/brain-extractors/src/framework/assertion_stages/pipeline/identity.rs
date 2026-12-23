@@ -27,8 +27,10 @@
 //! - **Canonical name.** The name the composer gives a role quoting a part
 //!   of it as a detected or listed name is the referent's fuller name and
 //!   outranks every other spelling ("Priya Raman" over the quoted "Priya"). The
-//!   composer's own names that the text spells as a proper name outrank
-//!   other proper names (detector spans, names given by a naming fact),
+//!   composer's own names that the text spells as a proper name, and its
+//!   name for a role quoting a detected span with other words ("he" named
+//!   Max is Max, never "he"), outrank other proper names (detector
+//!   spans, names given by a naming fact),
 //!   which outrank descriptions the composer named a role by ("bakery");
 //!   among equals the first use in the text wins.
 //! - **A person and a non-person spelled alike.** A spelling the memory
@@ -97,8 +99,9 @@ enum Standing {
     Description,
     /// A detector span, or the name a naming fact gives its subject.
     Proper,
-    /// A proper name the composer gives: listed in names, or the name part of
-    /// a longer detected name.
+    /// A proper name the composer gives: listed in names, the name part of
+    /// a longer detected name, or the name of a role quoting a detected span
+    /// with other words.
     Named,
     /// The name the composer gives a role whose quoted words are a detected
     /// or listed name written as a part of it.
@@ -885,9 +888,12 @@ fn classifier_names(
 /// spans exactly the role's quoted words, is not the composer's name with
 /// extra words and holds no other referent: the composer states those words
 /// are another name of its referent ("Bobby" named Robert Mensah, "Priya"
-/// named Priya Raman). A composer's name holding the quoted name as a part
-/// is the referent's fuller name and becomes its canonical spelling. A
-/// spelling in `ambiguous` joins nothing.
+/// named Priya Raman, "he" named Max). A composer's name holding the quoted
+/// name as a part is the referent's fuller name and becomes its canonical
+/// spelling; otherwise, when no name the composer listed spells the quoted
+/// words, the composer's name outranks them, so a detected span never
+/// renames the referent the composer names. A spelling in `ambiguous` joins
+/// nothing.
 fn other_names(
     text: &str,
     referents: &[(Span, usize)],
@@ -907,13 +913,21 @@ fn other_names(
     if within.is_empty() || within.iter().any(|&(span, _)| span != occurrence.span) {
         return;
     }
+    let detected_only = within
+        .iter()
+        .all(|&(_, spelling)| spellings.rows[spelling].standing <= Standing::Proper);
     for (_, spelling) in within {
         spellings.join(spelling, occurrence.spelling);
     }
-    if spells_inside(&name, &cited) {
-        let row = &mut spellings.rows[occurrence.spelling];
-        row.standing = row.standing.max(Standing::Given);
-    }
+    let standing = if spells_inside(&name, &cited) {
+        Standing::Given
+    } else if detected_only {
+        Standing::Named
+    } else {
+        return;
+    };
+    let row = &mut spellings.rows[occurrence.spelling];
+    row.standing = row.standing.max(standing);
 }
 
 /// The quoted spellings that roles of the memory name by two or more

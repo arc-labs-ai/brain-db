@@ -644,3 +644,87 @@ fn a_named_label_binds_the_named_referent() {
         Held::Referent("Nate".into())
     );
 }
+
+/// Two facts of one chat turn by Nate to Joanna whose first-person subjects
+/// the composer labels `first` and `second`; the detector marks both "I".
+fn labelled_twice(first: &str, second: &str) -> Grounded {
+    let text = "I won the race. I thanked the crew.";
+    let source = chat(text, "Nate", &["Joanna"]);
+    ground(
+        text,
+        &source,
+        vec![
+            fact(
+                "I won the race",
+                json!([{"role": "subject", "quote": "I", "ref": first}]),
+            ),
+            fact(
+                "I thanked the crew",
+                json!([{"role": "subject", "quote": "I", "ref": second}]),
+            ),
+        ],
+        &["I"],
+    )
+}
+
+#[test]
+fn words_labelled_as_two_different_utterance_agents_in_one_memory_resolve_to_neither_and_are_counted(
+) {
+    let conflicting = labelled_twice("speaker", "addressee");
+    assert!(
+        conflicting.rejected.is_empty(),
+        "{:?}",
+        conflicting.rejected
+    );
+    for roles in &conflicting.facts {
+        let roles = roles.as_ref().unwrap();
+        assert!(
+            roles
+                .iter()
+                .all(|held| !matches!(held, Held::Agent(_) | Held::Referent(_))),
+            "{roles:?}"
+        );
+    }
+    assert_eq!(conflicting.unresolved, 2);
+
+    let consistent = labelled_twice("speaker", "speaker");
+    for roles in &consistent.facts {
+        assert_eq!(
+            roles.as_ref().unwrap(),
+            &[Held::Agent(CandidateSourceRole::Creator)]
+        );
+    }
+    assert_eq!(consistent.unresolved, 0);
+}
+
+#[test]
+fn a_possessive_labelled_as_two_different_utterance_agents_holds_nothing() {
+    // Support ticket by Nate to Joanna; "Your" marks the holder in both facts.
+    let text = "Your order shipped. Your refund arrives Friday.";
+    let source = chat(text, "Nate", &["Joanna"]);
+    let holders = |first: &str, second: &str| {
+        ground(
+            text,
+            &source,
+            vec![
+                fact(
+                    "Your order shipped",
+                    json!([{"role": "subject", "quote": "Your order", "ref": "described",
+                        "holder": {"quote": "Your", "ref": first}}]),
+                ),
+                fact(
+                    "Your refund arrives Friday",
+                    json!([{"role": "subject", "quote": "Your refund", "ref": "described",
+                        "holder": {"quote": "Your", "ref": second}}]),
+                ),
+            ],
+            &["Your"],
+        )
+        .holders
+    };
+    assert!(holders("addressee", "speaker").is_empty());
+    assert_eq!(
+        holders("addressee", "addressee"),
+        [CandidateEntityRef::Source(CandidateSourceRole::Audience); 2]
+    );
+}
