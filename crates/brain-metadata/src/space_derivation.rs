@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
+use brain_core::derivation_order::DerivationStamp;
 use brain_core::derivation_timing::{commit_stage, CommitStage};
 use brain_core::nodes::assertion_derivation::{
     AssertionSetRows, DerivationAttemptContext, DerivationGeneration, DerivationKey,
@@ -189,8 +190,8 @@ pub enum SpaceDerivationInvalid {
     Question,
     #[error("derivation requires a user namespace")]
     SystemNamespace,
-    #[error("derivation time must be nonzero")]
-    ZeroTime,
+    #[error("an extracted derivation's origin must be its source revision")]
+    OriginMismatch,
     #[error("derived ids must be non-nil")]
     NilId,
     #[error("derived ids must be distinct")]
@@ -1096,6 +1097,18 @@ pub enum DerivationSettlement {
     },
 }
 
+impl DerivationSettlement {
+    /// The source revision an extracted settlement derives from: its origin.
+    /// `None` for a settlement that names no source write.
+    pub fn source_revision(&self) -> Option<u64> {
+        match self {
+            Self::Assertions(prepared) => Some(prepared.rows().source_revision()),
+            Self::Failed { attempt, .. } => Some(attempt.source_revision()),
+            Self::Graph(_) | Self::Abandoned { .. } => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum DerivationBody {
     Graph(DerivedGraph),
@@ -1158,7 +1171,7 @@ impl FailedDerivation {
     }
 }
 
-const FAILED_RECEIPTS: TableDefinition<[u8; 16], (u64, u64, &[u8])> =
+const FAILED_RECEIPTS: TableDefinition<[u8; 16], (u64, u64, u64, &[u8])> =
     TableDefinition::new("__space_failed_derivation_receipts");
 
 pub const ASSERTION_LIMITS: AssertionSetCodecLimits = AssertionSetCodecLimits {
@@ -1216,7 +1229,9 @@ impl DerivationOrigin {
 }
 
 /// One memory's derivation or one graph create request, owned by one
-/// generation. Every id is minted before the WAL; `derived_at` is the only clock.
+/// generation. Every id is minted before the WAL; its stamp's record time is
+/// the only clock, and its stamp's origin is its place in write order: the
+/// source revision of an extraction that names one.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SpaceDerivation {
     identity: SpaceIdentity,
@@ -1224,7 +1239,7 @@ pub struct SpaceDerivation {
     origin: DerivationOrigin,
     subject: Option<SubjectId>,
     session: SessionId,
-    derived_at_unix_nanos: u64,
+    stamp: DerivationStamp,
     body: DerivationBody,
     /// Model tokens the attempt that produced this derivation spent. Known only
     /// to the process that ran the attempt; a derivation read back from the
@@ -1240,7 +1255,7 @@ impl SpaceDerivation {
         origin: DerivationOrigin,
         subject: Option<SubjectId>,
         session: SessionId,
-        derived_at_unix_nanos: u64,
+        stamp: DerivationStamp,
         settlement: DerivationSettlement,
     ) -> Result<Self, SpaceDerivationInvalid> {
         let body = match settlement {
@@ -1270,15 +1285,7 @@ impl SpaceDerivation {
                 }))
             }
         };
-        Self::from_body(
-            identity,
-            namespace,
-            origin,
-            subject,
-            session,
-            derived_at_unix_nanos,
-            body,
-        )
+        Self::from_body(identity, namespace, origin, subject, session, stamp, body)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1288,14 +1295,19 @@ impl SpaceDerivation {
         origin: DerivationOrigin,
         subject: Option<SubjectId>,
         session: SessionId,
-        derived_at_unix_nanos: u64,
+        stamp: DerivationStamp,
         body: DerivationBody,
     ) -> Result<Self, SpaceDerivationInvalid> {
         if namespace.is_system() {
             return Err(SpaceDerivationInvalid::SystemNamespace);
         }
-        if derived_at_unix_nanos == 0 {
-            return Err(SpaceDerivationInvalid::ZeroTime);
+        let source_revision = match &body {
+            DerivationBody::Assertions(set) => Some(set.rows.source_revision()),
+            DerivationBody::Failed(failed) => Some(failed.source_revision),
+            DerivationBody::Abandoned { .. } | DerivationBody::Graph(_) => None,
+        };
+        if source_revision.is_some_and(|revision| revision != stamp.origin().lsn()) {
+            return Err(SpaceDerivationInvalid::OriginMismatch);
         }
         if subject.is_some_and(SubjectId::is_knowledge_base) {
             return Err(SpaceDerivationInvalid::SubjectRequired);
@@ -1370,7 +1382,7 @@ impl SpaceDerivation {
             origin,
             subject,
             session,
-            derived_at_unix_nanos,
+            stamp,
             body,
             usage: None,
         })
@@ -1414,7 +1426,6 @@ impl SpaceDerivation {
         txn: &ReadTransaction,
         identity: SpaceIdentity,
         namespace: NamespaceId,
-        derived_at_unix_nanos: u64,
         entry: &SpaceDerivationEntry,
         keys: &dyn SubjectDataKeys,
     ) -> Result<Self, SpaceDerivationError> {
@@ -1456,7 +1467,7 @@ impl SpaceDerivation {
             origin,
             subject,
             session,
-            derived_at_unix_nanos,
+            entry.stamp(),
             body,
         )?;
         if !matches!(
@@ -1483,20 +1494,14 @@ impl SpaceDerivation {
         namespace: NamespaceId,
         origin: DerivationOrigin,
         subject: Option<SubjectId>,
-        derived_at_unix_nanos: u64,
+        stamp: DerivationStamp,
         sealed: DerivationSeal<'_>,
         keys: &dyn SubjectDataKeys,
     ) -> Result<Self, SpaceDerivationError> {
         let plain = open_derivation_seal(identity, origin, subject, sealed.bytes, keys)?;
         let (session, body) = decode_body(&plain, sealed.source_text)?;
         Ok(Self::from_body(
-            identity,
-            namespace,
-            origin,
-            subject,
-            session,
-            derived_at_unix_nanos,
-            body,
+            identity, namespace, origin, subject, session, stamp, body,
         )?)
     }
 
@@ -1515,8 +1520,12 @@ impl SpaceDerivation {
     pub fn session(&self) -> SessionId {
         self.session
     }
-    pub fn derived_at_unix_nanos(&self) -> u64 {
-        self.derived_at_unix_nanos
+    /// The derivation's place in write order and its record time.
+    pub fn stamp(&self) -> DerivationStamp {
+        self.stamp
+    }
+    pub fn at_unix_nanos(&self) -> u64 {
+        self.stamp.at_unix_nanos()
     }
     /// Attaches the model tokens the attempt behind this derivation spent.
     #[must_use]
@@ -1561,7 +1570,6 @@ impl SpaceDerivation {
         txn: &ReadTransaction,
         identity: SpaceIdentity,
         namespace: NamespaceId,
-        derived_at_unix_nanos: u64,
         entry: &SpaceDerivationEntry,
         keys: &dyn EntityKeys,
         lsn: Lsn,
@@ -1612,7 +1620,7 @@ impl SpaceDerivation {
             namespace,
             origin,
             subject,
-            derived_at_unix_nanos,
+            entry.stamp(),
             &plain,
             keys,
         )?;
@@ -2058,7 +2066,7 @@ pub fn apply_space_derivation_in_txn(
     let member = (lsn != batch::CHECK_LSN).then_some(0);
     let (applied, history) = apply_space_derivation_member(txn, derivation, keys, lsn, member)?;
     if member.is_some() {
-        history.append(txn, derivation.derived_at_unix_nanos, lsn)?;
+        history.append(txn, derivation.stamp.at_unix_nanos(), lsn)?;
     }
     Ok(applied)
 }
@@ -2606,7 +2614,7 @@ fn apply_space_derivation_member(
                             scope,
                             set.rows.key().memory_id(),
                             &published,
-                            derivation.derived_at_unix_nanos,
+                            derivation.stamp.at_unix_nanos(),
                         )?;
                         Ok(())
                     },
@@ -2625,14 +2633,14 @@ fn apply_space_derivation_member(
             // its own record before judging the source.
             let mut failed_receipts = txn.open_table(FAILED_RECEIPTS)?;
             if let Some(prior) = failed_receipts.get(memory.to_be_bytes())? {
-                let (previous_lsn, derived_at, sealed) = prior.value();
+                let (previous_lsn, origin, at, sealed) = prior.value();
                 if Lsn(previous_lsn) == lsn {
                     let previous = SpaceDerivation::open(
                         derivation.identity,
                         derivation.namespace,
                         derivation.origin,
                         derivation.subject,
-                        derived_at,
+                        recorded_stamp(origin, at)?,
                         DerivationSeal {
                             bytes: sealed,
                             source_text: None,
@@ -2692,7 +2700,8 @@ fn apply_space_derivation_member(
                 memory.to_be_bytes(),
                 (
                     lsn.raw(),
-                    derivation.derived_at_unix_nanos,
+                    derivation.stamp.origin().lsn(),
+                    derivation.stamp.at_unix_nanos(),
                     sealed.as_slice(),
                 ),
             )?;
@@ -2746,7 +2755,7 @@ fn apply_space_derivation_member(
         }
     };
     for entity in rows.entities.iter().chain(&rows.actors) {
-        entity_embed_enqueue(txn, *entity, derivation.derived_at_unix_nanos)?;
+        entity_embed_enqueue(txn, *entity, derivation.stamp.at_unix_nanos())?;
     }
     let mut obliged = false;
     if let DerivationOrigin::Extraction { memory_id } = derivation.origin {
@@ -2759,7 +2768,7 @@ fn apply_space_derivation_member(
                     root,
                     memory_id,
                     operation: OperationKey::new(lsn.raw(), OperationKind::GraphProgress, member),
-                    at: derivation.derived_at_unix_nanos,
+                    at: derivation.stamp.at_unix_nanos(),
                 };
                 if receipt.stale {
                     progress.record(
@@ -2814,7 +2823,7 @@ fn apply_space_derivation_member(
             DerivationOrigin::Extraction { memory_id } => Some(memory_id),
             DerivationOrigin::Request { .. } => None,
         };
-        CommittedObjects::new(source, derivation.derived_at_unix_nanos, rows.objects)
+        CommittedObjects::new(source, derivation.stamp.at_unix_nanos(), rows.objects)
     };
     Ok((
         SpaceDerivationApplied {
@@ -3064,13 +3073,13 @@ pub fn read_failed_derivation(
     let Some(stored) = table.get(memory_id.to_be_bytes())? else {
         return Ok(None);
     };
-    let (publication, derived_at, sealed) = stored.value();
+    let (publication, origin, at, sealed) = stored.value();
     let derivation = SpaceDerivation::open(
         identity,
         scope.namespace(),
         DerivationOrigin::Extraction { memory_id },
         row.subject(),
-        derived_at,
+        recorded_stamp(origin, at)?,
         DerivationSeal {
             bytes: sealed,
             source_text: None,
@@ -3096,6 +3105,13 @@ pub fn discard_failed_derivation_receipt(
     txn.open_table(FAILED_RECEIPTS)?
         .remove(memory.to_be_bytes())?;
     Ok(())
+}
+
+/// The stamp a stored failure receipt recorded.
+fn recorded_stamp(origin: u64, at: u64) -> Result<DerivationStamp, SpaceDerivationError> {
+    brain_core::derivation_order::OriginKey::new(origin)
+        .and_then(|origin| DerivationStamp::new(origin, at))
+        .ok_or_else(|| SpaceDerivationCorruption::BodyEncoding.into())
 }
 
 /// Read the terminal publication position without opening the source's seal.
@@ -3200,7 +3216,7 @@ fn apply_graph(
             }
         }
     }
-    let at = derivation.derived_at_unix_nanos;
+    let at = derivation.stamp.at_unix_nanos();
     // The declared types an entity's spelling may already be held under. An
     // open class tags entities and holds none by name.
     let mut scope_types = Vec::new();
@@ -3859,7 +3875,7 @@ fn body_digest(
         derivation.namespace,
         derivation.origin,
         derivation.subject,
-        derivation.derived_at_unix_nanos,
+        derivation.stamp,
         &encode_body(derivation.session, &derivation.body)?,
         keys,
     )
@@ -3870,7 +3886,7 @@ fn sealed_body_digest(
     namespace: NamespaceId,
     origin: DerivationOrigin,
     subject: Option<SubjectId>,
-    derived_at_unix_nanos: u64,
+    stamp: DerivationStamp,
     body: &[u8],
     keys: &dyn EntityKeys,
 ) -> Result<[u8; 32], SpaceDerivationError> {
@@ -3891,7 +3907,8 @@ fn sealed_body_digest(
             hasher.update(&[0]);
         }
     }
-    hasher.update(&derived_at_unix_nanos.to_be_bytes());
+    hasher.update(&stamp.origin().lsn().to_be_bytes());
+    hasher.update(&stamp.at_unix_nanos().to_be_bytes());
     hasher.update(body);
     let mut preimage = String::from("space-derivation:");
     push_hex(&mut preimage, hasher.finalize().as_bytes());
@@ -4527,34 +4544,54 @@ mod tests {
     }
 
     fn request_with_id(graph: DerivedGraph, request: u8, digest: u8) -> SpaceDerivation {
-        SpaceDerivation::new(
-            identity(),
-            NAMESPACE,
-            DerivationOrigin::Request {
-                request_id: RequestId(uuid::Uuid::from_bytes([request; 16])),
-                request_digest: [digest; 32],
-            },
-            Some(SUBJECT),
-            SessionId(5),
-            AT,
-            DerivationSettlement::Graph(graph),
-        )
+        {
+            let settlement = DerivationSettlement::Graph(graph);
+            SpaceDerivation::new(
+                identity(),
+                NAMESPACE,
+                DerivationOrigin::Request {
+                    request_id: RequestId(uuid::Uuid::from_bytes([request; 16])),
+                    request_digest: [digest; 32],
+                },
+                Some(SUBJECT),
+                SessionId(5),
+                brain_core::derivation_order::DerivationStamp::new(
+                    brain_core::derivation_order::OriginKey::new(
+                        settlement.source_revision().unwrap_or(1),
+                    )
+                    .unwrap(),
+                    AT,
+                )
+                .unwrap(),
+                settlement,
+            )
+        }
         .unwrap()
     }
 
     fn abandoned(memory_id: MemoryId) -> SpaceDerivation {
-        SpaceDerivation::new(
-            identity(),
-            NAMESPACE,
-            DerivationOrigin::Extraction { memory_id },
-            Some(SUBJECT),
-            SessionId(4),
-            AT,
-            DerivationSettlement::Abandoned {
+        {
+            let settlement = DerivationSettlement::Abandoned {
                 cause: FailureCause::RetryExhausted,
                 reason: "provider stopped".into(),
-            },
-        )
+            };
+            SpaceDerivation::new(
+                identity(),
+                NAMESPACE,
+                DerivationOrigin::Extraction { memory_id },
+                Some(SUBJECT),
+                SessionId(4),
+                brain_core::derivation_order::DerivationStamp::new(
+                    brain_core::derivation_order::OriginKey::new(
+                        settlement.source_revision().unwrap_or(1),
+                    )
+                    .unwrap(),
+                    AT,
+                )
+                .unwrap(),
+                settlement,
+            )
+        }
         .unwrap()
     }
 
@@ -4678,10 +4715,7 @@ mod tests {
                 .unwrap();
             let stage = pipeline.stage(Stage::Extraction).unwrap();
             assert_eq!(stage.state(), expected);
-            assert_eq!(
-                stage.at_unix_nanos(),
-                Some(derivation.derived_at_unix_nanos())
-            );
+            assert_eq!(stage.at_unix_nanos(), Some(derivation.at_unix_nanos()));
         }
     }
 
@@ -4840,7 +4874,8 @@ mod tests {
                 NAMESPACE,
                 origin,
                 Some(SUBJECT),
-                AT,
+                DerivationStamp::new(brain_core::derivation_order::OriginKey::new(1).unwrap(), AT)
+                    .unwrap(),
                 DerivationSeal {
                     bytes: &sealed,
                     source_text: None,
@@ -4882,9 +4917,9 @@ mod tests {
         let record = SpaceDerivationPayload::new(
             identity(),
             NAMESPACE,
-            AT,
             vec![SpaceDerivationEntry::new(
                 SpaceDerivationOrigin::Extraction { memory_id: id },
+                derivation.stamp(),
                 Some(SUBJECT.to_bytes()),
                 derivation.seal_wal_body(&keys).unwrap(),
             )
@@ -4909,7 +4944,7 @@ mod tests {
             NAMESPACE,
             derivation.origin(),
             Some(SUBJECT),
-            AT,
+            derivation.stamp(),
             DerivationSeal {
                 bytes: &sealed,
                 source_text: Some(EMPLOYMENT),
@@ -4941,7 +4976,7 @@ mod tests {
                 NAMESPACE,
                 derivation.origin(),
                 Some(SUBJECT),
-                AT,
+                derivation.stamp(),
                 DerivationSeal {
                     bytes: &sealed,
                     source_text: Some(EMPLOYMENT)
@@ -4959,7 +4994,7 @@ mod tests {
                 NAMESPACE,
                 other_origin,
                 Some(SUBJECT),
-                AT,
+                derivation.stamp(),
                 DerivationSeal {
                     bytes: &sealed,
                     source_text: Some(EMPLOYMENT)
@@ -4973,7 +5008,7 @@ mod tests {
             NAMESPACE,
             derivation.origin(),
             Some(SUBJECT),
-            AT,
+            derivation.stamp(),
             DerivationSeal {
                 bytes: &sealed[..sealed.len() - 3],
                 source_text: Some(EMPLOYMENT)
@@ -4985,20 +5020,30 @@ mod tests {
 
     #[test]
     fn space_derivation_abandoned_body_seals_under_space_key_without_subject() {
-        let derivation = SpaceDerivation::new(
-            identity(),
-            NAMESPACE,
-            DerivationOrigin::Extraction {
-                memory_id: memory(1),
-            },
-            None,
-            SessionId(1),
-            AT,
-            DerivationSettlement::Abandoned {
+        let derivation = {
+            let settlement = DerivationSettlement::Abandoned {
                 cause: FailureCause::RetryExhausted,
                 reason: "provider refused".into(),
-            },
-        )
+            };
+            SpaceDerivation::new(
+                identity(),
+                NAMESPACE,
+                DerivationOrigin::Extraction {
+                    memory_id: memory(1),
+                },
+                None,
+                SessionId(1),
+                brain_core::derivation_order::DerivationStamp::new(
+                    brain_core::derivation_order::OriginKey::new(
+                        settlement.source_revision().unwrap_or(1),
+                    )
+                    .unwrap(),
+                    AT,
+                )
+                .unwrap(),
+                settlement,
+            )
+        }
         .unwrap();
         let sealed = derivation.seal_body(&keys()).unwrap();
         let opened = SpaceDerivation::open(
@@ -5006,7 +5051,7 @@ mod tests {
             NAMESPACE,
             derivation.origin(),
             None,
-            AT,
+            derivation.stamp(),
             DerivationSeal {
                 bytes: &sealed,
                 source_text: None,
@@ -5021,7 +5066,7 @@ mod tests {
                 NAMESPACE,
                 derivation.origin(),
                 Some(SUBJECT),
-                AT,
+                derivation.stamp(),
                 DerivationSeal {
                     bytes: &sealed,
                     source_text: None
@@ -5171,14 +5216,21 @@ mod tests {
             })
         ));
 
-        let make = |namespace, origin, subject, at, settlement| {
+        let make = |namespace, origin, subject, at, settlement: DerivationSettlement| {
             SpaceDerivation::new(
                 identity(),
                 namespace,
                 origin,
                 subject,
                 SessionId(1),
-                at,
+                brain_core::derivation_order::DerivationStamp::new(
+                    brain_core::derivation_order::OriginKey::new(
+                        settlement.source_revision().unwrap_or(1),
+                    )
+                    .unwrap(),
+                    at,
+                )
+                .unwrap(),
                 settlement,
             )
         };
@@ -5195,10 +5247,6 @@ mod tests {
         assert!(matches!(
             make(NamespaceId::SYSTEM, ex, Some(SUBJECT), AT, g()),
             Err(I::SystemNamespace)
-        ));
-        assert!(matches!(
-            make(NAMESPACE, ex, Some(SUBJECT), 0, g()),
-            Err(I::ZeroTime)
         ));
         assert!(matches!(
             make(
@@ -5561,18 +5609,28 @@ mod tests {
     #[test]
     fn space_derivation_abandoned_settles_queue_row_only() {
         let (_dir, db, memory_id) = fixture();
-        let derivation = SpaceDerivation::new(
-            identity(),
-            NAMESPACE,
-            DerivationOrigin::Extraction { memory_id },
-            Some(SUBJECT),
-            SessionId(4),
-            AT,
-            DerivationSettlement::Abandoned {
+        let derivation = {
+            let settlement = DerivationSettlement::Abandoned {
                 cause: FailureCause::RetryExhausted,
                 reason: "permanent provider failure".into(),
-            },
-        )
+            };
+            SpaceDerivation::new(
+                identity(),
+                NAMESPACE,
+                DerivationOrigin::Extraction { memory_id },
+                Some(SUBJECT),
+                SessionId(4),
+                brain_core::derivation_order::DerivationStamp::new(
+                    brain_core::derivation_order::OriginKey::new(
+                        settlement.source_revision().unwrap_or(1),
+                    )
+                    .unwrap(),
+                    AT,
+                )
+                .unwrap(),
+                settlement,
+            )
+        }
         .unwrap();
         let applied = commit(&db, &derivation, 2).unwrap();
         assert!(
@@ -5753,25 +5811,35 @@ mod tests {
         assert_eq!(receipt.origin(), created.origin());
         drop(rtxn);
 
-        let unknown = SpaceDerivation::new(
-            identity(),
-            NAMESPACE,
-            DerivationOrigin::Request {
-                request_id: RequestId(uuid::Uuid::from_bytes([0x72; 16])),
-                request_digest: [2; 32],
-            },
-            Some(SUBJECT),
-            SessionId(5),
-            AT,
-            DerivationSettlement::Graph(
+        let unknown = {
+            let settlement = DerivationSettlement::Graph(
                 DerivedGraph::new(
                     vec![entity(0x46, "acme:Spaceship", "Rocinante")],
                     vec![],
                     vec![],
                 )
                 .unwrap(),
-            ),
-        )
+            );
+            SpaceDerivation::new(
+                identity(),
+                NAMESPACE,
+                DerivationOrigin::Request {
+                    request_id: RequestId(uuid::Uuid::from_bytes([0x72; 16])),
+                    request_digest: [2; 32],
+                },
+                Some(SUBJECT),
+                SessionId(5),
+                brain_core::derivation_order::DerivationStamp::new(
+                    brain_core::derivation_order::OriginKey::new(
+                        settlement.source_revision().unwrap_or(1),
+                    )
+                    .unwrap(),
+                    AT,
+                )
+                .unwrap(),
+                settlement,
+            )
+        }
         .unwrap();
         assert!(matches!(
             commit(&db, &unknown, 3),
@@ -5779,24 +5847,34 @@ mod tests {
                 SpaceDerivationInvalid::UnknownEntityType(_)
             ))
         ));
-        let extracted = SpaceDerivation::new(
-            identity(),
-            NAMESPACE,
-            DerivationOrigin::Extraction {
-                memory_id: memory(1),
-            },
-            Some(SUBJECT),
-            SessionId(4),
-            AT,
-            DerivationSettlement::Graph(
+        let extracted = {
+            let settlement = DerivationSettlement::Graph(
                 DerivedGraph::new(
                     vec![entity(0x47, "acme:Spaceship", "Rocinante")],
                     vec![],
                     vec![],
                 )
                 .unwrap(),
-            ),
-        );
+            );
+            SpaceDerivation::new(
+                identity(),
+                NAMESPACE,
+                DerivationOrigin::Extraction {
+                    memory_id: memory(1),
+                },
+                Some(SUBJECT),
+                SessionId(4),
+                brain_core::derivation_order::DerivationStamp::new(
+                    brain_core::derivation_order::OriginKey::new(
+                        settlement.source_revision().unwrap_or(1),
+                    )
+                    .unwrap(),
+                    AT,
+                )
+                .unwrap(),
+                settlement,
+            )
+        };
         assert!(matches!(
             extracted,
             Err(SpaceDerivationInvalid::SettlementOrigin)
@@ -5995,20 +6073,30 @@ mod tests {
                 SpaceDerivationCorruption::IdTaken
             ))
         ));
-        let foreign = SpaceDerivation::new(
-            identity(),
-            NAMESPACE,
-            DerivationOrigin::Extraction {
-                memory_id: memory(2),
-            },
-            Some(SubjectId::from_bytes([0x23; 16])),
-            SessionId(4),
-            AT,
-            DerivationSettlement::Abandoned {
+        let foreign = {
+            let settlement = DerivationSettlement::Abandoned {
                 cause: FailureCause::RetryExhausted,
                 reason: "x".into(),
-            },
-        )
+            };
+            SpaceDerivation::new(
+                identity(),
+                NAMESPACE,
+                DerivationOrigin::Extraction {
+                    memory_id: memory(2),
+                },
+                Some(SubjectId::from_bytes([0x23; 16])),
+                SessionId(4),
+                brain_core::derivation_order::DerivationStamp::new(
+                    brain_core::derivation_order::OriginKey::new(
+                        settlement.source_revision().unwrap_or(1),
+                    )
+                    .unwrap(),
+                    AT,
+                )
+                .unwrap(),
+                settlement,
+            )
+        }
         .unwrap();
         assert!(matches!(
             commit(&db, &foreign, 4),
@@ -6205,7 +6293,14 @@ mod tests {
                 origin,
                 subject,
                 session,
-                at,
+                brain_core::derivation_order::DerivationStamp::new(
+                    brain_core::derivation_order::OriginKey::new(
+                        settlement.source_revision().unwrap_or(1),
+                    )
+                    .unwrap(),
+                    at,
+                )
+                .unwrap(),
                 settlement,
             )
         }
@@ -6217,7 +6312,7 @@ mod tests {
                 NAMESPACE,
                 derivation.origin(),
                 derivation.subject(),
-                derivation.derived_at_unix_nanos(),
+                derivation.stamp(),
                 DerivationSeal {
                     bytes: &sealed,
                     source_text: None,
@@ -6769,7 +6864,7 @@ mod tests {
                 prepared.origin(),
                 None,
                 prepared.session(),
-                AT,
+                prepared.stamp(),
                 prepared.body,
             )
             .unwrap();
@@ -7047,7 +7142,7 @@ mod tests {
                 record.origin(),
                 Some(SubjectId::from_bytes([0x23; 16])),
                 record.session(),
-                AT,
+                record.stamp(),
                 record.body,
             )
             .unwrap();
@@ -7082,20 +7177,30 @@ mod tests {
         fn space_derivation_receipt_survives_reopen() {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("records.redb");
-            let record = SpaceDerivation::new(
-                identity(),
-                NAMESPACE,
-                DerivationOrigin::Extraction {
-                    memory_id: memory(1),
-                },
-                Some(SUBJECT),
-                SessionId(4),
-                AT,
-                DerivationSettlement::Abandoned {
+            let record = {
+                let settlement = DerivationSettlement::Abandoned {
                     cause: FailureCause::RetryExhausted,
                     reason: "provider exhausted".into(),
-                },
-            )
+                };
+                SpaceDerivation::new(
+                    identity(),
+                    NAMESPACE,
+                    DerivationOrigin::Extraction {
+                        memory_id: memory(1),
+                    },
+                    Some(SUBJECT),
+                    SessionId(4),
+                    brain_core::derivation_order::DerivationStamp::new(
+                        brain_core::derivation_order::OriginKey::new(
+                            settlement.source_revision().unwrap_or(1),
+                        )
+                        .unwrap(),
+                        AT,
+                    )
+                    .unwrap(),
+                    settlement,
+                )
+            }
             .unwrap();
             let (receipt, before) = {
                 let db = crate::MetadataDb::open(&path).unwrap();

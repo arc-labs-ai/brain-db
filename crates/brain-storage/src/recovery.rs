@@ -1354,7 +1354,7 @@ fn replay_exact_space(
             let payload = SpaceDerivationPayload::decode(&record.payload)
                 .map_err(|source| RecoveryError::SpaceDerivationDecode { lsn, source })?;
             if payload.identity().space().0.as_u128() as u64 != record.space_id_lo64
-                || payload.derived_at_unix_nanos() != record.timestamp_ns
+                || payload.recorded_at_unix_nanos() != record.timestamp_ns
             {
                 return Err(RecoveryError::InvalidSpaceDerivationEnvelope { lsn });
             }
@@ -2224,6 +2224,11 @@ mod tests {
         .unwrap();
         let entry = crate::wal::payload::SpaceDerivationEntry::new(
             derivation_origin(),
+            brain_core::derivation_order::DerivationStamp::new(
+                brain_core::derivation_order::OriginKey::new(4).unwrap(),
+                10,
+            )
+            .unwrap(),
             Some([11; 16]),
             crate::wal::payload::SpaceDerivationBody::AssertionSet(vec![0xAA; 32]),
         )
@@ -2231,7 +2236,6 @@ mod tests {
         crate::wal::payload::SpaceDerivationPayload::new(
             identity,
             brain_core::NamespaceId::from(FIXTURE_NAMESPACE),
-            10,
             vec![entry],
         )
         .unwrap()

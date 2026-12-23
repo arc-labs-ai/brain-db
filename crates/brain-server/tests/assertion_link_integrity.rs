@@ -341,7 +341,7 @@ fn recorded(
                 payload.local_namespace(),
                 DerivationOrigin::Extraction { memory_id: memory },
                 entry.subject().map(SubjectId::from_bytes),
-                payload.derived_at_unix_nanos(),
+                entry.stamp(),
                 DerivationSeal {
                     bytes: entry.body().as_bytes(),
                     source_text: Some(VALID),
@@ -699,15 +699,25 @@ fn assert_scoped_replacement(
             .read(&before, memory, source.subject(), INVALID)
             .unwrap()
             .unwrap();
-        let replacement = SpaceDerivation::new(
-            identity,
-            memory.namespace(),
-            DerivationOrigin::Extraction { memory_id: memory },
-            source.subject(),
-            source.session(),
-            source.ingested_at,
-            DerivationSettlement::Assertions(prepared),
-        )
+        let replacement = {
+            let settlement = DerivationSettlement::Assertions(prepared);
+            SpaceDerivation::new(
+                identity,
+                memory.namespace(),
+                DerivationOrigin::Extraction { memory_id: memory },
+                source.subject(),
+                source.session(),
+                brain_core::derivation_order::DerivationStamp::new(
+                    brain_core::derivation_order::OriginKey::new(
+                        settlement.source_revision().unwrap_or(1),
+                    )
+                    .unwrap(),
+                    source.ingested_at,
+                )
+                .unwrap(),
+                settlement,
+            )
+        }
         .unwrap();
         let lsn = Lsn(previous_lsn.raw() + 1);
         let published = commit_space_derivation(txn, &replacement, keys, lsn).unwrap();

@@ -411,13 +411,14 @@ fn derivation_record(
                 };
                 SpaceDerivationEntry::new(
                     origin,
+                    member.stamp(),
                     member.subject().map(SubjectId::to_bytes),
                     member.seal_wal_body(keys).unwrap(),
                 )
                 .unwrap()
             })
             .collect();
-        SpaceDerivationPayload::new(identity, fixture.namespace, DERIVED_AT, entries).unwrap()
+        SpaceDerivationPayload::new(identity, fixture.namespace, entries).unwrap()
     });
     SpaceRecord::Derivation(payload)
 }
@@ -447,17 +448,27 @@ fn mixed_derivation(fixture: &Fixture) -> SpaceRecord {
         )
     });
     derivation_record(fixture, |identity| {
-        let tenant = SpaceDerivation::new(
-            identity,
-            fixture.namespace,
-            request_origin(),
-            None,
-            SessionId(2),
-            DERIVED_AT,
-            DerivationSettlement::Graph(
+        let tenant = {
+            let settlement = DerivationSettlement::Graph(
                 DerivedGraph::new(Vec::new(), Vec::new(), Vec::new()).unwrap(),
-            ),
-        )
+            );
+            SpaceDerivation::new(
+                identity,
+                fixture.namespace,
+                request_origin(),
+                None,
+                SessionId(2),
+                brain_core::derivation_order::DerivationStamp::new(
+                    brain_core::derivation_order::OriginKey::new(
+                        settlement.source_revision().unwrap_or(1),
+                    )
+                    .unwrap(),
+                    DERIVED_AT,
+                )
+                .unwrap(),
+                settlement,
+            )
+        }
         .unwrap();
         vec![extraction, tenant]
     })
@@ -520,17 +531,27 @@ fn derivation_entry_of_a_never_admitted_subject_still_refuses() {
     );
     let stranger = SubjectId::from_bytes([0x77; 16]);
     let payload = with_target(&fixture, |identity, _, _, keys| {
-        let sealed = SpaceDerivation::new(
-            identity,
-            fixture.namespace,
-            request_origin(),
-            Some(subject()),
-            SessionId(2),
-            DERIVED_AT,
-            DerivationSettlement::Graph(
+        let sealed = {
+            let settlement = DerivationSettlement::Graph(
                 DerivedGraph::new(Vec::new(), Vec::new(), Vec::new()).unwrap(),
-            ),
-        )
+            );
+            SpaceDerivation::new(
+                identity,
+                fixture.namespace,
+                request_origin(),
+                Some(subject()),
+                SessionId(2),
+                brain_core::derivation_order::DerivationStamp::new(
+                    brain_core::derivation_order::OriginKey::new(
+                        settlement.source_revision().unwrap_or(1),
+                    )
+                    .unwrap(),
+                    DERIVED_AT,
+                )
+                .unwrap(),
+                settlement,
+            )
+        }
         .unwrap()
         .seal_wal_body(keys)
         .unwrap();
@@ -539,11 +560,16 @@ fn derivation_entry_of_a_never_admitted_subject_still_refuses() {
                 request_id: RequestId::from(REQUEST),
                 request_hash: [0x45; 32],
             },
+            brain_core::derivation_order::DerivationStamp::new(
+                brain_core::derivation_order::OriginKey::new(1).unwrap(),
+                DERIVED_AT,
+            )
+            .unwrap(),
             Some(stranger.to_bytes()),
             sealed,
         )
         .unwrap();
-        SpaceDerivationPayload::new(identity, fixture.namespace, DERIVED_AT, vec![entry]).unwrap()
+        SpaceDerivationPayload::new(identity, fixture.namespace, vec![entry]).unwrap()
     });
     let stores = stores_of(&fixture);
     let recovery =
@@ -577,17 +603,27 @@ fn entity_vectors_of_an_erased_subject_converge_after_a_crash() {
                     0.9,
                 )
                 .unwrap();
-                vec![SpaceDerivation::new(
-                    identity,
-                    fixture.namespace,
-                    request_origin(),
-                    Some(subject()),
-                    SessionId(2),
-                    DERIVED_AT,
-                    DerivationSettlement::Graph(
+                vec![{
+                    let settlement = DerivationSettlement::Graph(
                         DerivedGraph::new(vec![entity], Vec::new(), Vec::new()).unwrap(),
-                    ),
-                )
+                    );
+                    SpaceDerivation::new(
+                        identity,
+                        fixture.namespace,
+                        request_origin(),
+                        Some(subject()),
+                        SessionId(2),
+                        brain_core::derivation_order::DerivationStamp::new(
+                            brain_core::derivation_order::OriginKey::new(
+                                settlement.source_revision().unwrap_or(1),
+                            )
+                            .unwrap(),
+                            DERIVED_AT,
+                        )
+                        .unwrap(),
+                        settlement,
+                    )
+                }
                 .unwrap()]
             });
             commit_next(fixture, records, created);
@@ -701,17 +737,27 @@ fn subject_entity(fixture: &Fixture) -> SpaceRecord {
             0.9,
         )
         .unwrap();
-        vec![SpaceDerivation::new(
-            identity,
-            fixture.namespace,
-            request_origin(),
-            Some(subject()),
-            SessionId(2),
-            DERIVED_AT,
-            DerivationSettlement::Graph(
+        vec![{
+            let settlement = DerivationSettlement::Graph(
                 DerivedGraph::new(vec![entity], Vec::new(), Vec::new()).unwrap(),
-            ),
-        )
+            );
+            SpaceDerivation::new(
+                identity,
+                fixture.namespace,
+                request_origin(),
+                Some(subject()),
+                SessionId(2),
+                brain_core::derivation_order::DerivationStamp::new(
+                    brain_core::derivation_order::OriginKey::new(
+                        settlement.source_revision().unwrap_or(1),
+                    )
+                    .unwrap(),
+                    DERIVED_AT,
+                )
+                .unwrap(),
+                settlement,
+            )
+        }
         .unwrap()]
     })
 }
@@ -870,22 +916,32 @@ fn subject_entities(fixture: &Fixture) -> SpaceRecord {
             )
             .unwrap()
         };
-        vec![SpaceDerivation::new(
-            identity,
-            fixture.namespace,
-            request_origin(),
-            Some(subject()),
-            SessionId(2),
-            DERIVED_AT,
-            DerivationSettlement::Graph(
+        vec![{
+            let settlement = DerivationSettlement::Graph(
                 DerivedGraph::new(
                     vec![entity(ACME, "Acme Corporation"), entity(BETA, "Beta Labs")],
                     Vec::new(),
                     Vec::new(),
                 )
                 .unwrap(),
-            ),
-        )
+            );
+            SpaceDerivation::new(
+                identity,
+                fixture.namespace,
+                request_origin(),
+                Some(subject()),
+                SessionId(2),
+                brain_core::derivation_order::DerivationStamp::new(
+                    brain_core::derivation_order::OriginKey::new(
+                        settlement.source_revision().unwrap_or(1),
+                    )
+                    .unwrap(),
+                    DERIVED_AT,
+                )
+                .unwrap(),
+                settlement,
+            )
+        }
         .unwrap()]
     })
 }

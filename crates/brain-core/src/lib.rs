@@ -36,6 +36,7 @@ pub const DEFAULT_HISTORY_MAX_AGE_NANOS: NonZeroU64 =
 
 pub mod bounds;
 pub mod conflict_key;
+pub mod derivation_order;
 pub mod derivation_timing;
 pub mod edges;
 pub mod error;

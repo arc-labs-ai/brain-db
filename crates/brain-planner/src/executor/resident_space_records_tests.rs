@@ -312,18 +312,28 @@ mod derivation {
         let id = memory_id.to_be_bytes();
         let mut digest = [0; 32];
         digest[..id.len()].copy_from_slice(&id);
-        SpaceDerivation::new(
-            identity(),
-            NAMESPACE,
-            DerivationOrigin::Request {
-                request_id: RequestId::from(id),
-                request_digest: digest,
-            },
-            Some(SUBJECT),
-            SessionId(1),
-            AT,
-            DerivationSettlement::Graph(graph),
-        )
+        {
+            let settlement = DerivationSettlement::Graph(graph);
+            SpaceDerivation::new(
+                identity(),
+                NAMESPACE,
+                DerivationOrigin::Request {
+                    request_id: RequestId::from(id),
+                    request_digest: digest,
+                },
+                Some(SUBJECT),
+                SessionId(1),
+                brain_core::derivation_order::DerivationStamp::new(
+                    brain_core::derivation_order::OriginKey::new(
+                        settlement.source_revision().unwrap_or(1),
+                    )
+                    .unwrap(),
+                    AT,
+                )
+                .unwrap(),
+                settlement,
+            )
+        }
         .unwrap()
     }
 
@@ -564,18 +574,28 @@ mod derivation {
         assert_eq!(derivation_queue_in(&db, 2).unwrap().len(), 2);
         assert!(derivation_queue_in(&db, 0).unwrap().is_empty());
         let first = MemoryId::pack(NAMESPACE.raw(), 1, 1);
-        let settled = SpaceDerivation::new(
-            identity(),
-            NAMESPACE,
-            DerivationOrigin::Extraction { memory_id: first },
-            Some(SUBJECT),
-            SessionId(1),
-            AT,
-            DerivationSettlement::Abandoned {
+        let settled = {
+            let settlement = DerivationSettlement::Abandoned {
                 cause: brain_metadata::FailureCause::RetryExhausted,
                 reason: "fixture extraction failure".into(),
-            },
-        )
+            };
+            SpaceDerivation::new(
+                identity(),
+                NAMESPACE,
+                DerivationOrigin::Extraction { memory_id: first },
+                Some(SUBJECT),
+                SessionId(1),
+                brain_core::derivation_order::DerivationStamp::new(
+                    brain_core::derivation_order::OriginKey::new(
+                        settlement.source_revision().unwrap_or(1),
+                    )
+                    .unwrap(),
+                    AT,
+                )
+                .unwrap(),
+                settlement,
+            )
+        }
         .unwrap();
         brain_metadata::commit_space_derivation(
             db.statement_write_txn().unwrap(),

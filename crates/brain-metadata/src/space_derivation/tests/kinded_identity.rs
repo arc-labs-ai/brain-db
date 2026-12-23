@@ -192,15 +192,25 @@ fn publish_traced(
         .flat_map(|row| crate::space_assertion::fillers(row.assertion()))
         .filter_map(|(_, filler)| crate::space_assertion::entity(filler))
         .collect();
-    let derivation = SpaceDerivation::new(
-        identity(),
-        NAMESPACE,
-        DerivationOrigin::Extraction { memory_id: id },
-        Some(SUBJECT),
-        SessionId(4),
-        AT,
-        DerivationSettlement::Assertions(prepared),
-    )
+    let derivation = {
+        let settlement = DerivationSettlement::Assertions(prepared);
+        SpaceDerivation::new(
+            identity(),
+            NAMESPACE,
+            DerivationOrigin::Extraction { memory_id: id },
+            Some(SUBJECT),
+            SessionId(4),
+            brain_core::derivation_order::DerivationStamp::new(
+                brain_core::derivation_order::OriginKey::new(
+                    settlement.source_revision().unwrap_or(1),
+                )
+                .unwrap(),
+                AT,
+            )
+            .unwrap(),
+            settlement,
+        )
+    }
     .unwrap();
     commit_space_derivation(txn, &derivation, &keys(), Lsn(slot * 10)).unwrap();
     (bound, trace, conflict_keys)

@@ -90,7 +90,7 @@ pub fn apply_prepared_assertion_set(
         .tier()
         .map_err(|_| StatementOpError::InvalidArgument("assertion memory tier is unreadable"))?;
     let effects = decode_assertion_effects(&set.rows, &set.effects, ASSERTION_LIMITS.max_bytes)?;
-    let at = derivation.derived_at_unix_nanos;
+    let at = derivation.at_unix_nanos();
     let mut rows = GraphRows::default();
     let projections = AssertionProjectionSource::new(scope, memory);
     AssertionProjection::remove_for_source(txn, memory)?;

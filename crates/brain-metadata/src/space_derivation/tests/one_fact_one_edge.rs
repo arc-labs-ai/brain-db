@@ -448,7 +448,7 @@ fn a_sealed_derivation_keeps_whether_each_sense_reads_both_ways() {
                 NAMESPACE,
                 derivation.origin(),
                 Some(SUBJECT),
-                AT,
+                derivation.stamp(),
                 DerivationSeal {
                     bytes: &sealed,
                     source_text: Some(text),

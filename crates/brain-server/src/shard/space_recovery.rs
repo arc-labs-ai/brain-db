@@ -1456,7 +1456,6 @@ impl ReplayGeneration {
                     &proof,
                     identity,
                     self.namespace,
-                    record.derived_at_unix_nanos(),
                     entry,
                     keys,
                     lsn,
@@ -1472,14 +1471,8 @@ impl ReplayGeneration {
                     Err(error) => return Err(refused(error)),
                 }
             }
-            let opened = SpaceDerivation::open_wal_entry(
-                &proof,
-                identity,
-                self.namespace,
-                record.derived_at_unix_nanos(),
-                entry,
-                keys,
-            );
+            let opened =
+                SpaceDerivation::open_wal_entry(&proof, identity, self.namespace, entry, keys);
             match opened {
                 Ok(derivation) => {
                     if let Some(withdrawn) = &withdrawn {
@@ -6644,15 +6637,25 @@ define predicate met {
                     SpaceDerivation::prepare_assertions(&txn, keys, &vocabulary, input, &|_| None)
                         .unwrap();
                 drop(txn);
-                SpaceDerivation::new(
-                    identity,
-                    fixture.namespace,
-                    DerivationOrigin::Extraction { memory_id: memory },
-                    source.subject(),
-                    source.session(),
-                    DERIVED_AT,
-                    DerivationSettlement::Assertions(prepared),
-                )
+                {
+                    let settlement = DerivationSettlement::Assertions(prepared);
+                    SpaceDerivation::new(
+                        identity,
+                        fixture.namespace,
+                        DerivationOrigin::Extraction { memory_id: memory },
+                        source.subject(),
+                        source.session(),
+                        brain_core::derivation_order::DerivationStamp::new(
+                            brain_core::derivation_order::OriginKey::new(
+                                settlement.source_revision().unwrap_or(1),
+                            )
+                            .unwrap(),
+                            DERIVED_AT,
+                        )
+                        .unwrap(),
+                        settlement,
+                    )
+                }
                 .unwrap()
             })
         }
@@ -6673,20 +6676,30 @@ define predicate met {
             tag: u8,
             digest: u8,
         ) -> SpaceDerivation {
-            SpaceDerivation::new(
-                identity,
-                namespace,
-                DerivationOrigin::Request {
-                    request_id: RequestId::from([tag; 16]),
-                    request_digest: [digest; 32],
-                },
-                None,
-                SessionId(2),
-                DERIVED_AT,
-                DerivationSettlement::Graph(
+            {
+                let settlement = DerivationSettlement::Graph(
                     brain_metadata::DerivedGraph::new(Vec::new(), Vec::new(), Vec::new()).unwrap(),
-                ),
-            )
+                );
+                SpaceDerivation::new(
+                    identity,
+                    namespace,
+                    DerivationOrigin::Request {
+                        request_id: RequestId::from([tag; 16]),
+                        request_digest: [digest; 32],
+                    },
+                    None,
+                    SessionId(2),
+                    brain_core::derivation_order::DerivationStamp::new(
+                        brain_core::derivation_order::OriginKey::new(
+                            settlement.source_revision().unwrap_or(1),
+                        )
+                        .unwrap(),
+                        DERIVED_AT,
+                    )
+                    .unwrap(),
+                    settlement,
+                )
+            }
             .unwrap()
         }
 
@@ -6713,14 +6726,14 @@ define predicate met {
                     .map(|member| {
                         SpaceDerivationEntry::new(
                             wal_origin(member.origin()),
+                            member.stamp(),
                             member.subject().map(SubjectId::to_bytes),
                             member.seal_wal_body(keys).unwrap(),
                         )
                         .unwrap()
                     })
                     .collect();
-                SpaceDerivationPayload::new(identity, fixture.namespace, DERIVED_AT, entries)
-                    .unwrap()
+                SpaceDerivationPayload::new(identity, fixture.namespace, entries).unwrap()
             })
         }
 
@@ -7764,20 +7777,30 @@ define predicate met {
                     0.9,
                 )
                 .unwrap();
-                let derivation = SpaceDerivation::new(
-                    identity,
-                    fixture.namespace,
-                    DerivationOrigin::Request {
-                        request_id: RequestId::from([0x44; 16]),
-                        request_digest: [0x44; 32],
-                    },
-                    None,
-                    SessionId(2),
-                    EMBEDDED_AT,
-                    DerivationSettlement::Graph(
+                let derivation = {
+                    let settlement = DerivationSettlement::Graph(
                         DerivedGraph::new(vec![created], Vec::new(), Vec::new()).unwrap(),
-                    ),
-                )
+                    );
+                    SpaceDerivation::new(
+                        identity,
+                        fixture.namespace,
+                        DerivationOrigin::Request {
+                            request_id: RequestId::from([0x44; 16]),
+                            request_digest: [0x44; 32],
+                        },
+                        None,
+                        SessionId(2),
+                        brain_core::derivation_order::DerivationStamp::new(
+                            brain_core::derivation_order::OriginKey::new(
+                                settlement.source_revision().unwrap_or(1),
+                            )
+                            .unwrap(),
+                            EMBEDDED_AT,
+                        )
+                        .unwrap(),
+                        settlement,
+                    )
+                }
                 .unwrap();
                 commit_space_derivations(
                     db.statement_write_txn().unwrap(),
@@ -8080,15 +8103,25 @@ define predicate met {
             StageState::NotRun,
         )
         .unwrap();
-        SpaceDerivation::new(
-            identity,
-            namespace,
-            DerivationOrigin::Extraction { memory_id: memory },
-            subject,
-            SessionId(2),
-            derived_at,
-            brain_metadata::DerivationSettlement::Failed { attempt, receipt },
-        )
+        {
+            let settlement = brain_metadata::DerivationSettlement::Failed { attempt, receipt };
+            SpaceDerivation::new(
+                identity,
+                namespace,
+                DerivationOrigin::Extraction { memory_id: memory },
+                subject,
+                SessionId(2),
+                brain_core::derivation_order::DerivationStamp::new(
+                    brain_core::derivation_order::OriginKey::new(
+                        settlement.source_revision().unwrap_or(1),
+                    )
+                    .unwrap(),
+                    derived_at,
+                )
+                .unwrap(),
+                settlement,
+            )
+        }
         .unwrap()
     }
 
@@ -8183,20 +8216,30 @@ define predicate met {
             0.9,
         )
         .unwrap();
-        let created = SpaceDerivation::new(
-            identity,
-            namespace,
-            DerivationOrigin::Request {
-                request_id: INTERLEAVED_ENTITY_REQUEST,
-                request_digest: [0x44; 32],
-            },
-            None,
-            SessionId(2),
-            40,
-            DerivationSettlement::Graph(
+        let created = {
+            let settlement = DerivationSettlement::Graph(
                 DerivedGraph::new(vec![entity], Vec::new(), Vec::new()).unwrap(),
-            ),
-        )
+            );
+            SpaceDerivation::new(
+                identity,
+                namespace,
+                DerivationOrigin::Request {
+                    request_id: INTERLEAVED_ENTITY_REQUEST,
+                    request_digest: [0x44; 32],
+                },
+                None,
+                SessionId(2),
+                brain_core::derivation_order::DerivationStamp::new(
+                    brain_core::derivation_order::OriginKey::new(
+                        settlement.source_revision().unwrap_or(1),
+                    )
+                    .unwrap(),
+                    40,
+                )
+                .unwrap(),
+                settlement,
+            )
+        }
         .unwrap();
         let derivations = [
             (
@@ -8216,13 +8259,14 @@ define predicate met {
             .map(|(wal_origin, derivation)| {
                 SpaceDerivationEntry::new(
                     wal_origin,
+                    derivation.stamp(),
                     None,
                     derivation.seal_wal_body(&keys).unwrap(),
                 )
                 .unwrap()
             })
             .collect();
-        let derivation = SpaceDerivationPayload::new(identity, namespace, 40, entries).unwrap();
+        let derivation = SpaceDerivationPayload::new(identity, namespace, entries).unwrap();
 
         let linked = SourceLinks::new(
             first,

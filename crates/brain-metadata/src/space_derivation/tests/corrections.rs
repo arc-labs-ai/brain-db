@@ -73,7 +73,7 @@ fn body_round_trips_the_cited_assertion_and_resolved_alias() {
         NAMESPACE,
         derivation.origin(),
         Some(SUBJECT),
-        AT,
+        derivation.stamp(),
         DerivationSeal {
             bytes: &sealed,
             source_text: Some(text),
@@ -149,6 +149,7 @@ fn retractions_and_resolutions_refuse_invalid_shapes() {
     ));
 
     let request_of = |graph| {
+        let settlement = DerivationSettlement::Graph(graph);
         SpaceDerivation::new(
             identity(),
             NAMESPACE,
@@ -158,8 +159,15 @@ fn retractions_and_resolutions_refuse_invalid_shapes() {
             },
             Some(SUBJECT),
             SessionId(5),
-            AT,
-            DerivationSettlement::Graph(graph),
+            brain_core::derivation_order::DerivationStamp::new(
+                brain_core::derivation_order::OriginKey::new(
+                    settlement.source_revision().unwrap_or(1),
+                )
+                .unwrap(),
+                AT,
+            )
+            .unwrap(),
+            settlement,
         )
     };
     assert!(matches!(

@@ -383,15 +383,25 @@ fn derive(malformed: bool, organized: bool) -> Published {
     let prepared =
         SpaceDerivation::prepare_assertions(&txn, &keys, &vocabulary, input, &|_| None).unwrap();
     let rows = prepared.rows().clone();
-    let derivation = SpaceDerivation::new(
-        identity,
-        namespace,
-        DerivationOrigin::Extraction { memory_id },
-        Some(SUBJECT),
-        session,
-        AT,
-        DerivationSettlement::Assertions(prepared),
-    )
+    let derivation = {
+        let settlement = DerivationSettlement::Assertions(prepared);
+        SpaceDerivation::new(
+            identity,
+            namespace,
+            DerivationOrigin::Extraction { memory_id },
+            Some(SUBJECT),
+            session,
+            brain_core::derivation_order::DerivationStamp::new(
+                brain_core::derivation_order::OriginKey::new(
+                    settlement.source_revision().unwrap_or(1),
+                )
+                .unwrap(),
+                AT,
+            )
+            .unwrap(),
+            settlement,
+        )
+    }
     .unwrap();
     let applied = commit_space_derivation(txn, &derivation, &keys, Lsn(2)).unwrap();
     let txn = db.read_txn().unwrap();

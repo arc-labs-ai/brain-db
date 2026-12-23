@@ -623,15 +623,25 @@ impl<'a> FixtureExtraction<'a> {
             rows.schema_generation_id(),
             self.vocabulary.schema().schema_generation_id()
         );
-        let derivation = SpaceDerivation::new(
-            identity(),
-            NAMESPACE,
-            DerivationOrigin::Extraction { memory_id },
-            Some(SUBJECT),
-            SessionId(4),
-            at,
-            DerivationSettlement::Assertions(prepared),
-        )
+        let derivation = {
+            let settlement = DerivationSettlement::Assertions(prepared);
+            SpaceDerivation::new(
+                identity(),
+                NAMESPACE,
+                DerivationOrigin::Extraction { memory_id },
+                Some(SUBJECT),
+                SessionId(4),
+                brain_core::derivation_order::DerivationStamp::new(
+                    brain_core::derivation_order::OriginKey::new(
+                        settlement.source_revision().unwrap_or(1),
+                    )
+                    .unwrap(),
+                    at,
+                )
+                .unwrap(),
+                settlement,
+            )
+        }
         .unwrap();
         (derivation, rows)
     }

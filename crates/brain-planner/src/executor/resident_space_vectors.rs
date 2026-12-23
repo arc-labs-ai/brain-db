@@ -1202,18 +1202,30 @@ pub mod fixture {
                     vec![],
                 )
                 .unwrap();
-                let derivation = SpaceDerivation::new(
-                    self.identity,
-                    NAMESPACE,
-                    DerivationOrigin::Request {
-                        request_id: brain_core::RequestId(uuid::Uuid::from_bytes([lsn as u8; 16])),
-                        request_digest: [lsn as u8; 32],
-                    },
-                    *subject,
-                    SessionId(4),
-                    AT + lsn,
-                    DerivationSettlement::Graph(graph),
-                )
+                let derivation = {
+                    let settlement = DerivationSettlement::Graph(graph);
+                    SpaceDerivation::new(
+                        self.identity,
+                        NAMESPACE,
+                        DerivationOrigin::Request {
+                            request_id: brain_core::RequestId(uuid::Uuid::from_bytes(
+                                [lsn as u8; 16],
+                            )),
+                            request_digest: [lsn as u8; 32],
+                        },
+                        *subject,
+                        SessionId(4),
+                        brain_core::derivation_order::DerivationStamp::new(
+                            brain_core::derivation_order::OriginKey::new(
+                                settlement.source_revision().unwrap_or(1),
+                            )
+                            .unwrap(),
+                            AT + lsn,
+                        )
+                        .unwrap(),
+                        settlement,
+                    )
+                }
                 .unwrap();
                 commit_space_derivation(
                     self.db.statement_write_txn().unwrap(),

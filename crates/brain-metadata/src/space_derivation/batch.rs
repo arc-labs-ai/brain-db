@@ -152,7 +152,7 @@ pub fn commit_space_derivations<'a>(
                     record.local_namespace(),
                     origin,
                     subject,
-                    record.derived_at_unix_nanos(),
+                    entry.stamp(),
                     DerivationSeal {
                         bytes: entry.body().as_bytes(),
                         source_text,
@@ -176,7 +176,7 @@ pub fn commit_space_derivations<'a>(
             apply_space_derivation_member(&txn, &graph, keys, lsn, Some(applied.len() as u32))
         })?;
         history.extend(events);
-        record_time = record_time.max(graph.derived_at_unix_nanos);
+        record_time = record_time.max(graph.at_unix_nanos());
         applied.push(outcome);
     }
     if erased != count {

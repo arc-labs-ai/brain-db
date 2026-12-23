@@ -214,15 +214,25 @@ impl Turn {
         )
         .unwrap();
         let prepared = prepare_assertion_set(txn, &keys(), vocabulary, input)?;
-        Ok(SpaceDerivation::new(
-            identity(),
-            NAMESPACE,
-            DerivationOrigin::Extraction { memory_id: self.id },
-            Some(SUBJECT),
-            SessionId(4),
-            AT,
-            DerivationSettlement::Assertions(prepared),
-        )
+        Ok({
+            let settlement = DerivationSettlement::Assertions(prepared);
+            SpaceDerivation::new(
+                identity(),
+                NAMESPACE,
+                DerivationOrigin::Extraction { memory_id: self.id },
+                Some(SUBJECT),
+                SessionId(4),
+                brain_core::derivation_order::DerivationStamp::new(
+                    brain_core::derivation_order::OriginKey::new(
+                        settlement.source_revision().unwrap_or(1),
+                    )
+                    .unwrap(),
+                    AT,
+                )
+                .unwrap(),
+                settlement,
+            )
+        }
         .unwrap())
     }
 }

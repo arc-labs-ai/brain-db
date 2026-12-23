@@ -573,7 +573,7 @@ fn a_sealed_derivation_keeps_the_stated_property() {
         NAMESPACE,
         derivation.origin(),
         Some(SUBJECT),
-        AT,
+        derivation.stamp(),
         DerivationSeal {
             bytes: &sealed,
             source_text: Some(stated.text),

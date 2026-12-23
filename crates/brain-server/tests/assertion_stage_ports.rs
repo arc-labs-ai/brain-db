@@ -353,17 +353,27 @@ impl OwnerFixture {
     }
 
     fn derivation(&self, set: PreparedAssertionSet) -> SpaceDerivation {
-        SpaceDerivation::new(
-            self.identity,
-            self.scope.namespace(),
-            DerivationOrigin::Extraction {
-                memory_id: self.memory,
-            },
-            Some(SUBJECT),
-            SESSION,
-            RECORDED_AT,
-            DerivationSettlement::Assertions(set),
-        )
+        {
+            let settlement = DerivationSettlement::Assertions(set);
+            SpaceDerivation::new(
+                self.identity,
+                self.scope.namespace(),
+                DerivationOrigin::Extraction {
+                    memory_id: self.memory,
+                },
+                Some(SUBJECT),
+                SESSION,
+                brain_core::derivation_order::DerivationStamp::new(
+                    brain_core::derivation_order::OriginKey::new(
+                        settlement.source_revision().unwrap_or(1),
+                    )
+                    .unwrap(),
+                    RECORDED_AT,
+                )
+                .unwrap(),
+                settlement,
+            )
+        }
         .unwrap()
     }
 
@@ -1565,7 +1575,7 @@ fn admission_refuses_stale_publication_and_replays_the_atomic_generation() {
             memory_id: owner.memory,
         },
         Some(SUBJECT),
-        RECORDED_AT,
+        second.stamp(),
         brain_metadata::DerivationSeal {
             bytes: &sealed,
             source_text: Some(TURN),

@@ -258,7 +258,7 @@ fn folded_derivation_round_trip_queues_one_vector_per_write() {
             entry.namespace(),
             entry.origin(),
             entry.subject(),
-            AT,
+            entry.stamp(),
             DerivationSeal {
                 bytes: &sealed,
                 source_text: Some(text),
@@ -321,15 +321,7 @@ proptest::proptest! {
                 },
             )
         };
-        let entry = SpaceDerivation::new(
-            identity(),
-            NAMESPACE,
-            origin,
-            with_subject.then_some(SUBJECT),
-            SessionId(session),
-            AT,
-            settlement,
-        ).unwrap();
+        let entry = SpaceDerivation::new(identity(), NAMESPACE, origin, with_subject.then_some(SUBJECT), SessionId(session), brain_core::derivation_order::DerivationStamp::new(brain_core::derivation_order::OriginKey::new(settlement.source_revision().unwrap_or(1)).unwrap(), AT).unwrap(), settlement).unwrap();
         let keys = keys();
         let sealed = entry.seal_body(&keys).unwrap();
         let opened = SpaceDerivation::open(
@@ -337,7 +329,7 @@ proptest::proptest! {
             entry.namespace(),
             entry.origin(),
             entry.subject(),
-            AT,
+            entry.stamp(),
             DerivationSeal { bytes: &sealed, source_text: None },
             &keys,
         ).unwrap();

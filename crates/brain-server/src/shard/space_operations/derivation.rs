@@ -5,6 +5,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Instant;
 
+use brain_core::derivation_order::{DerivationStamp, OriginKey};
 use brain_core::derivation_timing::{add_commit_stage, commit_stage, CommitStage, CommitTimings};
 
 use brain_core::nodes::assertion_derivation::{
@@ -20,6 +21,7 @@ use brain_metadata::schema::declared::ActiveVocabulary;
 use brain_metadata::space_schema::{SchemaRebuildState, SchemaScan};
 use brain_metadata::tables::extraction_queue::EXTRACTION_QUEUE_TABLE;
 use brain_metadata::tables::memory::{session_predecessors, MEMORIES_TABLE};
+use brain_metadata::tables::next_lsn::NEXT_LSN_TABLE;
 use brain_metadata::{
     extraction_queue_drain, extraction_queue_len, preview_schema_page,
     read_space_derivation_receipt, AdmissionInput, DerivationOrigin, DerivationSettlement,
@@ -933,7 +935,7 @@ impl GraphWrite {
             namespace,
             origin,
             subject,
-            now_unix_nanos()?,
+            stamp_now(applied_origin(records)?)?,
         )?;
         admit_payload_key(
             ctx,
@@ -944,15 +946,13 @@ impl GraphWrite {
             .check_derivation(&derivation, ctx.keys())
             .map_err(derivation_error)?;
         let entry = seal_entry(&derivation, ctx.keys())?;
-        let derived_at = derivation.derived_at_unix_nanos();
-        let record =
-            derivation_record(ctx, derived_at, vec![entry]).map_err(|error| match error {
-                RecordError::TooLarge(len) => OpError::InvalidRequest(format!(
-                    "graph write of {len} bytes exceeds the derivation record limit"
-                ))
-                .into(),
-                RecordError::Stage(error) => error,
-            })?;
+        let record = derivation_record(ctx, vec![entry]).map_err(|error| match error {
+            RecordError::TooLarge(len) => OpError::InvalidRequest(format!(
+                "graph write of {len} bytes exceeds the derivation record limit"
+            ))
+            .into(),
+            RecordError::Stage(error) => error,
+        })?;
         if queues_entities(std::slice::from_ref(&derivation)) {
             ctx.mark_entity_vectors()?;
         }
@@ -1088,7 +1088,6 @@ impl DerivationBatch {
         let records = ctx.records();
         let identity = ctx.identity();
         let namespace = ctx.namespace();
-        let derived_at = now_unix_nanos()?;
         let mut answers = Vec::with_capacity(self.len());
         let mut planned = Vec::with_capacity(self.len());
         let (extracted, mut questions, stale) = match self.members {
@@ -1154,6 +1153,14 @@ impl DerivationBatch {
                 continue;
             }
             let usage = member.and_then(|member| member.usage());
+            let origin = match member {
+                Some(member) => {
+                    OriginKey::new(member.attempt().source_revision()).ok_or_else(|| {
+                        OpError::Internal("a derivation attempt names no source revision".into())
+                    })?
+                }
+                None => applied_origin(records)?,
+            };
             let (subject, session, settlement) = match (active, member) {
                 (Some(row), Some(member)) => {
                     let attempt = member.attempt();
@@ -1206,6 +1213,7 @@ impl DerivationBatch {
             answers.push(MemberAnswer::Recorded);
             planned.push(PlannedMember {
                 memory_id,
+                origin,
                 subject,
                 session,
                 usage,
@@ -1224,7 +1232,7 @@ impl DerivationBatch {
                 memory_id: first.memory_id,
             }),
         )?;
-        let checked = prepare_and_seal(ctx, identity, namespace, derived_at, &planned)?;
+        let checked = prepare_and_seal(ctx, identity, namespace, &planned)?;
 
         // Members in input order, each with its sealed entry or its refusal.
         // Each member was prepared after the accepted members before it, so a
@@ -1283,9 +1291,7 @@ impl DerivationBatch {
         if recorded.is_empty() {
             return Ok(Stage::Answer(Ok(Ok(refused_only(answers)))));
         }
-        let record = match commit_stage(CommitStage::Seal, || {
-            derivation_record(ctx, derived_at, entries)
-        }) {
+        let record = match commit_stage(CommitStage::Seal, || derivation_record(ctx, entries)) {
             Ok(record) => record,
             Err(RecordError::TooLarge(len)) => {
                 return Ok(Stage::Answer(Ok(Err(
@@ -1596,6 +1602,10 @@ pub fn admit_payload_key(
 /// its extraction reached.
 struct PlannedMember<'a> {
     memory_id: MemoryId,
+    /// The write the member derives from: its attempt's source revision, or
+    /// for a memory no longer active and never attempted, every write the
+    /// generation had applied when it was staged.
+    origin: OriginKey,
     subject: Option<SubjectId>,
     session: SessionId,
     usage: Option<DerivationUsage>,
@@ -1660,13 +1670,12 @@ fn prepare_and_seal(
     ctx: &LaneCtx<'_>,
     identity: SpaceIdentity,
     namespace: NamespaceId,
-    derived_at: u64,
     planned: &[PlannedMember<'_>],
 ) -> Result<Vec<Checked>, OpError> {
     let records = ctx.records();
     let keys = ctx.keys();
     let prepared = records.prepare_derivations(keys, planned.len(), |txn, index| {
-        prepare_member(ctx, txn, identity, namespace, derived_at, &planned[index])
+        prepare_member(ctx, txn, identity, namespace, &planned[index])
     })?;
     let (accepted, refused) = prepared.into_parts();
     let mut checked: Vec<Option<Checked>> = planned.iter().map(|_| None).collect();
@@ -1701,7 +1710,6 @@ fn prepare_member(
     txn: &StatementWriteTransaction,
     identity: SpaceIdentity,
     namespace: NamespaceId,
-    derived_at: u64,
     member: &PlannedMember<'_>,
 ) -> Result<Result<SpaceDerivation, SpaceDerivationError>, BatchFault> {
     let mut questions = Vec::new();
@@ -1764,6 +1772,7 @@ fn prepare_member(
         },
     };
     let answers_questions = matches!(settlement, DerivationSettlement::Assertions(_));
+    let stamp = stamp_now(member.origin).map_err(BatchFault::Op)?;
     Ok(SpaceDerivation::new(
         identity,
         namespace,
@@ -1772,7 +1781,7 @@ fn prepare_member(
         },
         member.subject,
         member.session,
-        derived_at,
+        stamp,
         settlement,
     )
     .map(|derivation| derivation.with_usage(member.usage))
@@ -1786,17 +1795,17 @@ fn prepare_member(
     .map_err(SpaceDerivationError::from))
 }
 
-/// The WAL record of the checked members' sealed `entries`, in record order,
-/// all derived at `derived_at`.
+/// The WAL record of the checked members' sealed `entries`, in record order.
 fn derivation_record(
     ctx: &LaneCtx<'_>,
-    derived_at: u64,
     entries: Vec<SpaceDerivationEntry>,
 ) -> Result<WalRecord, RecordError> {
-    let payload = SpaceDerivationPayload::new(ctx.identity(), ctx.namespace(), derived_at, entries)
-        .map_err(|error| match error {
-            SpaceDerivationPayloadError::RecordTooLarge { len } => RecordError::TooLarge(len),
-            other => RecordError::from(unavailable(other)),
+    let payload =
+        SpaceDerivationPayload::new(ctx.identity(), ctx.namespace(), entries).map_err(|error| {
+            match error {
+                SpaceDerivationPayloadError::RecordTooLarge { len } => RecordError::TooLarge(len),
+                other => RecordError::from(unavailable(other)),
+            }
         })?;
     Ok(payload.wal_record())
 }
@@ -2082,7 +2091,7 @@ impl GraphRequest {
         namespace: NamespaceId,
         origin: DerivationOrigin,
         subject: Option<SubjectId>,
-        at_unix_nanos: u64,
+        stamp: DerivationStamp,
     ) -> Result<SpaceDerivation, OpError> {
         let request_id = derivation_request_id(origin);
         let (graph, session) = match self {
@@ -2122,7 +2131,7 @@ impl GraphRequest {
             origin,
             subject,
             SessionId::from(session),
-            at_unix_nanos,
+            stamp,
             DerivationSettlement::Graph(graph.map_err(invalid_graph)?),
         )
         .map_err(invalid_graph)
@@ -2226,7 +2235,7 @@ impl GraphRequest {
                         },
                         subject,
                         SessionId::DEFAULT,
-                        now_unix_nanos()?,
+                        stamp_now(applied_origin(operation)?)?,
                         DerivationSettlement::Graph(
                             DerivedGraph::new(
                                 Vec::new(),
@@ -2322,10 +2331,33 @@ fn seal_entry(
         .map_err(|error| derivation_error(error.into()))?;
     SpaceDerivationEntry::new(
         wal_origin(derivation.origin()),
+        derivation.stamp(),
         derivation.subject().map(SubjectId::to_bytes),
         sealed,
     )
     .map_err(unavailable)
+}
+
+/// The place in write order of a derivation that answers no single write: after
+/// every write the generation has applied.
+fn applied_origin(records: &ResidentSpaceUse) -> Result<OriginKey, OpError> {
+    let next = records.with_scoped_snapshot(unavailable, |txn, _| {
+        match txn.open_table(NEXT_LSN_TABLE) {
+            Ok(table) => Ok(table
+                .get(())
+                .map_err(unavailable)?
+                .map_or(1, |next| next.value())),
+            Err(redb::TableError::TableDoesNotExist(_)) => Ok(1),
+            Err(error) => Err(unavailable(error)),
+        }
+    })?;
+    Ok(OriginKey::new(next).unwrap_or(OriginKey::new(1).expect("one is not zero")))
+}
+
+/// A derivation of `origin` recorded now.
+fn stamp_now(origin: OriginKey) -> Result<DerivationStamp, OpError> {
+    DerivationStamp::new(origin, now_unix_nanos()?)
+        .ok_or_else(|| OpError::PermanentFault("the transaction clock reads zero".into()))
 }
 
 fn wal_origin(origin: DerivationOrigin) -> SpaceDerivationOrigin {

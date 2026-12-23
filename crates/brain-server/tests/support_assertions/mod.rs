@@ -587,15 +587,25 @@ pub fn check_stalled_retry(path: &Path, prior_records: &Path, memory: MemoryId, 
         extraction_queue_enqueue(&txn, memory, source.ingested_at).unwrap();
         let prepared =
             SpaceDerivation::prepare_assertions(&txn, keys, &vocabulary, input, &|_| None).unwrap();
-        let replacement = SpaceDerivation::new(
-            identity,
-            scope.namespace(),
-            DerivationOrigin::Extraction { memory_id: memory },
-            source.subject(),
-            source.session(),
-            source.ingested_at,
-            DerivationSettlement::Assertions(prepared),
-        )
+        let replacement = {
+            let settlement = DerivationSettlement::Assertions(prepared);
+            SpaceDerivation::new(
+                identity,
+                scope.namespace(),
+                DerivationOrigin::Extraction { memory_id: memory },
+                source.subject(),
+                source.session(),
+                brain_core::derivation_order::DerivationStamp::new(
+                    brain_core::derivation_order::OriginKey::new(
+                        settlement.source_revision().unwrap_or(1),
+                    )
+                    .unwrap(),
+                    source.ingested_at,
+                )
+                .unwrap(),
+                settlement,
+            )
+        }
         .unwrap();
         apply_space_derivation_in_txn(&txn, &replacement, keys, Lsn(lsn.raw() + 1)).unwrap_or_else(
             |error| panic!("owner refused replacement of the populated generation: {error:?}"),
@@ -663,7 +673,7 @@ pub fn replay_replacement(
                 payload.local_namespace(),
                 DerivationOrigin::Extraction { memory_id: memory },
                 entry.subject().map(SubjectId::from_bytes),
-                payload.derived_at_unix_nanos(),
+                entry.stamp(),
                 DerivationSeal {
                     bytes: entry.body().as_bytes(),
                     source_text: Some(text),
@@ -797,15 +807,25 @@ pub fn replay_replacement(
     )
     .unwrap();
     assert_eq!(different_set.rows().assertions().len(), 1);
-    let different = SpaceDerivation::new(
-        identity,
-        replacement.namespace(),
-        replacement.origin(),
-        source.subject(),
-        source.session(),
-        source.ingested_at,
-        DerivationSettlement::Assertions(different_set),
-    )
+    let different = {
+        let settlement = DerivationSettlement::Assertions(different_set);
+        SpaceDerivation::new(
+            identity,
+            replacement.namespace(),
+            replacement.origin(),
+            source.subject(),
+            source.session(),
+            brain_core::derivation_order::DerivationStamp::new(
+                brain_core::derivation_order::OriginKey::new(
+                    settlement.source_revision().unwrap_or(1),
+                )
+                .unwrap(),
+                source.ingested_at,
+            )
+            .unwrap(),
+            settlement,
+        )
+    }
     .unwrap();
 
     let committed = commit_space_derivation(
