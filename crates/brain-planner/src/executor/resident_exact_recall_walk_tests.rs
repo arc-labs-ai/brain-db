@@ -714,3 +714,297 @@ fn a_last_relation_outside_the_event_window_is_refused() {
     assert_eq!(report.out_of_window(), 1);
     assert_eq!(report.refused(), RefusalCounts::default());
 }
+
+/// Walk guarantees over generated graphs: any claims, any liveness, any
+/// chain shape, row allowance and clock.
+mod properties {
+    use std::collections::{HashMap, HashSet};
+    use std::time::Duration;
+
+    use brain_core::{EntityId, MemoryId, PredicateId, StatementId};
+    use brain_metadata::{StepEdge, StepEnd, StepFar, StepOutcome};
+    use proptest::collection::vec as pvec;
+    use proptest::prelude::*;
+
+    use super::super::{walk, WalkCompletion, WalkGraph, WalkLimits, WalkStop};
+    use super::{chain, memory, sense};
+    use crate::plan::recall::{AnswerTypeCandidate, ChainAnswer, StepEnds};
+
+    /// A generated claim: subject, sense, object (entity indexes), whether
+    /// it is live, and its confidence.
+    type GenClaim = (usize, u32, usize, bool, f32);
+
+    /// A port over generated claims that, like the step read, lists only
+    /// live claims, and records the time left when each read began.
+    struct Generated {
+        claims: Vec<(
+            StatementId,
+            EntityId,
+            PredicateId,
+            EntityId,
+            bool,
+            f32,
+            MemoryId,
+        )>,
+        time_left: Duration,
+        per_read: Duration,
+        read_starts: Vec<Duration>,
+        rows: u32,
+    }
+
+    impl WalkGraph for Generated {
+        type Error = std::convert::Infallible;
+
+        fn step(
+            &mut self,
+            entity: EntityId,
+            sense: PredicateId,
+            end: StepEnd,
+            take: u32,
+            out: &mut Vec<StepEdge>,
+        ) -> Result<StepOutcome, Self::Error> {
+            self.read_starts.push(self.time_left);
+            self.time_left = self.time_left.saturating_sub(self.per_read);
+            let mut outcome = StepOutcome::default();
+            for &(id, subject, predicate, object, live, confidence, cited) in &self.claims {
+                let held = match end {
+                    StepEnd::Subject => subject == entity,
+                    StepEnd::Object => object == entity,
+                };
+                if predicate != sense || !held {
+                    continue;
+                }
+                if outcome.rows == take {
+                    outcome.more = true;
+                    break;
+                }
+                outcome.rows += 1;
+                if !live {
+                    continue;
+                }
+                let far = match end {
+                    StepEnd::Subject => object,
+                    StepEnd::Object => subject,
+                };
+                out.push(StepEdge::new(
+                    id,
+                    predicate,
+                    StepFar::Entity(far),
+                    (confidence, 1),
+                    &[cited],
+                    None,
+                ));
+            }
+            self.rows += outcome.rows;
+            Ok(outcome)
+        }
+
+        fn of_class(
+            &mut self,
+            _entity: EntityId,
+            _classes: &[AnswerTypeCandidate],
+        ) -> Result<bool, Self::Error> {
+            Ok(true)
+        }
+
+        fn bridge_agrees(
+            &mut self,
+            _bridge: EntityId,
+            _before: MemoryId,
+            _after: MemoryId,
+        ) -> Result<Option<bool>, Self::Error> {
+            Ok(None)
+        }
+
+        fn time_left(&mut self) -> Duration {
+            self.time_left
+        }
+    }
+
+    fn entity(index: usize) -> EntityId {
+        EntityId::from_bytes([u8::try_from(index + 1).expect("small graph"); 16])
+    }
+
+    fn ends(code: u8) -> StepEnds {
+        match code % 3 {
+            0 => StepEnds::Subject,
+            1 => StepEnds::Object,
+            _ => StepEnds::Either,
+        }
+    }
+
+    fn generated(claims: &[GenClaim], time_left: Duration, per_read: Duration) -> Generated {
+        Generated {
+            claims: claims
+                .iter()
+                .enumerate()
+                .map(|(at, &(subject, predicate, object, live, confidence))| {
+                    (
+                        StatementId::new(),
+                        entity(subject),
+                        sense(predicate),
+                        entity(object),
+                        live,
+                        confidence,
+                        memory(at as u64 + 1),
+                    )
+                })
+                .collect(),
+            time_left,
+            per_read,
+            read_starts: Vec::new(),
+            rows: 0,
+        }
+    }
+
+    fn graph_strategy() -> impl Strategy<Value = Vec<GenClaim>> {
+        pvec(
+            (0usize..10, 1u32..4, 0usize..10, any::<bool>(), 0.05f32..1.0),
+            0..60,
+        )
+    }
+
+    /// A chain from entity 0: its first step's sense and ends, then one to
+    /// three pending steps.
+    fn chain_strategy() -> impl Strategy<Value = ((u32, u8), Vec<(u32, u8)>)> {
+        ((1u32..4, any::<u8>()), pvec((1u32..4, any::<u8>()), 1..4))
+    }
+
+    fn planned(
+        (first, pending): &((u32, u8), Vec<(u32, u8)>),
+    ) -> crate::plan::recall::RelationChain {
+        let first_senses = [sense(first.0)];
+        let pending_senses: Vec<[PredicateId; 1]> =
+            pending.iter().map(|&(id, _)| [sense(id)]).collect();
+        let pending: Vec<(&[PredicateId], StepEnds)> = pending_senses
+            .iter()
+            .zip(pending)
+            .map(|(senses, &(_, code))| (&senses[..], ends(code)))
+            .collect();
+        chain(
+            &[(entity(0), 1)],
+            (&first_senses, ends(first.1)),
+            &pending,
+            ChainAnswer::Any,
+        )
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 256, ..ProptestConfig::default() })]
+
+        /// Every returned path is a connected chain of live claims from the
+        /// anchor, each edge a claim of one of the chain's senses that holds
+        /// the entity it leaves at the end it was read from, and no path
+        /// visits an entity twice.
+        #[test]
+        fn every_returned_path_is_a_connected_chain_of_live_claims(
+            claims in graph_strategy(),
+            shape in chain_strategy(),
+            rows in 1u32..256,
+        ) {
+            let chain = planned(&shape);
+            let mut graph = generated(&claims, Duration::from_secs(1), Duration::from_micros(10));
+            let live: HashMap<StatementId, (EntityId, PredicateId, EntityId)> = graph
+                .claims
+                .iter()
+                .filter(|claim| claim.4)
+                .map(|claim| (claim.0, (claim.1, claim.2, claim.3)))
+                .collect();
+            let senses: HashSet<PredicateId> = std::iter::once(shape.0.0)
+                .chain(shape.1.iter().map(|step| step.0))
+                .map(sense)
+                .collect();
+            let limits = WalkLimits { rows, ..super::limits(rows) };
+            let report = walk(&mut graph, &chain, limits).unwrap();
+            for path in report.paths() {
+                prop_assert_eq!(path.anchor().entity(), entity(0));
+                let mut at = entity(0);
+                let mut visited = HashSet::from([at]);
+                for edge in path.edges() {
+                    let &(subject, predicate, object) = live
+                        .get(&edge.statement())
+                        .expect("a path edge is a live claim");
+                    prop_assert!(senses.contains(&predicate));
+                    prop_assert_eq!(edge.predicate(), predicate);
+                    prop_assert_eq!(edge.from(), at);
+                    let far = match edge.end() {
+                        StepEnd::Subject => { prop_assert_eq!(subject, at); object }
+                        StepEnd::Object => { prop_assert_eq!(object, at); subject }
+                    };
+                    prop_assert_eq!(edge.to(), &StepFar::Entity(far));
+                    prop_assert!(visited.insert(far), "no entity is visited twice");
+                    at = far;
+                }
+            }
+        }
+
+        /// A complete path takes one edge per relation and answers with its
+        /// last edge's far end; any other path is marked partial with exactly
+        /// the edges it reached, answers nothing, and is returned only when
+        /// no path completed.
+        #[test]
+        fn a_path_short_of_the_chain_is_marked_partial_and_answers_nothing(
+            claims in graph_strategy(),
+            shape in chain_strategy(),
+            rows in 1u32..256,
+        ) {
+            let chain = planned(&shape);
+            let depth = chain.depth();
+            let mut graph = generated(&claims, Duration::from_secs(1), Duration::from_micros(10));
+            let report = walk(&mut graph, &chain, super::limits(rows)).unwrap();
+            let complete = report.paths().iter().any(|path| path.is_complete());
+            for path in report.paths() {
+                match path.completion() {
+                    WalkCompletion::Complete => {
+                        prop_assert_eq!(path.edges().len(), depth);
+                        prop_assert_eq!(path.answer(), path.edges().last().map(|edge| edge.to()));
+                    }
+                    WalkCompletion::Partial { reached, of, stop } => {
+                        prop_assert!(!complete, "partials only when nothing completed");
+                        prop_assert_eq!(usize::from(reached), path.edges().len());
+                        prop_assert_eq!(usize::from(of), depth);
+                        prop_assert!(reached < of || stop == WalkStop::KindMismatch);
+                        prop_assert!(path.answer().is_none());
+                        prop_assert!(report.answer().is_none());
+                    }
+                }
+            }
+        }
+
+        /// The walk reads at most its row allowance, each depth within the
+        /// share it was allowed, and begins no read once the time left is
+        /// within the reserve: the first reserve, or the slowest read so far.
+        #[test]
+        fn the_beam_stays_within_its_rows_and_the_deadline(
+            claims in graph_strategy(),
+            shape in chain_strategy(),
+            rows in 1u32..256,
+            budget_us in 0u64..400,
+            per_read_us in 1u64..60,
+        ) {
+            let chain = planned(&shape);
+            let first_reserve = Duration::from_micros(50);
+            let mut graph = generated(
+                &claims,
+                Duration::from_micros(budget_us),
+                Duration::from_micros(per_read_us),
+            );
+            let limits = WalkLimits { first_reserve, ..super::limits(rows) };
+            let report = walk(&mut graph, &chain, limits).unwrap();
+            prop_assert!(graph.rows <= rows, "{} rows read of {}", graph.rows, rows);
+            prop_assert_eq!(report.rows(), graph.rows);
+            for depth in report.depths() {
+                prop_assert!(depth.rows_read <= depth.rows_allowed);
+            }
+            let reserve = |at: usize| {
+                if at == 0 { first_reserve } else { first_reserve.max(Duration::from_micros(per_read_us)) }
+            };
+            for (at, left) in graph.read_starts.iter().enumerate() {
+                prop_assert!(*left > reserve(at), "read {} began with {:?} left", at, left);
+            }
+            if graph.read_starts.is_empty() && budget_us <= 50 {
+                prop_assert!(report.paths().iter().all(|path| !path.is_complete()));
+            }
+        }
+    }
+}

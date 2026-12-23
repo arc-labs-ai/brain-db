@@ -106,10 +106,11 @@ impl PageReservation {
 
     /// Places the reserved memories that `ranks` holds below its first
     /// `limit` at the end of the page: walk memories first, then at most
-    /// [`RESERVED_PLACES`] question heads, at most one fewer than the page
-    /// holds in all. Each displaces the lowest page hit that is not itself
-    /// reserved, which moves, in its order, to just below the page. Returns
-    /// the memories placed.
+    /// [`RESERVED_PLACES`] question heads; the reserved memories already on
+    /// the page and those placed number at most one fewer than the page
+    /// holds. Each placed memory displaces the lowest page hit that is not
+    /// itself reserved, which moves, in its order, to just below the page.
+    /// Returns the memories placed.
     pub fn place(&self, ranks: &mut Vec<FusedItem>, limit: usize) -> Vec<MemoryId> {
         let page = limit.min(ranks.len());
         let room = page.saturating_sub(1);
@@ -136,6 +137,7 @@ impl PageReservation {
                 _ => {}
             }
         }
+        below.truncate(room.saturating_sub(held.len()));
         let displaced: Vec<usize> = (0..page)
             .rev()
             .filter(|at| !held.contains(at))

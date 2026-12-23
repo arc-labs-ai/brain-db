@@ -322,3 +322,59 @@ fn an_edgeless_space_leaves_the_page_unchanged() {
     assert!(reservation.place(&mut ranks, PAGE).is_empty());
     assert_eq!(slots(&ranks), before);
 }
+
+/// Page reservation guarantees over generated candidate lists.
+mod properties {
+    use proptest::collection::vec as pvec;
+    use proptest::prelude::*;
+
+    use super::{memory, slots, PageReservation};
+    use crate::retrieval::fusion::{fuse_recall_rrf, FusedItem, DEFAULT_K};
+
+    fn ranks(lane: &[u64]) -> Vec<FusedItem> {
+        let lane = super::lane(lane.iter().copied());
+        fuse_recall_rrf(&lane, &lane, &[], &[], DEFAULT_K)
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 256, ..ProptestConfig::default() })]
+
+        /// Whatever the lanes found and the walk answered, lane hits keep
+        /// their relative order, at most one fewer than the page is reserved,
+        /// a page always keeps a place it holds without reservation, and no
+        /// walk answer means no change at all.
+        #[test]
+        fn walk_places_never_reorder_lane_hits_and_leave_the_lanes_a_place(
+            lane in proptest::sample::subsequence((1u64..=40).collect::<Vec<_>>(), 0..=40),
+            walk in pvec(1u64..=60, 0..9),
+            page in 0usize..12,
+        ) {
+            let mut ranks = ranks(&lane);
+            let before = slots(&ranks);
+            let walk: Vec<u64> = walk.into_iter().fold(Vec::new(), |mut kept, slot| {
+                if !kept.contains(&slot) { kept.push(slot); }
+                kept
+            });
+            let reservation = PageReservation::default()
+                .with_walk(walk.iter().copied().map(memory).collect());
+            reservation.admit_walk(&mut ranks);
+            let placed = reservation.place(&mut ranks, page);
+            let after = slots(&ranks);
+            let lane_order: Vec<u64> = after.iter().copied().filter(|slot| before.contains(slot) && !walk.contains(slot)).collect();
+            let expected: Vec<u64> = before.iter().copied().filter(|slot| !walk.contains(slot)).collect();
+            prop_assert_eq!(lane_order, expected);
+            prop_assert!(placed.len() <= page.saturating_sub(1));
+            let page_now = page.min(after.len());
+            let placed: Vec<u64> = placed
+                .iter()
+                .map(|id| u64::try_from(id.raw()).expect("test slot"))
+                .collect();
+            if page_now > 0 {
+                prop_assert!(after[..page_now].iter().any(|slot| !placed.contains(slot)));
+            }
+            if walk.is_empty() {
+                prop_assert_eq!(after, before);
+            }
+        }
+    }
+}
