@@ -11,6 +11,9 @@ use crate::relation::types::relation_type_intern;
 use crate::schema::predicate::predicate_intern;
 use crate::statement::evidence::pack_evidence_ids;
 use crate::statement::statement_create;
+use crate::tables::entity_class::{
+    classes_of_entity, ClassTagWriter, CLASSES_BY_ENTITY_TABLE, ENTITIES_BY_CLASS_TABLE,
+};
 use crate::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
 use crate::tables::memory::{flags, memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
 use crate::tables::relation::{RelationAttribution, RELATION_METADATA_TABLE};
@@ -723,18 +726,10 @@ fn memories_history_statement_erasure() {
 
 fn tag(db: &MetadataDb, entity: EntityId, class: u32) {
     let wtxn = db.write_txn().unwrap();
-    {
-        let mut by_class = wtxn.open_table(ENTITIES_BY_CLASS_TABLE).unwrap();
-        let mut by_entity = wtxn.open_table(CLASSES_BY_ENTITY_TABLE).unwrap();
-        tag_entity_class(
-            &mut by_class,
-            &mut by_entity,
-            scope(),
-            entity,
-            EntityTypeId::from(class),
-        )
+    ClassTagWriter::open(&wtxn)
+        .unwrap()
+        .tag(scope(), entity, EntityTypeId::from(class))
         .unwrap();
-    }
     wtxn.commit().unwrap();
 }
 

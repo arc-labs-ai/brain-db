@@ -15,8 +15,9 @@
 //!
 //! Every key leads with `(namespace_id, space)`, so a range never crosses a
 //! space and there is no namespace-wide read. A pair is present in both tables
-//! or in neither: [`tag_entity_class`] and [`untag_entity_class`] are the only
-//! writers and change both in the caller's write transaction.
+//! or in neither: [`ClassTagWriter`] is the only writer and changes both in the
+//! caller's write transaction, together with the class sets of every holder
+//! with a claim about the entity ([`crate::tables::set_members`]).
 //!
 //! Each key is 40 bytes, fixed width (4 namespace + 16 space + 4 class +
 //! 16 entity, or the same fields with entity before class), and the value is
@@ -24,7 +25,7 @@
 //! B-tree page overhead.
 
 use brain_core::{EntityId, EntityTypeId};
-use redb::{ReadableTable, Table, TableDefinition};
+use redb::{ReadableTable, StorageError, Table, TableDefinition, TableError, WriteTransaction};
 
 use crate::tables::scope::RowScope;
 
@@ -79,48 +80,89 @@ pub fn entity_classes_bounds(
     )
 }
 
-/// Record that `entity` is a `class` in `scope`, in both indexes.
-///
-/// Idempotent: returns `false` when the pair was already recorded.
-pub fn tag_entity_class(
-    by_class: &mut Table<'_, EntitiesByClassKey, ()>,
-    by_entity: &mut Table<'_, ClassesByEntityKey, ()>,
-    scope: RowScope,
-    entity: EntityId,
-    class: EntityTypeId,
-) -> Result<bool, redb::StorageError> {
-    let (ns, space, entity, class) = (
-        scope.namespace_id,
-        scope.space_id_bytes,
-        entity.to_bytes(),
-        class.raw(),
-    );
-    let fresh = by_entity
-        .insert(&(ns, space, entity, class), &())?
-        .is_none();
-    by_class.insert(&(ns, space, class, entity), &())?;
-    Ok(fresh)
+/// The writer of class tags: records and removes `(entity, class)` pairs in
+/// both class indexes, and refiles the claims about the entity into or out of
+/// their holders' class sets in the same write transaction.
+pub struct ClassTagWriter<'txn> {
+    txn: &'txn WriteTransaction,
+    by_class: Table<'txn, EntitiesByClassKey, ()>,
+    by_entity: Table<'txn, ClassesByEntityKey, ()>,
 }
 
-/// Remove the record that `entity` is a `class` in `scope`, from both indexes.
-///
-/// Returns `false` when the pair was not recorded.
-pub fn untag_entity_class(
-    by_class: &mut Table<'_, EntitiesByClassKey, ()>,
-    by_entity: &mut Table<'_, ClassesByEntityKey, ()>,
-    scope: RowScope,
-    entity: EntityId,
-    class: EntityTypeId,
-) -> Result<bool, redb::StorageError> {
-    let (ns, space, entity, class) = (
-        scope.namespace_id,
-        scope.space_id_bytes,
-        entity.to_bytes(),
-        class.raw(),
-    );
-    let present = by_entity.remove(&(ns, space, entity, class))?.is_some();
-    by_class.remove(&(ns, space, class, entity))?;
-    Ok(present)
+impl<'txn> ClassTagWriter<'txn> {
+    /// Open both class indexes in `txn`.
+    pub fn open(txn: &'txn WriteTransaction) -> Result<Self, TableError> {
+        Ok(Self {
+            txn,
+            by_class: txn.open_table(ENTITIES_BY_CLASS_TABLE)?,
+            by_entity: txn.open_table(CLASSES_BY_ENTITY_TABLE)?,
+        })
+    }
+
+    /// Record that `entity` is a `class` in `scope`.
+    ///
+    /// Idempotent: returns `false` when the pair was already recorded.
+    pub fn tag(
+        &mut self,
+        scope: RowScope,
+        entity: EntityId,
+        class: EntityTypeId,
+    ) -> Result<bool, StorageError> {
+        let (ns, space, entity_bytes, class_raw) = (
+            scope.namespace_id,
+            scope.space_id_bytes,
+            entity.to_bytes(),
+            class.raw(),
+        );
+        let fresh = self
+            .by_entity
+            .insert(&(ns, space, entity_bytes, class_raw), &())?
+            .is_none();
+        self.by_class
+            .insert(&(ns, space, class_raw, entity_bytes), &())?;
+        if fresh {
+            crate::set_members::refile_class(self.txn, scope, entity, class, true)?;
+        }
+        Ok(fresh)
+    }
+
+    /// Remove the record that `entity` is a `class` in `scope`.
+    ///
+    /// Returns `false` when the pair was not recorded.
+    pub fn untag(
+        &mut self,
+        scope: RowScope,
+        entity: EntityId,
+        class: EntityTypeId,
+    ) -> Result<bool, StorageError> {
+        let (ns, space, entity_bytes, class_raw) = (
+            scope.namespace_id,
+            scope.space_id_bytes,
+            entity.to_bytes(),
+            class.raw(),
+        );
+        let present = self
+            .by_entity
+            .remove(&(ns, space, entity_bytes, class_raw))?
+            .is_some();
+        self.by_class
+            .remove(&(ns, space, class_raw, entity_bytes))?;
+        if present {
+            crate::set_members::refile_class(self.txn, scope, entity, class, false)?;
+        }
+        Ok(present)
+    }
+
+    /// The classes of `entity` in `scope`, ascending by class type id, at
+    /// most `limit` of them.
+    pub fn classes_of(
+        &self,
+        scope: RowScope,
+        entity: EntityId,
+        limit: usize,
+    ) -> Result<Vec<EntityTypeId>, StorageError> {
+        classes_of_entity(&self.by_entity, scope, entity, limit)
+    }
 }
 
 /// The classes of `entity` in `scope`, ascending by class type id, at most
@@ -190,18 +232,10 @@ mod tests {
 
     fn tag(db: &redb::Database, scope: RowScope, entity: EntityId, class: u32) -> bool {
         let wtxn = db.begin_write().unwrap();
-        let fresh = {
-            let mut by_class = wtxn.open_table(ENTITIES_BY_CLASS_TABLE).unwrap();
-            let mut by_entity = wtxn.open_table(CLASSES_BY_ENTITY_TABLE).unwrap();
-            tag_entity_class(
-                &mut by_class,
-                &mut by_entity,
-                scope,
-                entity,
-                EntityTypeId::from(class),
-            )
+        let fresh = ClassTagWriter::open(&wtxn)
             .unwrap()
-        };
+            .tag(scope, entity, EntityTypeId::from(class))
+            .unwrap();
         wtxn.commit().unwrap();
         fresh
     }
@@ -278,21 +312,14 @@ mod tests {
 
         let wtxn = db.begin_write().unwrap();
         {
-            let mut by_class = wtxn.open_table(ENTITIES_BY_CLASS_TABLE).unwrap();
-            let mut by_entity = wtxn.open_table(CLASSES_BY_ENTITY_TABLE).unwrap();
-            assert_eq!(by_class.len().unwrap(), 1);
-            assert_eq!(by_entity.len().unwrap(), 1);
+            let mut tags = ClassTagWriter::open(&wtxn).unwrap();
+            assert_eq!(tags.by_class.len().unwrap(), 1);
+            assert_eq!(tags.by_entity.len().unwrap(), 1);
             let class = EntityTypeId::from(5);
-            assert!(
-                untag_entity_class(&mut by_class, &mut by_entity, scope(), entity(1), class)
-                    .unwrap()
-            );
-            assert!(
-                !untag_entity_class(&mut by_class, &mut by_entity, scope(), entity(1), class)
-                    .unwrap()
-            );
-            assert_eq!(by_class.len().unwrap(), 0);
-            assert_eq!(by_entity.len().unwrap(), 0);
+            assert!(tags.untag(scope(), entity(1), class).unwrap());
+            assert!(!tags.untag(scope(), entity(1), class).unwrap());
+            assert_eq!(tags.by_class.len().unwrap(), 0);
+            assert_eq!(tags.by_entity.len().unwrap(), 0);
         }
         wtxn.commit().unwrap();
     }

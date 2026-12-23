@@ -424,6 +424,7 @@ impl StatementRowWriter<'_> {
         let result = (|| {
             let before = self.rows.insert(key, row)?.map(|previous| previous.value());
             self.txn.maintain_evidence(before.as_ref(), Some(row))?;
+            crate::set_members::refile_statement(self.txn, before.as_ref(), Some(row))?;
             maintain_put(self.txn, before.as_ref(), row)?;
             self.txn.maintain(before, Some(row))
         })();
@@ -436,6 +437,7 @@ impl StatementRowWriter<'_> {
             if let Some(before) = before {
                 self.txn.maintain_evidence(Some(&before), None)?;
                 self.rows.remove(key)?;
+                crate::set_members::refile_statement(self.txn, Some(&before), None)?;
                 maintain_remove(self.txn, Some(&before))?;
                 self.txn.maintain(Some(before), None)?;
             }

@@ -408,16 +408,13 @@ mod tests {
         entity: brain_core::EntityId,
         class: EntityTypeId,
     ) {
-        use crate::tables::entity_class::{
-            tag_entity_class, CLASSES_BY_ENTITY_TABLE, ENTITIES_BY_CLASS_TABLE,
-        };
+        use crate::tables::entity_class::ClassTagWriter;
         let wtxn = db.begin_write().unwrap();
-        {
-            let mut by_class = wtxn.open_table(ENTITIES_BY_CLASS_TABLE).unwrap();
-            let mut by_entity = wtxn.open_table(CLASSES_BY_ENTITY_TABLE).unwrap();
-            let scope = crate::tables::scope::RowScope::from_bytes(NS, space);
-            tag_entity_class(&mut by_class, &mut by_entity, scope, entity, class).unwrap();
-        }
+        let scope = crate::tables::scope::RowScope::from_bytes(NS, space);
+        ClassTagWriter::open(&wtxn)
+            .unwrap()
+            .tag(scope, entity, class)
+            .unwrap();
         wtxn.commit().unwrap();
     }
 

@@ -1035,7 +1035,7 @@ fn subject_bounds(scope: RowScope, holder: EntityId) -> (SubjectKey, SubjectKey)
 mod tests {
     use super::*;
     use crate::attribution::{holds_claims, HoldingClaim};
-    use crate::tables::entity_class::tag_entity_class;
+    use crate::tables::entity_class::ClassTagWriter;
     use brain_core::{
         ExtractorId, Polarity, SessionId, SourceGroup, StatementValue, SubjectRef, TrustTier,
         WriterChannel,
@@ -1116,18 +1116,10 @@ mod tests {
 
     fn tag(db: &crate::MetadataDb, scope: RowScope, entity: EntityId, class: u32) {
         let wtxn = db.write_txn().unwrap();
-        {
-            let mut by_class = wtxn.open_table(ENTITIES_BY_CLASS_TABLE).unwrap();
-            let mut by_entity = wtxn.open_table(CLASSES_BY_ENTITY_TABLE).unwrap();
-            tag_entity_class(
-                &mut by_class,
-                &mut by_entity,
-                scope,
-                entity,
-                EntityTypeId::from(class),
-            )
+        ClassTagWriter::open(&wtxn)
+            .unwrap()
+            .tag(scope, entity, EntityTypeId::from(class))
             .unwrap();
-        }
         wtxn.commit().unwrap();
     }
 

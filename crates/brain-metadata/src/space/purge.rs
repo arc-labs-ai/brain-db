@@ -340,6 +340,10 @@ pub fn space_purge(
         wtxn,
         crate::tables::scope::RowScope::from_bytes(namespace_id, space_id),
     )?;
+    crate::set_members::purge_sets(
+        wtxn,
+        crate::tables::scope::RowScope::from_bytes(namespace_id, space_id),
+    )?;
 
     purge_scoped_indexes(wtxn, namespace_id, space_id)?;
     crate::space_stats::purge_space_stats(
@@ -2071,17 +2075,11 @@ mod tests {
 
         // Two class tags per entity, and one tag a soft FORGET journaled.
         {
-            let mut by_class = wtxn
-                .open_table(ENTITIES_BY_CLASS_TABLE)
-                .expect("entities by class");
-            let mut by_entity = wtxn
-                .open_table(CLASSES_BY_ENTITY_TABLE)
-                .expect("classes by entity");
+            let mut tags =
+                crate::tables::entity_class::ClassTagWriter::open(&wtxn).expect("class tag writer");
             for entity in &entities {
                 for class in [7u32, 8] {
-                    crate::tables::entity_class::tag_entity_class(
-                        &mut by_class,
-                        &mut by_entity,
+                    tags.tag(
                         scope,
                         brain_core::EntityId::from(*entity),
                         brain_core::EntityTypeId::from(class),
@@ -2089,6 +2087,7 @@ mod tests {
                     .expect("class tag");
                 }
             }
+            drop(tags);
             wtxn.open_table(crate::space_forget_cascade::FORGOTTEN_CLASS_TAGS_TABLE)
                 .expect("forgotten class tags")
                 .insert(&(namespace_id, space, [0x0F; 16], entities[0], 9), &())
@@ -3326,6 +3325,11 @@ mod tests {
             count!("entity_merged_from", ENTITY_MERGED_FROM_TABLE),
             count!("entities_by_class", ENTITIES_BY_CLASS_TABLE),
             count!("classes_by_entity", CLASSES_BY_ENTITY_TABLE),
+            count!("set_members", crate::tables::set_members::SET_MEMBERS_TABLE),
+            count!(
+                "set_member_claims",
+                crate::tables::set_members::SET_MEMBER_CLAIMS_TABLE
+            ),
             count!(
                 "forgotten_class_tags",
                 crate::space_forget_cascade::FORGOTTEN_CLASS_TAGS_TABLE
@@ -3640,18 +3644,14 @@ mod tests {
                 .expect("current relation membership")
                 .insert(key, ())
                 .expect("insert sibling orphan posting");
-            crate::tables::entity_class::tag_entity_class(
-                &mut wtxn
-                    .open_table(ENTITIES_BY_CLASS_TABLE)
-                    .expect("entities by class"),
-                &mut wtxn
-                    .open_table(CLASSES_BY_ENTITY_TABLE)
-                    .expect("classes by entity"),
-                RowScope::from_bytes(namespace_id, sibling_space),
-                EntityId::from_bytes([0x5B; 16]),
-                brain_core::EntityTypeId::from(7),
-            )
-            .expect("sibling class tag");
+            crate::tables::entity_class::ClassTagWriter::open(&wtxn)
+                .expect("class tag writer")
+                .tag(
+                    RowScope::from_bytes(namespace_id, sibling_space),
+                    EntityId::from_bytes([0x5B; 16]),
+                    brain_core::EntityTypeId::from(7),
+                )
+                .expect("sibling class tag");
             wtxn.commit().expect("commit sibling space and posting");
             key
         };

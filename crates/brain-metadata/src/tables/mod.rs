@@ -49,6 +49,7 @@ pub mod residency;
 pub mod schema_version;
 pub mod scope;
 pub mod session;
+pub mod set_members;
 pub mod shard_model;
 pub mod slot_version;
 pub mod space;
@@ -306,6 +307,8 @@ pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::r
     let _ = wtxn.open_table(ENTITY_MERGED_FROM_TABLE)?;
     let _ = wtxn.open_table(entity_class::ENTITIES_BY_CLASS_TABLE)?;
     let _ = wtxn.open_table(entity_class::CLASSES_BY_ENTITY_TABLE)?;
+    let _ = wtxn.open_table(set_members::SET_MEMBERS_TABLE)?;
+    let _ = wtxn.open_table(set_members::SET_MEMBER_CLAIMS_TABLE)?;
     let _ = wtxn.open_table(ENTITY_VECTORS_TABLE)?;
     let _ = wtxn.open_table(EXTRACTION_QUEUE_TABLE)?;
     let _ = wtxn.open_table(EXTRACTORS_TABLE)?;

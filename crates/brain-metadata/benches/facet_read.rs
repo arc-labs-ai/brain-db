@@ -29,9 +29,7 @@ use brain_metadata::facet::{
     RelationSenses, MAX_FACET_MEMBERS, MAX_REQUEST_OCCURRENCES, MAX_REQUEST_ROW_READS,
 };
 use brain_metadata::statement::write_statement_rows;
-use brain_metadata::tables::entity_class::{
-    tag_entity_class, CLASSES_BY_ENTITY_TABLE, ENTITIES_BY_CLASS_TABLE,
-};
+use brain_metadata::tables::entity_class::ClassTagWriter;
 use brain_metadata::{MetadataDb, RowScope};
 use criterion::{black_box, Criterion};
 use tempfile::TempDir;
@@ -102,17 +100,10 @@ fn tag(db: &MetadataDb, entities: impl Iterator<Item = EntityId>) {
     for chunk in entities.chunks(BATCH) {
         let wtxn = db.write_txn().expect("write txn");
         {
-            let mut by_class = wtxn.open_table(ENTITIES_BY_CLASS_TABLE).expect("by class");
-            let mut by_entity = wtxn.open_table(CLASSES_BY_ENTITY_TABLE).expect("by entity");
+            let mut tags = ClassTagWriter::open(&wtxn).expect("class tag writer");
             for entity in chunk {
-                tag_entity_class(
-                    &mut by_class,
-                    &mut by_entity,
-                    scope(),
-                    *entity,
-                    EntityTypeId::from(TOURNAMENT),
-                )
-                .expect("class tag");
+                tags.tag(scope(), *entity, EntityTypeId::from(TOURNAMENT))
+                    .expect("class tag");
             }
         }
         wtxn.commit().expect("commit tags");

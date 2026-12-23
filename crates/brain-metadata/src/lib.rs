@@ -49,6 +49,7 @@ pub mod relation;
 mod row_aad;
 pub mod schema;
 mod schema_extractor_kind;
+mod set_members;
 pub mod space;
 mod space_assertion;
 mod space_claim;

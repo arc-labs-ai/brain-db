@@ -1897,9 +1897,7 @@ pub fn tag_entity_classes<'a>(
     origin: brain_core::derivation_order::OriginKey,
     at: u64,
 ) -> Result<(), SpaceDerivationError> {
-    use crate::tables::entity_class::{
-        tag_entity_class, CLASSES_BY_ENTITY_TABLE, ENTITIES_BY_CLASS_TABLE,
-    };
+    use crate::tables::entity_class::ClassTagWriter;
     use crate::tables::entity_type::{
         intern_open_class_type_ordered, OpenClassName, OpenClassTypeError,
     };
@@ -1908,8 +1906,7 @@ pub fn tag_entity_classes<'a>(
     if classes.peek().is_none() {
         return Ok(());
     }
-    let mut by_class = txn.open_table(ENTITIES_BY_CLASS_TABLE)?;
-    let mut by_entity = txn.open_table(CLASSES_BY_ENTITY_TABLE)?;
+    let mut tags = ClassTagWriter::open(txn)?;
     for effect in classes {
         let Ok(name) = OpenClassName::parse(&effect.class) else {
             continue;
@@ -1924,7 +1921,7 @@ pub fn tag_entity_classes<'a>(
         let Some(entity) = class_holder(txn, scope, effect.entity)? else {
             continue;
         };
-        tag_entity_class(&mut by_class, &mut by_entity, scope, entity, class)?;
+        tags.tag(scope, entity, class)?;
     }
     Ok(())
 }

@@ -61,10 +61,7 @@ use super::trigram::TrigramOpError;
 use super::wtxn_rows::mention_records_identity;
 use crate::tables::edge::{self, EdgeData, EdgeKey, EdgeOpError, EDGES_REVERSE_TABLE, EDGES_TABLE};
 use crate::tables::entity::{flags, EntityMetadata, ENTITIES_TABLE, ENTITY_MERGED_FROM_TABLE};
-use crate::tables::entity_class::{
-    classes_of_entity, tag_entity_class, untag_entity_class, CLASSES_BY_ENTITY_TABLE,
-    ENTITIES_BY_CLASS_TABLE,
-};
+use crate::tables::entity_class::ClassTagWriter;
 use crate::tables::entity_mention::{
     citations_of_entity_bounds, mentions_of_memory_bounds, MentionStorageError,
     ENTITY_MENTIONS_BY_MEMORY_TABLE, ENTITY_MENTION_CITATIONS_TABLE,
@@ -535,13 +532,12 @@ fn move_classes(
     merged: EntityId,
     survivor: EntityId,
 ) -> Result<Vec<ClassMove>, EntityMergeOpError> {
-    let mut by_class = wtxn.open_table(ENTITIES_BY_CLASS_TABLE)?;
-    let mut by_entity = wtxn.open_table(CLASSES_BY_ENTITY_TABLE)?;
-    let classes = classes_of_entity(&by_entity, scope, merged, usize::MAX)?;
+    let mut tags = ClassTagWriter::open(wtxn)?;
+    let classes = tags.classes_of(scope, merged, usize::MAX)?;
     let mut moved = Vec::with_capacity(classes.len());
     for class in classes {
-        untag_entity_class(&mut by_class, &mut by_entity, scope, merged, class)?;
-        let fresh = tag_entity_class(&mut by_class, &mut by_entity, scope, survivor, class)?;
+        tags.untag(scope, merged, class)?;
+        let fresh = tags.tag(scope, survivor, class)?;
         moved.push(ClassMove {
             class_type_id: class.raw(),
             survivor_had: u8::from(!fresh),
@@ -559,14 +555,13 @@ fn return_classes(
     merged: EntityId,
     survivor: EntityId,
 ) -> Result<(), EntityMergeOpError> {
-    let mut by_class = wtxn.open_table(ENTITIES_BY_CLASS_TABLE)?;
-    let mut by_entity = wtxn.open_table(CLASSES_BY_ENTITY_TABLE)?;
+    let mut tags = ClassTagWriter::open(wtxn)?;
     for class in moved {
         let class_id = EntityTypeId::from(class.class_type_id);
         if class.survivor_had == 0 {
-            untag_entity_class(&mut by_class, &mut by_entity, scope, survivor, class_id)?;
+            tags.untag(scope, survivor, class_id)?;
         }
-        tag_entity_class(&mut by_class, &mut by_entity, scope, merged, class_id)?;
+        tags.tag(scope, merged, class_id)?;
     }
     Ok(())
 }
@@ -1400,6 +1395,9 @@ mod tests {
     use crate::schema::predicate::predicate_intern;
     use crate::statement::crud::statement_create;
     use crate::statement::list::{statement_cell_read, statement_list, StatementListFilter};
+    use crate::tables::entity_class::{
+        classes_of_entity, CLASSES_BY_ENTITY_TABLE, ENTITIES_BY_CLASS_TABLE,
+    };
     use crate::tables::entity_mention::{InMemoryEntityKeys, SubjectId};
     use crate::tables::relation::RelationAttribution;
     use crate::tables::statement::{object_index_bounds, STATEMENTS_BY_OBJECT_ENTITY_TABLE};
@@ -1899,18 +1897,10 @@ mod tests {
 
     fn tag_class(db: &MetadataDb, entity: EntityId, class: u32) {
         let wtxn = db.write_txn().unwrap();
-        {
-            let mut by_class = wtxn.open_table(ENTITIES_BY_CLASS_TABLE).unwrap();
-            let mut by_entity = wtxn.open_table(CLASSES_BY_ENTITY_TABLE).unwrap();
-            tag_entity_class(
-                &mut by_class,
-                &mut by_entity,
-                test_scope(),
-                entity,
-                EntityTypeId::from(class),
-            )
+        ClassTagWriter::open(&wtxn)
+            .unwrap()
+            .tag(test_scope(), entity, EntityTypeId::from(class))
             .unwrap();
-        }
         wtxn.commit().unwrap();
     }
 

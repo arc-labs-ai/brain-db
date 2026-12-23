@@ -75,10 +75,7 @@ use crate::tables::edge::{
     derived_by, link, origin, unlink, zero_disambiguator, EdgeData, EdgeKey, EDGES_REVERSE_TABLE,
     EDGES_TABLE,
 };
-use crate::tables::entity_class::{
-    classes_of_entity, tag_entity_class, untag_entity_class, CLASSES_BY_ENTITY_TABLE,
-    ENTITIES_BY_CLASS_TABLE,
-};
+use crate::tables::entity_class::ClassTagWriter;
 use crate::tables::entity_mention::{
     citation_key_of_by_memory, citations_of_entity_bounds, mentions_of_memory_bounds,
     remove_citation, MentionCitationKey, ENTITY_MENTIONS_BY_MEMORY_TABLE,
@@ -853,16 +850,15 @@ fn untag_unsupported_classes(
     for entity in cited {
         holders.insert(class_holder(wtxn, *entity)?);
     }
-    let mut by_class = wtxn.open_table(ENTITIES_BY_CLASS_TABLE)?;
-    let mut by_entity = wtxn.open_table(CLASSES_BY_ENTITY_TABLE)?;
+    let mut tags = ClassTagWriter::open(wtxn)?;
     let mut forgotten = wtxn.open_table(FORGOTTEN_CLASS_TAGS_TABLE)?;
     for holder in holders {
-        let classes = classes_of_entity(&by_entity, scope, holder, usize::MAX)?;
+        let classes = tags.classes_of(scope, holder, usize::MAX)?;
         if classes.is_empty() || cited_by_active_memory(wtxn, scope, holder)? {
             continue;
         }
         for class in classes {
-            untag_entity_class(&mut by_class, &mut by_entity, scope, holder, class)?;
+            tags.untag(scope, holder, class)?;
             if journal {
                 forgotten.insert(
                     &(
@@ -892,10 +888,9 @@ fn restore_classes(
     for (entity, class) in tags {
         holders.push((class_holder(wtxn, entity)?, class));
     }
-    let mut by_class = wtxn.open_table(ENTITIES_BY_CLASS_TABLE)?;
-    let mut by_entity = wtxn.open_table(CLASSES_BY_ENTITY_TABLE)?;
+    let mut tags = ClassTagWriter::open(wtxn)?;
     for (holder, class) in holders {
-        tag_entity_class(&mut by_class, &mut by_entity, scope, holder, class)?;
+        tags.tag(scope, holder, class)?;
     }
     Ok(())
 }
