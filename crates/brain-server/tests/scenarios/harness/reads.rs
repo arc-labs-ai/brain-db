@@ -182,6 +182,7 @@ pub fn recall_request(space: Space, cue: &str) -> RecallRequest {
         resolved_cell: None,
         claims_cursor: Vec::new(),
         event_operator: None,
+        time_window: None,
     }
 }
 

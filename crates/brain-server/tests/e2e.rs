@@ -196,6 +196,7 @@ async fn recall_round_trip(client: &mut TcpStream, stream_id: u32, cue: &str) ->
         resolved_cell: None,
         claims_cursor: Vec::new(),
         event_operator: None,
+        time_window: None,
     };
     send_frame(
         client,

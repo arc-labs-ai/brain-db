@@ -50,7 +50,7 @@ use crate::executor::{
 };
 use crate::plan::recall::{
     AggregateOperator, AnswerTypeCandidate, RankedRecallWork, RecallSlotStatus, RecallSlots,
-    RelationSlot, SlotResolution, StatementKindBudgets, TraversalDirection,
+    RelationSlot, SaidAtWindow, SlotResolution, StatementKindBudgets, TraversalDirection,
 };
 use crate::query::{
     AccessStrategy, ClaimLane, Estimate, ExactRecallPlan, OperatorBudget, OperatorMetrics,
@@ -104,6 +104,8 @@ mod reservation;
 mod restatement;
 #[path = "resident_exact_recall_reverse.rs"]
 mod reverse;
+#[path = "resident_exact_recall_said_at.rs"]
+mod said_at;
 #[path = "resident_exact_recall_statements.rs"]
 pub mod statements;
 #[path = "resident_exact_recall_succession.rs"]
@@ -320,6 +322,7 @@ pub struct ExactRecallInputs<'a> {
     retrieval_end: Option<&'a mut Option<Instant>>,
     include_text: bool,
     source_time_filter: Option<&'a SourceTimeFilter<'a>>,
+    said_at_window: Option<&'a SaidAtWindow>,
 }
 
 /// Limits resolved once per recall; a caller may only lower them.
@@ -397,6 +400,7 @@ impl<'a> ExactRecallInputs<'a> {
             retrieval_end: None,
             include_text: true,
             source_time_filter: None,
+            said_at_window: None,
         }
     }
 
@@ -446,6 +450,13 @@ impl<'a> ExactRecallInputs<'a> {
     #[must_use]
     pub fn with_text(mut self, include_text: bool) -> Self {
         self.include_text = include_text;
+        self
+    }
+
+    /// Raise the fused memories said inside `window`; none is removed.
+    #[must_use]
+    pub fn with_said_at_window(mut self, window: &'a SaidAtWindow) -> Self {
+        self.said_at_window = Some(window);
         self
     }
 
@@ -639,8 +650,8 @@ impl<'a> ExactRecallInputs<'a> {
         overlay.encodes.insert(
             id,
             PendingEncode {
+                row: metadata.with_said_at(source_context.as_ref()),
                 source_context,
-                row: metadata,
                 text,
                 vector,
                 terms,
@@ -3220,6 +3231,25 @@ impl ResidentSpaceUse {
                         pipeline.fusion.candidates() as usize,
                         trace.as_mut(),
                     );
+                    if let Some(window) = inputs.said_at_window {
+                        let scope = RowScope::new(self.records.namespace, self.identity().space());
+                        let overlay = inputs.overlay.as_ref();
+                        let inside = said_at::said_in_window(
+                            window,
+                            (read.snapshot.txn, scope),
+                            &ranks,
+                            |id| overlay.is_some_and(|overlay| overlay.pending(id).is_some()),
+                            |id| -> RecallResult<Option<i64>> {
+                                if let Some((row, _)) = overlay.and_then(|overlay| overlay.pending(id)) {
+                                    return Ok(row.said_at_unix_nanos());
+                                }
+                                Ok(self
+                                    .read_memory_from(&table, id)?
+                                    .and_then(|row| row.said_at_unix_nanos()))
+                            },
+                        )?;
+                        said_at::raise_said_in_window(&mut ranks, pipeline.rrf_k, &inside);
+                    }
                     if slots.time().resolved().and_then(|time| time.event_from_unix_nanos).is_some() {
                         let mut eventless = HashSet::new();
                         for item in &ranks {

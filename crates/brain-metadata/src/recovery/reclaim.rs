@@ -21,7 +21,7 @@ use crate::tables::edge::{self, EdgeKey, EDGES_REVERSE_TABLE, EDGES_TABLE};
 use crate::tables::forget_undo::{
     forget_undo_key, forget_undo_memory_bounds, FORGET_UNDO_LOG_TABLE,
 };
-use crate::tables::memory::{memory_scope_index_remove, MEMORIES_TABLE};
+use crate::tables::memory::{memory_scope_index_remove, SaidAtKey, MEMORIES_TABLE};
 use crate::tables::memory_payload;
 use crate::tables::memory_source::purge_memory_source;
 use crate::tables::scope::RowScope;
@@ -92,6 +92,9 @@ impl MetadataDb {
                 )?;
                 memory_scope_index_remove(&wtxn, namespace_id, space_id_bytes, key)
                     .map_err(transient)?;
+                if let Some(said_at) = SaidAtKey::of(row) {
+                    said_at.remove(&wtxn).map_err(transient)?;
+                }
                 drop_space_memory(&wtxn, namespace_id, space_id_bytes, was_active)
                     .map_err(transient)?;
                 drop_session_memory(

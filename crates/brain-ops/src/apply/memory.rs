@@ -71,7 +71,8 @@ pub fn apply_upsert_memory(
             source_context.as_ref(),
         )
         .map_err(|error| ApplyError::Metadata(error.to_string()))?,
-    );
+    )
+    .with_said_at(source_context.as_ref());
     // The dedup index digest: a keyed BLAKE3 of the content hash under the
     // `(space, subject)` partition's own MAC key (§4c r1), minted on that
     // partition's first indexed write. A bare content hash would be a
@@ -99,6 +100,7 @@ pub fn apply_upsert_memory(
     // Capture the owning namespace before `row` is moved into the table;
     // the timeline key is namespace-prefixed and must match the row.
     let namespace_id = row.namespace_id;
+    let said_at = brain_metadata::tables::memory::SaidAtKey::of(&row);
 
     let keying = MemoryKeying::of_row(scope, &row)
         .map_err(|e| ApplyError::Metadata(format!("memory payload keying: {e}")))?;
@@ -134,6 +136,11 @@ pub fn apply_upsert_memory(
         timeline_t
             .insert(key.as_slice(), ())
             .map_err(|e| ApplyError::storage("TIMELINE insert", &e))?;
+    }
+    if let Some(said_at) = said_at {
+        said_at
+            .put(wtxn)
+            .map_err(|e| ApplyError::storage("SAID_AT insert", &e))?;
     }
 
     // The space holds this memory from here until its row is deleted.

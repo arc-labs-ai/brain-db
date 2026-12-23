@@ -163,6 +163,193 @@ pub fn session_predecessors(
     Ok(found)
 }
 
+/// Said-at index keyed `(namespace_id BE bytes, space_id_bytes, said-at
+/// instant (signed Unix nanos, order-preserving) BE bytes, memory_id BE
+/// bytes)` → `()`.
+///
+/// Names every memory row of the space whose source states when it was said,
+/// in said-at order, so a time window over one `(namespace, space)` is one
+/// range scan. An entry lives while its row carries the instant: the encode
+/// apply files it, a FORGET drops it and a restore files it again, and every
+/// path that deletes the row deletes it. A reader still checks each named
+/// memory against its live row.
+pub const MEMORIES_BY_SPACE_SAID_AT_TABLE: TableDefinition<'static, &[u8], ()> =
+    TableDefinition::new("memories_by_space_said_at");
+
+/// Encoded length: `namespace(4) + space(16) + said_at(8) + memory_id(16)`.
+pub const SPACE_SAID_AT_KEY_LEN: usize = 4 + 16 + 8 + 16;
+
+/// When a memory's source says it was said, as one instant: an instant as
+/// stated, a calendar time shifted by its written UTC offset, and a calendar
+/// time with no offset read as UTC (the same rule said-at ordering and facet
+/// dating use). `None` when the source names no time or the instant falls
+/// outside the signed 64-bit nanosecond range (years 1677 to 2262).
+#[must_use]
+pub fn said_at_instant(source: &SourceContext) -> Option<i64> {
+    i64::try_from(source.created_at()?.timeline_nanos()).ok()
+}
+
+/// Why a said-at index read or write could not complete.
+#[derive(thiserror::Error, Debug)]
+pub enum SaidAtIndexError {
+    #[error("said-at index table: {0}")]
+    Table(#[from] redb::TableError),
+    #[error("said-at index storage: {0}")]
+    Storage(#[from] redb::StorageError),
+}
+
+/// One memory's entry in [`MEMORIES_BY_SPACE_SAID_AT_TABLE`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SaidAtKey([u8; SPACE_SAID_AT_KEY_LEN]);
+
+impl SaidAtKey {
+    /// The entry `row` occupies; `None` for a row with no said-at instant.
+    #[must_use]
+    pub fn of(row: &MemoryMetadata) -> Option<Self> {
+        let said_at = row.said_at_unix_nanos?;
+        let mut key = [0u8; SPACE_SAID_AT_KEY_LEN];
+        key[..20].copy_from_slice(&said_at_scope_prefix(row.namespace_id, row.space_id_bytes));
+        key[20..28].copy_from_slice(&ordered_instant(said_at));
+        key[28..44].copy_from_slice(&row.memory_id_bytes);
+        Some(Self(key))
+    }
+
+    /// File the entry. Idempotent.
+    ///
+    /// # Errors
+    /// The redb failure that stopped the write.
+    pub fn put(&self, wtxn: &WriteTransaction) -> Result<(), SaidAtIndexError> {
+        wtxn.open_table(MEMORIES_BY_SPACE_SAID_AT_TABLE)?
+            .insert(self.0.as_slice(), ())?;
+        Ok(())
+    }
+
+    /// Drop the entry. No-op when absent.
+    ///
+    /// # Errors
+    /// The redb failure that stopped the write.
+    pub fn remove(&self, wtxn: &WriteTransaction) -> Result<(), SaidAtIndexError> {
+        wtxn.open_table(MEMORIES_BY_SPACE_SAID_AT_TABLE)?
+            .remove(self.0.as_slice())?;
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn said_at_unix_nanos(&self) -> i64 {
+        instant_of_ordered(self.0[20..28].try_into().expect("eight instant bytes"))
+    }
+
+    #[must_use]
+    pub fn memory_id(&self) -> MemoryId {
+        MemoryId::from_be_bytes(self.0[28..44].try_into().expect("sixteen memory ID bytes"))
+    }
+}
+
+/// The memories one said-at range scan named, in said-at order.
+#[derive(Debug, Default)]
+pub struct SaidAtScan {
+    memories: Vec<(MemoryId, i64)>,
+    complete: bool,
+}
+
+impl SaidAtScan {
+    /// Each named memory and its said-at instant. A memory named here may
+    /// since have been forgotten or belong to another subject; the caller
+    /// reads each one's live row.
+    #[must_use]
+    pub fn memories(&self) -> &[(MemoryId, i64)] {
+        &self.memories
+    }
+
+    /// Whether the scan named every entry of the range; `false` when the
+    /// budget ran out first.
+    #[must_use]
+    pub const fn complete(&self) -> bool {
+        self.complete
+    }
+}
+
+/// The memories of `scope` said at or after `from` and before `until`, at
+/// most `budget` of them. An open bound reaches the end of the space's
+/// timeline. Work is proportional to the entries named, never to the
+/// space's size.
+///
+/// # Errors
+/// Storage errors from the said-at index.
+pub fn memories_said_between(
+    txn: &ReadTransaction,
+    scope: RowScope,
+    from: Option<i64>,
+    until: Option<i64>,
+    budget: NonZeroUsize,
+) -> Result<SaidAtScan, SaidAtIndexError> {
+    let prefix = said_at_scope_prefix(scope.namespace_id, scope.space_id_bytes);
+    let bound = |instant: i64| {
+        let mut key = [0u8; 28];
+        key[..20].copy_from_slice(&prefix);
+        key[20..].copy_from_slice(&ordered_instant(instant));
+        key
+    };
+    let lower = bound(from.unwrap_or(i64::MIN));
+    let upper: Option<Vec<u8>> = match until {
+        Some(until) => Some(bound(until).to_vec()),
+        None => next_prefix(&prefix).map(|next| next.to_vec()),
+    };
+    let table = txn.open_table(MEMORIES_BY_SPACE_SAID_AT_TABLE)?;
+    let mut scan = SaidAtScan {
+        memories: Vec::new(),
+        complete: true,
+    };
+    let entries = match upper.as_deref() {
+        Some(upper) => table.range(lower.as_slice()..upper)?,
+        None => table.range(lower.as_slice()..)?,
+    };
+    for entry in entries {
+        let (key, _) = entry?;
+        let Ok(key) = <[u8; SPACE_SAID_AT_KEY_LEN]>::try_from(key.value()) else {
+            continue;
+        };
+        if scan.memories.len() == budget.get() {
+            scan.complete = false;
+            break;
+        }
+        let key = SaidAtKey(key);
+        scan.memories
+            .push((key.memory_id(), key.said_at_unix_nanos()));
+    }
+    Ok(scan)
+}
+
+fn said_at_scope_prefix(namespace_id: u32, space_id_bytes: [u8; 16]) -> [u8; 20] {
+    let mut prefix = [0u8; 20];
+    prefix[..4].copy_from_slice(&namespace_id.to_be_bytes());
+    prefix[4..].copy_from_slice(&space_id_bytes);
+    prefix
+}
+
+/// The smallest key greater than every key that starts with `prefix`.
+fn next_prefix(prefix: &[u8; 20]) -> Option<[u8; 20]> {
+    let mut next = *prefix;
+    for byte in next.iter_mut().rev() {
+        if *byte == u8::MAX {
+            *byte = 0;
+        } else {
+            *byte += 1;
+            return Some(next);
+        }
+    }
+    None
+}
+
+/// Big-endian bytes that sort as the signed instant does.
+fn ordered_instant(instant: i64) -> [u8; 8] {
+    ((instant as u64) ^ (1 << 63)).to_be_bytes()
+}
+
+fn instant_of_ordered(bytes: [u8; 8]) -> i64 {
+    (u64::from_be_bytes(bytes) ^ (1 << 63)) as i64
+}
+
 /// Prefix matching every row for a `(namespace, space)` — useful for
 /// cleanup and for the in-context worker scan that further narrows by
 /// `ingested_at`.
@@ -760,6 +947,11 @@ pub struct MemoryMetadata {
     pub text_size: u32,
     /// Sealed provenance, including any source or segment `created_at`.
     sealed_source_context: Vec<u8>,
+    /// When the source says the memory was said, as one instant
+    /// ([`said_at_instant`]). Plaintext scope metadata beside the other
+    /// timestamps, so a time window reads it without opening the sealed
+    /// source; a hard FORGET clears it with the source.
+    said_at_unix_nanos: Option<i64>,
 
     // -- Temporal (unix nanoseconds) --
     /// Brain-owned ingestion instant of the accepted write.
@@ -815,6 +1007,22 @@ impl MemoryMetadata {
 
     pub fn sealed_source_context(&self) -> &[u8] {
         &self.sealed_source_context
+    }
+
+    /// Stamp when `source` says this memory was said; no instant when the
+    /// source names no time.
+    #[must_use]
+    pub fn with_said_at(mut self, source: Option<&SourceContext>) -> Self {
+        self.said_at_unix_nanos = source.and_then(said_at_instant);
+        self
+    }
+
+    /// When the source says this memory was said, in signed Unix
+    /// nanoseconds; `None` when it names no time or the memory was
+    /// hard-forgotten.
+    #[must_use]
+    pub const fn said_at_unix_nanos(&self) -> Option<i64> {
+        self.said_at_unix_nanos
     }
 
     fn source_payload(&self) -> Result<Option<MemoryPayload>, MemoryPayloadError> {
@@ -906,6 +1114,7 @@ impl MemoryMetadata {
             kind: memory_kind_to_u8(kind),
             text_size,
             sealed_source_context: Vec::new(),
+            said_at_unix_nanos: None,
             ingested_at,
             last_accessed_at_unix_nanos: ingested_at,
             forgot_at_unix_nanos: None,
@@ -1045,6 +1254,7 @@ impl MemoryMetadata {
             self.flags |= mask;
             if mask & flags::HARD_FORGOTTEN != 0 {
                 self.sealed_source_context = Vec::new();
+                self.said_at_unix_nanos = None;
             }
         } else {
             self.flags &= !mask;

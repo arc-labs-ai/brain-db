@@ -334,6 +334,7 @@ async fn recall_ids(client: &mut Client, cue: &str) -> Vec<u128> {
             resolved_cell: None,
             claims_cursor: Vec::new(),
             event_operator: None,
+            time_window: None,
         }))
         .await;
     let ResponseBody::Recall(recalled) = response else {

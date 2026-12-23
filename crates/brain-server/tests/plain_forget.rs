@@ -279,6 +279,7 @@ async fn recall(client: &mut TcpStream, stream_id: u32, cue: &str) -> Vec<u128> 
         resolved_cell: None,
         claims_cursor: Vec::new(),
         event_operator: None,
+        time_window: None,
     };
     let (opcode, body) = round_trip(client, stream_id, RequestBody::Recall(request)).await;
     assert_eq!(opcode, Opcode::RecallResp.as_u16(), "{body:?}");

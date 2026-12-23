@@ -296,6 +296,7 @@ fn event_request(space: Space, operator: EventOperatorWire) -> RecallRequest {
     RecallRequest {
         act_as: space.act_as(SUBJECT),
         event_operator: Some(operator),
+        time_window: None,
         ..support_exchange::request("", 1)
     }
 }
@@ -456,11 +457,13 @@ async fn check_controls(
         RecallRequest {
             resolved_cell: None,
             event_operator: Some(operator.clone()),
+            time_window: None,
             ..request.clone()
         },
         RecallRequest {
             want: None,
             event_operator: Some(operator.clone()),
+            time_window: None,
             ..request
         },
     ] {

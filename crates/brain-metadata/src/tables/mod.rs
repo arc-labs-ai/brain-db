@@ -239,7 +239,10 @@ pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::r
     use idempotency::IDEMPOTENCY_TABLE;
     use kind::{KINDS_BY_BYTE_TABLE, KINDS_TABLE};
     use llm_spend::LLM_SPEND_TABLE;
-    use memory::{MEMORIES_BY_SCOPE_TABLE, MEMORIES_BY_SPACE_TIMELINE_TABLE, MEMORIES_TABLE};
+    use memory::{
+        MEMORIES_BY_SCOPE_TABLE, MEMORIES_BY_SPACE_SAID_AT_TABLE, MEMORIES_BY_SPACE_TIMELINE_TABLE,
+        MEMORIES_TABLE,
+    };
     use merge::{ENTITY_MERGE_AUDIT_OVERFLOW, MERGE_LOG_TABLE};
     use merge_review_queue::{MERGE_REVIEW_BY_STATUS_TABLE, MERGE_REVIEW_QUEUE_TABLE};
     use namespace::{NAMESPACES_TABLE, NAMESPACE_BY_NAME_TABLE};
@@ -327,6 +330,7 @@ pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::r
     drop(wtxn.open_table(memory_source::MEMORY_SOURCE_TABLE)?);
     memory_counts::materialize(wtxn)?;
     let _ = wtxn.open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE)?;
+    let _ = wtxn.open_table(MEMORIES_BY_SPACE_SAID_AT_TABLE)?;
     let _ = wtxn.open_table(MEMORIES_BY_SCOPE_TABLE)?;
     let _ = wtxn.open_table(MERGE_LOG_TABLE)?;
     let _ = wtxn.open_table(ENTITY_MERGE_AUDIT_OVERFLOW)?;

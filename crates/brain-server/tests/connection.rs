@@ -1006,6 +1006,7 @@ async fn send_gated_recall(client: &mut TcpStream, stream_id: u32) {
             resolved_cell: None,
             claims_cursor: Vec::new(),
             event_operator: None,
+            time_window: None,
         }),
     )
     .await;

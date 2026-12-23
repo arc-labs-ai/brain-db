@@ -1980,6 +1980,7 @@ fn exact_recall_returns_expected_hits_from_pinned_generation() {
                     resolved_cell: None,
                     claims_cursor: Vec::new(),
                     event_operator: None,
+                    time_window: None,
                 };
                 let explain = brain_ops::handlers::recall::explain_resident_recall(
                     request,
@@ -2612,6 +2613,7 @@ mod byo_recall {
                 resolved_cell: None,
                 claims_cursor: Vec::new(),
                 event_operator: None,
+                time_window: None,
             };
             let prepared = ResidentRecall::prepare(request, &self.caller, &self.ctx)
                 .await
@@ -2774,6 +2776,7 @@ fn exact_recall_analysis_preserves_results() {
                 resolved_cell: None,
                 claims_cursor: Vec::new(),
                 event_operator: None,
+                time_window: None,
             };
             let prepared =
                 futures_lite::future::block_on(ResidentRecall::prepare(request, &caller, &ctx))

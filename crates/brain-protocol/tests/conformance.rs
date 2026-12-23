@@ -2182,6 +2182,7 @@ fn corpus() -> Vec<Case> {
         }),
         claims_cursor: Vec::new(),
         event_operator: None,
+        time_window: None,
     };
     cases.push(req_case(
         "req_recall",
@@ -2217,6 +2218,7 @@ fn corpus() -> Vec<Case> {
         resolved_cell: None,
         claims_cursor: Vec::new(),
         event_operator: None,
+        time_window: None,
     };
     cases.push(req_case(
         "req_recall_act_as",
@@ -7057,6 +7059,7 @@ fn multihop_event_request_matrix(request: RecallRequest) -> Cbor {
     let encode_operator = |operator| {
         let request = RecallRequest {
             event_operator: Some(operator),
+            time_window: None,
             ..request.clone()
         };
         validate_event_operator(&request, EVENT_PAGE_CEILING).unwrap();

@@ -515,6 +515,7 @@ async fn query_explain_plans_graph_lane_and_refuses_statement_filters() {
             resolved_cell: None,
             claims_cursor: Vec::new(),
             event_operator: None,
+            time_window: None,
         }),
     )
     .await;
@@ -617,6 +618,7 @@ async fn query_explain_and_recall_agree_on_session_filters() {
             resolved_cell: None,
             claims_cursor: Vec::new(),
             event_operator: None,
+            time_window: None,
         });
         let explained =
             session_filter_round_trip(&mut client, &mut stream_ids, explain(query, None), sessions)

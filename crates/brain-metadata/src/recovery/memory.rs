@@ -90,8 +90,8 @@ use crate::tables::fingerprint::{
 use crate::tables::idempotency::{response_kind, IdempotencyEntry, IDEMPOTENCY_TABLE};
 use crate::tables::lexical_postings;
 use crate::tables::memory::{
-    flags, memory_scope_index_put, space_timeline_key, MemoryMetadata, MEMORIES_BY_SCOPE_TABLE,
-    MEMORIES_BY_SPACE_TIMELINE_TABLE, MEMORIES_TABLE,
+    flags, memory_scope_index_put, space_timeline_key, MemoryMetadata, SaidAtKey,
+    MEMORIES_BY_SCOPE_TABLE, MEMORIES_BY_SPACE_TIMELINE_TABLE, MEMORIES_TABLE,
 };
 use crate::tables::memory_artifacts::{ArtifactSection, ArtifactSectionData};
 use crate::tables::memory_payload::{
@@ -3047,6 +3047,7 @@ impl MetadataDb {
             })
             .transpose()?
             .flatten();
+        let mem = mem.with_said_at(source.as_ref());
         if wtxn
             .open_table(MEMORIES_TABLE)
             .map_err(transient)?
@@ -3172,6 +3173,9 @@ impl MetadataDb {
                 .open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE)
                 .map_err(transient)?;
             t.insert(key.as_slice(), ()).map_err(transient)?;
+        }
+        if let Some(said_at) = SaidAtKey::of(&mem) {
+            said_at.put(wtxn).map_err(transient)?;
         }
 
         // The space holds this memory from here until its row is deleted.
@@ -3465,6 +3469,7 @@ impl MetadataDb {
             memory_id_bytes: [u8; 16],
             fingerprint: Option<FingerprintChange>,
             encoded_at_lsn: u64,
+            said_at: Option<SaidAtKey>,
         }
         let coords: Option<RowCoords> = {
             let mut t = wtxn.open_table(MEMORIES_TABLE).map_err(transient)?;
@@ -3501,6 +3506,7 @@ impl MetadataDb {
                     memory_id_bytes: mem.memory_id_bytes,
                     fingerprint: FingerprintChange::forget(&mem),
                     encoded_at_lsn: mem.encoded_at_lsn,
+                    said_at: SaidAtKey::of(&mem),
                 };
                 let was_active = mem.flags & flags::ACTIVE != 0;
                 prior = if was_active {
@@ -3563,6 +3569,9 @@ impl MetadataDb {
                     c.memory_id_bytes,
                 );
                 let _ = t.remove(tkey.as_slice()).map_err(transient)?;
+            }
+            if let Some(said_at) = c.said_at {
+                said_at.remove(wtxn).map_err(transient)?;
             }
 
             // Evict the dedup FINGERPRINTS row in the same txn as the
@@ -3740,6 +3749,7 @@ impl MetadataDb {
                 subject: Option<crate::tables::entity_mention::SubjectId>,
                 content_hash: Option<[u8; 32]>,
                 encoded_at_lsn: u64,
+                said_at: Option<SaidAtKey>,
             }
             let coords: Option<RowCoords> = {
                 let mut t = wtxn.open_table(MEMORIES_TABLE).map_err(transient)?;
@@ -3781,6 +3791,7 @@ impl MetadataDb {
                                 .content_hash
                                 .filter(|_| mem.superseded_by().is_none()),
                             encoded_at_lsn: mem.encoded_at_lsn,
+                            said_at: SaidAtKey::of(&mem),
                         };
                         let was_active = mem.flags & flags::ACTIVE != 0;
                         restored = !was_active;
@@ -3845,6 +3856,9 @@ impl MetadataDb {
                         c.memory_id_bytes,
                     );
                     t.insert(tkey.as_slice(), ()).map_err(transient)?;
+                }
+                if let Some(said_at) = c.said_at {
+                    said_at.put(wtxn).map_err(transient)?;
                 }
 
                 // Restore the dedup FINGERPRINTS row the forget evicted, so a
@@ -6046,6 +6060,102 @@ mod tests {
             };
             db.apply_reclaim(43, &reclaim).unwrap();
             assert!(!has_source(soft), "reclaim must erase source attribution");
+        }
+
+        #[test]
+        fn an_encode_files_its_zone_less_said_at_as_the_utc_instant_and_a_forget_drops_it() {
+            use crate::tables::memory::{memories_said_between, said_at_instant};
+            use brain_core::nodes::{CreatedAt, SourceContext, SourceContextParts};
+            use brain_core::time::{CivilDateTime, TimePoint, TimePrecision};
+
+            let (_root, db, pin, active) = open_records(8);
+            let identity = pin.identity();
+            let scope = RowScope::new(NAMESPACE, identity.space());
+            let keys = InMemoryEntityKeys::new([9; 32]);
+            let civil = CivilDateTime::new(2023, 5, 7, 13, 56, 0, 0).unwrap();
+            let said = |id, text: &str, request, created_at: Option<CreatedAt>| {
+                let sealed = seal_encode_payloads(Some(&keys), scope, id, None, text, &[]).unwrap();
+                let mut body =
+                    fingerprint_test_body(id, NAMESPACE, identity.space(), request, [0; 32]);
+                body.deduplicate = false;
+                body.content_hash = None;
+                body.sealed_text = sealed.sealed_text;
+                body.text_len = sealed.text_len;
+                let source = created_at.map(|created_at| {
+                    SourceContext::new(
+                        SourceContextParts {
+                            created_at: Some(created_at),
+                            creator: None,
+                            submitter: None,
+                            audience: Vec::new(),
+                            source: None,
+                            attachments: Vec::new(),
+                            lang: None,
+                            region: None,
+                            segments: Vec::new(),
+                        },
+                        text,
+                    )
+                    .unwrap()
+                });
+                body.sealed_source_context =
+                    seal_encode_source_context(Some(&keys), scope, id, None, source.as_ref())
+                        .unwrap();
+                (
+                    SpaceEncodePayload::new(identity, body.request_id, body).unwrap(),
+                    source,
+                )
+            };
+            let dated = memory(9);
+            let zone_less =
+                CreatedAt::new(TimePoint::Civil(civil), TimePrecision::Minute, None).unwrap();
+            let (record, source) = said(dated, "painted a sunrise", 14, Some(zone_less));
+            let stated = i64::try_from(civil.utc_nanos()).unwrap();
+            assert_eq!(said_at_instant(source.as_ref().unwrap()), Some(stated));
+            pin.commit_space_encode_with_keys(&db, NAMESPACE, active, Lsn(42), &record, &keys)
+                .unwrap();
+            let (undated_record, _) = said(memory(10), "painted a sunset", 15, None);
+            pin.commit_space_encode_with_keys(
+                &db,
+                NAMESPACE,
+                active,
+                Lsn(43),
+                &undated_record,
+                &keys,
+            )
+            .unwrap();
+
+            let indexed = |db: &MetadataDb| {
+                let read = db.read_txn().unwrap();
+                let rows = read.open_table(MEMORIES_TABLE).unwrap();
+                let row = rows.get(dated.to_be_bytes()).unwrap().unwrap().value();
+                let undated = rows.get(memory(10).to_be_bytes()).unwrap().unwrap().value();
+                assert_eq!(undated.said_at_unix_nanos(), None);
+                let named = memories_said_between(
+                    &read,
+                    scope,
+                    None,
+                    None,
+                    std::num::NonZeroUsize::new(4).unwrap(),
+                )
+                .unwrap();
+                (row.said_at_unix_nanos(), named.memories().to_vec())
+            };
+            assert_eq!(indexed(&db), (Some(stated), vec![(dated, stated)]));
+
+            let forget = fingerprint_test_transaction(
+                identity,
+                vec![fingerprint_test_forget(
+                    dated,
+                    NAMESPACE,
+                    identity.space(),
+                    16,
+                    ForgetMode::Hard,
+                )],
+            );
+            pin.commit_space_transaction_with_keys(&db, NAMESPACE, active, Lsn(44), &forget, &keys)
+                .unwrap();
+            assert_eq!(indexed(&db), (None, Vec::new()));
         }
 
         #[test]

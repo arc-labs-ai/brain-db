@@ -75,6 +75,7 @@ pub fn handle_query_explain<K: brain_metadata::SubjectDataKeys>(
         resolved_cell: None,
         claims_cursor: Vec::new(),
         event_operator: None,
+        time_window: None,
     };
     crate::handlers::recall::explain_resident_recall_with_stats(
         recall,

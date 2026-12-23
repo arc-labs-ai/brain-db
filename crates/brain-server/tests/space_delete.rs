@@ -255,6 +255,7 @@ fn reads(space: Space, seeded: &Seeded) -> Vec<(&'static str, RequestBody)> {
                 resolved_cell: None,
                 claims_cursor: Vec::new(),
                 event_operator: None,
+                time_window: None,
             }),
         ),
         ("MEMORY_LIST", memory_list_request(space)),

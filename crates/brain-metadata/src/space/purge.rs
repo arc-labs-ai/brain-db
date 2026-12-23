@@ -81,7 +81,7 @@ use crate::tables::forget_undo::FORGET_UNDO_LOG_TABLE;
 use crate::tables::id_cursor::ENTITY_TYPE_ID_CURSOR_TABLE;
 use crate::tables::llm_credential::LLM_CREDENTIALS_TABLE;
 use crate::tables::memory::{
-    space_timeline_memory_id, space_timeline_prefix_space, MEMORIES_BY_SCOPE_TABLE,
+    space_timeline_memory_id, space_timeline_prefix_space, SaidAtKey, MEMORIES_BY_SCOPE_TABLE,
     MEMORIES_BY_SPACE_TIMELINE_TABLE, MEMORIES_TABLE, SPACE_TIMELINE_KEY_LEN,
 };
 use crate::tables::memory_payload::remove_artifacts;
@@ -711,6 +711,9 @@ fn purge_memories(
         memory_vector_pointer_remove(wtxn, memory)?;
         purge_memory_source(wtxn, memory).map_err(purge_storage_error)?;
         wtxn.open_table(MEMORIES_TABLE)?.remove(id)?;
+        if let Some(said_at) = SaidAtKey::of(&row) {
+            said_at.remove(wtxn).map_err(purge_storage_error)?;
+        }
         wtxn.open_table(TEXTS_TABLE)?.remove(id)?;
         remove_artifacts(wtxn, memory).map_err(purge_storage_error)?;
         wtxn.open_table(EXTRACTION_QUEUE_TABLE)?.remove(id)?;

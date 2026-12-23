@@ -104,6 +104,7 @@ pub fn request(cue: &str, max_results: u32) -> RecallRequest {
         resolved_cell: None,
         claims_cursor: Vec::new(),
         event_operator: None,
+        time_window: None,
     }
 }
 

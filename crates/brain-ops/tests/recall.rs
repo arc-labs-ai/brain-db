@@ -243,9 +243,11 @@ impl Fixture {
                 row.text_size,
                 self.ingested_at,
             );
-            memories
-                .insert(id.to_be_bytes(), self.with_created_at(row, created_at))
-                .unwrap();
+            let row = self.with_created_at(row, created_at);
+            if let Some(said_at) = brain_metadata::tables::memory::SaidAtKey::of(&row) {
+                said_at.put(&txn).unwrap();
+            }
+            memories.insert(id.to_be_bytes(), row).unwrap();
         }
         txn.commit().unwrap();
         id.raw()
@@ -283,6 +285,7 @@ impl Fixture {
         )
         .unwrap();
         row.with_sealed_source_context(sealed)
+            .with_said_at(source_context.as_ref())
     }
 
     async fn recall(&self, request: RecallRequest) -> Result<RecallResponseFrame, OpError> {
@@ -329,6 +332,7 @@ fn recall_req(cue: &str, max_results: u32) -> RecallRequest {
         resolved_cell: None,
         claims_cursor: Vec::new(),
         event_operator: None,
+        time_window: None,
     }
 }
 
@@ -2777,3 +2781,5 @@ impl Corpus {
 mod derived_terms;
 #[path = "recall/facets.rs"]
 mod facets;
+#[path = "recall/said_at_window.rs"]
+mod said_at_window;

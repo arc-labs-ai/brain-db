@@ -840,6 +840,7 @@ async fn recall_returns_single_frame_with_eos() {
         resolved_cell: None,
         claims_cursor: Vec::new(),
         event_operator: None,
+        time_window: None,
     };
     send_frame(
         &mut client,

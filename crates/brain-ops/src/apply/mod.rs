@@ -278,6 +278,15 @@ impl RedbFault for redb::CommitError {
     }
 }
 
+impl RedbFault for brain_metadata::tables::memory::SaidAtIndexError {
+    fn storage_fault(&self) -> StorageFault {
+        match self {
+            Self::Table(error) => error.storage_fault(),
+            Self::Storage(error) => error.storage_fault(),
+        }
+    }
+}
+
 impl RedbFault for redb::Error {
     fn storage_fault(&self) -> StorageFault {
         match self {

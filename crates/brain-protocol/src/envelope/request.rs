@@ -941,6 +941,7 @@ mod tests {
             }),
             claims_cursor: Vec::new(),
             event_operator: None,
+            time_window: None,
         }));
     }
 
@@ -1327,6 +1328,7 @@ mod tests {
             resolved_cell: None,
             claims_cursor: Vec::new(),
             event_operator: None,
+            time_window: None,
         });
         assert_eq!(act_as_of(&recall), Some(&selector));
 

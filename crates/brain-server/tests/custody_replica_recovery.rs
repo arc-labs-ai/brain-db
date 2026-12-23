@@ -167,6 +167,7 @@ fn recall_text(text: &str, trace: bool) -> RequestBody {
         resolved_cell: None,
         claims_cursor: Vec::new(),
         event_operator: None,
+        time_window: None,
     })
 }
 

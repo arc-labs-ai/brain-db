@@ -174,6 +174,7 @@ fn recall(space: &str, cue: &str) -> RequestBody {
         resolved_cell: None,
         claims_cursor: Vec::new(),
         event_operator: None,
+        time_window: None,
     })
 }
 

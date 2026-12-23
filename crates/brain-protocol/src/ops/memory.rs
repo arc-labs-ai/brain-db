@@ -17,10 +17,12 @@ use crate::shared::primitives::{
 mod event_operator;
 mod hit_evidence;
 mod multihop_trace;
+mod time_window;
 
 pub use event_operator::*;
 pub use hit_evidence::*;
 pub use multihop_trace::*;
+pub use time_window::*;
 
 /// Per-request effective-identity selector carried on data-plane op
 /// requests. When present, the op runs as this `(namespace, space)` on
@@ -430,6 +432,12 @@ pub struct RecallRequest {
     /// `want` or `resolved_cell`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_operator: Option<EventOperatorWire>,
+    /// When the asked-about memories were said: memories whose said-at
+    /// instant falls inside rank higher, and no memory is removed. See
+    /// [`RecallTimeWindowWire`] for its two forms. `None` (omitted on the
+    /// wire) still reads numeric dates the cue writes with a year.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_window: Option<RecallTimeWindowWire>,
 }
 
 /// RECALL scope selector. Exact-space resident RECALL accepts `Space` and

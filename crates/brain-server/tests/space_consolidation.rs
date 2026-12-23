@@ -192,6 +192,7 @@ async fn recall(
         resolved_cell: None,
         claims_cursor: Vec::new(),
         event_operator: None,
+        time_window: None,
     };
     match client.call(RequestBody::Recall(request)).await {
         (_, ResponseBody::Recall(response)) => response.memories,
@@ -241,6 +242,7 @@ async fn traced_recall_of(
         resolved_cell: None,
         claims_cursor: Vec::new(),
         event_operator: None,
+        time_window: None,
     };
     match client.call(RequestBody::Recall(request)).await {
         (_, ResponseBody::Recall(response)) => (

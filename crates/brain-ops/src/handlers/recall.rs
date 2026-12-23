@@ -30,7 +30,7 @@ use brain_planner::executor::{
     ResidentSpaceRecordsError, ResidentSpaceVectors, ResidentStatementVectorScorer,
     StatementVectorAdmission, StatementVectorWidth, WeighingAccount,
 };
-use brain_planner::plan::recall::ScopedRecallLoweringError;
+use brain_planner::plan::recall::{SaidAtWindow, ScopedRecallLoweringError};
 use brain_planner::query::{
     AnnTopK, BoundQuery, ClaimCell, ClaimLookup, Estimate, Filter, Fuse, GraphExpand, Hydrate,
     LexicalTopK, Limit, LogicalPlan, LogicalPlanError, OperatorBudget, OperatorMetrics,
@@ -52,9 +52,9 @@ use brain_protocol::envelope::response::{
     RecallTraceSpaceRead, RecallTraceStatementSource,
 };
 use brain_protocol::ops::memory::{
-    validate_event_operator, EventIncompleteReasonWire, EventOperandWire, EventOperatorWire,
-    EventPageValueWire, EventProjectionWire, EventResultWire, EventValueWire, EventWitnessWire,
-    EventWitnessesWire, RecallTraceLane, TraceSpan, EVENT_MAX_FILTERS_PER_KIND,
+    validate_event_operator, validate_time_window, EventIncompleteReasonWire, EventOperandWire,
+    EventOperatorWire, EventPageValueWire, EventProjectionWire, EventResultWire, EventValueWire,
+    EventWitnessWire, EventWitnessesWire, RecallTraceLane, TraceSpan, EVENT_MAX_FILTERS_PER_KIND,
     EVENT_MAX_INTERSECT_OPERANDS,
 };
 use brain_protocol::{
@@ -499,6 +499,7 @@ fn refuse_unsupported_resident_recall(
             "event_operator requires event recall dispatch".into(),
         ));
     }
+    validate_time_window(req).map_err(event_input_error)?;
     req.session_filter = req
         .session_filter
         .take()
@@ -1173,6 +1174,7 @@ impl ResidentRecall {
         let source_time_filter = req
             .age_bound_unix_nanos
             .map(|bound| move |created_at: Option<&CreatedAt>| passes_age_bound(bound, created_at));
+        let said_at_window = SaidAtWindow::of_request(&req.cue_text, req.time_window.as_ref());
         let grace = resident.recall_forget_grace();
         let indexed_filter = if req.speaker.is_some() || req.entity.is_some() {
             Some(recall_candidate_query(req)?)
@@ -1258,6 +1260,9 @@ impl ResidentRecall {
         );
         if let Some(filter) = &source_time_filter {
             inputs = inputs.with_source_time_filter(filter);
+        }
+        if let Some(window) = &said_at_window {
+            inputs = inputs.with_said_at_window(window);
         }
         if let Some((vectors, width)) = &self.statement_vectors {
             inputs = inputs.with_statement_similarity(vectors.statements(), *width);
@@ -3059,6 +3064,7 @@ pub mod tests {
             resolved_cell: None,
             claims_cursor: Vec::new(),
             event_operator: None,
+            time_window: None,
         }
     }
 

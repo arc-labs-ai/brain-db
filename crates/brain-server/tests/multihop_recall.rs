@@ -206,6 +206,7 @@ fn request(cue: &str, top_k: u32, graph: bool) -> RecallRequest {
         resolved_cell: None,
         claims_cursor: Vec::new(),
         event_operator: None,
+        time_window: None,
     }
 }
 

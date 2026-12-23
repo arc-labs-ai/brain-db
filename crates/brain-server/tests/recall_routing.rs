@@ -191,6 +191,7 @@ fn recall_request(txn_id: Option<[u8; 16]>) -> RecallRequest {
         resolved_cell: None,
         claims_cursor: Vec::new(),
         event_operator: None,
+        time_window: None,
     }
 }
 
