@@ -121,3 +121,57 @@ fn a_claim_citing_no_time_carries_no_occurred_time_and_is_not_indexed() {
     assert_eq!(takes.occurred, None);
     assert!(occurred_between(&db, i64::MIN, i64::MAX).is_empty());
 }
+
+mod property {
+    use super::*;
+    use proptest::prelude::*;
+
+    const DAY: i64 = 86_400_000_000_000;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(24))]
+
+        /// Any claim whose words cite a calendar day carries that day as its
+        /// occurred interval, approximate exactly when the source says so; a
+        /// window over the day names it and a window after it does not; and
+        /// forgetting the memory removes it from the index.
+        #[test]
+        fn every_cited_day_is_on_its_statement_and_in_the_index_until_forgotten(
+            year in 1970_i32..2100,
+            month in 1_u8..=12,
+            day in 1_u8..=28,
+            approximate in any::<bool>(),
+            code in any::<bool>(),
+        ) {
+            let (_dir, db, first) = fixture();
+            let vocabulary = vocabulary(&db);
+            let date = format!("{year:04}-{month:02}-{day:02}");
+            let (holder, key, verb, object) = if code {
+                ("Acme Corp", "employer", "deployed", "v2")
+            } else {
+                ("Mara Lind", "individual", "started", "warfarin")
+            };
+            let text = format!("{holder} {verb} {object} on {date}.");
+            let mut input = FixtureExtraction::new(&vocabulary, &text, &[(holder, key)]);
+            input.ingested_at(AT);
+            input.dated(
+                (AssertionKind::Event, verb, &[holder, object]),
+                (date.as_str(), date.as_str(), TimePrecision::Day),
+                approximate,
+            );
+            input.publish(&db, first, 10);
+
+            let stated = only_statement_of(&db, first);
+            let start = utc(year, month, day);
+            let occurred = stated.occurred.expect("a cited day dates the claim");
+            prop_assert_eq!(occurred.start_unix_nanos(), start);
+            prop_assert_eq!(occurred.end_unix_nanos(), Some(start + DAY));
+            prop_assert_eq!(occurred.approximate(), approximate);
+            prop_assert_eq!(occurred_between(&db, start, start + 1), vec![stated.id]);
+            prop_assert!(occurred_between(&db, start + DAY, start + 2 * DAY).is_empty());
+
+            forget(&db, first);
+            prop_assert!(occurred_between(&db, start, start + 1).is_empty());
+        }
+    }
+}
