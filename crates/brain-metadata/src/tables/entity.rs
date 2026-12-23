@@ -238,7 +238,8 @@ pub struct EntityMetadata {
     pub embedding_version: u32,
     pub flags: u32,
     /// The open, coarse kind of the thing: the detection label key most of
-    /// its labelled evidence gave it, the earlier one on a tie. Schema
+    /// its labelled evidence gave it; on a tie, the kind first given by the
+    /// earliest write, whatever order the evidence was recorded in. Schema
     /// vocabulary, never a spelling. `None` until labelled evidence names the
     /// entity.
     pub kind: Option<String>,
@@ -253,11 +254,27 @@ pub struct EntityMetadata {
 /// recorded and never becomes the entity's kind.
 pub const MAX_KIND_EVIDENCE: usize = 8;
 
-/// One kind labelled evidence gave an entity, and how many memories gave it.
+/// One kind labelled evidence gave an entity, how many memories gave it, and
+/// the earliest write that gave it.
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct KindEvidence {
     pub kind: String,
     pub memories: u32,
+    /// The lowest origin LSN of a write that gave the kind;
+    /// [`KindEvidence::NO_ORIGIN`] while only writes with no origin gave it.
+    pub first_origin: u64,
+}
+
+impl KindEvidence {
+    /// The first origin of a kind no derived write gave: it ranks after every
+    /// kind a derived write gave.
+    pub const NO_ORIGIN: u64 = u64::MAX;
+
+    /// The rank that decides the entity's kind: more memories first, then the
+    /// earlier first origin.
+    fn rank(&self) -> (u32, std::cmp::Reverse<u64>) {
+        (self.memories, std::cmp::Reverse(self.first_origin))
+    }
 }
 
 impl EntityMetadata {
@@ -284,10 +301,18 @@ impl EntityMetadata {
         }
     }
 
-    /// Records that one more memory gave the entity `kind`, and makes the kind
-    /// most memories gave the entity's kind; on a tie the kind it holds stays.
-    /// Returns whether the row changed.
-    pub fn record_kind_evidence(&mut self, kind: &EntityKind) -> bool {
+    /// Records that one more memory gave the entity `kind`, from the write at
+    /// `origin` (`None` for a write with no origin), and makes the entity's
+    /// kind the one most memories gave it. On a tie the kind first given by
+    /// the earliest write wins, so derived evidence decides the same kind in
+    /// any order it is recorded; between kinds no derived write gave, the kind
+    /// the entity holds stays. Returns whether the row changed.
+    pub fn record_kind_evidence(
+        &mut self,
+        kind: &EntityKind,
+        origin: Option<brain_core::derivation_order::OriginKey>,
+    ) -> bool {
+        let first_origin = origin.map_or(KindEvidence::NO_ORIGIN, |origin| origin.lsn());
         let at = match self
             .kind_evidence
             .iter()
@@ -299,21 +324,26 @@ impl EntityMetadata {
                 self.kind_evidence.push(KindEvidence {
                     kind: kind.as_str().to_owned(),
                     memories: 0,
+                    first_origin,
                 });
                 self.kind_evidence.len() - 1
             }
         };
-        let votes = &mut self.kind_evidence[at].memories;
-        *votes = votes.saturating_add(1);
-        let votes = *votes;
-        let held = self.kind.as_deref().map_or(0, |held| {
+        let evidence = &mut self.kind_evidence[at];
+        evidence.memories = evidence.memories.saturating_add(1);
+        evidence.first_origin = evidence.first_origin.min(first_origin);
+        let held = self.kind.as_deref().and_then(|held| {
             self.kind_evidence
                 .iter()
                 .find(|evidence| evidence.kind == held)
-                .map_or(0, |evidence| evidence.memories)
         });
-        if self.kind.is_none() || votes > held {
-            self.kind = Some(kind.as_str().to_owned());
+        let best = self
+            .kind_evidence
+            .iter()
+            .max_by_key(|evidence| evidence.rank())
+            .expect("the kind just recorded");
+        if held.is_none_or(|held| held.rank() < best.rank()) {
+            self.kind = Some(best.kind.clone());
         }
         true
     }

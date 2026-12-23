@@ -26,9 +26,9 @@ use crate::entity::duplicates::{
     merge_proposal_put, propose_reference_merges, MergeProposal, ProposalRule, SCORE_SCALE,
 };
 use crate::entity::ops::{
-    entity_identity_get_inside_wtxn, entity_mention_record, entity_record_kind_evidence,
-    entity_record_resolved_alias, normalize_name, put_assertion_entity, put_kind_qualified_entity,
-    EntityOpError, MentionWrite,
+    entity_identity_get_inside_wtxn, entity_mention_record_ordered, entity_record_kind_evidence,
+    entity_record_resolved_alias, normalize_name, put_assertion_entity_ordered,
+    put_kind_qualified_entity, EntityOpError, MentionOrder, MentionWrite,
 };
 use crate::relation::ops::relation_create_with_supersession;
 use crate::relation::types::relation_type_system_declared;
@@ -155,7 +155,13 @@ pub fn apply_prepared_assertion_set(
     // An entity this derivation creates is named by its creation spelling:
     // that spelling is its first sighting, and every other spelling the
     // memory cites for it is seen one instant later, so it renders as an alias.
+    // A spelling ranks among the entity's spellings by the instant the memory
+    // was accepted and its write's origin, whichever derivation commits first.
     let mut created_here = HashSet::new();
+    let sighted = |ordinal: u32| MentionOrder::Origin {
+        written_at_unix_nanos: source.ingested_at,
+        claim: origin.claim(ordinal),
+    };
     // A mention the memory makes (`mentioned`) links the memory to the
     // entity; a declared actor's mention only names the entity.
     let mut write_mention = |rows: &mut GraphRows, mention: &MentionEffect<'_>, mentioned: bool| {
@@ -169,17 +175,14 @@ pub fn apply_prepared_assertion_set(
         };
         let mention_write = |spelling: &str| mention_at(spelling, at);
         let other_spelling = |entity: EntityId, spelling: &str, created: &HashSet<EntityId>| {
-            mention_at(
-                spelling,
-                if created.contains(&entity) {
-                    at.saturating_add(1)
-                } else {
-                    at
-                },
-            )
+            if created.contains(&entity) {
+                (mention_at(spelling, at.saturating_add(1)), sighted(1))
+            } else {
+                (mention_at(spelling, at), sighted(0))
+            }
         };
         if let Some(creation) = &mention.creation {
-            created_here.insert(mention.entity);
+            let first_here = created_here.insert(mention.entity);
             let mention_spelling = mention_write(&creation.spelling);
             let created = match &creation.qualified_by {
                 Some(kind) => put_kind_qualified_entity(
@@ -190,8 +193,9 @@ pub fn apply_prepared_assertion_set(
                     creation.entity_type,
                     kind,
                     &mention_spelling,
+                    sighted(0),
                 ),
-                None => put_assertion_entity(
+                None => put_assertion_entity_ordered(
                     txn,
                     keys,
                     scope,
@@ -199,6 +203,7 @@ pub fn apply_prepared_assertion_set(
                     creation.entity_type,
                     creation.kind.as_ref(),
                     &mention_spelling,
+                    sighted(0),
                 ),
             };
             match created {
@@ -212,10 +217,23 @@ pub fn apply_prepared_assertion_set(
                         rows.actors.push(mention.entity);
                     }
                 }
+                // Another memory's derivation created the same entity
+                // first: this memory's spelling and kind count as they would
+                // had it found the entity in place.
                 Err(EntityOpError::DuplicateNameTag { existing, .. })
                     if existing == mention.entity && live_entity_in(txn, scope, existing)? =>
                 {
-                    entity_mention_record(txn, keys, existing, &mention_spelling)?;
+                    let kind = creation.qualified_by.as_ref().or(creation.kind.as_ref());
+                    if let (true, Some(kind)) = (first_here, kind) {
+                        entity_record_kind_evidence(txn, existing, kind, Some(origin))?;
+                    }
+                    entity_mention_record_ordered(
+                        txn,
+                        keys,
+                        existing,
+                        &mention_spelling,
+                        sighted(0),
+                    )?;
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -233,26 +251,18 @@ pub fn apply_prepared_assertion_set(
                 .map_err(EntityOpError::from)?;
             }
             if creation.spelling != mention.text {
-                entity_mention_record(
-                    txn,
-                    keys,
-                    mention.entity,
-                    &other_spelling(mention.entity, &mention.text, &created_here),
-                )?;
+                let (other, order) = other_spelling(mention.entity, &mention.text, &created_here);
+                entity_mention_record_ordered(txn, keys, mention.entity, &other, order)?;
             }
         } else {
             if !live_entity_in(txn, scope, mention.entity)? {
                 return Err(SpaceDerivationError::EntityNotFound(mention.entity));
             }
             if let Some(kind) = &mention.kind {
-                entity_record_kind_evidence(txn, mention.entity, kind)?;
+                entity_record_kind_evidence(txn, mention.entity, kind, Some(origin))?;
             }
-            entity_mention_record(
-                txn,
-                keys,
-                mention.entity,
-                &other_spelling(mention.entity, &mention.text, &created_here),
-            )?;
+            let (other, order) = other_spelling(mention.entity, &mention.text, &created_here);
+            entity_mention_record_ordered(txn, keys, mention.entity, &other, order)?;
         }
         // Words this memory cites for the entity that name another entity,
         // or that an earlier memory cited for another entity while they name
@@ -978,7 +988,7 @@ pub fn apply_prepared_assertion_set(
             recorded_at_unix_nanos: at,
             payload: MentionPayload::named(alias.spelling()).with_resolved_from(span),
         };
-        if entity_record_resolved_alias(txn, keys, alias.entity(), &mention)? {
+        if entity_record_resolved_alias(txn, keys, alias.entity(), &mention, sighted(0))? {
             rows.counts.mentions += 1;
         }
     }

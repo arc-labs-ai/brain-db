@@ -72,6 +72,7 @@
 
 use std::collections::BTreeMap;
 
+use brain_core::derivation_order::ClaimOrigin;
 use brain_core::{EntityId, EntityTypeId, MemoryId};
 use brain_crypto::{generate_kek, Binding, CryptoError, KeyRing, SealedSecret};
 use brain_storage::SpaceIdentity;
@@ -1248,6 +1249,10 @@ pub fn put_mention_and_citation(
             return Err(MentionStorageError::StableIdentityMismatch);
         }
         postings.require_subject(wtxn)?;
+        if spelling.sighting() < existing.sighting() {
+            let earlier = existing.sighted(spelling.sighting());
+            mentions.insert(&stable_key, &earlier)?;
+        }
     } else {
         mentions.insert(&stable_key, spelling)?;
         wtxn.open_table(ENTITY_MENTIONS_BY_SUBJECT_TABLE)?
@@ -1727,12 +1732,64 @@ pub struct EntityMentionRow {
     /// The spelling, sealed under the subject's key and bound to the stable
     /// scope, entity, subject, first-seen time and sequence.
     sealed: MentionSeal,
+    /// The instant of [`Self::sighting`].
+    sighted_at_unix_nanos: u64,
+    /// The claim place of [`Self::sighting`].
+    sighted_claim: [u8; ClaimOrigin::ENCODED_LEN],
+}
+
+/// Where a spelling was first sighted in its space's write order: the instant
+/// of the earliest write that gave it, then that write's claim place. A
+/// spelling no derived write gave ranks by its record instant, after every
+/// derived spelling of the same instant. Sightings order an entity's spellings
+/// for rendering, so derived spellings rank in write order whichever
+/// derivation commits first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct MentionSighting {
+    at_unix_nanos: u64,
+    claim: [u8; ClaimOrigin::ENCODED_LEN],
+}
+
+impl MentionSighting {
+    /// A spelling recorded with no origin, at `at_unix_nanos`.
+    #[must_use]
+    pub const fn arrival(at_unix_nanos: u64) -> Self {
+        Self {
+            at_unix_nanos,
+            claim: [u8::MAX; ClaimOrigin::ENCODED_LEN],
+        }
+    }
+
+    /// A spelling given by the claim `claim` of the write accepted at
+    /// `written_at_unix_nanos`.
+    #[must_use]
+    pub fn derived(written_at_unix_nanos: u64, claim: ClaimOrigin) -> Self {
+        Self {
+            at_unix_nanos: written_at_unix_nanos,
+            claim: claim.to_be_bytes(),
+        }
+    }
+
+    /// The instant the spelling was first sighted at.
+    #[must_use]
+    pub const fn at_unix_nanos(&self) -> u64 {
+        self.at_unix_nanos
+    }
+
+    /// The claim that gave the spelling, when a derived write gave it.
+    #[must_use]
+    pub fn claim(&self) -> Option<ClaimOrigin> {
+        ClaimOrigin::from_be_bytes(self.claim)
+            .filter(|_| self.claim != [u8::MAX; ClaimOrigin::ENCODED_LEN])
+    }
 }
 
 impl EntityMentionRow {
-    /// Create a stable spelling row with its identity and sealed payload.
+    /// Create a stable spelling row with its identity and sealed payload,
+    /// sighted at its first-seen time.
     #[must_use]
     pub fn new(identity: MentionIdentity, sealed: MentionSeal) -> Self {
+        let sighting = MentionSighting::arrival(identity.first_seen_at);
         Self {
             namespace_id: identity.scope.namespace_id,
             space_id_bytes: identity.scope.space_id_bytes,
@@ -1744,6 +1801,8 @@ impl EntityMentionRow {
             first_seen_at_unix_nanos: identity.first_seen_at,
             sequence: identity.sequence.to_key_bytes(),
             sealed,
+            sighted_at_unix_nanos: sighting.at_unix_nanos,
+            sighted_claim: sighting.claim,
         }
     }
 
@@ -1752,6 +1811,32 @@ impl EntityMentionRow {
     pub fn with_sealed(mut self, sealed: MentionSeal) -> Self {
         self.sealed = sealed;
         self
+    }
+
+    /// The row first sighted at `sighting`.
+    #[must_use]
+    pub fn with_sighting(mut self, sighting: MentionSighting) -> Self {
+        self.sighted_at_unix_nanos = sighting.at_unix_nanos;
+        self.sighted_claim = sighting.claim;
+        self
+    }
+
+    /// The earliest sighting of the spelling: the row's own and `sighting`.
+    #[must_use]
+    pub fn sighted(mut self, sighting: MentionSighting) -> Self {
+        let earliest = self.sighting().min(sighting);
+        self.sighted_at_unix_nanos = earliest.at_unix_nanos;
+        self.sighted_claim = earliest.claim;
+        self
+    }
+
+    /// Where the spelling was first sighted in its space's write order.
+    #[must_use]
+    pub const fn sighting(&self) -> MentionSighting {
+        MentionSighting {
+            at_unix_nanos: self.sighted_at_unix_nanos,
+            claim: self.sighted_claim,
+        }
     }
 
     /// The record-axis time when this spelling was first sighted.

@@ -48,7 +48,7 @@ fn put_entity(db: &redb::Database, name: &str, kind: Option<&str>) -> EntityId {
     )
     .unwrap();
     if let Some(kind) = kind {
-        entity_record_kind_evidence(&wtxn, id, &EntityKind::new(kind).unwrap()).unwrap();
+        entity_record_kind_evidence(&wtxn, id, &EntityKind::new(kind).unwrap(), None).unwrap();
     }
     wtxn.commit().unwrap();
     id

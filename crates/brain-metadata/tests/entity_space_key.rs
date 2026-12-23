@@ -534,6 +534,7 @@ fn a_rotation_keeps_a_person_and_a_place_spelled_alike_as_two_entities() {
             OPEN_ASSERTION_ENTITY_TYPE,
             &brain_core::EntityKind::new("place").unwrap(),
             &mention(alice(), 2, NOW, "Paris"),
+            brain_metadata::entity::ops::MentionOrder::Arrival,
         )
         .unwrap();
         wtxn.commit().unwrap();

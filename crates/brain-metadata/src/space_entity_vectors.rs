@@ -873,8 +873,8 @@ pub fn materialize_space_entity_vector_tables(
 
 /// Queues `entity` for a vector. Returns `true` only when a row is new. An
 /// entity that is absent, merged or tombstoned, already has a vector, or is
-/// already queued is not queued again; a queued entity keeps its original
-/// instant.
+/// already queued is not queued again; a queued entity keeps the earliest
+/// instant it was queued at, whatever order the queueing writes commit in.
 pub fn entity_embed_enqueue(
     txn: &WriteTransaction,
     entity: EntityId,
@@ -891,7 +891,11 @@ pub fn entity_embed_enqueue(
         return Ok(false);
     }
     let mut queue = txn.open_table(QUEUE)?;
-    if queue.get(key)?.is_some() {
+    let queued = queue.get(key)?.map(|at| at.value());
+    if let Some(queued) = queued {
+        if enqueued_at_unix_nanos < queued {
+            queue.insert(key, enqueued_at_unix_nanos)?;
+        }
         return Ok(false);
     }
     queue.insert(key, enqueued_at_unix_nanos)?;
@@ -2718,6 +2722,29 @@ mod tests {
         assert!(!entity_embed_enqueue(&txn, entity_id(0x44), AT).unwrap());
         assert!(!entity_embed_enqueue(&txn, entity_id(0x45), AT).unwrap());
         assert!(!entity_embed_enqueue(&txn, entity_id(0x41), AT).unwrap());
+    }
+
+    #[test]
+    fn a_queued_entity_keeps_the_earliest_instant_any_write_queued_it_at() {
+        let f = fixture();
+        create(&f, 0x41, "Alice Johnson", Some(ALICE), 2);
+        let instant = |f: &Fixture| {
+            let txn = f.db.read_txn().unwrap();
+            let at = txn
+                .open_table(QUEUE)
+                .unwrap()
+                .get(entity_id(0x41).to_bytes())
+                .unwrap()
+                .map(|at| at.value());
+            at
+        };
+        let queued = instant(&f).unwrap();
+        let txn = f.db.write_txn().unwrap();
+        assert!(!entity_embed_enqueue(&txn, entity_id(0x41), queued + 9).unwrap());
+        assert!(!entity_embed_enqueue(&txn, entity_id(0x41), queued - 4).unwrap());
+        assert!(!entity_embed_enqueue(&txn, entity_id(0x41), queued - 1).unwrap());
+        txn.commit().unwrap();
+        assert_eq!(instant(&f), Some(queued - 4));
     }
 
     #[test]

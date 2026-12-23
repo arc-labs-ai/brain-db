@@ -68,8 +68,8 @@ use crate::tables::entity_mention::{
     mentions_of_subject_bounds, put_mention_and_citation, AttributeIntent, EntityKeys,
     EntityMentionRow, MentionAad, MentionBySubjectKey, MentionCitation, MentionCitationKey,
     MentionCitationRow, MentionIdentity, MentionKey, MentionKeyError, MentionPayload,
-    MentionSequence, MentionStorageError, NameTag, SubjectId, ENTITY_MENTIONS_BY_MEMORY_TABLE,
-    ENTITY_MENTIONS_BY_SUBJECT_TABLE, ENTITY_MENTIONS_TABLE,
+    MentionSequence, MentionSighting, MentionStorageError, NameTag, SubjectId,
+    ENTITY_MENTIONS_BY_MEMORY_TABLE, ENTITY_MENTIONS_BY_SUBJECT_TABLE, ENTITY_MENTIONS_TABLE,
     ENTITY_MENTION_CITATIONS_BY_SESSION_TABLE, ENTITY_MENTION_CITATIONS_TABLE,
 };
 use crate::tables::entity_type::ENTITY_TYPES_TABLE;
@@ -306,10 +306,60 @@ pub fn entity_mention_record(
     entity_id: EntityId,
     mention: &MentionWrite,
 ) -> Result<(), EntityOpError> {
+    entity_mention_record_ordered(wtxn, keys, entity_id, mention, MentionOrder::Arrival)
+}
+
+/// [`entity_mention_record`], with the spelling taking its place among the
+/// entity's spellings by `order`.
+pub fn entity_mention_record_ordered(
+    wtxn: &WriteTransaction,
+    keys: &dyn EntityKeys,
+    entity_id: EntityId,
+    mention: &MentionWrite,
+    order: MentionOrder,
+) -> Result<(), EntityOpError> {
     let row =
         read_entity_inside_wtxn(wtxn, entity_id)?.ok_or(EntityOpError::NotFound(entity_id))?;
     require_live(&row)?;
-    record_mention(wtxn, keys, &row, mention)
+    record_mention(wtxn, keys, &row, mention, order)
+}
+
+/// Where a mention takes its place among its entity's spellings, and where
+/// the kind evidence it carries stands in its space's write order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MentionOrder {
+    /// An operator, authored or test write: its spelling ranks by the
+    /// mention's record instant, and its kind evidence has no origin.
+    Arrival,
+    /// A derived mention: its spelling ranks by the instant its source write
+    /// was accepted and then its claim place, and its kind evidence by the
+    /// claim's origin, so an entity's spellings and kind end the same in any
+    /// order derivations commit.
+    Origin {
+        written_at_unix_nanos: u64,
+        claim: brain_core::derivation_order::ClaimOrigin,
+    },
+}
+
+impl MentionOrder {
+    /// The origin of the write the mention was derived from.
+    #[must_use]
+    pub const fn origin(self) -> Option<brain_core::derivation_order::OriginKey> {
+        match self {
+            Self::Arrival => None,
+            Self::Origin { claim, .. } => Some(claim.origin()),
+        }
+    }
+
+    fn sighting(self, mention: &MentionWrite) -> MentionSighting {
+        match self {
+            Self::Arrival => MentionSighting::arrival(mention.recorded_at_unix_nanos),
+            Self::Origin {
+                written_at_unix_nanos,
+                claim,
+            } => MentionSighting::derived(written_at_unix_nanos, claim),
+        }
+    }
 }
 
 /// Resolve an alternate spelling in the entity's exact space before indexing it.
@@ -318,6 +368,7 @@ pub fn entity_record_resolved_alias(
     keys: &dyn EntityKeys,
     entity: EntityId,
     mention: &MentionWrite,
+    order: MentionOrder,
 ) -> Result<bool, EntityOpError> {
     let row = read_entity_inside_wtxn(txn, entity)?.ok_or(EntityOpError::NotFound(entity))?;
     require_live(&row)?;
@@ -367,7 +418,7 @@ pub fn entity_record_resolved_alias(
         }
         return Ok(false);
     }
-    match record_mention(txn, keys, &row, mention) {
+    match record_mention(txn, keys, &row, mention, order) {
         Ok(()) => Ok(true),
         Err(EntityOpError::MentionCap { .. }) => Ok(false),
         Err(error) => Err(error),
@@ -379,6 +430,7 @@ fn record_mention(
     keys: &dyn EntityKeys,
     row: &EntityMetadata,
     mention: &MentionWrite,
+    order: MentionOrder,
 ) -> Result<(), EntityOpError> {
     let entity_id = row.entity_id();
     let scope = row.scope();
@@ -414,8 +466,9 @@ fn record_mention(
         }
     }
 
+    let sighting = order.sighting(mention);
     let stable = if let Some(existing) = matched {
-        existing
+        existing.sighted(sighting)
     } else {
         let cap = EntityOpError::MentionCap {
             entity: entity_id,
@@ -433,7 +486,7 @@ fn record_mention(
         let spelling_payload = MentionPayload::named(mention.payload.spelling());
         let aad = MentionAad::stable(scope, entity_id, mention.subject, incoming_at, sequence);
         let sealed = keys.seal_mention(mention.subject, &aad, &spelling_payload.encode())?;
-        EntityMentionRow::new(identity, sealed)
+        EntityMentionRow::new(identity, sealed).with_sighting(sighting)
     };
 
     index_spelling(wtxn, keys, row, &mention.payload.spelling)?;
@@ -965,9 +1018,11 @@ pub enum MentionResidency {
 
 /// Render an entity's name and attributes from its readable mentions.
 ///
-/// The earliest readable stated spelling supplies the canonical name, using
-/// resolved spellings when there is no readable stated spelling. Equal record
-/// instants are resolved by normalized spelling, raw bytes, and subject id.
+/// The earliest sighted readable stated spelling supplies the canonical name,
+/// using resolved spellings when there is no readable stated spelling. A
+/// spelling is sighted where the earliest write that gave it stands in write
+/// order ([`MentionSighting`]); equal sightings are resolved by normalized
+/// spelling, raw bytes, and subject id.
 /// Every other distinct spelling becomes an alias. The latest readable
 /// attribute write supplies the attributes, including an explicit clear.
 /// The last recorded time is the latest sighting across readable citations.
@@ -1019,7 +1074,7 @@ pub fn rendered_name_from(
             .to_bytes();
         render_order.push((
             !summary.has_stated_spelling,
-            stable.first_seen_at(),
+            stable.sighting(),
             normalized,
             spelling,
             subject_order,
@@ -1028,8 +1083,8 @@ pub fn rendered_name_from(
             stable.subject(),
         ));
     }
-    // Sequence is allocated by write order and must not choose the canonical
-    // spelling when two mentions have the same record instant.
+    // Sequence is allocated by commit order and must not choose the canonical
+    // spelling when two mentions have the same sighting.
     render_order.sort_by(|left, right| {
         (&left.0, &left.1, &left.2, left.3.as_bytes(), &left.4).cmp(&(
             &right.0,
@@ -1039,9 +1094,10 @@ pub fn rendered_name_from(
             &right.4,
         ))
     });
-    for (_resolved, first_seen, norm, spelling, _order, last_seen_at, attributes, subject) in
+    for (_resolved, sighting, norm, spelling, _order, last_seen_at, attributes, subject) in
         render_order
     {
+        let first_seen = sighting.at_unix_nanos();
         if let Some((at, attributes)) = attributes {
             if latest_attributes
                 .as_ref()
@@ -2443,6 +2499,31 @@ pub fn put_assertion_entity(
     kind: Option<&brain_core::EntityKind>,
     mention: &MentionWrite,
 ) -> Result<(), EntityOpError> {
+    put_assertion_entity_ordered(
+        wtxn,
+        keys,
+        scope,
+        entity_id,
+        entity_type,
+        kind,
+        mention,
+        MentionOrder::Arrival,
+    )
+}
+
+/// [`put_assertion_entity`], with the creating spelling and kind evidence
+/// taking their place by `order`.
+#[allow(clippy::too_many_arguments)]
+pub fn put_assertion_entity_ordered(
+    wtxn: &WriteTransaction,
+    keys: &dyn EntityKeys,
+    scope: RowScope,
+    entity_id: EntityId,
+    entity_type: EntityTypeId,
+    kind: Option<&brain_core::EntityKind>,
+    mention: &MentionWrite,
+    order: MentionOrder,
+) -> Result<(), EntityOpError> {
     if entity_type != OPEN_ASSERTION_ENTITY_TYPE {
         require_entity_type_exists(wtxn, entity_type)?;
     }
@@ -2451,18 +2532,23 @@ pub fn put_assertion_entity(
         wtxn,
         keys,
         scope,
-        entity_id,
-        entity_type,
-        kind,
+        TaggedIdentity {
+            entity_id,
+            entity_type,
+            kind,
+            tag,
+        },
         mention,
-        tag,
+        order,
     )
 }
 
 /// Create the assertion entity of a declared individual of `kind` whose
 /// spelling an entity of another kind holds: its identity tag is the spelling
 /// qualified by the kind ([`kind_qualified_tag`]), and the plain spelling is
-/// its alias.
+/// its alias. The creating spelling and kind evidence take their place by
+/// `order`.
+#[allow(clippy::too_many_arguments)]
 pub fn put_kind_qualified_entity(
     wtxn: &WriteTransaction,
     keys: &dyn EntityKeys,
@@ -2471,6 +2557,7 @@ pub fn put_kind_qualified_entity(
     entity_type: EntityTypeId,
     kind: &brain_core::EntityKind,
     mention: &MentionWrite,
+    order: MentionOrder,
 ) -> Result<(), EntityOpError> {
     if entity_type != OPEN_ASSERTION_ENTITY_TYPE {
         require_entity_type_exists(wtxn, entity_type)?;
@@ -2480,11 +2567,14 @@ pub fn put_kind_qualified_entity(
         wtxn,
         keys,
         scope,
-        entity_id,
-        entity_type,
-        Some(kind),
+        TaggedIdentity {
+            entity_id,
+            entity_type,
+            kind: Some(kind),
+            tag,
+        },
         mention,
-        tag,
+        order,
     )
 }
 
@@ -2525,25 +2615,40 @@ fn put_identity(
         wtxn,
         keys,
         scope,
-        entity_id,
-        entity_type,
-        kind,
+        TaggedIdentity {
+            entity_id,
+            entity_type,
+            kind,
+            tag,
+        },
         mention,
-        tag,
+        MentionOrder::Arrival,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The identity row a creation writes: the entity, its type, the kind its
+/// creating evidence gives it and the name tag it holds.
+struct TaggedIdentity<'a> {
+    entity_id: EntityId,
+    entity_type: EntityTypeId,
+    kind: Option<&'a brain_core::EntityKind>,
+    tag: NameTag,
+}
+
 fn put_tagged_identity(
     wtxn: &WriteTransaction,
     keys: &dyn EntityKeys,
     scope: RowScope,
-    entity_id: EntityId,
-    entity_type: EntityTypeId,
-    kind: Option<&brain_core::EntityKind>,
+    identity: TaggedIdentity<'_>,
     mention: &MentionWrite,
-    tag: NameTag,
+    order: MentionOrder,
 ) -> Result<(), EntityOpError> {
+    let TaggedIdentity {
+        entity_id,
+        entity_type,
+        kind,
+        tag,
+    } = identity;
     let tag_key: ByNameTagKey = (
         scope.namespace_id,
         scope.space_id_bytes,
@@ -2567,7 +2672,7 @@ fn put_tagged_identity(
 
     let mut row = EntityMetadata::new_identity(entity_id, scope, entity_type, tag);
     if let Some(kind) = kind {
-        row.record_kind_evidence(kind);
+        row.record_kind_evidence(kind, order.origin());
     }
     {
         let mut t = wtxn.open_table(ENTITIES_TABLE)?;
@@ -2592,7 +2697,7 @@ fn put_tagged_identity(
         )?;
     }
 
-    entity_mention_record(wtxn, keys, entity_id, mention)?;
+    entity_mention_record_ordered(wtxn, keys, entity_id, mention, order)?;
     Ok(())
 }
 
@@ -3015,7 +3120,7 @@ pub fn entity_rename(
     let entity_type = current.entity_type();
     let new_tag = keys.name_tag(entity_type, &normalize_name(&mention.payload.spelling))?;
     if new_tag == current.name_tag {
-        return record_mention(wtxn, keys, &current, mention);
+        return record_mention(wtxn, keys, &current, mention, MentionOrder::Arrival);
     }
 
     let key: ByNameTagKey = (
@@ -3040,7 +3145,7 @@ pub fn entity_rename(
     let mut next = current;
     next.name_tag = new_tag;
     next.embedding_version = next.embedding_version.saturating_add(1);
-    record_mention(wtxn, keys, &next, mention)?;
+    record_mention(wtxn, keys, &next, mention, MentionOrder::Arrival)?;
 
     {
         let mut t = wtxn.open_table(ENTITY_BY_NAME_TAG_TABLE)?;
@@ -3202,10 +3307,10 @@ fn read_entity_inside_wtxn(
     Ok(row)
 }
 
-/// Records that one memory gave the live entity `id` the kind `kind`: the
-/// entity takes the kind most memories gave it, keeping the one it holds on a
-/// tie ([`EntityMetadata::record_kind_evidence`]). A missing or merged entity
-/// is left as it is.
+/// Records that the memory written at `origin` gave the live entity `id` the
+/// kind `kind`: the entity takes the kind most memories gave it, the one the
+/// earliest write gave on a tie ([`EntityMetadata::record_kind_evidence`]). A
+/// missing or merged entity is left as it is.
 /// - Chat: Joanna is first seen as the audience of Nate's turn, which
 ///   declares no kind for her; her own turn, by a person, gives `person`.
 /// - Chat: the dog Rufo is labelled `thing` in three memories and `person` in
@@ -3214,11 +3319,12 @@ pub fn entity_record_kind_evidence(
     wtxn: &WriteTransaction,
     id: EntityId,
     kind: &brain_core::EntityKind,
+    origin: Option<brain_core::derivation_order::OriginKey>,
 ) -> Result<(), EntityOpError> {
     let Some(mut row) = read_entity_inside_wtxn(wtxn, id)? else {
         return Ok(());
     };
-    if row.merged_into_bytes.is_some() || !row.record_kind_evidence(kind) {
+    if row.merged_into_bytes.is_some() || !row.record_kind_evidence(kind, origin) {
         return Ok(());
     }
     let mut t = wtxn.open_table(ENTITIES_TABLE)?;
@@ -4068,7 +4174,10 @@ mod tests {
         resolved.payload = resolved
             .payload
             .with_resolved_from(brain_core::time::Span::new(0, 11).unwrap());
-        assert!(!entity_record_resolved_alias(&txn, keys, id, &resolved).unwrap());
+        assert!(
+            !entity_record_resolved_alias(&txn, keys, id, &resolved, MentionOrder::Arrival)
+                .unwrap()
+        );
         txn.commit().unwrap();
 
         let txn = db.read_txn().unwrap();
