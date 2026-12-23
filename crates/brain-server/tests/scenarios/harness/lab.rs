@@ -234,6 +234,19 @@ impl Written {
             .collect()
     }
 
+    /// The items the stream reported `stage` completed for this write.
+    pub fn completed_count(&self, stage: LifecycleStage) -> u64 {
+        self.events
+            .iter()
+            .filter_map(|event| match event.state {
+                LifecycleState::Completed {
+                    obligation, count, ..
+                } if obligation.stage == stage => Some(count),
+                _ => None,
+            })
+            .sum()
+    }
+
     /// The stages the stream reported failed for this write.
     pub fn failed_stages(&self) -> Vec<LifecycleStage> {
         self.events

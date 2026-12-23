@@ -216,19 +216,6 @@ async fn writes_issued_together_settle(count: usize, connections: usize) {
 
 /// The count a stage's completion reported for this write, summed over its
 /// obligations.
-fn completed_count(written: &Written, stage: LifecycleStage) -> u64 {
-    written
-        .events
-        .iter()
-        .filter_map(|event| match event.state {
-            LifecycleState::Completed {
-                obligation, count, ..
-            } if obligation.stage == stage => Some(count),
-            _ => None,
-        })
-        .sum()
-}
-
 /// Panics unless the write reported no failed stage and did not halt.
 fn assert_no_failure(written: &Written) {
     assert!(
@@ -435,7 +422,7 @@ async fn a_memory_following_a_related_one_in_its_session_is_linked_in_time() {
         .await
         .settled();
     assert!(
-        completed_count(&written, LifecycleStage::TemporalEdges) > 0,
+        written.completed_count(LifecycleStage::TemporalEdges) > 0,
         "the later related memory of a session follows the earlier: {:?}",
         written.events
     );
@@ -448,7 +435,7 @@ async fn the_first_memory_of_a_session_has_no_predecessor_to_link_in_time() {
     let (memory, composition) = repairs();
     let written = lab.write(&memory.session(7), &composition).await.settled();
     assert_eq!(
-        completed_count(&written, LifecycleStage::TemporalEdges),
+        written.completed_count(LifecycleStage::TemporalEdges),
         0,
         "a session's first memory links to nothing earlier: {:?}",
         written.events
@@ -469,7 +456,7 @@ async fn related_memories_of_different_sessions_are_not_linked_in_time() {
         .await
         .settled();
     assert_eq!(
-        completed_count(&written, LifecycleStage::TemporalEdges),
+        written.completed_count(LifecycleStage::TemporalEdges),
         0,
         "a memory of another session is no temporal successor: {:?}",
         written.events
@@ -478,7 +465,7 @@ async fn related_memories_of_different_sessions_are_not_linked_in_time() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_unrelated_memory_of_the_same_session_is_not_linked_in_time() {
+async fn a_successor_on_another_topic_of_the_same_session_is_linked_in_time() {
     let mut lab = Lab::boot(Setup::default()).await;
     let (first, first_composition) = repairs();
     let (second, second_composition) = sales();
@@ -489,10 +476,9 @@ async fn an_unrelated_memory_of_the_same_session_is_not_linked_in_time() {
         .write(&second.session(7), &second_composition)
         .await
         .settled();
-    assert_eq!(
-        completed_count(&written, LifecycleStage::TemporalEdges),
-        0,
-        "a successor on another topic is not linked: {:?}",
+    assert!(
+        written.completed_count(LifecycleStage::TemporalEdges) > 0,
+        "a session's next memory follows the earlier whatever its topic: {:?}",
         written.events
     );
     lab.stop().await;
