@@ -1,16 +1,15 @@
 //! Reciprocal Rank Fusion with a configured smoothing constant.
 //!
-//! Combines multiple retrievers' ranked outputs into one ranked list
+//! Combines the recall lanes' ranked outputs into one ranked list
 //! using score-scale-invariant rank fusion:
 //!
 //! ```text
-//! RRF_score(d) = Σ_i  w_i / (k + rank_i(d))
+//! RRF_score(d) = Σ_i  1 / (k + rank_i(d))
 //! ```
 //!
-//! Where `i` iterates the retrievers that returned `d`, `w_i` is the
-//! per-retriever weight (default 1.0), and `k` is the smoothing
-//! constant configured in the plan, defaulting to [`DEFAULT_K`] when
-//! the caller supplies no `k`.
+//! Where `i` iterates the rankings that returned `d` and `k` is the
+//! smoothing constant configured in the plan, defaulting to [`DEFAULT_K`]
+//! when the caller supplies no `k`.
 //!
 //! A lane's own score magnitude is discarded: only its rank enters the sum.
 
@@ -19,7 +18,7 @@ use std::collections::HashMap;
 
 use brain_index::{RankedItem, RankedItemId};
 
-use crate::retrieval::router::{PerRetrieverWeights, Retriever};
+use crate::retrieval::router::Retriever;
 
 /// RRF smoothing constant when the caller supplies no `k`.
 /// The value 30 is the only smoothing constant exercised by real traffic.
@@ -31,10 +30,8 @@ pub struct FusedItem {
     pub id: RankedItemId,
     pub fused_score: f64,
     pub contributing: Vec<RetrieverContribution>,
-    /// Cross-encoder relevance score, set by the rerank stage iff
-    /// this item fell inside the rerank window and the encoder
-    /// scored it. `None` means RRF-only — `fused_score` is the rank
-    /// key. When `Some`, the list was re-sorted by this score.
+    /// Cross-encoder relevance score. Recall runs no cross-encoder, so it
+    /// is always `None` and `fused_score` is the rank key.
     pub rerank_score: Option<f32>,
 }
 
@@ -102,44 +99,13 @@ pub struct RetrieverContribution {
     pub raw_score: f32,
 }
 
-/// Fuse multiple ranked lists into a single ranked list.
-///
-/// `outputs`: one `(Retriever, ranked_items)` pair per
-/// retriever. Multiple structured sources can contribute independently.
-/// Each item receives at most one lexical contribution.
-///
-/// `k`: configured smoothing constant, defaulting to [`DEFAULT_K`] (30)
-/// when the caller supplies no `k`; smaller values
-/// emphasise top results, larger values flatten the curve.
-///
-/// `weights`: per-retriever weights, defaulting to 1.0. The planner
-/// resolves them by taking the **maximum** of the caller's
-/// `fusion_config.weights`, the router's rule-derived weights and the
-/// query class's profile weights, per retriever. A caller can therefore
-/// raise a retriever's weight but never lower it below what the router
-/// or the profile asked for. Only the semantic, lexical and graph
-/// weights are read here.
-///
-/// Returns a `Vec<FusedItem>` in [`RecallRank`] order on `fused_score`.
-#[must_use]
-pub fn fuse_rrf(
-    outputs: &[(Retriever, Vec<RankedItem>)],
-    k: u32,
-    weights: &PerRetrieverWeights,
-) -> Vec<FusedItem> {
-    fuse_ranked(
-        outputs
-            .iter()
-            .map(|(source, items)| (*source, items.as_slice())),
-        k,
-        weights,
-    )
-}
-
 /// Exact recall fuses the semantic lane, one merged passage lexical ranking,
 /// each statement scorer's ranking as its own vote, and one independent ranking
 /// of reverse-index witnesses. The statement scorers and the reverse witnesses
-/// use the Statement contribution family on the wire.
+/// use the Statement contribution family on the wire. An item receives at most
+/// one lexical vote. Returns the fused items in [`RecallRank`] order on
+/// `fused_score`.
+#[must_use]
 pub fn fuse_recall_rrf(
     semantic: &[RankedItem],
     lexical: &[RankedItem],
@@ -160,23 +126,19 @@ pub fn fuse_recall_rrf(
         )
         .chain([(Retriever::Statement, reverse)]),
         k,
-        &PerRetrieverWeights::default(),
     )
 }
 
 fn fuse_ranked<'a>(
     outputs: impl IntoIterator<Item = (Retriever, &'a [RankedItem])>,
     k: u32,
-    weights: &PerRetrieverWeights,
 ) -> Vec<FusedItem> {
     let k_f = f64::from(k);
     let mut accum: HashMap<RankedItemId, FusedItem> = HashMap::new();
 
     for (retriever, items) in outputs {
-        let w = f64::from(weight_for(retriever, weights));
         for item in items {
-            let rank = f64::from(item.rank);
-            let contribution = w / (k_f + rank);
+            let contribution = 1.0 / (k_f + f64::from(item.rank));
             let entry = accum.entry(item.id).or_insert_with(|| FusedItem {
                 id: item.id,
                 fused_score: 0.0,
@@ -205,18 +167,9 @@ fn fuse_ranked<'a>(
     out
 }
 
-fn weight_for(r: Retriever, w: &PerRetrieverWeights) -> f32 {
-    match r {
-        Retriever::Semantic => w.semantic,
-        Retriever::Lexical => w.lexical,
-        Retriever::Graph => w.graph,
-        Retriever::Statement => 1.0,
-    }
-}
-
 /// Sort a fused list into [`RecallRank`] order on `fused_score`. A
-/// post-fusion scoring pass (e.g. the recency boost) calls this to
-/// re-establish the canonical order after mutating `fused_score`.
+/// post-fusion scoring pass calls this to re-establish the canonical
+/// order after changing `fused_score`.
 pub fn sort_by_fused_score(items: &mut [FusedItem]) {
     items.sort_by(|a, b| {
         a.recall_rank(a.fused_score)

@@ -886,15 +886,11 @@ percentile has been measured:
 Latency scales with the candidate pool each lane fans out over and with filter
 complexity, not with a caller-chosen result count — there isn't one.
 
-**That pool is 200 candidates per lane, or 400 when the query reads as a list /
-aggregation cue, for every query class.** The planner computes
-`clamp(max(limit × 3, profile_hint), MIN_TOP_N = 100, ceiling)`
-(`crates/brain-planner/src/retrieval/planner/logic.rs:37,40,45,237-246`), and
-RECALL hands it `RECALL_CANDIDATE_POOL = 1000` as the limit, so `limit × 3`
-= 3000 always wins and the result always pins to the ceiling. A narrower pool is
-not something a caller can ask for: the floor is 100, and the query class
-chooses only between the 200 and 400 ceilings. A larger answer set (a broad
-`Many`) costs marginally more to project, and nothing more to retrieve.
+**Each lane's candidate ceiling is a fixed recall work limit, not a caller
+choice.** The exact vector scan reads at most 4,096 rows, the lexical lane ranks
+at most 65,536 candidates, and the statement lane at most 1,000
+(`crates/brain-planner/src/recall_limits.rs:1-10`). A larger answer set (a
+broad `Many`) costs marginally more to project, and nothing more to retrieve.
 
 ### 14. Throughput
 

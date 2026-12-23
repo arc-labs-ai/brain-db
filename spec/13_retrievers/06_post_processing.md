@@ -145,8 +145,7 @@ member that never reached fusion can't be diversified into the result).
   the highest-relevance item, so a lone strong answer stays at rank 1.
   Only positions 2..N are reordered, and only on detected list intent —
   a factoid that slips the detector keeps its top hit.
-- **Window-bounded:** `MMR_WINDOW = 50`, `MMR_LAMBDA_LIST = 0.5`
-  (`crates/brain-planner/src/retrieval/diversity.rs:30-36`). The stage is
+- **Window-bounded:** `MMR_WINDOW = 50`, `MMR_LAMBDA_LIST = 0.5`. The stage is
   `O(window² · tokens)`, so the window covers what a caller could
   plausibly receive plus headroom; items past it keep their incoming
   order behind the reordered head. A window of ≤ 2, or a non-positive
@@ -176,7 +175,7 @@ let response = brain.recall()
     .await?;
 ```
 
-The only control is the deploy-time load gate `[rerank] enabled`, which is `false` by default. When an operator turns it on and the model loads cleanly, the executor runs a rerank step for every query, positioned **after** the filter chain and the recency boost and before the merge/diversity stage (`crates/brain-planner/src/retrieval/executor/logic.rs:721-790`). That position is the point: re-scoring a candidate the filter chain is about to drop, or re-sorting before a recency term is folded in, would spend cross-encoder time to produce an ordering a later stage overwrites. With the gate off — the shipped state — no model loads, the step never runs, and the pipeline is RRF-only. Clients read the `rerank` bit from `GET_CAPABILITIES` (`crates/brain-ops/src/handlers/capabilities.rs:62`) to know whether the results they get back are reranked.
+The only control is the deploy-time load gate `[rerank] enabled`, which is `false` by default. When an operator turns it on and the model loads cleanly, the executor runs a rerank step for every query, positioned **after** the filter chain and the recency boost and before the merge/diversity stage. That position is the point: re-scoring a candidate the filter chain is about to drop, or re-sorting before a recency term is folded in, would spend cross-encoder time to produce an ordering a later stage overwrites. With the gate off — the shipped state — no model loads, the step never runs, and the pipeline is RRF-only. Clients read the `rerank` bit from `GET_CAPABILITIES` (`crates/brain-ops/src/handlers/capabilities.rs:62`) to know whether the results they get back are reranked.
 
 ## Operation
 
@@ -187,8 +186,7 @@ Per call:
 3. Score the pairs through the cross-encoder, off the shard core.
 4. **Re-sort by a blend, not by the model's score.** The sort key is
    `normalize(fused_score) + RERANK_ALPHA · normalize(rerank_logit)`, with
-   `RERANK_ALPHA = 0.5` and both terms min-max normalized per batch
-   (`crates/brain-planner/src/retrieval/rerank.rs:28-46,83`).
+   `RERANK_ALPHA = 0.5` and both terms min-max normalized per batch.
 5. Candidates outside the window keep their RRF order and remain in the pool. Nothing is cut to a fixed head; the membership band decides the answer size, bounded only by `max_results`.
 
 **Why a blend and not the logit.** Normalizing *both* terms is what makes `α` a real weight. Raw RRF scores sit around 0.01–0.05 while an un-normalized rerank term spans [0, 0.5], so combining them on their native scales would let the cross-encoder dominate by roughly 10× and effectively overrule fusion. On a common [0, 1] scale, fusion carries weight 1.0 and rerank 0.5: a full-span fusion lead (Δ = 1.0) cannot be overturned by the bounded rerank term (≤ 0.5), but rerank decisively breaks close fused ties. The cross-encoder is a re-scoring signal over a pool fusion already agreed on, not the primary one — multi-retriever consensus should not lose to one noisy logit on one pair.
@@ -229,8 +227,7 @@ Nothing else is configurable — not the model, not the intake width, not the
 batch size. The section is `#[serde(deny_unknown_fields)]` like every other, so
 adding a key to it is a startup parse error rather than an ignored line.
 
-The intake width is a build constant, `RERANK_TOP_N = 50`
-(`crates/brain-planner/src/retrieval/rerank.rs:28`). Keeping it out of config is
+The intake width is a build constant, `RERANK_TOP_N = 50`. Keeping it out of config is
 deliberate: it is the knob that decides how much cross-encoder work a read does,
 and the cross-encoder dominates that read's wall time, so a deployment that
 could raise it could make every read arbitrarily slow through a config edit.

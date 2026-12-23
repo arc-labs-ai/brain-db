@@ -2147,8 +2147,6 @@ mod semantic_projection {
         derived_by, link, origin, zero_disambiguator, EdgeData, EDGES_REVERSE_TABLE, EDGES_TABLE,
     };
     use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
-    use brain_planner::retrieval::fusion::{fuse_rrf, DEFAULT_K};
-    use brain_planner::retrieval::router::{PerRetrieverWeights, Retriever};
 
     fn mid(slot: u64) -> MemoryId {
         MemoryId::pack(1, slot, 1)
@@ -2469,93 +2467,6 @@ mod semantic_projection {
         assert!(
             ids.contains(&asserted),
             "the one branching slot belongs to the client edge, got {ids:?}"
-        );
-    }
-
-    /// Fusion ranking: the semantic lane already returned the near-duplicate,
-    /// so once the graph lane stops voting for it a genuine graph-only hit
-    /// outranks it.
-    #[test]
-    fn fused_order_prefers_independent_evidence_over_a_projection() {
-        let (_dir, stores, metadata) = fresh_with_metadata();
-        let anchor = mid(461);
-        let near_duplicate = mid(462);
-        let graph_only = mid(463);
-        for m in [anchor, near_duplicate, graph_only] {
-            put_memory(&metadata, m);
-        }
-        link_memories_by(
-            &metadata,
-            anchor,
-            EdgeKind::SimilarTo,
-            near_duplicate,
-            0.98,
-            origin::AUTO_DERIVED,
-            derived_by::SIMILARITY_WORKER,
-        );
-        link_memories_by(
-            &metadata,
-            anchor,
-            EdgeKind::References,
-            graph_only,
-            0.4,
-            origin::EXPLICIT,
-            derived_by::CLIENT,
-        );
-
-        let retriever = make_retriever(stores);
-        let graph_lane = retriever
-            .retrieve(&star(anchor, 1), &caller_config())
-            .expect("retrieve");
-
-        // The semantic lane the graph walk was anchored on: it already found
-        // the near-duplicate on its own, and never saw the graph-only hit.
-        let semantic_lane = vec![
-            brain_index::RankedItem {
-                id: RankedItemId::Memory(anchor),
-                rank: 1,
-                score: 0.9,
-                snippet: None,
-            },
-            brain_index::RankedItem {
-                id: RankedItemId::Memory(near_duplicate),
-                rank: 2,
-                score: 0.88,
-                snippet: None,
-            },
-        ];
-
-        let fused = fuse_rrf(
-            &[
-                (Retriever::Semantic, semantic_lane),
-                (Retriever::Graph, graph_lane),
-            ],
-            DEFAULT_K,
-            &PerRetrieverWeights::default(),
-        );
-
-        let position = |needle: MemoryId| {
-            fused
-                .iter()
-                .position(|f| f.id == RankedItemId::Memory(needle))
-        };
-        let dup_pos = position(near_duplicate).expect("near-duplicate fused");
-        let graph_pos = position(graph_only).expect("graph-only hit fused");
-        assert!(
-            graph_pos < dup_pos,
-            "independent graph hit must outrank the projection-only near-duplicate, \
-             graph at {graph_pos}, duplicate at {dup_pos}"
-        );
-
-        let dup_lanes: Vec<Retriever> = fused[dup_pos]
-            .contributing
-            .iter()
-            .map(|c| c.retriever)
-            .collect();
-        assert_eq!(
-            dup_lanes,
-            vec![Retriever::Semantic],
-            "the near-duplicate must carry exactly one lane: the semantic signal itself"
         );
     }
 }

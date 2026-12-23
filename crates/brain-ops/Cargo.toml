@@ -9,7 +9,7 @@ publish.workspace = true
 description = "Cognitive operations: encode, recall, plan, reason, forget."
 
 [features]
-rerank = ["dep:brain-rerank", "brain-planner/rerank"]
+rerank = ["dep:brain-rerank"]
 
 [dependencies]
 brain-crypto = { path = "../brain-crypto" }

@@ -219,8 +219,7 @@ commits the retriever's view is frozen.
 
 The budget the planner sets is **soft**: exceeding it records the lane as
 `Timeout` and warns, but does not cancel the in-flight tantivy query, and a
-late result still reaches fusion
-(`crates/brain-planner/src/retrieval/planner/logic.rs:55-65`).
+late result still reaches fusion.
 
 An **empty result** (`Ok(vec![])`) is NOT an error. The
 retriever does not interpret zero matches.

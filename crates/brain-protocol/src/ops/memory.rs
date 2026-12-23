@@ -3235,9 +3235,8 @@ pub struct RecallTraceDroppedId {
     pub id: u128,
 }
 
-/// Filter-chain survivor counts after each step, mirroring the pipeline's
-/// internal `FilterChainStats`. Each field is the number of candidates that
-/// survived that step; `before` is the pre-filter fused count. Every fused
+/// Filter-chain survivor counts after each step. Each field is the number of
+/// candidates that survived that step; `before` is the pre-filter fused count. Every fused
 /// candidate is either returned or named in exactly one `dropped_by_*` list
 /// (each list is capped at 64 ids; the counts are exact).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]

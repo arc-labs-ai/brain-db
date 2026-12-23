@@ -6,8 +6,8 @@ use brain_protocol::{
 
 use crate::error::OpError;
 
-/// Max entries in `RetrieverSelectionWire::Explicit(_)`. Matches
-/// the router's `MAX_RETRIEVERS = 3`.
+/// Max entries in `RetrieverSelectionWire::Explicit(_)`: one per retrieval
+/// lane a caller can name.
 pub const MAX_EXPLICIT_RETRIEVERS: usize = 3;
 
 /// Max entries in a `session_filter`. The list is rescanned for every HNSW

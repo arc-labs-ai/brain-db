@@ -106,11 +106,11 @@ Brain sizes `k` **per query from the size of the candidate pool**, not from the 
 
 The reason is the smoothing itself. At `k = 60` the ratio between a rank-1 and a rank-10 contribution is ~1.15, which is the desired flattening across a wide pool but is near-total erasure of ordering across a pool of twenty. Scaling `k` down with the pool keeps the smoothing proportionate to how many ranks there are to smooth.
 
-**The pool here is what the lanes actually returned, summed across them — not a planned width.** The executor adds up every lane's candidate count after the PRF and graph-expansion passes have run, then derives `k` from that total (`crates/brain-planner/src/retrieval/executor/logic.rs:633-635`). So a query planned at a 200-wide pool per lane fuses at `k = 30` when the lanes between them return 200 or more candidates, and at `k = 15` on a shard sparse enough that they return fewer. A caller cannot read `k` off the query class or the pool ceiling; only the execution knows it.
+**The pool here is what the lanes actually returned, summed across them — not a planned width.** The executor adds up every lane's candidate count after the PRF and graph-expansion passes have run, then derives `k` from that total. So a query planned at a 200-wide pool per lane fuses at `k = 30` when the lanes between them return 200 or more candidates, and at `k = 15` on a shard sparse enough that they return fewer. A caller cannot read `k` off the query class or the pool ceiling; only the execution knows it.
 
 The pool-derived value is what fusion actually runs with — the executor overrides the plan's nominal `k` for RRF — and it is reported per query as the `brain_query_fusion_k` histogram. A `fusion_config.k` supplied through the operator debug ops is used only for the non-RRF fusion methods; on the RRF path the adaptive value wins, and a client `RECALL` cannot reach either.
 
-Every downstream term that is expressed in RRF units — the recency boost in particular — must be sized with the **same** `k` fusion used, not with 60. One top-rank vote is `1/(k+1)`: ≈ 0.0164 at `k = 60` but 0.0625 at `k = 15`, so sizing a tie-breaker against 60 while fusion ran at 15 would make it four times too weak to break anything (`crates/brain-planner/src/retrieval/executor/logic.rs:736-750`).
+Every downstream term that is expressed in RRF units — the recency boost in particular — must be sized with the **same** `k` fusion used, not with 60. One top-rank vote is `1/(k+1)`: ≈ 0.0164 at `k = 60` but 0.0625 at `k = 15`, so sizing a tie-breaker against 60 while fusion ran at 15 would make it four times too weak to break anything.
 
 ## Cross-shard merge (namespace-wide RECALL)
 
@@ -133,7 +133,7 @@ globally, never per shard.
 
 ## Per-retriever weights
 
-Weights let the router express relative trust per retriever. The weight set is a four-field struct — the three lanes plus a `temporal` term that is not a lane (`crates/brain-planner/src/retrieval/router/logic.rs:127-143`):
+Weights let the router express relative trust per retriever. The weight set is a four-field struct — the three lanes plus a `temporal` term that is not a lane:
 
 ```rust
 PerRetrieverWeights {
@@ -153,9 +153,7 @@ Tuning weights requires evaluation data. Brain emits per-retriever invocation, c
 `PerRetrieverWeights` carries a fourth, `temporal` weight (default `0.5`)
 that is **not** a retriever lane — there is no temporal retriever — but a
 post-fusion **event-time recency boost** folded into `fused_score` after
-the filter chain and before rerank
-(`crates/brain-planner/src/retrieval/executor/logic.rs:736-768`,
-`crates/brain-planner/src/retrieval/recency.rs:11-44`).
+the filter chain and before rerank.
 
 It is a soft, additive, RRF-scale term applied to memory hits only:
 
@@ -184,7 +182,7 @@ event_time(d) = occurred_at(d)  ?? created_at(d)  # client event time, else writ
 
 ## Adaptive top-K from the router
 
-The query router (see [`./05_retrieval_query.md`](./05_retrieval_query.md) §"Query router") classifies the incoming query and the planner turns that class into a **retrieval profile**: one weight set plus one per-retriever pool width, applied together. Weights decide whose rank-1 hit dominates; the pool width decides how deep each lane looks before fusion narrows it back down. The two move together because they answer the same question from opposite ends (`crates/brain-planner/src/retrieval/router/logic.rs:191-242`).
+The query router (see [`./05_retrieval_query.md`](./05_retrieval_query.md) §"Query router") classifies the incoming query and the planner turns that class into a **retrieval profile**: one weight set plus one per-retriever pool width, applied together. Weights decide whose rank-1 hit dominates; the pool width decides how deep each lane looks before fusion narrows it back down. The two move together because they answer the same question from opposite ends.
 
 | Query class | Semantic | Lexical | Graph | Profile pool hint |
 |---|---|---|---|---|
@@ -201,7 +199,7 @@ The `temporal` weight is `0.5` in every profile; no class changes it.
 The hint above is one input, not the answer. The planner computes the pool as
 `clamp(max(limit * 3, profile_hint), MIN_TOP_N, ceiling)`, where `MIN_TOP_N` is
 100, the ceiling is `MAX_TOP_N` 200, and a list cue raises the ceiling to
-`LIST_MAX_TOP_N` 400 (`crates/brain-planner/src/retrieval/planner/logic.rs:37,40,45,237-246`).
+`LIST_MAX_TOP_N` 400.
 
 `RECALL` passes `limit = RECALL_CANDIDATE_POOL`, which is 1000
 (`crates/brain-ops/src/handlers/recall.rs:56,73`). So `limit * 3` is 3000 and
@@ -275,7 +273,7 @@ RRF is the shipped method, and it throws score magnitude away. That is its stren
 
 **What the score-aware methods trade for fixing it.** Both normalize per query, inside each lane, before summing, so a strong single signal carries its magnitude through. `zscore` is the more robust of the two when score scales differ widely or carry outliers, since min-max pins to the single best and worst candidate in the batch. The cost is that cosine and BM25 distributions are not Gaussian and not bounded alike, so a normalization computed over one query's candidate set is only as stable as that set — a query returning three candidates normalizes across three points.
 
-RRF stays the default because its failure mode is a worse ordering over a correct pool, while an unstable normalization's failure mode is an arbitrary one. Selection is deploy-time, not per-query: `[retrieval] fusion_method = "rrf" | "relative" | "zscore"`, process-wide, installed once at boot, with an unrecognized value falling back to `rrf` (`crates/brain-core/src/retrieval_config.rs:22-46`, `crates/brain-planner/src/retrieval/planner/logic.rs:392-401`). `k` applies only to `rrf`; the other two ignore it.
+RRF stays the default because its failure mode is a worse ordering over a correct pool, while an unstable normalization's failure mode is an arbitrary one. Selection is deploy-time, not per-query: `[retrieval] fusion_method = "rrf" | "relative" | "zscore"`, process-wide, installed once at boot, with an unrecognized value falling back to `rrf` (`crates/brain-core/src/retrieval_config.rs:22-46`). `k` applies only to `rrf`; the other two ignore it.
 
 Three further knobs share that section and are all off by default: `hype_rrf` (fold HyPE hits in as their own rank list rather than a non-displacing append), `ef_occupancy_scaling` (scale `ef_search` by index occupancy on the memory probe) and `autocut` (relative-drop truncation of the ranked tail).
 

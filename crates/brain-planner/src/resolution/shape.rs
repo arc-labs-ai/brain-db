@@ -26,8 +26,6 @@ pub const PASSAGE_LIMIT: usize = 10;
 
 /// The ceiling on a `PASSAGES` answer, whatever the caller asked for.
 ///
-/// 200 because that is the pool's own width: `MAX_TOP_N` caps every retriever
-/// lane at 200, so a request past it asks for candidates no lane produced.
 /// Distinct from `MAX_RECALL_RESULTS`, which guards the request buffer and says
 /// nothing about the corpus.
 pub const PASSAGE_LIMIT_MAX: usize = 200;

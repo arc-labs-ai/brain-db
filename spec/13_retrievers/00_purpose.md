@@ -6,7 +6,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Draft |
+| Status | Superseded: no shipped code implements the router, retrieval profiles, weighted fusion, filter chain, recency boost, rerank or diversity stages this chapter describes. RECALL is exact-space resident recall, specified in [05. Operations — read pipeline](../05_operations/03_read_pipeline.md#exact-space-resident-recall). |
 | Audience | Implementers of the retrieval engine; schema authors tuning query behavior |
 | Voice | Hybrid (rationale + normative) |
 | Depends on | [07. Embedding](../07_embedding/00_purpose.md), [09. Indexing](../09_indexing/00_purpose.md), [10. Metadata](../10_metadata/00_purpose.md), [11. Extractors](../11_extractors/00_purpose.md), [12. Query Optimizer](../12_query_optimizer/00_purpose.md) |
@@ -188,7 +188,7 @@ The router (§13/05) classifies and picks. Defaults to Semantic + Lexical for am
 ## Failure modes
 
 - **Empty corpus for a retriever**: returns empty list. Fusion degrades gracefully.
-- **Retriever exceeds its budget**: the budget is a **soft** deadline, not a cancellation. The lane is recorded as `Timeout` and a warning is emitted, but in-flight work is not killed and a late result still flows through fusion (`crates/brain-planner/src/retrieval/planner/logic.rs:55-65`). The planned budget is 1 s per retriever, chosen so the semantic lane's embed step fits inside it; the per-retriever config defaults are 50 ms and the plan overrides them.
+- **Retriever exceeds its budget**: the budget is a **soft** deadline, not a cancellation. The lane is recorded as `Timeout` and a warning is emitted, but in-flight work is not killed and a late result still flows through fusion. The planned budget is 1 s per retriever, chosen so the semantic lane's embed step fits inside it; the per-retriever config defaults are 50 ms and the plan overrides them.
 - **Index out of date**: results may miss recent writes. The worker pipeline keeps indexes within seconds of writes. Eventual consistency is acceptable.
 - **All retrievers empty**: query returns empty. The router can suggest "did you mean..." based on related entities.
 

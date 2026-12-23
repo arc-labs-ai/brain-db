@@ -122,8 +122,7 @@ Defaults match Brain HNSW (§09/02):
   dropped before ranks are assigned.
 - `timeout_ms = 50` as a config default; the planner plans this lane
   at **1 s**, and the budget is soft — exceeding it records `Timeout`
-  and warns without cancelling, and a late result still reaches fusion
-  (`crates/brain-planner/src/retrieval/planner/logic.rs:55-65`). The
+  and warns without cancelling, and a late result still reaches fusion. The
   wider budget exists for this retriever in particular: the `Text`
   path's embed step is the single most expensive thing any lane does,
   and a hard 50 ms deadline would classify the normal case as a

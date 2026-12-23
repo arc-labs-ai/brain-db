@@ -268,7 +268,7 @@ pub struct EvidenceItem {
 // Full per-stage REASON trace (opt-in, `trace = true`).
 //
 // Internal (non-wire) shape mirroring `QueryMetadata`'s full-detail trace
-// fields on the RECALL side (`brain_planner::retrieval::executor::logic`).
+// fields on the RECALL side.
 // A later phase bridges these into `brain-protocol`'s wire `ReasonTrace`
 // struct; the field names here stay close to that wire shape without
 // being bound to it. Every field is empty/default when the executor runs

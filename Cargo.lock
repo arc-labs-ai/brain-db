@@ -588,7 +588,6 @@ dependencies = [
  "brain-index",
  "brain-metadata",
  "brain-protocol",
- "brain-rerank",
  "brain-storage",
  "criterion",
  "flume",

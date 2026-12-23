@@ -1,17 +1,7 @@
-//! Retrieval-query planner pieces.
-//!
-//! Grouped under one umbrella so the router, RRF fusion, filter
-//! chain, planner, and executor share types without polluting the
-//! substrate planner.
+//! The recall fusion vocabulary shared by resident recall and its callers:
+//! the retriever lanes, rank fusion, and the source- and fact-time window
+//! checks.
 
-pub mod diversity;
-pub mod executor;
-pub mod explain;
 pub mod filters;
 pub mod fusion;
-pub mod planner;
-pub mod recency;
-pub mod rerank;
 pub mod router;
-pub mod supersession;
-pub mod supersession_probe;

@@ -237,8 +237,7 @@ outputs between commits.
 
 As with the other two lanes, the planned budget is a soft 1 s: the
 traversal is recorded as `Timeout` and warned about, not cancelled, and
-a late result still reaches fusion
-(`crates/brain-planner/src/retrieval/planner/logic.rs:55-65`).
+a late result still reaches fusion.
 
 ## 8. Performance
 

@@ -11,11 +11,9 @@ ultimately `brain-server`. Apache-2.0.
 Turns `brain-protocol`'s typed requests into a logical plan tree, costs each
 plan against per-shard statistics, and executes it over the storage stack
 (`brain-storage`, `brain-metadata`, `brain-index`, `brain-embed`). There is one
-`ExecutionPlan` variant per cognitive operation. The `retrieval` module is the
-fused read pipeline: it fans out the three always-wired retrievers (semantic /
-lexical / graph), fuses ranks via RRF, applies the filter chain, and runs the
-optional cross-encoder rerank stage. The executor is runtime-agnostic (Glommio
-in production, `block_on` in tests); every plan type is `Send + Sync`.
+`ExecutionPlan` variant per cognitive operation. RECALL runs as exact-space
+resident recall (below). The executor is runtime-agnostic (Glommio in
+production, `block_on` in tests); every plan type is `Send + Sync`.
 
 ## Key modules
 
@@ -25,15 +23,14 @@ in production, `block_on` in tests); every plan type is `Send + Sync`.
 | `planner` | Per-op planners (`plan_encode`, `plan_path`, `plan_reason`, `plan_forget`). |
 | `cost` | Cost model consulting `ShardStats`; enforces the cost budget. |
 | `executor` | Runs plans: `execute_recall`/`execute_reason`/`execute_path` (+ streaming variants), writer handoff, result types. |
-| `retrieval` | Fused read pipeline — fusion, filters, router, rerank stage. |
+| `retrieval` | Recall fusion vocabulary: the `Retriever` lanes, RRF (`fuse_recall_rrf`, `FusedItem`), and source- and fact-time window checks. |
 | `vsa` | Vector Symbolic Architecture: HRR bind/unbind via `rustfft`, codebook, analogy. |
 | `config` / `context` / `stats` / `explain` / `error` | `PlannerConfig`, `PlannerContext`, `ShardStats`, `explain`, `PlanError`. |
 
 ## Where it fits
 
-Depends on `brain-embed` (cue embedding), `brain-index` (ANN), `brain-metadata`
-(filters/lookups), and `brain-rerank` (post-fusion rerank), plus `rustfft` for
-VSA. It is the engine `brain-ops`
+Depends on `brain-embed` (cue embedding), `brain-index` (ANN), and
+`brain-metadata` (filters/lookups), plus `rustfft` for VSA. It is the engine `brain-ops`
 drives for every read and write operation.
 
 ## Exact-space RECALL
