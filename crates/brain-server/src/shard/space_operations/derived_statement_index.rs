@@ -507,7 +507,11 @@ async fn within_deadline<T>(
         async { Ok(future.await) },
     )
     .await
-    .map_err(|_| OpError::RecallInterrupted(QueryInterrupted::Deadline))
+    .map_err(|_| {
+        OpError::RecallInterrupted(QueryInterrupted::Deadline(
+            brain_core::deadline::DeadlineStage::StatementVectors,
+        ))
+    })
 }
 
 /// Warms the generation's statement vectors from `read`'s snapshot and binds

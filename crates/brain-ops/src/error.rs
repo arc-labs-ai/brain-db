@@ -574,7 +574,7 @@ impl OpError {
             | Self::RecallInvariant { .. }
             | Self::RecallPlan(_)
             | Self::RecallLowering(_) => ErrorCode::InternalError,
-            Self::RecallInterrupted(QueryInterrupted::Deadline) => ErrorCode::QueryTimeout,
+            Self::RecallInterrupted(QueryInterrupted::Deadline(_)) => ErrorCode::QueryTimeout,
             Self::RecallInterrupted(QueryInterrupted::Cancelled) => ErrorCode::Cancelled,
             Self::TxnExpired => ErrorCode::TxnExpired,
             Self::TxnNotFound => ErrorCode::TxnNotFound,

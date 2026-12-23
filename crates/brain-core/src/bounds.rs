@@ -1335,10 +1335,6 @@ const SPACE_READ_KEYS_PER_SLOT: usize = 64;
 /// Write payload keys one resident space caches.
 const SPACE_WRITE_KEYS_PER_SLOT: usize = 16;
 
-/// How long a foreground write may wait in a space's lane before it is
-/// answered with backpressure.
-const SPACE_LANE_MAX_WAIT_MS: u64 = 2_000;
-
 /// The share of a resident space's page cache its segment offset indexes are
 /// sized at, as a divisor: a quarter, so between 256 KiB and 16 MiB. The
 /// indexes are charged to the slot beside its page cache.
@@ -1454,7 +1450,6 @@ const _: () = assert!(
 /// at or above its floor, so a registry built from it always admits a space.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct SpaceRegistryBounds {
-    lane_max_wait_ms: u64,
     read_capacity: usize,
     slot_cache_bytes: u64,
     max_resident: usize,
@@ -1468,13 +1463,6 @@ pub struct SpaceRegistryBounds {
 }
 
 impl SpaceRegistryBounds {
-    /// Milliseconds a foreground write may wait in a space's lane before it is
-    /// answered with backpressure.
-    #[must_use]
-    pub fn lane_max_wait_ms(&self) -> u64 {
-        self.lane_max_wait_ms
-    }
-
     /// Concurrent readers one space admits: every request the shard can
     /// dispatch plus the background readers, so a foreground read never finds
     /// the space at capacity.
@@ -1809,7 +1797,6 @@ pub fn space_registry_bounds(
     );
     let max_resident = slot.max_resident;
     SpaceRegistryBounds {
-        lane_max_wait_ms: SPACE_LANE_MAX_WAIT_MS,
         read_capacity: requests_in_flight.saturating_add(SPACE_BACKGROUND_READERS),
         slot_cache_bytes: slot.slot_cache_bytes,
         max_resident,
@@ -3105,7 +3092,6 @@ mod tests {
         let b = space_registry_at(GIB, requests_per_shard_for(DEFAULT_WAL_BATCH_BYTES));
         assert_eq!(b.open_waiters(), 15);
         assert_eq!(b.read_capacity(), 19);
-        assert_eq!(b.lane_max_wait_ms(), 2_000);
         assert_eq!(b.cold_opens(), 2);
         assert_eq!(b.max_faulted(), 16);
         assert_eq!(b.read_keys_per_slot(), 64);
@@ -3187,7 +3173,6 @@ mod tests {
     fn space_registry_reports_every_field() {
         let json = serde_json::to_value(space_registry_at(GIB, 15)).expect("bounds serialize");
         for field in [
-            "lane_max_wait_ms",
             "read_capacity",
             "slot_cache_bytes",
             "max_resident",

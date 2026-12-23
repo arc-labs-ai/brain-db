@@ -3,6 +3,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
+use brain_core::deadline::{DeadlineStage, RequestDeadline};
+
 use crate::query::{QueryBudget, QueryScope};
 
 use super::resident_space_records::PinnedRecordsSnapshot;
@@ -24,21 +26,35 @@ impl QueryDeadline {
     pub fn expires_at(&self) -> Instant {
         self.deadline
     }
+
+    /// The request deadline this query runs under.
+    #[must_use]
+    pub fn request(&self) -> RequestDeadline {
+        RequestDeadline::at(self.deadline)
+    }
+
+    /// Refuses once the query is cancelled or its deadline has passed, the
+    /// deadline naming execution as the stage that ran out.
     pub fn check(&self) -> Result<(), QueryInterrupted> {
+        self.check_during(DeadlineStage::Execute)
+    }
+
+    /// Refuses once the query is cancelled or its deadline has passed during
+    /// `stage`.
+    pub fn check_during(&self, stage: DeadlineStage) -> Result<(), QueryInterrupted> {
         if self.cancel.load(Ordering::Relaxed) {
             return Err(QueryInterrupted::Cancelled);
         }
-        if Instant::now() >= self.deadline {
-            return Err(QueryInterrupted::Deadline);
-        }
-        Ok(())
+        self.request()
+            .check(Instant::now(), stage)
+            .map_err(|exceeded| QueryInterrupted::Deadline(exceeded.stage))
     }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum QueryInterrupted {
-    #[error("query deadline has elapsed")]
-    Deadline,
+    #[error("query deadline elapsed during {0}")]
+    Deadline(DeadlineStage),
     #[error("query was cancelled")]
     Cancelled,
 }

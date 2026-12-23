@@ -6,8 +6,10 @@
 //! mentions the memory's own assertion set cites (entities the set creates are
 //! not in the inventory until the record applies).
 
-use std::time::{Duration, Instant};
+use std::num::NonZeroUsize;
+use std::time::Instant;
 
+use brain_core::deadline::{RequestDeadline, StageShare};
 use brain_core::{SessionId, SubjectId};
 use brain_metadata::tables::entity_mention::InventoryLookupError;
 use brain_metadata::tables::memory::MemoryMetadata;
@@ -20,11 +22,10 @@ use brain_planner::plan::recall::text_subjects;
 
 use super::errors::{invalid_field, unavailable};
 
-/// Wall-clock allowance for resolving one question.
-const QUESTION_ALLOWANCE: Duration = Duration::from_millis(20);
-
-/// `questions` with the entities each asks about. A question whose lookup
-/// exhausts its allowance asks about none.
+/// `questions` with the entities each asks about. The questions share the
+/// service deadline from the start of resolution equally, each taking an
+/// equal part of what remains when it starts; a question whose lookup
+/// exhausts its part, or its inventory work budget, asks about none.
 pub fn resolve_question_entities(
     records: &ResidentSpaceUse,
     keys: &dyn EntityKeys,
@@ -36,6 +37,8 @@ pub fn resolve_question_entities(
     if questions.is_empty() {
         return Ok(questions);
     }
+    let deadline = RequestDeadline::from_service(Instant::now());
+    let count = questions.len();
     let local = cited_entity_names(prepared, text);
     let admits_mention = |mention: Option<SubjectId>, _: SessionId| mention == subject;
     let admits_source = |row: &MemoryMetadata| row.subject() == subject;
@@ -47,9 +50,11 @@ pub fn resolve_question_entities(
         );
         questions
             .into_iter()
-            .map(|question| {
-                let deadline = Instant::now() + QUESTION_ALLOWANCE;
-                let entities = match text_subjects(&inventory, question.text(), &local, deadline) {
+            .enumerate()
+            .map(|(index, question)| {
+                let left = NonZeroUsize::new(count - index).unwrap_or(NonZeroUsize::MIN);
+                let until = deadline.stage_until(Instant::now(), StageShare::equal(left));
+                let entities = match text_subjects(&inventory, question.text(), &local, until) {
                     Ok(entities) => entities,
                     Err(InventoryLookupError::Exhausted) => Vec::new(),
                     Err(error) => return Err(unavailable(error)),

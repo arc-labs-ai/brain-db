@@ -28,9 +28,6 @@ pub const EF_SEARCH_MAX: usize = 500;
 /// Default top-k.
 pub const DEFAULT_TOP_K: usize = 64;
 
-/// Default timeout.
-pub const DEFAULT_TIMEOUT_MS: u32 = 50;
-
 /// Ranked semantic hits and the question identities that contributed to them.
 #[derive(Debug, Default)]
 pub struct SemanticRetrieval {
@@ -274,7 +271,6 @@ pub struct SemanticRetrieverConfig {
     pub top_k: usize,
     pub ef_search: usize,
     pub similarity_threshold: f32,
-    pub timeout_ms: u32,
     pub filters: SemanticFiltersConfigSlot,
 }
 
@@ -291,7 +287,6 @@ impl Default for SemanticRetrieverConfig {
             top_k: DEFAULT_TOP_K,
             ef_search: DEFAULT_EF_SEARCH,
             similarity_threshold: 0.0,
-            timeout_ms: DEFAULT_TIMEOUT_MS,
             filters: SemanticFiltersConfigSlot::default(),
         }
     }

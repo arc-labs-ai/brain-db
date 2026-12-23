@@ -95,6 +95,7 @@ mod memory_vectors;
 mod payload_keys;
 mod reads;
 mod reasoning;
+mod recall_stages;
 mod registry;
 pub use registry::SlotRead;
 mod retire;
@@ -197,6 +198,7 @@ pub struct SpaceOperations {
     memory_inspect_max_rows: brain_ops::memory_artifact::InspectPageLimit,
     forget_grace: ForgetGrace,
     list_visit_budget: ListVisitBudget,
+    recall_stages: recall_stages::RecallStageCosts,
     #[cfg(feature = "wal-crash-test-hooks")]
     wal_sync_marker: Option<PathBuf>,
     #[cfg(test)]
@@ -512,6 +514,7 @@ impl SpaceOperations {
             list_visit_budget: ListVisitBudget::new(
                 crate::config::MemoryConfig::default().list_visit_budget(),
             ),
+            recall_stages: recall_stages::RecallStageCosts::default(),
             #[cfg(feature = "wal-crash-test-hooks")]
             wal_sync_marker: None,
             #[cfg(test)]
@@ -1219,10 +1222,9 @@ impl SpaceOperations {
     }
 
     /// The latest instant a request may wait for its space: its own
-    /// deadline, never past the registry's limit.
+    /// deadline, else the service deadline from now.
     fn wait_until(&self, deadline: Option<Instant>) -> Instant {
-        let limit = Instant::now() + self.registry.bounds().lane_max_wait();
-        deadline.map_or(limit, |deadline| deadline.min(limit))
+        deadline.unwrap_or_else(|| Instant::now() + self.registry.bounds().service_deadline())
     }
 }
 

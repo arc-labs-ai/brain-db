@@ -33,6 +33,10 @@ admin_addr = "127.0.0.1:9092"
 # every remote client look like a loopback peer. Keys are accepted over TLS only.
 loopback_confidential = false
 
+# How long a request may take when its client sends no `timeout_ms` of its own;
+# every wait it causes ends by then. Matches the HTTP edge's request timeout.
+request_deadline_ms = 30000
+
 # TLS on the data-plane listener. Off: the image carries no certificate, and
 # `enabled = true` without both PEM paths is refused at boot rather than serving
 # plaintext. Mount a pair and point these at it, or terminate TLS in the proxy in

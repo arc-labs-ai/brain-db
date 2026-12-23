@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
+use super::recall_stages::RecallStage;
+use brain_core::deadline::DeadlineStage;
 use brain_core::nodes::assertion_derivation::SchemaGenerationId;
 use brain_core::{MemoryId, SubjectId};
 use brain_crypto::SealedSecret;
@@ -491,11 +493,15 @@ impl SpaceOperations {
             },
             async {
                 glommio::timer::sleep(deadline_at.saturating_duration_since(Instant::now())).await;
-                Err(OpError::RecallInterrupted(QueryInterrupted::Deadline))
+                Err(OpError::RecallInterrupted(QueryInterrupted::Deadline(
+                    DeadlineStage::Residency,
+                )))
             },
         )
         .await;
-        deadline.check().map_err(OpError::RecallInterrupted)?;
+        deadline
+            .check_during(DeadlineStage::Residency)
+            .map_err(OpError::RecallInterrupted)?;
         result
     }
 
@@ -648,7 +654,7 @@ impl SpaceOperations {
             clock.mark(brain_protocol::receipt::Stage::Execute);
             let outcome = match deadline.check() {
                 Ok(()) => outcome,
-                Err(QueryInterrupted::Deadline) => {
+                Err(QueryInterrupted::Deadline(_)) => {
                     EventRecallOutcome::incomplete(EventIncompleteReasonWire::DeadlineExceeded)
                 }
                 Err(cancelled) => return Err(OpError::RecallInterrupted(cancelled)),
@@ -679,8 +685,34 @@ impl SpaceOperations {
         } else {
             (None, None)
         };
+        let vectors = self.statement_vector_settings().is_some();
+        let remaining = |from: RecallStage| -> &'static [RecallStage] {
+            let all: &'static [RecallStage] = if vectors {
+                &[
+                    RecallStage::CueEmbed,
+                    RecallStage::Residency,
+                    RecallStage::StatementVectors,
+                    RecallStage::Execute,
+                ]
+            } else {
+                &[
+                    RecallStage::CueEmbed,
+                    RecallStage::Residency,
+                    RecallStage::Execute,
+                ]
+            };
+            let start = all.iter().position(|stage| *stage == from).unwrap_or(0);
+            &all[start..]
+        };
+        let request_deadline = deadline.request();
+        let stage_started = Instant::now();
+        let embed_until = self.recall_stages.until(
+            &request_deadline,
+            stage_started,
+            remaining(RecallStage::CueEmbed),
+        );
         let query = glommio::timer::timeout(
-            deadline_at.saturating_duration_since(std::time::Instant::now()),
+            embed_until.saturating_duration_since(Instant::now()),
             async {
                 Ok::<_, glommio::GlommioError<()>>(
                     brain_ops::handlers::recall::ResidentRecall::prepare(request, &caller, ctx)
@@ -688,43 +720,75 @@ impl SpaceOperations {
                 )
             },
         )
-        .await
-        .map_err(|_| {
-            OpError::RecallInterrupted(brain_planner::executor::QueryInterrupted::Deadline)
+        .await;
+        // A stage that ran out of its share is recorded too: what it took is
+        // a lower bound on what it costs.
+        self.recall_stages
+            .record(RecallStage::CueEmbed, stage_started.elapsed());
+        let query = query.map_err(|_| {
+            OpError::RecallInterrupted(QueryInterrupted::Deadline(DeadlineStage::CueEmbed))
         })?;
         clock.mark(brain_protocol::receipt::Stage::Embed);
         let query = crate::request_traces::prepare_recall_trace(query?, request_id)
             .with_statement_search(Arc::clone(&ctx.lexical_retriever))
             .with_question_subjects()?;
-        deadline.check().map_err(OpError::RecallInterrupted)?;
+        deadline
+            .check_during(DeadlineStage::CueEmbed)
+            .map_err(OpError::RecallInterrupted)?;
         let key = self.slot_key(&caller).await?;
-        let (published, reader) = if let Some(pinned) = pinned_reader {
-            let published = self
-                .published(key, JobClass::Foreground, Some(deadline_at))
-                .await?;
-            deadline.check().map_err(OpError::RecallInterrupted)?;
-            if pinned.identity() != published.identity() {
-                return Err(OpError::TxnNotFound);
+        let stage_started = Instant::now();
+        let residency_until = self.recall_stages.until(
+            &request_deadline,
+            stage_started,
+            remaining(RecallStage::Residency),
+        );
+        let resident = async {
+            if let Some(pinned) = pinned_reader {
+                let published = self
+                    .published(key, JobClass::Foreground, Some(residency_until))
+                    .await?;
+                deadline.check().map_err(OpError::RecallInterrupted)?;
+                if pinned.identity() != published.identity() {
+                    return Err(OpError::TxnNotFound);
+                }
+                Ok((published, pinned))
+            } else {
+                let (published, read) = self
+                    .registry
+                    .acquire_read(
+                        key,
+                        JobClass::Foreground,
+                        self.wait_until(Some(residency_until)),
+                        Some(&deadline),
+                    )
+                    .await?;
+                Ok((published, read.records().clone()))
             }
-            (published, pinned)
-        } else {
-            let (published, read) = self
-                .registry
-                .acquire_read(
-                    key,
-                    JobClass::Foreground,
-                    self.wait_until(Some(deadline_at)),
-                    Some(&deadline),
-                )
-                .await?;
-            (published, read.records().clone())
-        };
+        }
+        .await;
+        self.recall_stages
+            .record(RecallStage::Residency, stage_started.elapsed());
+        let (published, reader) = resident?;
         let identity = published.identity();
-        deadline.check().map_err(OpError::RecallInterrupted)?;
+        deadline
+            .check_during(DeadlineStage::Residency)
+            .map_err(OpError::RecallInterrupted)?;
         let query = if let Some(settings) = self.statement_vector_settings() {
-            self.ready_resident_vectors(key, &published, deadline_at)
-                .await?;
-            deadline.check().map_err(OpError::RecallInterrupted)?;
+            let stage_started = Instant::now();
+            let vectors_until = self.recall_stages.until(
+                &request_deadline,
+                stage_started,
+                remaining(RecallStage::StatementVectors),
+            );
+            let ready = self
+                .ready_resident_vectors(key, &published, vectors_until)
+                .await;
+            self.recall_stages
+                .record(RecallStage::StatementVectors, stage_started.elapsed());
+            ready?;
+            deadline
+                .check_during(DeadlineStage::StatementVectors)
+                .map_err(OpError::RecallInterrupted)?;
             let (query, admission) =
                 query.with_statement_vectors(published.vectors(), settings.width())?;
             if matches!(
@@ -742,6 +806,7 @@ impl SpaceOperations {
             query
         };
         let span = tracing::Span::current();
+        let execute_started = Instant::now();
         let (result, stages) = brain_blocking::spawn(move || {
             span.in_scope(|| {
                 let mut stages = brain_ops::handlers::recall::ResidentRecallStages::default();
@@ -784,6 +849,8 @@ impl SpaceOperations {
             })
         })
         .await;
+        self.recall_stages
+            .record(RecallStage::Execute, execute_started.elapsed());
         for (stage, end) in stages.ends() {
             clock.mark_at(stage, end);
         }

@@ -32,9 +32,6 @@ const API_VERSION: &str = "2023-06-01";
 const STREAM_THRESHOLD: u32 = 16_000;
 const RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
 const ERROR_LIMIT: usize = 64 * 1024;
-/// Resends of one request after a transient failure, as `retry_delay` paces
-/// them.
-const MAX_RETRIES: usize = 3;
 const CACHE_BREAKPOINTS: usize = 4;
 const READ_IDLE: ReadIdle = ReadIdle::new(PROVIDER_READ_IDLE);
 const TOOL_NAME: &str = "emit_result";
@@ -377,6 +374,20 @@ impl Call {
         }?;
         let wait = retry_at.saturating_duration_since(std::time::Instant::now());
         Some(u64::try_from(wait.as_micros().div_ceil(1000)).unwrap_or(u64::MAX))
+    }
+
+    /// Whether a resend after `wait` still ends by the call's deadline.
+    fn resend_fits(&self, wait: std::time::Duration) -> bool {
+        self.admitted
+            .as_ref()
+            .is_none_or(|admitted| admitted.fits(std::time::Instant::now() + wait))
+    }
+
+    /// The key's measured call latency; zero before the call is admitted.
+    fn expected_latency(&self) -> std::time::Duration {
+        self.admitted
+            .as_ref()
+            .map_or(std::time::Duration::ZERO, AdmittedCall::expected_latency)
     }
 
     /// Give a refused call's key slot back and wait for a new one.
@@ -801,8 +812,10 @@ impl AttemptError {
     }
 }
 
+/// The resends of one request: each is sent only while the call's deadline
+/// still fits the wait before it and one more attempt.
 struct Retries {
-    used: usize,
+    used: u32,
     jitter: RandomState,
 }
 
@@ -824,6 +837,7 @@ impl Retries {
             if let Some(diagnostics) = &call.diagnostics {
                 request.observe(diagnostics);
             }
+            let started = std::time::Instant::now();
             match call.attempt(url, &request).await {
                 Ok(response) => {
                     if let Some(diagnostics) = &call.diagnostics {
@@ -832,7 +846,9 @@ impl Retries {
                     return Ok(response);
                 }
                 Err(failed) if failed.readmit => {
-                    let resend = failed.retry_after_ms.filter(|_| self.used < MAX_RETRIES);
+                    let resend = failed
+                        .retry_after_ms
+                        .filter(|delay| call.resend_fits(std::time::Duration::from_millis(*delay)));
                     if let Some(diagnostics) = &call.diagnostics {
                         diagnostics.finish_provider_attempt(failed.outcome(), resend);
                     }
@@ -843,9 +859,11 @@ impl Retries {
                     call.readmit().await?;
                 }
                 Err(failed) => {
+                    let base = call.expected_latency().max(started.elapsed());
                     let wait = failed
                         .retry_after_ms
-                        .and_then(|delay| retry_delay(self.used, delay, &self.jitter));
+                        .map(|delay| retry_delay(self.used, delay, base, &self.jitter))
+                        .filter(|wait| call.resend_fits(*wait));
                     if let Some(diagnostics) = &call.diagnostics {
                         diagnostics.finish_provider_attempt(
                             failed.outcome(),

@@ -141,7 +141,9 @@ fn memories_similar_deadline_bounds_admission() {
             assert!(
                 matches!(
                     error,
-                    OpError::RecallInterrupted(brain_planner::executor::QueryInterrupted::Deadline)
+                    OpError::RecallInterrupted(
+                        brain_planner::executor::QueryInterrupted::Deadline(_)
+                    )
                 ),
                 "{error:?}"
             );

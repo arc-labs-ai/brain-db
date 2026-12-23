@@ -265,7 +265,7 @@ impl<'a> Work<'a> {
     fn check<E>(&self) -> Result<(), Stop<E>> {
         match self.deadline.check() {
             Ok(()) => Ok(()),
-            Err(QueryInterrupted::Deadline) => {
+            Err(QueryInterrupted::Deadline(_)) => {
                 Err(Stop::Incomplete(EventIncompleteReason::DeadlineExceeded))
             }
             Err(cancelled) => Err(Stop::Failed(EventOperatorError::Interrupted(cancelled))),

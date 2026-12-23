@@ -195,6 +195,7 @@ fn bounds(share_bytes: u64, requests_in_flight: usize) -> RegistryBounds {
         ..resolve(&Probe::unconfigured(), &Overrides::default())
     };
     RegistryBounds::for_shard(&machine, requests_in_flight)
+        .with_service_deadline(Duration::from_secs(2))
 }
 
 fn run_on_shard<F: Future<Output = ()> + 'static>(make: impl FnOnce() -> F + Send + 'static) {
@@ -1553,7 +1554,7 @@ fn a_continuation_is_refused_queue_full_when_the_seat_stays_held_past_the_lane_l
             refusal,
             ContinuationRefusal::Backpressure(error) if error.cause() == BackpressureCause::QueueFull
         ));
-        assert!(started.elapsed() >= registry.bounds().lane_max_wait());
+        assert!(started.elapsed() >= registry.bounds().service_deadline());
         assert_eq!(
             background_refusals(&registry, BackpressureCause::QueueFull),
             1

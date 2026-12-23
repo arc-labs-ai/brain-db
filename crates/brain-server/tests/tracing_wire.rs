@@ -33,6 +33,7 @@ async fn traceparent_becomes_brain_span_parent() {
         }),
         idempotency_key: None,
         client_request_id: None,
+        timeout_ms: None,
     };
     let (answer, body) = call(&mut client, 3, list(), metadata).await;
     assert!(matches!(body, ResponseBody::SpaceList(_)));

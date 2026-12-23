@@ -193,10 +193,6 @@ pub struct LexicalRetrieverConfig {
     pub bm25_k1: f32,
     pub bm25_b: f32,
     pub min_score: Option<f32>,
-    /// A soft budget this retriever never reads: a query runs to completion,
-    /// so a late result still reaches fusion. The request deadline is the
-    /// only hard stop.
-    pub timeout_ms: u32,
 }
 
 impl Default for LexicalRetrieverConfig {
@@ -206,7 +202,6 @@ impl Default for LexicalRetrieverConfig {
             bm25_k1: 1.2,
             bm25_b: 0.75,
             min_score: None,
-            timeout_ms: 50,
         }
     }
 }

@@ -206,7 +206,6 @@ pub fn search_scoped_memories(
             include_tombstoned: false,
             ..Default::default()
         }),
-        ..Default::default()
     };
     let hits = semantic
         .retrieve(

@@ -59,8 +59,7 @@ pub use graph_retriever::{
     proximity_score, validate_depth as validate_graph_depth, Direction, GraphAnchor, GraphError,
     GraphQuery, GraphRetriever, GraphRetrieverConfig, GraphScope,
     DEFAULT_DEPTH as GRAPH_DEFAULT_DEPTH, DEFAULT_MAX_BRANCHING as GRAPH_DEFAULT_MAX_BRANCHING,
-    DEFAULT_TIMEOUT_MS as GRAPH_DEFAULT_TIMEOUT_MS, DEFAULT_TOP_K as GRAPH_DEFAULT_TOP_K,
-    MAX_DEPTH_HARD_CAP as GRAPH_MAX_DEPTH_HARD_CAP,
+    DEFAULT_TOP_K as GRAPH_DEFAULT_TOP_K, MAX_DEPTH_HARD_CAP as GRAPH_MAX_DEPTH_HARD_CAP,
 };
 pub use hnsw::{HnswError, HnswIndex};
 pub use hype_hnsw::{
@@ -82,8 +81,7 @@ pub use semantic_retriever::{
     validate_filters_for_scope as validate_semantic_filters, SemanticError, SemanticFilters,
     SemanticFiltersConfigSlot, SemanticQuery, SemanticRetrieval, SemanticRetriever,
     SemanticRetrieverConfig, SemanticScope, DEFAULT_EF_SEARCH as SEMANTIC_DEFAULT_EF_SEARCH,
-    DEFAULT_TIMEOUT_MS as SEMANTIC_DEFAULT_TIMEOUT_MS, DEFAULT_TOP_K as SEMANTIC_DEFAULT_TOP_K,
-    EF_SEARCH_MAX as SEMANTIC_EF_SEARCH_MAX,
+    DEFAULT_TOP_K as SEMANTIC_DEFAULT_TOP_K, EF_SEARCH_MAX as SEMANTIC_EF_SEARCH_MAX,
 };
 pub use shared::{
     EraseReport, FlushReport, PendingAdmissionError, PendingCapacity, PendingMutation,

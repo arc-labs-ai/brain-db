@@ -126,7 +126,7 @@ impl PreparedPlan {
         match result {
             Err(OpError::ExecError(
                 ExecError::ReasoningBudget
-                | ExecError::ReasoningInterrupted(QueryInterrupted::Deadline),
+                | ExecError::ReasoningInterrupted(QueryInterrupted::Deadline(_)),
             )) => Self::timeout(),
             Err(OpError::ExecError(ExecError::ReasoningInterrupted(cause))) => {
                 Err(OpError::RecallInterrupted(cause))

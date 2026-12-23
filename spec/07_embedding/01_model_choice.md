@@ -15,7 +15,7 @@ Properties the engine holds every deployment to, whatever the endpoint:
 | Output normalization | L2, applied here. A row's magnitude is checked and the row is re-normalized before it leaves the dispatcher; the endpoint's promise about its own output is not taken on trust |
 | Row encoding | base64 of raw little-endian `f32`, or a decimal JSON array. Both are read; a row in neither shape is a decode failure |
 | Inputs per request | the provider's own array limit. `OpenAiEmbeddings` reports 2048 and a wider batch is split rather than refused |
-| Request timeout | 30 s, compiled in. An embed is on the write path ahead of the ack, so this is what a client waits before being told the write failed |
+| Request timeout | the service deadline, `[server] request_deadline_ms` (30 s by default). An embed is on the write path ahead of the ack and on the read path ahead of the answer, so a client waits no longer than its request's deadline |
 | Round-trip latency | a property of the endpoint and the path to it, measured per deployment, not a contract ([`02_inference_pipeline.md`](02_inference_pipeline.md) §19) |
 
 Properties that are the endpoint's and not this engine's: the tokenizer, the maximum input length, the architecture, the precision the kernel runs at, and the retrieval quality. None of them is configurable here and none is asserted here.

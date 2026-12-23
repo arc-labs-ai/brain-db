@@ -80,6 +80,10 @@ pub struct RequestEnvelope {
     pub idempotency_key: Option<[u8; 16]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_request_id: Option<ClientRequestId>,
+    /// Milliseconds the client waits for the answer, from when it sent the
+    /// request. The request's deadline when present; zero is malformed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<std::num::NonZeroU32>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -206,6 +210,13 @@ pub struct ResponseEnvelope {
 }
 
 impl RequestEnvelope {
+    /// How long the client waits for the answer, when it said.
+    #[must_use]
+    pub fn client_timeout(&self) -> Option<std::time::Duration> {
+        self.timeout_ms
+            .map(|ms| std::time::Duration::from_millis(u64::from(ms.get())))
+    }
+
     /// Append the metadata map before writing the body's CBOR.
     pub fn encode_into(&self, buffer: &mut Vec<u8>) -> Result<(), ProtocolError> {
         if self
@@ -246,6 +257,27 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
+
+    #[test]
+    fn a_client_timeout_round_trips_and_zero_is_malformed() {
+        let envelope = RequestEnvelope {
+            timeout_ms: std::num::NonZeroU32::new(1_500),
+            ..RequestEnvelope::default()
+        };
+        let mut payload = Vec::new();
+        envelope.encode_into(&mut payload).unwrap();
+        let (decoded, tail) = RequestEnvelope::decode_prefix(&payload).unwrap();
+        assert!(tail.is_empty());
+        assert_eq!(
+            decoded.client_timeout(),
+            Some(std::time::Duration::from_millis(1_500))
+        );
+        assert_eq!(RequestEnvelope::default().client_timeout(), None);
+
+        let mut zero = Vec::new();
+        write_cbor(&BTreeMap::from([("timeout_ms", 0u32)]), &mut zero);
+        assert!(RequestEnvelope::decode_prefix(&zero).is_err());
+    }
 
     #[test]
     fn memories_envelope_client_request_id() {

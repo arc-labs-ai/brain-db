@@ -2471,9 +2471,9 @@ pub mod tests {
         let scope = recall_error_test_scope();
         let cases = [
             (
-                QueryInterrupted::Deadline.into(),
+                QueryInterrupted::Deadline(brain_core::deadline::DeadlineStage::Execute).into(),
                 ErrorCode::QueryTimeout,
-                "query deadline has elapsed",
+                "query deadline elapsed during execute",
             ),
             (
                 QueryInterrupted::Cancelled.into(),

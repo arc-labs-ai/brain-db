@@ -547,17 +547,22 @@ async fn fallback_and_structured_replies_validate_the_original_constraints() {
 }
 
 #[test]
-fn backoff_has_three_exponential_jittered_delays_and_respects_retry_after() {
+fn backoff_doubles_from_the_provider_pace_and_respects_retry_after() {
     let jitter = RandomState::new();
-    for (retry, base) in [1000, 2000, 4000].into_iter().enumerate() {
-        let delay = retry_delay(retry, 0, &jitter).unwrap().as_millis();
-        assert!((base..=base + base / 4).contains(&delay));
+    let pace = Duration::from_millis(400);
+    for retry in 0..8u32 {
+        let ceiling = pace * (1 << retry);
+        let delay = retry_delay(retry, 0, pace, &jitter);
+        assert!(
+            delay >= ceiling / 2 && delay <= ceiling,
+            "{delay:?} outside [{:?}, {ceiling:?}]",
+            ceiling / 2
+        );
         assert_eq!(
-            retry_delay(retry, 9000, &jitter),
-            Some(Duration::from_secs(9))
+            retry_delay(retry, 900_000, pace, &jitter),
+            Duration::from_secs(900)
         );
     }
-    assert_eq!(retry_delay(3, 9000, &jitter), None);
     for status in [408, 409, 429, 500, 502, 503, 504, 529] {
         assert!(AttemptError::http(status, 0).retry_after_ms.is_some());
     }
@@ -587,6 +592,32 @@ async fn transient_response_waits_for_retry_after_and_receipts_each_attempt() {
     assert_eq!(detail["attempts"][0]["retry_in_ms"], 1400);
     assert_eq!(detail["attempts"][1]["http_status"], 200);
     assert_eq!(requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_resend_the_call_deadline_cannot_fit_is_never_sent() {
+    for status in [429, 503] {
+        let mut busy = Reply::error(status, "busy");
+        busy.retry_after = Some("5");
+        let (url, requests) = server(vec![
+            busy,
+            Reply::json(200, text(r#"{"entities":["otter"]}"#, "end_turn")),
+        ])
+        .await;
+        let mut request = structured();
+        request.timeout = Duration::from_secs(2);
+        let started = std::time::Instant::now();
+        let refused = client(&url, "fake-key").complete(request).await;
+        assert!(
+            refused.is_err(),
+            "{status}: the resend would end past the deadline"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{status}: waited past the deadline"
+        );
+        assert_eq!(requests.lock().unwrap().len(), 1, "{status}");
+    }
 }
 
 #[tokio::test]

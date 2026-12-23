@@ -330,17 +330,26 @@ plan and lowering failures use `Internal` (`0x0080`).
 `crates/brain-protocol/src/shared/enums.rs:534–544`,
 `../brain-edge/src/error/mod.rs:142`)
 
-The shard dispatcher sets a single 30-second deadline for resident RECALL at
-dispatch, before queueing the request on the shard. Cue preparation and worker
-entry share that budget. Binding and execution receive the same expiry instant.
-(`crates/brain-server/src/shard/mod.rs:2265–2278,6381–6388`,
-`crates/brain-server/src/shard/space_operations.rs:1344–1368`,
-`crates/brain-planner/src/executor/query_context.rs:18–33`,
-`crates/brain-ops/src/handlers/recall.rs:425–455`)
+The shard handle resolves the request's deadline at dispatch, before queueing
+the request on the shard: the envelope's `timeout_ms` when the client sent one,
+else the configured `[server] request_deadline_ms` (default 30 s, the HTTP edge's
+own request timeout). Cue preparation, space residency and resident statement
+vectors each wait for their share of what remains: the stage's measured mean
+duration on this shard against the measured mean duration of itself and every
+stage still to run (equal shares until each is measured). Execution runs to the
+deadline itself. A shorter deadline shortens every stage's wait in proportion.
+A residency wait that outlasts its share is refused as any residency wait past
+its limit is, with the registry's backpressure and retry estimate.
+(`crates/brain-core/src/deadline.rs`,
+`crates/brain-server/src/shard/mod.rs` `dispatch_operation`,
+`crates/brain-server/src/shard/space_operations/recall_stages.rs`,
+`crates/brain-server/src/shard/space_operations/reads.rs` `recall`)
 
 During execution, expiry or cancellation stops work at the next checkpoint.
 Expiry ends the stream with one terminal native ERROR frame carrying
-`QueryTimeout` (`0x0160`, `Unavailable`) and zero result hits. Cancellation
+`QueryTimeout` (`0x0160`, `Unavailable`) and zero result hits; its message
+names the stage the deadline ran out in (`cue_embed`, `residency`,
+`statement_vectors`, `execute`). Cancellation
 ends the stream with `Cancelled` (`0x0085`) and zero result hits.
 (`crates/brain-planner/src/executor/resident_exact_recall.rs:781–842`,
 `crates/brain-server/src/network/dispatch.rs:1398–1399`,

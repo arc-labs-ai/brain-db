@@ -3889,7 +3889,9 @@ mod tests {
                 ErrorCodeWire::UnrecoverableInternal,
             ),
             (
-                OpError::RecallInterrupted(QueryInterrupted::Deadline),
+                OpError::RecallInterrupted(QueryInterrupted::Deadline(
+                    brain_core::deadline::DeadlineStage::Execute,
+                )),
                 ErrorCodeWire::QueryTimeout,
             ),
             (
@@ -3966,7 +3968,7 @@ mod tests {
 
         for (cause, code, category) in [
             (
-                QueryInterrupted::Deadline,
+                QueryInterrupted::Deadline(brain_core::deadline::DeadlineStage::Execute),
                 0x0160,
                 ErrorCategoryWire::Unavailable,
             ),

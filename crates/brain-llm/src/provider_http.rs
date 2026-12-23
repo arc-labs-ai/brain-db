@@ -103,18 +103,27 @@ pub fn transient_http_status(status: u16) -> bool {
     matches!(status, 408 | 409 | 429 | 500 | 502 | 503 | 504 | 529)
 }
 
+/// The wait before resend number `retry`, counted from zero: the provider's
+/// own `Retry-After` when that is longer, else exponential backoff with equal
+/// jitter from `base` — half of `base · 2^retry` plus a uniform draw from the
+/// other half (M. Brooker, "Exponential Backoff And Jitter", AWS Architecture
+/// Blog, 2015). `base` is the provider's own pace: its measured call latency,
+/// or the failed attempt's duration when that is longer. Whether the resend
+/// is sent at all is the caller's deadline's decision, not a count.
 pub fn retry_delay(
-    retry: usize,
+    retry: u32,
     retry_after_ms: u64,
+    base: Duration,
     jitter: &std::collections::hash_map::RandomState,
-) -> Option<Duration> {
+) -> Duration {
     use std::hash::BuildHasher;
 
-    let base_ms = *[1000, 2000, 4000].get(retry)?;
-    let jitter_ms = jitter.hash_one(retry) % (base_ms / 4 + 1);
-    Some(Duration::from_millis(
-        (base_ms + jitter_ms).max(retry_after_ms),
-    ))
+    let ceiling = base.saturating_mul(1u32.checked_shl(retry).unwrap_or(u32::MAX));
+    let half = ceiling / 2;
+    let spread = u64::try_from(half.as_nanos()).unwrap_or(u64::MAX);
+    let drawn = Duration::from_nanos(jitter.hash_one(retry) % spread.saturating_add(1));
+    half.saturating_add(drawn)
+        .max(Duration::from_millis(retry_after_ms))
 }
 
 /// Run schema compilation and validation off the network workers. Running

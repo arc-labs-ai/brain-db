@@ -616,7 +616,7 @@ mod tests {
                 8,
             ),
             Err(OpError::RecallInterrupted(
-                brain_planner::executor::QueryInterrupted::Deadline
+                brain_planner::executor::QueryInterrupted::Deadline(_)
             ))
         ));
     }

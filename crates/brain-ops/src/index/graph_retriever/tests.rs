@@ -1852,7 +1852,7 @@ mod tenant_isolation {
         let retriever = make_retriever(stores);
         let config = GraphRetrieverConfig {
             max_branching: 10_000,
-            timeout_ms: 5,
+            deadline: Some(std::time::Instant::now() + std::time::Duration::from_millis(5)),
             ..caller_config()
         };
         let result = retriever

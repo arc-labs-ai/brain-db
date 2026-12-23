@@ -780,7 +780,7 @@ impl<J: LaneWork> SpaceRegistry<J> {
     where
         F: LaneRunnerFactory<J>,
     {
-        let waits_until = Instant::now() + self.bounds.lane_max_wait();
+        let waits_until = Instant::now() + self.bounds.service_deadline();
         let (_, request) = self.on_resident_lane(key, identity, |lane| {
             lane.request_background_seat()
                 .map_err(ContinuationRefusal::Backpressure)
@@ -862,9 +862,10 @@ impl<J: LaneWork> SpaceRegistry<J> {
     }
 
     /// The latest instant a background job admitted now waits for its
-    /// lane's seat: `deadline`, or the lane's own limit when that is sooner.
+    /// lane's seat: `deadline`, or the service deadline from now when that is
+    /// sooner.
     fn background_waits_until(&self, deadline: Instant) -> Instant {
-        deadline.min(Instant::now() + self.bounds.lane_max_wait())
+        deadline.min(Instant::now() + self.bounds.service_deadline())
     }
 
     fn start_driver<F>(self: &Arc<Self>, admission: LaneAdmission, slot: Arc<Slot<J>>, run: F)

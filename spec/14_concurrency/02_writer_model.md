@@ -62,9 +62,9 @@ When every permit is out the shard parks on `recv_async()`. Requests stay in the
 
 ### 4.1 Space write-lane deadlines
 
-An admitted exact-space write can wait to start for at most `lane_max_wait`. If it reaches that limit before it starts, the server answers `Overloaded` with cause `QueueDeadline` and a positive `retry_after_ms`. The expired write never runs.
+An admitted exact-space write can wait to start until its request's deadline, or, when it carries none, for the service deadline (`[server] request_deadline_ms`) from when it starts waiting. If it reaches that limit before it starts, the server answers `Overloaded` with cause `QueueDeadline` and a positive `retry_after_ms`. The expired write never runs.
 
-Once the write starts, the server awaits its outcome even if `lane_max_wait` elapses. The write lane never refuses a started write on its queue deadline.
+Once the write starts, the server awaits its outcome even if that deadline passes. The write lane never refuses a started write on its queue deadline.
 
 ## 5. The WAL-drain channel
 

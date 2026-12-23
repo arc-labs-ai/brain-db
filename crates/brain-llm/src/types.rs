@@ -86,7 +86,9 @@ pub struct LlmRequest {
 
 impl LlmRequest {
     /// New request with the provider's default output budget and temperature,
-    /// 30-second timeout. Override fields with field assignment.
+    /// timed out at the service deadline. Override fields with field
+    /// assignment; a caller with a request deadline of its own sets the time
+    /// that remains of it.
     pub fn new(model: impl Into<String>, user_text: impl Into<String>) -> Self {
         Self {
             model: model.into(),
@@ -98,7 +100,7 @@ impl LlmRequest {
             response_schema: None,
             temperature: 0.0,
             max_tokens: 0,
-            timeout: std::time::Duration::from_secs(30),
+            timeout: brain_core::deadline::service().duration(),
         }
     }
 

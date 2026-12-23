@@ -253,6 +253,7 @@ fn request_envelope(opcode: Opcode) -> Option<RequestEnvelope> {
                 }),
                 idempotency_key: Some([0x33; 16]),
                 client_request_id: None,
+                timeout_ms: None,
             }
         } else {
             RequestEnvelope::default()

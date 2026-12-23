@@ -536,10 +536,35 @@ pub struct ServerConfig {
     /// cleartext. Turn it on only when nothing forwards to the port.
     #[serde(default = "default_loopback_confidential")]
     pub loopback_confidential: bool,
+    /// Milliseconds a request may take when its client sends no `timeout_ms`
+    /// of its own; every wait the request causes ends by then. Default
+    /// 30 000: Brain's callers are the HTTP edge, whose request timeout
+    /// defaults to 30 s, and native clients, whose connection read timeout is
+    /// 30 s, so work past it produces an answer nobody reads.
+    #[serde(default = "default_request_deadline_ms")]
+    pub request_deadline_ms: std::num::NonZeroU32,
 }
 
 fn default_loopback_confidential() -> bool {
     false
+}
+
+fn default_request_deadline_ms() -> std::num::NonZeroU32 {
+    let default = brain_core::deadline::ServiceDeadline::DEFAULT.duration();
+    u32::try_from(default.as_millis())
+        .ok()
+        .and_then(std::num::NonZeroU32::new)
+        .expect("the shipped service deadline is a nonzero u32 of milliseconds")
+}
+
+impl ServerConfig {
+    /// The deadline of a request whose client sends none.
+    pub fn request_deadline(&self) -> brain_core::deadline::ServiceDeadline {
+        brain_core::deadline::ServiceDeadline::new(std::time::Duration::from_millis(u64::from(
+            self.request_deadline_ms.get(),
+        )))
+        .expect("a nonzero request deadline")
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
@@ -2652,6 +2677,7 @@ impl Config {
                 admin_addr: "127.0.0.1:0".parse().expect("addr"),
                 tls: TlsConfig::default(),
                 loopback_confidential: default_loopback_confidential(),
+                request_deadline_ms: default_request_deadline_ms(),
             },
             storage: StorageConfig {
                 data_dir: PathBuf::from("/tmp/brain-test"),

@@ -718,9 +718,6 @@ impl<'a> ScopedRecallInventory<'a> {
             for sense in senses {
                 budget.probe()?;
                 edges.clear();
-                // Each row read costs a lookup and its admission at least one
-                // more, so half the probes left bound the rows one range may
-                // read within the allowance.
                 let take = u32::try_from(budget.probes_left() / 2).unwrap_or(u32::MAX);
                 let read = step.edges(entity, *sense, end, take, &mut edges)?;
                 budget.spend(read.lookups as usize)?;

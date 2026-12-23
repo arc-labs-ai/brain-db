@@ -39,6 +39,7 @@ fn bounds(share_bytes: u64, requests_in_flight: usize) -> RegistryBounds {
         ..resolve(&Probe::unconfigured(), &Overrides::default())
     };
     RegistryBounds::for_shard(&machine, requests_in_flight)
+        .with_service_deadline(std::time::Duration::from_secs(2))
 }
 
 fn owner_with(

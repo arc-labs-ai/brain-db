@@ -116,7 +116,7 @@ impl PreparedReason {
         match result {
             Err(OpError::ExecError(
                 ExecError::ReasoningBudget
-                | ExecError::ReasoningInterrupted(QueryInterrupted::Deadline),
+                | ExecError::ReasoningInterrupted(QueryInterrupted::Deadline(_)),
             )) => Self::timeout(&self.claim),
             Err(OpError::ExecError(ExecError::ReasoningInterrupted(cause))) => {
                 Err(OpError::RecallInterrupted(cause))

@@ -71,9 +71,6 @@ use crate::types::{LlmRequest, LlmResponse, LlmRole};
 /// `response_format = json_schema`.
 const STRUCTURED_OUTPUT_NAME: &str = "brain_extractor_output";
 const MAX_ERROR_BODY_BYTES: usize = 16 * 1024;
-/// Resends of one completion the provider refused for rate; a refusal past
-/// them reaches the caller, whose queue defers the work.
-const MAX_THROTTLE_RETRIES: usize = 3;
 const RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
 const READ_IDLE: ReadIdle = ReadIdle::new(PROVIDER_READ_IDLE);
 
@@ -323,7 +320,6 @@ impl OpenAIClient {
                 ) {
                     body.response_format = Some(OpenAIResponseFormat::JsonObject);
                 }
-                let mut retries = 0;
                 let (mut resp, relaxed) = loop {
                     // Ask for every feature the model has yet to refuse and
                     // drop only the features it refuses on this call. Pass any
@@ -375,12 +371,10 @@ impl OpenAIClient {
                         Some(Throttle::Rate | Throttle::Ramp) => {
                             // The resend is admitted again, so it waits out the
                             // key's pause and fits the window the refusal shrank.
-                            let resend = retry_at
-                                .filter(|at| retries < MAX_THROTTLE_RETRIES && admitted.fits(*at));
+                            let resend = retry_at.filter(|at| admitted.fits(*at));
                             if resend.is_none() {
                                 return Err(LlmError::RateLimit { retry_after_ms });
                             }
-                            retries += 1;
                             admitted.readmit().await?;
                         }
                         Some(Throttle::Overloaded) | None => {

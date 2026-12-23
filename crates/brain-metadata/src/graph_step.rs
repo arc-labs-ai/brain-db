@@ -23,9 +23,8 @@ use crate::tables::statement::{
     StatementMetadata, STATEMENTS_BY_CELL_TABLE, STATEMENTS_BY_OBJECT_ENTITY_TABLE,
 };
 
-/// Most admitted evidence memories one edge carries, in source order: what a
-/// path edge can send on the wire.
-pub const STEP_EVIDENCE: usize = brain_protocol::ops::memory::MAX_EDGE_MEMORIES;
+/// Most admitted evidence memories one edge carries, in source order.
+pub const STEP_EVIDENCE: usize = 2;
 
 /// The world-time instant a read judges validity windows at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -405,7 +404,6 @@ impl<'t> StepRead<'t> {
         }
         let mut sources = 0_u32;
         let mut evidence = SmallVec::new();
-        // Inline storage only; a claim citing more memories spills to the heap.
         let mut cited: SmallVec<[MemoryId; 8]> = SmallVec::new();
         for entry in &claim.evidence_inline {
             let source = MemoryId::from_be_bytes(entry.memory_id_bytes);

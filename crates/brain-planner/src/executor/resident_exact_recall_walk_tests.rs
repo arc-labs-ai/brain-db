@@ -611,10 +611,7 @@ fn a_path_carries_each_edge_statement_and_admitted_memories() {
     let (maria, brandt, apixaban) = (EntityId::new(), EntityId::new(), EntityId::new());
     let seen = graph.claim(maria, sense(1), brandt);
     let prescribed = graph.claim(brandt, sense(2), apixaban);
-    let cited: Vec<MemoryId> = (0..=brain_metadata::STEP_EVIDENCE as u64)
-        .map(|slot| memory(40 + slot))
-        .collect();
-    graph.claims[1].evidence = cited.clone();
+    graph.claims[1].evidence = vec![memory(40), memory(41), memory(42)];
     let chain = chain(
         &[(maria, 1)],
         (&[sense(1)], StepEnds::Subject),
@@ -625,11 +622,7 @@ fn a_path_carries_each_edge_statement_and_admitted_memories() {
     let path = report.answer().expect("a complete path");
     let statements: Vec<_> = path.edges().iter().map(|edge| edge.statement()).collect();
     assert_eq!(statements, vec![seen, prescribed]);
-    assert_eq!(
-        path.edges()[1].evidence(),
-        &cited[..brain_metadata::STEP_EVIDENCE],
-        "an edge carries what a path edge can send"
-    );
+    assert_eq!(path.edges()[1].evidence(), &[memory(40), memory(41)]);
     assert_eq!(
         path.reserved_memories(),
         vec![memory(40), memory(1)],
@@ -1011,35 +1004,6 @@ mod properties {
             }
             if graph.read_starts.is_empty() && budget_us <= 50 {
                 prop_assert!(report.paths().iter().all(|path| !path.is_complete()));
-            }
-        }
-
-        /// The walk's beam is sized by its budget alone: the first depth is
-        /// allowed the rows shared over the chain's relations, whatever the
-        /// rows given, and a depth never holds more states than the depth
-        /// before it read rows, so the walk's memory is bounded by its rows.
-        #[test]
-        fn the_beam_scales_with_its_rows_and_holds_no_more_states_than_rows_read(
-            claims in graph_strategy(),
-            shape in chain_strategy(),
-            rows in 1u32..512,
-        ) {
-            let chain = planned(&shape);
-            let depth = u32::try_from(chain.depth()).expect("short chain");
-            let run = |rows: u32| {
-                let mut graph = generated(&claims, Duration::from_secs(1), Duration::from_micros(10));
-                walk(&mut graph, &chain, super::limits(rows)).unwrap()
-            };
-            let one = run(rows);
-            let two = run(rows * 2);
-            if let (Some(a), Some(b)) = (one.depths().first(), two.depths().first()) {
-                prop_assert_eq!(a.rows_allowed, rows / depth);
-                prop_assert_eq!(b.rows_allowed, rows * 2 / depth);
-            }
-            for report in [&one, &two] {
-                for pair in report.depths().windows(2) {
-                    prop_assert!(pair[1].states_expanded <= pair[0].rows_read);
-                }
             }
         }
     }

@@ -813,7 +813,13 @@ mod probe {
         };
         let mut out = io::stdout().lock();
         let findings = if let Some(socket) = socket {
-            match brain_server::detect_on_socket(socket, &args.worker_model, input) {
+            let progress_stall = std::time::Duration::from_secs(u64::from(
+                brain_server::config::ExtractionWorkerConfig::default()
+                    .progress_stall_sec
+                    .get(),
+            ));
+            match brain_server::detect_on_socket(socket, &args.worker_model, input, progress_stall)
+            {
                 Ok(findings) => findings,
                 Err(error) => {
                     let reason = classifier_failure_code(error.as_ref());

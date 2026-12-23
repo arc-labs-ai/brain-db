@@ -992,11 +992,14 @@ fn transact(
 }
 
 /// Run grouped detection against an already listening worker, retrying overload
-/// within the detection deadline and the extraction attempt budget.
+/// within the detection deadline and the extraction attempt budget. A worker
+/// that sends nothing for `progress_stall` (`[extraction.worker]
+/// progress_stall_sec`) has stalled.
 pub fn detect_on_socket(
     socket: &Path,
     model: &str,
     input: DetectInput<'_>,
+    progress_stall: Duration,
 ) -> Result<StageOutput<DetectedSpans>, Box<dyn std::error::Error>> {
     // A diagnostic client uses the same grouped request and response checks as
     // the managed worker client. It does not own the worker process.
@@ -1024,7 +1027,13 @@ pub fn detect_on_socket(
     let mut delay = RESTART_BACKOFF;
     let mut attempt = 1;
     let findings = loop {
-        match detect_socket_attempt(socket, &request, deadline, grouped.max_findings()) {
+        match detect_socket_attempt(
+            socket,
+            &request,
+            deadline,
+            progress_stall,
+            grouped.max_findings(),
+        ) {
             Err(error)
                 if matches!(
                     error.downcast_ref::<ExtractorError>(),
@@ -1060,6 +1069,7 @@ fn detect_socket_attempt(
     socket: &Path,
     request: &Request<'_>,
     deadline: Instant,
+    stall: Duration,
     max_findings: usize,
 ) -> Result<Vec<Vec<DetectedMatch>>, Box<dyn std::error::Error>> {
     let timeout_ms = remaining(deadline)?.as_millis().min(u128::from(u32::MAX)) as u32;
@@ -1078,7 +1088,6 @@ fn detect_socket_attempt(
         )
         .into());
     }
-    let stall = Duration::from_secs(30);
     let response = transact(
         UnixStream::connect(socket)?,
         &frame,

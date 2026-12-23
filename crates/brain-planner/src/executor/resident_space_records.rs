@@ -1019,7 +1019,7 @@ impl<'a> ReverseReadWork<'a> {
     fn can_probe(&mut self, stage: ReverseReadStage) -> bool {
         use brain_protocol::ops::memory::RecallTraceStop;
         let reason = match self.deadline.check() {
-            Err(QueryInterrupted::Deadline) => Some(RecallTraceStop::Deadline),
+            Err(QueryInterrupted::Deadline(_)) => Some(RecallTraceStop::Deadline),
             Err(QueryInterrupted::Cancelled) => Some(RecallTraceStop::Cancelled),
             Ok(()) if self.remaining.probes() == 0 => Some(RecallTraceStop::WorkLimit),
             Ok(()) => None,

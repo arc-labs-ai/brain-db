@@ -266,12 +266,19 @@ bodies. A malformed trace context is counted and ignored while the operation pro
 The optional `client_request_id` carries caller-supplied correlation metadata for
 every write, including memory supersede. When supplied, it must be a text string
 of 1–128 UTF-8 bytes. An empty or oversized value makes the request malformed.
+The optional `timeout_ms` is how long the client waits for the answer, in
+milliseconds from when it sent the request. It becomes the request's deadline;
+without it the request gets the server's `[server] request_deadline_ms`. Zero is
+malformed. Every stage of the request waits for its share of what remains of
+the deadline, and an operation whose deadline passes is refused with
+`QueryTimeout`, its message naming the stage that ran out.
 
 | struct | key (in order) | CBOR type | presence |
 |---|---|---|---|
 | RequestEnvelope | `trace_context` | map TraceContext | omitted when absent |
 | | `idempotency_key` | bstr(16) | omitted when absent |
 | | `client_request_id` | tstr (1–128 UTF-8 bytes) | omitted when absent |
+| | `timeout_ms` | uint (1–2³²−1) | omitted when absent |
 | TraceContext | `traceparent` | tstr(55) | required |
 | | `tracestate` | tstr | omitted when absent |
 | ResponseEnvelope | `server_request_id` | bstr(16) | required |

@@ -1705,7 +1705,9 @@ fn exact_recall_claims_interrupts_without_partial() {
     );
     assert!(matches!(
         result,
-        Err(QueryExecutionError::Interrupted(QueryInterrupted::Deadline))
+        Err(QueryExecutionError::Interrupted(
+            QueryInterrupted::Deadline(_)
+        ))
     ));
 }
 
@@ -4823,7 +4825,9 @@ fn exact_recall_interrupts_without_partial_results() {
             &plan,
             QueryDeadline::new(Instant::now(), Arc::clone(&cancelled))
         ),
-        Err(QueryExecutionError::Interrupted(QueryInterrupted::Deadline))
+        Err(QueryExecutionError::Interrupted(
+            QueryInterrupted::Deadline(_)
+        ))
     ));
 
     let foreign = SpaceIdentity::new(
@@ -4994,7 +4998,9 @@ fn exact_recall_interrupts_without_partial_results() {
     assert_eq!(predicates.get(), 1);
     assert!(matches!(
         result,
-        Err(QueryExecutionError::Interrupted(QueryInterrupted::Deadline))
+        Err(QueryExecutionError::Interrupted(
+            QueryInterrupted::Deadline(_)
+        ))
     ));
 
     let custom_rank = through_hydrate(ranked(), 8 * 1024 * 1024);

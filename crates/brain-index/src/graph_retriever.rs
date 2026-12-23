@@ -20,9 +20,6 @@ pub const MAX_DEPTH_HARD_CAP: u8 = 5;
 /// Default per-node child cap.
 pub const DEFAULT_MAX_BRANCHING: u32 = 200;
 
-/// Default per-query timeout.
-pub const DEFAULT_TIMEOUT_MS: u32 = 50;
-
 /// The graph-retrieval trait. Object-safe; consumers hold an
 /// `Arc<dyn GraphRetriever>`.
 pub trait GraphRetriever: Send + Sync {
@@ -124,7 +121,10 @@ pub struct GraphRetrieverConfig {
     pub top_k: usize,
     pub max_depth: u8,
     pub max_branching: u32,
-    pub timeout_ms: u32,
+    /// The caller's request deadline: the walk stops expanding at it and
+    /// ranks what it has. With none, the walk is bounded by its visit budget
+    /// alone.
+    pub deadline: Option<std::time::Instant>,
     /// The caller's owning namespace (tenant) — the outer half of the
     /// `(namespace, space)` scope. The graph walk reads scoped secondary
     /// indexes (statement-by-subject, relation directional), so the
@@ -263,7 +263,7 @@ impl Default for GraphRetrieverConfig {
             top_k: DEFAULT_TOP_K,
             max_depth: DEFAULT_DEPTH,
             max_branching: DEFAULT_MAX_BRANCHING,
-            timeout_ms: DEFAULT_TIMEOUT_MS,
+            deadline: None,
             caller_namespace: Self::UNSCOPED,
             caller_space_bytes: [0u8; 16],
             namespace_wide: false,

@@ -62,7 +62,7 @@
 //!
 use redb::ReadableTable;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use brain_core::SubjectRef;
 use brain_core::{
@@ -237,11 +237,9 @@ fn walk(
     // cross-tenant existence oracle.
     check_anchor_exists(rtxn, scope, mode, anchor)?;
 
-    // Bounded latency + memory: the walk stops expanding once the wall
-    // clock or the total-visited budget is spent and ranks what it has.
-    let start = Instant::now();
-    let timeout = Duration::from_millis(u64::from(config.timeout_ms));
-
+    // Bounded latency + memory: the walk stops expanding once the caller's
+    // deadline passes or the total-visited budget is spent and ranks what it
+    // has.
     let mut visited: HashSet<NodeRef> = HashSet::new();
     // `(node, hop, edge_weight_into_node)`. Anchor enters with
     // weight 1.0 (unused — it's never emitted).
@@ -255,14 +253,17 @@ fn walk(
 
     while let Some((node, d, weight_in)) = frontier.pop_front() {
         // Termination guards, checked before any work on this node: a
-        // dense subgraph cannot outlast the time budget, and total node
+        // dense subgraph cannot outlast the request deadline, and total node
         // expansion is capped. Both return the partial result rather than
         // erroring so a legitimate large intra-tenant walk still yields
         // its top hits.
         if visited.len() >= MAX_TOTAL_VISITED {
             break;
         }
-        if config.timeout_ms > 0 && start.elapsed() >= timeout {
+        if config
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
             break;
         }
 

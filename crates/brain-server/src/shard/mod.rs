@@ -357,7 +357,8 @@ struct DispatchWork {
     credential: Option<RecallCredential>,
     req: RequestBody,
     caller: brain_ops::RequestCaller,
-    query_deadline_at: Option<std::time::Instant>,
+    /// The request's deadline, resolved when it was dispatched.
+    deadline: brain_core::deadline::RequestDeadline,
     reply_tx: oneshot::Sender<ShardReply>,
     metadata: brain_protocol::envelope::RequestEnvelope,
     clock: brain_telemetry::StageClock,
@@ -2717,18 +2718,18 @@ impl ShardHandle {
         clock: brain_telemetry::StageClock,
         credential: Option<RecallCredential>,
     ) -> Result<ShardReply, DispatchError> {
-        let query_deadline_at = matches!(
-            &req,
-            RequestBody::Recall(_) | RequestBody::QueryExplain(_) | RequestBody::MemorySimilar(_)
-        )
-        .then(|| std::time::Instant::now() + std::time::Duration::from_secs(30));
+        let deadline = brain_core::deadline::RequestDeadline::resolve(
+            std::time::Instant::now(),
+            metadata.client_timeout(),
+            brain_core::deadline::service(),
+        );
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send_async(ShardRequest::DispatchOp(Box::new(DispatchWork {
                 credential,
                 req,
                 caller,
-                query_deadline_at,
+                deadline,
                 reply_tx,
                 parent_span,
                 metadata,
@@ -7764,7 +7765,7 @@ async fn shard_main_loop(
                     credential,
                     req,
                     caller,
-                    query_deadline_at,
+                    deadline,
                     reply_tx,
                     parent_span,
                     metadata,
@@ -8126,7 +8127,7 @@ async fn shard_main_loop(
                                     .memory_similar(
                                         caller,
                                         request,
-                                        query_deadline_at.expect("MEMORY_SIMILAR has a dispatch deadline"),
+                                        deadline.expires_at(),
                                     )
                                     .await
                                     .map(|response| brain_ops::DispatchOutcome::single(
@@ -8142,7 +8143,7 @@ async fn shard_main_loop(
                                     .explain(
                                         caller,
                                         request,
-                                        query_deadline_at.expect("QUERY_EXPLAIN has a dispatch deadline"),
+                                        deadline.expires_at(),
                                     )
                                     .await
                                     .map(|response| brain_ops::DispatchOutcome::single(
@@ -8158,7 +8159,7 @@ async fn shard_main_loop(
                                         request,
                                         id,
                                         &authorized_ops,
-                                        query_deadline_at.expect("RECALL has a dispatch deadline"),
+                                        deadline.expires_at(),
                                         &clock,
                                         credential,
                                     )

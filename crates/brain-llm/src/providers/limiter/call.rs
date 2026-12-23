@@ -152,11 +152,22 @@ impl AdmittedCall {
         Ok(())
     }
 
-    /// Whether a resend at `at` still leaves the call time to finish.
+    /// Whether a resend at `at` still leaves the call time to finish: one
+    /// attempt at the key's measured call latency ends by the call's deadline.
     pub fn fits(&self, at: Instant) -> bool {
-        let expected = self.limiter.summary().limit.latency_ms;
-        self.deadline
-            .is_none_or(|deadline| at + Duration::from_millis(expected) < deadline)
+        let now = Instant::now();
+        self.deadline.is_none_or(|deadline| {
+            brain_core::deadline::RequestDeadline::at(deadline).admits_attempt(
+                now,
+                at.saturating_duration_since(now),
+                self.expected_latency(),
+            )
+        })
+    }
+
+    /// The key's measured call latency.
+    pub fn expected_latency(&self) -> Duration {
+        Duration::from_millis(self.limiter.summary().limit.latency_ms)
     }
 }
 

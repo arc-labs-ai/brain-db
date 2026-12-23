@@ -41,6 +41,7 @@ pub struct RegistryBounds {
     limits: SpaceRegistryBounds,
     write_budget_bytes: NonZeroU64,
     event_cursor_idle: Duration,
+    service_deadline: Duration,
 }
 
 impl RegistryBounds {
@@ -55,6 +56,17 @@ impl RegistryBounds {
             limits: space_registry_bounds(machine, requests_in_flight),
             write_budget_bytes: WriteBudget::capacity_for(machine),
             event_cursor_idle: Self::EVENT_CURSOR_IDLE,
+            service_deadline: brain_core::deadline::service().duration(),
+        }
+    }
+
+    /// These bounds with lane waits of requests that carry no deadline of
+    /// their own bounded by `deadline`.
+    #[cfg(test)]
+    pub fn with_service_deadline(self, deadline: Duration) -> Self {
+        Self {
+            service_deadline: deadline,
+            ..self
         }
     }
 
@@ -127,10 +139,11 @@ impl RegistryBounds {
         at_least_one(self.limits.max_resident())
     }
 
-    /// How long a foreground write may wait in a lane before it is answered
-    /// with backpressure.
-    pub fn lane_max_wait(&self) -> Duration {
-        Duration::from_millis(self.limits.lane_max_wait_ms())
+    /// The deadline of a lane wait whose request carries none: the service
+    /// deadline, from when the wait begins. A wait past it is answered with
+    /// backpressure.
+    pub fn service_deadline(&self) -> Duration {
+        self.service_deadline
     }
 
     /// Requests that may wait on one cold open.
@@ -594,7 +607,10 @@ mod tests {
             15,
             "every dispatched request may wait"
         );
-        assert_eq!(bounds.lane_max_wait(), Duration::from_millis(2_000));
+        assert_eq!(
+            bounds.service_deadline(),
+            brain_core::deadline::service().duration()
+        );
         assert_eq!(bounds.read_capacity().unwrap().get(), 19);
         assert_eq!(bounds.map_entries(), limits.map_entries());
         assert_eq!(bounds.read_keys().get(), limits.read_keys_per_slot());

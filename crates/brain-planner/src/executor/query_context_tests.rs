@@ -9,7 +9,12 @@ fn deadline_and_cancel_interrupt_check() {
 
     let cancel = Arc::new(AtomicBool::new(false));
     let expired = QueryDeadline::new(Instant::now(), Arc::clone(&cancel));
-    assert_eq!(expired.check(), Err(QueryInterrupted::Deadline));
+    assert_eq!(
+        expired.check(),
+        Err(QueryInterrupted::Deadline(
+            brain_core::deadline::DeadlineStage::Execute
+        ))
+    );
 
     let active = QueryDeadline::new(
         Instant::now() + Duration::from_secs(60),

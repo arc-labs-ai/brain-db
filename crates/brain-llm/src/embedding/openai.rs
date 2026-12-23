@@ -103,12 +103,6 @@ pub const OPENAI_REQUEST_LIMITS: BatchLimits = BatchLimits::new(
     },
 );
 
-/// How long one embeddings round trip may take.
-///
-/// An embed is on the write path ahead of the ack, so this is what a client
-/// waits before being told the write failed rather than a background budget.
-const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-
 /// Bytes one lane occupies in a base64-encoded row.
 const BYTES_PER_LANE: usize = 4;
 
@@ -203,8 +197,11 @@ impl EmbeddingProvider for OpenAiEmbeddings {
         self.endpoint.embeddings_url()
     }
 
+    /// One embeddings round trip ends by the service deadline: an embed is on
+    /// the write path ahead of the ack and on the read path ahead of the
+    /// answer, so a client waits no longer than its request's deadline.
     fn timeout(&self) -> std::time::Duration {
-        REQUEST_TIMEOUT
+        brain_core::deadline::service().duration()
     }
 
     fn request_limits(&self) -> BatchLimits {

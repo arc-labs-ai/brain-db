@@ -187,9 +187,6 @@ pub fn enable_test_development() {
     configure(EgressPolicy::Development);
 }
 
-/// Provider TCP/TLS connect timeout.
-pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-
 /// Checks all DNS answers used for a new connection.
 #[derive(Debug)]
 pub struct EgressResolver {
@@ -417,7 +414,6 @@ fn build_pooled_client(
         .dns_resolver(Arc::new(EgressResolver::new(policy)))
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(CONNECT_TIMEOUT)
         .pool_max_idle_per_host(idle_per_host)
         .pool_idle_timeout(idle_timeout)
         .build()

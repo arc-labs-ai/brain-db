@@ -302,6 +302,7 @@ pub fn run() -> ExitCode {
         );
         return ExitCode::FAILURE;
     }
+    brain_core::deadline::install(cfg.server.request_deadline());
     if brain_core::bounds::install(bounds) {
         tracing::info!(
             cores = bounds.cores,
