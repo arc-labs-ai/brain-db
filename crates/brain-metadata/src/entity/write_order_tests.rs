@@ -59,7 +59,7 @@ fn commit(db: &MetadataDb, id: EntityId, name: &str, c: &Contribution, committed
     let mention = |spelling: &str| {
         MentionWrite::named(
             FIXTURE_SUBJECT,
-            SessionId::DEFAULT,
+            SessionId::NONE,
             MemoryId::from_raw(u128::from(c.origin)),
             committed_at,
             spelling,

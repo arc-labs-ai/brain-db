@@ -3150,7 +3150,7 @@ mod tests {
             }
             let wtxn = db.statement_write_txn().unwrap();
             for claim in &written {
-                statement_create(&wtxn, test_scope(), SessionId::DEFAULT, claim, 0).unwrap();
+                statement_create(&wtxn, test_scope(), SessionId::NONE, claim, 0).unwrap();
             }
             wtxn.commit().unwrap();
 

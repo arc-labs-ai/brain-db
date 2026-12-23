@@ -25,8 +25,7 @@ use brain_metadata::{
     complete_lexical_change, fail_lexical_change, memory_evidenced_statements,
     pending_lexical_changes, LexicalChangeFailure, LexicalSubject, PendingLexicalChange,
     PlacementState, SpacePlacement, SpacePlacements, SpaceSummaries, SpaceSummary, SpaceWork,
-    Stage,
-    MAX_LEXICAL_PUBLICATION_ATTEMPTS,
+    Stage, MAX_LEXICAL_PUBLICATION_ATTEMPTS,
 };
 use brain_ops::dispatch::blocking_storage;
 use brain_ops::handlers::list_page::{page_limit, space_cursor, SpaceFilter};

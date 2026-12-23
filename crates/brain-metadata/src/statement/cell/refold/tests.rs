@@ -44,7 +44,7 @@ fn store() -> (tempfile::TempDir, crate::MetadataDb, EntityId, PredicateId) {
             T0,
         ),
         Some(crate::tables::entity_mention::FIXTURE_SUBJECT),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         brain_core::MemoryId::from_raw(1),
         T0,
     )
@@ -97,7 +97,7 @@ fn apply(db: &crate::MetadataDb, s: &Statement, origin: u64) -> CellEnding {
     let ending = statement_create_ordered(
         &wtxn,
         scope(),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         s,
         CellOrder::Origin {
             claim: OriginKey::new(origin).unwrap().claim(0),

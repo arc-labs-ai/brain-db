@@ -127,7 +127,7 @@ mod occurred {
             brain_metadata::statement::write_statement_rows(
                 &wtxn,
                 scope(),
-                SessionId::DEFAULT,
+                SessionId::NONE,
                 statement,
             )
             .unwrap();

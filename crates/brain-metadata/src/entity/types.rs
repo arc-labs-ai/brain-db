@@ -1124,8 +1124,14 @@ mod tests {
         intern(&db, TENANT_ONE, SPACE_B, "Sibling");
         intern(&db, TENANT_TWO, SPACE_BASE, "Foreign");
         let wtxn = db.begin_write().unwrap();
-        open_class_type_register(&wtxn, TypeScope::space(TENANT_ONE, SPACE_A), "Zeta", NOW)
-            .unwrap();
+        open_class_type_register(
+            &wtxn,
+            TypeScope::space(TENANT_ONE, SPACE_A),
+            "Zeta",
+            None,
+            NOW,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
 
         let expected: Vec<(String, u32)> = [
@@ -1201,13 +1207,19 @@ mod tests {
         let foreign = intern(&db, TENANT_TWO, SPACE_BASE, "Foreign").raw();
         let dropped = intern(&db, TENANT_ONE, SPACE_BASE, "Dropped").raw();
         let wtxn = db.begin_write().unwrap();
-        let zeta_class =
-            open_class_type_register(&wtxn, TypeScope::space(TENANT_ONE, SPACE_A), "Zeta", NOW)
+        let zeta_class = open_class_type_register(
+            &wtxn,
+            TypeScope::space(TENANT_ONE, SPACE_A),
+            "Zeta",
+            None,
+            NOW,
+        )
+        .unwrap()
+        .raw();
+        let loose =
+            open_class_type_register(&wtxn, TypeScope::base(TENANT_ONE), "Loose", None, NOW)
                 .unwrap()
                 .raw();
-        let loose = open_class_type_register(&wtxn, TypeScope::base(TENANT_ONE), "Loose", NOW)
-            .unwrap()
-            .raw();
         {
             let mut idx = wtxn.open_table(ENTITY_TYPES_BY_SCOPE_TABLE).unwrap();
             assert!(idx

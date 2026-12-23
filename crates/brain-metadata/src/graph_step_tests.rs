@@ -42,7 +42,7 @@ fn put_memory(wtxn: &WriteTransaction, scope: RowScope, id: MemoryId) {
         id,
         brain_core::NamespaceId::from(scope.namespace_id),
         scope.space_id_bytes.into(),
-        brain_core::SessionId::DEFAULT,
+        brain_core::SessionId::NONE,
         0,
         1,
         None,

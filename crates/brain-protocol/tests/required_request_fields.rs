@@ -283,6 +283,7 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
             "include_qualified",
         ],
     ),
+    ("RecallTimeWindowWire", &[]),
     ("ReceiptLookupRequest", &["by"]),
     ("ResolvedCell", &["subject", "predicate"]),
     (

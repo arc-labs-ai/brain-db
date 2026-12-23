@@ -620,7 +620,7 @@ mod tests {
                 memory,
                 brain_core::NamespaceId::from(scope.namespace_id),
                 brain_core::SpaceId::from(scope.space_id_bytes),
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 1,
                 1,
                 Some(MemorySubject::new(crate::tables::entity_mention::FIXTURE_SUBJECT).unwrap()),
@@ -662,7 +662,7 @@ mod tests {
         crate::statement::crud::statement_create(
             &wtxn,
             scope,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &statement,
             NOW,
         )
@@ -699,7 +699,7 @@ mod tests {
                 scope,
                 &entity,
                 Some(subject),
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 brain_core::MemoryId::from_raw(1),
                 NOW,
             )

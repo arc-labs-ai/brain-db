@@ -53,7 +53,7 @@ async fn encode_with_caption(
             vector: Some(Box::new(VECTOR)),
             kind: MemoryKind::Episodic,
             salience: Salience::default(),
-            session_id: SessionId::DEFAULT,
+            session_id: SessionId::NONE,
             subject: MemorySubject::for_scope(
                 fixture.namespace,
                 identity.space(),

@@ -45,7 +45,7 @@ fn store(from: &str, to: &str, relation: &str) -> (tempfile::TempDir, crate::Met
                 T0,
             ),
             Some(crate::tables::entity_mention::FIXTURE_SUBJECT),
-            SessionId::DEFAULT,
+            SessionId::NONE,
             brain_core::MemoryId::from_raw(1),
             T0,
         )
@@ -130,7 +130,7 @@ fn commit(db: &crate::MetadataDb, pair: Pair, s: Stated, origin: u64) -> Relatio
         &wtxn,
         scope(),
         &RelationAttribution::Unattributed,
-        SessionId::DEFAULT,
+        SessionId::NONE,
         &relation(pair, s, origin),
         RelationOrder::Origin {
             claim: OriginKey::new(origin).unwrap().claim(0),
@@ -319,7 +319,7 @@ fn a_relation_an_operator_wrote_settles_late_relations_in_arrival_order() {
         &wtxn,
         scope(),
         &RelationAttribution::Unattributed,
-        SessionId::DEFAULT,
+        SessionId::NONE,
         &relation(
             pair,
             stated(0x06, Polarity::Affirmed, Modality::Desired),

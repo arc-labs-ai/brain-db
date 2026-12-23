@@ -2968,7 +2968,12 @@ mod tests {
         ] {
             apply_transition(
                 &txn,
-                Transition::new(WriteKey::new(lsn, 0), write, change).with_event_time(lsn),
+                Transition::new(
+                    OperationKey::wal_member(WriteKey::new(lsn, 0)),
+                    write,
+                    change,
+                )
+                .with_event_time(lsn),
             )
             .unwrap();
         }
@@ -3000,7 +3005,7 @@ mod tests {
         apply_transition(
             &txn,
             Transition::new(
-                WriteKey::new(115, 0),
+                OperationKey::wal_member(WriteKey::new(115, 0)),
                 write,
                 ProgressChange::Replace {
                     obligation: resolution,
@@ -3024,7 +3029,7 @@ mod tests {
         apply_transition(
             &txn,
             Transition::new(
-                WriteKey::new(118, 0),
+                OperationKey::wal_member(WriteKey::new(118, 0)),
                 write,
                 ProgressChange::Start(replacement),
             )
@@ -3034,7 +3039,7 @@ mod tests {
         apply_transition(
             &txn,
             Transition::new(
-                WriteKey::new(120, 0),
+                OperationKey::wal_member(WriteKey::new(120, 0)),
                 write,
                 ProgressChange::Fail {
                     obligation: replacement,
@@ -3047,7 +3052,7 @@ mod tests {
         apply_transition(
             &txn,
             Transition::new(
-                WriteKey::new(130, 0),
+                OperationKey::wal_member(WriteKey::new(130, 0)),
                 write,
                 ProgressChange::Repair {
                     obligations: vec![replacement],

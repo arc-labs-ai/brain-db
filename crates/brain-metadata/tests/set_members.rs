@@ -57,7 +57,7 @@ fn put_entity(db: &MetadataDb, name: &str) -> EntityId {
             T0,
         ),
         Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         MemoryId::from_raw(1),
         T0,
     )
@@ -105,12 +105,12 @@ fn claim(
     valid_to: Option<u64>,
 ) -> StatementId {
     let wtxn = db.statement_write_txn().unwrap();
-    let memory = MemoryId::pack(slot, SessionId::DEFAULT.into(), 0);
+    let memory = MemoryId::pack(slot, SessionId::NONE.into(), 0);
     let row = MemoryMetadata::new_active(
         memory,
         scope().namespace(),
         scope().space(),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         memory.slot(),
         memory.version(),
         None,
@@ -156,7 +156,7 @@ fn claim(
     );
     statement.valid_from_unix_nanos = Some(T0 - 30 * DAY);
     statement.valid_to_unix_nanos = valid_to;
-    let id = statement_create(&wtxn, scope(), SessionId::DEFAULT, &statement, T0).unwrap();
+    let id = statement_create(&wtxn, scope(), SessionId::NONE, &statement, T0).unwrap();
     wtxn.commit().unwrap();
     id
 }
@@ -480,7 +480,7 @@ fn a_holder_with_ten_thousand_unrelated_claims_reads_only_its_set() {
             T0,
             1,
         );
-        write_statement_rows(&wtxn, scope(), SessionId::DEFAULT, &statement).unwrap();
+        write_statement_rows(&wtxn, scope(), SessionId::NONE, &statement).unwrap();
     }
     wtxn.commit().unwrap();
     for (slot, drug) in ["metformin", "insulin", "lisinopril"].iter().enumerate() {
