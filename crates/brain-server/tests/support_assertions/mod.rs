@@ -582,7 +582,9 @@ pub fn check_stalled_retry(path: &Path, prior_records: &Path, memory: MemoryId, 
             Arc::clone(vocabulary.schema()),
         )
         .unwrap();
-        let findings = DetectedSpans::new(vec![], vocabulary.detection_labels(), text, 8).unwrap();
+        let derived = brain_core::nodes::derivation_text(text, attempt.source_context());
+        let findings =
+            DetectedSpans::new(vec![], vocabulary.detection_labels(), &derived, 8).unwrap();
         let composed = ComposedAssertions::new(
             vec![],
             ComposeLimits {
@@ -592,7 +594,7 @@ pub fn check_stalled_retry(path: &Path, prior_records: &Path, memory: MemoryId, 
         )
         .unwrap();
         let input =
-            AdmissionInput::new(identity, scope, &attempt, text, &findings, &composed).unwrap();
+            AdmissionInput::new(identity, scope, &attempt, &derived, &findings, &composed).unwrap();
         let txn = db.statement_write_txn().unwrap();
         extraction_queue_enqueue(&txn, memory, source.ingested_at).unwrap();
         let prepared =
@@ -761,7 +763,8 @@ pub fn replay_replacement(
         Arc::clone(vocabulary.schema()),
     )
     .unwrap();
-    let findings = DetectedSpans::new(vec![], vocabulary.detection_labels(), text, 8).unwrap();
+    let derived = brain_core::nodes::derivation_text(text, attempt.source_context());
+    let findings = DetectedSpans::new(vec![], vocabulary.detection_labels(), &derived, 8).unwrap();
     let span = quote(text, "bring");
     use brain_core::nodes::{
         AssertionKind, AssertionPredicate, Modality, Polarity, PredicateResolution, Recurrence,
@@ -779,7 +782,7 @@ pub fn replay_replacement(
                 Some(span),
                 "en".into(),
                 PredicateResolution::Open,
-                text,
+                &derived,
             )
             .unwrap(),
             citation: Some(CitationRef::Text(span)),
@@ -807,7 +810,8 @@ pub fn replay_replacement(
         },
     )
     .unwrap();
-    let input = AdmissionInput::new(identity, scope, &attempt, text, &findings, &composed).unwrap();
+    let input =
+        AdmissionInput::new(identity, scope, &attempt, &derived, &findings, &composed).unwrap();
     let different_set = SpaceDerivation::prepare_assertions(
         &db.statement_write_txn().unwrap(),
         &keys,
