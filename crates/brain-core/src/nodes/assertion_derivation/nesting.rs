@@ -9,8 +9,26 @@ pub struct PropositionLink {
     pub slot: StructuralSlot,
     pub child: u32,
     /// Whether the parent commits to the child: the parent is a positive, actual fact and
-    /// the child, its content, carries a commitment modality ([`Modality::is_commitment`]).
+    /// the child, its content, carries a commitment modality ([`Modality::is_commitment`]),
+    /// or states what actually happened inside a frame no agent holds ([`ContentHolder`]).
     pub commits: bool,
+}
+
+/// Who holds the content a frame embeds, as the composer labels the frame.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ContentHolder {
+    /// An agent holds it: the frame names who says, believes, asks or reports it, or the
+    /// composer attributes the frame or its content to a holder other than the source, or
+    /// as reported or inferred.
+    ///
+    /// - Email "Mia says the gate failed" → Mia holds it.
+    /// - Clinical note "I think the rash is spreading" → the speaker holds it.
+    Agent,
+    /// No agent holds it: the source itself presents the content as what happened.
+    ///
+    /// - Clinical note "It turned out Maria's biopsy was benign".
+    /// - Chat "Something great happened: I taught a class on my cooking show".
+    Source,
 }
 
 impl PropositionLink {
@@ -27,11 +45,29 @@ impl PropositionLink {
         slot: StructuralSlot,
         child: (u32, Modality),
     ) -> Self {
+        Self::framed(parent, ContentHolder::Agent, slot, child)
+    }
+
+    /// A link whose parent frame `holder` holds: content the source presents as what actually
+    /// happened, in a positive, actual frame no agent holds, commits like a commitment does.
+    ///
+    /// - Clinical note "It turned out Maria's biopsy was benign" → turn out (no holder) to
+    ///   "was benign" (actual): commits.
+    /// - Email "Mia says the gate failed" → say (Mia holds it) to "failed" (actual): does not.
+    #[must_use]
+    pub const fn framed(
+        parent: (u32, Polarity, Modality),
+        holder: ContentHolder,
+        slot: StructuralSlot,
+        child: (u32, Modality),
+    ) -> Self {
         let (parent, polarity, modality) = parent;
         let commits = matches!(slot, StructuralSlot::Content)
             && matches!(polarity, Polarity::Positive)
             && matches!(modality, Modality::Actual)
-            && child.1.is_commitment();
+            && (child.1.is_commitment()
+                || (matches!(holder, ContentHolder::Source)
+                    && matches!(child.1, Modality::Actual)));
         Self {
             parent,
             slot,
@@ -163,6 +199,33 @@ mod tests {
             ],
         );
         assert_eq!(nested, BTreeSet::from([2, 3]));
+    }
+
+    #[test]
+    fn what_happened_inside_a_frame_no_agent_holds_is_the_sources_own_claim() {
+        use Modality::{Actual, Asked, Expected, Possible};
+        use Polarity::{Negative, Positive};
+        let frame = |parent: (u32, Polarity, Modality), holder, child: (u32, Modality)| {
+            PropositionLink::framed(parent, holder, StructuralSlot::Content, child)
+        };
+        let nested = nested_ordinals(
+            [2, 4, 6, 8, 10, 12],
+            [
+                // Clinical note "It turned out Maria's biopsy was benign".
+                frame((1, Positive, Actual), ContentHolder::Source, (2, Actual)),
+                // Email "Mia says the gate failed": Mia holds it.
+                frame((3, Positive, Actual), ContentHolder::Agent, (4, Actual)),
+                // Ticket "It may turn out the disk failed": the frame is only possible.
+                frame((5, Positive, Possible), ContentHolder::Source, (6, Actual)),
+                // Lab report "It did not turn out the sample was clean": the frame is denied.
+                frame((7, Negative, Actual), ContentHolder::Source, (8, Actual)),
+                // Chat "It seems the bus will be late": the content is a forecast.
+                frame((9, Positive, Actual), ContentHolder::Source, (10, Expected)),
+                // Contract "It is unclear whether Acme renewed?": the content is asked.
+                frame((11, Positive, Actual), ContentHolder::Source, (12, Asked)),
+            ],
+        );
+        assert_eq!(nested, BTreeSet::from([4, 6, 8, 10, 12]));
     }
 
     #[test]

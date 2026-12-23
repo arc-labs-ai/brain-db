@@ -740,7 +740,7 @@ fn publish_with_modality(
 }
 
 #[test]
-fn a_value_stated_only_as_possible_files_no_statement_and_leaves_the_stated_value_current() {
+fn a_value_stated_only_as_possible_files_a_modal_statement_and_leaves_the_stated_value_current() {
     use brain_core::nodes::Modality;
     for domain in &DOMAINS {
         let (_dir, db, first) = fixture();
@@ -776,10 +776,13 @@ fn a_value_stated_only_as_possible_files_no_statement_and_leaves_the_stated_valu
                 &domain.later,
                 modality,
             );
-            assert!(
-                filed.is_empty(),
-                "{modality:?} {}: {filed:?}",
-                domain.property
+            let [modal] = filed.as_slice() else {
+                panic!("{modality:?} {}: {filed:?}", domain.property);
+            };
+            assert_eq!(
+                Some(statement(&db, *modal).modality),
+                brain_core::truth::ClaimModality::of(modality),
+                "{modality:?}"
             );
             assert_eq!(
                 statement(&db, *old).currency,

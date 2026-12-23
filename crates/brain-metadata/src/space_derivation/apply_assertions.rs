@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use brain_core::derivation_timing::ClaimRefusal;
 use brain_core::nodes::assertion_derivation::{AdmissionDisposition, AssertionId, StageState};
 use brain_core::nodes::relation::{GenericRelationSlot, OpenRelationLabel, RelationQualification};
 use brain_core::nodes::statement::{CanonicalFact, EvidenceSpan};
@@ -310,6 +311,7 @@ pub fn apply_prepared_assertion_set(
     // meets the cell as the memory's own account leaves it: never a value the
     // same memory replaces in another of its facts.
     let mut edge_ends = EdgeEnds::default();
+    let mut refused = [0_u32; ClaimRefusal::ALL.len()];
     let mut assertions = effects.assertions;
     assertions.sort_by_key(|projected| {
         projected.row.assertion().polarity() == AssertionPolarity::Negative
@@ -324,11 +326,14 @@ pub fn apply_prepared_assertion_set(
         let first = EvidenceSpan::new(memory, text, span.start(), span.end())
             .map_err(|_| SpaceDerivationInvalid::SourceSpan)?;
         aliases.extend(effects.aliases.into_owned());
+        if let Some(check) = effects.refused {
+            refused[check as usize] += 1;
+        }
+        rows.counts.claims_unbound += u32::from(effects.refused == Some(ClaimRefusal::Unbound));
         // Nested content projects only the claim of a self-report.
         if assertion.nested() && effects.statement.is_none() {
             continue;
         }
-        rows.counts.claims_unbound += u32::from(effects.unbound);
         let resolved_time = times[&id.ordinal()];
         let posting_time = crate::space_occurrence::EventPostingTime::new(row, resolved_time)?;
         AssertionProjection::Occurrence(id).record(txn, memory, posting_time, at)?;
@@ -382,7 +387,11 @@ pub fn apply_prepared_assertion_set(
         let mut event_id = None;
         // The fact's own statement, then the one each co-subject files
         // beside it.
-        let filed = effects.statement.into_iter().chain(effects.shared);
+        let filed = effects
+            .statement
+            .into_iter()
+            .chain(effects.shared)
+            .chain(effects.roles);
         'statement: for (index, effect) in filed.enumerate() {
             let primary = index == 0;
             let statement_id = StatementId::from_bytes(match index {
@@ -544,7 +553,11 @@ pub fn apply_prepared_assertion_set(
             }
             // A self-report's event is posted by the fact that tells it; one
             // event holds every participant of the fact.
-            if primary && kind == AssertionKind::Event && !assertion.nested() {
+            if primary
+                && kind == AssertionKind::Event
+                && !assertion.nested()
+                && assertion.modality().is_asserted()
+            {
                 let event = EventId::from_source(
                     derivation.identity.generation(),
                     EventSourceKey::new(first, id.generation().get(), id.ordinal()),
@@ -985,13 +998,18 @@ pub fn apply_prepared_assertion_set(
         )
         .map_err(schema_rebuild_error)?;
     }
-    if rows.counts.claims_unbound > 0 {
-        brain_core::derivation_timing::claims_unbound(rows.counts.claims_unbound);
+    if refused.iter().any(|&count| count > 0) {
+        for check in ClaimRefusal::ALL {
+            brain_core::derivation_timing::claims_refused(check, refused[check as usize]);
+        }
         tracing::debug!(
             target: "brain_ops::write_trace",
             memory_id = %format_args!("{:032x}", u128::from(memory)),
-            claims_unbound = rows.counts.claims_unbound,
-            "write: asserted facts filed no claim for want of a bound subject"
+            nested = refused[ClaimRefusal::Nested as usize],
+            asked = refused[ClaimRefusal::Asked as usize],
+            unbound = refused[ClaimRefusal::Unbound as usize],
+            valueless = refused[ClaimRefusal::Valueless as usize],
+            "write: extracted facts filed no claim"
         );
     }
     Ok(rows)

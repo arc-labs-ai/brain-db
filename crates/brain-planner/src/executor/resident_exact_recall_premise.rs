@@ -589,9 +589,11 @@ impl Evidence {
     }
 }
 
-/// Whether `claim` can bear on a premise: it is not pending.
+/// Whether `claim` can bear on a premise: the source asserts it and it is
+/// not pending. A modal claim (possible, advised, wanted) never supports or
+/// contradicts a premise.
 fn may_bear(claim: &Claim) -> bool {
-    !claim.modality.is_pending()
+    claim.modality.is_asserted() && !claim.modality.is_pending()
 }
 
 /// One claim bearing on one element of a premise: the element, the

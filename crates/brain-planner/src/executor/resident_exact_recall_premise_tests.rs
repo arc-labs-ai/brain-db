@@ -740,6 +740,37 @@ fn an_act_held_only_as_an_intent_has_no_evidence() {
 }
 
 #[test]
+fn an_advised_or_possible_claim_never_supports_or_contradicts_a_premise() {
+    // Ticket "Consider integrating the login module", chat "Nate might get
+    // turtles" and "Nate might not keep the turtles": stored as modal claims,
+    // evidence of what was said and never of what holds.
+    for modality in [ClaimModality::Recommended, ClaimModality::Possible] {
+        let modal = |claim: Claim| Claim { modality, ..claim };
+        let advised = judged(
+            &cue(&[LOGIN_MODULE]),
+            &unplaced(&[LOGIN_MODULE], Some(INTEGRATE)),
+            &[memory(vec![modal(about(SPEAKER, INTEGRATE, LOGIN_MODULE))])],
+        );
+        assert_eq!(advised.state(), PremiseState::NoEvidence, "{modality:?}");
+        let held = judged(
+            &cue(&[NATE, TURTLES]),
+            &role(&[NATE], &[TURTLES], None),
+            &[memory(vec![modal(about(NATE, HAVE, TURTLES))])],
+        );
+        assert_eq!(held.state(), PremiseState::NoEvidence, "{modality:?}");
+        let doubted = judged(
+            &cue(&[NATE, TURTLES]),
+            &role(&[NATE], &[TURTLES], None),
+            &[
+                memory(vec![about(NATE, HAVE, TURTLES)]),
+                memory(vec![modal(denied(about(NATE, HAVE, TURTLES)))]),
+            ],
+        );
+        assert_eq!(doubted.state(), PremiseState::Supported, "{modality:?}");
+    }
+}
+
+#[test]
 fn things_held_only_in_a_wish_leave_the_speakers_question_without_evidence() {
     // "How did the feedback influence the improvements I made?" over "I want
     // improvements based on feedback": a wish files no claim, so nothing is

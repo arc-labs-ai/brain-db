@@ -14,7 +14,7 @@ use crate::harness::{object_entity, Composition, Fact, Kind, Lab, Memory, Role, 
 
 const HOLDS: &str = "brain:holds";
 const REPAIRS: &str = "brain_derivation_binding_repairs_total";
-const UNBOUND: &str = "brain_derivation_claims_unbound_total";
+const REFUSED: &str = "brain_derivation_claims_refused_total";
 
 fn person(name: &str) -> Role {
     Role::named(name, Kind::Person)
@@ -96,7 +96,7 @@ async fn a_holding_violating_the_declared_range_files_no_holding_and_keeps_its_a
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn first_person_words_with_no_declared_speaker_file_no_claim_and_count_as_unbound() {
     let mut lab = Lab::boot(Setup::default()).await;
-    let before = lab.metric(UNBOUND, "").await;
+    let before = lab.metric(REFUSED, "check=\"unbound\"").await;
     lab.write(
         &Memory::new("I paid the rent today.").said_on("2022-04-04"),
         &Composition::new().fact(
@@ -109,7 +109,7 @@ async fn first_person_words_with_no_declared_speaker_file_no_claim_and_count_as_
     .settled();
     assert!(lab.statements().await.is_empty(), "no one paid on record");
     assert!(
-        lab.metric(UNBOUND, "").await > before,
+        lab.metric(REFUSED, "check=\"unbound\"").await > before,
         "the claim is unbound"
     );
     lab.stop().await;

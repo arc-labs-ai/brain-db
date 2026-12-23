@@ -436,7 +436,8 @@ static UNCITED_RESTATEMENTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static MISFILED_OBJECTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static BINDING_REPAIRS: [AtomicU64; BindingRepair::ALL.len()] =
     [const { AtomicU64::new(0) }; BindingRepair::ALL.len()];
-static CLAIMS_UNBOUND: AtomicU64 = AtomicU64::new(0);
+static CLAIMS_REFUSED: [AtomicU64; ClaimRefusal::ALL.len()] =
+    [const { AtomicU64::new(0) }; ClaimRefusal::ALL.len()];
 
 /// How a memory composed again for stating an offered cell's value without
 /// citing the cell committed that value outside the cell.
@@ -507,6 +508,37 @@ impl BindingRepair {
     }
 }
 
+/// The projection check that kept an extracted fact from filing a claim.
+/// Each refusal is counted, so no extracted fact is left out silently.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ClaimRefusal {
+    /// Content held inside a frame an agent holds (what someone says,
+    /// believes, wants or asks), and no self-report.
+    Nested,
+    /// A fact the source asks about states nothing.
+    Asked,
+    /// No entity subject is bound: an "I" with no declared speaker, a subject
+    /// the words leave unnamed or only describe.
+    Unbound,
+    /// The subject is bound, yet the fact states no value for it: no object,
+    /// recipient, destination, participant, amount or cited time.
+    Valueless,
+}
+
+impl ClaimRefusal {
+    pub const ALL: [Self; 4] = [Self::Nested, Self::Asked, Self::Unbound, Self::Valueless];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Nested => "nested",
+            Self::Asked => "asked",
+            Self::Unbound => "unbound",
+            Self::Valueless => "valueless",
+        }
+    }
+}
+
 pub struct Reservation {
     lane: InFlight,
     count: u64,
@@ -569,16 +601,16 @@ pub fn binding_repairs(repair: BindingRepair) -> u64 {
     BINDING_REPAIRS[repair as usize].load(Relaxed)
 }
 
-/// Counts `count` asserted facts a committed memory filed no claim for
-/// because no entity subject is bound.
-pub fn claims_unbound(count: u32) {
-    CLAIMS_UNBOUND.fetch_add(u64::from(count), Relaxed);
+/// Counts `count` facts of a committed memory that `check` kept from filing
+/// a claim.
+pub fn claims_refused(check: ClaimRefusal, count: u32) {
+    CLAIMS_REFUSED[check as usize].fetch_add(u64::from(count), Relaxed);
 }
 
-/// Asserted facts filed with no claim for want of a bound subject, so far.
+/// Facts `check` kept from filing a claim, so far.
 #[must_use]
-pub fn claims_unbound_total() -> u64 {
-    CLAIMS_UNBOUND.load(Relaxed)
+pub fn claims_refused_total(check: ClaimRefusal) -> u64 {
+    CLAIMS_REFUSED[check as usize].load(Relaxed)
 }
 
 /// An identity resolution that did not name its entity by the entity's own

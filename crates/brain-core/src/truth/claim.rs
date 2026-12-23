@@ -70,15 +70,18 @@ impl Polarity {
     }
 }
 
-/// Whether a claim states what holds or what an agent has committed to bring
-/// about. Only an asserted fact files a claim, so a claim is actual or one of
-/// the commitments; a possible, desired or advised fact files none.
+/// Whether a claim states what holds, what an agent has committed to bring
+/// about, or only a modal account of it: what is possible, expected, wanted,
+/// advised or counterfactual. A fact the source asks about files no claim.
 ///
 /// - "I integrated the login module" → `Actual`.
 /// - "I'm trying to integrate the login module" → `Intended`.
+/// - Clinical note "Consider starting metformin" → `Recommended`.
 ///
 /// An actual claim and a commitment never decide each other: an intent does
-/// not affirm the act, and a denial of the act does not deny the intent.
+/// not affirm the act, and a denial of the act does not deny the intent. A
+/// modal claim decides nothing: it is evidence of what was said, never support
+/// for the fact it names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ClaimModality {
     Actual,
@@ -86,11 +89,16 @@ pub enum ClaimModality {
     Scheduled,
     Required,
     Permitted,
+    Possible,
+    Expected,
+    Desired,
+    Counterfactual,
+    Recommended,
 }
 
 impl ClaimModality {
     /// The modality of a claim filed from a fact of `modality`; `None` for a
-    /// fact the source does not assert, which files no claim.
+    /// fact the source asks about, which files no claim.
     #[must_use]
     pub const fn of(modality: crate::nodes::Modality) -> Option<Self> {
         use crate::nodes::Modality;
@@ -100,13 +108,24 @@ impl ClaimModality {
             Modality::Scheduled => Self::Scheduled,
             Modality::Required => Self::Required,
             Modality::Permitted => Self::Permitted,
-            Modality::Possible
-            | Modality::Expected
-            | Modality::Desired
-            | Modality::Counterfactual
-            | Modality::Recommended
-            | Modality::Asked => return None,
+            Modality::Possible => Self::Possible,
+            Modality::Expected => Self::Expected,
+            Modality::Desired => Self::Desired,
+            Modality::Counterfactual => Self::Counterfactual,
+            Modality::Recommended => Self::Recommended,
+            Modality::Asked => return None,
         })
+    }
+
+    /// Whether the source asserts the claim: what holds or a commitment. Only
+    /// an asserted claim supports a fact, a premise or a facet member; a modal
+    /// one is evidence of what was said.
+    #[must_use]
+    pub const fn is_asserted(self) -> bool {
+        matches!(
+            self,
+            Self::Actual | Self::Intended | Self::Scheduled | Self::Required | Self::Permitted
+        )
     }
 
     /// Whether the claim states what holds rather than a commitment.

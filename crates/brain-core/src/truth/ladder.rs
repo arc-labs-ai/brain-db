@@ -232,6 +232,16 @@ pub fn resolve(
 ) -> Verdict {
     let same_object = left.object == right.object;
 
+    // Rung 0 — modal accounts. A possible, expected, wanted, advised or
+    // counterfactual claim is evidence of what was said, never of what holds:
+    // it neither displaces nor is displaced by a claim of another value or of
+    // another modality, and only the same modal account of one object folds.
+    if (!left.modality.is_asserted() || !right.modality.is_asserted())
+        && !(same_object && left.modality == right.modality)
+    {
+        return Verdict::at(Rung::Polarity, Outcome::Coexist);
+    }
+
     // Rung 0 — modality. One object held as an act and as a commitment are
     // different accounts: an intent never affirms the act, a denial of the
     // act never denies the intent, and neither folds into or displaces the
@@ -820,6 +830,40 @@ mod tests {
         }
         let contested = resolve(&never.c(), &done.c(), &single(true), &NoHierarchy, NOW);
         assert_ne!(contested.outcome, Outcome::Coexist);
+    }
+
+    /// Clinical note "Consider switching to Clinic B" beside "she attends
+    /// Clinic A", and two advised clinics: a modal claim never takes over,
+    /// contests or ends a value of a single-valued cell, in either order and
+    /// at any tier, and the same advice told twice folds.
+    #[test]
+    fn a_modal_claim_coexists_with_every_other_value_and_modality() {
+        let (s, a, b) = (subj(1), ent(7), ent(8));
+        let attends = B::new(&s, &a, TrustTier::Observed).from(100);
+        let mut advised = B::new(&s, &b, TrustTier::Curated).from(200);
+        advised.modality = ClaimModality::Recommended;
+        let mut advised_same = B::new(&s, &a, TrustTier::Curated);
+        advised_same.modality = ClaimModality::Possible;
+        for modal in [&advised, &advised_same] {
+            for (left, right) in [(modal.c(), attends.c()), (attends.c(), modal.c())] {
+                let verdict = resolve(&left, &right, &single(true), &NoHierarchy, NOW);
+                assert_eq!(verdict.outcome, Outcome::Coexist);
+            }
+        }
+        let mut other_advice = B::new(&s, &a, TrustTier::Observed);
+        other_advice.modality = ClaimModality::Recommended;
+        let verdict = resolve(
+            &other_advice.c(),
+            &advised.c(),
+            &single(true),
+            &NoHierarchy,
+            NOW,
+        );
+        assert_eq!(verdict.outcome, Outcome::Coexist);
+        let mut again = B::new(&s, &b, TrustTier::Curated).from(200);
+        again.modality = ClaimModality::Recommended;
+        let verdict = resolve(&again.c(), &advised.c(), &single(true), &NoHierarchy, NOW);
+        assert_ne!(verdict.outcome, Outcome::Coexist);
     }
 
     /// "She no longer lives in Berlin", dated after "she lives in Berlin" on a

@@ -1,12 +1,12 @@
 use std::collections::HashMap;
 
 use brain_core::nodes::assertion_derivation::{
-    AdmissionReason, AssertionId, DerivationError, DerivationKey, FactLinkKind, PropositionLink,
-    SchemaGenerationId, MAX_DERIVATION_CANDIDATES,
+    AdmissionReason, AssertionId, ContentHolder, DerivationError, DerivationKey, FactLinkKind,
+    PropositionLink, SchemaGenerationId, MAX_DERIVATION_CANDIDATES,
 };
 use brain_core::nodes::{
-    Assertion, AssertionTimeBounds, CitedValue, Modality, Quantity, QuantityUnit, QuantityValue,
-    StructuralSlot, Value,
+    Assertion, AssertionTimeBounds, AttributionAgent, AttributionBasis, CitedValue, Quantity,
+    QuantityUnit, QuantityValue, ReferenceLabel, Role, StructuralSlot, Value,
 };
 
 type Dependencies = Vec<(usize, AdmissionReason)>;
@@ -162,25 +162,64 @@ fn slotted_fillers(row: &Assertion) -> impl Iterator<Item = (StructuralSlot, &Ci
         )
 }
 
-/// The propositions `row` embeds, each with the modality `modality` gives its child; a
+/// The propositions `row` embeds, each linked with the child `child` finds by its ordinal; a
 /// child outside the set links nothing.
 pub fn proposition_links<'a>(
     parent: u32,
     row: &'a Assertion,
-    modality: impl Fn(u32) -> Option<Modality> + 'a,
+    child: impl Fn(u32) -> Option<&'a Assertion> + 'a,
 ) -> impl Iterator<Item = PropositionLink> + 'a {
     let stance = (parent, row.polarity(), row.modality());
     slotted_fillers(row).filter_map(move |(slot, filler)| match filler.value {
         Value::Assertion(target) if slot.embeds_proposition() => {
-            let child = target.ordinal();
-            Some(PropositionLink::new(
+            let ordinal = target.ordinal();
+            let content = child(ordinal)?;
+            Some(PropositionLink::framed(
                 stance,
+                content_holder(row, content),
                 slot,
-                (child, modality(child)?),
+                (ordinal, content.modality()),
             ))
         }
         _ => None,
     })
+}
+
+/// Who holds the content `frame` embeds, as the composer labels the frame and the content:
+/// an agent when the frame's subject refers to anyone (an entity, the speaker, a name or a
+/// pro-form), or when either attribution names a holder other than the source's creator or
+/// presents the claim as reported or inferred; otherwise the source itself.
+///
+/// - Clinical note "It turned out Maria's biopsy was benign" → the source.
+/// - Email "Mia says the gate failed" → Mia, an agent.
+fn content_holder(frame: &Assertion, content: &Assertion) -> ContentHolder {
+    let names_agent = frame.roles().iter().any(|role| match role {
+        Role::Subject(filler) => {
+            matches!(filler.value, Value::Entity { .. })
+                || filler
+                    .reference
+                    .is_some_and(|reference| reference.label() != ReferenceLabel::Described)
+        }
+        _ => false,
+    });
+    let attributed = frame
+        .attribution()
+        .iter()
+        .chain(content.attribution())
+        .any(|step| {
+            !matches!(
+                step.agent,
+                AttributionAgent::Creator | AttributionAgent::SegmentCreator
+            ) || matches!(
+                step.basis,
+                AttributionBasis::Reported | AttributionBasis::Inferred
+            )
+        });
+    if names_agent || attributed {
+        ContentHolder::Agent
+    } else {
+        ContentHolder::Source
+    }
 }
 
 pub fn validate_source(row: &Assertion, text: &str) -> Result<(), AdmissionReason> {

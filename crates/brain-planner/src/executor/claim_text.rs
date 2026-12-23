@@ -128,6 +128,11 @@ pub const fn claim_modality(modality: ClaimModality) -> brain_core::nodes::Modal
         ClaimModality::Scheduled => Modality::Scheduled,
         ClaimModality::Required => Modality::Required,
         ClaimModality::Permitted => Modality::Permitted,
+        ClaimModality::Possible => Modality::Possible,
+        ClaimModality::Expected => Modality::Expected,
+        ClaimModality::Desired => Modality::Desired,
+        ClaimModality::Counterfactual => Modality::Counterfactual,
+        ClaimModality::Recommended => Modality::Recommended,
     }
 }
 

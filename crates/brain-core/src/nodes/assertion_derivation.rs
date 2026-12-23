@@ -30,7 +30,7 @@ pub use candidates::{
 pub use field_path::{
     ComposeRefusal, FactField, FactFieldPath, FactPathSegment, InvalidFactFieldPath,
 };
-pub use nesting::{nested_ordinals, PropositionLink};
+pub use nesting::{nested_ordinals, ContentHolder, PropositionLink};
 pub use time_path::ProposedTimeUse;
 
 pub const MAX_DERIVATION_CANDIDATES: usize = 512;

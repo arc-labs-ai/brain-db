@@ -375,17 +375,21 @@ fn emit_derivation_timing(out: &mut String) {
             derivation_timing::binding_repairs(repair)
         );
     }
+    const REFUSED: &str = "brain_derivation_claims_refused_total";
     emit_header(
         out,
-        "brain_derivation_claims_unbound_total",
-        "Asserted facts committed with no claim because no entity subject is bound.",
+        REFUSED,
+        "Extracted facts committed with no claim, by the projection check that refused them.",
         "counter",
     );
-    emit_scalar(
-        out,
-        "brain_derivation_claims_unbound_total",
-        derivation_timing::claims_unbound_total(),
-    );
+    for check in derivation_timing::ClaimRefusal::ALL {
+        let _ = writeln!(
+            out,
+            "{REFUSED}{{check=\"{}\"}} {}",
+            check.label(),
+            derivation_timing::claims_refused_total(check)
+        );
+    }
     emit_header(
         out,
         "brain_llm_provider_throttles_total",

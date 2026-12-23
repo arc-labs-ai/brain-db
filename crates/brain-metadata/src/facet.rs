@@ -17,7 +17,8 @@
 //! A **member** is one distinct value the holder has under the key: the value
 //! entity, followed to the end of its merge chain, or the literal with case and
 //! spacing folded. Every affirming, non-tombstoned claim of the holder about
-//! that value is grouped under it, so a turtle the holder holds and also fed is
+//! that value the source asserts (a modal claim — possible, advised, wanted —
+//! never is) is grouped under it, so a turtle the holder holds and also fed is
 //! one member, and [`FacetView::total`] counts members, never claims. A member
 //! carries its most current claim's currency and modality, returned rather than
 //! filtered on, so a claim that ended or an intended one is marked rather than
@@ -721,7 +722,7 @@ impl Scan<'_, '_> {
     /// counted and listed while the facet has room; a value already met keeps
     /// one member. A value past the cap is counted without reading evidence.
     fn consider(&mut self, statement: Statement) -> Result<(), FacetReadError> {
-        if statement.polarity.is_denied() {
+        if statement.polarity.is_denied() || !statement.modality.is_asserted() {
             return Ok(());
         }
         let Some(currency) = MemberCurrency::of(&statement, self.now_unix_nanos) else {

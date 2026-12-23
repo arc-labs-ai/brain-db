@@ -4,6 +4,7 @@ use std::{
     io::{self, Cursor, Write},
 };
 
+use brain_core::derivation_timing::ClaimRefusal;
 use brain_core::nodes::relation::RelationRole;
 use brain_core::{
     nodes::{
@@ -215,6 +216,13 @@ pub struct AssertionEffects<'a> {
     /// coordinated subject names, in subject order. Empty when `statement`
     /// is none.
     pub shared: Vec<StatementEffect>,
+    /// The statement each further value the fact states for its subject
+    /// files beside `statement`, under the same predicate: every recipient,
+    /// destination, object and participant other than the one `statement`
+    /// holds ("Joanna submitted her screenplay to a film contest" → Joanna
+    /// submit screenplay, and Joanna submit a film contest). Empty when
+    /// `statement` is none or states a property, which holds one value.
+    pub roles: Vec<StatementEffect>,
     /// The amounts the fact states beside its value ([`AmountEffect`]), each
     /// one no other fact of the memory already states for its holder.
     pub amounts: Vec<AmountEffect>,
@@ -230,10 +238,10 @@ pub struct AssertionEffects<'a> {
     /// The class of each entity the fact names, whether or not the source
     /// asserts the fact: a class says what the referent is.
     pub classes: Vec<ClassEffect>,
-    /// The source asserts the fact under a predicate, yet it files no claim
-    /// because no entity subject is bound: an "I" with no declared speaker,
-    /// a subject the words leave unnamed.
-    pub unbound: bool,
+    /// The check that kept a fact stated under a predicate from filing a
+    /// claim; none when it files one, or when it tells a self-report whose
+    /// told content files the claim.
+    pub refused: Option<ClaimRefusal>,
 }
 
 /// The sealed assertion supplies roles, time and qualifications to each effect.
@@ -511,12 +519,12 @@ fn project_row<'a, 's: 'a>(
         }
     }
 
-    let (statement, shared, edges) = match assertion
+    let (statement, shared, roles, edges) = match assertion
         .predicate()
         .map(|predicate| predicate.resolution())
     {
         _ if assertion.nested() && !matches!(telling, Telling::Told(_)) => {
-            (None, Vec::new(), Vec::new())
+            (None, Vec::new(), Vec::new(), Vec::new())
         }
         Some(PredicateResolution::Declared(id)) => {
             let predicate = input
@@ -526,31 +534,29 @@ fn project_row<'a, 's: 'a>(
             project_predicate(predicate, assertion, input.text())?
         }
         Some(PredicateResolution::Open) => project_open(assertion, input.text())?,
-        None => (None, Vec::new(), Vec::new()),
+        None => (None, Vec::new(), Vec::new(), Vec::new()),
     };
-    // Only a fact the source asserts as holding files a statement. Content
-    // its subject reports of itself files its statement and links nothing.
-    // A fact the source asks about states nothing: it files no claim, holding
-    // or edge, and only its assertion is stored.
+    // A fact the source asserts files a statement, and so does one it only
+    // states as possible, expected, wanted, advised or counterfactual: a modal
+    // statement, evidence of what was said that never supports the fact.
+    // Content its subject reports of itself files its statement and links
+    // nothing. A fact the source asks about states nothing: it files no claim,
+    // holding or edge, and only its assertion is stored.
     let asked = assertion.modality() == Modality::Asked;
     let asserted = assertion.modality().is_asserted();
     // A fact that tells a self-report files no claim beside the told one.
-    let statement = statement.filter(|_| asserted && telling != Telling::Teller);
-    let shared = if statement.is_some() {
-        shared
+    let statement = statement.filter(|_| !asked && telling != Telling::Teller);
+    let (shared, roles) = if statement.is_some() {
+        (shared, roles)
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
     let edges = if assertion.nested() || asked {
         Vec::new()
     } else {
         edges
     };
-    let unbound = asserted
-        && !assertion.nested()
-        && assertion.predicate().is_some()
-        && statement.is_none()
-        && subject_entity(assertion).is_none();
+    let refused = refusal(assertion, telling, statement.is_some());
     let amounts = match (&statement, asserted) {
         (Some(statement), true) => stated_amounts(assertion, statement.subject, input.text()),
         _ => Vec::new(),
@@ -594,6 +600,7 @@ fn project_row<'a, 's: 'a>(
         aliases: Cow::Borrowed(candidate.aliases()),
         statement,
         shared,
+        roles,
         amounts,
         told_by: match telling {
             Telling::Told(teller) => Some(teller),
@@ -602,8 +609,30 @@ fn project_row<'a, 's: 'a>(
         edges,
         holdings,
         classes,
-        unbound,
+        refused,
     })
+}
+
+/// The check that kept a fact stated under a predicate from filing a claim,
+/// in the order projection applies them: content held inside a frame an agent
+/// holds, a question, no bound subject, then no value stated for the subject.
+/// A fact that tells a self-report is never refused: its told content files
+/// the claim.
+fn refusal(assertion: &Assertion, telling: Telling, files: bool) -> Option<ClaimRefusal> {
+    if files || assertion.predicate().is_none() || telling == Telling::Teller {
+        return None;
+    }
+    Some(
+        if assertion.nested() && !matches!(telling, Telling::Told(_)) {
+            ClaimRefusal::Nested
+        } else if assertion.modality() == Modality::Asked {
+            ClaimRefusal::Asked
+        } else if subject_entity(assertion).is_none() && undergoer(assertion).is_none() {
+            ClaimRefusal::Unbound
+        } else {
+            ClaimRefusal::Valueless
+        },
+    )
 }
 
 /// The amounts a fact states beside its value ([`AmountEffect`]): every
@@ -744,13 +773,14 @@ fn project_predicate(
         }
         _ => Vec::new(),
     };
-    Ok((statement, shared, edges))
+    Ok((statement, shared, Vec::new(), edges))
 }
 
 /// A fact's projection: its statement, the statements its co-subjects file
-/// beside it, and its edges.
+/// beside it, the statements its further values file beside it, and its edges.
 type Projected = (
     Option<StatementEffect>,
+    Vec<StatementEffect>,
     Vec<StatementEffect>,
     Vec<EdgeEffect>,
 );
@@ -805,7 +835,7 @@ fn project_open(assertion: &Assertion, text: &str) -> Result<Projected, Admissio
     let (subject, undergoer) = match (subject_entity(assertion), undergoer(assertion)) {
         (Some(subject), _) => (subject, false),
         (None, Some(undergoer)) => (undergoer, true),
-        (None, None) => return Ok((None, Vec::new(), edges)),
+        (None, None) => return Ok((None, Vec::new(), Vec::new(), edges)),
     };
     let property = assertion.property().is_some();
     let predicate = if property {
@@ -818,7 +848,7 @@ fn project_open(assertion: &Assertion, text: &str) -> Result<Projected, Admissio
             ordinal = assertion.id(),
             "a possessor phrase names the subject: no statement"
         );
-        return Ok((None, Vec::new(), edges));
+        return Ok((None, Vec::new(), Vec::new(), edges));
     }
     // A property's value is never the words of when it holds ("renew the
     // contract for 2 years" states no price); only a typed time is.
@@ -838,7 +868,54 @@ fn project_open(assertion: &Assertion, text: &str) -> Result<Projected, Admissio
         .as_ref()
         .map(|statement| shared_statements(assertion, statement, value))
         .unwrap_or_default();
-    Ok((statement, shared, edges))
+    let roles = match &statement {
+        Some(statement) if !property => further_values(assertion, statement, text, undergoer),
+        _ => Vec::new(),
+    };
+    Ok((statement, shared, roles, edges))
+}
+
+/// The statement each value the fact states for its subject files beside
+/// `statement`, the one holding its first: every other recipient, destination,
+/// object and participant, each value once ("Nate got Joanna this new pup" →
+/// Nate get "this new pup", and Nate get Joanna). The object of a fact stated
+/// of its undergoer is the subject itself, never a value.
+fn further_values(
+    assertion: &Assertion,
+    statement: &StatementEffect,
+    text: &str,
+    undergoer: bool,
+) -> Vec<StatementEffect> {
+    let mut stated = vec![statement.object.clone()];
+    let mut roles = Vec::new();
+    for slot in [
+        StructuralSlot::Destination,
+        StructuralSlot::Object,
+        StructuralSlot::Recipient,
+        StructuralSlot::Participant,
+    ] {
+        if undergoer && slot == StructuralSlot::Object {
+            continue;
+        }
+        for (_, filler) in fillers(assertion).filter(|(filled, _)| *filled == slot) {
+            if entity(filler) == Some(statement.subject) {
+                continue;
+            }
+            let Some(object) = object_about(statement.subject, filler, text) else {
+                continue;
+            };
+            if stated.contains(&object) {
+                continue;
+            }
+            stated.push(object.clone());
+            roles.push(StatementEffect {
+                subject: statement.subject,
+                predicate: statement.predicate,
+                object,
+            });
+        }
+    }
+    roles
 }
 
 /// The entity a fact that names no subject at all is about: what it affects
@@ -1339,8 +1416,9 @@ fn projects_row_predicate(assertion: &Assertion, effects: &AssertionEffects<'_>)
         Some(statement) => effects
             .shared
             .iter()
+            .chain(&effects.roles)
             .all(|shared| shared.predicate == statement.predicate),
-        None => effects.shared.is_empty(),
+        None => effects.shared.is_empty() && effects.roles.is_empty(),
     };
     let edges = effects.edges.iter().all(|edge| {
         matches!(
@@ -1940,7 +2018,7 @@ mod tests {
                 Some(time(text, when, day, TimePrecision::Day)),
                 None,
             );
-            let (statement, _, edges) = project_open(&passive, text).unwrap();
+            let (statement, _, _, edges) = project_open(&passive, text).unwrap();
             let statement = statement.expect(text);
             assert_eq!(statement.subject, PLACE, "{text}");
             assert_eq!(Some(statement.object), time_value(day), "{text}");
@@ -2219,12 +2297,13 @@ mod tests {
                 object: text_value(object).unwrap(),
             }),
             shared: Vec::new(),
+            roles: Vec::new(),
             amounts,
             told_by: None,
             edges: Vec::new(),
             holdings: Vec::new(),
             classes: Vec::new(),
-            unbound: false,
+            refused: None,
         };
         let mut rows = vec![
             // Sensor: the reading's own value is no second amount.

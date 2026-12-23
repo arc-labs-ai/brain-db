@@ -138,6 +138,11 @@ pub mod modality_byte {
     pub const SCHEDULED: u8 = 2;
     pub const REQUIRED: u8 = 3;
     pub const PERMITTED: u8 = 4;
+    pub const POSSIBLE: u8 = 5;
+    pub const EXPECTED: u8 = 6;
+    pub const DESIRED: u8 = 7;
+    pub const COUNTERFACTUAL: u8 = 8;
+    pub const RECOMMENDED: u8 = 9;
 }
 
 /// The stored byte for a claim's modality.
@@ -149,6 +154,11 @@ pub const fn modality_to_byte(m: ClaimModality) -> u8 {
         ClaimModality::Scheduled => modality_byte::SCHEDULED,
         ClaimModality::Required => modality_byte::REQUIRED,
         ClaimModality::Permitted => modality_byte::PERMITTED,
+        ClaimModality::Possible => modality_byte::POSSIBLE,
+        ClaimModality::Expected => modality_byte::EXPECTED,
+        ClaimModality::Desired => modality_byte::DESIRED,
+        ClaimModality::Counterfactual => modality_byte::COUNTERFACTUAL,
+        ClaimModality::Recommended => modality_byte::RECOMMENDED,
     }
 }
 
@@ -162,6 +172,11 @@ pub const fn modality_from_byte(b: u8) -> Option<ClaimModality> {
         modality_byte::SCHEDULED => ClaimModality::Scheduled,
         modality_byte::REQUIRED => ClaimModality::Required,
         modality_byte::PERMITTED => ClaimModality::Permitted,
+        modality_byte::POSSIBLE => ClaimModality::Possible,
+        modality_byte::EXPECTED => ClaimModality::Expected,
+        modality_byte::DESIRED => ClaimModality::Desired,
+        modality_byte::COUNTERFACTUAL => ClaimModality::Counterfactual,
+        modality_byte::RECOMMENDED => ClaimModality::Recommended,
         _ => return None,
     })
 }
