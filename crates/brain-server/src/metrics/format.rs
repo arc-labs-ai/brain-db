@@ -216,14 +216,17 @@ fn emit_derivation_commit_stages(out: &mut String) {
         let _ = writeln!(out, "{COMMIT}_count{{stage=\"{label}\"}} {count}");
         let _ = writeln!(out, "{COMMIT}_sum{{stage=\"{label}\"}} {sum}");
     }
-    const MEMBERS: &str = "brain_derivation_commit_members_total";
     emit_header(
         out,
-        MEMBERS,
+        "brain_derivation_commit_members_total",
         "Memories in the derivation records whose commit stages were timed.",
         "counter",
     );
-    emit_scalar(out, MEMBERS, derivation_timing::commit_members());
+    emit_scalar(
+        out,
+        "brain_derivation_commit_members_total",
+        derivation_timing::commit_members(),
+    );
 }
 
 /// How prepared derivation results resolved their identities: results per
@@ -246,16 +249,15 @@ fn emit_derivation_identity_paths(out: &mut String) {
             derivation_timing::identity_path_results(path)
         );
     }
-    const SENSITIVE: &str = "brain_derivation_identity_order_sensitive_results_total";
     emit_header(
         out,
-        SENSITIVE,
+        "brain_derivation_identity_order_sensitive_results_total",
         "Prepared derivation results with any identity resolution other than the exact name, partial-name misses included.",
         "counter",
     );
     emit_scalar(
         out,
-        SENSITIVE,
+        "brain_derivation_identity_order_sensitive_results_total",
         derivation_timing::identity_order_sensitive_results(),
     );
     const NON_EXACT: &str = "brain_derivation_identity_non_exact_resolutions";
