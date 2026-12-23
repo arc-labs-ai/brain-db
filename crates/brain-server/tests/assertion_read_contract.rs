@@ -314,7 +314,8 @@ fn seed_relations(
             row.ingested_at,
             false,
         )
-        .with_assertion_qualification(qualifiers);
+        .with_assertion_qualification(qualifiers)
+        .expect("a dispatch is stated, not asked");
         let id = relation_create(
             &txn,
             scope,

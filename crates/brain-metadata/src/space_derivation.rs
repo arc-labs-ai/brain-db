@@ -128,7 +128,6 @@ mod hype_graph;
 mod known_properties;
 mod lexical_publication;
 mod memory_links;
-mod mood;
 mod own_ends;
 mod receipts;
 mod requeue;
@@ -4251,7 +4250,8 @@ fn apply_prepared_assertion_set(
                 at,
                 symmetric,
             )
-            .with_assertion_qualification(qualification);
+            .with_assertion_qualification(qualification)
+            .ok_or(OwnerRefusal::EffectsMismatch)?;
             relation.open_label = open_label;
             (relation.valid_from_unix_nanos, relation.valid_to_unix_nanos) = validity.edge_window();
             if source_claims

@@ -511,7 +511,13 @@ impl Relation {
         self.open_label.as_ref().map(|label| label.text.as_str())
     }
 
-    pub fn with_assertion_qualification(mut self, qualification: RelationQualification) -> Self {
+    /// The relation qualified as the assertion stating it, or `None` when the
+    /// assertion is asked: a question states no relation.
+    #[must_use]
+    pub fn with_assertion_qualification(
+        mut self,
+        qualification: RelationQualification,
+    ) -> Option<Self> {
         use super::{Modality as AssertionModality, Polarity as AssertionPolarity, Recurrence};
 
         self.polarity = match qualification.polarity {
@@ -532,9 +538,9 @@ impl Relation {
             AssertionModality::Permitted => Modality::Permitted,
             AssertionModality::Counterfactual => Modality::Counterfactual,
             AssertionModality::Recommended => Modality::Recommended,
-            AssertionModality::Asked => Modality::Hypothetical,
+            AssertionModality::Asked => return None,
         };
-        self
+        Some(self)
     }
 
     /// Build an affirmed actual relation at the root of its chain. Sets:

@@ -13,7 +13,7 @@ use brain_core::{
         },
         statement::{StatedTime, StatementObject, StatementValue},
         Assertion, AssertionTime, AttributionAgent, AttributionBasis, Citation, CitedValue,
-        EntityKind, Polarity, PredicateResolution, PropertyValues, Quantity, QuantityOf,
+        EntityKind, Modality, Polarity, PredicateResolution, PropertyValues, Quantity, QuantityOf,
         QuantityValue, Role, StateProperty, StructuralSlot, Value, STATED_TIME_VALUE,
         UNNAMED_QUANTITY_KINDS,
     },
@@ -525,9 +525,10 @@ fn project_row<'a, 's: 'a>(
     };
     // Only a fact the source asserts as holding files a statement. Content
     // its subject reports of itself files its statement and links nothing.
-    // A fact the source asks about asserts nothing, whatever its modality.
-    let asked = super::mood::asks(input.text(), assertion.span());
-    let asserted = assertion.modality().is_asserted() && !asked;
+    // A fact the source asks about states nothing: it files no claim, holding
+    // or edge, and only its assertion is stored.
+    let asked = assertion.modality() == Modality::Asked;
+    let asserted = assertion.modality().is_asserted();
     // A fact that tells a self-report files no claim beside the told one.
     let statement = statement.filter(|_| asserted && telling != Telling::Teller);
     let shared = if statement.is_some() {
