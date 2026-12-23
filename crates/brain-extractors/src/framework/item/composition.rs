@@ -588,6 +588,10 @@ struct WireValueTime {
 struct Predicate {
     base_form: Box<str>,
     definition: Box<str>,
+    /// The predicate's own words as the fact's quote writes them; null when
+    /// the quote writes none.
+    #[serde(default)]
+    text: Option<Box<str>>,
     /// Whether the relation holds the same with its participants swapped.
     symmetric: bool,
 }
@@ -782,7 +786,8 @@ struct BoundFact {
     candidate: AssertionCandidate,
     local_id: Option<Box<str>>,
     links: Vec<WireLink>,
-    /// The quoted spans of roles referring to an agent of the utterance.
+    /// The quoted spans of roles referring to an agent of the utterance, and
+    /// of pro-forms nothing names: words that are never a referent of their own.
     deictic: Vec<Span>,
 }
 
@@ -818,9 +823,12 @@ impl Fact {
             conflicts,
         };
 
-        let surface = locator
-            .locate(&self.predicate.base_form, &[span])
-            .ok()
+        let surface = self
+            .predicate
+            .text
+            .as_deref()
+            .and_then(|words| locator.locate(words, &[span]).ok())
+            .or_else(|| locator.locate(&self.predicate.base_form, &[span]).ok())
             .filter(|quote| !quote.normalized())
             .map(|quote| quote.span())
             .filter(|surface| {
@@ -1005,6 +1013,7 @@ impl Fact {
         );
         let mut deictic = Vec::new();
         let mut hints = Vec::new();
+        let mut references = Vec::new();
         for (
             index,
             Role {
@@ -1026,15 +1035,15 @@ impl Fact {
                 .map(|role| role.structural_slot());
             let slot = role_slot(&role, declared_slot);
             let role_path = path.field(Roles)?.item(index)?;
+            let mut unresolved = false;
             if let Some(reference) = reference.filter(|reference| reference.is_deictic()) {
-                if let Surface::Quote(quote) = &surface {
-                    deictic.extend(quoted_span(
-                        evidence.text,
-                        evidence.locator,
-                        &evidence.scopes,
-                        quote,
-                    ));
-                }
+                let words = match &surface {
+                    Surface::Quote(quote) => {
+                        quoted_span(evidence.text, evidence.locator, &evidence.scopes, quote)
+                    }
+                    Surface::Value(_) => None,
+                };
+                deictic.extend(words);
                 let resolution = match &surface {
                     Surface::Quote(quote) if evidence.conflicts.contains(quote) => {
                         Resolution::Unresolved
@@ -1043,6 +1052,7 @@ impl Fact {
                 };
                 match resolution {
                     Resolution::Agent(agent) => {
+                        references.push(reference.record(words, Some(agent)));
                         let value = CandidateSlot::Entity(deixis::agent_entity(agent));
                         let field = bind_role(role, value, &mut occupied, slot);
                         if is_circumstance(field.slot()) {
@@ -1050,14 +1060,19 @@ impl Fact {
                         } else {
                             roles.push(field);
                         }
+                        continue;
                     }
                     Resolution::Unresolved | Resolution::Mentioned => {
                         evidence
                             .diagnostics
                             .push((AdmissionDiagnosticKind::UnresolvedReference, role_path));
+                        // Quoted words stay the role's unresolved literal.
+                        if words.is_none() {
+                            continue;
+                        }
+                        unresolved = true;
                     }
                 }
-                continue;
             }
             if reference == Some(Reference::ProForm) {
                 let words = match &surface {
@@ -1070,9 +1085,21 @@ impl Fact {
                     evidence
                         .diagnostics
                         .push((AdmissionDiagnosticKind::UnresolvedReference, role_path));
-                    continue;
+                    // Quoted words stay the role's unresolved literal and are
+                    // never a referent of their own.
+                    let Surface::Quote(quote) = &surface else {
+                        continue;
+                    };
+                    let Some(words) =
+                        quoted_span(evidence.text, evidence.locator, &evidence.scopes, quote)
+                    else {
+                        continue;
+                    };
+                    deictic.push(words);
+                    unresolved = true;
                 }
             }
+            let name = name.filter(|_| !unresolved);
             let grounded = match &surface {
                 Surface::Value(value) if holds_referent(slot) => {
                     ground_participant_value(input, span, value, quoted_roles.contains(&role))
@@ -1158,6 +1185,13 @@ impl Fact {
                         path: role_path,
                     });
                 }
+            }
+            if let Some(reference) = reference.filter(|_| referent) {
+                let words = match value.citation() {
+                    Some(CitationRef::Text(words)) => Some(words),
+                    _ => None,
+                };
+                references.push(reference.record(words, None));
             }
             let field = bind_role(role, value, &mut occupied, slot);
             if is_circumstance(field.slot()) {
@@ -1285,6 +1319,11 @@ impl Fact {
         .map_err(|reason| path.refuse(reason))?;
         for hint in hints {
             hint.mark(&mut candidate);
+        }
+        for reference in references {
+            if candidate.label_reference(reference).is_err() {
+                tracing::debug!(path = %path, "compose reference record dropped");
+            }
         }
         if self.holding {
             candidate.mark_holding();

@@ -13,7 +13,7 @@ use crate::time::{Span, SpanError};
 use super::{
     Alias, Citation, CitedValue, Entity, EntityType, EntityTypeResolution, Predicate,
     PredicateResolution, Quantity, QuantityOf, QuantityParts, QuantityRef, QuantitySpans,
-    QuantityUnit, QuantityValue, Value,
+    QuantityUnit, QuantityValue, RoleReference, Value,
 };
 
 /// The base form of the association sense: the name of the system schema's generic
@@ -64,6 +64,10 @@ pub enum ValueError {
     QuantityRange,
     #[error("quantity subset reference ordinal exceeds the quantity limit")]
     QuantityReference,
+    #[error(
+        "a deictic reference resolves only by the source context, any other only by the composer"
+    )]
+    ReferenceResolution,
 }
 
 impl Predicate {
@@ -314,6 +318,9 @@ impl CitedValue {
         self.citation.validate(memory_text)?;
         if let Some(role) = &self.schema_role {
             term(role, "schema role", MAX_PREDICATE_LEMMA_BYTES)?;
+        }
+        if let Some(span) = self.reference.as_ref().and_then(RoleReference::span) {
+            cited_text(span, "reference", MAX_SLOT_SPAN_BYTES, memory_text)?;
         }
         match &self.value {
             Value::Entity {

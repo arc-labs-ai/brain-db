@@ -4,8 +4,10 @@ use crate::time::Span;
 
 use super::{AssertionTime, PredicateResolution};
 
+mod reference;
 mod validate;
 
+pub use reference::{DeclaredAgent, ReferenceLabel, ReferenceResolution, RoleReference};
 pub use validate::ValueError;
 
 /// The cited relation sense and its resolution under the active schema.
@@ -159,6 +161,12 @@ pub struct CitedValue {
     /// - Clinical note "Mia gave Kai insulin" → `schema_role=medication, slot=object`.
     /// - Transaction "Acme refunded Li" → `schema_role=merchant, slot=subject`.
     pub schema_role: Option<Box<str>>,
+
+    /// The reference record of the filler's words, when the composer labels them.
+    ///
+    /// - Chat "I called" by Mia → `reference=speaker, declared(creator), span=0..1`.
+    /// - Chat "he called", nobody named → `reference=pro_form, unresolved, value=literal(he)`.
+    pub reference: Option<RoleReference>,
 }
 
 /// An identifiable referent, with its label and optional type evidence.

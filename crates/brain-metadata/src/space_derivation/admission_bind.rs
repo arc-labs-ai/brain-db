@@ -1,17 +1,18 @@
 use brain_core::nodes::assertion_derivation::{
     AdmissionDiagnostic, AdmissionDiagnosticKind, AdmissionReason, AssertionCandidate, AssertionId,
     AssertionPredicateDef, AssertionRole, CandidateAttribution, CandidateAttributionAgent,
-    CandidateCitation, CandidateEntityRef, CandidateHolder, CandidatePredicate, CandidateQuantity,
-    CandidateQuantityOf, CandidateRef, CandidateRole, CandidateSlot, CandidateSourceRole,
-    CitationRef, DetectedSpan, DetectionLabelId, DowngradeReason, EntityClass, ProposedTime,
-    ProposedTimeUse, RoleMultiplicity, RoleValueKind, ScalarKind, SlotDowngrade,
+    CandidateCitation, CandidateEntity, CandidateEntityRef, CandidateHolder, CandidatePredicate,
+    CandidateQuantity, CandidateQuantityOf, CandidateRef, CandidateRole, CandidateSlot,
+    CandidateSourceRole, CitationRef, DetectedSpan, DetectionLabelId, DowngradeReason, EntityClass,
+    ProposedTime, ProposedTimeUse, RoleMultiplicity, RoleValueKind, ScalarKind, SlotDowngrade,
 };
 use brain_core::nodes::statement::{StatementObject, StatementValue};
 use brain_core::nodes::{
     Assertion, AssertionEntityType, AssertionError, AssertionParts, AssertionPredicate,
     AssertionTime, Attribution, AttributionAgent, Circumstance, Citation, CitedValue, Fallback,
     Link, PredicateResolution, Quantity, QuantityOf, QuantityParts, QuantityRef, QuantitySpans,
-    QuantityValue, Role, StructuralSlot, TimeAnchor, Value, ValueError,
+    QuantityValue, ReferenceLabel, ReferenceResolution, Role, RoleReference, StructuralSlot,
+    TimeAnchor, Value, ValueError,
 };
 use brain_core::time::{CivilDateTime, Span};
 use brain_core::{EntityId, EntityTypeId, PredicateId};
@@ -249,7 +250,8 @@ impl<'a> AdmissionBindings<'a> {
         let mut references = Vec::new();
         let mut fields = Vec::with_capacity(candidate.filler_count());
         for (index, field) in candidate.fields().enumerate() {
-            let (bound, reason, time_diagnostic) = self.bind_field(field, span)?;
+            let (mut bound, reason, time_diagnostic) = self.bind_field(field, span)?;
+            bound.value.reference = self.role_reference(candidate, field, &bound.value)?;
             if let Some(reason) = reason {
                 downgrades.push(SlotDowngrade {
                     ordinal,
@@ -634,6 +636,30 @@ impl<'a> AdmissionBindings<'a> {
             fallback,
             roles: bindings,
         })
+    }
+
+    /// The reference record of the role `field` bound as `value`: the
+    /// composer's label for its words, resolved by the declared agent the
+    /// role binds, by the composer when it binds any other entity, and
+    /// unresolved when its words stay a literal.
+    fn role_reference(
+        &self,
+        candidate: &AssertionCandidate,
+        field: &CandidateRole,
+        value: &CitedValue,
+    ) -> Result<Option<RoleReference>, AdmissionReason> {
+        let cited = field
+            .value()
+            .citation()
+            .and_then(|citation| self.input.citation(citation).ok())
+            .map(|quote| quote.span());
+        let Some(reference) = candidate.reference_of(field, cited) else {
+            return Ok(None);
+        };
+        let resolution = reference_resolution(reference.label, field.value(), &value.value);
+        RoleReference::new(reference.span, reference.label, resolution)
+            .map(Some)
+            .map_err(value_refusal)
     }
 
     fn bind_field<'b>(
@@ -1296,6 +1322,7 @@ fn cited(value: Value, citation: Citation) -> CitedValue {
         value,
         citation,
         schema_role: None,
+        reference: None,
     }
 }
 
@@ -1464,6 +1491,28 @@ fn assertion_refusal(error: AssertionError) -> AdmissionReason {
     }
 }
 
+/// How the referent of words labelled `label` was decided, from the composed
+/// filler and the value it bound to: a deictic label by the declared agent it
+/// binds, any other label by the composer when it binds an entity; words that
+/// stay a literal are unresolved.
+fn reference_resolution(
+    label: ReferenceLabel,
+    composed: &CandidateSlot,
+    bound: &Value,
+) -> ReferenceResolution {
+    match (composed, bound) {
+        (
+            CandidateSlot::Entity(CandidateEntity {
+                reference: CandidateEntityRef::Source(agent),
+                ..
+            }),
+            Value::Entity { .. },
+        ) if label.is_deictic() => ReferenceResolution::Declared((*agent).into()),
+        (_, Value::Entity { .. }) if !label.is_deictic() => ReferenceResolution::Composer,
+        _ => ReferenceResolution::Unresolved,
+    }
+}
+
 fn value_refusal(error: ValueError) -> AdmissionReason {
     match error {
         ValueError::Citation { .. }
@@ -1478,6 +1527,7 @@ fn value_refusal(error: ValueError) -> AdmissionReason {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use brain_core::nodes::DeclaredAgent;
 
     fn span(text: &str, quote: &str) -> Span {
         let start = text.find(quote).expect("quote in text");
@@ -1497,6 +1547,48 @@ mod tests {
             Value::Literal(quote.into()),
             Citation::Span(span(text, quote)),
         )
+    }
+
+    #[test]
+    fn a_role_reference_is_declared_by_its_agent_composed_by_its_name_or_unresolved() {
+        let text = "I told Maria she won; he left";
+        let source = CandidateSlot::Entity(CandidateEntity::new(
+            CandidateEntityRef::Source(CandidateSourceRole::Creator),
+            None,
+            false,
+        ));
+        let named = CandidateSlot::Entity(
+            CandidateEntity::named(span(text, "she"), "Maria", None).unwrap(),
+        );
+        let words = CandidateSlot::Literal {
+            text: "he".into(),
+            citation: CandidateCitation::Quote(CitationRef::Text(span(text, "he"))),
+        };
+        let he = Value::Literal("he".into());
+        assert_eq!(
+            reference_resolution(ReferenceLabel::Speaker, &source, &entity(1)),
+            ReferenceResolution::Declared(DeclaredAgent::Creator)
+        );
+        assert_eq!(
+            reference_resolution(ReferenceLabel::ProForm, &named, &entity(2)),
+            ReferenceResolution::Composer
+        );
+        // A model label over the same binding never borrows another basis.
+        assert_eq!(
+            reference_resolution(ReferenceLabel::Speaker, &named, &entity(2)),
+            ReferenceResolution::Unresolved
+        );
+        for label in [
+            ReferenceLabel::ProForm,
+            ReferenceLabel::Addressee,
+            ReferenceLabel::Described,
+        ] {
+            assert_eq!(
+                reference_resolution(label, &words, &he),
+                ReferenceResolution::Unresolved,
+                "{label:?}"
+            );
+        }
     }
 
     #[test]

@@ -831,10 +831,11 @@ mod row {
     use brain_core::nodes::{
         AnchorOffset, AnchorRelation, AssertionEntityType, AssertionKind, AssertionParts,
         AssertionPredicate, AssertionTime, Attribution, AttributionAgent, AttributionBasis,
-        Circumstance, Citation, CitedValue, CreatedAt, EntityTypeResolution, Fallback, Link,
-        LinkKind, Modality, Polarity, PredicateResolution, PropertyValues, Quantity, QuantityOf,
-        QuantityParts, QuantityRef, QuantitySpans, QuantityUnit, QuantityValue, Question,
-        Recurrence, ReferenceBasis, Role, StateProperty, TimeAnchor, Zone,
+        Circumstance, Citation, CitedValue, CreatedAt, DeclaredAgent, EntityTypeResolution,
+        Fallback, Link, LinkKind, Modality, Polarity, PredicateResolution, PropertyValues,
+        Quantity, QuantityOf, QuantityParts, QuantityRef, QuantitySpans, QuantityUnit,
+        QuantityValue, Question, Recurrence, ReferenceBasis, ReferenceLabel, ReferenceResolution,
+        Role, RoleReference, StateProperty, TimeAnchor, Zone,
     };
     use brain_core::time::{
         CivilDateTime, RecurrenceRule, TimePoint, TimePrecision, ZoneOffset, MAX_RULE_BYTES,
@@ -1042,6 +1043,29 @@ mod row {
             Ok(())
         }
 
+        /// One head byte (`0` when the filler has no reference record), then
+        /// the span's eight bytes only when it differs from the filler's own
+        /// cited span.
+        fn reference(
+            &mut self,
+            reference: Option<&RoleReference>,
+            citation: Citation,
+        ) -> CodecResult<()> {
+            let Some(reference) = reference else {
+                return self.byte(0);
+            };
+            let span_form = match (reference.span(), citation) {
+                (None, _) => SpanForm::Absent,
+                (Some(span), Citation::Span(cited)) if span == cited => SpanForm::Citation,
+                (Some(_), _) => SpanForm::Explicit,
+            };
+            self.byte(reference_head(reference, span_form))?;
+            match (span_form, reference.span()) {
+                (SpanForm::Explicit, Some(span)) => self.span(span),
+                _ => Ok(()),
+            }
+        }
+
         fn filler(&mut self, filler: &CitedValue) -> CodecResult<()> {
             match filler.citation {
                 Citation::Span(span) => {
@@ -1053,6 +1077,7 @@ mod row {
                 Citation::Inferred => self.byte(3)?,
             }
             self.optional(filler.schema_role.as_deref(), Self::text)?;
+            self.reference(filler.reference.as_ref(), filler.citation)?;
             match &filler.value {
                 Value::Entity {
                     id,
@@ -1232,6 +1257,63 @@ mod row {
         out.optional(created_at.zone(), write_zone)
     }
 
+    /// Where a stored reference record's span is.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum SpanForm {
+        /// The composer cites no words.
+        Absent,
+        /// The words are the filler's own cited span.
+        Citation,
+        /// The words follow the head byte as a span.
+        Explicit,
+    }
+
+    const SPAN_FORMS: [SpanForm; 3] = [SpanForm::Absent, SpanForm::Citation, SpanForm::Explicit];
+    const RESOLUTIONS: usize = 2 + DeclaredAgent::ALL.len();
+
+    /// The reference head byte, `1 + (label * RESOLUTIONS + resolution) * 3 + span form`:
+    /// label is the [`ReferenceLabel::ALL`] index, resolution `0` unresolved,
+    /// `1` composer, `2 +` the [`DeclaredAgent::ALL`] index for a declared agent.
+    fn reference_head(reference: &RoleReference, span_form: SpanForm) -> u8 {
+        let label = ReferenceLabel::ALL
+            .iter()
+            .position(|label| *label == reference.label())
+            .unwrap_or_default();
+        let resolution = match reference.resolution() {
+            ReferenceResolution::Unresolved => 0,
+            ReferenceResolution::Composer => 1,
+            ReferenceResolution::Declared(agent) => {
+                2 + DeclaredAgent::ALL
+                    .iter()
+                    .position(|known| *known == agent)
+                    .unwrap_or_default()
+            }
+        };
+        let span = SPAN_FORMS
+            .iter()
+            .position(|form| *form == span_form)
+            .unwrap_or_default();
+        (1 + (label * RESOLUTIONS + resolution) * SPAN_FORMS.len() + span) as u8
+    }
+
+    fn read_reference_head(
+        head: u8,
+    ) -> CodecResult<(ReferenceLabel, ReferenceResolution, SpanForm)> {
+        let packed = usize::from(head) - 1;
+        let span_form = SPAN_FORMS[packed % SPAN_FORMS.len()];
+        let packed = packed / SPAN_FORMS.len();
+        let resolution = match packed % RESOLUTIONS {
+            0 => ReferenceResolution::Unresolved,
+            1 => ReferenceResolution::Composer,
+            agent => ReferenceResolution::Declared(DeclaredAgent::ALL[agent - 2]),
+        };
+        let label = ReferenceLabel::ALL
+            .get(packed / RESOLUTIONS)
+            .copied()
+            .ok_or_else(|| invalid_tag("reference", head))?;
+        Ok((label, resolution, span_form))
+    }
+
     struct Decoder<'a, 'text> {
         bytes: Reader<'a>,
         memory_text: &'text str,
@@ -1370,6 +1452,7 @@ mod row {
                 tag => return Err(invalid_tag("citation", tag)),
             };
             let schema_role = self.optional(|input| input.text(MAX_PREDICATE_LEMMA_BYTES))?;
+            let reference = self.reference(citation)?;
             let value = match self.bytes.u8()? {
                 tag @ (0 | 5) => Value::Entity {
                     id: EntityId::from_bytes(self.bytes.array16()?),
@@ -1394,7 +1477,25 @@ mod row {
                 value,
                 citation,
                 schema_role,
+                reference,
             })
+        }
+
+        fn reference(&mut self, citation: Citation) -> CodecResult<Option<RoleReference>> {
+            let head = self.bytes.u8()?;
+            if head == 0 {
+                return Ok(None);
+            }
+            let (label, resolution, span_form) = read_reference_head(head)?;
+            let span = match span_form {
+                SpanForm::Absent => None,
+                SpanForm::Citation => match citation {
+                    Citation::Span(span) => Some(span),
+                    _ => return Err(invalid_tag("reference span", head)),
+                },
+                SpanForm::Explicit => Some(self.span()?),
+            };
+            Ok(Some(RoleReference::new(span, label, resolution)?))
         }
 
         fn attribution(&mut self) -> CodecResult<Attribution> {
@@ -1539,6 +1640,80 @@ mod row {
 
     fn invalid_tag(section: &'static str, tag: u8) -> AssertionSetCodecError {
         AssertionSetCodecError::Tag { section, tag }
+    }
+
+    #[cfg(test)]
+    mod reference_tests {
+        use super::*;
+
+        fn round_trip(reference: Option<RoleReference>, citation: Citation) -> Vec<u8> {
+            let mut out = Writer {
+                bytes: Vec::new(),
+                max: 64,
+            };
+            out.reference(reference.as_ref(), citation).unwrap();
+            let mut input = Decoder {
+                bytes: Reader::new(&out.bytes),
+                memory_text: "",
+            };
+            assert_eq!(input.reference(citation).unwrap(), reference);
+            out.bytes
+        }
+
+        #[test]
+        fn a_stored_role_keeps_its_cited_span_label_and_resolution_basis() {
+            let cited = Span::new(4, 6).unwrap();
+            let other = Span::new(10, 12).unwrap();
+            let resolutions = [
+                ReferenceResolution::Unresolved,
+                ReferenceResolution::Composer,
+            ]
+            .into_iter()
+            .chain(DeclaredAgent::ALL.map(ReferenceResolution::Declared));
+            let mut heads = std::collections::BTreeSet::new();
+            for resolution in resolutions {
+                for label in ReferenceLabel::ALL {
+                    let Ok(at_citation) = RoleReference::new(Some(cited), label, resolution) else {
+                        continue;
+                    };
+                    let bytes = round_trip(Some(at_citation), Citation::Span(cited));
+                    assert_eq!(
+                        bytes.len(),
+                        1,
+                        "{label:?} {resolution:?}: span is the citation"
+                    );
+                    heads.insert(bytes[0]);
+
+                    let elsewhere = RoleReference::new(Some(other), label, resolution).unwrap();
+                    let bytes = round_trip(Some(elsewhere), Citation::Creator);
+                    assert_eq!(bytes.len(), 9, "{label:?} {resolution:?}: explicit span");
+                    heads.insert(bytes[0]);
+
+                    let implied = RoleReference::new(None, label, resolution).unwrap();
+                    let bytes = round_trip(Some(implied), Citation::Creator);
+                    assert_eq!(bytes.len(), 1, "{label:?} {resolution:?}: no words");
+                    heads.insert(bytes[0]);
+                }
+            }
+            assert!(
+                !heads.contains(&0),
+                "0 is the head of a filler with no record"
+            );
+            assert_eq!(round_trip(None, Citation::Span(cited)), [0]);
+        }
+
+        #[test]
+        fn an_unknown_reference_head_is_refused() {
+            // Past the last label, and a span taken from a citation that has none.
+            for head in [u8::MAX, 2] {
+                let bytes = [head];
+                let mut input = Decoder {
+                    bytes: Reader::new(&bytes),
+                    memory_text: "",
+                };
+                assert!(input.reference(Citation::Inferred).is_err(), "{head}");
+            }
+        }
     }
 }
 

@@ -70,6 +70,7 @@ fn every_property_the_compose_schema_declares_has_a_fact_field_path() {
         "facts[0].holding",
         "facts[0].roles[0].holder",
         "facts[0].roles[0].class",
+        "facts[0].predicate.text",
     ] {
         assert!(
             visited.iter().any(|path| path == expected),

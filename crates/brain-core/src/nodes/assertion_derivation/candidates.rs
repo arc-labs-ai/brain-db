@@ -10,8 +10,8 @@ use super::{AnsweredQuestions, AssertionId, ContrastQuestions, FactFieldPath, Pr
 use crate::nodes::assertion::{MAX_QUANTITIES, MAX_SLOT_SPAN_BYTES};
 use crate::nodes::{
     AssertionEntityType, AssertionKind, AssertionPredicate, AssertionTime, AttributionBasis,
-    LinkKind, Modality, Polarity, QuantityUnit, QuantityValue, Question, Recurrence, StateProperty,
-    StructuralSlot,
+    DeclaredAgent, LinkKind, Modality, Polarity, QuantityUnit, QuantityValue, Question, Recurrence,
+    ReferenceLabel, StateProperty, StructuralSlot,
 };
 use crate::time::{Span, SpanError};
 
@@ -275,6 +275,34 @@ pub enum CandidateSourceRole {
     Organization,
     /// The declared group the content addresses as its reader.
     AudienceGroup,
+}
+
+impl From<CandidateSourceRole> for DeclaredAgent {
+    fn from(role: CandidateSourceRole) -> Self {
+        match role {
+            CandidateSourceRole::Creator => Self::Creator,
+            CandidateSourceRole::Audience => Self::Audience,
+            CandidateSourceRole::Source => Self::Source,
+            CandidateSourceRole::SegmentCreator => Self::SegmentCreator,
+            CandidateSourceRole::Organization => Self::Organization,
+            CandidateSourceRole::AudienceGroup => Self::AudienceGroup,
+        }
+    }
+}
+
+/// The composer's label for one role's words: the words it cites, the label,
+/// and for a deictic label the declared agent the source context resolves it
+/// to. A deictic label with no agent and a pro-form with no antecedent keep
+/// their words as the role's literal filler.
+///
+/// - Chat "I moved" by Nate → `span("I"), label=speaker, agent=creator`.
+/// - Ticket "it leaks", it → payments-api → `span("it"), label=pro_form, agent=None`.
+/// - Spanish chat "Ganó" by Javier, implied subject → `span=None, label=speaker, agent=creator`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CandidateReference {
+    pub span: Option<Span>,
+    pub label: ReferenceLabel,
+    pub agent: Option<CandidateSourceRole>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -797,6 +825,7 @@ pub struct AssertionCandidate {
     noun_phrase: Option<NounPhraseArguments>,
     holders: Vec<CandidateHolder>,
     classes: Vec<(Span, EntityClass)>,
+    references: Vec<CandidateReference>,
     holding: bool,
 }
 
@@ -940,6 +969,7 @@ impl AssertionCandidate {
             noun_phrase: None,
             holders: Vec::new(),
             classes: Vec::new(),
+            references: Vec::new(),
             holding: false,
         })
     }
@@ -1069,6 +1099,52 @@ impl AssertionCandidate {
         self.classes
             .iter()
             .find_map(|(quoted, class)| (*quoted == filler).then_some(class))
+    }
+
+    /// Records the composer's label for one role's words. Restating a record
+    /// is a no-op; labelling the same cited words differently is refused.
+    pub fn label_reference(&mut self, reference: CandidateReference) -> Result<(), ComposeReason> {
+        let conflicting = self.references.iter().find(|known| {
+            known.span.is_some() && known.span == reference.span && known.agent == reference.agent
+        });
+        match conflicting {
+            Some(known) if *known == reference => Ok(()),
+            Some(_) => Err(ComposeReason::MalformedCandidate),
+            None if self.references.len() >= MAX_SLOT_FILLERS => Err(ComposeReason::LimitExceeded),
+            None => {
+                self.references.push(reference);
+                Ok(())
+            }
+        }
+    }
+
+    pub fn labelled_references(&self) -> impl Iterator<Item = &CandidateReference> {
+        self.references.iter()
+    }
+
+    /// The reference record of `field`, whose words cite `cited`: a role bound
+    /// to a declared agent takes the record resolved to that agent, any other
+    /// role the record of the words it cites.
+    #[must_use]
+    pub fn reference_of(
+        &self,
+        field: &CandidateRole,
+        cited: Option<Span>,
+    ) -> Option<&CandidateReference> {
+        if let CandidateSlot::Entity(CandidateEntity {
+            reference: CandidateEntityRef::Source(agent),
+            ..
+        }) = field.value()
+        {
+            return self
+                .references
+                .iter()
+                .find(|known| known.agent == Some(*agent));
+        }
+        let cited = cited?;
+        self.references
+            .iter()
+            .find(|known| known.agent.is_none() && known.span == Some(cited))
     }
 
     /// Records that the fact states its subject has, keeps, owns, is related

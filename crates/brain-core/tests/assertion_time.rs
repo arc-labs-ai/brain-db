@@ -1044,6 +1044,7 @@ fn cited_value(value: Value, citation: Citation) -> CitedValue {
         value,
         citation,
         schema_role: None,
+        reference: None,
     }
 }
 

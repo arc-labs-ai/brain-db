@@ -321,13 +321,13 @@
     "name": "resp_memory_inspect",
     "opcode": "0x00A8",
     "kind": "response",
-    "payload_len": 2460
+    "payload_len": 2528
   },
   {
     "name": "resp_memory_inspect_page",
     "opcode": "0x00A8",
     "kind": "response",
-    "payload_len": 2578
+    "payload_len": 2646
   },
   {
     "name": "resp_memory_inspect_truncated",

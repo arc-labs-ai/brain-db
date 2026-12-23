@@ -29,9 +29,9 @@ pub use time::{
 };
 pub use validate::AssertionError;
 pub use value::{
-    Alias, Citation, CitedValue, Entity, EntityType, EntityTypeResolution, Predicate, Quantity,
-    QuantityOf, QuantityParts, QuantityRef, QuantitySpans, QuantityUnit, QuantityValue, Value,
-    ValueError,
+    Alias, Citation, CitedValue, DeclaredAgent, Entity, EntityType, EntityTypeResolution,
+    Predicate, Quantity, QuantityOf, QuantityParts, QuantityRef, QuantitySpans, QuantityUnit,
+    QuantityValue, ReferenceLabel, ReferenceResolution, RoleReference, Value, ValueError,
 };
 
 /// A source-cited fact whose intrinsic shape and citations have been checked.

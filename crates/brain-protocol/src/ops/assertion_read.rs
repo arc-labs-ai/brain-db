@@ -13,10 +13,11 @@ use brain_core::nodes::{AgentKind, SourceKind, Utterance, UtteranceParts};
 use brain_core::nodes::{
     AnchorOffset, AnchorRelation, AssertionKind, AssertionTime, AssertionTimeBound,
     AssertionTimeBounds, Attachment, AttributionAgent, AttributionBasis, AudienceMember,
-    Circumstance, Citation, CitedValue, CreatedAt, Fallback, LinkKind, Modality, Polarity,
-    PredicateResolution, PropertyValues, Quantity, QuantityOf, QuantitySpans, QuantityUnit,
-    QuantityValue, Question, Recurrence, ReferenceBasis, Role, SegmentSource, Source,
-    SourceContext, SourceContextError, SourceContextParts, StructuralSlot, Value, Zone,
+    Circumstance, Citation, CitedValue, CreatedAt, DeclaredAgent, Fallback, LinkKind, Modality,
+    Polarity, PredicateResolution, PropertyValues, Quantity, QuantityOf, QuantitySpans,
+    QuantityUnit, QuantityValue, Question, Recurrence, ReferenceBasis, ReferenceLabel,
+    ReferenceResolution, Role, RoleReference, SegmentSource, Source, SourceContext,
+    SourceContextError, SourceContextParts, StructuralSlot, Value, Zone,
 };
 use brain_core::time::{Span, SpanError, TimePoint, TimePrecision, ZoneOffset};
 use serde::de::{self, SeqAccess, Visitor};
@@ -264,6 +265,9 @@ pub struct AssertionFillerView {
     #[serde(with = "CitationCodec")]
     pub citation: Citation,
     pub schema_role: Option<Box<str>>,
+    /// The composer's label for the filler's words and how their referent
+    /// was decided; null when the composer labels no words for it.
+    pub reference: Option<RoleReferenceView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<Box<str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -279,6 +283,7 @@ impl AssertionFillerView {
             value: AssertionValueView::from(&filler.value),
             citation: filler.citation,
             schema_role: filler.schema_role.clone(),
+            reference: filler.reference.as_ref().map(RoleReferenceView::from),
             label: None,
             question: None,
             purpose: None,
@@ -310,6 +315,90 @@ impl From<&Circumstance> for AssertionFillerView {
             view.purpose = *purpose;
         }
         view
+    }
+}
+
+/// A filler's reference record on the wire.
+///
+/// - Chat "I moved" by Nate →
+///   `{"span":{..},"label":"speaker","resolution":{"basis":"declared","agent":"creator"}}`.
+/// - Chat "he called", nothing names him →
+///   `{"span":{..},"label":"pro_form","resolution":{"basis":"unresolved"}}`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoleReferenceView {
+    /// The cited words; null when the composer cites none (an implied subject).
+    pub span: Option<Span>,
+    pub label: ReferenceLabelView,
+    pub resolution: ReferenceResolutionView,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReferenceLabelView {
+    Speaker,
+    Addressee,
+    Reader,
+    SpeakerGroup,
+    Narrator,
+    Named,
+    ProForm,
+    Described,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "basis", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ReferenceResolutionView {
+    /// The source context declares the agent the deictic words denote.
+    Declared { agent: DeclaredAgentView },
+    /// The composer named the referent and the filler is its entity.
+    Composer,
+    /// No referent is bound; the filler is the cited words.
+    Unresolved,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeclaredAgentView {
+    Creator,
+    SegmentCreator,
+    Audience,
+    AudienceGroup,
+    Organization,
+    Source,
+}
+
+impl From<&RoleReference> for RoleReferenceView {
+    fn from(reference: &RoleReference) -> Self {
+        let label = match reference.label() {
+            ReferenceLabel::Speaker => ReferenceLabelView::Speaker,
+            ReferenceLabel::Addressee => ReferenceLabelView::Addressee,
+            ReferenceLabel::Reader => ReferenceLabelView::Reader,
+            ReferenceLabel::SpeakerGroup => ReferenceLabelView::SpeakerGroup,
+            ReferenceLabel::Narrator => ReferenceLabelView::Narrator,
+            ReferenceLabel::Named => ReferenceLabelView::Named,
+            ReferenceLabel::ProForm => ReferenceLabelView::ProForm,
+            ReferenceLabel::Described => ReferenceLabelView::Described,
+        };
+        let resolution = match reference.resolution() {
+            ReferenceResolution::Declared(agent) => ReferenceResolutionView::Declared {
+                agent: match agent {
+                    DeclaredAgent::Creator => DeclaredAgentView::Creator,
+                    DeclaredAgent::SegmentCreator => DeclaredAgentView::SegmentCreator,
+                    DeclaredAgent::Audience => DeclaredAgentView::Audience,
+                    DeclaredAgent::AudienceGroup => DeclaredAgentView::AudienceGroup,
+                    DeclaredAgent::Organization => DeclaredAgentView::Organization,
+                    DeclaredAgent::Source => DeclaredAgentView::Source,
+                },
+            },
+            ReferenceResolution::Composer => ReferenceResolutionView::Composer,
+            ReferenceResolution::Unresolved => ReferenceResolutionView::Unresolved,
+        };
+        Self {
+            span: reference.span(),
+            label,
+            resolution,
+        }
     }
 }
 

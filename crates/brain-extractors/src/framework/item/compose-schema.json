@@ -94,6 +94,17 @@
             "definition": {
               "type": "string"
             },
+            "text": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The predicate's own words exactly as the fact's quote writes them, inflected as written (won, ganó, was stopped, leaks); null when the quote writes no word for it."
+            },
             "symmetric": {
               "type": "boolean",
               "description": "True when the relation holds the same with its two participants swapped (friend, married to, met, sibling of, collaborated with); false otherwise (parent of, reports to, owns, sister of)."
@@ -102,6 +113,7 @@
           "required": [
             "base_form",
             "definition",
+            "text",
             "symmetric"
           ],
           "additionalProperties": false

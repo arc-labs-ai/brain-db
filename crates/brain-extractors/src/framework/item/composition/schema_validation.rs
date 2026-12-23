@@ -15,10 +15,11 @@ mod tests;
 const UNLABELLED_WHEN_ABSENT: [&str; 2] = ["ref", "speech_act"];
 
 /// What the composer may add to a fact or a role beyond its claim: a role's
-/// holder and class, and whether the fact states a holding. A hint that is
-/// absent, or that does not fit its schema, is dropped and the fact decodes
-/// as one without it; a hint never refuses its fact.
-pub const HINTS: [&str; 3] = ["holder", "class", "holding"];
+/// holder and class, whether the fact states a holding, and the predicate's
+/// own words. A hint that is absent, or that does not fit its schema, is
+/// dropped and the fact decodes as one without it; a hint never refuses its
+/// fact.
+pub const HINTS: [&str; 4] = ["holder", "class", "holding", "text"];
 
 pub fn check(
     schema: &Value,

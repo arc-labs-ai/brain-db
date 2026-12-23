@@ -726,6 +726,7 @@ fn seed_event_assertions(
                 },
                 citation: Citation::Span(quoted_span(EVENT_TURN, surface)),
                 schema_role: None,
+                reference: None,
             };
             let index = ordinal as usize - 1;
             let quote = EVENT_QUOTES[index];
@@ -771,6 +772,7 @@ fn seed_event_assertions(
                         citation: Citation::Span(quoted_span(EVENT_TURN, quote)),
                         value: Value::Time(Box::new(time)),
                         schema_role: None,
+                        reference: None,
                     })],
                     polarity: AssertionPolarity::Positive,
                     modality: AssertionModality::Actual,
@@ -921,6 +923,7 @@ fn seed_inspection_pages(
                             value: Value::Literal(UNSTRUCTURED_TURN.into()),
                             citation: Citation::Span(span),
                             schema_role: None,
+                            reference: None,
                         },
                         question: None,
                     }],
@@ -1170,6 +1173,7 @@ fn packed_time_keeps_open_bounds_and_civil_precision() {
                     value: Value::Time(Box::new(time)),
                     citation: Citation::Span(span),
                     schema_role: None,
+                    reference: None,
                 })],
                 Some(bounds),
             ),

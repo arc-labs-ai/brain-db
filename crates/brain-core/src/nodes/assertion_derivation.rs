@@ -22,10 +22,10 @@ pub use candidates::{
     CandidateCitation, CandidateEntity, CandidateEntityRef, CandidateHolder, CandidateLink,
     CandidateOutcome, CandidatePredicate, CandidateQuantity, CandidateQuantityOf,
     CandidateQuantityParts, CandidateQuantityRef, CandidateQuantitySpans, CandidateRef,
-    CandidateRole, CandidateSlot, CandidateSourceRole, CitationError, CitationRef, ComposeLimits,
-    ComposeReason, ComposedAssertions, ComposedCandidate, DetectFindings, DetectedMatch,
-    DetectedSpan, DetectedSpans, EntityClass, FactLinkKind, NamedMention, NounPhraseArguments,
-    ProposedTime, SpanId, VerifiedCitation,
+    CandidateReference, CandidateRole, CandidateSlot, CandidateSourceRole, CitationError,
+    CitationRef, ComposeLimits, ComposeReason, ComposedAssertions, ComposedCandidate,
+    DetectFindings, DetectedMatch, DetectedSpan, DetectedSpans, EntityClass, FactLinkKind,
+    NamedMention, NounPhraseArguments, ProposedTime, SpanId, VerifiedCitation,
 };
 pub use field_path::{
     ComposeRefusal, FactField, FactFieldPath, FactPathSegment, InvalidFactFieldPath,

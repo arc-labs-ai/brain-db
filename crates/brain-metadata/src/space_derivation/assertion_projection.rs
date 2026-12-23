@@ -1426,6 +1426,7 @@ mod tests {
             value,
             citation: Citation::Span(span(text, quote)),
             schema_role: None,
+            reference: None,
         }
     }
 
@@ -1475,6 +1476,7 @@ mod tests {
                     value: Value::Time(time),
                     citation: Citation::Span(quote),
                     schema_role: None,
+                    reference: None,
                 })
             })
             .collect();

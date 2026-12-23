@@ -4,13 +4,18 @@
 //! The composer labels what a role's words, or a holder's possessive words,
 //! refer to from a closed set; Brain decides who that is from the source
 //! context alone. A reference to an agent of the utterance never creates an
-//! entity: it binds the declared source agent, or the role or holder is left
-//! out. "my turtles" holds by the speaker exactly as "I" acts as the speaker.
+//! entity: it binds the declared source agent; otherwise a role keeps its
+//! words as an unresolved literal and a holder is left out. "my turtles"
+//! holds by the speaker exactly as "I" acts as the speaker. Every labelled
+//! role stores its reference record: its words, the label and how the
+//! referent was decided.
 
 use brain_core::nodes::assertion_derivation::{
-    CandidateEntity, CandidateEntityRef, CandidateSourceRole,
+    CandidateEntity, CandidateEntityRef, CandidateReference, CandidateSourceRole,
 };
-use brain_core::nodes::{AssertionEntityType, EntityTypeResolution, SourceContext, SourceKind};
+use brain_core::nodes::{
+    AssertionEntityType, EntityTypeResolution, ReferenceLabel, SourceContext, SourceKind,
+};
 use brain_core::time::Span;
 use serde::Deserialize;
 
@@ -56,6 +61,39 @@ impl Reference {
     #[must_use]
     pub const fn is_deictic(self) -> bool {
         !matches!(self, Self::Named | Self::ProForm | Self::Described)
+    }
+
+    /// The stored label for this wire label.
+    #[must_use]
+    pub const fn label(self) -> ReferenceLabel {
+        match self {
+            Self::Speaker => ReferenceLabel::Speaker,
+            Self::Addressee => ReferenceLabel::Addressee,
+            Self::Reader => ReferenceLabel::Reader,
+            Self::SpeakerGroup => ReferenceLabel::SpeakerGroup,
+            Self::Narrator => ReferenceLabel::Narrator,
+            Self::Named => ReferenceLabel::Named,
+            Self::ProForm => ReferenceLabel::ProForm,
+            Self::Described => ReferenceLabel::Described,
+        }
+    }
+
+    /// The reference record of a role whose `words` carry this label, bound
+    /// to the declared `agent` when the source context resolves one.
+    ///
+    /// - Chat "I moved" by Nate → `record(span("I"), Some(Creator))`.
+    /// - Clinical note "she started metformin" → `record(span("she"), None)`.
+    #[must_use]
+    pub const fn record(
+        self,
+        words: Option<Span>,
+        agent: Option<CandidateSourceRole>,
+    ) -> CandidateReference {
+        CandidateReference {
+            span: words,
+            label: self.label(),
+            agent,
+        }
     }
 
     /// Who the words of a fact at `fact` denote under `source`.
@@ -126,6 +164,10 @@ fn speaker(source: &SourceContext, fact: Span) -> Option<CandidateSourceRole> {
 fn covers(outer: Span, inner: Span) -> bool {
     outer.start() <= inner.start() && inner.end() <= outer.end()
 }
+
+#[cfg(test)]
+#[path = "reference_tests.rs"]
+mod reference_tests;
 
 #[cfg(test)]
 mod tests {

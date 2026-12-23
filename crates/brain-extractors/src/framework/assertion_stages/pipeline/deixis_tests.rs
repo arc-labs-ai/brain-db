@@ -305,7 +305,7 @@ fn second_person_words_are_the_single_other_participant_and_every_spelling_of_th
 }
 
 #[test]
-fn second_person_words_among_several_participants_stay_unresolved_and_the_role_is_left_out() {
+fn second_person_words_among_several_participants_stay_unresolved_as_the_roles_own_words() {
     let text = "You won the race";
     let source = chat(text, "Nate", &["Joanna", "Li"]);
     let grounded = ground(
@@ -322,7 +322,10 @@ fn second_person_words_among_several_participants_stay_unresolved_and_the_role_i
     );
     assert_eq!(
         grounded.facts[0].as_ref().unwrap(),
-        &[Held::Literal("the race".into())]
+        &[
+            Held::Literal("You".into()),
+            Held::Literal("the race".into())
+        ]
     );
     assert_eq!(grounded.unresolved, 1);
 }
@@ -363,7 +366,10 @@ fn a_reader_is_the_declared_audience_group_and_otherwise_an_open_subject_never_a
     let open = ground(text, &manual(None), vec![fact(text, roles)], &["You"]);
     assert_eq!(
         open.facts[0].as_ref().unwrap(),
-        &[Held::Literal("the valve".into())]
+        &[
+            Held::Literal("You".into()),
+            Held::Literal("the valve".into())
+        ]
     );
     assert_eq!(open.unresolved, 1);
 }
@@ -396,7 +402,10 @@ fn a_speaker_group_is_the_declared_organization_and_otherwise_unresolved() {
         &[Held::Agent(CandidateSourceRole::Organization)]
     );
     let unknown = ground(text, &policy(None), vec![fact(text, roles)], &["We"]);
-    assert_eq!(unknown.facts[0].as_ref().unwrap(), &[]);
+    assert_eq!(
+        unknown.facts[0].as_ref().unwrap(),
+        &[Held::Literal("We".into())]
+    );
     assert_eq!(unknown.unresolved, 1);
 }
 
@@ -422,7 +431,10 @@ fn a_story_narrator_is_not_its_author_but_a_document_narrator_is() {
         vec![fact(text, roles.clone())],
         &["I"],
     );
-    assert_eq!(story.facts[0].as_ref().unwrap(), &[]);
+    assert_eq!(
+        story.facts[0].as_ref().unwrap(),
+        &[Held::Literal("I".into())]
+    );
     assert_eq!(story.unresolved, 1);
     let memoir = ground(
         text,
@@ -488,7 +500,7 @@ fn an_anonymous_first_person_claim_keeps_no_invented_subject() {
     );
     assert_eq!(
         grounded.facts[0].as_ref().unwrap(),
-        &[Held::Literal("the rent".into())]
+        &[Held::Literal("I".into()), Held::Literal("the rent".into())]
     );
     assert_eq!(grounded.unresolved, 1);
 }

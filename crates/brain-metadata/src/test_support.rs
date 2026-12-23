@@ -242,6 +242,7 @@ pub fn put_fixture_assertion(
                     value: Value::Literal(text.into()),
                     citation: Citation::Span(span),
                     schema_role: None,
+                    reference: None,
                 },
                 question: None,
             }],

@@ -51,8 +51,8 @@ use brain_core::nodes::source_context::SourceIdentity;
 use brain_core::nodes::{
     Assertion, AssertionKind, AssertionParts, AssertionPredicate, AssertionTimeBound,
     AssertionTimeBounds, Citation, CitedValue, CreatedAt, Fallback, Modality as AssertionModality,
-    Polarity as AssertionPolarity, PredicateResolution, Recurrence, Role, SegmentSource, Value,
-    Zone,
+    Polarity as AssertionPolarity, PredicateResolution, Recurrence, ReferenceLabel,
+    ReferenceResolution, Role, RoleReference, SegmentSource, Value, Zone,
 };
 use brain_core::nodes::{Attachment, AudienceMember, Source, SourceContext, SourceContextParts};
 use brain_core::time::{CivilDateTime, Span, TimePoint, TimePrecision, ZoneOffset};
@@ -1314,6 +1314,14 @@ fn sample_memory_inspect_response() -> MemoryInspectResponse {
                 },
                 citation: Citation::Span(Span::new(0, 5).unwrap()),
                 schema_role: None,
+                reference: Some(
+                    RoleReference::new(
+                        Some(Span::new(0, 5).unwrap()),
+                        ReferenceLabel::Named,
+                        ReferenceResolution::Composer,
+                    )
+                    .unwrap(),
+                ),
             })],
             circumstances: Vec::new(),
             polarity: AssertionPolarity::Positive,
