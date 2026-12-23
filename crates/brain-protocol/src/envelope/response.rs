@@ -664,7 +664,7 @@ mod tests {
             ROW,
             b"\x68text_len\x04\x63lsn\x18\x2a\x69stored_at\x01\
               \x68pipeline\xa2\x65state\x65exact\x65value\
-              \xa2\x67settled\xf4\x66stages\x82\
+              \xa3\x67settled\xf4\x66halted\xf5\x66stages\x82\
               \xbf\x65stage\x6aextraction\x65state\x66failed\x65cause\x6fretry_exhausted\
               \x67attempt\x02\x62at\x19\x01\x2c\xff\
               \xbf\x65stage\x71entity_resolution\x65state\x67skipped\
