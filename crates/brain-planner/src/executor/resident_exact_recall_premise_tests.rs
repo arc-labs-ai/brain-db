@@ -11,7 +11,7 @@ use brain_protocol::ops::memory::{
 };
 
 use super::{
-    Claim, Contradiction, Elements, Evidence, Extraction, Kinds, Placement, Possession,
+    unreached, Claim, Contradiction, Elements, Evidence, Extraction, Kinds, Placement, Possession,
     PremiseCheck, PremiseClaim, PremiseCue, PremiseLexicon, PremiseMemory, PremiseState, ReadFault,
     Rivals, Tie, Unknown, Unresolved, Value,
 };
@@ -179,6 +179,7 @@ fn role(holders: &[u8], things: &[u8], relation: Option<u32>) -> Elements {
             things: entities(things),
         },
         relation: relation.map(PredicateId::from).into_iter().collect(),
+        beside: Vec::new(),
         possessions: Vec::new(),
         kinds: Kinds::default(),
     }
@@ -190,6 +191,7 @@ fn unplaced(asked: &[u8], relation: Option<u32>) -> Elements {
     Elements {
         placement: Placement::Presupposed(entities(asked)),
         relation: relation.map(PredicateId::from).into_iter().collect(),
+        beside: Vec::new(),
         possessions: Vec::new(),
         kinds: Kinds::default(),
     }
@@ -1893,6 +1895,323 @@ mod premise_guarantee {
                 }
                 (false, false) => prop_assert_eq!(state, PremiseState::NoEvidence),
             }
+        }
+    }
+}
+
+/// "When does Acme's warehouse open?" asked of a space where the
+/// warehouse's openings hold no entity: the warehouse holds the asked
+/// relation and Acme is beside it, presupposed linked to it.
+fn beside_role(holders: &[u8], beside: &[u8], relation: u32) -> Elements {
+    Elements {
+        beside: entities(beside),
+        ..role(holders, beside, Some(relation))
+    }
+}
+
+const ACME: u8 = 40;
+const WAREHOUSE: u8 = 41;
+const GLOBEX: u8 = 42;
+const OPEN: u32 = 40;
+const OPERATE: u32 = 41;
+const BELONG_TO: u32 = 42;
+
+#[test]
+fn a_thing_beside_the_holder_linked_to_it_by_a_claim_of_any_relation_is_supported() {
+    // "When does Acme's warehouse open?" over "Acme operates the warehouse,
+    // which opens at 6 am": the opening holds no entity, so Acme is beside
+    // the warehouse, and operating it links them.
+    let opens = fact(WAREHOUSE, OPEN);
+    for link in [
+        about(ACME, OPERATE, WAREHOUSE),
+        about(WAREHOUSE, BELONG_TO, ACME),
+    ] {
+        for asked in [[ACME, WAREHOUSE], [WAREHOUSE, ACME]] {
+            let check = judged(
+                &cue(&asked),
+                &beside_role(&[WAREHOUSE], &[ACME], OPEN),
+                &[memory(vec![opens, link])],
+            );
+            assert_eq!(check.state(), PremiseState::Supported, "{link:?}");
+            assert_eq!(check.found(), [entity(ACME)]);
+            assert_eq!(check.claims().len(), 1);
+            assert_eq!(check.claims()[0].statement(), link.statement);
+        }
+    }
+    // Globex, linked to nothing, has no evidence: the warehouse's own
+    // opening binds no one beside it.
+    let check = judged(
+        &cue(&[GLOBEX, WAREHOUSE]),
+        &beside_role(&[WAREHOUSE], &[GLOBEX], OPEN),
+        &[memory(vec![opens])],
+    );
+    assert_eq!(check.state(), PremiseState::NoEvidence);
+}
+
+#[test]
+fn another_subject_linked_to_the_holder_leaves_a_beside_thing_unknown_and_is_named() {
+    // "When does Globex's warehouse open?" while Acme operates it: Acme is
+    // another holder, never a contradiction of a many-valued link.
+    let organization = "organization";
+    let elements = Elements {
+        kinds: kinds(&[(GLOBEX, organization), (ACME, organization)]),
+        ..beside_role(&[WAREHOUSE], &[GLOBEX], OPEN)
+    };
+    let evidence = [memory(vec![
+        fact(WAREHOUSE, OPEN),
+        about(ACME, OPERATE, WAREHOUSE),
+    ])];
+    let check = judged(&cue(&[GLOBEX, WAREHOUSE]), &elements, &evidence);
+    assert_eq!(check.state(), PremiseState::Unknown(Unknown::OtherHolder));
+    assert_eq!(check.found(), [entity(ACME)]);
+    // Declared one operator per warehouse, Acme's operating excludes Globex.
+    let sole = judged(
+        &cue(&[GLOBEX, WAREHOUSE]),
+        &elements,
+        &[memory(vec![exclusive(about(ACME, OPERATE, WAREHOUSE))])],
+    );
+    assert_eq!(
+        sole.state(),
+        PremiseState::Contradicted(Contradiction::OtherSubject)
+    );
+    assert_eq!(sole.found(), [entity(ACME)]);
+    // A subject of another recorded kind is no other holder.
+    let elsewhere = Elements {
+        kinds: kinds(&[(GLOBEX, organization), (ACME, "person")]),
+        ..beside_role(&[WAREHOUSE], &[GLOBEX], OPEN)
+    };
+    let check = judged(&cue(&[GLOBEX, WAREHOUSE]), &elsewhere, &evidence);
+    assert_eq!(check.state(), PremiseState::NoEvidence);
+    // Globex's own link supports it whatever Acme holds.
+    let both = judged(
+        &cue(&[GLOBEX, WAREHOUSE]),
+        &elements,
+        &[memory(vec![
+            exclusive(about(ACME, OPERATE, WAREHOUSE)),
+            about(GLOBEX, BELONG_TO, WAREHOUSE),
+        ])],
+    );
+    assert_eq!(both.state(), PremiseState::Supported);
+}
+
+#[test]
+fn a_link_held_only_as_an_intent_or_ended_by_a_later_denial_never_supports() {
+    let planned = judged(
+        &cue(&[ACME, WAREHOUSE]),
+        &beside_role(&[WAREHOUSE], &[ACME], OPEN),
+        &[memory(vec![intended(about(ACME, OPERATE, WAREHOUSE))])],
+    );
+    assert_eq!(planned.state(), PremiseState::NoEvidence);
+    let ended = judged(
+        &cue(&[ACME, WAREHOUSE]),
+        &beside_role(&[WAREHOUSE], &[ACME], OPEN),
+        &[memory(vec![
+            dated(about(ACME, OPERATE, WAREHOUSE), 10),
+            dated(denied(about(ACME, OPERATE, WAREHOUSE)), 20),
+        ])],
+    );
+    assert_eq!(
+        ended.state(),
+        PremiseState::Contradicted(Contradiction::Denied)
+    );
+}
+
+#[test]
+fn only_a_thing_a_resolved_relation_cannot_reach_is_beside_the_holders() {
+    let things = entities(&[ACME, GLOBEX]);
+    // The opening's claims hold no entity and hold neither name: both beside.
+    assert_eq!(unreached(&things, true, false, &[]), things);
+    // A name some claim of the relation holds is the relation's to judge.
+    assert_eq!(
+        unreached(&things, true, false, &entities(&[GLOBEX])),
+        entities(&[ACME])
+    );
+    // A relation whose claims hold an entity opposite an operand may have a
+    // named thing as that end ("Did Bob receive warfarin?"), and a relation
+    // that did not resolve places nothing beside.
+    assert!(unreached(&things, true, true, &[]).is_empty());
+    assert!(unreached(&things, false, false, &[]).is_empty());
+}
+
+/// The support guarantee over any stored claims: a premise whose holder and
+/// thing are bound is supported exactly when a live, affirmed, actual claim
+/// of a strongest answering memory links them — of the asked relation with
+/// the holder as subject, or, for a thing beside the holder, of any
+/// relation with either one as subject — and nothing standing denies it.
+/// The verdict is the same whichever order the cue names them in and
+/// whichever end of a link is its subject.
+mod premise_support_guarantee {
+    use proptest::collection::vec as pvec;
+    use proptest::prelude::*;
+
+    use super::*;
+
+    const HOLDER: u8 = 1;
+    const THING: u8 = 10;
+    const OTHER: u8 = 20;
+    const ASKED: u32 = 1;
+    const ANOTHER: u32 = 2;
+
+    /// One generated claim: subject and object among the holder, the thing
+    /// and a third entity (or no object), the asked predicate or another,
+    /// polarity, actual or only intended, and an instant it holds from.
+    fn claim() -> impl Strategy<Value = Claim> {
+        let end = || prop_oneof![Just(HOLDER), Just(THING), Just(OTHER)];
+        (
+            end(),
+            prop_oneof![end().prop_map(Some), Just(None)],
+            prop_oneof![Just(ASKED), Just(ANOTHER)],
+            any::<bool>(),
+            any::<bool>(),
+            prop_oneof![Just(None), Just(Some(1u64)), Just(Some(2u64))],
+        )
+            .prop_map(|(subject, object, predicate, denied, actual, since)| {
+                let claim = match object {
+                    Some(object) => about(subject, predicate, object),
+                    None => fact(subject, predicate),
+                };
+                Claim {
+                    denied,
+                    since,
+                    modality: if actual {
+                        ClaimModality::Actual
+                    } else {
+                        ClaimModality::Intended
+                    },
+                    ..claim
+                }
+            })
+    }
+
+    /// `claim` with its subject and object exchanged, when it has an object.
+    fn mirrored(claim: &Claim) -> Claim {
+        match claim.object {
+            Some(object) => Claim {
+                subject: object,
+                object: Some(claim.subject),
+                value: Value::Entity(claim.subject),
+                ..*claim
+            },
+            None => *claim,
+        }
+    }
+
+    /// The claims bearing on the premise: actual, and either the holder's
+    /// claim of the asked relation about the thing or, when the thing is
+    /// beside the holder, a claim of any relation linking the two.
+    fn bears(claim: &Claim, beside: bool) -> bool {
+        let (holder, thing) = (entity(HOLDER), entity(THING));
+        let link = (claim.subject == holder && claim.object == Some(thing))
+            || (claim.subject == thing && claim.object == Some(holder));
+        claim.modality.is_actual()
+            && if beside {
+                link
+            } else {
+                claim.subject == holder
+                    && claim.object == Some(thing)
+                    && claim.predicate == PredicateId::from(ASKED)
+            }
+    }
+
+    /// The bearing claims no later bearing claim of the opposite polarity
+    /// ends.
+    fn standing(claims: &[Claim], beside: bool) -> Vec<Claim> {
+        let bearing: Vec<&Claim> = claims.iter().filter(|c| bears(c, beside)).collect();
+        bearing
+            .iter()
+            .filter(|claim| {
+                !bearing.iter().any(|later| {
+                    later.denied != claim.denied
+                        && matches!((claim.since, later.since), (Some(a), Some(b)) if b > a)
+                })
+            })
+            .map(|claim| **claim)
+            .collect()
+    }
+
+    fn elements(beside: bool) -> Elements {
+        if beside {
+            beside_role(&[HOLDER], &[THING], ASKED)
+        } else {
+            role(&[HOLDER], &[THING], Some(ASKED))
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn a_bound_premise_is_supported_exactly_when_a_standing_affirmed_claim_links_holder_and_thing(
+            memories in pvec(pvec(claim(), 0..5), 1..=3),
+            beside in any::<bool>(),
+        ) {
+            let evidence: Vec<Evidence> = memories.iter().cloned().map(memory).collect();
+            let check = judged(&cue(&[HOLDER, THING]), &elements(beside), &evidence);
+            let claims: Vec<Claim> = memories.iter().flatten().copied().collect();
+            let standing = standing(&claims, beside);
+            let affirms = standing.iter().any(|c| !c.denied);
+            let denies = standing.iter().any(|c| c.denied);
+            let state = check.state();
+            match (affirms, denies) {
+                (true, true) => prop_assert_eq!(state, PremiseState::Contested),
+                (true, false) => {
+                    prop_assert_eq!(state, PremiseState::Supported);
+                    let found = if beside { THING } else { HOLDER };
+                    prop_assert_eq!(check.found(), [entity(found)]);
+                    let statements: Vec<StatementId> =
+                        standing.iter().map(|c| c.statement).collect();
+                    for claim in check.claims() {
+                        prop_assert!(statements.contains(&claim.statement()));
+                    }
+                }
+                (false, true) => prop_assert_ne!(state, PremiseState::Supported),
+                (false, false) => {
+                    // Another subject's actual claim about the thing of the
+                    // asked relation, or about the holder when the thing is
+                    // beside it, names another holder; nothing else does.
+                    let other = claims.iter().any(|c| {
+                        c.subject == entity(OTHER)
+                            && c.modality.is_actual()
+                            && !c.denied
+                            && ((c.object == Some(entity(THING))
+                                && c.predicate == PredicateId::from(ASKED))
+                                || (beside && c.object == Some(entity(HOLDER))))
+                    });
+                    if other {
+                        prop_assert_eq!(state, PremiseState::Unknown(Unknown::OtherHolder));
+                        prop_assert_eq!(check.found(), [entity(OTHER)]);
+                    } else {
+                        prop_assert_eq!(state, PremiseState::NoEvidence);
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn a_beside_premise_verdict_ignores_word_order_and_which_end_a_link_names_first(
+            memories in pvec(pvec(claim(), 0..5), 1..=3),
+        ) {
+            let elements = elements(true);
+            let evidence: Vec<Evidence> = memories.iter().cloned().map(memory).collect();
+            let given = judged(&cue(&[HOLDER, THING]), &elements, &evidence).state();
+            let reordered = judged(&cue(&[THING, HOLDER]), &elements, &evidence).state();
+            prop_assert_eq!(given, reordered);
+            let mirrored: Vec<Evidence> = memories
+                .iter()
+                .map(|claims| {
+                    memory(
+                        claims
+                            .iter()
+                            .map(|claim| {
+                                let linked = [entity(HOLDER), entity(THING)];
+                                let links = linked.contains(&claim.subject)
+                                    && claim.object.is_some_and(|o| linked.contains(&o));
+                                if links { mirrored(claim) } else { *claim }
+                            })
+                            .collect(),
+                    )
+                })
+                .collect();
+            let flipped = judged(&cue(&[HOLDER, THING]), &elements, &mirrored).state();
+            prop_assert_eq!(given, flipped);
         }
     }
 }

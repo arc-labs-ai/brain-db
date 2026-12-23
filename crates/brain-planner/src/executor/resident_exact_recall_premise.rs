@@ -34,7 +34,12 @@
 //!   presupposes each such thing linked to a holder, by a claim of any
 //!   relation: a live claim with a holder at one end and the thing at the
 //!   other, its subject either one, bears on the thing's premise ("Acme
-//!   operates the warehouse", "the warehouse belongs to Acme").
+//!   operates the warehouse", "the warehouse belongs to Acme"). Another
+//!   subject's live claim about a holder, the subject of a beside thing's
+//!   recorded kind or of none, is another holder of what the thing is
+//!   presupposed to hold: without support the premise is unknown, found
+//!   that subject, and contradicted only when the claim's relation is
+//!   declared to hold for one subject per object.
 //! - A bearing claim is ended by a bearing claim of its kind and the
 //!   opposite polarity on the same element that holds from a later instant:
 //!   the later one is what holds. An ended claim neither supports nor denies.
@@ -957,7 +962,7 @@ impl Elements {
         };
         let kinds = match &placement {
             Placement::Held { holders, .. } => Kinds::of(
-                holders.iter().copied().chain(
+                holders.iter().chain(&beside).copied().chain(
                     evidence
                         .iter()
                         .take(PREMISE_HITS)
@@ -1151,6 +1156,29 @@ impl HeldPremise<'_> {
     /// thing the premise puts beside its holders acts or is described.
     fn of_thing(&self, claim: &Claim) -> bool {
         self.things.contains(&claim.subject) && self.elements.of_relation(claim)
+    }
+
+    /// Whether `claim` is another subject's claim about a holder that may
+    /// stand where a thing beside the holders is presupposed: its subject is
+    /// no named entity, of a beside thing's recorded kind or of none, and
+    /// its object is a holder.
+    fn other_link(&self, claim: &Claim, asked: &[EntityId]) -> bool {
+        !self.elements.beside.is_empty()
+            && !asked.contains(&claim.subject)
+            && claim
+                .object
+                .is_some_and(|object| self.holders.contains(&object))
+            && self
+                .elements
+                .kinds
+                .rival(&self.elements.beside, claim.subject)
+    }
+
+    /// Whether another subject's linking `claim` excludes every thing beside
+    /// the holders: an actual claim of a relation held for one subject per
+    /// object, about a holder.
+    fn excludes_beside(claim: &Claim) -> bool {
+        claim.exclusive && claim.modality.is_actual()
     }
 
     /// Whether another subject's bearing `claim` excludes every holder: an
@@ -1462,6 +1490,12 @@ impl PremiseCheck {
                     {
                         other_values.push((memory, at));
                     }
+                } else if may_bear(claim) && !claim.denied && premise.other_link(claim, &cue.asked)
+                {
+                    if HeldPremise::excludes_beside(claim) {
+                        excluding.add(subject, (memory, at));
+                    }
+                    others.add(subject, (memory, at));
                 } else if !premise.of_thing(claim)
                     && !cue.asked.contains(&subject)
                     && may_bear(claim)

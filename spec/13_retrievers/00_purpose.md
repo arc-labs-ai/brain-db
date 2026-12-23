@@ -115,11 +115,16 @@ candidate. Every step is a bounded point lookup.
   what the cue presupposes about its named entities. It reads the live claims
   of the strongest answering memories (`PREMISE_HITS = 3`) and returns
   `Supported`, `Contradicted`, `NoEvidence`, `Contested`, `Unknown` or not
-  judged. Contradiction needs a stored claim that excludes the named
-  subject: its own denial, its single-valued property holding another value,
-  or another subject's claim of a relation the schema declares to hold for
-  one subject per object. Other subjects holding the asked fact otherwise
-  leave the premise `Unknown` (`other_holder`), found those subjects.
+  judged. Support needs a live, affirmed, actual claim linking a named
+  holder to a named thing: the holder's claim of the asked relation, or,
+  for a thing the asked relation cannot reach (no stored claim of it holds
+  the thing and its claims hold no entity opposite a bound operand), a
+  claim of any relation with either one as its subject. Contradiction needs
+  a stored claim that excludes the named subject: its own denial, its
+  single-valued property holding another value, or another subject's claim
+  of a relation the schema declares to hold for one subject per object.
+  Other subjects holding the asked fact otherwise leave the premise
+  `Unknown` (`other_holder`), found those subjects.
 
 ## What is not on the read path
 

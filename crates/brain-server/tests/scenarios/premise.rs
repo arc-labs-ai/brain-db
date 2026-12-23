@@ -879,8 +879,7 @@ async fn kept_ultrasound() -> Lab {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_question_giving_another_persons_device_to_the_named_person_is_unknown_and_names_its_keeper(
-) {
+async fn a_device_question_is_supported_for_its_keeper_and_unknown_naming_the_keeper_for_another() {
     let mut lab = kept_ultrasound().await;
     let amara = lab.entity("Amara").await.entity_id;
     let lena = lab.entity("Lena").await.entity_id;
@@ -894,6 +893,12 @@ async fn a_question_giving_another_persons_device_to_the_named_person_is_unknown
     );
     assert!(given.asked.contains(&lena), "{given:?}");
     assert_eq!(given.found, [amara], "{given:?}");
+    let cue = "What does Amara's portable ultrasound need?";
+    let recalled = lab.recall(cue).await;
+    let kept = premise(&recalled, cue);
+    assert_eq!(kept.state, PremiseStateWire::Supported, "{kept:?}");
+    assert!(kept.asked.contains(&amara), "{kept:?}");
+    assert_eq!(kept.found, [amara], "{kept:?}");
     lab.stop().await;
 }
 
@@ -951,6 +956,7 @@ async fn loving_and_feeding_turtles_another_person_has_leaves_either_possessive_
             PremiseStateWire::Supported,
             "{cue:?} {premise:?}"
         );
+        assert!(!premise.claims.is_empty(), "{cue:?} {premise:?}");
     }
     lab.stop().await;
 }
