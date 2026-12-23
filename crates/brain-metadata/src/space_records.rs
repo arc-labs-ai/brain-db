@@ -22,7 +22,6 @@ use std::path::PathBuf;
 use super::{load_durable_lsn, MetadataDb, MetadataDbError};
 use crate::cascade::ForgetGrace;
 use crate::schema::declared::{ActiveVocabulary, DeclaredSchemaIds, VocabularyError};
-use crate::space_derivation::SourceDerivedTexts;
 use crate::space_schema::{
     read_active_schema_snapshot, ActiveSchemaError, ActiveSchemaSnapshot, SchemaSnapshotLimits,
     SpaceSchemaError,
@@ -31,8 +30,7 @@ use crate::system_schema::SYSTEM_SCHEMA_NAMESPACE;
 use crate::tables::entity_mention::{EntityKeys, ScopedRecallInventory, SubjectDataKeys};
 use crate::tables::entity_type::{ENTITY_TYPES_BY_SCOPE_TABLE, ENTITY_TYPES_TABLE};
 use crate::tables::lexical_postings::{
-    ensure_lexical_key, insert_speaker, insert_terms, memory_text_filed, remove_derived_terms,
-    replace_derived_terms, LexicalPostingsError, TermDigest,
+    ensure_lexical_key, insert_speaker, insert_terms, LexicalPostingsError, TermDigest,
 };
 use crate::tables::memory::{memory_scope_upper, MemoryMetadata, MemoryScopeIndexError};
 use crate::tables::predicate::PREDICATES_BY_SCOPE_TABLE;
@@ -223,35 +221,6 @@ impl<'a> LexicalIndexing<'a> {
             insert_speaker(wtxn, memory_id, key.speaker_digest(&creator.lookup_name()))?;
         }
         Ok(())
-    }
-
-    /// File the analyzed terms of `derived` as its memory's derived terms,
-    /// replacing those filed before: a field beside the memory's text that
-    /// leaves the text's length and the corpus totals unchanged. Terms the
-    /// text already holds are left out, and a memory whose text is not filed
-    /// (forgotten, soft forgotten or never indexed) holds none. Returns the
-    /// number of distinct terms filed.
-    ///
-    /// The caller aborts the transaction on key or storage failure.
-    pub fn file_derived(
-        &self,
-        wtxn: &WriteTransaction,
-        namespace_id: u32,
-        space_id: SpaceId,
-        derived: &SourceDerivedTexts,
-    ) -> Result<usize, LexicalPostingsError> {
-        let memory_id = derived.memory();
-        if !memory_text_filed(wtxn, memory_id)? {
-            remove_derived_terms(wtxn, memory_id)?;
-            return Ok(0);
-        }
-        let key = ensure_lexical_key(wtxn, Some(self.keys), namespace_id, space_id)?;
-        let mut terms = Vec::new();
-        for text in derived.texts() {
-            self.analyzer.terms(text, &mut terms);
-        }
-        let digests: Vec<TermDigest> = terms.iter().map(|t| key.digest(t)).collect();
-        replace_derived_terms(wtxn, memory_id, &digests)
     }
 }
 

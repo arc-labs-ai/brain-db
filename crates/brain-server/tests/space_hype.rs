@@ -909,3 +909,98 @@ async fn a_few_memory_space_matches_a_question_it_answers_and_answers_no_match_t
 {
     judge_small_space(&[RECITAL, NOTEBOOK, STANDUP]).await;
 }
+
+/// The raw rank the memory lexical lane gave `memory`, if it ranked it.
+fn memory_lexical_rank(frame: &RecallResponseFrame, memory: u128) -> Option<u32> {
+    multihop(frame)
+        .and_then(|multihop| multihop.ranks.as_ref())
+        .and_then(|ranks| {
+            ranks.rows.iter().find_map(|row| {
+                (row.lane == Some(RecallTraceLane::MemoryLexical) && row.memory_id == memory)
+                    .then_some(row.raw_rank)
+                    .flatten()
+            })
+        })
+}
+
+/// A memory's lexical document carries the questions it answers: a cue
+/// sharing a word only with one of its answered questions, never with its
+/// text, finds it through the memory lexical lane once its derivation is
+/// published.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cue_worded_only_like_an_answered_question_finds_its_memory_through_the_lexical_lane() {
+    support_harness::install_multi_namespace_bounds();
+    let data = tempfile::tempdir().expect("isolated real-keystore data");
+    let provider = composer().await;
+    let server = start(
+        data.path(),
+        &provider,
+        KeywordDispatcher::new(KEYWORDS, MODEL),
+    )
+    .await;
+    let mut client = Client::connect(&server, &[NAMESPACE]).await;
+    client.create_space(SPACE, SUBJECT).await;
+
+    let mut events = Subscription::open(&server, SPACE).await;
+    let clinic = encode(&mut client, &mut events, SPACE, CLINIC).await;
+    encode(&mut client, &mut events, SPACE, STANDUP).await;
+    drop(events);
+    assert!(!CLINIC.contains("antibiotic"));
+
+    let started = Instant::now();
+    loop {
+        let frame = recall(&mut client, SPACE, "antibiotic").await;
+        if memory_lexical_rank(&frame, clinic) == Some(1) {
+            break;
+        }
+        assert!(
+            started.elapsed() < POLL_DEADLINE,
+            "the answered question's word reaches the memory lexical lane: {:?}",
+            frame.trace
+        );
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+
+    drop(client);
+    server.stop().await;
+}
+
+/// The rows a derived memory stores: one row per answered question, its
+/// contrast questions once for the memory, and no evidence-as-of history
+/// for the statements it evidences.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stored_memory_keeps_its_contrast_questions_once_and_no_evidence_as_of_rows() {
+    support_harness::install_multi_namespace_bounds();
+    let data = tempfile::tempdir().expect("isolated real-keystore data");
+    let scratch = tempfile::tempdir().expect("scratch for store copies");
+    let provider = composer().await;
+    let server = start(
+        data.path(),
+        &provider,
+        KeywordDispatcher::new(KEYWORDS, MODEL),
+    )
+    .await;
+    let mut client = Client::connect(&server, &[NAMESPACE]).await;
+    client.create_space(SPACE, SUBJECT).await;
+
+    let mut events = Subscription::open(&server, SPACE).await;
+    encode(&mut client, &mut events, SPACE, RECITAL).await;
+    drop(events);
+    drop(client);
+    server.stop().await;
+
+    let (_, records) = active_records(data.path(), SPACE, Some(scratch.path()));
+    let db = open_copy(&records, scratch.path()).expect("open a copy of the generation records");
+    assert_eq!(table_rows(&db, HYPE_TABLE), 2);
+    assert_eq!(table_rows(&db, "__space_hype_contrasts"), 1);
+    let txn = db.read_txn().expect("read generation records");
+    let tables: Vec<String> = txn
+        .list_tables()
+        .expect("list tables")
+        .map(|handle| redb::TableHandle::name(&handle).to_owned())
+        .collect();
+    assert!(
+        tables.iter().all(|name| !name.contains("as_of")),
+        "no evidence-as-of table is written: {tables:?}"
+    );
+}

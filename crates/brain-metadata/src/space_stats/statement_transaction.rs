@@ -18,8 +18,7 @@ use crate::tables::{
     scope::RowScope,
     space::{space_key, SPACES_TABLE},
     statement::{
-        evidence_overflow_key, set_statement_evidence_interval, statement_evidence_key,
-        StatementEvidenceInterval, StatementMetadata, EVIDENCE_OVERFLOW_TABLE,
+        evidence_overflow_key, statement_evidence_key, StatementMetadata, EVIDENCE_OVERFLOW_TABLE,
         STATEMENTS_BY_EVIDENCE_TABLE,
     },
     MemoryCountDelta,
@@ -191,10 +190,6 @@ impl StatementWriteTransaction {
                     )?;
                 }
             }
-            let interval = present
-                .then(|| StatementEvidenceInterval::for_row(row))
-                .flatten();
-            set_statement_evidence_interval(&self.txn, key, interval).map_err(storage_error)?;
             if present {
                 index.insert(key, ())?;
             } else {
@@ -245,11 +240,7 @@ impl StatementWriteTransaction {
     ) -> Result<(), StorageError> {
         let was_readable = before.is_some_and(StatementMetadata::is_readable);
         let is_readable = after.is_some_and(StatementMetadata::is_readable);
-        let old_interval = before.and_then(StatementEvidenceInterval::for_row);
-        let new_interval = after.and_then(StatementEvidenceInterval::for_row);
-        let update_timeline = before.is_some() && old_interval != new_interval;
-        let update_counts = was_readable != is_readable;
-        if !update_timeline && !update_counts {
+        if was_readable == is_readable {
             return Ok(());
         }
         let Some(row) = after.or(before) else {
@@ -258,14 +249,9 @@ impl StatementWriteTransaction {
         if row.evidence_inline.is_empty() && row.evidence_overflow_id_bytes.is_none() {
             return Ok(());
         }
-        let count_identity = if update_counts {
-            self.count_identity(row.scope())?
-        } else {
-            None
-        };
-        if !update_timeline && count_identity.is_none() {
+        let Some(identity) = self.count_identity(row.scope())? else {
             return Ok(());
-        }
+        };
         let memories: BTreeSet<_> = if let Some(id) = row.evidence_overflow_id_bytes {
             let overflow = self
                 .txn
@@ -293,22 +279,12 @@ impl StatementWriteTransaction {
             if index.get(statement_evidence_key(row, memory))?.is_none() {
                 continue;
             }
-            if let Some(identity) = count_identity {
-                self.adjust_statement_count(
-                    row.scope(),
-                    identity,
-                    memory,
-                    if is_readable { 1 } else { -1 },
-                )?;
-            }
-            if update_timeline {
-                set_statement_evidence_interval(
-                    &self.txn,
-                    statement_evidence_key(row, memory),
-                    new_interval,
-                )
-                .map_err(storage_error)?;
-            }
+            self.adjust_statement_count(
+                row.scope(),
+                identity,
+                memory,
+                if is_readable { 1 } else { -1 },
+            )?;
         }
         Ok(())
     }
@@ -602,224 +578,6 @@ mod tests {
             .unwrap()
             .put_graph_row(&row.statement_id_bytes, row)
             .unwrap();
-    }
-
-    #[test]
-    fn memories_statement_asof_index_bounded() {
-        use crate::statement::StatementEligibility;
-        use crate::tables::statement::{memory_statement_ids_as_of_with, EvidenceEntryRow};
-
-        let dir = tempfile::tempdir().unwrap();
-        let db = MetadataDb::open(dir.path().join("metadata.redb")).unwrap();
-        let target = MemoryId::from_raw(1);
-        let scope = row().scope();
-        let make_row = |memory: MemoryId, recorded_at| {
-            let mut row = row();
-            row.extracted_at_unix_nanos = recorded_at;
-            row.evidence_inline.push(EvidenceEntryRow {
-                memory_id_bytes: memory.to_be_bytes(),
-                source_group_id: 1,
-                confidence_milli: 900,
-                timestamp_unix_nanos: recorded_at,
-                extractor_id: 0,
-            });
-            row
-        };
-        let insert = |txn: &StatementWriteTransaction, row: &StatementMetadata| {
-            put(txn, row);
-            txn.set_statement_evidence(row, row.evidence_inline[0].memory_id_bytes, true)
-                .unwrap();
-        };
-        let check = |as_of, limit| {
-            let txn = db.read_txn().unwrap();
-            let rows = txn.open_statement_rows().unwrap();
-            let mut expected: Vec<_> = rows
-                .iter()
-                .unwrap()
-                .map(|entry| entry.unwrap().1.value())
-                .filter(|row| {
-                    StatementEligibility::at(row, scope, as_of).is_some()
-                        && row
-                            .evidence_inline
-                            .iter()
-                            .any(|entry| entry.memory_id_bytes == target.to_be_bytes())
-                })
-                .map(|row| (row.extracted_at_unix_nanos, row.statement_id_bytes))
-                .collect();
-            expected.sort_unstable_by(|left, right| right.cmp(left));
-            let expected: Vec<_> = expected
-                .into_iter()
-                .take(limit)
-                .map(|(_, id)| StatementId::from_bytes(id))
-                .collect();
-            let mut visited = 0;
-            let actual =
-                memory_statement_ids_as_of_with(&txn, scope, target, as_of, limit, || visited += 1)
-                    .unwrap();
-            assert_eq!(actual, expected, "as_of={as_of}, limit={limit}");
-            (actual, visited)
-        };
-
-        let txn = db.statement_write_txn().unwrap();
-        for memory in 2..=10 {
-            insert(&txn, &make_row(MemoryId::from_raw(memory), 35));
-        }
-        let mut original = make_row(target, 10);
-        let survivor = make_row(target, 11);
-        let replacement = make_row(target, 40);
-        insert(&txn, &original);
-        insert(&txn, &survivor);
-        txn.commit().unwrap();
-
-        for (start, fan_out) in [(2, 5), (5, 20)] {
-            let mut added = Vec::new();
-            let txn = db.statement_write_txn().unwrap();
-            for ordinal in start..fan_out {
-                let row = make_row(target, 12 + ordinal);
-                insert(&txn, &row);
-                added.push(row);
-            }
-            txn.commit().unwrap();
-            assert_eq!(check(37, 100).0.len(), fan_out as usize);
-            assert_eq!(check(39, 2).1, 2);
-
-            let txn = db.statement_write_txn().unwrap();
-            for mut row in added {
-                row.record_invalidated_at_unix_nanos = Some(38);
-                put(&txn, &row);
-            }
-            txn.commit().unwrap();
-            assert_eq!(check(39, 2).1, 2);
-        }
-
-        let txn = db.statement_write_txn().unwrap();
-        original.record_invalidated_at_unix_nanos = Some(40);
-        original.superseded_by_bytes = Some(replacement.statement_id_bytes);
-        put(&txn, &original);
-        insert(&txn, &replacement);
-        txn.commit().unwrap();
-        assert_eq!(check(39, 2).0[1].to_bytes(), original.statement_id_bytes);
-        assert_eq!(check(40, 2).0[0].to_bytes(), replacement.statement_id_bytes);
-        assert_eq!(check(40, 2).0.len(), 2);
-        assert_eq!(check(40, 0).1, 0);
-
-        let txn = db.statement_write_txn().unwrap();
-        txn.set_statement_evidence(&survivor, target.to_be_bytes(), false)
-            .unwrap();
-        txn.open_statement_rows_mut()
-            .unwrap()
-            .remove_graph_row(&survivor.statement_id_bytes)
-            .unwrap();
-        txn.open_statement_rows_mut()
-            .unwrap()
-            .remove_graph_row(&replacement.statement_id_bytes)
-            .unwrap();
-        txn.commit().unwrap();
-        assert_eq!(check(39, 20).0[0].to_bytes(), original.statement_id_bytes);
-        assert!(check(40, 20).0.is_empty());
-    }
-
-    #[test]
-    fn memories_statement_asof_count() {
-        use crate::tables::statement::{
-            memory_statement_ids_as_of, memory_statements_as_of, purge_statement_evidence_as_of,
-            statement_evidence_as_of_row_counts, EvidenceEntryRow,
-        };
-
-        for fan_out in [5, 20] {
-            let (_dir, db, _) = fixture(fan_out);
-            let target = MemoryId::from_raw(1);
-            let scope = row().scope();
-            let snapshot = db.read_txn().unwrap();
-            assert_eq!(
-                memory_statements_as_of(&snapshot, scope, target, 0, 2)
-                    .unwrap()
-                    .total(),
-                0
-            );
-            drop(snapshot);
-
-            let txn = db.statement_write_txn().unwrap();
-            let mut statements = Vec::new();
-            for ordinal in 0..fan_out {
-                let start = match ordinal {
-                    1 => 41,
-                    ordinal if ordinal == fan_out - 1 => u64::MAX,
-                    ordinal => 10 + ordinal as u64,
-                };
-                let mut statement = row();
-                statement.extracted_at_unix_nanos = start;
-                statement.evidence_inline.push(EvidenceEntryRow {
-                    memory_id_bytes: target.to_be_bytes(),
-                    source_group_id: 1,
-                    confidence_milli: 900,
-                    timestamp_unix_nanos: start,
-                    extractor_id: 0,
-                });
-                put(&txn, &statement);
-                txn.set_statement_evidence(&statement, target.to_be_bytes(), true)
-                    .unwrap();
-                statements.push(statement);
-            }
-            txn.commit().unwrap();
-
-            let txn = db.statement_write_txn().unwrap();
-            statements[0].record_invalidated_at_unix_nanos = Some(40);
-            let successor = statements[1].statement_id_bytes;
-            statements[0].superseded_by_bytes = Some(successor);
-            put(&txn, &statements[0]);
-            let empty_start = statements[2].extracted_at_unix_nanos;
-            statements[2].record_invalidated_at_unix_nanos = Some(empty_start);
-            put(&txn, &statements[2]);
-            txn.commit().unwrap();
-
-            let snapshot = db.read_txn().unwrap();
-            let original = StatementId::from_bytes(statements[0].statement_id_bytes);
-            let replacement = StatementId::from_bytes(successor);
-            let instants = [0, 9, empty_start - 1, 39, 40, 41, u64::MAX - 1]
-                .into_iter()
-                .chain(statements.iter().map(|row| row.extracted_at_unix_nanos));
-            for as_of in instants {
-                let full = memory_statement_ids_as_of(&snapshot, scope, target, as_of, usize::MAX)
-                    .unwrap();
-                for limit in [0, 2, fan_out] {
-                    let page =
-                        memory_statements_as_of(&snapshot, scope, target, as_of, limit).unwrap();
-                    assert_eq!(
-                        page.total(),
-                        full.len() as u64,
-                        "fan_out={fan_out}, as_of={as_of}"
-                    );
-                    assert_eq!(page.ids(), &full[..full.len().min(limit)]);
-                }
-                if as_of == 39 || as_of == 40 {
-                    let expected = if as_of == 39 {
-                        fan_out - 3
-                    } else {
-                        fan_out - 4
-                    };
-                    assert_eq!(full.len(), expected);
-                    assert_eq!(full.contains(&original), as_of == 39);
-                    assert!(!full.contains(&replacement));
-                }
-                if as_of == 41 {
-                    assert!(full.contains(&replacement));
-                }
-            }
-            let counts = statement_evidence_as_of_row_counts(&snapshot).unwrap();
-            assert!(counts.iter().any(|&(table, count)| {
-                table == "statement_evidence_as_of_counts" && count > 0
-            }));
-            drop(snapshot);
-
-            let txn = db.write_txn().unwrap();
-            purge_statement_evidence_as_of(&txn, scope).unwrap();
-            txn.commit().unwrap();
-            let snapshot = db.read_txn().unwrap();
-            for (table, count) in statement_evidence_as_of_row_counts(&snapshot).unwrap() {
-                assert_eq!(count, 0, "{table} still holds rows for the purged scope");
-            }
-        }
     }
 
     #[cfg(not(miri))]

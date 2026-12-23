@@ -938,7 +938,6 @@ fn purge_scoped_indexes(
     purge_range!(wtxn, FORGET_UNDO_LOG_TABLE, lo, hi);
     let (lo, hi) = crate::tables::statement::evidence_overflow_scope_bounds(scope);
     purge_range!(wtxn, EVIDENCE_OVERFLOW_TABLE, lo, hi);
-    crate::tables::statement::purge_statement_evidence_as_of(wtxn, scope)?;
     crate::space_stats::purge_lifecycle(wtxn, scope)?;
     crate::relation::ops::purge_current_relations_by_memory(wtxn, scope)?;
     crate::space_related::purge_related(wtxn, scope)?;
@@ -1644,7 +1643,6 @@ mod tests {
     /// Everything one seeded space owns, so a test can name the rows it
     /// expects to be gone.
     struct Seeded {
-        orphan_statement: [u8; 16],
         namespace_id: u32,
         space: [u8; 16],
         memories: Vec<[u8; 16]>,
@@ -2194,13 +2192,6 @@ mod tests {
         )
         .expect("evidence statement")
         .stored_id(extracted.id);
-        let orphan_statement = StatementId::new().to_bytes();
-        crate::tables::statement::seed_orphan_statement_evidence_as_of(
-            &wtxn,
-            (namespace_id, space, memories[0], orphan_statement),
-            T0,
-        )
-        .expect("orphan statement as-of evidence");
 
         // An Event statement, so the event-time index carries a row.
         let event_predicate = predicate_intern(
@@ -2383,7 +2374,6 @@ mod tests {
 
         wtxn.commit().expect("commit seed");
         Seeded {
-            orphan_statement,
             namespace_id,
             space,
             memories,
@@ -3255,8 +3245,6 @@ mod tests {
             Err(redb::TableError::TableDoesNotExist(_)) => 0,
             Err(error) => panic!("open statements table: {error}"),
         };
-        let as_of = crate::tables::statement::statement_evidence_as_of_row_counts(&rtxn)
-            .expect("statement as-of row counts");
         let mut rows = vec![
             count!("memories", MEMORIES_TABLE),
             count!(
@@ -3345,8 +3333,6 @@ mod tests {
             ),
             count!("statements_by_event_time", STATEMENTS_BY_EVENT_TIME_TABLE),
             count!("statements_by_evidence", STATEMENTS_BY_EVIDENCE_TABLE),
-            as_of[0],
-            as_of[1],
             count!("statements_by_session", STATEMENTS_BY_SESSION_TABLE),
             count!("statement_chain", STATEMENT_CHAIN_TABLE),
             count_aid!(
@@ -3378,32 +3364,6 @@ mod tests {
                 .expect("lifecycle row counts"),
         );
         rows
-    }
-
-    #[test]
-    fn memories_purge_clears_statement_asof() {
-        use crate::tables::statement::{
-            memory_statement_ids_as_of, statement_evidence_as_of_row_counts,
-        };
-
-        let (_dir, db) = open_db();
-        let seeded = seed(&db, "acme", "u:1");
-        let scope = RowScope::from_bytes(seeded.namespace_id, seeded.space);
-        {
-            let rtxn = db.read_txn().expect("read txn");
-            let statements = rtxn.open_statement_rows().expect("statements");
-            assert!(statements.get(&seeded.orphan_statement).unwrap().is_none());
-            let memory = MemoryId::from_be_bytes(seeded.memories[0]);
-            let postings = memory_statement_ids_as_of(&rtxn, scope, memory, T0, 10).unwrap();
-            assert!(postings.contains(&StatementId::from_bytes(seeded.orphan_statement)));
-        }
-
-        let report = purge(&db, seeded.namespace_id, seeded.space);
-        assert!(report.existed);
-        let rtxn = db.read_txn().expect("read txn");
-        for (table, count) in statement_evidence_as_of_row_counts(&rtxn).unwrap() {
-            assert_eq!(count, 0, "{table} still holds rows the erased space owned");
-        }
     }
 
     #[test]

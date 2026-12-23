@@ -23,10 +23,10 @@
 //! attempts it is abandoned, and the space's statement index lags its records
 //! until a rebuild reconstructs it.
 //!
-//! Publishing a source also files its derived terms
-//! ([`source_derived_texts`]) into the memory postings, replacing those filed
-//! before: a live source holds the terms of its answered questions and the
-//! names its facts bind; a forgotten one holds none.
+//! A source's memory document carries its derived texts
+//! ([`source_derived_texts`]) beside its own words: the questions it answers,
+//! the classes of the entities its live facts bind and the words of those
+//! facts' relations. A forgotten source has none.
 
 use brain_core::{EntityId, MemoryId, StatementId, StatementObject, SubjectRef};
 use brain_storage::wal::Lsn;
@@ -34,12 +34,15 @@ use brain_storage::SpaceIdentity;
 use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 
 use super::SpaceDerivationError;
-use crate::entity::ops::{entity_identity_get, entity_rendered_name};
+use crate::entity::ops::entity_identity_get;
+use crate::schema::predicate::{predicate_get, predicate_surface};
 use crate::space_settlement::{
     apply_transition, obligation_is_open, FailureCause, Obligation, OperationKey, OperationKind,
     ProgressChange, SettlementError, Stage, Transition, WriteKey,
 };
-use crate::tables::entity_mention::EntityKeys;
+use crate::tables::entity_class::{classes_of_entity, CLASSES_BY_ENTITY_TABLE};
+use crate::tables::entity_mention::SubjectDataKeys;
+use crate::tables::entity_type::ENTITY_TYPES_TABLE;
 use crate::tables::memory::MEMORIES_TABLE;
 use crate::tables::scope::RowScope;
 use crate::tables::statement::{
@@ -437,38 +440,41 @@ pub fn memory_evidenced_statements(
 }
 
 /// What a source's derivation states about it beyond its own words, in the
-/// order it is read: the text of each answered question, then the name of
-/// each entity its live facts bind, once each.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// order it is read: the text of each answered question, then the class of
+/// each entity its live facts bind and the words of each of their relations,
+/// once each.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SourceDerivedTexts {
-    memory: MemoryId,
     texts: Vec<String>,
 }
 
 impl SourceDerivedTexts {
-    pub fn memory(&self) -> MemoryId {
-        self.memory
-    }
-
     pub fn texts(&self) -> &[String] {
         &self.texts
+    }
+
+    pub fn into_texts(self) -> Vec<String> {
+        self.texts
+    }
+
+    fn push(&mut self, text: String) {
+        if !text.is_empty() && !self.texts.contains(&text) {
+            self.texts.push(text);
+        }
     }
 }
 
 /// The derived texts of `memory` as `txn` holds the records. A source that
-/// is not live in `scope` has none; a question or name whose keys are gone
-/// is left out.
+/// is not live in `scope` has none; a question whose keys are gone is left
+/// out.
 pub fn source_derived_texts(
     txn: &ReadTransaction,
     identity: SpaceIdentity,
     scope: RowScope,
-    keys: &dyn EntityKeys,
+    keys: &dyn SubjectDataKeys,
     memory: MemoryId,
 ) -> Result<SourceDerivedTexts, SpaceDerivationError> {
-    let mut derived = SourceDerivedTexts {
-        memory,
-        texts: Vec::new(),
-    };
+    let mut derived = SourceDerivedTexts::default();
     if memory.namespace() != scope.namespace() {
         return Ok(derived);
     }
@@ -487,7 +493,7 @@ pub fn source_derived_texts(
     for question in
         super::source_hype_questions(txn, identity, scope, memory, source.subject(), keys)?
     {
-        derived.texts.push(question.text().to_owned());
+        derived.push(question.text().to_owned());
     }
     let statements = memory_evidenced_statements(txn, scope, memory)
         .map_err(super::derivation_settlement_error)?;
@@ -496,6 +502,7 @@ pub fn source_derived_texts(
     }
     let rows = txn.open_statement_rows()?;
     let mut bound: Vec<EntityId> = Vec::new();
+    let mut relations = Vec::new();
     for id in statements {
         let Some(row) = rows.get(id.to_bytes())?.map(|row| row.value()) else {
             continue;
@@ -506,6 +513,9 @@ pub fn source_derived_texts(
         let Some(statement) = statement_from_metadata(&row) else {
             continue;
         };
+        if !relations.contains(&statement.predicate) {
+            relations.push(statement.predicate);
+        }
         let subject = match statement.subject {
             SubjectRef::Entity(entity) => Some(entity),
             SubjectRef::Memory(_) | SubjectRef::Pending(_) => None,
@@ -520,16 +530,29 @@ pub fn source_derived_texts(
             }
         }
     }
-    for entity in bound {
-        let live = entity_identity_get(txn, entity)?
-            .is_some_and(|row| row.scope() == scope && !row.is_tombstoned());
-        if !live {
-            continue;
-        }
-        if let Some(name) = entity_rendered_name(txn, keys, entity)? {
-            if !derived.texts.contains(&name.canonical_name) {
-                derived.texts.push(name.canonical_name);
+    let classes = match txn.open_table(CLASSES_BY_ENTITY_TABLE) {
+        Ok(table) => Some(table),
+        Err(redb::TableError::TableDoesNotExist(_)) => None,
+        Err(error) => return Err(error.into()),
+    };
+    if let Some(classes) = &classes {
+        let types = txn.open_table(ENTITY_TYPES_TABLE)?;
+        for entity in bound {
+            let live = entity_identity_get(txn, entity)?
+                .is_some_and(|row| row.scope() == scope && !row.is_tombstoned());
+            if !live {
+                continue;
             }
+            for class in classes_of_entity(classes, scope, entity, usize::MAX)? {
+                if let Some(definition) = types.get(class.raw())? {
+                    derived.push(definition.value().name);
+                }
+            }
+        }
+    }
+    for predicate in relations {
+        if let Some(stored) = predicate_get(txn, predicate)? {
+            derived.push(predicate_surface(&stored.name).replace('_', " "));
         }
     }
     Ok(derived)

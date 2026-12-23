@@ -241,6 +241,7 @@ fn iterate_memories(
             return Err(ReindexError::MemoryScope.into());
         }
         let Some(memory) = MemoryDocument::from_records(
+            source.keys.identity(),
             rtxn,
             &texts,
             Some(source.keys),

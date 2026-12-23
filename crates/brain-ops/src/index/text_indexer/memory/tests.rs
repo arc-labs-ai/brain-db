@@ -9,16 +9,14 @@
 use std::path::Path;
 use std::time::Duration;
 
-use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId};
+use brain_core::{MemoryId, MemoryKind, NamespaceId, SpaceId};
 use brain_index::{expanded_memory_body, IndexStatus, SpaceAddress, SpaceLexical};
-use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
-use brain_metadata::MetadataDb;
 use futures_lite::FutureExt;
 use glommio::timer::sleep;
 use tantivy::collector::TopDocs;
-use tantivy::query::{QueryParser, TermQuery};
-use tantivy::schema::{IndexRecordOption, Value};
-use tantivy::{TantivyDocument, Term};
+use tantivy::query::QueryParser;
+use tantivy::schema::Value;
+use tantivy::TantivyDocument;
 use tempfile::TempDir;
 
 use crate::index::text_indexer::{
@@ -93,54 +91,6 @@ fn fresh_shard_with_namespaces(
     (dir, dirs, indexes, handle)
 }
 
-fn fresh_metadata(dir: &Path) -> MetadataDb {
-    MetadataDb::open(dir.join("metadata.redb"))
-        .expect("open metadata")
-        .with_entity_keys(std::sync::Arc::new(
-            brain_metadata::tables::entity_mention::fixture_entity_keys(),
-        ))
-}
-
-fn put_memory_metadata(metadata: &mut MetadataDb, id: MemoryId, text: Option<&str>, active: bool) {
-    let mut meta = MemoryMetadata::new_active(
-        id,
-        NamespaceId::SYSTEM,
-        home_space(),
-        SessionId::from(37),
-        11,
-        3,
-        None,
-        brain_core::TrustTier::Observed,
-        MemoryKind::Semantic,
-        [0x5Bu8; 16],
-        0.75,
-        text.map_or(0, str::len) as u32,
-        1_700_000_123_456_789_000,
-    );
-    if !active {
-        meta.flags &= !brain_metadata::tables::memory::flags::ACTIVE;
-    }
-
-    let wtxn = metadata.write_txn().expect("wtxn");
-    {
-        let mut memories = wtxn.open_table(MEMORIES_TABLE).expect("open MEMORIES");
-        memories
-            .insert(&id.to_be_bytes(), &meta)
-            .expect("insert memory");
-        if let Some(text) = text {
-            drop(memories);
-            brain_metadata::tables::memory_payload::put_text_self_scoped(
-                &wtxn,
-                Some(&brain_metadata::tables::entity_mention::fixture_entity_keys()),
-                id,
-                text.as_bytes(),
-            )
-            .expect("insert text");
-        }
-    }
-    wtxn.commit().expect("commit");
-}
-
 /// Drive the drain loop on the current Glommio executor. Returns the
 /// task handle the caller can `.await` after dropping the dispatcher
 /// to flush.
@@ -199,7 +149,6 @@ fn speaker_field_does_not_change_text_statistics() {
                     text: "conversation at the aquarium".into(),
                     speaker,
                     described: Vec::new(),
-                    questions: Vec::new(),
                     space: home_space(),
                     kind: MemoryKind::Episodic,
                     ingested_at: 0,
@@ -252,7 +201,6 @@ fn dispatch_upsert_then_query_returns_hit() {
                 text: "ticket ACME-1247 broke production".into(),
                 speaker: None,
                 described: Vec::new(),
-                questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Episodic,
                 ingested_at: 0,
@@ -274,58 +222,6 @@ fn dispatch_upsert_then_query_returns_hit() {
             1,
             "stemmed residue must also be findable",
         );
-    })
-}
-
-#[test]
-fn question_terms_retrieve_the_memory_and_empty_questions_do_not() {
-    run_in_glommio(|| async {
-        let (_dir, indexes, handle) = fresh_shard();
-        let (dispatcher, task) = spawn_drain(
-            indexes.clone(),
-            CommitPolicy::new(1, Duration::from_secs(60)),
-        );
-        let id = MemoryId::pack(0, 8, 0);
-        dispatcher
-            .dispatch(MemoryTextOp::Upsert {
-                id,
-                text: "the passage contains only ordinary prose".into(),
-                speaker: None,
-                described: Vec::new(),
-                questions: vec!["Which nebula has the unusual designation?".into()],
-                space: home_space(),
-                kind: MemoryKind::Episodic,
-                ingested_at: 0,
-                session: 0,
-            })
-            .await
-            .expect("the indexer accepts the op");
-        drop(dispatcher);
-        task.await;
-        assert_eq!(count_hits(&handle.index, "nebula"), 1);
-
-        let (dispatcher, task) = spawn_drain(
-            indexes.clone(),
-            CommitPolicy::new(1, Duration::from_secs(60)),
-        );
-        dispatcher
-            .dispatch(MemoryTextOp::Upsert {
-                id,
-                text: "the passage contains only ordinary prose".into(),
-                speaker: None,
-                described: Vec::new(),
-                questions: Vec::new(),
-                space: home_space(),
-                kind: MemoryKind::Episodic,
-                ingested_at: 0,
-                session: 0,
-            })
-            .await
-            .expect("the indexer accepts the op");
-        drop(dispatcher);
-        task.await;
-        assert_eq!(count_hits(&handle.index, "nebula"), 0);
-        assert_eq!(count_hits(&handle.index, "ordinary"), 1);
     })
 }
 
@@ -370,7 +266,6 @@ fn forget_removes_doc() {
                 text: "hello world".into(),
                 speaker: None,
                 described: Vec::new(),
-                questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Episodic,
                 ingested_at: 0,
@@ -426,7 +321,6 @@ fn hard_forget_purges_text_from_segments() {
                 text: "confidential plaintext alphaword".into(),
                 speaker: None,
                 described: Vec::new(),
-                questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Episodic,
                 ingested_at: 0,
@@ -440,7 +334,6 @@ fn hard_forget_purges_text_from_segments() {
                 text: "public record betaword".into(),
                 speaker: None,
                 described: Vec::new(),
-                questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Episodic,
                 ingested_at: 0,
@@ -491,7 +384,6 @@ fn soft_forget_tombstones_but_retains_bytes() {
                 text: "recoverable gammaword".into(),
                 speaker: None,
                 described: Vec::new(),
-                questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Episodic,
                 ingested_at: 0,
@@ -505,7 +397,6 @@ fn soft_forget_tombstones_but_retains_bytes() {
                 text: "retained deltaword".into(),
                 speaker: None,
                 described: Vec::new(),
-                questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Episodic,
                 ingested_at: 0,
@@ -551,7 +442,6 @@ fn commit_by_time_flushes_below_n() {
                 text: "elapsed timeout flushes".into(),
                 speaker: None,
                 described: Vec::new(),
-                questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Episodic,
                 ingested_at: 0,
@@ -589,7 +479,6 @@ fn commit_by_count_flushes_at_n() {
                     text: format!("batchword{slot}"),
                     speaker: None,
                     described: Vec::new(),
-                    questions: Vec::new(),
                     space: home_space(),
                     kind: MemoryKind::Episodic,
                     ingested_at: 0,
@@ -634,7 +523,6 @@ fn commit_payload_survives_reopen() {
                     text: "payload survives".into(),
                     speaker: None,
                     described: Vec::new(),
-                    questions: Vec::new(),
                     space: home_space(),
                     kind: MemoryKind::Episodic,
                     ingested_at: 0,
@@ -672,7 +560,6 @@ fn dispatching_without_drain_eventually_blocks() {
             text: "x".into(),
             speaker: None,
             described: Vec::new(),
-            questions: Vec::new(),
             space: home_space(),
             kind: MemoryKind::Episodic,
             ingested_at: 0,
@@ -720,7 +607,6 @@ fn upsert_round_trips_metadata_fields() {
                 text: "round trip the stored fields".into(),
                 speaker: None,
                 described: Vec::new(),
-                questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Semantic,
                 ingested_at: 1_700_000_000_000_000_123,
@@ -770,168 +656,6 @@ fn upsert_round_trips_metadata_fields() {
 }
 
 #[test]
-fn reindex_with_questions_replaces_the_doc_without_duplicating_it() {
-    run_in_glommio(|| async {
-        let metadata_dir = TempDir::new().expect("metadata tempdir");
-        let mut metadata = fresh_metadata(metadata_dir.path());
-        let id = MemoryId::pack(0, 77, 2);
-        put_memory_metadata(
-            &mut metadata,
-            id,
-            Some("the launch retrospective covered staffing"),
-            true,
-        );
-
-        let (_dir, indexes, handle) = fresh_shard();
-        let policy = CommitPolicy::new(1, Duration::from_secs(60));
-        let (dispatcher, task) = spawn_drain(indexes.clone(), policy);
-        dispatcher
-            .dispatch(MemoryTextOp::Upsert {
-                id,
-                text: "the launch retrospective covered staffing".into(),
-                speaker: None,
-                described: Vec::new(),
-                questions: Vec::new(),
-                space: home_space(),
-                kind: MemoryKind::Semantic,
-                ingested_at: 1_700_000_123_456_789_000,
-                session: 37,
-            })
-            .await
-            .expect("the indexer accepts the op");
-        drop(dispatcher);
-        task.await;
-
-        assert_eq!(count_hits(&handle.index, "retrospective"), 1);
-        assert_eq!(count_hits(&handle.index, "pulsar"), 0);
-
-        let (dispatcher, task) = spawn_drain(
-            indexes.clone(),
-            CommitPolicy::new(1, Duration::from_secs(60)),
-        );
-        assert_eq!(
-            crate::index::text_indexer::memory::reindex_with_questions(
-                &metadata,
-                &crate::index::text_indexer::LexicalUpdates::new(
-                    Some(std::sync::Arc::new(dispatcher.clone())),
-                    None
-                ),
-                handle.identity(),
-                id,
-                vec!["Which pulsar did the team discuss?".into()],
-            )
-            .await
-            .expect("reindex"),
-            crate::index::text_indexer::ReindexOutcome::Dispatched
-        );
-        drop(dispatcher);
-        task.await;
-
-        assert_eq!(count_hits(&handle.index, "pulsar"), 1);
-        assert_eq!(count_hits(&handle.index, "retrospective"), 1);
-
-        let schema = handle.index.schema();
-        let pulsar = schema.get_field("text").expect("text");
-        let reader = handle.index.reader().expect("reader");
-        let searcher = reader.searcher();
-        let query = QueryParser::for_index(&handle.index, vec![pulsar])
-            .parse_query("pulsar")
-            .expect("query");
-        let top = searcher
-            .search(&query, &TopDocs::with_limit(10).order_by_score())
-            .expect("search");
-        assert_eq!(top.len(), 1);
-
-        // `kind` is indexed, not stored: a term query on it is the only
-        // reader, so assert the re-indexed doc answers the kind it was
-        // written with and refuses the one it was not.
-        let kind_field = schema.get_field("kind").expect("kind");
-        assert_eq!(count_kind_hits(&handle.index, kind_field, 1), 1);
-        assert_eq!(count_kind_hits(&handle.index, kind_field, 0), 0);
-
-        // `ingested_at` and `session` are fast fields.
-        let segment = searcher.segment_reader(top[0].1.segment_ord);
-        let fast = segment.fast_fields();
-        assert_eq!(
-            fast.u64("ingested_at")
-                .expect("ingested_at fast")
-                .first(top[0].1.doc_id),
-            Some(1_700_000_123_456_789_000)
-        );
-        assert_eq!(
-            fast.u64("session")
-                .expect("session fast")
-                .first(top[0].1.doc_id),
-            Some(37)
-        );
-    })
-}
-
-/// Count docs whose indexed `kind` term equals `kind`.
-fn count_kind_hits(index: &tantivy::Index, field: tantivy::schema::Field, kind: u64) -> usize {
-    let reader = index.reader().expect("reader");
-    let searcher = reader.searcher();
-    let query = TermQuery::new(Term::from_field_u64(field, kind), IndexRecordOption::Basic);
-    searcher
-        .search(&query, &tantivy::collector::Count)
-        .expect("search")
-}
-
-#[test]
-fn reindex_with_questions_skips_unknown_inactive_and_textless_memories() {
-    run_in_glommio(|| async {
-        let metadata_dir = TempDir::new().expect("metadata tempdir");
-        let mut metadata = fresh_metadata(metadata_dir.path());
-        let unknown = MemoryId::pack(0, 1, 1);
-        let inactive = MemoryId::pack(0, 2, 1);
-        let textless = MemoryId::pack(0, 3, 1);
-        put_memory_metadata(&mut metadata, inactive, Some("inactive source"), false);
-        put_memory_metadata(&mut metadata, textless, None, true);
-
-        let (_dir, indexes, handle) = fresh_shard();
-        let cases = [
-            (
-                unknown,
-                "unknown-memory-term",
-                crate::index::text_indexer::ReindexOutcome::MemoryAbsent,
-            ),
-            (
-                inactive,
-                "inactive-memory-term",
-                crate::index::text_indexer::ReindexOutcome::MemoryInactive,
-            ),
-            (
-                textless,
-                "textless-memory-term",
-                crate::index::text_indexer::ReindexOutcome::TextMissing,
-            ),
-        ];
-        for (id, term, expected) in cases {
-            let (dispatcher, task) = spawn_drain(
-                indexes.clone(),
-                CommitPolicy::new(1, Duration::from_secs(60)),
-            );
-            let indexed = crate::index::text_indexer::memory::reindex_with_questions(
-                &metadata,
-                &crate::index::text_indexer::LexicalUpdates::new(
-                    Some(std::sync::Arc::new(dispatcher.clone())),
-                    None,
-                ),
-                handle.identity(),
-                id,
-                vec![format!("Question containing {term}")],
-            )
-            .await
-            .expect("reindex");
-            assert_eq!(indexed, expected);
-            drop(dispatcher);
-            task.await;
-            assert_eq!(count_hits(&handle.index, term), 0);
-        }
-    })
-}
-
-#[test]
 fn end_to_end_indexer_to_retriever() {
     run_in_glommio(|| async {
         // Smoke: an Upsert via the dispatcher must surface
@@ -962,7 +686,6 @@ fn end_to_end_indexer_to_retriever() {
                 text: "ticket ACME-1247 reproduces under load".into(),
                 speaker: None,
                 described: Vec::new(),
-                questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Episodic,
                 ingested_at: 0,
@@ -1046,7 +769,6 @@ fn live_retriever_observes_commit_via_shared_generation() {
                     ),
                     speaker: None,
                     described: Vec::new(),
-                    questions: Vec::new(),
                     space: home_space(),
                     kind: MemoryKind::Episodic,
                     ingested_at: 0,
@@ -1159,7 +881,6 @@ fn quiesce_releases_lock_and_resume_rebuilds_writer() {
                 text: "alpha".into(),
                 speaker: None,
                 described: Vec::new(),
-                questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Episodic,
                 ingested_at: 0,
@@ -1223,7 +944,6 @@ fn quiesce_releases_lock_and_resume_rebuilds_writer() {
                 text: "gamma".into(),
                 speaker: None,
                 described: Vec::new(),
-                questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Episodic,
                 ingested_at: 0,
@@ -1303,7 +1023,6 @@ fn a_space_whose_writer_cannot_be_built_does_not_stop_the_others() {
                 text: "alpha".into(),
                 speaker: None,
                 described: Vec::new(),
-                questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Episodic,
                 ingested_at: 0,
@@ -1321,7 +1040,6 @@ fn a_space_whose_writer_cannot_be_built_does_not_stop_the_others() {
                 text: "gamma".into(),
                 speaker: None,
                 described: Vec::new(),
-                questions: Vec::new(),
                 space: other.space(),
                 kind: MemoryKind::Episodic,
                 ingested_at: 0,
@@ -1371,7 +1089,6 @@ fn a_write_in_one_space_is_indexed_there_and_invisible_from_another() {
                 text: "the zeppelin hangar inventory".into(),
                 speaker: None,
                 described: Vec::new(),
-                questions: Vec::new(),
                 space: home_space(),
                 kind: MemoryKind::Semantic,
                 ingested_at: 0,
@@ -1465,7 +1182,6 @@ fn closing_a_space_releases_the_cache_and_preserves_files_until_retirement() {
                     text: text.into(),
                     speaker: None,
                     described: Vec::new(),
-                    questions: Vec::new(),
                     space,
                     kind: MemoryKind::Episodic,
                     ingested_at: 0,

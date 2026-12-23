@@ -401,7 +401,7 @@ impl LexicalOpenError {
 }
 
 /// Schema for a space's memory-text index, whose `text` field holds the memory
-/// text followed by its HyPE questions. The index's location names its space, so
+/// text followed by its attachment descriptions and its derived texts. The index's location names its space, so
 /// no document carries one.
 #[must_use]
 pub fn memory_text_schema() -> Schema {
@@ -411,8 +411,8 @@ pub fn memory_text_schema() -> Schema {
     // delete_term by id on FORGET / re-Upsert, STORED so the
     // retriever surfaces it in `RankedItem.id`.
     sb.add_bytes_field("memory_id", INDEXED | STORED);
-    // The field holds memory text, its attachment descriptions and its HyPE
-    // questions so BM25 uses one length-normalisation population; tantivy
+    // The field holds memory text, its attachment descriptions and its derived
+    // texts so BM25 uses one length-normalisation population; tantivy
     // exposes no per-field K1/B.
     sb.add_text_field("text", TEXT);
     sb.add_text_field("speaker", STRING);
@@ -488,15 +488,16 @@ impl SpeakerCue {
 }
 
 /// The lexical body indexed for one memory: its text, then the descriptions
-/// of what is attached to it, then the HyPE questions the write generated for
-/// it, each nonblank addition on its own line. All of them occupy the single
+/// of what is attached to it, then its derived texts (the questions it
+/// answers, its facts' classes and relation words), each nonblank addition on
+/// its own line. All of them occupy the single
 /// `text` field of [`memory_text_schema`] so BM25 length normalisation
 /// treats them as one population; tantivy exposes no per-field `K1`/`B`.
 #[must_use]
-pub fn expanded_memory_body(text: &str, described: &[String], questions: &[String]) -> String {
+pub fn expanded_memory_body(text: &str, described: &[String], derived: &[String]) -> String {
     let additions = described
         .iter()
-        .chain(questions)
+        .chain(derived)
         .map(|addition| addition.trim())
         .filter(|addition| !addition.is_empty());
     let mut body = text.to_owned();

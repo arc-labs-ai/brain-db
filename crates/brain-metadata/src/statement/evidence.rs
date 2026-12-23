@@ -245,34 +245,6 @@ fn restore_contributors(
     Ok(())
 }
 
-/// Resolve the capped evidence index page against primary rows in the same scope.
-pub fn read_statement_evidence_page(
-    txn: &ReadTransaction,
-    scope: RowScope,
-    memory: MemoryId,
-    as_of: u64,
-    limit: usize,
-) -> Result<(Vec<brain_core::Statement>, u64), StatementOpError> {
-    use crate::tables::statement::{
-        memory_statements_as_of, statement_from_metadata, OpenStatementRows,
-    };
-
-    let page = memory_statements_as_of(txn, scope, memory, as_of, limit.min(200))?;
-    let statements = txn.open_statement_rows()?;
-    let mut rows = Vec::with_capacity(page.ids().len());
-    for id in page.ids() {
-        let row = statements
-            .get(id.to_bytes())?
-            .ok_or(StatementOpError::DecodeFailed)?
-            .value();
-        if row.namespace_id != scope.namespace_id || row.space_id_bytes != scope.space_id_bytes {
-            return Err(StatementOpError::DecodeFailed);
-        }
-        rows.push(statement_from_metadata(&row).ok_or(StatementOpError::DecodeFailed)?);
-    }
-    Ok((rows, page.total()))
-}
-
 /// The statements a memory evidences that a read can still return, recorded
 /// by `as_of`, newest record first, with their exact count.
 ///

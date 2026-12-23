@@ -8,8 +8,7 @@
 //!   [`LexicalChange::from_phase`];
 //! - the exact-space owner, for every ENCODE and transaction it commits;
 //! - the statement handlers and the extractor, for the statements they commit,
-//!   and for every statement an exact-space derivation commits;
-//! - HyPE, when it appends a memory's questions to its document.
+//!   and for every statement an exact-space derivation commits.
 //!
 //! An update never fails or undoes the write it follows. A change the indexer
 //! cannot take is logged at WARN with the space it belongs to, and that
@@ -34,14 +33,13 @@ use crate::write::{Phase, Write};
 #[derive(Debug, Clone, PartialEq)]
 pub enum LexicalChange {
     /// A memory's text was written. Its document is replaced with this text
-    /// followed by its attachment descriptions and its HyPE questions.
+    /// followed by its attachment descriptions.
     MemoryWritten {
         id: MemoryId,
         space: SpaceId,
         text: String,
         speaker: Option<String>,
         described: Vec<String>,
-        questions: Vec<String>,
         kind: MemoryKind,
         ingested_at: u64,
         session: u64,
@@ -110,9 +108,7 @@ impl LexicalChange {
     }
 
     /// A newly written memory's document: its text, its source's creator as
-    /// the speaker and its source's attachment descriptions. HyPE questions
-    /// are generated after the write and published as a second
-    /// [`LexicalChange::MemoryWritten`].
+    /// the speaker and its source's attachment descriptions.
     #[must_use]
     pub fn memory_written(
         id: MemoryId,
@@ -135,7 +131,6 @@ impl LexicalChange {
             text,
             speaker,
             described,
-            questions: Vec::new(),
             kind,
             ingested_at,
             session: session.raw(),
@@ -384,7 +379,6 @@ impl LexicalUpdates {
                 text,
                 speaker,
                 described,
-                questions,
                 kind,
                 ingested_at,
                 session,
@@ -394,7 +388,6 @@ impl LexicalUpdates {
                     text,
                     speaker,
                     described,
-                    questions,
                     space,
                     kind,
                     ingested_at,

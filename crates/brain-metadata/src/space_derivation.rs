@@ -7254,6 +7254,7 @@ mod tests {
     mod consolidation_time;
     mod corrections;
     mod denial_in_time;
+    mod derived_texts;
     mod described_subjects;
     mod followup_window;
     mod kinded_identity;

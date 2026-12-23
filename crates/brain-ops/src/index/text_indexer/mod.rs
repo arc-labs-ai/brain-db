@@ -34,9 +34,7 @@ pub mod writer_heap;
 #[cfg(target_os = "linux")]
 mod writers;
 
-pub use memory::{
-    reindex_with_questions, MemoryTextDispatcher, MemoryTextOp, ReindexError, ReindexOutcome,
-};
+pub use memory::{MemoryTextDispatcher, MemoryTextOp, ReindexError};
 pub use rebuild::{
     rebuild_memory_text, rebuild_statements, RebuildError, RebuildReport, RebuildSnapshot,
 };

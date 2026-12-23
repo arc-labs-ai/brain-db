@@ -581,7 +581,6 @@ fn statement_update_is_searchable_when_memory_holds_all_writer_permits() {
                     text: "ordinary prose".into(),
                     speaker: None,
                     described: Vec::new(),
-                    questions: Vec::new(),
                     space,
                     kind: MemoryKind::Episodic,
                     ingested_at: 0,

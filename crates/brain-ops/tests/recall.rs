@@ -2777,8 +2777,6 @@ impl Corpus {
     }
 }
 
-#[path = "recall/derived_terms.rs"]
-mod derived_terms;
 #[path = "recall/facets.rs"]
 mod facets;
 #[path = "recall/said_at_window.rs"]

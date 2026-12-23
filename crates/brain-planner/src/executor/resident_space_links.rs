@@ -360,35 +360,6 @@ fn predecessor(
     Ok(None)
 }
 
-/// Read both directional sections with the identity pinned for the snapshot.
-pub fn read_anatomy_links(
-    txn: &redb::ReadTransaction,
-    scope: brain_metadata::RowScope,
-    identity: brain_storage::SpaceIdentity,
-    id: MemoryId,
-    limit: std::num::NonZeroUsize,
-) -> Result<
-    (
-        super::resident_space_records::AnatomyLinks,
-        super::resident_space_records::AnatomyLinks,
-    ),
-    brain_metadata::tables::edge::MemoryLinkPageError,
-> {
-    use super::resident_space_records::AnatomySection;
-    use brain_metadata::tables::edge::{page_memory_links, MemoryLinkDirection};
-
-    let limit = limit.min(std::num::NonZeroUsize::new(256).expect("nonzero link cap"));
-    let read = |direction| -> Result<_, brain_metadata::tables::edge::MemoryLinkPageError> {
-        let (rows, total, next) =
-            page_memory_links(txn, scope, identity, id, direction, None, limit)?.into_parts();
-        Ok(AnatomySection::new(rows, total, next.is_some()))
-    };
-    Ok((
-        read(MemoryLinkDirection::Outgoing)?,
-        read(MemoryLinkDirection::Incoming)?,
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;

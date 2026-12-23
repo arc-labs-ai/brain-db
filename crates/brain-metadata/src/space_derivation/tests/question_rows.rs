@@ -1,11 +1,12 @@
 //! A memory's answered questions are stored in the derivation record and in
-//! one sealed row each, as one byte per quantized value: a record keeps every
-//! question exactly, and a malformed record is refused, never half-read.
+//! one sealed row each, as one byte per quantized value, and the contrast
+//! questions they share once per source: a record keeps every question
+//! exactly, and a malformed record is refused, never half-read.
 
 use super::*;
 use crate::space_derivation::hype::{
-    decode_hype_questions, decode_vector_row, encode_hype_questions, encode_vector_row,
-    HypeQuestion, HypeVector,
+    decode_hype_questions, decode_vector_row, encode_contrast_row, encode_hype_questions,
+    encode_vector_row, HypeQuestion, HypeVector,
 };
 use brain_core::nodes::assertion_derivation::{AnsweredQuestion, MAX_CONTRAST_QUESTIONS};
 use brain_core::time::Span;
@@ -45,7 +46,7 @@ fn questions() -> Vec<HypeQuestion> {
                 EntityId::from_bytes([4; 16]),
             ])
             .unwrap(),
-        question("When did Priya Raman join?", Some(vector(0))),
+        question("When did Priya Raman join?", Some(vector(3))),
         question("Who leads research?", None),
     ]
 }
@@ -61,17 +62,51 @@ fn a_derivation_record_keeps_every_question_its_vector_and_its_contrast_question
 }
 
 #[test]
-fn a_question_row_stores_one_byte_per_quantized_value() {
+fn a_question_row_stores_its_own_vector_whatever_contrast_its_source_carries() {
     for contrast in 0..=MAX_CONTRAST_QUESTIONS {
         let stored = encode_vector_row(Some(&vector(contrast)));
-        assert_eq!(
-            stored.len(),
-            1 + 16 + 2 + 4 + WIDTH + 2 + contrast * (4 + WIDTH)
-        );
-        assert_eq!(decode_vector_row(&stored).unwrap(), Some(vector(contrast)));
+        assert_eq!(stored.len(), 1 + 16 + 2 + 4 + WIDTH);
+        assert_eq!(decode_vector_row(&stored).unwrap(), Some(vector(0)));
     }
     assert_eq!(encode_vector_row(None), vec![0]);
     assert_eq!(decode_vector_row(&[0]).unwrap(), None);
+}
+
+#[test]
+fn a_sources_contrast_questions_are_stored_once_however_many_questions_share_them() {
+    for contrast in 0..=MAX_CONTRAST_QUESTIONS {
+        let one = vec![question("Who?", Some(vector(contrast)))];
+        let five: Vec<HypeQuestion> = ["Who?", "What?", "When?", "Where?", "Why?"]
+            .into_iter()
+            .map(|text| question(text, Some(vector(contrast))))
+            .collect();
+        let width = if contrast == 0 { 0 } else { WIDTH };
+        assert_eq!(
+            encode_contrast_row(&one).len(),
+            2 + 2 + contrast * (4 + width)
+        );
+        assert_eq!(encode_contrast_row(&five), encode_contrast_row(&one));
+        let record = |questions: &[HypeQuestion]| encode_hype_questions(questions).len();
+        assert_eq!(
+            record(&five) - record(&one),
+            ["What?", "When?", "Where?", "Why?"]
+                .iter()
+                .map(|text| 4 + text.len() + 8 + 1 + 16 + 2 + 4 + WIDTH + 2)
+                .sum::<usize>()
+        );
+    }
+}
+
+#[test]
+fn questions_of_one_source_with_different_contrast_questions_are_refused() {
+    let mixed = vec![
+        question("Who?", Some(vector(2))),
+        question("What?", Some(vector(1))),
+    ];
+    assert!(matches!(
+        crate::space_derivation::hype::check_hype_questions(&mixed),
+        Err(SpaceDerivationInvalid::Question)
+    ));
 }
 
 #[test]
@@ -94,13 +129,15 @@ fn a_truncated_padded_or_mismatched_question_record_is_refused() {
     negative_scale[1 + 16 + 2..1 + 16 + 2 + 4].copy_from_slice(&(-1.0f32).to_bits().to_be_bytes());
     assert!(decode_vector_row(&negative_scale).is_err());
 
-    let mut sixth_contrast = encode_vector_row(Some(&vector(MAX_CONTRAST_QUESTIONS)));
-    let count = 1 + 16 + 2 + 4 + WIDTH;
+    let one = vec![question("Who?", Some(vector(MAX_CONTRAST_QUESTIONS)))];
+    let mut sixth_contrast = encode_hype_questions(&one);
+    let contrast = encode_contrast_row(&one);
+    let count = sixth_contrast.len() - contrast.len() + 2;
     let over = u16::try_from(MAX_CONTRAST_QUESTIONS + 1).unwrap();
     sixth_contrast[count..count + 2].copy_from_slice(&over.to_be_bytes());
     sixth_contrast.extend_from_slice(&0.006f32.to_bits().to_be_bytes());
     sixth_contrast.extend(std::iter::repeat_n(0u8, WIDTH));
-    assert!(decode_vector_row(&sixth_contrast).is_err());
+    assert!(decode_hype_questions(&sixth_contrast).is_err());
 }
 
 #[test]
@@ -120,4 +157,53 @@ fn a_record_of_five_questions_decodes_and_a_sixth_is_refused() {
             SpaceDerivationInvalid::TooMany { limit: 5, .. }
         ))
     ));
+}
+
+#[test]
+fn a_sources_questions_share_one_stored_contrast_row_that_forgetting_erases() {
+    use crate::space_derivation::hype::{
+        erase_hype_questions, hype_contrast_count, hype_question_count, hype_vector_page,
+        replace_hype_questions,
+    };
+
+    let (_dir, db, id) = fixture();
+    let text = "Priya Raman joined the research team as its lead.";
+    let three: Vec<HypeQuestion> = ["Who leads research?", "What did Priya join?", "Who joined?"]
+        .into_iter()
+        .map(|text| question(text, Some(vector(3))))
+        .collect();
+    let txn = db.write_txn().unwrap();
+    replace_hype_questions(
+        &txn,
+        identity(),
+        scope(),
+        id,
+        text,
+        Some(SUBJECT),
+        &keys(),
+        &three,
+    )
+    .unwrap();
+    txn.commit().unwrap();
+
+    let read = db.read_txn().unwrap();
+    assert_eq!(hype_question_count(&read).unwrap(), 3);
+    assert_eq!(hype_contrast_count(&read).unwrap(), 1);
+    let page = hype_vector_page(&read, identity(), scope(), &keys(), None, 10).unwrap();
+    assert_eq!(page.rows.len(), 3);
+    for row in &page.rows {
+        assert_eq!(
+            row.vector,
+            vector(3),
+            "every question reads its source's contrast"
+        );
+    }
+    drop(read);
+
+    let txn = db.write_txn().unwrap();
+    erase_hype_questions(&txn, scope(), id).unwrap();
+    txn.commit().unwrap();
+    let read = db.read_txn().unwrap();
+    assert_eq!(hype_question_count(&read).unwrap(), 0);
+    assert_eq!(hype_contrast_count(&read).unwrap(), 0);
 }

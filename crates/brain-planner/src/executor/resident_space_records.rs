@@ -44,10 +44,6 @@ use brain_metadata::space_stats::{
     StatsRebuildError, StatsRebuildProgress, StatsRebuildScan, StatsRebuildWriter, StatsReconcile,
 };
 use brain_metadata::space_usage::{SpaceMemoryUsage, SpaceUsageError};
-use brain_metadata::tables::memory_artifacts::{
-    ArtifactQuestion, ArtifactSection, ArtifactSectionData, ArtifactSectionPage,
-};
-use brain_metadata::tables::memory_payload::ArtifactSectionError;
 use brain_metadata::{
     commit_space_claim,
     memory_frames::{GenerationFrameReader, MemoryFrameSink},
@@ -77,7 +73,6 @@ use brain_metadata::{
     SpaceTxnReceiptError, SubjectDataKeys, SubjectId, SubjectKeyState, TextReader,
 };
 use brain_metadata::{ConsolidationCommitted, SpaceConsolidation};
-use brain_protocol::envelope::response::{EncodeGraphEdge, EncodeGraphNode, EncodeStageRecord};
 use brain_storage::frames::SegmentHandles;
 use brain_storage::layout::SpacePaths;
 use brain_storage::recovery::MetadataSinkError;
@@ -182,16 +177,6 @@ pub enum ResidentSpaceRecordsError {
     Keys(#[from] GenerationKeyError),
     #[error(transparent)]
     Edges(#[from] EdgeOpError),
-    #[error("anatomy index points to a missing or foreign row")]
-    AnatomyOwnerMismatch,
-    #[error(transparent)]
-    AnatomyStatements(#[from] brain_metadata::statement::StatementOpError),
-    #[error(transparent)]
-    AnatomyRelations(#[from] brain_metadata::relation::ops::RelationOpError),
-    #[error(transparent)]
-    AnatomyLinks(#[from] brain_metadata::tables::edge::MemoryLinkPageError),
-    #[error(transparent)]
-    AnatomyArtifact(#[from] ArtifactSectionError),
     #[error("space search exceeds its {resource} budget of {limit}")]
     SearchBudget { resource: &'static str, limit: u64 },
     #[error("exact-generation memory edge reads require a nonzero result limit")]
@@ -260,183 +245,6 @@ impl From<RegistryError> for ResidentSpaceRecordsError {
 impl From<SpaceRegistrationError> for ResidentSpaceRecordsError {
     fn from(error: SpaceRegistrationError) -> Self {
         Self::Registration(Box::new(error))
-    }
-}
-
-/// One independently counted anatomy section.
-pub struct AnatomySection<T> {
-    rows: Vec<T>,
-    total: Option<u64>,
-    truncated: bool,
-}
-
-impl<T> AnatomySection<T> {
-    pub fn new(rows: Vec<T>, total: Option<u64>, has_more: bool) -> Self {
-        let truncated = has_more || total.is_some_and(|total| total > rows.len() as u64);
-        Self {
-            rows,
-            total,
-            truncated,
-        }
-    }
-
-    pub fn into_parts(self) -> (Vec<T>, Option<u64>, bool) {
-        (self.rows, self.total, self.truncated)
-    }
-}
-
-pub type AnatomyLinks =
-    AnatomySection<(EdgeKind, MemoryId, brain_metadata::tables::edge::EdgeData)>;
-
-const MAX_ANATOMY_STATEMENTS: usize = 200;
-const MAX_ANATOMY_RELATIONS: usize = 200;
-const MAX_ANATOMY_LINKS_PER_DIRECTION: NonZeroUsize = NonZeroUsize::new(256).unwrap();
-const MAX_ANATOMY_QUESTIONS: usize = 64;
-
-pub enum AnatomyArtifactGraphRow {
-    Node(EncodeGraphNode),
-    Edge(EncodeGraphEdge),
-}
-
-/// Current evidence sections and record-time statement revisions from one snapshot.
-pub struct ResidentAnatomyEvidence {
-    pub statements: AnatomySection<brain_core::Statement>,
-    pub relations: AnatomySection<brain_core::Relation>,
-    pub outgoing: AnatomyLinks,
-    pub incoming: AnatomyLinks,
-    pub record: AnatomySection<EncodeStageRecord>,
-    pub artifact_graph: AnatomySection<AnatomyArtifactGraphRow>,
-    pub artifact_keywords: AnatomySection<(Arc<str>, String)>,
-    pub questions: AnatomySection<ArtifactQuestion>,
-}
-
-impl<T> AnatomySection<T> {
-    fn from_derived_page(rows: Vec<T>, total: u64, dirty: bool) -> Self {
-        let has_more = total > rows.len() as u64;
-        Self::new(rows, (!dirty).then_some(total), has_more)
-    }
-}
-
-fn read_anatomy_evidence(
-    txn: &redb::ReadTransaction,
-    scope: RowScope,
-    identity: SpaceIdentity,
-    id: MemoryId,
-    as_of: u64,
-    limit: NonZeroUsize,
-    keys: &dyn SubjectDataKeys,
-) -> Result<ResidentAnatomyEvidence, ResidentSpaceRecordsError> {
-    use super::resident_space_links::read_anatomy_links;
-    use brain_metadata::relation::ops::current_relations_for_memory;
-    use brain_metadata::tables::edge::MemoryLinkPageError;
-    use brain_metadata::tables::relation::{relation_from_metadata, RELATION_METADATA_TABLE};
-
-    let (statements, statement_total) =
-        brain_metadata::statement::evidence::read_statement_evidence_page(
-            txn,
-            scope,
-            id,
-            as_of,
-            limit.get().min(MAX_ANATOMY_STATEMENTS),
-        )?;
-    let (outgoing, incoming) = read_anatomy_links(
-        txn,
-        scope,
-        identity,
-        id,
-        limit.min(MAX_ANATOMY_LINKS_PER_DIRECTION),
-    )?;
-    let (_, dirty) =
-        brain_metadata::read_memory_counts_with_dirty(txn, scope, identity, identity, id)
-            .map_err(MemoryLinkPageError::Counts)?;
-    let relation_limit = limit.get().min(MAX_ANATOMY_RELATIONS);
-    let page = current_relations_for_memory(txn, scope, identity, id, relation_limit + 1)?;
-    let mut relations = Vec::with_capacity(page.ids().len().min(relation_limit));
-    if !page.ids().is_empty() {
-        let table = txn.open_table(RELATION_METADATA_TABLE)?;
-        for relation in page.ids().iter().take(relation_limit) {
-            let row = table
-                .get(relation.to_bytes())?
-                .ok_or(ResidentSpaceRecordsError::AnatomyOwnerMismatch)?
-                .value();
-            if row.namespace_id != scope.namespace_id || row.space_id_bytes != scope.space_id_bytes
-            {
-                return Err(ResidentSpaceRecordsError::AnatomyOwnerMismatch);
-            }
-            relations.push(relation_from_metadata(*relation, &row));
-        }
-    }
-    let artifacts = ArtifactReader::open(txn, Some(keys), scope)?;
-    let record = artifacts.section(id, ArtifactSection::Record, 1)?;
-    let graph = artifacts.section(id, ArtifactSection::Graph, limit.get())?;
-    let keywords = artifacts.section(id, ArtifactSection::Keywords, limit.get())?;
-    let questions = artifacts.section(
-        id,
-        ArtifactSection::Questions,
-        limit.get().min(MAX_ANATOMY_QUESTIONS),
-    )?;
-    Ok(ResidentAnatomyEvidence {
-        statements: AnatomySection::new(statements, Some(statement_total), false),
-        relations: AnatomySection::new(
-            relations,
-            (!dirty).then_some(page.total()),
-            page.ids().len() > relation_limit,
-        ),
-        outgoing,
-        incoming,
-        record: anatomy_artifact_section(record, false, |data| match data {
-            ArtifactSectionData::Record(record) => Some(record.into_iter().collect()),
-            _ => None,
-        })?,
-        artifact_graph: anatomy_artifact_section(graph, dirty, |data| match data {
-            ArtifactSectionData::Graph(graph) => Some(
-                graph
-                    .into_iter()
-                    .flat_map(|graph| {
-                        graph
-                            .nodes
-                            .into_iter()
-                            .map(AnatomyArtifactGraphRow::Node)
-                            .chain(graph.edges.into_iter().map(AnatomyArtifactGraphRow::Edge))
-                    })
-                    .collect(),
-            ),
-            _ => None,
-        })?,
-        artifact_keywords: anatomy_artifact_section(keywords, dirty, |data| match data {
-            ArtifactSectionData::Keywords(fields) => Some(
-                fields
-                    .into_iter()
-                    .flat_map(|field| {
-                        let name: Arc<str> = Arc::from(field.field);
-                        field
-                            .terms
-                            .into_iter()
-                            .map(move |term| (Arc::clone(&name), term))
-                    })
-                    .collect(),
-            ),
-            _ => None,
-        })?,
-        questions: anatomy_artifact_section(questions, dirty, |data| match data {
-            ArtifactSectionData::Questions(questions) => Some(questions),
-            _ => None,
-        })?,
-    })
-}
-
-fn anatomy_artifact_section<T>(
-    page: Option<ArtifactSectionPage>,
-    dirty: bool,
-    rows: impl FnOnce(ArtifactSectionData) -> Option<Vec<T>>,
-) -> Result<AnatomySection<T>, MemoryPayloadError> {
-    match page {
-        Some(page) => Ok(AnatomySection::from_derived_page(
-            rows(page.data).ok_or(MemoryPayloadError::Unreadable)?,
-            page.total as u64,
-            dirty,
-        )),
-        None => Ok(AnatomySection::from_derived_page(Vec::new(), 0, dirty)),
     }
 }
 
@@ -2091,30 +1899,6 @@ impl ResidentSpaceUse {
         Ok(Some((row, text, vector)))
     }
 
-    pub fn memory_anatomy_evidence(
-        &self,
-        id: MemoryId,
-        as_of: u64,
-        limit: NonZeroUsize,
-        keys: &dyn SubjectDataKeys,
-    ) -> Result<Option<ResidentAnatomyEvidence>, ResidentSpaceRecordsError> {
-        if id.namespace() != self.records.namespace {
-            return Ok(None);
-        }
-        let txn = self.records.db.read_txn().map_err(MetadataDbError::from)?;
-        let table = txn.open_table(MEMORIES_TABLE)?;
-        if self.read_memory_from(&table, id)?.is_none() {
-            return Ok(None);
-        }
-        let identity = self.identity();
-        let scope = RowScope::new(self.records.namespace, identity.space());
-        let result = read_anatomy_evidence(&txn, scope, identity, id, as_of, limit, keys)?;
-        for (_, peer, _) in result.outgoing.rows.iter().chain(&result.incoming.rows) {
-            self.read_edge_peer(&table, *peer)?;
-        }
-        Ok(Some(result))
-    }
-
     /// Use the row's stored subject to acquire its key inside the same snapshot.
     pub fn inspect_memory<K: SubjectDataKeys, A>(
         &self,
@@ -2576,17 +2360,6 @@ impl ResidentSpaceRead {
         keys: &dyn SubjectDataKeys,
     ) -> Result<Option<ResidentMemoryContent>, ResidentSpaceRecordsError> {
         self.resident.memory_content_get(id, keys)
-    }
-
-    pub fn memory_anatomy_evidence(
-        &self,
-        id: MemoryId,
-        as_of: u64,
-        limit: NonZeroUsize,
-        keys: &dyn SubjectDataKeys,
-    ) -> Result<Option<ResidentAnatomyEvidence>, ResidentSpaceRecordsError> {
-        self.resident
-            .memory_anatomy_evidence(id, as_of, limit, keys)
     }
 
     pub fn inspect_memory<K: SubjectDataKeys, A>(

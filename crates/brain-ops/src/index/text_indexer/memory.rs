@@ -19,8 +19,9 @@ use brain_metadata::tables::entity_mention::{
     citation_key_of_by_memory, mentions_of_memory_bounds, EntityKeys, SubjectDataKeys,
     ENTITY_MENTIONS_BY_MEMORY_TABLE, ENTITY_MENTION_CITATIONS_TABLE,
 };
-use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
-use brain_metadata::{MetadataDb, RowScope, TextReader};
+use brain_metadata::tables::memory::MemoryMetadata;
+use brain_metadata::{source_derived_texts, RowScope, TextReader};
+use brain_storage::SpaceIdentity;
 use flume::{bounded, Receiver, Sender};
 use tantivy::index::SegmentId;
 use tantivy::schema::Field;
@@ -45,10 +46,6 @@ pub enum MemoryTextOp {
         speaker: Option<String>,
         /// The memory's attachment descriptions, indexed with its text.
         described: Vec<String>,
-        /// The memory's HyPE questions, appended to the indexed body so the
-        /// lexical lane matches a cue phrased as a question. Empty at encode
-        /// time — HyPE generates them after the write acks and re-upserts.
-        questions: Vec<String>,
         space: SpaceId,
         kind: MemoryKind,
         ingested_at: u64,
@@ -348,41 +345,8 @@ pub enum ReindexError {
     EntityScope,
     #[error("memory entity bindings exceed the projection budget")]
     EntityLimit,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReindexOutcome {
-    Dispatched,
-    MemoryAbsent,
-    MemoryInactive,
-    TextMissing,
-}
-
-/// Re-index a memory's lexical doc with its HyPE questions appended.
-///
-/// The questions are generated after the write acks, so the doc the
-/// encode path indexed carries none. Reads the memory's own row and
-/// text from metadata and re-upserts; a memory with no active row or
-/// no text row is not indexed and the call is a no-op.
-pub async fn reindex_with_questions(
-    metadata: &MetadataDb,
-    updates: &super::LexicalUpdates,
-    identity: LexicalGenerationIdentity,
-    id: MemoryId,
-    questions: Vec<String>,
-) -> Result<ReindexOutcome, ReindexError> {
-    let document = match read_document(metadata, id, questions)? {
-        Ok(document) => document,
-        Err(outcome) => return Ok(outcome),
-    };
-    updates
-        .publish_generation(
-            identity,
-            std::iter::once(document.into_change()),
-            Some(metadata),
-        )
-        .await;
-    Ok(ReindexOutcome::Dispatched)
+    #[error("memory derived texts: {0}")]
+    Derived(#[from] brain_metadata::SpaceDerivationError),
 }
 
 /// Normalize the literal and exact speaker filters with the persisted index's
@@ -425,7 +389,10 @@ pub struct MemoryDocument {
     /// What the memory's attachments are described as; part of what the
     /// memory says, so searched with its text.
     described: Vec<String>,
-    questions: Vec<String>,
+    /// What the memory's derivation states about it beyond its own words:
+    /// its answered questions and the classes and relation words of its live
+    /// facts.
+    derived: Vec<String>,
     space: SpaceId,
     kind: MemoryKind,
     ingested_at: u64,
@@ -440,7 +407,7 @@ impl MemoryDocument {
     }
 
     fn text_bytes(&self) -> usize {
-        self.described.iter().chain(&self.questions).fold(
+        self.described.iter().chain(&self.derived).fold(
             self.text
                 .len()
                 .saturating_add(self.speaker.as_ref().map_or(0, String::len)),
@@ -448,8 +415,10 @@ impl MemoryDocument {
         )
     }
 
-    /// Project an admitted row and its live entity bindings from one records snapshot.
+    /// Project an admitted row, its derived texts and its live entity
+    /// bindings from one records snapshot of the generation `identity`.
     pub fn from_records(
+        identity: SpaceIdentity,
         txn: &redb::ReadTransaction,
         texts: &TextReader<'_>,
         keys: Option<&dyn SubjectDataKeys>,
@@ -474,12 +443,23 @@ impl MemoryDocument {
             .as_ref()
             .map(|source| source.described_attachments().map(str::to_owned).collect())
             .unwrap_or_default();
+        let derived = match keys {
+            Some(keys) => source_derived_texts(
+                txn,
+                identity,
+                RowScope::from_bytes(meta.namespace_id, meta.space_id_bytes),
+                keys,
+                meta.memory_id(),
+            )?
+            .into_texts(),
+            None => Vec::new(),
+        };
         Ok(Some(Self {
             id: meta.memory_id(),
             text,
             speaker,
             described,
-            questions: Vec::new(),
+            derived,
             space: SpaceId::from(meta.space_id_bytes),
             kind: kind_from_u64(u64::from(meta.kind))?,
             ingested_at: meta.ingested_at,
@@ -487,20 +467,6 @@ impl MemoryDocument {
             record_time_ns: Some(meta.ingested_at),
             entities: memory_entities(txn, meta, entity_keys)?,
         }))
-    }
-
-    fn into_change(self) -> super::LexicalChange {
-        super::LexicalChange::MemoryWritten {
-            id: self.id,
-            space: self.space,
-            text: self.text,
-            speaker: self.speaker,
-            described: self.described,
-            questions: self.questions,
-            kind: self.kind,
-            ingested_at: self.ingested_at,
-            session: self.session.raw(),
-        }
     }
 }
 
@@ -565,44 +531,6 @@ fn memory_entities(
     Ok(entities)
 }
 
-/// The memory's document, with `questions` appended to its body. The outcome
-/// names why a memory has no document.
-fn read_document(
-    metadata: &MetadataDb,
-    id: MemoryId,
-    questions: Vec<String>,
-) -> Result<Result<MemoryDocument, ReindexOutcome>, ReindexError> {
-    let rtxn = metadata.read_txn()?;
-    let memories = rtxn.open_table(MEMORIES_TABLE)?;
-    let key = id.to_be_bytes();
-    let Some(meta_guard) = memories.get(&key)? else {
-        return Ok(Err(ReindexOutcome::MemoryAbsent));
-    };
-    let meta = meta_guard.value();
-    if meta.memory_id() != id {
-        return Err(ReindexError::MemoryScope);
-    }
-    if !meta.is_active() {
-        return Ok(Err(ReindexOutcome::MemoryInactive));
-    }
-    let keys = metadata.subject_keys();
-    let texts = TextReader::open(
-        &rtxn,
-        keys,
-        RowScope::from_bytes(meta.namespace_id, meta.space_id_bytes),
-    )?;
-    let entity_keys = metadata
-        .entity_keys()
-        .ok()
-        .map(|keys| keys as &dyn EntityKeys);
-    let Some(mut document) = MemoryDocument::from_records(&rtxn, &texts, keys, entity_keys, &meta)?
-    else {
-        return Ok(Err(ReindexOutcome::TextMissing));
-    };
-    document.questions = questions;
-    Ok(Ok(document))
-}
-
 /// Resolved schema fields, looked up once at worker construction
 /// time so the hot path is allocation-free.
 #[derive(Clone, Copy)]
@@ -641,7 +569,7 @@ impl MemoryDocumentFields {
         let mut doc = TantivyDocument::default();
         doc.add_bytes(self.memory_id, &memory.id.to_be_bytes());
         let body =
-            brain_index::expanded_memory_body(&memory.text, &memory.described, &memory.questions);
+            brain_index::expanded_memory_body(&memory.text, &memory.described, &memory.derived);
         doc.add_text(self.text, body);
         if let Some(speaker) = &memory.speaker {
             let speaker = brain_index::tantivy_shard::normalize_speaker_name(speaker);
@@ -1389,7 +1317,6 @@ fn apply_unstamped(
             text,
             speaker,
             described,
-            questions,
             space,
             kind,
             ingested_at,
@@ -1400,7 +1327,7 @@ fn apply_unstamped(
                 text,
                 speaker,
                 described,
-                questions,
+                derived: Vec::new(),
                 space,
                 kind,
                 ingested_at,

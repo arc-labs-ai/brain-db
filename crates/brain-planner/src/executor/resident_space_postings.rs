@@ -10,8 +10,7 @@ use brain_index::{
     LexicalGenerationIdentity, RankedItem,
 };
 use brain_metadata::tables::lexical_postings::{
-    has_speaker_postings, require_lexical_key, CorpusReader, CorpusStats, DerivedPostingsReader,
-    LEXICAL_FORWARD_TABLE,
+    has_speaker_postings, require_lexical_key, CorpusReader, CorpusStats, LEXICAL_FORWARD_TABLE,
 };
 use brain_metadata::{
     lexical_key, LexicalAnalyzer, LexicalPostingsError, LexicalTermKey, PostingsReader, TermDigest,
@@ -27,11 +26,6 @@ use super::{
 };
 
 pub const LOOKUP_STEPS: u64 = 262_144;
-
-/// The weight of a memory's derived terms against its text in BM25F: a
-/// derived occurrence counts as this fraction of a text occurrence, and the
-/// derived field has no length normalisation of its own.
-pub const DERIVED_TERM_WEIGHT: f64 = 0.4;
 
 /// The term analyzer for indexing and recall.
 #[derive(Clone, Copy, Default)]
@@ -205,12 +199,6 @@ impl<'a> LexicalCoverage<'a> {
         self.missing_match.get()
     }
 
-    /// Whether the covering index answers for `row`, so the native postings
-    /// leave it out.
-    fn covers(&self, row: &MemoryMetadata) -> bool {
-        self.frontier.covers(row)
-    }
-
     fn excludes(&self, row: &MemoryMetadata) -> bool {
         if self.frontier.covers(row) {
             // A covered current match must be present in the complete shortlist.
@@ -364,11 +352,6 @@ impl ResidentSpaceUse {
         let corpus = postings
             .corpus(source)
             .map_err(ResidentSpaceRecordsError::from)?;
-        let derived_postings = key
-            .is_some()
-            .then(|| DerivedPostingsReader::open(source))
-            .transpose()
-            .map_err(ResidentSpaceRecordsError::from)?;
         let overlay_start = overlay.and(counters.as_ref()).map(|_| Instant::now());
         let overlay_corpus = overlay
             .map(|overlay| {
@@ -429,14 +412,6 @@ impl ResidentSpaceUse {
                 .map(|digest| postings.term_postings(digest))
                 .transpose()
                 .map_err(ResidentSpaceRecordsError::from)?;
-            let derived = match (&derived_postings, &digest) {
-                (Some(reader), Some(digest)) if !speaker => Some(
-                    reader
-                        .term_postings(digest)
-                        .map_err(ResidentSpaceRecordsError::from)?,
-                ),
-                _ => None,
-            };
             let df = if speaker {
                 None
             } else {
@@ -450,16 +425,16 @@ impl ResidentSpaceUse {
                     None => df,
                 })
             };
-            probed.push((term, df, term_postings, derived));
+            probed.push((term, df, term_postings));
         }
         // A lane that may fill reads the rarest terms first, so the partial
         // scores it keeps its best by carry the cue's most selective terms;
         // speaker aliases stay last.
-        let admissible: u64 = probed.iter().filter_map(|(_, df, _, _)| *df).sum();
+        let admissible: u64 = probed.iter().filter_map(|(_, df, _)| *df).sum();
         if admissible > candidate_ceiling as u64 {
-            probed.sort_by_key(|(_, df, _, _)| (df.is_none(), *df));
+            probed.sort_by_key(|(_, df, _)| (df.is_none(), *df));
         }
-        'terms: for (term, df, term_postings, derived) in probed {
+        'terms: for (term, df, term_postings) in probed {
             let idf = match df {
                 None => 0.0,
                 Some(df) => {
@@ -473,14 +448,7 @@ impl ResidentSpaceUse {
                 }
             };
             let speaker = df.is_none();
-            // A memory's derived terms never repeat its text's terms, so a
-            // derived posting is the term's only field in that memory.
-            let fields = term_postings
-                .into_iter()
-                .flatten()
-                .map(|posting| (posting, false))
-                .chain(derived.into_iter().flatten().map(|posting| (posting, true)));
-            for (posting, derived) in fields {
+            for posting in term_postings.into_iter().flatten() {
                 if !lookup()? {
                     stopped_at_work_limit = true;
                     break 'terms;
@@ -499,11 +467,6 @@ impl ResidentSpaceUse {
                     Some(work) => work.predicate.evaluate(|| accepts(&row)),
                     None => accepts(&row),
                 };
-                // The covering index answers for a covered memory; its derived
-                // terms are not a match that index missed.
-                if derived && coverage.is_some_and(|coverage| coverage.covers(&row)) {
-                    continue;
-                }
                 if accepted && !coverage.is_some_and(|coverage| coverage.excludes(&row)) {
                     // A lane holding twice its budget keeps only its best
                     // before it admits another memory.
@@ -526,8 +489,6 @@ impl ResidentSpaceUse {
                         if *score == 0.0 {
                             *score = 1.0;
                         }
-                    } else if derived {
-                        *score += scorer.derived_term_score(idf, frequency);
                     } else {
                         *score += scorer.term_score(idf, frequency, *length_norm);
                     }
@@ -703,14 +664,6 @@ impl Bm25Scorer {
     pub fn term_score(&self, idf: f64, frequency: u32, length_norm: f64) -> f64 {
         let frequency = f64::from(frequency);
         idf * (frequency / (frequency + self.tuning.k1() * length_norm))
-    }
-
-    /// BM25F of a term a memory holds only among its derived terms:
-    /// `frequency` weighed by [`DERIVED_TERM_WEIGHT`], without length
-    /// normalisation, under the text's inverse document frequency.
-    pub fn derived_term_score(&self, idf: f64, frequency: u32) -> f64 {
-        let frequency = DERIVED_TERM_WEIGHT * f64::from(frequency);
-        idf * (frequency / (frequency + self.tuning.k1()))
     }
 }
 
@@ -1086,20 +1039,6 @@ mod resident_space_postings_tests {
             disabled.term_score(1.0, 1, disabled.length_norm(short)),
             disabled.term_score(1.0, 1, disabled.length_norm(long))
         );
-    }
-
-    #[test]
-    fn a_derived_term_scores_below_the_same_term_in_an_average_length_text() {
-        let scorer = Bm25Scorer::new(Bm25Config::default(), 7.0);
-        let idf = 2.0;
-        let derived = scorer.derived_term_score(idf, 1);
-        assert!(derived > 0.0);
-        assert!(derived < scorer.term_score(idf, 1, scorer.length_norm(7)));
-        assert!(
-            scorer.derived_term_score(idf, 2) > derived,
-            "a term derived twice scores above one derived once"
-        );
-        assert!(scorer.derived_term_score(idf, u32::MAX) < idf);
     }
 
     #[test]
