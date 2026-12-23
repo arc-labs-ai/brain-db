@@ -1388,8 +1388,8 @@ mod tests {
         use super::*;
         use crate::space_derivation::{admit_memory_write, memory_obligation};
         use crate::space_settlement::{
-            apply_transition, initialize_settlement, FailureCause, ProgressChange, Stage,
-            Transition,
+            apply_transition, initialize_settlement, FailureCause, OperationKey, ProgressChange,
+            Stage, Transition,
         };
         use SpaceEncodeStage::{AutoEdge, Embedding, Extractor, TemporalEdge};
 
@@ -1442,7 +1442,11 @@ mod tests {
                 let txn = self.db.begin_write().unwrap();
                 let operation = WriteKey::new(self.next_operation, 0);
                 self.next_operation += 1;
-                apply_transition(&txn, Transition::new(operation, root(), change)).unwrap();
+                apply_transition(
+                    &txn,
+                    Transition::new(OperationKey::wal_member(operation), root(), change),
+                )
+                .unwrap();
                 txn.commit().unwrap();
             }
 

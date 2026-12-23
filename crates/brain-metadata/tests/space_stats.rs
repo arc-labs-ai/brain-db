@@ -986,8 +986,8 @@ fn memories_stats_rebuild_matches_census_recount() {
     use brain_metadata::tables::memory::memory_scope_index_put;
     use brain_metadata::{
         apply_memory_count_delta, apply_transition, read_events, read_memory_counts_with_dirty,
-        read_pipeline, recount_memory_counts, MemoryCountDelta, Obligation, ProgressChange, Stage,
-        Transition, WriteKey,
+        read_pipeline, recount_memory_counts, MemoryCountDelta, Obligation, OperationKey,
+        ProgressChange, Stage, Transition, WriteKey,
     };
 
     let namespace = NamespaceId::from(NAMESPACE);
@@ -1070,7 +1070,7 @@ fn memories_stats_rebuild_matches_census_recount() {
                     apply_transition(
                         &txn,
                         Transition::new(
-                            write,
+                            OperationKey::wal_member(write),
                             write,
                             ProgressChange::Accept {
                                 obligations: vec![Obligation::new(Stage::Extraction, [0; 16], 1)],

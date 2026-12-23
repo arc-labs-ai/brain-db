@@ -24,8 +24,8 @@ use crate::space_history::{
     HistoryStoreError,
 };
 use crate::space_settlement::{
-    apply_transition, obligation_is_open, ProgressChange, SettlementError, Stage, Transition,
-    WriteKey,
+    apply_transition, obligation_is_open, OperationKey, OperationKind, ProgressChange,
+    SettlementError, Stage, Transition, WriteKey,
 };
 use crate::tables::edge::{
     derived_by, origin as edge_origin, range_bounds, reverse_index_key, zero_disambiguator,
@@ -1012,7 +1012,7 @@ fn apply_space_link_batch(
                     txn,
                     planned.source,
                     root,
-                    WriteKey::new(lsn.raw(), member * 4),
+                    OperationKey::new(lsn.raw(), OperationKind::MemoryLinks, member),
                     batch.derived_at_unix_nanos,
                     [None, None],
                 )?;
@@ -1148,7 +1148,7 @@ fn apply_space_link_batch(
                 txn,
                 planned.source,
                 root,
-                WriteKey::new(lsn.raw(), member * 4),
+                OperationKey::new(lsn.raw(), OperationKind::MemoryLinks, member),
                 batch.derived_at_unix_nanos,
                 [
                     (planned.auto, similar_written),
@@ -1205,7 +1205,7 @@ fn settle_edge_obligations(
     txn: &WriteTransaction,
     source: MemoryId,
     root: WriteKey,
-    operation: WriteKey,
+    operation: OperationKey,
     at: u64,
     counts: [Option<u32>; 2],
 ) -> Result<(), SpaceLinkError> {
@@ -1218,7 +1218,7 @@ fn settle_edge_obligations(
         if !obligation_is_open(txn, root, obligation).map_err(link_settlement_error)? {
             continue;
         }
-        let start = WriteKey::new(operation.lsn(), operation.member() + step);
+        let start = operation.step(step);
         let Some(count) = count else {
             apply_transition(
                 txn,
@@ -1227,7 +1227,7 @@ fn settle_edge_obligations(
             .map_err(link_settlement_error)?;
             continue;
         };
-        let complete = WriteKey::new(operation.lsn(), operation.member() + step + 1);
+        let complete = operation.step(step + 1);
         apply_transition(
             txn,
             Transition::new(start, root, ProgressChange::Start(obligation)).with_event_time(at),

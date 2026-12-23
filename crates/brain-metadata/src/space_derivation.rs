@@ -66,7 +66,8 @@ use crate::space_schema::{
 };
 use crate::space_settlement::{
     apply_transition, obligation_is_open, DerivationUsage, ExtractionYield, FailureCause,
-    Obligation, ProgressChange, SettlementError, Stage, Transition, WriteKey,
+    Obligation, OperationKey, OperationKind, ProgressChange, SettlementError, Stage, Transition,
+    WriteKey,
 };
 use crate::statement::StatementOpError;
 use crate::system_schema::SYSTEM_SCHEMA_NAMESPACE;
@@ -110,7 +111,7 @@ mod requeue;
 mod restatement;
 pub use batch::{
     check_space_derivations, commit_space_derivations, prepare_space_derivations_restarting,
-    PreparedSpaceDerivations, MAX_DERIVATIONS_PER_RECORD,
+    PreparedSpaceDerivations,
 };
 pub use brain_core::nodes::assertion_derivation::MAX_DERIVATION_CANDIDATES;
 pub use committed::{CommittedObject, CommittedObjects};
@@ -1862,8 +1863,12 @@ pub fn admit_memory_write(
         .collect();
     apply_transition(
         txn,
-        Transition::new(root, root, ProgressChange::Accept { obligations })
-            .with_event_time(at_unix_nanos),
+        Transition::new(
+            OperationKey::wal_member(root),
+            root,
+            ProgressChange::Accept { obligations },
+        )
+        .with_event_time(at_unix_nanos),
     )?;
     txn.open_table(MEMORY_WRITES)?
         .insert(memory_id.to_be_bytes(), (root.lsn(), root.member()))?;
@@ -2751,7 +2756,7 @@ fn apply_space_derivation_member(
                 let progress = DerivationProgress {
                     root,
                     memory_id,
-                    operation: batch::graph_progress_key(lsn, member),
+                    operation: OperationKey::new(lsn.raw(), OperationKind::GraphProgress, member),
                     at: derivation.derived_at_unix_nanos,
                 };
                 if receipt.stale {
@@ -2831,7 +2836,7 @@ fn apply_space_derivation_member(
 struct DerivationProgress {
     root: WriteKey,
     memory_id: MemoryId,
-    operation: WriteKey,
+    operation: OperationKey,
     at: u64,
 }
 
@@ -2842,10 +2847,9 @@ impl DerivationProgress {
         step: u32,
         change: ProgressChange,
     ) -> Result<(), SpaceDerivationError> {
-        let operation = WriteKey::new(self.operation.lsn(), self.operation.member() + step);
         apply_transition(
             txn,
-            Transition::new(operation, self.root, change).with_event_time(self.at),
+            Transition::new(self.operation.step(step), self.root, change).with_event_time(self.at),
         )
         .map_err(derivation_settlement_error)
     }
@@ -2898,7 +2902,7 @@ impl DerivationProgress {
             publications.push(Obligation::new(
                 Stage::LexicalPublication,
                 self.memory_id.to_be_bytes(),
-                self.operation.lsn(),
+                self.operation.record_lsn(),
             ));
         }
         let mut running_vectors = Vec::new();
@@ -4647,7 +4651,7 @@ mod tests {
             apply_transition(
                 &txn,
                 Transition::new(
-                    root,
+                    OperationKey::wal_member(root),
                     root,
                     ProgressChange::Accept {
                         obligations: vec![memory_obligation(root, id, Stage::Extraction)],
@@ -4691,7 +4695,7 @@ mod tests {
         apply_transition(
             &txn,
             Transition::new(
-                root,
+                OperationKey::wal_member(root),
                 root,
                 ProgressChange::Accept {
                     obligations: vec![memory_obligation(root, memory_id, Stage::Extraction)],

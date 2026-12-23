@@ -529,7 +529,11 @@ mod settlement {
     fn transition(txn: &redb::WriteTransaction, operation: u64, root: u64, change: ProgressChange) {
         apply_transition(
             txn,
-            Transition::new(WriteKey::new(operation, 0), WriteKey::new(root, 0), change),
+            Transition::new(
+                brain_metadata::OperationKey::wal_member(WriteKey::new(operation, 0)),
+                WriteKey::new(root, 0),
+                change,
+            ),
         )
         .expect("apply settlement fixture transition");
     }

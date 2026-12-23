@@ -1215,7 +1215,7 @@ async fn memories_lifecycle_skipped_extraction_requeues() {
     apply_transition(
         &txn,
         Transition::new(
-            WriteKey::new(root.lsn(), u32::MAX),
+            brain_metadata::OperationKey::wal_member(WriteKey::new(root.lsn(), u32::MAX)),
             root,
             ProgressChange::Skip(Obligation::new(
                 Stage::Extraction,

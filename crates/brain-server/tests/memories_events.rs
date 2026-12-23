@@ -326,7 +326,7 @@ async fn memories_events_reextract_notice() {
         apply_transition(
             &txn,
             Transition::new(
-                WriteKey::new(root.lsn(), u32::MAX),
+                brain_metadata::OperationKey::wal_member(WriteKey::new(root.lsn(), u32::MAX)),
                 root,
                 ProgressChange::Skip(Obligation::new(
                     Stage::Extraction,
@@ -494,7 +494,7 @@ async fn memories_events_unfiltered_unknown_memory() {
         apply_transition(
             &txn,
             Transition::new(
-                write,
+                brain_metadata::OperationKey::wal_member(write),
                 write,
                 ProgressChange::Accept {
                     obligations: vec![Obligation::new(Stage::Extraction, [2; 16], write.lsn())],

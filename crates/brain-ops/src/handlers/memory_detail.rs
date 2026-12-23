@@ -257,7 +257,8 @@ mod tests {
     use brain_metadata::tables::space::{space_key, SpaceMetadata, SPACES_TABLE};
     use brain_metadata::{
         apply_memory_count_delta, apply_transition, FailureCause, InMemoryEntityKeys,
-        MemoryCountDelta, Obligation, PipelineStageState, ProgressChange, Stage, Transition,
+        MemoryCountDelta, Obligation, OperationKey, PipelineStageState, ProgressChange, Stage,
+        Transition,
     };
     use brain_protocol::ops::{
         memory::{MemoryPipelineWire, MemorySourceWire},
@@ -397,7 +398,8 @@ mod tests {
             ] {
                 apply_transition(
                     &txn,
-                    Transition::new(operation, write, change).with_event_time(at),
+                    Transition::new(OperationKey::wal_member(operation), write, change)
+                        .with_event_time(at),
                 )
                 .unwrap();
             }

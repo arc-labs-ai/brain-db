@@ -19,7 +19,8 @@ use zeroize::Zeroize;
 
 use crate::space_entity_vectors::{SpaceEntityVectorsCorruption, SpaceEntityVectorsError};
 use crate::space_settlement::{
-    apply_transition, obligation_is_open, Obligation, ProgressChange, Stage, Transition, WriteKey,
+    apply_transition, obligation_is_open, Obligation, OperationKey, OperationKind, ProgressChange,
+    Stage, Transition, WriteKey,
 };
 use crate::statement::{render_embed_text, StatementEligibility};
 use crate::tables::entity_mention::EntityKeys;
@@ -284,20 +285,20 @@ fn transition(
     }
     let mut sequences = txn.open_table(TRANSITION_SEQUENCE)?;
     let next = sequences.get(root.lsn())?.map_or(0, |row| row.value());
-    if next >= 1 << 30 {
+    let Some(following) = next.checked_add(1) else {
         return Err(StorageError::Corrupted(
             "statement vector transition sequence exhausted".into(),
         )
         .into());
-    }
-    // Vector maintenance owns the top quarter of member IDs at the root LSN.
-    let operation = WriteKey::new(root.lsn(), u32::MAX - next);
+    };
+    let operation =
+        OperationKey::new(root.lsn(), OperationKind::StatementVectors, root.member()).step(next);
     apply_transition(
         txn,
         Transition::new(operation, root, change).with_event_time(at),
     )
     .map_err(|error| StorageError::Corrupted(error.to_string()))?;
-    sequences.insert(root.lsn(), next + 1)?;
+    sequences.insert(root.lsn(), following)?;
     Ok(())
 }
 

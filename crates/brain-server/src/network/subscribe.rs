@@ -915,7 +915,7 @@ mod slot_reclaim_tests {
         apply_transition(
             &txn,
             Transition::new(
-                write,
+                brain_metadata::OperationKey::wal_member(write),
                 write,
                 ProgressChange::Accept {
                     obligations: vec![work],
@@ -925,7 +925,11 @@ mod slot_reclaim_tests {
         .unwrap();
         apply_transition(
             &txn,
-            Transition::new(WriteKey::new(2, 0), write, ProgressChange::Skip(work)),
+            Transition::new(
+                brain_metadata::OperationKey::wal_member(WriteKey::new(2, 0)),
+                write,
+                ProgressChange::Skip(work),
+            ),
         )
         .unwrap();
         txn.commit().unwrap();
@@ -1002,7 +1006,11 @@ mod slot_reclaim_tests {
             },
         ];
         for (i, change) in changes.into_iter().enumerate() {
-            let transition = Transition::new(WriteKey::new(i as u64 + 1, 0), write, change);
+            let transition = Transition::new(
+                brain_metadata::OperationKey::wal_member(WriteKey::new(i as u64 + 1, 0)),
+                write,
+                change,
+            );
             apply_transition(&txn, transition).unwrap();
         }
         txn.commit().unwrap();
@@ -1069,7 +1077,7 @@ mod slot_reclaim_tests {
         apply_transition(
             &txn,
             Transition::new(
-                write,
+                brain_metadata::OperationKey::wal_member(write),
                 write,
                 ProgressChange::Accept {
                     obligations: vec![Obligation::new(Stage::Extraction, [2; 16], 5)],

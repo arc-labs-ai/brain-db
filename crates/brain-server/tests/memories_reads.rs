@@ -568,8 +568,12 @@ fn seed_detail_pipeline(path: &std::path::Path, memory: u128) -> u64 {
         let offset = offset as u64;
         apply_transition(
             &txn,
-            Transition::new(WriteKey::new(lsn + offset, 0), root, change)
-                .with_event_time(100 + offset),
+            Transition::new(
+                brain_metadata::OperationKey::wal_member(WriteKey::new(lsn + offset, 0)),
+                root,
+                change,
+            )
+            .with_event_time(100 + offset),
         )
         .expect("fixture progress");
     }

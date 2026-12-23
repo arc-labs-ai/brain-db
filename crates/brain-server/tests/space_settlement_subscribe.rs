@@ -534,8 +534,15 @@ fn transition(
     operation: WriteKey,
     change: ProgressChange,
 ) {
-    apply_transition(txn, Transition::new(operation, root, change))
-        .expect("persist deterministic lifecycle fixture");
+    apply_transition(
+        txn,
+        Transition::new(
+            brain_metadata::OperationKey::wal_member(operation),
+            root,
+            change,
+        ),
+    )
+    .expect("persist deterministic lifecycle fixture");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -888,7 +895,7 @@ async fn space_status_reports_failure_time_and_memory_id() {
     apply_transition(
         &txn,
         Transition::new(
-            WriteKey::new(3, 0),
+            brain_metadata::OperationKey::wal_member(WriteKey::new(3, 0)),
             root,
             ProgressChange::Fail {
                 obligation,

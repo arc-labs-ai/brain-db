@@ -392,7 +392,8 @@ mod extraction {
     use crate::attribution::ExtractionState;
     use crate::space_derivation::{admit_memory_write, memory_obligation};
     use crate::{
-        apply_transition, FailureCause, MetadataDb, ProgressChange, Stage, Transition, WriteKey,
+        apply_transition, FailureCause, MetadataDb, OperationKey, ProgressChange, Stage,
+        Transition, WriteKey,
     };
 
     /// The write that admitted [`turn`].
@@ -411,8 +412,12 @@ mod extraction {
         let txn = md.db().begin_write().unwrap();
         apply_transition(
             &txn,
-            Transition::new(WriteKey::new(operation, 0), write(), change)
-                .with_event_time(T0 + operation),
+            Transition::new(
+                OperationKey::wal_member(WriteKey::new(operation, 0)),
+                write(),
+                change,
+            )
+            .with_event_time(T0 + operation),
         )
         .unwrap();
         txn.commit().unwrap();

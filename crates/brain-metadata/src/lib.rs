@@ -118,6 +118,8 @@ pub use audit::ops::{
     audit_by_extractor, audit_by_memory, audit_get, audit_recent, audit_recent_failures,
     audit_write, resolution_audit_write, AuditOpError,
 };
+/// The most derivations one WAL record carries.
+pub use brain_storage::wal::payload::MAX_DERIVATIONS_PER_RECORD;
 #[cfg(target_os = "linux")]
 pub use db::{
     verify_staged_registration, SpaceCreateReceipt, SpaceRegistrationError, StagedGeneration,
@@ -288,8 +290,8 @@ pub use space_derivation::{
     SpaceDerivationCorruption, SpaceDerivationError, SpaceDerivationInvalid,
     SpaceDerivationOutcome, SpaceDerivationReceipt, SpaceStatementDocument,
     BACKFILL_DRY_RUN_WORKER_ID, BACKFILL_WORKER_ID, MAX_ARTIFACT_QUESTION_BYTES,
-    MAX_BACKFILL_ATTEMPTS, MAX_DERIVATIONS_PER_RECORD, MAX_DERIVED_ENTITIES, MAX_DERIVED_RELATIONS,
-    MAX_DERIVED_RETRACTIONS, MAX_DERIVED_STATEMENTS, MAX_DERIVED_TEXT_BYTES,
+    MAX_BACKFILL_ATTEMPTS, MAX_DERIVED_ENTITIES, MAX_DERIVED_RELATIONS, MAX_DERIVED_RETRACTIONS,
+    MAX_DERIVED_STATEMENTS, MAX_DERIVED_TEXT_BYTES,
 };
 pub use space_derivation::{
     bounded_source_documents, erase_derived_search_documents, fail_lexical_change,
@@ -384,9 +386,10 @@ pub use space_settlement::observations as settlement_observations;
 pub use space_settlement::{
     apply_transition, initialize_settlement, read_events, read_pipeline, read_status,
     read_write_settlement, DerivationUsage, EventPage, ExtractionYield, Failure, FailureCause,
-    JournalItem, MemoryPipeline, MissedEvents, Obligation, PipelineStage, PipelineStageState,
-    PipelineSummary, ProgressChange, ReportedStage, SettlementError, SpaceSettlement, Stage,
-    StageCounts, StatusFailure, Transition, WriteEvent, WriteKey, WriteSettlement,
+    JournalItem, MemoryPipeline, MissedEvents, Obligation, OperationKey, OperationKind,
+    PipelineStage, PipelineStageState, PipelineSummary, ProgressChange, ReportedStage,
+    SettlementError, SpaceSettlement, Stage, StageCounts, StatusFailure, Transition, WriteEvent,
+    WriteKey, WriteSettlement,
 };
 pub use space_statement_vectors::{
     materialize_space_statement_vector_tables, statement_embed_queue, statement_embed_queue_len,

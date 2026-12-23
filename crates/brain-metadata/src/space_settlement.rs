@@ -19,8 +19,9 @@ use crate::space_history::HistoryForgetMode;
 use crate::{PublishedSpaceRecords, SpaceRecordsError};
 
 type RootKey = (u64, u32);
+type OperationRow = (u64, u8, u32, u32);
 type ObligationKey = (RootKey, u8, [u8; 16], u64);
-type FailureOrder = (RootKey, RootKey);
+type FailureOrder = (OperationRow, RootKey);
 
 const SUMMARY: TableDefinition<(), &[u8]> = TableDefinition::new("__settlement_summary");
 const PENDING: TableDefinition<RootKey, WriteProgressRow> =
@@ -30,7 +31,7 @@ const OBLIGATIONS: TableDefinition<ObligationKey, bool> =
 const FAILED: TableDefinition<RootKey, &[u8]> = TableDefinition::new("__settlement_failed");
 const FAILURE_ORDER: TableDefinition<FailureOrder, ()> =
     TableDefinition::new("__settlement_failure_order");
-const APPLIED: TableDefinition<RootKey, ()> = TableDefinition::new("__settlement_applied");
+const APPLIED: TableDefinition<OperationRow, ()> = TableDefinition::new("__settlement_applied");
 const JOURNAL: TableDefinition<u64, &[u8]> = TableDefinition::new("__settlement_journal");
 
 const PIPELINES: TableDefinition<RootKey, &[u8]> = TableDefinition::new("__settlement_pipelines");
@@ -74,6 +75,77 @@ impl WriteKey {
 
     fn key(self) -> RootKey {
         (self.lsn, self.member)
+    }
+}
+
+/// The work a settlement transition records. Each kind numbers its members
+/// and steps on its own, so no two kinds share an operation key, however many
+/// members a record holds.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Archive, Deserialize, Serialize)]
+#[repr(u8)]
+pub enum OperationKind {
+    /// A WAL record member itself: a write's admission or a re-extraction.
+    WalMember,
+    /// A derivation member settling its write's extraction family.
+    GraphProgress,
+    /// One attempt to publish a derivation member's lexical change.
+    LexicalPublication,
+    /// A memory vector settling its write's embedding.
+    MemoryVector,
+    /// A link batch member settling its write's edge stages.
+    MemoryLinks,
+    /// Statement-vector maintenance of a write, numbered per write.
+    StatementVectors,
+}
+
+/// The identity of one settlement transition: the WAL record that applies
+/// it, the kind of work, the record member it settles and its step within
+/// that member. Replaying a record repeats its keys, so each transition
+/// applies once.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Archive, Deserialize, Serialize)]
+pub struct OperationKey {
+    record_lsn: u64,
+    kind: OperationKind,
+    member: u32,
+    step: u32,
+}
+
+impl OperationKey {
+    /// The first step of `kind`'s work for `member` of the record at `record_lsn`.
+    pub fn new(record_lsn: u64, kind: OperationKind, member: u32) -> Self {
+        Self {
+            record_lsn,
+            kind,
+            member,
+            step: 0,
+        }
+    }
+
+    /// The WAL record member at `position` itself.
+    pub fn wal_member(position: WriteKey) -> Self {
+        Self::new(position.lsn(), OperationKind::WalMember, position.member())
+    }
+
+    /// The same work's step `step`.
+    #[must_use]
+    pub fn step(self, step: u32) -> Self {
+        Self { step, ..self }
+    }
+
+    pub fn record_lsn(self) -> u64 {
+        self.record_lsn
+    }
+
+    pub fn kind(self) -> OperationKind {
+        self.kind
+    }
+
+    pub fn member(self) -> u32 {
+        self.member
+    }
+
+    fn row(self) -> OperationRow {
+        (self.record_lsn, self.kind as u8, self.member, self.step)
     }
 }
 
@@ -264,7 +336,7 @@ impl Failure {
 
 #[derive(Clone, Copy, Archive, Deserialize, Serialize)]
 struct FailureRow {
-    operation: WriteKey,
+    operation: OperationKey,
     attempt: u64,
     failure: Failure,
 }
@@ -337,14 +409,14 @@ pub enum ProgressChange {
 }
 
 pub struct Transition {
-    operation: Option<WriteKey>,
+    operation: Option<OperationKey>,
     write: WriteKey,
     change: ProgressChange,
     at_unix_nanos: Option<u64>,
 }
 
 impl Transition {
-    pub fn new(operation: WriteKey, write: WriteKey, change: ProgressChange) -> Self {
+    pub fn new(operation: OperationKey, write: WriteKey, change: ProgressChange) -> Self {
         Self {
             operation: Some(operation),
             write,
@@ -1576,9 +1648,11 @@ pub fn apply_transition(
     txn: &WriteTransaction,
     transition: Transition,
 ) -> Result<(), SettlementError> {
-    let operation = transition.operation.map(WriteKey::key);
+    let operation = transition.operation;
     let root = transition.write.key();
-    if root.0 == 0 || operation.is_some_and(|operation| operation.0 < root.0) {
+    if root.0 == 0
+        || operation.is_some_and(|operation| operation.record_lsn() < transition.write.lsn())
+    {
         return Err(SettlementError::Invalid("invalid root or operation LSN"));
     }
 
@@ -1586,7 +1660,7 @@ pub fn apply_transition(
     let mut summary = decode_summary(&summary_table)?;
     let mut applied = txn.open_table(APPLIED)?;
     if let Some(operation) = operation {
-        if applied.get(operation)?.is_some() {
+        if applied.get(operation.row())?.is_some() {
             return Ok(());
         }
     }
@@ -1620,7 +1694,7 @@ pub fn apply_transition(
             },
             None,
             None,
-        ) if Some(write.key()) == operation
+        ) if operation == Some(OperationKey::wal_member(write))
             && summary.accepted.is_none_or(|accepted| write > accepted) =>
         {
             summary.accepted = Some(write);
@@ -1774,7 +1848,7 @@ pub fn apply_transition(
     let failure_bytes = effects
         .failure
         .map(|row| {
-            rkyv::to_bytes::<rkyv::rancor::Error>(&row).map(|bytes| (row.operation.key(), bytes))
+            rkyv::to_bytes::<rkyv::rancor::Error>(&row).map(|bytes| (row.operation.row(), bytes))
         })
         .transpose()?;
 
@@ -1786,7 +1860,7 @@ pub fn apply_transition(
     }
     let replaced = failure_bytes.is_some() || (repaired && effects.failure.is_none());
     if let Some(previous) = previous_failure.filter(|_| replaced) {
-        failure_order.remove((previous.operation.key(), root))?;
+        failure_order.remove((previous.operation.row(), root))?;
         failed.remove(root)?;
     }
     if let Some((operation, bytes)) = failure_bytes {
@@ -1807,7 +1881,7 @@ pub fn apply_transition(
     }
     summary_table.insert((), summary_bytes.as_slice())?;
     if let Some(operation) = operation {
-        applied.insert(operation, ())?;
+        applied.insert(operation.row(), ())?;
     }
     if terminal {
         register(Observation::Terminal {
@@ -1839,8 +1913,12 @@ mod tests {
             let txn = db.begin_write().unwrap();
             apply_transition(
                 &txn,
-                Transition::new(WriteKey::new(operation, 0), write, change)
-                    .with_event_time(100 + operation),
+                Transition::new(
+                    OperationKey::wal_member(WriteKey::new(operation, 0)),
+                    write,
+                    change,
+                )
+                .with_event_time(100 + operation),
             )
             .unwrap();
             txn.commit().unwrap();
@@ -1903,8 +1981,12 @@ mod tests {
             let txn = db.begin_write().unwrap();
             apply_transition(
                 &txn,
-                Transition::new(WriteKey::new(operation, 0), write, change)
-                    .with_event_time(100 + operation),
+                Transition::new(
+                    OperationKey::wal_member(WriteKey::new(operation, 0)),
+                    write,
+                    change,
+                )
+                .with_event_time(100 + operation),
             )
             .unwrap();
             txn.commit().unwrap();
@@ -1975,8 +2057,12 @@ mod tests {
             let txn = db.begin_write().unwrap();
             apply_transition(
                 &txn,
-                Transition::new(WriteKey::new(operation, 0), write, change)
-                    .with_event_time(100 + operation),
+                Transition::new(
+                    OperationKey::wal_member(WriteKey::new(operation, 0)),
+                    write,
+                    change,
+                )
+                .with_event_time(100 + operation),
             )
             .unwrap();
             txn.commit().unwrap();
@@ -2050,8 +2136,12 @@ mod tests {
             let txn = db.begin_write().unwrap();
             apply_transition(
                 &txn,
-                Transition::new(WriteKey::new(operation, 0), write, change)
-                    .with_event_time(100 + operation),
+                Transition::new(
+                    OperationKey::wal_member(WriteKey::new(operation, 0)),
+                    write,
+                    change,
+                )
+                .with_event_time(100 + operation),
             )
             .unwrap();
             txn.commit().unwrap();
@@ -2133,8 +2223,12 @@ mod tests {
             let txn = self.db.begin_write().unwrap();
             apply_transition(
                 &txn,
-                Transition::new(WriteKey::new(operation, 0), self.write, change)
-                    .with_event_time(100 + operation),
+                Transition::new(
+                    OperationKey::wal_member(WriteKey::new(operation, 0)),
+                    self.write,
+                    change,
+                )
+                .with_event_time(100 + operation),
             )
             .unwrap();
             txn.commit().unwrap();
@@ -2463,7 +2557,7 @@ mod tests {
                     let operation = WriteKey::new(write.lsn() + offset, 0);
                     apply_transition(
                         &txn,
-                        Transition::new(operation, write, change)
+                        Transition::new(OperationKey::wal_member(operation), write, change)
                             .with_event_time(100 + operation.lsn()),
                     )
                     .unwrap();
@@ -2644,7 +2738,7 @@ mod tests {
         apply_transition(
             &txn,
             Transition::new(
-                WriteKey::new(2, 0),
+                OperationKey::wal_member(WriteKey::new(2, 0)),
                 write,
                 ProgressChange::Start(extraction),
             ),
@@ -2721,7 +2815,15 @@ mod tests {
                 },
             ),
         ] {
-            apply_transition(&txn, Transition::new(WriteKey::new(lsn, 0), write, change)).unwrap();
+            apply_transition(
+                &txn,
+                Transition::new(
+                    OperationKey::wal_member(WriteKey::new(lsn, 0)),
+                    write,
+                    change,
+                ),
+            )
+            .unwrap();
         }
         txn.commit().unwrap();
 
@@ -2782,7 +2884,12 @@ mod tests {
         ] {
             apply_transition(
                 &txn,
-                Transition::new(WriteKey::new(lsn, 0), write, change).with_event_time(lsn),
+                Transition::new(
+                    OperationKey::wal_member(WriteKey::new(lsn, 0)),
+                    write,
+                    change,
+                )
+                .with_event_time(lsn),
             )
             .unwrap();
         }
@@ -2825,7 +2932,15 @@ mod tests {
                 },
             ),
         ] {
-            apply_transition(&txn, Transition::new(WriteKey::new(lsn, 0), write, change)).unwrap();
+            apply_transition(
+                &txn,
+                Transition::new(
+                    OperationKey::wal_member(WriteKey::new(lsn, 0)),
+                    write,
+                    change,
+                ),
+            )
+            .unwrap();
         }
         txn.commit().unwrap();
 
@@ -2887,7 +3002,7 @@ mod tests {
             apply_transition(
                 &txn,
                 Transition::new(
-                    write,
+                    OperationKey::wal_member(write),
                     write,
                     ProgressChange::Accept {
                         obligations: vec![obligation],
@@ -2987,7 +3102,7 @@ mod tests {
             apply_transition(
                 &txn,
                 Transition::new(
-                    truncated,
+                    OperationKey::wal_member(truncated),
                     truncated,
                     ProgressChange::Accept {
                         obligations: vec![obligation],
@@ -3079,7 +3194,7 @@ mod tests {
                 apply_transition(
                     &txn,
                     Transition::new(
-                        WriteKey::new(20, 0),
+                        OperationKey::wal_member(WriteKey::new(20, 0)),
                         truncated,
                         ProgressChange::Start(obligation),
                     ),
@@ -3096,7 +3211,11 @@ mod tests {
             };
             apply_transition(
                 &txn,
-                Transition::new(WriteKey::new(21, 0), truncated, change),
+                Transition::new(
+                    OperationKey::wal_member(WriteKey::new(21, 0)),
+                    truncated,
+                    change,
+                ),
             )
             .unwrap();
             assert!(matches!(
@@ -3186,7 +3305,7 @@ mod tests {
         apply_transition(
             &txn,
             Transition::new(
-                missing,
+                OperationKey::wal_member(missing),
                 missing,
                 ProgressChange::Accept {
                     obligations: vec![extraction],
@@ -3217,7 +3336,11 @@ mod tests {
             let txn = without_projection.begin_write().unwrap();
             apply_transition(
                 &txn,
-                Transition::new(WriteKey::new(lsn, 0), missing, change),
+                Transition::new(
+                    OperationKey::wal_member(WriteKey::new(lsn, 0)),
+                    missing,
+                    change,
+                ),
             )
             .expect("a missing projection must not prevent settlement");
             txn.commit().unwrap();
@@ -3251,7 +3374,7 @@ mod tests {
                 let txn = db.begin_write().unwrap();
                 apply_transition(
                     &txn,
-                    Transition::new(operation, write, change)
+                    Transition::new(OperationKey::wal_member(operation), write, change)
                         .with_event_time(100 + operation.lsn()),
                 )
                 .unwrap();
@@ -3289,8 +3412,12 @@ mod tests {
                 let txn = db.begin_write().unwrap();
                 apply_transition(
                     &txn,
-                    Transition::new(start, failed, ProgressChange::Start(extraction))
-                        .with_event_time(999),
+                    Transition::new(
+                        OperationKey::wal_member(start),
+                        failed,
+                        ProgressChange::Start(extraction),
+                    )
+                    .with_event_time(999),
                 )
                 .unwrap();
                 txn.abort().unwrap();

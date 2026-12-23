@@ -1,12 +1,13 @@
 //! Several derivations of one space applied as one record.
 //!
-//! A batch is 1..=[`MAX_DERIVATIONS_PER_RECORD`] derivations of one space
-//! identity and namespace with distinct origins. Members apply in order, so
+//! A batch is one or more derivations of one space identity and namespace
+//! with distinct origins, bounded by the bytes of its WAL record alone. Members apply in order, so
 //! each member sees the rows the earlier members wrote. A commit applies every
 //! member or none, advances the generation's next LSN once, and records the
 //! shared LSN in every member's receipt.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 
 use brain_core::derivation_timing::{commit_stage, without_commit_stages, CommitStage};
 use brain_core::NamespaceId;
@@ -18,7 +19,7 @@ use brain_storage::{
     SpaceIdentity,
 };
 
-use crate::{StatementWriteTransaction, WriteKey};
+use crate::StatementWriteTransaction;
 
 use super::{
     advance_next_lsn, apply_space_derivation_member, open_source_text, source_str,
@@ -38,17 +39,6 @@ use crate::tables::entity_mention::{
 use crate::tables::next_lsn::NEXT_LSN_TABLE;
 use redb::ReadableTable;
 
-/// The most derivations one record carries.
-pub const MAX_DERIVATIONS_PER_RECORD: usize = 16;
-
-// Graph transitions use a range disjoint from the raw WAL member index.
-pub fn graph_progress_key(lsn: Lsn, member: u32) -> WriteKey {
-    WriteKey::new(
-        lsn.raw(),
-        2 * MAX_DERIVATIONS_PER_RECORD as u32 + member * 8,
-    )
-}
-
 /// The placeholder LSN for a standalone graph check.
 pub const CHECK_LSN: Lsn = Lsn(1);
 
@@ -57,18 +47,13 @@ pub const CHECK_LSN: Lsn = Lsn(1);
 ///
 /// A refused member may leave partial rows in `db_txn`, so the results of the
 /// members after the first refusal are provisional;
-/// [`prepare_space_derivations_restarting`] settles them. A batch over
-/// [`MAX_DERIVATIONS_PER_RECORD`] refuses every member without applying any.
-/// A member that names another space identity or namespace than the first
+/// [`prepare_space_derivations_restarting`] settles them. A member that names another space identity or namespace than the first
 /// member, or repeats an earlier member's origin, is refused without applying.
 pub fn check_space_derivations(
     db_txn: &StatementWriteTransaction,
     derivations: &[SpaceDerivation],
     keys: &dyn EntityKeys,
 ) -> Vec<Result<SpaceDerivationApplied, SpaceDerivationError>> {
-    if derivations.len() > MAX_DERIVATIONS_PER_RECORD {
-        return derivations.iter().map(|_| Err(too_many().into())).collect();
-    }
     let members: Vec<&SpaceDerivation> = derivations.iter().collect();
     check_members(db_txn, &members, keys)
 }
@@ -102,7 +87,7 @@ type BatchOrigin = [u8; 17];
 
 /// Applies every member in order, advances the next LSN, and commits atomically.
 /// The returned graph outcomes omit erased-subject entries.
-/// An empty, oversized, mixed-owner or repeated-origin batch commits nothing.
+/// An empty, mixed-owner or repeated-origin batch commits nothing.
 /// A record with only erased-subject entries leaves the next LSN untouched.
 pub fn commit_space_derivations<'a>(
     txn: StatementWriteTransaction,
@@ -121,13 +106,10 @@ pub fn commit_space_derivations<'a>(
             (record.identity(), record.local_namespace()),
         ),
     };
-    if count > MAX_DERIVATIONS_PER_RECORD {
-        return Err(too_many().into());
-    }
     if lsn.raw() == 0 {
         return Err(SpaceDerivationError::MissingLsn);
     }
-    let mut seen = [None; MAX_DERIVATIONS_PER_RECORD];
+    let mut seen = HashSet::with_capacity(count);
     let mut applied = Vec::new();
     let mut history = DerivationHistory::default();
     let mut record_time = 0;
@@ -136,13 +118,7 @@ pub fn commit_space_derivations<'a>(
         let graph = match batch {
             SpaceDerivationBatch::Graphs(graphs) => {
                 let graph = &graphs[index];
-                register_member(
-                    &mut seen,
-                    index,
-                    batch_owner,
-                    owner(graph),
-                    graph.origin.key(),
-                )?;
+                register_member(&mut seen, batch_owner, owner(graph), graph.origin.key())?;
                 Cow::Borrowed(graph)
             }
             SpaceDerivationBatch::Record(record) => {
@@ -159,7 +135,7 @@ pub fn commit_space_derivations<'a>(
                         request_digest: request_hash,
                     },
                 };
-                register_member(&mut seen, index, batch_owner, batch_owner, origin.key())?;
+                register_member(&mut seen, batch_owner, batch_owner, origin.key())?;
                 let subject = entry.subject().map(SubjectId::from_bytes);
                 // An assertion set cites its source text, read from the
                 // memory it was derived from.
@@ -218,14 +194,13 @@ pub fn commit_space_derivations<'a>(
 }
 
 fn register_member(
-    seen: &mut [Option<BatchOrigin>],
-    index: usize,
+    seen: &mut HashSet<BatchOrigin>,
     batch: BatchOwner,
     member: BatchOwner,
     origin: BatchOrigin,
 ) -> Result<(), SpaceDerivationInvalid> {
-    require_batch_member(batch, member, seen[..index].contains(&Some(origin)))?;
-    seen[index] = Some(origin);
+    require_batch_member(batch, member, seen.contains(&origin))?;
+    seen.insert(origin);
     Ok(())
 }
 
@@ -264,12 +239,11 @@ impl PreparedSpaceDerivations {
 /// proposes two entities for one name the resolver can settle. A refused
 /// member is dropped and the remaining members are prepared and checked again
 /// in a fresh transaction. Each transaction is rolled back. Every restart drops
-/// one member, so a batch restarts at most [`MAX_DERIVATIONS_PER_RECORD`] times.
+/// one member, so a batch restarts at most once per member.
 ///
 /// `prepare` refuses a member with `Ok(Err(refusal))` and ends the batch with
 /// `Err`. A store fault ends the check with that fault instead of refusing the
-/// member it surfaced in. A batch over [`MAX_DERIVATIONS_PER_RECORD`] is
-/// refused whole.
+/// member it surfaced in.
 pub fn prepare_space_derivations_restarting<E>(
     mut begin: impl FnMut() -> Result<StatementWriteTransaction, E>,
     count: usize,
@@ -282,9 +256,6 @@ pub fn prepare_space_derivations_restarting<E>(
 where
     E: From<SpaceDerivationError>,
 {
-    if count > MAX_DERIVATIONS_PER_RECORD {
-        return Err(SpaceDerivationError::from(too_many()).into());
-    }
     let mut remaining: Vec<usize> = (0..count).collect();
     let mut refused = Vec::new();
     'restart: loop {
@@ -381,13 +352,6 @@ fn require_batch_member(
         return Err(SpaceDerivationInvalid::DuplicateOrigin);
     }
     Ok(())
-}
-
-fn too_many() -> SpaceDerivationInvalid {
-    SpaceDerivationInvalid::TooMany {
-        what: "derivations in one record",
-        limit: MAX_DERIVATIONS_PER_RECORD,
-    }
 }
 
 /// A failure of the store itself rather than of the member it surfaced in.

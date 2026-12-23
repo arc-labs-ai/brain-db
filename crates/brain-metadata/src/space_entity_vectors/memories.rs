@@ -19,8 +19,8 @@ use super::*;
 use crate::memory_frames::MemoryFrameSink;
 use crate::space_derivation::{memory_obligation, memory_write_root};
 use crate::space_settlement::{
-    apply_transition, obligation_is_open, ProgressChange, SettlementError, Stage, Transition,
-    WriteKey,
+    apply_transition, obligation_is_open, OperationKey, OperationKind, ProgressChange,
+    SettlementError, Stage, Transition,
 };
 use crate::tables::memory::MEMORIES_TABLE;
 use brain_core::MemoryId;
@@ -636,7 +636,7 @@ fn settle_embedding(
     if !obligation_is_open(txn, root, obligation).map_err(error)? {
         return Ok(());
     }
-    let start = WriteKey::new(lsn.raw(), ordinal * 2);
+    let start = OperationKey::new(lsn.raw(), OperationKind::MemoryVector, ordinal);
     match settlement {
         MemoryVectorSettlement::Stored => {
             apply_transition(
@@ -647,7 +647,7 @@ fn settle_embedding(
             apply_transition(
                 txn,
                 Transition::new(
-                    WriteKey::new(lsn.raw(), ordinal * 2 + 1),
+                    start.step(1),
                     root,
                     ProgressChange::Complete {
                         obligation,

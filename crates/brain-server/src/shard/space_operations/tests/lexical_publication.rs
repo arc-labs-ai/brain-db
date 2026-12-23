@@ -459,7 +459,10 @@ impl LexicalOwner {
                     apply_transition(
                         &txn,
                         Transition::new(
-                            WriteKey::new(write.lsn(), (1 << 30) + step as u32),
+                            brain_metadata::OperationKey::wal_member(WriteKey::new(
+                                write.lsn(),
+                                (1 << 30) + step as u32,
+                            )),
                             write,
                             ProgressChange::Skip(obligation),
                         )

@@ -45,7 +45,7 @@ fn commit_batch(
 }
 
 fn queued_memories(db: &crate::MetadataDb) -> Vec<MemoryId> {
-    crate::extraction_queue_drain(&db.read_txn().unwrap(), MAX_DERIVATIONS_PER_RECORD)
+    crate::extraction_queue_drain(&db.read_txn().unwrap(), 128)
         .unwrap()
         .into_iter()
         .map(|(id, _)| id)
@@ -180,42 +180,44 @@ fn check_and_restart_drops_the_refused_member_and_commits_the_rest() {
 }
 
 #[test]
-fn a_batch_of_seventeen_is_refused() {
+fn a_group_of_more_than_sixty_four_members_commits_and_settles_each_member() {
     let (_dir, db, first) = fixture();
     let vocabulary = liveness::vocabulary(&db);
-    let batch: Vec<SpaceDerivation> = (1..=MAX_DERIVATIONS_PER_RECORD as u64 + 1)
-        .map(|slot| {
-            let id = memory(slot);
-            if id != first {
-                seed_memory(&db, id, Some(SUBJECT));
-            }
-            named(&db, &vocabulary, id, &format!("Person {slot}"))
-        })
+    let members = 70u32;
+    let ids: Vec<MemoryId> = (1..=members).map(|slot| memory(u64::from(slot))).collect();
+    for &id in &ids {
+        if id != first {
+            seed_memory(&db, id, Some(SUBJECT));
+        }
+    }
+    let txn = db.write_txn().unwrap();
+    crate::space_settlement::initialize_settlement(&txn).unwrap();
+    for (member, &id) in (0u32..).zip(&ids) {
+        admit_memory_write(&txn, id, Lsn(1), member, AT, false).unwrap();
+    }
+    txn.commit().unwrap();
+    let batch: Vec<SpaceDerivation> = ids
+        .iter()
+        .map(|&id| named(&db, &vocabulary, id, &format!("Person {}", id.slot())))
         .collect();
-    assert_eq!(batch.len(), 17);
-    let too_many = |e: &SpaceDerivationError| {
-        matches!(
-            e,
-            SpaceDerivationError::Invalid(SpaceDerivationInvalid::TooMany {
-                limit: MAX_DERIVATIONS_PER_RECORD,
-                ..
-            })
-        )
-    };
-    assert!(too_many(&commit_batch(&db, &batch, 9).unwrap_err()));
-    let txn = db.statement_write_txn().unwrap();
-    let results = check_space_derivations(&txn, &batch, &keys());
-    drop(txn);
-    assert_eq!(results.len(), 17);
-    assert!(results.iter().all(|r| r.as_ref().is_err_and(too_many)));
-    assert_eq!(len(&db, ENTITIES_TABLE), 0);
-    assert_eq!(next_lsn(&db), None);
 
-    assert!(
-        commit_batch(&db, &batch[..16], 9).is_ok(),
-        "sixteen is the limit"
-    );
-    assert_eq!(len(&db, ENTITIES_TABLE), 16);
+    let applied = commit_batch(&db, &batch, 100).unwrap();
+
+    assert_eq!(applied.len(), ids.len());
+    assert_eq!(len(&db, ENTITIES_TABLE), ids.len() as u64);
+    assert!(queued_memories(&db).is_empty());
+    let read = db.read_txn().unwrap();
+    for member in 0..members {
+        let pipeline = crate::space_settlement::read_pipeline(&read, WriteKey::new(1, member))
+            .unwrap()
+            .expect("every admitted write keeps its pipeline");
+        assert_eq!(
+            pipeline.stage(Stage::Extraction).map(|stage| stage.state()),
+            Some(crate::space_settlement::PipelineStageState::Completed),
+            "member {member}",
+        );
+    }
+    assert_eq!(next_lsn(&db), Some(101));
 }
 
 #[cfg(target_os = "linux")]

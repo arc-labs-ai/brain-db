@@ -3860,7 +3860,7 @@ pub mod tests {
         use brain_metadata::tables::memory_payload::{put_text_keyed, MemoryKeying};
         use brain_metadata::{
             apply_memory_count_delta, apply_transition, FailureCause, MemoryCountDelta, Obligation,
-            ProgressChange, Stage, Transition, WriteKey,
+            OperationKey, ProgressChange, Stage, Transition, WriteKey,
         };
         // The fixture's first memory is the only match for the cue.
         let memory = MemoryId::pack(7, 1, 1);
@@ -3962,8 +3962,15 @@ pub mod tests {
                         },
                     ),
                 ] {
-                    apply_transition(txn, Transition::new(WriteKey::new(lsn, 0), write, change))
-                        .unwrap();
+                    apply_transition(
+                        txn,
+                        Transition::new(
+                            OperationKey::wal_member(WriteKey::new(lsn, 0)),
+                            write,
+                            change,
+                        ),
+                    )
+                    .unwrap();
                 }
                 apply_memory_count_delta(
                     txn,

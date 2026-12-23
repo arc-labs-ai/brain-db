@@ -36,8 +36,8 @@ use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 use super::SpaceDerivationError;
 use crate::entity::ops::{entity_identity_get, entity_rendered_name};
 use crate::space_settlement::{
-    apply_transition, obligation_is_open, FailureCause, Obligation, ProgressChange,
-    SettlementError, Stage, Transition, WriteKey,
+    apply_transition, obligation_is_open, FailureCause, Obligation, OperationKey, OperationKind,
+    ProgressChange, SettlementError, Stage, Transition, WriteKey,
 };
 use crate::tables::entity_mention::EntityKeys;
 use crate::tables::memory::MEMORIES_TABLE;
@@ -61,11 +61,6 @@ const FACT: u8 = 1;
 /// Failed attempts a lexical change gets: the number of apply attempts
 /// extraction gives a memory.
 pub const MAX_LEXICAL_PUBLICATION_ATTEMPTS: u32 = super::MAX_BACKFILL_ATTEMPTS;
-
-/// Lexical publication transitions own the member ids from `1 << 31` at the
-/// derivation's LSN: eight per derivation progress member, two per attempt.
-const OPERATIONS: u32 = 1 << 31;
-const OPERATIONS_PER_MEMBER: u32 = 8;
 
 /// What a lexical change makes match the records.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -170,19 +165,20 @@ impl Publication {
         outcome: ProgressChange,
         at_unix_nanos: u64,
     ) -> Result<(), SettlementError> {
-        let first = self
-            .progress_member
-            .checked_mul(OPERATIONS_PER_MEMBER)
-            .and_then(|offset| offset.checked_add(OPERATIONS))
-            .and_then(|base| base.checked_add(attempts * 2))
-            .ok_or(SettlementError::Overflow)?;
-        for (member, change) in [
+        // Two steps per attempt: its start and its outcome.
+        let first = attempts.checked_mul(2).ok_or(SettlementError::Overflow)?;
+        let operation = OperationKey::new(
+            lsn.raw(),
+            OperationKind::LexicalPublication,
+            self.progress_member,
+        );
+        for (step, change) in [
             (first, ProgressChange::Start(self.obligation(lsn))),
             (first + 1, outcome),
         ] {
             apply_transition(
                 txn,
-                Transition::new(WriteKey::new(lsn.raw(), member), self.root, change)
+                Transition::new(operation.step(step), self.root, change)
                     .with_event_time(at_unix_nanos),
             )?;
         }
@@ -219,9 +215,9 @@ pub fn track(
     txn: &WriteTransaction,
     root: WriteKey,
     memory: MemoryId,
-    operation: WriteKey,
+    operation: OperationKey,
 ) -> Result<(), SettlementError> {
-    let lsn = Lsn(operation.lsn());
+    let lsn = Lsn(operation.record_lsn());
     let publication = Publication {
         memory,
         root,
@@ -575,12 +571,22 @@ mod tests {
                 .collect();
             apply_transition(
                 &txn,
-                Transition::new(root(), root(), ProgressChange::Accept { obligations })
-                    .with_event_time(1),
+                Transition::new(
+                    OperationKey::wal_member(root()),
+                    root(),
+                    ProgressChange::Accept { obligations },
+                )
+                .with_event_time(1),
             )
             .unwrap();
             for (memory, lsn) in publications {
-                track(&txn, root(), *memory, WriteKey::new(*lsn, 32)).unwrap();
+                track(
+                    &txn,
+                    root(),
+                    *memory,
+                    OperationKey::new(*lsn, OperationKind::GraphProgress, 0),
+                )
+                .unwrap();
             }
             txn.commit().unwrap();
             Self { _dir: dir, db }

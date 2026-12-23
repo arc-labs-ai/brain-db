@@ -482,8 +482,12 @@ fn seed_terminal_pipeline(path: &Path, space: Space, memory: u128) {
         let offset = offset as u64;
         apply_transition(
             &txn,
-            Transition::new(WriteKey::new(lsn + offset, 0), root, change)
-                .with_event_time(100 + offset),
+            Transition::new(
+                brain_metadata::OperationKey::wal_member(WriteKey::new(lsn + offset, 0)),
+                root,
+                change,
+            )
+            .with_event_time(100 + offset),
         )
         .expect("fixture progress");
     }

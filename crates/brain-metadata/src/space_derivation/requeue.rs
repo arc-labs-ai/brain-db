@@ -22,7 +22,9 @@ use brain_storage::SpaceIdentity;
 use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 
 use super::{memory_obligation, DerivationOrigin, FAILED_MEMORY_WRITES, MEMORY_WRITES, RECEIPTS};
-use crate::space_settlement::{apply_transition, ProgressChange, Stage, Transition, WriteKey};
+use crate::space_settlement::{
+    apply_transition, OperationKey, ProgressChange, Stage, Transition, WriteKey,
+};
 
 use crate::extraction::queue::{extraction_queue_enqueue, ExtractionQueueError};
 use crate::space_schema::{SchemaRebuildError, SchemaRebuildState, SchemaScan};
@@ -543,7 +545,7 @@ impl MetadataDb {
                 apply_transition(
                     txn,
                     Transition::new(
-                        operation,
+                        OperationKey::wal_member(operation),
                         root,
                         ProgressChange::Repair {
                             obligations: vec![memory_obligation(
