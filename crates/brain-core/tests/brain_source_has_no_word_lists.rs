@@ -15,6 +15,8 @@
 //! design removes in a named later shard). Every entry must still match a hit,
 //! so a removed list takes its entry with it.
 
+// closure: workspace
+
 use std::fs;
 use std::path::{Path, PathBuf};
 

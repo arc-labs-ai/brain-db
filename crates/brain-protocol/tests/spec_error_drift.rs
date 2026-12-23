@@ -28,6 +28,8 @@
 //! Prose promises a code with a returning verb, an arrow, or a hex annotation;
 //! `no` and `not` mark a code the document says does not exist.
 
+// closure: dir ../../spec
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
