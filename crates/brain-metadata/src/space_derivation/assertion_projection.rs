@@ -911,7 +911,9 @@ fn project_open(assertion: &Assertion, text: &str) -> Result<Projected, Admissio
 /// `statement`, the one holding its first: every other recipient, destination,
 /// object and participant, each value once ("Nate got Joanna this new pup" →
 /// Nate get "this new pup", and Nate get Joanna). The object of a fact stated
-/// of its undergoer is the subject itself, never a value.
+/// of its undergoer is the subject itself, never a value. A slot's values are
+/// its referents ([`slot_referents`]), so a referent given both as its words
+/// and as its resolution files one statement.
 fn further_values(
     assertion: &Assertion,
     statement: &StatementEffect,
@@ -929,7 +931,7 @@ fn further_values(
         if undergoer && slot == StructuralSlot::Object {
             continue;
         }
-        for (_, filler) in fillers(assertion).filter(|(filled, _)| *filled == slot) {
+        for filler in slot_referents(assertion, slot) {
             if entity(filler) == Some(statement.subject) {
                 continue;
             }
@@ -1408,6 +1410,34 @@ fn slot_filler(assertion: &Assertion, slot: StructuralSlot) -> Option<&CitedValu
     projected_filler(
         fillers(assertion).filter_map(|(actual, filler)| (actual == slot).then_some(filler)),
     )
+}
+
+/// The referents one structural slot names. A slot holding a resolution (an
+/// entity, or a value resolved from context) names its resolutions, each one
+/// referent, and its verbatim words only spell them ("I won my first
+/// tournament" → "Nate's first tournament"; "Mia invited Ana and Kai" → Ana,
+/// Kai). A slot holding only quoted words names each value they quote ("The
+/// pharmacy stocked aspirin and ibuprofen" → aspirin, ibuprofen).
+fn slot_referents(assertion: &Assertion, slot: StructuralSlot) -> Vec<&CitedValue> {
+    let filled: Vec<&CitedValue> = fillers(assertion)
+        .filter_map(|(actual, filler)| (actual == slot).then_some(filler))
+        .collect();
+    let resolved: Vec<&CitedValue> = filled
+        .iter()
+        .copied()
+        .filter(|filler| !is_quoted_words(filler))
+        .collect();
+    if resolved.is_empty() {
+        filled
+    } else {
+        resolved
+    }
+}
+
+/// Whether a filler is the words a source quotes, not a referent resolved
+/// from them.
+fn is_quoted_words(filler: &CitedValue) -> bool {
+    matches!(filler.citation, Citation::Span(_)) && entity(filler).is_none()
 }
 
 /// A slot may hold one referent twice, as its verbatim surface ("I", "my
@@ -2135,6 +2165,121 @@ mod tests {
             None,
         );
         assert!(project_open(&dropped, text).unwrap().0.is_none());
+    }
+
+    #[test]
+    fn a_role_given_as_its_words_and_as_its_resolution_files_one_statement() {
+        // Chat, clinical and logistics records: a role filled with both its
+        // verbatim words and the referent they resolve to states one value,
+        // and each distinct entity a coordinated role names states its own.
+        const OTHER: EntityId = EntityId::from_bytes([4; 16]);
+        let resolved = |referent: &str| CitedValue {
+            value: Value::Literal(referent.into()),
+            citation: Citation::Inferred,
+            schema_role: None,
+            reference: None,
+        };
+        for (text, subject, words, referent, first, second) in [
+            (
+                "Nate got Ana and Kai his new pup",
+                "Nate",
+                "his new pup",
+                "Nate's new pup",
+                "Ana",
+                "Kai",
+            ),
+            (
+                "Dr. Chen sent Ravi and Mia her lab summary",
+                "Dr. Chen",
+                "her lab summary",
+                "Dr. Chen's lab summary",
+                "Ravi",
+                "Mia",
+            ),
+            (
+                "Depot 4 shipped Store 2 and Store 9 its spare pallets",
+                "Depot 4",
+                "its spare pallets",
+                "Depot 4's spare pallets",
+                "Store 2",
+                "Store 9",
+            ),
+        ] {
+            let assertion = fact(
+                text,
+                vec![
+                    Role::Subject(entity(text, subject, SUBJECT)),
+                    Role::Object(literal(text, words)),
+                    Role::Object(resolved(referent)),
+                    Role::Recipient(entity(text, first, PLACE)),
+                    Role::Recipient(entity(text, second, OTHER)),
+                ],
+                None,
+                None,
+            );
+            let (statement, _, roles, _) = project_open(&assertion, text).unwrap();
+            let objects: Vec<StatementObject> = statement
+                .into_iter()
+                .chain(roles)
+                .map(|statement| statement.object)
+                .collect();
+            assert_eq!(objects.len(), 3, "{text}: {objects:?}");
+            for expected in [
+                text_value(referent).unwrap(),
+                StatementObject::Entity(PLACE),
+                StatementObject::Entity(OTHER),
+            ] {
+                assert!(objects.contains(&expected), "{text}: {objects:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn each_value_a_role_quotes_without_a_resolution_files_its_own_statement() {
+        // Pharmacy, warehouse and course records: coordinated quoted values of
+        // one role are distinct values, each stated once.
+        for (text, subject, first, second) in [
+            (
+                "The pharmacy stocked aspirin and ibuprofen",
+                "The pharmacy",
+                "aspirin",
+                "ibuprofen",
+            ),
+            (
+                "Bay 3 holds pallets and crates",
+                "Bay 3",
+                "pallets",
+                "crates",
+            ),
+            (
+                "The course covers lexing and parsing",
+                "The course",
+                "lexing",
+                "parsing",
+            ),
+        ] {
+            let assertion = fact(
+                text,
+                vec![
+                    Role::Subject(entity(text, subject, SUBJECT)),
+                    Role::Object(literal(text, first)),
+                    Role::Object(literal(text, second)),
+                ],
+                None,
+                None,
+            );
+            let (statement, _, roles, _) = project_open(&assertion, text).unwrap();
+            let objects: Vec<StatementObject> = statement
+                .into_iter()
+                .chain(roles)
+                .map(|statement| statement.object)
+                .collect();
+            assert_eq!(
+                objects,
+                vec![text_value(first).unwrap(), text_value(second).unwrap()],
+                "{text}"
+            );
+        }
     }
 
     fn quantity(text: &str, quote: &str, property: &str, inferred: bool) -> CitedValue {
