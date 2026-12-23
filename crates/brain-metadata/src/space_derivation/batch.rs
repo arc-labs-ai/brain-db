@@ -8,6 +8,7 @@
 
 use std::borrow::Cow;
 
+use brain_core::derivation_timing::{commit_stage, without_commit_stages, CommitStage};
 use brain_core::NamespaceId;
 use brain_storage::{
     wal::{
@@ -195,16 +196,23 @@ pub fn commit_space_derivations<'a>(
                 }
             }
         };
-        let (outcome, events) =
-            apply_space_derivation_member(&txn, &graph, keys, lsn, Some(applied.len() as u32))?;
+        let (outcome, events) = commit_stage(CommitStage::MemberApply, || {
+            apply_space_derivation_member(&txn, &graph, keys, lsn, Some(applied.len() as u32))
+        })?;
         history.extend(events);
         record_time = record_time.max(graph.derived_at_unix_nanos);
         applied.push(outcome);
     }
     if erased != count {
-        history.append(&txn, record_time, lsn)?;
-        advance_next_lsn(&txn, lsn)?;
-        txn.commit()?;
+        commit_stage(
+            CommitStage::History,
+            || -> Result<(), SpaceDerivationError> {
+                history.append(&txn, record_time, lsn)?;
+                advance_next_lsn(&txn, lsn)?;
+                Ok(())
+            },
+        )?;
+        commit_stage(CommitStage::RedbCommit, || txn.commit())?;
     }
     Ok(applied)
 }
@@ -288,7 +296,12 @@ where
             let checked = prepare(&txn, index)?.and_then(|derivation| {
                 let earlier: Vec<&SpaceDerivation> =
                     accepted.iter().map(|(_, member)| member).collect();
-                check_member(&txn, &earlier, &derivation, keys, &mut check_lsn).map(|_| derivation)
+                commit_stage(CommitStage::CheckApply, || {
+                    without_commit_stages(|| {
+                        check_member(&txn, &earlier, &derivation, keys, &mut check_lsn)
+                    })
+                })
+                .map(|_| derivation)
             });
             match checked {
                 Ok(derivation) => accepted.push((index, derivation)),

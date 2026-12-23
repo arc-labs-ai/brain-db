@@ -893,6 +893,7 @@ async fn fan_out_ack_latency_by_width() {
             brain_server::machine::available_memory_bytes(),
             brain_server::machine::fd_soft_limit(),
             1,
+            0,
         ),
         &brain_core::bounds::Overrides::default(),
     );

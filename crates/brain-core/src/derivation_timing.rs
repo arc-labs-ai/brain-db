@@ -160,6 +160,269 @@ pub fn histogram(stage: Stage, outcome: Outcome) -> ([u64; BUCKETS], f64) {
     )
 }
 
+/// One part of a derivation record's ordered commit, from the extractor's
+/// submit to the record's lexical publication. Each is timed once per
+/// committed record, as wall time on the thread that did the work.
+///
+/// Totals and the parts inside them: [`Self::Staging`] holds
+/// [`Self::StageReads`], [`Self::EntityResolution`],
+/// [`Self::QuestionEntities`], [`Self::CheckApply`] and [`Self::Seal`];
+/// [`Self::Apply`] holds [`Self::MemberApply`] (which
+/// holds [`Self::StatementIndexing`] and [`Self::MemoryLinks`]),
+/// [`Self::History`], [`Self::RedbCommit`], [`Self::Hype`] and
+/// [`Self::Backlog`]. [`Self::LaneWait`], [`Self::Wal`], [`Self::ApplyWait`]
+/// and [`Self::LexicalPublication`] lie between them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommitStage {
+    /// From the extractor's submit until staging starts on a blocking
+    /// thread: the space's background seat and the blocking pool's queue.
+    LaneWait,
+    /// Staging under the space's writer, whole.
+    Staging,
+    /// The generation's vocabulary and each member's receipt, queue row and
+    /// source text, read before any member is prepared.
+    StageReads,
+    /// Resolving each member's assertions against the space's entities.
+    EntityResolution,
+    /// Resolving the entities each member's answered questions name.
+    QuestionEntities,
+    /// Applying each prepared member in a transaction that is rolled back,
+    /// to check the members together before the record is logged.
+    CheckApply,
+    /// Sealing each accepted member's entry and packing the WAL record.
+    Seal,
+    /// From the end of staging until the record is durable: the WAL append
+    /// and the group commit's sync.
+    Wal,
+    /// From the record being durable until its apply starts on a blocking
+    /// thread.
+    ApplyWait,
+    /// Applying the record in one metadata transaction, whole.
+    Apply,
+    /// Applying each member's rows in the transaction.
+    MemberApply,
+    /// Writing each member's statements and their index rows.
+    StatementIndexing,
+    /// Recording each member's published assertions and its memory links.
+    MemoryLinks,
+    /// The record's history rows and the generation's next LSN.
+    History,
+    /// Committing the metadata transaction.
+    RedbCommit,
+    /// Publishing the members' answered questions as resident vectors.
+    Hype,
+    /// Re-measuring the space's derivation queue.
+    Backlog,
+    /// Publishing the record's statements to the lexical index and settling
+    /// that publication.
+    LexicalPublication,
+}
+
+impl CommitStage {
+    pub const ALL: [Self; 18] = [
+        Self::LaneWait,
+        Self::Staging,
+        Self::StageReads,
+        Self::EntityResolution,
+        Self::QuestionEntities,
+        Self::CheckApply,
+        Self::Seal,
+        Self::Wal,
+        Self::ApplyWait,
+        Self::Apply,
+        Self::MemberApply,
+        Self::StatementIndexing,
+        Self::MemoryLinks,
+        Self::History,
+        Self::RedbCommit,
+        Self::Hype,
+        Self::Backlog,
+        Self::LexicalPublication,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::LaneWait => "lane_wait",
+            Self::Staging => "staging",
+            Self::StageReads => "stage_reads",
+            Self::EntityResolution => "entity_resolution",
+            Self::QuestionEntities => "question_entities",
+            Self::CheckApply => "check_apply",
+            Self::Seal => "seal",
+            Self::Wal => "wal",
+            Self::ApplyWait => "apply_wait",
+            Self::Apply => "apply",
+            Self::MemberApply => "member_apply",
+            Self::StatementIndexing => "statement_indexing",
+            Self::MemoryLinks => "memory_links",
+            Self::History => "history",
+            Self::RedbCommit => "redb_commit",
+            Self::Hype => "hype",
+            Self::Backlog => "backlog",
+            Self::LexicalPublication => "lexical_publication",
+        }
+    }
+}
+
+/// Finite commit-stage bucket edges in microseconds. The final slot counts
+/// values above five seconds.
+pub const COMMIT_BUCKETS_US: [u64; 16] = [
+    50, 100, 200, 500, 1_000, 2_000, 5_000, 10_000, 20_000, 50_000, 100_000, 200_000, 500_000,
+    1_000_000, 2_000_000, 5_000_000,
+];
+const COMMIT_BUCKETS: usize = COMMIT_BUCKETS_US.len() + 1;
+
+struct CommitHistogram {
+    bins: [AtomicU64; COMMIT_BUCKETS],
+    sum_ns: AtomicU64,
+}
+
+impl CommitHistogram {
+    const fn new() -> Self {
+        Self {
+            bins: [const { AtomicU64::new(0) }; COMMIT_BUCKETS],
+            sum_ns: AtomicU64::new(0),
+        }
+    }
+
+    fn record(&self, elapsed: Duration) {
+        self.sum_ns
+            .fetch_add(elapsed.as_nanos().min(u128::from(u64::MAX)) as u64, Relaxed);
+        let bin = COMMIT_BUCKETS_US.partition_point(|&us| Duration::from_micros(us) < elapsed);
+        self.bins[bin].fetch_add(1, Relaxed);
+    }
+}
+
+static COMMIT_LATENCY: [CommitHistogram; CommitStage::ALL.len()] =
+    [const { CommitHistogram::new() }; CommitStage::ALL.len()];
+static COMMIT_MEMBERS: AtomicU64 = AtomicU64::new(0);
+
+/// A commit stage's bucket counts and its sum in seconds, over every record
+/// committed so far.
+#[must_use]
+pub fn commit_histogram(stage: CommitStage) -> ([u64; COMMIT_BUCKETS], f64) {
+    let h = &COMMIT_LATENCY[stage as usize];
+    (
+        std::array::from_fn(|i| h.bins[i].load(Relaxed)),
+        h.sum_ns.load(Relaxed) as f64 / 1e9,
+    )
+}
+
+/// Members of every timed record committed so far; a stage's sum divided by
+/// this is its cost per memory.
+#[must_use]
+pub fn commit_members() -> u64 {
+    COMMIT_MEMBERS.load(Relaxed)
+}
+
+/// The commit stages one derivation record spent time in, each the sum of
+/// every timing of that stage for the record.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CommitTimings {
+    spans: [Duration; CommitStage::ALL.len()],
+    timed: u32,
+}
+
+thread_local! {
+    static COMMIT: std::cell::RefCell<Option<CommitTimings>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Puts back the collection that was active before a nested one, also when
+/// the work inside unwinds.
+struct Collecting(Option<Option<CommitTimings>>);
+
+impl Drop for Collecting {
+    fn drop(&mut self) {
+        if let Some(outer) = self.0.take() {
+            COMMIT.with_borrow_mut(|active| *active = outer);
+        }
+    }
+}
+
+impl CommitTimings {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds `elapsed` to `stage`. A stage added once counts as timed even
+    /// when the work took no measurable time.
+    pub fn add(&mut self, stage: CommitStage, elapsed: Duration) {
+        let span = &mut self.spans[stage as usize];
+        *span = span.saturating_add(elapsed);
+        self.timed |= 1 << stage as u32;
+    }
+
+    /// Times `work` as `stage`.
+    pub fn time<T>(&mut self, stage: CommitStage, work: impl FnOnce() -> T) -> T {
+        let started = Instant::now();
+        let result = work();
+        self.add(stage, started.elapsed());
+        result
+    }
+
+    /// The time `stage` took, or `None` when the record never reached it.
+    #[must_use]
+    pub fn get(&self, stage: CommitStage) -> Option<Duration> {
+        (self.timed & (1 << stage as u32) != 0).then(|| self.spans[stage as usize])
+    }
+
+    /// Runs `work` with every [`commit_stage`] timed on this thread added to
+    /// these timings.
+    pub fn collect<T>(&mut self, work: impl FnOnce() -> T) -> T {
+        let outer = COMMIT.with_borrow_mut(|active| active.replace(*self));
+        let guard = Collecting(Some(outer));
+        let result = work();
+        if let Some(collected) = COMMIT.with_borrow_mut(Option::take) {
+            *self = collected;
+        }
+        drop(guard);
+        result
+    }
+
+    /// Adds each timed stage of one committed record of `members` memories
+    /// to the process's commit-stage histograms.
+    pub fn record(&self, members: usize) {
+        COMMIT_MEMBERS.fetch_add(members as u64, Relaxed);
+        for stage in CommitStage::ALL {
+            if let Some(elapsed) = self.get(stage) {
+                COMMIT_LATENCY[stage as usize].record(elapsed);
+            }
+        }
+    }
+}
+
+/// Times `work` as `stage` of the record whose timings this thread is
+/// collecting; runs it untimed when none is.
+pub fn commit_stage<T>(stage: CommitStage, work: impl FnOnce() -> T) -> T {
+    if COMMIT.with_borrow(Option::is_none) {
+        return work();
+    }
+    let started = Instant::now();
+    let result = work();
+    add_commit_stage(stage, started.elapsed());
+    result
+}
+
+/// Adds `elapsed` to `stage` of the record whose timings this thread is
+/// collecting; does nothing when none is.
+pub fn add_commit_stage(stage: CommitStage, elapsed: Duration) {
+    COMMIT.with_borrow_mut(|active| {
+        if let Some(timings) = active.as_mut() {
+            timings.add(stage, elapsed);
+        }
+    });
+}
+
+/// Runs `work` with this thread's collection paused, so the stages inside it
+/// are not added to the record being timed.
+pub fn without_commit_stages<T>(work: impl FnOnce() -> T) -> T {
+    let paused = COMMIT.with_borrow_mut(Option::take);
+    let _guard = Collecting(Some(paused));
+    work()
+}
+
 #[derive(Clone, Copy)]
 pub enum InFlight {
     Compose,
@@ -490,6 +753,66 @@ mod tests {
                 .map(|result| histogram(stage, result).0.iter().sum::<u64>())
                 .sum();
             assert_eq!(count, 1, "{}", stage.label());
+        }
+    }
+
+    #[test]
+    fn a_record_collects_only_the_commit_stages_timed_inside_it() {
+        let spin = || {
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_micros(20) {}
+        };
+        commit_stage(CommitStage::Seal, spin);
+        let mut timings = CommitTimings::new();
+        timings.add(CommitStage::LaneWait, Duration::from_millis(1));
+        timings.collect(|| {
+            commit_stage(CommitStage::MemberApply, || {
+                commit_stage(CommitStage::StatementIndexing, spin);
+            });
+            without_commit_stages(|| commit_stage(CommitStage::RedbCommit, spin));
+            commit_stage(CommitStage::StatementIndexing, spin);
+        });
+        commit_stage(CommitStage::Hype, spin);
+
+        assert_eq!(
+            timings.get(CommitStage::LaneWait),
+            Some(Duration::from_millis(1))
+        );
+        let member = timings.get(CommitStage::MemberApply).unwrap();
+        let indexing = timings.get(CommitStage::StatementIndexing).unwrap();
+        assert!(indexing >= Duration::from_micros(40), "two timings add up");
+        assert!(member >= Duration::from_micros(20));
+        for untimed in [
+            CommitStage::Seal,
+            CommitStage::RedbCommit,
+            CommitStage::Hype,
+            CommitStage::Wal,
+        ] {
+            assert_eq!(timings.get(untimed), None, "{}", untimed.label());
+        }
+
+        let members = commit_members();
+        let (before, _) = commit_histogram(CommitStage::StatementIndexing);
+        timings.record(3);
+        let (after, sum) = commit_histogram(CommitStage::StatementIndexing);
+        assert!(commit_members() >= members + 3);
+        assert!(after.iter().sum::<u64>() > before.iter().sum::<u64>());
+        assert!(sum > 0.0);
+    }
+
+    #[test]
+    fn a_collection_unwound_by_a_panic_leaves_the_thread_untimed() {
+        let mut timings = CommitTimings::new();
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            timings.collect(|| panic!("work unwinds"));
+        }));
+        assert!(unwound.is_err());
+        assert!(COMMIT.with_borrow(Option::is_none));
+        for (i, stage) in CommitStage::ALL.into_iter().enumerate() {
+            assert_eq!(stage as usize, i);
+            assert!(CommitStage::ALL[..i]
+                .iter()
+                .all(|other| other.label() != stage.label()));
         }
     }
 

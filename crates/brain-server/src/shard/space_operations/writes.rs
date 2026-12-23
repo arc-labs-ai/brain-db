@@ -932,7 +932,7 @@ pub enum PendingWrite {
     Claim(Box<PendingClaim>, LaneReply<StatementCreateResponse>),
     Graph(PendingGraph, LaneReply<ResponseBody>),
     Edit(Box<PendingEdit>, LaneReply<ResponseBody>),
-    Derivations(PendingDerivations, LaneReply<BatchAnswer>),
+    Derivations(Box<PendingDerivations>, LaneReply<BatchAnswer>),
     Usage(Box<PendingUsage>, LaneReply<MemoryFeedbackResponse>),
     RecallUsage(PendingRecallUsage, LaneReply<usize>),
     Schema(Box<PendingSchema>, LaneReply<ResponseBody>),
@@ -1088,7 +1088,7 @@ pub fn stage(ctx: &mut LaneCtx<'_>, write: SlotWrite) -> Staged {
             job.stage(ctx),
             reply,
             Reply::Derivations,
-            PendingWrite::Derivations,
+            |pending, reply| PendingWrite::Derivations(Box::new(pending), reply),
         ),
         SlotWrite::ClearHint(job, reply) => attach(
             job.stage(ctx),
@@ -1265,7 +1265,10 @@ pub fn finish(
             }
         }
         PendingWrite::Derivations(pending, reply) => {
-            let (effect, result) = pending.finish(ctx, outcome);
+            let (effect, result, clock) = pending.finish(ctx, outcome);
+            if matches!(result, Ok(Ok(_))) {
+                clock.settle();
+            }
             Finished {
                 effect,
                 answer: Answer(Reply::Derivations(reply, result)),

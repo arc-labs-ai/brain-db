@@ -5401,6 +5401,7 @@ fn spawn_shard_with_bounds(
     schema_budget: Option<crate::machine::SchemaShardBudget>,
 ) -> Result<(ShardHandle, ShardJoiner), ShardError> {
     let init_started = std::time::Instant::now();
+    let blocking_threads = crate::machine::shard_pool_width(bounds);
     let span = tracing::info_span!("shard", shard_id);
     let _entered = span.enter();
     let executor_span = span.clone();
@@ -5411,7 +5412,7 @@ fn spawn_shard_with_bounds(
         None => {
             let bounds = brain_core::bounds::MachineBounds {
                 shards: 1,
-                blocking_pool_width: crate::machine::SHARD_BLOCKING_THREADS,
+                blocking_pool_width: crate::machine::shard_pool_width(bounds),
                 ..*bounds
             };
             let memory = crate::machine::reserve_boot_memory(None, &bounds)
@@ -7203,13 +7204,10 @@ fn spawn_shard_with_bounds(
         run.instrument(executor_span)
     };
     let join_handle = LocalExecutorBuilder::new(placement)
-        // Everything this shard moves off its reactor shares this pool, and
-        // how wide it is belongs to the machine's layout rather than to this
-        // call site: see `machine::SHARD_BLOCKING_THREADS`, which is also the
-        // figure the CPU embedder's pass bound is read from.
-        .blocking_thread_pool_placement(PoolPlacement::Unbound(
-            crate::machine::SHARD_BLOCKING_THREADS,
-        ))
+        // Everything this shard moves off its reactor shares this pool; its
+        // width is the resolved machine bound the CPU embedder's pass bound
+        // is also read from (`machine::shard_pool_width`).
+        .blocking_thread_pool_placement(PoolPlacement::Unbound(blocking_threads))
         .name(&format!("brain-shard-{shard_id}"))
         .spawn(run_shard)
         .map_err(|e| ShardError::Spawn(e.to_string()))?;

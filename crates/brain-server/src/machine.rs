@@ -98,29 +98,46 @@ pub const REDB_CACHE_MEMORY_PERCENT: u64 = 20;
 /// is divided rather than floored high.
 pub const TEXT_WRITER_HEAP_MEMORY_PERCENT: u64 = 10;
 
-/// Blocking threads one shard's executor runs.
+/// The fewest blocking threads one shard's executor runs.
 ///
 /// Everything a shard moves off its reactor shares this pool: every ENCODE's
+/// staging and apply, every derivation record's staging and apply, every
 /// embed, both text indexers, statement embedding, and glommio's own rename
-/// and truncate. Glommio's default is one thread, which makes that pool a
-/// single queue with no priority, so one multi-second item — a classifier pass
-/// runs ~3.8 s on CPU — delays every embed queued behind it, each of which
-/// costs a fraction of that even at the batch window's full width. A second
-/// lane means the slow item occupies one and the embeds keep flowing through
-/// the other.
+/// and truncate. One thread makes that pool a single queue with no priority,
+/// so one multi-second item — a classifier pass runs ~3.8 s on CPU — delays
+/// every item queued behind it. With two, a slow item occupies one lane and
+/// the rest keep flowing through the other.
+pub const MIN_SHARD_BLOCKING_THREADS: usize = 2;
+
+/// Blocking threads one shard's executor runs.
 ///
-/// Two, not the core count: the pool is built per executor, so the figure is
-/// per shard and multiplies by the shard count. At nine shards a ten-wide pool
-/// would be ninety blocking threads on ten cores, which is the
-/// oversubscription that sizing the embed fan-out to cores-per-shard exists to
-/// remove. What is wanted here is one lane that a slow item cannot monopolise,
-/// not parallelism within a shard.
+/// `configured` is the operator's `[shard] blocking_threads`; zero means
+/// sized from the machine: the cores the shards' executors leave free,
+/// divided evenly between the shards. Either is raised to
+/// [`MIN_SHARD_BLOCKING_THREADS`]. An unknown core count yields the minimum.
 ///
-/// It is also the bound on how many batches a shard's CPU embedder may have
-/// inside the model at once, because such a batch holds one of these lanes for
-/// the whole forward pass. [`configure_embed_passes`] is what tells
-/// `brain-embed` the figure.
-pub const SHARD_BLOCKING_THREADS: usize = 2;
+/// The pool is built per executor, so the figure is per shard and multiplies
+/// by the shard count; it is also how many batches a shard's CPU embedder may
+/// have inside the model at once, because such a batch holds one of these
+/// lanes for the whole forward pass ([`configure_embed_passes`]).
+#[must_use]
+pub fn shard_blocking_threads(cores: Option<usize>, shards: usize, configured: usize) -> usize {
+    let width = match configured {
+        0 => {
+            let shards = shards.max(1);
+            cores.map_or(0, |cores| cores.saturating_sub(shards) / shards)
+        }
+        configured => configured,
+    };
+    width.max(MIN_SHARD_BLOCKING_THREADS)
+}
+
+/// The blocking threads a shard's executor is built with under `bounds`: the
+/// resolved pool width, never below [`MIN_SHARD_BLOCKING_THREADS`].
+#[must_use]
+pub fn shard_pool_width(bounds: &brain_core::bounds::MachineBounds) -> usize {
+    bounds.blocking_pool_width.max(MIN_SHARD_BLOCKING_THREADS)
+}
 
 /// Bound this process's CPU embedding passes by the pool they run in.
 ///
@@ -875,17 +892,23 @@ pub fn resident_space_bytes_per_shard(bounds: &brain_core::bounds::MachineBounds
 /// installed. The memory cascade is the sensor's own — a cgroup v2 limit, then
 /// a cgroup v1 limit, then what the host reports available, whichever binds
 /// first — so no caller senses memory a second time. The descriptor limit is
-/// the [`fd_soft_limit`] reading taken at the same moment.
+/// the [`fd_soft_limit`] reading taken at the same moment. The core count is
+/// `available_parallelism`, which honours the process's CPU quota and
+/// affinity; the blocking pool is sized from it unless `blocking_threads`
+/// (the operator's `[shard] blocking_threads`, `0` for unset) names a width
+/// ([`shard_blocking_threads`]).
 #[must_use]
 pub fn probe(
     available_bytes: Option<u64>,
     fd_soft_limit: Option<usize>,
     shards: usize,
+    blocking_threads: usize,
 ) -> brain_core::bounds::Probe {
+    let cores = std::thread::available_parallelism()
+        .ok()
+        .map(std::num::NonZeroUsize::get);
     brain_core::bounds::Probe {
-        cores: std::thread::available_parallelism()
-            .ok()
-            .map(std::num::NonZeroUsize::get),
+        cores,
         available_memory_bytes: available_bytes,
         derivation_share_bytes: derivation_share_for(available_bytes),
         metadata_cache_share_bytes: metadata_cache_share_for(available_bytes),
@@ -901,7 +924,7 @@ pub fn probe(
         embedding_cache_bytes: embed_cache_for(available_bytes),
         fd_soft_limit,
         shards,
-        blocking_pool_width: SHARD_BLOCKING_THREADS,
+        blocking_pool_width: shard_blocking_threads(cores, shards, blocking_threads),
         text_writers_per_shard: brain_core::bounds::TEXT_WRITERS_PER_SHARD,
     }
 }
@@ -1570,7 +1593,12 @@ mod linux {
             );
             let preparation = |bytes| {
                 brain_core::bounds::resolve(
-                    &crate::machine::probe(Some(bytes), None, 1),
+                    &crate::machine::probe(
+                        Some(bytes),
+                        None,
+                        1,
+                        crate::machine::MIN_SHARD_BLOCKING_THREADS,
+                    ),
                     &brain_core::bounds::Overrides::default(),
                 )
                 .derivation_preparation_bytes
@@ -1627,7 +1655,7 @@ mod tests {
 
     fn resolved(available: Option<u64>, shards: usize) -> brain_core::bounds::MachineBounds {
         brain_core::bounds::resolve(
-            &probe(available, None, shards),
+            &probe(available, None, shards, MIN_SHARD_BLOCKING_THREADS),
             &brain_core::bounds::Overrides::default(),
         )
     }
@@ -1678,7 +1706,7 @@ mod tests {
     /// the resolved table cannot see and nothing reports.
     #[test]
     fn every_share_this_sensor_computes_reaches_the_probe() {
-        let p = probe(Some(8 * GIB), Some(4096), 9);
+        let p = probe(Some(8 * GIB), Some(4096), 9, 0);
         assert_eq!(
             p.derivation_share_bytes,
             derivation_share_for(Some(8 * GIB))
@@ -1696,7 +1724,7 @@ mod tests {
             p.text_writers_per_shard,
             brain_core::bounds::TEXT_WRITERS_PER_SHARD
         );
-        assert_eq!(p.blocking_pool_width, SHARD_BLOCKING_THREADS);
+        assert_eq!(p.blocking_pool_width, shard_blocking_threads(p.cores, 9, 0));
         assert_eq!(p.fd_soft_limit, Some(4096));
     }
 
@@ -1707,7 +1735,7 @@ mod tests {
     fn the_sensed_descriptor_limit_sizes_the_segment_handle_share() {
         let resolve = |fds| {
             brain_core::bounds::resolve(
-                &probe(Some(8 * GIB), fds, 2),
+                &probe(Some(8 * GIB), fds, 2, MIN_SHARD_BLOCKING_THREADS),
                 &brain_core::bounds::Overrides::default(),
             )
         };
@@ -1809,14 +1837,30 @@ mod tests {
     }
 
     /// The probe reports the shard count it was given and the blocking-pool
-    /// width the shard executors are actually built with. A probe restating
-    /// the pool width would let the two drift, which is what left one lane
-    /// idle per shard.
+    /// width the shard executors are actually built with: the cores
+    /// `available_parallelism` reports, less one per shard, split between the
+    /// shards, or the operator's width when one is configured.
     #[test]
     fn the_probe_reports_the_pool_width_the_executors_are_built_with() {
-        let p = probe(available_memory_bytes(), fd_soft_limit(), 7);
+        let cores = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .ok();
+        let p = probe(available_memory_bytes(), fd_soft_limit(), 7, 0);
         assert_eq!(p.shards, 7);
-        assert_eq!(p.blocking_pool_width, SHARD_BLOCKING_THREADS);
+        assert_eq!(p.cores, cores);
+        assert_eq!(
+            p.blocking_pool_width,
+            cores
+                .map_or(0, |cores| cores.saturating_sub(7) / 7)
+                .max(MIN_SHARD_BLOCKING_THREADS)
+        );
+        let configured = probe(available_memory_bytes(), fd_soft_limit(), 7, 5);
+        assert_eq!(configured.blocking_pool_width, 5);
+        let bounds = brain_core::bounds::resolve(
+            &probe(available_memory_bytes(), fd_soft_limit(), 1, 6),
+            &brain_core::bounds::Overrides::default(),
+        );
+        assert_eq!(shard_pool_width(&bounds), 6);
         assert_eq!(p.available_memory_bytes, p.available_memory_bytes);
         assert_eq!(
             p.derivation_share_bytes,
@@ -1832,7 +1876,7 @@ mod tests {
     fn the_resolved_table_for_this_host_is_consistent() {
         for shards in [1usize, 2, 9, 64] {
             let bounds = brain_core::bounds::resolve(
-                &probe(available_memory_bytes(), fd_soft_limit(), shards),
+                &probe(available_memory_bytes(), fd_soft_limit(), shards, 0),
                 &brain_core::bounds::Overrides::default(),
             );
             brain_core::bounds::check(&bounds)
@@ -1928,11 +1972,27 @@ mod tests {
         );
     }
 
+    /// The pool takes the cores the shard executors leave free, split
+    /// evenly; an operator width wins; neither goes below the two lanes that
+    /// keep one slow offload from holding the only one.
     #[test]
-    fn a_shard_has_a_lane_a_slow_offload_cannot_monopolise() {
-        // One lane is a single queue with no priority: a classifier pass of
-        // several seconds then sits in front of every embed behind it.
-        const { assert!(SHARD_BLOCKING_THREADS >= 2) }
+    fn a_shard_pool_follows_the_free_cores_or_the_operator_and_keeps_two_lanes() {
+        const { assert!(MIN_SHARD_BLOCKING_THREADS >= 2) }
+        assert_eq!(shard_blocking_threads(Some(32), 4, 0), 7);
+        assert_eq!(shard_blocking_threads(Some(64), 1, 0), 63);
+        assert_eq!(shard_blocking_threads(Some(15), 14, 0), 2);
+        assert_eq!(shard_blocking_threads(Some(1), 1, 0), 2);
+        assert_eq!(shard_blocking_threads(None, 4, 0), 2);
+        assert_eq!(shard_blocking_threads(Some(4), 0, 0), 3);
+        assert_eq!(shard_blocking_threads(Some(32), 4, 12), 12);
+        assert_eq!(shard_blocking_threads(Some(32), 4, 1), 2);
+        let unconfigured = brain_core::bounds::MachineBounds::default();
+        assert_eq!(
+            shard_pool_width(&unconfigured),
+            unconfigured
+                .blocking_pool_width
+                .max(MIN_SHARD_BLOCKING_THREADS)
+        );
     }
 
     /// The cue cache is sized by what the boot reserved for it, so the cache
@@ -1997,7 +2057,7 @@ mod tests {
         let installed = crate::space_graph_budget_for_startup(&bounds) as u64;
         assert_eq!(
             installed,
-            probe(available, None, 16).space_graph_cache_floor_bytes
+            probe(available, None, 16, 0).space_graph_cache_floor_bytes
         );
         assert_eq!(boot.granted(SpaceGraphs), installed * 16);
     }

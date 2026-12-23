@@ -6,6 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
+use brain_core::derivation_timing::{commit_stage, CommitStage};
 use brain_core::nodes::assertion::MAX_SLOT_SPAN_BYTES;
 use brain_core::nodes::assertion_derivation::{
     nested_ordinals, AdmissionDiagnostic, AdmissionDiagnosticKind, AdmissionDisposition,
@@ -2594,27 +2595,37 @@ fn apply_space_derivation_member(
                 set.rows.key().memory_id(),
                 set.rows.source_revision(),
                 brain_core::derivation_timing::Stage::StatementIndexing,
-                || apply_prepared_assertion_set(txn, derivation, set, keys, lsn, predecessor),
+                || {
+                    commit_stage(CommitStage::StatementIndexing, || {
+                        apply_prepared_assertion_set(txn, derivation, set, keys, lsn, predecessor)
+                    })
+                },
             )?;
             txn.open_table(FAILED_RECEIPTS)?
                 .remove(set.rows.key().memory_id().to_be_bytes())?;
             if member.is_some() {
                 let mut published = rows;
                 let mut history = std::mem::take(&mut published.history);
-                record_published_assertions(
-                    txn,
-                    scope,
-                    set.rows.key().memory_id(),
-                    &published,
-                    &mut history,
-                )?;
-                memory_links::publish_memory_links(
-                    txn,
-                    derivation.identity,
-                    scope,
-                    set.rows.key().memory_id(),
-                    &published,
-                    derivation.derived_at_unix_nanos,
+                commit_stage(
+                    CommitStage::MemoryLinks,
+                    || -> Result<(), SpaceDerivationError> {
+                        record_published_assertions(
+                            txn,
+                            scope,
+                            set.rows.key().memory_id(),
+                            &published,
+                            &mut history,
+                        )?;
+                        memory_links::publish_memory_links(
+                            txn,
+                            derivation.identity,
+                            scope,
+                            set.rows.key().memory_id(),
+                            &published,
+                            derivation.derived_at_unix_nanos,
+                        )?;
+                        Ok(())
+                    },
                 )?;
                 published.history = history;
                 rows = published;

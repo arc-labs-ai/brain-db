@@ -184,6 +184,48 @@ fn emit_shards_total(out: &mut String, shards: &[ShardHandle]) {
     let _ = writeln!(out, "brain_shards_total {}", shards.len());
 }
 
+/// Where derivation records' ordered commits spend their time, one series
+/// per commit stage, and the memories those records held.
+fn emit_derivation_commit_stages(out: &mut String) {
+    use brain_core::derivation_timing::{self, CommitStage, COMMIT_BUCKETS_US};
+
+    const COMMIT: &str = "brain_derivation_commit_stage_seconds";
+    emit_header(
+        out,
+        COMMIT,
+        "Time one derivation record's ordered commit spent in each stage, in seconds.",
+        "histogram",
+    );
+    for stage in CommitStage::ALL {
+        let label = stage.label();
+        let (bins, sum) = derivation_timing::commit_histogram(stage);
+        let mut count = 0;
+        for (bound, bin) in COMMIT_BUCKETS_US.into_iter().zip(bins) {
+            count += bin;
+            let seconds = bound as f64 / 1_000_000.0;
+            let _ = writeln!(
+                out,
+                "{COMMIT}_bucket{{stage=\"{label}\",le=\"{seconds}\"}} {count}"
+            );
+        }
+        count += bins[COMMIT_BUCKETS_US.len()];
+        let _ = writeln!(
+            out,
+            "{COMMIT}_bucket{{stage=\"{label}\",le=\"+Inf\"}} {count}"
+        );
+        let _ = writeln!(out, "{COMMIT}_count{{stage=\"{label}\"}} {count}");
+        let _ = writeln!(out, "{COMMIT}_sum{{stage=\"{label}\"}} {sum}");
+    }
+    const MEMBERS: &str = "brain_derivation_commit_members_total";
+    emit_header(
+        out,
+        MEMBERS,
+        "Memories in the derivation records whose commit stages were timed.",
+        "counter",
+    );
+    emit_scalar(out, MEMBERS, derivation_timing::commit_members());
+}
+
 fn emit_derivation_timing(out: &mut String) {
     use brain_core::derivation_timing::{self, InFlight, Outcome, Stage, BUCKETS_MS};
 
@@ -217,6 +259,7 @@ fn emit_derivation_timing(out: &mut String) {
             );
         }
     }
+    emit_derivation_commit_stages(out);
     const IN_FLIGHT: &str = "brain_derivation_in_flight";
     emit_header(
         out,
@@ -2781,6 +2824,28 @@ mod tests {
         }
         assert!(out.contains("stage=\"compose\",outcome=\"deadline\",le=\"0.001\""));
         assert!(out.contains("stage=\"compose\",outcome=\"deadline\",le=\"300\""));
+    }
+
+    #[test]
+    fn derivation_commit_metrics_expose_one_series_per_commit_stage() {
+        use brain_core::derivation_timing::CommitStage;
+        let mut out = String::new();
+        emit_derivation_timing(&mut out);
+        assert_eq!(
+            out.matches("# TYPE brain_derivation_commit_stage_seconds histogram")
+                .count(),
+            1
+        );
+        for stage in CommitStage::ALL {
+            let series = format!(
+                "brain_derivation_commit_stage_seconds_count{{stage=\"{}\"}} ",
+                stage.label()
+            );
+            assert_eq!(out.matches(&series).count(), 1, "{series}");
+        }
+        assert!(out.contains("stage=\"redb_commit\",le=\"0.00005\""));
+        assert!(out.contains("stage=\"redb_commit\",le=\"5\""));
+        assert!(out.contains("# TYPE brain_derivation_commit_members_total counter"));
     }
 
     #[test]

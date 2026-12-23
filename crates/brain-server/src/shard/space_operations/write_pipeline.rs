@@ -238,7 +238,10 @@ impl WritePipeline {
         let mut members = Vec::new();
         for group in &mut ready {
             let outcomes = group.outcomes().await;
-            self.slot.lane().record_append(group.submitted.elapsed());
+            let durable_at = Instant::now();
+            self.slot
+                .lane()
+                .record_append(durable_at.saturating_duration_since(group.submitted));
             if let Some(Ok(last)) = outcomes.last() {
                 self.operations
                     .wal
@@ -248,6 +251,7 @@ impl WritePipeline {
                 std::mem::take(&mut group.members).into_iter().zip(outcomes)
             {
                 member.outcome = outcome;
+                member.durable(durable_at);
                 members.push(member);
             }
         }

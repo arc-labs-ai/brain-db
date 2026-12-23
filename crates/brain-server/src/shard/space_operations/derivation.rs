@@ -5,6 +5,8 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Instant;
 
+use brain_core::derivation_timing::{add_commit_stage, commit_stage, CommitStage, CommitTimings};
+
 use brain_core::nodes::assertion_derivation::{
     ComposedAssertions, DerivationAttemptContext, DerivationGeneration, DerivationKey,
     DerivationReceipt, DetectedSpans,
@@ -60,6 +62,7 @@ use brain_workers::workers::{
 use redb::ReadableTable;
 
 use super::admin::SchemaPageWrite;
+use super::commit_clock::CommitClock;
 use super::custody::CustodyError;
 use super::errors::{
     claim_error, custody_refusal, derivation_error, invalid_field, invalid_graph, member_refusal,
@@ -100,11 +103,25 @@ pub struct PendingGraph {
 }
 
 /// An extractor batch: 1..=[`MAX_DERIVATIONS_PER_RECORD`] memories of one
-/// generation, committed as one WAL record.
-pub enum DerivationBatch {
+/// generation, committed as one WAL record, and when it was submitted.
+pub struct DerivationBatch {
+    members: BatchMembers,
+    submitted: Instant,
+}
+
+enum BatchMembers {
     /// Extracted members, each with the questions it answers (HyPE).
     Extracted(Vec<SpaceDerivationMember>, Vec<Vec<HypeQuestion>>),
     Stale(Vec<MemoryId>),
+}
+
+impl DerivationBatch {
+    fn submitted(members: BatchMembers) -> Self {
+        Self {
+            members,
+            submitted: Instant::now(),
+        }
+    }
 }
 
 /// Each member's answered questions, with a vector quantized at the statement
@@ -163,6 +180,13 @@ pub type BatchAnswer = Result<Vec<DerivationMemberOutcome>, SpaceDerivationPortE
 /// A batch's record waiting for its disposition, with an answer per member
 /// of the answered prefix.
 pub struct PendingDerivations {
+    record: PendingRecord,
+    answers: Vec<MemberAnswer>,
+    clock: CommitClock,
+}
+
+/// A staged batch's record and answers, before its staging is timed.
+struct StagedDerivations {
     record: PendingRecord,
     answers: Vec<MemberAnswer>,
 }
@@ -559,8 +583,11 @@ impl SpaceOperations {
             .statement_vector_settings()
             .map(|settings| settings.width());
         let questions = hype_questions(&members, width);
-        self.commit_derivation_batch(target, DerivationBatch::Extracted(members, questions))
-            .await
+        self.commit_derivation_batch(
+            target,
+            DerivationBatch::submitted(BatchMembers::Extracted(members, questions)),
+        )
+        .await
     }
 
     pub async fn commit_stale_derivations(
@@ -568,7 +595,7 @@ impl SpaceOperations {
         target: SpaceDerivationTarget,
         ids: Vec<MemoryId>,
     ) -> Result<Vec<DerivationMemberOutcome>, SpaceDerivationPortError> {
-        self.commit_derivation_batch(target, DerivationBatch::Stale(ids))
+        self.commit_derivation_batch(target, DerivationBatch::submitted(BatchMembers::Stale(ids)))
             .await
     }
 
@@ -956,7 +983,7 @@ impl PendingGraph {
         ctx: &LaneCtx<'_>,
         outcome: Result<Lsn, WalSinkError>,
     ) -> (Effect, Result<ResponseBody, OpError>) {
-        let (mut effect, applied) = self.record.finish(ctx, outcome);
+        let (mut effect, applied) = self.record.finish(ctx, outcome, None);
         let answer = applied.and_then(|applied| {
             let applied = applied
                 .into_iter()
@@ -1010,9 +1037,9 @@ fn graph_document_changes(
 
 impl DerivationBatch {
     fn len(&self) -> usize {
-        match self {
-            Self::Extracted(settlements, _) => settlements.len(),
-            Self::Stale(ids) => ids.len(),
+        match &self.members {
+            BatchMembers::Extracted(settlements, _) => settlements.len(),
+            BatchMembers::Stale(ids) => ids.len(),
         }
     }
 
@@ -1023,19 +1050,58 @@ impl DerivationBatch {
         self.try_stage(ctx).into()
     }
 
+    /// Stage the batch, timing its wait for the lane and each part of its
+    /// staging for the record it yields.
     fn try_stage(
         self,
         ctx: &mut LaneCtx<'_>,
     ) -> Result<Stage<BatchAnswer, PendingDerivations>, StageError> {
+        let started = Instant::now();
+        let mut timings = CommitTimings::new();
+        timings.add(
+            CommitStage::LaneWait,
+            started.saturating_duration_since(self.submitted),
+        );
+        let staged = timings.collect(|| self.stage_members(ctx))?;
+        timings.add(CommitStage::Staging, started.elapsed());
+        Ok(match staged {
+            Stage::Answer(answer) => Stage::Answer(answer),
+            Stage::Fault(fault) => Stage::Fault(fault),
+            Stage::Append {
+                record,
+                pending:
+                    StagedDerivations {
+                        record: pending,
+                        answers,
+                    },
+            } => {
+                let clock = CommitClock::staged(timings, pending.members.len());
+                Stage::Append {
+                    record,
+                    pending: PendingDerivations {
+                        record: pending,
+                        answers,
+                        clock,
+                    },
+                }
+            }
+        })
+    }
+
+    fn stage_members(
+        self,
+        ctx: &mut LaneCtx<'_>,
+    ) -> Result<Stage<BatchAnswer, StagedDerivations>, StageError> {
+        let reads = Instant::now();
         let records = ctx.records();
         let identity = ctx.identity();
         let namespace = ctx.namespace();
         let derived_at = now_unix_nanos()?;
         let mut answers = Vec::with_capacity(self.len());
         let mut planned = Vec::with_capacity(self.len());
-        let (extracted, mut questions, stale) = match self {
-            Self::Extracted(settlements, questions) => (settlements, questions, Vec::new()),
-            Self::Stale(ids) => (Vec::new(), Vec::new(), ids),
+        let (extracted, mut questions, stale) = match self.members {
+            BatchMembers::Extracted(settlements, questions) => (settlements, questions, Vec::new()),
+            BatchMembers::Stale(ids) => (Vec::new(), Vec::new(), ids),
         };
         let vocabulary = if extracted.is_empty() {
             None
@@ -1155,6 +1221,7 @@ impl DerivationBatch {
                 settlement,
             });
         }
+        add_commit_stage(CommitStage::StageReads, reads.elapsed());
         let Some(first) = planned.first() else {
             return Ok(Stage::Answer(Ok(Ok(refused_only(answers)))));
         };
@@ -1224,7 +1291,9 @@ impl DerivationBatch {
         if recorded.is_empty() {
             return Ok(Stage::Answer(Ok(Ok(refused_only(answers)))));
         }
-        let record = match derivation_record(ctx, derived_at, entries) {
+        let record = match commit_stage(CommitStage::Seal, || {
+            derivation_record(ctx, derived_at, entries)
+        }) {
             Ok(record) => record,
             Err(RecordError::TooLarge(len)) => {
                 return Ok(Stage::Answer(Ok(Err(
@@ -1240,7 +1309,7 @@ impl DerivationBatch {
         }
         Ok(Stage::Append {
             record,
-            pending: PendingDerivations {
+            pending: StagedDerivations {
                 record: PendingRecord { members: recorded },
                 answers,
             },
@@ -1255,8 +1324,9 @@ impl PendingDerivations {
         self,
         ctx: &LaneCtx<'_>,
         outcome: Result<Lsn, WalSinkError>,
-    ) -> (Effect, Result<BatchAnswer, OpError>) {
-        let (effect, applied) = self.record.finish(ctx, outcome);
+    ) -> (Effect, Result<BatchAnswer, OpError>, CommitClock) {
+        let mut clock = self.clock;
+        let (effect, applied) = self.record.finish(ctx, outcome, Some(&mut clock));
         let answer = applied.map(|applied| {
             let mut applied = applied.into_iter();
             self.answers
@@ -1288,7 +1358,12 @@ impl PendingDerivations {
                 })
                 .collect()
         });
-        (effect, answer)
+        (effect, answer, clock)
+    }
+
+    /// The record became durable at `at`.
+    pub fn durable(&mut self, at: Instant) {
+        self.clock.durable(at);
     }
 }
 
@@ -1387,11 +1462,12 @@ impl PendingRecord {
     /// record's synced LSN, in record order, then re-measure the space's
     /// derivation queue. Retracted statements retain their lexical postings
     /// for historical recall. An unresolved append or a failed apply faults
-    /// the space.
+    /// the space. A `clock` times the apply for the record's commit stages.
     fn finish(
         self,
         ctx: &LaneCtx<'_>,
         outcome: Result<Lsn, WalSinkError>,
+        clock: Option<&mut CommitClock>,
     ) -> (Effect, Result<Vec<SpaceDerivationApplied>, OpError>) {
         let request_id = derivation_request_id(
             self.members
@@ -1403,13 +1479,33 @@ impl PendingRecord {
             Ok(lsn) => lsn,
             Err(error) => return unresolved("space derivation", request_id, error),
         };
-        let committed =
-            ctx.records()
-                .commit_derivations(ctx.placement(), lsn, &self.members, ctx.keys());
+        let apply = || {
+            let committed =
+                ctx.records()
+                    .commit_derivations(ctx.placement(), lsn, &self.members, ctx.keys());
+            self.applied(ctx, request_id, lsn, committed)
+        };
+        match clock {
+            Some(clock) => clock.apply(apply),
+            None => apply(),
+        }
+    }
+
+    /// Settle the record's apply: re-measure the queue and publish the
+    /// members' questions when it committed, fault the space when it did not.
+    fn applied(
+        &self,
+        ctx: &LaneCtx<'_>,
+        request_id: RequestId,
+        lsn: Lsn,
+        committed: Result<Vec<SpaceDerivationApplied>, ResidentSpaceRecordsError>,
+    ) -> (Effect, Result<Vec<SpaceDerivationApplied>, OpError>) {
         match committed {
             Ok(applied) => {
-                ctx.measure_backlog();
-                publish_hype(ctx, &self.members, &applied);
+                commit_stage(CommitStage::Backlog, || ctx.measure_backlog());
+                commit_stage(CommitStage::Hype, || {
+                    publish_hype(ctx, &self.members, &applied)
+                });
                 (
                     Effect::Applied {
                         lsn,
@@ -1593,12 +1689,14 @@ fn prepare_and_seal(
         }
         checked[index] = Some(Checked::Refused(refusal));
     }
-    for (index, derivation) in accepted {
-        checked[index] = Some(match seal_entry(&derivation, keys) {
-            Ok(entry) => Checked::Sealed(Box::new((derivation, entry))),
-            Err(error) => Checked::Unsealed(error),
-        });
-    }
+    commit_stage(CommitStage::Seal, || {
+        for (index, derivation) in accepted {
+            checked[index] = Some(match seal_entry(&derivation, keys) {
+                Ok(entry) => Checked::Sealed(Box::new((derivation, entry))),
+                Err(error) => Checked::Unsealed(error),
+            });
+        }
+    });
     Ok(checked
         .into_iter()
         .map(|member| member.expect("every planned member is accepted or refused"))
@@ -1637,22 +1735,30 @@ fn prepare_member(
                 attempt.source_revision(),
                 brain_core::derivation_timing::Stage::EntityResolution,
                 || {
-                    SpaceDerivation::prepare_assertions(txn, ctx.keys(), vocabulary, input, &|_| {
-                        None
+                    commit_stage(CommitStage::EntityResolution, || {
+                        SpaceDerivation::prepare_assertions(
+                            txn,
+                            ctx.keys(),
+                            vocabulary,
+                            input,
+                            &|_| None,
+                        )
                     })
                 },
             ) {
                 Ok(prepared) => prepared,
                 Err(refusal) => return Ok(Err(refusal)),
             };
-            questions = resolve_question_entities(
-                ctx.records(),
-                ctx.keys(),
-                member.subject,
-                &prepared,
-                text,
-                member.questions.clone(),
-            )
+            questions = commit_stage(CommitStage::QuestionEntities, || {
+                resolve_question_entities(
+                    ctx.records(),
+                    ctx.keys(),
+                    member.subject,
+                    &prepared,
+                    text,
+                    member.questions.clone(),
+                )
+            })
             .map_err(BatchFault::Op)?;
             DerivationSettlement::Assertions(prepared)
         }

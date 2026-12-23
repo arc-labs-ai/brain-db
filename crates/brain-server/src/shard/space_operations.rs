@@ -74,6 +74,7 @@ use super::space_recovery::ReconciledSpaceWal;
 mod adapters;
 mod admin;
 mod backlog;
+mod commit_clock;
 mod consolidation;
 mod create;
 mod custody;
@@ -1198,10 +1199,13 @@ impl SpaceOperations {
         let (records, mut members) = logged_writes(writes);
         let started = Instant::now();
         let logged = self.wal.append_many(records).await;
-        slot.lane().record_append(started.elapsed());
+        let durable_at = Instant::now();
+        slot.lane()
+            .record_append(durable_at.saturating_duration_since(started));
         let count = members.len();
         for (member, outcome) in members.iter_mut().zip(member_outcomes(logged, count)) {
             member.outcome = outcome;
+            member.durable(durable_at);
         }
         if let Some(first) = members.first() {
             self.hold_after_sync(&first.outcome).await;
@@ -1339,8 +1343,8 @@ impl SpaceOperations {
         let ((effect, answer), observations) = capture(|| match pending {
             PendingWrite::Derivations(pending, reply) => {
                 let ctx = held.ctx(key, self.write_env());
-                let (effect, result) = pending.finish(&ctx, outcome);
-                (effect, AppliedReply::Derivations(reply, result))
+                let (effect, result, clock) = pending.finish(&ctx, outcome);
+                (effect, AppliedReply::Derivations(reply, result, clock))
             }
             pending => {
                 let (effect, answer) = self.finish_write(key, held, pending, outcome);
@@ -1375,7 +1379,7 @@ impl SpaceOperations {
     ) {
         let AppliedWrite {
             effect,
-            answer,
+            mut answer,
             observations,
             committed_at,
             notifications,
@@ -1443,8 +1447,8 @@ impl SpaceOperations {
                         self.lexical_recovery.changed(key, resident);
                     }
                 }
-                if let AppliedReply::Derivations(_, Ok(Ok(outcomes))) = &answer {
-                    for outcome in outcomes {
+                if let AppliedReply::Derivations(_, Ok(Ok(outcomes)), clock) = &mut answer {
+                    for outcome in outcomes.iter() {
                         if let DerivationMemberOutcome::Committed(committed) = outcome {
                             derivation_events::publish(
                                 &self.events,
@@ -1467,6 +1471,7 @@ impl SpaceOperations {
                     match publication {
                         _ if self.stops_before_lexical_publication() => {}
                         Ok(Some(publication)) => {
+                            let started = Instant::now();
                             self.publish_derivation_lexical(
                                 key,
                                 published,
@@ -1475,6 +1480,7 @@ impl SpaceOperations {
                                 SettlementWriter::of(in_flight),
                             )
                             .await;
+                            clock.published(started.elapsed());
                         }
                         Ok(None) => {}
                         Err(error) => tracing::warn!(
@@ -1511,7 +1517,12 @@ impl SpaceOperations {
                 answer.publish_encoded(&self.events);
                 answer.send();
             }
-            AppliedReply::Derivations(reply, result) => reply.send(result),
+            AppliedReply::Derivations(reply, result, clock) => {
+                if matches!(result, Ok(Ok(_))) && applied {
+                    clock.settle();
+                }
+                reply.send(result);
+            }
         }
     }
 
@@ -2370,6 +2381,15 @@ struct LoggedWrite {
     outcome: Result<Lsn, WalSinkError>,
 }
 
+impl LoggedWrite {
+    /// The write's record became durable at `at`.
+    fn durable(&mut self, at: Instant) {
+        if let PendingWrite::Derivations(pending, _) = &mut self.pending {
+            pending.durable(at);
+        }
+    }
+}
+
 /// A logged ENCODE whose record synced, ready to apply in a run. A
 /// replacement retires its predecessor and applies alone.
 struct SyncedEncode {
@@ -2482,6 +2502,7 @@ enum AppliedReply {
     Derivations(
         LaneReply<derivation::BatchAnswer>,
         Result<derivation::BatchAnswer, OpError>,
+        commit_clock::CommitClock,
     ),
 }
 

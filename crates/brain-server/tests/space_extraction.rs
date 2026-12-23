@@ -630,6 +630,41 @@ async fn extraction_fills_the_space_graph() {
     );
 }
 
+/// A committed derivation record times every part of its ordered commit —
+/// the lane wait, each step of staging, the WAL, the apply and each step
+/// inside it, and the lexical publication — and counts its memories.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_committed_derivation_times_every_part_of_its_commit() {
+    use brain_core::derivation_timing::{commit_histogram, commit_members, CommitStage};
+
+    let data_dir = tempfile::tempdir().expect("isolated data directory");
+    let (server, _provider) = boot(data_dir.path(), true).await;
+    let mut svc = Client::connect(&server).await;
+    extract_once(&mut svc).await;
+    let started = Instant::now();
+    let untimed = loop {
+        let untimed: Vec<_> = CommitStage::ALL
+            .into_iter()
+            .filter(|stage| {
+                let (bins, sum) = commit_histogram(*stage);
+                bins.iter().sum::<u64>() == 0 || sum <= 0.0
+            })
+            .map(CommitStage::label)
+            .collect();
+        if untimed.is_empty() || started.elapsed() >= POLL_DEADLINE {
+            break untimed;
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    };
+    assert!(
+        untimed.is_empty(),
+        "every commit stage records a non-zero time; untimed: {untimed:?}"
+    );
+    assert!(commit_members() >= 1, "the record's memory is counted");
+    drop(svc);
+    server.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn entity_create_agrees_with_entity_list() {
     let data_dir = tempfile::tempdir().expect("isolated data directory");

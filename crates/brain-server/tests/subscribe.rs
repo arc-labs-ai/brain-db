@@ -1227,7 +1227,7 @@ async fn pause_owner_blocking_workers(
         brain_metadata::api_keys::bits::RECALL,
     );
     let mut workers = Vec::new();
-    for _ in 0..brain_server::machine::SHARD_BLOCKING_THREADS {
+    for _ in 0..brain_server::machine::shard_pool_width(brain_core::bounds::active()) {
         let (entered, ready) = tokio::sync::oneshot::channel();
         let (release, resume) = tokio::sync::oneshot::channel();
         let owner = server.handles[0].clone();
