@@ -1289,14 +1289,7 @@ fn a_person_kind_stands_only_for_a_name_the_writing_grounds() {
     // group nouns `person`, and a composer names them so. Real names keep
     // the kind: written as a name mid-sentence, only ever capitalised, a
     // definite description of one individual, or a script without case.
-    let cases: [PersonCase; 9] = [
-        (
-            "They sure look like they do! Adorable!",
-            vec![detected("They", 0, "person", 0.76)],
-            kinded("subject", "They", "They", "person"),
-            "They",
-            None,
-        ),
+    let cases: [PersonCase; 7] = [
         (
             "Writing and hanging with friends! I have a good time with people.",
             vec![
@@ -1305,13 +1298,6 @@ fn a_person_kind_stands_only_for_a_name_the_writing_grounds() {
             ],
             kinded("participant", "people", "people", "person"),
             "people",
-            None,
-        ),
-        (
-            "he said the bus was late.",
-            vec![],
-            kinded("subject", "he", "he", "person"),
-            "he",
             None,
         ),
         (
@@ -1422,8 +1408,9 @@ fn a_lowercase_name_is_a_person_when_an_earlier_turn_or_the_source_declares_it()
 #[test]
 fn a_description_a_later_reference_points_back_to_is_a_referent() {
     // Chat, release note: a single common noun the composer names a referent
-    // by carries a kind once another role refers back to it by other words;
-    // alone it stays a description without one.
+    // by carries a kind once another role refers back to it by other words,
+    // even classed by its own noun ("a plan … pitched it"); alone it stays a
+    // description without one.
     let text = "The turtles might be small, but both sure have big personalities.";
     let slots = ground(
         text,
@@ -1450,6 +1437,29 @@ fn a_description_a_later_reference_points_back_to_is_a_referent() {
         "{slots:#?}"
     );
 
+    let text = "I created a plan and pitched it to producers.";
+    let slots = ground(
+        text,
+        &[],
+        vec![
+            fact(
+                "I created a plan",
+                "create",
+                json!([classed("object", "a plan", "plan", "plan")]),
+                None,
+            ),
+            fact(
+                "pitched it to producers",
+                "pitch",
+                json!([{"role": "object", "quote": "it", "name": "plan", "kind": "thing",
+                    "ref": "pro_form", "class": "plan"}]),
+                None,
+            ),
+        ],
+        json!([]),
+    );
+    assert_eq!(kinds_of(&slots, "a plan"), [Some("thing")], "{slots:#?}");
+
     let text = "The contract was signed on Monday.";
     let slots = ground(
         text,
@@ -1463,4 +1473,372 @@ fn a_description_a_later_reference_points_back_to_is_a_referent() {
         json!([]),
     );
     assert_eq!(kinds_of(&slots, "The contract"), [None], "{slots:#?}");
+}
+
+/// A role quoting `quote` whose referent the composer names `name`, kinds a
+/// thing and classes as `class`.
+fn classed(role: &str, quote: &str, name: &str, class: &str) -> Value {
+    json!({"role": role, "quote": quote, "name": name, "kind": "thing", "class": class})
+}
+
+#[test]
+fn a_pronoun_or_a_kinship_word_never_names_an_entity_in_any_domain() {
+    // Chat, family note, ward note, ops log: a detector labels the pronoun
+    // a person and the composer names the role by its own words; the words
+    // stay words and no slot holds an entity for them.
+    let cases: [(&str, Vec<Detected>, Value, &str); 5] = [
+        (
+            "Thanks! he's adopted and so full of energy.",
+            vec![detected("he", 0, "person", 1.0)],
+            kinded("subject", "he", "he", "thing"),
+            "he",
+        ),
+        (
+            "My brother wrote it when we were kids.",
+            vec![detected("brother", 0, "person", 0.98)],
+            kinded("subject", "My brother", "brother", "person"),
+            "My brother",
+        ),
+        (
+            "She was discharged on Monday.",
+            vec![detected("She", 0, "person", 0.9)],
+            kinded("subject", "She", "She", "person"),
+            "She",
+        ),
+        (
+            "They restarted the primary node at noon.",
+            vec![],
+            kinded("subject", "They", "They", "organization"),
+            "They",
+        ),
+        (
+            "I love seeing them eat fruit.",
+            vec![detected("them", 0, "person", 0.84)],
+            kinded("object", "them", "them", "thing"),
+            "them",
+        ),
+    ];
+    for (text, detections, role, cited) in cases {
+        let quote = text.trim_end_matches('.');
+        let slots = ground(
+            text,
+            &detections,
+            vec![fact(quote, "act", json!([role]), None)],
+            json!([]),
+        );
+        assert!(
+            slots.iter().all(|slot| !cited.contains(&*slot.cited)),
+            "{text}: {slots:#?}"
+        );
+    }
+}
+
+#[test]
+fn a_pronoun_the_composer_resolves_to_a_name_holds_that_name() {
+    let text = "Max joined us in May; he is full of energy.";
+    let slots = ground(
+        text,
+        &[detected("he", 0, "person", 1.0)],
+        vec![
+            fact(
+                "Max joined us in May",
+                "join",
+                json!([kinded("subject", "Max", "Max", "thing")]),
+                None,
+            ),
+            fact(
+                "he is full of energy",
+                "be full of energy",
+                json!([{"role": "subject", "quote": "he", "name": "Max", "kind": "thing", "ref": "pro_form"}]),
+                None,
+            ),
+        ],
+        json!([]),
+    );
+    assert_eq!(
+        identities(&slots, |cited| cited == "he"),
+        [("Max".to_owned(), Some("thing"))],
+        "{slots:#?}"
+    );
+}
+
+#[test]
+fn a_common_noun_the_composer_classes_by_its_own_noun_names_no_entity() {
+    // Chat, household and diet notes: the name is the class itself, in the
+    // singular or the plural, never written as a proper name.
+    let cases = [
+        (
+            "I'm allergic to pets.",
+            classed("object", "pets", "pets", "pet"),
+            "pets",
+        ),
+        (
+            "Wow, what game were you playing?",
+            classed("object", "game", "game", "game"),
+            "game",
+        ),
+        (
+            "Let's make a plan for the weekend.",
+            classed("object", "a plan", "plan", "plan"),
+            "a plan",
+        ),
+        (
+            "She avoids dairy products.",
+            classed(
+                "object",
+                "dairy products",
+                "dairy products",
+                "dairy product",
+            ),
+            "dairy products",
+        ),
+    ];
+    for (text, role, cited) in cases {
+        let quote = text.trim_end_matches(['.', '?']);
+        let slots = ground(
+            text,
+            &[detected(cited.trim_start_matches("a "), 0, "thing", 0.85)],
+            vec![fact(quote, "act", json!([role]), None)],
+            json!([]),
+        );
+        assert!(
+            slots.iter().all(|slot| slot.cited != cited),
+            "{text}: {slots:#?}"
+        );
+    }
+}
+
+#[test]
+fn a_held_common_noun_is_its_holders_individual() {
+    // Chat: Joanna's turtles are her individual turtles, though classed as
+    // turtle.
+    let text = "Joanna's turtles love the lake.";
+    let slots = ground(
+        text,
+        &[detected("turtles", 0, "thing", 0.9)],
+        vec![fact(
+            "Joanna's turtles love the lake",
+            "love",
+            json!([{"role": "subject", "quote": "Joanna's turtles", "name": "turtles", "kind": "thing",
+                "ref": "described", "class": "turtle",
+                "holder": {"quote": "Joanna", "ref": "named", "name": "Joanna"}}]),
+            None,
+        )],
+        json!([]),
+    );
+    assert!(
+        kinds_of(&slots, "turtles").contains(&Some("thing")),
+        "{slots:#?}"
+    );
+}
+
+#[test]
+fn a_definite_common_noun_classed_by_itself_stays_a_description_of_no_kind() {
+    // "the plan" singles out one plan but is no name: like "the contract" it
+    // carries no kind and creates no entity.
+    let text = "We finally agreed on the plan.";
+    let slots = ground(
+        text,
+        &[],
+        vec![fact(
+            "We finally agreed on the plan",
+            "agree on",
+            json!([classed("object", "the plan", "plan", "plan")]),
+            None,
+        )],
+        json!([]),
+    );
+    assert_eq!(kinds_of(&slots, "the plan"), [None], "{slots:#?}");
+}
+
+#[test]
+fn a_common_noun_a_possessive_or_definite_article_singles_out_is_an_individual() {
+    // Chat and pet-care notes: "my turtles" and "the turtles" of class turtle
+    // name particular turtles even with no holder marked, unlike "pets" in
+    // "allergic to pets".
+    for (text, quote) in [
+        ("I took my turtles to the lake this morning.", "my turtles"),
+        ("Joanna feeds the turtles at the pond.", "the turtles"),
+    ] {
+        let slots = ground(
+            text,
+            &[],
+            vec![fact(
+                text.trim_end_matches('.'),
+                "act",
+                json!([classed("object", quote, "turtles", "turtle")]),
+                None,
+            )],
+            json!([{"name": "turtles", "kind": "thing"}]),
+        );
+        assert!(
+            slots
+                .iter()
+                .any(|slot| slot.cited == "turtles" && slot.kind == Some("thing")),
+            "{text}: {slots:#?}"
+        );
+    }
+}
+
+#[test]
+fn a_single_word_proper_name_still_names_an_entity() {
+    // Games night, pet chat, pharmacy: a cased name, a name the memory
+    // writes mid-sentence, and a lowercase drug classed by another noun.
+    let cases = [
+        (
+            "Yesterday we played Catan for hours.",
+            classed("object", "Catan", "Catan", "game"),
+            "Catan",
+        ),
+        (
+            "I named her Tilly and she sleeps on my bed.",
+            classed("object", "Tilly", "Tilly", "toy"),
+            "Tilly",
+        ),
+        (
+            "The nurse gave amlodipine at noon.",
+            classed("object", "amlodipine", "amlodipine", "medication"),
+            "amlodipine",
+        ),
+    ];
+    for (text, role, cited) in cases {
+        let quote = text.trim_end_matches('.');
+        let slots = ground(
+            text,
+            &[],
+            vec![fact(quote, "act", json!([role]), None)],
+            json!([]),
+        );
+        assert_eq!(
+            kinds_of(&slots, cited),
+            [Some("thing")],
+            "{text}: {slots:#?}"
+        );
+    }
+}
+
+/// A chat memory by `creator` to the participants `participants`.
+fn chat(text: &str, creator: &str, participants: &[&str]) -> SourceContext {
+    SourceContext::new(
+        brain_core::nodes::SourceContextParts {
+            created_at: None,
+            creator: Some(brain_core::nodes::SourceIdentity::new(creator.into()).unwrap()),
+            submitter: None,
+            audience: Vec::new(),
+            source: None,
+            attachments: Vec::new(),
+            lang: None,
+            region: None,
+            segments: Vec::new(),
+        },
+        text,
+    )
+    .unwrap()
+    .with_utterance(
+        brain_core::nodes::Utterance::new(brain_core::nodes::UtteranceParts {
+            participants: participants
+                .iter()
+                .map(|name| brain_core::nodes::SourceIdentity::new((*name).into()).unwrap())
+                .collect(),
+            ..brain_core::nodes::UtteranceParts::default()
+        })
+        .unwrap(),
+    )
+}
+
+/// The names and kinds of the slots citing `cited` after grounding `role`,
+/// cited as a detected person, in a chat memory by `creator` to
+/// `participants`.
+fn short_form_identities(
+    text: &str,
+    creator: &str,
+    participants: &[&str],
+    roles: Value,
+    detections: &[Detected],
+    cited: &str,
+) -> Vec<(String, Option<&'static str>)> {
+    let source = chat(text, creator, participants);
+    let slots = ground_in(
+        text,
+        Some(&source),
+        brain_core::nodes::PrecedingTurns::none(),
+        detections,
+        vec![fact(text.trim_end_matches(['.', '!']), "act", roles, None)],
+        json!([]),
+    );
+    identities(&slots, |slot| slot == cited)
+}
+
+#[test]
+fn a_short_form_of_a_declared_participants_name_is_that_person() {
+    // Chat and an on-call handoff: the speaker calls the one declared
+    // listener by the start of their name.
+    assert_eq!(
+        short_form_identities(
+            "Sounds great, Jo!",
+            "Nate",
+            &["Joanna", "Nate"],
+            json!([kinded("recipient", "Jo", "Jo", "person")]),
+            &[detected("Jo", 0, "person", 0.99)],
+            "Jo",
+        ),
+        [("Joanna".to_owned(), Some("person"))]
+    );
+    assert_eq!(
+        short_form_identities(
+            "Thanks, Raj, the fix is live.",
+            "Mei Lin",
+            &["Rajesh Kumar"],
+            json!([kinded("recipient", "Raj", "Raj", "person")]),
+            &[detected("Raj", 0, "person", 0.95)],
+            "Raj",
+        ),
+        [("Rajesh Kumar".to_owned(), Some("person"))]
+    );
+}
+
+#[test]
+fn a_short_form_stays_its_own_person_when_another_name_or_individual_conflicts() {
+    // The memory names the fuller name as another person.
+    assert_eq!(
+        short_form_identities(
+            "Jo told Joe the news.",
+            "Ann",
+            &["Joe"],
+            json!([
+                kinded("subject", "Jo", "Jo", "person"),
+                kinded("recipient", "Joe", "Joe", "person")
+            ]),
+            &[
+                detected("Jo", 0, "person", 0.95),
+                detected("Joe", 0, "person", 0.95)
+            ],
+            "Jo",
+        ),
+        [("Jo".to_owned(), Some("person"))]
+    );
+    // Two declared individuals' names begin with it.
+    assert_eq!(
+        short_form_identities(
+            "Thanks, Jo!",
+            "Ann",
+            &["Joanna", "Josh"],
+            json!([kinded("recipient", "Jo", "Jo", "person")]),
+            &[detected("Jo", 0, "person", 0.95)],
+            "Jo",
+        ),
+        [("Jo".to_owned(), Some("person"))]
+    );
+    // The short form is itself a declared individual's name.
+    assert_eq!(
+        short_form_identities(
+            "Thanks, Jo!",
+            "Ann",
+            &["Jo", "Joanna"],
+            json!([kinded("recipient", "Jo", "Jo", "person")]),
+            &[detected("Jo", 0, "person", 0.95)],
+            "Jo",
+        ),
+        [("Jo".to_owned(), Some("person"))]
+    );
 }

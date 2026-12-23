@@ -36,9 +36,13 @@ use tantivy::tokenizer::{TextAnalyzer, Token, TokenStream, Tokenizer};
 use unicode_normalization::char::is_combining_mark;
 use unicode_normalization::UnicodeNormalization;
 
+mod noun_stems;
 mod person_deixis;
+mod reference_words;
 
+pub use noun_stems::noun_stems;
 pub use person_deixis::{GrammaticalPerson, PersonDeixis};
+pub use reference_words::ReferenceWords;
 
 /// Registered analyzer for both lexical schemas' `TEXT` fields.
 pub const BRAIN_TOKENIZER_NAME: &str = "default";

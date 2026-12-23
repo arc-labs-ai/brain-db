@@ -24,6 +24,7 @@ use brain_core::nodes::{
     StructuralSlot, STATED_TIME_VALUE, UNNAMED_QUANTITY_KINDS,
 };
 use brain_core::time::Span;
+use brain_index::tantivy_shard::ReferenceWords;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -1370,6 +1371,13 @@ fn bind_holder(
             } else {
                 name.unwrap_or_else(|| words.trim())
             };
+            let reference_words = match input.source().and_then(SourceContext::lang) {
+                Some(language) => ReferenceWords::for_language(language),
+                None => ReferenceWords::active(),
+            };
+            if reference_words.is_some_and(|words| words.is_reference(name)) {
+                return None;
+            }
             CandidateEntity::named(quote, name, None).ok()?
         }
     };

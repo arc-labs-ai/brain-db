@@ -34,8 +34,8 @@ pub use retriever::{
     MemoryLexicalResult, RankedItem, RankedItemId, TantivyLexicalRetriever,
 };
 pub use tokenizer::{
-    active_lexical_language, build_analyzer, is_unsegmented_script, lexical_terms, BrainTokenizer,
-    GrammaticalPerson, PersonDeixis, BRAIN_TOKENIZER_NAME,
+    active_lexical_language, build_analyzer, is_unsegmented_script, lexical_terms, noun_stems,
+    BrainTokenizer, GrammaticalPerson, PersonDeixis, ReferenceWords, BRAIN_TOKENIZER_NAME,
 };
 
 /// Suffix for the directory holding the replacement index during a rebuild.
