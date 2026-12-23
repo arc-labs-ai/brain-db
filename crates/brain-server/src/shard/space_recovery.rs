@@ -53,10 +53,10 @@ use brain_metadata::memory_frames::MemoryFrameSink;
 use brain_metadata::{
     abort_space_retirement, apply_space_derivation_in_txn, check_space_entity_vectors,
     check_space_link, check_space_memory_vectors, check_space_statement_vectors,
-    commit_space_claim, commit_space_derivations, commit_space_entity_vectors, commit_space_link,
-    commit_space_memory_vectors, commit_space_statement_vectors, open_derived_vectors,
-    read_space_claim_receipt, read_space_derivation_receipt, read_space_encode_receipt,
-    read_space_txn_receipt,
+    commit_space_claim, commit_space_derivations_settling, commit_space_entity_vectors,
+    commit_space_link, commit_space_memory_vectors, commit_space_statement_vectors,
+    open_derived_vectors, read_space_claim_receipt, read_space_derivation_receipt,
+    read_space_encode_receipt, read_space_txn_receipt,
     recovery::memory::{SpaceRangeRefusal, SpaceTransactionEffects},
     select_active_space,
     space_edit::{commit_space_edit, read_space_edit_receipt, SpaceEditError},
@@ -1428,10 +1428,31 @@ impl ReplayGeneration {
         };
         let keys = &*self.entity_keys.insert(keys);
         if withdrawn.is_none() {
-            let txn = self.db.statement_write_txn().map_err(unavailable)?;
-            self.pin
-                .require_encode_owner(&self.db, &txn, self.namespace, self.placement)?;
-            let applied = commit_space_derivations(txn, record, keys, lsn).map_err(refused)?;
+            let (db, pin, namespace, placement) =
+                (&self.db, &self.pin, self.namespace, self.placement);
+            let applied = commit_space_derivations_settling(
+                || -> Result<_, ReplayFault> {
+                    let txn = db.statement_write_txn().map_err(unavailable)?;
+                    pin.require_encode_owner(db, &txn, namespace, placement)?;
+                    Ok(txn)
+                },
+                record,
+                keys,
+                lsn,
+            )
+            .map_err(|fault| match fault {
+                ReplayFault::Sink(error) => error,
+                ReplayFault::Derivation(error) => refused(error),
+            })?;
+            let left_out = applied.iter().filter(|member| member.is_err()).count();
+            if left_out > 0 {
+                debug!(
+                    wal_lsn = lsn.raw(),
+                    generation = %identity.generation(),
+                    entries = left_out,
+                    "space replay left out derivation entries their apply refused"
+                );
+            }
             let erased = (record.entries().len() - applied.len()) as u64;
             if erased > 0 {
                 debug!(
@@ -2708,6 +2729,25 @@ fn unavailable(error: impl std::fmt::Display) -> MetadataSinkError {
 /// that cause, naming the keystore or replica path that refused.
 fn custody_unavailable(error: CustodyOpenError) -> MetadataSinkError {
     MetadataSinkError::CustodyUnavailable(error.to_string())
+}
+
+/// Why a derivation record's replay stopped: the store or its owner, or the
+/// record itself.
+enum ReplayFault {
+    Sink(MetadataSinkError),
+    Derivation(SpaceDerivationError),
+}
+
+impl From<MetadataSinkError> for ReplayFault {
+    fn from(error: MetadataSinkError) -> Self {
+        Self::Sink(error)
+    }
+}
+
+impl From<SpaceDerivationError> for ReplayFault {
+    fn from(error: SpaceDerivationError) -> Self {
+        Self::Derivation(error)
+    }
 }
 
 #[cfg(test)]
@@ -6909,7 +6949,7 @@ define predicate met {
         }
 
         #[test]
-        fn derivation_replay_of_a_request_repeated_with_different_content_is_corruption() {
+        fn derivation_replay_of_a_request_repeated_with_different_content_writes_nothing() {
             let fixture = seeded();
             let identity = identity_of(&fixture);
             let record = record_of(
@@ -6928,14 +6968,11 @@ define predicate met {
             replay(&fixture, None, DERIVATION_LSN, &record).unwrap();
             let applied = (derived_state(&fixture), request_receipt(&fixture, 0x61));
 
-            let refused = replay(&fixture, None, Lsn(4), &conflicting).unwrap_err();
-            assert!(
-                matches!(
-                    &refused,
-                    MetadataSinkError::Corruption(detail)
-                        if detail.contains("repeated with different content")
-                ),
-                "{refused:?}"
+            replay(&fixture, None, Lsn(4), &conflicting).unwrap();
+            assert_eq!(
+                (derived_state(&fixture), request_receipt(&fixture, 0x61)),
+                applied,
+                "the repeated request is refused as the live apply refused it"
             );
             assert_eq!(
                 (derived_state(&fixture), request_receipt(&fixture, 0x61)),
@@ -7023,7 +7060,7 @@ define predicate met {
         }
 
         #[test]
-        fn derivation_replay_of_a_record_commits_every_entry_or_none() {
+        fn derivation_replay_leaves_out_the_entry_the_apply_refuses_and_commits_the_rest() {
             let fixture = seeded();
             let extraction = derivation(&fixture, "a meeting");
             let identity = extraction.identity();
@@ -7045,16 +7082,17 @@ define predicate met {
             replay(&fixture, None, DERIVATION_LSN, &record).unwrap();
             let committed = derived_state(&fixture);
 
-            let refused = replay(&fixture, None, Lsn(4), &conflicting).unwrap_err();
+            let receipt = request_receipt(&fixture, 0x61);
+            replay(&fixture, None, Lsn(4), &conflicting).unwrap();
             assert!(
-                matches!(&refused, MetadataSinkError::Corruption(_)),
-                "{refused:?}"
+                request_receipt(&fixture, 0x63).is_some(),
+                "the fresh request commits"
             );
             assert_eq!(derived_state(&fixture), committed);
             assert_eq!(
-                request_receipt(&fixture, 0x63),
-                None,
-                "the refused record commits none of its entries"
+                request_receipt(&fixture, 0x61),
+                receipt,
+                "the conflicting request is left out"
             );
         }
 

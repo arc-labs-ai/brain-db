@@ -115,61 +115,35 @@ fn one_refused_member_leaves_nothing_written_by_commit() {
 }
 
 #[test]
-fn check_and_restart_drops_the_refused_member_and_commits_the_rest() {
+fn a_settling_commit_applies_each_member_once_and_leaves_out_the_refused_one() {
     let (_dir, db, batch) = three();
     deactivate(&db, memory(2), false);
 
-    let txn = db.statement_write_txn().unwrap();
-    let results = check_space_derivations(&txn, &batch, &keys());
-    drop(txn);
-    assert_eq!(results.len(), 3);
-    assert!(matches!(
-        results[0].as_ref().unwrap().outcome(),
-        SpaceDerivationOutcome::Applied(_)
-    ));
-    assert!(matches!(
-        results[1],
-        Err(SpaceDerivationError::Assertion(
-            OwnerRefusal::SourceNotActive
-        ))
-    ));
-    assert_batch_rolled_back(&db);
-
     let mut begins = 0;
-    let checked = prepare_space_derivations_restarting(
+    let outcomes = commit_space_derivations_settling(
         || {
             begins += 1;
             Ok::<_, SpaceDerivationError>(db.statement_write_txn().unwrap())
         },
-        batch.len(),
-        |_, index| Ok(Ok(batch[index].clone())),
+        &batch[..],
         &keys(),
+        Lsn(9),
     )
     .unwrap();
     assert_eq!(begins, 2, "one restart after the one refusal");
-    assert_eq!(checked.accepted().collect::<Vec<_>>(), [0, 2]);
+    assert_eq!(outcomes.len(), 3);
     assert!(matches!(
-        checked.refused(),
-        [(
-            1,
-            SpaceDerivationError::Assertion(OwnerRefusal::SourceNotActive)
-        )]
+        outcomes[1],
+        Err(SpaceDerivationError::Assertion(
+            OwnerRefusal::SourceNotActive
+        ))
     ));
-    assert_batch_rolled_back(&db);
-
-    let survivors: Vec<SpaceDerivation> = checked
-        .into_parts()
-        .0
-        .into_iter()
-        .map(|(_, member)| member)
-        .collect();
-    let applied = commit_batch(&db, &survivors, 9).unwrap();
-    assert_eq!(applied.len(), 2);
-    for (member, derivation) in applied.iter().zip(&survivors) {
-        let SpaceDerivationOutcome::Applied(receipt) = member.outcome() else {
-            panic!("every survivor applies");
+    for index in [0, 2] {
+        let applied = outcomes[index].as_ref().expect("the other members apply");
+        let SpaceDerivationOutcome::Applied(receipt) = applied.outcome() else {
+            panic!("every other member applies");
         };
-        assert_eq!(receipt.origin(), derivation.origin());
+        assert_eq!(receipt.origin(), batch[index].origin());
         assert_eq!(receipt.lsn(), Lsn(9));
     }
     assert_eq!(len(&db, ENTITIES_TABLE), 2);
@@ -177,6 +151,23 @@ fn check_and_restart_drops_the_refused_member_and_commits_the_rest() {
     assert_eq!(len(&db, RECEIPTS), 2);
     assert_eq!(queued_memories(&db), [memory(2)]);
     assert_eq!(next_lsn(&db), Some(10));
+}
+
+#[test]
+fn a_settling_commit_whose_every_member_is_refused_writes_nothing() {
+    let (_dir, db, batch) = three();
+    for slot in 1..=3 {
+        deactivate(&db, memory(slot), false);
+    }
+    let outcomes = commit_space_derivations_settling(
+        || Ok::<_, SpaceDerivationError>(db.statement_write_txn().unwrap()),
+        &batch[..],
+        &keys(),
+        Lsn(9),
+    )
+    .unwrap();
+    assert!(outcomes.iter().all(Result::is_err));
+    assert_batch_rolled_back(&db);
 }
 
 #[test]

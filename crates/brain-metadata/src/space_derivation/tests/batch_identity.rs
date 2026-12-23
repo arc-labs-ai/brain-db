@@ -9,6 +9,7 @@ use super::liveness::vocabulary;
 use super::*;
 use crate::entity::ops::entity_get;
 use crate::recovery::memory::seal_encode_source_context;
+use brain_core::conflict_key::ConflictKeys;
 use brain_core::nodes::assertion_derivation::{
     AssertionCandidate, AssertionCandidateParts, CandidateEntity, CandidateEntityRef,
     CandidateOutcome, CandidatePredicate, CandidateRole, CandidateSlot, CitationRef, ComposeLimits,
@@ -206,7 +207,7 @@ impl Turn {
         &self,
         txn: &StatementWriteTransaction,
         vocabulary: &ActiveVocabulary,
-    ) -> Result<SpaceDerivation, SpaceDerivationError> {
+    ) -> Result<(SpaceDerivation, ConflictKeys), SpaceDerivationError> {
         let input = AdmissionInput::new(
             identity(),
             scope(),
@@ -217,57 +218,82 @@ impl Turn {
         )
         .unwrap();
         let prepared = prepare_assertion_set(txn, &keys(), vocabulary, input)?;
-        Ok({
-            let settlement = DerivationSettlement::Assertions(prepared);
-            SpaceDerivation::new(
-                identity(),
-                NAMESPACE,
-                DerivationOrigin::Extraction { memory_id: self.id },
-                Some(SUBJECT),
-                SessionId(4),
-                brain_core::derivation_order::DerivationStamp::new(
-                    brain_core::derivation_order::OriginKey::new(
-                        settlement.source_revision().unwrap_or(1),
+        let conflict_keys = result_keys(&prepared, &keys())?;
+        Ok((
+            {
+                let settlement = DerivationSettlement::Assertions(prepared);
+                SpaceDerivation::new(
+                    identity(),
+                    NAMESPACE,
+                    DerivationOrigin::Extraction { memory_id: self.id },
+                    Some(SUBJECT),
+                    SessionId(4),
+                    brain_core::derivation_order::DerivationStamp::new(
+                        brain_core::derivation_order::OriginKey::new(
+                            settlement.source_revision().unwrap_or(1),
+                        )
+                        .unwrap(),
+                        AT,
                     )
                     .unwrap(),
-                    AT,
+                    settlement,
                 )
-                .unwrap(),
-                settlement,
-            )
-        }
-        .unwrap())
+            }
+            .unwrap(),
+            conflict_keys,
+        ))
     }
 }
 
-/// Prepares and checks `turns` as one batch, then commits the accepted
-/// members; returns each turn's refusal, if any.
+/// Settles `turns` as the writer settles one batch: every member pending is
+/// prepared against the rows committed so far, a member that read a key a
+/// pending member before it writes waits, the rest commit once as one record,
+/// and the waiting members repeat. Returns each turn's refusal, if any.
 fn settle_batch(
     db: &crate::MetadataDb,
     vocabulary: &ActiveVocabulary,
     turns: &[Turn],
 ) -> Vec<Option<String>> {
-    let checked = prepare_space_derivations_restarting(
-        || Ok::<_, SpaceDerivationError>(db.statement_write_txn().unwrap()),
-        turns.len(),
-        |txn, index| Ok(turns[index].derive(txn, vocabulary)),
-        &keys(),
-    )
-    .unwrap();
-    let (accepted, refused) = checked.into_parts();
-    let members: Vec<SpaceDerivation> = accepted.into_iter().map(|(_, member)| member).collect();
-    if !members.is_empty() {
-        commit_space_derivations(
-            db.statement_write_txn().unwrap(),
-            &members[..],
-            &keys(),
-            Lsn(9),
-        )
-        .unwrap();
-    }
     let mut outcome = vec![None; turns.len()];
-    for (index, error) in refused {
-        outcome[index] = Some(error.to_string());
+    let mut pending: Vec<usize> = (0..turns.len()).collect();
+    let mut lsn = 9;
+    while !pending.is_empty() {
+        let txn = db.statement_write_txn().unwrap();
+        let mut before: Vec<ConflictKeys> = Vec::new();
+        let mut members = Vec::new();
+        let mut waiting = Vec::new();
+        for &index in &pending {
+            match turns[index].derive(&txn, vocabulary) {
+                Ok((member, keys)) => {
+                    if before.iter().any(|earlier| keys.reads_writes_of(earlier)) {
+                        waiting.push(index);
+                    } else {
+                        members.push((index, member));
+                    }
+                    before.push(keys);
+                }
+                Err(error) => outcome[index] = Some(error.to_string()),
+            }
+        }
+        drop(txn);
+        let derivations: Vec<SpaceDerivation> =
+            members.iter().map(|(_, member)| member.clone()).collect();
+        if !derivations.is_empty() {
+            let applied = commit_space_derivations_settling(
+                || Ok::<_, SpaceDerivationError>(db.statement_write_txn().unwrap()),
+                &derivations[..],
+                &keys(),
+                Lsn(lsn),
+            )
+            .unwrap();
+            for ((index, _), applied) in members.iter().zip(applied) {
+                if let Err(error) = applied {
+                    outcome[*index] = Some(error.to_string());
+                }
+            }
+        }
+        lsn += 1;
+        pending = waiting;
     }
     outcome
 }

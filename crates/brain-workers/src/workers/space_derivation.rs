@@ -8,6 +8,9 @@ use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use brain_core::commit_counts::HeldBack;
+use brain_core::conflict_key::ConflictKeys;
+use brain_core::derivation_order::OriginKey;
 use brain_core::nodes::assertion_derivation::{
     AnsweredQuestion, ComposedAssertions, DerivationAttemptContext, DerivationReceipt,
     DetectedSpans, StageState,
@@ -281,6 +284,61 @@ pub enum DerivationMemberOutcome {
     Stale,
     /// The member was refused without affecting other members.
     Refused(String),
+    /// The member was prepared but commits only in a later batch, after the
+    /// writes it waits for ([`HeldBack`]); `keys` are what its preparation
+    /// read and wrote, and `member` is handed back to commit again, prepared
+    /// then against the rows committed by then.
+    HeldBack {
+        cause: HeldBack,
+        keys: ConflictKeys,
+        member: Box<SpaceDerivationMember>,
+    },
+}
+
+/// What the members of one commit batch commit behind, besides each other:
+/// the earliest write of the space ordered before them whose result the
+/// extractor has not seen, and the results it holds back with their keys.
+/// A member whose preparation took an order-sensitive identity path commits
+/// only when no write ordered before it is unseen; a member whose keys meet
+/// those of a held result ordered before it waits for that result.
+#[derive(Clone, Debug, Default)]
+pub struct CommitGate {
+    unseen_from: Option<OriginKey>,
+    held: Vec<(OriginKey, ConflictKeys)>,
+}
+
+impl CommitGate {
+    /// A gate behind the earliest unseen write `unseen_from`, if any, and the
+    /// `held` results with their origins.
+    #[must_use]
+    pub fn new(unseen_from: Option<OriginKey>, held: Vec<(OriginKey, ConflictKeys)>) -> Self {
+        Self { unseen_from, held }
+    }
+
+    /// Whether a write ordered before `origin` is unseen.
+    #[must_use]
+    pub fn unseen_before(&self, origin: OriginKey) -> bool {
+        self.unseen_from.is_some_and(|unseen| unseen < origin)
+    }
+
+    /// This gate with `more` held results added.
+    #[must_use]
+    pub fn holding(&self, more: impl IntoIterator<Item = (OriginKey, ConflictKeys)>) -> Self {
+        let mut held = self.held.clone();
+        held.extend(more);
+        Self {
+            unseen_from: self.unseen_from,
+            held,
+        }
+    }
+
+    /// The keys of the held results ordered before `origin`.
+    pub fn held_before(&self, origin: OriginKey) -> impl Iterator<Item = &ConflictKeys> {
+        self.held
+            .iter()
+            .filter(move |(held, _)| *held < origin)
+            .map(|(_, keys)| keys)
+    }
 }
 
 /// Completed model outputs for admission, or the receipt for a failed attempt.
@@ -548,6 +606,7 @@ pub trait SpaceDerivationPort {
         &self,
         target: SpaceDerivationTarget,
         members: Vec<SpaceDerivationMember>,
+        gate: CommitGate,
     ) -> PortFuture<'_, Vec<DerivationMemberOutcome>>;
     /// Settle the still-inactive prefix of a stale batch, subject to the same
     /// bounds as a derivation batch. The first reactivated memory and the

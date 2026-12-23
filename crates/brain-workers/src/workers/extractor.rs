@@ -73,9 +73,9 @@ use super::space_backoff::{
 };
 use super::space_entity_index::{SpaceEntityIndexPort, SpaceEntityPhase};
 use super::{
-    ActiveDerivationInput, DerivationMemberOutcome, SpaceDerivationCommitted, SpaceDerivationInput,
-    SpaceDerivationMember, SpaceDerivationPort, SpaceDerivationPortError, SpaceDerivationStages,
-    SpaceDerivationTarget,
+    ActiveDerivationInput, CommitGate, DerivationMemberOutcome, SpaceDerivationCommitted,
+    SpaceDerivationInput, SpaceDerivationMember, SpaceDerivationPort, SpaceDerivationPortError,
+    SpaceDerivationStages, SpaceDerivationTarget,
 };
 use brain_core::nodes::assertion_derivation::{
     AdmitFailure, ComposeFailure, ComposeLimits, ComposedAssertions, DerivationError,
@@ -156,13 +156,18 @@ use crate::worker::Worker;
 use brain_planner::executor::context::NamespaceStores;
 use futures_lite::future::block_on;
 
+mod commit_scheduler;
 mod kept_compositions;
 mod offer_check;
 mod space_metrics;
 mod space_permits;
 mod space_wants;
 
+use brain_core::commit_counts::HeldBack;
+use brain_core::conflict_key::ConflictKeys;
+use brain_core::derivation_order::OriginKey;
 use brain_llm::providers::limiter::ProviderSlots;
+use commit_scheduler::CommitScheduler;
 use kept_compositions::{KeptComposition, KeptCompositions};
 use offer_check::{
     mark_restated, offer_is_stale, reads_offer, replaces_first, uncited_restatements, MemoryWords,
@@ -2687,10 +2692,15 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
         (report, advanced)
     }
 
-    async fn commit_ordered(
+    /// Commits the lane's results as they finish. A result commits in the
+    /// next batch unless the owner holds it back; a held result waits in the
+    /// lane's [`CommitScheduler`] for exactly the writes it depends on, and
+    /// any still held when the lane ends stays queued with its stage results
+    /// kept.
+    async fn commit_ordered<'s>(
         &self,
         lane: &SpaceLane,
-        receivers: &flume::Receiver<SpaceReceiver<'_>>,
+        receivers: &flume::Receiver<SpaceReceiver<'s>>,
         report: &mut SpacePhaseReport,
     ) -> Result<SpaceProgress, SpaceDerivationPortError> {
         for ids in lane.stale.chunks(MAX_DERIVATIONS_PER_RECORD) {
@@ -2699,67 +2709,165 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
             }
             commit_stale_batch(self.worker, self.ctx, self.port, lane.target, ids, report).await?;
         }
-        let ordered = receivers.stream().then(|(input, receive)| async move {
-            (input, receive.await.unwrap_or(SpaceTaskResult::Deferred))
-        });
-        let mut ready = std::pin::pin!(ordered.ready_chunks(MAX_DERIVATIONS_PER_RECORD));
-        let settled = 'chunks: {
-            while let Some(chunk) = ready.next().await {
-                let consumed = chunk.len();
-                let consumed_bytes = chunk.iter().map(|(input, _)| self.charge(input)).sum();
-                if self.ctx.is_shutdown() {
-                    self.keep_all_unsettled(lane.target, chunk);
-                    break 'chunks Ok(SpaceProgress::Blocked);
+        let mut scheduler = CommitScheduler::new(None);
+        let mut running: FuturesUnordered<
+            LocalBoxFuture<'s, (Rc<ActiveDerivationInput>, SpaceTaskResult<'s>)>,
+        > = FuturesUnordered::new();
+        let mut holds: HashMap<MemoryId, PreparationHold<'s>> = HashMap::new();
+        let mut launching = true;
+        let mut settled = Ok(SpaceProgress::Advanced);
+        'lane: loop {
+            let next = if running.is_empty() {
+                if !launching {
+                    break 'lane;
                 }
-                let mut batch = Vec::with_capacity(chunk.len());
-                let mut holds = Vec::with_capacity(chunk.len());
-                let mut outcome = Ok(SpaceProgress::Advanced);
-                let mut chunk = chunk.into_iter();
-                for (input, result) in chunk.by_ref() {
-                    match result {
-                        SpaceTaskResult::Prepared {
-                            member,
-                            ordered,
-                            hold,
-                        } => {
-                            batch.push((input, *member, ordered));
-                            holds.push(hold);
-                        }
-                        SpaceTaskResult::Deferred => {
-                            outcome = Ok(SpaceProgress::Blocked);
-                            break;
-                        }
-                        SpaceTaskResult::Skipped => report.deferred += 1,
-                        SpaceTaskResult::BackingOff => report.backing_off += 1,
-                        SpaceTaskResult::Fault(error) => {
-                            outcome = Err(error);
-                            break;
-                        }
+                LaneEvent::Launched(receivers.recv_async().await.ok())
+            } else if launching {
+                async { LaneEvent::Launched(receivers.recv_async().await.ok()) }
+                    .or(async { LaneEvent::Finished(running.next().await.map(Box::new)) })
+                    .await
+            } else {
+                LaneEvent::Finished(running.next().await.map(Box::new))
+            };
+            let mut finished = Vec::new();
+            match next {
+                LaneEvent::Launched(Some((input, receive))) => {
+                    if let Some(origin) = input_origin(&input) {
+                        scheduler.launched(origin);
                     }
+                    running.push(Box::pin(async move {
+                        (input, receive.await.unwrap_or(SpaceTaskResult::Deferred))
+                    }));
+                    continue 'lane;
                 }
-                self.keep_all_unsettled(lane.target, chunk);
-                if !matches!(outcome, Ok(SpaceProgress::Advanced)) {
-                    lane.admission.close();
+                LaneEvent::Launched(None) => {
+                    launching = false;
+                    continue 'lane;
                 }
-                if !batch.is_empty() {
-                    match commit_space_batch(self, lane.target, batch, report).await {
-                        Ok(SpaceProgress::Advanced) => {}
-                        blocked => break 'chunks blocked,
+                LaneEvent::Finished(Some(result)) => finished.push(*result),
+                LaneEvent::Finished(None) => continue 'lane,
+            }
+            while let Some(Some(result)) = futures_util::FutureExt::now_or_never(running.next()) {
+                finished.push(result);
+            }
+            if self.ctx.is_shutdown() {
+                self.keep_all_unsettled(lane.target, finished);
+                settled = Ok(SpaceProgress::Blocked);
+                break 'lane;
+            }
+            let mut ready = Vec::new();
+            for (input, result) in finished {
+                // A consumed result leaves the lane's unsettled rows; a
+                // prepared one keeps its preparation permit until it commits
+                // or is kept.
+                self.release(lane, 1, self.charge(&input));
+                let origin = input_origin(&input);
+                if let Some(origin) = origin {
+                    scheduler.finished(origin);
+                }
+                let uncommitted = match result {
+                    SpaceTaskResult::Prepared {
+                        member,
+                        ordered,
+                        hold,
+                    } => {
+                        holds.insert(input.memory_id(), hold);
+                        ready.push((input, *member, ordered));
+                        continue;
                     }
-                }
-                drop(holds);
-                self.release(lane, consumed, consumed_bytes);
-                if !matches!(outcome, Ok(SpaceProgress::Advanced)) {
-                    break 'chunks outcome;
+                    SpaceTaskResult::Deferred => {
+                        lane.admission.close();
+                        if settled.is_ok() {
+                            settled = Ok(SpaceProgress::Blocked);
+                        }
+                        true
+                    }
+                    SpaceTaskResult::Skipped => {
+                        report.deferred += 1;
+                        true
+                    }
+                    SpaceTaskResult::BackingOff => {
+                        report.backing_off += 1;
+                        true
+                    }
+                    SpaceTaskResult::Fault(error) => {
+                        lane.admission.close();
+                        settled = Err(error);
+                        true
+                    }
+                };
+                if let (true, Some(origin)) = (uncommitted, origin) {
+                    scheduler.left_uncommitted(origin);
                 }
             }
-            Ok(SpaceProgress::Advanced)
-        };
+            if settled.is_err() {
+                for (input, member, _) in ready {
+                    keep_member(self.worker, lane.target, &input, member);
+                    holds.remove(&input.memory_id());
+                }
+                break 'lane;
+            }
+            loop {
+                ready.extend(scheduler.take_ready().into_iter().map(|(_, settle)| settle));
+                if ready.is_empty() {
+                    break;
+                }
+                ready.sort_by_key(|(input, _, _)| input_origin(input));
+                let batch: Vec<_> = ready
+                    .drain(..ready.len().min(MAX_DERIVATIONS_PER_RECORD))
+                    .collect();
+                let members: Vec<_> = batch
+                    .iter()
+                    .map(|(input, _, _)| input.memory_id())
+                    .collect();
+                let gate = scheduler.gate();
+                let mut held = Vec::new();
+                let progress =
+                    commit_space_batch(self, lane.target, batch, &gate, &mut held, report).await;
+                let held_ids: HashSet<MemoryId> = held
+                    .iter()
+                    .map(|((input, _, _), _, _): &HeldSettle<'_>| input.memory_id())
+                    .collect();
+                for ((settle, cause, keys), origin) in held.into_iter().map(|held| {
+                    let origin = input_origin(&held.0 .0);
+                    (held, origin)
+                }) {
+                    match origin {
+                        Some(origin) => scheduler.hold(origin, cause, keys, settle),
+                        None => keep_member(self.worker, lane.target, &settle.0, settle.1),
+                    }
+                }
+                for id in members {
+                    if !held_ids.contains(&id) {
+                        holds.remove(&id);
+                    }
+                }
+                if !matches!(progress, Ok(SpaceProgress::Advanced)) {
+                    lane.admission.close();
+                    settled = progress;
+                    for (input, member, _) in ready {
+                        keep_member(self.worker, lane.target, &input, member);
+                        holds.remove(&input.memory_id());
+                    }
+                    break 'lane;
+                }
+            }
+        }
         // Results that finished behind the point where settlement stopped
         // are kept for the members' next attempt.
-        while let Some(Some(chunk)) = futures_util::FutureExt::now_or_never(ready.next()) {
-            self.keep_all_unsettled(lane.target, chunk);
+        while let Some(Some((input, result))) =
+            futures_util::FutureExt::now_or_never(running.next())
+        {
+            self.keep_unsettled(lane.target, &input, result);
+            self.release(lane, 1, self.charge(&input));
         }
+        if scheduler.holds() && matches!(settled, Ok(SpaceProgress::Advanced)) {
+            settled = Ok(SpaceProgress::Blocked);
+        }
+        for (input, member, _) in scheduler.take_all() {
+            keep_member(self.worker, lane.target, &input, member);
+        }
+        drop(holds);
         settled
     }
 
@@ -3102,6 +3210,38 @@ fn receipt_refusal(error: DerivationError) -> SpaceDerivationPortError {
 }
 
 /// A memory the pipeline settled, waiting for its commit.
+/// What a lane waits on next: a row launched or a result finished.
+enum LaneEvent<'s> {
+    Launched(Option<SpaceReceiver<'s>>),
+    Finished(Option<Box<(Rc<ActiveDerivationInput>, SpaceTaskResult<'s>)>>),
+}
+
+/// One round's members, what they commit behind, and where the round hands
+/// the members the owner holds back.
+struct Round<'h, 'a> {
+    members: Vec<SpaceSettle<'a>>,
+    gate: CommitGate,
+    held: &'h mut Vec<HeldSettle<'a>>,
+}
+
+/// A result the owner held back, with why it waits and the keys its
+/// preparation reported.
+type HeldSettle<'a> = (SpaceSettle<'a>, HeldBack, ConflictKeys);
+
+/// `gate` with the results a batch already held back: a later member waits
+/// for them as for the lane's held results.
+fn held_gate(gate: &CommitGate, held: &[HeldSettle<'_>]) -> CommitGate {
+    gate.holding(
+        held.iter()
+            .filter_map(|((input, _, _), _, keys)| Some((input_origin(input)?, keys.clone()))),
+    )
+}
+
+/// The write a row derives from: its source revision.
+fn input_origin(input: &ActiveDerivationInput) -> Option<OriginKey> {
+    OriginKey::new(input.attempt().source_revision())
+}
+
 type SpaceSettle<'a> = (
     Rc<ActiveDerivationInput>,
     SpaceDerivationMember,
@@ -3257,6 +3397,7 @@ async fn commit_stale_batch(
                     "stale extraction settlement refused",
                 );
             }
+            DerivationMemberOutcome::HeldBack { .. } => report.deferred += 1,
         }
     }
     Ok(())
@@ -3274,6 +3415,8 @@ async fn commit_space_batch<'a, F: Fn() -> u64>(
     cycle: &'a SpaceCycle<'_, F>,
     target: SpaceDerivationTarget,
     round: Vec<SpaceSettle<'a>>,
+    gate: &CommitGate,
+    held: &mut Vec<HeldSettle<'a>>,
     report: &mut SpacePhaseReport,
 ) -> Result<SpaceProgress, SpaceDerivationPortError> {
     let SpaceCycle {
@@ -3312,7 +3455,19 @@ async fn commit_space_batch<'a, F: Fn() -> u64>(
         let progress = while_recomposing(
             &mut running,
             &mut recomposed,
-            commit_space_round(worker, ctx, *port, target, sub_round, &cycle.now, report),
+            commit_space_round(
+                worker,
+                ctx,
+                *port,
+                target,
+                Round {
+                    members: sub_round,
+                    gate: held_gate(gate, held),
+                    held: &mut *held,
+                },
+                &cycle.now,
+                report,
+            ),
         )
         .await;
         if !matches!(progress, Ok(SpaceProgress::Advanced)) {
@@ -3333,7 +3488,20 @@ async fn commit_space_batch<'a, F: Fn() -> u64>(
     }
     recomposed.sort_unstable_by_key(|(position, _)| *position);
     let recomposed = recomposed.into_iter().map(|(_, settle)| settle).collect();
-    commit_space_round(worker, ctx, *port, target, recomposed, &cycle.now, report).await
+    commit_space_round(
+        worker,
+        ctx,
+        *port,
+        target,
+        Round {
+            members: recomposed,
+            gate: held_gate(gate, held),
+            held,
+        },
+        &cycle.now,
+        report,
+    )
+    .await
 }
 
 type Recomposing<'a> =
@@ -3574,17 +3742,24 @@ fn count_uncited_restatement(
     );
 }
 
-/// Commit one round in input order. The owner answers a prefix of a batch.
-/// Stale and unanswered attempts stay queued.
-async fn commit_space_round(
+/// Commit one round in input order behind `gate`. A member the owner holds
+/// back is handed to `held`; a refused attempt settled as failed commits
+/// again in the next batch of the round. The owner answers a prefix of a
+/// batch; stale and unanswered attempts stay queued.
+async fn commit_space_round<'a>(
     worker: &ExtractorWorker,
     ctx: &WorkerContext,
     port: &dyn SpaceDerivationPort,
     target: SpaceDerivationTarget,
-    mut round: Vec<SpaceSettle<'_>>,
+    round: Round<'_, 'a>,
     now: &impl Fn() -> u64,
     report: &mut SpacePhaseReport,
 ) -> Result<SpaceProgress, SpaceDerivationPortError> {
+    let Round {
+        members: mut round,
+        gate,
+        held,
+    } = round;
     let mut answered_all = true;
     while !round.is_empty() {
         if ctx.is_shutdown() {
@@ -3613,7 +3788,7 @@ async fn commit_space_round(
             members.push(member);
         }
         report.batches += 1;
-        let outcomes = match port.commit_batch(target, members).await {
+        let outcomes = match port.commit_batch(target, members, gate.clone()).await {
             Ok(outcomes) => outcomes,
             Err(error) => {
                 let outcome = if matches!(error, SpaceDerivationPortError::QueueFull { .. }) {
@@ -3671,7 +3846,8 @@ async fn commit_space_round(
             let outcome = match outcomes.get(index) {
                 Some(DerivationMemberOutcome::Committed(_)) => TimingOutcome::Success,
                 Some(DerivationMemberOutcome::Refused(_)) => TimingOutcome::Failed,
-                Some(DerivationMemberOutcome::Stale) | None => TimingOutcome::Deferred,
+                Some(DerivationMemberOutcome::Stale | DerivationMemberOutcome::HeldBack { .. })
+                | None => TimingOutcome::Deferred,
             };
             timing.finish(at, outcome);
         }
@@ -3700,6 +3876,13 @@ async fn commit_space_round(
                     worker.space_retries.lock().remove(target, id);
                     report.deferred += 1;
                     report.stale += 1;
+                }
+                DerivationMemberOutcome::HeldBack {
+                    cause,
+                    keys,
+                    member,
+                } => {
+                    held.push(((input, *member, timing), cause, keys));
                 }
                 DerivationMemberOutcome::Refused(reason) => {
                     warn!(
@@ -16484,10 +16667,13 @@ define kind audit_entry {
         use crate::worker::Worker;
         use crate::workers::space_backoff::{NO_CREDENTIAL_RETRY_MS, SPACE_BACKOFF_CAPACITY};
         use crate::workers::space_derivation::{
-            DerivationMemberOutcome, PortFuture, SpaceDerivationCommitted, SpaceDerivationInput,
-            SpaceDerivationMember, SpaceDerivationPort, SpaceDerivationPortError,
-            SpaceDerivationStages, SpaceDerivationTarget,
+            CommitGate, DerivationMemberOutcome, PortFuture, SpaceDerivationCommitted,
+            SpaceDerivationInput, SpaceDerivationMember, SpaceDerivationPort,
+            SpaceDerivationPortError, SpaceDerivationStages, SpaceDerivationTarget,
         };
+        use brain_core::commit_counts::HeldBack;
+        use brain_core::conflict_key::ConflictKeys;
+        use brain_core::derivation_order::OriginKey;
 
         fn target() -> SpaceDerivationTarget {
             SpaceDerivationTarget::new(NamespaceId::from(7), SpaceId::from([0x5A; 16]))
@@ -16629,6 +16815,10 @@ define kind audit_entry {
             commit_fault: Cell<Option<fn() -> SpaceDerivationPortError>>,
             refused_targets: RefCell<HashSet<SpaceDerivationTarget>>,
             member_refusals: RefCell<HashMap<MemoryId, String>>,
+            /// Memories whose preparation takes an order-sensitive identity
+            /// path: the owner holds each back while a write before it is
+            /// unseen.
+            order_sensitive: RefCell<HashSet<MemoryId>>,
             refuse_abandonments: Cell<bool>,
             answer_limit: Cell<Option<usize>>,
             calls: RefCell<Vec<Call>>,
@@ -16666,6 +16856,7 @@ define kind audit_entry {
                     commit_fault: Cell::new(None),
                     refused_targets: RefCell::new(HashSet::new()),
                     member_refusals: RefCell::new(HashMap::new()),
+                    order_sensitive: RefCell::new(HashSet::new()),
                     refuse_abandonments: Cell::new(false),
                     answer_limit: Cell::new(None),
                     calls: RefCell::new(Vec::new()),
@@ -16823,9 +17014,22 @@ define kind audit_entry {
                 &self,
                 target: SpaceDerivationTarget,
                 settlements: Vec<SpaceDerivationMember>,
+                gate: CommitGate,
             ) -> PortFuture<'_, Vec<DerivationMemberOutcome>> {
                 Box::pin(async move {
-                    let members: Vec<Member> = settlements
+                    let mut held = Vec::new();
+                    let mut settled = Vec::new();
+                    for (index, member) in settlements.into_iter().enumerate() {
+                        let waits = self.order_sensitive.borrow().contains(&member.memory_id())
+                            && OriginKey::new(member.attempt().source_revision())
+                                .is_some_and(|origin| gate.unseen_before(origin));
+                        if waits {
+                            held.push((index, member));
+                        } else {
+                            settled.push(member);
+                        }
+                    }
+                    let members: Vec<Member> = settled
                         .into_iter()
                         .map(|member| {
                             self.schema_ids
@@ -16932,6 +17136,16 @@ define kind audit_entry {
                                 Vec::new(),
                             ),
                         ));
+                    }
+                    for (index, member) in held {
+                        outcomes.insert(
+                            index.min(outcomes.len()),
+                            DerivationMemberOutcome::HeldBack {
+                                cause: HeldBack::Order,
+                                keys: ConflictKeys::Space,
+                                member: Box::new(member),
+                            },
+                        );
                     }
                     Ok(outcomes)
                 })
@@ -17617,7 +17831,7 @@ define kind audit_entry {
         }
 
         #[test]
-        fn space_drain_commits_in_lsn_order_when_composition_finishes_out_of_order() {
+        fn space_drain_commits_each_result_as_it_finishes_in_write_order_within_a_batch() {
             let mut env = setup(None);
             env.worker.space_permit_limits = SpacePermitLimits::fixture(3, memories(64));
             let (composer, release) = GatedComposer::install(&mut env, 1..=3);
@@ -17647,24 +17861,27 @@ define kind audit_entry {
                     .await
                     .is_none());
                 assert_eq!(*composer.finished.borrow(), [3, 1]);
-                assert!(port.commits().is_empty());
+                assert_eq!(
+                    port.batches(),
+                    [vec![complete_member(3), complete_member(1)]],
+                    "finished results commit without waiting for the earlier write"
+                );
                 release[&2].try_send(Ok(())).unwrap();
 
                 assert_eq!(cycle.await.settled, 3);
                 assert_eq!(
                     port.batches(),
-                    [vec![
-                        complete_member(2),
-                        complete_member(3),
-                        complete_member(1)
-                    ]]
+                    [
+                        vec![complete_member(3), complete_member(1)],
+                        vec![complete_member(2)]
+                    ]
                 );
                 assert!(port.queued(target()).is_empty());
             });
         }
 
         #[test]
-        fn space_drain_commits_a_failed_middle_receipt_in_its_lsn_slot() {
+        fn space_drain_commits_a_failed_receipt_in_write_order_with_the_results_beside_it() {
             let mut env = setup(None);
             env.worker.space_permit_limits = SpacePermitLimits::fixture(3, memories(64));
             let (composer, release) = GatedComposer::install(&mut env, 1..=3);
@@ -17685,22 +17902,19 @@ define kind audit_entry {
                     .await
                     .is_none());
                 assert_eq!(*composer.finished.borrow(), [2, 3]);
-                assert!(port.commits().is_empty());
+                let failed = Member {
+                    memory_id: input(2).memory_id(),
+                    abandoned: Some("assertion composition failed".into()),
+                    entities: 0,
+                };
+                assert_eq!(port.batches(), [vec![failed.clone(), complete_member(3)]]);
                 release[&1].try_send(Ok(())).unwrap();
 
                 let report = cycle.await;
                 assert_eq!((report.settled, report.abandoned), (3, 1));
                 assert_eq!(
                     port.batches(),
-                    [vec![
-                        complete_member(1),
-                        Member {
-                            memory_id: input(2).memory_id(),
-                            abandoned: Some("assertion composition failed".into()),
-                            entities: 0,
-                        },
-                        complete_member(3),
-                    ]]
+                    [vec![failed, complete_member(3)], vec![complete_member(1)]]
                 );
                 let failed = port.failure_receipts.borrow();
                 assert_eq!(failed.len(), 1);
@@ -17815,8 +18029,15 @@ define kind audit_entry {
                     .await
                     .is_none());
                 assert_eq!(*composer.finished.borrow(), [2]);
-                assert_eq!(*composer.started.borrow(), [1, 2]);
-                assert!(port.commits().is_empty());
+                assert_eq!(port.batches(), [vec![complete_member(2)]]);
+                assert!(futures_lite::future::poll_once(cycle.as_mut())
+                    .await
+                    .is_none());
+                assert_eq!(
+                    *composer.started.borrow(),
+                    [1, 2, 3],
+                    "a committed result frees its permit for the next memory"
+                );
 
                 for slot in [1, 3, 4, 5] {
                     release[&slot].try_send(Ok(())).unwrap();
@@ -17998,24 +18219,26 @@ define kind audit_entry {
                     .await
                     .is_none());
                 assert_eq!(composer.active.get(), 1);
+                assert_eq!(
+                    port.batches(),
+                    [vec![complete_member(1)], vec![complete_member(3)]]
+                );
 
                 env.ctx.shutdown.store(true, Ordering::Relaxed);
                 let report = cycle.await;
-                assert_eq!((report.settled, report.deferred), (1, 2));
+                assert_eq!((report.settled, report.deferred), (2, 1));
                 assert_eq!(composer.active.get(), 0);
                 assert_eq!(env.worker.space_retries.lock().len, 0);
-                assert_eq!(
-                    port.queued(target()),
-                    [input(2).memory_id(), input(3).memory_id()]
-                );
+                assert_eq!(port.queued(target()), [input(2).memory_id()]);
 
                 let restarted = setup(None);
-                assert_eq!(run_phase(&restarted, &port, || 0).await.settled, 2);
+                assert_eq!(run_phase(&restarted, &port, || 0).await.settled, 1);
                 assert_eq!(
                     port.batches(),
                     [
                         vec![complete_member(1)],
-                        vec![complete_member(2), complete_member(3)]
+                        vec![complete_member(3)],
+                        vec![complete_member(2)]
                     ]
                 );
                 assert!(port.queued(target()).is_empty());
@@ -19149,8 +19372,9 @@ define kind audit_entry {
             });
         }
 
-        /// A member whose composition finished behind a deferred member is
-        /// not composed again: its next attempt resumes from the result.
+        /// An order-sensitive member whose composition finished behind a
+        /// deferred member waits for it and is not composed again: its next
+        /// attempt resumes from the result.
         #[test]
         fn a_member_finished_behind_a_deferred_member_settles_without_composing_again() {
             let mut env = setup(None);
@@ -19159,6 +19383,9 @@ define kind audit_entry {
                 env.running.clone(),
                 vec![(target(), vec![input(1), input(2)])],
             );
+            port.order_sensitive
+                .borrow_mut()
+                .insert(input(2).memory_id());
             glommio::LocalExecutor::default().run(async {
                 release[&2].try_send(Ok(())).unwrap();
                 release[&1].try_send(Err(ComposeFailure::Deferred)).unwrap();
@@ -19190,6 +19417,9 @@ define kind audit_entry {
                 env.running.clone(),
                 vec![(target(), vec![input(1), input(2)])],
             );
+            port.order_sensitive
+                .borrow_mut()
+                .insert(input(2).memory_id());
             glommio::LocalExecutor::default().run(async {
                 release[&2].try_send(Ok(())).unwrap();
                 release[&1].try_send(Err(ComposeFailure::Deferred)).unwrap();
@@ -20315,24 +20545,16 @@ define kind audit_entry {
         fn space_drain_unanswered_members_stay_ahead_of_later_work() {
             let mut env = setup(None);
             env.worker.space_permit_limits = SpacePermitLimits::fixture(2, memories(64));
-            let (composer, release) = GatedComposer::install(&mut env, 1..=3);
+            let (_composer, release) = GatedComposer::install(&mut env, 1..=3);
             let port = FakePort::new(
                 env.running.clone(),
                 vec![(target(), vec![input(1), input(2), input(3)])],
             );
             port.answer_limit.set(Some(1));
             glommio::LocalExecutor::default().run(async {
-                let mut cycle = std::pin::pin!(run_phase(&env, &port, || 0));
-                assert!(futures_lite::future::poll_once(cycle.as_mut())
-                    .await
-                    .is_none());
                 release[&2].try_send(Ok(())).unwrap();
-                assert!(futures_lite::future::poll_once(cycle.as_mut())
-                    .await
-                    .is_none());
-                assert_eq!(*composer.finished.borrow(), [2]);
                 release[&1].try_send(Ok(())).unwrap();
-                let report = cycle.await;
+                let report = run_phase(&env, &port, || 0).await;
                 assert_eq!((report.settled, report.deferred), (1, 2));
             });
             assert_eq!(

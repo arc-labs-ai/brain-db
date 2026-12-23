@@ -7,7 +7,7 @@ use brain_core::nodes::assertion_derivation::{
 use brain_workers::workers::{DerivationMemberOutcome, SpaceDerivationPort as _};
 
 use super::super::adapters::SpaceDerivationAdapter;
-use super::derivation::{encode, target};
+use super::derivation::{commit_alone, commit_until_settled, encode, target};
 use super::*;
 
 /// `input`'s attempt holding a derivation generation the owner never
@@ -43,9 +43,10 @@ fn a_superseded_attempt_answers_stale_while_the_rest_of_its_batch_commits() {
     let fixture = Fixture::with_assertion_schema();
     run_on_shard(move || async move {
         let (owner, drain) = fixture.owner();
-        for slot in 1..=3 {
+        for slot in 1..=4 {
             encode(&fixture, &owner, &drain, slot, slot + 1).await;
         }
+        commit_alone(&fixture, &owner, &drain, 4, 6).await;
         let first = target(&fixture, fixture.first);
         let mut members = Vec::new();
         for slot in 1..=3 {
@@ -56,32 +57,9 @@ fn a_superseded_attempt_answers_stale_while_the_rest_of_its_batch_commits() {
                 .unwrap();
             let input = inputs.pop().unwrap();
             let input = if slot == 1 { superseded(&input) } else { input };
-            members.push(AssertionFixture::ORGANIZATION.member(&input));
+            members.push(AssertionFixture::unrelated(slot).member(&input));
         }
-        let adapter = SpaceDerivationAdapter::new(owner.clone());
-        let commit =
-            glommio::spawn_local(async move { adapter.commit_batch(first, members).await });
-
-        let message = drain.recv_async().await.unwrap();
-        let [record] = message.records.as_slice() else {
-            panic!("a derivation batch issues one WAL record");
-        };
-        let payload =
-            brain_storage::wal::payload::SpaceDerivationPayload::decode(&record.payload).unwrap();
-        let origins: Vec<_> = payload.entries().iter().map(|e| e.origin()).collect();
-        assert_eq!(
-            origins,
-            [2, 3].map(|slot| {
-                brain_storage::wal::payload::SpaceDerivationOrigin::Extraction {
-                    memory_id: fixture.memory(slot),
-                }
-            }),
-            "the superseded member is left out of the record"
-        );
-        deliver(message, &owner, Lsn(5));
-        let outcomes = commit
-            .await
-            .expect("a superseded member never faults its batch");
+        let (outcomes, _, next) = commit_until_settled(&owner, &drain, first, members, 7).await;
         match outcomes.as_slice() {
             [DerivationMemberOutcome::Stale, DerivationMemberOutcome::Committed(second), DerivationMemberOutcome::Committed(third)] =>
             {
@@ -100,13 +78,20 @@ fn a_superseded_attempt_answers_stale_while_the_rest_of_its_batch_commits() {
             "only the stale member stays queued"
         );
 
-        let reloaded = AssertionFixture::ORGANIZATION
+        let reloaded = AssertionFixture::unrelated(1)
             .load(&owner, first, fixture.memory(1))
             .await;
         let adapter = SpaceDerivationAdapter::new(owner.clone());
-        let commit =
-            glommio::spawn_local(async move { adapter.commit_batch(first, vec![reloaded]).await });
-        deliver(drain.recv_async().await.unwrap(), &owner, Lsn(6));
+        let commit = glommio::spawn_local(async move {
+            adapter
+                .commit_batch(
+                    first,
+                    vec![reloaded],
+                    brain_workers::workers::CommitGate::default(),
+                )
+                .await
+        });
+        deliver(drain.recv_async().await.unwrap(), &owner, Lsn(next));
         let outcomes = commit.await.unwrap();
         let [DerivationMemberOutcome::Committed(settled)] = outcomes.as_slice() else {
             panic!("the reloaded attempt commits once: {outcomes:?}");
@@ -119,7 +104,7 @@ fn a_superseded_attempt_answers_stale_while_the_rest_of_its_batch_commits() {
             .await
             .unwrap()
             .is_empty());
-        assert_eq!(owner.watermark.load(), 6);
+        assert_eq!(owner.watermark.load(), next);
         owner.close().await;
     });
 }

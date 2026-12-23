@@ -66,12 +66,12 @@ use brain_metadata::{
     tables::space::SpaceMetadata,
     ActiveSpaceProvision, ActiveSpaceRequest, ArtifactReader, ContentHitRequest, EntityKeys,
     ExtractionQueueError, GenerationKeyError, GenerationReadKeys, LexicalIndexing,
-    LexicalPostingsError, MemoryPayloadError, MetadataDb, MetadataDbError,
-    PreparedSpaceDerivations, PublishedSpaceRecords, RowScope, SpaceClaim, SpaceClaimError,
-    SpaceClaimReceipt, SpaceDerivation, SpaceDerivationApplied, SpaceDerivationCorruption,
-    SpaceDerivationError, SpaceEncodeReceipt, SpaceEncodeReceiptError, SpaceEncodeReplay,
-    SpacePlacement, SpaceRecordsError, SpaceRegistrationError, SpaceTxnReceipt,
-    SpaceTxnReceiptError, SubjectDataKeys, SubjectId, SubjectKeyState, TextReader,
+    LexicalPostingsError, MemberCommit, MemoryPayloadError, MetadataDb, MetadataDbError,
+    PublishedSpaceRecords, RowScope, SpaceClaim, SpaceClaimError, SpaceClaimReceipt,
+    SpaceDerivation, SpaceDerivationApplied, SpaceDerivationCorruption, SpaceDerivationError,
+    SpaceEncodeReceipt, SpaceEncodeReceiptError, SpaceEncodeReplay, SpacePlacement,
+    SpaceRecordsError, SpaceRegistrationError, SpaceTxnReceipt, SpaceTxnReceiptError,
+    SubjectDataKeys, SubjectId, SubjectKeyState, TextReader,
 };
 use brain_metadata::{ConsolidationCommitted, SpaceConsolidation};
 use brain_storage::frames::SegmentHandles;
@@ -1594,24 +1594,20 @@ impl ResidentSpaceUse {
         )
     }
 
-    /// Prepares and checks a batch for one derivation record in write
-    /// transactions of this store that are never committed. Member `index` is
-    /// prepared by `prepare` against the rows of the accepted members before
-    /// it, so the batch resolves each name once; a refused member is dropped
-    /// and the rest are prepared and checked again, so the accepted members are
-    /// exactly a set that commits together, in input order
-    /// ([`brain_metadata::prepare_space_derivations_restarting`]). A member
-    /// naming another generation or namespace, a store fault, or an `Err` from
-    /// `prepare` ends the batch.
+    /// Prepares each member of a batch for one derivation record in one write
+    /// transaction of this store that is never committed, against the rows
+    /// the batch found: member `index` by `prepare(txn, index)`. Answers each
+    /// member's derivation or refusal, in input order. A member naming another
+    /// generation or namespace, a store fault, or an `Err` from `prepare` ends
+    /// the batch.
     pub fn prepare_derivations<E>(
         &self,
-        keys: &dyn EntityKeys,
         count: usize,
         prepare: impl FnMut(
             &StatementWriteTransaction,
             usize,
         ) -> Result<Result<SpaceDerivation, SpaceDerivationError>, E>,
-    ) -> Result<PreparedSpaceDerivations, E>
+    ) -> Result<Vec<Result<SpaceDerivation, SpaceDerivationError>>, E>
     where
         E: From<ResidentSpaceRecordsError>,
     {
@@ -1619,36 +1615,36 @@ impl ResidentSpaceUse {
             &self.records.db,
             self.identity(),
             self.records.namespace,
-            keys,
             count,
             prepare,
         )
     }
 
-    /// Apply every member of a synced derivation record in one write
-    /// transaction of the held generation, at the record's `lsn`. Every member
-    /// commits or none does. The caller retains lifecycle custody through the
-    /// commit.
+    /// Apply the members of a synced derivation record once each, in one
+    /// write transaction of the held generation at the record's `lsn`. A
+    /// member the apply refuses is left out and the rest commit without it
+    /// ([`brain_metadata::commit_space_derivations_settling`]). Answers each
+    /// member's outcome in order. The caller retains lifecycle custody through
+    /// the commit.
     pub fn commit_derivations(
         &self,
         active: SpacePlacement,
         lsn: Lsn,
         derivations: &[SpaceDerivation],
         keys: &dyn EntityKeys,
-    ) -> Result<Vec<SpaceDerivationApplied>, ResidentSpaceRecordsError> {
-        let txn = self
-            .records
-            .db
-            .statement_write_txn()
-            .map_err(MetadataDbError::from)?;
-        self.records.pin.require_encode_owner(
-            &self.records.db,
-            &txn,
-            self.records.namespace,
-            active,
-        )?;
+    ) -> Result<Vec<MemberCommit>, ResidentSpaceRecordsError> {
+        let records = &self.records;
         commit_derivations_in(
-            txn,
+            || {
+                let txn = records
+                    .db
+                    .statement_write_txn()
+                    .map_err(MetadataDbError::from)?;
+                records
+                    .pin
+                    .require_encode_owner(&records.db, &txn, records.namespace, active)?;
+                Ok(txn)
+            },
             self.identity(),
             self.records.namespace,
             derivations,
@@ -2553,74 +2549,46 @@ fn check_derivation_in(
     Ok(applied)
 }
 
-/// A fault that ends a batch preparation: the store's, or the caller's own.
-enum BatchFault<E> {
-    Records(ResidentSpaceRecordsError),
-    Prepare(E),
-}
-
-impl<E> From<SpaceDerivationError> for BatchFault<E> {
-    fn from(error: SpaceDerivationError) -> Self {
-        Self::Records(error.into())
-    }
-}
-
 fn prepare_derivations_in<E>(
     db: &MetadataDb,
     identity: SpaceIdentity,
     namespace: NamespaceId,
-    keys: &dyn EntityKeys,
     count: usize,
     mut prepare: impl FnMut(
         &StatementWriteTransaction,
         usize,
     ) -> Result<Result<SpaceDerivation, SpaceDerivationError>, E>,
-) -> Result<PreparedSpaceDerivations, E>
+) -> Result<Vec<Result<SpaceDerivation, SpaceDerivationError>>, E>
 where
     E: From<ResidentSpaceRecordsError>,
 {
-    brain_metadata::prepare_space_derivations_restarting(
-        || {
-            db.statement_write_txn().map_err(|error| {
-                BatchFault::Records(ResidentSpaceRecordsError::from(MetadataDbError::from(
-                    error,
-                )))
-            })
-        },
-        count,
-        |txn, index| match prepare(txn, index).map_err(BatchFault::Prepare)? {
-            Ok(derivation) => {
-                require_derivation_owner(identity, namespace, &derivation)
-                    .map_err(BatchFault::Records)?;
-                Ok(Ok(derivation))
-            }
-            Err(refusal) => Ok(Err(refusal)),
-        },
-        keys,
-    )
-    .map_err(|fault| match fault {
-        BatchFault::Records(error) => E::from(error),
-        BatchFault::Prepare(error) => error,
-    })
+    let txn = db
+        .statement_write_txn()
+        .map_err(|error| E::from(MetadataDbError::from(error).into()))?;
+    let mut prepared = Vec::with_capacity(count);
+    for index in 0..count {
+        let member = prepare(&txn, index)?;
+        if let Ok(derivation) = &member {
+            require_derivation_owner(identity, namespace, derivation).map_err(E::from)?;
+        }
+        prepared.push(member);
+    }
+    drop(txn);
+    Ok(prepared)
 }
 
 fn commit_derivations_in(
-    txn: StatementWriteTransaction,
+    begin: impl FnMut() -> Result<StatementWriteTransaction, ResidentSpaceRecordsError>,
     identity: SpaceIdentity,
     namespace: NamespaceId,
     derivations: &[SpaceDerivation],
     keys: &dyn EntityKeys,
     lsn: Lsn,
-) -> Result<Vec<SpaceDerivationApplied>, ResidentSpaceRecordsError> {
+) -> Result<Vec<MemberCommit>, ResidentSpaceRecordsError> {
     if let Some(first) = derivations.first() {
         require_derivation_owner(identity, namespace, first)?;
     }
-    Ok(brain_metadata::commit_space_derivations(
-        txn,
-        derivations,
-        keys,
-        lsn,
-    )?)
+    brain_metadata::commit_space_derivations_settling(begin, derivations, keys, lsn)
 }
 
 fn require_edit_owner(

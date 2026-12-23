@@ -746,6 +746,7 @@ fn subject_erase_marks_entity_vectors_before_its_record_and_drops_the_warm_vecto
         let derive = glommio::spawn_local(owner.clone().commit_derivations(
             first,
             vec![AssertionFixture::ORGANIZATION.load(&owner, first, fixture.memory(1)).await],
+            brain_workers::workers::CommitGate::default(),
         ));
         deliver(drain.recv_async().await.unwrap(), &owner, Lsn(3));
         derive.await.unwrap();

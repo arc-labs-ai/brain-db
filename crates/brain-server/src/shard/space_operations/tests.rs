@@ -558,6 +558,24 @@ struct AssertionFixture {
 }
 
 impl AssertionFixture {
+    /// An organization fact over surfaces of the fixture text that share no
+    /// word with the fact of any other slot, so the facts of different slots
+    /// read and write no common entry.
+    fn unrelated(slot: u64) -> Self {
+        const NAMES: [(&str, &str); 4] = [
+            ("Acme Corporation", "Springfield"),
+            ("Priya Nair", "Google"),
+            ("café", "memory"),
+            ("Exact", "Shelbyville"),
+        ];
+        let (referent, object) = NAMES[usize::try_from(slot).unwrap() % NAMES.len()];
+        Self {
+            referent,
+            object,
+            ..Self::ORGANIZATION
+        }
+    }
+
     const ORGANIZATION: Self = Self {
         referent: "Acme Corporation",
         label: "fixture_organization",
@@ -4051,7 +4069,11 @@ fn memories_reextract_owner() {
         let failed = glommio::spawn_local(
             owner
                 .clone()
-                .commit_derivations(target, vec![failed_member(&input)])
+                .commit_derivations(
+                    target,
+                    vec![failed_member(&input)],
+                    brain_workers::workers::CommitGate::default(),
+                )
                 .in_current_span(),
         );
         deliver(harness.drain.recv_async().await.unwrap(), owner, Lsn(3));
@@ -4103,7 +4125,11 @@ fn memories_reextract_owner() {
         let settle = glommio::spawn_local(
             owner
                 .clone()
-                .commit_derivations(target, vec![empty_member(&input)])
+                .commit_derivations(
+                    target,
+                    vec![empty_member(&input)],
+                    brain_workers::workers::CommitGate::default(),
+                )
                 .in_current_span(),
         );
         deliver(harness.drain.recv_async().await.unwrap(), owner, Lsn(5));
@@ -4745,6 +4771,85 @@ mod derivation {
         write.await.unwrap();
     }
 
+    /// Commits `members` until the owner holds none back, delivering each
+    /// record at the next LSN from `lsn`. Answers each member's last outcome
+    /// in input order, the origins of every record issued, and the next LSN.
+    pub async fn commit_until_settled(
+        owner: &Arc<SpaceOperations>,
+        drain: &flume::Receiver<WalAppendMessage>,
+        first: SpaceDerivationTarget,
+        members: Vec<brain_workers::workers::SpaceDerivationMember>,
+        mut lsn: u64,
+    ) -> (
+        Vec<DerivationMemberOutcome>,
+        Vec<Vec<brain_storage::wal::payload::SpaceDerivationOrigin>>,
+        u64,
+    ) {
+        let mut answers: Vec<Option<DerivationMemberOutcome>> =
+            members.iter().map(|_| None).collect();
+        let mut pending: Vec<_> = members.into_iter().enumerate().collect();
+        let mut records = Vec::new();
+        while !pending.is_empty() {
+            let (indices, batch): (Vec<_>, Vec<_>) = pending.into_iter().unzip();
+            let commit = glommio::spawn_local(owner.clone().commit_derivations(
+                first,
+                batch,
+                brain_workers::workers::CommitGate::default(),
+            ));
+            let message = drain.recv_async().await.unwrap();
+            let [record] = message.records.as_slice() else {
+                panic!("a derivation batch issues one WAL record");
+            };
+            let payload =
+                brain_storage::wal::payload::SpaceDerivationPayload::decode(&record.payload)
+                    .unwrap();
+            records.push(payload.entries().iter().map(|e| e.origin()).collect());
+            deliver(message, owner, Lsn(lsn));
+            lsn += 1;
+            pending = Vec::new();
+            for (index, outcome) in indices.into_iter().zip(commit.await.unwrap()) {
+                match outcome {
+                    DerivationMemberOutcome::HeldBack { member, .. } => {
+                        pending.push((index, *member));
+                    }
+                    other => answers[index] = Some(other),
+                }
+            }
+        }
+        let answers = answers
+            .into_iter()
+            .map(|answer| answer.expect("every member is answered"))
+            .collect();
+        (answers, records, lsn)
+    }
+
+    /// Commits `slot`'s unrelated fact alone at `lsn`, so the entities every
+    /// fixture memory shares, its subject and speaker, exist before a batch
+    /// whose members would otherwise each create them.
+    pub async fn commit_alone(
+        fixture: &Fixture,
+        owner: &Arc<SpaceOperations>,
+        drain: &flume::Receiver<WalAppendMessage>,
+        slot: u64,
+        lsn: u64,
+    ) {
+        let first = target(fixture, fixture.first);
+        let member = AssertionFixture::unrelated(slot)
+            .load(owner, first, fixture.memory(slot))
+            .await;
+        let commit = glommio::spawn_local(owner.clone().commit_derivations(
+            first,
+            vec![member],
+            brain_workers::workers::CommitGate::default(),
+        ));
+        deliver(drain.recv_async().await.unwrap(), owner, Lsn(lsn));
+        let outcomes = commit.await.unwrap();
+        assert!(
+            matches!(outcomes.as_slice(), [DerivationMemberOutcome::Committed(_)]),
+            "{outcomes:?}"
+        );
+    }
+
     /// Issue the ENCODE of `slot`'s memory as a native ENCODE that shares the
     /// write pipeline with the writes in flight. Its record reaches the drain
     /// and the write stays logged and unapplied until the caller delivers it;
@@ -4814,8 +4919,11 @@ mod derivation {
             (AssertionFixture::ORGANIZATION, fixture.memory(2)),
         ] {
             let member = fixture_assertion.load(owner, space, memory).await;
-            let commit =
-                glommio::spawn_local(owner.clone().commit_derivations(space, vec![member]));
+            let commit = glommio::spawn_local(owner.clone().commit_derivations(
+                space,
+                vec![member],
+                brain_workers::workers::CommitGate::default(),
+            ));
             deliver(drain.recv_async().await.unwrap(), owner, Lsn(lsn));
             lsn += 1;
             let outcomes = commit.await.unwrap();
@@ -4990,11 +5098,11 @@ mod derivation {
             assert_eq!(active.subject(), Some(SubjectId::from_bytes(SUBJECT)));
             assert_eq!(active.namespace_name(), NAMESPACE);
 
-            let commit = glommio::spawn_local(
-                owner
-                    .clone()
-                    .commit_derivations(first, vec![AssertionFixture::ORGANIZATION.member(input)]),
-            );
+            let commit = glommio::spawn_local(owner.clone().commit_derivations(
+                first,
+                vec![AssertionFixture::ORGANIZATION.member(input)],
+                brain_workers::workers::CommitGate::default(),
+            ));
             let message = drain.recv_async().await.unwrap();
             let [record] = message.records.as_slice() else {
                 panic!("a derivation issues one WAL record");
@@ -5092,13 +5200,14 @@ mod derivation {
     }
 
     #[test]
-    fn commit_batch_is_one_record() {
+    fn a_batch_records_each_fresh_member_once_in_write_order() {
         let fixture = Fixture::with_assertion_schema();
         run_on_shard(move || async move {
             let (owner, drain) = fixture.owner();
-            for slot in 1..=4 {
+            for slot in 1..=5 {
                 encode(&fixture, &owner, &drain, slot, slot + 1).await;
             }
+            commit_alone(&fixture, &owner, &drain, 5, 7).await;
             let first = target(&fixture, fixture.first);
             let adapter = SpaceDerivationAdapter::new(owner.clone());
             let mut settlements = Vec::new();
@@ -5133,35 +5242,22 @@ mod derivation {
                 } else {
                     input
                 };
-                settlements.push(AssertionFixture::ORGANIZATION.member(&input));
+                settlements.push(AssertionFixture::unrelated(slot).member(&input));
             }
-            let commit = glommio::spawn_local(async move {
-                use brain_workers::workers::SpaceDerivationPort as _;
-                adapter.commit_batch(first, settlements).await
-            });
-
-            let message = drain.recv_async().await.unwrap();
-            let [record] = message.records.as_slice() else {
-                panic!("a derivation batch issues one WAL record");
-            };
-            assert_eq!(record.kind, WalRecordKind::SpaceDerivation);
-            let payload =
-                brain_storage::wal::payload::SpaceDerivationPayload::decode(&record.payload)
-                    .unwrap();
-            let origins: Vec<_> = payload.entries().iter().map(|e| e.origin()).collect();
+            drop(adapter);
+            let (outcomes, records, next) =
+                commit_until_settled(&owner, &drain, first, settlements, 8).await;
+            let recorded: Vec<_> = records.concat();
             assert_eq!(
-                origins,
+                recorded,
                 [1, 2, 4].map(|slot| {
                     brain_storage::wal::payload::SpaceDerivationOrigin::Extraction {
                         memory_id: fixture.memory(slot),
                     }
                 }),
-                "the stale member is left out of the record"
+                "each fresh member is recorded once, in write order; the stale one never"
             );
             assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
-            deliver(message, &owner, Lsn(6));
-
-            let outcomes = commit.await.unwrap();
             assert_eq!(outcomes.len(), 4, "{outcomes:?}");
             for (index, outcome) in outcomes.iter().enumerate() {
                 match (index, outcome) {
@@ -5173,7 +5269,7 @@ mod derivation {
                     (_, other) => panic!("member {index} commits: {other:?}"),
                 }
             }
-            assert_eq!(owner.watermark.load(), 6);
+            assert_eq!(owner.watermark.load(), next - 1);
 
             let limit = NonZeroUsize::new(8).unwrap();
             let queued: Vec<_> = owner
@@ -5194,7 +5290,7 @@ mod derivation {
     }
 
     #[test]
-    fn commit_batch_checks_each_member_after_the_members_before_it() {
+    fn a_member_naming_an_entity_an_earlier_member_creates_commits_after_it_and_binds_to_it() {
         let fixture = Fixture::with_assertion_schema();
         run_on_shard(move || async move {
             let (owner, drain) = fixture.owner();
@@ -5211,11 +5307,11 @@ mod derivation {
             }
             .load(&owner, first, fixture.memory(2))
             .await;
-            let commit = glommio::spawn_local(
-                owner
-                    .clone()
-                    .commit_derivations(first, vec![first_member, second_member]),
-            );
+            let commit = glommio::spawn_local(owner.clone().commit_derivations(
+                first,
+                vec![first_member, second_member],
+                brain_workers::workers::CommitGate::default(),
+            ));
             let message = drain.recv_async().await.unwrap();
             let [record] = message.records.as_slice() else {
                 panic!("a derivation batch issues one WAL record");
@@ -5225,20 +5321,37 @@ mod derivation {
                     .unwrap();
             assert_eq!(
                 payload.entries().len(),
-                2,
-                "the fact about the entity the first member creates is recorded"
+                1,
+                "the member that names the entity the first creates waits for it"
             );
             deliver(message, &owner, Lsn(4));
-
-            let outcomes = commit.await.unwrap();
-            let [DerivationMemberOutcome::Committed(creator), DerivationMemberOutcome::Committed(fact)] =
-                outcomes.as_slice()
+            let mut outcomes = commit.await.unwrap().into_iter();
+            let Some(DerivationMemberOutcome::Committed(creator)) = outcomes.next() else {
+                panic!("the first member commits");
+            };
+            let Some(DerivationMemberOutcome::HeldBack {
+                cause: brain_core::commit_counts::HeldBack::Conflict,
+                member,
+                ..
+            }) = outcomes.next()
             else {
-                panic!("both members commit: {outcomes:?}");
+                panic!("the second member waits for the first");
             };
             assert_eq!(creator.counts().entities, 1);
+
+            let commit = glommio::spawn_local(owner.clone().commit_derivations(
+                first,
+                vec![*member],
+                brain_workers::workers::CommitGate::default(),
+            ));
+            let message = drain.recv_async().await.unwrap();
+            deliver(message, &owner, Lsn(5));
+            let outcomes = commit.await.unwrap();
+            let [DerivationMemberOutcome::Committed(fact)] = outcomes.as_slice() else {
+                panic!("the waiting member commits: {outcomes:?}");
+            };
             assert_eq!(fact.counts().statements, 1);
-            assert_eq!(owner.watermark.load(), 4);
+            assert_eq!(owner.watermark.load(), 5);
             assert!(owner
                 .clone()
                 .derivation_inputs(first, NonZeroUsize::new(4).unwrap())
@@ -5352,7 +5465,7 @@ mod derivation {
                                 brain_core::nodes::assertion_derivation::StageState::NotRun,
                                 brain_core::nodes::assertion_derivation::StageState::NotRun,
                             ).unwrap(),
-                        ).unwrap()],
+                        ).unwrap()], brain_workers::workers::CommitGate::default(),
                     ));
                     deliver(drain.recv_async().await.unwrap(), &owner, Lsn(3 + cycle));
                     assert!(matches!(
@@ -5680,6 +5793,7 @@ mod derivation {
                             .load(&reopened, first, fixture.memory(1))
                             .await,
                     ],
+                brain_workers::workers::CommitGate::default(),
             ));
             let message = drain.recv_async().await.unwrap();
             deliver(message, &reopened, Lsn(4));
@@ -6028,8 +6142,11 @@ mod links {
             let member = AssertionFixture::ORGANIZATION
                 .load(owner, first, fixture.memory(1))
                 .await;
-            let commit =
-                glommio::spawn_local(owner.clone().commit_derivations(first, vec![member]));
+            let commit = glommio::spawn_local(owner.clone().commit_derivations(
+                first,
+                vec![member],
+                brain_workers::workers::CommitGate::default(),
+            ));
             let message = drain.recv_async().await.unwrap();
             deliver(message, owner, Lsn(3));
             commit.await.unwrap();

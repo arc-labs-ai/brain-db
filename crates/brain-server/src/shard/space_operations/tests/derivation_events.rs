@@ -44,7 +44,11 @@ fn derivations_publish_the_objects_they_committed_for_their_memory() {
         let member = AssertionFixture::PERSON
             .load(&owner, space, fixture.memory(1))
             .await;
-        let commit = glommio::spawn_local(owner.clone().commit_derivations(space, vec![member]));
+        let commit = glommio::spawn_local(owner.clone().commit_derivations(
+            space,
+            vec![member],
+            brain_workers::workers::CommitGate::default(),
+        ));
         deliver(drain.recv_async().await.unwrap(), &owner, Lsn(3));
         let outcomes = commit.await.unwrap();
         let [DerivationMemberOutcome::Committed(committed)] = outcomes.as_slice() else {
@@ -86,7 +90,11 @@ fn derivations_publish_the_objects_they_committed_for_their_memory() {
         let member = AssertionFixture::PERSON
             .load(&owner, space, fixture.memory(2))
             .await;
-        let commit = glommio::spawn_local(owner.clone().commit_derivations(space, vec![member]));
+        let commit = glommio::spawn_local(owner.clone().commit_derivations(
+            space,
+            vec![member],
+            brain_workers::workers::CommitGate::default(),
+        ));
         deliver(drain.recv_async().await.unwrap(), &owner, Lsn(5));
         commit.await.unwrap();
         let later = drain_events(&mut observer);

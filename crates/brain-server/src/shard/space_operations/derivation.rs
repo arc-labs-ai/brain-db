@@ -5,6 +5,8 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Instant;
 
+use brain_core::commit_counts::{self, HeldBack};
+use brain_core::conflict_key::ConflictKeys;
 use brain_core::derivation_order::{DerivationStamp, OriginKey};
 use brain_core::derivation_timing::{add_commit_stage, commit_stage, CommitStage, CommitTimings};
 
@@ -26,9 +28,9 @@ use brain_metadata::{
     extraction_queue_drain, extraction_queue_len, preview_schema_page,
     read_space_derivation_receipt, AdmissionInput, DerivationOrigin, DerivationSettlement,
     DerivationUsage, DerivedEntity, DerivedGraph, DerivedNode, DerivedRelation, EntityKeys,
-    ExtractionQueueError, MetadataDb, QualifiedName, SpaceAssertionTable, SpaceDerivation,
-    SpaceDerivationApplied, SpaceDerivationError, SpaceDerivationOutcome, SpaceWork,
-    StatementWriteTransaction, TextReader, MAX_DERIVATIONS_PER_RECORD,
+    ExtractionQueueError, MemberCommit, MetadataDb, QualifiedName, SpaceAssertionTable,
+    SpaceDerivation, SpaceDerivationApplied, SpaceDerivationError, SpaceDerivationOutcome,
+    SpaceWork, StatementWriteTransaction, TextReader, MAX_DERIVATIONS_PER_RECORD,
 };
 use brain_metadata::{GenerationRootKeys, HypeQuestion, HypeVector, SpaceClaim as GenerationClaim};
 use brain_ops::handlers::statement::validate_statement_create_request;
@@ -57,8 +59,8 @@ use brain_storage::wal::{
 };
 use brain_storage::SpaceIdentity;
 use brain_workers::workers::{
-    DerivationMemberOutcome, SpaceDerivationCommitted, SpaceDerivationInput, SpaceDerivationMember,
-    SpaceDerivationPortError, SpaceDerivationStages, SpaceDerivationTarget,
+    CommitGate, DerivationMemberOutcome, SpaceDerivationCommitted, SpaceDerivationInput,
+    SpaceDerivationMember, SpaceDerivationPortError, SpaceDerivationStages, SpaceDerivationTarget,
 };
 
 use redb::ReadableTable;
@@ -108,6 +110,7 @@ pub struct PendingGraph {
 /// generation, committed as one WAL record, and when it was submitted.
 pub struct DerivationBatch {
     members: BatchMembers,
+    gate: CommitGate,
     submitted: Instant,
 }
 
@@ -118,9 +121,10 @@ enum BatchMembers {
 }
 
 impl DerivationBatch {
-    fn submitted(members: BatchMembers) -> Self {
+    fn submitted(members: BatchMembers, gate: CommitGate) -> Self {
         Self {
             members,
+            gate,
             submitted: Instant::now(),
         }
     }
@@ -184,6 +188,8 @@ pub type BatchAnswer = Result<Vec<DerivationMemberOutcome>, SpaceDerivationPortE
 pub struct PendingDerivations {
     record: PendingRecord,
     answers: Vec<MemberAnswer>,
+    /// The members held back, in input order, handed back with their answers.
+    held: Vec<SpaceDerivationMember>,
     clock: CommitClock,
 }
 
@@ -191,6 +197,7 @@ pub struct PendingDerivations {
 struct StagedDerivations {
     record: PendingRecord,
     answers: Vec<MemberAnswer>,
+    held: Vec<SpaceDerivationMember>,
 }
 
 /// Clears the space's hint only when the owner sees no work of that kind.
@@ -220,6 +227,8 @@ enum MemberAnswer {
     Recorded,
     Stale,
     Refused(String),
+    /// The member is prepared but waits for a later record.
+    HeldBack(HeldBack, ConflictKeys),
 }
 
 /// Why a derivation record could not be built: it exceeds the record limit,
@@ -574,6 +583,7 @@ impl SpaceOperations {
         self: Arc<Self>,
         target: SpaceDerivationTarget,
         members: Vec<SpaceDerivationMember>,
+        gate: CommitGate,
     ) -> Result<Vec<DerivationMemberOutcome>, SpaceDerivationPortError> {
         let width = self
             .statement_vector_settings()
@@ -581,7 +591,7 @@ impl SpaceOperations {
         let questions = hype_questions(&members, width);
         self.commit_derivation_batch(
             target,
-            DerivationBatch::submitted(BatchMembers::Extracted(members, questions)),
+            DerivationBatch::submitted(BatchMembers::Extracted(members, questions), gate),
         )
         .await
     }
@@ -591,8 +601,11 @@ impl SpaceOperations {
         target: SpaceDerivationTarget,
         ids: Vec<MemoryId>,
     ) -> Result<Vec<DerivationMemberOutcome>, SpaceDerivationPortError> {
-        self.commit_derivation_batch(target, DerivationBatch::submitted(BatchMembers::Stale(ids)))
-            .await
+        self.commit_derivation_batch(
+            target,
+            DerivationBatch::submitted(BatchMembers::Stale(ids), CommitGate::default()),
+        )
+        .await
     }
 
     async fn commit_derivation_batch(
@@ -988,7 +1001,8 @@ impl PendingGraph {
             let applied = applied
                 .into_iter()
                 .next()
-                .ok_or_else(|| OpError::Internal("a graph write applied no member".into()))?;
+                .ok_or_else(|| OpError::Internal("a graph write applied no member".into()))?
+                .map_err(|refusal| derivation_error(refusal.into()))?;
             let response = self.answer.respond(&applied)?;
             if let Effect::Applied { lexical, .. } = &mut effect {
                 match graph_document_changes(ctx, applied.search_documents()) {
@@ -1073,6 +1087,7 @@ impl DerivationBatch {
                     StagedDerivations {
                         record: pending,
                         answers,
+                        held,
                     },
             } => {
                 let clock = CommitClock::staged(timings, pending.members.len());
@@ -1081,6 +1096,7 @@ impl DerivationBatch {
                     pending: PendingDerivations {
                         record: pending,
                         answers,
+                        held,
                         clock,
                     },
                 }
@@ -1098,6 +1114,7 @@ impl DerivationBatch {
         let namespace = ctx.namespace();
         let mut answers = Vec::with_capacity(self.len());
         let mut planned = Vec::with_capacity(self.len());
+        let gate = self.gate;
         let (extracted, mut questions, stale) = match self.members {
             BatchMembers::Extracted(settlements, questions) => (settlements, questions, Vec::new()),
             BatchMembers::Stale(ids) => (Vec::new(), Vec::new(), ids),
@@ -1151,7 +1168,7 @@ impl DerivationBatch {
                     if !planned.is_empty() {
                         break;
                     }
-                    let mut prefix = refused_only(answers);
+                    let mut prefix = refused_only(answers, Vec::new());
                     prefix.push(DerivationMemberOutcome::Committed(
                         SpaceDerivationCommitted::new(prior.counts(), Vec::new()),
                     ));
@@ -1233,7 +1250,7 @@ impl DerivationBatch {
         }
         add_commit_stage(CommitStage::StageReads, reads.elapsed());
         let Some(first) = planned.first() else {
-            return Ok(Stage::Answer(Ok(Ok(refused_only(answers)))));
+            return Ok(Stage::Answer(Ok(Ok(refused_only(answers, Vec::new())))));
         };
         admit_payload_key(
             ctx,
@@ -1242,22 +1259,23 @@ impl DerivationBatch {
                 memory_id: first.memory_id,
             }),
         )?;
-        let checked = prepare_and_seal(ctx, identity, namespace, &planned)?;
+        let checked = prepare_and_seal(ctx, identity, namespace, &planned, &gate)?;
 
-        // Members in input order, each with its sealed entry or its refusal.
-        // Each member was prepared after the accepted members before it, so a
-        // member that fails to seal ends the record there and the members
-        // after it stay queued.
+        // Members in input order, each with its sealed entry, its refusal or
+        // the writes it waits for. Once the record's bytes are full, every
+        // later sealed member waits for a later record.
         let mut checked = checked.into_iter();
         let mut recorded = Vec::new();
         let mut entries = Vec::new();
-        let mut answered = 0;
-        for answer in &mut answers {
-            answered += 1;
+        let mut full = false;
+        // A stale batch's members past a full record stay queued unanswered.
+        let mut answered = answers.len();
+        let stale_batch = extracted.is_empty();
+        for (index, answer) in answers.iter_mut().enumerate() {
             if !matches!(answer, MemberAnswer::Recorded) {
                 continue;
             }
-            let (member, entry) = match checked
+            let (member, entry, keys) = match checked
                 .next()
                 .expect("one checked member per recorded answer")
             {
@@ -1273,14 +1291,27 @@ impl DerivationBatch {
                 Checked::Refused(MemberRefusal::Fault(fault)) => {
                     return Ok(Stage::Answer(Ok(Err(fault))));
                 }
+                Checked::Held(cause, keys) => {
+                    *answer = MemberAnswer::HeldBack(cause, keys);
+                    continue;
+                }
                 Checked::Unsealed(error) => match port_error(error) {
                     SpaceDerivationPortError::Refused(reason) => {
                         *answer = MemberAnswer::Refused(reason);
-                        break;
+                        continue;
                     }
                     other => return Ok(Stage::Answer(Ok(Err(other)))),
                 },
             };
+            if full && stale_batch {
+                answered = index;
+                break;
+            }
+            if full {
+                commit_counts::held_back(HeldBack::RecordBytes);
+                *answer = MemberAnswer::HeldBack(HeldBack::RecordBytes, keys);
+                continue;
+            }
             entries.push(entry);
             let len = SpaceDerivationPayload::record_len(&entries);
             if len <= MAX_DERIVATION_RECORD_BYTES {
@@ -1292,14 +1323,21 @@ impl DerivationBatch {
                 *answer = MemberAnswer::Refused(format!(
                     "derivation of {len} bytes exceeds the derivation record limit"
                 ));
+                continue;
+            }
+            full = true;
+            if stale_batch {
+                answered = index;
                 break;
             }
-            answered -= 1;
-            break;
+            commit_counts::held_back(HeldBack::RecordBytes);
+            *answer = MemberAnswer::HeldBack(HeldBack::RecordBytes, keys);
         }
         answers.truncate(answered);
+        drop(planned);
+        let held = held_members(extracted, &answers);
         if recorded.is_empty() {
-            return Ok(Stage::Answer(Ok(Ok(refused_only(answers)))));
+            return Ok(Stage::Answer(Ok(Ok(refused_only(answers, held)))));
         }
         let record = match commit_stage(CommitStage::Seal, || derivation_record(ctx, entries)) {
             Ok(record) => record,
@@ -1320,6 +1358,7 @@ impl DerivationBatch {
             pending: StagedDerivations {
                 record: PendingRecord { members: recorded },
                 answers,
+                held,
             },
         })
     }
@@ -1335,17 +1374,30 @@ impl PendingDerivations {
     ) -> (Effect, Result<BatchAnswer, OpError>, CommitClock) {
         let mut clock = self.clock;
         let (effect, applied) = self.record.finish(ctx, outcome, Some(&mut clock));
+        let mut held = self.held.into_iter();
         let answer = applied.map(|applied| {
             let mut applied = applied.into_iter();
             self.answers
                 .into_iter()
                 .map(|answer| match answer {
                     MemberAnswer::Recorded => {
-                        let mut applied = applied.next().ok_or_else(|| {
+                        let applied = applied.next().ok_or_else(|| {
                             SpaceDerivationPortError::Unavailable(
                                 "a derivation record applied fewer members than it holds".into(),
                             )
                         })?;
+                        let mut applied = match applied {
+                            Ok(applied) => applied,
+                            Err(refusal) => {
+                                return match member_refusal(refusal) {
+                                    MemberRefusal::Stale(_) => Ok(DerivationMemberOutcome::Stale),
+                                    MemberRefusal::Refused(reason) => {
+                                        Ok(DerivationMemberOutcome::Refused(reason))
+                                    }
+                                    MemberRefusal::Fault(fault) => Err(fault),
+                                }
+                            }
+                        };
                         let counts = applied.outcome().receipt().counts();
                         let source_revision = applied.outcome().receipt().extraction_revision();
                         let search_documents: Vec<_> = applied
@@ -1363,6 +1415,15 @@ impl PendingDerivations {
                     }
                     MemberAnswer::Stale => Ok(DerivationMemberOutcome::Stale),
                     MemberAnswer::Refused(reason) => Ok(DerivationMemberOutcome::Refused(reason)),
+                    MemberAnswer::HeldBack(cause, keys) => Ok(DerivationMemberOutcome::HeldBack {
+                        cause,
+                        keys,
+                        member: Box::new(held.next().ok_or_else(|| {
+                            SpaceDerivationPortError::Unavailable(
+                                "a held-back derivation member was not handed back".into(),
+                            )
+                        })?),
+                    }),
                 })
                 .collect()
         });
@@ -1476,7 +1537,7 @@ impl PendingRecord {
         ctx: &LaneCtx<'_>,
         outcome: Result<Lsn, WalSinkError>,
         clock: Option<&mut CommitClock>,
-    ) -> (Effect, Result<Vec<SpaceDerivationApplied>, OpError>) {
+    ) -> (Effect, Result<Vec<MemberCommit>, OpError>) {
         let request_id = derivation_request_id(
             self.members
                 .first()
@@ -1506,8 +1567,8 @@ impl PendingRecord {
         ctx: &LaneCtx<'_>,
         request_id: RequestId,
         lsn: Lsn,
-        committed: Result<Vec<SpaceDerivationApplied>, ResidentSpaceRecordsError>,
-    ) -> (Effect, Result<Vec<SpaceDerivationApplied>, OpError>) {
+        committed: Result<Vec<MemberCommit>, ResidentSpaceRecordsError>,
+    ) -> (Effect, Result<Vec<MemberCommit>, OpError>) {
         match committed {
             Ok(applied) => {
                 commit_stage(CommitStage::Backlog, || ctx.measure_backlog());
@@ -1539,13 +1600,12 @@ impl PendingRecord {
 /// Makes each applied extracted member's committed questions the resident
 /// vectors of its source. A stale or repeated member changes nothing, so a
 /// source forgotten before its derivation committed never regains questions.
-fn publish_hype(
-    ctx: &LaneCtx<'_>,
-    members: &[SpaceDerivation],
-    applied: &[SpaceDerivationApplied],
-) {
+fn publish_hype(ctx: &LaneCtx<'_>, members: &[SpaceDerivation], applied: &[MemberCommit]) {
     let hype = ctx.vectors().hype();
     for (derivation, applied) in members.iter().zip(applied) {
+        let Ok(applied) = applied else {
+            continue;
+        };
         if !matches!(applied.outcome(), SpaceDerivationOutcome::Applied(_)) {
             continue;
         }
@@ -1565,17 +1625,41 @@ fn publish_hype(
     }
 }
 
-/// The answer of a batch whose every member was refused.
-fn refused_only(answers: Vec<MemberAnswer>) -> Vec<DerivationMemberOutcome> {
+/// The answer of a batch none of whose members is recorded: each refused,
+/// stale or held back, the held members handed back in input order.
+fn refused_only(
+    answers: Vec<MemberAnswer>,
+    held: Vec<SpaceDerivationMember>,
+) -> Vec<DerivationMemberOutcome> {
+    let mut held = held.into_iter();
     answers
         .into_iter()
         .map(|answer| match answer {
             MemberAnswer::Stale => DerivationMemberOutcome::Stale,
             MemberAnswer::Refused(reason) => DerivationMemberOutcome::Refused(reason),
+            MemberAnswer::HeldBack(cause, keys) => DerivationMemberOutcome::HeldBack {
+                cause,
+                keys,
+                member: Box::new(held.next().expect("every held-back member is handed back")),
+            },
             MemberAnswer::Recorded => {
                 unreachable!("a batch with a recorded member stages its record")
             }
         })
+        .collect()
+}
+
+/// The extracted members whose answer holds them back, in input order. The
+/// extracted members are the first answers of a batch.
+fn held_members(
+    extracted: Vec<SpaceDerivationMember>,
+    answers: &[MemberAnswer],
+) -> Vec<SpaceDerivationMember> {
+    extracted
+        .into_iter()
+        .zip(answers)
+        .filter(|(_, answer)| matches!(answer, MemberAnswer::HeldBack(..)))
+        .map(|(member, _)| member)
         .collect()
 }
 
@@ -1641,15 +1725,38 @@ enum PlannedSettlement<'a> {
     Inactive,
 }
 
-/// One planned member after the batch check.
+/// One planned member after preparation.
 enum Checked {
-    /// Accepted, with its sealed record entry.
-    Sealed(Box<(SpaceDerivation, SpaceDerivationEntry)>),
-    /// Refused by preparation or by the check: stale, refused, or a store
-    /// fault that ends the batch.
+    /// Accepted, with its sealed record entry and its keys.
+    Sealed(Box<(SpaceDerivation, SpaceDerivationEntry, ConflictKeys)>),
+    /// Refused by preparation: stale, refused, or a store fault that ends the
+    /// batch.
     Refused(MemberRefusal),
     /// Accepted, but its entry could not be sealed.
     Unsealed(OpError),
+    /// Prepared, but it commits only in a later record; with its keys.
+    Held(HeldBack, ConflictKeys),
+}
+
+/// What one prepared member's resolution read and its effects write, and
+/// whether its resolution took an order-sensitive identity path.
+struct Traced {
+    keys: ConflictKeys,
+    order_sensitive: bool,
+}
+
+impl Traced {
+    /// A member that resolves no identity and writes no shared entry: a
+    /// failed attempt or an abandoned memory.
+    fn untraced() -> Self {
+        Self {
+            keys: ConflictKeys::Keys {
+                reads: Vec::new(),
+                writes: Vec::new(),
+            },
+            order_sensitive: false,
+        }
+    }
 }
 
 /// A fault that ends the batch: the records store's, or a member's own.
@@ -1673,45 +1780,87 @@ impl From<BatchFault> for OpError {
     }
 }
 
-/// Prepares every planned member in input order, each against the rows of the
-/// accepted members before it, so one batch resolves a name to one entity;
-/// then seals each accepted member's entry. One answer per planned member.
+/// Prepares every planned member against the rows the batch found, then
+/// decides, in input order, which commit in this record: a member that took an
+/// order-sensitive identity path while a write ordered before it is unseen
+/// ([`CommitGate`]), that read a key an accepted member before it writes, or
+/// that reads a key a held result before it writes or writes a key one reads,
+/// is held back with its keys. Because no accepted member read what an
+/// accepted member before it writes, each one's preparation holds when the
+/// record applies them in order; writes alone commute. Seals each accepted
+/// member's entry. One answer per planned member.
 fn prepare_and_seal(
     ctx: &LaneCtx<'_>,
     identity: SpaceIdentity,
     namespace: NamespaceId,
     planned: &[PlannedMember<'_>],
+    gate: &CommitGate,
 ) -> Result<Vec<Checked>, OpError> {
     let records = ctx.records();
     let keys = ctx.keys();
-    let prepared = records.prepare_derivations(keys, planned.len(), |txn, index| {
-        prepare_member(ctx, txn, identity, namespace, &planned[index])
+    let mut traces: Vec<Option<Traced>> = planned.iter().map(|_| None).collect();
+    let prepared = records.prepare_derivations(planned.len(), |txn, index| {
+        Ok::<_, BatchFault>(
+            prepare_member(ctx, txn, identity, namespace, &planned[index])?.map(
+                |(derivation, traced)| {
+                    traces[index] = Some(traced);
+                    derivation
+                },
+            ),
+        )
     })?;
-    let (accepted, refused) = prepared.into_parts();
-    let mut checked: Vec<Option<Checked>> = planned.iter().map(|_| None).collect();
-    for (index, error) in refused {
-        let refusal = member_refusal(error);
-        if let MemberRefusal::Stale(cause) = &refusal {
-            tracing::debug!(
-                memory_id = %format_args!("{:032x}", u128::from(planned[index].memory_id)),
-                %cause,
-                "exact-space derivation member is stale; it reloads next cycle",
-            );
+    let mut before: Vec<&ConflictKeys> = Vec::with_capacity(planned.len());
+    let mut waiting: Vec<&ConflictKeys> = Vec::new();
+    let mut checked = Vec::with_capacity(planned.len());
+    for ((member, prepared), traced) in planned.iter().zip(prepared).zip(&traces) {
+        let derivation = match prepared {
+            Ok(derivation) => derivation,
+            Err(error) => {
+                let refusal = member_refusal(error);
+                if let MemberRefusal::Stale(cause) = &refusal {
+                    tracing::debug!(
+                        memory_id = %format_args!("{:032x}", u128::from(member.memory_id)),
+                        %cause,
+                        "exact-space derivation member is stale; it reloads next cycle",
+                    );
+                }
+                checked.push(Checked::Refused(refusal));
+                continue;
+            }
+        };
+        let traced = traced.as_ref().expect("a prepared member is traced");
+        let held = if traced.order_sensitive && gate.unseen_before(member.origin) {
+            Some(HeldBack::Order)
+        } else if before
+            .iter()
+            .any(|earlier| traced.keys.reads_writes_of(earlier))
+            || waiting
+                .iter()
+                .copied()
+                .chain(gate.held_before(member.origin))
+                .any(|earlier| traced.keys.depends_either_way(earlier))
+        {
+            Some(HeldBack::Conflict)
+        } else {
+            None
+        };
+        if held.is_some() {
+            waiting.push(&traced.keys);
+        } else {
+            before.push(&traced.keys);
         }
-        checked[index] = Some(Checked::Refused(refusal));
-    }
-    commit_stage(CommitStage::Seal, || {
-        for (index, derivation) in accepted {
-            checked[index] = Some(match seal_entry(&derivation, keys) {
-                Ok(entry) => Checked::Sealed(Box::new((derivation, entry))),
+        checked.push(match held {
+            Some(cause) => {
+                commit_counts::held_back(cause);
+                Checked::Held(cause, traced.keys.clone())
+            }
+            None => commit_stage(CommitStage::Seal, || match seal_entry(&derivation, keys) {
+                Ok(entry) => Checked::Sealed(Box::new((derivation, entry, traced.keys.clone()))),
                 Err(error) => Checked::Unsealed(error),
-            });
-        }
-    });
-    Ok(checked
-        .into_iter()
-        .map(|member| member.expect("every planned member is accepted or refused"))
-        .collect())
+            }),
+        });
+    }
+    Ok(checked)
 }
 
 /// One member's derivation, its assertions prepared in `txn`.
@@ -1721,8 +1870,9 @@ fn prepare_member(
     identity: SpaceIdentity,
     namespace: NamespaceId,
     member: &PlannedMember<'_>,
-) -> Result<Result<SpaceDerivation, SpaceDerivationError>, BatchFault> {
+) -> Result<Result<(SpaceDerivation, Traced), SpaceDerivationError>, BatchFault> {
     let mut questions = Vec::new();
+    let mut traced = Traced::untraced();
     let settlement = match &member.settlement {
         PlannedSettlement::Assertions {
             attempt,
@@ -1758,6 +1908,13 @@ fn prepare_member(
             ) {
                 Ok(prepared) => prepared,
                 Err(refusal) => return Ok(Err(refusal)),
+            };
+            traced = Traced {
+                keys: match brain_metadata::result_keys(&prepared, ctx.keys()) {
+                    Ok(keys) => keys,
+                    Err(refusal) => return Ok(Err(refusal)),
+                },
+                order_sensitive: prepared.resolution_trace().order_sensitive(),
             };
             questions = commit_stage(CommitStage::QuestionEntities, || {
                 resolve_question_entities(
@@ -1802,6 +1959,7 @@ fn prepare_member(
             Ok(derivation)
         }
     })
+    .map(|derivation| (derivation, traced))
     .map_err(SpaceDerivationError::from))
 }
 

@@ -1,15 +1,19 @@
 //! Several derivations of one space applied as one record.
 //!
 //! A batch is one or more derivations of one space identity and namespace
-//! with distinct origins, bounded by the bytes of its WAL record alone. Members apply in order, so
-//! each member sees the rows the earlier members wrote. A commit applies every
-//! member or none, advances the generation's next LSN once, and records the
-//! shared LSN in every member's receipt.
+//! with distinct origins, bounded by the bytes of its WAL record alone. Each
+//! member is applied once, in record order, at the record's LSN. A member the
+//! apply refuses is left out and the rest are applied again without it, so a
+//! record commits every member it does not refuse, advances the generation's
+//! next LSN once, and records the shared LSN in every applied member's
+//! receipt. Replay takes the same path, so a record replays to the members its
+//! live commit applied.
 
 use std::borrow::Cow;
 use std::collections::HashSet;
 
-use brain_core::derivation_timing::{commit_stage, without_commit_stages, CommitStage};
+use brain_core::commit_counts;
+use brain_core::derivation_timing::{commit_stage, CommitStage};
 use brain_core::NamespaceId;
 use brain_storage::{
     wal::{
@@ -36,27 +40,9 @@ use crate::tables::edge::EdgeOpError;
 use crate::tables::entity_mention::{
     EntityKeys, MentionKeyError, MentionStorageError, SubjectId, SubjectKeyState,
 };
-use crate::tables::next_lsn::NEXT_LSN_TABLE;
-use redb::ReadableTable;
 
 /// The placeholder LSN for a standalone graph check.
 pub const CHECK_LSN: Lsn = Lsn(1);
-
-/// Checks every member in order inside `db_txn`, each against the rows the
-/// earlier members wrote. The caller rolls `db_txn` back.
-///
-/// A refused member may leave partial rows in `db_txn`, so the results of the
-/// members after the first refusal are provisional;
-/// [`prepare_space_derivations_restarting`] settles them. A member that names another space identity or namespace than the first
-/// member, or repeats an earlier member's origin, is refused without applying.
-pub fn check_space_derivations(
-    db_txn: &StatementWriteTransaction,
-    derivations: &[SpaceDerivation],
-    keys: &dyn EntityKeys,
-) -> Vec<Result<SpaceDerivationApplied, SpaceDerivationError>> {
-    let members: Vec<&SpaceDerivation> = derivations.iter().collect();
-    check_members(db_txn, &members, keys)
-}
 
 /// A live graph batch or a WAL record of derivations.
 pub enum SpaceDerivationBatch<'a> {
@@ -85,21 +71,107 @@ impl<'a> From<&'a SpaceDerivationPayload> for SpaceDerivationBatch<'a> {
 /// A member's origin identity within its batch.
 type BatchOrigin = [u8; 17];
 
+/// What one member of a committed record came to: applied, or refused by its
+/// apply and left out of the record's commit. An erased-subject entry of a
+/// WAL record has no outcome.
+pub type MemberCommit = Result<SpaceDerivationApplied, SpaceDerivationError>;
+
 /// Applies every member in order, advances the next LSN, and commits atomically.
 /// The returned graph outcomes omit erased-subject entries.
 /// An empty, mixed-owner or repeated-origin batch commits nothing.
 /// A record with only erased-subject entries leaves the next LSN untouched.
+/// Any refusal ends the commit; [`commit_space_derivations_settling`] leaves a
+/// refused member out instead.
 pub fn commit_space_derivations<'a>(
     txn: StatementWriteTransaction,
     batch: impl Into<SpaceDerivationBatch<'a>>,
     keys: &dyn EntityKeys,
     lsn: Lsn,
 ) -> Result<Vec<SpaceDerivationApplied>, SpaceDerivationError> {
+    let applied = apply_members(txn, &batch.into(), keys, lsn, &HashSet::new())
+        .map_err(|refused| refused.error)?;
+    Ok(applied.into_iter().map(|(_, applied)| applied).collect())
+}
+
+/// Applies the members of `batch` once each, in order, in one transaction
+/// from `begin`, and commits it. A member whose apply is refused for a cause
+/// of its own leaves the transaction uncommitted; the members are applied
+/// again in a fresh transaction without it, so each restart leaves out one
+/// more member and a batch restarts at most once per member. A store fault,
+/// an empty, mixed-owner or repeated-origin batch ends the commit. Answers
+/// one outcome per member in order, erased-subject entries left out.
+pub fn commit_space_derivations_settling<'a, E>(
+    mut begin: impl FnMut() -> Result<StatementWriteTransaction, E>,
+    batch: impl Into<SpaceDerivationBatch<'a>>,
+    keys: &dyn EntityKeys,
+    lsn: Lsn,
+) -> Result<Vec<MemberCommit>, E>
+where
+    E: From<SpaceDerivationError>,
+{
     let batch = batch.into();
+    let mut refused: Vec<(usize, SpaceDerivationError)> = Vec::new();
+    loop {
+        let skipped: HashSet<usize> = refused.iter().map(|(index, _)| *index).collect();
+        match apply_members(begin()?, &batch, keys, lsn, &skipped) {
+            Ok(applied) => return Ok(merge_outcomes(applied, refused)),
+            Err(Refusal {
+                index: Some(index),
+                error,
+            }) if !is_store_fault(&error) => refused.push((index, error)),
+            Err(Refusal { error, .. }) => return Err(error.into()),
+        }
+    }
+}
+
+/// The applied members, each by its batch index, and the refused members
+/// placed back at their indices.
+fn merge_outcomes(
+    applied: Vec<(usize, SpaceDerivationApplied)>,
+    mut refused: Vec<(usize, SpaceDerivationError)>,
+) -> Vec<MemberCommit> {
+    let mut outcomes: Vec<(usize, MemberCommit)> = applied
+        .into_iter()
+        .map(|(index, applied)| (index, Ok(applied)))
+        .chain(refused.drain(..).map(|(index, error)| (index, Err(error))))
+        .collect();
+    outcomes.sort_by_key(|(index, _)| *index);
+    outcomes.into_iter().map(|(_, outcome)| outcome).collect()
+}
+
+/// Why a batch did not commit: the member that refused, or `None` when the
+/// batch itself or the store refused.
+struct Refusal {
+    index: Option<usize>,
+    error: SpaceDerivationError,
+}
+
+impl Refusal {
+    fn batch(error: impl Into<SpaceDerivationError>) -> Self {
+        Self {
+            index: None,
+            error: error.into(),
+        }
+    }
+}
+
+/// Applies every member not in `skipped` once, in order, in `txn`, advances
+/// the next LSN and commits. Answers each applied member by its batch index.
+fn apply_members(
+    txn: StatementWriteTransaction,
+    batch: &SpaceDerivationBatch<'_>,
+    keys: &dyn EntityKeys,
+    lsn: Lsn,
+    skipped: &HashSet<usize>,
+) -> Result<Vec<(usize, SpaceDerivationApplied)>, Refusal> {
     let (count, batch_owner) = match batch {
         SpaceDerivationBatch::Graphs(graphs) => (
             graphs.len(),
-            owner(graphs.first().ok_or(SpaceDerivationInvalid::EmptyBatch)?),
+            owner(
+                graphs
+                    .first()
+                    .ok_or(Refusal::batch(SpaceDerivationInvalid::EmptyBatch))?,
+            ),
         ),
         SpaceDerivationBatch::Record(record) => (
             record.entries().len(),
@@ -107,7 +179,7 @@ pub fn commit_space_derivations<'a>(
         ),
     };
     if lsn.raw() == 0 {
-        return Err(SpaceDerivationError::MissingLsn);
+        return Err(Refusal::batch(SpaceDerivationError::MissingLsn));
     }
     let mut seen = HashSet::with_capacity(count);
     let mut applied = Vec::new();
@@ -118,7 +190,8 @@ pub fn commit_space_derivations<'a>(
         let graph = match batch {
             SpaceDerivationBatch::Graphs(graphs) => {
                 let graph = &graphs[index];
-                register_member(&mut seen, batch_owner, owner(graph), graph.origin.key())?;
+                register_member(&mut seen, batch_owner, owner(graph), graph.origin.key())
+                    .map_err(Refusal::batch)?;
                 Cow::Borrowed(graph)
             }
             SpaceDerivationBatch::Record(record) => {
@@ -135,7 +208,11 @@ pub fn commit_space_derivations<'a>(
                         request_digest: request_hash,
                     },
                 };
-                register_member(&mut seen, batch_owner, batch_owner, origin.key())?;
+                register_member(&mut seen, batch_owner, batch_owner, origin.key())
+                    .map_err(Refusal::batch)?;
+                if skipped.contains(&index) {
+                    continue;
+                }
                 let subject = entry.subject().map(SubjectId::from_bytes);
                 // An assertion set cites its source text, read from the
                 // memory it was derived from.
@@ -143,7 +220,7 @@ pub fn commit_space_derivations<'a>(
                     (
                         DerivationOrigin::Extraction { memory_id },
                         SpaceDerivationBody::AssertionSet(_),
-                    ) => open_derivation_text(&txn, keys, memory_id)?,
+                    ) => open_derivation_text(&txn, keys, memory_id).map_err(Refusal::batch)?,
                     _ => None,
                 };
                 let source_text = text.as_ref().map(|text| text.as_str());
@@ -168,18 +245,25 @@ pub fn commit_space_derivations<'a>(
                         erased += 1;
                         continue;
                     }
-                    Err(error) => return Err(error),
+                    Err(error) => return Err(Refusal::batch(error)),
                 }
             }
         };
+        if skipped.contains(&index) {
+            continue;
+        }
         let (outcome, events) = commit_stage(CommitStage::MemberApply, || {
             apply_space_derivation_member(&txn, &graph, keys, lsn, Some(applied.len() as u32))
+        })
+        .map_err(|error| Refusal {
+            index: Some(index),
+            error,
         })?;
         history.extend(events);
         record_time = record_time.max(graph.at_unix_nanos());
-        applied.push(outcome);
+        applied.push((index, outcome));
     }
-    if erased != count {
+    if erased + skipped.len() != count {
         commit_stage(
             CommitStage::History,
             || -> Result<(), SpaceDerivationError> {
@@ -187,8 +271,10 @@ pub fn commit_space_derivations<'a>(
                 advance_next_lsn(&txn, lsn)?;
                 Ok(())
             },
-        )?;
-        commit_stage(CommitStage::RedbCommit, || txn.commit())?;
+        )
+        .map_err(Refusal::batch)?;
+        commit_stage(CommitStage::RedbCommit, || txn.commit()).map_err(Refusal::batch)?;
+        commit_counts::group_committed();
     }
     Ok(applied)
 }
@@ -202,135 +288,6 @@ fn register_member(
     require_batch_member(batch, member, seen.contains(&origin))?;
     seen.insert(origin);
     Ok(())
-}
-
-/// The members of a batch prepared and checked together: each accepted
-/// member's derivation by its index in the input, in input order, and each
-/// refused member's refusal by its index.
-#[derive(Debug)]
-pub struct PreparedSpaceDerivations {
-    accepted: ByIndex<SpaceDerivation>,
-    refused: ByIndex<SpaceDerivationError>,
-}
-
-/// Values each paired with its member's index in the batch input.
-type ByIndex<T> = Vec<(usize, T)>;
-
-impl PreparedSpaceDerivations {
-    /// Indices of the members that passed one check together, in input order.
-    pub fn accepted(&self) -> impl Iterator<Item = usize> + '_ {
-        self.accepted.iter().map(|(index, _)| *index)
-    }
-
-    /// Indices of the refused members with their refusals, in input order.
-    pub fn refused(&self) -> &[(usize, SpaceDerivationError)] {
-        &self.refused
-    }
-
-    pub fn into_parts(self) -> (ByIndex<SpaceDerivation>, ByIndex<SpaceDerivationError>) {
-        (self.accepted, self.refused)
-    }
-}
-
-/// Prepares and checks a batch in one fresh transaction from `begin`. Member
-/// `index` is prepared by `prepare(txn, index)` against the rows the accepted
-/// members before it wrote, then applied, so a name an earlier member of the
-/// batch resolved or created resolves to that same entity: one batch never
-/// proposes two entities for one name the resolver can settle. A refused
-/// member is dropped and the remaining members are prepared and checked again
-/// in a fresh transaction. Each transaction is rolled back. Every restart drops
-/// one member, so a batch restarts at most once per member.
-///
-/// `prepare` refuses a member with `Ok(Err(refusal))` and ends the batch with
-/// `Err`. A store fault ends the check with that fault instead of refusing the
-/// member it surfaced in.
-pub fn prepare_space_derivations_restarting<E>(
-    mut begin: impl FnMut() -> Result<StatementWriteTransaction, E>,
-    count: usize,
-    mut prepare: impl FnMut(
-        &StatementWriteTransaction,
-        usize,
-    ) -> Result<Result<SpaceDerivation, SpaceDerivationError>, E>,
-    keys: &dyn EntityKeys,
-) -> Result<PreparedSpaceDerivations, E>
-where
-    E: From<SpaceDerivationError>,
-{
-    let mut remaining: Vec<usize> = (0..count).collect();
-    let mut refused = Vec::new();
-    'restart: loop {
-        let txn = begin()?;
-        let mut accepted: ByIndex<SpaceDerivation> = Vec::with_capacity(remaining.len());
-        let mut check_lsn = None;
-        for position in 0..remaining.len() {
-            let index = remaining[position];
-            let checked = prepare(&txn, index)?.and_then(|derivation| {
-                let earlier: Vec<&SpaceDerivation> =
-                    accepted.iter().map(|(_, member)| member).collect();
-                commit_stage(CommitStage::CheckApply, || {
-                    without_commit_stages(|| {
-                        check_member(&txn, &earlier, &derivation, keys, &mut check_lsn)
-                    })
-                })
-                .map(|_| derivation)
-            });
-            match checked {
-                Ok(derivation) => accepted.push((index, derivation)),
-                Err(error) if is_store_fault(&error) => return Err(error.into()),
-                Err(error) => {
-                    drop(txn);
-                    refused.push((remaining.remove(position), error));
-                    continue 'restart;
-                }
-            }
-        }
-        drop(txn);
-        refused.sort_by_key(|(index, _)| *index);
-        return Ok(PreparedSpaceDerivations { accepted, refused });
-    }
-}
-
-fn check_members(
-    db_txn: &StatementWriteTransaction,
-    members: &[&SpaceDerivation],
-    keys: &dyn EntityKeys,
-) -> Vec<Result<SpaceDerivationApplied, SpaceDerivationError>> {
-    let mut check_lsn = None;
-    members
-        .iter()
-        .enumerate()
-        .map(|(index, derivation)| {
-            check_member(db_txn, &members[..index], derivation, keys, &mut check_lsn)
-        })
-        .collect()
-}
-
-/// Applies `derivation` in `db_txn` after the `earlier` members of its batch.
-fn check_member(
-    db_txn: &StatementWriteTransaction,
-    earlier: &[&SpaceDerivation],
-    derivation: &SpaceDerivation,
-    keys: &dyn EntityKeys,
-    check_lsn: &mut Option<Lsn>,
-) -> Result<SpaceDerivationApplied, SpaceDerivationError> {
-    let batch = owner(earlier.first().copied().unwrap_or(derivation));
-    let repeated = earlier
-        .iter()
-        .any(|member| member.origin.key() == derivation.origin.key());
-    require_batch_member(batch, owner(derivation), repeated)?;
-    let lsn = match *check_lsn {
-        Some(lsn) => lsn,
-        None => *check_lsn.insert(next_check_lsn(db_txn)?),
-    };
-    apply_space_derivation_member(db_txn, derivation, keys, lsn, Some(earlier.len() as u32))
-        .map(|(applied, _)| applied)
-}
-
-/// Speculative settlement transitions use the generation's next operation LSN.
-fn next_check_lsn(txn: &StatementWriteTransaction) -> Result<Lsn, SpaceDerivationError> {
-    let table = txn.open_table(NEXT_LSN_TABLE)?;
-    let next = table.get(())?.map_or(1, |row| row.value().max(1));
-    Ok(Lsn(next))
 }
 
 /// The space identity and namespace every member of a batch shares.

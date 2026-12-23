@@ -550,6 +550,7 @@ fn entity_vector_ports_store_admit_and_resolve_one_model_in_one_space() {
         let derive = glommio::spawn_local(owner.clone().commit_derivations(
             first,
             vec![AssertionFixture::ORGANIZATION.load(&owner, first, fixture.memory(1)).await],
+            brain_workers::workers::CommitGate::default(),
         ));
         let message = drain.recv_async().await.unwrap();
         deliver(message, &owner, Lsn(3));
@@ -724,6 +725,7 @@ fn worker_reads_count_one_acquisition_each() {
                             .load(&owner, first, fixture.memory(1))
                             .await,
                     ],
+                    brain_workers::workers::CommitGate::default(),
                 )
                 .in_current_span(),
         );
@@ -823,6 +825,7 @@ fn entity_embed_load_settles_unnamed_batches() {
                                 .load(&owner, first, fixture.memory(1))
                                 .await,
                         ],
+                        brain_workers::workers::CommitGate::default(),
                     )
                     .in_current_span(),
             );

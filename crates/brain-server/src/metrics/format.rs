@@ -279,6 +279,45 @@ fn emit_derivation_identity_paths(out: &mut String) {
     let _ = writeln!(out, "{NON_EXACT}_sum {sum}");
 }
 
+/// How derivation results reached their commits so far: WAL data syncs,
+/// derivation group commits, and results held back for a later group.
+fn emit_commit_counts(out: &mut String) {
+    use brain_core::commit_counts::{self, HeldBack};
+
+    emit_header(out, "brain_wal_syncs_total", "WAL data syncs.", "counter");
+    emit_scalar(
+        out,
+        "brain_wal_syncs_total",
+        brain_storage::wal::wal_syncs(),
+    );
+    emit_header(
+        out,
+        "brain_derivation_group_commits_total",
+        "Derivation group commits: records whose members applied in one metadata transaction.",
+        "counter",
+    );
+    emit_scalar(
+        out,
+        "brain_derivation_group_commits_total",
+        commit_counts::group_commits(),
+    );
+    const HELD: &str = "brain_derivation_group_held_back_total";
+    emit_header(
+        out,
+        HELD,
+        "Prepared derivation results a commit group held back for a later group, by cause.",
+        "counter",
+    );
+    for cause in HeldBack::ALL {
+        let _ = writeln!(
+            out,
+            "{HELD}{{cause=\"{}\"}} {}",
+            cause.label(),
+            commit_counts::held_back_results(cause)
+        );
+    }
+}
+
 fn emit_derivation_timing(out: &mut String) {
     use brain_core::derivation_timing::{self, InFlight, Outcome, Stage, BUCKETS_MS};
 
@@ -314,6 +353,7 @@ fn emit_derivation_timing(out: &mut String) {
     }
     emit_derivation_commit_stages(out);
     emit_derivation_identity_paths(out);
+    emit_commit_counts(out);
     const IN_FLIGHT: &str = "brain_derivation_in_flight";
     emit_header(
         out,

@@ -9,7 +9,7 @@ use brain_ops::embedding::embed_batch_reactor_safe;
 use brain_ops::handlers::embed_credential::{embedder_for, EmbedUse};
 use brain_ops::OpsContext;
 use brain_workers::workers::{
-    DerivationMemberOutcome, PortFuture, QuestionEmbeddings, SpaceDerivationInput,
+    CommitGate, DerivationMemberOutcome, PortFuture, QuestionEmbeddings, SpaceDerivationInput,
     SpaceDerivationMember, SpaceDerivationPort, SpaceDerivationPortError, SpaceDerivationTarget,
 };
 
@@ -197,13 +197,14 @@ impl SpaceDerivationPort for SpaceDerivationAdapter {
         &self,
         target: SpaceDerivationTarget,
         mut members: Vec<SpaceDerivationMember>,
+        gate: CommitGate,
     ) -> PortFuture<'_, Vec<DerivationMemberOutcome>> {
         Box::pin(async move {
             if let Some(ops) = &self.question_embedder {
                 embed_questions(ops, &self.owner, target, &mut members).await;
             }
             Arc::clone(&self.owner)
-                .commit_derivations(target, members)
+                .commit_derivations(target, members, gate)
                 .await
         })
     }

@@ -415,15 +415,10 @@ mod derivation {
         db: &MetadataDb,
         namespace: NamespaceId,
         batch: &[SpaceDerivation],
-    ) -> Result<PreparedSpaceDerivations, ResidentSpaceRecordsError> {
-        prepare_derivations_in(
-            db,
-            identity(),
-            namespace,
-            &keys(),
-            batch.len(),
-            |_, index| Ok::<_, ResidentSpaceRecordsError>(Ok(batch[index].clone())),
-        )
+    ) -> Result<Vec<Result<SpaceDerivation, SpaceDerivationError>>, ResidentSpaceRecordsError> {
+        prepare_derivations_in(db, identity(), namespace, batch.len(), |_, index| {
+            Ok::<_, ResidentSpaceRecordsError>(Ok(batch[index].clone()))
+        })
     }
 
     fn entity_count(db: &MetadataDb) -> u64 {
@@ -432,8 +427,16 @@ mod derivation {
             .map_or(0, |t| t.len().unwrap())
     }
 
+    /// Begins each commit attempt of `db`.
+    fn begin(
+        db: &MetadataDb,
+    ) -> impl FnMut() -> Result<brain_metadata::StatementWriteTransaction, ResidentSpaceRecordsError> + '_
+    {
+        || Ok(db.statement_write_txn().unwrap())
+    }
+
     #[test]
-    fn derivations_check_each_member_after_the_members_before_it() {
+    fn a_record_applies_each_member_once_after_the_members_before_it() {
         let (_dir, db) = queued_store(&[1, 2]);
         let first = MemoryId::pack(NAMESPACE.raw(), 1, 1);
         let second = MemoryId::pack(NAMESPACE.raw(), 2, 1);
@@ -449,35 +452,22 @@ mod derivation {
             ),
             "alone, the second member names an entity that does not exist"
         );
-        let checked = prepare_batch(&db, NAMESPACE, &batch).unwrap();
-        assert_eq!(checked.accepted().collect::<Vec<_>>(), [0, 1]);
-        assert!(checked.refused().is_empty());
-        assert_eq!(entity_count(&db), 0, "a check writes nothing");
-        assert_eq!(
-            derivation_queue_in(&db, 8).unwrap(),
-            vec![(first, AT), (second, AT)]
-        );
-        assert_eq!(frontier(&db).next_lsn(), 0, "a check advances no LSN");
+        let prepared = prepare_batch(&db, NAMESPACE, &batch).unwrap();
+        assert!(prepared.iter().all(Result::is_ok));
+        assert_eq!(entity_count(&db), 0, "preparing writes nothing");
+        assert_eq!(frontier(&db).next_lsn(), 0, "preparing advances no LSN");
 
-        let applied = commit_derivations_in(
-            db.statement_write_txn().unwrap(),
-            identity(),
-            NAMESPACE,
-            &batch,
-            &keys(),
-            Lsn(7),
-        )
-        .unwrap();
+        let applied =
+            commit_derivations_in(begin(&db), identity(), NAMESPACE, &batch, &keys(), Lsn(7))
+                .unwrap();
         assert_eq!(applied.len(), 2);
-        assert_eq!(applied[1].outcome().receipt().counts().relations, 1);
-        assert_eq!(
-            derivation_queue_in(&db, 8).unwrap(),
-            vec![(first, AT), (second, AT)]
-        );
+        let second = applied[1].as_ref().expect("the second member commits");
+        assert_eq!(second.outcome().receipt().counts().relations, 1);
+        assert_eq!(frontier(&db).next_lsn(), 8);
     }
 
     #[test]
-    fn derivations_check_drops_a_refused_member() {
+    fn a_member_the_apply_refuses_is_left_out_and_the_rest_commit() {
         let (_dir, db) = queued_store(&[1, 2]);
         let first = MemoryId::pack(NAMESPACE.raw(), 1, 1);
         let second = MemoryId::pack(NAMESPACE.raw(), 2, 1);
@@ -485,56 +475,49 @@ mod derivation {
             relation_about(first, EntityId::from_bytes([0x99; 16])),
             derivation(second),
         ];
-        let checked = prepare_batch(&db, NAMESPACE, &batch).unwrap();
-        assert_eq!(checked.accepted().collect::<Vec<_>>(), [1]);
+        let applied =
+            commit_derivations_in(begin(&db), identity(), NAMESPACE, &batch, &keys(), Lsn(7))
+                .unwrap();
         assert!(matches!(
-            checked.refused(),
-            [(0, SpaceDerivationError::EntityNotFound(_))]
+            applied.as_slice(),
+            [Err(SpaceDerivationError::EntityNotFound(_)), Ok(_)]
         ));
-    }
-
-    #[test]
-    fn derivations_commit_nothing_when_a_later_member_fails() {
-        let (_dir, db) = queued_store(&[1, 2]);
-        let first = MemoryId::pack(NAMESPACE.raw(), 1, 1);
-        let second = MemoryId::pack(NAMESPACE.raw(), 2, 1);
-        let batch = [
-            derivation(first),
-            relation_about(second, EntityId::from_bytes([0x99; 16])),
-        ];
-        assert!(matches!(
-            commit_derivations_in(
-                db.statement_write_txn().unwrap(),
-                identity(),
-                NAMESPACE,
-                &batch,
-                &keys(),
-                Lsn(7)
-            ),
-            Err(ResidentSpaceRecordsError::Derivation(
-                SpaceDerivationError::EntityNotFound(_)
-            ))
-        ));
-        assert_eq!(
-            entity_count(&db),
-            0,
-            "the first member's entity is not committed"
-        );
-        assert_eq!(
-            derivation_queue_in(&db, 8).unwrap(),
-            vec![(first, AT), (second, AT)]
-        );
         let txn = db.read_txn().unwrap();
         assert!(
             brain_metadata::read_space_derivation_receipt(&txn, identity(), batch[0].origin())
                 .unwrap()
-                .is_none()
+                .is_none(),
+            "the refused member leaves no receipt"
+        );
+        assert!(
+            brain_metadata::read_space_derivation_receipt(&txn, identity(), batch[1].origin())
+                .unwrap()
+                .is_some(),
+            "the other member commits"
         );
         drop(txn);
+        assert_eq!(frontier(&db).next_lsn(), 8);
+    }
+
+    #[test]
+    fn a_record_whose_every_member_is_refused_commits_nothing() {
+        let (_dir, db) = queued_store(&[1]);
+        let batch = [relation_about(
+            MemoryId::pack(NAMESPACE.raw(), 1, 1),
+            EntityId::from_bytes([0x99; 16]),
+        )];
+        let applied =
+            commit_derivations_in(begin(&db), identity(), NAMESPACE, &batch, &keys(), Lsn(7))
+                .unwrap();
+        assert!(matches!(
+            applied.as_slice(),
+            [Err(SpaceDerivationError::EntityNotFound(_))]
+        ));
+        assert_eq!(entity_count(&db), 0);
         assert_eq!(
             frontier(&db).next_lsn(),
             0,
-            "a refused record advances no LSN"
+            "a record with no applied member advances no LSN"
         );
     }
 
@@ -550,7 +533,7 @@ mod derivation {
         ));
         assert!(matches!(
             commit_derivations_in(
-                db.statement_write_txn().unwrap(),
+                begin(&db),
                 identity(),
                 NamespaceId(8),
                 &batch,

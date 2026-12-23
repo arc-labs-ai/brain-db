@@ -227,8 +227,11 @@ impl LexicalOwner {
         let member = AssertionFixture::PERSON
             .load(&self.owner, first, fixture.memory(slot))
             .await;
-        let commit =
-            glommio::spawn_local(self.owner.clone().commit_derivations(first, vec![member]));
+        let commit = glommio::spawn_local(self.owner.clone().commit_derivations(
+            first,
+            vec![member],
+            brain_workers::workers::CommitGate::default(),
+        ));
         let message = self.drain.recv_async().await.unwrap();
         let durable = Instant::now();
         deliver(message, &self.owner, Lsn(lsn));
@@ -624,12 +627,11 @@ fn derivation_applied_while_a_later_write_is_in_flight_completes_its_lexical_pub
         let member = AssertionFixture::PERSON
             .load(&lexical.owner, first, fixture.memory(1))
             .await;
-        let commit = glommio::spawn_local(
-            lexical
-                .owner
-                .clone()
-                .commit_derivations(first, vec![member]),
-        );
+        let commit = glommio::spawn_local(lexical.owner.clone().commit_derivations(
+            first,
+            vec![member],
+            brain_workers::workers::CommitGate::default(),
+        ));
         let derivation = lexical.drain.recv_async().await.unwrap();
         let later = issue_pipelined_encode(&fixture, &lexical.owner, 2);
         let later_record = lexical.drain.recv_async().await.unwrap();
@@ -680,12 +682,11 @@ fn publication_whose_completion_could_not_be_recorded_completes_on_the_indexers_
         let member = AssertionFixture::PERSON
             .load(&lexical.owner, first, fixture.memory(1))
             .await;
-        let commit = glommio::spawn_local(
-            lexical
-                .owner
-                .clone()
-                .commit_derivations(first, vec![member]),
-        );
+        let commit = glommio::spawn_local(lexical.owner.clone().commit_derivations(
+            first,
+            vec![member],
+            brain_workers::workers::CommitGate::default(),
+        ));
         let derivation = lexical.drain.recv_async().await.unwrap();
         deliver(derivation, &lexical.owner, Lsn(3));
         let deadline = Instant::now() + Duration::from_secs(5);

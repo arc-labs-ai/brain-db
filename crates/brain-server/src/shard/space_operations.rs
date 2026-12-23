@@ -2660,7 +2660,9 @@ impl LexicalPublication {
     ) -> Result<Option<Self>, String> {
         let committed = outcomes.iter().filter_map(|outcome| match outcome {
             DerivationMemberOutcome::Committed(committed) => Some(committed),
-            DerivationMemberOutcome::Refused(_) | DerivationMemberOutcome::Stale => None,
+            DerivationMemberOutcome::Refused(_)
+            | DerivationMemberOutcome::Stale
+            | DerivationMemberOutcome::HeldBack { .. } => None,
         });
         let mut publication = Self {
             facts: Vec::new(),

@@ -98,8 +98,15 @@ fn a_caption_is_derivation_input_and_its_facts_commit_and_read_back() {
 
         let member = AssertionFixture::ORGANIZATION.member(&input);
         let adapter = SpaceDerivationAdapter::new(owner.clone());
-        let commit =
-            glommio::spawn_local(async move { adapter.commit_batch(first, vec![member]).await });
+        let commit = glommio::spawn_local(async move {
+            adapter
+                .commit_batch(
+                    first,
+                    vec![member],
+                    brain_workers::workers::CommitGate::default(),
+                )
+                .await
+        });
         deliver(drain.recv_async().await.unwrap(), &owner, Lsn(3));
         let outcomes = commit.await.unwrap();
         let [DerivationMemberOutcome::Committed(settled)] = outcomes.as_slice() else {

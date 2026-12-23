@@ -32,7 +32,11 @@ async fn commit(
     lsn: u64,
 ) -> DerivationMemberOutcome {
     let member = AssertionFixture::PERSON.load(owner, target, memory).await;
-    let commit = glommio::spawn_local(owner.clone().commit_derivations(target, vec![member]));
+    let commit = glommio::spawn_local(owner.clone().commit_derivations(
+        target,
+        vec![member],
+        brain_workers::workers::CommitGate::default(),
+    ));
     let message = drain.recv_async().await.unwrap();
     deliver(message, owner, Lsn(lsn));
     let mut outcomes = commit.await.unwrap();

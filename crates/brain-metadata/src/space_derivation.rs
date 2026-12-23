@@ -111,10 +111,7 @@ mod memory_links;
 mod receipts;
 mod requeue;
 mod restatement;
-pub use batch::{
-    check_space_derivations, commit_space_derivations, prepare_space_derivations_restarting,
-    PreparedSpaceDerivations,
-};
+pub use batch::{commit_space_derivations, commit_space_derivations_settling, MemberCommit};
 pub use brain_core::nodes::assertion_derivation::MAX_DERIVATION_CANDIDATES;
 pub use committed::{CommittedObject, CommittedObjects};
 pub use conflict_keys::{result_keys, MAX_RESULT_KEYS};

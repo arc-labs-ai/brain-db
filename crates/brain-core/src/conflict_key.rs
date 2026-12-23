@@ -93,6 +93,26 @@ impl ConflictKeys {
         }
     }
 
+    /// Whether this result's preparation read a key `earlier` writes, or
+    /// either covers the space: prepared before `earlier` applied, it read a
+    /// state strict origin order never shows it. Writes alone to one key
+    /// commute, since every key a result writes is a register its apply
+    /// settles by origin.
+    #[must_use]
+    pub fn reads_writes_of(&self, earlier: &Self) -> bool {
+        match (self, earlier) {
+            (Self::Space, _) | (_, Self::Space) => true,
+            (Self::Keys { reads, .. }, Self::Keys { writes, .. }) => shares(reads, writes),
+        }
+    }
+
+    /// Whether either result read a key the other writes: neither may commit
+    /// ahead of the other out of origin order.
+    #[must_use]
+    pub fn depends_either_way(&self, other: &Self) -> bool {
+        self.reads_writes_of(other) || other.reads_writes_of(self)
+    }
+
     /// The keys read; none for the whole space.
     #[must_use]
     pub fn reads(&self) -> &[ConflictKey] {
@@ -277,6 +297,23 @@ mod tests {
         reads.iter().for_each(|&byte| set.read(key(byte)));
         writes.iter().for_each(|&byte| set.write(key(byte)));
         set.finish()
+    }
+
+    #[test]
+    fn a_later_result_depends_on_an_earlier_one_only_through_a_key_it_read() {
+        let earlier = keys(&[1], &[2]);
+        assert!(keys(&[2], &[]).reads_writes_of(&earlier));
+        assert!(
+            !keys(&[], &[2]).reads_writes_of(&earlier),
+            "writes alone to one key commute"
+        );
+        assert!(
+            !keys(&[], &[1]).reads_writes_of(&earlier),
+            "a later write of a key the earlier result read leaves its preparation valid"
+        );
+        assert!(keys(&[], &[1]).depends_either_way(&earlier));
+        assert!(ConflictKeys::Space.reads_writes_of(&keys(&[], &[])));
+        assert!(keys(&[], &[]).reads_writes_of(&ConflictKeys::Space));
     }
 
     #[test]

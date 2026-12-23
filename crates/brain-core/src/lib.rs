@@ -35,6 +35,7 @@ pub const DEFAULT_HISTORY_MAX_AGE_NANOS: NonZeroU64 =
     NonZeroU64::new(30 * 24 * 60 * 60 * 1_000_000_000).unwrap();
 
 pub mod bounds;
+pub mod commit_counts;
 pub mod conflict_key;
 pub mod deadline;
 pub mod derivation_order;
