@@ -57,7 +57,7 @@ impl Script {
             let replies = replies.lock().unwrap();
             Some(compose_response(
                 &prompt,
-                replies.get(text).expect(text)(&prompt),
+                scripted(&replies, text).expect(text)(&prompt),
             ))
         })
         .await;
@@ -200,11 +200,7 @@ struct Detector(Detections);
 
 impl ClassifierModel for Detector {
     fn predict(&self, text: &str, labels: &[&str]) -> Result<Vec<ClassifiedSpan>, ExtractorError> {
-        Ok(self
-            .0
-            .lock()
-            .unwrap()
-            .get(text)
+        Ok(scripted(&self.0.lock().unwrap(), text)
             .into_iter()
             .flatten()
             .filter(|finding| labels.contains(&finding.label.as_str()))
@@ -215,6 +211,20 @@ impl ClassifierModel for Detector {
     fn version(&self) -> &str {
         "assertion-script"
     }
+}
+
+/// The script for a derivation text: the entry keyed by the memory text it
+/// begins with. A memory's derivation text is its stored text, then each
+/// attachment description after a blank line.
+fn scripted<'a, V>(scripts: &'a HashMap<String, V>, derived: &str) -> Option<&'a V> {
+    scripts.get(derived).or_else(|| {
+        scripts.iter().find_map(|(text, script)| {
+            derived
+                .strip_prefix(text.as_str())
+                .is_some_and(|rest| rest.starts_with("\n\n"))
+                .then_some(script)
+        })
+    })
 }
 
 pub fn quote(text: &str, surface: &str) -> Span {
