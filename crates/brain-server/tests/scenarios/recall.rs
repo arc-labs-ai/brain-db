@@ -243,19 +243,25 @@ fn assert_no_match(recalled: &Recalled) {
     );
 }
 
-/// Panics if the recall matches; it answers no match unless the space's
-/// statements measured at most two answering pairs, a statement scale too
-/// small to refute a cue its other scales refute, and then it keeps its hits
-/// unjudged.
+/// Panics if the recall matches. It answers no match unless a hit is judged
+/// on the space's statement scale: a few memories with one or two answered
+/// questions each sample answering statement pairs that may lie among the
+/// pairs that do not answer, so that scale need not refute a cue the other
+/// scales refute, and then the recall keeps its hits unjudged.
 fn assert_never_matched(recalled: &Recalled) {
-    let small_statement_scale = recalled
+    let judged_on_statements = recalled
         .frame
         .trace
         .as_ref()
         .and_then(|trace| trace.diagnostics.relevance.as_ref())
-        .and_then(|relevance| relevance.statement_scale.as_ref())
-        .is_some_and(|scale| scale.answering <= 2);
-    if small_statement_scale {
+        .is_some_and(|relevance| {
+            relevance.statement_scale.is_some()
+                && relevance
+                    .hits
+                    .iter()
+                    .any(|hit| hit.statement_cosine.is_some())
+        });
+    if judged_on_statements {
         assert_ne!(
             recalled.relevance(),
             RecallRelevanceWire::Matched,
