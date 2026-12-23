@@ -1534,8 +1534,14 @@ impl ResidentRecall {
         frame.premise = premise;
         let (facets, omitted) = wire_evidence::frame_facets(&evidence);
         frame.facets = facets;
+        let (paths, walk, walk_deadline) = wire_evidence::frame_paths(&evidence);
+        frame.paths = paths;
+        if walk_deadline && frame.degraded.is_none() {
+            frame.degraded = Some(brain_protocol::ops::memory::RecallDegradedWire::GraphWalk);
+        }
         if let Some(trace) = frame.trace.as_mut() {
             trace.diagnostics.omitted_evidence = omitted;
+            trace.walk = walk;
         }
         if let Some(outcome) = &claim_outcome {
             attach_claim_evidence(&mut frame, outcome.reading());

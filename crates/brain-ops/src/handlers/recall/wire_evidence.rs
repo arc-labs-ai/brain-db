@@ -8,18 +8,29 @@
 //! is a facet member whose relation was not labelled. Every list keeps the wire
 //! caps: [`brain_protocol::ops::memory::MAX_HIT_CLAIMS`] per hit, [`MAX_FACETS`] per frame, and the facet and
 //! occurrence caps [`FacetView`] and [`Facets`] enforce.
+//!
+//! The graph walk's paths go beside them: each path from its anchor, every
+//! edge with its claim's relation, direction, ends and the admitted memories
+//! that cite it with their quotes. A path whose relation was not labelled, or
+//! that does not fit the wire's bounds, is not sent.
 
 use brain_core::{EntityId, MemoryId, StatementKind, StatementObject, StatementValue};
 use brain_metadata::facet::{FacetKey, FacetMember, MemberCurrency};
+use brain_metadata::{StepEnd, StepFar};
 use brain_planner::executor::claim_text::{
     claim_modality, claim_object_display, ClaimLabels, MatchedStatement, RelationClass, StatedClaim,
 };
-use brain_planner::executor::{RecallEvidence, RecalledFacet};
+use brain_planner::executor::{
+    RecallEvidence, RecalledFacet, RecalledWalk, WalkCompletion, WalkPath, WalkStop,
+};
 use brain_protocol::ops::memory::{
     Capped, ClaimCurrencyWire, ClaimKindWire, ClaimRelationWire, ClaimSourceWire, ClaimSources,
     ClaimValueWire, EntityRefWire, EvidenceBoundError, FacetKeyKindWire, FacetKeyWire,
-    FacetMemberWire, FacetOccurrenceWire, FacetView, Facets, HitClaim, HitClaims,
-    PropertyCardinalityWire, RecallTraceEvidencePart, RelationClassWire, MAX_FACETS,
+    FacetMemberWire, FacetOccurrenceWire, FacetView, Facets, HitClaim, HitClaims, PathAnchorWire,
+    PathCompletionWire, PathDirectionWire, PathEdgeWire, PathMemoryWire, PathStopWire, PathView,
+    Paths, PropertyCardinalityWire, RecallTraceEvidencePart, RecallTraceWalk, RecallTraceWalkDepth,
+    RecallTraceWalkPath, RecallTraceWalkRefusals, RecallTraceWalkStop, RelationClassWire,
+    MAX_FACETS, MAX_PATHS,
 };
 
 /// The claims of one hit: each matched statement the executor described, in
@@ -52,6 +63,153 @@ pub fn frame_facets(evidence: &RecallEvidence) -> (Facets, Vec<RecallTraceEviden
         }
     };
     (facets, omitted)
+}
+
+/// The frame's graph paths, complete before partial and by descending score,
+/// the walk's trace, and whether the walk stopped at the request deadline.
+/// A recall that walked no chain sends none.
+pub fn frame_paths(evidence: &RecallEvidence) -> (Paths, Option<RecallTraceWalk>, bool) {
+    let Some(walk) = evidence.walk() else {
+        return (Paths::default(), None, false);
+    };
+    let mut views = Capped::<PathView, MAX_PATHS>::default();
+    let mut sent = Vec::new();
+    for (at, path) in walk.report().paths().iter().enumerate() {
+        match path_view(path, walk, evidence) {
+            Some(Ok(view)) => {
+                if views.try_push(view).is_err() {
+                    break;
+                }
+                sent.push(at);
+            }
+            Some(Err(error)) => {
+                tracing::warn!(error = %error, "recall path exceeds the wire bounds; path omitted");
+            }
+            None => {}
+        }
+    }
+    let paths = Paths::new(views).unwrap_or_else(|error| {
+        tracing::warn!(error = %error, "recall paths out of order; paths omitted");
+        Paths::default()
+    });
+    let report = walk.report();
+    let answer = report.paths().iter().position(WalkPath::is_complete);
+    let refused = report.refused();
+    let trace = RecallTraceWalk {
+        depths: report
+            .depths()
+            .iter()
+            .map(|depth| RecallTraceWalkDepth {
+                rows_allowed: depth.rows_allowed,
+                rows_read: depth.rows_read,
+                states_expanded: depth.states_expanded,
+                pruned: depth.pruned,
+                truncated: depth.truncated,
+            })
+            .collect(),
+        refused: RecallTraceWalkRefusals {
+            superseded: refused.superseded,
+            denied: refused.denied,
+            modality: refused.modality,
+            unbound: refused.unbound,
+            not_admitted: refused.not_admitted,
+            out_of_window: report.out_of_window(),
+        },
+        cycles_skipped: report.cycles_skipped(),
+        witness_rejects: report.witness_rejects(),
+        stop: report.stop().map(|(reason, depth)| RecallTraceWalkStop {
+            reason: path_stop(reason),
+            depth,
+        }),
+        reads: report.reads(),
+        elapsed_us: micros(report.elapsed()),
+        slowest_read_us: micros(report.slowest_read()),
+        paths: sent
+            .iter()
+            .map(|&at| {
+                let path = &report.paths()[at];
+                let reserved = if answer == Some(at) {
+                    u8::try_from(walk.on_page()).unwrap_or(u8::MAX)
+                } else {
+                    0
+                };
+                RecallTraceWalkPath {
+                    complete: path.is_complete(),
+                    reserved,
+                }
+            })
+            .collect(),
+    };
+    let deadline = matches!(report.stop(), Some((WalkStop::Deadline, _)));
+    (paths, Some(trace), deadline)
+}
+
+fn micros(elapsed: std::time::Duration) -> u64 {
+    u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX)
+}
+
+const fn path_stop(stop: WalkStop) -> PathStopWire {
+    match stop {
+        WalkStop::Deadline => PathStopWire::Deadline,
+        WalkStop::Rows => PathStopWire::Rows,
+        WalkStop::NoEdge => PathStopWire::NoEdge,
+        WalkStop::KindMismatch => PathStopWire::KindMismatch,
+    }
+}
+
+/// One path on the wire; `None` when an edge's relation or claim was not
+/// described.
+fn path_view(
+    path: &WalkPath,
+    walk: &RecalledWalk,
+    evidence: &RecallEvidence,
+) -> Option<Result<PathView, EvidenceBoundError>> {
+    let labels = evidence.labels();
+    let mut edges = Capped::default();
+    for edge in path.edges() {
+        let claim = evidence.claim(edge.statement())?;
+        let to = match edge.to() {
+            StepFar::Entity(entity) => claim_value(&StatementObject::Entity(*entity), "", labels),
+            StepFar::Value(_) => claim_value(&claim.value, "", labels),
+        };
+        let wire = PathEdgeWire {
+            statement: edge.statement().to_bytes(),
+            relation: relation(edge.predicate(), labels)?,
+            direction: match edge.end() {
+                StepEnd::Subject => PathDirectionWire::Forward,
+                StepEnd::Object => PathDirectionWire::Backward,
+            },
+            from: entity_ref(edge.from(), labels),
+            to,
+            memories: Capped::first_of(edge.evidence().iter().map(|memory| PathMemoryWire {
+                memory_id: memory.raw(),
+                quote: walk.quote(*memory).cloned(),
+            })),
+        };
+        if edges.try_push(wire).is_err() {
+            return Some(Err(EvidenceBoundError::PathShape));
+        }
+    }
+    let completion = match path.completion() {
+        WalkCompletion::Complete => PathCompletionWire::Complete,
+        WalkCompletion::Partial { reached, of, stop } => PathCompletionWire::Partial {
+            reached,
+            of,
+            stop: path_stop(stop),
+        },
+    };
+    let anchor = path.anchor();
+    Some(PathView::new(
+        PathAnchorWire {
+            entity: entity_ref(anchor.entity(), labels),
+            operand: u8::try_from(anchor.operand()).unwrap_or(u8::MAX),
+            ambiguous: anchor.is_ambiguous(),
+        },
+        edges,
+        completion,
+        path.score() as f32,
+        u8::try_from(path.truncated_steps()).unwrap_or(u8::MAX),
+    ))
 }
 
 fn facet_views(evidence: &RecallEvidence) -> Result<Facets, EvidenceBoundError> {
