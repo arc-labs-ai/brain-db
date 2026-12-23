@@ -73,7 +73,14 @@ fn a_memory_derives_its_answered_questions_and_its_facts_class_and_relation_word
             entity: object,
             class: class.into(),
         };
-        tag_entity_classes(&txn, scope(), std::iter::once(&tag), AT).unwrap();
+        tag_entity_classes(
+            &txn,
+            scope(),
+            std::iter::once(&tag),
+            brain_core::derivation_order::OriginKey::new(1).unwrap(),
+            AT,
+        )
+        .unwrap();
         txn.commit().unwrap();
 
         let read = db.read_txn().unwrap();

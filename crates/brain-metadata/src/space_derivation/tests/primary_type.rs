@@ -75,7 +75,14 @@ fn an_open_class_is_not_an_entity_primary_type_and_still_tags_entities() {
         entity: rex,
         class: "pet".into(),
     };
-    tag_entity_classes(&txn, scope(), std::iter::once(&tag), AT).unwrap();
+    tag_entity_classes(
+        &txn,
+        scope(),
+        std::iter::once(&tag),
+        brain_core::derivation_order::OriginKey::new(1).unwrap(),
+        AT,
+    )
+    .unwrap();
     txn.commit().unwrap();
 
     let read = db.read_txn().unwrap();

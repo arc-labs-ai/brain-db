@@ -287,14 +287,7 @@ pub fn apply_prepared_assertion_set(
     };
     let mut aliases = Vec::new();
     let mut open_vocabulary = OpenVocabulary::default();
-    let edges = LabelledEdges::of(
-        txn,
-        derivation,
-        &open_vocabulary,
-        &effects.assertions,
-        lsn,
-        at,
-    )?;
+    let edges = LabelledEdges::of(txn, derivation, &open_vocabulary, &effects.assertions, at)?;
     let holds = crate::facet::HoldsPredicate::resolve_for_write(txn)?.map(|holds| holds.id());
     let mut holding_range = None;
     let dated_starts = DatedStarts::of(&effects.assertions, &times);
@@ -319,6 +312,7 @@ pub fn apply_prepared_assertion_set(
             .assertions
             .iter()
             .flat_map(|projected| &projected.effects.classes),
+        origin,
         at,
     )?;
     // A memory's affirmations are applied before its denials, so a denial
@@ -392,7 +386,7 @@ pub fn apply_prepared_assertion_set(
         // The canonical predicate the fact states, the one identity its
         // statement is filed under and its edges are keyed by.
         let canonical = if effects.statement.is_some() || !effects.edges.is_empty() {
-            open_vocabulary.canonical(txn, derivation, assertion, lsn, at)?
+            open_vocabulary.canonical(txn, derivation, assertion, at)?
         } else {
             None
         };
@@ -630,7 +624,7 @@ pub fn apply_prepared_assertion_set(
                 brain_core::nodes::PropertyValues::One,
             )
             .map_err(|_| OwnerRefusal::EffectsMismatch)?;
-            let predicate_id = open_vocabulary.property(txn, derivation, &property, lsn, at)?;
+            let predicate_id = open_vocabulary.property(txn, derivation, &property, at)?;
             let polarity = match assertion.polarity() {
                 AssertionPolarity::Positive => Polarity::Affirmed,
                 AssertionPolarity::Negative => Polarity::Denied,
@@ -1503,7 +1497,6 @@ impl OpenVocabulary {
         txn: &WriteTransaction,
         derivation: &SpaceDerivation,
         sense: &brain_core::nodes::AssertionPredicate,
-        lsn: Lsn,
         at: u64,
     ) -> Result<PredicateId, SpaceDerivationError> {
         let space = derivation.scope().space_id_bytes;
@@ -1512,7 +1505,7 @@ impl OpenVocabulary {
             space,
             sense.base_form(),
             sense.definition(),
-            lsn.raw(),
+            derivation.stamp().origin().lsn(),
             at,
         )?;
         if let Some(words) = sense.text() {
@@ -1534,14 +1527,13 @@ impl OpenVocabulary {
         txn: &WriteTransaction,
         derivation: &SpaceDerivation,
         property: &brain_core::nodes::StateProperty,
-        lsn: Lsn,
         at: u64,
     ) -> Result<PredicateId, SpaceDerivationError> {
         Ok(crate::schema::predicate::predicate_intern_property(
             txn,
             derivation.scope().space_id_bytes,
             property,
-            lsn.raw(),
+            derivation.stamp().origin().lsn(),
             at,
         )?)
     }
@@ -1554,7 +1546,6 @@ impl OpenVocabulary {
         txn: &WriteTransaction,
         derivation: &SpaceDerivation,
         assertion: &brain_core::nodes::Assertion,
-        lsn: Lsn,
         at: u64,
     ) -> Result<Option<PredicateId>, SpaceDerivationError> {
         let Some(sense) = assertion.predicate() else {
@@ -1563,8 +1554,8 @@ impl OpenVocabulary {
         Ok(Some(match sense.resolution() {
             PredicateResolution::Declared(id) => id,
             PredicateResolution::Open => match assertion.property() {
-                Some(property) => self.property(txn, derivation, property, lsn, at)?,
-                None => self.predicate(txn, derivation, sense, lsn, at)?,
+                Some(property) => self.property(txn, derivation, property, at)?,
+                None => self.predicate(txn, derivation, sense, at)?,
             },
         }))
     }
@@ -1606,7 +1597,6 @@ impl LabelledEdges {
         derivation: &SpaceDerivation,
         vocabulary: &OpenVocabulary,
         assertions: &[ReplayAssertionEffects<'_>],
-        lsn: Lsn,
         at: u64,
     ) -> Result<Self, SpaceDerivationError> {
         let association = brain_core::nodes::AssertionPredicate::association();
@@ -1641,7 +1631,6 @@ impl LabelledEdges {
                             txn,
                             derivation,
                             &association,
-                            lsn,
                             at,
                         )?),
                     };
@@ -1651,7 +1640,7 @@ impl LabelledEdges {
                         Some(id) => id,
                         None => *canonical.insert(
                             vocabulary
-                                .canonical(txn, derivation, assertion, lsn, at)?
+                                .canonical(txn, derivation, assertion, at)?
                                 .ok_or(OwnerRefusal::EffectsMismatch)?,
                         ),
                     };
@@ -1898,18 +1887,22 @@ fn holding_projection_id(id: AssertionId, index: usize) -> [u8; 16] {
 }
 
 /// Records each entity's class in the space's class indexes, interning the
-/// class noun as the space's open class type. A noun that cannot name a type
+/// class noun as the space's open class type, registered to the earliest
+/// write at or before `origin` that named it. A noun that cannot name a type
 /// and a derivation at the namespace base record nothing.
 pub fn tag_entity_classes<'a>(
     txn: &WriteTransaction,
     scope: RowScope,
     classes: impl Iterator<Item = &'a ClassEffect>,
+    origin: brain_core::derivation_order::OriginKey,
     at: u64,
 ) -> Result<(), SpaceDerivationError> {
     use crate::tables::entity_class::{
         tag_entity_class, CLASSES_BY_ENTITY_TABLE, ENTITIES_BY_CLASS_TABLE,
     };
-    use crate::tables::entity_type::{intern_open_class_type, OpenClassName, OpenClassTypeError};
+    use crate::tables::entity_type::{
+        intern_open_class_type_ordered, OpenClassName, OpenClassTypeError,
+    };
 
     let mut classes = classes.peekable();
     if classes.peek().is_none() {
@@ -1921,7 +1914,7 @@ pub fn tag_entity_classes<'a>(
         let Ok(name) = OpenClassName::parse(&effect.class) else {
             continue;
         };
-        let class = match intern_open_class_type(txn, scope, &name, at) {
+        let class = match intern_open_class_type_ordered(txn, scope, &name, Some(origin), at) {
             Ok(class) => class,
             Err(OpenClassTypeError::BaseScope) => return Ok(()),
             Err(OpenClassTypeError::Registry(error)) => {

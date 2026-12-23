@@ -17,7 +17,7 @@ use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 
 use crate::system_schema::SYSTEM_SCHEMA_NAMESPACE;
 use crate::tables::entity_type::{
-    EntityTypeDefinition, ENTITY_TYPES_BY_SCOPE_TABLE, ENTITY_TYPES_TABLE,
+    EntityTypeDefinition, EntityTypeOrigin, ENTITY_TYPES_BY_SCOPE_TABLE, ENTITY_TYPES_TABLE,
 };
 use crate::tables::id_cursor::{next_u32, ENTITY_TYPE_ID_CURSOR_TABLE};
 use crate::tables::namespace::NAMESPACES_TABLE;
@@ -422,20 +422,46 @@ pub fn entity_type_intern(
     })
 }
 
-/// Register `name` as an open class type in `scope`, or return the type the
-/// exact scope already binds to that name. The caller resolves declarations
-/// first; see [`crate::tables::entity_type::intern_open_class_type`].
+/// Register `name` as an open class type in `scope` for the write at
+/// `first_seen_lsn`, or return the type the exact scope already binds to that
+/// name. An open class an earlier write registered is left as it is; one a
+/// later write, or a write with no origin, registered is given to this write,
+/// with its origin and time. The caller resolves declarations first; see
+/// [`crate::tables::entity_type::intern_open_class_type`].
 pub fn open_class_type_register(
     wtxn: &WriteTransaction,
     scope: TypeScope,
     name: &str,
+    first_seen_lsn: Option<u64>,
     now_unix_nanos: u64,
 ) -> Result<EntityTypeId, EntityTypeOpError> {
-    if let Some(existing) = exact_scope_row(wtxn, scope, name)? {
+    if let Some(mut existing) = exact_scope_row(wtxn, scope, name)? {
+        if let (
+            EntityTypeOrigin::OpenClass {
+                first_seen_lsn: recorded,
+            },
+            Some(incoming),
+        ) = (existing.origin, first_seen_lsn)
+        {
+            if recorded.is_none_or(|recorded| incoming < recorded) {
+                existing.origin = EntityTypeOrigin::OpenClass {
+                    first_seen_lsn: Some(incoming),
+                };
+                existing.created_at_unix_nanos = now_unix_nanos;
+                wtxn.open_table(ENTITY_TYPES_TABLE)?
+                    .insert(&existing.entity_type_id, &existing)?;
+            }
+        }
         return Ok(existing.id());
     }
     register(wtxn, scope, name, |id| {
-        EntityTypeDefinition::open_class(id, scope.namespace_id(), name.to_string(), now_unix_nanos)
+        EntityTypeDefinition::open_class(
+            id,
+            scope.namespace_id(),
+            name.to_string(),
+            first_seen_lsn,
+            now_unix_nanos,
+        )
     })
 }
 

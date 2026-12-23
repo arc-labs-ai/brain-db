@@ -8,3 +8,6 @@ pub mod kind;
 pub mod predicate;
 pub mod qnames;
 pub mod store;
+
+#[cfg(all(test, not(miri)))]
+mod vocabulary_order_tests;

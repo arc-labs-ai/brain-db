@@ -1272,6 +1272,39 @@ pub fn predicate_surface(name: &str) -> &str {
     }
 }
 
+/// Give the implicit row `id_raw` to the write at `first_seen_lsn` when that
+/// write precedes the one the row records: the row takes its origin and time,
+/// and `declare` applies that write's own declaration. A declared row, or one
+/// an earlier write already registered, is left as it is.
+fn adopt_earlier_use(
+    wtxn: &WriteTransaction,
+    id_raw: u32,
+    first_seen_lsn: u64,
+    now_unix_nanos: u64,
+    declare: impl FnOnce(&mut PredicateDefinition),
+) -> Result<(), PredicateOpError> {
+    let mut table = wtxn.open_table(PREDICATES_TABLE)?;
+    let Some(mut row) = table.get(&id_raw)?.map(|g| g.value()) else {
+        return Ok(());
+    };
+    let SchemaOrigin::ImplicitFromWrite {
+        first_seen_lsn: recorded,
+    } = row.origin()
+    else {
+        return Ok(());
+    };
+    if first_seen_lsn >= recorded {
+        return Ok(());
+    }
+    let origin = SchemaOrigin::ImplicitFromWrite { first_seen_lsn };
+    row.origin_tag = origin.tag();
+    row.origin_payload = origin.payload();
+    row.created_at_unix_nanos = now_unix_nanos;
+    declare(&mut row);
+    table.insert(&id_raw, &row)?;
+    Ok(())
+}
+
 /// The predicate an open assertion sense projects under in one exact space.
 ///
 /// The registry row is `brain:<OpenPredicateName>` bound in exactly `space`:
@@ -1279,8 +1312,12 @@ pub fn predicate_surface(name: &str) -> &str {
 /// or the namespace base resolves it. The `brain` owner is reserved, so no
 /// user declaration can take the name. The row carries the definition as its
 /// description, no kind, object or subject constraint, and `ImplicitFromWrite`
-/// origin at `first_seen_lsn`. A row already bound at that name whose
-/// description differs from `definition` is refused as a conflict.
+/// origin at `first_seen_lsn`, the origin of the write that coined it. A use
+/// from an earlier write than the row records takes the registration over:
+/// the row records that write's origin and time, so the registration is the
+/// earliest write's whatever order the uses commit in. A row already bound at
+/// that name whose description differs from `definition` is refused as a
+/// conflict.
 ///
 /// # Errors
 /// [`PredicateOpError::AlreadyExists`] for a conflicting row, and storage errors.
@@ -1302,6 +1339,7 @@ pub fn predicate_intern_open(
             .get(&id_raw)?
             .is_some_and(|row| row.value().description == definition);
         if matches {
+            adopt_earlier_use(wtxn, id_raw, first_seen_lsn, now_unix_nanos, |_| {})?;
             return Ok(PredicateId::from(id_raw));
         }
         return Err(PredicateOpError::AlreadyExists {
@@ -1371,11 +1409,15 @@ pub fn surface_label(words: &str) -> String {
 /// The registry row is `brain:<OpenPredicateName::property>` bound in exactly
 /// `space`: one normalized property name maps to one id per space. The row
 /// carries the property name as its description, no kind, object or subject
-/// constraint, and `ImplicitFromWrite` origin at `first_seen_lsn`. The first
-/// use declares the cardinality: a property holding one value at a time is
-/// stateful and volatile, so a later value supersedes an earlier one by world
-/// time; a property whose values accumulate is neither. A later use of the
-/// name resolves to the same row whatever cardinality it states.
+/// constraint, and `ImplicitFromWrite` origin at `first_seen_lsn`, the origin
+/// of the write that coined it. The use from the earliest write declares the
+/// cardinality: a property holding one value at a time is stateful and
+/// volatile, so a later value supersedes an earlier one by world time; a
+/// property whose values accumulate is neither. A use from a later write
+/// resolves to the same row whatever cardinality it states; one from an
+/// earlier write than the row records re-declares the row with its own
+/// cardinality, origin and time, so the declaration is the earliest write's
+/// whatever order the uses commit in.
 ///
 /// # Errors
 /// [`PredicateOpError::AlreadyExists`] when the name is bound to a row with
@@ -1391,12 +1433,17 @@ pub fn predicate_intern_property(
     let name = OpenPredicateName::property(property);
     validate_name(name.as_str())?;
     let q = qname(namespace, name.as_str());
+    let single = property.values() == brain_core::nodes::PropertyValues::One;
     if let Some(id_raw) = scope_get_exact_wtxn(wtxn, q.as_str(), space)? {
         let matches = wtxn
             .open_table(PREDICATES_TABLE)?
             .get(&id_raw)?
             .is_some_and(|row| row.value().description == property.name());
         if matches {
+            adopt_earlier_use(wtxn, id_raw, first_seen_lsn, now_unix_nanos, |row| {
+                row.is_stateful = single;
+                row.is_volatile = single;
+            })?;
             return Ok(PredicateId::from(id_raw));
         }
         return Err(PredicateOpError::AlreadyExists {
@@ -1404,7 +1451,6 @@ pub fn predicate_intern_property(
             existing_id: PredicateId::from(id_raw),
         });
     }
-    let single = property.values() == brain_core::nodes::PropertyValues::One;
     let next_id_raw = predicate_next_id(wtxn)?;
     let pred = Predicate {
         id: PredicateId::from(next_id_raw),

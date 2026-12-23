@@ -52,7 +52,12 @@ pub const ENTITY_TYPES_BY_SCOPE_TABLE: TableDefinition<
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntityTypeOrigin {
     Declared,
-    OpenClass,
+    /// An open class, registered by the earliest write that named it:
+    /// `first_seen_lsn` is that write's origin, `None` while only writes with
+    /// no origin named it.
+    OpenClass {
+        first_seen_lsn: Option<u64>,
+    },
 }
 
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
@@ -95,10 +100,11 @@ impl EntityTypeDefinition {
         id: EntityTypeId,
         namespace_id: u32,
         name: String,
+        first_seen_lsn: Option<u64>,
         created_at_unix_nanos: u64,
     ) -> Self {
         Self {
-            origin: EntityTypeOrigin::OpenClass,
+            origin: EntityTypeOrigin::OpenClass { first_seen_lsn },
             ..Self::new(id, namespace_id, name, Vec::new(), created_at_unix_nanos)
         }
     }
@@ -201,6 +207,20 @@ pub fn intern_open_class_type(
     class: &OpenClassName,
     now_unix_nanos: u64,
 ) -> Result<EntityTypeId, OpenClassTypeError> {
+    intern_open_class_type_ordered(wtxn, scope, class, None, now_unix_nanos)
+}
+
+/// [`intern_open_class_type`] for the write at `first_seen`: a class first
+/// named by a later write than `first_seen` is registered to this write
+/// instead, with its origin and time, so the registration is the earliest
+/// write's whatever order the writes commit in.
+pub fn intern_open_class_type_ordered(
+    wtxn: &redb::WriteTransaction,
+    scope: crate::tables::scope::RowScope,
+    class: &OpenClassName,
+    first_seen: Option<brain_core::derivation_order::OriginKey>,
+    now_unix_nanos: u64,
+) -> Result<EntityTypeId, OpenClassTypeError> {
     use crate::entity::types::{entity_type_lookup, open_class_type_register};
     use crate::tables::scope::{TypeScope, SPACE_BASE};
 
@@ -209,12 +229,15 @@ pub fn intern_open_class_type(
     }
     let types = TypeScope::space(scope.namespace_id, scope.space_id_bytes);
     if let Some(known) = entity_type_lookup(wtxn, types, class.as_str())? {
-        return Ok(known.id());
+        if known.is_declared() {
+            return Ok(known.id());
+        }
     }
     Ok(open_class_type_register(
         wtxn,
         types,
         class.as_str(),
+        first_seen.map(|origin| origin.lsn()),
         now_unix_nanos,
     )?)
 }
@@ -432,7 +455,10 @@ mod tests {
             .unwrap();
         assert_eq!(resolved.id(), board_game);
         assert!(!resolved.is_declared());
-        assert_eq!(resolved.origin, EntityTypeOrigin::OpenClass);
+        assert!(matches!(
+            resolved.origin,
+            EntityTypeOrigin::OpenClass { .. }
+        ));
     }
 
     /// Declaring, in the class's own space, the exact name an open class
