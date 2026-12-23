@@ -1,0 +1,323 @@
+use std::time::{Duration, Instant};
+
+use brain_core::{EntityId, EntityTypeId, PredicateId, SpaceId};
+use brain_storage::{NamespaceUuid, SpaceIdentity};
+use uuid::Uuid;
+
+use super::StepEnds;
+use crate::plan::recall::{
+    AnswerTypeCandidate, LinkEnd, RecallSlotInput, RecallSlots, RelationLink, SlotInventory,
+    StoredEntityClass, StoredValue,
+};
+use crate::query::{BoundQuery, QueryScope, RowPredicateSummary};
+use brain_metadata::tables::entity_mention::{
+    InventoryBudget, InventoryLookupError, InventoryMatch,
+};
+
+/// What a stored claim holds at its object end.
+#[derive(Clone, Copy)]
+enum Far {
+    Entity(EntityId),
+    Literal,
+}
+
+/// A space of named entities, relation labels and stored claims, read the
+/// way the recall inventory reads a space.
+struct Space {
+    names: Vec<(&'static str, EntityId, EntityTypeId)>,
+    relations: Vec<(&'static str, PredicateId)>,
+    claims: Vec<(EntityId, PredicateId, Far)>,
+}
+
+impl Space {
+    fn class(&self, entity: EntityId) -> StoredValue {
+        let class = self
+            .names
+            .iter()
+            .find(|(_, id, _)| *id == entity)
+            .map(|(_, _, class)| *class)
+            .expect("a stored entity");
+        StoredValue::Entity(StoredEntityClass::new(class, None))
+    }
+}
+
+impl SlotInventory for Space {
+    fn subjects(
+        &self,
+        span: &str,
+        budget: &mut InventoryBudget,
+    ) -> Result<InventoryMatch<EntityId>, InventoryLookupError> {
+        budget.probe()?;
+        let found: Vec<EntityId> = self
+            .names
+            .iter()
+            .filter(|(name, _, _)| *name == span)
+            .map(|(_, id, _)| *id)
+            .collect();
+        Ok(match found.as_slice() {
+            [] => InventoryMatch::Unknown,
+            [one] => InventoryMatch::Unique(*one),
+            _ => InventoryMatch::Ambiguous(found),
+        })
+    }
+
+    fn relations(
+        &self,
+        span: &str,
+        budget: &mut InventoryBudget,
+    ) -> Result<InventoryMatch<PredicateId>, InventoryLookupError> {
+        budget.probe()?;
+        Ok(self
+            .relations
+            .iter()
+            .find(|(label, _)| *label == span)
+            .map_or(InventoryMatch::Unknown, |(_, sense)| {
+                InventoryMatch::Unique(*sense)
+            }))
+    }
+
+    fn relation_links(
+        &self,
+        senses: &[PredicateId],
+        entity: EntityId,
+        budget: &mut InventoryBudget,
+    ) -> Result<Vec<RelationLink>, InventoryLookupError> {
+        budget.probe()?;
+        let mut links = Vec::new();
+        for &(subject, sense, object) in &self.claims {
+            if !senses.contains(&sense) {
+                continue;
+            }
+            if subject == entity {
+                let value = match object {
+                    Far::Entity(object) => self.class(object),
+                    Far::Literal => StoredValue::Literal,
+                };
+                links.push(RelationLink::new(sense, LinkEnd::Subject, vec![value]));
+            }
+            if matches!(object, Far::Entity(object) if object == entity) {
+                links.push(RelationLink::new(
+                    sense,
+                    LinkEnd::Object,
+                    vec![self.class(subject)],
+                ));
+            }
+        }
+        Ok(links)
+    }
+
+    fn answer_types(
+        &self,
+        _span: &str,
+        budget: &mut InventoryBudget,
+    ) -> Result<InventoryMatch<AnswerTypeCandidate>, InventoryLookupError> {
+        budget.probe()?;
+        Ok(InventoryMatch::Unknown)
+    }
+}
+
+const PERSON: EntityTypeId = EntityTypeId(1);
+const THING: EntityTypeId = EntityTypeId(40);
+
+fn entity(n: u8) -> EntityId {
+    EntityId::from_bytes([n; 16])
+}
+
+/// One chain question per domain: the cue, the anchor's name, the relation
+/// label the anchor's claim is stored under (the first step), the relation
+/// label no claim joins to the anchor (the pending step) and where the
+/// anchor sits in its claim.
+struct Domain {
+    name: &'static str,
+    cue: &'static str,
+    anchor: &'static str,
+    first: &'static str,
+    pending: &'static str,
+    anchor_end: StepEnds,
+}
+
+const DOMAINS: [Domain; 4] = [
+    Domain {
+        name: "medical",
+        cue: "Which drug was prescribed by the doctor who saw Maria?",
+        anchor: "maria",
+        first: "saw",
+        pending: "prescribed",
+        anchor_end: StepEnds::Subject,
+    },
+    Domain {
+        name: "code",
+        cue: "Which region does the database billing-api depends on run in?",
+        anchor: "billing-api",
+        first: "depends on",
+        pending: "run in",
+        anchor_end: StepEnds::Subject,
+    },
+    Domain {
+        name: "conversation",
+        cue: "Where does the person who adopted Rufo work?",
+        anchor: "rufo",
+        first: "adopted",
+        pending: "work",
+        anchor_end: StepEnds::Object,
+    },
+    Domain {
+        name: "japanese",
+        cue: "ルフォ を 引き取った 人 が 勤める 病院 は",
+        anchor: "ルフォ",
+        first: "引き取った",
+        pending: "勤める",
+        anchor_end: StepEnds::Object,
+    },
+];
+
+/// The domain's space: the anchor, the bridge entity it shares the first
+/// relation with, and the bridge's claim under the pending relation. With
+/// `literal_first`, the anchor's claim holds a literal instead of the
+/// bridge; with `both_join`, the anchor also holds a claim under the pending
+/// relation.
+fn space(domain: &Domain, literal_first: bool, both_join: bool) -> Space {
+    let (anchor, bridge, answer) = (entity(1), entity(2), entity(3));
+    let (first, pending) = (PredicateId::from(10), PredicateId::from(11));
+    let first_claim = match (domain.anchor_end, literal_first) {
+        (_, true) => (anchor, first, Far::Literal),
+        (StepEnds::Object, false) => (bridge, first, Far::Entity(anchor)),
+        (_, false) => (anchor, first, Far::Entity(bridge)),
+    };
+    let mut claims = vec![first_claim, (bridge, pending, Far::Entity(answer))];
+    if both_join {
+        claims.push((anchor, pending, Far::Entity(answer)));
+    }
+    Space {
+        names: vec![
+            (domain.anchor, anchor, PERSON),
+            ("the bridge", bridge, PERSON),
+            ("the answer", answer, THING),
+        ],
+        relations: vec![(domain.first, first), (domain.pending, pending)],
+        claims,
+    }
+}
+
+fn scope() -> QueryScope {
+    QueryScope::from_authorized(
+        SpaceIdentity::new(
+            NamespaceUuid::parse_dir_name("00000000-0000-0000-0000-000000000001")
+                .expect("valid test namespace"),
+            SpaceId(Uuid::from_u128(1)),
+            Uuid::from_u128(1),
+        )
+        .expect("valid test identity"),
+    )
+}
+
+fn bind(inventory: &dyn SlotInventory, cue: &str) -> RecallSlots {
+    let bound = BoundQuery::new(
+        scope(),
+        Some(cue),
+        None,
+        RowPredicateSummary::Unfiltered,
+        10,
+        Instant::now() + Duration::from_secs(60),
+    )
+    .expect("valid bound query");
+    RecallSlotInput::new(scope(), inventory, cue)
+        .resolve(&bound)
+        .expect("binding reads no storage")
+}
+
+#[test]
+fn a_chain_is_planned_only_when_a_step_joins_the_anchor() {
+    for domain in &DOMAINS {
+        let name = domain.name;
+        let slots = bind(&space(domain, false, false), domain.cue);
+        let chain = slots
+            .chain()
+            .unwrap_or_else(|| panic!("{name}: a joined step and a pending one make a chain"));
+        let anchors: Vec<EntityId> = chain.anchors().iter().map(|a| a.entity()).collect();
+        assert_eq!(
+            anchors,
+            vec![entity(1)],
+            "{name}: the bound subject anchors"
+        );
+        assert!(!chain.anchors()[0].is_ambiguous(), "{name}");
+        let first: Vec<(&[PredicateId], StepEnds)> = chain
+            .first()
+            .iter()
+            .map(|step| (step.senses(), step.ends()))
+            .collect();
+        assert_eq!(
+            first,
+            vec![(&[PredicateId::from(10)][..], domain.anchor_end)],
+            "{name}: the first step is the joined relation, read from the anchor's end"
+        );
+        let pending: Vec<(&[PredicateId], StepEnds)> = chain
+            .pending()
+            .iter()
+            .map(|step| (step.senses(), step.ends()))
+            .collect();
+        assert_eq!(
+            pending,
+            vec![(&[PredicateId::from(11)][..], StepEnds::Either)],
+            "{name}: the unjoined relation is pending, either end"
+        );
+        assert_eq!(chain.depth(), 2, "{name}");
+        assert_eq!(chain.answer(), &super::ChainAnswer::Any, "{name}");
+        let relation = slots.relation().expect("the joined relation binds");
+        assert_eq!(relation.senses(), &[PredicateId::from(10)], "{name}");
+        assert_eq!(relation.spans()[0].ends(), domain.anchor_end, "{name}");
+
+        let literal = bind(&space(domain, true, false), domain.cue);
+        assert!(
+            literal.chain().is_none(),
+            "{name}: a step ending in a literal ends the chain"
+        );
+        assert_eq!(
+            literal
+                .relation()
+                .map(|relation| relation.senses().to_vec()),
+            Some(vec![PredicateId::from(10)]),
+            "{name}: without a chain the relation binds as before"
+        );
+
+        let both = bind(&space(domain, false, true), domain.cue);
+        assert!(
+            both.chain().is_none(),
+            "{name}: relations that each join the anchor are one-step reads, not a chain"
+        );
+
+        let unanchored = space(domain, false, false);
+        let cue = domain.cue.replace(domain.anchor, "someone");
+        let cue = cue.replace(&capitalized(domain.anchor), "someone");
+        let slots = bind(&unanchored, &cue);
+        assert!(
+            slots.chain().is_none(),
+            "{name}: with no bound subject nothing joins and no chain is planned"
+        );
+    }
+}
+
+#[test]
+fn a_single_relation_cue_plans_no_chain() {
+    for domain in &DOMAINS {
+        let cue = domain.cue.replace(domain.pending, "");
+        let slots = bind(&space(domain, false, false), &cue);
+        assert!(
+            slots.relation().is_some(),
+            "{}: the joined relation still binds",
+            domain.name
+        );
+        assert!(
+            slots.chain().is_none(),
+            "{}: one relation is the structured lanes' read, never a walk",
+            domain.name
+        );
+    }
+}
+
+fn capitalized(word: &str) -> String {
+    let mut chars = word.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
+}
