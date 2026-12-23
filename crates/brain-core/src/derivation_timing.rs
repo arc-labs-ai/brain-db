@@ -628,7 +628,8 @@ pub enum IdentityPath {
     /// A name held as another entity's alias, or merged into its survivor.
     Alias,
     /// A name several live entities hold, none alone of the mention's kind,
-    /// so it bound none.
+    /// or a name held by a removed entity or by more entities than a merge
+    /// gathers, so it bound none.
     Ambiguous,
     /// A name several live entities hold, bound to the one of the mention's
     /// kind; or a declared individual resolved by, or kept apart under, its

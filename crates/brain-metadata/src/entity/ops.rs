@@ -2774,9 +2774,9 @@ pub enum AssertionEntityResolution<'a> {
     /// The spelling, of tag `0`, names several live entities, none alone of
     /// the mention's kind.
     Several(NameTag),
-    /// A blank or over-long spelling, or one naming a dead entity or more
-    /// entities than a merge gathers.
-    Unresolved,
+    /// A blank or over-long spelling (no tag), or a spelling of tag `0`
+    /// naming a dead entity or more entities than a merge gathers.
+    Unresolved(Option<NameTag>),
 }
 
 /// Resolve cited identity in the attempt's exact space and entity type. Vacant names
@@ -2809,7 +2809,7 @@ pub fn resolve_assertion_entity<'a>(
             .filter(|text| text.len() <= MAX_SLOT_SPAN_BYTES),
     };
     let Some(spelling) = spelling.filter(|spelling| !spelling.trim().is_empty()) else {
-        return Ok(AssertionEntityResolution::Unresolved);
+        return Ok(AssertionEntityResolution::Unresolved(None));
     };
     let scope = RowScope::new(input.namespace(), input.identity().space());
     resolve_assertion_spelling(txn, keys, scope, entity_type, spelling, kind)
@@ -2830,7 +2830,7 @@ pub fn resolve_assertion_spelling<'a>(
 ) -> Result<AssertionEntityResolution<'a>, EntityOpError> {
     let tag = name_tag_of(keys, entity_type, spelling)?;
     let Some((named, own_name)) = named_by_tag(txn, scope, entity_type, tag)? else {
-        return Ok(AssertionEntityResolution::Unresolved);
+        return Ok(AssertionEntityResolution::Unresolved(Some(tag)));
     };
     Ok(match named.as_slice() {
         [] => AssertionEntityResolution::Vacant { tag, spelling },

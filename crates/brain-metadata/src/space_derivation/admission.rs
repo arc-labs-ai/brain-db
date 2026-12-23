@@ -318,7 +318,8 @@ impl OwnerAdmission<'_> {
                     Some(id)
                 }
                 Ok(
-                    AssertionEntityResolution::Several(_) | AssertionEntityResolution::Unresolved,
+                    AssertionEntityResolution::Several(_)
+                    | AssertionEntityResolution::Unresolved(_),
                 ) => {
                     ambiguous = true;
                     None
@@ -342,8 +343,16 @@ impl OwnerAdmission<'_> {
                 self.note(IdentityPath::Ambiguous, read);
                 KnownName::Several
             }
-            Some(found) => KnownName::One(found),
-            None => KnownName::Absent,
+            // An exact hit or a miss reads the spelling's entries: an earlier
+            // memory naming it, or giving it as an alias, conflicts.
+            Some(found) => {
+                self.read(read);
+                KnownName::One(found)
+            }
+            None => {
+                self.read(read);
+                KnownName::Absent
+            }
         };
         self.known.borrow_mut().insert(key, known);
         Some(known)
@@ -411,6 +420,7 @@ impl OwnerAdmission<'_> {
                 );
                 return Some(id);
             }
+            self.read([name_key(OPEN_ASSERTION_ENTITY_TYPE, tag)]);
         }
         match self.known_name(spelling)? {
             KnownName::One((id, _)) => {
@@ -437,7 +447,12 @@ impl OwnerAdmission<'_> {
                             qualifier,
                         )
                     }
-                    _ => {
+                    (qualified, _) => {
+                        // Binding the plain name read the kind the entity
+                        // holds, which decided against a qualified entity.
+                        if qualified.is_some() {
+                            self.read([kind_key(id)]);
+                        }
                         self.settle_kind(id, kind.as_ref());
                         Some(id)
                     }
@@ -514,9 +529,17 @@ impl OwnerAdmission<'_> {
         }
         match entity_identity_get_inside_wtxn(self.txn, id) {
             Ok(Some(row)) if row.merged_into_bytes.is_none() => {
-                if row.kind.is_none() {
-                    self.note(IdentityPath::KindSettle, []);
-                    self.trace.borrow_mut().write(kind_key(id));
+                match row.kind.as_deref() {
+                    None => {
+                        self.note(IdentityPath::KindSettle, []);
+                        self.trace.borrow_mut().write(kind_key(id));
+                    }
+                    // A vote for another kind may change the kind the
+                    // entity holds, which later resolutions read.
+                    Some(held) if held != kind.as_str() => {
+                        self.trace.borrow_mut().write(kind_key(id));
+                    }
+                    Some(_) => {}
                 }
                 self.settled.borrow_mut().insert(id, kind.clone());
             }
@@ -529,6 +552,14 @@ impl OwnerAdmission<'_> {
     /// `reads`.
     fn note(&self, path: IdentityPath, reads: impl IntoIterator<Item = ConflictKey>) {
         self.trace.borrow_mut().note(path, reads);
+    }
+
+    /// Records index entries a resolution by exact name or held kind read.
+    fn read(&self, reads: impl IntoIterator<Item = ConflictKey>) {
+        let mut trace = self.trace.borrow_mut();
+        for key in reads {
+            trace.read(key);
+        }
     }
 
     /// Records the path of an existing entity of `entity_type` a spelling
@@ -575,7 +606,13 @@ impl OwnerAdmission<'_> {
                             NamedBy::Alias(name_tag_of(self.keys, entity_type, spelling)?),
                         )
                     }
-                    _ => AssertionEntityResolution::Unresolved,
+                    TagHolder::Merged { .. } | TagHolder::Deleted => {
+                        AssertionEntityResolution::Unresolved(Some(name_tag_of(
+                            self.keys,
+                            entity_type,
+                            spelling,
+                        )?))
+                    }
                 })
             });
         self.stage_identity(entity_type, resolved, kind, sourced, None)
@@ -637,7 +674,15 @@ impl OwnerAdmission<'_> {
                 self.note(IdentityPath::Ambiguous, spelling_keys(entity_type, tag));
                 None
             }
-            Ok(AssertionEntityResolution::Unresolved) => None,
+            // A spelling naming a removed entity, or more than a merge
+            // gathers, binds none; an earlier memory may still change what
+            // it names.
+            Ok(AssertionEntityResolution::Unresolved(tag)) => {
+                if let Some(tag) = tag {
+                    self.note(IdentityPath::Ambiguous, spelling_keys(entity_type, tag));
+                }
+                None
+            }
             Ok(AssertionEntityResolution::Vacant { .. })
                 if self.restating.is_some()
                     || !(sourced

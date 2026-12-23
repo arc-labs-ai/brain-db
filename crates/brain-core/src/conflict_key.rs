@@ -231,6 +231,14 @@ impl ResolutionTrace {
         }
     }
 
+    /// Records an index entry a resolution read that an earlier memory may
+    /// change, where the resolution bound its entity by exact name or held
+    /// kind: the result is not order-sensitive, but a result that writes the
+    /// entry conflicts with it.
+    pub fn read(&mut self, key: ConflictKey) {
+        self.keys.read(key);
+    }
+
     /// Records an index entry the resolution staged.
     pub fn write(&mut self, key: ConflictKey) {
         self.keys.write(key);

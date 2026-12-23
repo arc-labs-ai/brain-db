@@ -856,3 +856,119 @@ fn facts_filing_the_same_subject_and_predicate_conflict_and_unrelated_facts_do_n
     assert!(!first.conflicts_with(&unrelated), "{first:?} {unrelated:?}");
     assert!(!same_cell.conflicts_with(&unrelated));
 }
+
+#[test]
+fn a_name_merged_into_a_removed_entity_waits_for_the_memories_before_it() {
+    let (_dir, db, _) = fixture();
+    let vocabulary = vocabulary(&db);
+    let text = "Rufo chewed the charger.";
+    let rufo = publish(
+        &db,
+        &vocabulary,
+        1,
+        text,
+        "chew",
+        person_subject(&vocabulary, text, "Rufo"),
+    )[0];
+    let text = "Rufus chewed the cable.";
+    let rufus = publish(
+        &db,
+        &vocabulary,
+        2,
+        text,
+        "chew",
+        person_subject(&vocabulary, text, "Rufus"),
+    )[0];
+    let wtxn = db.statement_write_txn().unwrap();
+    crate::entity::merge::merge_entity(
+        &wtxn,
+        rufus,
+        rufo,
+        0.9,
+        "duplicate".into(),
+        crate::entity::merge::MergeActor::Space(scope().space_id_bytes),
+        3600,
+        AT,
+    )
+    .unwrap();
+    crate::entity::ops::entity_tombstone(&wtxn, &keys(), rufus).unwrap();
+    wtxn.commit().unwrap();
+
+    let text = "Rufo barked.";
+    let (bound, trace, _) = publish_traced(
+        &db,
+        &vocabulary,
+        3,
+        text,
+        "bark",
+        person_subject(&vocabulary, text, "Rufo"),
+    );
+    assert!(
+        !bound.contains(&rufo) && !bound.contains(&rufus),
+        "a name whose survivor was removed binds neither entity: {bound:?}"
+    );
+    assert_eq!(
+        trace.paths().count(IdentityPath::Ambiguous),
+        2,
+        "the role's resolution and the lookup of its name each read the removed name"
+    );
+    assert!(
+        trace.order_sensitive(),
+        "what the name binds depends on the memories committed before it"
+    );
+    let tag = crate::entity::ops::name_tag_of(
+        &keys(),
+        crate::entity::ops::OPEN_ASSERTION_ENTITY_TYPE,
+        "Rufo",
+    )
+    .unwrap();
+    let reads = trace.keys().clone().finish();
+    assert!(
+        crate::space_derivation::conflict_keys::spelling_keys(
+            crate::entity::ops::OPEN_ASSERTION_ENTITY_TYPE,
+            tag,
+        )
+        .iter()
+        .all(|key| reads.reads().contains(key)),
+        "the lookup read the name's entries"
+    );
+}
+
+#[test]
+fn a_name_bound_exactly_reads_its_entries_without_waiting() {
+    let (_dir, db, _) = fixture();
+    let vocabulary = vocabulary(&db);
+    let text = "Metformin lowered the glucose.";
+    publish(
+        &db,
+        &vocabulary,
+        1,
+        text,
+        "lower",
+        person_subject(&vocabulary, text, "Metformin"),
+    );
+    let text = "Metformin raised the lactate.";
+    let (_, trace, keys_of) = publish_traced(
+        &db,
+        &vocabulary,
+        2,
+        text,
+        "raise",
+        person_subject(&vocabulary, text, "Metformin"),
+    );
+    assert!(!trace.order_sensitive(), "an exact name binds in any order");
+    let tag = crate::entity::ops::name_tag_of(
+        &keys(),
+        crate::entity::ops::OPEN_ASSERTION_ENTITY_TYPE,
+        "Metformin",
+    )
+    .unwrap();
+    let name = crate::space_derivation::conflict_keys::name_key(
+        crate::entity::ops::OPEN_ASSERTION_ENTITY_TYPE,
+        tag,
+    );
+    assert!(
+        keys_of.reads().contains(&name),
+        "a memory creating or aliasing the name conflicts with this one"
+    );
+}
