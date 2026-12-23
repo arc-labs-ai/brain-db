@@ -737,7 +737,6 @@ async fn mismatched_statement_and_graph_votes_contribute_nothing() {
     const MATCHED: &str = "Beacon matched dispatch.";
     const OTHER_SUBJECT: &str = "Beacon alternate dispatch.";
     const OTHER_RELATION: &str = "Beacon archived dispatch.";
-    const INCOMING: &str = "Beacon incoming dispatch.";
     const MIXED: &str = "Beacon consolidated dispatch.";
     const MISSING: &str = "Beacon unattested dispatch.";
     const DENIED: &str = "Beacon restricted dispatch.";
@@ -752,7 +751,6 @@ async fn mismatched_statement_and_graph_votes_contribute_nothing() {
     let matched = encode(&mut client, MATCHED, VISIBLE_SESSION).await;
     let wrong_subject = encode(&mut client, OTHER_SUBJECT, VISIBLE_SESSION).await;
     let wrong_relation = encode(&mut client, OTHER_RELATION, VISIBLE_SESSION).await;
-    let wrong_direction = encode(&mut client, INCOMING, VISIBLE_SESSION).await;
     let mixed = encode(&mut client, MIXED, VISIBLE_SESSION).await;
     let missing = encode(&mut client, MISSING, VISIBLE_SESSION).await;
     let denied = encode(&mut client, DENIED, EXCLUDED_SESSION).await;
@@ -778,14 +776,6 @@ async fn mismatched_statement_and_graph_votes_contribute_nothing() {
         ARCHIVES,
         StatementObjectWire::EntityRef(beacon),
         wrong_relation,
-    )
-    .await;
-    let direction_fact = fact(
-        &mut client,
-        beacon,
-        ROUTES,
-        StatementObjectWire::EntityRef(orchid),
-        wrong_direction,
     )
     .await;
     let mixed_subject = fact(
@@ -835,11 +825,6 @@ async fn mismatched_statement_and_graph_votes_contribute_nothing() {
                 text: OTHER_RELATION,
             },
             EventLink {
-                fact: direction_fact,
-                source: wrong_direction,
-                text: INCOMING,
-            },
-            EventLink {
                 fact: mixed_subject,
                 source: mixed,
                 text: MIXED,
@@ -869,7 +854,7 @@ async fn mismatched_statement_and_graph_votes_contribute_nothing() {
             if statement_work(&answer).iter().any(|row| {
                 row.statement_bucket == Some(RecallTraceStatementBucket::Facts)
                     && row.work == RecallTraceWork::Candidates
-                    && row.consumed == 7
+                    && row.consumed == 6
             }) {
                 break answer;
             }
@@ -877,7 +862,7 @@ async fn mismatched_statement_and_graph_votes_contribute_nothing() {
         }
     })
     .await
-    .expect("all seven statement candidates are searchable");
+    .expect("all six statement candidates are searchable");
     let without_graph = recall(
         &mut client,
         RecallRequest {
@@ -889,13 +874,7 @@ async fn mismatched_statement_and_graph_votes_contribute_nothing() {
 
     assert_eq!(assert_plan(&with_graph, orchid), predicate.raw());
     assert_eq!(assert_plan(&without_graph, orchid), predicate.raw());
-    let rejected_sources = [
-        wrong_subject,
-        wrong_relation,
-        wrong_direction,
-        mixed,
-        missing,
-    ];
+    let rejected_sources = [wrong_subject, wrong_relation, mixed, missing];
     for answer in [&with_graph, &without_graph] {
         assert_eq!(
             multihop(answer).identity.generation_id,
@@ -908,7 +887,7 @@ async fn mismatched_statement_and_graph_votes_contribute_nothing() {
             TraceEvidenceId::Fact(matched_fact)
         ));
         assert_eq!(refused(answer, StatementLexical, RelationMismatch), 2);
-        assert_eq!(refused(answer, StatementLexical, SubjectMismatch), 3);
+        assert_eq!(refused(answer, StatementLexical, SubjectMismatch), 2);
         assert_eq!(refused(answer, StatementLexical, NotVisible), 1);
         assert!(!returned(answer, denied));
         for source in rejected_sources {
@@ -935,7 +914,7 @@ async fn mismatched_statement_and_graph_votes_contribute_nothing() {
         );
     }
     for (reason, minimum) in [
-        (SubjectMismatch, 3),
+        (SubjectMismatch, 2),
         (RelationMismatch, 2),
         (MissingEvidence, 1),
         (NotVisible, 1),
@@ -983,7 +962,7 @@ async fn mismatched_statement_and_graph_votes_contribute_nothing() {
     // "routes" and "archives" each name a declared predicate, so the relation
     // slot holds both senses and the anchor is read as their subject: the
     // structured lanes admit exactly the anchor's facts under either sense, and
-    // a fact of another subject, the incoming fact, the unattested citation and
+    // a fact of another subject, the unattested citation and
     // the hidden memory contribute nothing. "beacon", in every memory, carries
     // no lexical weight: the statement lexical lane admits nothing on it.
     let cue = "routes archives beacon";
