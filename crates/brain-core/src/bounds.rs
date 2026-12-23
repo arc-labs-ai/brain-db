@@ -154,6 +154,11 @@ pub const CLASSIFIER_GEMM_SATURATION: usize = 8;
 /// which is why the fan-out ceiling is expressed in it and not as a literal.
 pub const LLM_FANOUT_FLOOR: usize = 8;
 
+/// The widest derivation micro-batch: half the width that returned 503 in
+/// the table on [`LLM_FANOUT_FLOOR`]. It bounds one micro-batch's width only;
+/// how many memories a shard holds resident is its bytes.
+pub const LLM_FANOUT_CEILING: usize = 64;
+
 /// Request-lane slots one derivation fan-out may occupy.
 ///
 /// Two. At the shipped fifteen-slot lane that gives thirty, which is the
@@ -170,13 +175,6 @@ pub const LLM_FANOUT_LANES: usize = 2;
 /// count to answer how many memories may be resident at once, and the real
 /// cost of a batch is priced against the derivation budget a moment later.
 pub const PER_MEMORY_PREP_BYTES: u64 = 64 * 1024;
-
-/// Default ceiling on memories whose preparation may be resident on one shard.
-///
-/// Half the width that returned 503 in the table on [`LLM_FANOUT_FLOOR`].
-/// Everything a derivation cycle overlaps shares the shard's single request
-/// lane, so the cap is counted in memories rather than in batches.
-pub const MEASURED_SAFE_INFLIGHT_MEMORIES: usize = 64;
 
 /// The smallest derivation budget this process will admit against.
 ///
@@ -313,12 +311,11 @@ pub const MIN_CONNECTIONS: usize = 4;
 /// connection tier can hold.
 pub const MAX_CONNECTIONS: usize = 4096;
 
-/// A fan-out that does not fit inside the in-flight ceiling launches no
-/// micro-batch at all, so the ceiling can never be the narrower of the two.
+/// The machine's own fan-out never goes below the floor on a box whose
+/// micro-batch ceiling allows it.
 const _: () = assert!(
-    LLM_FANOUT_FLOOR <= MEASURED_SAFE_INFLIGHT_MEMORIES,
-    "the in-flight ceiling must admit at least one micro-batch at the \
-     narrowest measured fan-out"
+    LLM_FANOUT_FLOOR <= LLM_FANOUT_CEILING,
+    "the fan-out ceiling must admit the narrowest measured fan-out"
 );
 
 /// A forward pass carries memories from the micro-batch it was handed, so the
@@ -460,7 +457,9 @@ pub struct Overrides {
     /// shard's request lane and to the residency the write path was measured
     /// to tolerate.
     pub llm_fanout: Option<usize>,
-    /// Ceiling on the number of prepared memories per shard.
+    /// Ceiling on the memories one shard holds resident, counted at one
+    /// memory's minimum preparation: lowers the shard's resident bytes to
+    /// this many [`PER_MEMORY_PREP_BYTES`]. Never below one memory.
     pub inflight_memories_ceiling: Option<usize>,
     /// Ceiling on the bytes one shard's exact-space derivations hold in
     /// flight. Only lowers what the machine affords, never below one
@@ -492,8 +491,10 @@ pub struct MachineBounds {
     /// Bytes one shard's exact-space derivations may hold in flight: memory
     /// text, prompt and response buffers, and results waiting for ordered
     /// commit. Half of [`MachineBounds::derivation_budget_bytes`] divided
-    /// across the shards, lowered by the operator's ceiling, never below one
-    /// memory's preparation.
+    /// across the shards, lowered by the operator's byte and memory
+    /// ceilings, never below one memory's preparation. This is the shard's
+    /// resident bound: a memory holds its bytes from load until its ordered
+    /// commit settles, and provider calls are gated separately.
     pub derivation_preparation_bytes: u64,
     /// Shards this deployment runs.
     pub shards: usize,
@@ -535,10 +536,13 @@ pub struct MachineBounds {
     /// Provider calls one derivation micro-batch issues at once, which is also
     /// the micro-batch's width.
     pub llm_fanout: usize,
-    /// Memories whose preparation may be resident at once on one shard, across
-    /// every overlapping micro-batch of a derivation cycle.
+    /// The shard's resident bound in memories of the minimum size:
+    /// [`MachineBounds::derivation_preparation_bytes`] over
+    /// [`PER_MEMORY_PREP_BYTES`]. Admission is by bytes, so larger memories
+    /// leave room for fewer.
     pub inflight_memories: usize,
-    /// Operator ceiling applied when resolving fan-out and preparation capacity.
+    /// The memory ceiling the resident bytes were lowered to: the operator's,
+    /// or what the shard's byte share affords when none was configured.
     pub inflight_memories_ceiling: usize,
     /// Distinct provider endpoints this process holds a connection pool for.
     /// A pool beyond this is evicted rather than kept, so the descriptors the
@@ -870,21 +874,39 @@ pub fn resolve(probe: &Probe, overrides: &Overrides) -> MachineBounds {
     let affordable =
         usize::try_from(derivation_share_bytes / PER_MEMORY_PREP_BYTES).unwrap_or(usize::MAX);
 
+    let derivation_budget_bytes = derivation_share_bytes
+        .max(MIN_DERIVATION_BUDGET_BYTES)
+        .max((shards as u64).saturating_mul(2 * PER_MEMORY_PREP_BYTES));
+    // A shard's resident bound is bytes: half the derivation budget split
+    // across the shards, lowered by the operator's byte ceiling and by the
+    // operator's memory ceiling counted at one memory's minimum preparation.
+    let sensed_preparation_bytes = (derivation_budget_bytes / 2 / shards as u64)
+        .min(overrides.derivation_preparation_bytes.unwrap_or(u64::MAX))
+        .max(PER_MEMORY_PREP_BYTES);
     let inflight_memories_ceiling = overrides
         .inflight_memories_ceiling
-        .unwrap_or(MEASURED_SAFE_INFLIGHT_MEMORIES)
+        .unwrap_or_else(|| {
+            usize::try_from(sensed_preparation_bytes / PER_MEMORY_PREP_BYTES).unwrap_or(usize::MAX)
+        })
+        .max(1);
+    let derivation_preparation_bytes = sensed_preparation_bytes
+        .min((inflight_memories_ceiling as u64).saturating_mul(PER_MEMORY_PREP_BYTES))
+        .max(PER_MEMORY_PREP_BYTES);
+    let inflight_memories = usize::try_from(derivation_preparation_bytes / PER_MEMORY_PREP_BYTES)
+        .unwrap_or(usize::MAX)
         .max(1);
 
     // The lane is the limit and the measured floor is a preference, so the
     // ceilings are applied after it: a shard admitting two requests runs a
     // fan-out of four however wide the measurement would prefer. One
-    // micro-batch is never wider than the configured residency ceiling.
+    // micro-batch is never wider than the shard's resident bound.
     let llm_fanout = overrides
         .llm_fanout
         .unwrap_or_else(|| affordable.max(LLM_FANOUT_FLOOR))
         .max(1)
         .min(LLM_FANOUT_LANES.saturating_mul(requests_per_shard))
-        .min(inflight_memories_ceiling);
+        .min(LLM_FANOUT_CEILING)
+        .min(inflight_memories);
 
     // Cores no shard executor claims. Spent in the order the request path
     // needs them, each tier reserving the floor of every tier behind it, so a
@@ -899,16 +921,10 @@ pub fn resolve(probe: &Probe, overrides: &Overrides) -> MachineBounds {
     let bridge_worker_threads = headroom
         .saturating_sub(conn_worker_threads + provider_worker_threads)
         .clamp(MIN_RUNTIME_THREADS_PER_TIER, MAX_BRIDGE_WORKER_THREADS);
-    let derivation_budget_bytes = derivation_share_bytes
-        .max(MIN_DERIVATION_BUDGET_BYTES)
-        .max((shards as u64).saturating_mul(2 * PER_MEMORY_PREP_BYTES));
     let request_lanes = requests_per_shard.saturating_mul(shards);
     let dispatch_permits_per_shard =
         dispatch_permits_for(probe.available_memory_bytes, shards, requests_per_shard);
     let max_dispatched_requests = dispatch_permits_per_shard.saturating_mul(shards);
-    let derivation_preparation_bytes = (derivation_budget_bytes / 2 / shards as u64)
-        .min(overrides.derivation_preparation_bytes.unwrap_or(u64::MAX))
-        .max(PER_MEMORY_PREP_BYTES);
 
     // One warm endpoint transport per request lane: endpoints past the lanes
     // cannot all be serving.
@@ -1070,9 +1086,7 @@ pub fn resolve(probe: &Probe, overrides: &Overrides) -> MachineBounds {
         max_dispatched_requests,
         classifier_batch: CLASSIFIER_GEMM_SATURATION.min(llm_fanout),
         llm_fanout,
-        // A cycle must be able to launch at least one micro-batch, so the
-        // in-flight ceiling never falls below the fan-out it has to admit.
-        inflight_memories: affordable.min(inflight_memories_ceiling).max(llm_fanout),
+        inflight_memories,
         inflight_memories_ceiling,
         provider_transports_max,
         tenant_llm_calls,
@@ -2010,10 +2024,11 @@ mod tests {
             "an unsensed machine runs the narrowest measured-good fan-out"
         );
         assert_eq!(
-            bounds.inflight_memories, LLM_FANOUT_FLOOR,
-            "exactly one micro-batch is resident, which is what guarantees \
-             progress"
+            bounds.inflight_memories as u64,
+            bounds.derivation_preparation_bytes / PER_MEMORY_PREP_BYTES,
+            "an unsensed machine holds what the floor derivation budget pays for"
         );
+        assert!(bounds.inflight_memories >= bounds.llm_fanout);
         check(&bounds).expect("an unsensed machine resolves consistently");
     }
 
@@ -2413,48 +2428,36 @@ mod tests {
             "the fan-out floor holds derivation to a width that still makes \
              progress"
         );
-        assert_eq!(bounds.inflight_memories, LLM_FANOUT_FLOOR);
-    }
-
-    #[test]
-    fn the_inflight_ceiling_responds_to_the_share_between_its_bounds() {
-        // Between one micro-batch's worth of share and the measured-safe cap,
-        // the in-flight ceiling is the memory and nothing else.
-        let share = 40 * PER_MEMORY_PREP_BYTES;
-        let bounds = resolve(
-            &Probe {
-                cores: Some(4),
-                available_memory_bytes: Some(share * 10),
-                derivation_share_bytes: Some(share),
-                metadata_cache_share_bytes: None,
-                llm_cache_share_bytes: None,
-                text_writer_heap_share_bytes: None,
-                space_records_cache_share_bytes: None,
-                space_graph_cache_share_bytes: 0,
-                space_graph_cache_floor_bytes: 1,
-                embedding_cache_bytes: 0,
-                fd_soft_limit: None,
-                shards: 1,
-                blocking_pool_width: 2,
-                text_writers_per_shard: TEXT_WRITERS_PER_SHARD,
-            },
-            &Overrides::default(),
-        );
         assert_eq!(
-            bounds.inflight_memories, 40,
-            "the ceiling must bind on the share, not on its own cap"
+            bounds.derivation_preparation_bytes,
+            MIN_DERIVATION_BUDGET_BYTES / 2,
+            "a share under the floor budget is held at the floor"
         );
-        assert!(bounds.inflight_memories < MEASURED_SAFE_INFLIGHT_MEMORIES);
+        assert!(bounds.inflight_memories >= bounds.llm_fanout);
     }
 
     #[test]
-    fn the_inflight_ceiling_stops_at_the_measured_safe_width() {
-        let bounds = resolve(&probe(24 * GIB, 10, 1), &Overrides::default());
-        assert_eq!(bounds.inflight_memories, MEASURED_SAFE_INFLIGHT_MEMORIES);
+    fn the_resident_bound_is_the_shards_preparation_bytes_in_minimum_memories() {
+        // No measured memory count caps residency: a shard holds what its
+        // byte share of the derivation budget pays for, so it grows with the
+        // sensed memory and shrinks with the shard count.
+        for (memory, shards) in [(24 * GIB, 1), (24 * GIB, 4), (16 * GIB, 4), (256 * MIB, 2)] {
+            let bounds = resolve(&probe(memory, 16, shards), &Overrides::default());
+            assert_eq!(
+                bounds.inflight_memories as u64,
+                bounds.derivation_preparation_bytes / PER_MEMORY_PREP_BYTES,
+            );
+            assert_eq!(bounds.inflight_memories_ceiling, bounds.inflight_memories);
+            check(&bounds).unwrap();
+        }
+        let wide = resolve(&probe(24 * GIB, 16, 4), &Overrides::default());
+        let narrow = resolve(&probe(12 * GIB, 16, 4), &Overrides::default());
+        assert!(wide.inflight_memories > 1000, "{}", wide.inflight_memories);
+        assert!(narrow.inflight_memories * 2 <= wide.inflight_memories + 1);
     }
 
     #[test]
-    fn the_preparation_ceiling_can_override_the_measured_default() {
+    fn the_memory_ceiling_lowers_the_resident_bytes() {
         for (configured, effective) in [(0, 1), (3, 3), (128, 128)] {
             let bounds = resolve(
                 &probe(24 * GIB, 10, 1),
@@ -2465,6 +2468,10 @@ mod tests {
             );
             assert_eq!(bounds.inflight_memories_ceiling, effective);
             assert_eq!(bounds.inflight_memories, effective);
+            assert_eq!(
+                bounds.derivation_preparation_bytes,
+                effective as u64 * PER_MEMORY_PREP_BYTES
+            );
             assert!(bounds.llm_fanout <= effective);
             check(&bounds).unwrap();
         }

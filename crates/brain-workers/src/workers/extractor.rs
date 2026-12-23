@@ -1161,8 +1161,12 @@ struct SpacePhaseReport {
     scheduled: usize,
     /// Peak admitted preparations, including results awaiting ordered settlement.
     in_flight: usize,
-    /// Peak rows held loaded and unsettled, against the resident bound.
+    /// Peak preparations holding a provider call slot.
+    calls_peak: usize,
+    /// Peak rows held loaded and unsettled.
     loaded_peak: usize,
+    /// Peak bytes held by loaded, unsettled rows, against the resident bound.
+    loaded_peak_bytes: u64,
     /// Memories whose derivation the owner committed, abandoned ones included.
     settled: usize,
     abandoned: usize,
@@ -1203,7 +1207,9 @@ impl SpacePhaseReport {
             spaces = self.spaces,
             scheduled = self.scheduled,
             in_flight = self.in_flight,
+            calls_peak = self.calls_peak,
             loaded_peak = self.loaded_peak,
+            loaded_peak_bytes = self.loaded_peak_bytes,
             unvisited = self.unvisited,
             settled = self.settled,
             abandoned = self.abandoned,
@@ -1341,8 +1347,13 @@ struct SpaceLane {
     /// Rows scheduled after the snapshot, all ordered after its last row.
     refilled: Cell<usize>,
     refill_tail: Cell<Option<SpaceOrder>>,
+    /// Resident bytes of every active row the lane scheduled, snapshot and
+    /// refills.
+    scheduled_bytes: Cell<u64>,
     /// Launched rows whose results settlement has not yet consumed.
     unsettled: Cell<usize>,
+    /// Resident bytes of the launched rows settlement has not yet consumed.
+    unsettled_bytes: Cell<u64>,
     /// Refills the feed sent and the scheduling loop has not yet received;
     /// the lane stays open for them.
     refills: Cell<usize>,
@@ -1353,8 +1364,9 @@ struct SpaceLane {
 }
 
 impl SpaceLane {
-    /// `inputs` in commit order, stale rows first.
-    fn new(target: SpaceDerivationTarget, inputs: Vec<SpaceDerivationInput>) -> Self {
+    /// `inputs` in commit order, stale rows first; `bytes` is the resident
+    /// bytes of its active rows.
+    fn new(target: SpaceDerivationTarget, inputs: Vec<SpaceDerivationInput>, bytes: u64) -> Self {
         let mut stale = Vec::new();
         let mut active = Vec::with_capacity(inputs.len());
         for input in inputs {
@@ -1370,16 +1382,13 @@ impl SpaceLane {
             admission: Semaphore::new(1),
             refilled: Cell::new(0),
             refill_tail: Cell::new(None),
+            scheduled_bytes: Cell::new(bytes),
             unsettled: Cell::new(0),
+            unsettled_bytes: Cell::new(0),
             refills: Cell::new(0),
             closing: Cell::new(false),
             truncated: Cell::new(false),
         }
-    }
-
-    /// Active rows this lane scheduled, snapshot and refills.
-    fn scheduled_active(&self) -> usize {
-        self.inputs.len() + self.refilled.get()
     }
 
     fn active(&self) -> &[Rc<ActiveDerivationInput>] {
@@ -1401,10 +1410,11 @@ impl SpaceLane {
         })
     }
 
-    fn note_refill(&self, rows: &[Rc<ActiveDerivationInput>]) {
+    fn note_refill(&self, rows: &[Rc<ActiveDerivationInput>], bytes: u64) {
         if let Some(last) = rows.last() {
             self.refilled.set(self.refilled.get() + rows.len());
             self.refill_tail.set(Some(active_order(last)));
+            self.scheduled_bytes.set(self.scheduled_bytes.get() + bytes);
         }
     }
 
@@ -1418,13 +1428,16 @@ impl SpaceLane {
 /// One run of exact-space derivation within an extractor cycle.
 ///
 /// Derivation runs as one continuous pipeline: the run lists hinted spaces,
-/// loads them while the memories it holds stay under the shard's resident
-/// bound, and starts each memory's provider call as soon as a permit frees.
+/// loads them while the bytes its memories hold stay under the shard's
+/// resident bound, and starts each memory's provider call as soon as its
+/// tenant's call slot frees.
 /// Each memory commits through its space's ordered stream as soon as it and
 /// every earlier row of the space are done, and a settled row makes room for
 /// the next space or the next rows of an open one. While other spaces wait a
 /// lane schedules at most its share of the resident bound and is then served
 /// again behind them, so every space with queued work is loaded once per round.
+/// A memory holds a call slot only while it composes; a result waiting for the
+/// rows ahead of it holds bytes only.
 /// A write hint, and a listing every worker interval, bring newly queued
 /// spaces into the run. The run ends when nothing is left to load and every
 /// open lane has settled, or at its `horizon` or shutdown: admission closes,
@@ -1470,7 +1483,9 @@ async fn run_space_phase(
         let run = cycle.run(targets, omitted).await;
         report.merge_run(run);
         report.in_flight = cycle.permits.peak();
+        report.calls_peak = cycle.permits.calls_peak();
         report.loaded_peak = cycle.loaded_peak.get();
+        report.loaded_peak_bytes = cycle.loaded_peak_bytes.get();
     }
     report.log(phase_started.elapsed().as_millis() as u64, &timing);
     report
@@ -1710,6 +1725,54 @@ fn queue_scan(rows: usize) -> NonZeroUsize {
     NonZeroUsize::new(rows.clamp(1, EXTRACTION_QUEUE_MAX_SCAN)).unwrap_or(NonZeroUsize::MIN)
 }
 
+/// The most rows `bytes` can hold, every row at least one memory's minimum
+/// preparation: at least one row and at most one queue page.
+fn rows_within(bytes: u64) -> usize {
+    usize::try_from(bytes / brain_core::bounds::PER_MEMORY_PREP_BYTES)
+        .unwrap_or(usize::MAX)
+        .clamp(1, EXTRACTION_QUEUE_MAX_SCAN)
+}
+
+/// Rows taken in commit order while their resident bytes fit a budget, at
+/// most [`rows_within`] rows. The first row that does not fit ends the run,
+/// so the rows taken are a prefix. A holder that holds nothing takes its
+/// first row whatever its size, so a memory larger than its share still runs.
+struct Fit {
+    budget: u64,
+    rows: usize,
+    taken: usize,
+    bytes: u64,
+    first_free: bool,
+    full: bool,
+}
+
+impl Fit {
+    fn new(budget: u64, holds_nothing: bool) -> Self {
+        Self {
+            budget,
+            rows: rows_within(budget),
+            taken: 0,
+            bytes: 0,
+            first_free: holds_nothing,
+            full: false,
+        }
+    }
+
+    /// Takes a row of `bytes` when it fits; `false` for it and every later
+    /// row once one does not.
+    fn take(&mut self, bytes: u64) -> bool {
+        let fits = (self.taken == 0 && self.first_free)
+            || (self.taken < self.rows && self.bytes.saturating_add(bytes) <= self.budget);
+        if self.full || !fits {
+            self.full = true;
+            return false;
+        }
+        self.taken += 1;
+        self.bytes += bytes;
+        true
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SpaceProgress {
     Advanced,
@@ -1741,6 +1804,9 @@ struct SpaceCycle<'a, F> {
     /// Rows loaded into lanes, or on their way, and not yet settled.
     loaded: Cell<usize>,
     loaded_peak: Cell<usize>,
+    /// Resident bytes of those rows, against the shard's resident bound.
+    loaded_bytes: Cell<u64>,
+    loaded_peak_bytes: Cell<u64>,
     /// Wakes the feed when loaded rows settle or a lane closes.
     room: (flume::Sender<()>, flume::Receiver<()>),
     /// Wakes the scheduling loop when a lane has nothing left unsettled.
@@ -1766,8 +1832,8 @@ enum SpaceWake {
 
 /// What an open lane may take when it is served.
 enum Refill {
-    /// Up to this many more rows.
-    Rows(usize),
+    /// Rows holding up to this many more resident bytes.
+    Room(u64),
     /// Nothing until the spaces waiting behind it are loaded: it has
     /// scheduled its share.
     Yield,
@@ -1848,6 +1914,8 @@ impl<'a, F> SpaceCycle<'a, F> {
             horizon_passed: (RefCell::new(Some(passed)), passing),
             loaded: Cell::new(0),
             loaded_peak: Cell::new(0),
+            loaded_bytes: Cell::new(0),
+            loaded_peak_bytes: Cell::new(0),
             room: flume::bounded(1),
             idle: flume::bounded(1),
         }
@@ -1964,8 +2032,8 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
         }
     }
 
-    /// Serves waiting spaces while the loaded rows are under the resident
-    /// bound; the omitted retry target is loaded whatever the room. A space
+    /// Serves waiting spaces while the loaded rows' bytes leave room under the
+    /// resident bound; the omitted retry target is loaded whatever the room. A space
     /// whose lane is closing waits for the lane to end. `false` once the
     /// scheduling loop is gone.
     async fn serve(
@@ -1975,11 +2043,10 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
         feed: &flume::Sender<SpaceFeed>,
         report: &mut SpacePhaseReport,
     ) -> bool {
-        let bound = self.worker.space_permit_limits.resident_rows();
         let mut later = Vec::new();
         let mut yielded = Vec::new();
         loop {
-            let next = if self.loaded.get() < bound {
+            let next = if self.has_room() {
                 wants.pop()
             } else {
                 omitted.filter(|target| wants.take(*target))
@@ -2005,7 +2072,7 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
                 }
                 Some(lane) => {
                     let room = match self.refill_room(&lane, wants) {
-                        Refill::Rows(rows) => rows,
+                        Refill::Room(bytes) => bytes,
                         Refill::Yield => {
                             yielded.push(target);
                             continue;
@@ -2017,8 +2084,9 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
                     }
                     lane.refills.set(lane.refills.get() + 1);
                     let rows = self.refill_rows(&lane, room).await;
-                    lane.note_refill(&rows);
-                    self.hold(rows.len());
+                    let bytes = rows.iter().map(|input| self.charge(input)).sum();
+                    lane.note_refill(&rows, bytes);
+                    self.hold(rows.len(), bytes);
                     if feed.send(SpaceFeed::Rows(lane, rows)).is_err() {
                         return false;
                     }
@@ -2055,13 +2123,26 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
         true
     }
 
-    /// The rows one lane may hold unsettled: the resident bound split evenly
-    /// between the open lanes and `waiting` spaces, at least one row and at
-    /// most one queue page.
-    fn share(&self, waiting: usize) -> usize {
+    /// The bytes one lane may hold unsettled: the resident bound split
+    /// evenly between the open lanes and `waiting` spaces. A lone space takes
+    /// the whole bound.
+    fn share(&self, waiting: usize) -> u64 {
         let holders = self.lanes.borrow().len().saturating_add(waiting).max(1);
-        (self.worker.space_permit_limits.resident_rows() / holders)
-            .clamp(1, EXTRACTION_QUEUE_MAX_SCAN)
+        self.worker.space_permit_limits.resident_bytes() / holders as u64
+    }
+
+    /// Room for one more memory of the smallest size under the resident
+    /// bound, or nothing held at all.
+    fn has_room(&self) -> bool {
+        let held = self.loaded_bytes.get();
+        held == 0
+            || held.saturating_add(brain_core::bounds::PER_MEMORY_PREP_BYTES)
+                <= self.worker.space_permit_limits.resident_bytes()
+    }
+
+    /// Bytes `input` holds from load until its ordered commit settles.
+    fn charge(&self, input: &ActiveDerivationInput) -> u64 {
+        self.worker.space_permit_limits.charge(input.text().len())
     }
 
     /// Spaces holding no lane that wait to be loaded.
@@ -2070,52 +2151,54 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
         wants.count(|target| !lanes.contains_key(target)) + self.requeued.borrow().len()
     }
 
-    /// Rows an open lane may take now: up to its share of the resident bound,
-    /// and none once it has scheduled its share while other spaces wait, so
-    /// it ends and is served again behind them. One refill at a time.
+    /// Bytes an open lane may take now: up to its share of the resident
+    /// bound, and none once it has scheduled its share while other spaces
+    /// wait, so it ends and is served again behind them. A lane holding
+    /// nothing may always take one row. One refill at a time.
     fn refill_room(&self, lane: &SpaceLane, wants: &SpaceWants) -> Refill {
         if lane.refills.get() != 0 {
             return Refill::Full;
         }
         let waiting = self.waiting_spaces(wants);
         let share = self.share(waiting);
-        if waiting != 0 && lane.scheduled_active() >= share {
+        if waiting != 0 && lane.scheduled_bytes.get() >= share {
             return Refill::Yield;
         }
-        match share.saturating_sub(lane.unsettled.get()) {
-            0 => Refill::Full,
-            rows => Refill::Rows(rows),
+        let held = lane.unsettled_bytes.get();
+        let room = share.saturating_sub(held);
+        if held != 0 && room < brain_core::bounds::PER_MEMORY_PREP_BYTES {
+            return Refill::Full;
         }
+        Refill::Room(room)
     }
 
-    /// Loads the space's first `share` queued active rows, and every stale
-    /// row before them, into a new open lane.
+    /// Loads the space's first queued active rows whose resident bytes fit
+    /// `share`, at least one, and every stale row before them, into a new
+    /// open lane.
     async fn load(
         &self,
         target: SpaceDerivationTarget,
-        share: usize,
+        share: u64,
         report: &mut SpacePhaseReport,
     ) -> Option<Rc<SpaceLane>> {
         report.spaces += 1;
         self.worker.space_retries.lock().last_visited = Some(target);
         let backing_off = report.backing_off;
-        // One row past the share tells whether rows remain behind it.
-        let peek = share.saturating_add(1);
+        // One row past the most the share could hold tells whether rows
+        // remain behind it.
+        let peek = rows_within(share).saturating_add(1);
         match load_space(self.worker, self.port, target, peek, &self.now, report).await {
             Ok((mut inputs, full_page)) if !inputs.is_empty() => {
                 let queued = inputs.len();
-                let mut active = 0;
-                inputs.retain(|input| {
-                    if input.is_stale() {
-                        return true;
-                    }
-                    active += 1;
-                    active <= share
+                let mut fit = Fit::new(share, true);
+                inputs.retain(|input| match input.active() {
+                    None => true,
+                    Some(active) => fit.take(self.charge(active)),
                 });
-                let lane = Rc::new(SpaceLane::new(target, inputs));
+                let lane = Rc::new(SpaceLane::new(target, inputs, fit.bytes));
                 lane.truncated.set(full_page || lane.scheduled() < queued);
                 lane.refills.set(1);
-                self.hold(lane.active().len());
+                self.hold(lane.active().len(), fit.bytes);
                 self.lanes.borrow_mut().insert(target, Rc::clone(&lane));
                 Some(lane)
             }
@@ -2145,24 +2228,31 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
             || self.permits.closed()
     }
 
-    fn hold(&self, rows: usize) {
+    fn hold(&self, rows: usize, bytes: u64) {
         let loaded = self.loaded.get() + rows;
         self.loaded.set(loaded);
         self.loaded_peak.set(self.loaded_peak.get().max(loaded));
+        let held = self.loaded_bytes.get() + bytes;
+        self.loaded_bytes.set(held);
+        self.loaded_peak_bytes
+            .set(self.loaded_peak_bytes.get().max(held));
     }
 
-    fn unhold(&self, rows: usize) {
+    fn unhold(&self, rows: usize, bytes: u64) {
         if rows == 0 {
             return;
         }
         self.loaded.set(self.loaded.get() - rows);
+        self.loaded_bytes.set(self.loaded_bytes.get() - bytes);
         let _ = self.room.0.try_send(());
     }
 
-    /// Settlement consumed `rows` of the lane's launched rows.
-    fn release(&self, lane: &SpaceLane, rows: usize) {
+    /// Settlement consumed `rows` of the lane's launched rows, holding
+    /// `bytes`.
+    fn release(&self, lane: &SpaceLane, rows: usize, bytes: u64) {
         lane.unsettled.set(lane.unsettled.get() - rows);
-        self.unhold(rows);
+        lane.unsettled_bytes.set(lane.unsettled_bytes.get() - bytes);
+        self.unhold(rows, bytes);
         if lane.unsettled.get() == 0 {
             let _ = self.idle.0.try_send(());
         }
@@ -2267,6 +2357,7 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
                                 continue;
                             };
                             launched = true;
+                            let bytes = self.charge(&input);
                             match orders
                                 .get(&lane.target)
                                 .and_then(|order| self.launch(lane, input, order))
@@ -2275,7 +2366,7 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
                                     tasks.push(task);
                                     report.scheduled += 1;
                                 }
-                                None => self.unhold(1),
+                                None => self.unhold(1, bytes),
                             }
                         }
                     }
@@ -2314,6 +2405,8 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
         let (mut answer, receive) = oneshot::channel();
         order.send((input.clone(), receive)).ok()?;
         lane.unsettled.set(lane.unsettled.get() + 1);
+        lane.unsettled_bytes
+            .set(lane.unsettled_bytes.get() + self.charge(&input));
         let lane = Rc::clone(lane);
         Some(Box::pin(async move {
             let admitted = Cell::new(None);
@@ -2355,11 +2448,12 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
         !self.admission_closed()
     }
 
-    /// Up to `room` active rows queued after the lane's last scheduled row,
-    /// in commit order; the lane is marked truncated when more remain. Rows
-    /// with retry state and stale rows wait for the next load, which owns
-    /// their bookkeeping.
-    async fn refill_rows(&self, lane: &SpaceLane, room: usize) -> Vec<Rc<ActiveDerivationInput>> {
+    /// The active rows queued after the lane's last scheduled row whose
+    /// resident bytes fit `room`, in commit order, and one row whatever its
+    /// size when the lane holds nothing; the lane is marked truncated when
+    /// more remain. Rows with retry state and stale rows wait for the next
+    /// load, which owns their bookkeeping.
+    async fn refill_rows(&self, lane: &SpaceLane, room: u64) -> Vec<Rc<ActiveDerivationInput>> {
         let tracked = self
             .worker
             .space_retries
@@ -2371,7 +2465,7 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
         let scan = queue_scan(
             lane.unsettled
                 .get()
-                .saturating_add(room)
+                .saturating_add(rows_within(room))
                 .saturating_add(tracked)
                 .saturating_add(1),
         );
@@ -2407,8 +2501,13 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
                 .collect()
         };
         active.sort_unstable_by_key(active_order);
-        lane.truncated.set(full_page || active.len() > room);
-        active.truncate(room);
+        let mut fit = Fit::new(room, lane.unsettled_bytes.get() == 0);
+        let rows = active
+            .iter()
+            .take_while(|input| fit.take(self.charge(input)))
+            .count();
+        lane.truncated.set(full_page || active.len() > rows);
+        active.truncate(rows);
         active.into_iter().map(Rc::new).collect()
     }
 
@@ -2450,7 +2549,7 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
         if self.admission_closed() {
             return SpaceTaskResult::Deferred;
         }
-        let bytes = space_permits::preparation_bytes(input.text().len());
+        let bytes = self.charge(&input);
         let tenant = self.tenant(lane.target, &input);
         let Some(permits) = self.permits.acquire(&tenant, bytes).await else {
             return SpaceTaskResult::Deferred;
@@ -2542,7 +2641,7 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
             }
         }
         drop(receivers);
-        self.release(lane, lane.unsettled.get());
+        self.release(lane, lane.unsettled.get(), lane.unsettled_bytes.get());
         let advanced = matches!(result, Ok(SpaceProgress::Advanced));
         match result {
             Ok(SpaceProgress::Advanced) if lane.scheduled() != 0 => {
@@ -2586,6 +2685,7 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
         let settled = 'chunks: {
             while let Some(chunk) = ready.next().await {
                 let consumed = chunk.len();
+                let consumed_bytes = chunk.iter().map(|(input, _)| self.charge(input)).sum();
                 if self.ctx.is_shutdown() {
                     self.keep_all_unsettled(lane.target, chunk);
                     break 'chunks Ok(SpaceProgress::Blocked);
@@ -2627,7 +2727,7 @@ impl<F: Fn() -> u64> SpaceCycle<'_, F> {
                     }
                 }
                 drop(holds);
-                self.release(lane, consumed);
+                self.release(lane, consumed, consumed_bytes);
                 if !matches!(outcome, Ok(SpaceProgress::Advanced)) {
                     break 'chunks outcome;
                 }
@@ -17197,7 +17297,11 @@ define kind audit_entry {
             detect_fail_first: usize,
         ) -> Env {
             let (mut worker, ctx, _metadata) = super::__join_env();
-            worker.space_permit_limits = SpacePermitLimits::fixture(64, 64, memories(64));
+            // Bytes for a full queue page, so a space loads a page per visit.
+            worker.space_permit_limits = SpacePermitLimits::fixture(
+                64,
+                memories(super::super::EXTRACTION_QUEUE_MAX_SCAN as u64),
+            );
             let running = Arc::new(AtomicUsize::new(0));
             let runs = Arc::new(AtomicUsize::new(0));
             let detector = Rc::new(ScriptedDetector {
@@ -17345,7 +17449,7 @@ define kind audit_entry {
         #[test]
         fn space_drain_commits_in_lsn_order_when_composition_finishes_out_of_order() {
             let mut env = setup(None);
-            env.worker.space_permit_limits = SpacePermitLimits::fixture(64, 3, memories(64));
+            env.worker.space_permit_limits = SpacePermitLimits::fixture(3, memories(64));
             let (composer, release) = GatedComposer::install(&mut env, 1..=3);
             let row = |slot, lsn| {
                 input_for_attempt(
@@ -17392,7 +17496,7 @@ define kind audit_entry {
         #[test]
         fn space_drain_commits_a_failed_middle_receipt_in_its_lsn_slot() {
             let mut env = setup(None);
-            env.worker.space_permit_limits = SpacePermitLimits::fixture(64, 3, memories(64));
+            env.worker.space_permit_limits = SpacePermitLimits::fixture(3, memories(64));
             let (composer, release) = GatedComposer::install(&mut env, 1..=3);
             let port = FakePort::new(
                 env.running.clone(),
@@ -17524,7 +17628,7 @@ define kind audit_entry {
         #[test]
         fn space_drain_bounds_running_and_buffered_memories_by_preparation_permits() {
             let mut env = setup(None);
-            env.worker.space_permit_limits = SpacePermitLimits::fixture(64, 2, memories(2));
+            env.worker.space_permit_limits = SpacePermitLimits::fixture(2, memories(2));
             let (composer, release) = GatedComposer::install(&mut env, 1..=5);
             let port = FakePort::new(
                 env.running.clone(),
@@ -17556,7 +17660,7 @@ define kind audit_entry {
         #[test]
         fn space_drain_deadline_stops_admission_and_settles_in_flight_memories() {
             let mut env = setup(None);
-            env.worker.space_permit_limits = SpacePermitLimits::fixture(64, 64, memories(2));
+            env.worker.space_permit_limits = SpacePermitLimits::fixture(64, memories(2));
             let (composer, release) = GatedComposer::install(&mut env, 1..=3);
             let port = FakePort::new(
                 env.running.clone(),
@@ -17581,7 +17685,9 @@ define kind audit_entry {
                 release[&2].try_send(Ok(())).unwrap();
 
                 let report = cycle.await;
-                assert_eq!((report.settled, report.deferred), (2, 1));
+                // The third memory's bytes never fit beside the first two, so
+                // it was never loaded and stays queued.
+                assert_eq!((report.settled, report.deferred), (2, 0));
                 assert_eq!(*composer.finished.borrow(), [1, 2]);
                 assert_eq!(port.queued(target()), [input(3).memory_id()]);
             });
@@ -17590,7 +17696,7 @@ define kind audit_entry {
         #[test]
         fn space_drain_shares_preparation_capacity_between_busy_and_small_spaces() {
             let mut env = setup(None);
-            env.worker.space_permit_limits = SpacePermitLimits::fixture(64, 2, memories(2));
+            env.worker.space_permit_limits = SpacePermitLimits::fixture(2, memories(2));
             let (composer, release) = GatedComposer::install(&mut env, 1..=4);
             let port = FakePort::new(
                 env.running.clone(),
@@ -17626,7 +17732,7 @@ define kind audit_entry {
         #[test]
         fn space_drain_probes_with_one_memory_after_provider_backoff() {
             let mut env = setup(None);
-            env.worker.space_permit_limits = SpacePermitLimits::fixture(64, 3, memories(64));
+            env.worker.space_permit_limits = SpacePermitLimits::fixture(3, memories(64));
             let (composer, release) = GatedComposer::install(&mut env, 1..=3);
             let port = FakePort::new(
                 env.running.clone(),
@@ -17670,7 +17776,7 @@ define kind audit_entry {
         #[test]
         fn space_drain_one_permit_drains_every_space_in_one_phase() {
             let mut env = setup(None);
-            env.worker.space_permit_limits = SpacePermitLimits::fixture(64, 1, memories(64));
+            env.worker.space_permit_limits = SpacePermitLimits::fixture(1, memories(64));
             let composer = DelayedComposer::install(&mut env, Duration::from_millis(5));
             let port = FakePort::new(
                 env.running.clone(),
@@ -17701,7 +17807,7 @@ define kind audit_entry {
         #[test]
         fn space_drain_shutdown_preserves_pending_rows_and_retries_them_once() {
             let mut env = setup(None);
-            env.worker.space_permit_limits = SpacePermitLimits::fixture(64, 2, memories(64));
+            env.worker.space_permit_limits = SpacePermitLimits::fixture(2, memories(64));
             let (composer, release) = GatedComposer::install(&mut env, 1..=3);
             let port = FakePort::new(
                 env.running.clone(),
@@ -17797,7 +17903,7 @@ define kind audit_entry {
         #[test]
         fn space_drain_reloads_a_stale_schema_attempt() {
             let mut env = setup(None);
-            env.worker.space_permit_limits = SpacePermitLimits::fixture(64, 1, memories(64));
+            env.worker.space_permit_limits = SpacePermitLimits::fixture(1, memories(64));
             let original = input(1);
             let id = original.memory_id();
             let port = FakePort::new(env.running.clone(), vec![(target(), vec![original])]);
@@ -17831,7 +17937,7 @@ define kind audit_entry {
         #[test]
         fn space_drain_commits_the_ready_prefix_while_a_later_lsn_is_running() {
             let mut env = setup(None);
-            env.worker.space_permit_limits = SpacePermitLimits::fixture(64, 2, memories(64));
+            env.worker.space_permit_limits = SpacePermitLimits::fixture(2, memories(64));
             let (composer, release) = GatedComposer::install(&mut env, 1..=3);
             let port = FakePort::new(
                 env.running.clone(),
@@ -17968,8 +18074,7 @@ define kind audit_entry {
             const PENDING: u64 = 100;
             const PERMITS: usize = 25;
             let mut env = setup(None);
-            env.worker.space_permit_limits =
-                SpacePermitLimits::fixture(64, PERMITS, memories(PENDING));
+            env.worker.space_permit_limits = SpacePermitLimits::fixture(PERMITS, memories(PENDING));
             let composer = DelayedComposer::install(&mut env, LATENCY);
             let port = FakePort::new(
                 env.running.clone(),
@@ -18062,6 +18167,8 @@ define kind audit_entry {
             resident_peak: usize,
             /// Most queued memories held loaded at once.
             loaded_peak: usize,
+            /// Most resident bytes the loaded memories held at once.
+            loaded_peak_bytes: u64,
             commits: Vec<(SpaceDerivationTarget, Vec<MemoryId>)>,
         }
 
@@ -18072,21 +18179,23 @@ define kind audit_entry {
             let composer = DelayedComposer::install(&mut env, Duration::from_millis(200));
             let targets = spaces(4);
             let port = FakePort::new(env.running.clone(), queues_over(&targets, SIXTY_PER_SPACE));
-            let (resident_peak, loaded_peak) = glommio::LocalExecutor::default().run(async {
-                let (mut resident, mut loaded) = (0, 0);
-                let mut phases = 0;
-                while targets
-                    .iter()
-                    .any(|target| !port.queued(*target).is_empty())
-                {
-                    assert!(phases < 64, "the queues never drained");
-                    let report = run_phase(&env, &port, now_unix_nanos).await;
-                    resident = resident.max(report.in_flight);
-                    loaded = loaded.max(report.loaded_peak);
-                    phases += 1;
-                }
-                (resident, loaded)
-            });
+            let (resident_peak, loaded_peak, loaded_peak_bytes) = glommio::LocalExecutor::default()
+                .run(async {
+                    let (mut resident, mut loaded, mut loaded_bytes) = (0, 0, 0);
+                    let mut phases = 0;
+                    while targets
+                        .iter()
+                        .any(|target| !port.queued(*target).is_empty())
+                    {
+                        assert!(phases < 64, "the queues never drained");
+                        let report = run_phase(&env, &port, now_unix_nanos).await;
+                        resident = resident.max(report.in_flight);
+                        loaded = loaded.max(report.loaded_peak);
+                        loaded_bytes = loaded_bytes.max(report.loaded_peak_bytes);
+                        phases += 1;
+                    }
+                    (resident, loaded, loaded_bytes)
+                });
             let commits = port
                 .calls()
                 .into_iter()
@@ -18102,6 +18211,7 @@ define kind audit_entry {
                 peak_compositions: composer.peak.get(),
                 resident_peak,
                 loaded_peak,
+                loaded_peak_bytes,
                 commits,
             }
         }
@@ -18159,25 +18269,96 @@ define kind audit_entry {
             assert_committed_in_order(&writes);
         }
 
-        /// A window wider than the shard's resident-memory bound is held to
-        /// the bound: the shard never composes more memories than it affords
-        /// to hold.
+        /// A window wider than the shard's resident bytes is held to them:
+        /// the shard never composes more memories than its bytes pay for, and
+        /// the rows it holds loaded never pass the bytes.
         #[test]
-        fn the_resident_memory_bound_caps_compositions_under_a_wide_window() {
+        fn the_resident_bytes_cap_compositions_under_a_wide_window() {
             const WINDOW: usize = 40;
             const RESIDENT: usize = 24;
             let bounds = four_shard_bounds(brain_core::bounds::Overrides {
                 inflight_memories_ceiling: Some(RESIDENT),
                 ..Default::default()
             });
-            assert_eq!(bounds.inflight_memories, RESIDENT);
+            let limits = SpacePermitLimits::from_bounds(&bounds);
+            let charge = limits.charge(input_text_bytes(1));
+            let affordable = (limits.resident_bytes() / charge) as usize;
+            assert!(affordable < RESIDENT);
             let writes = sixty_writes(WINDOW, &bounds);
-            assert_eq!(writes.peak_compositions, RESIDENT);
-            // A space's queue page loads whole, so the holding passes the
-            // bound by at most one page.
-            assert!(writes.loaded_peak <= RESIDENT + SIXTY_PER_SPACE as usize);
+            assert!(
+                writes.peak_compositions <= affordable,
+                "{} compositions over {affordable} affordable",
+                writes.peak_compositions
+            );
+            assert!(writes.peak_compositions > RESIDENT / 2);
+            assert!(writes.loaded_peak_bytes <= limits.resident_bytes());
             assert!(writes.resident_peak <= writes.loaded_peak);
             assert_committed_in_order(&writes);
+        }
+
+        /// Bytes of the text [`input`] writes for `slot`.
+        fn input_text_bytes(slot: u64) -> usize {
+            format!("Alice Johnson met Bob Smith ({slot})").len()
+        }
+
+        /// One space keeps more than sixty-four provider calls in flight when
+        /// its bytes and its tenant's window allow, with results waiting for
+        /// ordered commit holding bytes only; the rows it holds never pass
+        /// its resident bytes.
+        #[test]
+        fn one_space_keeps_more_than_sixty_four_calls_in_flight_when_bytes_allow() {
+            const LATENCY: Duration = Duration::from_millis(400);
+            const PENDING: u64 = 300;
+            const WINDOW: usize = 128;
+            let mut env = setup(None);
+            env.worker.space_permit_limits = SpacePermitLimits::fixture(WINDOW, memories(200));
+            let composer = DelayedComposer::install(&mut env, LATENCY);
+            let port = FakePort::new(
+                env.running.clone(),
+                vec![(target(), (1..=PENDING).map(input).collect())],
+            );
+            let report = phase(&env, &port);
+            eprintln!(
+                "one space: peak_calls={} calls_peak={} resident_peak={} loaded_peak={} \
+                 loaded_peak_bytes={}",
+                composer.peak.get(),
+                report.calls_peak,
+                report.in_flight,
+                report.loaded_peak,
+                report.loaded_peak_bytes,
+            );
+            assert_eq!(report.settled, PENDING as usize);
+            assert_eq!(composer.peak.get(), WINDOW, "calls fill the window");
+            assert_eq!(report.calls_peak, WINDOW);
+            assert!(
+                report.in_flight > WINDOW,
+                "results awaiting commit hold no call"
+            );
+            let charge = env.worker.space_permit_limits.charge(input_text_bytes(1));
+            assert!(report.in_flight as u64 * charge <= memories(200));
+            assert!(report.loaded_peak_bytes <= memories(200));
+            assert!(port.queued(target()).is_empty());
+        }
+
+        /// The byte cap blocks loading while it is spent and every commit
+        /// frees room for the next rows: a long queue drains through a bound
+        /// of a few memories without the holding ever passing it.
+        #[test]
+        fn the_byte_cap_holds_loading_and_commits_release_it() {
+            const PENDING: u64 = 40;
+            let mut env = setup(None);
+            env.worker.space_permit_limits = SpacePermitLimits::fixture(64, memories(4));
+            DelayedComposer::install(&mut env, Duration::from_millis(20));
+            let port = FakePort::new(
+                env.running.clone(),
+                vec![(target(), (1..=PENDING).map(input).collect())],
+            );
+            let report = phase(&env, &port);
+            assert_eq!(report.settled, PENDING as usize);
+            assert_eq!(report.loaded_peak, 4);
+            assert!(report.loaded_peak_bytes <= memories(4));
+            assert!(report.calls_peak <= 4);
+            assert!(port.queued(target()).is_empty());
         }
 
         fn percentile(sorted: &[Duration], pct: usize) -> Duration {
@@ -18195,9 +18376,7 @@ define kind audit_entry {
             const PERMITS: usize = 16;
             let pending = u64::from(SPACES) * PER_SPACE;
             let mut env = setup(None);
-            env.worker.space_permit_limits =
-                SpacePermitLimits::fixture(64, PERMITS, memories(pending))
-                    .with_resident_rows(pending as usize);
+            env.worker.space_permit_limits = SpacePermitLimits::fixture(PERMITS, memories(pending));
             let composer = DelayedComposer::install(&mut env, LATENCY);
             let targets = spaces(SPACES);
             let port = FakePort::new(env.running.clone(), queues_over(&targets, PER_SPACE));
@@ -18247,8 +18426,7 @@ define kind audit_entry {
         #[test]
         fn a_space_is_loaded_only_while_the_held_memories_are_under_the_resident_bound() {
             let mut env = setup(None);
-            env.worker.space_permit_limits =
-                SpacePermitLimits::fixture(64, 64, memories(64)).with_resident_rows(10);
+            env.worker.space_permit_limits = SpacePermitLimits::fixture(64, memories(10));
             let targets = spaces(4);
             let port = FakePort::new(env.running.clone(), queues_over(&targets, 5));
             let report = phase(&env, &port);
@@ -18260,8 +18438,7 @@ define kind audit_entry {
             }
 
             let mut env = setup(None);
-            env.worker.space_permit_limits =
-                SpacePermitLimits::fixture(64, 64, memories(64)).with_resident_rows(3);
+            env.worker.space_permit_limits = SpacePermitLimits::fixture(64, memories(3));
             let port = FakePort::new(env.running.clone(), queues_over(&spaces(1), 5));
             let report = phase(&env, &port);
             assert_eq!((report.settled, report.loaded_peak), (5, 3));
@@ -18290,8 +18467,7 @@ define kind audit_entry {
         #[test]
         fn a_slow_memory_never_blocks_other_memories_from_starting_or_committing() {
             let mut env = setup(None);
-            env.worker.space_permit_limits =
-                SpacePermitLimits::fixture(64, 2, memories(64)).with_resident_rows(3);
+            env.worker.space_permit_limits = SpacePermitLimits::fixture(2, memories(3));
             let (composer, release) = GatedComposer::install(&mut env, 1..=6);
             let targets = spaces(5);
             let mut queues = vec![(targets[0], vec![input(1), input(2)])];
@@ -18375,8 +18551,7 @@ define kind audit_entry {
         #[test]
         fn a_small_tenant_listed_behind_a_busy_tenant_settles_before_the_busy_tenant_drains() {
             let mut env = setup(None);
-            env.worker.space_permit_limits =
-                SpacePermitLimits::fixture(64, 2, memories(64)).with_resident_rows(4);
+            env.worker.space_permit_limits = SpacePermitLimits::fixture(2, memories(4));
             DelayedComposer::install(&mut env, Duration::from_millis(5));
             let busy = spaces(6);
             let small = SpaceDerivationTarget::new(NamespaceId::from(8), other().space());
@@ -18418,8 +18593,7 @@ define kind audit_entry {
         #[test]
         fn shutdown_mid_run_loses_no_memory_and_a_restart_commits_each_once() {
             let mut env = setup(None);
-            env.worker.space_permit_limits =
-                SpacePermitLimits::fixture(64, 2, memories(64)).with_resident_rows(2);
+            env.worker.space_permit_limits = SpacePermitLimits::fixture(2, memories(2));
             let (composer, release) = GatedComposer::install(&mut env, 1..=8);
             let targets = spaces(4);
             let port = FakePort::new(env.running.clone(), queues_over(&targets, 2));
@@ -18517,8 +18691,7 @@ define kind audit_entry {
         fn varying_provider_latency_keeps_calls_near_the_permit_limit() {
             const PERMITS: usize = 4;
             let mut env = setup(None);
-            env.worker.space_permit_limits =
-                SpacePermitLimits::fixture(64, PERMITS, memories(64)).with_resident_rows(6);
+            env.worker.space_permit_limits = SpacePermitLimits::fixture(PERMITS, memories(6));
             let composer = Rc::new(VaryingComposer {
                 active: Cell::new(0),
                 peak: Cell::new(0),
@@ -18577,7 +18750,7 @@ define kind audit_entry {
         fn space_drain_byte_budget_applies_backpressure_without_deadlock() {
             for budget in [memories(1), 1024] {
                 let mut env = setup(None);
-                env.worker.space_permit_limits = SpacePermitLimits::fixture(64, 64, budget);
+                env.worker.space_permit_limits = SpacePermitLimits::fixture(64, budget);
                 let composer = DelayedComposer::install(&mut env, Duration::from_millis(20));
                 let port = FakePort::new(
                     env.running.clone(),
@@ -18652,7 +18825,7 @@ define kind audit_entry {
         #[test]
         fn the_run_horizon_cancels_fresh_preparations_and_the_next_run_commits_them_once() {
             let mut env = setup(None);
-            env.worker.space_permit_limits = SpacePermitLimits::fixture(64, 1, memories(64));
+            env.worker.space_permit_limits = SpacePermitLimits::fixture(1, memories(64));
             let (composer, release) = GatedComposer::install(&mut env, 1..=2);
             let port = FakePort::new(
                 env.running.clone(),
@@ -18697,8 +18870,7 @@ define kind audit_entry {
         #[test]
         fn every_space_with_queued_work_is_served_before_any_space_is_served_twice() {
             let mut env = setup(None);
-            env.worker.space_permit_limits =
-                SpacePermitLimits::fixture(64, 2, memories(64)).with_resident_rows(3);
+            env.worker.space_permit_limits = SpacePermitLimits::fixture(2, memories(3));
             DelayedComposer::install(&mut env, Duration::from_millis(2));
             let targets = spaces(6);
             let port = FakePort::new(env.running.clone(), queues_over(&targets, 4));
@@ -18723,8 +18895,7 @@ define kind audit_entry {
         #[test]
         fn a_lone_space_refills_past_its_quantum() {
             let mut env = setup(None);
-            env.worker.space_permit_limits =
-                SpacePermitLimits::fixture(64, 4, memories(64)).with_resident_rows(4);
+            env.worker.space_permit_limits = SpacePermitLimits::fixture(4, memories(4));
             let composer = DelayedComposer::install(&mut env, Duration::from_millis(5));
             let port = FakePort::new(env.running.clone(), queues_over(&spaces(1), 40));
             let report = phase(&env, &port);
@@ -18738,7 +18909,7 @@ define kind audit_entry {
         #[test]
         fn a_composition_past_its_deadline_backs_off_and_frees_its_permit() {
             let mut env = setup(None);
-            env.worker.space_permit_limits = SpacePermitLimits::fixture(64, 1, memories(64));
+            env.worker.space_permit_limits = SpacePermitLimits::fixture(1, memories(64));
             env.worker.space_stage_timeouts = SpaceStageTimeouts {
                 compose: Duration::from_millis(30),
                 ..SpaceStageTimeouts::DEFAULT
@@ -18876,7 +19047,7 @@ define kind audit_entry {
             use super::super::EXTRACTION_QUEUE_MAX_SCAN;
 
             let mut env = setup(None);
-            env.worker.space_permit_limits = SpacePermitLimits::fixture(3, 4, memories(2));
+            env.worker.space_permit_limits = SpacePermitLimits::fixture(3, memories(2));
             let count = 10_000;
             let port = FakePort::new(
                 env.running.clone(),
@@ -18900,7 +19071,7 @@ define kind audit_entry {
         #[test]
         fn space_drain_a_busy_namespace_does_not_use_another_namespaces_llm_permits() {
             let mut env = setup(None);
-            env.worker.space_permit_limits = SpacePermitLimits::fixture(1, 2, memories(4));
+            env.worker.space_permit_limits = SpacePermitLimits::fixture(1, memories(4));
             let (composer, release) = GatedComposer::install(&mut env, 1..=5);
             let small = SpaceDerivationTarget::new(NamespaceId::from(8), other().space());
             let small_input = input_for_namespace(
@@ -18951,7 +19122,7 @@ define kind audit_entry {
         #[test]
         fn space_drain_drains_a_queue_longer_than_its_provider_permits() {
             let mut env = setup(None);
-            env.worker.space_permit_limits = SpacePermitLimits::fixture(64, 2, memories(64));
+            env.worker.space_permit_limits = SpacePermitLimits::fixture(2, memories(64));
             let port = FakePort::new(
                 env.running.clone(),
                 vec![(target(), (1..=10).map(input).collect())],
@@ -18996,7 +19167,7 @@ define kind audit_entry {
             };
 
             let mut env = setup(None);
-            env.worker.space_permit_limits = SpacePermitLimits::fixture(64, 64, memories(4));
+            env.worker.space_permit_limits = SpacePermitLimits::fixture(64, memories(4));
             let port = FakePort::new(env.running.clone(), queues());
             port.commit_answers.borrow_mut().push_back(queue_full(250));
             let report = phase(&env, &port);
@@ -19031,7 +19202,7 @@ define kind audit_entry {
         #[test]
         fn space_drain_backs_off_a_full_space_for_its_retry_hint_then_retries() {
             let mut env = setup(None);
-            env.worker.space_permit_limits = SpacePermitLimits::fixture(64, 64, memories(2));
+            env.worker.space_permit_limits = SpacePermitLimits::fixture(64, memories(2));
             let port = FakePort::new(
                 env.running.clone(),
                 vec![
@@ -19060,8 +19231,8 @@ define kind audit_entry {
                 let resumed = run_phase(&env, &port, || 400_000_000).await;
                 assert_eq!(resumed.settled, 2);
                 assert_eq!(
-                    port.batches(),
-                    [vec![complete_member(1), complete_member(2)]]
+                    port.batches().concat(),
+                    [complete_member(1), complete_member(2)]
                 );
                 assert!(port.queued(target()).is_empty());
             });
@@ -19973,7 +20144,7 @@ define kind audit_entry {
         #[test]
         fn space_drain_unanswered_members_stay_ahead_of_later_work() {
             let mut env = setup(None);
-            env.worker.space_permit_limits = SpacePermitLimits::fixture(64, 2, memories(64));
+            env.worker.space_permit_limits = SpacePermitLimits::fixture(2, memories(64));
             let (composer, release) = GatedComposer::install(&mut env, 1..=3);
             let port = FakePort::new(
                 env.running.clone(),
