@@ -9,9 +9,7 @@ use brain_core::{
 use brain_metadata::facet::{
     FacetBudget, FacetKey, MemoryOccurredTimes, OccurredTimeError, Truncation,
 };
-use brain_metadata::tables::entity_class::{
-    tag_entity_class, CLASSES_BY_ENTITY_TABLE, ENTITIES_BY_CLASS_TABLE,
-};
+use brain_metadata::tables::entity_class::ClassTagWriter;
 use brain_metadata::tables::entity_mention::{
     InventoryBudget, InventoryLookupError, InventoryMatch,
 };
@@ -202,21 +200,11 @@ fn store(statements: &[Statement], tags: &[(EntityId, u32)]) -> Store {
     wtxn.commit().expect("commit statements");
     let wtxn = db.write_txn().expect("write txn");
     {
-        let mut by_class = wtxn
-            .open_table(ENTITIES_BY_CLASS_TABLE)
-            .expect("class table");
-        let mut by_entity = wtxn
-            .open_table(CLASSES_BY_ENTITY_TABLE)
-            .expect("entity table");
+        let mut writer = ClassTagWriter::open(&wtxn).expect("class tag writer");
         for (entity, class) in tags {
-            tag_entity_class(
-                &mut by_class,
-                &mut by_entity,
-                scope(),
-                *entity,
-                EntityTypeId::from(*class),
-            )
-            .expect("tag class");
+            writer
+                .tag(scope(), *entity, EntityTypeId::from(*class))
+                .expect("tag class");
         }
     }
     wtxn.commit().expect("commit tags");

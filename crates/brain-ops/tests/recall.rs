@@ -57,9 +57,7 @@ use brain_metadata::schema::predicate::{
     predicate_intern, predicate_intern_open, ObjectConstraint,
 };
 use brain_metadata::statement::{resolve::currency_byte, statement_retract, StatementEligibility};
-use brain_metadata::tables::entity_class::{
-    tag_entity_class, CLASSES_BY_ENTITY_TABLE, ENTITIES_BY_CLASS_TABLE,
-};
+use brain_metadata::tables::entity_class::ClassTagWriter;
 use brain_metadata::tables::entity_type::{intern_open_class_type, OpenClassName};
 use brain_metadata::{
     entity_mention_record, entity_put, predicate_lookup_by_qname,
@@ -2530,14 +2528,10 @@ fn a_recalled_holding_names_its_holder_the_held_entity_and_its_class() {
         let turtle =
             intern_open_class_type(&txn, scope, &OpenClassName::parse("turtle").unwrap(), 1)
                 .unwrap();
-        tag_entity_class(
-            &mut txn.open_table(ENTITIES_BY_CLASS_TABLE).unwrap(),
-            &mut txn.open_table(CLASSES_BY_ENTITY_TABLE).unwrap(),
-            scope,
-            turtles,
-            turtle,
-        )
-        .unwrap();
+        ClassTagWriter::open(&txn)
+            .unwrap()
+            .tag(scope, turtles, turtle)
+            .unwrap();
         let row = Corpus::source(&txn, source);
         let mut statement = Corpus::statement(holder, holds, source, "", row.ingested_at, None);
         statement.kind = StatementKind::Fact;

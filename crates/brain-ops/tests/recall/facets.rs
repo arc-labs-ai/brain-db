@@ -32,14 +32,10 @@ fn class(corpus: &Corpus, txn: &StatementWriteTransaction, label: &str) -> Entit
 }
 
 fn tag(corpus: &Corpus, txn: &StatementWriteTransaction, entity: EntityId, class: EntityTypeId) {
-    tag_entity_class(
-        &mut txn.open_table(ENTITIES_BY_CLASS_TABLE).unwrap(),
-        &mut txn.open_table(CLASSES_BY_ENTITY_TABLE).unwrap(),
-        corpus.scope(corpus.0.space),
-        entity,
-        class,
-    )
-    .unwrap();
+    ClassTagWriter::open(txn)
+        .unwrap()
+        .tag(corpus.scope(corpus.0.space), entity, class)
+        .unwrap();
 }
 
 /// `holder` won `thing` on `day`, as `source` tells it.
