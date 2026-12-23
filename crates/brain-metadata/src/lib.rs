@@ -314,6 +314,7 @@ pub use space_derivation::{
     known_properties, KnownPropertiesError, MAX_KNOWN_HOLDERS, MAX_KNOWN_ROWS_PER_HOLDER,
     MAX_KNOWN_SCAN_WORDS,
 };
+pub use space_derivation::{result_keys, MAX_RESULT_KEYS};
 pub use space_encode_receipt::{
     insert_space_encode_receipt, read_space_encode_receipt, ContentHitRequest, SpaceEncodeReceipt,
     SpaceEncodeReceiptError, SpaceEncodeReceiptInsert, SpaceEncodeReplay,

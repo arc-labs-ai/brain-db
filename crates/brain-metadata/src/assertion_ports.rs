@@ -1,4 +1,4 @@
-use brain_core::derivation_timing::IdentityPaths;
+use brain_core::conflict_key::ResolutionTrace;
 use brain_core::nodes::assertion_derivation::{
     AdmissionReason, AssertionSchema, AssertionSetRows, CandidateOutcome, CandidateSlot,
     ComposedAssertions, ComposedCandidate, DerivationAttemptContext, DerivationError,
@@ -167,7 +167,7 @@ pub struct PreparedAssertionSet {
     rows: AssertionSetRows,
     effects: PreparedAssertionEffects,
     ticket: Option<SchemaRebuildTicket>,
-    identity_paths: IdentityPaths,
+    trace: ResolutionTrace,
 }
 
 impl PreparedAssertionSet {
@@ -183,15 +183,16 @@ impl PreparedAssertionSet {
         &self.effects
     }
 
-    /// The identity paths the preparation's resolutions took other than the
+    /// What the preparation's resolutions read and staged that an earlier
+    /// memory may change, with the identity paths they took other than the
     /// exact name.
-    pub const fn identity_paths(&self) -> IdentityPaths {
-        self.identity_paths
+    pub const fn resolution_trace(&self) -> &ResolutionTrace {
+        &self.trace
     }
 
     #[must_use]
-    pub fn with_identity_paths(mut self, paths: IdentityPaths) -> Self {
-        self.identity_paths = paths;
+    pub fn with_resolution_trace(mut self, trace: ResolutionTrace) -> Self {
+        self.trace = trace;
         self
     }
 
@@ -255,7 +256,7 @@ pub fn prepare_set(
         rows,
         effects,
         ticket,
-        identity_paths: IdentityPaths::new(),
+        trace: ResolutionTrace::new(crate::space_derivation::MAX_RESULT_KEYS),
     })
 }
 

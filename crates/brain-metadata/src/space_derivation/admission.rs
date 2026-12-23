@@ -4,6 +4,7 @@
 
 use std::cell::{Cell, RefCell};
 
+use brain_core::conflict_key::{ConflictKey, ResolutionTrace};
 use brain_core::derivation_timing::{IdentityPath, IdentityPaths};
 use std::collections::{BTreeMap, HashMap};
 
@@ -36,6 +37,7 @@ use super::admission_graph::ValidatedCandidateGraph;
 use super::assertion_projection::{
     project_assertions, EntityCreation, ParticipantMention, StagedEntities,
 };
+use super::conflict_keys::{kind_key, name_key, spelling_keys, word_keys, MAX_RESULT_KEYS};
 use super::{
     active_memory, admission_graph, assertion_projection, check_active_schema, citation_text_error,
     holder_of_tag, live_entity_in, open_source_text, receipts, restatement,
@@ -79,8 +81,8 @@ struct OwnerAdmission<'a> {
     /// these alone and creates none.
     restating: Option<restatement::RestatedEntities>,
     /// The identity paths this admission's resolutions took other than the
-    /// exact name.
-    paths: Cell<IdentityPaths>,
+    /// exact name, with the index entries each read.
+    trace: RefCell<ResolutionTrace>,
     error: Cell<Option<SpaceDerivationError>>,
 }
 
@@ -285,16 +287,19 @@ impl OwnerAdmission<'_> {
         let scope = self.input.scope();
         let mut found = None;
         let mut ambiguous = false;
+        let mut read = Vec::new();
         for entity_type in std::iter::once(OPEN_ASSERTION_ENTITY_TYPE)
             .chain(self.vocabulary.declared_entity_types())
         {
             let staged: Vec<EntityId> = match name_tag_of(self.keys, entity_type, spelling) {
-                Ok(tag) => self
-                    .names
-                    .borrow()
-                    .get(&(entity_type, tag))
-                    .map(|staged| staged.iter().map(|&(_, id)| id).collect())
-                    .unwrap_or_default(),
+                Ok(tag) => {
+                    read.extend(spelling_keys(entity_type, tag));
+                    self.names
+                        .borrow()
+                        .get(&(entity_type, tag))
+                        .map(|staged| staged.iter().map(|&(_, id)| id).collect())
+                        .unwrap_or_default()
+                }
                 Err(error) => {
                     self.error.set(Some(error.into()));
                     return None;
@@ -309,10 +314,12 @@ impl OwnerAdmission<'_> {
                 None,
             ) {
                 Ok(AssertionEntityResolution::Existing(id, by)) => {
-                    self.note_named_by(by);
+                    self.note_named_by(entity_type, by);
                     Some(id)
                 }
-                Ok(AssertionEntityResolution::Several | AssertionEntityResolution::Unresolved) => {
+                Ok(
+                    AssertionEntityResolution::Several(_) | AssertionEntityResolution::Unresolved,
+                ) => {
                     ambiguous = true;
                     None
                 }
@@ -332,7 +339,7 @@ impl OwnerAdmission<'_> {
         }
         let known = match found {
             _ if ambiguous => {
-                self.note(IdentityPath::Ambiguous);
+                self.note(IdentityPath::Ambiguous, read);
                 KnownName::Several
             }
             Some(found) => KnownName::One(found),
@@ -398,7 +405,10 @@ impl OwnerAdmission<'_> {
         };
         if let Some(tag) = qualified {
             if let Some(id) = self.qualified_holder(tag) {
-                self.note(IdentityPath::KindQualified);
+                self.note(
+                    IdentityPath::KindQualified,
+                    [name_key(OPEN_ASSERTION_ENTITY_TYPE, tag)],
+                );
                 return Some(id);
             }
         }
@@ -406,7 +416,18 @@ impl OwnerAdmission<'_> {
             KnownName::One((id, _)) => {
                 match (qualified, self.holds_other_kind(id, kind.as_ref())) {
                     (Some(tag), true) => {
-                        self.note(IdentityPath::KindQualified);
+                        let read = name_tag_of(self.keys, OPEN_ASSERTION_ENTITY_TYPE, spelling)
+                            .map(|plain| spelling_keys(OPEN_ASSERTION_ENTITY_TYPE, plain));
+                        match read {
+                            Ok(read) => self.note(
+                                IdentityPath::KindQualified,
+                                read.into_iter().chain([kind_key(id)]),
+                            ),
+                            Err(error) => {
+                                self.error.set(Some(error.into()));
+                                return None;
+                            }
+                        }
                         let qualifier = kind.clone();
                         self.stage_identity(
                             OPEN_ASSERTION_ENTITY_TYPE,
@@ -494,7 +515,8 @@ impl OwnerAdmission<'_> {
         match entity_identity_get_inside_wtxn(self.txn, id) {
             Ok(Some(row)) if row.merged_into_bytes.is_none() => {
                 if row.kind.is_none() {
-                    self.note(IdentityPath::KindSettle);
+                    self.note(IdentityPath::KindSettle, []);
+                    self.trace.borrow_mut().write(kind_key(id));
                 }
                 self.settled.borrow_mut().insert(id, kind.clone());
             }
@@ -503,20 +525,22 @@ impl OwnerAdmission<'_> {
         }
     }
 
-    /// Counts one resolution that took `path`.
-    fn note(&self, path: IdentityPath) {
-        let mut paths = self.paths.get();
-        paths.note(path);
-        self.paths.set(paths);
+    /// Records one resolution that took `path` and read the index entries
+    /// `reads`.
+    fn note(&self, path: IdentityPath, reads: impl IntoIterator<Item = ConflictKey>) {
+        self.trace.borrow_mut().note(path, reads);
     }
 
-    /// Counts the path of an existing entity a spelling named other than by
-    /// its own name.
-    fn note_named_by(&self, by: NamedBy) {
+    /// Records the path of an existing entity of `entity_type` a spelling
+    /// named other than by its own name, with the name entries the lookup
+    /// read.
+    fn note_named_by(&self, entity_type: EntityTypeId, by: NamedBy) {
         match by {
             NamedBy::Name => {}
-            NamedBy::Alias => self.note(IdentityPath::Alias),
-            NamedBy::Kind => self.note(IdentityPath::KindQualified),
+            NamedBy::Alias(tag) => self.note(IdentityPath::Alias, spelling_keys(entity_type, tag)),
+            NamedBy::Kind(tag) => {
+                self.note(IdentityPath::KindQualified, spelling_keys(entity_type, tag))
+            }
         }
     }
 
@@ -546,7 +570,10 @@ impl OwnerAdmission<'_> {
                     TagHolder::Vacant => return by_names(),
                     TagHolder::Direct(id) => AssertionEntityResolution::Existing(id, NamedBy::Name),
                     TagHolder::Merged { into, .. } if live_entity_in(self.txn, scope, into)? => {
-                        AssertionEntityResolution::Existing(into, NamedBy::Alias)
+                        AssertionEntityResolution::Existing(
+                            into,
+                            NamedBy::Alias(name_tag_of(self.keys, entity_type, spelling)?),
+                        )
                     }
                     _ => AssertionEntityResolution::Unresolved,
                 })
@@ -595,7 +622,7 @@ impl OwnerAdmission<'_> {
     ) -> Option<EntityId> {
         match evidence {
             Ok(AssertionEntityResolution::Existing(id, by)) => {
-                self.note_named_by(by);
+                self.note_named_by(entity_type, by);
                 let bound = self
                     .restating
                     .as_ref()
@@ -606,8 +633,8 @@ impl OwnerAdmission<'_> {
                 }
                 bound
             }
-            Ok(AssertionEntityResolution::Several) => {
-                self.note(IdentityPath::Ambiguous);
+            Ok(AssertionEntityResolution::Several(tag)) => {
+                self.note(IdentityPath::Ambiguous, spelling_keys(entity_type, tag));
                 None
             }
             Ok(AssertionEntityResolution::Unresolved) => None,
@@ -641,6 +668,16 @@ impl OwnerAdmission<'_> {
                     }
                     return Some(id);
                 }
+                let words = match &kind {
+                    Some(_) => match word_keys(self.keys, entity_type, spelling) {
+                        Ok(words) => words,
+                        Err(error) => {
+                            self.error.set(Some(error.into()));
+                            return None;
+                        }
+                    },
+                    None => Vec::new(),
+                };
                 let candidates = match &kind {
                     Some(kind) => match entity_named_in_part(
                         self.txn,
@@ -651,15 +688,15 @@ impl OwnerAdmission<'_> {
                         spelling,
                     ) {
                         Ok(PartialName::One(id)) => {
-                            self.note(IdentityPath::PartialName);
+                            self.note(IdentityPath::PartialName, words);
                             return Some(id);
                         }
                         Ok(PartialName::Several(candidates)) => {
-                            self.note(IdentityPath::PartialName);
+                            self.note(IdentityPath::PartialName, words);
                             candidates
                         }
                         Ok(PartialName::None) => {
-                            self.note(IdentityPath::PartialNameMiss);
+                            self.note(IdentityPath::PartialNameMiss, words);
                             Vec::new()
                         }
                         Err(error) => {
@@ -796,7 +833,7 @@ impl SpaceDerivation {
             restating: source_claims
                 .as_ref()
                 .map(restatement::SourceClaims::entities),
-            paths: Cell::default(),
+            trace: RefCell::new(ResolutionTrace::new(MAX_RESULT_KEYS)),
             error: Cell::default(),
         };
         let labels = input.schema().detection_labels();
@@ -1083,8 +1120,9 @@ impl SpaceDerivation {
             rows.source_revision(),
         )?
         .filter(|ticket| ticket.target() == rows.schema_generation_id());
-        let paths = resolver.paths.get();
-        let prepared = prepare_set(rows, effects, ticket)?.with_identity_paths(paths);
+        let trace = resolver.trace.into_inner();
+        let paths = trace.paths();
+        let prepared = prepare_set(rows, effects, ticket)?.with_resolution_trace(trace);
         record_identity_paths(key.memory_id(), paths);
         Ok(prepared)
     }

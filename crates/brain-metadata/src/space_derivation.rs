@@ -98,6 +98,7 @@ mod apply_assertions;
 mod assertion_projection;
 mod batch;
 mod committed;
+mod conflict_keys;
 mod documents;
 mod edge_ends;
 mod edge_plan;
@@ -115,6 +116,7 @@ pub use batch::{
 };
 pub use brain_core::nodes::assertion_derivation::MAX_DERIVATION_CANDIDATES;
 pub use committed::{CommittedObject, CommittedObjects};
+pub use conflict_keys::{result_keys, MAX_RESULT_KEYS};
 pub use documents::{
     bounded_source_documents, discard_document, erase_derived_search_documents,
     read_derived_search_document, read_space_search_documents, DerivedDocumentKind,

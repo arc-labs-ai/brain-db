@@ -62,7 +62,7 @@ pub fn entity_named_in_part(
     } else {
         return Ok(PartialName::None);
     };
-    let wanted = words(spelling);
+    let wanted = name_words(spelling);
     if wanted.is_empty() {
         return Ok(PartialName::None);
     }
@@ -93,7 +93,7 @@ pub fn entity_named_in_part(
             .canonical_name
             .iter()
             .chain(&entity.aliases)
-            .any(|name| holds_part(&words(name), &wanted, part));
+            .any(|name| holds_part(&name_words(name), &wanted, part));
         if holds && !holders.contains(&id) {
             holders.push(id);
         }
@@ -128,8 +128,9 @@ fn is_identifier(spelling: &str) -> bool {
         .any(|word| word.chars().any(char::is_alphabetic) && word.chars().any(char::is_numeric))
 }
 
-/// The lowercased runs of letters and digits of `text`.
-fn words(text: &str) -> Vec<String> {
+/// The lowercased runs of letters and digits of `text`: the words a part of
+/// a name is compared by.
+pub fn name_words(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut word = String::new();
     for character in normalize_name(text).chars() {
@@ -150,7 +151,7 @@ mod tests {
     use super::*;
 
     fn w(text: &str) -> Vec<String> {
-        words(text)
+        name_words(text)
     }
 
     #[test]

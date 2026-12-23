@@ -2648,15 +2648,17 @@ pub enum AssertionEntityEvidence {
     Text(brain_core::time::Span),
 }
 
-/// How a spelling named the one live entity it resolved to.
+/// How a spelling named the one live entity it resolved to, with the tag of
+/// the spelling it was looked up by when the lookup read other entities'
+/// names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NamedBy {
     /// The entity's own name, and no other live entity holds the spelling.
     Name,
     /// An alias, or a name whose entity was merged into the one it names.
-    Alias,
+    Alias(NameTag),
     /// The one of the mention's kind among several the spelling names.
-    Kind,
+    Kind(NameTag),
 }
 
 pub enum AssertionEntityResolution<'a> {
@@ -2665,9 +2667,9 @@ pub enum AssertionEntityResolution<'a> {
         tag: NameTag,
         spelling: &'a str,
     },
-    /// The spelling names several live entities, none alone of the mention's
-    /// kind.
-    Several,
+    /// The spelling, of tag `0`, names several live entities, none alone of
+    /// the mention's kind.
+    Several(NameTag),
     /// A blank or over-long spelling, or one naming a dead entity or more
     /// entities than a merge gathers.
     Unresolved,
@@ -2731,16 +2733,16 @@ pub fn resolve_assertion_spelling<'a>(
         [(only, _)] if own_name == Some(*only) => {
             AssertionEntityResolution::Existing(*only, NamedBy::Name)
         }
-        [(only, _)] => AssertionEntityResolution::Existing(*only, NamedBy::Alias),
+        [(only, _)] => AssertionEntityResolution::Existing(*only, NamedBy::Alias(tag)),
         several => {
             let mut same = several.iter().filter(|(_, held)| {
                 kind.is_some_and(|kind| held.as_deref() == Some(kind.as_str()))
             });
             match (same.next(), same.next()) {
                 (Some((only, _)), None) => {
-                    AssertionEntityResolution::Existing(*only, NamedBy::Kind)
+                    AssertionEntityResolution::Existing(*only, NamedBy::Kind(tag))
                 }
-                _ => AssertionEntityResolution::Several,
+                _ => AssertionEntityResolution::Several(tag),
             }
         }
     })

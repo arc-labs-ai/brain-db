@@ -8,7 +8,8 @@ use super::liveness::vocabulary;
 use super::*;
 use crate::entity::merge_proposals_of;
 use crate::entity::ops::entity_get;
-use brain_core::derivation_timing::{identity_path_results, IdentityPath, IdentityPaths};
+use brain_core::conflict_key::{ConflictKeys, ResolutionTrace};
+use brain_core::derivation_timing::{identity_path_results, IdentityPath};
 use brain_core::nodes::assertion_derivation::{
     AssertionCandidate, AssertionCandidateParts, CandidateEntity, CandidateEntityRef,
     CandidateOutcome, CandidatePredicate, CandidateRole, CandidateSlot, CitationRef, ComposeLimits,
@@ -91,7 +92,20 @@ fn publish(
     publish_traced(db, vocabulary, slot, text, verb, roles).0
 }
 
-/// As [`publish`], with the identity paths the memory's preparation took.
+/// As [`publish`], with the conflict keys of the memory's prepared result.
+fn publish_keyed(
+    db: &crate::MetadataDb,
+    vocabulary: &Arc<ActiveVocabulary>,
+    slot: u64,
+    text: &str,
+    verb: &str,
+    roles: Vec<CandidateRole>,
+) -> ConflictKeys {
+    publish_traced(db, vocabulary, slot, text, verb, roles).2
+}
+
+/// As [`publish`], with what the memory's preparation's resolutions read
+/// that an earlier memory may change, and its result's conflict keys.
 fn publish_traced(
     db: &crate::MetadataDb,
     vocabulary: &Arc<ActiveVocabulary>,
@@ -99,7 +113,7 @@ fn publish_traced(
     text: &str,
     verb: &str,
     roles: Vec<CandidateRole>,
-) -> (Vec<EntityId>, IdentityPaths) {
+) -> (Vec<EntityId>, ResolutionTrace, ConflictKeys) {
     let assertion = AssertionCandidate::new(AssertionCandidateParts {
         id: 1,
         text: text.into(),
@@ -170,7 +184,8 @@ fn publish_traced(
     let input =
         AdmissionInput::new(identity(), scope(), &attempt, text, &findings, &compose).unwrap();
     let prepared = prepare_assertion_set(&txn, &keys(), vocabulary, input).unwrap();
-    let paths = prepared.identity_paths();
+    let trace = prepared.resolution_trace().clone();
+    let conflict_keys = crate::result_keys(&prepared, &keys()).unwrap();
     let bound: Vec<EntityId> = prepared
         .rows()
         .rows()
@@ -188,7 +203,7 @@ fn publish_traced(
     )
     .unwrap();
     commit_space_derivation(txn, &derivation, &keys(), Lsn(slot * 10)).unwrap();
-    (bound, paths)
+    (bound, trace, conflict_keys)
 }
 
 fn kind_of(db: &crate::MetadataDb, id: EntityId) -> Option<String> {
@@ -554,7 +569,7 @@ fn a_first_name_bound_by_part_of_a_full_name_counts_as_non_exact_and_the_full_na
         )]
     };
     let text = "Margaret Okonkwo joined the board.";
-    let (full, created) = publish_traced(
+    let (full, created, _) = publish_traced(
         &db,
         &vocabulary,
         1,
@@ -562,16 +577,31 @@ fn a_first_name_bound_by_part_of_a_full_name_counts_as_non_exact_and_the_full_na
         "join",
         subject(text, "Margaret Okonkwo"),
     );
-    assert_eq!(created.count(IdentityPath::PartialNameMiss), 1);
+    assert_eq!(created.paths().count(IdentityPath::PartialNameMiss), 1);
+    assert!(
+        created.order_sensitive(),
+        "a missed part-of-name lookup waits for the memories before it"
+    );
+    let words = crate::space_derivation::conflict_keys::word_keys(
+        &keys(),
+        crate::entity::ops::OPEN_ASSERTION_ENTITY_TYPE,
+        "Margaret Okonkwo",
+    )
+    .unwrap();
+    let traced = created.keys().clone().finish();
+    assert!(
+        words.iter().all(|word| traced.reads().contains(word)),
+        "the miss read each word of the name"
+    );
     assert_eq!(
-        created.non_exact(),
+        created.paths().non_exact(),
         0,
         "a new name binds no entity non-exactly"
     );
 
     let counted = identity_path_results(IdentityPath::PartialName);
     let text = "Margaret thanked the board.";
-    let (short, partial) = publish_traced(
+    let (short, partial, _) = publish_traced(
         &db,
         &vocabulary,
         2,
@@ -580,12 +610,12 @@ fn a_first_name_bound_by_part_of_a_full_name_counts_as_non_exact_and_the_full_na
         subject(text, "Margaret"),
     );
     assert_eq!(short, full);
-    assert_eq!(partial.count(IdentityPath::PartialName), 1);
-    assert_eq!(partial.non_exact(), 1);
+    assert_eq!(partial.paths().count(IdentityPath::PartialName), 1);
+    assert_eq!(partial.paths().non_exact(), 1);
     assert!(identity_path_results(IdentityPath::PartialName) > counted);
 
     let text = "Margaret Okonkwo left early.";
-    let (again, exact) = publish_traced(
+    let (again, exact, _) = publish_traced(
         &db,
         &vocabulary,
         3,
@@ -594,9 +624,8 @@ fn a_first_name_bound_by_part_of_a_full_name_counts_as_non_exact_and_the_full_na
         subject(text, "Margaret Okonkwo"),
     );
     assert_eq!(again, full);
-    assert_eq!(
-        exact,
-        IdentityPaths::new(),
+    assert!(
+        !exact.order_sensitive(),
         "the full name binds by its own name"
     );
 }
@@ -740,4 +769,80 @@ fn a_code_binds_the_one_thing_whose_name_holds_it() {
         )],
     );
     assert_eq!(code, sensor);
+}
+
+/// The subject role of a fact naming `name`, of kind `person`.
+fn person_subject(vocabulary: &ActiveVocabulary, text: &str, name: &str) -> Vec<CandidateRole> {
+    vec![role(
+        vocabulary,
+        text,
+        StructuralSlot::Subject,
+        name,
+        0,
+        Some("person"),
+    )]
+}
+
+#[test]
+fn one_memory_prepared_in_two_stores_carries_the_same_conflict_keys() {
+    let keyed = || {
+        let (_dir, db, _) = fixture();
+        let vocabulary = vocabulary(&db);
+        let text = "Rufo chewed the charger.";
+        publish_keyed(
+            &db,
+            &vocabulary,
+            1,
+            text,
+            "chew",
+            person_subject(&vocabulary, text, "Rufo"),
+        )
+    };
+    let first = keyed();
+    assert!(!first.is_space());
+    assert!(!first.writes().is_empty(), "a filed fact writes its cell");
+    assert_eq!(first, keyed());
+}
+
+#[test]
+fn facts_filing_the_same_subject_and_predicate_conflict_and_unrelated_facts_do_not() {
+    let (_dir, db, _) = fixture();
+    let vocabulary = vocabulary(&db);
+    let text = "Rufo chewed the charger.";
+    let first = publish_keyed(
+        &db,
+        &vocabulary,
+        1,
+        text,
+        "chew",
+        person_subject(&vocabulary, text, "Rufo"),
+    );
+    let text = "Rufo chewed a slipper.";
+    let same_cell = publish_keyed(
+        &db,
+        &vocabulary,
+        2,
+        text,
+        "chew",
+        person_subject(&vocabulary, text, "Rufo"),
+    );
+    let text = "Kestrel rebooted overnight.";
+    let unrelated = publish_keyed(
+        &db,
+        &vocabulary,
+        3,
+        text,
+        "reboot",
+        person_subject(&vocabulary, text, "Kestrel"),
+    );
+    assert!(
+        first
+            .writes()
+            .iter()
+            .any(|key| same_cell.writes().contains(key)),
+        "both facts write Rufo's chew cell: {first:?} {same_cell:?}"
+    );
+    assert!(first.conflicts_with(&same_cell));
+    assert!(!first.conflicts_with(&unrelated), "{first:?} {unrelated:?}");
+    assert!(!same_cell.conflicts_with(&unrelated));
 }
