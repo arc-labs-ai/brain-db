@@ -2071,6 +2071,70 @@ fn a_detected_span_no_composed_role_cites_stays_a_mention_in_each_domain() {
 }
 
 #[test]
+fn a_possessor_the_composer_marks_as_holder_is_a_referent_in_each_language() {
+    // Chat, company filing and Spanish chat: the owner is named only as the
+    // possessor of a role's referent, and the role cites the detected span
+    // of the held thing. The composer's holder cites the owner, so the
+    // owner's detected name is a referent, never a mention.
+    let cases = [
+        (
+            "Joanna walked Nate's dog.",
+            "Joanna walked Nate's dog",
+            "Nate's dog",
+            ("dog", "dog", "thing"),
+            ("Nate's", "Nate", "person"),
+        ),
+        (
+            "Acme's subsidiary Globex reported record revenue.",
+            "Acme's subsidiary Globex reported record revenue",
+            "Acme's subsidiary Globex",
+            ("Globex", "Globex", "organization"),
+            ("Acme's", "Acme", "organization"),
+        ),
+        (
+            "Joanna paseó el perro de Nate.",
+            "Joanna paseó el perro de Nate",
+            "el perro de Nate",
+            ("perro", "perro", "thing"),
+            ("Nate", "Nate", "person"),
+        ),
+    ];
+    for (text, quote, filler, (held, held_name, held_kind), (holder, owner, owner_kind)) in cases {
+        let detections = [
+            detected(held, 0, held_kind, 0.95),
+            detected(owner, 0, owner_kind, 0.95),
+        ];
+        let object = |holder: Option<Value>| {
+            let mut role = json!({"role": "object", "quote": filler, "name": held_name,
+                "kind": held_kind, "ref": "described"});
+            if let Some(holder) = holder {
+                role["holder"] = holder;
+            }
+            role
+        };
+        let facts = |holder: Option<Value>| vec![fact(quote, "act", json!([object(holder)]), None)];
+        let marked = || Some(json!({"quote": holder, "ref": "named", "name": owner}));
+        assert!(
+            ground_mentions(text, &detections, facts(marked()), json!([])).is_empty(),
+            "{text}"
+        );
+        let slots = ground(text, &detections, facts(marked()), json!([]));
+        assert_eq!(
+            identities(&slots, |cited| cited == owner),
+            [(owner.to_owned(), Some(owner_kind))],
+            "{text}: {slots:?}"
+        );
+        // With no holder marked nothing composed cites the owner's words, so
+        // they stay a mention of the memory.
+        assert_eq!(
+            ground_mentions(text, &detections, facts(None), json!([])),
+            [owner],
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn a_short_form_stays_its_own_person_when_another_name_or_individual_conflicts() {
     // The memory names the fuller name as another person.
     assert_eq!(

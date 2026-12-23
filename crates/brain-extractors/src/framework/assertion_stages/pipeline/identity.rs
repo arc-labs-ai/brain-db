@@ -62,11 +62,13 @@
 //!   is itself a declared individual's name, or several individuals' names
 //!   begin with it. Each slot citing the short form records the rule
 //!   ([`IdentityRule::ShortForm`]), so the binding can be split off again.
-//! - **Mentions.** A detected span or a listed name that no composed role
-//!   cites — its referent is named by no role and it lies inside no role's
-//!   quote — is a mention of the memory, not a referent: its `referent`
-//!   qualifier keeps the cited words as a literal and mints no entity. An
-//!   identifier ([`super::floor`]) stays a referent.
+//! - **Mentions.** A detected span or a listed name that nothing composed
+//!   cites — its referent is named by no role, and it lies inside no role's
+//!   quote, no holder's quote and no attribution's words — is a mention of
+//!   the memory, not a referent: its `referent` qualifier keeps the cited
+//!   words as a literal and mints no entity. A possessor the composer marks
+//!   as a role's holder ("Nate's dog", "el perro de Nate") is cited and stays
+//!   a referent. An identifier ([`super::floor`]) stays a referent.
 //! - **Persons.** A person kind, whoever gave it, stands only for a name the
 //!   writing grounds as a person's (a proper name written as one, a declared
 //!   source agent, an earlier turn's speaker) or for a definite description
@@ -84,8 +86,8 @@ use std::collections::hash_map::Entry;
 use brain_core::nodes::EntityKind;
 
 use brain_core::nodes::assertion_derivation::{
-    CandidateCitation, CandidateEntity, CandidateRole, CitationRef, DetectionLabelId,
-    DetectionLabels, NamedMention,
+    CandidateAttributionAgent, CandidateCitation, CandidateEntity, CandidateEntityRef,
+    CandidateRole, CitationRef, DetectionLabelId, DetectionLabels, NamedMention,
 };
 use brain_core::nodes::{AssertionEntityType, EntityTypeResolution, IdentityRule, StructuralSlot};
 
@@ -1011,12 +1013,13 @@ fn is_embedded(role: &CandidateRole) -> bool {
     matches!(role, CandidateRole::Qualifier { label, .. } if &**label == EMBEDDED_REFERENT)
 }
 
-/// Turns each `referent` qualifier no composed role cites into a mention of
+/// Turns each `referent` qualifier nothing composed cites into a mention of
 /// the memory, as the module documentation describes: the qualifier keeps
 /// its cited words as a literal, so admission stores and indexes them and
 /// mints no entity. A qualifier stays a referent when its referent is named
-/// by a composed role, when it lies inside a composed role's quote, or when
-/// its words are an identifier.
+/// by a composed role, when it lies inside words a composed element cites —
+/// a role's quote, a holder's quote or its referent, an attribution's words
+/// or agent — or when its words are an identifier.
 fn keep_uncited_as_mentions(
     text: &str,
     findings: &DetectedSpans,
@@ -1034,14 +1037,28 @@ fn keep_uncited_as_mentions(
         let CandidateOutcome::Decoded(candidate) = &row.outcome else {
             continue;
         };
-        for role in candidate.fields().filter(|role| !is_embedded(role)) {
-            let span = match role.value().citation() {
-                Some(CitationRef::Text(span)) => Some(span),
-                Some(CitationRef::Finding(id)) => findings.get(id).map(|hit| hit.span),
+        let roles = candidate
+            .fields()
+            .filter(|role| !is_embedded(role))
+            .filter_map(|role| role.value().citation());
+        let holders = candidate.holders().flat_map(|holder| {
+            [
+                Some(CitationRef::Text(holder.quote())),
+                reference_citation(holder.holder().reference),
+            ]
+        });
+        let attribution = candidate.parts().attribution.iter().flat_map(|step| {
+            let agent = match step.agent {
+                CandidateAttributionAgent::Entity(reference) => reference_citation(reference),
                 _ => None,
             };
-            quoted.extend(span);
-        }
+            [step.span, agent]
+        });
+        let cited = roles.chain(holders.flatten()).chain(attribution.flatten());
+        quoted.extend(cited.filter_map(|citation| match citation {
+            CitationRef::Text(span) => Some(span),
+            CitationRef::Finding(id) => findings.get(id).map(|hit| hit.span),
+        }));
     }
     let mut uncited: Vec<(usize, usize, Span)> = Vec::new();
     for occurrence in occurrences.iter().filter(|occurrence| occurrence.embedded) {
@@ -1078,6 +1095,15 @@ fn keep_uncited_as_mentions(
             citation: CandidateCitation::Quote(CitationRef::Text(cited)),
         };
         let _ = candidate.replace_grounded_parts(parts);
+    }
+}
+
+/// The words a referent cites in the memory text, when it cites any.
+fn reference_citation(reference: CandidateEntityRef) -> Option<CitationRef> {
+    match reference {
+        CandidateEntityRef::Finding(id) => Some(CitationRef::Finding(id)),
+        CandidateEntityRef::Named(named) => Some(CitationRef::Text(named.span)),
+        CandidateEntityRef::Source(_) => None,
     }
 }
 
