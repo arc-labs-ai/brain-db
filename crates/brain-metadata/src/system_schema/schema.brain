@@ -106,32 +106,32 @@ define relation_type related_to {
 
 # holds records that the subject has, keeps, owns, is related to or includes the object:
 # possession, kinship, membership or part. Attitude and contact verbs never file it.
-# Chat "I took my turtles out for a walk" by Nate → predicate=holds, subject=Nate, object=turtles.
+# Chat "I took my bikes in for a service" by Omar → predicate=holds, subject=Omar, object=bikes.
 # Clinical note "Patient's lisinopril was stopped." → predicate=holds, subject=patient, object=lisinopril.
 define predicate holds {
     # kind files every holding of one holder side by side: a second held thing never contests the first.
-    # Chat "Nate's dog Max" and "my turtles" by Nate → kind=Fact, Nate holds Max and the turtles.
+    # Chat "Omar's van Bluebird" and "my bikes" by Omar → kind=Fact, Omar holds Bluebird and the bikes.
     # Lease "The lessee's deposit and keys" → kind=Fact, lessee holds deposit and keys.
     kind: Fact
     # object accepts a held entity or, for an unnamed holding, its cited words.
-    # Chat "your screenplay" addressed to Joanna → object=screenplay.
-    # Chat "my pets" by Nate → object="pets".
+    # Chat "your invoice" addressed to Lena → object=invoice.
+    # Chat "my tools" by Omar → object="tools".
     object: Any
     # stateful keeps every holding: a new one never retires an earlier one.
-    # Chat "I got a dog" after "I have two turtles" → Nate holds turtles and dog.
+    # Chat "I got a van" after "I have two bikes" → Omar holds bikes and van.
     # Ops note "Node n7 joined our cluster" after n3 → cluster holds n3 and n7.
     stateful: false
     # volatile is false: a later holding never supersedes an earlier one by its time alone.
-    # Chat "Max is Nate's dog" and later "Max is Joanna's dog" → both holdings stand.
+    # Chat "Bluebird is Omar's van" and later "Bluebird is Lena's van" → both holdings stand.
     # Registry "Lot 4 belongs to Ana" and later "Lot 4 belongs to Ben" → both holdings stand.
     volatile: false
     # agent_holder: an agent is held only by an agent. A holding of an agent by a holder recorded
     # as a non-agent kind violates the range: the assertion is stored, no holding is filed.
-    # Chat "Writing holds Joanna" → no holding; the assertion stays stored.
+    # Chat "Cycling holds Omar" → no holding; the assertion stays stored.
     # Family note "Ana's son Leo" → Ana holds Leo.
     agent_holder: true
     # description states which relation the declaration means.
-    # Chat "my turtles" → description="The subject has, keeps, owns, is related to or includes the object."
+    # Chat "my bikes" → description="The subject has, keeps, owns, is related to or includes the object."
     # Ops note "our cluster's node n7" → description="The subject has, keeps, owns, is related to or includes the object."
     description: "The subject has, keeps, owns, is related to or includes the object."
 }

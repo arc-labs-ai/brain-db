@@ -4637,8 +4637,8 @@
   "source": "conversation_turn",
   "creator": null,
   "participants": [
-   "Joanna",
-   "Nate"
+   "Theodora",
+   "Malik"
   ],
   "respell": [
    [
@@ -4654,30 +4654,30 @@
     "plox"
    ],
    [
-    "pets",
-    "mibs"
+    "pollen",
+    "gribax"
    ],
    [
-    "brother",
-    "glanter"
+    "cousin",
+    "flarnq"
    ],
    [
-    "screenplay",
-    "trombulate"
+    "quilt",
+    "zembo"
    ]
   ],
   "memories": [
    {
-    "speaker": "Nate",
-    "text": "Hey Joanna! I won my first video game tournament last week!",
+    "speaker": "Malik",
+    "text": "Hey Theodora! I ran my first half marathon last weekend!",
     "composition": {
      "assertions": [
       {
        "id": null,
-       "quote": "I won my first video game tournament last week!",
+       "quote": "I ran my first half marathon last weekend!",
        "predicate": {
-        "base_form": "win",
-        "definition": "finish as the victor in a competition",
+        "base_form": "run",
+        "definition": "complete a race on foot",
         "symmetric": false
        },
        "roles": [
@@ -4690,7 +4690,7 @@
         },
         {
          "role": "object",
-         "quote": "my first video game tournament",
+         "quote": "my first half marathon",
          "ref": "described",
          "holder": null,
          "class": null
@@ -4724,23 +4724,23 @@
     "detected": []
    },
    {
-    "speaker": "Joanna",
-    "text": "Sounds great, Nate! What game was it?",
+    "speaker": "Theodora",
+    "text": "Sounds great, Malik! What race was it?",
     "composition": {
      "assertions": [
       {
        "id": null,
-       "quote": "What game was it?",
+       "quote": "What race was it?",
        "predicate": {
         "base_form": "be",
-        "definition": "identify the game played in the tournament",
+        "definition": "identify the race that was run",
         "symmetric": false
        },
        "roles": [
         {
          "role": "subject",
          "quote": "it",
-         "name": "video game tournament",
+         "name": "half marathon",
          "ref": "pro_form",
          "holder": null,
          "class": null,
@@ -4774,29 +4774,29 @@
     },
     "detected": [
      {
-      "words": "Nate",
+      "words": "Malik",
       "kind": "person"
      }
     ]
    },
    {
-    "speaker": "Nate",
-    "text": "Counter-Strike. My brother came to watch, he loved it. Sounds great, Jo, how are you?",
+    "speaker": "Malik",
+    "text": "Lakeshore Classic. My cousin came to cheer, he loved it. Sounds great, Theo, how are you?",
     "composition": {
      "assertions": [
       {
        "id": null,
-       "quote": "Counter-Strike",
+       "quote": "Lakeshore Classic",
        "predicate": {
         "base_form": "be",
-        "definition": "identify the game played in the tournament",
+        "definition": "identify the race that was run",
         "symmetric": false
        },
        "roles": [
         {
          "role": "object",
-         "quote": "Counter-Strike",
-         "name": "Counter-Strike",
+         "quote": "Lakeshore Classic",
+         "name": "Lakeshore Classic",
          "ref": "named",
          "holder": null,
          "class": null,
@@ -4808,7 +4808,7 @@
        "modality": "actual",
        "recurrence": "single",
        "property": {
-        "name": "game played",
+        "name": "race entered",
         "values": "one",
         "known": null
        },
@@ -4829,16 +4829,16 @@
       },
       {
        "id": null,
-       "quote": "My brother",
+       "quote": "My cousin",
        "predicate": {
-        "base_form": "brother",
-        "definition": "be someone's male sibling",
+        "base_form": "cousin",
+        "definition": "be a child of someone's aunt or uncle",
         "symmetric": false
        },
        "roles": [
         {
          "role": "subject",
-         "quote": "brother",
+         "quote": "cousin",
          "ref": "described",
          "holder": null,
          "class": null
@@ -4871,7 +4871,7 @@
       },
       {
        "id": null,
-       "quote": "My brother came to watch",
+       "quote": "My cousin came to cheer",
        "predicate": {
         "base_form": "come",
         "definition": "arrive to be present",
@@ -4880,7 +4880,7 @@
        "roles": [
         {
          "role": "subject",
-         "quote": "brother",
+         "quote": "cousin",
          "ref": "described",
          "holder": null,
          "class": null
@@ -4925,7 +4925,7 @@
         {
          "role": "object",
          "quote": "it",
-         "name": "Counter-Strike",
+         "name": "Lakeshore Classic",
          "ref": "pro_form",
          "holder": null,
          "class": null,
@@ -4954,7 +4954,7 @@
       },
       {
        "id": null,
-       "quote": "Sounds great, Jo",
+       "quote": "Sounds great, Theo",
        "predicate": {
         "base_form": "sound",
         "definition": "give a favorable impression from what was said",
@@ -4970,8 +4970,8 @@
         },
         {
          "role": "recipient",
-         "quote": "Jo",
-         "name": "Jo",
+         "quote": "Theo",
+         "name": "Theo",
          "ref": "named",
          "holder": null,
          "class": null,
@@ -5003,11 +5003,11 @@
      "contrast_questions": [],
      "names": [
       {
-       "name": "Counter-Strike",
+       "name": "Lakeshore Classic",
        "kind": "thing"
       },
       {
-       "name": "Jo",
+       "name": "Theo",
        "kind": "person"
       }
      ]
@@ -5015,13 +5015,13 @@
     "detected": []
    },
    {
-    "speaker": "Joanna",
-    "text": "I'm allergic to pets, so I can't visit you here. I finished my second screenplay though.",
+    "speaker": "Theodora",
+    "text": "I'm allergic to pollen, so I can't visit you here. I finished my second quilt though.",
     "composition": {
      "assertions": [
       {
        "id": null,
-       "quote": "I'm allergic to pets",
+       "quote": "I'm allergic to pollen",
        "predicate": {
         "base_form": "be allergic to",
         "definition": "have an allergic sensitivity to",
@@ -5037,7 +5037,7 @@
         },
         {
          "role": "object",
-         "quote": "pets",
+         "quote": "pollen",
          "ref": "described",
          "holder": null,
          "class": null
@@ -5113,7 +5113,7 @@
       },
       {
        "id": null,
-       "quote": "I finished my second screenplay though",
+       "quote": "I finished my second quilt though",
        "predicate": {
         "base_form": "finish",
         "definition": "bring a work to completion",
@@ -5129,8 +5129,8 @@
         },
         {
          "role": "object",
-         "quote": "my second screenplay",
-         "name": "second screenplay",
+         "quote": "my second quilt",
+         "name": "second quilt",
          "ref": "named",
          "holder": null,
          "class": null,
@@ -5164,29 +5164,29 @@
     },
     "detected": [
      {
-      "words": "screenplay",
+      "words": "quilt",
       "kind": "thing"
      }
     ]
    },
    {
-    "speaker": "Nate",
-    "text": "Let's make a plan to watch movies with them next week.",
+    "speaker": "Malik",
+    "text": "Let's make a plan to see concerts with them next week.",
     "composition": {
      "assertions": [
       {
        "id": null,
-       "quote": "watch movies with them next week",
+       "quote": "see concerts with them next week",
        "predicate": {
-        "base_form": "watch",
-        "definition": "view as an audience",
+        "base_form": "see",
+        "definition": "attend as an audience",
         "symmetric": false
        },
        "roles": [
         {
          "role": "object",
-         "quote": "movies",
-         "name": "movies",
+         "quote": "concerts",
+         "name": "concerts",
          "ref": "named",
          "holder": null,
          "class": null,
@@ -5218,7 +5218,7 @@
      "contrast_questions": [],
      "names": [
       {
-       "name": "movies",
+       "name": "concerts",
        "kind": "thing"
       }
      ]

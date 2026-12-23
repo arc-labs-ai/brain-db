@@ -13,11 +13,11 @@ const DAY: i64 = 86_400 * 1_000_000_000;
 
 /// Two tellings close enough that the cue ranks both.
 const TELLINGS: [&str; 2] = [
-    "Melanie painted a sunrise over the lake",
-    "Melanie painted a sunset over the lake",
+    "Okoro replaced the intake valve at pump station P7",
+    "Okoro replaced the outlet valve at pump station P7",
 ];
 
-/// As a conversation records when it was said: a calendar time to the
+/// As a chat or log records when it was said: a calendar time to the
 /// minute with no zone.
 fn said_on(year: i32, month: u8, day: u8) -> CreatedAt {
     let civil = CivilDateTime::new(year, month, day, 13, 56, 0, 0).unwrap();
@@ -118,7 +118,7 @@ fn memories_said_in_the_window_rank_above_ones_said_outside_it() {
     run_in_glommio(|| async {
         let fix = build_fixture();
         let ids = seed(&fix, [said_on(2023, 5, 7), said_on(2023, 7, 20)]).await;
-        let cue = "What did Melanie paint over the lake?";
+        let cue = "Which valve did Okoro replace at pump station P7?";
         let unwindowed = order(&fix.recall(ask(cue, None)).await.unwrap());
         assert_eq!(unwindowed.len(), 2, "the cue ranks both tellings");
         let lower = unwindowed[1];
@@ -138,7 +138,7 @@ fn a_window_no_memory_was_said_in_leaves_the_ranking_unchanged() {
     run_in_glommio(|| async {
         let fix = build_fixture();
         seed(&fix, [said_on(2023, 5, 7), said_on(2023, 7, 20)]).await;
-        let cue = "What did Melanie paint over the lake?";
+        let cue = "Which valve did Okoro replace at pump station P7?";
         let unwindowed = fix.recall(ask(cue, None)).await.unwrap();
         let elsewhere = range(utc_midnight(2020, 1, 1), utc_midnight(2020, 1, 1) + DAY);
         let windowed = fix.recall(ask(cue, elsewhere)).await.unwrap();
@@ -157,7 +157,7 @@ fn a_window_no_memory_was_said_in_leaves_the_ranking_unchanged() {
 #[test]
 fn a_non_english_numeric_date_in_the_cue_raises_the_memory_said_that_day() {
     run_in_glommio(|| async {
-        let cue = "Was hat Melanie am 25.05.2023 über dem See gemalt?";
+        let cue = "Welches Ventil hat Okoro am 25.05.2023 an Pumpstation P7 ersetzt?";
         // Neither telling was said on the cue's date: the cue's own order.
         let undated = build_fixture();
         seed(&undated, [said_on(2023, 1, 3), said_on(2023, 1, 4)]).await;
@@ -197,7 +197,7 @@ fn a_window_that_is_neither_a_range_nor_a_reference_is_refused() {
         ] {
             assert!(
                 matches!(
-                    fix.recall(ask("Melanie", Some(window))).await,
+                    fix.recall(ask("Okoro", Some(window))).await,
                     Err(OpError::InvalidRequest(_))
                 ),
                 "{window:?}"

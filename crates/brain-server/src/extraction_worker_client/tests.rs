@@ -604,7 +604,8 @@ fn real_worker_long_batch_under_memory_limit() {
             ..ExtractionWorkerConfig::default()
         },
     );
-    let turns: Vec<String> = serde_json::from_str(include_str!("conv-26-turns.json")).unwrap();
+    let turns: Vec<String> =
+        serde_json::from_str(include_str!("../../tests/fixtures/conv-26-turns.json")).unwrap();
     let inputs: Vec<_> = turns
         .iter()
         .map(|text| (text.as_str(), PROBE_LABELS))

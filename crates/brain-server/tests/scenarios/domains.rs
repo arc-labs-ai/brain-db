@@ -597,7 +597,7 @@ async fn one_surface_labelled_as_two_utterance_agents_binds_neither() {
     let written = lab
         .write(
             &Memory::new("I won the race. I thanked the crew.")
-                .turn("Nate", "Joanna")
+                .turn("Malik", "Theodora")
                 .said_on("2026-05-10"),
             &Composition::new()
                 .fact(
@@ -618,7 +618,7 @@ async fn one_surface_labelled_as_two_utterance_agents_binds_neither() {
             assert_eq!(basis(filler), Some("unresolved"), "{filler}");
         }
     }
-    for person in ["Nate", "Joanna"] {
+    for person in ["Malik", "Theodora"] {
         for entity in lab.entities_named(person).await {
             assert!(
                 lab.claims_of(entity.entity_id).await.is_empty(),
@@ -733,25 +733,25 @@ async fn one_name_given_two_kinds_and_a_participants_short_name_are_one_entity()
 
     let conv = Corpus::of("conv");
     let (mut lab, written) = written(&conv).await;
-    let joanna = lab.entity("Joanna").await.entity_id;
+    let theodora = lab.entity("Theodora").await.entity_id;
     assert!(
-        lab.entities_named("Jo")
+        lab.entities_named("Theo")
             .await
             .iter()
-            .all(|entity| entity.entity_id == joanna),
-        "Jo is Joanna"
+            .all(|entity| entity.entity_id == theodora),
+        "Theo is Theodora"
     );
-    let jo = lab
+    let theo = lab
         .assertions(written[2].memory)
         .await
         .iter()
         .flat_map(|assertion| fillers(assertion).cloned().collect::<Vec<_>>())
-        .find(|filler| filler["value"]["entity"]["text"] == "Jo")
-        .expect("Jo is cited");
+        .find(|filler| filler["value"]["entity"]["text"] == "Theo")
+        .expect("Theo is cited");
     assert_eq!(
-        jo["reference"]["resolution"],
+        theo["reference"]["resolution"],
         json!({"basis": "identity", "rule": "short_form"}),
-        "the short-form join records its rule: {jo}"
+        "the short-form join records its rule: {theo}"
     );
     lab.stop().await;
 }

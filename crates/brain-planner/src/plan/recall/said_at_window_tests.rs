@@ -25,7 +25,7 @@ fn spans(cue: &str, reference: Option<i64>) -> Vec<SaidAtSpan> {
 #[test]
 fn an_iso_date_in_the_cue_is_that_utc_day() {
     assert_eq!(
-        spans("What did Melanie paint on 2023-05-07?", None),
+        spans("Which valve did Okoro replace on 2023-05-07?", None),
         [day(2023, 5, 7)]
     );
     assert_eq!(
@@ -37,11 +37,11 @@ fn an_iso_date_in_the_cue_is_that_utc_day() {
 #[test]
 fn a_non_english_numeric_date_with_the_year_last_is_read_by_its_parts() {
     assert_eq!(
-        spans("Was hat Melanie am 25.05.2023 gemalt?", None),
+        spans("Was hat Okoro am 25.05.2023 ersetzt?", None),
         [day(2023, 5, 25)]
     );
     assert_eq!(
-        spans("Qu'a fait Melanie le 25/05/2023 ?", None),
+        spans("Qu'a fait Okoro le 25/05/2023 ?", None),
         [day(2023, 5, 25)]
     );
     assert_eq!(
