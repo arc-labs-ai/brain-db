@@ -289,8 +289,9 @@ async fn admission_preserves_three_fallback_levels() {
         relations_with_evidence(&txn, scope, memory).unwrap().len(),
         3
     );
-    // The declared fact and the open fact each project a statement.
-    assert_eq!(statements_citing_memory(&txn, memory).unwrap().len(), 2);
+    // The declared fact projects a statement; the open fact projects one for
+    // each value it states for its subject: the relayed alert and the dock.
+    assert_eq!(statements_citing_memory(&txn, memory).unwrap().len(), 3);
     assert_search_document(dir.path(), identity, &txn, memory, TEXT, residual);
 }
 

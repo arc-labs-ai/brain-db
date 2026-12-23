@@ -645,7 +645,8 @@ async fn one_fact_in_several_memories_is_one_relation_with_the_statement_times()
     }
 
     // Every relation to a statement's object holds exactly when the statement
-    // does: the sensor's location, the reporting line and the prescriptions.
+    // does: the sensor's location, the reporting line, the medication of each
+    // prescription and the patient both prescriptions name.
     let current = statements(&mut client).await;
     let mut compared = 0;
     for statement in &current {
@@ -668,7 +669,10 @@ async fn one_fact_in_several_memories_is_one_relation_with_the_statement_times()
             compared += 1;
         }
     }
-    assert_eq!(compared, 4, "sensor, reporting line, two medications");
+    assert_eq!(
+        compared, 5,
+        "sensor, reporting line, two medications, one patient"
+    );
     let reports = between(
         &listed(&mut client, entity["M. Chen"], true).await,
         entity["M. Chen"],

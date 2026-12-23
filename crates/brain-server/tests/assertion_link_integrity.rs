@@ -69,6 +69,12 @@ fn clause(text: &str, predicate: &str) -> Value {
     quote_fact(text, predicate, "unknown creator")
 }
 
+/// A clause whose words `speaker` says: reported content names its reported
+/// speaker as its source, so the speaker, not the memory's creator, holds it.
+fn reported(text: &str, predicate: &str, speaker: &str) -> Value {
+    quote_fact(text, predicate, speaker)
+}
+
 fn ownership() -> Value {
     let mut row = clause("Élan owns Rotor", "owns");
     row["roles"] = json!([
@@ -110,9 +116,10 @@ fn linked_rows(_: &Value) -> Vec<Value> {
         {"relation": "reason", "target": "airflow-fall"}
     ]);
     parent["roles"] = json!([{"role": "content", "quote": "pressure rose"}]);
-    let mut rows = vec![denied, ownership, movement, idle, calibrated, parent];
+    let mut rise = reported("pressure rose", "rose", "the report");
+    rise["id"] = json!("pressure-rise");
+    let mut rows = vec![denied, ownership, movement, idle, calibrated, parent, rise];
     for (id, text, predicate) in [
-        ("pressure-rise", "pressure rose", "rose"),
         ("valve-shut", "the valve shut", "shut"),
         ("airflow-fall", "airflow fell", "fell"),
     ] {
@@ -539,7 +546,7 @@ fn invalid_rows(_: &Value) -> Vec<Value> {
         {"relation": "content", "target": "pressure-rise"},
         {"relation": "supports", "target": "unassigned"}
     ]);
-    let mut nested = clause("pressure rose", "rose");
+    let mut nested = reported("pressure rose", "rose", "A sensor");
     nested["id"] = json!("pressure-rise");
 
     let mut missing = ownership();
@@ -900,7 +907,7 @@ async fn a_rejected_fact_does_not_drop_its_reporting_chain_or_hide_its_orphan() 
             {"relation": "reason", "target": "rejected"},
             {"relation": "whether", "target": "stoppage"}
         ]);
-        let mut stoppage = clause("the pump stopped", "stopped");
+        let mut stoppage = reported("the pump stopped", "stopped", "Lee");
         stoppage["id"] = json!("stoppage");
         stoppage["links"] = json!([
             {"relation": "content_of", "target": "report"},
