@@ -155,6 +155,31 @@ pub fn recall_facets(
     )
 }
 
+/// The quote of each of `memories` the reader is admitted to, each read once,
+/// cut as an occurrence's quote is around the spelling it is paired with;
+/// none for a memory the reader may not read, and none read once `deadline`
+/// has passed.
+pub fn admitted_quotes<'s>(
+    read: &ResidentRecallRead<'_>,
+    memories: impl IntoIterator<Item = (MemoryId, Option<&'s str>)>,
+    deadline: Instant,
+) -> Result<HashMap<MemoryId, OccurrenceQuote>, RecallFacetsError> {
+    let mut sources = AdmittedSources::open(read)?;
+    let mut quotes = HashMap::new();
+    for (memory, anchor) in memories {
+        if quotes.contains_key(&memory) {
+            continue;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        if let Some(text) = sources.admitted_text(memory)? {
+            quotes.insert(memory, quote_of(&text, anchor));
+        }
+    }
+    Ok(quotes)
+}
+
 /// The snapshot one request's facets are read from.
 #[derive(Clone, Copy)]
 struct FacetScope<'a> {

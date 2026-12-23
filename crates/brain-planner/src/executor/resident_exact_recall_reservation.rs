@@ -15,6 +15,13 @@
 //! scale nothing is reserved and the page is the fused order. A memory
 //! weighing removed (forgotten, refused, below the salience floor, withheld
 //! behind its summary) is never brought back.
+//!
+//! A graph walk's complete, kind-matching answer path reserves places the
+//! same way, ahead of the question heads: the first admitted evidence memory
+//! of each of its edges, last edge first. A walk memory no lane found enters
+//! the candidates below every lane candidate with no lane vote, so it never
+//! reorders lane evidence, and weighing judges it like any other. However
+//! many places are reserved, at least one page place stays with the lanes.
 
 use brain_core::MemoryId;
 use brain_index::{RankedItem, RankedItemId};
@@ -27,9 +34,11 @@ pub const QUESTION_HEADS: usize = 2;
 /// The most hits one page holds by reservation.
 pub const RESERVED_PLACES: usize = 1;
 
-/// The answered-question lane's confident heads, in lane rank order.
+/// The walk's answer memories, then the answered-question lane's confident
+/// heads, in lane rank order.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct PageReservation {
+    walk: Vec<MemoryId>,
     heads: Vec<MemoryId>,
 }
 
@@ -51,23 +60,79 @@ impl PageReservation {
             .collect();
         heads.sort_unstable();
         Self {
+            walk: Vec::new(),
             heads: heads.into_iter().map(|(_, id)| id).collect(),
         }
     }
 
-    /// Places the reserved heads that `ranks` holds below its first `limit`
-    /// at the end of the page, in lane order. Each displaces the lowest page
-    /// hit that is not itself a reserved head, which moves, in its order,
-    /// to just below the page. Returns the memories placed.
+    /// This reservation with `memories`, a walk answer's evidence in the
+    /// order it reserves places, ahead of every question head.
+    #[must_use]
+    pub fn with_walk(mut self, memories: Vec<MemoryId>) -> Self {
+        self.walk = memories;
+        self
+    }
+
+    /// The walk memories this reservation holds, in place order.
+    pub fn walk(&self) -> &[MemoryId] {
+        &self.walk
+    }
+
+    /// Adds each walk memory `ranks` does not hold below every candidate in
+    /// it, in place order, with no lane vote. Returns how many were added.
+    pub fn admit_walk(&self, ranks: &mut Vec<FusedItem>) -> usize {
+        let mut floor = ranks
+            .iter()
+            .map(|item| item.fused_score)
+            .reduce(f64::min)
+            .unwrap_or_else(|| 1.0 / (f64::from(crate::retrieval::fusion::DEFAULT_K) + 1.0));
+        let mut added = 0;
+        for memory in &self.walk {
+            let id = RankedItemId::Memory(*memory);
+            if ranks.iter().any(|item| item.id == id) {
+                continue;
+            }
+            floor /= 2.0;
+            ranks.push(FusedItem {
+                id,
+                fused_score: floor,
+                contributing: Vec::new(),
+                rerank_score: None,
+            });
+            added += 1;
+        }
+        added
+    }
+
+    /// Places the reserved memories that `ranks` holds below its first
+    /// `limit` at the end of the page: walk memories first, then at most
+    /// [`RESERVED_PLACES`] question heads, at most one fewer than the page
+    /// holds in all. Each displaces the lowest page hit that is not itself
+    /// reserved, which moves, in its order, to just below the page. Returns
+    /// the memories placed.
     pub fn place(&self, ranks: &mut Vec<FusedItem>, limit: usize) -> Vec<MemoryId> {
         let page = limit.min(ranks.len());
+        let room = page.saturating_sub(1);
         let mut held = Vec::new();
-        let mut below = Vec::new();
-        for head in &self.heads {
-            let target = RankedItemId::Memory(*head);
+        let mut below: Vec<(usize, MemoryId)> = Vec::new();
+        let mut heads_below = 0;
+        let reserved = self
+            .walk
+            .iter()
+            .map(|memory| (*memory, true))
+            .chain(self.heads.iter().map(|memory| (*memory, false)));
+        for (memory, walked) in reserved {
+            let target = RankedItemId::Memory(memory);
             match ranks.iter().position(|item| item.id == target) {
                 Some(at) if at < page => held.push(at),
-                Some(at) if below.len() < RESERVED_PLACES => below.push((at, *head)),
+                Some(at)
+                    if below.len() < room
+                        && (walked || heads_below < RESERVED_PLACES)
+                        && below.iter().all(|&(placed, _)| placed != at) =>
+                {
+                    heads_below += usize::from(!walked);
+                    below.push((at, memory));
+                }
                 _ => {}
             }
         }

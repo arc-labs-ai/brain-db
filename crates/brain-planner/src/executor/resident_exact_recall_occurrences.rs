@@ -46,7 +46,9 @@ const OCCURRENCE_CANDIDATES: usize = 256;
 const HOP_BINDINGS: usize = 64;
 const HOP_SPELLINGS: usize = 8;
 const HYDRATION_BYTES: usize = 16 * 1024;
-const DEADLINE_RESERVE: Duration = Duration::from_millis(1);
+/// The time kept before the deadline for one more graph read, until a read
+/// has been measured.
+pub const DEADLINE_RESERVE: Duration = Duration::from_millis(1);
 const EXCHANGE_MEMBER_BYTES: usize = 96;
 
 const LANE: RecallTraceLane = RecallTraceLane::OccurrenceWalk;
@@ -1167,8 +1169,10 @@ where
         keys,
         weigher,
     };
-    let reach = hop(&mut graph, &hop_seeds, &cue_entities)?;
-    walker.walk.hop = reach;
+    // A cue with a relation chain is answered by the chain walk instead.
+    if input.slots.chain().is_none() {
+        walker.walk.hop = hop(&mut graph, &hop_seeds, &cue_entities)?;
+    }
     Ok(walker.walk)
 }
 
