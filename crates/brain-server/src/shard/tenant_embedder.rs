@@ -630,13 +630,7 @@ mod tests {
     impl EmbedTransport for ScriptedTransport {
         fn post<'a>(&'a self, request: EmbedHttpRequest) -> EmbedHttpFuture<'a> {
             self.seen.lock().push((request.url, request.api_key));
-            Box::pin(async move {
-                Ok(EmbedHttpResponse {
-                    status: 200,
-                    retry_after_ms: 0,
-                    body: one_row_body(),
-                })
-            })
+            Box::pin(async move { Ok(EmbedHttpResponse::new(200, 0, one_row_body())) })
         }
     }
 

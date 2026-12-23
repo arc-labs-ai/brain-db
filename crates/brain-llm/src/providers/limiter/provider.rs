@@ -482,11 +482,27 @@ impl LimitPermit {
         let now = Instant::now();
         let (change, window, announce) = {
             let mut state = self.limiter.state.lock();
-            let change =
-                state
-                    .limit
-                    .succeeded(now, signal, now.saturating_duration_since(self.started));
-            let announce = matches!(change, Change::Grew { .. }) && state.dispatch(now);
+            let ticket = *self.ticket.lock();
+            let change = state.limit.succeeded(
+                now,
+                ticket,
+                signal,
+                now.saturating_duration_since(self.started),
+            );
+            let announce = match change {
+                Change::Grew { .. } => state.dispatch(now),
+                // Queued calls must time a pause the response set.
+                Change::Shrunk { .. } | Change::Paused { .. } => {
+                    let opening = state.limit.next_opening(now);
+                    let fresh =
+                        !state.queue.is_empty() && opening.is_some() && state.announced != opening;
+                    if fresh {
+                        state.announced = opening;
+                    }
+                    fresh
+                }
+                Change::None | Change::SpendCapped { .. } => false,
+            };
             (change, state.limit.window(), announce)
         };
         self.limiter.announce(announce);

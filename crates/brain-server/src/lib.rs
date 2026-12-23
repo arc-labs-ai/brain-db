@@ -700,7 +700,7 @@ mod linux_main {
         let gate = Arc::new(brain_embed::EmbedderGate::pending());
         let api =
             brain_llm::ApiDispatcher::with_transport(embedding, transport.clone(), &vector_space)
-                .with_admission(window, brain_llm::CredentialScope::HOUSE);
+                .with_shared_admission(window);
         let dispatcher: Arc<dyn brain_embed::Dispatcher> = Arc::new(
             brain_embed::GatedDispatcher::new(Arc::new(api), gate.clone()),
         );
@@ -1601,23 +1601,23 @@ mod linux_main {
                         })
                     })
                     .collect();
-                Ok(EmbedHttpResponse {
-                    status: 200,
-                    retry_after_ms: 0,
-                    body: serde_json::to_vec(&serde_json::json!({
+                Ok(EmbedHttpResponse::new(
+                    200,
+                    0,
+                    serde_json::to_vec(&serde_json::json!({
                         "object": "list",
                         "data": data,
                     }))
                     .expect("a response body"),
-                })
+                ))
             }
 
             fn status(status: u16) -> Result<EmbedHttpResponse, brain_embed::EmbedError> {
-                Ok(EmbedHttpResponse {
+                Ok(EmbedHttpResponse::new(
                     status,
-                    retry_after_ms: 0,
-                    body: b"from the endpoint".to_vec(),
-                })
+                    0,
+                    b"from the endpoint".to_vec(),
+                ))
             }
         }
 

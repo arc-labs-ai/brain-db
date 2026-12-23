@@ -5,8 +5,10 @@
 //! model, refuse sharp increases (ramp limits), and publish no concurrency
 //! limit; an OpenAI-compatible proxy may publish nothing at all. So no tier is
 //! assumed: each key's window grows while calls succeed with headroom, halves
-//! on a capacity refusal, honours the wait the provider asks for, and stops a
-//! spend-capped key instead of spinning on it.
+//! on a capacity refusal and on a response whose published remaining requests
+//! or tokens are nearly spent, honours the wait and the reset the provider
+//! names, and stops a spend-capped key instead of spinning on it. Completion
+//! and embedding calls on one credential hold separate windows.
 //!
 //! - `signal` — [`RateSignal`] and [`Throttle`]: one response's headers and
 //!   error body, parsed per provider.

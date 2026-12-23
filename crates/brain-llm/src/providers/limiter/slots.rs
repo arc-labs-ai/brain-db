@@ -88,6 +88,13 @@ impl ProviderSlots {
         .max(1)
     }
 
+    /// One micro-batch's width: `configured`, never wider than the slots that
+    /// exist right now, so a refusal that halves the key's window narrows the
+    /// next micro-batch with it. At least one.
+    pub fn fanout(&self, configured: usize) -> usize {
+        configured.min(self.capacity()).max(1)
+    }
+
     /// Slots free right now.
     pub fn available(&self) -> usize {
         self.capacity().saturating_sub(self.state.lock().held)

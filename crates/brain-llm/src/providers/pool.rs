@@ -10,8 +10,8 @@
 //! the shared HTTP pool until that pool expires them.
 //!
 //! What a completion call is held to is explicit. `TenantGate` bounds one
-//! tenant's in-flight bytes and write-path embeds. How many completion calls
-//! may be in flight belongs to the provider key: one adaptive window per
+//! tenant's in-flight bytes. How many completion calls may be in flight
+//! belongs to the provider key: one adaptive window per
 //! (dialect, endpoint, credential, model) in `crate::providers::limiter`,
 //! shared by every shard, each tenant on a key held to a fair share of it. The
 //! window starts at the machine's per-tenant call share, grows while the
@@ -24,11 +24,13 @@
 //! other. A derivation call is backed by the durable extraction queue, so a
 //! parked one defers work; an embed is on the write path with nothing behind
 //! it, and an embed parked behind a tenant's own derivation backlog would
-//! stall that tenant's acks. The byte ceiling is shared by both, because the
-//! memory does not care which shape spent it.
+//! stall that tenant's acks. So an embed holds its own share of the tenant's
+//! bytes, and how many embeds may be in flight is the key's embedding window:
+//! adaptive like the completion window, separate from it, and fairly shared
+//! among the tenants embedding on it.
 //!
-//! An embed takes the tenant's gate and nothing else. Parking an embed on the
-//! derivation budget would make a derivation backlog stall every ack.
+//! An embed never takes the derivation budget. Parking an embed on it would
+//! make a derivation backlog stall every ack.
 //!
 //! The per-tenant byte ceiling is a share of the ONE derivation budget, not a
 //! second budget: every byte still passes `crate::admission`, so no sum over
@@ -190,7 +192,8 @@ fn process_limiters(bounds: &brain_core::bounds::MachineBounds) -> Arc<Limiters>
 }
 
 /// One embedding key's adaptive window, shared process-wide with every
-/// client on the same endpoint, credential and model, and what one request
+/// embedder on the same endpoint, credential and model and separate from the
+/// key's completion window, and what one request
 /// on it may carry: `documented`, or the operator's override for the
 /// endpoint and model.
 #[must_use]
@@ -202,7 +205,7 @@ pub fn embed_key(
 ) -> (Arc<ProviderLimiter>, brain_embed::BatchLimits) {
     let limiters = process_limiters(brain_core::bounds::active());
     (
-        limiters.for_key(Provider::OpenAi, endpoint, api_key, model),
+        limiters.for_embed_key(Provider::OpenAi, endpoint, api_key, model),
         limiters.embed_request_limits(endpoint, model, documented),
     )
 }
@@ -291,8 +294,8 @@ impl ClientPool {
 
     /// A pool holding at most `transports_max` endpoint transports and
     /// `gates_max` idle tenant gates and key limiters, where one tenant may
-    /// hold `tenant_budget_bytes` bytes and `tenant_calls` embeds in flight,
-    /// and each provider key's window starts at `tenant_calls` calls. Until
+    /// hold `tenant_budget_bytes` bytes of calls and as many of embeds in
+    /// flight, and each provider key's window starts at `tenant_calls` calls. Until
     /// [`Self::with_call_ceiling`] raises it, the window never grows past that.
     ///
     /// Every count is at least one: a pool that may hold no transport serves no
@@ -405,9 +408,11 @@ impl ClientPool {
 
     /// Hold an embed transport to one tenant's ceiling.
     ///
-    /// The returned transport takes the tenant's embed slot and byte share and
-    /// nothing else: a write-path embed never waits on the derivation budget,
-    /// so a tenant's derivation backlog cannot stall an ack.
+    /// The returned transport takes the tenant's embed byte share and nothing
+    /// else: a write-path embed never waits on the derivation budget or the
+    /// tenant's completion bytes, so a tenant's derivation backlog cannot
+    /// stall an ack. How many embeds are in flight is the embedding key's
+    /// window, which the embedder's admission holds.
     pub fn limited_embed_transport(
         &self,
         inner: Arc<dyn EmbedTransport>,
@@ -444,8 +449,7 @@ impl ClientPool {
         self.transports_max
     }
 
-    /// Calls a provider key's window starts at, and embeds one tenant may
-    /// hold in flight.
+    /// Calls a provider key's window starts at.
     pub fn tenant_calls(&self) -> usize {
         self.tenant_calls
     }
@@ -595,36 +599,36 @@ impl ClientPool {
 }
 
 /// What one tenant may hold against process-wide capacity: bytes in flight
-/// across every shape, and write-path embeds in flight.
+/// for completion calls, and bytes in flight for write-path embeds.
 ///
 /// Both are ceilings on one tenant's share. A tenant at either waits for its
-/// own calls to finish; it never waits for another tenant's. How many
-/// completion calls it may hold is its provider key's window, not this gate.
+/// own calls of that shape to finish; it never waits for another tenant's,
+/// and an embed never waits for the tenant's own derivation calls. How many
+/// calls it may hold is its provider key's window, not this gate.
 #[derive(Debug)]
 pub struct TenantGate {
-    embeds: Arc<Semaphore>,
-    bytes: Arc<Semaphore>,
+    call_bytes: Arc<Semaphore>,
+    embed_bytes: Arc<Semaphore>,
     calls_max: usize,
     budget_permits: u32,
     budget_bytes: u64,
 }
 
 impl TenantGate {
-    /// A gate admitting `calls_max` embeds and `budget_bytes` bytes at once.
-    /// `calls_max` is also the completion window of a client built over this
-    /// gate outside the pool.
+    /// A gate admitting `budget_bytes` bytes of completion calls and as many
+    /// of embeds at once. `calls_max` is the completion window of a client
+    /// built over this gate outside the pool.
     ///
     /// At least one permit of each: a tenant that may hold neither a call nor
     /// a byte completes no stage.
     pub fn new(calls_max: usize, budget_bytes: u64) -> Self {
-        let calls_max = calls_max.max(1);
         let budget_permits = u32::try_from(budget_bytes / BYTES_PER_PERMIT)
             .unwrap_or(u32::MAX)
             .max(1);
         Self {
-            embeds: Arc::new(Semaphore::new(calls_max)),
-            bytes: Arc::new(Semaphore::new(budget_permits as usize)),
-            calls_max,
+            call_bytes: Arc::new(Semaphore::new(budget_permits as usize)),
+            embed_bytes: Arc::new(Semaphore::new(budget_permits as usize)),
+            calls_max: calls_max.max(1),
             budget_permits,
             budget_bytes,
         }
@@ -634,72 +638,59 @@ impl TenantGate {
     /// then admit them. The call's slot is its provider key's.
     pub async fn enter_call(&self, bytes: u64) -> TenantSlot {
         TenantSlot {
-            _slot: None,
-            _bytes: self.enter_bytes(bytes).await,
+            _bytes: self.enter_bytes(&self.call_bytes, bytes).await,
         }
     }
 
     /// Wait until this tenant may hold another write-path embed of `bytes`,
-    /// then admit it.
+    /// then admit it. The embed's slot is its embedding key's.
     ///
-    /// An embed holds its own slot, so a tenant's derivation backlog cannot
-    /// stall that tenant's acks.
+    /// An embed's bytes are its own share, so a tenant's derivation backlog
+    /// cannot stall that tenant's acks.
     pub async fn enter_embed(&self, bytes: u64) -> TenantSlot {
-        self.enter(&self.embeds, bytes).await
-    }
-
-    /// The slot is taken before the bytes, in that order for every caller, so
-    /// two of one tenant's embeds cannot hold what the other waits for.
-    async fn enter(&self, slots: &Arc<Semaphore>, bytes: u64) -> TenantSlot {
-        let slot = Arc::clone(slots)
-            .acquire_owned()
-            .await
-            .expect("invariant: a tenant gate's slot semaphore is never closed");
         TenantSlot {
-            _slot: Some(slot),
-            _bytes: self.enter_bytes(bytes).await,
+            _bytes: self.enter_bytes(&self.embed_bytes, bytes).await,
         }
     }
 
     /// Work larger than the tenant's whole byte ceiling is admitted alone
     /// rather than waiting for permits that can never all exist.
-    async fn enter_bytes(&self, bytes: u64) -> OwnedSemaphorePermit {
+    async fn enter_bytes(&self, share: &Arc<Semaphore>, bytes: u64) -> OwnedSemaphorePermit {
         let want = u32::try_from(bytes.div_ceil(BYTES_PER_PERMIT))
             .unwrap_or(u32::MAX)
             .clamp(1, self.budget_permits);
-        Arc::clone(&self.bytes)
+        Arc::clone(share)
             .acquire_many_owned(want)
             .await
             .expect("invariant: a tenant gate's byte semaphore is never closed")
     }
 
-    /// Write-path embeds this tenant may still start right now.
-    pub fn available_embeds(&self) -> usize {
-        self.embeds.available_permits()
-    }
-
-    /// Bytes this tenant may still hold right now.
+    /// Bytes this tenant's completion calls may still hold right now.
     pub fn available_bytes(&self) -> u64 {
-        self.bytes.available_permits() as u64 * BYTES_PER_PERMIT
+        self.call_bytes.available_permits() as u64 * BYTES_PER_PERMIT
     }
 
-    /// Embeds this tenant may hold at once.
+    /// Bytes this tenant's embeds may still hold right now.
+    pub fn available_embed_bytes(&self) -> u64 {
+        self.embed_bytes.available_permits() as u64 * BYTES_PER_PERMIT
+    }
+
+    /// Completion calls a client built over this gate outside the pool may
+    /// hold at once.
     pub const fn calls_max(&self) -> usize {
         self.calls_max
     }
 
-    /// Bytes this tenant may hold at once.
+    /// Bytes this tenant may hold at once, per shape.
     pub const fn budget_bytes(&self) -> u64 {
         self.budget_bytes
     }
 }
 
-/// One of a tenant's calls, in flight. Releases its embed slot, when it took
-/// one, and the tenant's bytes on drop, including when the call is cancelled
-/// or panics.
+/// One of a tenant's calls, in flight. Releases the tenant's bytes on drop,
+/// including when the call is cancelled or panics.
 #[derive(Debug)]
 pub struct TenantSlot {
-    _slot: Option<OwnedSemaphorePermit>,
     _bytes: OwnedSemaphorePermit,
 }
 
@@ -714,7 +705,7 @@ struct TenantLimitedEmbed {
 impl std::fmt::Debug for TenantLimitedEmbed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TenantLimitedEmbed")
-            .field("available_embeds", &self.gate.available_embeds())
+            .field("available_embed_bytes", &self.gate.available_embed_bytes())
             .finish_non_exhaustive()
     }
 }
@@ -725,9 +716,9 @@ impl EmbedTransport for TenantLimitedEmbed {
         let inner = Arc::clone(&self.inner);
         let bytes = request.body.len() as u64;
         Box::pin(async move {
-            // The embed slot, never the derivation budget: a write-path embed
-            // has no durable queue behind it, so parking it on derivation's
-            // budget would stall every ack behind a derivation backlog.
+            // The tenant's embed bytes, never its call bytes or the
+            // derivation budget: a write-path embed has no durable queue
+            // behind it, so parking it behind derivation would stall acks.
             let _slot = gate.enter_embed(bytes).await;
             inner.post(request).await
         })
@@ -1040,17 +1031,17 @@ mod tests {
     #[tokio::test]
     async fn a_tenant_slot_is_released_on_drop() {
         let g = TenantGate::new(2, 64 * 1024);
-        let before_embeds = g.available_embeds();
+        let before_embed_bytes = g.available_embed_bytes();
         let before_bytes = g.available_bytes();
         {
             let _call = g.enter_call(16 * 1024).await;
             let _embed = g.enter_embed(16 * 1024).await;
-            assert!(g.available_embeds() < before_embeds);
+            assert!(g.available_embed_bytes() < before_embed_bytes);
             assert!(g.available_bytes() < before_bytes);
         }
         assert_eq!(
-            g.available_embeds(),
-            before_embeds,
+            g.available_embed_bytes(),
+            before_embed_bytes,
             "a finished embed holds nothing"
         );
         assert_eq!(
@@ -1089,46 +1080,47 @@ mod tests {
     }
 
     /// A derivation call is backed by the durable extraction queue, so parking
-    /// one defers work. An embed is on the write path with nothing behind it,
-    /// so it holds its own slot and a tenant's full derivation backlog still
-    /// acks.
+    /// one defers work. An embed is on the write path with nothing behind it:
+    /// with the tenant's derivation window full, calls queued behind it and
+    /// every byte of its call share held, its embeds still go out on the
+    /// key's own embedding window.
     #[tokio::test]
-    async fn a_tenants_derivation_backlog_does_not_hold_its_embed_slot() {
-        let p = pool(8, 1, 1 << 20);
-        let window = key(&p, OPENAI_HOST, "sk-one");
-        let g = p.gate(tenant(1));
-        let backlog = window.acquire(tenant(1), 1, None).await.expect("a slot");
-        let parked = tokio::time::timeout(PARK, window.acquire(tenant(1), 1, None)).await;
-        assert!(parked.is_err(), "a second derivation call must park");
-        let embed = tokio::time::timeout(PARK, g.enter_embed(1024)).await;
+    async fn embeds_proceed_while_derivation_saturates_its_window() {
+        let p = pool(8, 1, 64 * 1024);
+        let derivation = key(&p, OPENAI_HOST, "sk-one");
+        let embedding = p
+            .limiters
+            .for_embed_key(Provider::OpenAi, OPENAI_HOST, "sk-one", MODEL);
         assert!(
-            embed.is_ok(),
-            "an embed must not wait behind a derivation backlog"
+            !Arc::ptr_eq(&derivation, &embedding),
+            "one credential holds separate completion and embedding windows"
         );
-        assert_eq!(g.available_embeds(), 0);
-        drop(backlog);
-        let _next = tokio::time::timeout(PARK, window.acquire(tenant(1), 1, None))
+        let g = p.gate(tenant(1));
+        let bytes = g.enter_call(64 * 1024).await;
+        assert_eq!(g.available_bytes(), 0);
+        let backlog = derivation
+            .acquire(tenant(1), 1, None)
             .await
-            .expect("the derivation slot is released");
-    }
+            .expect("a slot");
+        let queued = tokio::time::timeout(PARK, derivation.acquire(tenant(1), 1, None)).await;
+        assert!(queued.is_err(), "the derivation window is saturated");
 
-    /// One byte ceiling covers both shapes: the memory a tenant holds does not
-    /// care which shape spent it.
-    #[tokio::test]
-    async fn the_two_shapes_share_one_byte_ceiling() {
-        let g = TenantGate::new(4, 8 * 1024);
-        let call = g.enter_call(4 * 1024).await;
-        let embed = g.enter_embed(4 * 1024).await;
-        assert_eq!(g.available_bytes(), 0, "the two shapes share one ceiling");
-        let parked = tokio::time::timeout(PARK, g.enter_embed(1024)).await;
-        assert!(parked.is_err(), "the ceiling is spent by the pair of them");
-        drop(call);
-        drop(embed);
-        assert_eq!(g.available_bytes(), g.budget_bytes());
+        for _ in 0..3 {
+            let embed = tokio::time::timeout(PARK, async {
+                let permit = embedding.acquire(tenant(1), 1, None).await;
+                let held = g.enter_embed(1024).await;
+                (permit, held)
+            })
+            .await;
+            let (permit, _held) = embed.expect("an embed must not wait behind derivation");
+            permit.expect("the embedding window admits it");
+        }
+        assert_eq!(embedding.in_flight(), 0);
+        drop((backlog, bytes));
     }
 
     /// The seam a hosted embed reaches the pool through: the returned
-    /// transport spends that tenant's embed slot, and no other tenant's.
+    /// transport spends that tenant's embed bytes, and no other tenant's.
     #[tokio::test]
     async fn an_embed_transport_is_held_to_its_tenants_ceiling() {
         /// Answers immediately and records what the tenant's gate held while
@@ -1145,12 +1137,11 @@ mod tests {
                 let seen = Arc::clone(&self.embeds_while_running);
                 let gate = Arc::clone(&self.gate);
                 Box::pin(async move {
-                    seen.store(gate.available_embeds(), Ordering::Relaxed);
-                    Ok(EmbedHttpResponse {
-                        status: 200,
-                        retry_after_ms: 0,
-                        body: b"{\"data\":[]}".to_vec(),
-                    })
+                    seen.store(
+                        usize::try_from(gate.available_embed_bytes()).unwrap_or(usize::MAX),
+                        Ordering::Relaxed,
+                    );
+                    Ok(EmbedHttpResponse::new(200, 0, b"{\"data\":[]}".to_vec()))
                 })
             }
         }
@@ -1175,13 +1166,21 @@ mod tests {
             .await
             .expect("the gated transport carried the request");
         assert_eq!(answered.status, 200);
-        assert_eq!(
-            seen.load(Ordering::Relaxed),
-            0,
-            "the tenant's only embed slot must be held while the request is in \
+        assert!(
+            (seen.load(Ordering::Relaxed) as u64) < gate.budget_bytes(),
+            "the tenant's embed bytes must be held while the request is in \
              flight; a transport handed back ungated spends none"
         );
-        assert_eq!(gate.available_embeds(), 1, "a finished embed holds no slot");
+        assert_eq!(
+            gate.available_embed_bytes(),
+            gate.budget_bytes(),
+            "a finished embed holds nothing"
+        );
+        assert_eq!(
+            gate.available_bytes(),
+            gate.budget_bytes(),
+            "an embed spends none of the tenant's call bytes"
+        );
     }
 
     /// The least recently used endpoint is the one dropped. Dropping the most
@@ -1508,8 +1507,8 @@ mod tests {
         let limited = p.embed_transport(Provider::OpenAi, OPENAI_HOST, tenant(1), |_http| {
             Arc::new(Unreached)
         });
-        let held = p.gate(tenant(1)).enter_embed(1024).await;
-        assert_eq!(p.gate(tenant(1)).available_embeds(), 0);
+        let held = p.gate(tenant(1)).enter_embed(1 << 20).await;
+        assert_eq!(p.gate(tenant(1)).available_embed_bytes(), 0);
 
         // The transport is still served, and the request parks on the gate
         // before any socket is reached.

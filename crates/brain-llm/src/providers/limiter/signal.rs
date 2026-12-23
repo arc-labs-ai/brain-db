@@ -138,6 +138,13 @@ impl RateSignal {
         self.tokens
     }
 
+    /// Less than a tenth of the published requests or tokens budget is left.
+    #[must_use]
+    pub fn is_low(&self) -> bool {
+        self.requests.is_some_and(|budget| budget.is_low())
+            || self.tokens.is_some_and(|budget| budget.is_low())
+    }
+
     /// The wait the provider asked for before the next request.
     pub const fn retry_after(&self) -> Option<Duration> {
         self.retry_after

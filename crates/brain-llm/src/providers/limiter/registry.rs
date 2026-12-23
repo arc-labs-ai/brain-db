@@ -27,8 +27,18 @@ use crate::embedding::EmbedRequestLimits;
 use crate::resolver::CredentialScope;
 use crate::router::Provider;
 
+/// Which calls a window admits. Completion and embedding calls on one
+/// credential hold separate windows, so a write-path embed never waits
+/// behind derivation's completions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Lane {
+    Completion,
+    Embedding,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct LimitKey {
+    lane: Lane,
     provider: Provider,
     endpoint: Box<str>,
     credential: [u8; 16],
@@ -202,9 +212,33 @@ impl Limiters {
         }
     }
 
-    /// The limiter for one key, shared by every client resolved for it.
+    /// The completion limiter for one key, shared by every client resolved
+    /// for it.
     pub fn for_key(
         &self,
+        provider: Provider,
+        endpoint: &str,
+        api_key: &str,
+        model: &str,
+    ) -> Arc<ProviderLimiter> {
+        self.held_key(Lane::Completion, provider, endpoint, api_key, model)
+    }
+
+    /// The embedding limiter for one key, shared by every embedder resolved
+    /// for it and separate from the key's completion window.
+    pub fn for_embed_key(
+        &self,
+        provider: Provider,
+        endpoint: &str,
+        api_key: &str,
+        model: &str,
+    ) -> Arc<ProviderLimiter> {
+        self.held_key(Lane::Embedding, provider, endpoint, api_key, model)
+    }
+
+    fn held_key(
+        &self,
+        lane: Lane,
         provider: Provider,
         endpoint: &str,
         api_key: &str,
@@ -214,6 +248,7 @@ impl Limiters {
         let mut credential = [0u8; 16];
         credential.copy_from_slice(&digest.as_bytes()[..16]);
         let key = LimitKey {
+            lane,
             provider,
             endpoint: endpoint.into(),
             credential,

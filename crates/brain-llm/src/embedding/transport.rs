@@ -17,6 +17,7 @@ use brain_embed::EmbedError;
 
 use crate::embedding::endpoint::AuthScheme;
 use crate::provider_http::{parse_retry_after, run_on_provider_runtime};
+use crate::providers::limiter::RateSignal;
 
 /// One POST to a provider's embeddings endpoint.
 ///
@@ -45,12 +46,47 @@ impl std::fmt::Debug for EmbedHttpRequest {
 ///
 /// `retry_after_ms` is what the provider asked to be waited, or zero when it
 /// asked for nothing. It is read on every response because only a throttled
-/// one carries it.
+/// one carries it. `rate` is what the response's rate-limit headers said of
+/// the key's remaining requests and tokens and when they replenish; empty
+/// when the provider published none.
 #[derive(Debug)]
 pub struct EmbedHttpResponse {
     pub status: u16,
     pub retry_after_ms: u64,
     pub body: Vec<u8>,
+    pub rate: RateSignal,
+}
+
+impl EmbedHttpResponse {
+    /// A response that published no rate-limit headers.
+    #[must_use]
+    pub fn new(status: u16, retry_after_ms: u64, body: Vec<u8>) -> Self {
+        Self {
+            status,
+            retry_after_ms,
+            body,
+            rate: RateSignal::default(),
+        }
+    }
+
+    /// This response, with what its rate-limit headers said.
+    #[must_use]
+    pub fn with_rate(self, rate: RateSignal) -> Self {
+        Self { rate, ..self }
+    }
+
+    /// What the response says of the key's capacity: its published budgets,
+    /// and the wait it asked for.
+    #[must_use]
+    pub fn signal(&self) -> RateSignal {
+        let asked = (self.retry_after_ms > 0).then(|| Duration::from_millis(self.retry_after_ms));
+        RateSignal::new(
+            self.rate.requests(),
+            self.rate.tokens(),
+            self.rate.retry_after().or(asked),
+            self.rate.stop_retrying(),
+        )
+    }
 }
 
 /// Future returned by [`EmbedTransport::post`].
@@ -164,6 +200,9 @@ impl EmbedTransport for ReqwestTransport {
                     })?;
                 let status = response.status().as_u16();
                 let retry_after_ms = parse_retry_after(response.headers());
+                // Embeddings are framed in OpenAI's shape, and so are the
+                // rate-limit headers of the endpoints that serve them.
+                let rate = RateSignal::openai(response.headers(), std::time::SystemTime::now());
                 let body = response
                     .bytes()
                     .await
@@ -172,11 +211,7 @@ impl EmbedTransport for ReqwestTransport {
                         detail: e.to_string(),
                     })?
                     .to_vec();
-                Ok(EmbedHttpResponse {
-                    status,
-                    retry_after_ms,
-                    body,
-                })
+                Ok(EmbedHttpResponse::new(status, retry_after_ms, body).with_rate(rate))
             },
             move || EmbedError::ProviderTimeout { provider },
             || EmbedError::ProviderRuntimeUnavailable { provider },

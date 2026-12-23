@@ -248,6 +248,9 @@ pub struct OpsContext {
     /// The process's cue cache, which every embedder this shard hands out is
     /// scoped through, one namespace at a time. Disabled unless installed.
     pub cue_cache: Arc<brain_embed::CueCache>,
+    /// Each namespace's view of the operator's embedder, which holds that
+    /// namespace to its fair share of the operator key's embedding window.
+    pub operator_embeds: Arc<brain_llm::embedding::TenantEmbedders>,
     /// What to do with a write whose tenant has registered no embedding
     /// credential. The operator's call, because it decides who pays.
     pub no_embed_credential_policy: NoEmbedCredentialPolicy,
@@ -521,6 +524,7 @@ impl OpsContext {
             embed_key_probe: None,
             tenant_embedder_resolver: None,
             cue_cache: Arc::new(brain_embed::CueCache::disabled()),
+            operator_embeds: Arc::new(brain_llm::embedding::TenantEmbedders::new()),
             no_embed_credential_policy: NoEmbedCredentialPolicy::FallbackToOperator,
             query_embed_hedge: crate::QueryEmbedHedge::default(),
             write_embed_hedge: crate::WriteEmbedHedge::default(),

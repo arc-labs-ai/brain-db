@@ -2462,14 +2462,14 @@ mod byo_recall {
                     .flat_map(f32::to_le_bytes)
                     .collect();
                 let embedding = base64::engine::general_purpose::STANDARD.encode(bytes);
-                Ok(EmbedHttpResponse {
-                    status: 200,
-                    retry_after_ms: 0,
-                    body: serde_json::to_vec(&serde_json::json!({
+                Ok(EmbedHttpResponse::new(
+                    200,
+                    0,
+                    serde_json::to_vec(&serde_json::json!({
                         "data": [{"index": 0, "embedding": embedding}],
                     }))
                     .unwrap(),
-                })
+                ))
             })
         }
     }

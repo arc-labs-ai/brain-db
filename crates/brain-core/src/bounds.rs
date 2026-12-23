@@ -154,11 +154,6 @@ pub const CLASSIFIER_GEMM_SATURATION: usize = 8;
 /// which is why the fan-out ceiling is expressed in it and not as a literal.
 pub const LLM_FANOUT_FLOOR: usize = 8;
 
-/// The widest derivation micro-batch: half the width that returned 503 in
-/// the table on [`LLM_FANOUT_FLOOR`]. It bounds one micro-batch's width only;
-/// how many memories a shard holds resident is its bytes.
-pub const LLM_FANOUT_CEILING: usize = 64;
-
 /// Request-lane slots one derivation fan-out may occupy.
 ///
 /// Two. At the shipped fifteen-slot lane that gives thirty, which is the
@@ -310,13 +305,6 @@ pub const MIN_CONNECTIONS: usize = 4;
 /// task and a queue of outgoing frames, so the cap also bounds the memory the
 /// connection tier can hold.
 pub const MAX_CONNECTIONS: usize = 4096;
-
-/// The machine's own fan-out never goes below the floor on a box whose
-/// micro-batch ceiling allows it.
-const _: () = assert!(
-    LLM_FANOUT_FLOOR <= LLM_FANOUT_CEILING,
-    "the fan-out ceiling must admit the narrowest measured fan-out"
-);
 
 /// A forward pass carries memories from the micro-batch it was handed, so the
 /// saturation point cannot exceed the narrowest fan-out the machine derives.
@@ -534,7 +522,8 @@ pub struct MachineBounds {
     /// micro-batch it is handed.
     pub classifier_batch: usize,
     /// Provider calls one derivation micro-batch issues at once, which is also
-    /// the micro-batch's width.
+    /// the micro-batch's width, at most. A micro-batch is narrowed further to
+    /// its tenant's share of the provider key's adaptive window.
     pub llm_fanout: usize,
     /// The shard's resident bound in memories of the minimum size:
     /// [`MachineBounds::derivation_preparation_bytes`] over
@@ -899,13 +888,14 @@ pub fn resolve(probe: &Probe, overrides: &Overrides) -> MachineBounds {
     // The lane is the limit and the measured floor is a preference, so the
     // ceilings are applied after it: a shard admitting two requests runs a
     // fan-out of four however wide the measurement would prefer. One
-    // micro-batch is never wider than the shard's resident bound.
+    // micro-batch is never wider than the shard's resident bound. At run
+    // time a micro-batch is also never wider than its tenant's share of the
+    // provider key's adaptive window, which a refusal halves.
     let llm_fanout = overrides
         .llm_fanout
         .unwrap_or_else(|| affordable.max(LLM_FANOUT_FLOOR))
         .max(1)
         .min(LLM_FANOUT_LANES.saturating_mul(requests_per_shard))
-        .min(LLM_FANOUT_CEILING)
         .min(inflight_memories);
 
     // Cores no shard executor claims. Spent in the order the request path
@@ -2085,27 +2075,6 @@ mod tests {
             "the resolved fan-out must stay a factor of four below the width \
              that returned 503"
         );
-    }
-
-    #[test]
-    fn the_fanout_never_reaches_the_width_that_returned_503() {
-        // Walk the lane from its floor to a budget far past anything an
-        // operator would set, and no resolved fan-out may reach 128.
-        for kib in [8usize, 60, 256, 1024, 8192] {
-            let bounds = resolve(
-                &probe(24 * GIB, 10, 1),
-                &Overrides {
-                    wal_batch_bytes: Some(kib * 1024),
-                    ..Overrides::default()
-                },
-            );
-            assert!(
-                bounds.llm_fanout < 128,
-                "a {kib} KiB group-commit budget resolved a fan-out of {} , \
-                 which is the width the write path returned 503 at",
-                bounds.llm_fanout
-            );
-        }
     }
 
     #[test]

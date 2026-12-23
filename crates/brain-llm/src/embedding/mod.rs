@@ -46,6 +46,7 @@ pub mod identity;
 pub mod openai;
 pub mod probe;
 pub mod request_limits;
+mod tenant;
 pub mod transport;
 
 pub use dispatcher::{ApiDispatcher, EmbeddingProvider};
@@ -60,4 +61,5 @@ pub use probe::{
     StatementPrefixProbeError,
 };
 pub use request_limits::{EmbedRequestLimits, RequestLimitOverride};
+pub use tenant::TenantEmbedders;
 pub use transport::{EmbedHttpRequest, EmbedHttpResponse, EmbedTransport, ReqwestTransport};

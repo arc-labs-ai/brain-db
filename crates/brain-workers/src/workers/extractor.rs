@@ -218,6 +218,26 @@ const EXTRACTION_QUEUE_MAX_SCAN: usize = 1024;
 /// memories resident, not batches. Never zero: a cycle that launches no batch
 /// derives nothing from a queue that is not empty.
 #[must_use]
+/// One of `namespace`'s micro-batches: the configured width, never wider than
+/// the namespace's share of its provider key's adaptive window, so a refusal
+/// that halves the window narrows the next micro-batch. A namespace with no
+/// registry row runs at the configured width; its memories are refused
+/// before any call.
+fn namespace_fanout(
+    stores: &NamespaceStores,
+    namespace: brain_core::NamespaceId,
+    configured: usize,
+) -> usize {
+    let name = stores.shared().read_txn().ok().and_then(|rtxn| {
+        brain_metadata::namespace::namespace_name(&rtxn, namespace)
+            .ok()
+            .flatten()
+    });
+    name.map_or(configured, |name| {
+        brain_llm::providers::pool::namespace_slots(&name).fanout(configured)
+    })
+}
+
 fn overlapped_batches(bounds: &brain_core::bounds::MachineBounds, micro_batch: usize) -> usize {
     (bounds.inflight_memories / micro_batch.max(1)).max(1)
 }
@@ -914,7 +934,6 @@ async fn do_extractor_cycle_inner(
     //
     // Stop launching at the cycle deadline or on shutdown. A launched
     // batch settles committed work and leaves deferred work queued.
-    let max_in_flight = overlapped_batches(brain_core::bounds::active(), micro_batch);
     let mut work = ChunkReport::default();
     let mut remaining = cycle_cap;
     let mut queue_read_failed = false;
@@ -953,6 +972,8 @@ async fn do_extractor_cycle_inner(
             }
         };
         remaining = remaining.saturating_sub(cycle_ids.len());
+        let micro_batch = namespace_fanout(&ctx.ops.executor.stores, namespace, micro_batch);
+        let max_in_flight = overlapped_batches(brain_core::bounds::active(), micro_batch);
         work += crate::derivation_probe::timed(
             crate::derivation_probe::Stage::Chunks,
             run_bounded_concurrently(

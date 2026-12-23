@@ -49,7 +49,7 @@ use crate::embedding::identity::VectorSpaceIdentity;
 use crate::embedding::transport::{EmbedHttpRequest, EmbedTransport};
 use crate::error::LlmError;
 use crate::provider_http::run_on_provider_runtime;
-use crate::providers::limiter::{LimitPermit, ProviderLimiter, RateSignal, Throttle};
+use crate::providers::limiter::{LimitPermit, ProviderLimiter, Throttle};
 use crate::resolver::CredentialScope;
 
 /// Largest magnitude a correctly decoded embedding row may have before
@@ -135,7 +135,26 @@ pub struct ApiDispatcher<P: EmbeddingProvider> {
 #[derive(Clone)]
 struct EmbedAdmission {
     limiter: Arc<ProviderLimiter>,
-    tenant: CredentialScope,
+    tenant: AdmittedAs,
+}
+
+/// Whose share of the window a request is counted against.
+#[derive(Clone, Copy)]
+enum AdmittedAs {
+    /// The one tenant whose key this dispatcher embeds on.
+    Tenant(CredentialScope),
+    /// The tenant the embed is made for ([`crate::embedding::TenantEmbedders`]),
+    /// or the house share when none was named.
+    Caller,
+}
+
+impl AdmittedAs {
+    fn tenant(self) -> CredentialScope {
+        match self {
+            Self::Tenant(tenant) => tenant,
+            Self::Caller => super::tenant::caller().unwrap_or(CredentialScope::HOUSE),
+        }
+    }
 }
 
 impl EmbedAdmission {
@@ -148,7 +167,7 @@ impl EmbedAdmission {
         timeout: Duration,
     ) -> Result<LimitPermit, EmbedError> {
         let limiter = Arc::clone(&self.limiter);
-        let tenant = self.tenant;
+        let tenant = self.tenant.tenant();
         let tokens = u64::try_from(bytes).unwrap_or(u64::MAX).div_ceil(4);
         let deadline = Instant::now().checked_add(timeout);
         run_on_provider_runtime(
@@ -256,7 +275,23 @@ impl<P: EmbeddingProvider> ApiDispatcher<P> {
         limiter: Arc<ProviderLimiter>,
         tenant: CredentialScope,
     ) -> Self {
-        self.admission = Some(EmbedAdmission { limiter, tenant });
+        self.admission = Some(EmbedAdmission {
+            limiter,
+            tenant: AdmittedAs::Tenant(tenant),
+        });
+        self
+    }
+
+    /// Send each request only once it holds a slot of `limiter`'s window,
+    /// counted against the share of the tenant the embed is made for: an
+    /// operator's embedder, shared by every namespace without a key of its
+    /// own, handed out per namespace by [`crate::embedding::TenantEmbedders`].
+    #[must_use]
+    pub fn with_shared_admission(mut self, limiter: Arc<ProviderLimiter>) -> Self {
+        self.admission = Some(EmbedAdmission {
+            limiter,
+            tenant: AdmittedAs::Caller,
+        });
         self
     }
 
@@ -287,13 +322,7 @@ impl<P: EmbeddingProvider> ApiDispatcher<P> {
         };
         let response = self.transport.post(request).await?;
         if let Some(permit) = &permit {
-            let signal = RateSignal::new(
-                None,
-                None,
-                (response.retry_after_ms > 0)
-                    .then(|| Duration::from_millis(response.retry_after_ms)),
-                false,
-            );
+            let signal = response.signal();
             match Throttle::classify(response.status, &signal, &response.body) {
                 Some(throttle) => {
                     // The caller decides whether and when to resend.
@@ -574,19 +603,15 @@ mod tests {
                     base64::engine::general_purpose::STANDARD.encode(raw)
                 })
                 .collect();
-            EmbedHttpResponse {
-                status: 200,
-                retry_after_ms: 0,
-                body: serde_json::to_vec(&encoded).expect("rows serialise"),
-            }
+            EmbedHttpResponse::new(
+                200,
+                0,
+                serde_json::to_vec(&encoded).expect("rows serialise"),
+            )
         }
 
         fn status(status: u16, retry_after_ms: u64, body: &str) -> EmbedHttpResponse {
-            EmbedHttpResponse {
-                status,
-                retry_after_ms,
-                body: body.as_bytes().to_vec(),
-            }
+            EmbedHttpResponse::new(status, retry_after_ms, body.as_bytes().to_vec())
         }
 
         fn requests(&self) -> Vec<Vec<u8>> {
@@ -661,6 +686,110 @@ mod tests {
         assert!(matches!(err, EmbedError::ProviderRateLimit { .. }), "{err}");
         assert_eq!(window.in_flight(), 0);
         assert!(window.window() < before, "{} !< {before}", window.window());
+    }
+
+    /// Holds every request until the test releases one, and records whose
+    /// embed each request was sent for.
+    struct ParkedTransport {
+        sent_for: Mutex<Vec<Option<CredentialScope>>>,
+        release: tokio::sync::Semaphore,
+    }
+
+    impl EmbedTransport for ParkedTransport {
+        fn post<'a>(&'a self, _request: EmbedHttpRequest) -> EmbedHttpFuture<'a> {
+            self.sent_for
+                .lock()
+                .expect("sent log")
+                .push(super::super::tenant::caller());
+            Box::pin(async move {
+                self.release
+                    .acquire()
+                    .await
+                    .expect("the release gate stays open")
+                    .forget();
+                Ok(ScriptedTransport::ok(&[unit_row(1.0)]))
+            })
+        }
+    }
+
+    /// The operator's embedder is shared by every namespace without a key of
+    /// its own. A namespace filling the embedding window holds at most its
+    /// fair share once another namespace embeds: the next free slot goes to
+    /// the newcomer, not to the first namespace's queued embed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn operator_embeds_are_split_fairly_between_two_tenants() {
+        use crate::providers::limiter::{LimitBounds, LimiterLabel};
+
+        let window = Arc::new(ProviderLimiter::new(
+            LimiterLabel {
+                provider: "fake",
+                model: Arc::from("fake-embed-1"),
+            },
+            LimitBounds::fixed(4),
+        ));
+        let transport = Arc::new(ParkedTransport {
+            sent_for: Mutex::new(Vec::new()),
+            release: tokio::sync::Semaphore::new(0),
+        });
+        let operator: Arc<dyn Dispatcher> = Arc::new(
+            ApiDispatcher::with_transport(
+                FakeProvider::new(),
+                Arc::clone(&transport) as Arc<dyn EmbedTransport>,
+                &identity(1),
+            )
+            .with_shared_admission(Arc::clone(&window)),
+        );
+        let first = CredentialScope::from_identifier("tenant-a");
+        let second = CredentialScope::from_identifier("tenant-b");
+        let sent = |n: usize| {
+            let transport = Arc::clone(&transport);
+            async move {
+                while transport.sent_for.lock().expect("sent log").len() < n {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        };
+        let views = crate::embedding::TenantEmbedders::new();
+        assert!(Arc::ptr_eq(
+            &views.for_tenant(&operator, first),
+            &views.for_tenant(&operator, first)
+        ));
+        let embed_for = |tenant: CredentialScope| {
+            let scoped = views.for_tenant(&operator, tenant);
+            tokio::spawn(async move { scoped.embed("x").await })
+        };
+
+        let mut embeds: Vec<_> = (0..5).map(|_| embed_for(first)).collect();
+        tokio::time::timeout(Duration::from_secs(5), sent(4))
+            .await
+            .expect("a tenant alone fills the window");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(window.in_flight(), 4);
+        assert_eq!(transport.sent_for.lock().expect("sent log").len(), 4);
+        embeds.push(embed_for(second));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        transport.release.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(5), sent(5))
+            .await
+            .expect("the freed slot is handed on");
+        let sent_for = transport.sent_for.lock().expect("sent log").clone();
+        assert_eq!(&sent_for[..4], &[Some(first); 4]);
+        assert_eq!(
+            sent_for[4],
+            Some(second),
+            "the first tenant holds more than its half of the window, so the \
+             second tenant's embed takes the freed slot before the first's queued one"
+        );
+
+        transport.release.add_permits(16);
+        for embed in embeds {
+            embed
+                .await
+                .expect("the embed task ran")
+                .expect("every embed is answered");
+        }
+        assert_eq!(window.in_flight(), 0);
     }
 
     /// A batch is split into requests within both of the provider's limits.

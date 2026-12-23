@@ -39,7 +39,7 @@ fn drive(limit: &mut AdaptiveLimit, hidden: u32, rounds: usize) -> (Vec<u32>, u6
                 refused += 1;
                 limit.throttled(now, ticket, Throttle::Rate, &RateSignal::default());
             } else {
-                limit.succeeded(now, &RateSignal::default(), RTT);
+                limit.succeeded(now, limit.renew(), &RateSignal::default(), RTT);
             }
             limit.release();
         }
@@ -198,26 +198,70 @@ fn the_window_never_leaves_its_floor_and_ceiling() {
     );
 }
 
+/// A response saying less than a tenth of the requests budget is left
+/// halves the window before the provider refuses anything, once per episode;
+/// headroom again lets it grow.
 #[test]
-fn the_window_does_not_grow_while_a_published_budget_is_nearly_spent() {
-    let mut limit = AdaptiveLimit::new(LimitBounds::new(1, 2, 64));
+fn a_low_remaining_requests_header_shrinks_the_window_before_any_429() {
+    let mut limit = AdaptiveLimit::new(LimitBounds::new(1, 8, 64));
     let now = Instant::now();
-    let low = RateSignal::new(Budget::new(100, 5, None), None, None, false);
-    for _ in 0..2 {
-        granted(limit.try_admit(now, 1, true));
-    }
+    let low = RateSignal::new(Budget::new(1_000, 50, None), None, None, false);
+    let tickets: Vec<Ticket> = (0..8)
+        .map(|_| granted(limit.try_admit(now, 1, true)))
+        .collect();
     assert_eq!(limit.try_admit(now, 1, true), Admit::Wait(None));
-    limit.succeeded(now, &low, RTT);
+    assert_eq!(
+        limit.succeeded(now, tickets[0], &low, RTT),
+        Change::Shrunk { window: 4 },
+        "fifty of a thousand requests left: send less before the provider refuses"
+    );
+    for ticket in &tickets[1..] {
+        assert_eq!(
+            limit.succeeded(now, *ticket, &low, RTT),
+            Change::None,
+            "calls admitted before the decrease are the same episode"
+        );
+    }
+    for _ in 0..8 {
+        limit.release();
+    }
+    assert_eq!(limit.snapshot().throttles, [0; 5], "no refusal was needed");
+
+    let plenty = RateSignal::new(Budget::new(1_000, 900, None), None, None, false);
+    let tickets: Vec<Ticket> = (0..4)
+        .map(|_| granted(limit.try_admit(now, 1, true)))
+        .collect();
+    assert_eq!(limit.try_admit(now, 1, true), Admit::Wait(None));
+    for ticket in tickets {
+        limit.succeeded(now, ticket, &plenty, RTT);
+    }
+    assert_eq!(limit.window(), 5, "headroom again lets it grow");
+}
+
+/// A response saying no requests are left, and when they replenish, admits
+/// nothing on the key until then.
+#[test]
+fn no_remaining_requests_hold_the_key_until_the_published_reset() {
+    let mut limit = AdaptiveLimit::new(LimitBounds::new(1, 8, 64));
+    let now = Instant::now();
+    let spent = RateSignal::new(
+        Budget::new(1_000, 0, Some(Duration::from_secs(3))),
+        None,
+        None,
+        false,
+    );
+    let ticket = granted(limit.try_admit(now, 1, true));
+    limit.succeeded(now, ticket, &spent, RTT);
     limit.release();
-    assert_eq!(limit.window(), 2, "five of a hundred left is no headroom");
-    let plenty = RateSignal::new(Budget::new(100, 90, None), None, None, false);
+    assert_eq!(limit.window(), 4);
     assert_eq!(
         limit.try_admit(now, 1, true),
-        Admit::Granted(Ticket { epoch: 0 })
+        Admit::Wait(Some(now + Duration::from_secs(3)))
     );
-    assert_eq!(limit.try_admit(now, 1, true), Admit::Wait(None));
-    limit.succeeded(now, &plenty, RTT);
-    assert_eq!(limit.window(), 3, "headroom again lets it grow");
+    assert!(matches!(
+        limit.try_admit(now + Duration::from_secs(3), 1, true),
+        Admit::Granted(_)
+    ));
 }
 
 #[test]
@@ -226,7 +270,7 @@ fn an_unused_window_does_not_grow() {
     let now = Instant::now();
     for _ in 0..50 {
         granted(limit.try_admit(now, 1, true));
-        limit.succeeded(now, &RateSignal::default(), RTT);
+        limit.succeeded(now, limit.renew(), &RateSignal::default(), RTT);
         limit.release();
     }
     assert_eq!(limit.window(), 4, "one call at a time never asked for more");
@@ -243,7 +287,7 @@ fn a_call_estimated_above_the_remaining_tokens_waits_for_the_reset() {
         false,
     );
     granted(limit.try_admit(now, 1, true));
-    limit.succeeded(now, &tokens, RTT);
+    limit.succeeded(now, limit.renew(), &tokens, RTT);
     limit.release();
     assert!(matches!(
         limit.try_admit(now, 1_000, true),
@@ -284,7 +328,7 @@ fn a_tenant_at_its_share_of_a_full_window_still_presses_it_to_grow() {
     granted(limit.try_admit(now, 1, true));
     granted(limit.try_admit(now, 1, true));
     assert_eq!(limit.try_admit(now, 1, false), Admit::Wait(None));
-    limit.succeeded(now, &RateSignal::default(), RTT);
+    limit.succeeded(now, limit.renew(), &RateSignal::default(), RTT);
     assert_eq!(limit.window(), 3);
 }
 
@@ -307,7 +351,7 @@ fn a_caller_waiting_for_its_share_presses_the_window() {
         granted(idle.try_admit(now, 1, true));
     }
     assert_eq!(
-        idle.succeeded(now, &RateSignal::default(), RTT),
+        idle.succeeded(now, idle.renew(), &RateSignal::default(), RTT),
         Change::None,
         "nobody waits: the window holds"
     );
@@ -317,7 +361,7 @@ fn a_caller_waiting_for_its_share_presses_the_window() {
     granted(shared.try_admit(now, 1, true));
     assert_eq!(shared.try_admit(now, 1, false), Admit::Wait(None));
     assert_eq!(
-        shared.succeeded(now, &RateSignal::default(), RTT),
+        shared.succeeded(now, shared.renew(), &RateSignal::default(), RTT),
         Change::Grew { window: 5 },
         "a tenant waiting for its share is demand on the key"
     );
@@ -328,7 +372,7 @@ fn a_caller_waiting_for_its_share_presses_the_window() {
     }
     slotted.press();
     assert_eq!(
-        slotted.succeeded(now, &RateSignal::default(), RTT),
+        slotted.succeeded(now, slotted.renew(), &RateSignal::default(), RTT),
         Change::Grew { window: 5 },
         "a call waiting in a scheduler's slots is demand on the key"
     );

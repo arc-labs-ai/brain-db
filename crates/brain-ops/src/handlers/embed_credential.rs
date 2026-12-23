@@ -440,14 +440,14 @@ pub async fn embedder_for(
     } else {
         Ok(None)
     };
-    let dispatcher = match (resolved, usage) {
-        (Ok(Some(dispatcher)), _) => dispatcher,
+    let (dispatcher, operator) = match (resolved, usage) {
+        (Ok(Some(dispatcher)), _) => (dispatcher, false),
         (Ok(None), EmbedUse::Write)
             if ctx.no_embed_credential_policy == NoEmbedCredentialPolicy::RefuseWrite =>
         {
             return Err(missing_embed_credential(namespace));
         }
-        (Ok(None), _) => ctx.executor.embedder.clone(),
+        (Ok(None), _) => (ctx.executor.embedder.clone(), true),
         (
             Err(TenantEmbedderResolutionError::CredentialLookup(
                 error @ (LlmCredentialError::StoresBusy | LlmCredentialError::CacheBudget(_)),
@@ -461,7 +461,7 @@ pub async fn embedder_for(
                 %error,
                 "tenant embedding unavailable for read; using shard embedder"
             );
-            ctx.executor.embedder.clone()
+            (ctx.executor.embedder.clone(), true)
         }
         (Err(error), EmbedUse::Write) => {
             tracing::warn!(
@@ -474,6 +474,16 @@ pub async fn embedder_for(
                 detail: error.to_string(),
             });
         }
+    };
+    // The operator's embedder is shared by every namespace without a key of
+    // its own; each of them is held to its fair share of the embedding window.
+    let dispatcher = if operator {
+        ctx.operator_embeds.for_tenant(
+            &dispatcher,
+            brain_llm::CredentialScope::from_identifier(namespace),
+        )
+    } else {
+        dispatcher
     };
     Ok(ctx.cue_cache.scoped_at(space, &dispatcher, epoch))
 }

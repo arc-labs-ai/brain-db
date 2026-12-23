@@ -116,3 +116,45 @@ async fn a_tenants_slots_follow_its_keys_window() {
     );
     drop(permit);
 }
+
+/// A micro-batch is never wider than its tenant's share of the key's window,
+/// and an overloaded provider (503) halves the window and the micro-batch with
+/// it. No fixed width stands between the configured fan-out and the window.
+#[tokio::test]
+async fn the_window_and_the_fanout_shrink_after_a_503() {
+    let limiters = Arc::new(Limiters::new(
+        LimitBounds::new(1, 64, 256),
+        16,
+        Duration::from_secs(60),
+    ));
+    let slots = ProviderSlots::for_tenant(Arc::clone(&limiters), tenant(1));
+    let key = limiters.for_tenant_key(
+        tenant(1),
+        Provider::OpenAi,
+        "https://api.example/v1",
+        "sk-one",
+        "gpt-4.1-mini",
+    );
+    let configured = 200;
+    assert_eq!(key.window(), 64);
+    assert_eq!(
+        slots.fanout(configured),
+        64,
+        "the window binds, not a constant"
+    );
+    assert_eq!(slots.fanout(30), 30, "a narrower configured width stands");
+
+    let permit = key.acquire(tenant(1), 1, None).await.expect("a slot");
+    let signal = RateSignal::default();
+    let overloaded = crate::providers::limiter::Throttle::classify(503, &signal, b"")
+        .expect("a 503 is a capacity refusal");
+    assert_eq!(overloaded, crate::providers::limiter::Throttle::Overloaded);
+    permit.throttled(overloaded, &signal);
+    assert_eq!(key.window(), 32, "the 503 halved the window");
+    assert_eq!(
+        slots.fanout(configured),
+        32,
+        "and the micro-batch followed it"
+    );
+    drop(permit);
+}

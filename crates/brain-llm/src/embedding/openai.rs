@@ -716,19 +716,11 @@ mod boot_surfaces {
             "model": "text-embedding-v4",
             "usage": {"prompt_tokens": 8, "total_tokens": 8},
         });
-        EmbedHttpResponse {
-            status: 200,
-            retry_after_ms: 0,
-            body: serde_json::to_vec(&body).expect("a response body"),
-        }
+        EmbedHttpResponse::new(200, 0, serde_json::to_vec(&body).expect("a response body"))
     }
 
     fn status(status: u16, retry_after_ms: u64, body: &[u8]) -> EmbedHttpResponse {
-        EmbedHttpResponse {
-            status,
-            retry_after_ms,
-            body: body.to_vec(),
-        }
+        EmbedHttpResponse::new(status, retry_after_ms, body.to_vec())
     }
 
     /// One distinct unit row per probe input, which is what a working endpoint

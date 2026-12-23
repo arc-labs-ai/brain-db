@@ -7,11 +7,15 @@
 //!   provider reports headroom (a caller waiting for its tenant's share of the
 //!   window is such a want, wherever it waits), each success grows it: by one per success
 //!   until the first refusal (slow start), then by one per window's worth of
-//!   successes. Growth stops while a published budget is nearly spent, and
-//!   while the window is not being used, so an idle key never accrues a burst.
+//!   successes. Growth stops while the window is not being used, so an idle
+//!   key never accrues a burst.
 //! - **Multiplicative decrease.** A rate, ramp or overload refusal halves the
 //!   window, once per episode: refusals of calls admitted before the last
-//!   decrease are the same burst and do not halve it again.
+//!   decrease are the same burst and do not halve it again. A success whose
+//!   response says less than a tenth of the requests or tokens budget is left
+//!   halves it the same way, before the provider has to refuse anything.
+//! - **Request guard.** When the provider published that no requests are left
+//!   and when they replenish, nothing on the key is admitted until then.
 //! - **Pause.** A refusal with a wait (`retry-after`) admits nothing on the key
 //!   until it passes. A refusal without one pauses for [`DEFAULT_BACKOFF`].
 //! - **Spend cap.** Nothing on the key is admitted for [`SPEND_CAP_PROBE`];
@@ -149,7 +153,6 @@ pub struct AdaptiveLimit {
     epoch: u64,
     paused_until: Option<Instant>,
     capped_until: Option<Instant>,
-    headroom_low: bool,
     tokens: Option<TokenGuard>,
     latency_ms: u64,
     throttles: [u64; 5],
@@ -172,7 +175,6 @@ impl AdaptiveLimit {
             epoch: 0,
             paused_until: None,
             capped_until: None,
-            headroom_low: false,
             tokens: None,
             latency_ms: 0,
             throttles: [0; 5],
@@ -257,8 +259,15 @@ impl AdaptiveLimit {
         Ticket { epoch: self.epoch }
     }
 
-    /// The provider answered a call that took `latency`.
-    pub fn succeeded(&mut self, now: Instant, signal: &RateSignal, latency: Duration) -> Change {
+    /// The provider answered a call admitted with `ticket` that took
+    /// `latency`.
+    pub fn succeeded(
+        &mut self,
+        now: Instant,
+        ticket: Ticket,
+        signal: &RateSignal,
+        latency: Duration,
+    ) -> Change {
         self.successes += 1;
         self.observe(now, signal);
         let sample = u64::try_from(latency.as_millis()).unwrap_or(u64::MAX);
@@ -267,11 +276,14 @@ impl AdaptiveLimit {
         } else {
             (self.latency_ms * 7 + sample) / 8
         };
+        if signal.is_low() {
+            return self.spend_less(now, ticket, signal);
+        }
         // Fewer than half the window in use: callers are not asking for more.
         if self.in_flight.saturating_mul(2) < self.window {
             self.pressed = false;
         }
-        if !self.pressed || self.headroom_low || self.window >= self.bounds.ceiling {
+        if !self.pressed || self.window >= self.bounds.ceiling {
             return Change::None;
         }
         if self.slow_start {
@@ -285,6 +297,45 @@ impl AdaptiveLimit {
             self.window += 1;
         }
         Change::Grew {
+            window: self.window,
+        }
+    }
+
+    /// A response said the key's published budget is nearly spent: halve the
+    /// window once per episode, and when no requests are left, admit nothing
+    /// until they replenish.
+    fn spend_less(&mut self, now: Instant, ticket: Ticket, signal: &RateSignal) -> Change {
+        let mut change = Change::None;
+        if ticket.epoch == self.epoch {
+            change = self.decrease();
+        }
+        let replenished = signal
+            .requests()
+            .filter(|budget| budget.remaining() == 0)
+            .and_then(|budget| budget.resets_in())
+            .filter(|wait| !wait.is_zero())
+            .map(|wait| now + wait);
+        if let Some(until) = replenished {
+            let current = self.paused_until.filter(|at| *at > now).unwrap_or(now);
+            if until > current {
+                self.paused_ms += millis(until - current);
+                self.paused_until = Some(until);
+                if change == Change::None {
+                    change = Change::Paused { until };
+                }
+            }
+        }
+        change
+    }
+
+    /// Halve the window and open a new episode.
+    fn decrease(&mut self) -> Change {
+        self.epoch += 1;
+        self.slow_start = false;
+        self.credit = 0;
+        self.pressed = false;
+        self.window = (self.window - self.window / 2).max(self.bounds.floor);
+        Change::Shrunk {
             window: self.window,
         }
     }
@@ -318,14 +369,7 @@ impl AdaptiveLimit {
             Throttle::Rate | Throttle::Ramp | Throttle::Overloaded => {
                 let mut change = Change::None;
                 if ticket.epoch == self.epoch {
-                    self.epoch += 1;
-                    self.slow_start = false;
-                    self.credit = 0;
-                    self.pressed = false;
-                    self.window = (self.window - self.window / 2).max(self.bounds.floor);
-                    change = Change::Shrunk {
-                        window: self.window,
-                    };
+                    change = self.decrease();
                 }
                 let wait = match (signal.retry_after(), throttle) {
                     (Some(wait), _) => Some(wait),
@@ -387,10 +431,6 @@ impl AdaptiveLimit {
     fn observe(&mut self, now: Instant, signal: &RateSignal) {
         let requests = signal.requests();
         let tokens = signal.tokens();
-        if requests.is_some() || tokens.is_some() {
-            self.headroom_low =
-                requests.is_some_and(|b| b.is_low()) || tokens.is_some_and(|b| b.is_low());
-        }
         self.last_requests_remaining = requests
             .map(|b| b.remaining())
             .or(self.last_requests_remaining);

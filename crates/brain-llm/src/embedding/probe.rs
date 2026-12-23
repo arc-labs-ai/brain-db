@@ -484,19 +484,15 @@ mod tests {
                     base64::engine::general_purpose::STANDARD.encode(raw)
                 })
                 .collect();
-            Ok(EmbedHttpResponse {
-                status: 200,
-                retry_after_ms: 0,
-                body: serde_json::to_vec(&encoded).expect("rows serialise"),
-            })
+            Ok(EmbedHttpResponse::new(
+                200,
+                0,
+                serde_json::to_vec(&encoded).expect("rows serialise"),
+            ))
         }
 
         fn status(status: u16, body: &str) -> Result<EmbedHttpResponse, EmbedError> {
-            Ok(EmbedHttpResponse {
-                status,
-                retry_after_ms: 0,
-                body: body.as_bytes().to_vec(),
-            })
+            Ok(EmbedHttpResponse::new(status, 0, body.as_bytes().to_vec()))
         }
     }
 
