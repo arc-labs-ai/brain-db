@@ -5,8 +5,8 @@ use brain_core::nodes::assertion::{Modality, Polarity};
 
 use crate::envelope::request::{WireMemoryId, WireSessionId, WireUuid};
 use crate::ops::assertion_read::{
-    AssertionInspectView, AttachmentView, CreatedAtView, DerivationReceiptView,
-    PromotedAssertionView, SourceContextView,
+    AssertionInspectView, AttachmentView, CreatedAtView, DeclaredAgentView, DerivationReceiptView,
+    PromotedAssertionView, ReferenceLabelView, SourceContextView,
 };
 use crate::ops::space_state::{Known, UnknownReason};
 use crate::shared::enums::ClaimStateWire;
@@ -2252,7 +2252,13 @@ pub enum RecallDegradedWire {
 
 /// Whether a passage recall's evidence holds the cue's premise, judged by
 /// entity ids: the entities the cue names against the subjects of the facts
-/// that matched it.
+/// that matched it, with the claims and memories the judgement rests on.
+///
+/// - "Did Bob adopt the dog?" over two memories of Alice adopting it →
+///   `state=contradicted, contradiction=other_subject, found=[Alice]`, each
+///   of Alice's claims with its subject basis.
+/// - "Did Maria start metformin?" over "She started metformin", nothing
+///   naming her → `state=unknown, unknown=unresolved`.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PremiseWire {
@@ -2261,11 +2267,24 @@ pub struct PremiseWire {
     #[serde(with = "crate::cbor::vec_byte_array16")]
     pub asked: Vec<WireUuid>,
     /// For `Supported`, the named entities that hold a matching fact; for
-    /// `Contradicted`, the other subjects that hold the fact the cue asks
-    /// about; for `Contested`, the entities whose facts disagree; empty for
-    /// `NoEvidence`.
+    /// `Contradicted` by another subject, the other subjects that hold the
+    /// fact the cue asks about; for `Contested`, the entities whose facts
+    /// disagree; empty otherwise.
     #[serde(with = "crate::cbor::vec_byte_array16")]
     pub found: Vec<WireUuid>,
+    /// What contradicts the premise; present exactly when `state` is
+    /// `Contradicted`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contradiction: Option<PremiseContradictionWire>,
+    /// Why the premise could not be judged; present exactly when `state` is
+    /// `Unknown`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown: Option<PremiseUnknownWire>,
+    /// The claims the judgement rests on, each with how its subject was
+    /// decided. Empty for `NoEvidence` and `Unknown`.
+    pub claims: Vec<PremiseClaimWire>,
+    /// Each memory the judgement read, strongest first.
+    pub memories: Vec<PremiseMemoryWire>,
 }
 
 #[derive(
@@ -2273,14 +2292,16 @@ pub struct PremiseWire {
 )]
 #[repr(u8)]
 pub enum PremiseStateWire {
-    /// A matching fact has a named entity as its subject.
+    /// A matching fact has a named entity as its subject, bound by a declared
+    /// or model-derived resolution.
     Supported = 1,
-    /// The facts that match the cue hold for other subjects and for none of
-    /// the named entities: the question's premise attributes them wrongly.
+    /// Corroborated evidence conflicts with the premise; `contradiction`
+    /// says how.
     Contradicted = 2,
-    /// No fact matched the cue. A commitment (an intent, an arrangement, a
-    /// duty or a permission) never supports a premise: a cue's premise held
-    /// only as an intent has no evidence.
+    /// The memories read are settled and no fact matched the cue. A
+    /// commitment (an intent, an arrangement, a duty or a permission) never
+    /// supports a premise: a cue's premise held only as an intent has no
+    /// evidence.
     NoEvidence = 3,
     /// The answering memories hold facts that affirm the premise and facts
     /// that deny it, and nothing orders them in time: no later fact ends the
@@ -2288,6 +2309,103 @@ pub enum PremiseStateWire {
     /// [`recall_hit_flags::CONTESTED`]. An intent and an actual fact never
     /// contest.
     Contested = 4,
+    /// Nothing bound supports or contradicts the premise, and the memories
+    /// read cannot show that nothing matches; `unknown` says why.
+    Unknown = 5,
+}
+
+/// What contradicts a premise.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, serde_repr::Serialize_repr, serde_repr::Deserialize_repr,
+)]
+#[repr(u8)]
+pub enum PremiseContradictionWire {
+    /// Another subject, and no named one, holds the fact the cue asks about
+    /// ("Did Bob adopt the dog?" when Alice did); `found` names it.
+    OtherSubject = 1,
+    /// The named subject holds the asked relation with another value, and
+    /// the relation holds one value at a time ("Is Maria's dose 20 mg?" when
+    /// it is 10 mg).
+    Value = 2,
+    /// The named subjects' own claims deny the premise.
+    Denied = 3,
+}
+
+/// Why a premise could not be judged.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, serde_repr::Serialize_repr, serde_repr::Deserialize_repr,
+)]
+#[repr(u8)]
+pub enum PremiseUnknownWire {
+    /// A memory read states a matching fact whose subject no reference
+    /// resolved ("she adopted the dog", nothing naming her).
+    Unresolved = 1,
+    /// A memory read ranking above every settled one has not finished
+    /// extraction.
+    ExtractionPending = 2,
+    /// A memory read ranking above every settled one failed extraction.
+    ExtractionFailed = 3,
+    /// A memory read ranking above every settled one could not be read.
+    ReadFault = 4,
+}
+
+/// One claim a premise judgement rests on.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PremiseClaimWire {
+    #[serde(with = "serde_bytes")]
+    pub statement: WireUuid,
+    /// The memory evidencing the claim.
+    pub memory: WireMemoryId,
+    /// The entity the claim binds as its subject.
+    #[serde(with = "serde_bytes")]
+    pub subject: WireUuid,
+    pub basis: PremiseBasisWire,
+}
+
+/// How a claim's subject was decided, as the memory's assertion records it.
+///
+/// - Chat "I adopted a dog" by Alice → `{"basis":"declared","agent":"creator"}`.
+/// - Code review "it leaks connections", it → payments-api →
+///   `{"basis":"composer","label":"pro_form"}`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "basis", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PremiseBasisWire {
+    /// The source context declares the agent the subject's words denote.
+    Declared { agent: DeclaredAgentView },
+    /// The composer named or resolved the referent: model-derived. `label`
+    /// is null when the role carries no reference label.
+    Composer { label: Option<ReferenceLabelView> },
+    /// No assertion of the memory records how the subject was decided: the
+    /// claim was written directly or projected from another memory.
+    Unrecorded,
+}
+
+/// One memory a premise judgement read.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PremiseMemoryWire {
+    pub memory: WireMemoryId,
+    pub extraction: PremiseExtractionWire,
+    /// The memory's facts bearing on the premise whose subject no reference
+    /// resolved; never evidence.
+    pub unresolved: u32,
+}
+
+/// Whether a memory's claims could be read as complete.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, serde_repr::Serialize_repr, serde_repr::Deserialize_repr,
+)]
+#[repr(u8)]
+pub enum PremiseExtractionWire {
+    /// Extraction ended: every claim of the memory is stored.
+    Settled = 1,
+    /// Extraction has not ended, or no pipeline is recorded.
+    Pending = 2,
+    /// Extraction failed: claims may be missing.
+    Failed = 3,
+    /// The memory's claims or assertions could not be read.
+    ReadFault = 4,
 }
 
 /// The read-time bits of [`MemoryResult::flags`] a recall decides; the

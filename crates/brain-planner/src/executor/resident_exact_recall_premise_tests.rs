@@ -1,13 +1,19 @@
+use brain_core::nodes::{DeclaredAgent, ReferenceLabel};
 use brain_core::{ClaimModality, EntityId, MemoryId, Polarity, PredicateId, StatementId};
 use brain_metadata::attribution::{
     AgentKinds, BoundSubject, ClaimBinding, ClaimValue, ExtractionState, HoldingClaim,
-    MemoryEvidence,
+    MemoryEvidence, Quantity, SubjectBasis, SubjectReferences, UnresolvedFact, UnresolvedRelation,
 };
-use brain_protocol::ops::memory::{PremiseStateWire, PremiseWire};
+use brain_protocol::ops::assertion_read::{DeclaredAgentView, ReferenceLabelView};
+use brain_protocol::ops::memory::{
+    PremiseBasisWire, PremiseContradictionWire, PremiseExtractionWire, PremiseStateWire,
+    PremiseUnknownWire, PremiseWire,
+};
 
 use super::{
-    ActHolder, Claim, Elements, Evidence, Placement, Possession, PremiseCheck, PremiseCue,
-    PremiseLexicon, PremiseState, Tie,
+    ActHolder, Claim, Contradiction, Elements, Evidence, Extraction, Placement, Possession,
+    PremiseCheck, PremiseClaim, PremiseCue, PremiseLexicon, PremiseMemory, PremiseState, ReadFault,
+    Tie, Unknown, Unresolved, Value,
 };
 use crate::plan::recall::{RecallSlots, SpelledRelation};
 use crate::query::RowPredicateSummary;
@@ -69,15 +75,25 @@ fn entities(bytes: &[u8]) -> Vec<EntityId> {
 fn cue(asked: &[u8]) -> PremiseCue {
     PremiseCue {
         asked: entities(asked),
+        values: Vec::new(),
     }
+}
+
+/// Whether `check` judged its premise contradicted, in any way.
+fn contradicted(check: &PremiseCheck) -> bool {
+    matches!(check.state(), PremiseState::Contradicted(_))
 }
 
 /// A claim of `subject` about nothing the cue can name.
 fn fact(subject: u8, predicate: u32) -> Claim {
     Claim {
+        statement: StatementId::new(),
         subject: entity(subject),
+        basis: SubjectBasis::Composer(Some(ReferenceLabel::Named)),
         predicate: PredicateId::from(predicate),
         object: None,
+        value: Value::Other,
+        single: false,
         denied: false,
         modality: ClaimModality::Actual,
         since: None,
@@ -88,6 +104,7 @@ fn fact(subject: u8, predicate: u32) -> Claim {
 fn about(subject: u8, predicate: u32, object: u8) -> Claim {
     Claim {
         object: Some(entity(object)),
+        value: Value::Entity(entity(object)),
         ..fact(subject, predicate)
     }
 }
@@ -118,14 +135,16 @@ fn dated(claim: Claim, at: u64) -> Claim {
 fn memory(claims: Vec<Claim>) -> Evidence {
     Evidence {
         memory: next_memory(),
+        extraction: Extraction::Settled,
         claims,
+        unresolved: Vec::new(),
     }
 }
 
 /// `claim` as the store reads it: a statement binding its subject, an agent.
 fn bound(claim: Claim) -> ClaimBinding {
     ClaimBinding::new(
-        StatementId::new(),
+        claim.statement,
         BoundSubject::Entity {
             id: claim.subject,
             agent: true,
@@ -247,7 +266,7 @@ fn another_subjects_claims_about_a_thing_the_cue_does_not_name_never_contradict(
         &unplaced(&[QADIR], Some(LEAVE_OFF)),
         &evidence,
     );
-    assert_ne!(asked.state(), PremiseState::Contradicted);
+    assert!(!contradicted(&asked), "{:?}", asked.state());
 }
 
 #[test]
@@ -261,7 +280,7 @@ fn another_holder_of_exactly_the_possessed_thing_in_two_memories_contradicts_the
             memory(vec![about(JOANNA, SEE, SCREENPLAY)]),
         ],
     );
-    assert_eq!(check.state(), PremiseState::Contradicted);
+    assert!(contradicted(&check), "{:?}", check.state());
     assert_eq!(check.found(), [entity(JOANNA)]);
     assert_eq!(
         PremiseWire::from(&check).state,
@@ -325,7 +344,7 @@ fn the_holders_own_denials_in_two_memories_contradict_its_premise() {
             memory(vec![denied(about(NATE, HAVE, TURTLES))]),
         ],
     );
-    assert_eq!(check.state(), PremiseState::Contradicted);
+    assert!(contradicted(&check), "{:?}", check.state());
     assert!(check.found().is_empty());
 }
 
@@ -353,7 +372,7 @@ fn the_strongest_answering_memory_supporting_the_premise_is_never_outweighed() {
             memory(vec![dated(denied(about(NATE, HAVE, TURTLES)), 20)]),
         ],
     );
-    assert_eq!(weaker.state(), PremiseState::Contradicted);
+    assert!(contradicted(&weaker), "{:?}", weaker.state());
 }
 
 #[test]
@@ -385,7 +404,7 @@ fn an_asked_relation_counts_only_claims_of_that_predicate_about_the_thing() {
         &role(&[CAROLINE], &[POTTERY_CLASS], Some(SIGN_UP_FOR)),
         &melanie_signed_up,
     );
-    assert_eq!(check.state(), PremiseState::Contradicted);
+    assert!(contradicted(&check), "{:?}", check.state());
     assert_eq!(check.found(), [entity(MELANIE)]);
     let other_relation = judged(
         &premise,
@@ -445,7 +464,7 @@ fn another_subjects_claims_contradict_though_the_holder_is_named_beside_them() {
             memory(vec![about(JOANNA, PLAN, SCREENPLAY)]),
         ],
     );
-    assert_eq!(check.state(), PremiseState::Contradicted);
+    assert!(contradicted(&check), "{:?}", check.state());
     assert_eq!(check.found(), [entity(JOANNA)]);
 }
 
@@ -539,7 +558,7 @@ fn denials_in_two_memories_contradict_a_presupposed_holding() {
             memory(vec![denied(about(NATE, HAVE, TURTLES))]),
         ],
     );
-    assert_eq!(check.state(), PremiseState::Contradicted);
+    assert!(contradicted(&check), "{:?}", check.state());
     assert!(check.found().is_empty());
 }
 
@@ -581,7 +600,7 @@ fn each_further_named_place_widens_the_answering_memories_read_by_one() {
     let slots = RecallSlots::unbound(RowPredicateSummary::Unfiltered);
     let premise = cue(&[MET, MOMA]);
     let judge = |hits: Vec<(f32, MemoryEvidence)>| {
-        PremiseCheck::of_slots(&premise, &slots, &Unrecorded, hits, |claims| claims)
+        PremiseCheck::of_slots(&premise, &slots, &Unrecorded, hits, Ok)
             .expect("two named places are judged")
             .state()
     };
@@ -809,6 +828,10 @@ impl PremiseLexicon for Unrecorded {
         false
     }
 
+    fn spells(&self, _: &str) -> bool {
+        false
+    }
+
     fn kind(&self, _: EntityId) -> Option<String> {
         None
     }
@@ -845,6 +868,10 @@ impl PremiseLexicon for Recorded {
         self.properties
             .iter()
             .any(|id| PredicateId::from(*id) == predicate)
+    }
+
+    fn spells(&self, _: &str) -> bool {
+        false
     }
 
     fn kind(&self, id: EntityId) -> Option<String> {
@@ -918,7 +945,7 @@ fn a_thing_another_person_alone_holds_contradicts_a_possessive_question_and_name
         &possessive(JOANNA, TURTLES, vec![tie(NATE, true, PERSON)]),
         &turtles_eat(),
     );
-    assert_eq!(check.state(), PremiseState::Contradicted);
+    assert!(contradicted(&check), "{:?}", check.state());
     assert_eq!(check.found(), [entity(NATE)]);
     assert_eq!(
         PremiseWire::from(&check).found,
@@ -1005,7 +1032,7 @@ fn two_people_keeping_things_of_one_name_never_contradict_either_possessive() {
         ),
         &turtles_eat(),
     );
-    assert_ne!(rivals.state(), PremiseState::Contradicted);
+    assert!(!contradicted(&rivals), "{:?}", rivals.state());
 }
 
 #[test]
@@ -1016,7 +1043,7 @@ fn a_tie_of_another_kind_or_no_recorded_kind_never_contradicts_a_possessive_ques
         &possessive(NATE, TURTLES, vec![tie(STORY, true, "thing")]),
         &turtles_eat(),
     );
-    assert_ne!(story.state(), PremiseState::Contradicted);
+    assert!(!contradicted(&story), "{:?}", story.state());
     let unknown = judged(
         &cue(&[JOANNA, TURTLES]),
         &possessive(
@@ -1029,14 +1056,14 @@ fn a_tie_of_another_kind_or_no_recorded_kind_never_contradicts_a_possessive_ques
         ),
         &turtles_eat(),
     );
-    assert_ne!(unknown.state(), PremiseState::Contradicted);
+    assert!(!contradicted(&unknown), "{:?}", unknown.state());
     // Another person only related to the thing contradicts nothing.
     let related = judged(
         &cue(&[NATE, TURTLES]),
         &possessive(NATE, TURTLES, vec![tie(JOANNA, false, PERSON)]),
         &turtles_eat(),
     );
-    assert_ne!(related.state(), PremiseState::Contradicted);
+    assert!(!contradicted(&related), "{:?}", related.state());
 }
 
 #[test]
@@ -1160,7 +1187,7 @@ fn a_rival_holding_two_memories_cite_contradicts_a_possessor_who_only_relates_to
         ),
         &joanna_feeds_turtles(),
     );
-    assert_eq!(check.state(), PremiseState::Contradicted);
+    assert!(contradicted(&check), "{:?}", check.state());
     assert_eq!(check.found(), [entity(NATE)]);
 }
 
@@ -1347,7 +1374,7 @@ fn another_person_alone_doing_what_the_cue_asks_in_two_answering_memories_contra
         &acted(JOANNA, WATCH, &[(NATE, PERSON)]),
         &nate_watched(2),
     );
-    assert_eq!(check.state(), PremiseState::Contradicted);
+    assert!(contradicted(&check), "{:?}", check.state());
     assert_eq!(check.found(), [entity(NATE)]);
     // An organization the cue places, another organization alone answering.
     let check = judged(
@@ -1365,7 +1392,7 @@ fn another_person_alone_doing_what_the_cue_asks_in_two_answering_memories_contra
             memory(vec![fact(COOK, LEAVE_OFF)]),
         ],
     );
-    assert_eq!(check.state(), PremiseState::Contradicted);
+    assert!(contradicted(&check), "{:?}", check.state());
     assert_eq!(check.found(), [entity(COOK)]);
 }
 
@@ -1403,7 +1430,7 @@ fn the_named_person_in_any_role_of_the_answering_claims_keeps_the_judgement() {
         &acted(JOANNA, WATCH, &[(NATE, PERSON)]),
         &evidence,
     );
-    assert_ne!(intends.state(), PremiseState::Contradicted);
+    assert!(!contradicted(&intends), "{:?}", intends.state());
 }
 
 #[test]
@@ -1435,7 +1462,7 @@ fn several_answering_subjects_or_one_of_another_kind_never_contradict_the_named_
         &acted(JOANNA, WATCH, &[(NATE, PERSON)]),
         &nate_watched(2),
     );
-    assert_ne!(named.state(), PremiseState::Contradicted);
+    assert!(!contradicted(&named), "{:?}", named.state());
 }
 
 #[test]
@@ -1484,5 +1511,368 @@ fn the_act_holder_is_one_placed_agent_and_its_answering_subjects_kinds() {
     assert_eq!(
         ActHolder::of(&entities(&[JOANNA, NATE]), &lexicon, &evidence),
         None
+    );
+}
+
+const ALICE: u8 = 40;
+const BOB: u8 = 41;
+const DOG: u8 = 42;
+const METFORMIN: u8 = 43;
+const PAYMENTS_API: u8 = 44;
+const CONNECTIONS: u8 = 45;
+const CAT: u8 = 46;
+const ADOPT: u32 = 40;
+const START: u32 = 41;
+const DOSE: u32 = 42;
+const LEAK: u32 = 43;
+
+/// `claim` with its subject decided on `basis`.
+fn on(basis: SubjectBasis, claim: Claim) -> Claim {
+    Claim { basis, ..claim }
+}
+
+/// A claim of `subject`'s single-valued property `predicate` holding the
+/// number `value`.
+fn measured(subject: u8, predicate: u32, value: i64) -> Claim {
+    Claim {
+        value: Value::Quantity(Quantity::Integer(value)),
+        single: true,
+        ..fact(subject, predicate)
+    }
+}
+
+/// A memory read as `extraction` holding `claims` and the facts `unresolved`
+/// whose subject no reference resolved.
+fn read_as(extraction: Extraction, claims: Vec<Claim>, unresolved: Vec<Unresolved>) -> Evidence {
+    Evidence {
+        extraction,
+        unresolved,
+        ..memory(claims)
+    }
+}
+
+/// A fact of the declared `predicate` about `object` whose subject no
+/// reference resolved.
+fn unresolved(predicate: u32, object: u8) -> Unresolved {
+    Unresolved {
+        predicate: Some(PredicateId::from(predicate)),
+        spelled: false,
+        object: Some(entity(object)),
+    }
+}
+
+#[test]
+fn a_holder_swapped_premise_is_contradicted_by_the_other_subject_with_its_claims() {
+    // Conversation: "Did Bob adopt the dog?" over two memories of Alice
+    // adopting it.
+    let first = memory(vec![about(ALICE, ADOPT, DOG)]);
+    let second = memory(vec![about(ALICE, ADOPT, DOG)]);
+    let statements = [first.claims[0].statement, second.claims[0].statement];
+    let check = judged(
+        &cue(&[BOB, DOG]),
+        &role(&[BOB], &[DOG], Some(ADOPT)),
+        &[first, second],
+    );
+    assert_eq!(
+        check.state(),
+        PremiseState::Contradicted(Contradiction::OtherSubject)
+    );
+    assert_eq!(check.found(), [entity(ALICE)]);
+    let rests_on: Vec<StatementId> = check
+        .claims()
+        .iter()
+        .map(|claim| claim.statement())
+        .collect();
+    assert_eq!(rests_on, statements);
+    assert!(check
+        .claims()
+        .iter()
+        .all(|claim| claim.subject() == entity(ALICE)));
+    let wire = PremiseWire::from(&check);
+    assert_eq!(wire.state, PremiseStateWire::Contradicted);
+    assert_eq!(
+        wire.contradiction,
+        Some(PremiseContradictionWire::OtherSubject)
+    );
+    assert_eq!(wire.found, vec![entity(ALICE).to_bytes()]);
+}
+
+#[test]
+fn evidence_only_through_an_unresolved_reference_leaves_the_premise_unknown() {
+    // Clinical note: "Did Maria start metformin?" over "She started
+    // metformin", nothing naming her, in each of two memories.
+    let premise = cue(&[MARIA, METFORMIN]);
+    let elements = role(&[MARIA], &[METFORMIN], Some(START));
+    let she = || {
+        read_as(
+            Extraction::Settled,
+            Vec::new(),
+            vec![unresolved(START, METFORMIN)],
+        )
+    };
+    let check = judged(&premise, &elements, &[she(), she()]);
+    assert_eq!(check.state(), PremiseState::Unknown(Unknown::Unresolved));
+    assert!(check.found().is_empty() && check.claims().is_empty());
+    assert_eq!(
+        check
+            .memories()
+            .iter()
+            .map(PremiseMemory::unresolved)
+            .collect::<Vec<_>>(),
+        [1, 1]
+    );
+    let wire = PremiseWire::from(&check);
+    assert_eq!(wire.state, PremiseStateWire::Unknown);
+    assert_eq!(wire.unknown, Some(PremiseUnknownWire::Unresolved));
+    // An unresolved fact of another relation or thing bears on nothing.
+    let unrelated = judged(
+        &premise,
+        &elements,
+        &[read_as(
+            Extraction::Settled,
+            Vec::new(),
+            vec![unresolved(DOSE, METFORMIN), unresolved(START, DOG)],
+        )],
+    );
+    assert_eq!(unrelated.state(), PremiseState::NoEvidence);
+    // A bound claim still decides beside an unresolved one.
+    let bound = judged(
+        &premise,
+        &elements,
+        &[read_as(
+            Extraction::Settled,
+            vec![about(MARIA, START, METFORMIN)],
+            vec![unresolved(START, METFORMIN)],
+        )],
+    );
+    assert_eq!(bound.state(), PremiseState::Supported);
+}
+
+#[test]
+fn a_claim_whose_subject_reference_is_unresolved_is_never_support() {
+    // Clinical note: the store binds a subject the reference record marks
+    // unresolved; the claim is read as no evidence about anyone.
+    let claim = about(MARIA, START, METFORMIN);
+    let held = MemoryEvidence::new(next_memory(), ExtractionState::Settled, vec![bound(claim)])
+        .with_references(SubjectReferences::new(
+            vec![(claim.statement, SubjectBasis::Unresolved)],
+            vec![UnresolvedFact::new(
+                UnresolvedRelation::Declared(PredicateId::from(START)),
+                Some(entity(METFORMIN)),
+                false,
+            )],
+        ));
+    let evidence = Evidence::read(Ok(held), &Unrecorded);
+    assert!(evidence.claims.is_empty());
+    let check = judged(
+        &cue(&[MARIA, METFORMIN]),
+        &role(&[MARIA], &[METFORMIN], Some(START)),
+        &[evidence],
+    );
+    assert_eq!(check.state(), PremiseState::Unknown(Unknown::Unresolved));
+}
+
+#[test]
+fn a_memory_whose_extraction_failed_leaves_the_premise_unknown_never_without_evidence() {
+    // Code review: "Did payments-api leak connections?" over a memory whose
+    // extraction failed.
+    let premise = cue(&[PAYMENTS_API, CONNECTIONS]);
+    let elements = role(&[PAYMENTS_API], &[CONNECTIONS], Some(LEAK));
+    let failed = judged(
+        &premise,
+        &elements,
+        &[read_as(Extraction::Failed, Vec::new(), Vec::new())],
+    );
+    assert_eq!(
+        failed.state(),
+        PremiseState::Unknown(Unknown::ExtractionFailed)
+    );
+    assert_eq!(
+        PremiseWire::from(&failed).unknown,
+        Some(PremiseUnknownWire::ExtractionFailed)
+    );
+    // Pending above the settled memory, or a read fault, is unknown too.
+    let pending = judged(
+        &premise,
+        &elements,
+        &[
+            read_as(Extraction::Pending, Vec::new(), Vec::new()),
+            memory(Vec::new()),
+        ],
+    );
+    assert_eq!(
+        pending.state(),
+        PremiseState::Unknown(Unknown::ExtractionPending)
+    );
+    let fault = Evidence::read(Err(ReadFault::new(next_memory())), &Unrecorded);
+    let unreadable = judged(&premise, &elements, &[fault]);
+    assert_eq!(
+        unreadable.state(),
+        PremiseState::Unknown(Unknown::ReadFault)
+    );
+    // A settled memory ranking first judges the premise without evidence.
+    let below = judged(
+        &premise,
+        &elements,
+        &[
+            memory(Vec::new()),
+            read_as(Extraction::Failed, Vec::new(), Vec::new()),
+        ],
+    );
+    assert_eq!(below.state(), PremiseState::NoEvidence);
+    // A bound claim of a failed memory's neighbour still supports.
+    let supported = judged(
+        &premise,
+        &elements,
+        &[
+            read_as(Extraction::Failed, Vec::new(), Vec::new()),
+            memory(vec![about(PAYMENTS_API, LEAK, CONNECTIONS)]),
+        ],
+    );
+    assert_eq!(supported.state(), PremiseState::Supported);
+}
+
+#[test]
+fn the_verdict_reports_each_claim_with_its_declared_or_model_derived_basis() {
+    // Code review: "Did payments-api leak connections?" — the service's own
+    // deploy note ("I leak connections under load", creator declared) and a
+    // review ("it leaks connections", it → payments-api by the composer).
+    let declared = memory(vec![on(
+        SubjectBasis::Declared(DeclaredAgent::Creator),
+        about(PAYMENTS_API, LEAK, CONNECTIONS),
+    )]);
+    let composer = memory(vec![on(
+        SubjectBasis::Composer(Some(ReferenceLabel::ProForm)),
+        about(PAYMENTS_API, LEAK, CONNECTIONS),
+    )]);
+    let check = judged(
+        &cue(&[PAYMENTS_API, CONNECTIONS]),
+        &role(&[PAYMENTS_API], &[CONNECTIONS], Some(LEAK)),
+        &[declared, composer],
+    );
+    assert_eq!(check.state(), PremiseState::Supported);
+    let bases: Vec<SubjectBasis> = check.claims().iter().map(PremiseClaim::basis).collect();
+    assert_eq!(
+        bases,
+        [
+            SubjectBasis::Declared(DeclaredAgent::Creator),
+            SubjectBasis::Composer(Some(ReferenceLabel::ProForm)),
+        ]
+    );
+    let wire = PremiseWire::from(&check);
+    let wire_bases: Vec<PremiseBasisWire> = wire.claims.iter().map(|claim| claim.basis).collect();
+    assert_eq!(
+        wire_bases,
+        [
+            PremiseBasisWire::Declared {
+                agent: DeclaredAgentView::Creator
+            },
+            PremiseBasisWire::Composer {
+                label: Some(ReferenceLabelView::ProForm)
+            },
+        ]
+    );
+    assert!(wire
+        .claims
+        .iter()
+        .all(|claim| claim.subject == entity(PAYMENTS_API).to_bytes()));
+    assert_eq!(wire.memories.len(), 2);
+    assert!(wire
+        .memories
+        .iter()
+        .all(|memory| memory.extraction == PremiseExtractionWire::Settled));
+}
+
+#[test]
+fn a_claim_read_from_the_store_takes_the_basis_its_memory_records() {
+    // Chat: Alice's "I adopted a dog", declared creator; a claim no
+    // assertion of the memory records is unrecorded.
+    let recorded = about(ALICE, ADOPT, DOG);
+    let written = about(ALICE, ADOPT, DOG);
+    let held = MemoryEvidence::new(
+        next_memory(),
+        ExtractionState::Settled,
+        vec![bound(recorded), bound(written)],
+    )
+    .with_references(SubjectReferences::new(
+        vec![(
+            recorded.statement,
+            SubjectBasis::Declared(DeclaredAgent::Creator),
+        )],
+        Vec::new(),
+    ));
+    let evidence = Evidence::read(Ok(held), &Unrecorded);
+    let bases: Vec<SubjectBasis> = evidence.claims.iter().map(|claim| claim.basis).collect();
+    assert_eq!(
+        bases,
+        [
+            SubjectBasis::Declared(DeclaredAgent::Creator),
+            SubjectBasis::Unrecorded
+        ]
+    );
+}
+
+#[test]
+fn a_single_valued_property_holding_another_value_contradicts_the_premise_by_value() {
+    // Clinical note: "Is Maria's dose 20 mg?" over "Maria's dose is 10 mg".
+    let premise = PremiseCue {
+        values: vec![Quantity::Integer(20)],
+        ..cue(&[MARIA])
+    };
+    let elements = role(&[MARIA], &[], Some(DOSE));
+    let ten = memory(vec![measured(MARIA, DOSE, 10)]);
+    let statement = ten.claims[0].statement;
+    let check = judged(&premise, &elements, &[ten]);
+    assert_eq!(
+        check.state(),
+        PremiseState::Contradicted(Contradiction::Value)
+    );
+    assert_eq!(
+        check
+            .claims()
+            .iter()
+            .map(PremiseClaim::statement)
+            .collect::<Vec<_>>(),
+        [statement]
+    );
+    assert_eq!(
+        PremiseWire::from(&check).contradiction,
+        Some(PremiseContradictionWire::Value)
+    );
+    // The same number as a decimal is the same value: supported.
+    let decimal = PremiseCue {
+        values: vec![Quantity::Decimal(10.0)],
+        ..cue(&[MARIA])
+    };
+    let same = judged(
+        &decimal,
+        &elements,
+        &[memory(vec![measured(MARIA, DOSE, 10)])],
+    );
+    assert_eq!(same.state(), PremiseState::Supported);
+    // A relation that holds many values at once never contradicts by value.
+    let many = judged(
+        &premise,
+        &elements,
+        &[memory(vec![Claim {
+            single: false,
+            ..measured(MARIA, DOSE, 10)
+        }])],
+    );
+    assert_eq!(many.state(), PremiseState::NoEvidence);
+    // An entity value is compared by id: Bob's one adopted pet being a cat
+    // contradicts "Did Bob adopt the dog?" by value.
+    let pet = Claim {
+        single: true,
+        ..about(BOB, ADOPT, CAT)
+    };
+    let other = judged(
+        &cue(&[BOB, DOG]),
+        &role(&[BOB], &[DOG], Some(ADOPT)),
+        &[memory(vec![pet])],
+    );
+    assert_eq!(
+        other.state(),
+        PremiseState::Contradicted(Contradiction::Value)
     );
 }

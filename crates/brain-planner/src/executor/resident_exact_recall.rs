@@ -8,7 +8,7 @@ use brain_core::nodes::{Attachment, CreatedAt, SourceContext};
 use brain_core::{EntityId, MemoryKind, PredicateId, StatementId};
 use brain_index::tantivy_shard::{tokenizer::lexical_terms, SpeakerCue};
 use brain_index::{LexicalGenerationIdentity, LexicalRetriever, RankedItem, RankedItemId};
-use brain_metadata::attribution::{memory_evidence, ExtractionState, MemoryEvidence};
+use brain_metadata::attribution::{memory_evidence, subject_references};
 use brain_metadata::cascade::ForgetGrace;
 use brain_metadata::schema::predicate::predicate_get;
 use brain_metadata::space_usage::{
@@ -25,8 +25,8 @@ use brain_metadata::tables::statement::{
     subject_kind_byte, OpenStatementRows, StatementMetadata, STATEMENTS_BY_EVIDENCE_TABLE,
 };
 use brain_metadata::{
-    predicate_lookup_by_qname, DeclScope, EventPostingTime, PredicateOpError, QUESTION_PREDICATE,
-    RELATION_DOCUMENT_PREDICATE,
+    predicate_lookup_by_qname, DeclScope, EventPostingTime, PredicateOpError, SpaceAssertionTable,
+    QUESTION_PREDICATE, RELATION_DOCUMENT_PREDICATE,
 };
 use brain_protocol::envelope::response::{
     RecallTraceDiagnostics, RecallTraceScore, RecallTraceScorerPromotion,
@@ -120,7 +120,7 @@ use lexical::{
 };
 use occurrences::OccurrenceRead;
 pub use premise::PremiseCheck;
-use premise::{PremiseCue, StoredLexicon, PREMISE_HITS};
+use premise::{EvidenceRead, PremiseCue, ReadFault, StoredLexicon, PREMISE_HITS};
 
 /// The most claims of one unanswered candidate its premise judgement reads.
 const CLAIM_READS: usize = 64;
@@ -3560,19 +3560,41 @@ impl ResidentSpaceUse {
                             },
                         );
                         let premise_cue = PremiseCue::of(slots);
-                        let claims = |hit: &ResidentMemoryHit| {
+                        let space = self.identity();
+                        // A memory's claims, with the references its assertions record
+                        // for their subjects; any fault reads as a read fault.
+                        let mut claims = |hit: &ResidentMemoryHit| -> EvidenceRead {
                             let scope =
                                 RowScope::from_bytes(hit.row.namespace_id, hit.row.space_id_bytes);
                             let memory = hit.row.memory_id();
-                            // A read fault reads as a memory holding no claim.
-                            memory_evidence(txn, scope, memory, CLAIM_READS).unwrap_or_else(|_| {
-                                MemoryEvidence::new(memory, ExtractionState::Pending, Vec::new())
-                            })
+                            let fault = ReadFault::new(memory);
+                            let held = memory_evidence(txn, scope, memory, CLAIM_READS)
+                                .map_err(|_| fault)?;
+                            let keys = payload_keys
+                                .for_subject(context, hit.row.subject())
+                                .map_err(|_| fault)?;
+                            let whole;
+                            let text = if hit.text.len() == hit.row.text_size as usize {
+                                hit.text.as_str()
+                            } else {
+                                whole = self
+                                    .read_text(txn, &hit.row, keys)
+                                    .ok()
+                                    .flatten()
+                                    .ok_or(fault)?;
+                                whole.as_str()
+                            };
+                            let assertions =
+                                SpaceAssertionTable::for_generation(space, scope.namespace(), keys);
+                            let references =
+                                subject_references(txn, &assertions, &hit.row, text, held.claims())
+                                    .map_err(|_| fault)?;
+                            Ok(held.with_references(references))
                         };
                         if relevance == Relevance::NoMatch {
                             judged_premise =
                                 PremiseCheck::of_unanswered(&premise_cue, slots, &lexicon, || {
-                                    hits.iter().take(PREMISE_HITS).map(claims).collect()
+                                    hits.iter().take(PREMISE_HITS).map(&mut claims).collect()
                                 });
                             hits.clear();
                         } else {

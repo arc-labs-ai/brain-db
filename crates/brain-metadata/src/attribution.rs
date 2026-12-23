@@ -56,8 +56,9 @@ mod claim_binding;
 
 pub use agency::{AgencyReadError, AgentKinds, HoldingRange};
 pub use claim_binding::{
-    memory_evidence, object_claims, BoundSubject, ClaimBinding, ClaimReadError, ClaimTime,
-    ClaimValue, ExtractionState, Literal, MemoryEvidence, Quantity, UnboundReason,
+    memory_evidence, object_claims, subject_references, BoundSubject, ClaimBinding, ClaimReadError,
+    ClaimTime, ClaimValue, ExtractionState, Literal, MemoryEvidence, Quantity, SubjectBasis,
+    SubjectReferences, UnboundReason, UnresolvedFact, UnresolvedRelation,
 };
 
 /// What a memory's stored rows say about which entities it concerns.

@@ -4,7 +4,11 @@
 use brain_core::nodes::source_context::SourceIdentity;
 use brain_core::nodes::{AgentKind, SourceContext, SourceContextParts, SourceKind, UtteranceParts};
 use brain_protocol::ops::assertion_read::SourceContextView;
-use brain_protocol::ops::memory::{PremiseStateWire, PremiseWire};
+use brain_protocol::ops::assertion_read::{DeclaredAgentView, ReferenceLabelView};
+use brain_protocol::ops::memory::{
+    PremiseBasisWire, PremiseClaimWire, PremiseContradictionWire, PremiseExtractionWire,
+    PremiseMemoryWire, PremiseStateWire, PremiseUnknownWire, PremiseWire,
+};
 use ciborium::value::Value;
 
 fn agent(name: &str) -> SourceIdentity {
@@ -114,6 +118,10 @@ fn a_premise_round_trips_with_its_entity_ids() {
         state: PremiseStateWire::Contradicted,
         asked: vec![[1; 16]],
         found: vec![[2; 16], [3; 16]],
+        contradiction: Some(PremiseContradictionWire::OtherSubject),
+        unknown: None,
+        claims: Vec::new(),
+        memories: Vec::new(),
     };
     let decoded: PremiseWire = ciborium::from_reader(cbor(&premise).as_slice()).unwrap();
     assert_eq!(decoded, premise);
@@ -125,6 +133,10 @@ fn a_contested_premise_is_state_four_on_the_wire() {
         state: PremiseStateWire::Contested,
         asked: vec![[1; 16]],
         found: vec![[1; 16]],
+        contradiction: None,
+        unknown: None,
+        claims: Vec::new(),
+        memories: Vec::new(),
     };
     let bytes = cbor(&premise);
     let value: ciborium::Value = ciborium::from_reader(bytes.as_slice()).unwrap();
@@ -146,4 +158,117 @@ fn the_contested_hit_flag_is_bit_four_beside_stale() {
     use brain_protocol::ops::memory::recall_hit_flags::{CONTESTED, STALE};
     assert_eq!(STALE, 0x8);
     assert_eq!(CONTESTED, 0x10);
+}
+
+/// The value at `key` of the CBOR map `value`.
+fn field<'a>(value: &'a Value, key: &str) -> &'a Value {
+    value
+        .as_map()
+        .and_then(|map| map.iter().find(|(name, _)| name.as_text() == Some(key)))
+        .map(|(_, value)| value)
+        .unwrap_or_else(|| panic!("{key} in {value:?}"))
+}
+
+#[test]
+fn a_premise_names_each_claim_it_rests_on_with_its_declared_or_model_derived_basis() {
+    // Code review: one claim of payments-api declared by the creator, one the
+    // composer resolved from "it".
+    let premise = PremiseWire {
+        state: PremiseStateWire::Supported,
+        asked: vec![[1; 16]],
+        found: vec![[1; 16]],
+        contradiction: None,
+        unknown: None,
+        claims: vec![
+            PremiseClaimWire {
+                statement: [7; 16],
+                memory: 11,
+                subject: [1; 16],
+                basis: PremiseBasisWire::Declared {
+                    agent: DeclaredAgentView::Creator,
+                },
+            },
+            PremiseClaimWire {
+                statement: [8; 16],
+                memory: 12,
+                subject: [1; 16],
+                basis: PremiseBasisWire::Composer {
+                    label: Some(ReferenceLabelView::ProForm),
+                },
+            },
+        ],
+        memories: vec![PremiseMemoryWire {
+            memory: 11,
+            extraction: PremiseExtractionWire::Settled,
+            unresolved: 0,
+        }],
+    };
+    let bytes = cbor(&premise);
+    let decoded: PremiseWire = ciborium::from_reader(bytes.as_slice()).unwrap();
+    assert_eq!(decoded, premise);
+    let value: Value = ciborium::from_reader(bytes.as_slice()).unwrap();
+    let Value::Array(claims) = field(&value, "claims") else {
+        panic!("claims are an array");
+    };
+    let declared = field(&claims[0], "basis");
+    assert_eq!(field(declared, "basis"), &Value::Text("declared".into()));
+    assert_eq!(field(declared, "agent"), &Value::Text("creator".into()));
+    let composer = field(&claims[1], "basis");
+    assert_eq!(field(composer, "basis"), &Value::Text("composer".into()));
+    assert_eq!(field(composer, "label"), &Value::Text("pro_form".into()));
+    let keys = keys(&bytes);
+    assert!(
+        !keys
+            .iter()
+            .any(|key| key == "contradiction" || key == "unknown"),
+        "{keys:?}"
+    );
+}
+
+#[test]
+fn an_unknown_premise_is_state_five_with_its_reason_and_the_memories_read() {
+    // Clinical note: "She started metformin", nothing naming her.
+    let premise = PremiseWire {
+        state: PremiseStateWire::Unknown,
+        asked: vec![[1; 16]],
+        found: Vec::new(),
+        contradiction: None,
+        unknown: Some(PremiseUnknownWire::Unresolved),
+        claims: Vec::new(),
+        memories: vec![PremiseMemoryWire {
+            memory: 3,
+            extraction: PremiseExtractionWire::Failed,
+            unresolved: 1,
+        }],
+    };
+    let bytes = cbor(&premise);
+    let value: Value = ciborium::from_reader(bytes.as_slice()).unwrap();
+    assert_eq!(field(&value, "state"), &Value::Integer(5.into()));
+    assert_eq!(field(&value, "unknown"), &Value::Integer(1.into()));
+    let Value::Array(memories) = field(&value, "memories") else {
+        panic!("memories are an array");
+    };
+    assert_eq!(field(&memories[0], "extraction"), &Value::Integer(3.into()));
+    assert_eq!(field(&memories[0], "unresolved"), &Value::Integer(1.into()));
+    let decoded: PremiseWire = ciborium::from_reader(bytes.as_slice()).unwrap();
+    assert_eq!(decoded, premise);
+}
+
+#[test]
+fn a_value_contradiction_is_reason_two_on_the_wire() {
+    // Clinical note: "Is Maria's dose 20 mg?" over a dose of 10 mg.
+    let premise = PremiseWire {
+        state: PremiseStateWire::Contradicted,
+        asked: vec![[1; 16]],
+        found: Vec::new(),
+        contradiction: Some(PremiseContradictionWire::Value),
+        unknown: None,
+        claims: Vec::new(),
+        memories: Vec::new(),
+    };
+    let bytes = cbor(&premise);
+    let value: Value = ciborium::from_reader(bytes.as_slice()).unwrap();
+    assert_eq!(field(&value, "contradiction"), &Value::Integer(2.into()));
+    let decoded: PremiseWire = ciborium::from_reader(bytes.as_slice()).unwrap();
+    assert_eq!(decoded, premise);
 }

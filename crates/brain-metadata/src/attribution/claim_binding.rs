@@ -11,6 +11,10 @@
 //! "no claim binds the subject" is evidence only once extraction has ended.
 
 use brain_core::nodes::statement::{Statement, StatementObject, StatementValue, SubjectRef};
+use brain_core::nodes::{
+    Assertion, DeclaredAgent, Modality, Polarity as AssertionPolarity, PredicateResolution,
+    ReferenceLabel, ReferenceResolution, Role, StructuralSlot,
+};
 use brain_core::{
     ClaimModality, EntityId, MemoryId, Polarity, PredicateId, StatedTime, StatementId,
 };
@@ -19,7 +23,11 @@ use redb::ReadableTable;
 
 use super::agency::{AgencyReadError, AgentKinds};
 use crate::entity::ops::{entity_identity_get, EntityOpError};
+use crate::space_assertion::{
+    entity, fillers, subject_entity, AssertionProjection, AssertionTableError, SpaceAssertionTable,
+};
 use crate::statement::{statement_get, StatementOpError};
+use crate::tables::memory::MemoryMetadata;
 use crate::tables::statement::{STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_BY_OBJECT_ENTITY_TABLE};
 use crate::{
     read_pipeline, MemoryPipeline, PipelineStageState, RowScope, SettlementError, Stage, WriteKey,
@@ -291,6 +299,7 @@ pub struct MemoryEvidence {
     memory: MemoryId,
     extraction: ExtractionState,
     claims: Vec<ClaimBinding>,
+    references: SubjectReferences,
 }
 
 impl MemoryEvidence {
@@ -304,7 +313,36 @@ impl MemoryEvidence {
             memory,
             extraction,
             claims,
+            references: SubjectReferences {
+                bases: Vec::new(),
+                unresolved: Vec::new(),
+            },
         }
+    }
+
+    /// This evidence with the subject references its memory's assertions
+    /// record.
+    #[must_use]
+    pub fn with_references(mut self, references: SubjectReferences) -> Self {
+        self.references = references;
+        self
+    }
+
+    /// How the subject of the claim `statement` was decided in this memory;
+    /// [`SubjectBasis::Unrecorded`] when no assertion of the memory records it.
+    #[must_use]
+    pub fn basis(&self, statement: StatementId) -> SubjectBasis {
+        self.references
+            .bases
+            .iter()
+            .find(|(id, _)| *id == statement)
+            .map_or(SubjectBasis::Unrecorded, |(_, basis)| *basis)
+    }
+
+    /// The facts the memory states whose subject no reference resolved.
+    #[must_use]
+    pub fn unresolved(&self) -> &[UnresolvedFact] {
+        &self.references.unresolved
     }
 
     #[must_use]
@@ -354,6 +392,8 @@ pub enum ClaimReadError {
     Settlement(#[from] SettlementError),
     #[error("agent kinds read: {0}")]
     Agency(#[from] AgencyReadError),
+    #[error("assertion set read: {0}")]
+    Assertion(#[from] AssertionTableError),
 }
 
 /// The evidence `memory` holds in the space `scope`: its extraction state and
@@ -526,6 +566,204 @@ fn bind(statement: &Statement, subject: BoundSubject) -> ClaimBinding {
             .valid_from_unix_nanos
             .or(statement.event_at_unix_nanos),
     )
+}
+
+/// How the subject of a claim was decided, as the assertion of the memory
+/// that projected the claim records it.
+///
+/// - Chat "I adopted a dog" by Alice → `declared(creator)`.
+/// - Code review "it leaks connections", it → payments-api → `composer(pro_form)`.
+/// - A claim written directly, with no assertion of the memory → `unrecorded`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SubjectBasis {
+    /// The source context declares the agent the subject's words denote.
+    Declared(DeclaredAgent),
+    /// The composer named or resolved the referent: model-derived. `None`
+    /// when the subject's role carries no reference label.
+    Composer(Option<ReferenceLabel>),
+    /// No reference resolved the subject's words.
+    Unresolved,
+    /// No assertion of the memory records how the subject was decided.
+    Unrecorded,
+}
+
+impl SubjectBasis {
+    /// The basis the reference record `reference` gives a bound subject.
+    fn of(reference: Option<&brain_core::nodes::RoleReference>) -> Self {
+        match reference {
+            None => Self::Composer(None),
+            Some(reference) => match reference.resolution() {
+                ReferenceResolution::Declared(agent) => Self::Declared(agent),
+                ReferenceResolution::Composer => Self::Composer(Some(reference.label())),
+                ReferenceResolution::Unresolved => Self::Unresolved,
+            },
+        }
+    }
+
+    /// Whether a claim with this basis binds its subject: every basis but
+    /// [`Self::Unresolved`].
+    #[must_use]
+    pub const fn binds(self) -> bool {
+        !matches!(self, Self::Unresolved)
+    }
+}
+
+/// The relation of a fact whose subject no reference resolved.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum UnresolvedRelation {
+    /// A predicate the schema declares.
+    Declared(PredicateId),
+    /// An open predicate, by the base form the composer gave it.
+    Open(Box<str>),
+}
+
+/// An actual, unnested fact a memory states whose subject is cited words no
+/// reference resolved ("she adopted the dog", nothing naming her). It files
+/// no claim and is never evidence about anyone; it only shows that the memory
+/// says something its claims cannot attribute.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UnresolvedFact {
+    relation: UnresolvedRelation,
+    object: Option<EntityId>,
+    denied: bool,
+}
+
+impl UnresolvedFact {
+    #[must_use]
+    pub const fn new(relation: UnresolvedRelation, object: Option<EntityId>, denied: bool) -> Self {
+        Self {
+            relation,
+            object,
+            denied,
+        }
+    }
+
+    #[must_use]
+    pub const fn relation(&self) -> &UnresolvedRelation {
+        &self.relation
+    }
+
+    /// The entity the fact's object names, when it names one.
+    #[must_use]
+    pub const fn object(&self) -> Option<EntityId> {
+        self.object
+    }
+
+    #[must_use]
+    pub const fn denied(&self) -> bool {
+        self.denied
+    }
+
+    /// The unresolved fact `assertion` states, when it is an actual, unnested
+    /// fact with a predicate whose subject role holds no entity.
+    fn of(assertion: &Assertion) -> Option<Self> {
+        if assertion.nested()
+            || assertion.modality() != Modality::Actual
+            || subject_entity(assertion).is_some()
+            || !assertion
+                .roles()
+                .iter()
+                .any(|role| matches!(role, Role::Subject(_)))
+        {
+            return None;
+        }
+        let relation = match assertion.predicate()?.resolution() {
+            PredicateResolution::Declared(id) => UnresolvedRelation::Declared(id),
+            PredicateResolution::Open => {
+                UnresolvedRelation::Open(assertion.predicate()?.base_form().into())
+            }
+        };
+        let object = fillers(assertion)
+            .find(|(slot, _)| *slot == StructuralSlot::Object)
+            .and_then(|(_, filler)| entity(filler));
+        Some(Self::new(
+            relation,
+            object,
+            assertion.polarity() == AssertionPolarity::Negative,
+        ))
+    }
+}
+
+/// What a memory's assertions record about its claims' subjects: how each
+/// claim's subject was decided, and the facts whose subject nothing resolved.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SubjectReferences {
+    bases: Vec<(StatementId, SubjectBasis)>,
+    unresolved: Vec<UnresolvedFact>,
+}
+
+impl SubjectReferences {
+    #[must_use]
+    pub const fn new(
+        bases: Vec<(StatementId, SubjectBasis)>,
+        unresolved: Vec<UnresolvedFact>,
+    ) -> Self {
+        Self { bases, unresolved }
+    }
+}
+
+/// The subject references the assertion set of `source` records for
+/// `claims`, its live claims, read through `assertions` with the memory's
+/// `text`. A claim's basis is the reference record of the first role of its
+/// projecting assertion that the claim's subject fills; a claim no assertion
+/// of the memory projects is unrecorded. A memory with no stored assertion
+/// set records nothing.
+///
+/// - Chat "I adopted a dog" by Alice → `[(adopt, declared(creator))]`.
+/// - Chat "she adopted the dog", nothing naming her → no basis, one
+///   unresolved fact `adopt · dog`.
+///
+/// # Errors
+///
+/// [`ClaimReadError`] when the assertion set or a projection row cannot be
+/// read or opened.
+pub fn subject_references(
+    rtxn: &redb::ReadTransaction,
+    assertions: &SpaceAssertionTable<'_>,
+    source: &MemoryMetadata,
+    text: &str,
+    claims: &[ClaimBinding],
+) -> Result<SubjectReferences, ClaimReadError> {
+    let memory = source.memory_id();
+    let Some((_, rows)) = assertions.read(rtxn, memory, source.subject(), text)? else {
+        return Ok(SubjectReferences::default());
+    };
+    let mut bases = Vec::with_capacity(claims.len());
+    let mut projecting: Vec<u32> = Vec::new();
+    for claim in claims {
+        let Some(subject) = claim.bound_entity() else {
+            continue;
+        };
+        for (_, origin) in AssertionProjection::Statement(claim.statement()).sources(
+            rtxn,
+            &[memory],
+            rows.assertions().len().max(1),
+        )? {
+            if !projecting.contains(&origin.ordinal()) {
+                projecting.push(origin.ordinal());
+            }
+            let Some(row) = rows.rows().find(|row| row.id() == origin) else {
+                continue;
+            };
+            if bases.iter().any(|(id, _)| *id == claim.statement()) {
+                continue;
+            }
+            if let Some((_, filler)) =
+                fillers(row.assertion()).find(|(_, filler)| entity(filler) == Some(subject))
+            {
+                bases.push((
+                    claim.statement(),
+                    SubjectBasis::of(filler.reference.as_ref()),
+                ));
+            }
+        }
+    }
+    let unresolved = rows
+        .rows()
+        .filter(|row| !projecting.contains(&row.id().ordinal()))
+        .filter_map(|row| UnresolvedFact::of(row.assertion()))
+        .collect();
+    Ok(SubjectReferences::new(bases, unresolved))
 }
 
 #[cfg(test)]
