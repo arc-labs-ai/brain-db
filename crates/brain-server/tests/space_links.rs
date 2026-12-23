@@ -3,8 +3,8 @@
 //! An ENCODE into a created space queues its memory for links in the
 //! space's generation. The link worker settles each queued memory's two
 //! stages, AutoEdges (`SimilarTo` to memories of the same subject whose
-//! vectors are close) and TemporalEdges (`FollowedBy` from the same subject's
-//! previous memory of the session, when it is on the same topic), commits
+//! vectors the space's calibration relates) and TemporalEdges (`FollowedBy`
+//! from the same subject's previous memory of the session), commits
 //! them as one record per batch, and delivers one lifecycle completion with
 //! its edge count per stage and memory to the space's subscribers. Edges
 //! never cross a space, a namespace or a subject.
@@ -31,9 +31,9 @@ mod support_extraction_provider;
 mod support_harness;
 
 use support_derived::{
-    active_records, all_memory_edges, declare_schema, edges_from, embed_queue_len,
+    active_records, all_memory_edges, calibrate, declare_schema, edges_from, embed_queue_len,
     extraction_queue_len, link_queue_len, memory_bytes, only_event, open_copy, Client, Space,
-    Subscription, POLL_DEADLINE, POLL_INTERVAL,
+    Subscription, ORTHOGONAL, POLL_DEADLINE, POLL_INTERVAL,
 };
 use support_harness::{start_with_real_keystore_from_config, KeywordDispatcher, Server};
 
@@ -92,18 +92,31 @@ async fn link_stages_settle_in_their_space_and_edges_stay_there() {
     support_harness::install_multi_namespace_bounds();
     let data_dir = tempfile::tempdir().expect("isolated data directory");
     let provider = support_compose::composer().await;
-    let server = support_compose::start_with_statement_vectors(
-        data_dir.path(),
-        &[NAMESPACE, OTHER_NAMESPACE],
-        &provider,
-        keyword_dispatcher(),
-        |_| {},
-    )
-    .await;
+    let start = || {
+        support_compose::start_with_statement_vectors(
+            data_dir.path(),
+            &[NAMESPACE, OTHER_NAMESPACE],
+            &provider,
+            keyword_dispatcher(),
+            |_| {},
+        )
+    };
+    let server = start().await;
     let mut svc = Client::connect(&server, &[NAMESPACE, OTHER_NAMESPACE]).await;
     for space in [TARGET, SIBLING, NAMESAKE] {
         svc.create_space(space, SUBJECT).await;
     }
+    // A space relates vectors only once it knows its own arbitrary pairs.
+    drop(svc);
+    server.stop().await;
+    calibrate(
+        data_dir.path(),
+        &[TARGET, SIBLING, NAMESAKE],
+        MODEL,
+        ORTHOGONAL,
+    );
+    let server = start().await;
+    let mut svc = Client::connect(&server, &[NAMESPACE, OTHER_NAMESPACE]).await;
     declare_extraction(&server, TARGET).await;
     let mut target_events = Subscription::open(&server, TARGET).await;
     let mut extraction_events = Subscription::open(&server, TARGET).await;
@@ -144,9 +157,9 @@ async fn link_stages_settle_in_their_space_and_edges_stay_there() {
         "{pair:?} {events:?}"
     );
     assert_eq!(temporal(a), 0, "A has no predecessor: {events:?}");
-    assert_eq!(temporal(b), 1, "A precedes B on one topic: {events:?}");
+    assert_eq!(temporal(b), 1, "A precedes B in the session: {events:?}");
     assert_eq!(auto(c), 0, "nothing else is about lunch: {events:?}");
-    assert_eq!(temporal(c), 0, "B precedes C on another topic: {events:?}");
+    assert_eq!(temporal(c), 1, "B precedes C in the session: {events:?}");
     assert_eq!(
         (auto(d), temporal(d)),
         (0, 0),
@@ -230,11 +243,12 @@ async fn link_stages_settle_in_their_space_and_edges_stay_there() {
                 (a, EdgeKind::FollowedBy as u8, b),
                 (a, EdgeKind::SimilarTo as u8, b),
                 (b, EdgeKind::SimilarTo as u8, a),
+                (b, EdgeKind::FollowedBy as u8, c),
             ];
             expected.sort_unstable();
             expected
         },
-        "C and D are linked to nothing"
+        "C only follows B, and D is linked to nothing"
     );
     assert_eq!(link_queue_len(&target), 0);
     for (space, memory) in [(SIBLING, e), (NAMESAKE, f)] {

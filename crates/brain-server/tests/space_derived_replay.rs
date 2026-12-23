@@ -29,9 +29,9 @@ mod support_harness;
 
 use brain_server::shard::ShardSpawnConfig;
 use support_derived::{
-    active_records, control_store, declare_fixture_vocabulary, edges_from, embed_queue_len,
-    entity_vectors, hint_pending, link_queue_len, only_event, open_copy, wal_batches, Client,
-    Space, Subscription, POLL_DEADLINE, POLL_INTERVAL,
+    active_records, calibrate, control_store, declare_fixture_vocabulary, edges_from,
+    embed_queue_len, entity_vectors, hint_pending, link_queue_len, only_event, open_copy,
+    wal_batches, Client, Space, Subscription, ORTHOGONAL, POLL_DEADLINE, POLL_INTERVAL,
 };
 use support_harness::{
     start_with_real_keystore_with_dispatcher,
@@ -223,6 +223,7 @@ async fn a_link_record_synced_before_a_crash_replays_once() {
         server.stop().await;
         a
     };
+    calibrate(data_dir.path(), &[TARGET], MODEL, ORTHOGONAL);
     assert_eq!(
         wal_batches(data_dir.path(), WalRecordKind::SpaceLink).len(),
         1
@@ -302,7 +303,8 @@ async fn a_link_record_synced_before_a_crash_replays_once() {
         .memory_id;
     let seen = events.link_events(&[c]).await;
     assert_eq!(only_event(&seen, c, LifecycleStage::AutoEdges).count, 0);
-    assert_eq!(only_event(&seen, c, LifecycleStage::TemporalEdges).count, 0);
+    // C follows B in the session, on whatever topic.
+    assert_eq!(only_event(&seen, c, LifecycleStage::TemporalEdges).count, 1);
     drop(svc);
     server.stop().await;
     let db = brain_metadata::MetadataDb::open(&records).expect("open records");

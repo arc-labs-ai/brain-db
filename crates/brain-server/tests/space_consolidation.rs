@@ -37,8 +37,8 @@ mod support_derived;
 mod support_harness;
 
 use support_derived::{
-    active_records, control_store, hint_pending, open_copy, Client, Space, Subscription,
-    POLL_DEADLINE, POLL_INTERVAL,
+    active_records, calibrate, control_store, hint_pending, open_copy, Client, Space, Subscription,
+    ORTHOGONAL, POLL_DEADLINE, POLL_INTERVAL,
 };
 use support_harness::{
     start_with_configured_provider, start_with_real_keystore_and_provider, KeywordDispatcher,
@@ -418,22 +418,29 @@ async fn near_duplicates_consolidate_into_a_summary_said_at_its_latest_source_an
         }
     })
     .await;
-    let server = start_with_real_keystore_and_provider(
-        data_dir.path(),
-        KeywordDispatcher::new(KEYWORDS, MODEL),
-        ProviderKey {
-            namespace: NAMESPACE,
-            provider: "openai",
-            base_url: &provider.base_url,
-            model: "fixture-chat",
-            api_key: API_KEY,
-        },
-    )
-    .await;
+    let start = || {
+        start_with_real_keystore_and_provider(
+            data_dir.path(),
+            KeywordDispatcher::new(KEYWORDS, MODEL),
+            ProviderKey {
+                namespace: NAMESPACE,
+                provider: "openai",
+                base_url: &provider.base_url,
+                model: "fixture-chat",
+                api_key: API_KEY,
+            },
+        )
+    };
+    let server = start().await;
     let mut svc = Client::connect(&server, &[NAMESPACE]).await;
     for space in [TARGET, SIBLING] {
         svc.create_space(space, SUBJECT).await;
     }
+    drop(svc);
+    server.stop().await;
+    calibrate(data_dir.path(), &[TARGET, SIBLING], MODEL, ORTHOGONAL);
+    let server = start().await;
+    let mut svc = Client::connect(&server, &[NAMESPACE]).await;
     let mut target_events = Subscription::open(&server, TARGET).await;
     let mut sibling_events = Subscription::open(&server, SIBLING).await;
 
@@ -721,20 +728,27 @@ async fn a_summary_cut_off_at_its_budget_fails_visibly_then_gives_the_cluster_up
         }
     })
     .await;
-    let server = start_with_real_keystore_and_provider(
-        data_dir.path(),
-        KeywordDispatcher::new(KEYWORDS, MODEL),
-        ProviderKey {
-            namespace: NAMESPACE,
-            provider: "openai",
-            base_url: &provider.base_url,
-            model: "fixture-chat",
-            api_key: API_KEY,
-        },
-    )
-    .await;
+    let start = || {
+        start_with_real_keystore_and_provider(
+            data_dir.path(),
+            KeywordDispatcher::new(KEYWORDS, MODEL),
+            ProviderKey {
+                namespace: NAMESPACE,
+                provider: "openai",
+                base_url: &provider.base_url,
+                model: "fixture-chat",
+                api_key: API_KEY,
+            },
+        )
+    };
+    let server = start().await;
     let mut svc = Client::connect(&server, &[NAMESPACE]).await;
     svc.create_space(TARGET, SUBJECT).await;
+    drop(svc);
+    server.stop().await;
+    calibrate(data_dir.path(), &[TARGET], MODEL, ORTHOGONAL);
+    let server = start().await;
+    let mut svc = Client::connect(&server, &[NAMESPACE]).await;
     let mut events = Subscription::open(&server, TARGET).await;
     for text in [INVOICE, INVOICE_AGAIN] {
         let written = svc.encode(TARGET, SUBJECT, text).await;
@@ -903,34 +917,36 @@ fn domain_reply(request: &str) -> String {
 async fn consolidated_summaries_are_derived_and_every_recall_candidate_is_accounted() {
     let data_dir = tempfile::tempdir().expect("isolated data directory");
     let provider = FixtureProvider::start(domain_reply).await;
-    let server = start_with_configured_provider(
-        data_dir.path(),
-        KeywordDispatcher::new(
-            &[
-                ("export", 0),
-                ("defect", 0),
-                ("dizziness", 1),
-                ("vertigo", 1),
-                ("vibration", 2),
-                ("tremor", 2),
-            ],
-            MODEL,
-        ),
-        ProviderKey {
-            namespace: NAMESPACE,
-            provider: "openai",
-            base_url: &provider.base_url,
-            model: "fixture-chat",
-            api_key: API_KEY,
-        },
-        |spawn| {
-            spawn.with_fixture_classifier(Arc::new(NamedDetections {
-                label: "named referent",
-                names: &["Dana Ortiz", "Amara Singh", "Pump P-7"],
-            }))
-        },
-    )
-    .await;
+    let start = || {
+        start_with_configured_provider(
+            data_dir.path(),
+            KeywordDispatcher::new(
+                &[
+                    ("export", 0),
+                    ("defect", 0),
+                    ("dizziness", 1),
+                    ("vertigo", 1),
+                    ("vibration", 2),
+                    ("tremor", 2),
+                ],
+                MODEL,
+            ),
+            ProviderKey {
+                namespace: NAMESPACE,
+                provider: "openai",
+                base_url: &provider.base_url,
+                model: "fixture-chat",
+                api_key: API_KEY,
+            },
+            |spawn| {
+                spawn.with_fixture_classifier(Arc::new(NamedDetections {
+                    label: "named referent",
+                    names: &["Dana Ortiz", "Amara Singh", "Pump P-7"],
+                }))
+            },
+        )
+    };
+    let server = start().await;
     let grant = bits::STANDARD_SPACE | bits::SCHEMA_UPLOAD;
     let token = server.mint_with_may_act(
         "svc",
@@ -940,6 +956,17 @@ async fn consolidated_summaries_are_derived_and_every_recall_candidate_is_accoun
     );
     let mut client = Client::connect_with_token(&server, &token).await;
     client.create_space(TARGET, SUBJECT).await;
+    drop(client);
+    server.stop().await;
+    calibrate(data_dir.path(), &[TARGET], MODEL, ORTHOGONAL);
+    let server = start().await;
+    let token = server.mint_with_may_act(
+        "svc",
+        TARGET.id(),
+        bits::ACT_AS | grant,
+        vec![NAMESPACE.into()],
+    );
+    let mut client = Client::connect_with_token(&server, &token).await;
     let mut schema_authority = TARGET.act_as(SUBJECT).expect("space authority");
     schema_authority.grant = grant;
     let (_, declared) = client

@@ -807,6 +807,34 @@ pub fn active_records(
     (identity, records)
 }
 
+/// The cosine the keyword fixture gives two texts that share no keyword.
+pub const ORTHOGONAL: f32 = 0.0;
+
+/// Stores in each of `spaces`' active generations warm memory-text and
+/// entity-name calibrations of `model`, measured over many arbitrary pairs
+/// all at `cosine`: a pair the space embeds closer is related, and the few
+/// pairs a test's own writes add almost never move the bar. The server that
+/// owns `data_dir` must be stopped.
+pub fn calibrate(data_dir: &Path, spaces: &[Space], model: [u8; 16], cosine: f32) {
+    use brain_core::similarity_calibration::{pair_draw, SimilarityPopulation, SAMPLE};
+    let samples: Vec<_> = (0..(SAMPLE * 1024) as u32)
+        .map(|index| brain_metadata::PairSample::new(cosine, pair_draw([1; 16], [2; 16], index)))
+        .collect();
+    for space in spaces {
+        let (_, records) = active_records(data_dir, *space, None);
+        let db = brain_metadata::MetadataDb::open(&records).expect("open generation records");
+        let txn = db.write_txn().expect("calibration write");
+        for population in [
+            SimilarityPopulation::MemoryText,
+            SimilarityPopulation::EntityName,
+        ] {
+            brain_metadata::observe_calibration(&txn, model, population, &samples)
+                .expect("store calibration");
+        }
+        txn.commit().expect("commit calibration");
+    }
+}
+
 /// The namespace's control store, which holds its spaces' work hints.
 pub fn control_store(data_dir: &Path, namespace: &str, live: Option<&Path>) -> PathBuf {
     namespace_paths(data_dir, namespace, live).metadata_db()
