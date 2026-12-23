@@ -77,10 +77,27 @@ impl DeclaredAgent {
     ];
 }
 
+/// A rule of Brain's identity layer that bound a role's words to a referent
+/// the composer did not name by them. The binding is revisable: every role it
+/// decided carries the rule, so splitting the words off again finds them.
+///
+/// - Chat by Nate to Joanna "Jo, you won!" → "Jo" bound to Joanna by `short_form`.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum IdentityRule {
+    /// A one-word person name that begins a word of the name of exactly one
+    /// individual the source declares or an earlier turn's speaker names.
+    ShortForm,
+}
+
+impl IdentityRule {
+    pub const ALL: [Self; 1] = [Self::ShortForm];
+}
+
 /// What decided the referent a role's words denote.
 ///
 /// - Chat "I moved" by Nate → `declared(creator)`.
 /// - Code review "it leaks connections", it → payments-api → `composer`.
+/// - Chat by Nate to Joanna "Jo, you won!" → `identity(short_form)`.
 /// - Chat "he called", nothing names him → `unresolved`.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ReferenceResolution {
@@ -88,6 +105,9 @@ pub enum ReferenceResolution {
     Declared(DeclaredAgent),
     /// The composer named the referent and the filler is bound to an entity.
     Composer,
+    /// An identity rule bound the words to an entity the composer named
+    /// otherwise.
+    Identity(IdentityRule),
     /// No referent is bound: the filler is the cited words themselves.
     Unresolved,
 }
@@ -107,8 +127,8 @@ pub struct RoleReference {
 }
 
 impl RoleReference {
-    /// Refuses a declared resolution of a non-deictic label and a composer
-    /// resolution of a deictic one.
+    /// Refuses a declared resolution of a non-deictic label, and a composer or
+    /// identity resolution of a deictic one.
     pub const fn new(
         span: Option<Span>,
         label: ReferenceLabel,
@@ -116,7 +136,7 @@ impl RoleReference {
     ) -> Result<Self, ValueError> {
         let consistent = match resolution {
             ReferenceResolution::Declared(_) => label.is_deictic(),
-            ReferenceResolution::Composer => !label.is_deictic(),
+            ReferenceResolution::Composer | ReferenceResolution::Identity(_) => !label.is_deictic(),
             ReferenceResolution::Unresolved => true,
         };
         if !consistent {
@@ -159,8 +179,14 @@ mod tests {
                 ReferenceResolution::Declared(DeclaredAgent::Creator),
             );
             let composer = RoleReference::new(None, label, ReferenceResolution::Composer);
+            let short_form = RoleReference::new(
+                None,
+                label,
+                ReferenceResolution::Identity(IdentityRule::ShortForm),
+            );
             assert_eq!(declared.is_ok(), label.is_deictic(), "{label:?}");
             assert_eq!(composer.is_ok(), !label.is_deictic(), "{label:?}");
+            assert_eq!(short_form.is_ok(), !label.is_deictic(), "{label:?}");
             assert!(RoleReference::new(None, label, ReferenceResolution::Unresolved).is_ok());
         }
     }

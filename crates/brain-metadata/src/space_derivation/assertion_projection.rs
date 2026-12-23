@@ -38,9 +38,9 @@ use crate::space_assertion::{
 pub struct EntityCreation {
     pub entity_type: EntityTypeId,
     pub spelling: String,
-    /// The kind the creating evidence's referent label gives the entity.
-    /// An entity created without one takes the first kind later evidence
-    /// gives it; a kind once held is never replaced.
+    /// The kind the creating evidence's referent label gives the entity, its
+    /// first kind evidence; later memories add theirs and the entity takes
+    /// the kind most of them gave.
     pub kind: Option<EntityKind>,
     /// Entities the spelling, a part of each of their names, could also
     /// designate: proposed for merging with the new entity.
@@ -54,14 +54,14 @@ pub struct MentionEffect<'a> {
     pub provenance: MentionCitation,
     pub text: Cow<'a, str>,
     pub creation: Option<Cow<'a, EntityCreation>>,
-    /// The kind this memory's evidence gives an existing entity the space
-    /// holds without one; the entity takes it when it still has none.
+    /// The kind this memory's evidence gives an existing entity: the memory's
+    /// one vote for the entity's kind.
     pub kind: Option<Cow<'a, EntityKind>>,
 }
 
 /// The entities admission staged for one memory: those it creates, and the
-/// kind each existing entity held without one takes from this memory. Each
-/// is written by the first mention citing its entity.
+/// kind this memory's evidence gives each existing entity. Each is written by
+/// the first mention citing its entity.
 pub struct StagedEntities<'a> {
     creations: &'a BTreeMap<EntityId, EntityCreation>,
     kinds: &'a BTreeMap<EntityId, EntityKind>,

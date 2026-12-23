@@ -13,8 +13,8 @@ use brain_core::nodes::{AgentKind, SourceKind, Utterance, UtteranceParts};
 use brain_core::nodes::{
     AnchorOffset, AnchorRelation, AssertionKind, AssertionTime, AssertionTimeBound,
     AssertionTimeBounds, Attachment, AttributionAgent, AttributionBasis, AudienceMember,
-    Circumstance, Citation, CitedValue, CreatedAt, DeclaredAgent, Fallback, LinkKind, Modality,
-    Polarity, PredicateResolution, PropertyValues, Quantity, QuantityOf, QuantitySpans,
+    Circumstance, Citation, CitedValue, CreatedAt, DeclaredAgent, Fallback, IdentityRule, LinkKind,
+    Modality, Polarity, PredicateResolution, PropertyValues, Quantity, QuantityOf, QuantitySpans,
     QuantityUnit, QuantityValue, Question, Recurrence, ReferenceBasis, ReferenceLabel,
     ReferenceResolution, Role, RoleReference, SegmentSource, Source, SourceContext,
     SourceContextError, SourceContextParts, StructuralSlot, Value, Zone,
@@ -353,8 +353,18 @@ pub enum ReferenceResolutionView {
     Declared { agent: DeclaredAgentView },
     /// The composer named the referent and the filler is its entity.
     Composer,
+    /// An identity rule bound the words to an entity the composer named
+    /// otherwise; splitting the words off finds every role it decided.
+    Identity { rule: IdentityRuleView },
     /// No referent is bound; the filler is the cited words.
     Unresolved,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IdentityRuleView {
+    /// A one-word person name beginning the name of one declared individual.
+    ShortForm,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -392,6 +402,11 @@ impl From<&RoleReference> for RoleReferenceView {
                 },
             },
             ReferenceResolution::Composer => ReferenceResolutionView::Composer,
+            ReferenceResolution::Identity(rule) => ReferenceResolutionView::Identity {
+                rule: match rule {
+                    IdentityRule::ShortForm => IdentityRuleView::ShortForm,
+                },
+            },
             ReferenceResolution::Unresolved => ReferenceResolutionView::Unresolved,
         };
         Self {

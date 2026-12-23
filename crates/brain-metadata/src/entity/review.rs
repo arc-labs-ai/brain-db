@@ -152,6 +152,46 @@ pub fn list_proposals_by_status(
     Ok(out)
 }
 
+/// List up to `limit` proposals in the given status whose tier the
+/// ambiguity resolver re-checks by similarity
+/// ([`crate::tables::merge_review_queue::proposal_tier::rechecked_by_similarity`]),
+/// in `proposal_id` order. A proposal only an operator decides is skipped, so
+/// any number of them never crowds the worker's sweep. The scan reads the
+/// status index until `limit` rows are kept.
+pub fn list_rechecked_proposals_by_status(
+    rtxn: &ReadTransaction,
+    status: u8,
+    limit: usize,
+) -> Result<Vec<MergeReviewProposal>, MergeReviewError> {
+    use crate::tables::merge_review_queue::proposal_tier::rechecked_by_similarity;
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let s = rtxn.open_table(MERGE_REVIEW_BY_STATUS_TABLE)?;
+    let q = rtxn.open_table(MERGE_REVIEW_QUEUE_TABLE)?;
+    let lo = (status, 0u32, [0u8; 16], [0u8; 16]);
+    let hi = (status, u32::MAX, [0xFFu8; 16], [0xFFu8; 16]);
+    let mut out: Vec<MergeReviewProposal> = Vec::new();
+    for entry in s.range(lo..=hi)? {
+        let (k, _) = entry?;
+        let (_, namespace_id, space_id_bytes, id_bytes) = k.value();
+        let Some(row) = q
+            .get(&(namespace_id, space_id_bytes, id_bytes))?
+            .map(|g| g.value())
+        else {
+            continue;
+        };
+        if !rechecked_by_similarity(row.tier_that_proposed) {
+            continue;
+        }
+        out.push(row);
+        if out.len() >= limit {
+            break;
+        }
+    }
+    Ok(out)
+}
+
 /// List up to `limit` of ONE scope's proposals in the given status, in
 /// `proposal_id` order. The `(status, namespace_id, space_id_bytes, …)` index
 /// key puts a scope's rows at a contiguous prefix, so the scan starts and ends

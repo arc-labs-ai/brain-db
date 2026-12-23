@@ -7,7 +7,9 @@ use super::{AssertionTime, PredicateResolution};
 mod reference;
 mod validate;
 
-pub use reference::{DeclaredAgent, ReferenceLabel, ReferenceResolution, RoleReference};
+pub use reference::{
+    DeclaredAgent, IdentityRule, ReferenceLabel, ReferenceResolution, RoleReference,
+};
 pub use validate::ValueError;
 
 /// The cited relation sense and its resolution under the active schema.

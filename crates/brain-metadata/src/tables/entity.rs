@@ -237,10 +237,27 @@ pub struct EntityMetadata {
     pub merged_into_bytes: Option<[u8; 16]>,
     pub embedding_version: u32,
     pub flags: u32,
-    /// The open, coarse kind of the thing: the detection label key of the
-    /// first labelled evidence that named it. Schema vocabulary, never a
-    /// spelling. `None` until labelled evidence names the entity.
+    /// The open, coarse kind of the thing: the detection label key most of
+    /// its labelled evidence gave it, the earlier one on a tie. Schema
+    /// vocabulary, never a spelling. `None` until labelled evidence names the
+    /// entity.
     pub kind: Option<String>,
+    /// Every kind labelled evidence gave the entity, with how many memories
+    /// gave it, at most [`MAX_KIND_EVIDENCE`]. A name the model labels a
+    /// person in one memory and a thing in another stays one entity; this is
+    /// the record of the disagreement.
+    pub kind_evidence: Vec<KindEvidence>,
+}
+
+/// Most distinct kinds recorded for one entity; a further kind is not
+/// recorded and never becomes the entity's kind.
+pub const MAX_KIND_EVIDENCE: usize = 8;
+
+/// One kind labelled evidence gave an entity, and how many memories gave it.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct KindEvidence {
+    pub kind: String,
+    pub memories: u32,
 }
 
 impl EntityMetadata {
@@ -263,7 +280,49 @@ impl EntityMetadata {
             embedding_version: 0,
             flags: 0,
             kind: None,
+            kind_evidence: Vec::new(),
         }
+    }
+
+    /// Records that one more memory gave the entity `kind`, and makes the kind
+    /// most memories gave the entity's kind; on a tie the kind it holds stays.
+    /// Returns whether the row changed.
+    pub fn record_kind_evidence(&mut self, kind: &EntityKind) -> bool {
+        let at = match self
+            .kind_evidence
+            .iter()
+            .position(|held| held.kind == kind.as_str())
+        {
+            Some(at) => at,
+            None if self.kind_evidence.len() >= MAX_KIND_EVIDENCE => return false,
+            None => {
+                self.kind_evidence.push(KindEvidence {
+                    kind: kind.as_str().to_owned(),
+                    memories: 0,
+                });
+                self.kind_evidence.len() - 1
+            }
+        };
+        let votes = &mut self.kind_evidence[at].memories;
+        *votes = votes.saturating_add(1);
+        let votes = *votes;
+        let held = self.kind.as_deref().map_or(0, |held| {
+            self.kind_evidence
+                .iter()
+                .find(|evidence| evidence.kind == held)
+                .map_or(0, |evidence| evidence.memories)
+        });
+        if self.kind.is_none() || votes > held {
+            self.kind = Some(kind.as_str().to_owned());
+        }
+        true
+    }
+
+    /// The kinds labelled evidence gave the entity, each with how many
+    /// memories gave it.
+    #[must_use]
+    pub fn kind_evidence(&self) -> &[KindEvidence] {
+        &self.kind_evidence
     }
 
     /// The entity's open kind, when labelled evidence gave it one.

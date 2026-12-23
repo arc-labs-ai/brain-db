@@ -10,8 +10,8 @@ use super::{AnsweredQuestions, AssertionId, ContrastQuestions, FactFieldPath, Pr
 use crate::nodes::assertion::{MAX_QUANTITIES, MAX_SLOT_SPAN_BYTES};
 use crate::nodes::{
     AssertionEntityType, AssertionKind, AssertionPredicate, AssertionTime, AttributionBasis,
-    DeclaredAgent, LinkKind, Modality, Polarity, QuantityUnit, QuantityValue, Question, Recurrence,
-    ReferenceLabel, StateProperty, StructuralSlot,
+    DeclaredAgent, IdentityRule, LinkKind, Modality, Polarity, QuantityUnit, QuantityValue,
+    Question, Recurrence, ReferenceLabel, StateProperty, StructuralSlot,
 };
 use crate::time::{Span, SpanError};
 
@@ -419,6 +419,7 @@ pub struct CandidateEntity {
     pub proposed_type: Option<AssertionEntityType>,
     pub unnamed: bool,
     resolved_name: Option<Box<str>>,
+    identity_rule: Option<IdentityRule>,
 }
 
 impl CandidateEntity {
@@ -432,6 +433,7 @@ impl CandidateEntity {
             proposed_type,
             unnamed,
             resolved_name: None,
+            identity_rule: None,
         }
     }
 
@@ -462,6 +464,18 @@ impl CandidateEntity {
     #[must_use]
     pub fn resolved_name(&self) -> Option<&str> {
         self.resolved_name.as_deref()
+    }
+
+    /// Records that an identity rule, not the composer, bound the cited words
+    /// to the resolved name ("Jo" to Joanna by a short form).
+    pub fn record_identity_rule(&mut self, rule: IdentityRule) {
+        self.identity_rule = Some(rule);
+    }
+
+    /// The identity rule that bound the cited words to the resolved name.
+    #[must_use]
+    pub const fn identity_rule(&self) -> Option<IdentityRule> {
+        self.identity_rule
     }
 }
 

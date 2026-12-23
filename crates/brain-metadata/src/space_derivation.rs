@@ -42,15 +42,15 @@ use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 
 use crate::assertion_ports::{prepare_set, AdmissionInput, OwnerRefusal, PreparedAssertionSet};
 use crate::entity::duplicates::{
-    merge_proposal_put, FuzzyVerdict, MergeProposal, ProposalRule, MAX_PROPOSALS_PER_ENTITY,
-    SCORE_SCALE,
+    merge_proposal_put, propose_reference_merges, FuzzyVerdict, MergeProposal, ProposalRule,
+    MAX_PROPOSALS_PER_ENTITY, SCORE_SCALE,
 };
 use crate::entity::ops::{
     entity_get_inside_wtxn, entity_identity_get_inside_wtxn, entity_mention_record,
-    entity_record_resolved_alias, entity_resolve_or_create, entity_settle_kind, name_tag_of,
-    normalize_name, put_assertion_entity, resolve_assertion_entity, resolve_assertion_spelling,
-    spelling_names_a_person_and_another_kind, AssertionEntityEvidence, AssertionEntityResolution,
-    EntityOpError, MentionWrite, OPEN_ASSERTION_ENTITY_TYPE,
+    entity_record_kind_evidence, entity_record_resolved_alias, entity_resolve_or_create,
+    name_tag_of, normalize_name, put_assertion_entity, resolve_assertion_entity,
+    resolve_assertion_spelling, AssertionEntityEvidence, AssertionEntityResolution, EntityOpError,
+    MentionWrite, OPEN_ASSERTION_ENTITY_TYPE,
 };
 use crate::entity::partial_names::{entity_named_in_part, PartialName};
 use crate::entity::types::declared_entity_type_lookup;
@@ -3640,7 +3640,7 @@ fn apply_prepared_assertion_set(
                 return Err(SpaceDerivationError::EntityNotFound(mention.entity));
             }
             if let Some(kind) = &mention.kind {
-                entity_settle_kind(txn, mention.entity, kind)?;
+                entity_record_kind_evidence(txn, mention.entity, kind)?;
             }
             entity_mention_record(
                 txn,
@@ -3648,6 +3648,14 @@ fn apply_prepared_assertion_set(
                 mention.entity,
                 &other_spelling(mention.entity, &mention.text, &created_here),
             )?;
+        }
+        // Words this memory cites for the entity that name another entity,
+        // or that an earlier memory cited for another entity while they name
+        // this one, are left for review.
+        if let assertion_projection::MentionCitation::Span(span) = mention.provenance {
+            if let Ok(cited) = span.slice(text) {
+                propose_reference_merges(txn, keys, mention.entity, cited, at)?;
+            }
         }
         if !mentioned {
             return Ok(());
@@ -5658,13 +5666,7 @@ impl OwnerAdmission<'_> {
             let spelling = identity.name();
             let kind = agent_kind.and_then(|kind| EntityKind::new(kind.as_str()));
             let held = match self.known_name(spelling) {
-                Some(KnownName::One((id, _))) => match kinds_agree(self.txn, kind.as_ref(), id) {
-                    Ok(agree) => Some(agree.then_some(id)),
-                    Err(error) => {
-                        self.error.set(Some(error));
-                        return Vec::new();
-                    }
-                },
+                Some(KnownName::One((id, _))) => Some(Some(id)),
                 Some(KnownName::Absent) => Some(None),
                 Some(KnownName::Several) | None => None,
             };
@@ -5695,10 +5697,10 @@ impl OwnerAdmission<'_> {
     /// The space's entity of `entity_type` holding `spelling` as its name, else
     /// the one live entity a memory recorded `spelling` for as another
     /// spelling ("T-12" for the entity named "Sensor T-12"), or a new one
-    /// staged under it with `kind`. An entity of a kind a mention of `kind`
-    /// may not name ([`EntityKind::may_be_same_individual`]) is never bound.
-    /// Records that the existing entity `id` takes `kind` when the space
-    /// holds it without one; the first kind this memory gives it stands.
+    /// staged under it with `kind`, whatever kind the existing entity holds.
+    /// Records the kind this memory's evidence gives the existing entity `id`
+    /// as the memory's one vote for its kind; the first kind this memory
+    /// gives it stands.
     fn settle_kind(&self, id: EntityId, kind: Option<&EntityKind>) {
         let Some(kind) = kind else {
             return;
@@ -5707,7 +5709,7 @@ impl OwnerAdmission<'_> {
             return;
         }
         match entity_identity_get_inside_wtxn(self.txn, id) {
-            Ok(Some(row)) if row.kind.is_none() && row.merged_into_bytes.is_none() => {
+            Ok(Some(row)) if row.merged_into_bytes.is_none() => {
                 self.settled.borrow_mut().insert(id, kind.clone());
             }
             Ok(_) => {}
@@ -5745,22 +5747,7 @@ impl OwnerAdmission<'_> {
                     }
                     _ => return Ok(AssertionEntityResolution::Unresolved),
                 };
-                if kind.is_none()
-                    && spelling_names_a_person_and_another_kind(
-                        self.txn,
-                        self.keys,
-                        scope,
-                        entity_type,
-                        spelling,
-                    )?
-                {
-                    return Ok(AssertionEntityResolution::Unresolved);
-                }
-                if kinds_agree(self.txn, kind.as_ref(), holder)? {
-                    Ok(AssertionEntityResolution::Existing(holder))
-                } else {
-                    by_names()
-                }
+                Ok(AssertionEntityResolution::Existing(holder))
             });
         self.stage_identity(entity_type, resolved, kind, sourced)
     }
@@ -5795,7 +5782,7 @@ impl OwnerAdmission<'_> {
     /// a source agent the envelope names. A derived memory creates none and
     /// refers only to the entities its sources bound. Otherwise the referent
     /// stays unresolved and admission keeps its cited words. One name staged
-    /// under kinds that may not be one individual stages one entity each.
+    /// under several kinds stages one entity, which keeps the first kind.
     fn stage_identity(
         &self,
         entity_type: EntityTypeId,
@@ -5829,15 +5816,7 @@ impl OwnerAdmission<'_> {
                     .names
                     .borrow()
                     .get(&(entity_type, tag))
-                    .and_then(|staged| {
-                        staged
-                            .iter()
-                            .find(|(held, _)| match (held, &kind) {
-                                (Some(held), Some(kind)) => held.may_be_same_individual(kind),
-                                _ => true,
-                            })
-                            .map(|&(_, id)| id)
-                    });
+                    .and_then(|staged| staged.first().map(|&(_, id)| id));
                 if let Some(id) = staged {
                     if let Some(kind) = &kind {
                         if let Some(creation) = self.creations.borrow_mut().get_mut(&id) {
@@ -5877,9 +5856,6 @@ impl OwnerAdmission<'_> {
                 hash.update(self.input.identity().generation().as_bytes());
                 hash.update(&entity_type.raw().to_le_bytes());
                 hash.update(&tag);
-                if let Some(kind) = &kind {
-                    hash.update(&[u8::from(kind.is_person())]);
-                }
                 let mut bytes = [0; 16];
                 hash.finalize_xof().fill(&mut bytes);
                 let id = EntityId::from_bytes(bytes);
@@ -6372,22 +6348,6 @@ fn live_entity_in(
             row.scope() == scope && !row.is_tombstoned() && row.merged_into().is_none()
         }),
     )
-}
-
-/// Whether a mention of `kind` may name the entity `id`: an unknown kind on
-/// either side may ([`EntityKind::may_be_same_individual`]).
-fn kinds_agree(
-    txn: &WriteTransaction,
-    kind: Option<&EntityKind>,
-    id: EntityId,
-) -> Result<bool, SpaceDerivationError> {
-    let Some(kind) = kind else {
-        return Ok(true);
-    };
-    let held = entity_identity_get_inside_wtxn(txn, id)?
-        .and_then(|row| row.kind)
-        .and_then(|held| EntityKind::new(&held));
-    Ok(held.is_none_or(|held| held.may_be_same_individual(kind)))
 }
 
 /// Whether `id` is a live, unmerged entity of `entity_type` in `scope`.

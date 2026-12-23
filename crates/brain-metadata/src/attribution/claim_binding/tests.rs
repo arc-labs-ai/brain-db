@@ -8,7 +8,7 @@ use super::{
     memory_evidence, BoundSubject, ClaimTime, ClaimValue, ExtractionState, Literal, Quantity,
     SubjectKinds, UnboundReason,
 };
-use crate::entity::ops::{entity_put_named, entity_settle_kind};
+use crate::entity::ops::{entity_put_named, entity_record_kind_evidence};
 use crate::schema::predicate::predicate_intern_or_get;
 use crate::statement::statement_create;
 use crate::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
@@ -48,7 +48,7 @@ fn put_entity(db: &redb::Database, name: &str, kind: Option<&str>) -> EntityId {
     )
     .unwrap();
     if let Some(kind) = kind {
-        entity_settle_kind(&wtxn, id, &EntityKind::new(kind).unwrap()).unwrap();
+        entity_record_kind_evidence(&wtxn, id, &EntityKind::new(kind).unwrap()).unwrap();
     }
     wtxn.commit().unwrap();
     id

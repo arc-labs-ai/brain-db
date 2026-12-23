@@ -157,8 +157,8 @@ pub use entity::ops::{
 };
 pub use entity::review::{
     enqueue_merge_proposal, list_proposals_by_status, list_proposals_by_status_in_scope,
-    proposal_get, proposal_get_inside_wtxn, update_proposal_recheck, update_proposal_status,
-    MergeReviewError,
+    list_rechecked_proposals_by_status, proposal_get, proposal_get_inside_wtxn,
+    update_proposal_recheck, update_proposal_status, MergeReviewError,
 };
 pub use entity::trigram::{
     candidates_for_query, extract_trigrams, index_entity_trigrams, jaccard, remove_entity_trigrams,

@@ -640,8 +640,11 @@ impl<'a> AdmissionBindings<'a> {
 
     /// The reference record of the role `field` bound as `value`: the
     /// composer's label for its words, resolved by the declared agent the
-    /// role binds, by the composer when it binds any other entity, and
-    /// unresolved when its words stay a literal.
+    /// role binds, by the identity rule that bound its words to an entity,
+    /// by the composer when it binds any other entity, and unresolved when
+    /// its words stay a literal. Words an identity rule bound carry a record
+    /// even when the composer labelled none (a `named` record of the cited
+    /// words), so the binding can be split off again.
     fn role_reference(
         &self,
         candidate: &AssertionCandidate,
@@ -653,11 +656,17 @@ impl<'a> AdmissionBindings<'a> {
             .citation()
             .and_then(|citation| self.input.citation(citation).ok())
             .map(|quote| quote.span());
-        let Some(reference) = candidate.reference_of(field, cited) else {
-            return Ok(None);
+        let (span, label) = match candidate.reference_of(field, cited) {
+            Some(reference) => (reference.span, reference.label),
+            None if identity_rule(field.value()).is_some()
+                && matches!(value.value, Value::Entity { .. }) =>
+            {
+                (cited, ReferenceLabel::Named)
+            }
+            None => return Ok(None),
         };
-        let resolution = reference_resolution(reference.label, field.value(), &value.value);
-        RoleReference::new(reference.span, reference.label, resolution)
+        let resolution = reference_resolution(label, field.value(), &value.value);
+        RoleReference::new(span, label, resolution)
             .map(Some)
             .map_err(value_refusal)
     }
@@ -1493,8 +1502,9 @@ fn assertion_refusal(error: AssertionError) -> AdmissionReason {
 
 /// How the referent of words labelled `label` was decided, from the composed
 /// filler and the value it bound to: a deictic label by the declared agent it
-/// binds, any other label by the composer when it binds an entity; words that
-/// stay a literal are unresolved.
+/// binds, any other label by the identity rule that bound the words, else by
+/// the composer, when it binds an entity; words that stay a literal are
+/// unresolved.
 fn reference_resolution(
     label: ReferenceLabel,
     composed: &CandidateSlot,
@@ -1508,8 +1518,17 @@ fn reference_resolution(
             }),
             Value::Entity { .. },
         ) if label.is_deictic() => ReferenceResolution::Declared((*agent).into()),
-        (_, Value::Entity { .. }) if !label.is_deictic() => ReferenceResolution::Composer,
+        (_, Value::Entity { .. }) if !label.is_deictic() => identity_rule(composed)
+            .map_or(ReferenceResolution::Composer, ReferenceResolution::Identity),
         _ => ReferenceResolution::Unresolved,
+    }
+}
+
+/// The identity rule that bound a composed entity filler's words.
+fn identity_rule(composed: &CandidateSlot) -> Option<brain_core::nodes::IdentityRule> {
+    match composed {
+        CandidateSlot::Entity(entity) => entity.identity_rule(),
+        _ => None,
     }
 }
 
@@ -1572,6 +1591,17 @@ mod tests {
         assert_eq!(
             reference_resolution(ReferenceLabel::ProForm, &named, &entity(2)),
             ReferenceResolution::Composer
+        );
+        let mut short = CandidateEntity::named(span(text, "Maria"), "Maria Chen", None).unwrap();
+        short.record_identity_rule(brain_core::nodes::IdentityRule::ShortForm);
+        assert_eq!(
+            reference_resolution(
+                ReferenceLabel::Named,
+                &CandidateSlot::Entity(short),
+                &entity(2)
+            ),
+            ReferenceResolution::Identity(brain_core::nodes::IdentityRule::ShortForm),
+            "words an identity rule bound record the rule"
         );
         // A model label over the same binding never borrows another basis.
         assert_eq!(

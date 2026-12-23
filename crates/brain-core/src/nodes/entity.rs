@@ -97,10 +97,9 @@ impl EntityType {
 /// evidence named it, such as `person` or `place`.
 ///
 /// A kind is not a declared entity type, and a user schema's declared types
-/// are unaffected by it. It takes part in identity only to keep a person
-/// apart from a non-person spelled alike ("Georgia" the person and "Georgia"
-/// the state); one name labelled two non-person kinds in two memories (an
-/// organization and its premises) stays one entity.
+/// are unaffected by it. It never splits an identity: a name the model labels
+/// a person in one memory and a thing in another is one entity, which takes
+/// the kind most of its evidence gives and records each kind's evidence.
 ///
 /// - Chat "Tessa arrived." detected as `person` → kind `person`.
 /// - Ticket "The payments-api leaked connections." named as `thing` → kind `thing`.
@@ -154,13 +153,6 @@ impl EntityKind {
     #[must_use]
     pub fn is_place(&self) -> bool {
         &*self.0 == Self::PLACE
-    }
-
-    /// Whether an entity of this kind and one of `other` may be one
-    /// individual: a person never is a non-person.
-    #[must_use]
-    pub fn may_be_same_individual(&self, other: &Self) -> bool {
-        self.is_person() == other.is_person()
     }
 }
 

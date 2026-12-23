@@ -48,7 +48,7 @@ use brain_core::{EntityId, EntityTypeId, MergeId};
 use brain_index::entity_hnsw::EntityHnswIndex;
 use brain_metadata::entity::merge::{merge_entity, EntityMergeOpError, MergeActor};
 use brain_metadata::entity::review::{
-    list_proposals_by_status, update_proposal_recheck, update_proposal_status,
+    list_rechecked_proposals_by_status, update_proposal_recheck, update_proposal_status,
 };
 use brain_metadata::tables::entity::{EntityMetadata, ENTITIES_TABLE};
 use brain_metadata::tables::merge_review_queue::{proposal_status, MergeReviewProposal};
@@ -248,8 +248,12 @@ impl AmbiguityResolverWorker {
             let rtxn = metadata
                 .read_txn()
                 .map_err(|e| WorkerError::Internal(format!("read_txn: {e}")))?;
-            list_proposals_by_status(&rtxn, proposal_status::PENDING, self.knobs.max_per_tick)
-                .map_err(|e| WorkerError::Internal(format!("list_proposals: {e}")))?
+            list_rechecked_proposals_by_status(
+                &rtxn,
+                proposal_status::PENDING,
+                self.knobs.max_per_tick,
+            )
+            .map_err(|e| WorkerError::Internal(format!("list_proposals: {e}")))?
         };
         let depth = pending.len();
         if pending.is_empty() {

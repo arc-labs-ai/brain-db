@@ -11,11 +11,17 @@
 //! and parks a `Pending` proposal here instead of dropping the signal
 //! or merging on it.
 //!
-//! The `AmbiguityResolverWorker` re-checks each pending proposal as the
-//! entity HNSW grows: a recomputed cosine at or above its auto-apply
+//! The `AmbiguityResolverWorker` re-checks each pending embedding proposal
+//! as the entity HNSW grows: a recomputed cosine at or above its auto-apply
 //! threshold (0.95 by default) promotes the proposal to a real merge,
 //! one below the partial-match floor rejects it, and a proposal still
 //! pending past the worker's expiry window is stamped `Expired`.
+//!
+//! Derivation also parks a [`proposal_tier::REFERENCE`] proposal here when a
+//! spelling one entity holds as its own name is the words a memory cites for
+//! another entity ("Tenant" and Priya Shah, cited as "The Tenant"). Name
+//! similarity says nothing about such a pair, so no worker decides it: it
+//! stays `Pending` until an operator approves or rejects it.
 //!
 //! ## Key layout
 //!
@@ -78,6 +84,17 @@ pub mod proposal_tier {
     pub const ALIAS: u8 = 2;
     pub const EMBEDDING: u8 = 3;
     pub const LLM: u8 = 4;
+    /// A spelling the source entity holds as its own name is the words a
+    /// memory cites for the candidate. Decided only by an operator.
+    pub const REFERENCE: u8 = 5;
+
+    /// Whether the ambiguity resolver re-checks and expires proposals of
+    /// `tier` by embedding similarity; every other tier waits for an
+    /// operator.
+    #[must_use]
+    pub const fn rechecked_by_similarity(tier: u8) -> bool {
+        tier == EMBEDDING
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -50,7 +50,7 @@ use brain_core::{EntityId, EntityTypeId};
 
 use super::ops::{
     entity_identity_get_inside_wtxn, entity_mention_views_inside_wtxn, entity_mentions_inside_wtxn,
-    kind_qualified_name, normalize_name, rendered_name_from, EntityOpError, MentionResidency,
+    normalize_name, rendered_name_from, EntityOpError, MentionResidency,
 };
 use super::wtxn_rows::mark_orphaned;
 use crate::db::MetadataDb;
@@ -196,17 +196,7 @@ impl<'a> EntityTagReindex<'a> {
             };
 
             let entity_type = row.entity_type();
-            // A row keyed by its kind-qualified spelling keeps that key, so
-            // it never claims the plain tag an entity of another kind holds.
-            let plain = normalize_name(&name.canonical_name);
-            let canonical = row
-                .kind
-                .as_deref()
-                .map(|kind| kind_qualified_name(&plain, kind))
-                .filter(|qualified| {
-                    name_tag_with(old.as_bytes(), entity_type, qualified) == row.name_tag
-                })
-                .unwrap_or(plain);
+            let canonical = normalize_name(&name.canonical_name);
             let new_tag = under_new.name_tag(entity_type, &canonical)?;
             if name_tag_with(old.as_bytes(), entity_type, &canonical) != row.name_tag {
                 self.drifted.push(id);

@@ -1085,6 +1085,12 @@ fn purge_scoped_indexes(
         (ns, sp, [0u8; 16], [0u8; 32]),
         (ns, sp, [0xFFu8; 16], [0xFFu8; 32])
     );
+    purge_range!(
+        wtxn,
+        crate::entity::duplicates::REFERENCE_SURFACES_TABLE,
+        (ns, sp, [0u8; 32], [0u8; 16]),
+        (ns, sp, [0xFFu8; 32], [0xFFu8; 16])
+    );
     // Stable spellings, independent citations, and all three mention
     // enumeration indexes carry an exact `(namespace, space)` prefix.
     // Remove every tier of that scoped data together so no stale citation
@@ -3260,6 +3266,10 @@ mod tests {
             count!("entity_alias_tags", ENTITY_ALIAS_TAGS_TABLE),
             count!("subject_names", SUBJECT_NAMES_TABLE),
             count!("subject_names_by_entity", SUBJECT_NAMES_BY_ENTITY_TABLE),
+            count!(
+                "reference_surfaces",
+                crate::entity::duplicates::REFERENCE_SURFACES_TABLE
+            ),
             count!("entity_mentions", ENTITY_MENTIONS_TABLE),
             count!("entity_mention_citations", ENTITY_MENTION_CITATIONS_TABLE),
             count!(
@@ -3645,6 +3655,10 @@ mod tests {
                 .expect("current relation membership")
                 .insert(orphan_key, ())
                 .expect("insert target orphan posting");
+            wtxn.open_table(crate::entity::duplicates::REFERENCE_SURFACES_TABLE)
+                .expect("reference surfaces")
+                .insert((seeded.namespace_id, seeded.space, [7; 32], [1; 16]), ())
+                .expect("insert target reference surface");
             wtxn.commit().expect("commit target orphan posting");
         }
         for ((name, baseline_rows), (_, seeded_rows)) in baseline.iter().zip(total_rows(&db)) {

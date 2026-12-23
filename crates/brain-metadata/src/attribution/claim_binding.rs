@@ -594,7 +594,11 @@ impl SubjectBasis {
             None => Self::Composer(None),
             Some(reference) => match reference.resolution() {
                 ReferenceResolution::Declared(agent) => Self::Declared(agent),
-                ReferenceResolution::Composer => Self::Composer(Some(reference.label())),
+                // An identity rule joined words to a name the composer gave:
+                // the name, and so the binding, is model-derived.
+                ReferenceResolution::Composer | ReferenceResolution::Identity(_) => {
+                    Self::Composer(Some(reference.label()))
+                }
                 ReferenceResolution::Unresolved => Self::Unresolved,
             },
         }

@@ -1,7 +1,8 @@
-//! A person and a non-person spelled alike never share an identity, while
-//! mentions of one kind (or untyped mentions of one entity) still converge;
-//! a part of a person's or an organization's name designates the one entity
-//! whose name holds it, and several leave it a new entity with candidates.
+//! One name is one entity whatever kinds the model gives it, with each kind's
+//! evidence recorded; a spelling one entity holds as its own name while a
+//! memory cites it for another raises a review proposal; a part of a
+//! person's or an organization's name designates the one entity whose name
+//! holds it, and several leave it a new entity with candidates.
 
 use super::liveness::vocabulary;
 use super::*;
@@ -45,8 +46,22 @@ fn role(
     nth: usize,
     kind: Option<&str>,
 ) -> CandidateRole {
-    let start = text.match_indices(name).nth(nth).unwrap().0;
-    let span = Span::new(start as u32, (start + name.len()) as u32).unwrap();
+    role_quoting(vocabulary, text, slot, name, nth, name, kind)
+}
+
+/// A role quoting the `nth` occurrence of `quote` in `text` whose referent the
+/// composer names `name`, of `kind`.
+fn role_quoting(
+    vocabulary: &ActiveVocabulary,
+    text: &str,
+    slot: StructuralSlot,
+    quote: &str,
+    nth: usize,
+    name: &str,
+    kind: Option<&str>,
+) -> CandidateRole {
+    let start = text.match_indices(quote).nth(nth).unwrap().0;
+    let span = Span::new(start as u32, (start + quote.len()) as u32).unwrap();
     let mut entity = CandidateEntity::new(
         CandidateEntityRef::Named(NamedMention {
             span,
@@ -171,138 +186,80 @@ fn kind_of(db: &crate::MetadataDb, id: EntityId) -> Option<String> {
         .map(|kind| kind.as_str().to_owned())
 }
 
-#[test]
-fn a_person_and_a_place_sharing_a_name_in_one_fact_are_two_entities() {
-    let (_dir, db, _) = fixture();
-    let vocabulary = vocabulary(&db);
-    let text = "Georgia moved to Georgia last spring.";
-    let bound = publish(
-        &db,
-        &vocabulary,
-        1,
-        text,
-        "move",
-        vec![
-            role(
-                &vocabulary,
-                text,
-                StructuralSlot::Subject,
-                "Georgia",
-                0,
-                Some("person"),
-            ),
-            role(
-                &vocabulary,
-                text,
-                StructuralSlot::Destination,
-                "Georgia",
-                1,
-                Some("place"),
-            ),
-        ],
-    );
-    let [person, place] = bound[..] else {
-        panic!("{bound:?}")
-    };
-    assert_ne!(person, place);
-    assert_eq!(kind_of(&db, person).as_deref(), Some("person"));
-    assert_eq!(kind_of(&db, place).as_deref(), Some("place"));
+/// The kinds the entity's evidence gave it, each with how many memories gave
+/// it, by kind.
+fn kind_evidence(db: &crate::MetadataDb, id: EntityId) -> Vec<(String, u32)> {
+    let read = db.read_txn().unwrap();
+    let row = crate::entity::ops::entity_identity_get(&read, id)
+        .unwrap()
+        .unwrap();
+    let mut evidence: Vec<(String, u32)> = row
+        .kind_evidence()
+        .iter()
+        .map(|evidence| (evidence.kind.clone(), evidence.memories))
+        .collect();
+    evidence.sort_unstable();
+    evidence
 }
 
 #[test]
-fn later_memories_bind_each_kind_to_its_own_entity_and_an_untyped_mention_to_the_only_one() {
+fn a_name_labelled_a_person_and_a_thing_is_one_entity_of_its_most_evidenced_kind() {
+    // A pet-sitter's notes: the model labels the dog Rufo a person once and a
+    // thing twice. One entity, whose kind follows most of its evidence, with
+    // every kind's evidence kept.
     let (_dir, db, _) = fixture();
     let vocabulary = vocabulary(&db);
-    let text = "Paris flew to Paris.";
-    let first = publish(
-        &db,
-        &vocabulary,
-        1,
-        text,
-        "fly",
-        vec![
-            role(
-                &vocabulary,
-                text,
-                StructuralSlot::Subject,
-                "Paris",
-                0,
-                Some("person"),
-            ),
-            role(
-                &vocabulary,
-                text,
-                StructuralSlot::Destination,
-                "Paris",
-                1,
-                Some("place"),
-            ),
-        ],
-    );
-    let [person, place] = first[..] else {
-        panic!("{first:?}")
-    };
-    assert_ne!(person, place);
-    // A later memory of each kind converges on that kind's entity.
-    let text = "Paris went back to Paris in May.";
-    let later = publish(
-        &db,
-        &vocabulary,
-        2,
-        text,
-        "go back",
-        vec![
-            role(
-                &vocabulary,
-                text,
-                StructuralSlot::Subject,
-                "Paris",
-                0,
-                Some("person"),
-            ),
-            role(
-                &vocabulary,
-                text,
-                StructuralSlot::Destination,
-                "Paris",
-                1,
-                Some("place"),
-            ),
-        ],
-    );
-    assert_eq!(later, vec![person, place]);
-    // An untyped mention of a name two kinds share stays unresolved.
-    let text = "Paris was mentioned.";
-    let untyped = publish(
-        &db,
-        &vocabulary,
-        3,
-        text,
-        "mention",
-        vec![role(
+    let publish_one = |slot: u64, text: &str, kind: Option<&str>| {
+        let bound = publish(
+            &db,
             &vocabulary,
+            slot,
             text,
-            StructuralSlot::Subject,
-            "Paris",
-            0,
-            None,
-        )],
+            "act",
+            vec![role(
+                &vocabulary,
+                text,
+                StructuralSlot::Subject,
+                "Rufo",
+                0,
+                kind,
+            )],
+        );
+        let [rufo] = bound[..] else {
+            panic!("{text}: {bound:?}")
+        };
+        rufo
+    };
+    let rufo = publish_one(1, "Rufo chewed the charger.", Some("person"));
+    assert_eq!(kind_of(&db, rufo).as_deref(), Some("person"));
+    assert_eq!(publish_one(2, "Rufo was groomed.", Some("thing")), rufo);
+    assert_eq!(
+        kind_of(&db, rufo).as_deref(),
+        Some("person"),
+        "a tie keeps the kind held"
     );
-    assert!(untyped.is_empty(), "{untyped:?}");
-    // One kind only: same-kind and untyped mentions merge across memories.
-    let text = "Leah Park joined Acme.";
-    let leah = publish(
+    assert_eq!(publish_one(3, "Rufo slept all day.", Some("thing")), rufo);
+    assert_eq!(kind_of(&db, rufo).as_deref(), Some("thing"));
+    assert_eq!(
+        kind_evidence(&db, rufo),
+        [("person".to_owned(), 1), ("thing".to_owned(), 2)]
+    );
+    assert_eq!(publish_one(4, "Rufo barked.", None), rufo);
+
+    // One fact labelling one name two kinds binds one entity too.
+    let text = "Kestrel rebooted Kestrel overnight.";
+    let bound = publish(
         &db,
         &vocabulary,
-        4,
+        5,
         text,
-        "join",
+        "reboot",
         vec![
             role(
                 &vocabulary,
                 text,
                 StructuralSlot::Subject,
-                "Leah Park",
+                "Kestrel",
                 0,
                 Some("person"),
             ),
@@ -310,32 +267,146 @@ fn later_memories_bind_each_kind_to_its_own_entity_and_an_untyped_mention_to_the
                 &vocabulary,
                 text,
                 StructuralSlot::Object,
-                "Acme",
-                0,
-                Some("organization"),
+                "Kestrel",
+                1,
+                Some("thing"),
             ),
         ],
     );
-    let text = "Leah Park met Acme again.";
-    let again = publish(
-        &db,
-        &vocabulary,
-        5,
-        text,
-        "meet",
-        vec![
-            role(
+    let [subject, object] = bound[..] else {
+        panic!("{bound:?}")
+    };
+    assert_eq!(subject, object);
+}
+
+/// The pending reference proposals of the fixture's space, as `(source,
+/// candidate)`.
+fn reference_proposals(db: &crate::MetadataDb) -> Vec<(EntityId, EntityId)> {
+    use crate::tables::merge_review_queue::{proposal_status, proposal_tier};
+    let read = db.read_txn().unwrap();
+    crate::entity::review::list_proposals_by_status_in_scope(
+        &read,
+        scope(),
+        proposal_status::PENDING,
+        16,
+    )
+    .unwrap()
+    .into_iter()
+    .filter(|proposal| proposal.tier_that_proposed == proposal_tier::REFERENCE)
+    .map(|proposal| {
+        (
+            EntityId::from(proposal.source_entity),
+            EntityId::from(proposal.candidate_entity),
+        )
+    })
+    .collect()
+}
+
+#[test]
+fn a_name_one_entity_holds_and_another_is_cited_by_raises_one_review_proposal() {
+    // A lease: one memory names the role noun itself ("the Tenant" →
+    // Tenant), another cites the same words for the named party ("The
+    // Tenant" → Priya Shah). Neither is merged or dropped: one proposal to
+    // merge Tenant into Priya Shah waits for review, whichever memory comes
+    // first, and restating either memory raises no second one.
+    for named_first in [true, false] {
+        let (_dir, db, _) = fixture();
+        let vocabulary = vocabulary(&db);
+        let tenant_text = "the Tenant paid the rent late.";
+        let party_text = "The Tenant, Priya Shah, renewed the lease.";
+        let mut tenant = None;
+        let mut party = None;
+        let order: [u8; 3] = if named_first { [0, 1, 0] } else { [1, 0, 1] };
+        for (slot, which) in order.into_iter().enumerate() {
+            let slot = slot as u64 + 1;
+            if which == 0 {
+                let bound = publish(
+                    &db,
+                    &vocabulary,
+                    slot,
+                    tenant_text,
+                    "pay",
+                    vec![role_quoting(
+                        &vocabulary,
+                        tenant_text,
+                        StructuralSlot::Subject,
+                        "the Tenant",
+                        0,
+                        "Tenant",
+                        Some("person"),
+                    )],
+                );
+                tenant = Some(bound[0]);
+            } else {
+                let bound = publish(
+                    &db,
+                    &vocabulary,
+                    slot,
+                    party_text,
+                    "renew",
+                    vec![role_quoting(
+                        &vocabulary,
+                        party_text,
+                        StructuralSlot::Subject,
+                        "The Tenant",
+                        0,
+                        "Priya Shah",
+                        Some("person"),
+                    )],
+                );
+                party = Some(bound[0]);
+            }
+        }
+        let (tenant, party) = (tenant.unwrap(), party.unwrap());
+        assert_ne!(tenant, party, "nothing is merged silently");
+        assert_eq!(
+            reference_proposals(&db),
+            [(tenant, party)],
+            "named first: {named_first}"
+        );
+    }
+}
+
+#[test]
+fn words_cited_for_several_entities_and_naming_none_raise_no_proposal() {
+    // A clinical note, a chat and a review: "she" is cited for two different
+    // people, "Maria" for Maria Chen and Maria Lopez, and "Leah's bakery" for
+    // Rise and Crumb while Leah is an entity of her own. No entity is named
+    // by the words that denote another, so nothing is proposed.
+    let (_dir, db, _) = fixture();
+    let vocabulary = vocabulary(&db);
+    for (slot, text, quote, name) in [
+        (1, "she started metformin.", "she", "Ana Ruiz"),
+        (2, "she stopped insulin.", "she", "Lena Ortiz"),
+        (3, "Maria called back.", "Maria", "Maria Chen"),
+        (4, "Maria signed the form.", "Maria", "Maria Lopez"),
+        (5, "Leah baked bread.", "Leah", "Leah"),
+        (
+            6,
+            "Leah's bakery opened.",
+            "Leah's bakery",
+            "Rise and Crumb",
+        ),
+    ] {
+        let bound = publish(
+            &db,
+            &vocabulary,
+            slot,
+            text,
+            "act",
+            vec![role_quoting(
                 &vocabulary,
                 text,
                 StructuralSlot::Subject,
-                "Leah Park",
+                quote,
                 0,
+                name,
                 Some("person"),
-            ),
-            role(&vocabulary, text, StructuralSlot::Object, "Acme", 0, None),
-        ],
-    );
-    assert_eq!(again, leah);
+            )],
+        );
+        assert_eq!(bound.len(), 1, "{text}");
+    }
+    assert!(reference_proposals(&db).is_empty());
 }
 
 #[test]

@@ -21,6 +21,11 @@
 //! candidate so a merge or tombstone of either side removes its rows with
 //! [`merge_proposals_remove_entity`]. A space edit's merge and tombstone call
 //! it in the same transaction.
+//!
+//! [`propose_reference_merges`] raises the review-queue proposal for a
+//! spelling one entity holds as its own name while a memory cites it for
+//! another entity ("the Tenant" for Priya Shah while Tenant is an entity of
+//! its own). Neither entity is merged or split: an operator decides.
 
 use std::collections::HashSet;
 
@@ -28,13 +33,20 @@ use brain_core::{EntityId, EntityTypeId};
 use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 
 use super::ops::{
-    entity_identity_get, entity_lookup_by_alias, entity_lookup_by_name_tag, entity_mention_views,
-    normalize_name, rendered_name_from, resolve_survivor, EntityOpError, MentionResidency,
+    entity_get_inside_wtxn, entity_identity_get, entity_identity_get_inside_wtxn,
+    entity_lookup_by_alias, entity_lookup_by_name_tag, entity_mention_views, normalize_name,
+    rendered_name_from, resolve_survivor, EntityOpError, MentionResidency, MERGE_REDIRECT_MAX_HOPS,
+};
+use super::subject_names::{
+    subject_name_tag, subject_name_tag_normalized, SubjectNameKey, SUBJECT_NAMES_TABLE,
 };
 use super::trigram::{bounded_candidates, extract_trigrams, jaccard, TrigramBounds};
 use crate::tables::entity::RenderedName;
-use crate::tables::entity_mention::{EntityKeys, SubjectId};
+use crate::tables::entity_mention::{EntityKeys, NameTag, SubjectId};
 use crate::tables::entity_type::ENTITY_TYPES_TABLE;
+use crate::tables::merge_review_queue::{
+    proposal_tier, MergeReviewProposal, MERGE_REVIEW_BY_STATUS_TABLE, MERGE_REVIEW_QUEUE_TABLE,
+};
 use crate::tables::scope::RowScope;
 
 /// Registry name of the untyped entity type. A mention of this type only
@@ -385,6 +397,7 @@ fn is_untyped_concept(
 pub fn materialize_merge_proposal_tables(wtxn: &WriteTransaction) -> Result<(), redb::TableError> {
     wtxn.open_table(PROPOSALS)?;
     wtxn.open_table(PROPOSALS_BY_CANDIDATE)?;
+    wtxn.open_table(REFERENCE_SURFACES_TABLE)?;
     Ok(())
 }
 
@@ -528,6 +541,253 @@ pub fn merge_proposals_remove_entity(
         }
     }
     Ok(removed)
+}
+
+// ---------------------------------------------------------------------------
+// Reference-surface proposals.
+// ---------------------------------------------------------------------------
+
+/// `(namespace, space, words tag, entity) -> ()`: an entity a memory cited by
+/// words that do not hold its name, keyed by the tag of those words and of
+/// each run that ends them ("The Tenant", "tenant" → Priya Shah). The tag is
+/// the type-free subject-name tag, so it is not invertible and compares with
+/// [`SUBJECT_NAMES_TABLE`].
+pub const REFERENCE_SURFACES_TABLE: TableDefinition<'static, SubjectNameKey, ()> =
+    TableDefinition::new("__space_reference_surfaces");
+
+/// Most entities read for one tag; a tag more entities hold raises no
+/// proposal.
+pub const MAX_REFERENCE_HOLDERS: usize = 8;
+
+/// Longest cited words, in words, whose final runs are matched against names;
+/// longer words are a description and only match whole.
+pub const MAX_REFERENCE_WORDS: usize = 8;
+
+/// Whether the words of `spelling` hold every word of `name` in order and
+/// adjacent: the name written alone or inside a description of its holder
+/// ("the Tenant" for Tenant, "Dr. Imani" for Imani). Words a memory cites for
+/// an entity that do not hold its name ("The Tenant" for Priya Shah, "she")
+/// refer to it by other words.
+fn spells_own_name(spelling: &str, name: &str) -> bool {
+    let spelling = normalize_name(spelling);
+    let name = normalize_name(name);
+    let words: Vec<&str> = spelling.split_whitespace().collect();
+    let named: Vec<&str> = name.split_whitespace().collect();
+    !named.is_empty() && words.windows(named.len()).any(|window| window == named)
+}
+
+/// The normalised words of `cited`, and every run that ends them when they
+/// are at most [`MAX_REFERENCE_WORDS`] words: a description names what it
+/// denotes by its last words ("The Tenant" → "tenant"), while the words before
+/// them describe it, often by another entity ("Leah's bakery" never names
+/// Leah).
+fn word_runs(cited: &str) -> Vec<String> {
+    let normalized = normalize_name(cited);
+    let words: Vec<&str> = normalized.split_whitespace().collect();
+    if words.is_empty() {
+        return Vec::new();
+    }
+    if words.len() > MAX_REFERENCE_WORDS {
+        return vec![normalized];
+    }
+    (0..words.len())
+        .map(|start| words[start..].join(" "))
+        .collect()
+}
+
+/// The live end of `id`'s merge chain inside `scope`.
+fn live_survivor(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    id: EntityId,
+) -> Result<Option<EntityId>, EntityOpError> {
+    let mut current = id;
+    for _ in 0..=MERGE_REDIRECT_MAX_HOPS {
+        let Some(row) = entity_identity_get_inside_wtxn(wtxn, current)? else {
+            return Ok(None);
+        };
+        if row.scope() != scope || row.is_tombstoned() {
+            return Ok(None);
+        }
+        match row.merged_into() {
+            Some(next) => current = next,
+            None => return Ok(Some(current)),
+        }
+    }
+    Ok(None)
+}
+
+/// The live entities of `scope` a `(namespace, space, tag, entity)` table
+/// holds under `tag`; `None` when more than [`MAX_REFERENCE_HOLDERS`] do.
+fn holders_of(
+    wtxn: &WriteTransaction,
+    table: TableDefinition<'static, SubjectNameKey, ()>,
+    scope: RowScope,
+    tag: NameTag,
+) -> Result<Option<Vec<EntityId>>, EntityOpError> {
+    let (ns, space) = (scope.namespace_id, scope.space_id_bytes);
+    let mut ids = Vec::new();
+    {
+        let rows = wtxn.open_table(table)?;
+        for (index, entry) in rows
+            .range((ns, space, tag, [0; 16])..=(ns, space, tag, [255; 16]))?
+            .enumerate()
+        {
+            if index == MAX_REFERENCE_HOLDERS {
+                return Ok(None);
+            }
+            ids.push(EntityId::from_bytes(entry?.0.value().3));
+        }
+    }
+    let mut live = Vec::with_capacity(ids.len());
+    for id in ids {
+        if let Some(survivor) = live_survivor(wtxn, scope, id)? {
+            if !live.contains(&survivor) {
+                live.push(survivor);
+            }
+        }
+    }
+    Ok(Some(live))
+}
+
+/// The id of the review-queue proposal to merge `source` into `candidate`
+/// because of shared words: one per ordered pair, so a pair once proposed,
+/// approved or rejected is never proposed again.
+fn reference_proposal_id(source: EntityId, candidate: EntityId) -> [u8; 16] {
+    let mut hash = blake3::Hasher::new_derive_key("brain:reference-merge-proposal");
+    hash.update(&source.to_bytes());
+    hash.update(&candidate.to_bytes());
+    let mut bytes = [0; 16];
+    hash.finalize_xof().fill(&mut bytes);
+    bytes
+}
+
+/// Parks a pending [`proposal_tier::REFERENCE`] proposal to merge `source`
+/// into `candidate` unless the pair is already in the queue. Returns whether
+/// one was parked.
+fn park_reference_proposal(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    source: EntityId,
+    candidate: EntityId,
+    at_unix_nanos: u64,
+) -> Result<bool, EntityOpError> {
+    let (ns, space) = (scope.namespace_id, scope.space_id_bytes);
+    let id = reference_proposal_id(source, candidate);
+    let mut queue = wtxn.open_table(MERGE_REVIEW_QUEUE_TABLE)?;
+    if queue.get(&(ns, space, id))?.is_some() {
+        return Ok(false);
+    }
+    let proposal = MergeReviewProposal::new_pending(
+        scope,
+        id,
+        source.to_bytes(),
+        candidate.to_bytes(),
+        1.0,
+        proposal_tier::REFERENCE,
+        at_unix_nanos,
+    );
+    queue.insert(&(ns, space, id), &proposal)?;
+    wtxn.open_table(MERGE_REVIEW_BY_STATUS_TABLE)?
+        .insert(&(proposal.status, ns, space, id), &())?;
+    Ok(true)
+}
+
+/// Records that a memory cited `entity` by the words `cited`, and raises a
+/// review-queue proposal ([`proposal_tier::REFERENCE`]) when those words make
+/// one entity a reference to another:
+///
+/// - `cited` does not hold `entity`'s name ([`spells_own_name`]): the words
+///   refer to it by other words. They are recorded in
+///   [`REFERENCE_SURFACES_TABLE`], and each live entity whose spelling is the
+///   words or a run that ends them, and whose name that spelling holds, is proposed
+///   to merge into `entity`.
+/// - `cited` holds `entity`'s name: each live entity an earlier memory cited
+///   by `cited` or by `entity`'s name as other words is the candidate
+///   `entity` is proposed to merge into.
+///
+/// - Lease: Tenant (cited as "the Tenant") and Priya Shah (cited as "The
+///   Tenant") → Tenant into Priya Shah, whichever memory comes first.
+/// - Chat: Jo (an entity of its own) and Joanna (cited as "Jo") → Jo into
+///   Joanna.
+/// - "she" cited for two people names no entity, and "Maria" cited for Maria
+///   Chen and for Maria Lopez names neither: nothing is proposed.
+///
+/// Nothing is merged or split here; a pair already in the queue in any state
+/// is not raised again, and a tag more than [`MAX_REFERENCE_HOLDERS`]
+/// entities hold proposes nothing. Returns how many proposals were raised.
+pub fn propose_reference_merges(
+    wtxn: &WriteTransaction,
+    keys: &dyn EntityKeys,
+    entity: EntityId,
+    cited: &str,
+    at_unix_nanos: u64,
+) -> Result<usize, EntityOpError> {
+    let Some(row) = entity_identity_get_inside_wtxn(wtxn, entity)? else {
+        return Ok(0);
+    };
+    if row.is_tombstoned() || row.merged_into().is_some() {
+        return Ok(0);
+    }
+    let scope = row.scope();
+    let name_of = |id: EntityId| -> Result<Option<String>, EntityOpError> {
+        Ok(entity_get_inside_wtxn(wtxn, keys, id)?.and_then(|rendered| rendered.canonical_name))
+    };
+    let Some(name) = name_of(entity)? else {
+        return Ok(0);
+    };
+    let mut raised = 0;
+    if spells_own_name(cited, &name) {
+        let mut referenced: Vec<EntityId> = Vec::new();
+        for words in [cited, name.as_str()] {
+            let Some(tag) = subject_name_tag(keys, words)? else {
+                continue;
+            };
+            for other in holders_of(wtxn, REFERENCE_SURFACES_TABLE, scope, tag)?.unwrap_or_default()
+            {
+                if other != entity && !referenced.contains(&other) {
+                    referenced.push(other);
+                }
+            }
+        }
+        for candidate in referenced {
+            raised += usize::from(park_reference_proposal(
+                wtxn,
+                scope,
+                entity,
+                candidate,
+                at_unix_nanos,
+            )?);
+        }
+        return Ok(raised);
+    }
+    let (ns, space) = (scope.namespace_id, scope.space_id_bytes);
+    let mut named: Vec<EntityId> = Vec::new();
+    for run in word_runs(cited) {
+        let Some(tag) = subject_name_tag_normalized(keys, &run)? else {
+            continue;
+        };
+        wtxn.open_table(REFERENCE_SURFACES_TABLE)?
+            .insert((ns, space, tag, entity.to_bytes()), ())?;
+        for other in holders_of(wtxn, SUBJECT_NAMES_TABLE, scope, tag)?.unwrap_or_default() {
+            if other == entity || named.contains(&other) {
+                continue;
+            }
+            if name_of(other)?.is_some_and(|other_name| spells_own_name(&run, &other_name)) {
+                named.push(other);
+            }
+        }
+    }
+    for source in named {
+        raised += usize::from(park_reference_proposal(
+            wtxn,
+            scope,
+            source,
+            entity,
+            at_unix_nanos,
+        )?);
+    }
+    Ok(raised)
 }
 
 #[cfg(all(test, not(miri)))]

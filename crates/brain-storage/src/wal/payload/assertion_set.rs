@@ -832,10 +832,10 @@ mod row {
         AnchorOffset, AnchorRelation, AssertionEntityType, AssertionKind, AssertionParts,
         AssertionPredicate, AssertionTime, Attribution, AttributionAgent, AttributionBasis,
         Circumstance, Citation, CitedValue, CreatedAt, DeclaredAgent, EntityTypeResolution,
-        Fallback, Link, LinkKind, Modality, Polarity, PredicateResolution, PropertyValues,
-        Quantity, QuantityOf, QuantityParts, QuantityRef, QuantitySpans, QuantityUnit,
-        QuantityValue, Question, Recurrence, ReferenceBasis, ReferenceLabel, ReferenceResolution,
-        Role, RoleReference, StateProperty, TimeAnchor, Zone,
+        Fallback, IdentityRule, Link, LinkKind, Modality, Polarity, PredicateResolution,
+        PropertyValues, Quantity, QuantityOf, QuantityParts, QuantityRef, QuantitySpans,
+        QuantityUnit, QuantityValue, Question, Recurrence, ReferenceBasis, ReferenceLabel,
+        ReferenceResolution, Role, RoleReference, StateProperty, TimeAnchor, Zone,
     };
     use brain_core::time::{
         CivilDateTime, RecurrenceRule, TimePoint, TimePrecision, ZoneOffset, MAX_RULE_BYTES,
@@ -1270,11 +1270,13 @@ mod row {
     }
 
     const SPAN_FORMS: [SpanForm; 3] = [SpanForm::Absent, SpanForm::Citation, SpanForm::Explicit];
-    const RESOLUTIONS: usize = 2 + DeclaredAgent::ALL.len();
+    const RESOLUTIONS: usize = 2 + DeclaredAgent::ALL.len() + IdentityRule::ALL.len();
 
     /// The reference head byte, `1 + (label * RESOLUTIONS + resolution) * 3 + span form`:
     /// label is the [`ReferenceLabel::ALL`] index, resolution `0` unresolved,
-    /// `1` composer, `2 +` the [`DeclaredAgent::ALL`] index for a declared agent.
+    /// `1` composer, `2 +` the [`DeclaredAgent::ALL`] index for a declared agent,
+    /// then `2 + DeclaredAgent::ALL.len() +` the [`IdentityRule::ALL`] index for
+    /// an identity rule.
     fn reference_head(reference: &RoleReference, span_form: SpanForm) -> u8 {
         let label = ReferenceLabel::ALL
             .iter()
@@ -1288,6 +1290,13 @@ mod row {
                     .iter()
                     .position(|known| *known == agent)
                     .unwrap_or_default()
+            }
+            ReferenceResolution::Identity(rule) => {
+                2 + DeclaredAgent::ALL.len()
+                    + IdentityRule::ALL
+                        .iter()
+                        .position(|known| *known == rule)
+                        .unwrap_or_default()
             }
         };
         let span = SPAN_FORMS
@@ -1306,7 +1315,12 @@ mod row {
         let resolution = match packed % RESOLUTIONS {
             0 => ReferenceResolution::Unresolved,
             1 => ReferenceResolution::Composer,
-            agent => ReferenceResolution::Declared(DeclaredAgent::ALL[agent - 2]),
+            agent if agent < 2 + DeclaredAgent::ALL.len() => {
+                ReferenceResolution::Declared(DeclaredAgent::ALL[agent - 2])
+            }
+            rule => ReferenceResolution::Identity(
+                IdentityRule::ALL[rule - 2 - DeclaredAgent::ALL.len()],
+            ),
         };
         let label = ReferenceLabel::ALL
             .get(packed / RESOLUTIONS)
@@ -1700,7 +1714,8 @@ mod row {
                 ReferenceResolution::Composer,
             ]
             .into_iter()
-            .chain(DeclaredAgent::ALL.map(ReferenceResolution::Declared));
+            .chain(DeclaredAgent::ALL.map(ReferenceResolution::Declared))
+            .chain(IdentityRule::ALL.map(ReferenceResolution::Identity));
             let mut heads = std::collections::BTreeSet::new();
             for resolution in resolutions {
                 for label in ReferenceLabel::ALL {

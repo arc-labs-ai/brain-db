@@ -33,17 +33,10 @@
 //!   spans, names given by a naming fact),
 //!   which outrank descriptions the composer named a role by ("bakery");
 //!   among equals the first use in the text wins.
-//! - **A person and a non-person spelled alike.** A spelling the memory
-//!   cites both as a person and as another kind is two referents ("Georgia
-//!   moved to Georgia": a person and a place). A cited span takes the kind
-//!   the composer gave the role quoting it, else the one kind every
-//!   detector label on the span agrees on; the spelling splits when its
-//!   spans hold a person and a non-person and the composer gave at least
-//!   one of those kinds. Each split span joins the referent of its side; a
-//!   span of the spelling with no kind of its own takes the one kind the
-//!   composer listed for the name, else stays a referent of its own. Kinds
-//!   other than person never split a spelling: an organization and its
-//!   premises, a device and its maker are labelled either way.
+//! - **One spelling, one referent, whatever its kinds.** A spelling the
+//!   memory labels with several kinds (the dog "Rufo" a person in one role
+//!   and a thing in another) is one referent; its kind is decided as below,
+//!   and the space records every kind its memories gave it.
 //! - **Kind.** The kind the composer lists for a proper name of the referent
 //!   outranks the kind it gives a role's name, which outranks detector labels,
 //!   since the composer classifies the referent against the whole memory;
@@ -67,7 +60,13 @@
 //!   turn's speaker names ("Jo" to Joanna) is that individual, unless the
 //!   memory spells that individual's name as another referent, the short form
 //!   is itself a declared individual's name, or several individuals' names
-//!   begin with it.
+//!   begin with it. Each slot citing the short form records the rule
+//!   ([`IdentityRule::ShortForm`]), so the binding can be split off again.
+//! - **Mentions.** A detected span or a listed name that no composed role
+//!   cites — its referent is named by no role and it lies inside no role's
+//!   quote — is a mention of the memory, not a referent: its `referent`
+//!   qualifier keeps the cited words as a literal and mints no entity. An
+//!   identifier ([`super::floor`]) stays a referent.
 //! - **Persons.** A person kind, whoever gave it, stands only for a name the
 //!   writing grounds as a person's (a proper name written as one, a declared
 //!   source agent, an earlier turn's speaker) or for a definite description
@@ -85,9 +84,10 @@ use std::collections::hash_map::Entry;
 use brain_core::nodes::EntityKind;
 
 use brain_core::nodes::assertion_derivation::{
-    CandidateEntity, CandidateRole, DetectionLabelId, DetectionLabels, NamedMention,
+    CandidateCitation, CandidateEntity, CandidateRole, CitationRef, DetectionLabelId,
+    DetectionLabels, NamedMention,
 };
-use brain_core::nodes::{AssertionEntityType, EntityTypeResolution, StructuralSlot};
+use brain_core::nodes::{AssertionEntityType, EntityTypeResolution, IdentityRule, StructuralSlot};
 
 use super::ground::EMBEDDED_REFERENT;
 use super::*;
@@ -112,9 +112,8 @@ struct Spelling {
     text: Box<str>,
     first: u32,
     standing: Standing,
-    /// The kind of the cited spans of a spelling split into a person and a
-    /// non-person; it outranks every other kind evidence.
-    split: Option<DetectionLabelId>,
+    /// The identity rule that joined this spelling to its referent.
+    joined_by: Option<IdentityRule>,
     /// The composer's listed kind, at its earliest listing.
     listed: Option<(u32, DetectionLabelId)>,
     /// The kind the composer gave a role it named by this spelling, at its
@@ -133,20 +132,9 @@ struct Spellings {
 }
 
 impl Spellings {
-    /// The row of `text`, on the side of `split` when the spelling is split
-    /// into a person and a non-person.
-    fn offer(
-        &mut self,
-        text: &str,
-        first: u32,
-        standing: Standing,
-        split: Option<SplitKind>,
-    ) -> usize {
-        let key = match split {
-            Some(kind) => format!("{}\u{1f}{}", sense(text), u8::from(kind.person)),
-            None => sense(text),
-        };
-        let split = split.map(|kind| kind.label);
+    /// The row of `text`.
+    fn offer(&mut self, text: &str, first: u32, standing: Standing) -> usize {
+        let key = sense(text);
         if let Some(&index) = self.index.get(&key) {
             let row = &mut self.rows[index];
             if first < row.first {
@@ -162,7 +150,7 @@ impl Spellings {
             text: text.into(),
             first,
             standing,
-            split,
+            joined_by: None,
             listed: None,
             described: None,
             detected: None,
@@ -207,6 +195,9 @@ struct Occurrence {
     label: Option<DetectionLabelId>,
     /// The composer's name for a role's quoted words, when it named them.
     named: Option<Box<str>>,
+    /// Whether the slot is a `referent` qualifier grounding added for a
+    /// referent no role of its fact holds, rather than a composed role.
+    embedded: bool,
 }
 
 /// Gives every entity slot of `rows` the canonical name and kind of the
@@ -219,7 +210,6 @@ pub fn unify(
 ) {
     let labels = input.schema().detection_labels();
     let text = input.memory_text();
-    let split = SplitKinds::of(labels, text, findings, names, rows);
     let mut spellings = Spellings::default();
     let mut referents: Vec<(Span, usize)> = Vec::new();
     for hit in findings.as_slice() {
@@ -229,12 +219,7 @@ pub fn unify(
         let Ok(surface) = hit.span.slice(text) else {
             continue;
         };
-        let index = spellings.offer(
-            surface,
-            hit.span.start(),
-            Standing::Proper,
-            split.kind_at(surface, hit.span),
-        );
+        let index = spellings.offer(surface, hit.span.start(), Standing::Proper);
         let detected = &mut spellings.rows[index].detected;
         if detected.is_none_or(|(score, _)| hit.score > score) {
             *detected = Some((hit.score, hit.label));
@@ -251,9 +236,8 @@ pub fn unify(
         let Ok(surface) = name.span.slice(text) else {
             continue;
         };
-        let kind = split.kind_at(surface, name.span);
-        let index = spellings.offer(surface, name.span.start(), Standing::Named, kind);
-        if let (Some(label), None) = (name.label, kind) {
+        let index = spellings.offer(surface, name.span.start(), Standing::Named);
+        if let Some(label) = name.label {
             let listed = &mut spellings.rows[index].listed;
             if listed.is_none_or(|(start, _)| name.span.start() < start) {
                 *listed = Some((name.span.start(), label));
@@ -263,7 +247,7 @@ pub fn unify(
     }
     referents.sort_by_key(|(span, _)| (span.start(), span.end()));
 
-    let occurrences = occurrences(labels, text, findings, rows, &split, &mut spellings);
+    let occurrences = occurrences(labels, text, findings, rows, &mut spellings);
     let ambiguous = ambiguous_spellings(text, &referents, &occurrences);
     for occurrence in &occurrences {
         if let Some(name) = &occurrence.named {
@@ -292,173 +276,7 @@ pub fn unify(
         &mut referent_of,
     );
     rewrite(labels, rows, &occurrences, &spellings, &referent_of);
-}
-
-/// The kind a span of a split spelling takes, and its side of the split.
-#[derive(Clone, Copy)]
-struct SplitKind {
-    label: DetectionLabelId,
-    person: bool,
-}
-
-/// The kind of each cited span of the spellings the memory cites both as a
-/// person and as another kind, as the module documentation describes.
-#[derive(Default)]
-struct SplitKinds {
-    /// `(sense, start, end)` of a split spelling's span → the span's kind.
-    spans: HashMap<(String, u32, u32), SplitKind>,
-    /// A split spelling's sense → the one kind the composer listed for it.
-    listed: HashMap<String, Option<SplitKind>>,
-}
-
-impl SplitKinds {
-    fn of(
-        labels: &DetectionLabels,
-        text: &str,
-        findings: &DetectedSpans,
-        names: &[NamedMention],
-        rows: &[ComposedCandidate],
-    ) -> Self {
-        // (sense, start, end) → (kind, whether the composer gave it).
-        let mut cited: HashMap<(String, u32, u32), (DetectionLabelId, bool)> = HashMap::new();
-        for candidate in rows.iter().filter_map(|row| match &row.outcome {
-            CandidateOutcome::Decoded(candidate) => Some(candidate),
-            CandidateOutcome::Rejected(_) => None,
-        }) {
-            for role in candidate.fields() {
-                if matches!(role, CandidateRole::Qualifier { label, .. } if &**label == EMBEDDED_REFERENT)
-                {
-                    continue;
-                }
-                let CandidateSlot::Entity(entity) = role.value() else {
-                    continue;
-                };
-                // Grounding carries the composer's kind for the role as the
-                // proposed type of the referent it bound.
-                let proposed = entity
-                    .proposed_type
-                    .as_ref()
-                    .and_then(|kind| referent_label_keyed(labels, kind.base_form()));
-                let (span, kind, named) = match entity.reference {
-                    CandidateEntityRef::Finding(id) => {
-                        let Some(hit) = findings.get(id) else {
-                            continue;
-                        };
-                        (hit.span, proposed, None)
-                    }
-                    CandidateEntityRef::Named(mention) => (
-                        mention.span,
-                        proposed.or(mention.label),
-                        entity.resolved_name(),
-                    ),
-                    CandidateEntityRef::Source(_) => continue,
-                };
-                let (Some(kind), Some(spelled)) = (kind, named.or_else(|| span.slice(text).ok()))
-                else {
-                    continue;
-                };
-                cited
-                    .entry((sense(spelled), span.start(), span.end()))
-                    .or_insert((kind, true));
-            }
-        }
-        let mut detected: HashMap<(String, u32, u32), Option<DetectionLabelId>> = HashMap::new();
-        for hit in findings.as_slice() {
-            if labels.kind(hit.label) != Some(LabelGroupKind::Entity) {
-                continue;
-            }
-            let Ok(surface) = hit.span.slice(text) else {
-                continue;
-            };
-            detected
-                .entry((sense(surface), hit.span.start(), hit.span.end()))
-                .and_modify(|kind| {
-                    if *kind != Some(hit.label) {
-                        *kind = None;
-                    }
-                })
-                .or_insert(Some(hit.label));
-        }
-        for (key, kind) in detected {
-            if let (Some(kind), Entry::Vacant(slot)) = (kind, cited.entry(key)) {
-                slot.insert((kind, false));
-            }
-        }
-        let person = |label: DetectionLabelId| {
-            labels
-                .get(label)
-                .is_some_and(|label| label.key.rsplit(':').next() == Some(EntityKind::PERSON))
-        };
-        // Per spelling: whether a span is a person, a non-person, and whether
-        // the composer gave either kind.
-        let mut sides: HashMap<&str, (bool, bool, bool)> = HashMap::new();
-        for ((spelled, _, _), &(kind, composed)) in &cited {
-            let side = sides.entry(spelled).or_default();
-            if person(kind) {
-                side.0 = true;
-            } else {
-                side.1 = true;
-            }
-            side.2 |= composed;
-        }
-        let split: HashSet<String> = sides
-            .into_iter()
-            .filter(|&(_, (person, other, composed))| person && other && composed)
-            .map(|(spelled, _)| spelled.to_owned())
-            .collect();
-        if split.is_empty() {
-            return Self::default();
-        }
-        let kind = |label: DetectionLabelId| SplitKind {
-            label,
-            person: person(label),
-        };
-        let mut listed: HashMap<String, Option<DetectionLabelId>> = HashMap::new();
-        for name in names {
-            let (Some(label), Ok(surface)) = (name.label, name.span.slice(text)) else {
-                continue;
-            };
-            let spelled = sense(surface);
-            if !split.contains(&spelled) {
-                continue;
-            }
-            listed
-                .entry(spelled)
-                .and_modify(|one| {
-                    if *one != Some(label) {
-                        *one = None;
-                    }
-                })
-                .or_insert(Some(label));
-        }
-        Self {
-            spans: cited
-                .into_iter()
-                .filter(|((spelled, _, _), _)| split.contains(spelled))
-                .map(|(key, (label, _))| (key, kind(label)))
-                .collect(),
-            listed: split
-                .into_iter()
-                .map(|spelled| {
-                    let one = listed.get(&spelled).copied().flatten().map(kind);
-                    (spelled, one)
-                })
-                .collect(),
-        }
-    }
-
-    /// The kind `spelled` cited at `span` takes when its spelling is split;
-    /// `None` when it is not split or the span's kind is unknown.
-    fn kind_at(&self, spelled: &str, span: Span) -> Option<SplitKind> {
-        if self.listed.is_empty() {
-            return None;
-        }
-        let spelled = sense(spelled);
-        self.spans
-            .get(&(spelled.clone(), span.start(), span.end()))
-            .copied()
-            .or_else(|| self.listed.get(&spelled).copied().flatten())
-    }
+    keep_uncited_as_mentions(text, findings, rows, &occurrences, &mut spellings);
 }
 
 /// What a memory offers beside its cited spans as evidence of a name: its
@@ -567,7 +385,7 @@ fn short_forms(
     for index in 0..spellings.rows.len() {
         let row = &spellings.rows[index];
         let short = sense(&row.text);
-        let named_person = person(row.split.or(row.listed.map(|(_, label)| label)))
+        let named_person = person(row.listed.map(|(_, label)| label))
             || person(row.described.map(|(_, label)| label))
             || person(row.detected.map(|(_, label)| label))
             || occurrences
@@ -597,8 +415,9 @@ fn short_forms(
         }
     }
     for (index, agent, first) in joins {
-        let full = spellings.offer(agent, first, Standing::Given, None);
+        let full = spellings.offer(agent, first, Standing::Given);
         spellings.join(full, index);
+        spellings.rows[index].joined_by = Some(IdentityRule::ShortForm);
     }
 }
 
@@ -776,7 +595,6 @@ fn occurrences(
     text: &str,
     findings: &DetectedSpans,
     rows: &[ComposedCandidate],
-    split: &SplitKinds,
     spellings: &mut Spellings,
 ) -> Vec<Occurrence> {
     let mut occurrences = Vec::new();
@@ -808,22 +626,12 @@ fn occurrences(
                 CandidateEntityRef::Source(_) => continue,
             };
             let spelling = match named {
-                Some(name) => spellings.offer(
-                    name,
-                    span.start(),
-                    Standing::Description,
-                    split.kind_at(name, span),
-                ),
+                Some(name) => spellings.offer(name, span.start(), Standing::Description),
                 None => {
                     let Ok(surface) = span.slice(text) else {
                         continue;
                     };
-                    spellings.offer(
-                        surface,
-                        span.start(),
-                        Standing::Proper,
-                        split.kind_at(surface, span),
-                    )
+                    spellings.offer(surface, span.start(), Standing::Proper)
                 }
             };
             if let Some(kind) = described {
@@ -840,6 +648,7 @@ fn occurrences(
                 span,
                 label,
                 named: named.map(Into::into),
+                embedded: is_embedded(role),
             });
         }
     }
@@ -1035,7 +844,7 @@ fn naming_facts(
                 if holds_another || cited.trim().is_empty() {
                     continue;
                 }
-                let given = spellings.offer(cited, object.span.start(), Standing::Proper, None);
+                let given = spellings.offer(cited, object.span.start(), Standing::Proper);
                 spellings.join(given, referent);
             }
         }
@@ -1049,7 +858,6 @@ fn referents_of(spellings: &mut Spellings) -> Vec<Referent> {
     struct Gathered {
         canonical: usize,
         spellings: usize,
-        split: Option<DetectionLabelId>,
         listed: Option<(u32, DetectionLabelId)>,
         described: Option<(u32, DetectionLabelId)>,
         detected: Option<(f32, DetectionLabelId)>,
@@ -1066,7 +874,6 @@ fn referents_of(spellings: &mut Spellings) -> Vec<Referent> {
         let group = gathered[root].get_or_insert(Gathered {
             canonical: index,
             spellings: 0,
-            split: None,
             listed: None,
             described: None,
             detected: None,
@@ -1074,9 +881,6 @@ fn referents_of(spellings: &mut Spellings) -> Vec<Referent> {
         group.spellings += 1;
         if rank(index) < rank(group.canonical) {
             group.canonical = index;
-        }
-        if group.split.is_none() {
-            group.split = row.split;
         }
         if let Some(listed) = row.listed {
             if group.listed.is_none_or(|(start, _)| listed.0 < start) {
@@ -1104,8 +908,8 @@ fn referents_of(spellings: &mut Spellings) -> Vec<Referent> {
                 evidenced: true,
                 canonical: group.canonical,
                 label: group
-                    .split
-                    .or(group.listed.map(|(_, label)| label))
+                    .listed
+                    .map(|(_, label)| label)
                     .or(group.described.map(|(_, label)| label))
                     .or(group.detected.map(|(_, label)| label)),
                 spellings: group.spellings,
@@ -1131,14 +935,14 @@ fn rewrite(
                 .count();
         let in_row = &occurrences[start..end];
         start = end;
-        let changes: Vec<(usize, &Referent, Span)> = in_row
+        let changes: Vec<(usize, &Referent, &Occurrence)> = in_row
             .iter()
             .filter_map(|occurrence| {
                 let referent = &referent_of[occurrence.spelling];
                 (referent.spellings > 1
                     || !referent.evidenced
                     || referent.label != occurrence.label)
-                    .then_some((occurrence.field, referent, occurrence.span))
+                    .then_some((occurrence.field, referent, occurrence))
             })
             .collect();
         if changes.is_empty() {
@@ -1150,9 +954,11 @@ fn rewrite(
         let mut parts = candidate.parts().clone();
         let fields = parts.roles.iter_mut().chain(parts.circumstances.iter_mut());
         for (field, role) in fields.enumerate() {
-            let Some(&(_, referent, span)) = changes.iter().find(|change| change.0 == field) else {
+            let Some(&(_, referent, occurrence)) = changes.iter().find(|change| change.0 == field)
+            else {
                 continue;
             };
+            let span = occurrence.span;
             let value = match role {
                 CandidateRole::Slot { value, .. }
                 | CandidateRole::Content { value, .. }
@@ -1185,6 +991,9 @@ fn rewrite(
                 proposed_type,
                 false,
             );
+            if let Some(rule) = spellings.rows[occurrence.spelling].joined_by {
+                unified.record_identity_rule(rule);
+            }
             if unified
                 .record_resolved_name(&spellings.rows[referent.canonical].text)
                 .is_ok()
@@ -1192,6 +1001,82 @@ fn rewrite(
                 *entity = unified;
             }
         }
+        let _ = candidate.replace_grounded_parts(parts);
+    }
+}
+
+/// Whether `role` is a `referent` qualifier grounding a referent no role of
+/// its fact holds.
+fn is_embedded(role: &CandidateRole) -> bool {
+    matches!(role, CandidateRole::Qualifier { label, .. } if &**label == EMBEDDED_REFERENT)
+}
+
+/// Turns each `referent` qualifier no composed role cites into a mention of
+/// the memory, as the module documentation describes: the qualifier keeps
+/// its cited words as a literal, so admission stores and indexes them and
+/// mints no entity. A qualifier stays a referent when its referent is named
+/// by a composed role, when it lies inside a composed role's quote, or when
+/// its words are an identifier.
+fn keep_uncited_as_mentions(
+    text: &str,
+    findings: &DetectedSpans,
+    rows: &mut [ComposedCandidate],
+    occurrences: &[Occurrence],
+    spellings: &mut Spellings,
+) {
+    let named: HashSet<usize> = occurrences
+        .iter()
+        .filter(|occurrence| !occurrence.embedded)
+        .map(|occurrence| spellings.root(occurrence.spelling))
+        .collect();
+    let mut quoted: Vec<Span> = Vec::new();
+    for row in rows.iter() {
+        let CandidateOutcome::Decoded(candidate) = &row.outcome else {
+            continue;
+        };
+        for role in candidate.fields().filter(|role| !is_embedded(role)) {
+            let span = match role.value().citation() {
+                Some(CitationRef::Text(span)) => Some(span),
+                Some(CitationRef::Finding(id)) => findings.get(id).map(|hit| hit.span),
+                _ => None,
+            };
+            quoted.extend(span);
+        }
+    }
+    let mut uncited: Vec<(usize, usize, Span)> = Vec::new();
+    for occurrence in occurrences.iter().filter(|occurrence| occurrence.embedded) {
+        let cited = occurrence.span;
+        if named.contains(&spellings.root(occurrence.spelling))
+            || quoted.iter().any(|&quote| contains(quote, cited))
+            || cited.slice(text).is_ok_and(is_identifier)
+        {
+            continue;
+        }
+        uncited.push((occurrence.row, occurrence.field, cited));
+    }
+    for (row, field, cited) in uncited {
+        let Ok(words) = cited.slice(text) else {
+            continue;
+        };
+        let CandidateOutcome::Decoded(candidate) = &mut rows[row].outcome else {
+            continue;
+        };
+        let mut parts = candidate.parts().clone();
+        let Some(role) = parts
+            .roles
+            .iter_mut()
+            .chain(parts.circumstances.iter_mut())
+            .nth(field)
+        else {
+            continue;
+        };
+        let CandidateRole::Qualifier { value, .. } = role else {
+            continue;
+        };
+        *value = CandidateSlot::Literal {
+            text: words.into(),
+            citation: CandidateCitation::Quote(CitationRef::Text(cited)),
+        };
         let _ = candidate.replace_grounded_parts(parts);
     }
 }

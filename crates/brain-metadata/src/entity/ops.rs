@@ -2433,8 +2433,8 @@ pub fn entity_put(
 pub const OPEN_ASSERTION_ENTITY_TYPE: EntityTypeId = EntityTypeId(0);
 
 /// Create an assertion entity with the open `kind` its creating evidence
-/// gives it. A kind once held is never replaced; an entity created without
-/// one takes the first kind later evidence gives it ([`entity_settle_kind`]).
+/// gives it, recorded as that memory's kind evidence; later memories add
+/// theirs ([`entity_record_kind_evidence`]).
 pub fn put_assertion_entity(
     wtxn: &WriteTransaction,
     keys: &dyn EntityKeys,
@@ -2447,25 +2447,7 @@ pub fn put_assertion_entity(
     if entity_type != OPEN_ASSERTION_ENTITY_TYPE {
         require_entity_type_exists(wtxn, entity_type)?;
     }
-    let spelling = &mention.payload.spelling;
-    let mut tag = name_tag_of(keys, entity_type, spelling)?;
-    if let Some(kind) = kind {
-        let holder = wtxn
-            .open_table(ENTITY_BY_NAME_TAG_TABLE)?
-            .get(&(
-                scope.namespace_id,
-                scope.space_id_bytes,
-                entity_type.raw(),
-                tag,
-            ))?
-            .map(|g| EntityId::from(g.value()));
-        if let Some(holder) = holder {
-            let held = entity_identity_get_inside_wtxn(wtxn, holder)?.and_then(|row| row.kind);
-            if !may_be_same(Some(kind), held.as_deref()) {
-                tag = kind_qualified_tag(keys, entity_type, spelling, kind)?;
-            }
-        }
-    }
+    let tag = name_tag_of(keys, entity_type, &mention.payload.spelling)?;
     put_tagged_identity(
         wtxn,
         keys,
@@ -2476,38 +2458,6 @@ pub fn put_assertion_entity(
         mention,
         tag,
     )
-}
-
-/// The identity tag of an entity of `kind` spelled `spelling` whose plain
-/// tag an entity of an incompatible kind holds: the spelling qualified by
-/// the kind. The plain spelling stays an alias of both entities, so an
-/// untyped lookup sees both and a typed one picks its kind.
-pub fn kind_qualified_tag(
-    keys: &dyn EntityKeys,
-    entity_type: EntityTypeId,
-    spelling: &str,
-    kind: &brain_core::EntityKind,
-) -> Result<NameTag, EntityOpError> {
-    Ok(keys.name_tag(
-        entity_type,
-        &kind_qualified_name(&normalize_name(spelling), kind.as_str()),
-    )?)
-}
-
-/// The preimage of a kind-qualified identity tag: the normalised spelling
-/// and the kind, joined by a separator no normalised spelling holds.
-#[must_use]
-pub fn kind_qualified_name(normalized: &str, kind: &str) -> String {
-    format!("{normalized}\u{1f}{kind}")
-}
-
-/// Whether a mention of `mention` kind may name an entity of `held` kind; an
-/// unknown kind on either side may.
-fn may_be_same(mention: Option<&brain_core::EntityKind>, held: Option<&str>) -> bool {
-    match (mention, held.and_then(brain_core::EntityKind::new)) {
-        (Some(mention), Some(held)) => mention.may_be_same_individual(&held),
-        _ => true,
-    }
 }
 
 fn put_identity(
@@ -2565,7 +2515,9 @@ fn put_tagged_identity(
     }
 
     let mut row = EntityMetadata::new_identity(entity_id, scope, entity_type, tag);
-    row.kind = kind.map(|kind| kind.as_str().to_owned());
+    if let Some(kind) = kind {
+        row.record_kind_evidence(kind);
+    }
     {
         let mut t = wtxn.open_table(ENTITIES_TABLE)?;
         t.put_graph_row(wtxn, &row.entity_id_bytes, &row)?;
@@ -2687,10 +2639,9 @@ pub fn resolve_assertion_entity<'a>(
 }
 
 /// Resolve `spelling`, a mention of `kind`, against the names and aliases of
-/// `entity_type` in `scope`. Of the live entities it names, those a mention
-/// of `kind` may name count ([`brain_core::EntityKind::may_be_same_individual`]):
-/// the one such entity, else the one of exactly `kind` among several; `Vacant`
-/// when it names none, and `Unresolved` when it names several or a dead one.
+/// `entity_type` in `scope`: the one live entity it names, whatever its kind,
+/// else the one of exactly `kind` among several; `Vacant` when it names none,
+/// and `Unresolved` when it names several of other kinds or a dead one.
 pub fn resolve_assertion_spelling<'a>(
     txn: &WriteTransaction,
     keys: &dyn EntityKeys,
@@ -2700,10 +2651,9 @@ pub fn resolve_assertion_spelling<'a>(
     kind: Option<&brain_core::EntityKind>,
 ) -> Result<AssertionEntityResolution<'a>, EntityOpError> {
     let tag = name_tag_of(keys, entity_type, spelling)?;
-    let Some(mut named) = named_by_tag(txn, scope, entity_type, tag)? else {
+    let Some(named) = named_by_tag(txn, scope, entity_type, tag)? else {
         return Ok(AssertionEntityResolution::Unresolved);
     };
-    named.retain(|(_, held)| may_be_same(kind, held.as_deref()));
     let resolved = match named.as_slice() {
         [] => return Ok(AssertionEntityResolution::Vacant { tag, spelling }),
         [(only, _)] => Some(*only),
@@ -2721,26 +2671,6 @@ pub fn resolve_assertion_spelling<'a>(
         AssertionEntityResolution::Unresolved,
         AssertionEntityResolution::Existing,
     ))
-}
-
-/// Whether `spelling` names both a person and a non-person among the live
-/// entities of `entity_type` in `scope`, so a mention of no kind cannot
-/// tell which it means.
-pub fn spelling_names_a_person_and_another_kind(
-    txn: &WriteTransaction,
-    keys: &dyn EntityKeys,
-    scope: RowScope,
-    entity_type: EntityTypeId,
-    spelling: &str,
-) -> Result<bool, EntityOpError> {
-    let tag = name_tag_of(keys, entity_type, spelling)?;
-    let named = named_by_tag(txn, scope, entity_type, tag)?.unwrap_or_default();
-    let kinds: Vec<brain_core::EntityKind> = named
-        .iter()
-        .filter_map(|(_, held)| held.as_deref().and_then(brain_core::EntityKind::new))
-        .collect();
-    Ok(kinds.iter().any(brain_core::EntityKind::is_person)
-        && kinds.iter().any(|kind| !kind.is_person()))
 }
 
 /// Live entities a spelling names, each with its kind.
@@ -3192,13 +3122,15 @@ fn read_entity_inside_wtxn(
     Ok(row)
 }
 
-/// Gives `kind` to the live entity `id` when it holds none. An entity
-/// created without a kind takes the first kind evidence gives it, and keeps
-/// it: a kind it holds is never replaced. A missing or merged entity is left
-/// as it is.
+/// Records that one memory gave the live entity `id` the kind `kind`: the
+/// entity takes the kind most memories gave it, keeping the one it holds on a
+/// tie ([`EntityMetadata::record_kind_evidence`]). A missing or merged entity
+/// is left as it is.
 /// - Chat: Joanna is first seen as the audience of Nate's turn, which
 ///   declares no kind for her; her own turn, by a person, gives `person`.
-pub fn entity_settle_kind(
+/// - Chat: the dog Rufo is labelled `thing` in three memories and `person` in
+///   one; it stays one entity of kind `thing`, with both kinds recorded.
+pub fn entity_record_kind_evidence(
     wtxn: &WriteTransaction,
     id: EntityId,
     kind: &brain_core::EntityKind,
@@ -3206,10 +3138,9 @@ pub fn entity_settle_kind(
     let Some(mut row) = read_entity_inside_wtxn(wtxn, id)? else {
         return Ok(());
     };
-    if row.kind.is_some() || row.merged_into_bytes.is_some() {
+    if row.merged_into_bytes.is_some() || !row.record_kind_evidence(kind) {
         return Ok(());
     }
-    row.kind = Some(kind.as_str().to_owned());
     let mut t = wtxn.open_table(ENTITIES_TABLE)?;
     t.put_graph_row(wtxn, &row.entity_id_bytes, &row)?;
     Ok(())

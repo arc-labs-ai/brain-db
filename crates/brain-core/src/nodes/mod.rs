@@ -21,14 +21,14 @@ pub use default_assertion::{
     AssertionTime, AssertionTimeBound, AssertionTimeBounds, AssertionTimeError, Attachment,
     Attribution, AttributionAgent, AttributionBasis, AudienceMember, Circumstance, Citation,
     CitedValue, CreatedAt, DeclaredAgent, Entity as AssertionEntity,
-    EntityType as AssertionEntityType, EntityTypeResolution, Fallback, IngestedAt, KnownProperties,
-    KnownProperty, Link, LinkKind, Modality, Polarity, PrecedingTurn, PrecedingTurns,
-    Predicate as AssertionPredicate, PredicateResolution, PropertyError, PropertyValues, Quantity,
-    QuantityOf, QuantityParts, QuantityRef, QuantitySpans, QuantityUnit, QuantityValue, Question,
-    Recurrence, ReferenceBasis, ReferenceLabel, ReferenceResolution, ReferenceTime, Role,
-    RoleReference, SegmentSource, Source, SourceContext, SourceContextError, SourceContextParts,
-    StateProperty, StructuralSlot, TimeAnchor, TimeExplanationRef, Value, ValueError, YearSide,
-    Zone, STATED_TIME_VALUE, UNNAMED_QUANTITY_KINDS,
+    EntityType as AssertionEntityType, EntityTypeResolution, Fallback, IdentityRule, IngestedAt,
+    KnownProperties, KnownProperty, Link, LinkKind, Modality, Polarity, PrecedingTurn,
+    PrecedingTurns, Predicate as AssertionPredicate, PredicateResolution, PropertyError,
+    PropertyValues, Quantity, QuantityOf, QuantityParts, QuantityRef, QuantitySpans, QuantityUnit,
+    QuantityValue, Question, Recurrence, ReferenceBasis, ReferenceLabel, ReferenceResolution,
+    ReferenceTime, Role, RoleReference, SegmentSource, Source, SourceContext, SourceContextError,
+    SourceContextParts, StateProperty, StructuralSlot, TimeAnchor, TimeExplanationRef, Value,
+    ValueError, YearSide, Zone, STATED_TIME_VALUE, UNNAMED_QUANTITY_KINDS,
 };
 pub use entity::{Entity, EntityAttributes, EntityKind, EntityType};
 pub use event::{

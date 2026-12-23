@@ -115,6 +115,14 @@ pub fn misfiled_objects(
                 } if &**label == EMBEDDED_REFERENT && is_thing(input, entity) => {
                     cited(input, field.value()).filter(|thing| !overlaps(*thing, party))
                 }
+                // A mention of the fact's words no role cites carries no kind:
+                // it is a thing.
+                CandidateRole::Qualifier {
+                    label,
+                    value: CandidateSlot::Literal { .. },
+                } if &**label == EMBEDDED_REFERENT => {
+                    cited(input, field.value()).filter(|thing| !overlaps(*thing, party))
+                }
                 _ => None,
             })?;
             let fact = input.verify_citation(parts.span).ok()?.span();
