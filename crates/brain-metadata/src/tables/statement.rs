@@ -6,7 +6,7 @@
 //! - [`STATEMENTS_BY_PREDICATE_TABLE`]      — predicate-anchored secondary.
 //! - [`STATEMENTS_BY_SUBJECT_ID_TABLE`]     — subject-anchored keyset-pagination resume.
 //! - [`STATEMENTS_BY_PREDICATE_ID_TABLE`]   — predicate-anchored keyset-pagination resume.
-//! - [`STATEMENTS_BY_OBJECT_ENTITY_TABLE`]  — object-side reverse index.
+//! - [`STATEMENTS_BY_OBJECT_ENTITY_TABLE`]  — the object index: `(object, predicate)`.
 //! - [`STATEMENTS_BY_EVENT_TIME_TABLE`]     — time-range Event queries.
 //! - [`STATEMENTS_BY_EVIDENCE_TABLE`]       — reverse: which statements derive from memory M.
 //! - [`STATEMENTS_BY_EVIDENCE_AS_OF_TABLE`] — record-time evidence listing.
@@ -183,15 +183,72 @@ pub const STATEMENTS_BY_PREDICATE_ID_TABLE: TableDefinition<
     (),
 > = TableDefinition::new("statements_by_predicate_id");
 
-/// `(namespace_id, space_id_bytes, EntityId, kind, statement_id)` →
-/// `StatementId.to_bytes()`. Walk this when answering "what statements have
-/// X as object?". The trailing statement_id keeps the index multi-value.
-#[allow(clippy::type_complexity)]
-pub const STATEMENTS_BY_OBJECT_ENTITY_TABLE: TableDefinition<
-    'static,
-    (u32, [u8; 16], [u8; 16], u8, [u8; 16]),
-    [u8; 16],
-> = TableDefinition::new("statements_by_object_entity");
+/// `(namespace_id, space_id_bytes, object_entity, predicate_id, kind,
+/// statement_id)` → `StatementId.to_bytes()`.
+///
+/// **The object index.** Every statement whose object is an entity has one
+/// row here. All rows naming one object share a key prefix, so "what
+/// statements have X as object?" is one range over that prefix, and the
+/// predicate column directly below it makes "who stands in relation P to X?"
+/// one range over `(X, P)`: a backward step along one relation costs the
+/// rows of that relation and never the object's other in-edges.
+///
+/// `kind` sits below the predicate and is applied against the key; currency
+/// is decided from the primary row. The trailing statement id keeps the
+/// index multi-value.
+pub const STATEMENTS_BY_OBJECT_ENTITY_TABLE: TableDefinition<'static, ObjectIndexKey, [u8; 16]> =
+    TableDefinition::new("statements_by_object_entity");
+
+/// One key of [`STATEMENTS_BY_OBJECT_ENTITY_TABLE`].
+pub type ObjectIndexKey = (u32, [u8; 16], [u8; 16], u32, u8, [u8; 16]);
+
+/// Build the object-index key addressing exactly one statement.
+#[must_use]
+pub fn object_index_key(
+    scope: RowScope,
+    object_bytes: [u8; 16],
+    predicate_id: u32,
+    kind: u8,
+    statement_id_bytes: [u8; 16],
+) -> ObjectIndexKey {
+    (
+        scope.namespace_id,
+        scope.space_id_bytes,
+        object_bytes,
+        predicate_id,
+        kind,
+        statement_id_bytes,
+    )
+}
+
+/// The object-index key of one statement row whose object is
+/// `object_bytes`.
+#[must_use]
+pub fn object_index_key_of(row: &StatementMetadata, object_bytes: [u8; 16]) -> ObjectIndexKey {
+    object_index_key(
+        RowScope::from_bytes(row.namespace_id, row.space_id_bytes),
+        object_bytes,
+        row.predicate_id,
+        row.kind,
+        row.statement_id_bytes,
+    )
+}
+
+/// The inclusive range of every row holding `object_bytes` as object: under
+/// one relation when `predicate_id` is named, under every relation when it
+/// is not. Every kind and every claim either way.
+#[must_use]
+pub fn object_index_bounds(
+    scope: RowScope,
+    object_bytes: [u8; 16],
+    predicate_id: Option<u32>,
+) -> (ObjectIndexKey, ObjectIndexKey) {
+    let (low, high) = predicate_id.map_or((0, u32::MAX), |predicate| (predicate, predicate));
+    (
+        object_index_key(scope, object_bytes, low, 0, [0u8; 16]),
+        object_index_key(scope, object_bytes, high, u8::MAX, [0xffu8; 16]),
+    )
+}
 
 /// `(namespace_id, space_id_bytes, event_at_unix_nanos,
 /// subject_entity_bytes, statement_id)` → `StatementId.to_bytes()`.

@@ -299,7 +299,7 @@ Each primary table stays id-keyed with the owner scope on the row value; each se
 | `statements` | StatementId | Statement record (rkyv) | Primary statement table (scope on value) |
 | `statements_by_subject` | (namespace_id, space_id, EntityId, kind, predicate, is_current, StatementId) | StatementId | Subject-anchored queries |
 | `statements_by_predicate` | (namespace_id, space_id, PredicateId, kind, confidence_bucket, StatementId) | StatementId | Predicate-anchored queries |
-| `statements_by_object_entity` | (namespace_id, space_id, EntityId, kind, StatementId) | StatementId | Reverse: who has X as object |
+| `statements_by_object_entity` | (namespace_id, space_id, EntityId, PredicateId, kind, StatementId) | StatementId | Reverse: who has X as object, per relation |
 | `statements_by_event_time` | (namespace_id, space_id, event_at, EntityId, StatementId) | StatementId | Time-range Event queries |
 | `statements_by_evidence` | (namespace_id, space_id, MemoryId, StatementId) | () | Reverse: statements from memory |
 | `statement_chain` | (namespace_id, space_id, chain_root, version) | StatementId | Supersession chain traversal |
@@ -760,11 +760,11 @@ value: StatementId.to_bytes()
 ### 19.4 `statements_by_object_entity`
 
 ```
-key:   (namespace_id: u32, space_id: [u8; 16], object_entity_bytes: [u8; 16], kind: u8, statement_id_bytes: [u8; 16])
+key:   (namespace_id: u32, space_id: [u8; 16], object_entity_bytes: [u8; 16], predicate_id: u32, kind: u8, statement_id_bytes: [u8; 16])
 value: StatementId.to_bytes()
 ```
 
-Reverse index for "what statements have X as their object?". Trailing `statement_id` keeps it multi-value; leading scope keeps it per-tenant. Populated only when `object` is the `Entity(...)` variant — `Value` / `Memory` / `Statement` objects skip this index.
+Reverse index for "what statements have X as their object?" (one range over the object prefix) and "who stands in relation P to X?" (one range over `(X, P)`), so a backward step along one relation reads only that relation's rows. Trailing `statement_id` keeps it multi-value; leading scope keeps it per-tenant. Populated only when `object` is the `Entity(...)` variant — `Value` / `Memory` / `Statement` objects skip this index.
 
 ### 19.5 `statements_by_event_time`
 

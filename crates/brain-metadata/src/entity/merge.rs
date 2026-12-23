@@ -77,9 +77,9 @@ use crate::tables::merge::{
 use crate::tables::relation::{RelationMetadata, RELATION_METADATA_TABLE};
 use crate::tables::scope::RowScope;
 use crate::tables::statement::{
-    encode_object, OpenStatementRows, StatementMetadata, STATEMENTS_BY_EVENT_TIME_TABLE,
-    STATEMENTS_BY_OBJECT_ENTITY_TABLE, STATEMENTS_BY_SUBJECT_ID_TABLE, STATEMENTS_BY_SUBJECT_TABLE,
-    STATEMENT_CHAIN_TABLE,
+    encode_object, object_index_bounds, object_index_key_of, OpenStatementRows, StatementMetadata,
+    STATEMENTS_BY_EVENT_TIME_TABLE, STATEMENTS_BY_OBJECT_ENTITY_TABLE,
+    STATEMENTS_BY_SUBJECT_ID_TABLE, STATEMENTS_BY_SUBJECT_TABLE, STATEMENT_CHAIN_TABLE,
 };
 
 use crate::tables::{apply_memory_count_delta, MemoryCountDelta};
@@ -626,14 +626,9 @@ fn reroute_statements(
     }
     {
         let t = wtxn.open_table(STATEMENTS_BY_OBJECT_ENTITY_TABLE)?;
-        let lo = (ns, ag, merged_b, 0u8, [0u8; 16]);
-        let hi = (ns, ag, merged_b, u8::MAX, [0xffu8; 16]);
+        let (lo, hi) = object_index_bounds(scope, merged_b, None);
         for entry in t.range(lo..=hi)? {
-            let (k, v) = entry?;
-            let (k_ns, k_ag, k_obj, ..) = k.value();
-            if k_ns != ns || k_ag != ag || k_obj != merged_b {
-                continue;
-            }
+            let (_, v) = entry?;
             sides.entry(v.value()).or_insert((false, false)).1 = true;
         }
     }
@@ -701,9 +696,9 @@ fn reroute_statements(
         let mut new_version = old_version;
 
         if obj {
-            byo.remove(&(ns, ag, merged_b, m.kind, m.statement_id_bytes))?;
+            byo.remove(&object_index_key_of(&m, merged_b))?;
             byo.insert(
-                &(ns, ag, survivor_bytes, m.kind, m.statement_id_bytes),
+                &object_index_key_of(&m, survivor_bytes),
                 &m.statement_id_bytes,
             )?;
             m.object_blob = encode_object(&StatementObject::Entity(survivor));
@@ -1017,11 +1012,8 @@ fn reverse_statement_reroutes(
         };
 
         if r.object_changed != 0 {
-            byo.remove(&(ns, ag, survivor_b, m.kind, m.statement_id_bytes))?;
-            byo.insert(
-                &(ns, ag, merged_b, m.kind, m.statement_id_bytes),
-                &m.statement_id_bytes,
-            )?;
+            byo.remove(&object_index_key_of(&m, survivor_b))?;
+            byo.insert(&object_index_key_of(&m, merged_b), &m.statement_id_bytes)?;
             m.object_blob = encode_object(&StatementObject::Entity(merged));
         }
 
@@ -1410,7 +1402,7 @@ mod tests {
     use crate::statement::list::{statement_cell_read, statement_list, StatementListFilter};
     use crate::tables::entity_mention::{InMemoryEntityKeys, SubjectId};
     use crate::tables::relation::RelationAttribution;
-    use crate::tables::statement::STATEMENTS_BY_OBJECT_ENTITY_TABLE;
+    use crate::tables::statement::{object_index_bounds, STATEMENTS_BY_OBJECT_ENTITY_TABLE};
     use crate::MetadataDb;
     use brain_core::{
         Cardinality, Entity, EntityType, EvidenceRef, ExtractorId, PredicateId, Relation,
@@ -2261,20 +2253,7 @@ mod tests {
         // index, and the stored object decodes to the survivor.
         let byo = rtxn.open_table(STATEMENTS_BY_OBJECT_ENTITY_TABLE).unwrap();
         let s = test_scope();
-        let lo = (
-            s.namespace_id,
-            s.space_id_bytes,
-            survivor.id.to_bytes(),
-            0u8,
-            [0u8; 16],
-        );
-        let hi = (
-            s.namespace_id,
-            s.space_id_bytes,
-            survivor.id.to_bytes(),
-            u8::MAX,
-            [0xffu8; 16],
-        );
+        let (lo, hi) = object_index_bounds(s, survivor.id.to_bytes(), None);
         let mut found_obj = false;
         for e in byo.range(lo..=hi).unwrap() {
             let (_, v) = e.unwrap();

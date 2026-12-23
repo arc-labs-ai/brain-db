@@ -14,8 +14,8 @@ use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 use crate::tables::memory::MEMORIES_TABLE;
 use crate::tables::statement::{
     cell_index_key, confidence_bucket, evidence_overflow_key, metadata_from_statement,
-    statement_from_metadata, tombstone_reason, EvidenceOverflow, OpenStatementRows,
-    StatementMetadata, EVIDENCE_OVERFLOW_TABLE, STATEMENTS_BY_CELL_TABLE,
+    object_index_key_of, statement_from_metadata, tombstone_reason, EvidenceOverflow,
+    OpenStatementRows, StatementMetadata, EVIDENCE_OVERFLOW_TABLE, STATEMENTS_BY_CELL_TABLE,
     STATEMENTS_BY_EVENT_TIME_TABLE, STATEMENTS_BY_OBJECT_ENTITY_TABLE,
     STATEMENTS_BY_PREDICATE_ID_TABLE, STATEMENTS_BY_PREDICATE_TABLE, STATEMENTS_BY_SESSION_TABLE,
     STATEMENTS_BY_SUBJECT_ID_TABLE, STATEMENTS_BY_SUBJECT_TABLE, STATEMENT_CHAIN_TABLE,
@@ -440,11 +440,11 @@ pub fn write_statement_rows(
         t.insert(&(ns, ag, m.session_id, m.statement_id_bytes), &())?;
     }
 
-    // 5. by_object_entity — only if object is Entity.
+    // 5. the object index — only if object is Entity.
     if let StatementObject::Entity(eid) = &s.object {
         let mut t = wtxn.open_table(STATEMENTS_BY_OBJECT_ENTITY_TABLE)?;
         t.insert(
-            &(ns, ag, eid.to_bytes(), m.kind, m.statement_id_bytes),
+            &object_index_key_of(&m, eid.to_bytes()),
             &m.statement_id_bytes,
         )?;
     }
@@ -1631,6 +1631,7 @@ mod tests {
                 sc.namespace_id,
                 sc.space_id_bytes,
                 obj.to_bytes(),
+                pred.raw(),
                 StatementKind::Fact.as_u8(),
                 s.id.to_bytes(),
             ))
@@ -3115,5 +3116,88 @@ mod tests {
              source disputes it"
         );
         assert_eq!(later, brain_core::Currency::Contested);
+    }
+
+    /// One backward relation step per domain: `(subject, relation, object)`
+    /// is the asked claim, and the object also holds claims under two other
+    /// relations from other subjects.
+    const BACKWARD_STEP_DOMAINS: [(&str, &str, &str, [&str; 2]); 4] = [
+        (
+            "Maria",
+            "seen_by",
+            "Dr. Lena Brandt",
+            ["referred_to", "consulted"],
+        ),
+        (
+            "billing-api",
+            "depends_on",
+            "ledger-db",
+            ["reads_from", "backs_up"],
+        ),
+        ("Priya", "adopted", "Rufo", ["walks", "feeds"]),
+        (
+            "マリア・ロペス",
+            "引き取った",
+            "ルフォ",
+            ["散歩させた", "世話した"],
+        ),
+    ];
+
+    #[test]
+    fn a_backward_step_ranges_one_object_relation() {
+        use crate::tables::statement::object_index_bounds;
+
+        const OTHER_SUBJECTS: usize = 6;
+        for (subject_name, relation_name, object_name, others) in BACKWARD_STEP_DOMAINS {
+            let (_dir, mut db) = open_db();
+            let subject = make_entity(&mut db, subject_name);
+            let object = make_entity(&mut db, object_name);
+            let relation = intern_fact_entity_pred(&mut db, relation_name);
+            let asked = fresh_fact(subject, relation, object);
+            let mut written = vec![asked.clone()];
+            for other in others {
+                let other = intern_fact_entity_pred(&mut db, other);
+                for n in 0..OTHER_SUBJECTS {
+                    let holder = make_entity(&mut db, &format!("{subject_name} {other:?} {n}"));
+                    written.push(fresh_fact(holder, other, object));
+                }
+            }
+            let wtxn = db.statement_write_txn().unwrap();
+            for claim in &written {
+                statement_create(&wtxn, test_scope(), SessionId::DEFAULT, claim, 0).unwrap();
+            }
+            wtxn.commit().unwrap();
+
+            let rtxn = db.read_txn().unwrap();
+            let index = rtxn.open_table(STATEMENTS_BY_OBJECT_ENTITY_TABLE).unwrap();
+            let (lo, hi) =
+                object_index_bounds(test_scope(), object.to_bytes(), Some(relation.raw()));
+            let step: Vec<[u8; 16]> = index
+                .range(lo..=hi)
+                .unwrap()
+                .map(|row| row.unwrap().1.value())
+                .collect();
+            assert_eq!(
+                step,
+                vec![asked.id.to_bytes()],
+                "{object_name}: the step under {relation_name} reads only that relation's row"
+            );
+
+            let (lo, hi) = object_index_bounds(test_scope(), object.to_bytes(), None);
+            let every = index.range(lo..=hi).unwrap().count();
+            assert_eq!(
+                every,
+                written.len(),
+                "{object_name}: the object prefix still reaches every relation"
+            );
+
+            let (lo, hi) =
+                object_index_bounds(test_scope(), subject.to_bytes(), Some(relation.raw()));
+            assert_eq!(
+                index.range(lo..=hi).unwrap().count(),
+                0,
+                "{subject_name}: the subject of the claim is not its object"
+            );
+        }
     }
 }
