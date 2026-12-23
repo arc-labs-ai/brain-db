@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use brain_core::{EntityId, MemoryId, StatementId};
+use brain_core::{stands_as_words, word_set, EntityId, MemoryId, StatementId};
 
 use crate::recall_limits::{HOP_BRIDGES, HOP_FANOUT, HOP_READS, HOP_SEEDS};
 
@@ -283,6 +283,8 @@ fn target_evidence(target: &HopMemory, entity: EntityId) -> (HopBinding, f32) {
 }
 
 /// The spellings that occur in `text` as whole words, case-insensitively.
+/// Whole words follow Unicode word segmentation, so a spelling written against
+/// a particle in an unspaced script occurs.
 fn witnessed<'s>(spellings: &'s [String], text: &str) -> Vec<&'s str> {
     let text = text.to_lowercase();
     spellings
@@ -292,37 +294,21 @@ fn witnessed<'s>(spellings: &'s [String], text: &str) -> Vec<&'s str> {
         .collect()
 }
 
-fn word_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '-' || c == '_'
-}
-
 fn occurs(text: &str, spelling: &str) -> bool {
-    if spelling.is_empty() {
-        return false;
-    }
-    text.match_indices(spelling).any(|(at, _)| {
-        let before = text[..at].chars().next_back();
-        let after = text[at + spelling.len()..].chars().next();
-        !before.is_some_and(word_char) && !after.is_some_and(word_char)
-    })
+    !spelling.is_empty()
+        && text
+            .match_indices(spelling)
+            .any(|(at, _)| stands_as_words(text, at, at + spelling.len()))
 }
 
 /// A step is valid when both memories witness the bridge and the words of
 /// one witnessed spelling contain the other's: `Dr. Lena Brandt` and
 /// `Lena Brandt` agree, `Depot 4` and `Depot 7` do not.
 fn consistent(seed: &[&str], target: &[&str]) -> bool {
-    let words = |spelling: &str| -> HashSet<String> {
-        spelling
-            .to_lowercase()
-            .split(|c: char| !word_char(c))
-            .filter(|word| !word.is_empty())
-            .map(str::to_owned)
-            .collect()
-    };
     seed.iter().any(|left| {
-        let left = words(left);
+        let left = word_set(left);
         target.iter().any(|right| {
-            let right = words(right);
+            let right = word_set(right);
             left.is_subset(&right) || right.is_subset(&left)
         })
     })
@@ -547,6 +533,51 @@ mod tests {
             );
             assert_eq!(reach.witness_rejects(), 1);
         }
+    }
+
+    #[test]
+    fn a_bridge_written_against_a_particle_in_an_unspaced_script_is_witnessed() {
+        let mut graph = Graph::default();
+        let (seed, target) = (memory(10), memory(11));
+        let (named, bridge) = (entity(10), entity(11));
+        graph.name(named, &["メトホルミン"]);
+        graph.name(bridge, &["マリア・ロペス"]);
+        graph.write(
+            seed,
+            "マリア・ロペスはメトホルミンを始めた。",
+            &[(named, statement(10, 0.9)), (bridge, statement(11, 0.6))],
+        );
+        graph.write(
+            target,
+            "マリア・ロペスは港区の診療所に通っている。",
+            &[(bridge, HopBinding::Mention)],
+        );
+        let reach = hop(&mut graph, &[(seed, 0.5)], &[named]).unwrap();
+        let [path] = reach.paths() else {
+            panic!("one reached memory, got {:?}", reach.paths());
+        };
+        assert_eq!((path.entity, path.target), (bridge, target));
+        assert_eq!(reach.witness_rejects(), 0);
+    }
+
+    #[test]
+    fn a_spelling_inside_a_longer_name_does_not_witness_the_bridge() {
+        let mut graph = Graph::default();
+        let (seed, target, bridge) = (memory(10), memory(11), entity(10));
+        graph.name(bridge, &["Maria"]);
+        graph.write(
+            seed,
+            "Maria started metformin.",
+            &[(bridge, statement(1, 0.7))],
+        );
+        graph.write(
+            target,
+            "Mariah moved to Lyon.",
+            &[(bridge, HopBinding::Mention)],
+        );
+        let reach = hop(&mut graph, &[(seed, 0.5)], &[]).unwrap();
+        assert!(reach.paths().is_empty(), "{:?}", reach.paths());
+        assert_eq!(reach.witness_rejects(), 1);
     }
 
     #[test]
