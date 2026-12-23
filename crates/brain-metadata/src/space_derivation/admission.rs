@@ -809,7 +809,8 @@ impl SpaceDerivation {
         let source_context = source
             .open_source_context(Some(keys), text)
             .map_err(citation_text_error)?;
-        if text != input.text() || source_context.as_ref() != input.source_context() {
+        let derived = brain_core::nodes::derivation_text(text, source_context.as_ref());
+        if *derived != *input.text() || source_context.as_ref() != input.source_context() {
             return Err(OwnerRefusal::StaleSourceRevision.into());
         }
         if vocabulary.schema().schema_generation_id() != input.schema_generation_id() {

@@ -367,24 +367,32 @@ impl<'a, 'snapshot> CoverageRead<'a, 'snapshot> {
         let Some(ids) = statements.get(&id) else {
             return Ok(Vec::new());
         };
-        let source_text;
-        let text = if text.is_empty() && row.text_size != 0 {
+        // Facts cite the memory's derivation text: its stored text and its
+        // attachment descriptions.
+        let source_text: std::borrow::Cow<'_, str> = if text.is_empty() && row.text_size != 0 {
             let Some(left) = self.expansion_bytes.checked_sub(u64::from(row.text_size)) else {
                 note_hydration(trace, id, HydrationOutcome::TrimmedForBudget, 0);
                 return Ok(Vec::new());
             };
             self.expansion_bytes = left;
-            source_text = match self.evidence.text(row, keys)? {
-                Ok(text) => text,
+            match self.evidence.text(row, keys)? {
+                Ok(text) => text.into(),
                 Err(reason) => {
                     note_hydration(trace, id, hydration_refusal(reason), 0);
                     return Ok(Vec::new());
                 }
-            };
-            source_text.as_str()
+            }
         } else {
-            text
+            let keys = keys.for_subject(self.read.context, row.subject())?;
+            match row.derivation_text(Some(keys), text) {
+                Ok(text) => text,
+                Err(_) => {
+                    note_hydration(trace, id, HydrationOutcome::NotVisible, 0);
+                    return Ok(Vec::new());
+                }
+            }
         };
+        let text: &str = &source_text;
         let txn = self.read.snapshot.txn;
         let scope = RowScope::from_bytes(row.namespace_id, row.space_id_bytes);
         let mut projected = Vec::new();

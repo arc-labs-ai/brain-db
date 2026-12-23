@@ -1049,6 +1049,32 @@ impl MemoryMetadata {
         open_source_context(keys, &keying, &sealed, text).map(Some)
     }
 
+    /// The text this row's assertion sets cite: `text`, its stored text,
+    /// followed by its attachment descriptions; see
+    /// [`brain_core::nodes::derivation_text`].
+    pub fn derivation_text<'t>(
+        &self,
+        keys: Option<&dyn super::entity_mention::SubjectDataKeys>,
+        text: &'t str,
+    ) -> Result<std::borrow::Cow<'t, str>, MemoryPayloadError> {
+        let source = self.open_source_context(keys, text)?;
+        Ok(brain_core::nodes::derivation_text(text, source.as_ref()))
+    }
+
+    /// [`Self::derivation_text`] of an owned stored text, reusing it when the
+    /// row describes no attachment.
+    pub fn owned_derivation_text(
+        &self,
+        keys: Option<&dyn super::entity_mention::SubjectDataKeys>,
+        text: String,
+    ) -> Result<String, MemoryPayloadError> {
+        let derived = match self.derivation_text(keys, &text)? {
+            std::borrow::Cow::Owned(derived) => Some(derived),
+            std::borrow::Cow::Borrowed(_) => None,
+        };
+        Ok(derived.unwrap_or(text))
+    }
+
     #[must_use]
     pub fn exchange_neighbours(&self) -> [Option<MemoryId>; 2] {
         self.exchange

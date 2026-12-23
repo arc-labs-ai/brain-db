@@ -19,9 +19,9 @@ use brain_core::nodes::assertion_derivation::{
 };
 use brain_core::nodes::assertion_derivation::{DetectionLabelId, NamedMention, MAX_DETECTED_SPANS};
 use brain_core::nodes::{
-    AssertionKind, AssertionPredicate, AssertionTime, AttributionBasis, KnownProperties, Modality,
-    Polarity, PredicateResolution, PropertyValues, Recurrence, SourceContext, StateProperty,
-    StructuralSlot, STATED_TIME_VALUE,
+    AssertionKind, AssertionPredicate, AssertionTime, AttributionBasis, CitationOrigin,
+    KnownProperties, Modality, Polarity, PredicateResolution, PropertyValues, Recurrence,
+    SourceContext, StateProperty, StructuralSlot, STATED_TIME_VALUE,
 };
 use brain_core::time::Span;
 use brain_core::{stands_as_words, stands_as_words_by};
@@ -1982,6 +1982,17 @@ impl Attribution {
         evidence: &Evidence<'_, '_>,
         path: FactFieldPath,
     ) -> Result<Vec<CandidateAttribution>, ComposeRefusal> {
+        // A fact quoted from an attachment's description is what the creator
+        // shared, held by the creator whoever the description names.
+        if source.is_some_and(|source| {
+            source.citation_origin(evidence.text, fact_span) == CitationOrigin::Attachment
+        }) {
+            return Ok(vec![CandidateAttribution {
+                agent: CandidateAttributionAgent::Source(CandidateSourceRole::Creator),
+                span: None,
+                basis: AttributionBasis::Shared,
+            }]);
+        }
         let normalized = |name: &str| name.trim().to_lowercase();
         let basis = match basis {
             Basis::Stated => AttributionBasis::Stated,

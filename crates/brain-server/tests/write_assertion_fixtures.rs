@@ -173,6 +173,12 @@ impl Case {
             .unwrap_or_else(|| string(&self.oracle["text"]))
     }
 
+    /// The text detection and composition read: the utterance followed by
+    /// its attachment descriptions.
+    fn derived(&self) -> String {
+        self.source(None).derivation_text(self.text()).into_owned()
+    }
+
     fn source(&self, locale: Option<&str>) -> SourceContext {
         let fields = &self.script.source_context;
         let created_at = fields["created_at"].as_str().map(|value| {
@@ -351,7 +357,11 @@ struct ScriptedDetections(Arc<BTreeMap<String, Case>>);
 
 impl ClassifierModel for ScriptedDetections {
     fn predict(&self, text: &str, labels: &[&str]) -> Result<Vec<ClassifiedSpan>, ExtractorError> {
-        let cases: Vec<_> = self.0.values().filter(|case| case.text() == text).collect();
+        let cases: Vec<_> = self
+            .0
+            .values()
+            .filter(|case| case.derived() == text)
+            .collect();
         assert!(!cases.is_empty(), "unexpected detection input {text:?}");
         let findings: BTreeSet<_> = cases
             .into_iter()
@@ -528,7 +538,7 @@ async fn provider(cases: Arc<BTreeMap<String, Case>>, prompts: Prompts) -> Provi
         } else {
             cases
                 .values()
-                .find(|case| case.text() == text)
+                .find(|case| case.derived() == text)
                 .unwrap_or_else(|| panic!("unexpected compose input {text:?}"))
         };
         let key = (

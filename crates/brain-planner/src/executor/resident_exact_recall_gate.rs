@@ -176,10 +176,15 @@ impl<'a, 'snapshot> EvidenceView<'a, 'snapshot> {
         F: FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
     {
         let keys = keys.for_subject(self.read.context, source.subject())?;
-        match self
+        let read = self
             .resident
             .read_text(self.read.snapshot.txn, source, keys)
-        {
+            .and_then(|text| {
+                text.map(|text| source.owned_derivation_text(Some(keys), text))
+                    .transpose()
+                    .map_err(ResidentSpaceRecordsError::from)
+            });
+        match read {
             Ok(Some(text)) => Ok(Ok(text)),
             Ok(None) => Ok(Err(VoteRefusal::MissingEvidence)),
             Err(ResidentSpaceRecordsError::Payload(

@@ -22,8 +22,8 @@ use brain_storage::{
 use crate::StatementWriteTransaction;
 
 use super::{
-    advance_next_lsn, apply_space_derivation_member, open_source_text, source_str,
-    DerivationHistory, DerivationOrigin, DerivationSeal, SpaceDerivation, SpaceDerivationApplied,
+    advance_next_lsn, apply_space_derivation_member, open_derivation_text, DerivationHistory,
+    DerivationOrigin, DerivationSeal, SpaceDerivation, SpaceDerivationApplied,
     SpaceDerivationError, SpaceDerivationInvalid,
 };
 use crate::entity::ops::EntityOpError;
@@ -143,10 +143,10 @@ pub fn commit_space_derivations<'a>(
                     (
                         DerivationOrigin::Extraction { memory_id },
                         SpaceDerivationBody::AssertionSet(_),
-                    ) => open_source_text(&txn, keys, memory_id)?,
+                    ) => open_derivation_text(&txn, keys, memory_id)?,
                     _ => None,
                 };
-                let source_text = text.as_deref().map(|bytes| source_str(bytes)).transpose()?;
+                let source_text = text.as_ref().map(|text| text.as_str());
                 match SpaceDerivation::open(
                     record.identity(),
                     record.local_namespace(),

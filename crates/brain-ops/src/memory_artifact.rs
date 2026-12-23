@@ -174,6 +174,13 @@ impl<'a> InspectArtifactSource<'a> {
             .open_source_context(Some(self.keys), self.text)
             .map_err(inspect_storage)?;
         let created_at = source_context.as_ref().and_then(SourceContext::created_at);
+        // The memory's derivations cite its stored text and attachment
+        // descriptions together; its postings index the stored text alone.
+        let derived = brain_core::nodes::derivation_text(self.text, source_context.as_ref());
+        let derivation = InspectArtifactSource {
+            text: &derived,
+            ..*self
+        };
         if let Some(record) = &mut artifact.record {
             record.created_at = created_at.map(Into::into);
             record.ingested_at = self.row.ingested_at;
@@ -197,7 +204,7 @@ impl<'a> InspectArtifactSource<'a> {
                 self.txn,
                 self.row.memory_id(),
                 self.row.subject(),
-                self.text,
+                derivation.text,
             )
             .map_err(inspect_storage)?;
         let failed = if active.is_none() {
@@ -254,7 +261,7 @@ impl<'a> InspectArtifactSource<'a> {
 
         let mut occurrences = TraceSection::default();
         let mut relationships = TraceSection::default();
-        self.documents(
+        derivation.documents(
             &mut sample,
             &mut occurrences,
             &mut relationships,
@@ -263,7 +270,7 @@ impl<'a> InspectArtifactSource<'a> {
         )?;
         let (mut posting_membership, indexed_terms, native_state) =
             self.postings(&mut sample, source_context.as_ref())?;
-        self.fact_memberships(&mut sample, &mut posting_membership)?;
+        derivation.fact_memberships(&mut sample, &mut posting_membership)?;
         let neighbours = self.neighbours(&mut sample)?;
         let reader_parity = self.reader_parity(native_state, lexical, &mut sample)?;
         artifact.keyword_fields = if indexed_terms.is_empty() {

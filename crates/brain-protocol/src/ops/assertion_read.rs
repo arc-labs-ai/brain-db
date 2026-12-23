@@ -1331,6 +1331,7 @@ enum AttributionBasisCodec {
     Reported,
     Recorded,
     Inferred,
+    Shared,
 }
 
 #[derive(Serialize, Deserialize)]

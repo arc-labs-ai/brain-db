@@ -14,13 +14,15 @@ pub mod relation;
 pub mod source_context;
 pub mod statement;
 
-pub use default_assertion::{names_calendar_point, weekday_from_reference, year_from_reference};
+pub use default_assertion::{
+    derivation_text, names_calendar_point, weekday_from_reference, year_from_reference,
+};
 pub use default_assertion::{AgentKind, SourceKind, Utterance, UtteranceParts, MAX_PARTICIPANTS};
 pub use default_assertion::{
     Alias, AnchorOffset, AnchorRelation, Assertion, AssertionError, AssertionKind, AssertionParts,
     AssertionTime, AssertionTimeBound, AssertionTimeBounds, AssertionTimeError, Attachment,
     Attribution, AttributionAgent, AttributionBasis, AudienceMember, Circumstance, Citation,
-    CitedValue, CreatedAt, DeclaredAgent, Entity as AssertionEntity,
+    CitationOrigin, CitedValue, CreatedAt, DeclaredAgent, Entity as AssertionEntity,
     EntityType as AssertionEntityType, EntityTypeResolution, Fallback, IdentityRule, IngestedAt,
     KnownProperties, KnownProperty, Link, LinkKind, Modality, Polarity, PrecedingTurn,
     PrecedingTurns, Predicate as AssertionPredicate, PredicateResolution, PropertyError,

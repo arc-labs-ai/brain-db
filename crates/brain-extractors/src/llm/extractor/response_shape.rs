@@ -37,8 +37,10 @@ pub fn compose_memory(input: &ComposeInput<'_>) -> Result<String, ComposeFailure
         .collect();
     let attachments: Vec<_> = source
         .into_iter()
-        .flat_map(|source| source.attachments())
-        .map(|attachment| json!({"text": attachment.text, "media_type": attachment.media_type}))
+        .flat_map(|source| source.attachment_spans(text))
+        .map(|(span, attachment)| {
+            json!({"span": offsets.span(span), "media_type": attachment.media_type})
+        })
         .collect();
     let segments: Vec<_> = source
         .into_iter()

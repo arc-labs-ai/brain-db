@@ -873,7 +873,7 @@ mod row {
         0 => Corrects, 1 => ExceptionTo, 2 => InsteadOf, 3 => PartOf, 4 => Supports,
     );
     reason_tags!(basis_tag, read_basis, AttributionBasis, "attribution basis";
-        0 => Observed, 1 => Reported, 2 => Recorded, 3 => Inferred, 4 => Stated,
+        0 => Observed, 1 => Reported, 2 => Recorded, 3 => Inferred, 4 => Stated, 5 => Shared,
     );
     reason_tags!(precision_tag, read_precision, TimePrecision, "time precision";
         0 => Year, 1 => Season, 2 => Month, 3 => Week, 4 => Day, 5 => PartOfDay,

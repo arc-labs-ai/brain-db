@@ -2429,8 +2429,8 @@ fn check_assertion_generation(
     if source.encoded_at_lsn != set.rows.source_revision() {
         return Err(OwnerRefusal::StaleSourceRevision.into());
     }
-    let bytes = open_source_text(txn, keys, memory)?.ok_or(OwnerRefusal::SourceNotActive)?;
-    let text = source_str(&bytes)?;
+    let text = open_derivation_text(txn, keys, memory)?.ok_or(OwnerRefusal::SourceNotActive)?;
+    let text = text.as_str();
     let generation = set.rows.key().generation();
     let table = SpaceAssertionTable::new(
         derivation.identity,
@@ -2665,8 +2665,9 @@ fn apply_space_derivation_member(
             if source.encoded_at_lsn != failed.source_revision {
                 return Err(OwnerRefusal::StaleSourceRevision.into());
             }
-            let text = open_source_text(txn, keys, memory)?.ok_or(OwnerRefusal::SourceNotActive)?;
-            let text = source_str(&text)?;
+            let text =
+                open_derivation_text(txn, keys, memory)?.ok_or(OwnerRefusal::SourceNotActive)?;
+            let text = text.as_str();
             let active = SpaceAssertionTable::for_generation(
                 derivation.identity,
                 derivation.namespace,
@@ -3648,6 +3649,32 @@ fn open_source_text(
 ) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, SpaceDerivationError> {
     crate::tables::memory_payload::open_text_in_write(txn, Some(keys), memory)
         .map_err(citation_text_error)
+}
+
+/// The text `memory`'s assertion sets cite: its stored text followed by its
+/// attachment descriptions; see [`brain_core::nodes::derivation_text`].
+fn open_derivation_text(
+    txn: &WriteTransaction,
+    keys: &dyn SubjectDataKeys,
+    memory: MemoryId,
+) -> Result<Option<zeroize::Zeroizing<String>>, SpaceDerivationError> {
+    let Some(bytes) = open_source_text(txn, keys, memory)? else {
+        return Ok(None);
+    };
+    let text = source_str(&bytes)?;
+    let row = txn
+        .open_table(MEMORIES_TABLE)?
+        .get(&memory.to_be_bytes())?
+        .map(|row| row.value());
+    let source = match row {
+        Some(row) => row
+            .open_source_context(Some(keys), text)
+            .map_err(citation_text_error)?,
+        None => None,
+    };
+    Ok(Some(zeroize::Zeroizing::new(
+        brain_core::nodes::derivation_text(text, source.as_ref()).into_owned(),
+    )))
 }
 
 fn source_str(bytes: &[u8]) -> Result<&str, SpaceDerivationError> {

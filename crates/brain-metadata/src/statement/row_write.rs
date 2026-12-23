@@ -324,15 +324,14 @@ fn with_source_text<T>(
         let row = memories.get(id.to_be_bytes())?;
         row.map(|row| row.value())
     };
-    if id.namespace().raw() != scope.namespace_id
-        || !memory.is_some_and(|row| {
-            row.memory_id_bytes == id.to_be_bytes()
-                && memory_in_scope(&row, scope)
-                && row.is_active()
-        })
-    {
+    let Some(memory) = memory.filter(|row| {
+        id.namespace().raw() == scope.namespace_id
+            && row.memory_id_bytes == id.to_be_bytes()
+            && memory_in_scope(row, scope)
+            && row.is_active()
+    }) else {
         return Err(StatementOpError::UnknownEvidenceMemory(id));
-    }
+    };
     let bytes = open_text_in_write(wtxn, Some(keys), id)
         .map_err(|error| match error {
             MemoryPayloadError::Storage(_) => {
@@ -342,7 +341,12 @@ fn with_source_text<T>(
         })?
         .ok_or(StatementOpError::UnknownEvidenceMemory(id))?;
     let text = std::str::from_utf8(&bytes).map_err(|_| StatementOpError::DecodeFailed)?;
-    validate(text).map_err(invalid_fact)
+    // A fact cites the memory's derivation text: its stored text and its
+    // attachment descriptions.
+    let text = memory
+        .derivation_text(Some(keys), text)
+        .map_err(|_| StatementOpError::UnknownEvidenceMemory(id))?;
+    validate(&text).map_err(invalid_fact)
 }
 
 fn invalid_fact(error: FactValidationError) -> StatementOpError {

@@ -3614,10 +3614,14 @@ impl ResidentSpaceUse {
                                     .ok_or(fault)?;
                                 whole.as_str()
                             };
+                            let text = hit
+                                .row
+                                .derivation_text(Some(keys), text)
+                                .map_err(|_| fault)?;
                             let assertions =
                                 SpaceAssertionTable::for_generation(space, scope.namespace(), keys);
                             let references =
-                                subject_references(txn, &assertions, &hit.row, text, held.claims())
+                                subject_references(txn, &assertions, &hit.row, &text, held.claims())
                                     .map_err(|_| fault)?;
                             Ok(held.with_references(references))
                         };

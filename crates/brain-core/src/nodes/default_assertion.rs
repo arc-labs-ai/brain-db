@@ -17,11 +17,12 @@ mod value;
 pub use known::{KnownProperties, KnownProperty};
 pub use preceding::{PrecedingTurn, PrecedingTurns};
 pub use property::{PropertyError, PropertyValues, StateProperty};
-pub use source::{AgentKind, SourceKind, Utterance, UtteranceParts, MAX_PARTICIPANTS};
 pub use source::{
-    Attachment, AudienceMember, CreatedAt, IngestedAt, ReferenceBasis, ReferenceTime,
-    SegmentSource, Source, SourceContext, SourceContextError, SourceContextParts,
+    derivation_text, Attachment, AudienceMember, CitationOrigin, CreatedAt, IngestedAt,
+    ReferenceBasis, ReferenceTime, SegmentSource, Source, SourceContext, SourceContextError,
+    SourceContextParts,
 };
+pub use source::{AgentKind, SourceKind, Utterance, UtteranceParts, MAX_PARTICIPANTS};
 pub use time::{is_time_value, names_calendar_point, weekday_from_reference, year_from_reference};
 pub use time::{
     AnchorOffset, AnchorRelation, AssertionTime, AssertionTimeBound, AssertionTimeBounds,
@@ -898,4 +899,13 @@ pub enum AttributionBasis {
     /// - Ticket "The daemon started" → `basis=stated`.
     /// - Chat "The bus is late" → `basis=stated`.
     Stated,
+
+    /// The holder shared an attachment whose description shows the fact;
+    /// the holder did not say it.
+    ///
+    /// - Chat "Look at this" by Nate with a photo described "a red bicycle"
+    ///   → `agent=creator, basis=shared`.
+    /// - Clinical message "Results attached" with a scan described "torn ACL"
+    ///   → `agent=creator, basis=shared`.
+    Shared,
 }

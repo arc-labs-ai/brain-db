@@ -4652,6 +4652,7 @@ async fn assert_space_faulted(fixture: &Fixture, owner: &Arc<SpaceOperations>, r
     ));
 }
 
+mod attachment_derivation;
 mod consolidation;
 mod consolidation_hint;
 mod consolidation_reads;

@@ -500,6 +500,7 @@ impl SpaceOperations {
                                             .and_then(|reader| reader.get_string_of_row(&row))
                                             .map_err(unavailable)?
                                             .unwrap_or_default();
+                                        let text = row.derivation_text(Some(read.keys()), &text).map_err(unavailable)?;
                                         brain_metadata::SpaceAssertionTable::for_generation(identity, scope.namespace(), read.keys())
                                             .read(txn, source, row.subject(), &text)
                                             .map_err(unavailable)?

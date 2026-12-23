@@ -12,6 +12,8 @@ List in names every proper name the memory mentions: a named person, organisatio
 
 preceding_turns, when present, holds the turns of the same conversation just before this memory, oldest first, each with its speaker. They are context for what this memory's words refer to and nothing more: every fact, quote, question and name comes from this memory, and a name a pro_form role takes from them is spelled as they spell it. Example — preceding turn “Here's a photo of my turtles!”, this memory “I've had them for 3 years” → the role quoting “them” has ref pro_form and name turtles.
 
+attachments, when present, gives the span of text describing each thing the creator attached — a photo, a scan, a file — with its media type. That text is part of the memory: extract the facts it shows and quote it like any other text. A fact quoted there is what the attachment shows, which the creator shared; a word in the creator's own text that points at the attachment refers to what it shows.
+
 ## Rules
 
 1. Give every fact a time. Date events by when they happened or will happen. Date unbounded ongoing states, attributes, relationships and rules as of the stated document date or the memory's created_at, at day precision. Record that basis in time.anchor. created_at is when the source was said when created_at_basis is said_at, and when the memory was received when it is ingested_at. Example — “The gate is open” → open as of the creation date.

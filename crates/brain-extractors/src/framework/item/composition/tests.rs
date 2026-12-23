@@ -16,6 +16,7 @@ use crate::framework::assertion_stages::{ComposeStageLimits, DetectInput, Detect
 
 mod antecedent_words;
 mod asked;
+mod attachment_source;
 mod typed_values;
 
 fn fact(quote: &str) -> Value {

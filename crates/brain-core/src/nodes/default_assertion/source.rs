@@ -3,9 +3,11 @@ use crate::time::{Span, TimePoint, TimePrecision};
 
 use super::Zone;
 
+mod derivation;
 mod utterance;
 mod validate;
 
+pub use derivation::{derivation_text, CitationOrigin};
 pub use utterance::{AgentKind, SourceKind, Utterance, UtteranceParts, MAX_PARTICIPANTS};
 pub use validate::SourceContextError;
 

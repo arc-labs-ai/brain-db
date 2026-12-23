@@ -682,6 +682,14 @@ impl SpaceOperations {
                 let (text, source, _) = records
                     .memory_source_from(txn, memory, &row, read.keys())
                     .map_err(port_unavailable)?;
+                // Facts derive from, and cite, the stored text and the
+                // attachment descriptions together; the composition's
+                // resident bytes count both.
+                let derived = match brain_core::nodes::derivation_text(&text, source.as_ref()) {
+                    std::borrow::Cow::Owned(derived) => Some(derived),
+                    std::borrow::Cow::Borrowed(_) => None,
+                };
+                let text = derived.unwrap_or(text);
                 let generation = match sets
                     .read(txn, memory, row.subject(), &text)
                     .map_err(port_unavailable)?
@@ -1182,9 +1190,11 @@ impl DerivationBatch {
                                         .keys()
                                         .payload_key(row.subject())
                                         .map_err(unavailable)?;
-                                    TextReader::open(txn, Some(secret.as_ref()), scope)
+                                    let text = TextReader::open(txn, Some(secret.as_ref()), scope)
                                         .and_then(|reader| reader.get_string_of_row(&row))
                                         .map(|text| text.unwrap_or_default())
+                                        .map_err(unavailable)?;
+                                    row.owned_derivation_text(Some(secret.as_ref()), text)
                                         .map_err(unavailable)
                                 })?;
                             PlannedSettlement::Assertions {

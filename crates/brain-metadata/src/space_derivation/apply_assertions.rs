@@ -87,6 +87,8 @@ pub fn apply_prepared_assertion_set(
     let source_context = source
         .open_source_context(Some(keys), text)
         .map_err(citation_text_error)?;
+    let derived = brain_core::nodes::derivation_text(text, source_context.as_ref());
+    let text: &str = &derived;
     let tier = source
         .tier()
         .map_err(|_| StatementOpError::InvalidArgument("assertion memory tier is unreadable"))?;

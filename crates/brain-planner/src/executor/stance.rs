@@ -202,8 +202,11 @@ impl Profile {
             return Ok(Self::of(text));
         };
         let table = SpaceAssertionTable::for_generation(keys.identity(), scope.namespace(), *keys);
+        let cited = row
+            .derivation_text(Some(*keys), text)
+            .map_err(super::reasoning_read::read_error)?;
         let Some((_, rows)) = table
-            .read(txn, id, row.subject(), text)
+            .read(txn, id, row.subject(), &cited)
             .map_err(super::reasoning_read::read_error)?
         else {
             return Ok(Self::of(text));
@@ -500,8 +503,11 @@ impl<'a> StanceRows<'a> {
             let Some(table) = self.assertion_table(&read) else {
                 return Ok(None);
             };
+            let cited = source
+                .derivation_text(read.subject_keys(), text)
+                .map_err(super::reasoning_read::read_error)?;
             table
-                .read(self.rtxn, memory, source.subject(), text)
+                .read(self.rtxn, memory, source.subject(), &cited)
                 .map_err(super::reasoning_read::read_error)
         })();
         let rows = match result {
@@ -840,6 +846,9 @@ fn render_claim(
                 else {
                     continue;
                 };
+                let text = source
+                    .owned_derivation_text(read.subject_keys(), text)
+                    .map_err(super::reasoning_read::read_error)?;
                 let Some((_, assertion, _)) = table
                     .read_for_statement(rows.rtxn, &source, stmt.id, &text)
                     .map_err(super::reasoning_read::read_error)?
