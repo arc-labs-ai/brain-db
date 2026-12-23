@@ -1,6 +1,6 @@
 use std::{collections::BTreeSet, ops::Range, time::Instant};
 
-use brain_core::{EntityId, PredicateId};
+use brain_core::{word_ranges, EntityId, PredicateId};
 use brain_index::tantivy_shard::tokenizer::lexical_terms;
 use brain_metadata::entity::ops::fold_name;
 use brain_metadata::tables::entity_mention::{
@@ -17,8 +17,14 @@ pub use brain_metadata::tables::entity_mention::{
 };
 
 const MAX_CUE_BYTES: usize = 4096;
-const MAX_CUE_TOKENS: usize = 32;
-const MAX_SPAN_TOKENS: usize = 4;
+/// Most words a cue binds over: every word owns a bit of the `u64` word mask.
+const MAX_CUE_TOKENS: usize = u64::BITS as usize;
+/// Most words one span holds. A word of an unspaced script is one character
+/// under Unicode word segmentation, so a span spells up to this many of them.
+const MAX_SPAN_TOKENS: usize = 8;
+/// Most separations one span crosses: a span of spaced words holds at most
+/// four of them.
+const MAX_SPAN_GAPS: usize = 3;
 const MAX_SPAN_BYTES: usize = 256;
 const MAX_OPERANDS: usize = 8;
 const INVENTORY_PROBES: usize = 16_384;
@@ -999,7 +1005,7 @@ pub fn text_subjects(
     local: &[(&str, EntityId)],
     deadline: Instant,
 ) -> Result<Vec<EntityId>, InventoryLookupError> {
-    let Some(spans) = CueSpans::verbatim(text) else {
+    let Some(spans) = CueSpans::new(text) else {
         return Ok(Vec::new());
     };
     let local: Vec<(String, EntityId)> = local
@@ -1058,7 +1064,7 @@ impl SpelledRelation {
     #[must_use]
     pub fn find(cue: &str, label: &str) -> Option<Self> {
         let label = fold_name(&label.replace(['_', '-'], " "));
-        let wanted: Vec<&str> = label.split_whitespace().collect();
+        let wanted: Vec<&str> = word_ranges(&label).map(|word| &label[word]).collect();
         if wanted.is_empty() || wanted.len() > MAX_SPAN_TOKENS {
             return None;
         }
@@ -1173,66 +1179,33 @@ struct CueSpans {
 type CueMatch<T> = (Range<usize>, SlotResolution<T>);
 
 impl CueSpans {
-    /// Spans over the folded words of `cue`, at most [`MAX_CUE_TOKENS`] words
-    /// that hold a letter or digit. A span keeps the punctuation inside it and
-    /// is looked up without the punctuation around it, so `K. Priya?` names
-    /// `K. Priya`.
+    /// Spans over the words of `cue` folded, at most [`MAX_CUE_TOKENS`]
+    /// words, cut by Unicode word segmentation (UAX #29) so a cue written
+    /// without spaces has the same words as its spaced form. A span keeps the
+    /// punctuation inside it and is looked up without the punctuation around
+    /// it, so `K. Priya?` names `K. Priya`.
     fn new(cue: &str) -> Option<Self> {
         if cue.len() > MAX_CUE_BYTES {
             return None;
         }
-        let mut text = String::with_capacity(cue.len());
-        let mut words = cue
-            .split_whitespace()
-            .filter(|token| !trim_outer(token).is_empty());
-        for (index, word) in words.by_ref().take(MAX_CUE_TOKENS).enumerate() {
-            if index != 0 {
-                text.push(' ');
-            }
-            text.push_str(word);
-        }
-        if words.next().is_some() {
-            return None;
-        }
-        let text = fold_name(&text);
-        let mut start = 0;
-        let tokens = text
-            .split_terminator(' ')
-            .map(|token| {
-                let end = start + token.len();
-                let span = start..end;
-                start = end + 1;
-                span
-            })
-            .collect();
-        Some(Self { text, tokens })
+        let text = fold_name(cue);
+        let tokens: Vec<Range<usize>> = word_ranges(&text).collect();
+        (tokens.len() <= MAX_CUE_TOKENS).then_some(Self { text, tokens })
     }
 
-    /// Spans over the folded words of `text` with their punctuation kept.
-    fn verbatim(text: &str) -> Option<Self> {
-        if text.len() > MAX_CUE_BYTES {
-            return None;
-        }
-        let text = fold_name(text);
-        if text.split(' ').count() > MAX_CUE_TOKENS {
-            return None;
-        }
-        let mut start = 0;
-        let tokens = text
-            .split_terminator(' ')
-            .map(|token| {
-                let end = start + token.len();
-                let span = start..end;
-                start = end + 1;
-                span
-            })
-            .collect();
-        Some(Self { text, tokens })
+    /// Whether the span over words `start..end` crosses more than
+    /// [`MAX_SPAN_GAPS`] separations between adjacent words.
+    fn too_spread(&self, start: usize, end: usize) -> bool {
+        self.tokens[start..end]
+            .windows(2)
+            .filter(|pair| pair[0].end != pair[1].start)
+            .count()
+            > MAX_SPAN_GAPS
     }
 
     /// The longest free spans that name something, longest first, at most
-    /// [`MAX_SPAN_TOKENS`] words each. A span longer than [`MAX_SPAN_BYTES`]
-    /// names nothing. Stops at the first lookup the allowance refuses or once
+    /// [`MAX_SPAN_TOKENS`] words and [`MAX_SPAN_GAPS`] separations each. A
+    /// span longer than [`MAX_SPAN_BYTES`] names nothing. Stops at the first lookup the allowance refuses or once
     /// the deadline passes, keeping the spans matched before it.
     fn find<T>(
         &self,
@@ -1246,7 +1219,7 @@ impl CueSpans {
             for start in 0..=self.tokens.len() - len {
                 let end = start + len;
                 let words = mask(&(start..end));
-                if *occupied & words != 0 {
+                if *occupied & words != 0 || self.too_spread(start, end) {
                     continue;
                 }
                 if past(deadline) {
@@ -1315,12 +1288,23 @@ impl CueSpans {
         self.text.get(first.start..last.end).map(trim_outer)
     }
 
-    /// The words outside the `bound` word mask, each as the space's lexical
-    /// analyzer folds it, once each, in cue order.
+    /// The words outside the `bound` word mask as the space's lexical
+    /// analyzer folds them, once each, in cue order. Each run of adjacent
+    /// unbound words is analyzed as one text, so an unspaced run is cut the
+    /// way the lexical index cut the stored text.
     fn terms_outside(&self, bound: u64) -> Vec<String> {
         let mut terms: Vec<String> = Vec::new();
-        for position in (0..self.tokens.len()).filter(|position| bound & bit(*position) == 0) {
-            for term in lexical_terms(self.word(position).unwrap_or_default()) {
+        let mut position = 0;
+        while position < self.tokens.len() {
+            if bound & bit(position) != 0 {
+                position += 1;
+                continue;
+            }
+            let start = position;
+            while position < self.tokens.len() && bound & bit(position) == 0 {
+                position += 1;
+            }
+            for term in lexical_terms(self.span(&(start..position)).unwrap_or_default()) {
                 if !terms.contains(&term) {
                     terms.push(term);
                 }
@@ -1830,7 +1814,7 @@ mod tests {
             ("drug", DRUG_CLASS),
         ];
 
-        const LABELS: [(&'static str, &'static [u32]); 11] = [
+        const LABELS: [(&'static str, &'static [u32]); 12] = [
             ("win", &[11, 12]),
             ("make", &[21, 22, 23]),
             ("deploy", &[51]),
@@ -1840,6 +1824,7 @@ mod tests {
             ("with", &[93]),
             ("prescribe", &[71]),
             ("verschrieben", &[101]),
+            ("処方された", &[71]),
             // The words a source wrote for `win`.
             ("won", &[11]),
             ("merge", &[52]),
@@ -1899,7 +1884,7 @@ mod tests {
                 "joanna" => InventoryMatch::Unique(JOANNA),
                 "priya" => InventoryMatch::Unique(PRIYA),
                 "frau weber" => InventoryMatch::Unique(WEBER),
-                "maria" => InventoryMatch::Unique(MARIA),
+                "maria" | "マリア" => InventoryMatch::Unique(MARIA),
                 _ => InventoryMatch::Unknown,
             })
         }
@@ -2176,6 +2161,44 @@ mod tests {
             1,
             "{terms:?}"
         );
+    }
+
+    #[test]
+    fn a_cue_written_without_spaces_binds_the_subject_and_relation_of_its_spaced_form() {
+        let read = |cue: &str| {
+            let slots = bind(&Vocabulary, cue);
+            let spans: Vec<(Range<usize>, Vec<u32>)> = slots
+                .relation()
+                .map(|relation| {
+                    relation
+                        .spans()
+                        .iter()
+                        .map(|span| {
+                            (
+                                span.tokens().clone(),
+                                span.senses().iter().map(|id| id.raw()).collect(),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let spellings: Vec<Option<String>> = slots
+                .subjects()
+                .iter()
+                .map(|operand| operand.spelling(cue))
+                .collect();
+            (subjects(&slots), spellings, spans)
+        };
+        let spaced = read("マリア に 処方された 薬 は 何");
+        let unspaced = read("マリアに処方された薬は何");
+        assert_eq!(spaced.0, [Some(MARIA)]);
+        assert_eq!(spaced.1, [Some("マリア".to_owned())]);
+        assert_eq!(
+            spaced.2,
+            [(2..7, vec![71])],
+            "処方された spans its five words"
+        );
+        assert_eq!(unspaced, spaced);
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //! words by segmentation boundaries, not by spacing, so every whole-word
 //! judgement over stored text goes through these boundaries.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, ops::Range};
 
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -31,6 +31,14 @@ pub fn stands_as_words_by(text: &str, from: usize, to: usize, word: fn(char) -> 
 #[must_use]
 pub fn word_set(text: &str) -> HashSet<String> {
     text.unicode_words().map(str::to_lowercase).collect()
+}
+
+/// The byte range of every word of `text`, in text order: the segments
+/// holding a letter or digit. "Maria's chart" → `0..7`, `8..13`; an unspaced
+/// script yields its segmentation words, "ルフォを" → `0..9` (ルフォ), `9..12` (を).
+pub fn word_ranges(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    text.unicode_word_indices()
+        .map(|(start, word)| start..start + word.len())
 }
 
 /// Whether a span edge at byte `at` of `text` cuts through a word: the
@@ -87,6 +95,21 @@ mod tests {
         assert!(!stands_as_words_by(text, from, to, |ch| {
             ch.is_alphanumeric() || ch == '_'
         }));
+    }
+
+    #[test]
+    fn word_ranges_cut_spaced_and_unspaced_text_at_the_same_boundaries() {
+        let words = |text: &str| -> Vec<String> {
+            word_ranges(text)
+                .map(|range| text[range].to_owned())
+                .collect()
+        };
+        assert_eq!(
+            words("Maria's chart, K. Priya?"),
+            ["Maria's", "chart", "K", "Priya"]
+        );
+        assert_eq!(words("ルフォを引き取った"), words("ルフォ を 引き取った"));
+        assert_eq!(words("ルフォを")[0], "ルフォ");
     }
 
     #[test]

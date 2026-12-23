@@ -163,7 +163,7 @@ const DOMAINS: [Domain; 4] = [
     },
     Domain {
         name: "japanese",
-        cue: "ルフォ を 引き取った 人 が 勤める 病院 は",
+        cue: "ルフォを引き取った人が勤める病院は",
         anchor: "ルフォ",
         first: "引き取った",
         pending: "勤める",

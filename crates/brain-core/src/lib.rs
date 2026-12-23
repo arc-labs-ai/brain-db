@@ -57,7 +57,7 @@ pub use fault_containment::{abort_on_uncontained_panics, contain, ContainedPanic
 pub use leading_zero_lanes::LeadingZeroLanes;
 pub use memory_budget::{CacheConsumer, CacheGrant, CacheRefusal, Ceiling, MemoryBudget};
 pub use retrieval_config::{Bm25Config, RetrievalTuning};
-pub use text::{stands_as_words, stands_as_words_by, word_set};
+pub use text::{stands_as_words, stands_as_words_by, word_ranges, word_set};
 
 pub use edges::{
     edge::{Edge, EdgeKind, EdgeOrigin},
