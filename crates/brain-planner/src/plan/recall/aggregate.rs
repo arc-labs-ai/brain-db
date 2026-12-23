@@ -186,7 +186,8 @@ mod tests {
     const HOBBY_TREE: u32 = 42;
 
     /// Three people, a coined relation stem bound to two senses, one bound to
-    /// one, and class and hierarchy labels spelled in the singular.
+    /// one, and class and hierarchy labels spelled in the singular. Caroline
+    /// is the object of every stored claim; the others are subjects.
     struct Inventory;
 
     impl SlotInventory for Inventory {
@@ -223,19 +224,18 @@ mod tests {
         fn relation_links(
             &self,
             senses: &[PredicateId],
-            _entity: EntityId,
+            entity: EntityId,
             budget: &mut InventoryBudget,
         ) -> Result<Vec<crate::plan::recall::RelationLink>, InventoryLookupError> {
             budget.probe()?;
+            let end = if entity == CAROLINE {
+                crate::plan::recall::LinkEnd::Object
+            } else {
+                crate::plan::recall::LinkEnd::Subject
+            };
             Ok(senses
                 .iter()
-                .map(|sense| {
-                    crate::plan::recall::RelationLink::new(
-                        *sense,
-                        crate::plan::recall::LinkEnd::Subject,
-                        Vec::new(),
-                    )
-                })
+                .map(|sense| crate::plan::recall::RelationLink::new(*sense, end, Vec::new()))
                 .collect())
         }
 
@@ -358,11 +358,14 @@ mod tests {
     }
 
     #[test]
-    fn a_holder_the_cue_places_as_the_relations_object_reads_only_its_class_keys() {
-        // play(2) follows the subject slot; caroline(4) is after it, so incoming.
-        let aggregate =
-            plan("Which games play with Caroline?").expect("an object holder still has a class");
-        assert_eq!(reads(&aggregate), [(CAROLINE, class(GAME))]);
+    fn a_holder_its_stored_claims_hold_as_the_relations_object_reads_only_its_class_keys() {
+        for cue in [
+            "Which games play with Caroline?",
+            "Which games does Caroline play?",
+        ] {
+            let aggregate = plan(cue).expect("an object holder still has a class");
+            assert_eq!(reads(&aggregate), [(CAROLINE, class(GAME))], "{cue}");
+        }
     }
 
     #[test]

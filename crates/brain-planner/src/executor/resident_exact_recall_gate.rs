@@ -106,7 +106,7 @@ pub fn match_evidence_path(slots: &RecallSlots, path: &LiveEvidencePath) -> Vote
         let matches = match subject.direction() {
             Some(TraversalDirection::Outgoing) => from || (path.symmetric && to),
             Some(TraversalDirection::Incoming) => to || (path.symmetric && from),
-            Some(TraversalDirection::Both) => (from && to) || (path.symmetric && (from || to)),
+            Some(TraversalDirection::Both) => from || to,
             None => false,
         };
         if matches {

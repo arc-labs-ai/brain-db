@@ -120,7 +120,7 @@ use brain_protocol::ops::memory::{
 };
 use redb::ReadTransaction;
 
-use crate::plan::recall::{RecallSlots, SpelledRelation, SubjectOperand, TraversalDirection};
+use crate::plan::recall::{RecallSlots, SpelledRelation, TraversalDirection};
 
 /// How many of the strongest answering memories the judgement reads.
 pub const PREMISE_HITS: usize = 3;
@@ -938,26 +938,25 @@ impl Elements {
         evidence: &[Evidence],
         answering: bool,
     ) -> Self {
-        let (relation, spellings) = match slots.relation() {
-            Some(relation) => (relation.senses().to_vec(), Vec::new()),
+        let (relation, spelled) = match slots.relation() {
+            Some(relation) => (relation.senses().to_vec(), false),
             None => {
                 let mut relation = Vec::new();
-                let mut spellings = Vec::new();
                 let mut read: Vec<PredicateId> = Vec::new();
                 for claim in evidence.iter().flat_map(|evidence| &evidence.claims) {
                     if read.contains(&claim.predicate) {
                         continue;
                     }
                     read.push(claim.predicate);
-                    if let Some(spelling) = lexicon.spelled(claim.predicate) {
+                    if lexicon.spelled(claim.predicate).is_some() {
                         relation.push(claim.predicate);
-                        spellings.push(spelling);
                     }
                 }
-                (relation, spellings)
+                (relation, true)
             }
         };
-        let placement = match subject_role(slots, spellings.into_iter()) {
+        let spelled: &[PredicateId] = if spelled { &relation } else { &[] };
+        let placement = match subject_role(slots, spelled, evidence) {
             Some(holders) => Placement::Held {
                 things: cue
                     .asked
@@ -1628,43 +1627,54 @@ impl Judged {
     }
 }
 
-/// The named entities the cue puts in the subject role of the relation it
-/// asks: by the resolved relation's operand directions, else by where the
-/// cue spells each of `spelled`, else the operands it marks as possessors.
-/// `None` when the cue puts none there.
+/// The named entities that hold the subject role of the relation the cue
+/// asks, read from stored claims: the operands the resolved relation's
+/// joining claims hold as subject (or at either end), else the operands
+/// that are the subject of an evidence claim under a predicate the cue
+/// spells (`spelled`), else the operands the cue marks as possessors.
+/// `None` when none holds it.
 fn subject_role(
     slots: &RecallSlots,
-    spelled: impl Iterator<Item = SpelledRelation>,
+    spelled: &[PredicateId],
+    evidence: &[Evidence],
 ) -> Option<Vec<EntityId>> {
     let mut holders: Vec<EntityId> = Vec::new();
-    let mut hold = |direction: Option<TraversalDirection>, operand: &SubjectOperand| {
-        if let Some(entity) = operand.entity().resolved() {
-            if direction == Some(TraversalDirection::Outgoing) && !holders.contains(entity) {
-                holders.push(*entity);
-            }
+    let hold = |holders: &mut Vec<EntityId>, entity: EntityId| {
+        if !holders.contains(&entity) {
+            holders.push(entity);
         }
     };
+    let resolved = || {
+        slots
+            .subjects()
+            .iter()
+            .filter_map(|operand| operand.entity().resolved().map(|entity| (operand, *entity)))
+    };
     if slots.relation().is_some() {
-        for operand in slots.subjects() {
-            hold(operand.direction(), operand);
+        for (operand, entity) in resolved() {
+            if matches!(
+                operand.direction(),
+                Some(TraversalDirection::Outgoing | TraversalDirection::Both)
+            ) {
+                hold(&mut holders, entity);
+            }
         }
     } else {
-        for relation in spelled {
-            for operand in slots.subjects() {
-                hold(relation.direction(operand), operand);
+        let claims: Vec<&Claim> = evidence
+            .iter()
+            .flat_map(|evidence| &evidence.claims)
+            .filter(|claim| spelled.contains(&claim.predicate))
+            .collect();
+        for (_, entity) in resolved() {
+            if claims.iter().any(|claim| claim.subject == entity) {
+                hold(&mut holders, entity);
             }
         }
     }
     if holders.is_empty() {
-        for operand in slots
-            .subjects()
-            .iter()
-            .filter(|operand| operand.is_possessor())
-        {
-            if let Some(entity) = operand.entity().resolved() {
-                if !holders.contains(entity) {
-                    holders.push(*entity);
-                }
+        for (operand, entity) in resolved() {
+            if operand.is_possessor() {
+                hold(&mut holders, entity);
             }
         }
     }

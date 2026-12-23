@@ -51,7 +51,8 @@ impl<T> SlotResolution<T> {
     }
 }
 
-/// Each occurrence has its own position and traversal direction.
+/// Each occurrence has its own position and the role the space's stored
+/// claims give it under the cue's relation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SubjectOperand {
     entity: SlotResolution<EntityId>,
@@ -129,6 +130,10 @@ impl SubjectOperand {
     }
 
     #[must_use]
+    /// The end the operand's entity holds in the stored claims that join the
+    /// cue's relation: `Outgoing` as their subject, `Incoming` as their
+    /// object, `Both` when it holds either end, so both are read. `None`
+    /// when no joining claim holds it.
     pub fn direction(&self) -> Option<TraversalDirection> {
         self.direction
     }
@@ -817,6 +822,7 @@ impl Binding<'_, '_> {
         let mut unjoined = 0;
         let mut joined_steps = Vec::new();
         let mut pending = Vec::new();
+        let mut roles = Join::default();
         let relation = match stopped {
             // With no bound operand no claim can join a relation span.
             None if operands.is_empty() => None,
@@ -830,9 +836,9 @@ impl Binding<'_, '_> {
                         None
                     }
                     None => match self.join(found.matches, &operands, budget)? {
-                        Joined::Spans(join) => {
+                        Joined::Spans(mut join) => {
                             unjoined = join.unjoined;
-                            pending = join.pending;
+                            pending = std::mem::take(&mut join.pending);
                             joined_steps = join
                                 .spans
                                 .iter()
@@ -846,9 +852,10 @@ impl Binding<'_, '_> {
                                     .map(|step| JoinedStep::new(step, *reaches))
                                 })
                                 .collect();
-                            let relation = RelationSlot::new(join.spans);
+                            let relation = RelationSlot::new(std::mem::take(&mut join.spans));
                             if relation.is_some() {
-                                values = join.values;
+                                values = std::mem::take(&mut join.values);
+                                roles = join;
                             }
                             relation
                         }
@@ -861,12 +868,16 @@ impl Binding<'_, '_> {
             }
             Some(_) => None,
         };
-        let relation_tokens = relation.as_ref().map_or(&[][..], RelationSlot::tokens);
+        let role = |entity: &SlotResolution<EntityId>| {
+            entity
+                .resolved()
+                .and_then(|entity| roles.direction(*entity))
+        };
         let subjects: Vec<_> = subject_spans
             .matches
             .into_iter()
             .map(|(tokens, entity)| SubjectOperand {
-                direction: cue.direction(&tokens, relation_tokens),
+                direction: role(&entity),
                 possessor: possessors
                     .iter()
                     .any(|span| Some(span.as_str()) == cue.span(&tokens)),
@@ -874,9 +885,9 @@ impl Binding<'_, '_> {
                 entity,
             })
             .chain(hint.map(|entity| SubjectOperand {
+                direction: role(&entity),
                 entity,
                 tokens: None,
-                direction: relation.as_ref().map(|_| TraversalDirection::Outgoing),
                 possessor: false,
             }))
             .collect();
@@ -964,6 +975,7 @@ impl Binding<'_, '_> {
                             LinkEnd::Object => StepEnds::Object,
                         };
                         ends = Some(ends.map_or(end, |ends| ends.union(end)));
+                        join.hold(operand, end);
                         reaches_entity |= link
                             .values()
                             .iter()
@@ -1046,15 +1058,14 @@ pub fn text_subjects(
     Ok(entities)
 }
 
-/// Where a cue spells a relation label: the first run of at most four of its
-/// words that reads as the label — a schema name, an open predicate's without
-/// its sense digest — each word folded and without the punctuation around it,
-/// underscores and hyphens reading as spaces on both sides, as a cue's
-/// relation is looked up. "What class did Caroline sign up for?" spells
-/// `sign_up_for` over its words 4..7.
+/// Where a cue spells a relation label: the first run of at most
+/// [`MAX_SPAN_TOKENS`] of its words that reads as the label — a schema name,
+/// an open predicate's without its sense digest — each word folded and
+/// without the punctuation around it, underscores and hyphens reading as
+/// spaces on both sides, as a cue's relation is looked up. "What class did
+/// Caroline sign up for?" spells `sign_up_for` over its words 4..7.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SpelledRelation {
-    cue: CueSpans,
     tokens: Range<usize>,
 }
 
@@ -1084,22 +1095,13 @@ impl SpelledRelation {
                 .all(|((part, _), wanted)| part == wanted)
                 .then(|| run[0].1..run[run.len() - 1].1 + 1)
         })?;
-        Some(Self { cue, tokens })
+        Some(Self { tokens })
     }
 
-    /// The role `operand` takes in the spelled relation, by the rule a
-    /// resolved relation's operands are read with: the operand before the
-    /// relation is its subject (outgoing), the one after it its object
-    /// (incoming), unless the label is followed by "of". `None` for an
-    /// operand with no cue position or one inside the run.
+    /// Zero-based cue words of the run.
     #[must_use]
-    pub fn direction(&self, operand: &SubjectOperand) -> Option<TraversalDirection> {
-        let tokens = operand.tokens()?;
-        if tokens.start < self.tokens.end && self.tokens.start < tokens.end {
-            return None;
-        }
-        self.cue
-            .direction(tokens, std::slice::from_ref(&self.tokens))
+    pub fn tokens(&self) -> &Range<usize> {
+        &self.tokens
     }
 }
 
@@ -1149,6 +1151,35 @@ struct Join {
     unjoined: u64,
     /// The unjoined spans that name senses, in cue order.
     pending: Vec<ChainStep>,
+    /// Per bound operand, the ends it holds in the joining claims.
+    operand_ends: Vec<(EntityId, StepEnds)>,
+}
+
+impl Join {
+    /// The traversal the stored claims give `entity`: the end it holds in
+    /// every joining claim, both ends when it holds each in some; `None`
+    /// when no joining claim holds it.
+    fn direction(&self, entity: EntityId) -> Option<TraversalDirection> {
+        self.operand_ends
+            .iter()
+            .find(|(operand, _)| *operand == entity)
+            .map(|(_, ends)| match ends {
+                StepEnds::Subject => TraversalDirection::Outgoing,
+                StepEnds::Object => TraversalDirection::Incoming,
+                StepEnds::Either => TraversalDirection::Both,
+            })
+    }
+
+    fn hold(&mut self, entity: EntityId, end: StepEnds) {
+        match self
+            .operand_ends
+            .iter_mut()
+            .find(|(operand, _)| *operand == entity)
+        {
+            Some((_, ends)) => *ends = ends.union(end),
+            None => self.operand_ends.push((entity, end)),
+        }
+    }
 }
 
 struct ResolvedSpans {
@@ -1247,37 +1278,6 @@ impl CueSpans {
         }
         matches.sort_unstable_by_key(|(tokens, _)| tokens.start);
         Ok(StageMatches { matches, stop })
-    }
-
-    fn direction(
-        &self,
-        subject: &Range<usize>,
-        relations: &[Range<usize>],
-    ) -> Option<TraversalDirection> {
-        let mut nearest: Option<(usize, Option<TraversalDirection>)> = None;
-        for relation in relations {
-            // In infix cues the left operand is outgoing and the right operand is incoming.
-            // A label followed by "of" identifies its outgoing operand.
-            let (distance, direction) = if subject.end <= relation.start {
-                (relation.start - subject.end, TraversalDirection::Outgoing)
-            } else {
-                let of = self.word(relation.end) == Some("of");
-                let direction = if of {
-                    TraversalDirection::Outgoing
-                } else {
-                    TraversalDirection::Incoming
-                };
-                (subject.start - relation.end, direction)
-            };
-            match nearest {
-                Some((best, _)) if best < distance => {}
-                Some((best, existing)) if best == distance => {
-                    nearest = Some((best, existing.filter(|existing| *existing == direction)));
-                }
-                _ => nearest = Some((distance, Some(direction))),
-            }
-        }
-        nearest.and_then(|(_, direction)| direction)
     }
 
     /// The words over `tokens` without the punctuation around them, as
@@ -1753,27 +1753,12 @@ mod tests {
     }
 
     #[test]
-    fn the_operand_before_a_spelled_relation_holds_it_and_the_one_after_it_is_its_object() {
+    fn a_spelled_relation_is_the_run_of_cue_words_it_spans() {
         // did(0) caroline(1) sign(2) up(3) for(4) a(5) pottery(6) class(7)
         let relation =
             SpelledRelation::find("Did Caroline sign up for a pottery class?", "sign_up_for")
                 .expect("the cue spells the relation");
-        assert_eq!(
-            relation.direction(&operand(1..2)),
-            Some(TraversalDirection::Outgoing)
-        );
-        assert_eq!(
-            relation.direction(&operand(6..8)),
-            Some(TraversalDirection::Incoming)
-        );
-        assert_eq!(relation.direction(&operand(3..4)), None);
-        let hint = SubjectOperand {
-            entity: SlotResolution::Resolved(EntityId::from_bytes([1; 16])),
-            tokens: None,
-            direction: None,
-            possessor: false,
-        };
-        assert_eq!(relation.direction(&hint), None);
+        assert_eq!(relation.tokens(), &(2..5));
     }
 
     const PRIYA: EntityId = EntityId::from_bytes([6; 16]);
@@ -2161,6 +2146,164 @@ mod tests {
             1,
             "{terms:?}"
         );
+    }
+
+    const CLINICIAN: EntityId = EntityId::from_bytes([20; 16]);
+    const HOSPITAL: EntityId = EntityId::from_bytes([21; 16]);
+    const ANA: EntityId = EntityId::from_bytes([22; 16]);
+    const WORKS_AT: u32 = 201;
+    const KNOWS: u32 = 202;
+
+    /// A space whose stored claims alone place each entity: the clinician is
+    /// the subject of a claim holding the hospital, and Ana knows the
+    /// clinician and is known by them. Names and labels are written in
+    /// several languages; no word of a cue places an operand.
+    struct Roles;
+
+    impl Roles {
+        const NAMES: [(&'static str, EntityId); 6] = [
+            ("clinician", CLINICIAN),
+            ("臨床医", CLINICIAN),
+            ("doctora ruiz", CLINICIAN),
+            ("st mary", HOSPITAL),
+            ("聖マリア", HOSPITAL),
+            ("ana", ANA),
+        ];
+        const LABELS: [(&'static str, u32); 3] =
+            [("hospital", WORKS_AT), ("病院", WORKS_AT), ("knows", KNOWS)];
+        const CLAIMS: [(EntityId, u32, EntityId); 3] = [
+            (CLINICIAN, WORKS_AT, HOSPITAL),
+            (ANA, KNOWS, CLINICIAN),
+            (CLINICIAN, KNOWS, ANA),
+        ];
+    }
+
+    impl SlotInventory for Roles {
+        fn subjects(
+            &self,
+            span: &str,
+            budget: &mut InventoryBudget,
+        ) -> Result<InventoryMatch<EntityId>, InventoryLookupError> {
+            budget.probe()?;
+            Ok(Self::NAMES
+                .iter()
+                .find(|(name, _)| *name == span)
+                .map_or(InventoryMatch::Unknown, |(_, entity)| {
+                    InventoryMatch::Unique(*entity)
+                }))
+        }
+
+        fn relations(
+            &self,
+            span: &str,
+            budget: &mut InventoryBudget,
+        ) -> Result<InventoryMatch<PredicateId>, InventoryLookupError> {
+            budget.probe()?;
+            Ok(Self::LABELS
+                .iter()
+                .find(|(label, _)| *label == span)
+                .map_or(InventoryMatch::Unknown, |(_, sense)| {
+                    InventoryMatch::Unique(PredicateId::from(*sense))
+                }))
+        }
+
+        fn relation_links(
+            &self,
+            senses: &[PredicateId],
+            entity: EntityId,
+            budget: &mut InventoryBudget,
+        ) -> Result<Vec<super::RelationLink>, InventoryLookupError> {
+            budget.probe()?;
+            let mut links = Vec::new();
+            for (subject, sense, object) in Self::CLAIMS {
+                let sense = PredicateId::from(sense);
+                if !senses.contains(&sense) {
+                    continue;
+                }
+                if subject == entity {
+                    links.push(super::RelationLink::new(
+                        sense,
+                        super::LinkEnd::Subject,
+                        Vec::new(),
+                    ));
+                }
+                if object == entity {
+                    links.push(super::RelationLink::new(
+                        sense,
+                        super::LinkEnd::Object,
+                        Vec::new(),
+                    ));
+                }
+            }
+            Ok(links)
+        }
+
+        fn answer_types(
+            &self,
+            _span: &str,
+            budget: &mut InventoryBudget,
+        ) -> Result<InventoryMatch<AnswerTypeCandidate>, InventoryLookupError> {
+            budget.probe()?;
+            Ok(InventoryMatch::Unknown)
+        }
+    }
+
+    fn roles(cue: &str) -> Vec<(Option<EntityId>, Option<TraversalDirection>)> {
+        bind(&Roles, cue)
+            .subjects()
+            .iter()
+            .map(|operand| (operand.entity().resolved().copied(), operand.direction()))
+            .collect()
+    }
+
+    #[test]
+    fn an_operand_takes_the_end_its_stored_claims_hold_whatever_the_word_order() {
+        for cue in [
+            "What is the hospital of the clinician?",
+            "What is the clinician's hospital?",
+            "臨床医の病院は",
+            "¿Cuál es el hospital de la doctora Ruiz?",
+        ] {
+            assert_eq!(
+                roles(cue),
+                [(Some(CLINICIAN), Some(TraversalDirection::Outgoing))],
+                "{cue}"
+            );
+            assert_eq!(relation_of(cue), [WORKS_AT], "{cue}");
+        }
+        for cue in ["Whose hospital is St Mary?", "聖マリアを病院とする人は"] {
+            assert_eq!(
+                roles(cue),
+                [(Some(HOSPITAL), Some(TraversalDirection::Incoming))],
+                "{cue}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_operand_its_stored_claims_hold_at_either_end_is_read_both_ways() {
+        for cue in ["Who knows Ana?", "Ana knows whom?"] {
+            let found = roles(cue);
+            assert_eq!(
+                found[0],
+                (Some(ANA), Some(TraversalDirection::Both)),
+                "{cue}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_operand_no_joining_claim_holds_has_no_direction() {
+        // St Mary holds no `knows` claim; the relation joins Ana alone.
+        let found = roles("Ana knows St Mary?");
+        assert!(found.contains(&(Some(HOSPITAL), None)), "{found:?}");
+    }
+
+    fn relation_of(cue: &str) -> Vec<u32> {
+        bind(&Roles, cue)
+            .relation()
+            .map(|relation| relation.senses().iter().map(|id| id.raw()).collect())
+            .unwrap_or_default()
     }
 
     #[test]

@@ -374,9 +374,19 @@ impl ReverseLane<'_, '_, '_> {
             if let (Some(&entity), Some(direction)) =
                 (operand.entity().resolved(), operand.direction())
             {
-                if !visited.contains(&(entity, direction)) {
-                    visited.push((entity, direction));
-                    self.relation_postings(kind.id, entity, direction)?;
+                // An operand the stored claims hold at either end is read both ways.
+                let directions: &[TraversalDirection] = match direction {
+                    TraversalDirection::Both => {
+                        &[TraversalDirection::Outgoing, TraversalDirection::Incoming]
+                    }
+                    TraversalDirection::Outgoing => &[TraversalDirection::Outgoing],
+                    TraversalDirection::Incoming => &[TraversalDirection::Incoming],
+                };
+                for &direction in directions {
+                    if !visited.contains(&(entity, direction)) {
+                        visited.push((entity, direction));
+                        self.relation_postings(kind.id, entity, direction)?;
+                    }
                 }
             }
         }
@@ -448,10 +458,6 @@ impl ReverseLane<'_, '_, '_> {
                     && anchor == NodeRef::Entity(tail)
                     && edge.to == NodeRef::Entity(head)))
             {
-                self.refuse(RecallTraceRefusal::SubjectMismatch);
-                continue;
-            }
-            if direction == TraversalDirection::Both && !row.is_symmetric() && from != to {
                 self.refuse(RecallTraceRefusal::SubjectMismatch);
                 continue;
             }
@@ -565,7 +571,7 @@ impl ReverseLane<'_, '_, '_> {
             let matches = match operand.direction() {
                 Some(TraversalDirection::Outgoing) => outgoing,
                 Some(TraversalDirection::Incoming) => incoming,
-                Some(TraversalDirection::Both) => outgoing && incoming,
+                Some(TraversalDirection::Both) => outgoing || incoming,
                 None => false,
             };
             if matches {
@@ -692,39 +698,43 @@ struct MatchedPath {
     operands: u64,
 }
 
+/// The (subject, object) pairs the fact lane reads: every subject operand
+/// with every object operand, an unbound side read open. An operand the
+/// stored claims hold at either end is read on each side, never on both of
+/// one pair.
 fn fact_constraints(slots: &RecallSlots) -> Vec<(Option<EntityId>, Option<EntityId>)> {
     let mut subjects = Vec::new();
     let mut objects = Vec::new();
-    let mut paths = Vec::new();
+    let mut either = Vec::new();
     for operand in slots.subjects() {
         let Some(&entity) = operand.entity().resolved() else {
             continue;
         };
-        match operand.direction() {
-            Some(TraversalDirection::Outgoing) if !subjects.contains(&Some(entity)) => {
-                subjects.push(Some(entity))
-            }
-            Some(TraversalDirection::Incoming) if !objects.contains(&Some(entity)) => {
-                objects.push(Some(entity))
-            }
-            Some(TraversalDirection::Both) if !paths.contains(&(Some(entity), Some(entity))) => {
-                paths.push((Some(entity), Some(entity)))
-            }
-            _ => {}
+        let side = match operand.direction() {
+            Some(TraversalDirection::Outgoing) => &mut subjects,
+            Some(TraversalDirection::Incoming) => &mut objects,
+            Some(TraversalDirection::Both) => &mut either,
+            None => continue,
+        };
+        if !side.contains(&entity) {
+            side.push(entity);
         }
     }
-    if subjects.is_empty() && objects.is_empty() {
-        return paths;
-    }
-    if subjects.is_empty() {
-        subjects.push(None);
-    }
-    if objects.is_empty() {
-        objects.push(None);
-    }
-    for subject in subjects {
+    let side = |held: &[EntityId]| -> Vec<Option<EntityId>> {
+        let mut side: Vec<Option<EntityId>> = held.iter().copied().map(Some).collect();
+        side.extend(either.iter().copied().map(Some));
+        if held.is_empty() {
+            side.push(None);
+        }
+        side
+    };
+    let (subjects, objects) = (side(&subjects), side(&objects));
+    let mut paths = Vec::new();
+    for &subject in &subjects {
         for &object in &objects {
-            if !paths.contains(&(subject, object)) {
+            let one_end =
+                subject == object && subject.is_none_or(|entity| either.contains(&entity));
+            if !one_end && !paths.contains(&(subject, object)) {
                 paths.push((subject, object));
             }
         }
