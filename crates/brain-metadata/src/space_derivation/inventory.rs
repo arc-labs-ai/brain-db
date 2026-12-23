@@ -317,6 +317,8 @@ pub enum InventoryLookupError {
     Records(#[from] SpaceRecordsError),
     #[error(transparent)]
     Step(#[from] crate::graph_step::StepError),
+    #[error(transparent)]
+    Predicate(#[from] crate::schema::predicate::PredicateOpError),
 }
 
 impl ActiveVocabulary {
@@ -751,6 +753,38 @@ impl<'a> ScopedRecallInventory<'a> {
                 values: values.into_iter().collect(),
             })
             .collect())
+    }
+
+    /// The entities `holder` holds under `brain:holds` by a claim live at
+    /// `at` whose far end is an entity, each once: one range of the cell
+    /// index. None when the store declares no `brain:holds`.
+    pub fn lookup_holdings(
+        &self,
+        holder: EntityId,
+        at: ReadInstant,
+        budget: &mut InventoryBudget,
+    ) -> Result<Vec<EntityId>, InventoryLookupError> {
+        budget.probe()?;
+        let Some(holds) = crate::facet::HoldsPredicate::resolve(self.txn)? else {
+            return Ok(Vec::new());
+        };
+        let step = StepRead::new(self.txn, self.scope, at, self.admits_source);
+        let mut edges = Vec::new();
+        let take = u32::try_from(budget.probes_left()).unwrap_or(u32::MAX);
+        let read = step.edges(holder, holds.id(), StepEnd::Subject, take, &mut edges)?;
+        budget.spend(read.lookups as usize)?;
+        if read.more {
+            return Err(InventoryLookupError::Exhausted);
+        }
+        let mut held: Vec<EntityId> = Vec::new();
+        for edge in &edges {
+            if let StepFar::Entity(entity) = edge.far() {
+                if !held.contains(entity) {
+                    held.push(*entity);
+                }
+            }
+        }
+        Ok(held)
     }
 
     /// The class of a live entity of this exact space.

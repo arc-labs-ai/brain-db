@@ -1420,8 +1420,10 @@ impl FillerHints {
 }
 
 /// The holder the composer marks on the role quoted at `filler` in the fact
-/// at `fact`: its words lie inside the filler or in the one word beside it,
-/// are not the whole filler, and denote a referent. "my" and "your" bind the
+/// at `fact`: its words lie inside the filler or inside the fact's quote,
+/// wherever the language places a possessor ("Nate's dog", "the dog of
+/// Nate", "el perro de Nate", "ネイトの犬"), are not the whole filler, and
+/// denote a referent. "my" and "your" bind the
 /// declared speaker or addressee as a role's words do; a pro-form binds only
 /// when its name is spelled in the memory, its preceding turns or its source;
 /// a name or description binds by the composer's name, else by its own words.
@@ -1438,12 +1440,11 @@ fn bind_holder(
     wire: WireHolder,
     deictic: &mut Vec<Span>,
 ) -> Option<CandidateHolder> {
-    let beside = word_reach(evidence.text, filler, evidence.scopes[1]);
-    let scopes: &[Span] = match &beside {
-        Some(beside) => &[filler, *beside],
-        None => &[filler],
-    };
-    let quote = evidence.locator.locate(&wire.quote, scopes).ok()?.span();
+    let quote = evidence
+        .locator
+        .locate(&wire.quote, &[filler, fact])
+        .ok()?
+        .span();
     let words = quote.slice(evidence.text).ok()?;
     let entity = match wire.reference.map(|reference| {
         if reference.is_deictic() && evidence.conflicts.contains(&wire.quote) {
@@ -1525,26 +1526,6 @@ impl DeicticConflicts {
 /// compare equal.
 fn fold_words(words: &str) -> String {
     words.trim().to_lowercase()
-}
-
-/// `filler` widened by the one word on each side of it, inside `scope`.
-fn word_reach(text: &str, filler: Span, scope: Span) -> Option<Span> {
-    let before = text.get(..filler.start() as usize)?;
-    let after = text.get(filler.end() as usize..)?;
-    let start = before
-        .trim_end_matches(char::is_whitespace)
-        .trim_end_matches(|ch: char| !ch.is_whitespace())
-        .len();
-    let end = text.len()
-        - after
-            .trim_start_matches(char::is_whitespace)
-            .trim_start_matches(|ch: char| !ch.is_whitespace())
-            .len();
-    Span::new(
-        u32::try_from(start).ok()?.max(scope.start()),
-        u32::try_from(end).ok()?.min(scope.end()),
-    )
-    .ok()
 }
 
 /// Where a role's quote stands: its located span, else its first occurrence

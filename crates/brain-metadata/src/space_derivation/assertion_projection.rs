@@ -1173,22 +1173,24 @@ fn log_dropped_holders(candidates: &[BoundCandidate]) {
     if dropped.peek().is_none() {
         return;
     }
-    let mut counts = [0_u32; 5];
+    let mut counts = [0_u32; 6];
     for reason in dropped {
         counts[match reason {
-            MissingHolderEvidence::QuoteOutsideFiller => 0,
-            MissingHolderEvidence::NoFiller => 1,
-            MissingHolderEvidence::NothingBound => 2,
-            MissingHolderEvidence::HoldsItself => 3,
-            MissingHolderEvidence::UnnamedHeld => 4,
+            MissingHolderEvidence::QuoteOutsideFact => 0,
+            MissingHolderEvidence::QuoteOfAnotherRole => 1,
+            MissingHolderEvidence::NoFiller => 2,
+            MissingHolderEvidence::NothingBound => 3,
+            MissingHolderEvidence::HoldsItself => 4,
+            MissingHolderEvidence::UnnamedHeld => 5,
         }] += 1;
     }
     tracing::debug!(
-        quote_outside_filler = counts[0],
-        no_filler = counts[1],
-        nothing_bound = counts[2],
-        holds_itself = counts[3],
-        unnamed_held = counts[4],
+        quote_outside_fact = counts[0],
+        quote_of_another_role = counts[1],
+        no_filler = counts[2],
+        nothing_bound = counts[3],
+        holds_itself = counts[4],
+        unnamed_held = counts[5],
         "holders dropped"
     );
 }

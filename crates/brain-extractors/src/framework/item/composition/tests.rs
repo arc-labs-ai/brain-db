@@ -3016,7 +3016,7 @@ fn a_possessive_holder_a_class_and_a_stated_holding_are_carried_on_the_fact() {
                 {"role": "object", "quote": "my kayaks", "ref": "described", "class": "kayak",
                     "holder": {"quote": "my", "ref": "speaker", "name": null}}
             ])),
-            // The possessor stands in the one word before the filler.
+            // The possessor's words lie outside the filler, inside the fact.
             fact_with_roles("The lessee's deposit was returned", json!([
                 {"role": "object", "quote": "deposit", "ref": "described", "class": "deposit",
                     "holder": {"quote": "lessee's", "ref": "described", "name": "lessee"}}
@@ -3058,6 +3058,92 @@ fn a_possessive_holder_a_class_and_a_stated_holding_are_carried_on_the_fact() {
 }
 
 #[test]
+fn a_possessor_is_carried_wherever_the_fact_places_it_in_each_language() {
+    // Prefix, post-nominal and predicative possessors, with and without
+    // spaces between words: the composer's holder is kept by the fact's own
+    // quote, never by how many words lie between it and the held thing.
+    for (text, quote, filler) in [
+        (
+            "Joanna walked Nate's dog.",
+            "Joanna walked Nate's dog",
+            "dog",
+        ),
+        (
+            "Joanna walked the dog of Nate.",
+            "Joanna walked the dog of Nate",
+            "the dog",
+        ),
+        (
+            "Joanna paseó el perro de Nate.",
+            "Joanna paseó el perro de Nate",
+            "el perro",
+        ),
+        ("犬はネイトのです。", "犬はネイトのです", "犬"),
+    ] {
+        let holder = if text.contains("ネイト") {
+            "ネイト"
+        } else {
+            "Nate"
+        };
+        let output = fixture(
+            text,
+            json!({"assertions": [fact_with_roles(quote, json!([
+                {"role": "object", "quote": filler, "ref": "described", "class": null,
+                    "holder": {"quote": holder, "ref": "named", "name": "Nate"}}
+            ]))]}),
+        );
+        assert!(
+            rejections(&output).is_empty(),
+            "{text}: {:?}",
+            rejections(&output)
+        );
+        let marked = decoded(&output, 0)
+            .holder_of(span_of(text, filler))
+            .unwrap_or_else(|| panic!("{text}: {filler} has a holder"));
+        assert_eq!(marked.quote(), span_of(text, holder), "{text}");
+        assert_eq!(marked.holder().resolved_name(), Some("Nate"), "{text}");
+    }
+}
+
+proptest::proptest! {
+    /// The composer's holder is carried iff its words stand in the fact's
+    /// quote: the fact's word order, its script and the words between the
+    /// holder and the held role never change it.
+    #[test]
+    fn a_holder_the_fact_quotes_is_carried_whatever_the_word_order(
+        (words, joiner) in proptest::prop_oneof![
+            (proptest::collection::hash_set("[a-zàâçéèêëîïôûùüÿñ]{3,8}", 4..8), proptest::strategy::Just(" ")),
+            (proptest::collection::hash_set("[ァ-ヶ]{2,5}", 4..8), proptest::strategy::Just("の")),
+        ],
+        order in proptest::prelude::any::<u64>(),
+    ) {
+        let mut words: Vec<String> = words.into_iter().collect();
+        proptest::prop_assume!(words.iter().all(|word| {
+            words.iter().filter(|other| other.contains(word.as_str())).count() == 1
+        }));
+        let (owner, held) = (words[0].clone(), words[1].clone());
+        let mut seed = order;
+        for index in (1..words.len()).rev() {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            words.swap(index, (seed >> 33) as usize % (index + 1));
+        }
+        let quote = words.join(joiner);
+        let text = format!("{quote}.");
+        let output = fixture(
+            &text,
+            json!({"assertions": [fact_with_roles(&quote, json!([
+                {"role": "object", "quote": held, "ref": "described", "class": null,
+                    "holder": {"quote": owner, "ref": "named", "name": owner}}
+            ]))]}),
+        );
+        proptest::prop_assert!(rejections(&output).is_empty(), "{:?}", rejections(&output));
+        let marked = decoded(&output, 0).holder_of(span_of(&text, &held));
+        proptest::prop_assert!(marked.is_some(), "{text}");
+        proptest::prop_assert_eq!(marked.unwrap().quote(), span_of(&text, &owner));
+    }
+}
+
+#[test]
 fn a_pro_form_holder_binds_the_name_an_earlier_turn_spells() {
     let text = "His car broke down.";
     let output = compose_after_turns(
@@ -3086,10 +3172,10 @@ fn a_holder_outside_its_filler_holding_itself_or_naming_no_one_is_dropped_and_th
     let output = fixture(
         text,
         json!({"assertions": [
-            // The possessor's words lie two words before the filler.
+            // The possessor's words lie outside the fact's quote.
             fact_with_roles("Omar sold the boat", json!([
                 {"role": "object", "quote": "the boat", "ref": "described", "class": null,
-                    "holder": {"quote": "Omar", "ref": "named", "name": "Omar"}}
+                    "holder": {"quote": "Leah", "ref": "named", "name": "Leah"}}
             ])),
             // A referent never holds itself.
             fact_with_roles("Leah waved", json!([

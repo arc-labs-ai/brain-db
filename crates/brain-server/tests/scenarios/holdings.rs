@@ -12,8 +12,12 @@
 //!   fact's intended modality.
 //! - Organizations hold too: "Acme's subsidiary Globex" → Acme holds Globex;
 //!   "Initech owns the Riverside warehouse" → Initech holds the warehouse.
-//! - A holder that is absent, garbled, or quoted outside its filler stores
-//!   no holding; the fact is stored exactly as without it.
+//! - The possessor is kept wherever the fact places it, in any language:
+//!   "Nate's dog", "the dog of Nate", "el perro de Nate" and "犬はネイトの"
+//!   each file Nate (ネイト) holding the dog.
+//! - A holder that is absent, garbled, quoted outside its fact or quoting
+//!   another role's words stores no holding; the fact is stored exactly as
+//!   without it.
 //! - A recalled holding carries its holder, relation class, entity value with
 //!   its classes, currency and citing memories; a cue binding a holder and a
 //!   class returns the holder's members as a facet, and a facet past its
@@ -389,6 +393,72 @@ async fn organizations_hold_their_subsidiaries_and_facilities() {
     lab.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_possessor_before_after_or_apart_from_the_held_words_files_its_holding_in_each_language()
+{
+    // (memory, fact, held words, held name, holder words, holder name)
+    for (text, fact, held, thing, holder, owner) in [
+        (
+            "Joanna walked Nate's dog.",
+            "Joanna walked Nate's dog",
+            "Nate's dog",
+            "dog",
+            "Nate's",
+            "Nate",
+        ),
+        (
+            "Joanna walked the dog of Nate.",
+            "Joanna walked the dog of Nate",
+            "the dog",
+            "dog",
+            "Nate",
+            "Nate",
+        ),
+        (
+            "Joanna paseó el perro de Nate.",
+            "Joanna paseó el perro de Nate",
+            "el perro",
+            "perro",
+            "Nate",
+            "Nate",
+        ),
+        (
+            "犬はネイトのです。",
+            "犬はネイトのです",
+            "犬",
+            "犬",
+            "ネイト",
+            "ネイト",
+        ),
+    ] {
+        let dog = described(held, thing, "dog").held_by(holder, "named", Some(owner));
+        // The walk in the chats; the predicative "the dog is ネイト's" holds
+        // the dog as its subject.
+        let fact = if text.contains("Joanna") {
+            Fact::new(fact, "walk", "take for a walk")
+                .subject(person("Joanna"))
+                .object(dog)
+        } else {
+            Fact::new(fact, "belong", "be the property of").subject(dog)
+        };
+        let mut lab = Lab::boot(Setup::default()).await;
+        lab.write(
+            &Memory::new(text).said_on("2022-03-02"),
+            &Composition::new()
+                .fact(fact)
+                .name("Joanna", Kind::Person)
+                .name(owner, Kind::Person)
+                .name(thing, Kind::Thing)
+                .question("Whose dog is it?", holder)
+                .contrast("Where does Diego live?"),
+        )
+        .await
+        .settled();
+        affirmed_holding(&mut lab, owner, thing).await;
+        lab.stop().await;
+    }
+}
+
 /// "Omar fixed the boat" with the object's holder as `holder`.
 fn boat_fixed(
     holder: Option<serde_json::Value>,
@@ -414,7 +484,7 @@ fn boat_fixed(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_absent_garbled_or_distant_holder_stores_the_fact_and_no_holding() {
+async fn an_absent_garbled_outside_or_participant_holder_stores_the_fact_and_no_holding() {
     let text = "Leah said Omar fixed the boat.";
     for (case, composition) in [
         ("absent", boat_fixed(None, None)),
@@ -426,9 +496,16 @@ async fn an_absent_garbled_or_distant_holder_stores_the_fact_and_no_holding() {
             ),
         ),
         (
-            "outside its filler",
+            "outside its fact",
             boat_fixed(
                 Some(serde_json::json!({"quote": "Leah", "ref": "named", "name": "Leah"})),
+                None,
+            ),
+        ),
+        (
+            "another role's words",
+            boat_fixed(
+                Some(serde_json::json!({"quote": "Omar", "ref": "named", "name": "Omar"})),
                 None,
             ),
         ),

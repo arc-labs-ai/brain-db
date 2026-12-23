@@ -106,10 +106,13 @@ impl BoundHolding {
 /// either way, exactly as if no holder had been composed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MissingHolderEvidence {
-    /// The holder's words lie outside the filler's words, beyond one word on
-    /// either side ("my turtles" quoting "my" holds; a quote three words away
-    /// does not).
-    QuoteOutsideFiller,
+    /// The holder's words lie outside both the fact's quote and the filler's
+    /// words.
+    QuoteOutsideFact,
+    /// The holder's words are another referent role's words of the fact: a
+    /// participant of the fact is no possessor of another ("Omar sold the
+    /// boat" marking `Omar` as the boat's holder).
+    QuoteOfAnotherRole,
     /// No entity or literal filler of the fact is cited over the holder's
     /// filler.
     NoFiller,
@@ -435,12 +438,10 @@ impl<'a> AdmissionBindings<'a> {
     ) -> Result<BoundHolding, MissingHolderEvidence> {
         let text = self.input.text();
         let (filler, quote) = (holder.filler(), holder.quote());
-        if self.input.citation(CitationRef::Text(quote)).is_err()
-            || !quote_beside_filler(text, filler, quote)
-        {
-            return Err(MissingHolderEvidence::QuoteOutsideFiller);
+        if self.input.citation(CitationRef::Text(quote)).is_err() {
+            return Err(MissingHolderEvidence::QuoteOutsideFact);
         }
-        let field = &fields[held_filler(filler, Some(quote), fillers)?];
+        let field = &fields[holder_placement(quote, span, filler, fillers, fields)?];
         let entity = holder.holder();
         let bound = self
             .bind_entity(
@@ -1235,28 +1236,46 @@ fn overlap(left: Span, right: Span) -> u32 {
         .saturating_sub(left.start().max(right.start()))
 }
 
-/// Whether a holder's quote lies inside its filler's quote or reaches at
-/// most one whitespace-separated word past either edge: "my turtles" quoting
-/// "my", "Nate's dog" quoting "Nate", the filler "dog" quoting "Nate's"
-/// just before it. "the dog of Nate" quoting "Nate" beside the filler "the
-/// dog" reaches two words past it and is refused.
-fn quote_beside_filler(text: &str, filler: Span, quote: Span) -> bool {
-    let (Some(before), Some(after)) = (
-        text.get(..filler.start() as usize),
-        text.get(filler.end() as usize..),
-    ) else {
-        return false;
-    };
-    let word_before = before.trim_end_matches(char::is_whitespace);
-    let reach_start = word_before
-        .trim_end_matches(|c: char| !c.is_whitespace())
-        .len();
-    let word_after = after.trim_start_matches(char::is_whitespace);
-    let reach_end = text.len()
-        - word_after
-            .trim_start_matches(|c: char| !c.is_whitespace())
-            .len();
-    reach_start <= quote.start() as usize && quote.end() as usize <= reach_end
+/// The position of the filler a holder quoted at `quote` marks, by role
+/// structure alone: the composer attached the holder to the role quoted at
+/// `filler`; its words lie inside the fact's quote at `fact` (or inside the
+/// filler) and inside no other participant's words. Where the words stand
+/// in the fact, their order and how many words lie between holder and held
+/// never decide, so a prefix ("Nate's dog"), post-nominal ("the dog of
+/// Nate", "el perro de Nate") or predicative ("犬はネイトのです") possessor
+/// binds alike.
+fn holder_placement(
+    quote: Span,
+    fact: Span,
+    filler: Span,
+    fillers: &[(usize, Span)],
+    fields: &[BoundField<'_>],
+) -> Result<usize, MissingHolderEvidence> {
+    if !(within(quote, fact) || within(quote, filler)) {
+        return Err(MissingHolderEvidence::QuoteOutsideFact);
+    }
+    let held = held_filler(filler, Some(quote), fillers)?;
+    if quote_of_another_role(quote, held, fields) {
+        return Err(MissingHolderEvidence::QuoteOfAnotherRole);
+    }
+    Ok(held)
+}
+
+/// Whether `inner` lies wholly inside `outer`.
+fn within(inner: Span, outer: Span) -> bool {
+    outer.start() <= inner.start() && inner.end() <= outer.end()
+}
+
+/// Whether a holder's words share bytes with the words of a participant of
+/// the fact (a subject, object or other structural slot) other than the
+/// filler at `held` it marks. A qualifier naming a referent inside the held
+/// words is no participant.
+fn quote_of_another_role(quote: Span, held: usize, fields: &[BoundField<'_>]) -> bool {
+    fields.iter().enumerate().any(|(index, field)| {
+        index != held
+            && matches!(field.candidate, CandidateRole::Slot { .. })
+            && matches!(field.value.citation, Citation::Span(cited) if overlap(cited, quote) > 0)
+    })
 }
 
 /// The holder's entity and the held referent, from the bound holder and the
@@ -1290,9 +1309,10 @@ fn holding_of(
 }
 
 /// The words naming a held filler that the composer gave no name: its cited
-/// words when the holder's quote lies outside them, else the words after the
-/// holder's whitespace-separated word when the quote opens them ("my pets" →
-/// "pets", "Nate's dog" → "dog"). Any other shape names nothing.
+/// words when the holder's quote lies outside them, else, when the quote
+/// opens them, the words after the segmentation word the quote ends in
+/// ("my pets" → "pets", "Nate's dog" → "dog"). Any other shape names
+/// nothing.
 fn held_words<'t>(text: &'t str, cited: Span, holder: Span, literal: &'t str) -> Option<&'t str> {
     if overlap(cited, holder) == 0 {
         return Some(literal);
@@ -1300,9 +1320,20 @@ fn held_words<'t>(text: &'t str, cited: Span, holder: Span, literal: &'t str) ->
     if holder.start() > cited.start() || holder.end() >= cited.end() {
         return None;
     }
-    let rest = text.get(holder.end() as usize..cited.end() as usize)?;
-    let rest = rest.trim_start_matches(|c: char| !c.is_whitespace()).trim();
-    (!rest.is_empty()).then_some(rest)
+    let words = text.get(cited.start() as usize..cited.end() as usize)?;
+    let holder_end = (holder.end() - cited.start()) as usize;
+    let mut ranges = brain_core::word_ranges(words);
+    let held = ranges
+        .by_ref()
+        .find(|word| word.end >= holder_end)
+        .and_then(|word| {
+            if word.start >= holder_end {
+                Some(word.start)
+            } else {
+                ranges.next().map(|next| next.start)
+            }
+        })?;
+    words.get(held..).map(str::trim_end)
 }
 
 /// The class the composer gives each entity filler, matched to the filler by
@@ -1622,27 +1653,93 @@ mod tests {
     }
 
     #[test]
-    fn a_holder_quote_lies_inside_its_filler_or_one_word_beside_it() {
-        let text = "I took my turtles out for a walk";
-        let beside =
-            |filler, quote| quote_beside_filler(text, span(text, filler), span(text, quote));
-        assert!(beside("my turtles", "my"));
-        assert!(beside("turtles", "my"));
-        assert!(!beside("turtles", "took"));
-        assert!(!beside("out", "my"));
+    fn a_holder_quote_lies_in_the_fact_wherever_the_language_places_it() {
+        // Prefix, post-nominal and predicative possessors: the distance from
+        // the held words never decides.
+        for (text, fact, filler, quote) in [
+            (
+                "Joanna walked Nate's dog.",
+                "Joanna walked Nate's dog",
+                "dog",
+                "Nate",
+            ),
+            (
+                "I took my turtles out.",
+                "I took my turtles out",
+                "my turtles",
+                "my",
+            ),
+            (
+                "Joanna walked the dog of Nate.",
+                "Joanna walked the dog of Nate",
+                "the dog",
+                "Nate",
+            ),
+            (
+                "Joanna paseó el perro de Nate.",
+                "Joanna paseó el perro de Nate",
+                "el perro",
+                "Nate",
+            ),
+            ("犬はネイトのです。", "犬はネイトのです", "犬", "ネイト"),
+        ] {
+            let (fact, filler, quote) = (span(text, fact), span(text, filler), span(text, quote));
+            assert!(within(quote, fact) || within(quote, filler), "{text}");
+        }
+        let text = "Leah said Omar fixed the boat";
+        let (fact, filler) = (span(text, "Omar fixed the boat"), span(text, "the boat"));
+        let leah = span(text, "Leah");
+        assert!(!within(leah, fact) && !within(leah, filler));
+    }
 
-        let text = "Joanna walked Nate's dog Max yesterday";
-        let beside =
-            |filler, quote| quote_beside_filler(text, span(text, filler), span(text, quote));
-        assert!(beside("Nate's dog Max", "Nate"));
-        assert!(beside("dog Max", "Nate"));
-        assert!(!beside("Max", "Nate"));
+    fn role_at(text: &str, slot: Option<StructuralSlot>, quote: &str) -> CandidateRole {
+        role_over(text, slot, span(text, quote))
+    }
 
-        let text = "Ana paid the deposit of Nate";
-        let beside =
-            |filler, quote| quote_beside_filler(text, span(text, filler), span(text, quote));
-        assert!(beside("the deposit of", "Nate"));
-        assert!(!beside("the deposit", "Nate"));
+    fn role_over(text: &str, slot: Option<StructuralSlot>, at: Span) -> CandidateRole {
+        let value = CandidateSlot::Literal {
+            text: at.slice(text).unwrap().into(),
+            citation: CandidateCitation::Quote(CitationRef::Text(at)),
+        };
+        match slot {
+            Some(slot) => CandidateRole::Slot { slot, value },
+            None => CandidateRole::Qualifier {
+                label: REFERENT_QUALIFIER.into(),
+                value,
+            },
+        }
+    }
+
+    fn field_at<'r>(text: &str, candidate: &'r CandidateRole, quote: &str) -> BoundField<'r> {
+        field_over(text, candidate, span(text, quote))
+    }
+
+    fn field_over<'r>(text: &str, candidate: &'r CandidateRole, at: Span) -> BoundField<'r> {
+        BoundField {
+            candidate,
+            value: cited(
+                Value::Literal(at.slice(text).unwrap().into()),
+                Citation::Span(at),
+            ),
+            entity_type: None,
+        }
+    }
+
+    #[test]
+    fn a_holder_quoting_another_participants_words_is_no_possessor() {
+        let text = "Omar sold the boat of Leah";
+        let omar = role_at(text, Some(StructuralSlot::Subject), "Omar");
+        let boat = role_at(text, Some(StructuralSlot::Object), "the boat of Leah");
+        let leah = role_at(text, None, "Leah");
+        let fields = [
+            field_at(text, &omar, "Omar"),
+            field_at(text, &boat, "the boat of Leah"),
+            field_at(text, &leah, "Leah"),
+        ];
+        assert!(quote_of_another_role(span(text, "Omar"), 1, &fields));
+        // The held filler's own words, and a referent named inside them, may
+        // hold the possessor.
+        assert!(!quote_of_another_role(span(text, "Leah"), 1, &fields));
     }
 
     #[test]
@@ -1730,6 +1827,19 @@ mod tests {
             words("I fed my pets", "my pets", "my", Some("pets")),
             text_value("pets")
         );
+        // A possessor after the held words, in any script.
+        assert_eq!(
+            words("Joanna paseó el perro de Nate", "el perro", "Nate", None),
+            text_value("el perro")
+        );
+        assert_eq!(
+            words("犬はネイトのです", "犬", "ネイト", None),
+            text_value("犬")
+        );
+        assert_eq!(
+            words("We met Nate’s dog", "Nate’s dog", "Nate", None),
+            text_value("dog")
+        );
         // A holder closing the filler's words leaves no clean name.
         assert_eq!(
             words("the pets of mine", "the pets of mine", "mine", None),
@@ -1739,5 +1849,76 @@ mod tests {
             words("I fed my", "my", "my", None),
             Err(MissingHolderEvidence::UnnamedHeld)
         );
+    }
+
+    /// Words of one script and the separator between them: spaced Latin
+    /// letters, or katakana joined by a particle.
+    fn script_words() -> impl proptest::strategy::Strategy<Value = (Vec<String>, &'static str)> {
+        use proptest::prelude::*;
+        prop_oneof![
+            (
+                proptest::collection::hash_set("[a-zàâçéèêëîïôûùüÿñ]{2,7}", 6..10),
+                Just(" ")
+            ),
+            (
+                proptest::collection::hash_set("[ァ-ヶ]{2,5}", 6..10),
+                Just("の")
+            ),
+        ]
+        .prop_map(|(words, separator)| (words.into_iter().collect(), separator))
+    }
+
+    proptest::proptest! {
+        /// A holder is bound iff the composer attached it to the held role
+        /// and its words lie in the fact outside every other participant's
+        /// words: moving it to any other such word of the fact, in any
+        /// script, never changes the binding.
+        #[test]
+        fn a_holder_binds_by_role_structure_whatever_its_place_in_the_fact(
+            (words, separator) in script_words(),
+            picks in proptest::collection::vec(proptest::prelude::any::<proptest::sample::Index>(), 4),
+        ) {
+            let mut text = String::new();
+            let mut spans = Vec::new();
+            for word in &words {
+                if !text.is_empty() {
+                    text.push_str(separator);
+                }
+                let start = text.len() as u32;
+                text.push_str(word);
+                spans.push(Span::new(start, text.len() as u32).unwrap());
+            }
+            let at = |word: usize| spans[word];
+            let count = words.len();
+            // The fact quotes every word but the last; the last stands outside it.
+            let fact = Span::new(0, at(count - 2).end()).unwrap();
+            let outside = count - 1;
+            let inside: Vec<usize> = (0..count - 1).collect();
+            let held = *picks[0].get(&inside);
+            let rest: Vec<usize> = inside.iter().copied().filter(|word| *word != held).collect();
+            let participant = *picks[1].get(&rest);
+            let free: Vec<usize> = rest.iter().copied().filter(|word| *word != participant).collect();
+            let (first, second) = (*picks[2].get(&free), *picks[3].get(&free));
+
+            let subject = role_over(&text, Some(StructuralSlot::Subject), at(participant));
+            let object = role_over(&text, Some(StructuralSlot::Object), at(held));
+            let fields = [
+                field_over(&text, &subject, at(participant)),
+                field_over(&text, &object, at(held)),
+            ];
+            let fillers = [(0, at(participant)), (1, at(held))];
+            let place = |holder: usize| holder_placement(at(holder), fact, at(held), &fillers, &fields);
+
+            proptest::prop_assert_eq!(place(first), Ok(1));
+            proptest::prop_assert_eq!(place(first), place(second));
+            proptest::prop_assert_eq!(
+                place(participant),
+                Err(MissingHolderEvidence::QuoteOfAnotherRole)
+            );
+            proptest::prop_assert_eq!(
+                place(outside),
+                Err(MissingHolderEvidence::QuoteOutsideFact)
+            );
+        }
     }
 }

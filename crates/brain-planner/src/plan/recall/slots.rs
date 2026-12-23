@@ -59,7 +59,7 @@ pub struct SubjectOperand {
     entity: SlotResolution<EntityId>,
     tokens: Option<Range<usize>>,
     direction: Option<TraversalDirection>,
-    possessor: bool,
+    holds: Vec<EntityId>,
 }
 
 #[derive(Clone, Copy)]
@@ -139,11 +139,21 @@ impl SubjectOperand {
         self.direction
     }
 
-    /// Whether the cue spells this operand's name with a clitic attached
-    /// (`Joanna's`): the operand owns or does what the cue asks about.
+    /// The other bound operands the space's stored claims say this
+    /// operand's entity holds under `brain:holds` at the read instant, in cue
+    /// order. Possession is the data's to say, whatever words the cue asks
+    /// with: "Joanna's turtles", "las tortugas de Joanna" and "ジョアンナの亀"
+    /// each make Joanna a possessor only when the space stores her holding
+    /// the turtles.
+    #[must_use]
+    pub fn holds(&self) -> &[EntityId] {
+        &self.holds
+    }
+
+    /// Whether this operand holds another bound operand ([`Self::holds`]).
     #[must_use]
     pub fn is_possessor(&self) -> bool {
-        self.possessor
+        !self.holds.is_empty()
     }
 
     /// The cue words this operand spans, folded as the cue was read; `None`
@@ -340,6 +350,7 @@ pub enum SlotStage {
     Subjects,
     Relation,
     AnswerType,
+    Holdings,
 }
 
 impl SlotStage {
@@ -349,6 +360,7 @@ impl SlotStage {
             Self::Subjects => "subjects",
             Self::Relation => "relation",
             Self::AnswerType => "answer_type",
+            Self::Holdings => "holdings",
         }
     }
 }
@@ -556,6 +568,17 @@ pub trait SlotInventory {
             None => Ok(InventoryMatch::Unknown),
         }
     }
+
+    /// The entities `holder` holds under `brain:holds` by a claim live at
+    /// `at`. An inventory storing no holdings holds none.
+    fn holdings(
+        &self,
+        _holder: EntityId,
+        _at: ReadInstant,
+        _budget: &mut InventoryBudget,
+    ) -> Result<Vec<EntityId>, InventoryLookupError> {
+        Ok(Vec::new())
+    }
 }
 
 /// The space's lexical analyzer as a label fold: a label folds to its
@@ -613,6 +636,15 @@ impl SlotInventory for ScopedRecallInventory<'_> {
         budget: &mut InventoryBudget,
     ) -> Result<InventoryMatch<AnswerTypeCandidate>, InventoryLookupError> {
         self.lookup_folded_answer_types(span, &LexicalFold, budget)
+    }
+
+    fn holdings(
+        &self,
+        holder: EntityId,
+        at: ReadInstant,
+        budget: &mut InventoryBudget,
+    ) -> Result<Vec<EntityId>, InventoryLookupError> {
+        self.lookup_holdings(holder, at, budget)
     }
 }
 
@@ -775,19 +807,17 @@ impl Binding<'_, '_> {
         let deadline = self.deadline;
         let cue = self.cue;
         let mut occupied = 0;
-        let mut possessors: Vec<String> = Vec::new();
         let subject_spans = cue.find(&mut occupied, deadline, |span| {
             match inventory.subjects(span, budget)? {
-                InventoryMatch::Unknown => match without_clitic(span) {
-                    Some(host) => {
-                        let found = inventory.subjects(host, budget)?;
-                        if !matches!(found, InventoryMatch::Unknown) {
-                            possessors.push(span.to_owned());
+                InventoryMatch::Unknown => {
+                    for spelling in joined_spellings(span) {
+                        match inventory.subjects(spelling, budget)? {
+                            InventoryMatch::Unknown => {}
+                            found => return Ok(found),
                         }
-                        Ok(found)
                     }
-                    None => Ok(InventoryMatch::Unknown),
-                },
+                    Ok(InventoryMatch::Unknown)
+                }
                 found => Ok(found),
             }
         })?;
@@ -880,30 +910,6 @@ impl Binding<'_, '_> {
             }
             Some(_) => None,
         };
-        let role = |entity: &SlotResolution<EntityId>| {
-            entity
-                .resolved()
-                .and_then(|entity| roles.direction(*entity))
-        };
-        let subjects: Vec<_> = subject_spans
-            .matches
-            .into_iter()
-            .map(|(tokens, entity)| SubjectOperand {
-                direction: role(&entity),
-                possessor: possessors
-                    .iter()
-                    .any(|span| Some(span.as_str()) == cue.span(&tokens)),
-                tokens: Some(tokens),
-                entity,
-            })
-            .chain(hint.map(|entity| SubjectOperand {
-                direction: role(&entity),
-                entity,
-                tokens: None,
-                possessor: false,
-            }))
-            .collect();
-
         let (head, class) = match stopped {
             None => {
                 let found = cue.find(&mut occupied, deadline, |span| {
@@ -929,6 +935,48 @@ impl Binding<'_, '_> {
             }
             Some(_) => (None, SlotResolution::Unknown),
         };
+        let holdings = match stopped {
+            None => match self.holdings(&operands, budget)? {
+                Held::Read(holdings) => holdings,
+                Held::Stopped(stop) => {
+                    stopped = Some((SlotStage::Holdings, stop));
+                    Vec::new()
+                }
+            },
+            Some(_) => Vec::new(),
+        };
+        let role = |entity: &SlotResolution<EntityId>| {
+            entity
+                .resolved()
+                .and_then(|entity| roles.direction(*entity))
+        };
+        let held = |entity: &SlotResolution<EntityId>| {
+            entity
+                .resolved()
+                .and_then(|entity| {
+                    holdings
+                        .iter()
+                        .find(|(holder, _)| holder == entity)
+                        .map(|(_, held)| held.clone())
+                })
+                .unwrap_or_default()
+        };
+        let subjects: Vec<_> = subject_spans
+            .matches
+            .into_iter()
+            .map(|(tokens, entity)| SubjectOperand {
+                direction: role(&entity),
+                holds: held(&entity),
+                tokens: Some(tokens),
+                entity,
+            })
+            .chain(hint.map(|entity| SubjectOperand {
+                direction: role(&entity),
+                holds: held(&entity),
+                entity,
+                tokens: None,
+            }))
+            .collect();
         Ok(Some(ResolvedSpans {
             subjects,
             relation,
@@ -940,6 +988,41 @@ impl Binding<'_, '_> {
             bound: occupied & !unjoined,
             stopped,
         }))
+    }
+
+    /// Each of `operands` that holds others of them under `brain:holds` by a
+    /// claim live at the read instant, with the operands it holds in cue
+    /// order. One holdings read per operand, and none for a cue binding
+    /// fewer than two; or what stopped the reads.
+    fn holdings(
+        &self,
+        operands: &[EntityId],
+        budget: &mut InventoryBudget,
+    ) -> Result<Held, InventoryLookupError> {
+        let mut holdings = Vec::new();
+        if operands.len() < 2 {
+            return Ok(Held::Read(holdings));
+        }
+        for &holder in operands {
+            if past(self.deadline) {
+                return Ok(Held::Stopped(SlotStop::Deadline));
+            }
+            let stored = match self.input.inventory.holdings(holder, self.input.at, budget) {
+                Err(InventoryLookupError::Exhausted) => {
+                    return Ok(Held::Stopped(SlotStop::WorkLimit))
+                }
+                found => found?,
+            };
+            let held: Vec<EntityId> = operands
+                .iter()
+                .filter(|operand| **operand != holder && stored.contains(operand))
+                .copied()
+                .collect();
+            if !held.is_empty() {
+                holdings.push((holder, held));
+            }
+        }
+        Ok(Held::Read(holdings))
     }
 
     /// Keep each relation span whose senses the space links to one of
@@ -1130,16 +1213,48 @@ fn trim_outer(span: &str) -> &str {
     span.trim_matches(|ch: char| !ch.is_alphanumeric())
 }
 
-/// The span without the clitic its last word ends in: the letters after the
-/// word's last apostrophe. A subject the cue spells with a clitic attached
-/// (`Joanna's`, `Joanna’s`) names the entity its host spells. `None` when
-/// the last word carries no such clitic.
-fn without_clitic(span: &str) -> Option<&str> {
-    let at = span.rfind(['\'', '’'])?;
-    let (host, clitic) = (&span[..at], &span[at..]);
-    let clitic = clitic.trim_start_matches(['\'', '’']);
-    let attached = host.chars().next_back().is_some_and(char::is_alphanumeric);
-    (attached && !clitic.is_empty() && clitic.chars().all(char::is_alphabetic)).then_some(host)
+/// The spellings `span` holds when cut where a run of letters or digits
+/// meets a character that is neither one nor a space, dropping text that
+/// holds no space and overlaps at most one of its segmentation words
+/// (UAX #29): "joanna's" → "joanna", "s"; "l'adn" → "adn", "l". A name the
+/// cue joins to other characters names the entity it spells, in any script,
+/// and a span never binds by dropping a word the cue writes apart from it.
+/// Longest first; among equals, the earlier cut.
+fn joined_spellings(span: &str) -> Vec<&str> {
+    let words: Vec<Range<usize>> = word_ranges(span).collect();
+    let joined = |word: char, other: char| {
+        word.is_alphanumeric() && !other.is_alphanumeric() && !other.is_whitespace()
+    };
+    let droppable = |dropped: Range<usize>| {
+        !span[dropped.clone()].contains(char::is_whitespace)
+            && words
+                .iter()
+                .filter(|word| word.start < dropped.end && dropped.start < word.end)
+                .count()
+                <= 1
+    };
+    let mut spellings = Vec::new();
+    let mut before: Option<char> = None;
+    for (at, character) in span.char_indices() {
+        if let Some(before) = before {
+            if joined(before, character) && droppable(at..span.len()) {
+                spellings.push(&span[..at]);
+            }
+            if joined(character, before) && droppable(0..at) {
+                spellings.push(&span[at..]);
+            }
+        }
+        before = Some(character);
+    }
+    spellings.sort_by_key(|spelling| std::cmp::Reverse(spelling.len()));
+    spellings
+}
+
+/// Each bound operand holding others of them, with the operands it holds;
+/// or what stopped the holdings reads.
+enum Held {
+    Read(Vec<(EntityId, Vec<EntityId>)>),
+    Stopped(SlotStop),
 }
 
 /// The relation spans a stored claim joins, the kinds of value those claims
@@ -1406,7 +1521,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        folded_label, without_clitic, AnswerTypeCandidate, InventoryBudget, InventoryLookupError,
+        folded_label, joined_spellings, AnswerTypeCandidate, InventoryBudget, InventoryLookupError,
         InventoryMatch, LabelFold, LexicalFold, RecallSlotInput, RecallSlotStatus, SlotInventory,
         SlotResolution, SlotStage, SlotStop, SpelledRelation, SubjectOperand, TraversalDirection,
         INVENTORY_PROBES,
@@ -1725,14 +1840,325 @@ mod tests {
     }
 
     #[test]
-    fn a_name_with_a_clitic_attached_is_looked_up_by_its_host() {
-        assert_eq!(without_clitic("joanna's"), Some("joanna"));
-        assert_eq!(without_clitic("joanna’s"), Some("joanna"));
-        assert_eq!(without_clitic("the smiths' house"), None);
-        assert_eq!(without_clitic("joanna"), None);
-        assert_eq!(without_clitic("'s"), None);
-        assert_eq!(without_clitic("route 66's"), Some("route 66"));
-        assert_eq!(without_clitic("o'brien's"), Some("o'brien"));
+    fn a_name_joined_to_other_characters_in_one_word_is_looked_up_by_its_letters() {
+        assert_eq!(joined_spellings("joanna's"), ["joanna", "s"]);
+        assert_eq!(joined_spellings("joanna’s"), ["joanna", "s"]);
+        assert_eq!(joined_spellings("l'adn"), ["adn", "l"]);
+        assert_eq!(joined_spellings("route 66's"), ["route 66"]);
+        assert_eq!(
+            joined_spellings("o'brien's"),
+            ["brien's", "o'brien", "o", "s"]
+        );
+        // A cut never drops a whole word.
+        assert_eq!(joined_spellings("nate's dog"), ["s dog"]);
+        assert!(joined_spellings("nate, joanna").is_empty());
+        assert!(joined_spellings("joanna").is_empty());
+        assert!(joined_spellings("the smiths house").is_empty());
+    }
+
+    const TURTLES: EntityId = EntityId::from_bytes([9; 16]);
+    const POSSESSIVE_CUES: [&str; 3] = [
+        "What do Joanna's turtles eat?",
+        "¿Qué comen las tortugas de Joanna?",
+        "ジョアンナの亀は何を食べますか？",
+    ];
+
+    /// Joanna, Nate and the turtles, spelled in three languages, with the
+    /// `brain:holds` claims `held` stores, or an exhausted allowance at the
+    /// holdings read when `exhausted`.
+    struct Holdings {
+        held: &'static [(EntityId, EntityId)],
+        exhausted: bool,
+    }
+
+    impl SlotInventory for Holdings {
+        fn subjects(
+            &self,
+            span: &str,
+            budget: &mut InventoryBudget,
+        ) -> Result<InventoryMatch<EntityId>, InventoryLookupError> {
+            budget.probe()?;
+            Ok(match span {
+                "joanna" | "ジョアンナ" => InventoryMatch::Unique(JOANNA),
+                "nate" => InventoryMatch::Unique(NATE),
+                "turtles" | "tortugas" | "亀" => InventoryMatch::Unique(TURTLES),
+                _ => InventoryMatch::Unknown,
+            })
+        }
+
+        fn relations(
+            &self,
+            _span: &str,
+            budget: &mut InventoryBudget,
+        ) -> Result<InventoryMatch<PredicateId>, InventoryLookupError> {
+            budget.probe()?;
+            Ok(InventoryMatch::Unknown)
+        }
+
+        fn relation_links(
+            &self,
+            _senses: &[PredicateId],
+            _entity: EntityId,
+            _at: brain_metadata::ReadInstant,
+            _budget: &mut InventoryBudget,
+        ) -> Result<Vec<super::RelationLink>, InventoryLookupError> {
+            Ok(Vec::new())
+        }
+
+        fn answer_types(
+            &self,
+            _span: &str,
+            budget: &mut InventoryBudget,
+        ) -> Result<InventoryMatch<AnswerTypeCandidate>, InventoryLookupError> {
+            budget.probe()?;
+            Ok(InventoryMatch::Unknown)
+        }
+
+        fn holdings(
+            &self,
+            holder: EntityId,
+            _at: brain_metadata::ReadInstant,
+            budget: &mut InventoryBudget,
+        ) -> Result<Vec<EntityId>, InventoryLookupError> {
+            if self.exhausted {
+                return Err(InventoryLookupError::Exhausted);
+            }
+            budget.probe()?;
+            Ok(self
+                .held
+                .iter()
+                .filter(|(owner, _)| *owner == holder)
+                .map(|(_, held)| *held)
+                .collect())
+        }
+    }
+
+    /// Each bound operand with the operands it holds.
+    fn possessions(slots: &super::RecallSlots) -> Vec<(Option<EntityId>, Vec<EntityId>)> {
+        slots
+            .subjects()
+            .iter()
+            .map(|operand| {
+                (
+                    operand.entity().resolved().copied(),
+                    operand.holds().to_vec(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_possessor_is_the_operand_the_space_stores_holding_another_in_each_language() {
+        let inventory = Holdings {
+            held: &[(JOANNA, TURTLES)],
+            exhausted: false,
+        };
+        for cue in POSSESSIVE_CUES {
+            let slots = bind(&inventory, cue);
+            let mut bound = possessions(&slots);
+            bound.sort();
+            let mut expected = vec![(Some(JOANNA), vec![TURTLES]), (Some(TURTLES), Vec::new())];
+            expected.sort();
+            assert_eq!(bound, expected, "{cue}");
+            let possessors: Vec<_> = slots
+                .subjects()
+                .iter()
+                .filter(|operand| operand.is_possessor())
+                .map(|operand| operand.entity().resolved().copied())
+                .collect();
+            assert_eq!(possessors, [Some(JOANNA)], "{cue}");
+        }
+    }
+
+    #[test]
+    fn without_a_stored_holding_between_bound_operands_no_operand_is_a_possessor() {
+        // No holding at all, and a holding by someone the cue never binds.
+        for held in [&[][..], &[(NATE, TURTLES)][..]] {
+            let inventory = Holdings {
+                held,
+                exhausted: false,
+            };
+            for cue in POSSESSIVE_CUES {
+                let slots = bind(&inventory, cue);
+                assert_eq!(slots.subjects().len(), 2, "{cue}");
+                assert!(
+                    slots
+                        .subjects()
+                        .iter()
+                        .all(|operand| !operand.is_possessor()),
+                    "{cue}"
+                );
+                assert_eq!(slots.status(), RecallSlotStatus::Complete, "{cue}");
+            }
+        }
+        // A cue binding one operand reads no holdings, so a holdings read
+        // that would stop never runs.
+        let inventory = Holdings {
+            held: &[(JOANNA, TURTLES)],
+            exhausted: true,
+        };
+        let slots = bind(&inventory, "What does Joanna eat?");
+        assert_eq!(slots.status(), RecallSlotStatus::Complete);
+        assert!(!slots.subjects()[0].is_possessor());
+    }
+
+    /// Generated names and the `brain:holds` claims stored between them.
+    struct NamedSpace {
+        names: Vec<(String, EntityId)>,
+        held: Vec<(EntityId, EntityId)>,
+    }
+
+    impl SlotInventory for NamedSpace {
+        fn subjects(
+            &self,
+            span: &str,
+            budget: &mut InventoryBudget,
+        ) -> Result<InventoryMatch<EntityId>, InventoryLookupError> {
+            budget.probe()?;
+            Ok(self
+                .names
+                .iter()
+                .find(|(name, _)| name == span)
+                .map_or(InventoryMatch::Unknown, |(_, id)| {
+                    InventoryMatch::Unique(*id)
+                }))
+        }
+
+        fn relations(
+            &self,
+            _span: &str,
+            budget: &mut InventoryBudget,
+        ) -> Result<InventoryMatch<PredicateId>, InventoryLookupError> {
+            budget.probe()?;
+            Ok(InventoryMatch::Unknown)
+        }
+
+        fn relation_links(
+            &self,
+            _senses: &[PredicateId],
+            _entity: EntityId,
+            _at: brain_metadata::ReadInstant,
+            _budget: &mut InventoryBudget,
+        ) -> Result<Vec<super::RelationLink>, InventoryLookupError> {
+            Ok(Vec::new())
+        }
+
+        fn answer_types(
+            &self,
+            _span: &str,
+            budget: &mut InventoryBudget,
+        ) -> Result<InventoryMatch<AnswerTypeCandidate>, InventoryLookupError> {
+            budget.probe()?;
+            Ok(InventoryMatch::Unknown)
+        }
+
+        fn holdings(
+            &self,
+            holder: EntityId,
+            _at: brain_metadata::ReadInstant,
+            budget: &mut InventoryBudget,
+        ) -> Result<Vec<EntityId>, InventoryLookupError> {
+            budget.probe()?;
+            Ok(self
+                .held
+                .iter()
+                .filter(|(owner, _)| *owner == holder)
+                .map(|(_, held)| *held)
+                .collect())
+        }
+    }
+
+    /// Distinct words of one script and how a cue joins them: spaced Latin
+    /// letters, or katakana joined by a particle.
+    fn cue_words() -> impl proptest::strategy::Strategy<Value = (Vec<String>, &'static str)> {
+        use proptest::prelude::*;
+        prop_oneof![
+            (
+                proptest::collection::hash_set("[a-zàâçéèêëîïôûùüÿñ]{3,8}", 4..8),
+                Just(" ")
+            ),
+            (
+                proptest::collection::hash_set("[ァ-ヶ]{2,5}", 4..8),
+                Just("の")
+            ),
+        ]
+        .prop_map(|(words, joiner)| (words.into_iter().collect(), joiner))
+    }
+
+    proptest::proptest! {
+        /// An operand is bound as a possessor of another iff the space
+        /// stores it holding that operand: the cue's word order, its script,
+        /// a clitic joined to the name and the words between never change
+        /// the binding.
+        #[test]
+        fn a_possessor_is_bound_iff_a_stored_holding_links_two_bound_operands(
+            (words, joiner) in cue_words(),
+            stored in 0_u8..4,
+            clitic in proptest::prelude::any::<bool>(),
+            order in proptest::prelude::any::<u64>(),
+        ) {
+            let (owner, thing, other) = (
+                EntityId::from_bytes([31; 16]),
+                EntityId::from_bytes([32; 16]),
+                EntityId::from_bytes([33; 16]),
+            );
+            let held = match stored {
+                0 => Vec::new(),
+                1 => vec![(owner, thing)],
+                2 => vec![(thing, owner)],
+                _ => vec![(other, thing)],
+            };
+            let space = NamedSpace {
+                names: vec![(words[0].clone(), owner), (words[1].clone(), thing)],
+                held: held.clone(),
+            };
+            // Every order of the words, the owner's name optionally carrying a
+            // joined clitic.
+            let mut cue: Vec<String> = words.clone();
+            if clitic {
+                cue[0].push_str("'s");
+            }
+            let mut seed = order;
+            for index in (1..cue.len()).rev() {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                cue.swap(index, (seed >> 33) as usize % (index + 1));
+            }
+            let slots = bind(&space, &format!("{}?", cue.join(joiner)));
+            let holds = |entity: EntityId| -> Vec<EntityId> {
+                slots
+                    .subjects()
+                    .iter()
+                    .find(|operand| operand.entity().resolved() == Some(&entity))
+                    .map(|operand| operand.holds().to_vec())
+                    .unwrap_or_else(|| panic!("{entity:?} is bound in {cue:?}"))
+            };
+            let expected = |from: EntityId, to: EntityId| -> Vec<EntityId> {
+                if held.contains(&(from, to)) { vec![to] } else { Vec::new() }
+            };
+            proptest::prop_assert_eq!(holds(owner), expected(owner, thing));
+            proptest::prop_assert_eq!(holds(thing), expected(thing, owner));
+        }
+    }
+
+    #[test]
+    fn a_holdings_read_the_allowance_stops_keeps_every_other_slot_and_names_no_possessor() {
+        let inventory = Holdings {
+            held: &[(JOANNA, TURTLES)],
+            exhausted: true,
+        };
+        let slots = bind(&inventory, POSSESSIVE_CUES[0]);
+        assert_eq!(
+            slots.status(),
+            RecallSlotStatus::Partial {
+                stage: SlotStage::Holdings,
+                stop: SlotStop::WorkLimit,
+            }
+        );
+        assert_eq!(slots.subjects().len(), 2);
+        assert!(slots
+            .subjects()
+            .iter()
+            .all(|operand| !operand.is_possessor()));
     }
 
     #[test]
@@ -1751,7 +2177,7 @@ mod tests {
             entity: SlotResolution::Resolved(EntityId::from_bytes([1; 16])),
             tokens: Some(tokens),
             direction: None,
-            possessor: false,
+            holds: Vec::new(),
         }
     }
 

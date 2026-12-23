@@ -7,8 +7,9 @@
 //! slots do not place names nothing the check can look up.
 //!
 //! - The holders are the named entities in the subject role: by the asked
-//!   relation's operand directions, else the ones the cue marks as
-//!   possessors (`Ines's lab report`). The named entities outside that role
+//!   relation's operand directions, else the possessors among them: the
+//!   operands the space stores holding another bound operand
+//!   ([`SubjectOperand::holds`](crate::plan::recall::SubjectOperand::holds)). The named entities outside that role
 //!   are the premise's things.
 //! - A cue that places no named entity in the subject role asks about named
 //!   entities someone unnamed holds (`my visit to MoMA and the Met`, `the
@@ -25,6 +26,15 @@
 //! - A fact bears on a holder's premise when it is such a live claim of one
 //!   of the strongest answering memories, of the asked relation when there
 //!   is one, and about one of the premise's things when it has any.
+//! - A thing beside the holders is a named thing the asked relation cannot
+//!   reach: no stored claim of the relation holds it at either end, and the
+//!   relation's stored claims hold no entity opposite a bound operand, so no
+//!   named entity can be the relation's other end ("When does Acme's
+//!   warehouse open?" over "the warehouse opens at 6 am"). The premise
+//!   presupposes each such thing linked to a holder, by a claim of any
+//!   relation: a live claim with a holder at one end and the thing at the
+//!   other, its subject either one, bears on the thing's premise ("Acme
+//!   operates the warehouse", "the warehouse belongs to Acme").
 //! - A bearing claim is ended by a bearing claim of its kind and the
 //!   opposite polarity on the same element that holds from a later instant:
 //!   the later one is what holds. An ended claim neither supports nor denies.
@@ -72,9 +82,9 @@
 //!   another entity or number than the cue places contradicts the premise by
 //!   value. A literal is never compared by its words.
 //!
-//! A possessive (`Bob's infusion pump`, `Acme's main warehouse`) presupposes
-//! the thing it names next is the possessor's, whatever relation the cue
-//! asks; it is judged against every live claim of the space about the
+//! A possession is an operand the space stores holding another bound
+//! operand, the thing, whatever words, word order or relation the cue asks
+//! with (`Bob's infusion pump`, `la bomba de Bob`); it is judged against every live claim of the space about the
 //! thing, read up to [`THING_CLAIM_READS`]. A claim holds the thing for its
 //! subject when the thing is the value of a property of that subject (`Ana
 //! · devices · pump`), a current `brain:holds` claim, or a relation the
@@ -113,7 +123,7 @@ use brain_protocol::ops::memory::{
 };
 use redb::ReadTransaction;
 
-use crate::plan::recall::{RecallSlots, SpelledRelation, TraversalDirection};
+use crate::plan::recall::{RecallSlots, SpelledRelation, StoredValue, TraversalDirection};
 
 /// How many of the strongest answering memories the judgement reads.
 pub const PREMISE_HITS: usize = 3;
@@ -725,9 +735,6 @@ enum Placement {
 /// The most claims about a possessed thing its judgement reads.
 pub const THING_CLAIM_READS: usize = 128;
 
-/// Words a possessor's clitic may stand from the thing it possesses.
-const POSSESSED_GAP: usize = 1;
-
 /// An entity a live claim of the space ties to a possessed thing: whether
 /// some claim holds the thing — as the value of one of its properties, as a
 /// current holding, or under a relation held for one subject per object —
@@ -741,11 +748,10 @@ struct Tie {
     kind: Option<String>,
 }
 
-/// A thing the cue presupposes is its possessor's: the named entity it
-/// spells right after a possessor's clitic, at most one word between
-/// (`Bob's infusion pump`, `Acme's main warehouse`), with the kind the
-/// space records for the possessor and the entities the space's affirming,
-/// non-pending claims about the thing tie to it.
+/// A thing the cue presupposes is its possessor's: a bound operand the space
+/// stores the possessor holding, with the kind the space records for the
+/// possessor and the entities the space's affirming, non-pending claims
+/// about the thing tie to it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Possession {
     possessor: EntityId,
@@ -771,18 +777,10 @@ impl Possession {
         let operands = slots.subjects();
         let mut possessions: Vec<Self> = Vec::new();
         for possessor in operands.iter().filter(|operand| operand.is_possessor()) {
-            let (Some(owner), Some(clitic)) = (possessor.entity().resolved(), possessor.tokens())
-            else {
+            let Some(owner) = possessor.entity().resolved() else {
                 continue;
             };
-            let thing = operands.iter().find_map(|operand| {
-                let starts = operand.tokens()?.start;
-                (starts >= clitic.end && starts - clitic.end <= POSSESSED_GAP)
-                    .then(|| operand.entity().resolved())
-                    .flatten()
-                    .filter(|thing| *thing != owner)
-            });
-            if let Some(thing) = thing {
+            for thing in possessor.holds() {
                 possessions.push(Self {
                     possessor: *owner,
                     kind: lexicon.kind(*owner),
@@ -900,11 +898,13 @@ impl Kinds {
 }
 
 /// The checkable elements of a premise: where it places its named entities,
-/// the relation it asks, the things it presupposes are their possessors' and
-/// the kinds of its holders and of the subjects read.
+/// the relation it asks, the things beside its holders the relation cannot
+/// reach, the things it presupposes are their possessors' and the kinds of
+/// its holders and of the subjects read.
 struct Elements {
     placement: Placement,
     relation: Vec<PredicateId>,
+    beside: Vec<EntityId>,
     possessions: Vec<Possession>,
     kinds: Kinds,
 }
@@ -951,6 +951,10 @@ impl Elements {
             },
             None => Placement::Presupposed(cue.asked.clone()),
         };
+        let beside = match &placement {
+            Placement::Held { things, .. } => beside(slots, things),
+            Placement::Presupposed(_) => Vec::new(),
+        };
         let kinds = match &placement {
             Placement::Held { holders, .. } => Kinds::of(
                 holders.iter().copied().chain(
@@ -967,6 +971,7 @@ impl Elements {
         Self {
             placement,
             relation,
+            beside,
             possessions: Possession::of(slots, lexicon),
             kinds,
         }
@@ -1097,6 +1102,21 @@ impl HeldPremise<'_> {
         self.elements.of_relation(claim) && self.about_thing(claim) && self.of_value(claim)
     }
 
+    /// The thing beside the holders `claim` links to a holder, of any
+    /// relation, whichever of the two is its subject; `None` when it links
+    /// none.
+    fn links(&self, claim: &Claim) -> Option<EntityId> {
+        let object = claim.object.filter(|object| *object != claim.subject)?;
+        let beside = &self.elements.beside;
+        if self.holders.contains(&claim.subject) && beside.contains(&object) {
+            Some(object)
+        } else if beside.contains(&claim.subject) && self.holders.contains(&object) {
+            Some(claim.subject)
+        } else {
+            None
+        }
+    }
+
     /// Whether `claim` is a holder's single-valued property of the asked
     /// relation holding another value than the cue places: another entity
     /// than its things, or another number than its values.
@@ -1201,7 +1221,8 @@ impl PremiseCheck {
         &self.asked
     }
 
-    /// The holders holding the supporting evidence when supported; the other
+    /// The holders holding the supporting evidence, and the things beside
+    /// them a supporting link names, when supported; the other
     /// subjects holding the premise's thing when contradicted by them, and
     /// none when the holders' own claims deny it; the elements both affirmed
     /// and denied when contested; the other subjects holding what the cue
@@ -1410,7 +1431,9 @@ impl PremiseCheck {
     }
 
     /// The judgement of a premise whose holders the cue names. Only a
-    /// holder's own claims bear on it; a thing's own claim binds no holder.
+    /// holder's own claims bear on it, and a link of any relation between a
+    /// holder and a thing beside it bears on that thing; a thing's own claim
+    /// binds no holder.
     /// A holder's denial outnumbering its support contradicts it, and a
     /// holder's single-valued property holding another value contradicts it
     /// by value when nothing of the holder's supports it. Another subject's
@@ -1425,7 +1448,11 @@ impl PremiseCheck {
         for (memory, evidence) in evidence.iter().take(PREMISE_HITS).enumerate() {
             for (at, claim) in evidence.claims.iter().enumerate() {
                 let subject = claim.subject;
-                if premise.holders.contains(&subject) {
+                if let Some(thing) = premise.links(claim) {
+                    if may_bear(claim) {
+                        bearings.add(thing, (memory, at), claim);
+                    }
+                } else if premise.holders.contains(&subject) {
                     if may_bear(claim) && premise.bears(claim) {
                         bearings.add(subject, (memory, at), claim);
                     } else if may_bear(claim)
@@ -1450,7 +1477,13 @@ impl PremiseCheck {
             }
         }
         let standing = bearings.standing();
-        let (contested, memories) = contest(&standing, premise.holders);
+        let elements: Vec<EntityId> = premise
+            .holders
+            .iter()
+            .chain(&premise.elements.beside)
+            .copied()
+            .collect();
+        let (contested, memories) = contest(&standing, &elements);
         if !contested.is_empty() {
             let claims = standing
                 .iter()
@@ -1643,7 +1676,8 @@ impl Judged {
 /// asks, read from stored claims: the operands the resolved relation's
 /// joining claims hold as subject (or at either end), else the operands
 /// that are the subject of an evidence claim under a predicate the cue
-/// spells (`spelled`), else the operands the cue marks as possessors.
+/// spells (`spelled`), else the operands the space stores holding another
+/// operand.
 /// `None` when none holds it.
 fn subject_role(
     slots: &RecallSlots,
@@ -1691,6 +1725,48 @@ fn subject_role(
         }
     }
     (!holders.is_empty()).then_some(holders)
+}
+
+/// The named things among `things` the relation the slots join cannot
+/// reach; see [`unreached`].
+fn beside(slots: &RecallSlots, things: &[EntityId]) -> Vec<EntityId> {
+    let joined: Vec<EntityId> = slots
+        .subjects()
+        .iter()
+        .filter(|operand| operand.direction().is_some())
+        .filter_map(|operand| operand.entity().resolved().copied())
+        .collect();
+    unreached(
+        things,
+        slots.relation().is_some(),
+        slots
+            .answer()
+            .stored_values()
+            .iter()
+            .any(|value| matches!(value, StoredValue::Entity(_))),
+        &joined,
+    )
+}
+
+/// The things among `things` a resolved relation (`resolved`) cannot reach:
+/// each one no joining claim holds (not among `joined`), when the joining
+/// claims hold no entity opposite a bound operand (`reaches_entity`). None
+/// when the relation did not resolve, or when its claims reach an entity,
+/// which a named thing may then be.
+fn unreached(
+    things: &[EntityId],
+    resolved: bool,
+    reaches_entity: bool,
+    joined: &[EntityId],
+) -> Vec<EntityId> {
+    if !resolved || reaches_entity {
+        return Vec::new();
+    }
+    things
+        .iter()
+        .filter(|thing| !joined.contains(thing))
+        .copied()
+        .collect()
 }
 
 impl From<&PremiseCheck> for PremiseWire {

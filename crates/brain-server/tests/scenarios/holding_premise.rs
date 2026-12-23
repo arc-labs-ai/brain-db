@@ -1,10 +1,11 @@
-//! Stored holdings and other people's acts leave a premise unknown, never
-//! contradicted: a holding is many-valued, and a ranking holds no fact about
-//! the person the cue names.
+//! Stored holdings and other people's acts never contradict a premise: a
+//! possessor is the data's to say, a holding is many-valued, and a ranking
+//! holds no fact about the person the cue names.
 //!
 //! - "What OS is on Priya's build server?" while two of Tomasz's turns
 //!   mark the build server "my build server" and Priya holds no claim about
-//!   it → unknown, found Tomasz.
+//!   it: the space stores no holding of Priya's, so the cue names no
+//!   possessor and the verdict is the one a space without holdings gives.
 //! - Priya restarting the build server, or marking it hers as well, leaves
 //!   the verdict exactly as a space without holdings gives it.
 //! - "Which service did Priya deploy?" answered only by Tomasz's deploys in
@@ -168,21 +169,18 @@ async fn os_verdict(writes: Vec<(Memory, Composition)>) -> Option<PremiseStateWi
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn another_persons_holding_leaves_a_possessive_question_unknown_and_names_the_holder() {
+async fn a_name_the_space_stores_holding_nothing_is_no_possessor_whatever_the_cue_spells() {
+    let unmarked = os_verdict(vec![checklist(), rack(false), debian(false)]).await;
     let mut lab = space(vec![checklist(), rack(true), debian(true)]).await;
-    let tomasz = lab.entity("Tomasz").await.entity_id;
-    let priya = lab.entity("Priya").await.entity_id;
     let recalled = lab.recall(OS_CUE).await;
     let given = premise(&recalled, OS_CUE);
-    assert_eq!(given.state, PremiseStateWire::Unknown, "{given:?}");
-    assert_eq!(
+    assert_eq!(Some(given.state), unmarked, "{given:?}");
+    assert_ne!(
         given.unknown,
         Some(PremiseUnknownWire::OtherHolder),
         "{given:?}"
     );
-    assert_eq!(given.contradiction, None, "{given:?}");
-    assert!(given.asked.contains(&priya), "{given:?}");
-    assert_eq!(given.found, [tomasz], "{given:?}");
+    assert_ne!(given.state, PremiseStateWire::Contradicted, "{given:?}");
     lab.stop().await;
 }
 
@@ -208,8 +206,8 @@ async fn a_possessor_who_also_holds_the_thing_is_never_excluded_by_another_holdi
     ])
     .await;
     let both = os_verdict(vec![restarted(), rack(true), debian(true), patched(true)]).await;
+    assert_eq!(unmarked, Some(PremiseStateWire::Supported));
     assert_eq!(both, unmarked);
-    assert_ne!(both, Some(PremiseStateWire::Contradicted));
 }
 
 /// Tomasz's turn to Priya telling he deployed `service`, quoted `quote`, on

@@ -514,12 +514,16 @@ fn fresh_db_in() -> (tempfile::TempDir, redb::Database) {
 }
 
 /// A clinical space: Maria was prescribed metformin, Dr Lee treats Maria,
-/// and Dr Lee has a pager. Its claims were stated directly.
+/// Dr Lee has a pager, and the ward holds an infusion pump. Its claims were
+/// stated directly.
 struct Clinic {
     _dir: tempfile::TempDir,
     db: crate::MetadataDb,
     scope: RowScope,
     maria: brain_core::EntityId,
+    lee: brain_core::EntityId,
+    ward: brain_core::EntityId,
+    pump: brain_core::EntityId,
     drug: brain_core::EntityTypeId,
     prescribe: brain_core::PredicateId,
     treat: brain_core::PredicateId,
@@ -588,6 +592,22 @@ impl Clinic {
         let maria = entity("Maria", EntityType::PERSON_ID);
         let lee = entity("Dr Lee", EntityType::PERSON_ID);
         let metformin = entity("metformin", drug);
+        let interned = |name: &str, code: u8| {
+            entity_type_intern(
+                &wtxn,
+                TypeScope::space(namespace_id, SPACE),
+                name,
+                vec![code],
+                T0,
+            )
+            .unwrap()
+        };
+        let ward = entity("cardiology ward", interned("unit", 2));
+        let pump = entity("infusion pump", interned("device", 3));
+        let holds = crate::facet::HoldsPredicate::resolve_for_write(&wtxn)
+            .unwrap()
+            .expect("brain:holds seeded")
+            .id();
         let open = |base: &str, definition: &str| {
             predicate_intern_open(&wtxn, SPACE, base, definition, 7, T0).unwrap()
         };
@@ -602,6 +622,7 @@ impl Clinic {
                 have,
                 StatementObject::Value(StatementValue::Text("a pager".into())),
             ),
+            (ward, holds, StatementObject::Entity(pump)),
         ] {
             let claim = Statement::new_root(
                 brain_core::StatementId::new(),
@@ -633,6 +654,9 @@ impl Clinic {
             db,
             scope,
             maria,
+            lee,
+            ward,
+            pump,
             drug,
             prescribe,
             treat,
@@ -661,6 +685,34 @@ impl Clinic {
             )
             .unwrap()
     }
+
+    fn holdings(&self, holder: brain_core::EntityId) -> Vec<brain_core::EntityId> {
+        let rtxn = self.db.read_txn().unwrap();
+        let keys = fixture_entity_keys();
+        let admits_mention = |_: Option<_>, _| true;
+        let admits_source = |_: &_| true;
+        let inventory =
+            ScopedRecallInventory::new(&rtxn, self.scope, &keys, &admits_mention, &admits_source);
+        let mut budget = InventoryBudget::new(256, PROBES, 128);
+        inventory
+            .lookup_holdings(holder, crate::ReadInstant::at_unix_nanos(T0), &mut budget)
+            .unwrap()
+    }
+}
+
+#[test]
+fn an_entity_holds_only_what_a_live_holds_claim_names_it_holding() {
+    let clinic = Clinic::new();
+    assert_eq!(clinic.holdings(clinic.ward), [clinic.pump]);
+    assert!(
+        clinic.holdings(clinic.lee).is_empty(),
+        "treating a patient or having a pager is no stored holding"
+    );
+    assert!(clinic.holdings(clinic.maria).is_empty());
+    assert!(
+        clinic.holdings(clinic.pump).is_empty(),
+        "the held end holds nothing"
+    );
 }
 
 #[test]
