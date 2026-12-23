@@ -3,6 +3,7 @@
 //! Handles per-op index write paths plus evidence handling: the inline
 //! cap, overflow spill, and reverse-index population.
 
+use super::cell_log::CellOrder;
 use crate::StatementWriteTransaction;
 use brain_core::{
     EntityId, EntityTypeId, EvidenceOverflowId, PredicateId, StatementId, StatementKind,
@@ -121,6 +122,9 @@ pub fn statement_create(
 /// [`StatementOpError::UnknownEvidenceMemory`]. Soft-forgotten resident memories
 /// remain eligible as subjects and evidence. Object references must also
 /// reside in `scope` and may name rows written in the same transaction.
+///
+/// The claim settles in arrival order; [`statement_create_ordered`] settles a
+/// derived claim in origin order.
 pub fn statement_create_resolved(
     wtxn: &StatementWriteTransaction,
     scope: RowScope,
@@ -128,6 +132,27 @@ pub fn statement_create_resolved(
     s: &Statement,
     now_unix_nanos: u64,
 ) -> Result<CellEnding, StatementOpError> {
+    statement_create_ordered(
+        wtxn,
+        scope,
+        session,
+        s,
+        CellOrder::Arrival {
+            at_unix_nanos: now_unix_nanos,
+        },
+    )
+}
+
+/// [`statement_create_resolved`], with the claim taking its place in its cell
+/// by `order`.
+pub fn statement_create_ordered(
+    wtxn: &StatementWriteTransaction,
+    scope: RowScope,
+    session: brain_core::SessionId,
+    s: &Statement,
+    order: CellOrder<'_>,
+) -> Result<CellEnding, StatementOpError> {
+    let now_unix_nanos = order.at_unix_nanos();
     validate_statement_shape(s)?;
 
     // Entity subjects must be live entities of scope: a tombstoned subject is
@@ -205,15 +230,7 @@ pub fn statement_create_resolved(
 
     let kind_single = crate::schema::kind::kind_supersedes_w(wtxn, s.kind)?;
     let pred = crate::space_schema::space_declared_predicate(wtxn, scope, pred)?;
-    super::cell::resolve_cell(
-        wtxn,
-        scope,
-        session,
-        &to_insert,
-        &pred,
-        kind_single,
-        now_unix_nanos,
-    )
+    super::cell::resolve_cell(wtxn, scope, session, &to_insert, &pred, kind_single, order)
 }
 
 /// The schema version a new statement stores: a request that names none (0)
@@ -1200,7 +1217,7 @@ mod tests {
                 &statement,
                 &pred,
                 false,
-                T0,
+                super::super::cell_log::CellOrder::Arrival { at_unix_nanos: T0 },
             )
             .unwrap_err();
             assert!(matches!(
@@ -1230,7 +1247,7 @@ mod tests {
                     &statement,
                     &pred,
                     false,
-                    T0,
+                    super::super::cell_log::CellOrder::Arrival { at_unix_nanos: T0 },
                 )
                 .unwrap(),
                 CellEnding::Admitted,

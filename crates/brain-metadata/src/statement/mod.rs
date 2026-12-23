@@ -20,6 +20,8 @@
 //! - [`embed_text`]: the canonical text the Statement HNSW embeds.
 
 mod cell;
+mod cell_log;
+pub use cell_log::{cell_log_scope_bounds, CellLogEntry, CellLogKey, CellOrder, CELL_LOG_TABLE};
 pub mod crud;
 pub mod embed_text;
 pub mod evidence;
@@ -30,6 +32,7 @@ pub use live::{has_no_withdrawal, withdrawn_by_operation, RecordView, StatementE
 mod canonical_citation_tests;
 pub mod resolve;
 mod row_write;
+pub use row_write::CanonicalOrder;
 pub mod supersede;
 pub mod tombstone;
 pub mod vector_frames;
@@ -41,8 +44,8 @@ pub use crud::{
     add_to_predicate_index, allocate_evidence_overflow, cell_index_insert, cell_index_remove,
     cell_index_resubject, cell_index_set_current, evidence_overflow_load,
     flip_by_subject_to_current, rekey_predicate_index, remove_from_predicate_index,
-    remove_from_session_index, statement_create, statement_create_resolved, statement_get,
-    statement_schema_version, write_statement_rows,
+    remove_from_session_index, statement_create, statement_create_ordered,
+    statement_create_resolved, statement_get, statement_schema_version, write_statement_rows,
 };
 pub use embed_text::{render_embed_text, render_statement_value};
 pub use evidence::{

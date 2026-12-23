@@ -91,6 +91,8 @@ pub fn apply_prepared_assertion_set(
         .map_err(|_| StatementOpError::InvalidArgument("assertion memory tier is unreadable"))?;
     let effects = decode_assertion_effects(&set.rows, &set.effects, ASSERTION_LIMITS.max_bytes)?;
     let at = derivation.at_unix_nanos();
+    let origin = derivation.stamp().origin();
+    let mut claims = 0u32;
     let mut rows = GraphRows::default();
     let projections = AssertionProjectionSource::new(scope, memory);
     AssertionProjection::remove_for_source(txn, memory)?;
@@ -486,7 +488,7 @@ pub fn apply_prepared_assertion_set(
                     &statement,
                     &fact,
                     keys,
-                    at,
+                    next_claim(origin, &mut claims, at),
                 )?,
                 Some(claims) => {
                     let Some(restated) = claims.restated(&statement) else {
@@ -649,7 +651,7 @@ pub fn apply_prepared_assertion_set(
                     &statement,
                     &fact,
                     keys,
-                    at,
+                    next_claim(origin, &mut claims, at),
                 )?,
                 Some(claims) => {
                     let Some(restated) = claims.restated(&statement) else {
@@ -765,7 +767,7 @@ pub fn apply_prepared_assertion_set(
                     &statement,
                     &fact,
                     keys,
-                    at,
+                    next_claim(origin, &mut claims, at),
                 )?,
                 Some(claims) => {
                     let Some(restated) = claims.restated(&statement) else {
@@ -1954,4 +1956,19 @@ fn validity_bounds(bounds: Option<AssertionTimeBounds>) -> (Option<u64>, Option<
     bounds.map_or((None, None), |bounds| {
         (instant(bounds.start()), instant(bounds.end()))
     })
+}
+
+/// The cell order of the next fact a derivation publishes: its write's
+/// origin, then the fact's position among the derivation's facts.
+fn next_claim(
+    origin: brain_core::derivation_order::OriginKey,
+    claims: &mut u32,
+    at_unix_nanos: u64,
+) -> crate::statement::CanonicalOrder {
+    let claim = origin.claim(*claims);
+    *claims = claims.saturating_add(1);
+    crate::statement::CanonicalOrder::Origin {
+        claim,
+        at_unix_nanos,
+    }
 }

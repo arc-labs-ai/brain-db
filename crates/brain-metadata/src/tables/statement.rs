@@ -1079,6 +1079,19 @@ impl StatementMetadata {
         }
     }
 
+    /// Replace the citation spans with those of `sources`, in order and
+    /// without repeats.
+    pub fn set_citations_from(&mut self, sources: &[&StatementMetadata]) {
+        self.citation_spans.clear();
+        for source in sources {
+            for citation in &source.citation_spans {
+                if !self.citation_spans.contains(citation) {
+                    self.citation_spans.push(*citation);
+                }
+            }
+        }
+    }
+
     pub fn remove_canonical_citations(&mut self, memory: MemoryId) {
         let memory = memory.to_be_bytes();
         self.citation_spans

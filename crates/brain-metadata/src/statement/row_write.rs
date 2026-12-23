@@ -23,7 +23,8 @@ use crate::tables::statement::{
     EVIDENCE_OVERFLOW_TABLE, STATEMENTS_BY_SUBJECT_TABLE,
 };
 
-use super::crud::{cell_index_set_current, statement_create_resolved, write_statement_rows};
+use super::cell_log::CellOrder;
+use super::crud::{cell_index_set_current, statement_create_ordered, write_statement_rows};
 use super::{CellEnding, StatementOpError};
 
 /// Per-kind invariants validated before any storage access.
@@ -88,6 +89,18 @@ pub fn insert_new_statement(
     write_statement_rows(wtxn, scope, session, s)
 }
 
+/// How a published fact takes its place in its cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CanonicalOrder {
+    /// Settles against the cell as it stands.
+    Arrival { at_unix_nanos: u64 },
+    /// A derived fact: settles in the order of the write it was derived from.
+    Origin {
+        claim: brain_core::derivation_order::ClaimOrigin,
+        at_unix_nanos: u64,
+    },
+}
+
 impl StatementWriteTransaction {
     /// Publish an extracted fact and its checked citation spans through the
     /// statement lifecycle, and report how its `(subject, predicate)` cell
@@ -100,10 +113,10 @@ impl StatementWriteTransaction {
         statement: &Statement,
         fact: &CanonicalFact,
         keys: &dyn SubjectDataKeys,
-        now_unix_nanos: u64,
+        order: CanonicalOrder,
     ) -> Result<CellEnding, StatementOpError> {
         self.check_canonical_citations(scope, statement, fact, keys)?;
-        insert_canonical_statement(self, scope, session, statement, fact, now_unix_nanos)
+        insert_canonical_statement(self, scope, session, statement, fact, order)
     }
 
     /// Publish an extracted fact that restates `restated`, a claim already on
@@ -208,7 +221,16 @@ impl StatementWriteTransaction {
             spans,
         )
         .map_err(invalid_fact)?;
-        insert_canonical_statement(self, scope, session, statement, &fact, now_unix_nanos)
+        insert_canonical_statement(
+            self,
+            scope,
+            session,
+            statement,
+            &fact,
+            CanonicalOrder::Arrival {
+                at_unix_nanos: now_unix_nanos,
+            },
+        )
     }
 
     fn authored_spans(
@@ -346,8 +368,20 @@ fn insert_canonical_statement(
     session: SessionId,
     statement: &Statement,
     fact: &CanonicalFact,
-    now_unix_nanos: u64,
+    order: CanonicalOrder,
 ) -> Result<CellEnding, StatementOpError> {
+    let cell_order = match order {
+        CanonicalOrder::Arrival { at_unix_nanos } => CellOrder::Arrival { at_unix_nanos },
+        CanonicalOrder::Origin {
+            claim,
+            at_unix_nanos,
+        } => CellOrder::Origin {
+            claim,
+            at_unix_nanos,
+            citations: fact.evidence(),
+        },
+    };
+    let now_unix_nanos = cell_order.at_unix_nanos();
     if let StatementObject::Entity(object) = fact.object() {
         let entities = wtxn.open_table(crate::tables::entity::ENTITIES_TABLE)?;
         let row = entities
@@ -357,7 +391,7 @@ fn insert_canonical_statement(
             .ok_or(StatementOpError::UnknownObjectEntity(*object))?;
         crate::entity::ops::require_live(&row)?;
     }
-    let ending = statement_create_resolved(wtxn, scope, session, statement, now_unix_nanos)?;
+    let ending = statement_create_ordered(wtxn, scope, session, statement, cell_order)?;
     let id = ending.stored_id(statement.id);
     if id != statement.id && statement.kind == StatementKind::Event {
         super::cell::fold_evidence_into(wtxn, id, statement, now_unix_nanos)?;

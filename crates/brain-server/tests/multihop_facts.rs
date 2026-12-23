@@ -578,7 +578,7 @@ fn assert_invalid_utf8_offset(
                 &statement,
                 &invalid,
                 &keys,
-                0,
+                brain_metadata::statement::CanonicalOrder::Arrival { at_unix_nanos: 0 },
             )
             .expect_err("refuse an interior offset against stored UTF-8 text");
         assert!(

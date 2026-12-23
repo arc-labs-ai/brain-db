@@ -956,6 +956,11 @@ fn purge_scoped_indexes(
         purge_range!(wtxn, STATEMENT_CONTRADICTION_AUDIT_TABLE, lo, hi);
     }
 
+    {
+        let (lo, hi) = crate::statement::cell_log_scope_bounds(scope);
+        purge_range!(wtxn, crate::statement::CELL_LOG_TABLE, lo, hi);
+    }
+
     purge_range!(
         wtxn,
         crate::tables::statement::STATEMENTS_BY_CELL_TABLE,
@@ -2174,8 +2179,21 @@ mod tests {
             T0,
             1,
         );
-        let extracted_id = statement_create(&wtxn, scope, SessionId(1), &extracted, T0)
-            .expect("evidence statement");
+        let extracted_id = crate::statement::statement_create_ordered(
+            &wtxn,
+            scope,
+            SessionId(1),
+            &extracted,
+            crate::statement::CellOrder::Origin {
+                claim: brain_core::derivation_order::OriginKey::new(1)
+                    .expect("origin")
+                    .claim(0),
+                at_unix_nanos: T0,
+                citations: &[],
+            },
+        )
+        .expect("evidence statement")
+        .stored_id(extracted.id);
         let orphan_statement = StatementId::new().to_bytes();
         crate::tables::statement::seed_orphan_statement_evidence_as_of(
             &wtxn,
@@ -3314,6 +3332,7 @@ mod tests {
                 "statements_by_cell",
                 crate::tables::statement::STATEMENTS_BY_CELL_TABLE
             ),
+            count!("statement_cell_log", crate::statement::CELL_LOG_TABLE),
             count!("statements_by_subject_id", STATEMENTS_BY_SUBJECT_ID_TABLE),
             count!("statements_by_predicate", STATEMENTS_BY_PREDICATE_TABLE),
             count!(

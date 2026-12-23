@@ -23,9 +23,12 @@ use crate::tables::statement::{
     OpenStatementRows, StatementMetadata, STATEMENTS_BY_CELL_TABLE,
 };
 
+use super::cell_log::{self, CellLogEntry, CellOrder};
 use super::resolve::{contest_audit_id, contest_record, currency_to_byte, CellEnding};
 use super::row_write::{close_validity, flip_by_subject_to_noncurrent, insert_new_statement};
 use super::StatementOpError;
+
+mod refold;
 
 // ---------------------------------------------------------------------------
 // The verdict over a whole cell.
@@ -271,8 +274,14 @@ fn plan_succession<H: Refinement>(
 // Applying a verdict.
 // ---------------------------------------------------------------------------
 
-/// Resolve `incoming` against the current claims in its cell, apply the
-/// verdict and report how the write ended.
+/// Resolve `incoming` against the claims in its cell, apply the verdict and
+/// report how the write ended.
+///
+/// A claim in origin order enters the cell log. When a claim already logged
+/// in the cell sorts after it, the cell is re-folded in origin order and ends
+/// as it would have had every logged claim arrived in that order; otherwise
+/// the claim settles against the rows as they stand. A claim in arrival order
+/// settles against the rows as they stand and is not logged.
 ///
 /// The predicate's `volatile` declaration is read off `pred`, so the ladder's
 /// world-time rung and the registry row the write validated against can never
@@ -284,15 +293,96 @@ pub fn resolve_cell(
     incoming: &Statement,
     pred: &Predicate,
     kind_single: bool,
-    now_unix_nanos: u64,
+    order: CellOrder<'_>,
 ) -> Result<CellEnding, StatementOpError> {
+    let now_unix_nanos = order.at_unix_nanos();
     let Some(subject) = incoming.subject.as_entity() else {
         // A memory subject has no cell: the by-subject cell index is keyed on
         // an entity, and a temporal Event is append-only by kind.
         return insert_current(wtxn, scope, session, incoming, now_unix_nanos)
             .map(|()| CellEnding::Admitted);
     };
+    let CellOrder::Origin {
+        claim,
+        at_unix_nanos,
+        citations,
+    } = order
+    else {
+        return settle(
+            wtxn,
+            scope,
+            session,
+            subject,
+            incoming,
+            pred,
+            kind_single,
+            now_unix_nanos,
+        );
+    };
+    let Some(entered) = cell_log::entered(scope, session, incoming, citations) else {
+        return settle(
+            wtxn,
+            scope,
+            session,
+            subject,
+            incoming,
+            pred,
+            kind_single,
+            now_unix_nanos,
+        );
+    };
+    if cell_log::has_later_claim(wtxn, scope, subject, incoming.predicate, claim)? {
+        let arriving = refold::Arriving {
+            claim,
+            at_unix_nanos,
+            entered: entered.clone(),
+            statement: incoming,
+        };
+        if let Some(refolded) = refold::refold(wtxn, scope, subject, pred, arriving)? {
+            let entry = CellLogEntry {
+                entered,
+                at_unix_nanos,
+                folded_into_bytes: refolded.folded_into.map(StatementId::to_bytes),
+            };
+            cell_log::put(wtxn, scope, subject, claim, &entry)?;
+            return Ok(refolded.ending);
+        }
+    }
+    let ending = settle(
+        wtxn,
+        scope,
+        session,
+        subject,
+        incoming,
+        pred,
+        kind_single,
+        now_unix_nanos,
+    )?;
+    let folded_into_bytes = match &ending {
+        CellEnding::Folded { into } => Some(into.to_bytes()),
+        _ => None,
+    };
+    let entry = CellLogEntry {
+        entered,
+        at_unix_nanos,
+        folded_into_bytes,
+    };
+    cell_log::put(wtxn, scope, subject, claim, &entry)?;
+    Ok(ending)
+}
 
+/// Settle `incoming` against the cell's rows as they stand.
+#[allow(clippy::too_many_arguments)]
+fn settle(
+    wtxn: &StatementWriteTransaction,
+    scope: RowScope,
+    session: brain_core::SessionId,
+    subject: EntityId,
+    incoming: &Statement,
+    pred: &Predicate,
+    kind_single: bool,
+    now_unix_nanos: u64,
+) -> Result<CellEnding, StatementOpError> {
     let facts = predicate_facts(kind_single, pred);
     if facts.single_valued() && cell_has_open_dispute(wtxn, scope, subject, incoming.predicate)? {
         return insert_contesting(
