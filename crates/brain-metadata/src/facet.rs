@@ -1,22 +1,23 @@
 //! Facets — what one holder has under one key, read past a recall's top-k.
 //!
-//! A facet is a view over indexes the statement lifecycle already maintains,
-//! never a stored collection: restatement merges evidence into one row,
-//! supersession and FORGET keep currency and tombstones, and the cell, subject,
-//! object and class indexes are scoped to one `(namespace, space)`. Reading a
-//! facet therefore needs no maintenance of its own.
+//! A facet is a view over the holder's stored sets
+//! ([`crate::tables::set_members`]), which the statement lifecycle keeps
+//! exact: restatement merges evidence into one row, supersession, FORGET,
+//! merge and purge refile the claims they change, and every set is scoped to
+//! one `(namespace, space)`. Reading a facet therefore needs no maintenance of
+//! its own.
 //!
 //! A facet is read for one **holder** entity under one [`FacetKey`]:
 //!
-//! - [`FacetKey::Relation`] — the holder's claims under a group of relation
-//!   senses (a stem bound to one or more predicates), read cell by cell;
-//! - [`FacetKey::Class`] — the holder's claims whose object entity is tagged
-//!   with one class ("tournament", "dog"), read from whichever side is cheaper;
-//! - [`FacetKey::Holds`] — the holder's `brain:holds` claims.
+//! - [`FacetKey::Relation`] — the holder's set under each of a group of
+//!   relation senses (a stem bound to one or more predicates), merged by
+//!   member;
+//! - [`FacetKey::Class`] — the holder's set of value entities tagged with one
+//!   class ("tournament", "dog");
+//! - [`FacetKey::Holds`] — the holder's `brain:holds` set.
 //!
 //! A **member** is one distinct value the holder has under the key: the value
-//! entity, followed to the end of its merge chain, or the literal with case and
-//! spacing folded. Every affirming, non-tombstoned claim of the holder about
+//! entity, or the literal with case and spacing folded. Every affirming, non-tombstoned claim of the holder about
 //! that value the source asserts (a modal claim — possible, advised, wanted —
 //! never is) is grouped under it, so a turtle the holder holds and also fed is
 //! one member, and [`FacetView::total`] counts members, never claims. A member
@@ -39,32 +40,30 @@
 //! and an optional deadline across every facet of one request; a facet lists at
 //! most [`MAX_FACET_MEMBERS`] members and each member at most
 //! [`MAX_MEMBER_OCCURRENCES`] occurrences. A facet that stopped early says why
-//! in [`FacetView::truncation`] and keeps the count it scanned. Work is
-//! proportional to the rows touched, never to the size of the space.
+//! in [`FacetView::truncation`] and keeps the count it scanned; members past the
+//! list are counted from their set rows. Work is proportional to the members
+//! and their claims, never to the holder's other claims or the size of the
+//! space.
 
 use std::collections::HashMap;
 use std::time::Instant;
 
 use brain_core::{
     ClaimModality, Currency, EntityId, EntityTypeId, EvidenceEntry, EvidenceRef, MemoryId,
-    PredicateId, Statement, StatementId, StatementKind, StatementObject, StatementValue,
+    PredicateId, Statement, StatementId, StatementKind, StatementObject,
 };
 use brain_protocol::schema::{PredicateDef, Schema, SchemaItem};
 use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 use smallvec::SmallVec;
 
-use crate::entity::ops::{entity_identity_get, EntityOpError};
 use crate::schema::predicate::{
     predicate_id_by_qname, predicate_lookup_by_qname, PredicateOpError,
 };
 use crate::statement::{evidence_overflow_load, statement_get, StatementOpError};
-use crate::tables::entity_class::{
-    class_members_bounds, ClassesByEntityKey, CLASSES_BY_ENTITY_TABLE, ENTITIES_BY_CLASS_TABLE,
-};
 use crate::tables::scope::{DeclScope, RowScope};
-use crate::tables::statement::{
-    cell_index_bounds, object_index_bounds, STATEMENTS_BY_CELL_TABLE,
-    STATEMENTS_BY_OBJECT_ENTITY_TABLE, STATEMENTS_BY_SUBJECT_ID_TABLE,
+use crate::tables::set_members::{
+    member_claim_bounds, MemberKindMismatch, SetCursor, SetEntry, SetKey, SetMember, SetReadError,
+    SET_MEMBERS_TABLE, SET_MEMBER_CLAIMS_TABLE,
 };
 
 /// Most members one facet lists.
@@ -81,17 +80,6 @@ pub const MAX_RELATION_SENSES: usize = 8;
 const NANOS_PER_DAY: u64 = 86_400 * 1_000_000_000;
 /// Rows read between two deadline checks.
 const DEADLINE_STRIDE: u32 = 32;
-/// Estimated rows the subject side reads per subject index row: the index row,
-/// the primary row and one class point read.
-const SUBJECT_SIDE_ROWS: u32 = 3;
-/// Estimated rows the class side reads per class member: the class row, an
-/// object-index range holding about two claims, and their primary rows.
-const CLASS_SIDE_ROWS: u32 = 5;
-/// The side choice of a class read spends at most one in this many of the
-/// rows left to the read, so a read whose both sides exceed its budget still
-/// has rows to list members with.
-const CLASS_PROBE_SHARE: u32 = 4;
-
 /// The system predicate holdings are filed under, `brain:holds`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct HoldsPredicate(PredicateId);
@@ -267,9 +255,6 @@ impl OccurredTimeError {
         Self(Box::new(cause))
     }
 }
-
-/// Most merge redirects a member's value entity is followed through.
-const MAX_VALUE_HOPS: usize = 8;
 
 /// One distinct value of the holder under the facet's key, with every claim
 /// about it grouped. `statement` and the claim fields are the most current
@@ -466,10 +451,12 @@ pub enum FacetReadError {
     Storage(#[from] redb::StorageError),
     #[error("facet statement: {0}")]
     Statement(#[from] StatementOpError),
-    #[error("facet value entity: {0}")]
-    Entity(#[from] EntityOpError),
     #[error(transparent)]
     OccurredTime(#[from] OccurredTimeError),
+    #[error("facet set: {0}")]
+    Set(#[from] SetReadError),
+    #[error("facet set: {0}")]
+    SetMember(#[from] MemberKindMismatch),
 }
 
 /// Read the facet of `holder` under `key` in `scope` at `now`, spending from
@@ -477,9 +464,13 @@ pub enum FacetReadError {
 /// as `occurred` reads it.
 ///
 /// Members are the holder's own claims only; another holder's claims are never
-/// members. The read touches O(members + occurrences) rows, or, for a class
-/// key, the cheaper of the holder's claims and the class's entities; each
-/// distinct memory dated through `occurred` is charged one row.
+/// members. The read walks the holder's stored set under each key the facet
+/// names ([`crate::tables::set_members`]): one range per key, merged by member,
+/// so a member filed under several senses is one member. A listed member reads
+/// its own supporting claims and nothing else; a member past the list is
+/// counted from its set row without reading a claim. The rows read are the
+/// set rows, the listed members' claim rows and their primary rows, and each
+/// distinct memory dated through `occurred` — never the holder's other claims.
 pub fn read_facet(
     rtxn: &ReadTransaction,
     scope: RowScope,
@@ -498,20 +489,19 @@ pub fn read_facet(
         total: 0,
         budget,
         occurred,
-        grouping: Grouping::default(),
+        told: Vec::new(),
+        occurred_at: HashMap::new(),
     };
-    match key {
-        FacetKey::Relation(senses) => {
-            for sense in senses.senses() {
-                scan.cell(*sense)?;
-            }
-        }
-        FacetKey::Holds(holds) => scan.cell(holds.id())?,
-        FacetKey::Class(class) => match scan.cheaper_class_side(*class)? {
-            ClassSide::Subject => scan.subject_side(*class)?,
-            ClassSide::Class => scan.class_side(*class)?,
-        },
-    }
+    let keys: SmallVec<[SetKey; MAX_RELATION_SENSES]> = match key {
+        FacetKey::Relation(senses) => senses
+            .senses()
+            .iter()
+            .map(|sense| SetKey::Relation(*sense))
+            .collect(),
+        FacetKey::Holds(holds) => smallvec::smallvec![SetKey::Relation(holds.id())],
+        FacetKey::Class(class) => smallvec::smallvec![SetKey::Class(*class)],
+    };
+    scan.sets(&keys)?;
     scan.list_occurrences();
     let truncation = scan
         .budget
@@ -526,14 +516,6 @@ pub fn read_facet(
     })
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ClassSide {
-    /// Walk the holder's claims and keep those whose object is of the class.
-    Subject,
-    /// Walk the class's entities and keep the holder's claims about them.
-    Class,
-}
-
 struct Scan<'a, 'b> {
     rtxn: &'a ReadTransaction,
     scope: RowScope,
@@ -543,32 +525,11 @@ struct Scan<'a, 'b> {
     total: u32,
     budget: &'b mut FacetBudget,
     occurred: &'b mut dyn MemoryOccurredTimes,
-    grouping: Grouping,
-}
-
-/// What a scan knows of the values it met.
-#[derive(Default)]
-struct Grouping {
-    /// The value of each listed member, by index.
-    listed: Vec<MemberValue>,
     /// Every distinct occurrence of each listed member, by index.
     told: Vec<Vec<Occurrence>>,
-    /// Values counted past the member cap.
-    unlisted: Vec<MemberValue>,
-    /// Each value entity met, resolved to the end of its merge chain.
-    survivors: HashMap<EntityId, EntityId>,
     /// When each cited memory read so far happened, `None` when its source
     /// names no time.
-    occurred: HashMap<MemoryId, Option<u64>>,
-}
-
-/// The identity of a member.
-#[derive(Clone, Debug, PartialEq)]
-enum MemberValue {
-    Entity(EntityId),
-    /// A text literal with case folded and runs of whitespace collapsed.
-    Text(String),
-    Other(StatementObject),
+    occurred_at: HashMap<MemoryId, Option<u64>>,
 }
 
 /// How current a grouped claim is; the member shows its most current claim.
@@ -582,133 +543,73 @@ const fn currency_rank(currency: MemberCurrency) -> u8 {
 }
 
 impl Scan<'_, '_> {
-    /// Every claim in the holder's `(holder, predicate)` cell, both currency
-    /// halves.
-    fn cell(&mut self, predicate: PredicateId) -> Result<(), FacetReadError> {
-        let table = self.rtxn.open_table(STATEMENTS_BY_CELL_TABLE)?;
-        let (lo, hi) = cell_index_bounds(self.scope, self.holder.to_bytes(), predicate.raw());
-        for row in table.range(lo..=hi)? {
-            if !self.budget.charge() {
-                return Ok(());
-            }
-            let id = StatementId::from_bytes(row?.1.value());
-            let Some(statement) = self.load(id)? else {
-                continue;
-            };
-            self.consider(statement)?;
+    /// Walk the holder's set under every key at once, in member order, and
+    /// take each distinct member once with the keys that hold it.
+    fn sets(&mut self, keys: &[SetKey]) -> Result<(), FacetReadError> {
+        let set_rows = self.rtxn.open_table(SET_MEMBERS_TABLE)?;
+        let mut cursors: SmallVec<[SetCursor<'_>; MAX_RELATION_SENSES]> = SmallVec::new();
+        for key in keys {
+            cursors.push(SetCursor::open(&set_rows, self.scope, self.holder, *key)?);
         }
-        Ok(())
-    }
-
-    /// The holder's claims whose object entity is tagged `class`.
-    fn subject_side(&mut self, class: EntityTypeId) -> Result<(), FacetReadError> {
-        let by_subject = self.rtxn.open_table(STATEMENTS_BY_SUBJECT_ID_TABLE)?;
-        let classes = self.rtxn.open_table(CLASSES_BY_ENTITY_TABLE)?;
-        let (lo, hi) = subject_bounds(self.scope, self.holder);
-        for row in by_subject.range(lo..=hi)? {
-            if !self.budget.charge() {
-                return Ok(());
-            }
-            let id = StatementId::from_bytes(row?.0.value().3);
-            let Some(statement) = self.load(id)? else {
-                continue;
-            };
-            let Some(object) = statement.object.as_entity() else {
-                continue;
-            };
-            if !self.budget.charge() {
-                return Ok(());
-            }
-            let tagged: ClassesByEntityKey = (
-                self.scope.namespace_id,
-                self.scope.space_id_bytes,
-                object.to_bytes(),
-                class.raw(),
-            );
-            if classes.get(&tagged)?.is_some() {
-                self.consider(statement)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// The holder's claims about each entity tagged `class`.
-    fn class_side(&mut self, class: EntityTypeId) -> Result<(), FacetReadError> {
-        let by_class = self.rtxn.open_table(ENTITIES_BY_CLASS_TABLE)?;
-        let by_object = self.rtxn.open_table(STATEMENTS_BY_OBJECT_ENTITY_TABLE)?;
-        let (lo, hi) = class_members_bounds(self.scope, class);
-        for row in by_class.range(lo..=hi)? {
-            if !self.budget.charge() {
-                return Ok(());
-            }
-            let entity = row?.0.value().3;
-            let (from, to) = object_index_bounds(self.scope, entity, None);
-            for claim in by_object.range(from..=to)? {
-                if !self.budget.charge() {
+        loop {
+            let mut least: Option<SetMember> = None;
+            for cursor in &mut cursors {
+                if !cursor.is_read() && !self.budget.charge() {
                     return Ok(());
                 }
-                let id = StatementId::from_bytes(claim?.1.value());
-                let Some(statement) = self.load(id)? else {
-                    continue;
-                };
-                if statement.subject.as_entity() == Some(self.holder) {
-                    self.consider(statement)?;
+                if let Some(row) = cursor.peek()? {
+                    if least.is_none_or(|least| row.member < least) {
+                        least = Some(row.member);
+                    }
                 }
             }
+            let Some(least) = least else {
+                return Ok(());
+            };
+            let mut holding: SmallVec<[SetEntry; MAX_RELATION_SENSES]> = SmallVec::new();
+            for cursor in &mut cursors {
+                if cursor.peek()?.is_some_and(|row| row.member == least) {
+                    holding.push(SetEntry::new(cursor.key(), least)?);
+                    cursor.advance();
+                }
+            }
+            if self.members.len() == MAX_FACET_MEMBERS {
+                self.total = self.total.saturating_add(1);
+                continue;
+            }
+            if !self.member(&holding)? {
+                return Ok(());
+            }
         }
-        Ok(())
     }
 
-    /// Choose the side of a class read by walking the holder's claim index and
-    /// the class's entity index in step, weighted by the rows each side reads
-    /// per index row, until one side ends no dearer than the other has already
-    /// cost. The probe reads at most twice the cheaper side's index rows and
-    /// at most [`CLASS_PROBE_SHARE`]'s share of the rows left; a probe that
-    /// reaches its share takes the side that has cost less so far.
-    fn cheaper_class_side(&mut self, class: EntityTypeId) -> Result<ClassSide, FacetReadError> {
-        let by_subject = self.rtxn.open_table(STATEMENTS_BY_SUBJECT_ID_TABLE)?;
-        let by_class = self.rtxn.open_table(ENTITIES_BY_CLASS_TABLE)?;
-        let (s_lo, s_hi) = subject_bounds(self.scope, self.holder);
-        let (c_lo, c_hi) = class_members_bounds(self.scope, class);
-        let mut subject_rows = by_subject.range(s_lo..=s_hi)?;
-        let mut class_rows = by_class.range(c_lo..=c_hi)?;
-        let (mut subject_cost, mut class_cost) = (0u32, 0u32);
-        let (mut subject_done, mut class_done) = (false, false);
-        let mut probe_left = (self.budget.rows_left() / CLASS_PROBE_SHARE).max(1);
-        loop {
-            if subject_done && subject_cost <= class_cost {
-                return Ok(ClassSide::Subject);
-            }
-            if class_done && class_cost <= subject_cost {
-                return Ok(ClassSide::Class);
-            }
-            if probe_left == 0 || !self.budget.charge() {
-                return Ok(if class_cost < subject_cost {
-                    ClassSide::Class
-                } else {
-                    ClassSide::Subject
-                });
-            }
-            probe_left -= 1;
-            let advance_subject = !subject_done && (class_done || subject_cost <= class_cost);
-            if advance_subject {
-                match subject_rows.next() {
-                    Some(row) => {
-                        row?;
-                        subject_cost = subject_cost.saturating_add(SUBJECT_SIDE_ROWS);
-                    }
-                    None => subject_done = true,
+    /// Read the claims of one member under every key holding it and list it
+    /// when one of them qualifies; `false` once the budget stops the read.
+    fn member(&mut self, holding: &[SetEntry]) -> Result<bool, FacetReadError> {
+        let claim_rows = self.rtxn.open_table(SET_MEMBER_CLAIMS_TABLE)?;
+        let at = self.members.len();
+        for entry in holding {
+            let (low, high) = member_claim_bounds(self.scope, self.holder, *entry);
+            for row in claim_rows.range(low..=high)? {
+                if !self.budget.charge() {
+                    return Ok(false);
                 }
-            } else {
-                match class_rows.next() {
-                    Some(row) => {
-                        row?;
-                        class_cost = class_cost.saturating_add(CLASS_SIDE_ROWS);
+                let id = StatementId::from_bytes(row?.0.value().5);
+                let Some(statement) = self.load(id)? else {
+                    if self.budget.exhausted().is_some() {
+                        return Ok(false);
                     }
-                    None => class_done = true,
+                    continue;
+                };
+                if !self.consider(at, statement)? {
+                    return Ok(false);
                 }
             }
         }
+        if self.members.len() > at {
+            self.total = self.total.saturating_add(1);
+        }
+        Ok(true)
     }
 
     fn load(&mut self, id: StatementId) -> Result<Option<Statement>, FacetReadError> {
@@ -718,36 +619,18 @@ impl Scan<'_, '_> {
         Ok(statement_get(self.rtxn, id)?)
     }
 
-    /// Group `statement` under its value when it qualifies: a new value is
-    /// counted and listed while the facet has room; a value already met keeps
-    /// one member. A value past the cap is counted without reading evidence.
-    fn consider(&mut self, statement: Statement) -> Result<(), FacetReadError> {
+    /// Group `statement` under the member at index `at` when it qualifies,
+    /// listing the member with its first qualifying claim; `false` once the
+    /// budget stops the read of its evidence.
+    fn consider(&mut self, at: usize, statement: Statement) -> Result<bool, FacetReadError> {
         if statement.polarity.is_denied() || !statement.modality.is_asserted() {
-            return Ok(());
+            return Ok(true);
         }
         let Some(currency) = MemberCurrency::of(&statement, self.now_unix_nanos) else {
-            return Ok(());
+            return Ok(true);
         };
-        let Some(value) = self.member_value(&statement.object)? else {
-            return Ok(());
-        };
-        let listed = self
-            .grouping
-            .listed
-            .iter()
-            .position(|known| *known == value);
-        if listed.is_none() {
-            if self.grouping.unlisted.contains(&value) {
-                return Ok(());
-            }
-            self.total = self.total.saturating_add(1);
-            if self.members.len() == MAX_FACET_MEMBERS {
-                self.grouping.unlisted.push(value);
-                return Ok(());
-            }
-        }
         let Some(told) = self.told(&statement)? else {
-            return Ok(());
+            return Ok(false);
         };
         let Statement {
             id,
@@ -758,13 +641,8 @@ impl Scan<'_, '_> {
             event_at_unix_nanos,
             ..
         } = statement;
-        let object = match &value {
-            MemberValue::Entity(survivor) => StatementObject::Entity(*survivor),
-            MemberValue::Text(_) | MemberValue::Other(_) => object,
-        };
-        let Some(at) = listed else {
-            self.grouping.listed.push(value);
-            self.grouping.told.push(told);
+        if at == self.members.len() {
+            self.told.push(told);
             self.members.push(FacetMember {
                 statement: id,
                 claims: vec![id],
@@ -778,8 +656,8 @@ impl Scan<'_, '_> {
                 occurrence_total: 0,
                 shared: false,
             });
-            return Ok(());
-        };
+            return Ok(true);
+        }
         let member = &mut self.members[at];
         if currency_rank(currency) > currency_rank(member.currency) {
             member.statement = id;
@@ -792,7 +670,7 @@ impl Scan<'_, '_> {
         } else {
             member.claims.push(id);
         }
-        let known = &mut self.grouping.told[at];
+        let known = &mut self.told[at];
         for occurrence in told {
             match known
                 .iter_mut()
@@ -805,50 +683,8 @@ impl Scan<'_, '_> {
                 None => known.push(occurrence),
             }
         }
-        Ok(())
+        Ok(true)
     }
-
-    /// The member `object` belongs to; `None` once the budget stops the
-    /// read of its merge chain.
-    fn member_value(
-        &mut self,
-        object: &StatementObject,
-    ) -> Result<Option<MemberValue>, FacetReadError> {
-        Ok(Some(match object {
-            StatementObject::Entity(entity) => match self.survivor(*entity)? {
-                Some(survivor) => MemberValue::Entity(survivor),
-                None => return Ok(None),
-            },
-            StatementObject::Value(StatementValue::Text(text)) => MemberValue::Text(
-                text.split_whitespace()
-                    .map(str::to_lowercase)
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            ),
-            other => MemberValue::Other(other.clone()),
-        }))
-    }
-
-    /// `entity` at the end of its merge chain, one row per hop, read once per
-    /// scan. An entity without a row is its own end.
-    fn survivor(&mut self, entity: EntityId) -> Result<Option<EntityId>, FacetReadError> {
-        if let Some(survivor) = self.grouping.survivors.get(&entity) {
-            return Ok(Some(*survivor));
-        }
-        let mut current = entity;
-        for _ in 0..MAX_VALUE_HOPS {
-            if !self.budget.charge() {
-                return Ok(None);
-            }
-            match entity_identity_get(self.rtxn, current)?.and_then(|row| row.merged_into()) {
-                Some(next) => current = next,
-                None => break,
-            }
-        }
-        self.grouping.survivors.insert(entity, current);
-        Ok(Some(current))
-    }
-
     /// Every distinct occurrence `statement`'s evidence tells; `None` once
     /// the budget stops the read of overflowed evidence or of a citing
     /// memory's occurred time.
@@ -901,21 +737,21 @@ impl Scan<'_, '_> {
 
     /// When `memory` happened, read once per memory per scan.
     fn occurred_at(&mut self, memory: MemoryId) -> Result<MemoryTime, FacetReadError> {
-        if let Some(at) = self.grouping.occurred.get(&memory) {
+        if let Some(at) = self.occurred_at.get(&memory) {
             return Ok(MemoryTime::Read(*at));
         }
         if !self.budget.charge() {
             return Ok(MemoryTime::OutOfBudget);
         }
         let at = self.occurred.occurred_at(memory)?;
-        self.grouping.occurred.insert(memory, at);
+        self.occurred_at.insert(memory, at);
         Ok(MemoryTime::Read(at))
     }
 
     /// List each member's earliest occurrences, member by member, from the
     /// request's occurrence pool, and count every distinct one.
     fn list_occurrences(&mut self) {
-        for (member, told) in self.members.iter_mut().zip(&mut self.grouping.told) {
+        for (member, told) in self.members.iter_mut().zip(&mut self.told) {
             told.sort_unstable_by_key(|occurrence| {
                 (
                     occurrence.at_unix_nanos.is_none(),
@@ -1014,21 +850,6 @@ pub fn occurrences_of(
         start = end;
     }
     total
-}
-
-type SubjectKey = (u32, [u8; 16], [u8; 16], [u8; 16]);
-
-fn subject_bounds(scope: RowScope, holder: EntityId) -> (SubjectKey, SubjectKey) {
-    let holder = holder.to_bytes();
-    (
-        (scope.namespace_id, scope.space_id_bytes, holder, [0u8; 16]),
-        (
-            scope.namespace_id,
-            scope.space_id_bytes,
-            holder,
-            [0xffu8; 16],
-        ),
-    )
 }
 
 #[cfg(all(test, not(miri)))]
@@ -1160,38 +981,6 @@ mod tests {
         .unwrap()
     }
 
-    fn scan_side(
-        rtxn: &ReadTransaction,
-        holder: EntityId,
-        class: u32,
-        side: Option<ClassSide>,
-    ) -> (Option<ClassSide>, Vec<FacetMember>) {
-        let mut budget = FacetBudget::for_request(None);
-        let mut scan = Scan {
-            rtxn,
-            scope: scope(),
-            holder,
-            now_unix_nanos: NOW,
-            members: Vec::new(),
-            total: 0,
-            budget: &mut budget,
-            occurred: &mut Undated,
-            grouping: Grouping::default(),
-        };
-        let class = EntityTypeId::from(class);
-        match side {
-            None => (Some(scan.cheaper_class_side(class).unwrap()), Vec::new()),
-            Some(ClassSide::Subject) => {
-                scan.subject_side(class).unwrap();
-                (None, scan.members)
-            }
-            Some(ClassSide::Class) => {
-                scan.class_side(class).unwrap();
-                (None, scan.members)
-            }
-        }
-    }
-
     #[test]
     fn a_relation_facet_lists_only_the_holders_affirmed_claims_in_its_space_across_its_senses() {
         let (_dir, db) = open();
@@ -1305,7 +1094,8 @@ mod tests {
 
         let rtxn = db.read_txn().unwrap();
         let key = relation(&[10]);
-        // Each member reads its cell row, its primary row and its value entity.
+        // Each member reads its set row, its claim row and its primary row; the
+        // first also dates the memory every claim cites.
         let mut budget = FacetBudget::new(10, MAX_REQUEST_OCCURRENCES, None);
         let view = read_facet(&rtxn, scope(), nate, &key, NOW, &mut budget, &mut Undated).unwrap();
         assert_eq!(view.truncation(), Some(Truncation::Budget));
@@ -1548,7 +1338,7 @@ mod tests {
     }
 
     #[test]
-    fn a_class_facet_keeps_the_holders_claims_about_entities_of_that_class_from_either_side() {
+    fn a_class_facet_keeps_the_holders_claims_about_entities_of_that_class() {
         const TOURNAMENT: u32 = 900;
         let (_dir, db) = open();
         let (nate, joanna) = (entity(1), entity(2));
@@ -1571,18 +1361,10 @@ mod tests {
                 claim(joanna, 10, StatementObject::Entity(tournament_a)),
             ],
         );
-        let rtxn = db.read_txn().unwrap();
-        for side in [ClassSide::Subject, ClassSide::Class] {
-            let (_, members) = scan_side(&rtxn, nate, TOURNAMENT, Some(side));
-            let mut values: Vec<_> = members.iter().map(|m| m.value.as_entity()).collect();
-            values.sort();
-            assert_eq!(
-                values,
-                vec![Some(tournament_a), Some(tournament_b)],
-                "{side:?}"
-            );
-        }
         let view = read(&db, nate, &FacetKey::Class(EntityTypeId::from(TOURNAMENT)));
+        let mut values: Vec<_> = view.members().iter().map(|m| m.value.as_entity()).collect();
+        values.sort();
+        assert_eq!(values, vec![Some(tournament_a), Some(tournament_b)]);
         assert_eq!(view.total(), 2);
         let view = read(
             &db,
@@ -1592,33 +1374,47 @@ mod tests {
         assert_eq!(view.total(), 1);
     }
 
+    /// The rows a read spends are its members' rows: a holder with two hundred
+    /// other claims spends exactly what a holder with none does.
     #[test]
-    fn a_class_read_walks_the_side_with_fewer_rows_to_touch() {
+    fn a_class_read_touches_only_its_members_whatever_else_the_holder_has() {
         const GAME: u32 = 901;
-        const PERSON_CLASS: u32 = 902;
         let (_dir, db) = open();
         let (nate, joanna) = (entity(1), entity(2));
-        let mut claims = Vec::new();
-        for i in 0..30u8 {
-            tag(&db, scope(), entity(100 + i), GAME);
-            claims.push(claim(joanna, 10, StatementObject::Entity(entity(100 + i))));
-            claims.push(claim(joanna, 11, StatementObject::Entity(entity(200 + i))));
+        tag(&db, scope(), entity(100), GAME);
+        tag(&db, scope(), entity(101), GAME);
+        let mut claims = vec![
+            claim(nate, 10, StatementObject::Entity(entity(100))),
+            claim(joanna, 10, StatementObject::Entity(entity(101))),
+        ];
+        for i in 0..200u32 {
+            let mut bytes = [0x50; 16];
+            bytes[12..].copy_from_slice(&i.to_be_bytes());
+            claims.push(claim(
+                joanna,
+                11,
+                StatementObject::Entity(EntityId::from_bytes(bytes)),
+            ));
         }
-        claims.push(claim(nate, 10, StatementObject::Entity(entity(100))));
         put(&db, scope(), &claims);
-        tag(&db, scope(), nate, PERSON_CLASS);
 
         let rtxn = db.read_txn().unwrap();
-        // Nate has one claim; the class has thirty entities.
-        assert_eq!(
-            scan_side(&rtxn, nate, GAME, None).0,
-            Some(ClassSide::Subject)
-        );
-        // Joanna has sixty claims; the class has one entity.
-        assert_eq!(
-            scan_side(&rtxn, joanna, PERSON_CLASS, None).0,
-            Some(ClassSide::Class)
-        );
+        let spent = |holder| {
+            let mut budget = FacetBudget::for_request(None);
+            let view = read_facet(
+                &rtxn,
+                scope(),
+                holder,
+                &FacetKey::Class(EntityTypeId::from(GAME)),
+                NOW,
+                &mut budget,
+                &mut Undated,
+            )
+            .unwrap();
+            assert_eq!(view.total(), 1);
+            MAX_REQUEST_ROW_READS - budget.rows_left()
+        };
+        assert_eq!(spent(nate), spent(joanna));
     }
 
     #[test]

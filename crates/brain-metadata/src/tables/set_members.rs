@@ -395,6 +395,120 @@ pub struct SetRow {
     pub claims: u32,
 }
 
+/// One set's members in member order, read one row at a time, so several
+/// sets of one holder can be walked in step: a union or a merge-join.
+pub struct SetCursor<'t> {
+    key: SetKey,
+    rows: redb::Range<'t, SetMemberKey, u32>,
+    head: Option<SetRow>,
+    read: bool,
+}
+
+impl<'t> SetCursor<'t> {
+    /// The start of `holder`'s set under `key` in `scope`.
+    pub fn open(
+        members: &'t impl ReadableTable<SetMemberKey, u32>,
+        scope: RowScope,
+        holder: EntityId,
+        key: SetKey,
+    ) -> Result<Self, redb::StorageError> {
+        let (low, high) = set_bounds(scope, holder, key);
+        Ok(Self {
+            key,
+            rows: members.range(low..=high)?,
+            head: None,
+            read: false,
+        })
+    }
+
+    #[must_use]
+    pub const fn key(&self) -> SetKey {
+        self.key
+    }
+
+    /// Whether the current member was already read, so a [`Self::peek`]
+    /// reads no row.
+    #[must_use]
+    pub const fn is_read(&self) -> bool {
+        self.read
+    }
+
+    /// The current member, `None` past the set's end. Reads at most one row.
+    pub fn peek(&mut self) -> Result<Option<SetRow>, SetReadError> {
+        if !self.read {
+            self.head = match self.rows.next() {
+                Some(row) => {
+                    let (stored, claims) = row?;
+                    let (.., tail) = stored.value();
+                    let member = SetEntry::member_of(self.key, &tail)
+                        .ok_or(CorruptSetRow { key: self.key })?;
+                    Some(SetRow {
+                        member,
+                        claims: claims.value(),
+                    })
+                }
+                None => None,
+            };
+            self.read = true;
+        }
+        Ok(self.head)
+    }
+
+    /// Move past the current member.
+    pub fn advance(&mut self) {
+        if self.head.is_some() {
+            self.read = false;
+        }
+    }
+}
+
+/// The members every cursor's set holds, in member order, at most `limit` of
+/// them: a merge-join that reads each set's rows once, O(k₁ + … + kₙ).
+pub fn intersect_sets(
+    cursors: &mut [SetCursor<'_>],
+    limit: usize,
+) -> Result<Vec<SetMember>, SetReadError> {
+    let mut shared = Vec::new();
+    if cursors.is_empty() {
+        return Ok(shared);
+    }
+    'members: while shared.len() < limit {
+        let mut greatest: Option<SetMember> = None;
+        for cursor in cursors.iter_mut() {
+            match cursor.peek()? {
+                Some(row) => {
+                    if greatest.is_none_or(|greatest| row.member > greatest) {
+                        greatest = Some(row.member);
+                    }
+                }
+                None => break 'members,
+            }
+        }
+        let Some(greatest) = greatest else {
+            break;
+        };
+        let mut all = true;
+        for cursor in cursors.iter_mut() {
+            while let Some(row) = cursor.peek()? {
+                if row.member >= greatest {
+                    break;
+                }
+                cursor.advance();
+            }
+            if cursor.peek()?.map(|row| row.member) != Some(greatest) {
+                all = false;
+            }
+        }
+        if all {
+            shared.push(greatest);
+            for cursor in cursors.iter_mut() {
+                cursor.advance();
+            }
+        }
+    }
+    Ok(shared)
+}
+
 /// `holder`'s members under `key` in `scope` after `after` (exclusive, `None`
 /// from the start), ascending by member, at most `limit` of them. Reads one
 /// range: the rows read are the members returned plus one.
@@ -705,6 +819,38 @@ mod tests {
             rest.iter().map(|row| row.member).collect::<Vec<_>>(),
             vec![sense(3)]
         );
+    }
+
+    /// Two sets of one holder intersect by a merge-join on the member: only
+    /// members both hold, in member order, each set's rows read once.
+    #[test]
+    fn two_sets_of_a_holder_intersect_on_their_shared_members() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = fresh_db(&dir);
+        let class = SetKey::Class(EntityTypeId::from(4));
+        for byte in [2u8, 3, 5, 8] {
+            let entry = SetEntry::new(relation(1), SetMember::Entity(entity(byte))).unwrap();
+            file(&db, scope(), entity(1), entry, claim(byte), true);
+        }
+        for byte in [3u8, 4, 8, 9] {
+            let entry = SetEntry::new(class, SetMember::Entity(entity(byte))).unwrap();
+            file(&db, scope(), entity(1), entry, claim(100 + byte), true);
+        }
+        let rtxn = db.begin_read().unwrap();
+        let table = rtxn.open_table(SET_MEMBERS_TABLE).unwrap();
+        let mut cursors = vec![
+            SetCursor::open(&table, scope(), entity(1), relation(1)).unwrap(),
+            SetCursor::open(&table, scope(), entity(1), class).unwrap(),
+        ];
+        assert_eq!(
+            intersect_sets(&mut cursors, usize::MAX).unwrap(),
+            vec![SetMember::Entity(entity(3)), SetMember::Entity(entity(8))]
+        );
+        let mut empty = vec![
+            SetCursor::open(&table, scope(), entity(1), relation(1)).unwrap(),
+            SetCursor::open(&table, scope(), entity(1), relation(2)).unwrap(),
+        ];
+        assert!(intersect_sets(&mut empty, usize::MAX).unwrap().is_empty());
     }
 
     /// A member's claims are one range, and purging a space erases its rows
