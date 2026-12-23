@@ -15,6 +15,7 @@ pub use brain_metadata::tables::entity_mention::{
     AnswerTypeCandidate, LinkEnd, RelationLink, ScopedRecallInventory, StoredEntityClass,
     StoredValue,
 };
+pub use brain_metadata::ReadInstant;
 
 const MAX_CUE_BYTES: usize = 4096;
 /// Most words a cue binds over: every word owns a bit of the `u64` word mask.
@@ -524,13 +525,14 @@ pub trait SlotInventory {
         budget: &mut InventoryBudget,
     ) -> Result<InventoryMatch<PredicateId>, InventoryLookupError>;
 
-    /// The senses of `senses` the space links to `entity` by a stored claim
-    /// holding it at either end, each with the kinds of value its claims
-    /// hold at the other end.
+    /// The senses of `senses` the space links to `entity` by a claim live at
+    /// `at` holding it at either end, each with the kinds of value its
+    /// claims hold at the other end.
     fn relation_links(
         &self,
         senses: &[PredicateId],
         entity: EntityId,
+        at: ReadInstant,
         budget: &mut InventoryBudget,
     ) -> Result<Vec<RelationLink>, InventoryLookupError>;
 
@@ -591,9 +593,10 @@ impl SlotInventory for ScopedRecallInventory<'_> {
         &self,
         senses: &[PredicateId],
         entity: EntityId,
+        at: ReadInstant,
         budget: &mut InventoryBudget,
     ) -> Result<Vec<RelationLink>, InventoryLookupError> {
-        self.lookup_relation_links(senses, entity, budget)
+        self.lookup_relation_links(senses, entity, at, budget)
     }
 
     fn answer_types(
@@ -618,17 +621,26 @@ pub struct RecallSlotInput<'a> {
     scope: QueryScope,
     inventory: &'a dyn SlotInventory,
     cue: &'a str,
+    at: ReadInstant,
     subject_hint: &'a str,
     time: RecallTimeConstraint,
 }
 
 impl<'a> RecallSlotInput<'a> {
+    /// The input of a cue read at `at`: a relation binds only through claims
+    /// live at that instant.
     #[must_use]
-    pub fn new(scope: QueryScope, inventory: &'a dyn SlotInventory, cue: &'a str) -> Self {
+    pub fn new(
+        scope: QueryScope,
+        inventory: &'a dyn SlotInventory,
+        cue: &'a str,
+        at: ReadInstant,
+    ) -> Self {
         Self {
             scope,
             inventory,
             cue,
+            at,
             subject_hint: "",
             time: RecallTimeConstraint::default(),
         }
@@ -961,7 +973,8 @@ impl Binding<'_, '_> {
                 if past(self.deadline) {
                     return Ok(Joined::Stopped(SlotStop::Deadline));
                 }
-                let links = match inventory.relation_links(&senses, operand, budget) {
+                let links = match inventory.relation_links(&senses, operand, self.input.at, budget)
+                {
                     Err(InventoryLookupError::Exhausted) => {
                         return Ok(Joined::Stopped(SlotStop::WorkLimit))
                     }
@@ -1447,6 +1460,7 @@ mod tests {
             &self,
             senses: &[PredicateId],
             _entity: EntityId,
+            _at: brain_metadata::ReadInstant,
             budget: &mut InventoryBudget,
         ) -> Result<Vec<super::RelationLink>, InventoryLookupError> {
             budget.probe()?;
@@ -1488,9 +1502,14 @@ mod tests {
             Instant::now() + Duration::from_secs(60),
         )
         .expect("valid bound query");
-        RecallSlotInput::new(scope(), inventory, cue)
-            .resolve(&bound)
-            .expect("binding reads no storage")
+        RecallSlotInput::new(
+            scope(),
+            inventory,
+            cue,
+            brain_metadata::ReadInstant::at_unix_nanos(1),
+        )
+        .resolve(&bound)
+        .expect("binding reads no storage")
     }
 
     fn subjects(slots: &super::RecallSlots) -> Vec<Option<EntityId>> {
@@ -1618,6 +1637,7 @@ mod tests {
             &self,
             senses: &[PredicateId],
             _entity: EntityId,
+            _at: brain_metadata::ReadInstant,
             budget: &mut InventoryBudget,
         ) -> Result<Vec<super::RelationLink>, InventoryLookupError> {
             budget.probe()?;
@@ -1893,6 +1913,7 @@ mod tests {
             &self,
             senses: &[PredicateId],
             entity: EntityId,
+            _at: brain_metadata::ReadInstant,
             budget: &mut InventoryBudget,
         ) -> Result<Vec<super::RelationLink>, InventoryLookupError> {
             budget.probe()?;
@@ -2211,6 +2232,7 @@ mod tests {
             &self,
             senses: &[PredicateId],
             entity: EntityId,
+            _at: brain_metadata::ReadInstant,
             budget: &mut InventoryBudget,
         ) -> Result<Vec<super::RelationLink>, InventoryLookupError> {
             budget.probe()?;

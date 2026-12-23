@@ -653,7 +653,12 @@ impl Clinic {
             ScopedRecallInventory::new(&rtxn, self.scope, &keys, &admits_mention, &admits_source);
         let mut budget = InventoryBudget::new(256, PROBES, 128);
         inventory
-            .lookup_relation_links(senses, entity, &mut budget)
+            .lookup_relation_links(
+                senses,
+                entity,
+                crate::ReadInstant::at_unix_nanos(T0),
+                &mut budget,
+            )
             .unwrap()
     }
 }

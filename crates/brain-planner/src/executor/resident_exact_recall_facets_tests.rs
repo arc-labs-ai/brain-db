@@ -71,6 +71,7 @@ impl SlotInventory for Inventory {
         &self,
         senses: &[PredicateId],
         _entity: EntityId,
+        _at: brain_metadata::ReadInstant,
         budget: &mut InventoryBudget,
     ) -> Result<Vec<crate::plan::recall::RelationLink>, InventoryLookupError> {
         budget.probe()?;
@@ -123,9 +124,14 @@ fn aggregate(cue: &str) -> AggregateOperator {
         Instant::now() + Duration::from_secs(60),
     )
     .expect("valid bound query");
-    let slots = RecallSlotInput::new(query_scope(), &Inventory, cue)
-        .resolve(&bound)
-        .expect("binding reads no storage");
+    let slots = RecallSlotInput::new(
+        query_scope(),
+        &Inventory,
+        cue,
+        brain_metadata::ReadInstant::at_unix_nanos(1),
+    )
+    .resolve(&bound)
+    .expect("binding reads no storage");
     AggregateOperator::plan(&slots).expect("the cue binds a holder and a key")
 }
 

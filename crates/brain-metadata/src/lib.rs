@@ -33,6 +33,7 @@ pub mod facet;
 pub mod frame_crypto;
 pub mod frames;
 mod generation_keys;
+mod graph_step;
 pub mod legal_hold;
 pub mod llm_cache;
 pub mod llm_credential;
@@ -187,6 +188,10 @@ pub use generation_keys::{
     GenerationKeyError, GenerationKeyScope, GenerationKeySnapshot, GenerationKeyState,
     GenerationLexicalKey, GenerationPayloadKey, GenerationReadKeys, GenerationRootKeys,
     GenerationSubjectDestruction,
+};
+pub use graph_step::{
+    ReadInstant, RefusalCounts, StepEdge, StepEnd, StepError, StepFar, StepOutcome, StepRead,
+    STEP_EVIDENCE,
 };
 pub use llm_cache::scoped::{
     drop_row as llm_cache_drop_row, drop_space as llm_cache_drop_space,

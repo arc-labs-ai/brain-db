@@ -225,6 +225,7 @@ mod tests {
             &self,
             senses: &[PredicateId],
             entity: EntityId,
+            _at: brain_metadata::ReadInstant,
             budget: &mut InventoryBudget,
         ) -> Result<Vec<crate::plan::recall::RelationLink>, InventoryLookupError> {
             budget.probe()?;
@@ -282,9 +283,14 @@ mod tests {
             Instant::now() + Duration::from_secs(60),
         )
         .expect("valid bound query");
-        RecallSlotInput::new(scope(), &Inventory, cue)
-            .resolve(&bound)
-            .expect("binding reads no storage")
+        RecallSlotInput::new(
+            scope(),
+            &Inventory,
+            cue,
+            brain_metadata::ReadInstant::at_unix_nanos(1),
+        )
+        .resolve(&bound)
+        .expect("binding reads no storage")
     }
 
     fn plan(cue: &str) -> Option<AggregateOperator> {

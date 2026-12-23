@@ -8,7 +8,7 @@ use brain_core::nodes::assertion_derivation::{
     AdmissionReason, CandidateSourceRole, CitationRef, DetectedSpan, LabelGroupKind,
     VerifiedCitation,
 };
-use brain_core::nodes::statement::{StatementObject, StatementValue};
+use brain_core::nodes::statement::StatementValue;
 use brain_core::time::Span;
 use brain_core::{
     EntityId, EntityTypeId, MemoryId, NamespaceId, PredicateId, RelationTypeId, SessionId,
@@ -20,6 +20,7 @@ use redb::{ReadOnlyTable, ReadTransaction, ReadableTable, TableDefinition};
 
 use crate::entity::ops::{fold_name, EntityOpError};
 use crate::entity::subject_names::{subject_name_tag_normalized, SubjectNames};
+use crate::graph_step::{ReadInstant, StepEnd, StepFar, StepRead};
 use crate::schema::declared::{ActiveVocabulary, DeclaredSchemaIds};
 use crate::schema::predicate::{
     open_predicate_prefix, predicate_stem, predicate_surface, surface_label,
@@ -38,10 +39,6 @@ use crate::tables::predicate::{
 };
 use crate::tables::relation_type::{RELATION_TYPES_BY_SCOPE_TABLE, RELATION_TYPES_TABLE};
 use crate::tables::scope::{RowScope, TypeScope, SPACE_BASE};
-use crate::tables::statement::{
-    cell_index_bounds, decode_object, object_index_bounds, subject_kind_byte, OpenStatementRows,
-    StatementMetadata, STATEMENTS_BY_CELL_TABLE, STATEMENTS_BY_OBJECT_ENTITY_TABLE,
-};
 use crate::{AdmissionInput, MetadataDb, SpaceRecordsError};
 
 use super::{
@@ -139,6 +136,18 @@ impl InventoryBudget {
         self.probes_left = self
             .probes_left
             .checked_sub(1)
+            .ok_or(InventoryLookupError::Exhausted)?;
+        Ok(())
+    }
+
+    /// Charge `lookups` row lookups at once.
+    ///
+    /// # Errors
+    /// [`InventoryLookupError::Exhausted`] when fewer are left.
+    pub fn spend(&mut self, lookups: usize) -> Result<(), InventoryLookupError> {
+        self.probes_left = self
+            .probes_left
+            .checked_sub(lookups)
             .ok_or(InventoryLookupError::Exhausted)?;
         Ok(())
     }
@@ -306,6 +315,8 @@ pub enum InventoryLookupError {
     Schema(#[from] SpaceSchemaError),
     #[error(transparent)]
     Records(#[from] SpaceRecordsError),
+    #[error(transparent)]
+    Step(#[from] crate::graph_step::StepError),
 }
 
 impl ActiveVocabulary {
@@ -674,13 +685,12 @@ impl<'a> ScopedRecallInventory<'a> {
         Ok(())
     }
 
-    /// The senses of `senses` the space links to `entity`, each with the
-    /// kinds of value its claims hold at the other end: a live claim under
+    /// The senses of `senses` the space links to `entity` at `at`, each with
+    /// the kinds of value its claims hold at the other end: a live claim under
     /// the sense with `entity` as its subject (one key range of the cell
     /// index per sense), or with `entity` as its object (one `(entity,
-    /// sense)` key range of the object index per sense). A claim counts only when it is readable, in this
-    /// exact space, and cites a source memory the reader is admitted to or
-    /// was stated directly.
+    /// sense)` key range of the object index per sense). Liveness is
+    /// [`StepRead::edges`]'s, the same a graph walk steps by.
     ///
     /// # Errors
     /// [`InventoryLookupError::Exhausted`] once the allowance runs out, and
@@ -689,64 +699,47 @@ impl<'a> ScopedRecallInventory<'a> {
         &self,
         senses: &[PredicateId],
         entity: EntityId,
+        at: ReadInstant,
         budget: &mut InventoryBudget,
     ) -> Result<Vec<RelationLink>, InventoryLookupError> {
         let mut links: BTreeMap<(PredicateId, LinkEnd), BTreeSet<StoredValue>> = BTreeMap::new();
         if senses.is_empty() {
             return Ok(Vec::new());
         }
-        let claims = self.txn.open_statement_rows()?;
-        let cells = self.txn.open_table(STATEMENTS_BY_CELL_TABLE)?;
-        let objects = self.txn.open_table(STATEMENTS_BY_OBJECT_ENTITY_TABLE)?;
+        let step = StepRead::new(self.txn, self.scope, at, self.admits_source);
         let entities = self.txn.open_table(ENTITIES_TABLE)?;
-        let memories = self.txn.open_table(MEMORIES_TABLE)?;
-        for sense in senses {
-            let (lo, hi) = cell_index_bounds(self.scope, entity.to_bytes(), sense.raw());
-            budget.probe()?;
-            let mut rows = cells.range(lo..=hi)?;
-            while let Some(entry) = budget.next(&mut rows)? {
-                let (_, id) = entry?;
+        let mut edges = Vec::new();
+        for (end, link) in [
+            (StepEnd::Subject, LinkEnd::Subject),
+            (StepEnd::Object, LinkEnd::Object),
+        ] {
+            for sense in senses {
                 budget.probe()?;
-                let Some(claim) = claims.get(id.value())?.map(|row| row.value()) else {
-                    continue;
-                };
-                if claim.predicate_id != sense.raw()
-                    || claim.subject_entity_bytes != entity.to_bytes()
-                    || !self.live_claim(&claim, &memories, budget)?
-                {
-                    continue;
+                edges.clear();
+                let take = u32::try_from(budget.probes_left() / 2).unwrap_or(u32::MAX);
+                let read = step.edges(entity, *sense, end, take, &mut edges)?;
+                budget.spend(read.lookups as usize)?;
+                if read.more {
+                    return Err(InventoryLookupError::Exhausted);
                 }
-                let values = links.entry((*sense, LinkEnd::Subject)).or_default();
-                if let Some(value) = self.object_value(&claim, &entities, budget)? {
-                    values.insert(value);
-                }
-                if claim.event_at_unix_nanos.is_some() {
-                    values.insert(StoredValue::Time);
-                }
-            }
-        }
-        for sense in senses {
-            let (lo, hi) = object_index_bounds(self.scope, entity.to_bytes(), Some(sense.raw()));
-            budget.probe()?;
-            let mut rows = objects.range(lo..=hi)?;
-            while let Some(entry) = budget.next(&mut rows)? {
-                let (_, claim_id) = entry?;
-                budget.probe()?;
-                let Some(claim) = claims.get(claim_id.value())?.map(|row| row.value()) else {
-                    continue;
-                };
-                if claim.predicate_id != sense.raw()
-                    || claim.subject_kind != subject_kind_byte::ENTITY
-                    || decode_object(&claim.object_blob).and_then(|object| object.as_entity())
-                        != Some(entity)
-                    || !self.live_claim(&claim, &memories, budget)?
-                {
+                if edges.is_empty() {
                     continue;
                 }
-                let values = links.entry((*sense, LinkEnd::Object)).or_default();
-                let subject = EntityId::from_bytes(claim.subject_entity_bytes);
-                if let Some(class) = self.entity_class(subject, &entities, budget)? {
-                    values.insert(StoredValue::Entity(class));
+                let values = links.entry((*sense, link)).or_default();
+                for edge in &edges {
+                    match edge.far() {
+                        StepFar::Entity(far) => {
+                            if let Some(class) = self.entity_class(*far, &entities, budget)? {
+                                values.insert(StoredValue::Entity(class));
+                            }
+                        }
+                        StepFar::Value(value) => {
+                            values.insert(value.clone());
+                        }
+                    }
+                    if end == StepEnd::Subject && edge.event_at_unix_nanos().is_some() {
+                        values.insert(StoredValue::Time);
+                    }
                 }
             }
         }
@@ -758,54 +751,6 @@ impl<'a> ScopedRecallInventory<'a> {
                 values: values.into_iter().collect(),
             })
             .collect())
-    }
-
-    /// Whether `claim` is readable in this exact space and cites a source
-    /// memory the reader is admitted to; a claim that cites none was stated
-    /// directly.
-    fn live_claim(
-        &self,
-        claim: &StatementMetadata,
-        memories: &ReadOnlyTable<[u8; 16], MemoryMetadata>,
-        budget: &mut InventoryBudget,
-    ) -> Result<bool, InventoryLookupError> {
-        if claim.scope() != self.scope || !claim.is_readable() {
-            return Ok(false);
-        }
-        let mut cited = false;
-        for citation in claim.canonical_citations() {
-            cited = true;
-            let source = citation.memory_id();
-            budget.probe()?;
-            let Some(memory) = memories.get(source.to_be_bytes())?.map(|row| row.value()) else {
-                continue;
-            };
-            if memory.memory_id() == source
-                && memory.namespace() == self.scope.namespace()
-                && memory.space_id() == self.scope.space()
-                && memory.is_active()
-                && (self.admits_source)(&memory)
-            {
-                return Ok(true);
-            }
-        }
-        Ok(!cited)
-    }
-
-    /// The kind of value `claim` holds as its object.
-    fn object_value(
-        &self,
-        claim: &StatementMetadata,
-        entities: &ReadOnlyTable<[u8; 16], EntityMetadata>,
-        budget: &mut InventoryBudget,
-    ) -> Result<Option<StoredValue>, InventoryLookupError> {
-        Ok(match decode_object(&claim.object_blob) {
-            Some(StatementObject::Entity(object)) => self
-                .entity_class(object, entities, budget)?
-                .map(StoredValue::Entity),
-            Some(StatementObject::Value(value)) => Some(StoredValue::of(&value)),
-            Some(StatementObject::Memory(_) | StatementObject::Statement(_)) | None => None,
-        })
     }
 
     /// The class of a live entity of this exact space.

@@ -80,6 +80,7 @@ impl SlotInventory for Space {
         &self,
         senses: &[PredicateId],
         entity: EntityId,
+        _at: brain_metadata::ReadInstant,
         budget: &mut InventoryBudget,
     ) -> Result<Vec<RelationLink>, InventoryLookupError> {
         budget.probe()?;
@@ -221,9 +222,14 @@ fn bind(inventory: &dyn SlotInventory, cue: &str) -> RecallSlots {
         Instant::now() + Duration::from_secs(60),
     )
     .expect("valid bound query");
-    RecallSlotInput::new(scope(), inventory, cue)
-        .resolve(&bound)
-        .expect("binding reads no storage")
+    RecallSlotInput::new(
+        scope(),
+        inventory,
+        cue,
+        brain_metadata::ReadInstant::at_unix_nanos(1),
+    )
+    .resolve(&bound)
+    .expect("binding reads no storage")
 }
 
 #[test]

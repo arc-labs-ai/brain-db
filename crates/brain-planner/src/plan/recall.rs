@@ -17,11 +17,11 @@ mod slots;
 pub use aggregate::{
     AggregateKey, AggregateOperator, FacetRead, MAX_AGGREGATE_HOLDERS, MAX_AGGREGATE_KEYS,
 };
-pub use chain::{ChainAnchor, ChainAnswer, ChainStep, RelationChain, StepEnds};
+pub use chain::{ChainAnchor, ChainAnswer, ChainStep, JoinedStep, RelationChain, StepEnds};
 pub use said_at_window::{SaidAtSpan, SaidAtWindow, MAX_SAID_AT_SPANS};
 pub use slots::{
-    text_subjects, AnswerSlot, AnswerTypeCandidate, LinkEnd, RecallSlotInput, RecallSlotStatus,
-    RecallSlots, RecallTimeConstraint, RelationLink, RelationSlot, RelationSpan,
+    text_subjects, AnswerSlot, AnswerTypeCandidate, LinkEnd, ReadInstant, RecallSlotInput,
+    RecallSlotStatus, RecallSlots, RecallTimeConstraint, RelationLink, RelationSlot, RelationSpan,
     ScopedRecallInventory, SlotInventory, SlotResolution, SlotStage, SlotStop, SpelledRelation,
     StoredEntityClass, StoredValue, SubjectOperand, TraversalDirection, MAX_RELATION_SENSES,
 };
