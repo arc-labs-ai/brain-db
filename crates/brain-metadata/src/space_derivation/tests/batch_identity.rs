@@ -1,7 +1,9 @@
 //! Members of one derivation batch resolve names against the rows of the
 //! members before them: a name the batch proposes twice names one entity,
 //! whatever kind each member declares or extracts for it, and no member is
-//! refused for a name another member of the batch created.
+//! refused for a name another member of the batch created. A one-word name
+//! that begins a declared participant's name stays its own entity and leaves
+//! the pair for review.
 
 use super::liveness::vocabulary;
 use super::*;
@@ -19,6 +21,7 @@ use brain_core::nodes::{
     UtteranceParts,
 };
 use brain_core::time::Span;
+use brain_core::MergeId;
 use std::sync::Arc;
 
 use crate::assertion_ports::AdmissionInput;
@@ -457,4 +460,146 @@ fn one_memory_declaring_a_participant_its_fact_names_as_a_person_registers_one_e
     let joanna = named_entities(&db, "Joanna");
     assert_eq!(joanna.len(), 1, "{joanna:?}");
     assert_eq!(joanna[0].1.as_deref(), Some("person"));
+}
+
+/// The pending reference-tier review proposals of the fixture's space, as
+/// `(source, candidate)`.
+fn reference_proposals(db: &crate::MetadataDb) -> Vec<(EntityId, EntityId, MergeId)> {
+    use crate::entity::review::list_proposals_by_status_in_scope;
+    use crate::tables::merge_review_queue::{proposal_status, proposal_tier};
+    let read = db.read_txn().unwrap();
+    list_proposals_by_status_in_scope(&read, scope(), proposal_status::PENDING, 64)
+        .unwrap()
+        .into_iter()
+        .filter(|proposal| proposal.tier_that_proposed == proposal_tier::REFERENCE)
+        .map(|proposal| {
+            (
+                EntityId::from(proposal.source_entity),
+                EntityId::from(proposal.candidate_entity),
+                MergeId::from_bytes(proposal.proposal_id),
+            )
+        })
+        .collect()
+}
+
+/// A chat turn by Nate thanking `short` while `full` is a declared
+/// participant, settled into a fresh space: the short form's entity, the
+/// participant's entity and the store.
+fn short_form_beside_participant(
+    text: &str,
+    short: &str,
+    full: &str,
+) -> (tempfile::TempDir, crate::MetadataDb, EntityId, EntityId) {
+    let (dir, db, _) = fixture();
+    let vocabulary = vocabulary(&db);
+    let turns = [prepared(
+        &db,
+        &vocabulary,
+        1,
+        text,
+        Some(chat(text, "Nate", Some(AgentKind::Person), &[full, "Nate"])),
+        vec![named(&vocabulary, text, short, "person")],
+    )];
+    assert_eq!(settle_batch(&db, &vocabulary, &turns), [None], "{text}");
+    let short_entities = named_entities(&db, short);
+    let full_entities = named_entities(&db, full);
+    assert_eq!(short_entities.len(), 1, "{text}: {short_entities:?}");
+    assert_eq!(full_entities.len(), 1, "{text}: {full_entities:?}");
+    (dir, db, short_entities[0].0, full_entities[0].0)
+}
+
+#[test]
+fn a_short_form_beside_a_declared_participant_stays_its_own_entity_and_raises_one_proposal() {
+    // A chat thanking "Dan" while Daniela takes part, and the same in
+    // Japanese: spelling alone never merges, and the pair waits for review.
+    for (text, short, full) in [
+        ("Thanks, Dan!", "Dan", "Daniela"),
+        ("健太、ありがとう!", "健太", "健太郎"),
+    ] {
+        let (_dir, db, short_id, full_id) = short_form_beside_participant(text, short, full);
+        assert_ne!(short_id, full_id, "{text}");
+        let proposals: Vec<_> = reference_proposals(&db)
+            .into_iter()
+            .map(|(source, candidate, _)| (source, candidate))
+            .collect();
+        assert_eq!(proposals, [(short_id, full_id)], "{text}");
+    }
+}
+
+#[test]
+fn a_name_that_is_no_participants_short_form_raises_no_proposal() {
+    // "Dana" does not begin "Daniela", and a participant's whole name is no
+    // short form of anyone.
+    for (text, short, full) in [
+        ("Thanks, Dana!", "Dana", "Daniela"),
+        ("Thanks, Nate!", "Nate", "Daniela"),
+    ] {
+        let (dir, db, _) = fixture();
+        let vocabulary = vocabulary(&db);
+        let turns = [prepared(
+            &db,
+            &vocabulary,
+            1,
+            text,
+            Some(chat(text, "Nate", Some(AgentKind::Person), &[full, "Nate"])),
+            vec![named(&vocabulary, text, short, "person")],
+        )];
+        assert_eq!(settle_batch(&db, &vocabulary, &turns), [None], "{text}");
+        assert!(reference_proposals(&db).is_empty(), "{text}");
+        drop(dir);
+    }
+}
+
+#[test]
+fn approving_a_short_form_proposal_merges_the_short_form_into_the_participant() {
+    use crate::entity::merge::{merge_entity, MergeActor};
+    use crate::entity::review::{proposal_get, update_proposal_status};
+    use crate::tables::merge_review_queue::proposal_status;
+    for (text, short, full) in [
+        ("Thanks, Dan!", "Dan", "Daniela"),
+        ("健太、ありがとう!", "健太", "健太郎"),
+    ] {
+        let (_dir, db, short_id, full_id) = short_form_beside_participant(text, short, full);
+        let [(source, candidate, proposal)] = reference_proposals(&db)[..] else {
+            panic!("{text}: one proposal");
+        };
+        // An operator's approval merges the proposal's source into its
+        // candidate and stamps the proposal approved, in one transaction.
+        let txn = db.statement_write_txn().unwrap();
+        merge_entity(
+            &txn,
+            candidate,
+            source,
+            1.0,
+            "approved".into(),
+            MergeActor::System,
+            0,
+            AT + 1,
+        )
+        .unwrap();
+        update_proposal_status(
+            &txn,
+            scope(),
+            proposal,
+            proposal_status::APPROVED,
+            1.0,
+            AT + 1,
+        )
+        .unwrap();
+        txn.commit().unwrap();
+        let read = db.read_txn().unwrap();
+        let merged = crate::entity::ops::entity_identity_get(&read, short_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(merged.merged_into(), Some(full_id), "{text}");
+        assert_eq!(
+            proposal_get(&read, scope(), proposal)
+                .unwrap()
+                .unwrap()
+                .status,
+            proposal_status::APPROVED,
+            "{text}"
+        );
+        assert!(reference_proposals(&db).is_empty(), "{text}");
+    }
 }

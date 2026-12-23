@@ -27,6 +27,13 @@
 //!   It is never `Rejected` for it: a rejection says the pair diverged, which
 //!   no one measured.
 //!
+//! - **Accept by data**: a pending proposal of a tier the data decides
+//!   (`proposal_tier::accepted_by_stated_facts`, the reference tier) is
+//!   merged and stamped `AutoApplied` once the data states its pair alike
+//!   (`brain_metadata::entity::review::stated_alike`); otherwise it stays
+//!   `Pending` for an operator. It is never expired or rejected here. Each
+//!   tick resumes the scan of such proposals where the last one stopped.
+//!
 //! ## Idempotency
 //!
 //! Re-running the worker on the same queue is safe:
@@ -44,11 +51,14 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use brain_core::{EntityId, EntityTypeId, MergeId};
+use std::collections::HashMap;
+
+use brain_core::{EntityId, EntityTypeId, MergeId, NamespaceId};
 use brain_index::entity_hnsw::EntityHnswIndex;
 use brain_metadata::entity::merge::{merge_entity, EntityMergeOpError, MergeActor};
 use brain_metadata::entity::review::{
-    list_rechecked_proposals_by_status, update_proposal_recheck, update_proposal_status,
+    list_rechecked_proposals_by_status, list_stated_fact_proposals_after, stated_alike,
+    update_proposal_recheck, update_proposal_status, ProposalKey,
 };
 use brain_metadata::tables::entity::{EntityMetadata, ENTITIES_TABLE};
 use brain_metadata::tables::merge_review_queue::{proposal_status, MergeReviewProposal};
@@ -56,7 +66,7 @@ use brain_metadata::RowScope;
 use brain_ops::AmbiguityResolverMetrics;
 use brain_planner::executor::context::NamespaceStores;
 use brain_planner::SharedMetadataDb;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 
 use crate::config::{WorkerConfig, WorkerKind};
 use crate::context::WorkerContext;
@@ -157,6 +167,9 @@ pub struct AmbiguityResolverWorker {
     stores: NamespaceStores,
     entity_hnsw: Arc<RwLock<EntityHnswIndex>>,
     metrics: Option<Arc<AmbiguityResolverMetrics>>,
+    /// Per namespace, the last proposal the data-acceptance scan read; the
+    /// next tick resumes after it.
+    stated_cursor: Mutex<HashMap<NamespaceId, ProposalKey>>,
 }
 
 impl AmbiguityResolverWorker {
@@ -177,6 +190,7 @@ impl AmbiguityResolverWorker {
             stores,
             entity_hnsw,
             metrics: None,
+            stated_cursor: Mutex::new(HashMap::new()),
         }
     }
 
@@ -220,12 +234,13 @@ impl AmbiguityResolverWorker {
         }
         let mut total = 0usize;
         let mut depth = 0usize;
-        for metadata in self.stores.sweep_targets() {
+        for (namespace, metadata) in self.stores.sweep_namespaces() {
             if ctx.is_shutdown() {
                 break;
             }
             let (processed, pending_depth) = self.sweep_store(&metadata, ctx, now_ns).await?;
-            total = total.saturating_add(processed);
+            let accepted = self.accept_stated_alike(namespace, &metadata, ctx, now_ns)?;
+            total = total.saturating_add(processed).saturating_add(accepted);
             depth = depth.saturating_add(pending_depth);
         }
         if let Some(m) = &self.metrics {
@@ -411,6 +426,92 @@ impl AmbiguityResolverWorker {
             (promoted + rejected + expired + still_pending) as usize,
             depth,
         ))
+    }
+
+    /// Merges each pending proposal of a tier the data decides whose pair
+    /// the data states alike ([`stated_alike`]), reading at most
+    /// `max_per_tick` proposals after the key the previous tick stopped at
+    /// and starting over once the scan reaches the end. A proposal the data
+    /// does not yet decide stays `Pending`. Returns how many were merged.
+    fn accept_stated_alike(
+        &self,
+        namespace: NamespaceId,
+        metadata: &SharedMetadataDb,
+        ctx: &WorkerContext,
+        now_ns: u64,
+    ) -> Result<usize, WorkerError> {
+        let after = self.stated_cursor.lock().get(&namespace).copied();
+        let (proposals, verdicts) = {
+            let rtxn = metadata
+                .read_txn()
+                .map_err(|e| WorkerError::Internal(format!("read_txn: {e}")))?;
+            let proposals = list_stated_fact_proposals_after(
+                &rtxn,
+                proposal_status::PENDING,
+                after,
+                self.knobs.max_per_tick,
+            )
+            .map_err(|e| WorkerError::Internal(format!("list_proposals: {e}")))?;
+            let verdicts: Vec<_> = proposals
+                .iter()
+                .map(|proposal| {
+                    stated_alike(
+                        &rtxn,
+                        proposal.scope(),
+                        EntityId::from(proposal.source_entity),
+                        EntityId::from(proposal.candidate_entity),
+                    )
+                })
+                .collect();
+            (proposals, verdicts)
+        };
+        {
+            let mut cursor = self.stated_cursor.lock();
+            match proposals.last() {
+                Some(last) if proposals.len() >= self.knobs.max_per_tick => {
+                    cursor.insert(
+                        namespace,
+                        (last.namespace_id, last.space_id_bytes, last.proposal_id),
+                    );
+                }
+                _ => {
+                    cursor.remove(&namespace);
+                }
+            }
+        }
+        let mut promoted = 0usize;
+        for (proposal, verdict) in proposals.iter().zip(verdicts) {
+            if ctx.is_shutdown() {
+                break;
+            }
+            let proposal_id = MergeId::from_bytes(proposal.proposal_id);
+            let failed = match verdict {
+                Ok(true) => match self.promote(metadata, proposal, proposal.confidence, now_ns) {
+                    Ok(()) => {
+                        promoted += 1;
+                        None
+                    }
+                    Err(e) => Some(e.to_string()),
+                },
+                Ok(false) => None,
+                Err(e) => Some(e.to_string()),
+            };
+            if let Some(error) = failed {
+                if let Some(m) = &self.metrics {
+                    m.inc_errors();
+                }
+                tracing::warn!(
+                    target: "brain_workers::ambiguity_resolver",
+                    ?proposal_id,
+                    error,
+                    "data acceptance failed; leaving proposal Pending",
+                );
+            }
+        }
+        if let Some(m) = &self.metrics {
+            m.add_promoted(promoted as u64);
+        }
+        Ok(promoted)
     }
 
     /// Re-embed the source entity's canonical name and query the HNSW for the

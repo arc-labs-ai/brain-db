@@ -54,12 +54,11 @@ pub use resident_space_links::{
 pub use resident_space_records::statement_lanes;
 pub use resident_space_records::{
     ClaimOutcome, ClosedSpaceRecords, DrainingSpaceRecords, EvidenceOmissions, ExactRecallInputs,
-    ExactRecallMetrics, ExactRecallOutput, HitRowSource, PathEdge, PinnedRecordsSnapshot,
-    ProcessLexicalAnalyzer, RecallEvidence, RecallLaneMetrics, RecallReadPolicy, RecalledWalk,
-    RecordsFrontier, RecordsPhaseSnapshot, ResidentMemoryLifecycle, ResidentMemorySnapshot,
-    ResidentRecallRead, ResidentSpaceRead, ResidentSpaceRecords, ResidentSpaceRecordsError,
-    ResidentSpaceUse, ResidentSpaceWrite, StampedEncode, WalkCompletion, WalkDepth, WalkPath,
-    WalkReport, WalkStop, WeighingAccount,
+    ExactRecallMetrics, ExactRecallOutput, HitRowSource, PinnedRecordsSnapshot,
+    ProcessLexicalAnalyzer, RecallEvidence, RecallLaneMetrics, RecallReadPolicy, RecordsFrontier,
+    RecordsPhaseSnapshot, ResidentMemoryLifecycle, ResidentMemorySnapshot, ResidentRecallRead,
+    ResidentSpaceRead, ResidentSpaceRecords, ResidentSpaceRecordsError, ResidentSpaceUse,
+    ResidentSpaceWrite, StampedEncode, WeighingAccount,
 };
 pub use resident_space_vectors::{
     ready_vector_sets, with_vector_snapshot, EntityHits, HypeAdmission, HypeHit, HypeRow,

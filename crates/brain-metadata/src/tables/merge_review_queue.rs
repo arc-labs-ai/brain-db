@@ -19,9 +19,12 @@
 //!
 //! Derivation also parks a [`proposal_tier::REFERENCE`] proposal here when a
 //! spelling one entity holds as its own name is the words a memory cites for
-//! another entity ("Tenant" and Priya Shah, cited as "The Tenant"). Name
-//! similarity says nothing about such a pair, so no worker decides it: it
-//! stays `Pending` until an operator approves or rejects it.
+//! another entity ("Tenant" and Priya Shah, cited as "The Tenant"), or when a
+//! memory cites a one-word name that begins a declared participant's name
+//! ("Dan" and Daniela). Name similarity says nothing about such a pair: it
+//! stays `Pending` until an operator approves or rejects it, or the worker
+//! finds the data states the two alike
+//! ([`crate::entity::review::stated_alike`]).
 //!
 //! ## Key layout
 //!
@@ -85,15 +88,25 @@ pub mod proposal_tier {
     pub const EMBEDDING: u8 = 3;
     pub const LLM: u8 = 4;
     /// A spelling the source entity holds as its own name is the words a
-    /// memory cites for the candidate. Decided only by an operator.
+    /// memory cites for the candidate, or the source's name is a short form
+    /// of a declared participant's. Decided by an operator, or accepted when
+    /// the data states the two alike.
     pub const REFERENCE: u8 = 5;
 
     /// Whether the ambiguity resolver re-checks and expires proposals of
-    /// `tier` by embedding similarity; every other tier waits for an
-    /// operator.
+    /// `tier` by embedding similarity.
     #[must_use]
     pub const fn rechecked_by_similarity(tier: u8) -> bool {
         tier == EMBEDDING
+    }
+
+    /// Whether the ambiguity resolver accepts proposals of `tier` when the
+    /// data states the pair alike
+    /// ([`crate::entity::review::stated_alike`]); such a proposal never
+    /// expires or is rejected by the worker.
+    #[must_use]
+    pub const fn accepted_by_stated_facts(tier: u8) -> bool {
+        tier == REFERENCE
     }
 }
 

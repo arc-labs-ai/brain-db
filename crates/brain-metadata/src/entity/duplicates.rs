@@ -25,7 +25,11 @@
 //! [`propose_reference_merges`] raises the review-queue proposal for a
 //! spelling one entity holds as its own name while a memory cites it for
 //! another entity ("the Tenant" for Priya Shah while Tenant is an entity of
-//! its own). Neither entity is merged or split: an operator decides.
+//! its own). [`propose_short_form_merges`] raises the same proposal for a
+//! one-word name that begins a declared individual's name ("Dan" and the
+//! participant Daniela). Neither entity is merged or split here: an operator
+//! approves the proposal, or the data states the two alike
+//! ([`super::review::stated_alike`]).
 
 use std::collections::HashSet;
 
@@ -784,6 +788,90 @@ pub fn propose_reference_merges(
             scope,
             source,
             entity,
+            at_unix_nanos,
+        )?);
+    }
+    Ok(raised)
+}
+
+/// Raises the review-queue proposal ([`proposal_tier::REFERENCE`]) to merge
+/// an entity a memory cites by a short form into the one individual the
+/// memory declares as taking part whose name the short form begins:
+///
+/// - the cited words are one word of at least two letters that strictly
+///   begins a word of the name of exactly one declared individual ("Dan"
+///   beside the participant Daniela, "健太" beside 健太郎);
+/// - the words are no declared individual's whole name, the cited entity is
+///   no declared individual, and the two entities' kinds agree when both
+///   hold one.
+///
+/// Spelling alone never merges: each stays its own entity until an operator
+/// approves the proposal or the data states the two alike
+/// ([`super::review::stated_alike`]). A pair already in the queue in any state
+/// is not raised again. Returns how many proposals were raised.
+pub fn propose_short_form_merges<'a>(
+    wtxn: &WriteTransaction,
+    cited: impl IntoIterator<Item = (EntityId, &'a str)>,
+    declared: &[(EntityId, &str)],
+    at_unix_nanos: u64,
+) -> Result<usize, EntityOpError> {
+    let declared: Vec<(EntityId, String)> = declared
+        .iter()
+        .map(|&(id, name)| (id, normalize_name(name)))
+        .filter(|(_, name)| !name.is_empty())
+        .collect();
+    if declared.is_empty() {
+        return Ok(0);
+    }
+    let mut raised = 0;
+    for (entity, words) in cited {
+        let short = normalize_name(words);
+        if short.contains(char::is_whitespace)
+            || short.chars().filter(|ch| ch.is_alphabetic()).count() < 2
+            || declared
+                .iter()
+                .any(|(id, name)| *id == entity || *name == short)
+        {
+            continue;
+        }
+        let mut begun: Vec<EntityId> = Vec::new();
+        for (id, name) in &declared {
+            let begins = name
+                .split_whitespace()
+                .any(|word| word.len() > short.len() && word.starts_with(&short));
+            if begins && !begun.contains(id) {
+                begun.push(*id);
+            }
+        }
+        let [full] = begun[..] else {
+            continue;
+        };
+        let Some(row) = entity_identity_get_inside_wtxn(wtxn, entity)? else {
+            continue;
+        };
+        let scope = row.scope();
+        let (Some(short_id), Some(full_id)) = (
+            live_survivor(wtxn, scope, entity)?,
+            live_survivor(wtxn, scope, full)?,
+        ) else {
+            continue;
+        };
+        if short_id == full_id {
+            continue;
+        }
+        let kind_of = |id: EntityId| -> Result<_, EntityOpError> {
+            Ok(entity_identity_get_inside_wtxn(wtxn, id)?.and_then(|row| row.kind()))
+        };
+        if let (Some(left), Some(right)) = (kind_of(short_id)?, kind_of(full_id)?) {
+            if left != right {
+                continue;
+            }
+        }
+        raised += usize::from(park_reference_proposal(
+            wtxn,
+            scope,
+            short_id,
+            full_id,
             at_unix_nanos,
         )?);
     }

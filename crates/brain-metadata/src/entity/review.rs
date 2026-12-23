@@ -8,13 +8,23 @@
 //! scan. Both updates happen in the same wtxn so the index never drifts
 //! from the primary.
 
-use brain_core::{EntityId, MergeId};
+use std::collections::HashMap;
+use std::ops::Bound;
+
+use brain_core::{EntityId, MergeId, PredicateId, Statement, StatementObject};
 use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 
+use crate::statement::{
+    read_evidence_ids, statement_list, StatementListFilter, StatementOpError, DEFAULT_LIST_LIMIT,
+};
 use crate::tables::merge_review_queue::{
     proposal_status, MergeReviewProposal, MERGE_REVIEW_BY_STATUS_TABLE, MERGE_REVIEW_QUEUE_TABLE,
 };
 use crate::tables::scope::RowScope;
+
+/// The `(namespace_id, space_id_bytes, proposal_id)` key of a queued
+/// proposal.
+pub type ProposalKey = (u32, [u8; 16], [u8; 16]);
 
 /// Errors from the review-queue layer. All "row missing" / "wrong
 /// state" cases are structured so callers can map them to wire errors
@@ -190,6 +200,124 @@ pub fn list_rechecked_proposals_by_status(
         }
     }
     Ok(out)
+}
+
+/// List up to `limit` proposals in the given status that the data may accept
+/// ([`crate::tables::merge_review_queue::proposal_tier::accepted_by_stated_facts`]),
+/// in index order after the key `after` when one is given. A sweep resumes
+/// from the last key it read, so every such proposal is visited in turn
+/// however many are queued.
+pub fn list_stated_fact_proposals_after(
+    rtxn: &ReadTransaction,
+    status: u8,
+    after: Option<ProposalKey>,
+    limit: usize,
+) -> Result<Vec<MergeReviewProposal>, MergeReviewError> {
+    use crate::tables::merge_review_queue::proposal_tier::accepted_by_stated_facts;
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let s = rtxn.open_table(MERGE_REVIEW_BY_STATUS_TABLE)?;
+    let q = rtxn.open_table(MERGE_REVIEW_QUEUE_TABLE)?;
+    let lo = match after {
+        Some((namespace_id, space_id_bytes, id_bytes)) => {
+            Bound::Excluded((status, namespace_id, space_id_bytes, id_bytes))
+        }
+        None => Bound::Included((status, 0u32, [0u8; 16], [0u8; 16])),
+    };
+    let hi = Bound::Included((status, u32::MAX, [0xFFu8; 16], [0xFFu8; 16]));
+    let mut out: Vec<MergeReviewProposal> = Vec::new();
+    for entry in s.range((lo, hi))? {
+        let (k, _) = entry?;
+        let (_, namespace_id, space_id_bytes, id_bytes) = k.value();
+        let Some(row) = q
+            .get(&(namespace_id, space_id_bytes, id_bytes))?
+            .map(|g| g.value())
+        else {
+            continue;
+        };
+        if !accepted_by_stated_facts(row.tier_that_proposed) {
+            continue;
+        }
+        out.push(row);
+        if out.len() >= limit {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// Whether the data states `source` and `candidate` alike, which accepts a
+/// [`crate::tables::merge_review_queue::proposal_tier::REFERENCE`] proposal
+/// between them without an operator:
+///
+/// - a current claim of each files the same predicate, polarity and modality
+///   with the same object, an entity other than the pair or a value ("Dan
+///   works at Acme" and "Daniela works at Acme"), and no memory evidences
+///   both claims;
+/// - no memory evidences such a shared claim of both: one memory stating the
+///   same of both names two individuals ("Dan and Daniela joined Acme");
+/// - no current claim of either has the other as its object ("Dan thanked
+///   Daniela").
+///
+/// A shared name or spelling is no evidence. Each side's current claims are
+/// read up to [`DEFAULT_LIST_LIMIT`].
+pub fn stated_alike(
+    rtxn: &ReadTransaction,
+    scope: RowScope,
+    source: EntityId,
+    candidate: EntityId,
+) -> Result<bool, StatementOpError> {
+    let claims_of = |subject: EntityId| {
+        statement_list(
+            rtxn,
+            scope,
+            &StatementListFilter {
+                subject: Some(subject),
+                current_only: true,
+                limit: DEFAULT_LIST_LIMIT,
+                ..StatementListFilter::default()
+            },
+        )
+    };
+    let ours = claims_of(source)?;
+    let theirs = claims_of(candidate)?;
+    let names = |claims: &[Statement], other: EntityId| {
+        claims
+            .iter()
+            .any(|claim| claim.object == StatementObject::Entity(other))
+    };
+    if names(&ours, candidate) || names(&theirs, source) {
+        return Ok(false);
+    }
+    let shareable = |claim: &&Statement| match claim.object {
+        StatementObject::Entity(object) => object != source && object != candidate,
+        StatementObject::Value(_) => true,
+        StatementObject::Memory(_) | StatementObject::Statement(_) => false,
+    };
+    let mut by_predicate: HashMap<PredicateId, Vec<&Statement>> = HashMap::new();
+    for claim in theirs.iter().filter(shareable) {
+        by_predicate.entry(claim.predicate).or_default().push(claim);
+    }
+    let mut alike = false;
+    for claim in ours.iter().filter(shareable) {
+        let Some(others) = by_predicate.get(&claim.predicate) else {
+            continue;
+        };
+        for other in others.iter().filter(|other| {
+            other.object == claim.object
+                && other.polarity == claim.polarity
+                && other.modality == claim.modality
+        }) {
+            let ours_cite = read_evidence_ids(rtxn, scope, &claim.evidence)?;
+            let theirs_cite = read_evidence_ids(rtxn, scope, &other.evidence)?;
+            if ours_cite.iter().any(|memory| theirs_cite.contains(memory)) {
+                return Ok(false);
+            }
+            alike = true;
+        }
+    }
+    Ok(alike)
 }
 
 /// List up to `limit` of ONE scope's proposals in the given status, in
@@ -469,5 +597,231 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, MergeReviewError::NotFound(_)));
+    }
+
+    /// Files `subject predicate object`, evidenced by `memory`.
+    fn claim(
+        db: &MetadataDb,
+        scope: RowScope,
+        subject: EntityId,
+        predicate: PredicateId,
+        object: StatementObject,
+        memory: u64,
+    ) {
+        use brain_core::{
+            EvidenceEntry, EvidenceRef, ExtractorId, SourceGroup, StatementId, StatementKind,
+            SubjectRef,
+        };
+        let memory = brain_core::MemoryId::pack(scope.namespace_id, memory, 1);
+        {
+            use crate::tables::memory::{MemoryMetadata, MemorySubject, MEMORIES_TABLE};
+            let wtxn = db.write_txn().unwrap();
+            let row = MemoryMetadata::new_active(
+                memory,
+                brain_core::NamespaceId::from(scope.namespace_id),
+                brain_core::SpaceId::from(scope.space_id_bytes),
+                brain_core::SessionId::DEFAULT,
+                1,
+                1,
+                Some(MemorySubject::new(crate::tables::entity_mention::FIXTURE_SUBJECT).unwrap()),
+                brain_core::TrustTier::Observed,
+                brain_core::MemoryKind::Episodic,
+                [0; 16],
+                0.5,
+                0,
+                NOW,
+            );
+            wtxn.open_table(MEMORIES_TABLE)
+                .unwrap()
+                .insert(memory.to_be_bytes(), row)
+                .unwrap();
+            wtxn.commit().unwrap();
+        }
+        let statement = Statement::new_root(
+            StatementId::new(),
+            StatementKind::Fact,
+            SubjectRef::Entity(subject),
+            predicate,
+            object,
+            brain_core::Polarity::Affirmed,
+            brain_core::TrustTier::Observed,
+            brain_core::WriterChannel::first_party(1),
+            0.9,
+            EvidenceRef::inline_from_slice(&[EvidenceEntry {
+                memory_id: memory,
+                source_group: SourceGroup::from_group_id(1),
+                confidence_milli: 900,
+                timestamp_unix_nanos: NOW,
+                extractor_id: ExtractorId::default(),
+            }]),
+            ExtractorId::from(0),
+            NOW,
+            1,
+        );
+        let wtxn = db.statement_write_txn().unwrap();
+        crate::statement::crud::statement_create(
+            &wtxn,
+            scope,
+            brain_core::SessionId::DEFAULT,
+            &statement,
+            NOW,
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+    }
+
+    #[test]
+    fn a_pair_is_stated_alike_by_the_same_fact_from_separate_memories_only() {
+        // Two entities are one individual by data when separate memories
+        // state the same fact of each; a shared spelling, one memory stating
+        // it of both, or a fact relating the two never is.
+        let dir = TempDir::new().unwrap();
+        let scope = RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xAB; 16]);
+        let d = crate::test_support::open_fixture_store(
+            dir.path().join("metadata.redb"),
+            scope.namespace_id,
+        );
+        let subject = crate::tables::entity_mention::SubjectId::from_bytes([0x11; 16]);
+        let mut keys = crate::tables::entity_mention::InMemoryEntityKeys::new([0x5A; 32]);
+        keys.admit_subject(subject, [0x11; 32]);
+        let entity = |name: &str| {
+            let entity = brain_core::Entity::new_active(
+                EntityId::new(),
+                brain_core::EntityTypeId(6),
+                name.to_owned(),
+                crate::entity::ops::normalize_name(name),
+                NOW,
+            );
+            let wtxn = d.write_txn().unwrap();
+            crate::entity::ops::entity_put_named(
+                &wtxn,
+                &keys,
+                scope,
+                &entity,
+                Some(subject),
+                brain_core::SessionId::DEFAULT,
+                brain_core::MemoryId::from_raw(1),
+                NOW,
+            )
+            .unwrap();
+            wtxn.commit().unwrap();
+            entity.id
+        };
+        let wtxn = d.write_txn().unwrap();
+        let works_at = crate::schema::predicate::predicate_intern(
+            &wtxn,
+            crate::tables::scope::DeclScope::base("test"),
+            "works_at",
+            Some(brain_core::StatementKind::Fact),
+            1,
+            1,
+            "",
+            false,
+            NOW,
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+        let alike = |source: EntityId, candidate: EntityId| {
+            stated_alike(&d.read_txn().unwrap(), scope, source, candidate).unwrap()
+        };
+        let (short, full, employer) = (entity("Dan"), entity("Daniela"), entity("Acme"));
+        assert!(!alike(short, full), "spelling alone");
+        claim(
+            &d,
+            scope,
+            short,
+            works_at,
+            StatementObject::Entity(employer),
+            1,
+        );
+        assert!(!alike(short, full), "one side's fact");
+        claim(
+            &d,
+            scope,
+            full,
+            works_at,
+            StatementObject::Entity(employer),
+            2,
+        );
+        assert!(alike(short, full), "the same fact from separate memories");
+        assert!(alike(full, short), "either direction");
+
+        let (left, right, team) = (entity("Kim"), entity("Kimberly"), entity("Lumen"));
+        claim(&d, scope, left, works_at, StatementObject::Entity(team), 3);
+        claim(&d, scope, right, works_at, StatementObject::Entity(team), 3);
+        assert!(!alike(left, right), "one memory stating it of both");
+
+        let (thanker, thanked, office) = (entity("健太"), entity("健太郎"), entity("札幌支社"));
+        claim(
+            &d,
+            scope,
+            thanker,
+            works_at,
+            StatementObject::Entity(office),
+            4,
+        );
+        claim(
+            &d,
+            scope,
+            thanked,
+            works_at,
+            StatementObject::Entity(office),
+            5,
+        );
+        claim(
+            &d,
+            scope,
+            thanker,
+            works_at,
+            StatementObject::Entity(thanked),
+            6,
+        );
+        assert!(!alike(thanker, thanked), "a fact relating the two");
+    }
+
+    #[test]
+    fn the_stated_fact_scan_resumes_after_the_last_proposal_it_read() {
+        let dir = TempDir::new().unwrap();
+        let d = db(&dir);
+        let mut ids = Vec::new();
+        {
+            let wtxn = d.write_txn().unwrap();
+            for tier in [
+                proposal_tier::REFERENCE,
+                proposal_tier::EMBEDDING,
+                proposal_tier::REFERENCE,
+                proposal_tier::REFERENCE,
+            ] {
+                let pid = MergeId::new();
+                enqueue_merge_proposal(
+                    &wtxn,
+                    scope(),
+                    pid,
+                    EntityId::new(),
+                    EntityId::new(),
+                    1.0,
+                    tier,
+                    NOW,
+                )
+                .unwrap();
+                if tier == proposal_tier::REFERENCE {
+                    ids.push(pid.to_bytes());
+                }
+            }
+            wtxn.commit().unwrap();
+        }
+        ids.sort_unstable();
+        let rtxn = d.read_txn().unwrap();
+        let page = |after| {
+            list_stated_fact_proposals_after(&rtxn, proposal_status::PENDING, after, 2)
+                .unwrap()
+                .into_iter()
+                .map(|row| row.proposal_id)
+                .collect::<Vec<_>>()
+        };
+        let first = page(None);
+        assert_eq!(first, ids[..2]);
+        let last = (scope().namespace_id, scope().space_id_bytes, first[1]);
+        assert_eq!(page(Some(last)), ids[2..]);
     }
 }

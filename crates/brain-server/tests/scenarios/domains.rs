@@ -724,7 +724,7 @@ async fn an_asked_fact_and_an_unresolved_subject_are_never_premise_support() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn one_name_given_two_kinds_and_a_participants_short_name_are_one_entity() {
+async fn one_name_given_two_kinds_is_one_entity_and_a_participants_short_name_stays_its_own() {
     let spanish = Corpus::of("spanish");
     let (mut lab, _) = written(&spanish).await;
     let rufo = lab.entity("Rufo").await;
@@ -738,8 +738,8 @@ async fn one_name_given_two_kinds_and_a_participants_short_name_are_one_entity()
         lab.entities_named("Theo")
             .await
             .iter()
-            .all(|entity| entity.entity_id == theodora),
-        "Theo is Theodora"
+            .all(|entity| entity.entity_id != theodora),
+        "Theo is not joined to Theodora by spelling alone"
     );
     let theo = lab
         .assertions(written[2].memory)
@@ -748,10 +748,10 @@ async fn one_name_given_two_kinds_and_a_participants_short_name_are_one_entity()
         .flat_map(|assertion| fillers(assertion).cloned().collect::<Vec<_>>())
         .find(|filler| filler["value"]["entity"]["text"] == "Theo")
         .expect("Theo is cited");
-    assert_eq!(
-        theo["reference"]["resolution"],
-        json!({"basis": "identity", "rule": "short_form"}),
-        "the short-form join records its rule: {theo}"
+    assert_ne!(
+        theo["reference"]["resolution"]["basis"],
+        json!("identity"),
+        "no identity rule binds a short form: {theo}"
     );
     lab.stop().await;
 }

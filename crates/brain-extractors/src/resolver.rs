@@ -23,23 +23,13 @@
 //!    tokens are a strict subset of EXACTLY ONE candidate's canonical
 //!    name ("Niraj" → "Niraj Georgian"). Skipped when the trigram search
 //!    hit a cap, since a capped set cannot prove "exactly one".
-//! 6. **Diminutive coref** (`Alias`, Person only) — a single-token
-//!    surface of at least `MIN_DIMINUTIVE_LEN` chars that is a strict
-//!    prefix of EXACTLY ONE candidate's first name ("Mel" → "Melanie").
-//!    Skipped, like step 5, when the trigram search hit a cap.
-//! 7. **Retroactive nickname absorption** (`Alias`, Person only) — the
-//!    mirror of step 6, for when the nickname was stored first: a fuller
-//!    name aliases onto the pre-existing single-token nickname it
-//!    extends, found by an exact name-tag lookup of each prefix of the
-//!    fuller name's first token, unless that nickname is already bound to
-//!    a different fuller form.
-//! 8. **Embedding HNSW** (`Embedding`) — only when the caller wires an
+//! 6. **Embedding HNSW** (`Embedding`) — only when the caller wires an
 //!    entity HNSW and an embedder. The surface form is embedded and the
 //!    HNSW asked for the top-K nearest entities, `type_id`-filtered. A
 //!    top score at or above [`EmbeddingDeps::embed_threshold`] aliases
 //!    the surface form onto that entity, which catches paraphrases
 //!    trigrams miss ("Stripe Inc." vs "Stripe Payments").
-//! 9. **Disambiguation** (`Disambiguated`) — a second opinion on the
+//! 7. **Disambiguation** (`Disambiguated`) — a second opinion on the
 //!    embedding tier's candidate, consulted in BOTH directions: on an
 //!    at-or-above-threshold hit, because a high cosine alone does not
 //!    prove identity ("Japan" vs "Tokyo", both Places), and on a
@@ -51,14 +41,17 @@
 //!    `Embedding`), in the ambiguous band it falls through to create.
 //!    The backend is a [`brain_llm::LlmClient`], and the LLM is never
 //!    called inside the write txn — see [`Disambiguation`].
-//! 10. **Create** (`Created`) — mint a fresh UUIDv7 EntityId, intern the
-//!     type if needed, embed the canonical name (when an HNSW is wired),
-//!     write the entity row + the durable vector row, and STAGE the HNSW
-//!     insert in a [`StagedEntityVectors`] the caller flushes after its
-//!     write txn commits. Staged vectors stay visible to the embedding
-//!     tier for the rest of the pass, so two paraphrases inside one
-//!     memory still collapse onto one entity. A candidate left in the
-//!     ambiguous band also enqueues a `Pending` merge proposal here.
+//! 8. **Create** (`Created`) — mint a fresh UUIDv7 EntityId, intern the
+//!    type if needed, embed the canonical name (when an HNSW is wired),
+//!    write the entity row + the durable vector row, and STAGE the HNSW
+//!    insert in a [`StagedEntityVectors`] the caller flushes after its
+//!    write txn commits. Staged vectors stay visible to the embedding
+//!    tier for the rest of the pass, so two paraphrases inside one
+//!    memory still collapse onto one entity. A candidate left in the
+//!    ambiguous band also enqueues a `Pending` merge proposal here.
+//!
+//! A one-word name that only begins another name ("Mel" and "Melanie")
+//! matches no tier: spelling alone never makes two names one entity.
 //!
 //! Merged candidates resolve to their live survivor. Tombstoned candidates
 //! are skipped.
@@ -68,8 +61,8 @@
 //! distinct memories that named it, however each spelled it. A repeat in the
 //! same memory updates that memory's citation and adds nothing.
 //!
-//! Steps 4 through 6 only ever consider the trigram candidate set, step 7
-//! only the name-tag hits for its prefixes, and every string-matching step plus the embedding auto-alias refuses to
+//! Steps 4 and 5 only ever consider the trigram candidate set, and every
+//! string-matching step plus the embedding auto-alias refuses to
 //! merge across differing digit runs: `eval-0916` and `eval-0917`,
 //! `run 41` and `run 42` are distinct however close they look.
 //!
@@ -87,7 +80,7 @@
 //! The embedding threshold defaults to [`EMBED_RESOLVE_THRESHOLD`]
 //! (0.78 cosine), carried on [`EmbeddingDeps::embed_threshold`]; the
 //! shard ferries `[extractors.resolver] embed_threshold` there. Callers
-//! with no HNSW or no embedder pass `None` for either, and steps 8 and 9
+//! with no HNSW or no embedder pass `None` for either, and steps 6 and 7
 //! are skipped entirely.
 
 use std::collections::HashSet;
@@ -166,13 +159,6 @@ pub const PARTIAL_MATCH_FLOOR: f32 = 0.7;
 /// costs an `entity_get` for the type-filter pass.
 const EMBED_RESOLVE_TOP_K: usize = 8;
 
-/// Minimum length (in characters) of a single-token Person surface for
-/// the diminutive / prefix coref tier to treat it as a nickname. Below
-/// this ("Al", "Jo", "Ed") the shared prefix is too weak a signal — many
-/// distinct names share a 2-character stem — so the resolver declines and
-/// mints rather than risk merging distinct people.
-const MIN_DIMINUTIVE_LEN: usize = 3;
-
 /// Timeout for the LLM disambiguation confirm call. The call is
 /// `.await`-ed off the shard reactor — in the worker's plan step, before
 /// any write txn opens — so it bounds one memory's own extraction
@@ -188,8 +174,7 @@ pub enum ResolutionTier {
     /// match exists — under another.
     Exact,
     /// An alias-index hit, or any tier that resolved by ADDING an alias:
-    /// trigram fuzzy, token containment, and both nickname tiers all
-    /// report this.
+    /// trigram fuzzy and token containment both report this.
     Alias,
     /// Never produced. The trigram fuzzy tier aliases the surface form
     /// and reports [`Self::Alias`]; nothing constructs this variant.
@@ -339,12 +324,6 @@ fn is_declarable_type_name(name: &str) -> bool {
         _ => return false,
     }
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
-/// Nickname resolution applies to Person mentions.
-fn surface_type_is_person(entity_type_qname: &str) -> bool {
-    // protocol-token: Brain's built-in Person entity type
-    qname_to_type_name(entity_type_qname).eq_ignore_ascii_case("person")
 }
 
 /// Look up (or auto-intern) the [`EntityTypeId`] for `qname`. New
@@ -536,33 +515,6 @@ fn trigram_candidates_wtxn(
         normalized,
         TrigramBounds::DEFAULT,
     )?)
-}
-
-/// Live single-token nicknames under `(scope, type_id)` that strictly
-/// prefix `first_token`: one exact name-tag lookup per prefix of at least
-/// [`MIN_DIMINUTIVE_LEN`] characters, so the reads grow with the name, not
-/// with the space. Each entry is the candidate and its live identity.
-fn nickname_candidates_wtxn(
-    wtxn: &WriteTransaction,
-    ctx: &MentionContext<'_>,
-    scope: RowScope,
-    type_id: EntityTypeId,
-    first_token: &str,
-) -> Result<Vec<(EntityId, EntityId)>, ResolverError> {
-    let mut out = Vec::new();
-    for (chars, (end, _)) in first_token.char_indices().enumerate() {
-        if chars < MIN_DIMINUTIVE_LEN {
-            continue;
-        }
-        let prefix = &first_token[..end];
-        let Some(candidate) = lookup_name_tag_wtxn(wtxn, ctx, scope, type_id, prefix)? else {
-            continue;
-        };
-        if let Some(id) = live_candidate(wtxn, candidate)? {
-            out.push((candidate, id));
-        }
-    }
-    Ok(out)
 }
 
 /// Embedding-tier handles bundled together. Callers wire both or
@@ -1174,9 +1126,9 @@ pub fn resolve_or_create_with_deps(
     // `DEFAULT_FUZZY_THRESHOLD` is returned as the match, and the surface
     // form is recorded when the mention cap allows it.
     let found = trigram_candidates_wtxn(wtxn, scope, type_id, &normalized)?;
-    // Tiers 3a' and 3a'' merge only onto EXACTLY ONE matching candidate,
+    // Tier 3a' merges only onto EXACTLY ONE matching candidate,
     // which a search that skipped a stop-trigram or dropped qualifiers past
-    // the cap cannot prove: they abstain on an incomplete candidate set.
+    // the cap cannot prove: it abstains on an incomplete candidate set.
     let candidates_complete = found.stop_trigrams() == 0 && !found.truncated();
     // Numbers in a name are identifiers: `eval-0916` and `eval-0917`,
     // `env-v1` and `env-v2` are distinct however close their trigrams. No
@@ -1272,153 +1224,6 @@ pub fn resolve_or_create_with_deps(
                         tier: ResolutionTier::Alias,
                         confidence: 1.0,
                     });
-                }
-            }
-        }
-
-        // Tier 3a'' — diminutive / prefix coref (Person only). A nickname
-        // such as "Mel" → "Melanie" or "Caro" → "Caroline" is a strict PREFIX
-        // of a longer first name, not a token subset, so tier-3a' misses it,
-        // and the trigram Jaccard of a 3-char query against a 7-char name sits
-        // far below the fuzzy floor. In a personal-knowledge graph nicknames
-        // are a dominant coref case; missing them fragments a person's facts
-        // across "Mel" / "Melanie" nodes so a query for one can't see the
-        // other's memories.
-        //
-        // Deliberately narrow so it can never merge two DISTINCT people:
-        //   * Person type only — a diminutive is a person-name phenomenon; org
-        //     / product prefixes ("Goog" → "Google") stay separate.
-        //   * single-token query of >= MIN_DIMINUTIVE_LEN chars — a bare
-        //     first-name reference, never a phrase.
-        //   * strict prefix of the FIRST token of EXACTLY ONE same-(scope,type)
-        //     candidate. Two matches ("Sam" → {Samuel, Samantha}) are
-        //     ambiguous, so the resolver abstains and mints rather than guess.
-        //     The candidate set is already scope- and type-filtered, so this
-        //     only ever unifies within one tenant's own graph.
-        //
-        // No embedding floor is applied: short-nickname embeddings are
-        // unreliable, and the exactly-one-in-scope prefix is a stricter
-        // identity signal than cosine here — the same reasoning tier-3a'
-        // already relies on for token containment.
-        if candidates_complete
-            && surface_type_is_person(entity_type_qname)
-            && q_tokens.len() == 1
-            && normalized.chars().count() >= MIN_DIMINUTIVE_LEN
-        {
-            let query = q_tokens[0];
-            let mut prefix_of: Option<EntityId> = None;
-            let mut ambiguous = false;
-            for &(candidate, cid) in &candidates {
-                let Some(cn) = read_entity_rendered_name(wtxn, ctx, candidate)? else {
-                    continue;
-                };
-                let c_norm = normalize_name(&cn);
-                let Some(c_first) = c_norm.split_whitespace().next() else {
-                    continue;
-                };
-                // Strict prefix: the candidate's first name carries the query
-                // as a leading substring AND is strictly longer ("mel" →
-                // "melanie", never "mel" → "mel", which tiers 1 / 3a' handle).
-                if c_first != query && c_first.starts_with(query) {
-                    if prefix_of.is_some_and(|id| id != cid) {
-                        ambiguous = true;
-                        break;
-                    }
-                    prefix_of = Some(cid);
-                }
-            }
-            if !ambiguous {
-                if let Some(cid) = prefix_of {
-                    record_resolved_mention(
-                        wtxn,
-                        ctx.keys,
-                        cid,
-                        &ctx.mention(surface_form, now_unix_nanos),
-                    )?;
-                    return Ok(Resolution {
-                        entity_id: cid,
-                        tier: ResolutionTier::Alias,
-                        confidence: 1.0,
-                    });
-                }
-            }
-        }
-    }
-
-    // Tier 3a''' — retroactive nickname absorption (Person only). The
-    // mirror of tier 3a''. Tier 3a'' merges a NEW nickname onto an
-    // EXISTING full name; it can only fire when the full name arrived
-    // first. When the ORDER is reversed — "Mel" mentioned before
-    // "Melanie" — "Mel" mints its own node and the later "Melanie" node
-    // never absorbs it, so the person fragments across two entities.
-    // Here, when a fuller name arrives, we look for the pre-existing
-    // single-token nickname it extends and alias the fuller surface onto
-    // THAT node, collapsing both to one entity. Same `entity_add_alias`
-    // mechanism as every other coref tier — no new storage path.
-    //
-    // Deliberately narrow so it can never merge two DISTINCT people:
-    //   * Person type only.
-    //   * the nickname is found by an exact name-tag lookup of each prefix
-    //     of the new name's first token, never by a scan.
-    //   * the nickname candidate is a SINGLE token, >= MIN_DIMINUTIVE_LEN
-    //     chars, and a STRICT prefix of the new name's FIRST token
-    //     ("mel" -> "melanie", never equal).
-    //   * EXACTLY ONE such nickname candidate — two ("mel" AND "mela"
-    //     both prefixing "melanie") is ambiguous, so abstain and mint.
-    //   * the nickname node must not already be BOUND to a different
-    //     fuller form. Once "Mel" has absorbed "Melanie", a later
-    //     "Melissa" must NOT also fold in — that would put two distinct
-    //     people behind one nickname. The first fuller to arrive claims
-    //     the nickname; distinct later fullers stay separate. (This is
-    //     the residual over-merge boundary: the FIRST fuller always
-    //     wins the bare nickname even if a later, equally-plausible
-    //     fuller would have been just as valid — an unavoidable cost of
-    //     resolving the nickname the moment its first fuller appears.)
-    if surface_type_is_person(entity_type_qname) {
-        if let Some(&q_first) = q_tokens.first() {
-            let mut nickname: Option<(EntityId, String)> = None;
-            let mut ambiguous = false;
-            for (candidate, cid) in nickname_candidates_wtxn(wtxn, ctx, scope, type_id, q_first)? {
-                if !rendered_digit_runs_compatible(wtxn, ctx, candidate, &normalized)? {
-                    continue;
-                }
-                let Some(cn) = read_entity_rendered_name(wtxn, ctx, candidate)? else {
-                    continue;
-                };
-                let c_norm = normalize_name(&cn);
-                let mut c_toks = c_norm.split_whitespace();
-                // Single-token candidate only: a phrase ("Mel Gibson") is
-                // a full name, not a bare nickname, so it never absorbs.
-                let (Some(c_only), None) = (c_toks.next(), c_toks.next()) else {
-                    continue;
-                };
-                if c_only.chars().count() < MIN_DIMINUTIVE_LEN {
-                    continue;
-                }
-                // Strict prefix of the new name's first token.
-                if c_only != q_first && q_first.starts_with(c_only) {
-                    if nickname.is_some() {
-                        ambiguous = true;
-                        break;
-                    }
-                    nickname = Some((cid, c_only.to_string()));
-                }
-            }
-            if !ambiguous {
-                if let Some((cid, nick_tok)) = nickname {
-                    if nickname_entity_free_for_fuller(wtxn, ctx, cid, &nick_tok, q_first)? {
-                        record_resolved_mention(
-                            wtxn,
-                            ctx.keys,
-                            cid,
-                            &ctx.mention(surface_form, now_unix_nanos),
-                        )?;
-                        return Ok(Resolution {
-                            entity_id: cid,
-                            tier: ResolutionTier::Alias,
-                            confidence: 1.0,
-                        });
-                    }
                 }
             }
         }
@@ -1843,47 +1648,6 @@ fn rendered_digit_runs_compatible(
 ) -> Result<bool, ResolverError> {
     Ok(read_entity_rendered_name(wtxn, ctx, id)?
         .is_some_and(|name| digit_runs_compatible(normalized, &normalize_name(&name))))
-}
-
-/// True when the single-token nickname entity `cid` is still FREE to bind
-/// to the fuller first name `new_first` — i.e. it does not already carry a
-/// DIFFERENT fuller form (in its canonical name or aliases).
-///
-/// Used by the retroactive nickname tier to stop a nickname that has
-/// already absorbed one fuller name from absorbing a second, distinct one:
-/// once "Mel" holds the alias "Melanie", a later "Melissa" must not fold in,
-/// or two different people end up behind one nickname. A stored form equal to
-/// `new_first` (an idempotent re-merge of the same fuller) does not count as a
-/// conflicting bind, so re-resolving "Melanie" onto "Mel" stays a no-op merge.
-fn nickname_entity_free_for_fuller(
-    wtxn: &WriteTransaction,
-    ctx: &MentionContext<'_>,
-    cid: EntityId,
-    nick_tok: &str,
-    new_first: &str,
-) -> Result<bool, ResolverError> {
-    let Some(e) = entity_get_inside_wtxn(wtxn, ctx.keys, cid)? else {
-        return Ok(true);
-    };
-    let mut names = Vec::with_capacity(1 + e.aliases.len());
-    names.extend(e.canonical_name);
-    names.extend(e.aliases);
-    for name in names {
-        let norm = normalize_name(&name);
-        let Some(first) = norm.split_whitespace().next() else {
-            continue;
-        };
-        // A fuller form of the nickname whose first token strictly extends the
-        // nickname and differs from the incoming one — the nickname is taken.
-        if first != nick_tok
-            && first != new_first
-            && first.starts_with(nick_tok)
-            && first.chars().count() > nick_tok.chars().count()
-        {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }
 
 /// Embed the entity's canonical name, persist the vector in `wtxn`, and
@@ -2651,395 +2415,33 @@ mod tests {
     }
 
     #[test]
-    fn tier_diminutive_prefix_resolves_to_full_first_name() {
-        // A nickname ("Mel") that is a strict prefix of exactly one same-scope
-        // Person's first name ("Melanie") must coref onto that entity — not
-        // mint a duplicate that would hide Mel's facts from a Melanie query.
-        let dir = TempDir::new().unwrap();
-        let d = db(&dir);
-        let full = brain_core::Entity::new_active(
-            EntityId::new(),
-            EntityType::PERSON_ID,
-            "Melanie".into(),
-            normalize_name("Melanie"),
-            NOW,
-        );
-        let full_id = full.id;
-        {
-            let wtxn = d.write_txn().unwrap();
-            brain_metadata::entity::ops::entity_put_named(
-                &wtxn,
-                &tkeys(),
-                test_scope(),
-                &full,
-                Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-                brain_core::SessionId::DEFAULT,
-                brain_core::MemoryId::from_raw(1),
-                1,
-            )
-            .unwrap();
-            wtxn.commit().unwrap();
+    fn a_one_word_name_beginning_a_persons_first_name_is_its_own_entity() {
+        // A short form and the longer name it begins ("Mel" and "Melanie")
+        // are two entities whichever arrives first: spelling alone never
+        // makes them one.
+        for (first, second) in [("Melanie", "Mel"), ("Mel", "Melanie")] {
+            let dir = TempDir::new().unwrap();
+            let d = db(&dir);
+            let resolve = |surface: &str, at: u64| {
+                let wtxn = d.write_txn().unwrap();
+                let res = resolve_or_create(
+                    &wtxn,
+                    &mctx(&tkeys()),
+                    test_scope(),
+                    surface,
+                    "fixture:Person",
+                    0.8,
+                    at,
+                )
+                .unwrap();
+                wtxn.commit().unwrap();
+                res
+            };
+            let earlier = resolve(first, NOW);
+            let later = resolve(second, NOW + 1);
+            assert_eq!(later.tier, ResolutionTier::Created, "{first} then {second}");
+            assert_ne!(later.entity_id, earlier.entity_id, "{first} then {second}");
         }
-        let wtxn = d.write_txn().unwrap();
-        let res = resolve_or_create(
-            &wtxn,
-            &mctx(&tkeys()),
-            test_scope(),
-            "Mel",
-            "fixture:Person",
-            0.8,
-            NOW + 1,
-        )
-        .unwrap();
-        assert_eq!(res.entity_id, full_id, "Mel should coref to Melanie");
-        assert_eq!(res.tier, ResolutionTier::Alias);
-        wtxn.commit().unwrap();
-    }
-
-    #[test]
-    fn tier_diminutive_prefix_ambiguous_does_not_merge() {
-        // "Mel" is a prefix of TWO distinct people ("Melanie", "Melissa") →
-        // ambiguous → must mint rather than merge onto the wrong person. This
-        // is the guard that keeps the nickname tier from over-merging.
-        let dir = TempDir::new().unwrap();
-        let d = db(&dir);
-        for name in ["Melanie", "Melissa"] {
-            let e = brain_core::Entity::new_active(
-                EntityId::new(),
-                EntityType::PERSON_ID,
-                name.into(),
-                normalize_name(name),
-                NOW,
-            );
-            let wtxn = d.write_txn().unwrap();
-            brain_metadata::entity::ops::entity_put_named(
-                &wtxn,
-                &tkeys(),
-                test_scope(),
-                &e,
-                Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-                brain_core::SessionId::DEFAULT,
-                brain_core::MemoryId::from_raw(1),
-                1,
-            )
-            .unwrap();
-            wtxn.commit().unwrap();
-        }
-        let wtxn = d.write_txn().unwrap();
-        let res = resolve_or_create(
-            &wtxn,
-            &mctx(&tkeys()),
-            test_scope(),
-            "Mel",
-            "fixture:Person",
-            0.8,
-            NOW + 1,
-        )
-        .unwrap();
-        assert_eq!(
-            res.tier,
-            ResolutionTier::Created,
-            "ambiguous diminutive prefix must not merge"
-        );
-        wtxn.commit().unwrap();
-    }
-
-    #[test]
-    fn tier_diminutive_prefix_never_merges_distinct_full_names() {
-        // Two distinct FULL names sharing no prefix must never collapse: "Mel"
-        // resolving must not touch "Caroline". Belt-and-suspenders regression
-        // against the nickname tier reaching beyond a genuine prefix.
-        let dir = TempDir::new().unwrap();
-        let d = db(&dir);
-        let caroline = brain_core::Entity::new_active(
-            EntityId::new(),
-            EntityType::PERSON_ID,
-            "Caroline".into(),
-            normalize_name("Caroline"),
-            NOW,
-        );
-        let caroline_id = caroline.id;
-        {
-            let wtxn = d.write_txn().unwrap();
-            brain_metadata::entity::ops::entity_put_named(
-                &wtxn,
-                &tkeys(),
-                test_scope(),
-                &caroline,
-                Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-                brain_core::SessionId::DEFAULT,
-                brain_core::MemoryId::from_raw(1),
-                1,
-            )
-            .unwrap();
-            wtxn.commit().unwrap();
-        }
-        let wtxn = d.write_txn().unwrap();
-        let res = resolve_or_create(
-            &wtxn,
-            &mctx(&tkeys()),
-            test_scope(),
-            "Mel",
-            "fixture:Person",
-            0.8,
-            NOW + 1,
-        )
-        .unwrap();
-        assert_ne!(
-            res.entity_id, caroline_id,
-            "Mel must not merge onto Caroline"
-        );
-        assert_eq!(res.tier, ResolutionTier::Created);
-        wtxn.commit().unwrap();
-    }
-
-    #[test]
-    fn retroactive_nickname_then_full_name_unifies() {
-        // Ordering mirror of the diminutive tier: the NICKNAME is minted first
-        // ("Mel"), then the FULLER name arrives ("Melanie"). Tier 3a'' can't
-        // fire (no full name existed when "Mel" was created); the retroactive
-        // tier must fold "Melanie" onto the pre-existing "Mel" node so the two
-        // don't fragment.
-        let dir = TempDir::new().unwrap();
-        let d = db(&dir);
-        let mel_id = {
-            let wtxn = d.write_txn().unwrap();
-            let res = resolve_or_create(
-                &wtxn,
-                &mctx(&tkeys()),
-                test_scope(),
-                "Mel",
-                "fixture:Person",
-                0.8,
-                NOW,
-            )
-            .unwrap();
-            assert_eq!(res.tier, ResolutionTier::Created);
-            wtxn.commit().unwrap();
-            res.entity_id
-        };
-        let wtxn = d.write_txn().unwrap();
-        let res = resolve_or_create(
-            &wtxn,
-            &mctx(&tkeys()),
-            test_scope(),
-            "Melanie",
-            "fixture:Person",
-            0.8,
-            NOW + 1,
-        )
-        .unwrap();
-        assert_eq!(
-            res.entity_id, mel_id,
-            "Melanie should retroactively absorb the earlier Mel node"
-        );
-        assert_eq!(res.tier, ResolutionTier::Alias);
-        wtxn.commit().unwrap();
-        // "Melanie" is now an alias of the unified node → re-resolve hits tier 2.
-        let rtxn = d.read_txn().unwrap();
-        let got = entity_get(&rtxn, &tkeys(), mel_id).unwrap().unwrap();
-        assert!(
-            got.aliases.iter().any(|a| a == "Melanie"),
-            "retroactive merge should alias the fuller surface; got {:?}",
-            got.aliases
-        );
-    }
-
-    #[test]
-    fn retroactive_nickname_ambiguous_second_fuller_not_merged() {
-        // "Mel" created, then "Melanie" folds onto it. A LATER, equally-valid
-        // fuller "Melissa" must NOT also fold in — that would put two distinct
-        // people behind one nickname. The freeze guard keeps them apart: the
-        // first fuller claims the nickname; distinct later fullers stay their
-        // own node.
-        let dir = TempDir::new().unwrap();
-        let d = db(&dir);
-        let mel_id = {
-            let wtxn = d.write_txn().unwrap();
-            let res = resolve_or_create(
-                &wtxn,
-                &mctx(&tkeys()),
-                test_scope(),
-                "Mel",
-                "fixture:Person",
-                0.8,
-                NOW,
-            )
-            .unwrap();
-            wtxn.commit().unwrap();
-            res.entity_id
-        };
-        let melanie_id = {
-            let wtxn = d.write_txn().unwrap();
-            let res = resolve_or_create(
-                &wtxn,
-                &mctx(&tkeys()),
-                test_scope(),
-                "Melanie",
-                "fixture:Person",
-                0.8,
-                NOW + 1,
-            )
-            .unwrap();
-            assert_eq!(res.entity_id, mel_id, "Melanie claims the Mel nickname");
-            wtxn.commit().unwrap();
-            res.entity_id
-        };
-        let wtxn = d.write_txn().unwrap();
-        let melissa = resolve_or_create(
-            &wtxn,
-            &mctx(&tkeys()),
-            test_scope(),
-            "Melissa",
-            "fixture:Person",
-            0.8,
-            NOW + 2,
-        )
-        .unwrap();
-        assert_eq!(
-            melissa.tier,
-            ResolutionTier::Created,
-            "second fuller must not fold into an already-claimed nickname"
-        );
-        assert_ne!(
-            melissa.entity_id, melanie_id,
-            "Melissa and Melanie are distinct people, must not share a node"
-        );
-        wtxn.commit().unwrap();
-    }
-
-    #[test]
-    fn retroactive_two_prefix_nicknames_do_not_merge() {
-        // Two single-token nicknames both prefix the new name ("mel" AND
-        // "mela" both prefix "melanie"). Which one owns "Melanie" is
-        // ambiguous, so the retroactive tier abstains and mints.
-        let dir = TempDir::new().unwrap();
-        let d = db(&dir);
-        // Seed the two nicknames directly: resolving "Mela" after "Mel" would
-        // itself fold them together, so plant them as distinct nodes to set up
-        // the two-candidate ambiguity the tier must decline.
-        for nick in ["Mel", "Mela"] {
-            let e = brain_core::Entity::new_active(
-                EntityId::new(),
-                EntityType::PERSON_ID,
-                nick.into(),
-                normalize_name(nick),
-                NOW,
-            );
-            let wtxn = d.write_txn().unwrap();
-            brain_metadata::entity::ops::entity_put_named(
-                &wtxn,
-                &tkeys(),
-                test_scope(),
-                &e,
-                Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-                brain_core::SessionId::DEFAULT,
-                brain_core::MemoryId::from_raw(1),
-                1,
-            )
-            .unwrap();
-            wtxn.commit().unwrap();
-        }
-        let wtxn = d.write_txn().unwrap();
-        let res = resolve_or_create(
-            &wtxn,
-            &mctx(&tkeys()),
-            test_scope(),
-            "Melanie",
-            "fixture:Person",
-            0.8,
-            NOW + 1,
-        )
-        .unwrap();
-        assert_eq!(
-            res.tier,
-            ResolutionTier::Created,
-            "two candidate nicknames is ambiguous; must not guess"
-        );
-        wtxn.commit().unwrap();
-    }
-
-    #[test]
-    fn retroactive_never_merges_multi_token_full_name() {
-        // A pre-existing MULTI-token full name ("Mel Gibson") shares its first
-        // token with the newcomer "Melanie" but is a real full name, not a
-        // bare nickname. The single-token guard keeps them distinct — the
-        // retroactive tier only absorbs bare nicknames.
-        let dir = TempDir::new().unwrap();
-        let d = db(&dir);
-        let gibson_id = {
-            let wtxn = d.write_txn().unwrap();
-            let res = resolve_or_create(
-                &wtxn,
-                &mctx(&tkeys()),
-                test_scope(),
-                "Mel Gibson",
-                "fixture:Person",
-                0.8,
-                NOW,
-            )
-            .unwrap();
-            wtxn.commit().unwrap();
-            res.entity_id
-        };
-        let wtxn = d.write_txn().unwrap();
-        let res = resolve_or_create(
-            &wtxn,
-            &mctx(&tkeys()),
-            test_scope(),
-            "Melanie",
-            "fixture:Person",
-            0.8,
-            NOW + 1,
-        )
-        .unwrap();
-        assert_ne!(
-            res.entity_id, gibson_id,
-            "Melanie must not absorb the multi-token full name Mel Gibson"
-        );
-        assert_eq!(res.tier, ResolutionTier::Created);
-        wtxn.commit().unwrap();
-    }
-
-    #[test]
-    fn retroactive_never_merges_two_distinct_full_first_names() {
-        // Two distinct single-token full names that merely share a stem
-        // ("Melanie" and "Melissa", neither a prefix of the other) must never
-        // collapse via the retroactive tier.
-        let dir = TempDir::new().unwrap();
-        let d = db(&dir);
-        let melanie_id = {
-            let wtxn = d.write_txn().unwrap();
-            let res = resolve_or_create(
-                &wtxn,
-                &mctx(&tkeys()),
-                test_scope(),
-                "Melanie",
-                "fixture:Person",
-                0.8,
-                NOW,
-            )
-            .unwrap();
-            wtxn.commit().unwrap();
-            res.entity_id
-        };
-        let wtxn = d.write_txn().unwrap();
-        let res = resolve_or_create(
-            &wtxn,
-            &mctx(&tkeys()),
-            test_scope(),
-            "Melissa",
-            "fixture:Person",
-            0.8,
-            NOW + 1,
-        )
-        .unwrap();
-        assert_ne!(
-            res.entity_id, melanie_id,
-            "Melissa and Melanie share a stem but neither is a prefix of the other"
-        );
-        assert_eq!(res.tier, ResolutionTier::Created);
-        wtxn.commit().unwrap();
     }
 
     #[test]

@@ -24,7 +24,8 @@ use redb::{ReadableTable, WriteTransaction};
 
 use crate::assertion_ports::OwnerRefusal;
 use crate::entity::duplicates::{
-    merge_proposal_put, propose_reference_merges, MergeProposal, ProposalRule, SCORE_SCALE,
+    merge_proposal_put, propose_reference_merges, propose_short_form_merges, MergeProposal,
+    ProposalRule, SCORE_SCALE,
 };
 use crate::entity::ops::{
     entity_identity_get_inside_wtxn, entity_mention_record_ordered, entity_record_kind_evidence,
@@ -322,6 +323,15 @@ pub fn apply_prepared_assertion_set(
     // same memory replaces in another of its facts.
     let mut edge_ends = EdgeEnds::default();
     let mut refused = [0_u32; ClaimRefusal::ALL.len()];
+    let short_form_spans: Vec<(EntityId, brain_core::time::Span)> = effects
+        .assertions
+        .iter()
+        .flat_map(|projected| &projected.effects.mentions)
+        .filter_map(|mention| match mention.provenance {
+            assertion_projection::MentionCitation::Span(span) => Some((mention.entity, span)),
+            _ => None,
+        })
+        .collect();
     let mut assertions = effects.assertions;
     assertions.sort_by_key(|projected| {
         projected.row.assertion().polarity() == AssertionPolarity::Negative
@@ -990,6 +1000,17 @@ pub fn apply_prepared_assertion_set(
     for mention in &effects.participants {
         write_mention(&mut rows, mention, false)?;
     }
+    // A word this memory cites that begins a declared participant's name
+    // stays its own entity; the pair is left for review.
+    let declared: Vec<(EntityId, &str)> = effects
+        .participants
+        .iter()
+        .map(|mention| (mention.entity, mention.text.as_ref()))
+        .collect();
+    let cited = short_form_spans
+        .iter()
+        .filter_map(|&(entity, span)| span.slice(text).ok().map(|words| (entity, words)));
+    propose_short_form_merges(txn, cited, &declared, at)?;
     rows.search_documents.extend(hype::replace_hype_questions(
         txn,
         derivation.identity,

@@ -55,13 +55,10 @@
 //!   Without either it binds an entity the space already holds by that
 //!   name, and creates none. A bare referent ("amlodipine" named
 //!   `amlodipine`), a listed proper name and a detected name are unchanged.
-//! - **Short forms.** A one-word person name that begins exactly one word of
-//!   the name of exactly one individual the source declares or an earlier
-//!   turn's speaker names ("Jo" to Joanna) is that individual, unless the
-//!   memory spells that individual's name as another referent, the short form
-//!   is itself a declared individual's name, or several individuals' names
-//!   begin with it. Each slot citing the short form records the rule
-//!   ([`IdentityRule::ShortForm`]), so the binding can be split off again.
+//! - **Short forms.** A one-word name that begins a declared individual's
+//!   name ("Dan" beside the participant Daniela) is its own referent here:
+//!   spelling alone never makes two names one individual. Admission raises
+//!   the pair for review instead.
 //! - **Mentions.** A detected span or a listed name that nothing composed
 //!   cites — its referent is named by no role, and it lies inside no role's
 //!   quote, no holder's quote and no attribution's words — is a mention of
@@ -89,7 +86,7 @@ use brain_core::nodes::assertion_derivation::{
     CandidateAttributionAgent, CandidateCitation, CandidateEntity, CandidateEntityRef,
     CandidateRole, CitationRef, DetectionLabelId, DetectionLabels, NamedMention,
 };
-use brain_core::nodes::{AssertionEntityType, EntityTypeResolution, IdentityRule, StructuralSlot};
+use brain_core::nodes::{AssertionEntityType, EntityTypeResolution, StructuralSlot};
 
 use super::ground::EMBEDDED_REFERENT;
 use super::*;
@@ -114,8 +111,6 @@ struct Spelling {
     text: Box<str>,
     first: u32,
     standing: Standing,
-    /// The identity rule that joined this spelling to its referent.
-    joined_by: Option<IdentityRule>,
     /// The composer's listed kind, at its earliest listing.
     listed: Option<(u32, DetectionLabelId)>,
     /// The kind the composer gave a role it named by this spelling, at its
@@ -152,7 +147,6 @@ impl Spellings {
             text: text.into(),
             first,
             standing,
-            joined_by: None,
             listed: None,
             described: None,
             detected: None,
@@ -267,7 +261,6 @@ pub fn unify(
     }
     naming_facts(text, &referents, rows, &occurrences, &mut spellings);
     let context = NameContext::of(input);
-    short_forms(labels, &context, &occurrences, &mut spellings);
 
     let mut referent_of = referents_of(&mut spellings);
     weigh_evidence(
@@ -357,69 +350,6 @@ impl<'a> NameContext<'a> {
                 && !cased
                     .iter()
                     .any(|word| texts().any(|text| written_in(text, word, Casing::Lower))))
-    }
-}
-
-/// Joins each one-word person name with the full name of the one individual
-/// the source declares, or an earlier turn's speaker names, whose name has a
-/// word it begins and is shorter than ("Jo" to Joanna), as the module
-/// documentation describes. The full name becomes the referent's canonical
-/// spelling.
-fn short_forms(
-    labels: &DetectionLabels,
-    context: &NameContext<'_>,
-    occurrences: &[Occurrence],
-    spellings: &mut Spellings,
-) {
-    let person = |label: Option<DetectionLabelId>| {
-        label
-            .and_then(|label| labels.get(label))
-            .is_some_and(|label| label.key.rsplit(':').next() == Some(EntityKind::PERSON))
-    };
-    let mut agents: Vec<(&str, String)> = Vec::new();
-    for agent in &context.agents {
-        let folded = sense(agent);
-        if !folded.is_empty() && !agents.iter().any(|(_, known)| *known == folded) {
-            agents.push((agent, folded));
-        }
-    }
-    let mut joins: Vec<(usize, &str, u32)> = Vec::new();
-    for index in 0..spellings.rows.len() {
-        let row = &spellings.rows[index];
-        let short = sense(&row.text);
-        let named_person = person(row.listed.map(|(_, label)| label))
-            || person(row.described.map(|(_, label)| label))
-            || person(row.detected.map(|(_, label)| label))
-            || occurrences
-                .iter()
-                .any(|occurrence| occurrence.spelling == index && person(occurrence.label));
-        if !named_person
-            || short.contains(char::is_whitespace)
-            || short.chars().filter(|ch| ch.is_alphabetic()).count() < 2
-            || agents.iter().any(|(_, agent)| *agent == short)
-        {
-            continue;
-        }
-        let mut begun = agents.iter().filter(|(_, agent)| {
-            agent
-                .split_whitespace()
-                .any(|word| word.len() > short.len() && word.starts_with(&short))
-        });
-        let (Some(&(agent, ref folded)), None) = (begun.next(), begun.next()) else {
-            continue;
-        };
-        let root = spellings.root(index);
-        let apart = (0..spellings.rows.len()).any(|other| {
-            sense(&spellings.rows[other].text) == *folded && spellings.root(other) != root
-        });
-        if !apart {
-            joins.push((index, agent, spellings.rows[index].first));
-        }
-    }
-    for (index, agent, first) in joins {
-        let full = spellings.offer(agent, first, Standing::Given);
-        spellings.join(full, index);
-        spellings.rows[index].joined_by = Some(IdentityRule::ShortForm);
     }
 }
 
@@ -993,9 +923,6 @@ fn rewrite(
                 proposed_type,
                 false,
             );
-            if let Some(rule) = spellings.rows[occurrence.spelling].joined_by {
-                unified.record_identity_rule(rule);
-            }
             if unified
                 .record_resolved_name(&spellings.rows[referent.canonical].text)
                 .is_ok()

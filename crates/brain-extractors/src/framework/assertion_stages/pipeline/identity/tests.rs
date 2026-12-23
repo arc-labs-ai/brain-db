@@ -79,7 +79,6 @@ struct Slot {
     cited: String,
     name: String,
     kind: Option<&'static str>,
-    rule: Option<IdentityRule>,
 }
 
 /// Composes `facts` and `names` over `text`, grounds them against
@@ -238,7 +237,6 @@ fn ground_all(
                 name: name.map_or_else(|| cited.clone(), Into::into),
                 cited,
                 kind: kind_of(label),
-                rule: entity.identity_rule(),
             });
         }
     }
@@ -1695,7 +1693,6 @@ fn spelled_decisions(fixture: &SpellingFixture, word: &str) -> (Vec<Slot>, Vec<S
             cited: unspell(&slot.cited),
             name: unspell(&slot.name),
             kind: slot.kind,
-            rule: slot.rule,
         })
         .collect();
     decisions.sort_unstable_by(|left, right| {
@@ -1893,87 +1890,42 @@ fn short_form_identities(
 }
 
 #[test]
-fn a_short_form_of_a_declared_participants_name_is_that_person() {
-    // Chat and an on-call handoff: the speaker calls the one declared
-    // listener by the start of their name.
-    assert_eq!(
-        short_form_identities(
-            "Sounds great, Jo!",
+fn a_short_form_of_a_declared_participants_name_stays_its_own_referent_in_each_language() {
+    // Chat, an on-call handoff and a Japanese chat: a one-word name that
+    // begins exactly one declared participant's name is never joined to that
+    // participant by spelling alone.
+    for (text, creator, participants, short) in [
+        (
+            "Sounds great, Dan!",
             "Nate",
-            &["Joanna", "Nate"],
-            json!([kinded("recipient", "Jo", "Jo", "person")]),
-            &[detected("Jo", 0, "person", 0.99)],
-            "Jo",
+            &["Daniela", "Nate"][..],
+            "Dan",
         ),
-        [("Joanna".to_owned(), Some("person"))]
-    );
-    assert_eq!(
-        short_form_identities(
+        (
             "Thanks, Raj, the fix is live.",
-            "Mei Lin",
-            &["Rajesh Kumar"],
-            json!([kinded("recipient", "Raj", "Raj", "person")]),
-            &[detected("Raj", 0, "person", 0.95)],
-            "Raj",
-        ),
-        [("Rajesh Kumar".to_owned(), Some("person"))]
-    );
-}
-
-#[test]
-fn a_short_form_binding_records_its_rule_so_it_can_be_split_off() {
-    // Chat and an on-call handoff: the slot citing the short form carries
-    // the short-form rule; a slot naming another person by its own name does
-    // not.
-    for (text, creator, participants, short, full, other) in [
-        (
-            "Sounds great, Jo! Later Priya will call.",
-            "Nate",
-            &["Joanna", "Nate"][..],
-            "Jo",
-            "Joanna",
-            "Priya",
-        ),
-        (
-            "Thanks, Raj! Then Ana shipped it.",
             "Mei Lin",
             &["Rajesh Kumar"][..],
             "Raj",
-            "Rajesh Kumar",
-            "Ana",
+        ),
+        (
+            "健太、ありがとう!",
+            "さくら",
+            &["健太郎", "さくら"][..],
+            "健太",
         ),
     ] {
-        let source = chat(text, creator, participants);
-        let slots = ground_in(
-            text,
-            Some(&source),
-            brain_core::nodes::PrecedingTurns::none(),
-            &[detected(short, 0, "person", 0.95)],
-            vec![
-                fact(
-                    text.split('!').next().unwrap(),
-                    "thank",
-                    json!([kinded("recipient", short, short, "person")]),
-                    None,
-                ),
-                fact(
-                    text.split("! ").nth(1).unwrap().trim_end_matches('.'),
-                    "act",
-                    json!([kinded("subject", other, other, "person")]),
-                    None,
-                ),
-            ],
-            json!([]),
+        assert_eq!(
+            short_form_identities(
+                text,
+                creator,
+                participants,
+                json!([kinded("recipient", short, short, "person")]),
+                &[detected(short, 0, "person", 0.95)],
+                short,
+            ),
+            [(short.to_owned(), Some("person"))],
+            "{text}"
         );
-        let rules: Vec<_> = slots
-            .iter()
-            .map(|slot| (slot.cited.as_str(), slot.name.as_str(), slot.rule))
-            .collect();
-        assert!(
-            rules.contains(&(short, full, Some(IdentityRule::ShortForm))),
-            "{text}: {rules:?}"
-        );
-        assert!(rules.contains(&(other, other, None)), "{text}: {rules:?}");
     }
 }
 
@@ -2132,52 +2084,6 @@ fn a_possessor_the_composer_marks_as_holder_is_a_referent_in_each_language() {
             "{text}"
         );
     }
-}
-
-#[test]
-fn a_short_form_stays_its_own_person_when_another_name_or_individual_conflicts() {
-    // The memory names the fuller name as another person.
-    assert_eq!(
-        short_form_identities(
-            "Jo told Joe the news.",
-            "Ann",
-            &["Joe"],
-            json!([
-                kinded("subject", "Jo", "Jo", "person"),
-                kinded("recipient", "Joe", "Joe", "person")
-            ]),
-            &[
-                detected("Jo", 0, "person", 0.95),
-                detected("Joe", 0, "person", 0.95)
-            ],
-            "Jo",
-        ),
-        [("Jo".to_owned(), Some("person"))]
-    );
-    // Two declared individuals' names begin with it.
-    assert_eq!(
-        short_form_identities(
-            "Thanks, Jo!",
-            "Ann",
-            &["Joanna", "Josh"],
-            json!([kinded("recipient", "Jo", "Jo", "person")]),
-            &[detected("Jo", 0, "person", 0.95)],
-            "Jo",
-        ),
-        [("Jo".to_owned(), Some("person"))]
-    );
-    // The short form is itself a declared individual's name.
-    assert_eq!(
-        short_form_identities(
-            "Thanks, Jo!",
-            "Ann",
-            &["Jo", "Joanna"],
-            json!([kinded("recipient", "Jo", "Jo", "person")]),
-            &[detected("Jo", 0, "person", 0.95)],
-            "Jo",
-        ),
-        [("Jo".to_owned(), Some("person"))]
-    );
 }
 
 #[test]

@@ -7,12 +7,7 @@ use crate::executor::claim_text::{
     MatchedStatement, RelationClass, RelationLabel, StatedClaim, MAX_LABEL_CLASSES,
     MAX_LISTED_SOURCES, MAX_SOURCE_READS,
 };
-use crate::executor::resident_exact_recall_facets::admitted_quotes;
 use crate::executor::{recall_facets, RecallFacets, ResidentRecallRead};
-use brain_metadata::StepFar;
-use brain_protocol::ops::memory::OccurrenceQuote;
-
-use super::walk::WalkReport;
 use crate::executor::{RecallTraceSink, TraceRow};
 use crate::plan::recall::{RecallSlots, StatementBucket, StatementKindBudgets, StatementWork};
 use brain_core::nodes::PropertyValues;
@@ -1929,51 +1924,8 @@ fn render(
 pub struct RecallEvidence {
     claims: HashMap<StatementId, StatedClaim>,
     facets: RecallFacets,
-    walk: Option<RecalledWalk>,
     labels: ClaimLabels,
     omitted: EvidenceOmissions,
-}
-
-/// A recall's graph walk with what its paths state: each edge's claim in
-/// [`RecallEvidence::claim`], its relation and entities in
-/// [`RecallEvidence::labels`], and a quote of each evidence memory the
-/// reader may read.
-#[derive(Debug)]
-pub struct RecalledWalk {
-    report: WalkReport,
-    on_page: usize,
-    quotes: HashMap<MemoryId, OccurrenceQuote>,
-}
-
-impl RecalledWalk {
-    /// `report`, whose answer path placed `on_page` of its reserved
-    /// memories on the page.
-    #[must_use]
-    pub fn new(report: WalkReport, on_page: usize) -> Self {
-        Self {
-            report,
-            on_page,
-            quotes: HashMap::new(),
-        }
-    }
-
-    #[must_use]
-    pub fn report(&self) -> &WalkReport {
-        &self.report
-    }
-
-    /// How many of the answer path's reserved memories the page holds.
-    #[must_use]
-    pub const fn on_page(&self) -> usize {
-        self.on_page
-    }
-
-    /// The quote of an edge's evidence memory; `None` when the reader may not
-    /// read it or the deadline left it unread.
-    #[must_use]
-    pub fn quote(&self, memory: MemoryId) -> Option<&OccurrenceQuote> {
-        self.quotes.get(&memory)
-    }
 }
 
 /// Which parts of a recall's evidence a fault left out.
@@ -1984,14 +1936,12 @@ pub struct EvidenceOmissions {
 }
 
 impl RecallEvidence {
-    /// Describe each hit's matched statements, execute the aggregate `work`
-    /// planned and describe the paths of `walk`, over `read`. A walk whose
-    /// claims a fault left unreadable is left out whole.
+    /// Describe each hit's matched statements and execute the aggregate
+    /// `work` planned, over `read`.
     pub fn read<'h>(
         read: &ResidentRecallRead<'_>,
         work: Option<&RankedRecallWork>,
         hits: impl IntoIterator<Item = (&'h MemoryMetadata, &'h [MatchedStatement])>,
-        walk: Option<RecalledWalk>,
     ) -> Self {
         let mut evidence = Self::default();
         let mut reader = match EvidenceReader::open(read) {
@@ -2022,36 +1972,8 @@ impl RecallEvidence {
                 }
             }
         }
-        if let Some(mut walk) = walk {
-            match reader.walk_claims(walk.report(), &mut evidence.claims) {
-                Ok(quoted) => {
-                    let anchors = quoted.iter().map(|&(memory, far)| {
-                        (
-                            memory,
-                            far.and_then(|far| reader.labels.entity(far)?.name.as_deref()),
-                        )
-                    });
-                    match admitted_quotes(read, anchors, read.deadline().expires_at()) {
-                        Ok(quotes) => walk.quotes = quotes,
-                        Err(error) => {
-                            tracing::warn!(error = %error, "recall path quotes unreadable; quotes omitted");
-                        }
-                    }
-                    evidence.walk = Some(walk);
-                }
-                Err(error) => {
-                    tracing::warn!(error = %error, "recall paths unreadable; paths omitted");
-                }
-            }
-        }
         evidence.labels = reader.labels;
         evidence
-    }
-
-    /// The recall's graph walk; `None` when it walked none.
-    #[must_use]
-    pub fn walk(&self) -> Option<&RecalledWalk> {
-        self.walk.as_ref()
     }
 
     /// The structured claim of a matched statement; `None` when it was not
@@ -2130,43 +2052,6 @@ impl<'r, 'a> EvidenceReader<'r, 'a> {
             }
         }
         Ok(())
-    }
-
-    /// Describe every edge of `report`'s paths, labelling each edge's
-    /// entities as its first evidence memory, or else the path's first,
-    /// spells them. Returns each evidence memory with the entity the edge
-    /// reaches, in path order.
-    fn walk_claims(
-        &mut self,
-        report: &WalkReport,
-        claims: &mut HashMap<StatementId, StatedClaim>,
-    ) -> RecallResult<Vec<(MemoryId, Option<EntityId>)>> {
-        let mut quoted = Vec::new();
-        for path in report.paths() {
-            self.read.deadline().check()?;
-            let cited = path
-                .edges()
-                .iter()
-                .find_map(|edge| edge.evidence().first().copied());
-            if let (Some(cited), true) = (cited, path.edges().is_empty()) {
-                self.entity(path.anchor().entity(), cited)?;
-            }
-            for edge in path.edges() {
-                self.relation(edge.predicate())?;
-                let citing = edge.evidence().first().copied().or(cited);
-                if let (Some(citing), false) = (citing, claims.contains_key(&edge.statement())) {
-                    if let Some(claim) = self.claim(edge.statement(), citing)? {
-                        claims.insert(edge.statement(), claim);
-                    }
-                }
-                let far = match edge.to() {
-                    StepFar::Entity(entity) => Some(*entity),
-                    StepFar::Value(_) => None,
-                };
-                quoted.extend(edge.evidence().iter().map(|&memory| (memory, far)));
-            }
-        }
-        Ok(quoted)
     }
 
     /// `id` as stored, its labels named as `citing` spells them; `None` when
