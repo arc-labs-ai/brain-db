@@ -259,6 +259,25 @@ fn replacement_withdraws_unsupported_claims_and_keeps_independent_support() {
             .len(),
         1
     );
+    let logged_from_first = reader
+        .open_table(crate::statement::CELL_LOG_TABLE)
+        .unwrap()
+        .iter()
+        .unwrap()
+        .filter(|entry| {
+            let (_, value) = entry.as_ref().unwrap();
+            value
+                .value()
+                .entered
+                .evidence_inline
+                .iter()
+                .any(|e| e.memory_id_bytes == first.to_be_bytes())
+        })
+        .count();
+    assert_eq!(
+        logged_from_first, 0,
+        "a re-derived memory's earlier claims leave the cell log"
+    );
     let receipt = *applied.outcome().receipt();
     let replay = commit(&db, &record, 14).unwrap();
     assert_eq!(
