@@ -107,7 +107,7 @@
             },
             "symmetric": {
               "type": "boolean",
-              "description": "True when the relation holds the same with its two participants swapped (friend, married to, met, sibling of, collaborated with); false otherwise (parent of, reports to, owns, sister of)."
+              "description": "True when the relation holds the same with its two participants swapped, so stating it one way states it both ways (two drugs interacting, two firms merging); false when swapping changes the fact (a dependency, an ownership, a reporting line)."
             }
           },
           "required": [
@@ -380,11 +380,11 @@
         },
         "speech_act": {
           "type": "boolean",
-          "description": "True when the fact is only the conversational act the turn itself performs — greeting, thanking, apologising, asking, saying goodbye, addressing someone — including a conventional formula whose words are not meant literally (a greeting such as long time no see asserts no seeing), rather than a claim about the world; false for every claim, including what someone says they did, feel, plan or hold."
+          "description": "True when the fact is only the conversational act the turn itself performs — greeting, thanking, apologising, asking, saying goodbye, addressing someone — including a conventional formula whose literal meaning is not meant, which asserts nothing, rather than a claim about the world; false for every claim, including what someone says they did, feel, plan or hold."
         },
         "holding": {
           "type": "boolean",
-          "description": "True when the fact itself states that its subject has, keeps, owns, is related to or includes its object: a possession, a kinship, a membership or a part. False for every other relation, including liking, using, meeting, caring for or acting on something, which keeps its own predicate; false when unsure."
+          "description": "True when the fact itself states that its subject stands in a lasting relation to its object: a possession, a kinship, a membership or a part. False for every other relation, including an action on the object or an attitude toward it, which keeps its own predicate; false when unsure."
         }
       },
       "required": [
@@ -425,7 +425,7 @@
             },
             "kind": {
               "type": "string",
-              "description": "The kind of the referent the name names, from name_kinds, judged against the whole memory: a recurring meeting, a document or a device is a thing, not an organization; person is one individual human, so several people (friends, kids, some people) are no person and take no name unless the group has a proper name of its own, which makes it an organization. A referent no kind in name_kinds fits is not a referent to name: give it no name and keep its words as a literal."
+              "description": "The kind of the referent the name names, from name_kinds, judged against the whole memory: a recurring meeting, a document or a device is a thing, not an organization; person is one individual human, so several people are no person and take no name unless the group has a proper name of its own, which makes it an organization. A referent no kind in name_kinds fits is not a referent to name: give it no name and keep its words as a literal."
             },
             "ref": {
               "type": "string",
@@ -570,7 +570,7 @@
         },
         {
           "type": "object",
-          "description": "A role whose filler is a truth value the fact states (yes or no, on or off, done or not), typed as a JSON boolean.",
+          "description": "A role whose filler is a truth value the fact states, whether something holds, is on or is done, typed as a JSON boolean.",
           "properties": {
             "role": {
               "type": "string",

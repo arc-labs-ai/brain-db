@@ -565,8 +565,9 @@ struct Fact {
     /// Whether the fact is only the turn's own conversational act.
     #[serde(default)]
     speech_act: bool,
-    /// Whether the fact states that its subject has, keeps, owns, is related
-    /// to or includes its object; absent reads as not.
+    /// Whether the fact states that its subject stands in a lasting relation
+    /// to its object: a possession, a kinship, a membership or a part; absent
+    /// reads as not.
     #[serde(default)]
     holding: bool,
 }
