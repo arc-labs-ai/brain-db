@@ -521,11 +521,54 @@ async fn an_as_of_read_does_not_see_a_memory_recorded_after_it() {
     lab.stop().await;
 }
 
+/// A period a records rule states: its words as quoted and the length the
+/// composer types for them as an ISO 8601 duration.
+#[derive(Clone, Copy)]
+struct Period {
+    quote: &'static str,
+    iso: &'static str,
+}
+
+const NINETY_DAYS: Period = Period {
+    quote: "90 days",
+    iso: "P90D",
+};
+const SEVEN_YEARS: Period = Period {
+    quote: "7 years",
+    iso: "P7Y",
+};
+const THIRTY_DAYS: Period = Period {
+    quote: "30 days",
+    iso: "P30D",
+};
+
+impl Period {
+    /// The duration circumstance the compose contract asks for: the quoted
+    /// period with the composer's typed amount, unit and length.
+    fn circumstance(self) -> serde_json::Value {
+        let (value, unit) = self.quote.split_once(' ').unwrap();
+        json!({
+            "kind": "duration",
+            "quote": self.quote,
+            "quantity": {
+                "value": value, "high": null, "unit": unit, "bound": "exact",
+                "property": null, "duration": self.iso,
+            },
+        })
+    }
+}
+
 /// A records rule as the live composer shaped it (rule-execution
 /// retention-01): the rule's own `require` fact naming its content, and the
 /// retention fact holding the property, with the period either quoted as the
-/// object or only beside a restating object as a stated duration.
-fn records_rule(text: &str, period: &str, folded: bool, property: &str, verb: &str) -> Composition {
+/// object or only beside a restating object as a typed duration.
+fn records_rule(
+    text: &str,
+    period: Period,
+    folded: bool,
+    property: &str,
+    verb: &str,
+) -> Composition {
     let content = text
         .split_once(" requires ")
         .map(|(_, content)| content.trim_end_matches('.'))
@@ -537,14 +580,13 @@ fn records_rule(text: &str, period: &str, folded: bool, property: &str, verb: &s
         .modality("required")
         .at(Time::as_of("2026-12-22"));
     let retention = if folded {
-        retention.object(Role::literal("source records")).with(
-            "circumstances",
-            json!([{"kind": "duration", "quote": period}]),
-        )
+        retention
+            .object(Role::literal("source records"))
+            .with("circumstances", json!([period.circumstance()]))
     } else {
-        retention.object(Role::literal(period)).with(
+        retention.object(Role::literal(period.quote)).with(
             "circumstances",
-            json!([{"kind": "scope", "quote": "source records"}, {"kind": "duration", "quote": period}]),
+            json!([{"kind": "scope", "quote": "source records"}, period.circumstance()]),
         )
     };
     Composition::new()
@@ -565,7 +607,10 @@ fn records_rule(text: &str, period: &str, folded: bool, property: &str, verb: &s
         )
         .fact(retention)
         .name("Atlas", Kind::Thing)
-        .question("How long must Atlas source records be retained?", period)
+        .question(
+            "How long must Atlas source records be retained?",
+            period.quote,
+        )
         .contrast("Who painted the lighthouse?")
 }
 
@@ -580,7 +625,7 @@ async fn a_restated_rule_with_a_new_period_supersedes_the_old_period_in_one_cell
     let mut lab = Lab::boot(Setup::default()).await;
     lab.write(
         &Memory::new(RETAINED_90_DAYS).said_on("2026-12-20"),
-        &records_rule(RETAINED_90_DAYS, "90 days", false, RETENTION, "retain"),
+        &records_rule(RETAINED_90_DAYS, NINETY_DAYS, false, RETENTION, "retain"),
     )
     .await
     .settled();
@@ -588,7 +633,7 @@ async fn a_restated_rule_with_a_new_period_supersedes_the_old_period_in_one_cell
     // object and gave the period only as a duration beside them.
     lab.write(
         &Memory::new(RETAINED_7_YEARS).said_on("2026-12-21"),
-        &records_rule(RETAINED_7_YEARS, "7 years", true, RETENTION, "retain"),
+        &records_rule(RETAINED_7_YEARS, SEVEN_YEARS, true, RETENTION, "retain"),
     )
     .await
     .settled();
@@ -618,7 +663,7 @@ async fn a_different_period_of_the_same_records_never_supersedes_the_retention_p
     let mut lab = Lab::boot(Setup::default()).await;
     lab.write(
         &Memory::new(RETAINED_90_DAYS).said_on("2026-12-20"),
-        &records_rule(RETAINED_90_DAYS, "90 days", false, RETENTION, "retain"),
+        &records_rule(RETAINED_90_DAYS, NINETY_DAYS, false, RETENTION, "retain"),
     )
     .await
     .settled();
@@ -627,7 +672,7 @@ async fn a_different_period_of_the_same_records_never_supersedes_the_retention_p
         &Memory::new(deleted).said_on("2026-12-21"),
         &records_rule(
             deleted,
-            "30 days",
+            THIRTY_DAYS,
             true,
             "source records deletion period",
             "delete",
