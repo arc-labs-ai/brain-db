@@ -796,8 +796,8 @@ async fn execute_once(
     };
 
     // Recency ranking (soft, additive, RRF-scale). Only when the query
-    // carries a temporal signal — a temporal expression / explicit time
-    // filter (`temporal_pushdown`) or an `as_of` anchor — so timeless
+    // carries a temporal signal — a declared time window
+    // (`temporal_pushdown`) or an `as_of` anchor — so timeless
     // facts aren't penalised for being old. Reference point is the
     // `as_of` anchor when set, else wall-clock now. Folded into
     // `fused_score` BEFORE rerank so a fresh hit both enters the rerank
@@ -827,9 +827,8 @@ async fn execute_once(
         (filtered, None)
     };
 
-    // Merge / diversity stage — internal, router-decided. Runs only when
-    // the router detected list/aggregation intent (a set question), so a
-    // single-answer query is never re-ordered. Spreads near-duplicate
+    // Merge / diversity stage. Runs only when the caller declared a
+    // set-shaped `want`, so a single-answer query is never re-ordered. Spreads near-duplicate
     // members across the head before the caller's `top_k` cut, so a list
     // result is distinct items rather than paraphrases of the top one.
     #[cfg(not(feature = "rerank"))]

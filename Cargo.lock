@@ -586,7 +586,6 @@ dependencies = [
  "parking_lot",
  "proptest",
  "redb",
- "regex",
  "rustfft",
  "tempfile",
  "thiserror 1.0.69",

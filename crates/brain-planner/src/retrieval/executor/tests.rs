@@ -801,10 +801,10 @@ fn set_memory_created_at(metadata: &MetadataDb, slot: u64, created_at_unix_nanos
 /// reaches the caller with nothing on the wire to show it.
 ///
 /// Fixture: the semantic lane returns slot 1 at rank 1 and slot 2 at rank 2, so
-/// fusion ranks 1 above 2. Slot 1 keeps the seeded `created_at = 0` and slot 2
-/// is rewritten at wall-clock now, and the query text carries a temporal cue,
-/// so `apply_recency_boost` runs and lifts slot 2 over slot 1. No cross-encoder
-/// is loaded, so that reorder is the only thing in the bracket.
+/// fusion ranks 1 above 2. Slot 1 is created at the epoch and slot 2 at
+/// wall-clock now, and the request declares an open time window that keeps
+/// both, so `apply_recency_boost` runs and lifts slot 2 over slot 1. No
+/// cross-encoder is loaded, so that reorder is the only thing in the bracket.
 #[test]
 fn post_fusion_reorder_is_bracketed_with_no_cross_encoder() {
     let sem = MockSemantic::ok(vec![ranked_memory(1, 1, 0.95), ranked_memory(2, 2, 0.80)]);
@@ -819,10 +819,12 @@ fn post_fusion_reorder_is_bracketed_with_no_cross_encoder() {
         .duration_since(std::time::UNIX_EPOCH)
         .expect("clock")
         .as_nanos() as u64;
+    set_memory_created_at(ctx.metadata.as_ref(), 1, 1_000_000_000);
     set_memory_created_at(ctx.metadata.as_ref(), 2, now);
 
     let req = QueryRequest {
-        text: Some("what did we decide yesterday".into()),
+        text: Some("what did we decide".into()),
+        time_filter: Some(crate::retrieval::router::TimeRange::default()),
         retrievers: RetrieverSelection::Explicit(vec![Retriever::Semantic]),
         ..Default::default()
     };

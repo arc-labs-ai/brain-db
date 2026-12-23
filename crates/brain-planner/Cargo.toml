@@ -28,10 +28,6 @@ flume = { workspace = true }
 # We stay runtime-agnostic — the executor runs under whichever async
 # runtime the caller picks (Glommio in production, `block_on` in tests).
 futures-lite = { workspace = true }
-# Query router classification heuristics use regex over
-# query text (exact-id detection, Title-Case mention probe,
-# temporal expression detection).
-regex = { workspace = true }
 # Filter chain reads MetadataDb via a single redb
 # ReadTransaction shared across the five filters.
 redb = { workspace = true }

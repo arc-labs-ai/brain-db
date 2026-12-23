@@ -67,13 +67,6 @@ fn entity_anchored_plan() {
 }
 
 #[test]
-fn exact_id_plan_promotes_lexical() {
-    let p = plan(&req_with_text("ticket ACME-1247 broke prod")).expect("plan");
-    assert_eq!(weight_of(&p, Retriever::Lexical), Some(2.0));
-    assert_eq!(weight_of(&p, Retriever::Semantic), Some(0.5));
-}
-
-#[test]
 fn no_signal_returns_error() {
     let err = plan(&QueryRequest::default()).expect_err("no signal");
     assert!(matches!(err, PlanError::NoSignal));

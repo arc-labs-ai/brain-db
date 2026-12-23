@@ -32,8 +32,8 @@ in production, `block_on` in tests); every plan type is `Send + Sync`.
 ## Where it fits
 
 Depends on `brain-embed` (cue embedding), `brain-index` (ANN), `brain-metadata`
-(filters/lookups), and `brain-rerank` (post-fusion rerank), plus `regex` for
-query-router heuristics and `rustfft` for VSA. It is the engine `brain-ops`
+(filters/lookups), and `brain-rerank` (post-fusion rerank), plus `rustfft` for
+VSA. It is the engine `brain-ops`
 drives for every read and write operation.
 
 ## Exact-space RECALL

@@ -19,9 +19,8 @@
 //!   time gets full freshness. An absent or incomparable clock contributes
 //!   no boost.
 //! - **Gated on a temporal signal.** The executor applies the boost only
-//!   when the query carries an `as_of` anchor, an explicit time filter,
-//!   or cue text matching the router's temporal regex. A query with none
-//!   of those three is ranked without any recency term, so timeless
+//!   when the query carries an `as_of` anchor or a declared time window.
+//!   A query with neither is ranked without any recency term, so timeless
 //!   facts are never penalised for being old.
 //!
 //! Memory hits only. Statements and relations carry their own

@@ -5,8 +5,10 @@ use brain_core::StatementKind;
 
 use super::{
     classify_query, entity_cue_candidates, route, GraphAnchorMode, OverrideKind, QueryClass,
-    QueryRequest, RetrievalProfile, Retriever, RetrieverSelection, TimeRange, MAX_RETRIEVERS,
+    QueryRequest, RetrievalProfile, Retriever, RetrieverSelection, RoutingDecision, TimeRange,
+    MAX_RETRIEVERS,
 };
+use crate::resolution::Want;
 
 fn req_with_text(text: &str) -> QueryRequest {
     QueryRequest {
@@ -54,36 +56,11 @@ fn rule_1_with_text_also_adds_lexical() {
 }
 
 // ---------------------------------------------------------------------------
-// Rule 2 — exact-term.
+// Default free-text.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn rule_2_exact_id_promotes_lexical() {
-    let d = route(&req_with_text("ticket ACME-1247 broke prod"));
-    assert_eq!(retriever_weight(&d, Retriever::Lexical), Some(2.0));
-    assert_eq!(retriever_weight(&d, Retriever::Semantic), Some(0.5));
-    assert!(d.features.contains_exact_id);
-}
-
-#[test]
-fn rule_2_all_caps_tokens_promotes_lexical() {
-    let d = route(&req_with_text("ACME XYZ"));
-    assert!(d.features.is_all_caps_tokens);
-    assert_eq!(retriever_weight(&d, Retriever::Lexical), Some(2.0));
-}
-
-#[test]
-fn lowercase_text_doesnt_trigger_all_caps_path() {
-    let d = route(&req_with_text("acme xyz"));
-    assert!(!d.features.is_all_caps_tokens);
-}
-
-// ---------------------------------------------------------------------------
-// Rule 5 — default free-text.
-// ---------------------------------------------------------------------------
-
-#[test]
-fn rule_5_default_free_text_picks_semantic_lexical_only() {
+fn default_free_text_picks_semantic_lexical_only() {
     let d = route(&req_with_text("budget pushback"));
     assert_eq!(retriever_weight(&d, Retriever::Semantic), Some(1.0));
     // Semantic-led: a cue with no anchor and no exact term shares few words
@@ -117,11 +94,11 @@ fn no_text_no_anchor_leaves_graph_anchor_unset() {
 }
 
 // ---------------------------------------------------------------------------
-// Rule 3 + 4 — filter signals.
+// Filter signals.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn rule_3_time_filter_sets_temporal_pushdown() {
+fn time_filter_sets_temporal_pushdown() {
     let req = QueryRequest {
         text: Some("budget".into()),
         time_filter: Some(TimeRange {
@@ -136,14 +113,7 @@ fn rule_3_time_filter_sets_temporal_pushdown() {
 }
 
 #[test]
-fn rule_3_temporal_expression_in_text_also_sets_pushdown() {
-    let d = route(&req_with_text("meeting last week"));
-    assert!(d.features.contains_temporal_expression);
-    assert!(d.temporal_pushdown);
-}
-
-#[test]
-fn rule_4_type_filter_only_returns_empty_retrievers() {
+fn type_filter_only_returns_empty_retrievers() {
     let req = QueryRequest {
         kind_filter: vec![StatementKind::Fact],
         ..Default::default()
@@ -154,28 +124,11 @@ fn rule_4_type_filter_only_returns_empty_retrievers() {
 }
 
 // ---------------------------------------------------------------------------
-// Union semantics + 3-retriever cap.
+// 3-retriever cap.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn union_takes_max_weight_per_retriever() {
-    // Anchor → Rule 1: Graph=2.0, Semantic=1.0, Lexical=0.5.
-    // ACME-1247 → Rule 2: Lexical=2.0, Semantic=0.5.
-    // Max-weight union should yield: Graph=2.0, Semantic=1.0 (Rule 1 wins), Lexical=2.0.
-    let req = QueryRequest {
-        text: Some("see ACME-1247 in detail".into()),
-        entity_anchor: Some(EntityId::new()),
-        ..Default::default()
-    };
-    let d = route(&req);
-    assert_eq!(retriever_weight(&d, Retriever::Graph), Some(2.0));
-    assert_eq!(retriever_weight(&d, Retriever::Semantic), Some(1.0));
-    assert_eq!(retriever_weight(&d, Retriever::Lexical), Some(2.0));
-}
-
-#[test]
 fn at_most_three_retrievers() {
-    // Trigger Rule 1 (3 retrievers) + Rule 2 (2 retrievers).
     let req = QueryRequest {
         text: Some("Alice and Bob on ACME-1247".into()),
         entity_anchor: Some(EntityId::new()),
@@ -281,97 +234,6 @@ fn empty_request_returns_empty_decision() {
     assert!(!d.features.has_entity_anchor);
 }
 
-#[test]
-fn question_text_is_detected() {
-    let d = route(&req_with_text("who is Priya?"));
-    assert!(d.features.is_question);
-}
-
-#[test]
-fn title_case_mention_alone_does_not_select_graph() {
-    let d = route(&req_with_text("Alice met Bob in Paris"));
-    // The heuristic still fires (used for profile/classification)...
-    assert!(d.features.contains_entity_mention_heuristic);
-    // ...but a bare Title-Case mention is NOT a resolved entity anchor,
-    // so the graph lane is not selected. It falls to the default free-text
-    // path: semantic + lexical only.
-    assert_eq!(retriever_weight(&d, Retriever::Graph), None);
-    assert_eq!(retriever_weight(&d, Retriever::Semantic), Some(1.0));
-    assert_eq!(retriever_weight(&d, Retriever::Lexical), Some(0.5));
-}
-
-#[test]
-fn iso_date_triggers_temporal_expression() {
-    let d = route(&req_with_text("budget on 2024-03-15"));
-    assert!(d.features.contains_temporal_expression);
-    assert!(d.temporal_pushdown);
-}
-
-#[test]
-fn last_n_days_triggers_temporal_expression() {
-    let d = route(&req_with_text("meetings in the last 7 days"));
-    assert!(d.features.contains_temporal_expression);
-}
-
-#[test]
-fn iso_date_abutting_non_latin_text_triggers_temporal_expression() {
-    // No separator between the date and the surrounding script.
-    let d = route(&req_with_text("会議は2024-03-15でした"));
-    assert!(d.features.contains_temporal_expression);
-    assert!(d.temporal_pushdown);
-}
-
-#[test]
-fn numeral_and_marker_dates_trigger_temporal_expression() {
-    for text in [
-        "2024年5月3日の会議",
-        "2024年5月",
-        "2024년 5월 3일 회의",
-        "5月3日の会議",
-    ] {
-        let d = route(&req_with_text(text));
-        assert!(
-            d.features.contains_temporal_expression,
-            "{text} is a temporal cue"
-        );
-        assert!(d.temporal_pushdown, "{text} must push the time predicate");
-    }
-}
-
-#[test]
-fn bare_numerals_are_not_temporal_cues() {
-    // The last two carry a date marker, but the numeral abutting it is a
-    // longer run than a year or a month.
-    for text in [
-        "budget 20245",
-        "room 12345",
-        "no dates here",
-        "ticket 12024年",
-        "lot 112月3日",
-    ] {
-        let d = route(&req_with_text(text));
-        assert!(
-            !d.features.contains_temporal_expression,
-            "{text} is not a temporal cue"
-        );
-    }
-}
-
-#[test]
-fn exact_id_abutting_non_latin_text_is_detected() {
-    let d = route(&req_with_text("課題ABC-123です"));
-    assert!(d.features.contains_exact_id);
-    assert_eq!(d.query_class, QueryClass::ExactTerm);
-}
-
-// ---------------------------------------------------------------------------
-// E1 — Empty cue text + entity anchor only.
-//
-// "Text + anchor" picks all three retrievers; "anchor only" must
-// drop lexical entirely because there's no text signal to lex on,
-// and skip semantic's text-dependent weight too.
-// ---------------------------------------------------------------------------
-
 // ---------------------------------------------------------------------------
 // QueryClass + RetrievalProfile (W2.2 — adaptive top-K + weighted RRF).
 // ---------------------------------------------------------------------------
@@ -384,15 +246,6 @@ fn entity_anchored_profile_weights_graph_highest() {
     assert!(p.weights.graph > p.weights.semantic);
     assert!(p.weights.graph > p.weights.lexical);
     assert!(p.weights.graph > p.weights.temporal);
-}
-
-#[test]
-fn exact_term_profile_weights_lexical_highest() {
-    let p = RetrievalProfile::for_class(QueryClass::ExactTerm, 10);
-    assert_eq!(p.per_retriever_top_n, 100);
-    assert!(p.weights.lexical > p.weights.semantic);
-    assert!(p.weights.lexical > p.weights.graph);
-    assert!(p.weights.lexical > p.weights.temporal);
 }
 
 #[test]
@@ -427,12 +280,6 @@ fn classify_routes_entity_anchored_when_anchor_present() {
 }
 
 #[test]
-fn classify_routes_exact_term_when_only_id_token_in_text() {
-    let d = route(&req_with_text("ACME-1247"));
-    assert_eq!(d.query_class, QueryClass::ExactTerm);
-}
-
-#[test]
 fn classify_routes_paraphrase_for_freeform_lowercase_text() {
     let d = route(&req_with_text("how do i debug a flaky test"));
     assert_eq!(d.query_class, QueryClass::Paraphrase);
@@ -442,41 +289,6 @@ fn classify_routes_paraphrase_for_freeform_lowercase_text() {
 fn classify_routes_default_when_request_is_empty() {
     let d = route(&QueryRequest::default());
     assert_eq!(d.query_class, QueryClass::Default);
-}
-
-#[test]
-fn list_intent_fires_on_enumerative_cues() {
-    for cue in [
-        "list all the books she read",
-        "how many times did he visit berlin",
-        "what are her hobbies",
-        "name all of his coworkers",
-        "what kinds of music does she like",
-    ] {
-        let d = route(&req_with_text(cue));
-        assert!(d.list_intent, "expected list_intent for {cue:?}");
-    }
-    // Free-text list cue (no anchor / id) routes to the ListAggregation
-    // class with its wide pool.
-    let d = route(&req_with_text("list all the books she read"));
-    assert_eq!(d.query_class, QueryClass::ListAggregation);
-}
-
-#[test]
-fn list_intent_does_not_fire_on_single_answer_factoids() {
-    // The detector is precision-biased: these single-answer questions
-    // must NOT trip list handling (an earlier over-eager version
-    // regressed exactly this shape).
-    for cue in [
-        "what is her wife's name",
-        "when did he move to berlin",
-        "where does she work",
-        "who is his manager",
-        "how do i debug a flaky test",
-    ] {
-        let d = route(&req_with_text(cue));
-        assert!(!d.list_intent, "did NOT expect list_intent for {cue:?}");
-    }
 }
 
 #[test]
@@ -511,13 +323,184 @@ fn entity_anchor_without_text_selects_graph_and_semantic_only() {
 }
 
 #[test]
-fn entity_cue_candidates_extracts_title_case_spans() {
-    // Multi-word spans also emit their individual words, so a name that
-    // merged with a leading capital still resolves on its own.
+fn entity_cue_candidates_offer_every_word_span_longest_first() {
     assert_eq!(
-        entity_cue_candidates("What did Sarah say about the Phoenix Project?"),
-        vec!["What", "Sarah", "Phoenix Project", "Phoenix", "Project"],
+        entity_cue_candidates("did sarah lead phoenix?"),
+        vec![
+            "did sarah lead phoenix",
+            "did sarah lead",
+            "sarah lead phoenix",
+            "did sarah",
+            "sarah lead",
+            "lead phoenix",
+            "did",
+            "sarah",
+            "lead",
+            "phoenix",
+        ],
     );
-    // Lowercase queries name no Title-Case cue → nothing to resolve.
-    assert!(entity_cue_candidates("what did she say").is_empty());
+    // Casing decides nothing: a capitalised cue offers the same spans,
+    // spelled as written.
+    assert_eq!(
+        entity_cue_candidates("Did Sarah lead Phoenix?").len(),
+        entity_cue_candidates("did sarah lead phoenix?").len(),
+    );
+    // A script written without spaces offers its run whole.
+    assert_eq!(
+        entity_cue_candidates("「メトホルミン」"),
+        vec!["メトホルミン"]
+    );
+    assert!(entity_cue_candidates("  ?! ").is_empty());
+}
+
+#[test]
+fn entity_cue_candidates_are_bounded_per_query() {
+    let long = (0..200)
+        .map(|i| format!("w{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(entity_cue_candidates(&long).len(), super::CUE_SPANS_MAX);
+}
+
+// ---------------------------------------------------------------------------
+// Weights follow the declared `want` and time window, never the cue's words.
+// ---------------------------------------------------------------------------
+
+/// Cues in several languages and domains, with question marks, capitals,
+/// identifiers, dates, list and time words — none of which may move a weight.
+const CUES: &[&str] = &[
+    "budget pushback",
+    "What did Sarah say about the Phoenix Project?",
+    "list every incident from last week",
+    "how many times did he visit Berlin yesterday",
+    "ticket ACME-1247 broke prod",
+    "ACME XYZ",
+    "which patients on metformin had an HbA1c above 7% in 2024-03-15?",
+    "¿Quién firmó el contrato de arrendamiento con el inquilino?",
+    "Welche Klauseln regeln die Kündigung des Mietvertrags?",
+    "会議は2024年5月3日でしたか",
+    "2024년 5월 3일 회의에서 누가 발표했나요",
+    "fn parse_config() returns Err when the TOML key is missing",
+];
+
+const WANTS: &[Option<Want>] = &[
+    None,
+    Some(Want::Passages),
+    Some(Want::Singular),
+    Some(Want::Set),
+    Some(Want::Contested),
+    Some(Want::Scalar),
+];
+
+/// Everything the router decides that a cue's words could have moved.
+fn weights_of(d: &RoutingDecision) -> (Vec<(Retriever, f32)>, QueryClass, bool, bool) {
+    (
+        d.retrievers
+            .iter()
+            .map(|inv| (inv.retriever, inv.weight))
+            .collect(),
+        d.query_class,
+        d.list_intent,
+        d.temporal_pushdown,
+    )
+}
+
+fn request(text: &str, want: Option<Want>, time_filter: Option<TimeRange>) -> QueryRequest {
+    QueryRequest {
+        text: Some(text.into()),
+        want,
+        time_filter,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn cue_text_in_any_language_or_domain_routes_the_same_for_the_same_want() {
+    let window = Some(TimeRange {
+        from_unix_ms: Some(0),
+        to_unix_ms: Some(1_000),
+    });
+    for &want in WANTS {
+        for time_filter in [None, window] {
+            let expected = weights_of(&route(&request(CUES[0], want, time_filter)));
+            for cue in CUES {
+                assert_eq!(
+                    weights_of(&route(&request(cue, want, time_filter))),
+                    expected,
+                    "{cue:?} with want {want:?}, window {time_filter:?}",
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn set_shaped_want_selects_the_wide_pool_profile() {
+    for want in [Want::Set, Want::Contested, Want::Scalar] {
+        let d = route(&request("budget pushback", Some(want), None));
+        assert!(d.list_intent, "{want:?} is set-shaped");
+        assert!(d.features.wants_set);
+        assert_eq!(d.query_class, QueryClass::ListAggregation, "{want:?}");
+    }
+}
+
+#[test]
+fn single_answer_or_passage_want_routes_like_no_want() {
+    let none = weights_of(&route(&request("budget pushback", None, None)));
+    for want in [Want::Singular, Want::Passages] {
+        let d = route(&request("budget pushback", Some(want), None));
+        assert!(!d.list_intent, "{want:?} is not set-shaped");
+        assert_eq!(d.query_class, QueryClass::Paraphrase, "{want:?}");
+        assert_eq!(weights_of(&d), none, "{want:?}");
+    }
+}
+
+#[test]
+fn set_want_on_an_anchor_keeps_the_graph_profile_and_widens_the_pool() {
+    let req = QueryRequest {
+        text: Some("budget pushback".into()),
+        entity_anchor: Some(EntityId::new()),
+        want: Some(Want::Set),
+        ..Default::default()
+    };
+    let d = route(&req);
+    assert_eq!(d.query_class, QueryClass::EntityAnchored);
+    assert!(d.list_intent);
+    assert_eq!(retriever_weight(&d, Retriever::Graph), Some(2.0));
+}
+
+#[test]
+fn only_a_declared_time_window_pushes_the_temporal_predicate() {
+    let without = route(&request("what did we decide yesterday", None, None));
+    assert!(!without.temporal_pushdown);
+    let with = route(&request(
+        "budget pushback",
+        None,
+        Some(TimeRange {
+            from_unix_ms: Some(0),
+            to_unix_ms: None,
+        }),
+    ));
+    assert!(with.temporal_pushdown);
+}
+
+#[test]
+fn explicit_override_carries_the_declared_want_and_window() {
+    let req = QueryRequest {
+        text: Some("list every incident from last week".into()),
+        retrievers: RetrieverSelection::Explicit(vec![Retriever::Semantic]),
+        ..Default::default()
+    };
+    let d = route(&req);
+    assert!(!d.list_intent);
+    assert!(!d.temporal_pushdown);
+
+    let req = QueryRequest {
+        want: Some(Want::Set),
+        time_filter: Some(TimeRange::default()),
+        ..req
+    };
+    let d = route(&req);
+    assert!(d.list_intent);
+    assert!(d.temporal_pushdown);
 }

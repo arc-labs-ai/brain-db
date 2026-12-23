@@ -82,15 +82,18 @@ fn render_plan_post_filters_names_the_always_on_guards() {
     );
 }
 
-/// A temporal cue in the query text sets `temporal_pushdown`, which gates the
+/// A declared time window sets `temporal_pushdown`, which gates the
 /// post-fusion recency boost. The line names the stage that reorder comes from.
 #[test]
 fn render_plan_post_filters_names_recency_for_a_temporal_query() {
-    let req = req_with_text("what did we decide yesterday");
+    let req = QueryRequest {
+        time_filter: Some(TimeRange::default()),
+        ..req_with_text("budget")
+    };
     let qp = plan(&req).expect("plan");
     assert!(
         qp.routing.temporal_pushdown,
-        "fixture must carry a temporal cue"
+        "fixture must carry a time window"
     );
     assert!(
         !qp.routing.list_intent,
@@ -102,16 +105,19 @@ fn render_plan_post_filters_names_recency_for_a_temporal_query() {
     assert!(!line.contains("diversity"), "{line}");
 }
 
-/// List intent gates the merge/diversity stage, the other post-fusion reorder
-/// the plan selects.
+/// A set-shaped `want` gates the merge/diversity stage, the other post-fusion
+/// reorder the plan selects.
 #[test]
 fn render_plan_post_filters_names_diversity_for_a_list_query() {
-    let req = req_with_text("list every incident");
+    let req = QueryRequest {
+        want: Some(crate::resolution::Want::Set),
+        ..req_with_text("incident")
+    };
     let qp = plan(&req).expect("plan");
-    assert!(qp.routing.list_intent, "fixture must carry list intent");
+    assert!(qp.routing.list_intent, "fixture must carry a set want");
     assert!(
         !qp.routing.temporal_pushdown,
-        "fixture must not carry a temporal cue"
+        "fixture must not carry a time window"
     );
     let out = render_plan(&qp, &req);
     let line = post_filters_line(&out);

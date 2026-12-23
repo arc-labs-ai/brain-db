@@ -124,20 +124,8 @@ fn render_routing(s: &mut String, plan: &QueryPlan) {
     if f.has_entity_anchor {
         features.push("entity-anchor");
     }
-    if f.contains_exact_id {
-        features.push("exact-id");
-    }
-    if f.is_all_caps_tokens {
-        features.push("all-caps");
-    }
-    if f.is_question {
-        features.push("question");
-    }
-    if f.contains_entity_mention_heuristic {
-        features.push("entity-mention");
-    }
-    if f.contains_temporal_expression {
-        features.push("temporal-expr");
+    if f.wants_set {
+        features.push("want-set");
     }
     if f.has_time_filter {
         features.push("time-filter");

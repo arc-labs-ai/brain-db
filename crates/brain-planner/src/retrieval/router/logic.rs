@@ -1,15 +1,17 @@
 //! Rule-based query router.
 //!
-//! Given a [`QueryRequest`], classifies the query against a small set
-//! of features and selects retrievers + weights per the 5 routing
-//! rules. Output is a [`RoutingDecision`] consumed by the planner.
+//! Given a [`QueryRequest`], selects retrievers and weights from what the
+//! caller declared: the answer shape (`want`), the time window, an entity
+//! anchor and the filters. The cue text's words never change a weight, so a
+//! cue in any language or domain routes the same for the same declaration.
+//! Output is a [`RoutingDecision`] consumed by the planner.
 
 use std::collections::HashMap;
-use std::sync::LazyLock;
 
 use brain_core::StatementKind;
 use brain_core::{EntityId, PredicateId, SpaceId};
-use regex::Regex;
+
+use crate::resolution::Want;
 
 // ---------------------------------------------------------------------------
 // Constants.
@@ -18,45 +20,12 @@ use regex::Regex;
 /// Max retrievers selected by the auto router.
 pub const MAX_RETRIEVERS: usize = 3;
 
-/// Words that begin a question. Lowercased. Used to set
-/// `ClassificationFeatures::is_question`.
-const QUESTION_STARTS: &[&str] = &[
-    "what", "who", "where", "when", "why", "how", "does", "do ", "is ", "are ", "can ", "could ",
-];
+/// Longest word span, in words, offered to entity resolution as a cue.
+const CUE_SPAN_MAX_WORDS: usize = 4;
 
-// Regex literals are static-compiled via `LazyLock` so per-
-// query routing has zero compile cost.
-// An exact identifier (`ACME-1247`). The ASCII word boundary keeps the id
-// recognisable against text in any script (`課題ABC-123`) while refusing one
-// glued to a longer alphanumeric run.
-static EXACT_ID_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?-u:\b[A-Z][A-Z0-9]+-[0-9]+\b)").expect("invariant: literal"));
-static TITLE_CASE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)*\b").expect("invariant: literal")
-});
-// Enumerative / aggregation cues — the router's *internal* signal that
-// the caller is asking for a set ("list all X", "how many Y", "what are
-// the Z") rather than one fact. Never exposed on the wire; the client
-// just calls recall and the router decides. Precision-biased: a false
-// positive widens the pool and runs the merge/diversity stage over a
-// single-answer question, and an earlier over-eager detector regressed
-// such queries. Bare "what"/"who"/"how" are excluded.
-static LIST_INTENT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"\b(list|every|enumerate|how many|how much|all of|name (all|every|the)|which of|what are|what were|what kinds? of|what types? of)\b",
-    )
-    .expect("invariant: literal")
-});
-// Temporal cues that make the filter chain push the time predicate into the
-// retrievers. The date branches are numeral-keyed — an ISO date and a
-// numeral-and-marker date (`2024年5月`, `5월 3일`) — and bound by an ASCII word
-// boundary, so a date abutting text in any script is a cue.
-static TEMPORAL_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"\b(yesterday|today|tomorrow|last\s+(week|month|year|\d+\s+days?|\d+\s+weeks?|\d+\s+months?)|next\s+(week|month|year))\b|(?-u:\b[0-9]{4}-[0-9]{2}-[0-9]{2}\b)|(?-u:\b[0-9]{4})\s*[年년]|(?-u:\b[0-9]{1,2})\s*[月월]\s*[0-9]{1,2}\s*[日일]",
-    )
-    .expect("invariant: literal")
-});
+/// Most cue spans one query offers to entity resolution; bounds the resolver
+/// lookups a single query can cost.
+const CUE_SPANS_MAX: usize = 64;
 
 // ---------------------------------------------------------------------------
 // Public types.
@@ -91,6 +60,10 @@ pub struct QueryRequest {
     /// "current state" query. The retrieval query API and admin tooling
     /// expose this selector.
     pub as_of_record_time_unix_nanos: Option<u64>,
+    /// The answer shape the caller declared. A set-shaped `want` (`Set`,
+    /// `Contested`, `Scalar`) widens each retriever's pool and spreads
+    /// near-duplicates; `None`, `Singular` and `Passages` route alike.
+    pub want: Option<Want>,
     pub limit: u32,
     pub retrievers: RetrieverSelection,
     pub fusion_config: Option<FusionConfig>,
@@ -148,28 +121,20 @@ impl Default for PerRetrieverWeights {
 }
 
 /// Coarse query class used to pick a [`RetrievalProfile`]. The
-/// router derives this from the same features it uses for
-/// rule-routing; the planner reads it to pick adaptive top-K and
-/// per-retriever weights.
+/// router derives this from the request's declarations; the planner
+/// reads it to pick adaptive top-K and per-retriever weights.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueryClass {
-    /// Caller supplied an `EntityId` anchor, or the text contains
-    /// a Title-Case mention strong enough to be treated as one.
-    /// The graph retriever is the precision driver and carries this
-    /// class's heaviest weight.
+    /// Caller supplied an `EntityId` anchor. The graph retriever is the
+    /// precision driver and carries this class's heaviest weight.
     EntityAnchored,
-    /// Text contains an exact identifier (`ACME-1247`) or all-caps
-    /// tokens. Lexical match is more reliable than semantic.
-    ExactTerm,
-    /// Free-form natural language with no exact-term or anchor
-    /// signal. Semantic embedding carries the weight.
+    /// Cue text with no anchor and a single-answer or passage `want`.
+    /// Semantic embedding carries the weight.
     Paraphrase,
-    /// Free-text query with enumerative intent ("list all X", "how many
-    /// Y"), matched by `LIST_INTENT_RE`. Weighted like Paraphrase, but
-    /// list intent raises the per-retriever pool ceiling from
+    /// Cue text with no anchor and a set-shaped `want`. Weighted like
+    /// Paraphrase, but the per-retriever pool ceiling rises from
     /// `MAX_TOP_N` to `LIST_MAX_TOP_N`, so set members that rank deep
-    /// still reach fusion. A purely internal classification — the client
-    /// never asks for it.
+    /// still reach fusion.
     ListAggregation,
     /// Everything else — used when no other class fits and as the
     /// fallback for empty / filter-only queries.
@@ -211,16 +176,6 @@ impl RetrievalProfile {
                 per_retriever_top_n: 50,
                 final_top_k: requested_top_k,
             },
-            QueryClass::ExactTerm => Self {
-                weights: PerRetrieverWeights {
-                    semantic: 1.0,
-                    lexical: 2.0,
-                    graph: 0.7,
-                    temporal: 0.5,
-                },
-                per_retriever_top_n: 100,
-                final_top_k: requested_top_k,
-            },
             QueryClass::Paraphrase => Self {
                 weights: PerRetrieverWeights {
                     semantic: 1.5,
@@ -228,9 +183,8 @@ impl RetrievalProfile {
                     // semantic ordering, and stays non-zero because it reaches
                     // rows the semantic pool does not. A cue whose own terms
                     // reach only a small slice of the corpus is served worse by
-                    // this weighting than by `ExactTerm`'s, and the router has
-                    // no corpus signal to tell the two apart: one weight serves
-                    // both shapes.
+                    // this weighting, and the router has no corpus signal to
+                    // tell the two apart: one weight serves both shapes.
                     lexical: 0.5,
                     // The unanchored memory-rider is a weak,
                     // lower-precision signal; keep it from swaying the
@@ -266,22 +220,19 @@ impl RetrievalProfile {
 }
 
 /// Classify a request into a single [`QueryClass`]. The priority
-/// is: entity anchor or Title-Case mention → `EntityAnchored`;
-/// exact-id or all-caps tokens → `ExactTerm`; free text → `Paraphrase`;
-/// no text + no anchor → `Default`. Filter-only requests fall to
-/// `Default` because no retriever signal is left to weight.
+/// is: entity anchor → `EntityAnchored`; cue text with a set-shaped
+/// `want` → `ListAggregation`; other cue text → `Paraphrase`; no text
+/// and no anchor → `Default`. Filter-only requests fall to `Default`
+/// because no retriever signal is left to weight.
 #[must_use]
 pub fn classify_query(features: &ClassificationFeatures) -> QueryClass {
-    if features.has_entity_anchor || features.contains_entity_mention_heuristic {
-        // Entity-anchored queries keep their graph-led profile even when
-        // they also read as a list ("what movies did X make"); the
+    if features.has_entity_anchor {
+        // An anchored set request keeps the graph-led profile; the
         // coverage + merge ride the orthogonal `list_intent` flag, not
         // the class.
         QueryClass::EntityAnchored
-    } else if features.contains_exact_id || features.is_all_caps_tokens {
-        QueryClass::ExactTerm
     } else if features.has_text {
-        if features.is_list_intent {
+        if features.wants_set {
             QueryClass::ListAggregation
         } else {
             QueryClass::Paraphrase
@@ -320,11 +271,10 @@ pub struct RoutingDecision {
     /// Coarse classification used downstream to pick adaptive
     /// top-K and per-retriever weights via [`RetrievalProfile`].
     pub query_class: QueryClass,
-    /// Detected list/aggregation intent ("list all X", "how many Y").
-    /// Orthogonal to `query_class` so it also fires on entity-anchored
-    /// list queries. Purely server-internal — the executor reads it to
-    /// run the coverage + merge/diversity stage. The client never sees
-    /// or sets it.
+    /// The caller declared a set-shaped `want`. Orthogonal to
+    /// `query_class` so it also holds on entity-anchored set requests.
+    /// The planner widens each pool for it and the executor runs the
+    /// merge/diversity stage.
     pub list_intent: bool,
 }
 
@@ -353,24 +303,30 @@ pub enum GraphAnchorMode {
     MemoryFromEntityCue(EntityId),
 }
 
-/// Extract candidate entity-name cues from query text: maximal
-/// Title-Case spans (`"Sarah"`, `"Phoenix Project"`), plus the
-/// individual words of any multi-word span. The split matters because
-/// the regex greedily merges consecutive capitals — a name after a
-/// sentence-initial capital ("Did Sarah") would otherwise hide inside a
-/// span that resolves to nothing; emitting "Sarah" on its own recovers
-/// it. The executor resolves these against the canonical-name index, so
-/// a cue that names no entity simply resolves to nothing and is ignored;
-/// resolution there is the real precision gate.
+/// Every contiguous span of up to [`CUE_SPAN_MAX_WORDS`] whitespace-separated
+/// words in the cue, longest first, each word trimmed of leading and trailing
+/// non-alphanumeric characters, without duplicates and at most
+/// [`CUE_SPANS_MAX`] of them. A span is only a candidate: the executor resolves
+/// each against the space's stored entity names, and a span that names no
+/// stored entity resolves to nothing. The stored names are the precision gate;
+/// the span's spelling, casing and language decide nothing.
 #[must_use]
 pub fn entity_cue_candidates(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for m in TITLE_CASE_RE.find_iter(text) {
-        let span = m.as_str();
-        out.push(span.to_string());
-        let words: Vec<&str> = span.split_whitespace().collect();
-        if words.len() > 1 {
-            out.extend(words.into_iter().map(str::to_string));
+    let words: Vec<&str> = text
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
+        .filter(|w| !w.is_empty())
+        .collect();
+    let mut out: Vec<String> = Vec::new();
+    for len in (1..=CUE_SPAN_MAX_WORDS.min(words.len())).rev() {
+        for window in words.windows(len) {
+            let span = window.join(" ");
+            if !out.contains(&span) {
+                out.push(span);
+                if out.len() == CUE_SPANS_MAX {
+                    return out;
+                }
+            }
         }
     }
     out
@@ -388,9 +344,9 @@ pub enum OverrideKind {
     Explicit,
 }
 
-/// Features extracted from the request — the router's decision input.
-/// EXPLAIN reports the features that drove the routing decision; not
-/// every field here reaches it.
+/// The request's declarations — the router's decision input. Every
+/// field comes from a request field; none is read from the cue's words.
+/// EXPLAIN reports each one that is set.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClassificationFeatures {
     pub has_text: bool,
@@ -398,18 +354,9 @@ pub struct ClassificationFeatures {
     pub has_time_filter: bool,
     pub has_type_filter: bool,
     pub has_predicate_filter: bool,
-    pub contains_exact_id: bool,
-    pub is_all_caps_tokens: bool,
-    /// Cue text is at most four whitespace tokens and contains no `?`.
-    /// Nothing reads it: no routing rule, no profile, no filter and not
-    /// EXPLAIN. It is computed on every classified query and discarded.
-    pub is_short_and_noun_heavy: bool,
-    pub is_question: bool,
-    pub contains_entity_mention_heuristic: bool,
-    pub contains_temporal_expression: bool,
-    /// Cue text carries enumerative / aggregation intent (matches
-    /// `LIST_INTENT_RE`). Server-internal signal only.
-    pub is_list_intent: bool,
+    /// The caller declared a set-shaped `want` (`Set`, `Contested` or
+    /// `Scalar`).
+    pub wants_set: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -465,10 +412,10 @@ pub fn route(req: &QueryRequest) -> RoutingDecision {
                 weight: 1.0,
             })
             .collect();
-        let temporal_pushdown = features.has_time_filter || features.contains_temporal_expression;
+        let temporal_pushdown = features.has_time_filter;
         let graph_anchor_mode = pick_graph_anchor_mode(&retrievers, &features);
         let query_class = classify_query(&features);
-        let list_intent = features.is_list_intent;
+        let list_intent = features.wants_set;
         return RoutingDecision {
             features,
             retrievers,
@@ -483,13 +430,8 @@ pub fn route(req: &QueryRequest) -> RoutingDecision {
     // Auto routing — union of matching rules with max-weight.
     let mut weights: HashMap<Retriever, f32> = HashMap::new();
 
-    // Rule 1: entity-anchored. The graph lane walks the entity graph from a
-    // resolved entity id, so it only fires on a real anchor. A bare
-    // Title-Case mention is not one — honouring it alone routed nearly every
-    // capitalized question (incl. sentence-initial "When"/"What") into the
-    // graph-dominant profile, and the unanchored memory-edge walk then buried
-    // direct semantic/lexical hits. Resolving cue mentions to anchors and a
-    // capped graph tie-breaker are deferred follow-ups.
+    // Rule 1: entity-anchored. The graph lane walks the entity graph from
+    // the caller's entity id, so it fires only on a declared anchor.
     if features.has_entity_anchor {
         upsert_max(&mut weights, Retriever::Graph, 2.0);
         upsert_max(&mut weights, Retriever::Semantic, 1.0);
@@ -498,22 +440,13 @@ pub fn route(req: &QueryRequest) -> RoutingDecision {
         }
     }
 
-    // Rule 2: exact-term.
-    if features.contains_exact_id || features.is_all_caps_tokens {
-        upsert_max(&mut weights, Retriever::Lexical, 2.0);
-        upsert_max(&mut weights, Retriever::Semantic, 0.5);
-    }
-
-    // Rule 5: default free-text — semantic + lexical only. No graph rider:
-    // the unanchored memory-edge walk it used to pull in returned
-    // low-precision neighbour memories that outranked direct semantic/lexical
-    // hits. Similar-memory recall is the semantic retriever's job.
+    // Rule 2: default free-text — semantic + lexical only, no graph lane.
+    // Similar-memory recall is the semantic retriever's job.
     //
-    // A cue that reached this rule carries no anchor and no exact term.
-    // Lexical ranks within its own lane without displacing the semantic
-    // ordering, and stays non-zero because it still reaches rows the semantic
-    // pool does not. The `Paraphrase` and
-    // `ListAggregation` profiles carry the same weight: the planner takes the
+    // A cue that reached this rule carries no anchor. Lexical ranks within
+    // its own lane without displacing the semantic ordering, and stays
+    // non-zero because it still reaches rows the semantic pool does not. The
+    // `Paraphrase` and `ListAggregation` profiles carry the same weight: the planner takes the
     // MAXIMUM of the rule's weight and the profile's, so raising either one
     // alone raises the lane.
     if weights.is_empty() && features.has_text {
@@ -521,8 +454,10 @@ pub fn route(req: &QueryRequest) -> RoutingDecision {
         upsert_max(&mut weights, Retriever::Lexical, 0.5);
     }
 
-    // Rules 3 + 4 add no retrievers — they signal the filter chain.
-    let temporal_pushdown = features.has_time_filter || features.contains_temporal_expression;
+    // The time window and the type filter add no retrievers — they signal
+    // the filter chain. Only a declared time window pushes the temporal
+    // predicate.
+    let temporal_pushdown = features.has_time_filter;
 
     // Cap at MAX_RETRIEVERS by weight descending; stable
     // tie-break by retriever discriminant order.
@@ -541,7 +476,7 @@ pub fn route(req: &QueryRequest) -> RoutingDecision {
 
     let graph_anchor_mode = pick_graph_anchor_mode(&retrievers, &features);
     let query_class = classify_query(&features);
-    let list_intent = features.is_list_intent;
+    let list_intent = features.wants_set;
     RoutingDecision {
         features,
         retrievers,
@@ -584,43 +519,14 @@ fn pick_graph_anchor_mode(
 // ---------------------------------------------------------------------------
 
 fn classify(req: &QueryRequest) -> ClassificationFeatures {
-    let mut f = ClassificationFeatures {
+    ClassificationFeatures {
         has_text: req.text.is_some(),
         has_entity_anchor: req.entity_anchor.is_some(),
         has_time_filter: req.time_filter.is_some(),
         has_type_filter: !req.kind_filter.is_empty(),
         has_predicate_filter: !req.predicate_filter.is_empty(),
-        ..Default::default()
-    };
-
-    if let Some(text) = req.text.as_deref() {
-        let trimmed = text.trim();
-        let lower = trimmed.to_lowercase();
-
-        f.contains_exact_id = EXACT_ID_RE.is_match(trimmed);
-
-        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-        f.is_all_caps_tokens = !tokens.is_empty()
-            && tokens.iter().all(|w| {
-                w.chars()
-                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '-' || c == '_')
-                    && w.chars()
-                        .any(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
-            });
-
-        f.is_short_and_noun_heavy = tokens.len() <= 4 && !trimmed.contains('?');
-
-        f.is_question =
-            trimmed.contains('?') || QUESTION_STARTS.iter().any(|q| lower.starts_with(q));
-
-        f.contains_entity_mention_heuristic = TITLE_CASE_RE.is_match(trimmed);
-
-        f.contains_temporal_expression = TEMPORAL_RE.is_match(&lower);
-
-        f.is_list_intent = LIST_INTENT_RE.is_match(&lower);
+        wants_set: matches!(req.want, Some(Want::Set | Want::Contested | Want::Scalar)),
     }
-
-    f
 }
 
 fn upsert_max(weights: &mut HashMap<Retriever, f32>, r: Retriever, w: f32) {
