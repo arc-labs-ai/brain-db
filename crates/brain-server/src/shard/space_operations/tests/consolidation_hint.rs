@@ -1,5 +1,5 @@
-//! The consolidation hint of one space: a link record with a strong
-//! similarity edge marks the space before it reaches the WAL, and a weak one
+//! The consolidation hint of one space: a link record carrying a similarity
+//! edge marks the space before it reaches the WAL, and a record without one
 //! leaves it unmarked.
 
 use brain_metadata::{
@@ -24,13 +24,23 @@ fn batch(fixture: &Fixture, weight: f32) -> SpaceLinkBatch {
         None,
     )
     .unwrap();
+    sources(fixture, linked)
+}
+
+/// Neither memory has a similarity peer.
+fn unlinked_batch(fixture: &Fixture) -> SpaceLinkBatch {
+    sources(fixture, SourceLinks::empty(fixture.memory(1)).unwrap())
+}
+
+/// A record of `first` and memory 2 with nothing to link.
+fn sources(fixture: &Fixture, first: SourceLinks) -> SpaceLinkBatch {
     let unlinked = SourceLinks::empty(fixture.memory(2)).unwrap();
     SpaceLinkBatch::new(
         fixture.first,
         fixture.namespace,
         [0x4C; 16],
         100,
-        vec![linked, unlinked],
+        vec![first, unlinked],
     )
     .unwrap()
 }
@@ -95,7 +105,7 @@ async fn queued(fixture: &Fixture, owner: &Arc<SpaceOperations>) -> Vec<MemoryId
 }
 
 #[test]
-fn strong_similarity_marks_the_consolidation_hint_before_the_wal() {
+fn a_similarity_edge_marks_the_consolidation_hint_before_the_wal() {
     let fixture = Fixture::new();
     run_on_shard(move || async move {
         let (owner, drain) = fixture.owner();
@@ -113,12 +123,12 @@ fn strong_similarity_marks_the_consolidation_hint_before_the_wal() {
 }
 
 #[test]
-fn weak_similarity_leaves_the_consolidation_hint_unset() {
+fn a_record_without_a_similarity_edge_leaves_the_consolidation_hint_unset() {
     let fixture = Fixture::new();
     run_on_shard(move || async move {
         let (owner, drain) = fixture.owner();
         let (before_apply, applied) =
-            hinted_around_link(&fixture, &owner, &drain, batch(&fixture, 0.5)).await;
+            hinted_around_link(&fixture, &owner, &drain, unlinked_batch(&fixture)).await;
         assert!(before_apply.is_empty() && applied.is_empty());
         assert!(queued(&fixture, &owner).await.is_empty());
         owner.close().await;
