@@ -1,0 +1,5230 @@
+{
+ "medical": {
+  "lang": "en",
+  "source": "note",
+  "creator": "Dr. Okafor",
+  "participants": [],
+  "respell": [
+   [
+    "DNA",
+    "QVX"
+   ],
+   [
+    "dna",
+    "qvx"
+   ],
+   [
+    "metformin",
+    "zorbaxtul"
+   ],
+   [
+    "Metformin",
+    "Zorbaxtul"
+   ],
+   [
+    "BRCA1",
+    "KWZP7"
+   ],
+   [
+    "brca1",
+    "kwzp7"
+   ],
+   [
+    "she",
+    "vlo"
+   ],
+   [
+    "She",
+    "Vlo"
+   ],
+   [
+    "her",
+    "wox"
+   ],
+   [
+    "Her",
+    "Wox"
+   ],
+   [
+    "patient",
+    "qorbnex"
+   ],
+   [
+    "sister",
+    "plimbo"
+   ]
+  ],
+  "memories": [
+   {
+    "speaker": "Dr. Okafor",
+    "text": "Maria Lopez, 54, came in for her diabetes review. The patient reports she has been taking metformin 500 mg twice daily.",
+    "composition": {
+     "assertions": [
+      {
+       "id": null,
+       "quote": "Maria Lopez, 54",
+       "predicate": {
+        "base_form": "be",
+        "definition": "have a stated age",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "Maria Lopez",
+         "name": "Maria Lopez",
+         "ref": "named",
+         "holder": null,
+         "class": null,
+         "kind": "person"
+        },
+        {
+         "role": "object",
+         "quote": "54",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": {
+        "name": "age",
+        "values": "one",
+        "known": null
+       },
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "Maria Lopez, 54, came in for her diabetes review",
+       "predicate": {
+        "base_form": "come in",
+        "definition": "arrive for a visit",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "Maria Lopez",
+         "name": "Maria Lopez",
+         "ref": "named",
+         "holder": null,
+         "class": null,
+         "kind": "person"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "her diabetes review",
+       "predicate": {
+        "base_form": "have",
+        "definition": "have a medical condition",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "her",
+         "name": "Maria Lopez",
+         "ref": "pro_form",
+         "holder": null,
+         "class": null,
+         "kind": "person"
+        },
+        {
+         "role": "object",
+         "quote": "diabetes",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": {
+        "name": "medical condition",
+        "values": "many",
+        "known": null
+       },
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "The patient reports she has been taking metformin 500 mg twice daily",
+       "predicate": {
+        "base_form": "report",
+        "definition": "communicate information about one's own care",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "The patient",
+         "name": "Maria Lopez",
+         "ref": "described",
+         "holder": null,
+         "class": null,
+         "kind": "person"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "she has been taking metformin 500 mg twice daily",
+       "predicate": {
+        "base_form": "take",
+        "definition": "use a medication by administering a dose to oneself",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "she",
+         "name": "Maria Lopez",
+         "ref": "pro_form",
+         "holder": null,
+         "class": null,
+         "kind": "person"
+        },
+        {
+         "role": "object",
+         "quote": "metformin",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      }
+     ],
+     "questions": [],
+     "contrast_questions": [],
+     "names": [
+      {
+       "name": "Maria Lopez",
+       "kind": "person"
+      }
+     ]
+    },
+    "detected": [
+     {
+      "words": "metformin 500 mg",
+      "kind": "thing"
+     }
+    ]
+   },
+   {
+    "speaker": "Dr. Okafor",
+    "text": "Genetic testing found a pathogenic BRCA1 variant in her DNA. She was referred to oncology genetics.",
+    "composition": {
+     "assertions": [
+      {
+       "id": null,
+       "quote": "Genetic testing found a pathogenic BRCA1 variant in her DNA",
+       "predicate": {
+        "base_form": "find",
+        "definition": "detect through testing",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "Genetic testing",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        },
+        {
+         "role": "object",
+         "quote": "a pathogenic BRCA1 variant",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "She was referred to oncology genetics",
+       "predicate": {
+        "base_form": "refer",
+        "definition": "direct a patient to a specialist service",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "object",
+         "quote": "She",
+         "name": "Maria Lopez",
+         "ref": "pro_form",
+         "holder": null,
+         "class": null,
+         "kind": "person"
+        },
+        {
+         "role": "destination",
+         "quote": "oncology genetics",
+         "name": "oncology genetics",
+         "ref": "named",
+         "holder": null,
+         "class": null,
+         "kind": "organization"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      }
+     ],
+     "questions": [],
+     "contrast_questions": [],
+     "names": [
+      {
+       "name": "oncology genetics",
+       "kind": "organization"
+      }
+     ]
+    },
+    "detected": [
+     {
+      "words": "BRCA1",
+      "kind": "thing"
+     }
+    ]
+   },
+   {
+    "speaker": "Dr. Okafor",
+    "text": "DNA from the saliva sample was sequenced again; it confirmed the BRCA1 result.",
+    "composition": {
+     "assertions": [
+      {
+       "id": null,
+       "quote": "DNA from the saliva sample was sequenced again",
+       "predicate": {
+        "base_form": "sequence",
+        "definition": "determine the order of nucleotides in DNA",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "object",
+         "quote": "DNA",
+         "name": "DNA",
+         "ref": "named",
+         "holder": null,
+         "class": null,
+         "kind": "thing"
+        },
+        {
+         "role": "origin",
+         "quote": "the saliva sample",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "sequenced again",
+       "predicate": {
+        "base_form": "sequence",
+        "definition": "determine the order of nucleotides in DNA",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "object",
+         "quote": "DNA",
+         "name": "DNA",
+         "ref": "named",
+         "holder": null,
+         "class": null,
+         "kind": "thing"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "it confirmed the BRCA1 result",
+       "predicate": {
+        "base_form": "confirm",
+        "definition": "verify an earlier result",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "object",
+         "quote": "the BRCA1 result",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      }
+     ],
+     "questions": [],
+     "contrast_questions": [],
+     "names": [
+      {
+       "name": "DNA",
+       "kind": "thing"
+      }
+     ]
+    },
+    "detected": [
+     {
+      "words": "BRCA1",
+      "kind": "thing"
+     }
+    ]
+   },
+   {
+    "speaker": "Dr. Okafor",
+    "text": "The patient said metformin upsets her stomach, so we switched it to the extended-release form.",
+    "composition": {
+     "assertions": [
+      {
+       "id": null,
+       "quote": "The patient said metformin upsets her stomach",
+       "predicate": {
+        "base_form": "say",
+        "definition": "report in words",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "The patient",
+         "name": "Maria Lopez",
+         "ref": "described",
+         "holder": null,
+         "class": null,
+         "kind": "person"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "metformin upsets her stomach",
+       "predicate": {
+        "base_form": "upset",
+        "definition": "cause digestive discomfort",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "metformin",
+         "name": "metformin",
+         "ref": "named",
+         "holder": null,
+         "class": null,
+         "kind": "thing"
+        },
+        {
+         "role": "object",
+         "quote": "her stomach",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "we switched it to the extended-release form",
+       "predicate": {
+        "base_form": "switch",
+        "definition": "change to a different formulation",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "object",
+         "quote": "it",
+         "name": "metformin",
+         "ref": "pro_form",
+         "holder": null,
+         "class": null,
+         "kind": "thing"
+        },
+        {
+         "role": "destination",
+         "quote": "the extended-release form",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "switched it to the extended-release form",
+       "predicate": {
+        "base_form": "be",
+        "definition": "have a specified medication formulation",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "it",
+         "name": "metformin",
+         "ref": "pro_form",
+         "holder": null,
+         "class": null,
+         "kind": "thing"
+        },
+        {
+         "role": "object",
+         "quote": "the extended-release form",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": {
+        "name": "formulation",
+        "values": "one",
+        "known": null
+       },
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      }
+     ],
+     "questions": [],
+     "contrast_questions": [],
+     "names": [
+      {
+       "name": "metformin",
+       "kind": "thing"
+      }
+     ]
+    },
+    "detected": []
+   },
+   {
+    "speaker": "Dr. Okafor",
+    "text": "Her sister also carries the variant. They both started annual MRI screening.",
+    "composition": {
+     "assertions": [
+      {
+       "id": null,
+       "quote": "Her sister",
+       "predicate": {
+        "base_form": "related_to",
+        "definition": "be associated in a way the source does not state",
+        "symmetric": true
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "sister",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        },
+        {
+         "role": "object",
+         "quote": "Her",
+         "name": "Maria Lopez",
+         "ref": "pro_form",
+         "holder": null,
+         "class": null,
+         "kind": "person"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "Her sister also carries the variant",
+       "predicate": {
+        "base_form": "carry",
+        "definition": "have a genetic variant in one's DNA",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "sister",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        },
+        {
+         "role": "object",
+         "quote": "the variant",
+         "name": "pathogenic BRCA1 variant",
+         "ref": "described",
+         "holder": null,
+         "class": null,
+         "kind": "thing"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "Her sister also carries the variant",
+       "predicate": {
+        "base_form": "carry",
+        "definition": "have a genetic variant in one's DNA",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "Her",
+         "name": "Maria Lopez",
+         "ref": "pro_form",
+         "holder": null,
+         "class": null,
+         "kind": "person"
+        },
+        {
+         "role": "object",
+         "quote": "the variant",
+         "name": "pathogenic BRCA1 variant",
+         "ref": "described",
+         "holder": null,
+         "class": null,
+         "kind": "thing"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "They both started annual MRI screening",
+       "predicate": {
+        "base_form": "start",
+        "definition": "begin undergoing a screening regimen",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "They",
+         "name": "Maria Lopez",
+         "ref": "pro_form",
+         "holder": null,
+         "class": null,
+         "kind": "person"
+        },
+        {
+         "role": "object",
+         "quote": "annual MRI screening",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "They both started annual MRI screening",
+       "predicate": {
+        "base_form": "start",
+        "definition": "begin undergoing a screening regimen",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "They",
+         "ref": "pro_form",
+         "holder": null,
+         "class": null
+        },
+        {
+         "role": "object",
+         "quote": "annual MRI screening",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      }
+     ],
+     "questions": [],
+     "contrast_questions": [],
+     "names": []
+    },
+    "detected": [
+     {
+      "words": "variant",
+      "kind": "thing"
+     }
+    ]
+   },
+   {
+    "speaker": "Dr. Okafor",
+    "text": "HbA1c is down to 6.9. Metformin is working; keep the dose.",
+    "composition": {
+     "assertions": [
+      {
+       "id": null,
+       "quote": "HbA1c is down to 6.9",
+       "predicate": {
+        "base_form": "go down",
+        "definition": "decrease to a lower measured level",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "object",
+         "quote": "HbA1c",
+         "name": "HbA1c",
+         "ref": "named",
+         "holder": null,
+         "class": null,
+         "kind": "person"
+        },
+        {
+         "role": "destination",
+         "quote": "6.9",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "HbA1c is down to 6.9",
+       "predicate": {
+        "base_form": "be",
+        "definition": "have the stated measurement",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "object",
+         "quote": "6.9",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": {
+        "name": "hba1c",
+        "values": "one",
+        "known": null
+       },
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "Metformin is working",
+       "predicate": {
+        "base_form": "work",
+        "definition": "produce the desired therapeutic effect",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "Metformin",
+         "name": "metformin",
+         "ref": "named",
+         "holder": null,
+         "class": null,
+         "kind": "thing"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "keep the dose",
+       "predicate": {
+        "base_form": "keep",
+        "definition": "continue treatment at the current dose without changing it",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "object",
+         "quote": "the dose",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "required",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      }
+     ],
+     "questions": [],
+     "contrast_questions": [],
+     "names": [
+      {
+       "name": "HbA1c",
+       "kind": "person"
+      }
+     ]
+    },
+    "detected": []
+   },
+   {
+    "speaker": "Dr. Okafor",
+    "text": "dna repair genes other than brca1 were normal on the panel.",
+    "composition": {
+     "assertions": [
+      {
+       "id": null,
+       "quote": "dna repair genes other than brca1 were normal on the panel",
+       "predicate": {
+        "base_form": "be normal",
+        "definition": "have a normal result on the test",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "dna repair genes other than brca1",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        },
+        {
+         "role": "object",
+         "quote": "normal",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": {
+        "name": "panel result",
+        "values": "one",
+        "known": null
+       },
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      }
+     ],
+     "questions": [],
+     "contrast_questions": [],
+     "names": []
+    },
+    "detected": [
+     {
+      "words": "brca1",
+      "kind": "thing"
+     },
+     {
+      "words": "dna",
+      "kind": "thing"
+     }
+    ]
+   },
+   {
+    "speaker": "Dr. Okafor",
+    "text": "She asked whether her daughter should be tested for it too.",
+    "composition": {
+     "assertions": [
+      {
+       "id": null,
+       "quote": "She asked whether her daughter should be tested for it too",
+       "predicate": {
+        "base_form": "ask",
+        "definition": "pose a question",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "She",
+         "ref": "pro_form",
+         "holder": null,
+         "class": null
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "her daughter should be tested for it too",
+       "predicate": {
+        "base_form": "test",
+        "definition": "perform a genetic test to check for a variant",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "object",
+         "quote": "daughter",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "recommended",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "her daughter",
+       "predicate": {
+        "base_form": "related_to",
+        "definition": "be associated in a way the source does not state",
+        "symmetric": true
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "daughter",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        },
+        {
+         "role": "object",
+         "quote": "her",
+         "ref": "pro_form",
+         "holder": null,
+         "class": null
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      }
+     ],
+     "questions": [],
+     "contrast_questions": [],
+     "names": []
+    },
+    "detected": []
+   }
+  ]
+ },
+ "code": {
+  "lang": "en",
+  "source": "conversation_turn",
+  "creator": null,
+  "participants": [
+   "Ana",
+   "Raj"
+  ],
+  "respell": [
+   [
+    "payments-api",
+    "zirqoxes-vum"
+   ],
+   [
+    "it",
+    "qo"
+   ],
+   [
+    "It",
+    "Qo"
+   ],
+   [
+    "worker",
+    "plonde"
+   ],
+   [
+    "ledger-db",
+    "fiskra-hu"
+   ]
+  ],
+  "memories": [
+   {
+    "speaker": "Ana",
+    "text": "payments-api is timing out again on checkout. It started after the ledger-db migration.",
+    "composition": {
+     "assertions": [
+      {
+       "id": null,
+       "quote": "payments-api is timing out again on checkout",
+       "predicate": {
+        "base_form": "time out",
+        "definition": "fail to respond before a time limit expires",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "payments-api",
+         "name": "payments-api",
+         "ref": "named",
+         "holder": null,
+         "class": null,
+         "kind": "thing"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "timing out again on checkout",
+       "predicate": {
+        "base_form": "time out",
+        "definition": "fail to respond before a time limit expires",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "payments-api",
+         "name": "payments-api",
+         "ref": "named",
+         "holder": null,
+         "class": null,
+         "kind": "thing"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "It started after the ledger-db migration",
+       "predicate": {
+        "base_form": "start",
+        "definition": "begin to occur",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "timing out again on checkout",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "the ledger-db migration",
+       "predicate": {
+        "base_form": "migrate",
+        "definition": "move a database to a different system or environment",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "object",
+         "quote": "ledger-db",
+         "name": "ledger-db",
+         "ref": "named",
+         "holder": null,
+         "class": null,
+         "kind": "thing"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      }
+     ],
+     "questions": [],
+     "contrast_questions": [],
+     "names": [
+      {
+       "name": "payments-api",
+       "kind": "thing"
+      },
+      {
+       "name": "ledger-db",
+       "kind": "thing"
+      }
+     ]
+    },
+    "detected": []
+   },
+   {
+    "speaker": "Raj",
+    "text": "I rolled it back at 14:10. We still see retries from the worker though.",
+    "composition": {
+     "assertions": [
+      {
+       "id": null,
+       "quote": "I rolled it back at 14:10",
+       "predicate": {
+        "base_form": "roll back",
+        "definition": "reverse a previously applied change",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "I",
+         "ref": "speaker",
+         "holder": null,
+         "class": null
+        },
+        {
+         "role": "object",
+         "quote": "it",
+         "name": "ledger-db migration",
+         "ref": "pro_form",
+         "holder": null,
+         "class": null,
+         "kind": "thing"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "We still see retries from the worker though",
+       "predicate": {
+        "base_form": "see",
+        "definition": "observe an occurrence",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "object",
+         "quote": "retries",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        },
+        {
+         "role": "origin",
+         "quote": "worker",
+         "name": "worker",
+         "ref": "named",
+         "holder": null,
+         "class": null,
+         "kind": "thing"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      }
+     ],
+     "questions": [],
+     "contrast_questions": [],
+     "names": [
+      {
+       "name": "worker",
+       "kind": "thing"
+      }
+     ]
+    },
+    "detected": []
+   },
+   {
+    "speaker": "Ana",
+    "text": "The worker calls payments-api with a 2s deadline; it needs 5s under load.",
+    "composition": {
+     "assertions": [
+      {
+       "id": null,
+       "quote": "The worker calls payments-api",
+       "predicate": {
+        "base_form": "call",
+        "definition": "send a request to a service",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "The worker",
+         "name": "worker",
+         "ref": "named",
+         "holder": null,
+         "class": null,
+         "kind": "thing"
+        },
+        {
+         "role": "object",
+         "quote": "payments-api",
+         "name": "payments-api",
+         "ref": "named",
+         "holder": null,
+         "class": null,
+         "kind": "thing"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "The worker calls payments-api with a 2s deadline",
+       "predicate": {
+        "base_form": "have",
+        "definition": "use a specified deadline for a call",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "The worker",
+         "name": "worker",
+         "ref": "named",
+         "holder": null,
+         "class": null,
+         "kind": "thing"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": {
+        "name": "payments-api call deadline duration",
+        "values": "one",
+        "known": null
+       },
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "it needs 5s under load",
+       "predicate": {
+        "base_form": "need",
+        "definition": "require a duration to complete a request",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "it",
+         "name": "payments-api",
+         "ref": "pro_form",
+         "holder": null,
+         "class": null,
+         "kind": "thing"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": {
+        "name": "required request duration under load",
+        "values": "one",
+        "known": null
+       },
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      }
+     ],
+     "questions": [],
+     "contrast_questions": [],
+     "names": [
+      {
+       "name": "payments-api",
+       "kind": "thing"
+      }
+     ]
+    },
+    "detected": []
+   },
+   {
+    "speaker": "Raj",
+    "text": "Fixed it: bumped the deadline and added a circuit breaker to the client.",
+    "composition": {
+     "assertions": [
+      {
+       "id": null,
+       "quote": "Fixed it",
+       "predicate": {
+        "base_form": "fix",
+        "definition": "resolve a reported problem",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "value": "the speaker",
+         "ref": "speaker"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "bumped the deadline",
+       "predicate": {
+        "base_form": "bump",
+        "definition": "increase a configured timeout",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "value": "the speaker",
+         "ref": "speaker"
+        },
+        {
+         "role": "object",
+         "quote": "the deadline",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "added a circuit breaker to the client",
+       "predicate": {
+        "base_form": "add",
+        "definition": "incorporate a new component into something",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "value": "the speaker",
+         "ref": "speaker"
+        },
+        {
+         "role": "object",
+         "quote": "a circuit breaker",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        },
+        {
+         "role": "destination",
+         "quote": "client",
+         "name": "client",
+         "ref": "named",
+         "holder": null,
+         "class": null,
+         "kind": "thing"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      }
+     ],
+     "questions": [],
+     "contrast_questions": [],
+     "names": [
+      {
+       "name": "client",
+       "kind": "thing"
+      }
+     ]
+    },
+    "detected": []
+   },
+   {
+    "speaker": "Ana",
+    "text": "Nice. Can you add an alert for it? Page us when p99 goes over 800ms.",
+    "composition": {
+     "assertions": [
+      {
+       "id": null,
+       "quote": "you add an alert for it",
+       "predicate": {
+        "base_form": "add",
+        "definition": "put a new alert in place",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "you",
+         "ref": "addressee",
+         "holder": null,
+         "class": null
+        },
+        {
+         "role": "object",
+         "quote": "an alert",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "desired",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "Page us when p99 goes over 800ms",
+       "predicate": {
+        "base_form": "page",
+        "definition": "send an urgent notification",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "value": "the one addressed",
+         "ref": "addressee"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "required",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "p99 goes over 800ms",
+       "predicate": {
+        "base_form": "go over",
+        "definition": "cross above a threshold",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "p99",
+         "name": "p99",
+         "ref": "named",
+         "holder": null,
+         "class": null,
+         "kind": "thing"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "possible",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      }
+     ],
+     "questions": [],
+     "contrast_questions": [],
+     "names": [
+      {
+       "name": "p99",
+       "kind": "thing"
+      }
+     ]
+    },
+    "detected": []
+   },
+   {
+    "speaker": "Raj",
+    "text": "Done, the alert fires to #payments-oncall. ledger-db is healthy now.",
+    "composition": {
+     "assertions": [
+      {
+       "id": null,
+       "quote": "Done, the alert fires to #payments-oncall",
+       "predicate": {
+        "base_form": "complete",
+        "definition": "finish setting up",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "value": "the speaker",
+         "ref": "speaker"
+        },
+        {
+         "role": "object",
+         "quote": "the alert",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "the alert fires to #payments-oncall",
+       "predicate": {
+        "base_form": "fire to",
+        "definition": "route a notification to a configured destination when triggered",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "the alert",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        },
+        {
+         "role": "object",
+         "quote": "#payments-oncall",
+         "name": "#payments-oncall",
+         "ref": "named",
+         "holder": null,
+         "class": null,
+         "kind": "thing"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": {
+        "name": "notification destination",
+        "values": "many",
+        "known": null
+       },
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "ledger-db is healthy now",
+       "predicate": {
+        "base_form": "be healthy",
+        "definition": "be in a normal operating state",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "ledger-db",
+         "name": "ledger-db",
+         "ref": "named",
+         "holder": null,
+         "class": null,
+         "kind": "thing"
+        },
+        {
+         "role": "object",
+         "quote": "healthy",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": {
+        "name": "health status",
+        "values": "one",
+        "known": null
+       },
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      }
+     ],
+     "questions": [],
+     "contrast_questions": [],
+     "names": [
+      {
+       "name": "#payments-oncall",
+       "kind": "thing"
+      },
+      {
+       "name": "ledger-db",
+       "kind": "thing"
+      }
+     ]
+    },
+    "detected": []
+   }
+  ]
+ },
+ "legal": {
+  "lang": "en",
+  "source": "document",
+  "creator": "Acme Holdings LLC",
+  "participants": [],
+  "respell": [
+   [
+    "Tenant",
+    "Volmar"
+   ],
+   [
+    "Landlord",
+    "Quibrent"
+   ],
+   [
+    "Premises",
+    "Zostrels"
+   ],
+   [
+    "she",
+    "vlo"
+   ],
+   [
+    "lease",
+    "drupe"
+   ],
+   [
+    "Lease",
+    "Drupe"
+   ]
+  ],
+  "memories": [
+   {
+    "speaker": "Acme Holdings LLC",
+    "text": "This Lease Agreement is made between Acme Holdings LLC (the Landlord) and Priya Shah (the Tenant) for the premises at 12 Harbor Road.",
+    "composition": {
+     "assertions": [
+      {
+       "id": null,
+       "quote": "This Lease Agreement is made between Acme Holdings LLC (the Landlord) and Priya Shah (the Tenant)",
+       "predicate": {
+        "base_form": "make",
+        "definition": "enter into an agreement",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "Acme Holdings LLC",
+         "name": "Acme Holdings LLC",
+         "ref": "named",
+         "holder": null,
+         "class": null,
+         "kind": "organization"
+        },
+        {
+         "role": "subject",
+         "quote": "Priya Shah",
+         "name": "Priya Shah",
+         "ref": "named",
+         "holder": null,
+         "class": null,
+         "kind": "person"
+        },
+        {
+         "role": "object",
+         "quote": "Lease Agreement",
+         "name": "Lease Agreement",
+         "ref": "named",
+         "holder": null,
+         "class": null,
+         "kind": "thing"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "Acme Holdings LLC (the Landlord)",
+       "predicate": {
+        "base_form": "landlord",
+        "definition": "be the party that lets the premises to the tenant",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "Acme Holdings LLC",
+         "name": "Acme Holdings LLC",
+         "ref": "named",
+         "holder": null,
+         "class": null,
+         "kind": "organization"
+        },
+        {
+         "role": "object",
+         "quote": "Priya Shah",
+         "name": "Priya Shah",
+         "ref": "named",
+         "holder": null,
+         "class": null,
+         "kind": "person"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "Priya Shah (the Tenant)",
+       "predicate": {
+        "base_form": "tenant",
+        "definition": "be the party renting the premises from the landlord",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "Priya Shah",
+         "name": "Priya Shah",
+         "ref": "named",
+         "holder": null,
+         "class": null,
+         "kind": "person"
+        },
+        {
+         "role": "object",
+         "quote": "Acme Holdings LLC",
+         "name": "Acme Holdings LLC",
+         "ref": "named",
+         "holder": null,
+         "class": null,
+         "kind": "organization"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "for the premises at 12 Harbor Road",
+       "predicate": {
+        "base_form": "be for",
+        "definition": "identify the premises covered by the agreement",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "Lease Agreement",
+         "name": "Lease Agreement",
+         "ref": "named",
+         "holder": null,
+         "class": null,
+         "kind": "thing"
+        },
+        {
+         "role": "object",
+         "quote": "12 Harbor Road",
+         "name": "12 Harbor Road",
+         "ref": "named",
+         "holder": null,
+         "class": null,
+         "kind": "place"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": {
+        "name": "leased premises",
+        "values": "one",
+        "known": null
+       },
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      }
+     ],
+     "questions": [],
+     "contrast_questions": [],
+     "names": [
+      {
+       "name": "Acme Holdings LLC",
+       "kind": "organization"
+      },
+      {
+       "name": "Priya Shah",
+       "kind": "person"
+      },
+      {
+       "name": "Lease Agreement",
+       "kind": "thing"
+      },
+      {
+       "name": "12 Harbor Road",
+       "kind": "place"
+      }
+     ]
+    },
+    "detected": []
+   },
+   {
+    "speaker": "Acme Holdings LLC",
+    "text": "The Tenant shall pay rent of 2,400 USD on the first day of each month. It is due without demand.",
+    "composition": {
+     "assertions": [
+      {
+       "id": null,
+       "quote": "The Tenant shall pay rent of 2,400 USD",
+       "predicate": {
+        "base_form": "pay",
+        "definition": "owe payment of a specified amount",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "The Tenant",
+         "name": "Priya Shah",
+         "ref": "described",
+         "holder": null,
+         "class": null,
+         "kind": "person"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "required",
+       "recurrence": "single",
+       "property": {
+        "name": "monthly rent amount",
+        "values": "one",
+        "known": null
+       },
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "pay rent of 2,400 USD on the first day of each month",
+       "predicate": {
+        "base_form": "be due",
+        "definition": "be payable at a specified time",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "The Tenant",
+         "name": "Priya Shah",
+         "ref": "described",
+         "holder": null,
+         "class": null,
+         "kind": "person"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "required",
+       "recurrence": "single",
+       "property": {
+        "name": "rent due date",
+        "values": "one",
+        "known": null
+       },
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      }
+     ],
+     "questions": [],
+     "contrast_questions": [],
+     "names": []
+    },
+    "detected": [
+     {
+      "words": "Tenant",
+      "kind": "person"
+     },
+     {
+      "words": "rent",
+      "kind": "thing"
+     }
+    ]
+   },
+   {
+    "speaker": "Acme Holdings LLC",
+    "text": "Section 4.2: the Landlord may enter the Premises with 24 hours written notice.",
+    "composition": {
+     "assertions": [
+      {
+       "id": null,
+       "quote": "the Landlord may enter the Premises with 24 hours written notice",
+       "predicate": {
+        "base_form": "enter",
+        "definition": "go into a place",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "value": "the speaker",
+         "ref": "speaker"
+        },
+        {
+         "role": "object",
+         "quote": "the Premises",
+         "name": "12 Harbor Road",
+         "ref": "described",
+         "holder": null,
+         "class": null,
+         "kind": "place"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "permitted",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "with 24 hours written notice",
+       "predicate": {
+        "base_form": "require",
+        "definition": "make notice a condition of entry",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "value": "the speaker",
+         "ref": "speaker"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "required",
+       "recurrence": "single",
+       "property": {
+        "name": "written notice period for entry",
+        "values": "one",
+        "known": null
+       },
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      }
+     ],
+     "questions": [],
+     "contrast_questions": [],
+     "names": []
+    },
+    "detected": [
+     {
+      "words": "Landlord",
+      "kind": "person"
+     },
+     {
+      "words": "Premises",
+      "kind": "place"
+     }
+    ]
+   },
+   {
+    "speaker": "Acme Holdings LLC",
+    "text": "If the Tenant breaches Section 4.2's notice terms or any other covenant, the Landlord may terminate it after 30 days.",
+    "composition": {
+     "assertions": [
+      {
+       "id": null,
+       "quote": "the Landlord may terminate it after 30 days",
+       "predicate": {
+        "base_form": "terminate",
+        "definition": "bring an agreement to an end",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "object",
+         "quote": "the Landlord",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "permitted",
+       "recurrence": "single",
+       "property": {
+        "name": "party permitted to terminate the lease after breach",
+        "values": "one",
+        "known": null
+       },
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "If the Tenant breaches Section 4.2's notice terms",
+       "predicate": {
+        "base_form": "breach",
+        "definition": "fail to comply with a contractual obligation",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "the Tenant",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        },
+        {
+         "role": "object",
+         "quote": "Section 4.2's notice terms",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "possible",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "the Tenant breaches Section 4.2's notice terms or any other covenant",
+       "predicate": {
+        "base_form": "breach",
+        "definition": "fail to comply with a contractual obligation",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "the Tenant",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        },
+        {
+         "role": "object",
+         "quote": "any other covenant",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "possible",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      }
+     ],
+     "questions": [],
+     "contrast_questions": [],
+     "names": []
+    },
+    "detected": [
+     {
+      "words": "Landlord",
+      "kind": "person"
+     },
+     {
+      "words": "Tenant",
+      "kind": "person"
+     },
+     {
+      "words": "Section 4.2",
+      "kind": "thing"
+     }
+    ]
+   },
+   {
+    "speaker": "Acme Holdings LLC",
+    "text": "The Agreement is governed by the laws of the State of New York. Disputes go to arbitration in New York City.",
+    "composition": {
+     "assertions": [
+      {
+       "id": null,
+       "quote": "The Agreement is governed by the laws of the State of New York",
+       "predicate": {
+        "base_form": "be governed by",
+        "definition": "be subject to a body of law",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "The Agreement",
+         "name": "Lease Agreement",
+         "ref": "described",
+         "holder": null,
+         "class": null,
+         "kind": "thing"
+        },
+        {
+         "role": "object",
+         "quote": "the laws of the State of New York",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": {
+        "name": "governing law",
+        "values": "one",
+        "known": null
+       },
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "Disputes go to arbitration in New York City",
+       "predicate": {
+        "base_form": "go to",
+        "definition": "be referred to a dispute resolution process",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "The Agreement",
+         "name": "Lease Agreement",
+         "ref": "described",
+         "holder": null,
+         "class": null,
+         "kind": "thing"
+        },
+        {
+         "role": "object",
+         "quote": "arbitration",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "required",
+       "recurrence": "single",
+       "property": {
+        "name": "dispute resolution method",
+        "values": "one",
+        "known": null
+       },
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "arbitration in New York City",
+       "predicate": {
+        "base_form": "take place in",
+        "definition": "occur at the designated location",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "The Agreement",
+         "name": "Lease Agreement",
+         "ref": "described",
+         "holder": null,
+         "class": null,
+         "kind": "thing"
+        },
+        {
+         "role": "object",
+         "quote": "New York City",
+         "name": "New York City",
+         "ref": "named",
+         "holder": null,
+         "class": null,
+         "kind": "place"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "required",
+       "recurrence": "single",
+       "property": {
+        "name": "arbitration location",
+        "values": "one",
+        "known": null
+       },
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      }
+     ],
+     "questions": [],
+     "contrast_questions": [],
+     "names": [
+      {
+       "name": "New York City",
+       "kind": "place"
+      }
+     ]
+    },
+    "detected": [
+     {
+      "words": "State of New York",
+      "kind": "place"
+     }
+    ]
+   },
+   {
+    "speaker": "Acme Holdings LLC",
+    "text": "On 3 May 2026 the Tenant sent notice that she will not renew.",
+    "composition": {
+     "assertions": [
+      {
+       "id": null,
+       "quote": "On 3 May 2026 the Tenant sent notice",
+       "predicate": {
+        "base_form": "send",
+        "definition": "dispatch a communication",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "the Tenant",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        },
+        {
+         "role": "object",
+         "quote": "notice",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "she will not renew",
+       "predicate": {
+        "base_form": "renew",
+        "definition": "extend an agreement for another term",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "she",
+         "name": "Priya Shah",
+         "ref": "pro_form",
+         "holder": null,
+         "class": null,
+         "kind": "person"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "negative",
+       "modality": "intended",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      }
+     ],
+     "questions": [],
+     "contrast_questions": [],
+     "names": []
+    },
+    "detected": [
+     {
+      "words": "Tenant",
+      "kind": "person"
+     }
+    ]
+   }
+  ]
+ },
+ "support": {
+  "lang": "en",
+  "source": "conversation_turn",
+  "creator": null,
+  "participants": [
+   "Customer",
+   "Agent Lee"
+  ],
+  "respell": [
+   [
+    "router",
+    "glimpo"
+   ],
+   [
+    "RX-500",
+    "QZ-813"
+   ],
+   [
+    "it",
+    "qo"
+   ],
+   [
+    "here",
+    "vund"
+   ],
+   [
+    "office",
+    "brakle"
+   ]
+  ],
+  "memories": [
+   {
+    "speaker": "Customer",
+    "text": "My router keeps dropping wifi every hour. Order #A-1932, model RX-500.",
+    "composition": {
+     "assertions": [
+      {
+       "id": null,
+       "quote": "My router keeps dropping wifi every hour",
+       "predicate": {
+        "base_form": "drop",
+        "definition": "lose wireless connectivity",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "My router",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        },
+        {
+         "role": "object",
+         "quote": "wifi",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "Order #A-1932",
+       "predicate": {
+        "base_form": "be",
+        "definition": "have the stated order identifier",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "My router",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        },
+        {
+         "role": "object",
+         "quote": "#A-1932",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": {
+        "name": "order identifier",
+        "values": "one",
+        "known": null
+       },
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "model RX-500",
+       "predicate": {
+        "base_form": "be",
+        "definition": "be of the stated product model",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "My router",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        },
+        {
+         "role": "object",
+         "quote": "RX-500",
+         "name": "RX-500",
+         "ref": "named",
+         "holder": null,
+         "class": null,
+         "kind": "thing"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": {
+        "name": "model",
+        "values": "one",
+        "known": null
+       },
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      }
+     ],
+     "questions": [],
+     "contrast_questions": [],
+     "names": [
+      {
+       "name": "RX-500",
+       "kind": "thing"
+      }
+     ]
+    },
+    "detected": [
+     {
+      "words": "A-1932",
+      "kind": "thing"
+     },
+     {
+      "words": "model RX-500",
+      "kind": "thing"
+     }
+    ]
+   },
+   {
+    "speaker": "Agent Lee",
+    "text": "Sorry about that. Can you factory reset it and tell me if it still happens?",
+    "composition": {
+     "assertions": [
+      {
+       "id": null,
+       "quote": "you factory reset it",
+       "predicate": {
+        "base_form": "factory reset",
+        "definition": "restore a device to its factory settings",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "you",
+         "ref": "addressee",
+         "holder": null,
+         "class": null
+        },
+        {
+         "role": "object",
+         "quote": "it",
+         "name": "RX-500",
+         "ref": "pro_form",
+         "holder": null,
+         "class": null,
+         "kind": "thing"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "desired",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "tell me if it still happens",
+       "predicate": {
+        "base_form": "tell",
+        "definition": "communicate information to someone",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "value": "the one addressed",
+         "ref": "addressee"
+        },
+        {
+         "role": "recipient",
+         "value": "the speaker",
+         "ref": "speaker"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "desired",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      }
+     ],
+     "questions": [],
+     "contrast_questions": [],
+     "names": []
+    },
+    "detected": []
+   },
+   {
+    "speaker": "Customer",
+    "text": "Did the reset, it still drops. The lights go orange here before it drops.",
+    "composition": {
+     "assertions": [
+      {
+       "id": null,
+       "quote": "Did the reset",
+       "predicate": {
+        "base_form": "do",
+        "definition": "carry out a reset",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "value": "the speaker",
+         "ref": "speaker"
+        },
+        {
+         "role": "object",
+         "quote": "the reset",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "it still drops",
+       "predicate": {
+        "base_form": "drop",
+        "definition": "lose the Wi-Fi connection",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "it",
+         "name": "RX-500",
+         "ref": "pro_form",
+         "holder": null,
+         "class": null,
+         "kind": "thing"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "The lights go orange here before it drops",
+       "predicate": {
+        "base_form": "go",
+        "definition": "change to a different color",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "lights",
+         "name": "lights",
+         "ref": "named",
+         "holder": null,
+         "class": null,
+         "kind": "thing"
+        },
+        {
+         "role": "destination",
+         "quote": "orange",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "The lights go orange here before it drops",
+       "predicate": {
+        "base_form": "be",
+        "definition": "display a color",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "lights",
+         "name": "lights",
+         "ref": "named",
+         "holder": null,
+         "class": null,
+         "kind": "thing"
+        },
+        {
+         "role": "object",
+         "quote": "orange",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": {
+        "name": "color",
+        "values": "one",
+        "known": null
+       },
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      }
+     ],
+     "questions": [],
+     "contrast_questions": [],
+     "names": [
+      {
+       "name": "lights",
+       "kind": "thing"
+      }
+     ]
+    },
+    "detected": []
+   },
+   {
+    "speaker": "Agent Lee",
+    "text": "Orange means a firmware fault. I've queued a replacement RX-500 for order #A-1932.",
+    "composition": {
+     "assertions": [
+      {
+       "id": null,
+       "quote": "Orange means a firmware fault",
+       "predicate": {
+        "base_form": "mean",
+        "definition": "indicate a diagnostic condition",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "Orange",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        },
+        {
+         "role": "object",
+         "quote": "a firmware fault",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": {
+        "name": "diagnostic meaning",
+        "values": "one",
+        "known": null
+       },
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "I've queued a replacement RX-500 for order #A-1932",
+       "predicate": {
+        "base_form": "queue",
+        "definition": "place in line for processing",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "I",
+         "ref": "speaker",
+         "holder": null,
+         "class": null
+        },
+        {
+         "role": "object",
+         "quote": "a replacement RX-500",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      }
+     ],
+     "questions": [],
+     "contrast_questions": [],
+     "names": []
+    },
+    "detected": [
+     {
+      "words": "RX-500",
+      "kind": "thing"
+     },
+     {
+      "words": "#A-1932",
+      "kind": "thing"
+     }
+    ]
+   },
+   {
+    "speaker": "Customer",
+    "text": "Thanks. Please ship it to my office instead of home.",
+    "composition": {
+     "assertions": [
+      {
+       "id": null,
+       "quote": "Please ship it to my office instead of home",
+       "predicate": {
+        "base_form": "ship",
+        "definition": "send an item to a destination",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "value": "the one addressed",
+         "ref": "addressee"
+        },
+        {
+         "role": "object",
+         "quote": "it",
+         "name": "replacement RX-500",
+         "ref": "pro_form",
+         "holder": null,
+         "class": null,
+         "kind": "thing"
+        },
+        {
+         "role": "destination",
+         "quote": "office",
+         "name": "office",
+         "ref": "named",
+         "holder": null,
+         "class": null,
+         "kind": "place"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "desired",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "instead of home",
+       "predicate": {
+        "base_form": "ship",
+        "definition": "send an item to a destination",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "value": "the one addressed",
+         "ref": "addressee"
+        },
+        {
+         "role": "object",
+         "quote": "it",
+         "name": "replacement RX-500",
+         "ref": "pro_form",
+         "holder": null,
+         "class": null,
+         "kind": "thing"
+        },
+        {
+         "role": "destination",
+         "quote": "home",
+         "name": "home",
+         "ref": "named",
+         "holder": null,
+         "class": null,
+         "kind": "place"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "negative",
+       "modality": "desired",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      }
+     ],
+     "questions": [],
+     "contrast_questions": [],
+     "names": [
+      {
+       "name": "office",
+       "kind": "place"
+      },
+      {
+       "name": "home",
+       "kind": "place"
+      }
+     ]
+    },
+    "detected": []
+   },
+   {
+    "speaker": "Agent Lee",
+    "text": "Done, the replacement ships tomorrow to your office address on file.",
+    "composition": {
+     "assertions": [
+      {
+       "id": null,
+       "quote": "Done",
+       "predicate": {
+        "base_form": "complete",
+        "definition": "carry out the requested shipping arrangement",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "value": "the speaker",
+         "ref": "speaker"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "the replacement ships tomorrow to your office address on file",
+       "predicate": {
+        "base_form": "ship",
+        "definition": "send an item for delivery",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "object",
+         "quote": "the replacement",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        },
+        {
+         "role": "destination",
+         "quote": "office address",
+         "name": "office address",
+         "ref": "named",
+         "holder": null,
+         "class": null,
+         "kind": "thing"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "scheduled",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      }
+     ],
+     "questions": [],
+     "contrast_questions": [],
+     "names": [
+      {
+       "name": "office address",
+       "kind": "thing"
+      }
+     ]
+    },
+    "detected": []
+   }
+  ]
+ },
+ "spanish": {
+  "lang": "es",
+  "source": "conversation_turn",
+  "creator": null,
+  "participants": [
+   "Lucía",
+   "Tomás"
+  ],
+  "respell": [
+   [
+    "ADN",
+    "QZW"
+   ],
+   [
+    "Él",
+    "Qux"
+   ],
+   [
+    "él",
+    "qux"
+   ],
+   [
+    "perro",
+    "slivo"
+   ],
+   [
+    "Lo",
+    "Zu"
+   ],
+   [
+    "lo",
+    "zu"
+   ]
+  ],
+  "memories": [
+   {
+    "speaker": "Lucía",
+    "text": "¡Hola Tomi! Mi hermano Javier empezó a trabajar en el hospital de Valencia.",
+    "composition": {
+     "assertions": [
+      {
+       "id": null,
+       "quote": "Mi hermano Javier",
+       "predicate": {
+        "base_form": "hermano",
+        "definition": "be someone's brother",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "Javier",
+         "name": "Javier",
+         "ref": "named",
+         "holder": null,
+         "class": null,
+         "kind": "person"
+        },
+        {
+         "role": "object",
+         "value": "the speaker",
+         "ref": "speaker"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "Javier empezó a trabajar en el hospital de Valencia",
+       "predicate": {
+        "base_form": "empezar a trabajar",
+        "definition": "begin working at a workplace",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "Javier",
+         "name": "Javier",
+         "ref": "named",
+         "holder": null,
+         "class": null,
+         "kind": "person"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      }
+     ],
+     "questions": [],
+     "contrast_questions": [],
+     "names": [
+      {
+       "name": "Javier",
+       "kind": "person"
+      }
+     ]
+    },
+    "detected": [
+     {
+      "words": "hospital de Valencia",
+      "kind": "organization"
+     },
+     {
+      "words": "Valencia",
+      "kind": "place"
+     }
+    ]
+   },
+   {
+    "speaker": "Tomás",
+    "text": "¡Qué bien! ¿Él sigue estudiando el ADN de las plantas?",
+    "composition": {
+     "assertions": [
+      {
+       "id": null,
+       "quote": "Él sigue estudiando el ADN de las plantas",
+       "predicate": {
+        "base_form": "seguir estudiando",
+        "definition": "continue investigating a subject",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "object",
+         "quote": "el ADN de las plantas",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "asked",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      }
+     ],
+     "questions": [],
+     "contrast_questions": [],
+     "names": []
+    },
+    "detected": [
+     {
+      "words": "ADN",
+      "kind": "thing"
+     }
+    ]
+   },
+   {
+    "speaker": "Lucía",
+    "text": "Sí, él investiga el ADN del arroz. Lo publicaron en mayo.",
+    "composition": {
+     "assertions": [
+      {
+       "id": null,
+       "quote": "él investiga el ADN del arroz",
+       "predicate": {
+        "base_form": "investigar",
+        "definition": "study a subject systematically",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "él",
+         "name": "Javier",
+         "ref": "pro_form",
+         "holder": null,
+         "class": null,
+         "kind": "person"
+        },
+        {
+         "role": "object",
+         "quote": "el ADN del arroz",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      }
+     ],
+     "questions": [],
+     "contrast_questions": [],
+     "names": []
+    },
+    "detected": [
+     {
+      "words": "ADN",
+      "kind": "thing"
+     }
+    ]
+   },
+   {
+    "speaker": "Tomás",
+    "text": "Yo adopté un perro, se llama Rufo. Aquí en Madrid hace mucho calor para él.",
+    "composition": {
+     "assertions": [
+      {
+       "id": null,
+       "quote": "Yo adopté un perro",
+       "predicate": {
+        "base_form": "adoptar",
+        "definition": "take an animal into one's care as a pet",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "value": "the speaker",
+         "ref": "speaker"
+        },
+        {
+         "role": "object",
+         "quote": "un perro",
+         "name": "Rufo",
+         "ref": "described",
+         "holder": null,
+         "class": null,
+         "kind": "thing"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "se llama Rufo",
+       "predicate": {
+        "base_form": "llamarse",
+        "definition": "bear a name",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "object",
+         "quote": "Rufo",
+         "name": "Rufo",
+         "ref": "named",
+         "holder": null,
+         "class": null,
+         "kind": "person"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": {
+        "name": "nombre",
+        "values": "one",
+        "known": null
+       },
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "Aquí en Madrid",
+       "predicate": {
+        "base_form": "estar",
+        "definition": "be present in a place",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "value": "the speaker",
+         "ref": "speaker"
+        },
+        {
+         "role": "object",
+         "quote": "Madrid",
+         "name": "Madrid",
+         "ref": "named",
+         "holder": null,
+         "class": null,
+         "kind": "place"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": {
+        "name": "ubicación",
+        "values": "one",
+        "known": null
+       },
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      }
+     ],
+     "questions": [],
+     "contrast_questions": [],
+     "names": [
+      {
+       "name": "Rufo",
+       "kind": "person"
+      },
+      {
+       "name": "Madrid",
+       "kind": "place"
+      }
+     ]
+    },
+    "detected": []
+   },
+   {
+    "speaker": "Lucía",
+    "text": "¿Lo llevas al parque? Ellos lo van a querer mucho.",
+    "composition": {
+     "assertions": [
+      {
+       "id": null,
+       "quote": "Lo llevas al parque",
+       "predicate": {
+        "base_form": "llevar",
+        "definition": "take someone or something to a destination",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "value": "the one addressed",
+         "ref": "addressee"
+        },
+        {
+         "role": "destination",
+         "quote": "parque",
+         "name": "parque",
+         "ref": "named",
+         "holder": null,
+         "class": null,
+         "kind": "place"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "asked",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "Ellos lo van a querer mucho",
+       "predicate": {
+        "base_form": "querer",
+        "definition": "feel affection for",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "object",
+         "quote": "lo",
+         "name": "Rufo",
+         "ref": "pro_form",
+         "holder": null,
+         "class": null,
+         "kind": "thing"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "expected",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      }
+     ],
+     "questions": [],
+     "contrast_questions": [],
+     "names": [
+      {
+       "name": "parque",
+       "kind": "place"
+      }
+     ]
+    },
+    "detected": []
+   },
+   {
+    "speaker": "Tomás",
+    "text": "Sí, Tomi va con Rufo al Retiro cada mañana, jaja.",
+    "composition": {
+     "assertions": [
+      {
+       "id": null,
+       "quote": "Tomi va con Rufo al Retiro cada mañana",
+       "predicate": {
+        "base_form": "ir",
+        "definition": "travel to a destination",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "value": "the speaker",
+         "ref": "speaker"
+        },
+        {
+         "role": "participant",
+         "quote": "Rufo",
+         "name": "Rufo",
+         "ref": "named",
+         "holder": null,
+         "class": null,
+         "kind": "thing"
+        },
+        {
+         "role": "destination",
+         "quote": "Retiro",
+         "name": "Retiro",
+         "ref": "named",
+         "holder": null,
+         "class": null,
+         "kind": "place"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      }
+     ],
+     "questions": [],
+     "contrast_questions": [],
+     "names": [
+      {
+       "name": "Rufo",
+       "kind": "thing"
+      },
+      {
+       "name": "Retiro",
+       "kind": "place"
+      }
+     ]
+    },
+    "detected": [
+     {
+      "words": "Tomi",
+      "kind": "person"
+     }
+    ]
+   }
+  ]
+ },
+ "conv": {
+  "lang": "en",
+  "source": "conversation_turn",
+  "creator": null,
+  "participants": [
+   "Joanna",
+   "Nate"
+  ],
+  "respell": [
+   [
+    "he",
+    "xu"
+   ],
+   [
+    "them",
+    "vorb"
+   ],
+   [
+    "here",
+    "plox"
+   ],
+   [
+    "pets",
+    "mibs"
+   ],
+   [
+    "brother",
+    "glanter"
+   ],
+   [
+    "screenplay",
+    "trombulate"
+   ]
+  ],
+  "memories": [
+   {
+    "speaker": "Nate",
+    "text": "Hey Joanna! I won my first video game tournament last week!",
+    "composition": {
+     "assertions": [
+      {
+       "id": null,
+       "quote": "I won my first video game tournament last week!",
+       "predicate": {
+        "base_form": "win",
+        "definition": "finish as the victor in a competition",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "I",
+         "ref": "speaker",
+         "holder": null,
+         "class": null
+        },
+        {
+         "role": "object",
+         "quote": "my first video game tournament",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      }
+     ],
+     "questions": [],
+     "contrast_questions": [],
+     "names": []
+    },
+    "detected": []
+   },
+   {
+    "speaker": "Joanna",
+    "text": "Sounds great, Nate! What game was it?",
+    "composition": {
+     "assertions": [
+      {
+       "id": null,
+       "quote": "What game was it?",
+       "predicate": {
+        "base_form": "be",
+        "definition": "identify the game played in the tournament",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "it",
+         "name": "video game tournament",
+         "ref": "pro_form",
+         "holder": null,
+         "class": null,
+         "kind": "thing"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "asked",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      }
+     ],
+     "questions": [],
+     "contrast_questions": [],
+     "names": []
+    },
+    "detected": [
+     {
+      "words": "Nate",
+      "kind": "person"
+     }
+    ]
+   },
+   {
+    "speaker": "Nate",
+    "text": "Counter-Strike. My brother came to watch, he loved it. Sounds great, Jo, how are you?",
+    "composition": {
+     "assertions": [
+      {
+       "id": null,
+       "quote": "Counter-Strike",
+       "predicate": {
+        "base_form": "be",
+        "definition": "identify the game played in the tournament",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "object",
+         "quote": "Counter-Strike",
+         "name": "Counter-Strike",
+         "ref": "named",
+         "holder": null,
+         "class": null,
+         "kind": "thing"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": {
+        "name": "game played",
+        "values": "one",
+        "known": null
+       },
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "My brother",
+       "predicate": {
+        "base_form": "brother",
+        "definition": "be someone's male sibling",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "brother",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        },
+        {
+         "role": "object",
+         "value": "the speaker",
+         "ref": "speaker"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "My brother came to watch",
+       "predicate": {
+        "base_form": "come",
+        "definition": "arrive to be present",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "brother",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "he loved it",
+       "predicate": {
+        "base_form": "love",
+        "definition": "enjoy very much",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "he",
+         "ref": "pro_form",
+         "holder": null,
+         "class": null
+        },
+        {
+         "role": "object",
+         "quote": "it",
+         "name": "Counter-Strike",
+         "ref": "pro_form",
+         "holder": null,
+         "class": null,
+         "kind": "thing"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "Sounds great, Jo",
+       "predicate": {
+        "base_form": "sound",
+        "definition": "give a favorable impression from what was said",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "object",
+         "quote": "great",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        },
+        {
+         "role": "recipient",
+         "quote": "Jo",
+         "name": "Jo",
+         "ref": "named",
+         "holder": null,
+         "class": null,
+         "kind": "person"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      }
+     ],
+     "questions": [],
+     "contrast_questions": [],
+     "names": [
+      {
+       "name": "Counter-Strike",
+       "kind": "thing"
+      },
+      {
+       "name": "Jo",
+       "kind": "person"
+      }
+     ]
+    },
+    "detected": []
+   },
+   {
+    "speaker": "Joanna",
+    "text": "I'm allergic to pets, so I can't visit you here. I finished my second screenplay though.",
+    "composition": {
+     "assertions": [
+      {
+       "id": null,
+       "quote": "I'm allergic to pets",
+       "predicate": {
+        "base_form": "be allergic to",
+        "definition": "have an allergic sensitivity to",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "I",
+         "ref": "speaker",
+         "holder": null,
+         "class": null
+        },
+        {
+         "role": "object",
+         "quote": "pets",
+         "ref": "described",
+         "holder": null,
+         "class": null
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": {
+        "name": "allergy trigger",
+        "values": "many",
+        "known": null
+       },
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "I can't visit you here",
+       "predicate": {
+        "base_form": "be able to visit",
+        "definition": "have the ability to go see someone",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "I",
+         "ref": "speaker",
+         "holder": null,
+         "class": null
+        },
+        {
+         "role": "object",
+         "quote": "you",
+         "ref": "addressee",
+         "holder": null,
+         "class": null
+        }
+       ],
+       "circumstances": [],
+       "polarity": "negative",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      },
+      {
+       "id": null,
+       "quote": "I finished my second screenplay though",
+       "predicate": {
+        "base_form": "finish",
+        "definition": "bring a work to completion",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "subject",
+         "quote": "I",
+         "ref": "speaker",
+         "holder": null,
+         "class": null
+        },
+        {
+         "role": "object",
+         "quote": "my second screenplay",
+         "name": "second screenplay",
+         "ref": "named",
+         "holder": null,
+         "class": null,
+         "kind": "thing"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "actual",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      }
+     ],
+     "questions": [],
+     "contrast_questions": [],
+     "names": []
+    },
+    "detected": [
+     {
+      "words": "screenplay",
+      "kind": "thing"
+     }
+    ]
+   },
+   {
+    "speaker": "Nate",
+    "text": "Let's make a plan to watch movies with them next week.",
+    "composition": {
+     "assertions": [
+      {
+       "id": null,
+       "quote": "watch movies with them next week",
+       "predicate": {
+        "base_form": "watch",
+        "definition": "view as an audience",
+        "symmetric": false
+       },
+       "roles": [
+        {
+         "role": "object",
+         "quote": "movies",
+         "name": "movies",
+         "ref": "named",
+         "holder": null,
+         "class": null,
+         "kind": "thing"
+        }
+       ],
+       "circumstances": [],
+       "polarity": "positive",
+       "modality": "intended",
+       "recurrence": "single",
+       "property": null,
+       "basis": "stated",
+       "links": [],
+       "value_time": null,
+       "time": {
+        "value": null,
+        "precision": "unknown",
+        "anchor": "time unstated",
+        "quote": null,
+        "rule": null
+       },
+       "source": {
+        "who": null,
+        "relayed_by": null
+       }
+      }
+     ],
+     "questions": [],
+     "contrast_questions": [],
+     "names": [
+      {
+       "name": "movies",
+       "kind": "thing"
+      }
+     ]
+    },
+    "detected": []
+   }
+  ]
+ }
+}

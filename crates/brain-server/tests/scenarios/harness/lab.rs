@@ -54,6 +54,11 @@ pub struct Memory {
     pub session: u64,
     /// The conversation turn's speaker and the one person it addresses.
     pub turn: Option<(&'static str, &'static str)>,
+    /// The one who wrote a document or note no audience is declared for,
+    /// and what the source is.
+    pub author: Option<(&'static str, SourceKind)>,
+    /// The BCP-47 language the source declares.
+    pub lang: &'static str,
 }
 
 impl Memory {
@@ -63,7 +68,22 @@ impl Memory {
             said_on: None,
             session: 0,
             turn: None,
+            author: None,
+            lang: "en",
         }
+    }
+
+    /// A `kind` of source `author` wrote, addressed to no declared audience
+    /// (a clinician's note, a lease).
+    pub fn authored_by(mut self, author: &'static str, kind: SourceKind) -> Self {
+        self.author = Some((author, kind));
+        self
+    }
+
+    /// The language the source declares, as a BCP-47 tag.
+    pub fn lang(mut self, lang: &'static str) -> Self {
+        self.lang = lang;
+        self
     }
 
     /// A chat turn `speaker`, a person, says to `listener`, the two taking
@@ -151,12 +171,11 @@ impl brain_extractors::ClassifierModel for NameHints {
             .filter(|(_, kind)| labels.contains(&kind.prompt()))
             .flat_map(|(name, kind)| {
                 text.match_indices(name.as_str()).map(move |(start, _)| {
-                    let char_start = text[..start].chars().count();
                     brain_extractors::ClassifiedSpan {
                         label: kind.prompt().into(),
                         text: name.clone(),
-                        char_start,
-                        char_end: char_start + name.chars().count(),
+                        char_start: start,
+                        char_end: start + name.len(),
                         confidence: 0.95,
                     }
                 })
@@ -323,6 +342,26 @@ impl Lab {
     ) -> Written {
         self.record(memory, composition);
         self.composer.record(&memory.text, composition.reply());
+        let acked = self.encode_in(space, memory, false).await;
+        self.follow_in(space, acked).await
+    }
+
+    /// Records `document` as the composer's answer for the memory and
+    /// `hints` as what the referent detector finds in it, and writes it into
+    /// `space` ([`SPACE`] or a created [`OTHER`]) until it ends.
+    pub async fn write_document_in(
+        &mut self,
+        space: Space,
+        memory: &Memory,
+        document: serde_json::Value,
+        hints: Vec<(String, Kind)>,
+    ) -> Written {
+        self.hints
+            .lock()
+            .expect("hints")
+            .insert(memory.text.clone(), hints);
+        self.composer
+            .record(&memory.text, Reply::Document(document));
         let acked = self.encode_in(space, memory, false).await;
         self.follow_in(space, acked).await
     }
@@ -683,7 +722,7 @@ pub fn noon_nanos(day: &str) -> u64 {
 fn source_context(
     memory: &Memory,
 ) -> Option<brain_protocol::ops::assertion_read::SourceContextView> {
-    if memory.said_on.is_none() && memory.turn.is_none() {
+    if memory.said_on.is_none() && memory.turn.is_none() && memory.author.is_none() {
         return None;
     }
     let agent = |name: &str| SourceIdentity::new(name.to_owned()).expect("a valid agent");
@@ -697,7 +736,11 @@ fn source_context(
                 )
                 .expect("a valid creation time")
             }),
-            creator: memory.turn.map(|(speaker, _)| agent(speaker)),
+            creator: memory
+                .turn
+                .map(|(speaker, _)| speaker)
+                .or(memory.author.map(|(author, _)| author))
+                .map(agent),
             submitter: None,
             audience: memory
                 .turn
@@ -709,7 +752,7 @@ fn source_context(
                 .collect(),
             source: None,
             attachments: Vec::new(),
-            lang: Some("en".into()),
+            lang: Some(memory.lang.into()),
             region: None,
             segments: Vec::new(),
         },
@@ -717,8 +760,8 @@ fn source_context(
     )
     .expect("a valid source context");
     let view: brain_protocol::ops::assertion_read::SourceContextView = (&context).into();
-    Some(match memory.turn {
-        Some((speaker, listener)) => view
+    Some(match (memory.turn, memory.author) {
+        (Some((speaker, listener)), _) => view
             .with_utterance(UtteranceParts {
                 source_kind: Some(SourceKind::ConversationTurn),
                 creator_kind: Some(AgentKind::Person),
@@ -726,6 +769,12 @@ fn source_context(
                 ..UtteranceParts::default()
             })
             .expect("a valid utterance"),
-        None => view,
+        (None, Some((_, kind))) => view
+            .with_utterance(UtteranceParts {
+                source_kind: Some(kind),
+                ..UtteranceParts::default()
+            })
+            .expect("a valid utterance"),
+        (None, None) => view,
     })
 }

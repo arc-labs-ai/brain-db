@@ -1563,13 +1563,13 @@ fn a_first_person_kin_role_named_as_the_creator_binds_to_the_creator_in_any_doma
 }
 
 #[test]
-fn a_first_person_role_without_a_creator_binds_no_one_and_is_left_out() {
+fn a_first_person_role_without_a_creator_binds_no_one_and_keeps_its_words() {
     let roles = json!([
         {"role": "subject", "quote": "Leah", "name": "Leah", "kind": ""},
         {"role": "object", "quote": "My"},
     ]);
     assert_eq!(
         ground_roles("My sister Leah moved to Denver.", None, roles, &["Leah"]),
-        ["Subject=Leah"]
+        ["Subject=Leah", "Object:'My'"]
     );
 }

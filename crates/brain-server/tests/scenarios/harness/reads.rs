@@ -431,13 +431,18 @@ impl Lab {
 
     /// The memory's stored assertions, each as its wire JSON.
     pub async fn assertions(&mut self, memory: u128) -> Vec<Value> {
+        self.assertions_in(SPACE, memory).await
+    }
+
+    /// The stored assertions of `memory` written into `space`.
+    pub async fn assertions_in(&mut self, space: Space, memory: u128) -> Vec<Value> {
         let (_, body) = self
             .client
             .call(RequestBody::MemoryInspect(MemoryInspectRequest {
                 limit: None,
                 cursors: Default::default(),
                 memory_id: memory,
-                act_as: SPACE.act_as(SUBJECT),
+                act_as: space.act_as(SUBJECT),
                 trace: true,
                 section_limit: None,
                 as_of: None,

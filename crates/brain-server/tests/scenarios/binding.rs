@@ -7,8 +7,8 @@
 //!   `brain:holds` ("Writing holds Joanna": a thing holding a person) files no
 //!   holding, while its assertion stays stored and a thing still holds its
 //!   parts ("the tart holds raspberries").
-//! - A question asserts nothing about the one it asks: it files no claim,
-//!   while the same exchange's statements still do.
+//! - A fact the composer labels asked asserts nothing about the one it asks:
+//!   it files no claim, while the same exchange's statements still do.
 
 use crate::harness::{object_entity, Composition, Fact, Kind, Lab, Memory, Role, Setup};
 
@@ -116,7 +116,7 @@ async fn first_person_words_with_no_declared_speaker_file_no_claim_and_count_as_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_question_files_no_claim_about_the_one_it_asks_and_a_statement_still_does() {
+async fn an_asked_fact_files_no_claim_about_the_one_it_asks_and_a_statement_still_does() {
     let mut lab = Lab::boot(Setup::default()).await;
     lab.write(
         &Memory::new("What about you – any projects you're working on?")
@@ -126,7 +126,8 @@ async fn a_question_files_no_claim_about_the_one_it_asks_and_a_statement_still_d
             Fact::new("any projects you're working on", "work on", "be busy with")
                 .subject(labelled("you", "addressee"))
                 .object(Role::literal("any projects"))
-                .holding(),
+                .holding()
+                .modality("asked"),
         ),
     )
     .await

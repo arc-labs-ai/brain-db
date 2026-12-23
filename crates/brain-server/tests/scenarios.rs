@@ -20,6 +20,8 @@ mod harness;
 
 #[path = "scenarios/binding.rs"]
 mod binding;
+#[path = "scenarios/domains.rs"]
+mod domains;
 #[path = "scenarios/entities.rs"]
 mod entities;
 #[path = "scenarios/failure.rs"]
