@@ -634,24 +634,23 @@ impl<J: LaneWork> SpaceRegistry<J> {
             .await?;
         let registry = Arc::clone(self);
         let span = tracing::Span::current();
-        glommio::executor()
-            .spawn_blocking(move || {
-                span.in_scope(|| {
-                    #[cfg(feature = "wal-crash-test-hooks")]
-                    if fixtures::selected_identity(registry.source.stores(), published.identity())?
-                        != expected
-                    {
-                        return Err(OpError::TxnNotFound);
-                    }
-                    let counted = match purpose {
-                        TransactionReaderPurpose::Query => Some(acquisition),
-                        TransactionReaderPurpose::Authority => None,
-                    };
-                    let read = registry.admit_read(&published, counted)?;
-                    Ok(read.records().clone())
-                })
+        brain_blocking::spawn(move || {
+            span.in_scope(|| {
+                #[cfg(feature = "wal-crash-test-hooks")]
+                if fixtures::selected_identity(registry.source.stores(), published.identity())?
+                    != expected
+                {
+                    return Err(OpError::TxnNotFound);
+                }
+                let counted = match purpose {
+                    TransactionReaderPurpose::Query => Some(acquisition),
+                    TransactionReaderPurpose::Authority => None,
+                };
+                let read = registry.admit_read(&published, counted)?;
+                Ok(read.records().clone())
             })
-            .await
+        })
+        .await
     }
 
     /// Admit `work` to the lane of `key`'s slot, opening the slot first when
@@ -1068,11 +1067,10 @@ impl<J: LaneWork> SpaceRegistry<J> {
             let seen = self.signal.epoch();
             let registry = Arc::clone(self);
             let span = tracing::Span::current();
-            let open = glommio::executor()
-                .spawn_blocking(move || {
-                    span.in_scope(|| registry.close_namespace_blocking(namespace, address))
-                })
-                .await;
+            let open = brain_blocking::spawn(move || {
+                span.in_scope(|| registry.close_namespace_blocking(namespace, address))
+            })
+            .await;
             if open == 0 {
                 return true;
             }
@@ -1202,9 +1200,7 @@ impl<J: LaneWork> SpaceRegistry<J> {
         }
         let registry = Arc::clone(self);
         let span = tracing::Span::current();
-        glommio::executor()
-            .spawn_blocking(move || span.in_scope(|| registry.close_blocking()))
-            .await;
+        brain_blocking::spawn(move || span.in_scope(|| registry.close_blocking())).await;
     }
 
     fn close_blocking(&self) {
@@ -1462,9 +1458,7 @@ impl<J: LaneWork> SpaceRegistry<J> {
             let seen = self.signal.epoch();
             let started = Instant::now();
             let span = tracing::Span::current();
-            let attempt = glommio::executor()
-                .spawn_blocking(move || span.in_scope(|| opener.attempt()))
-                .await;
+            let attempt = brain_blocking::spawn(move || span.in_scope(|| opener.attempt())).await;
             match attempt {
                 Attempt::Published(slot, published) => {
                     self.record_open(started.elapsed());

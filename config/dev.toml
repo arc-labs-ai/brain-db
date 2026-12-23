@@ -62,11 +62,6 @@ replica_dir = "./data/destruction-log"
 # fsync over more records and admits more concurrency; lowering it commits
 # sooner. The figure in force is reported at GET /v1/bounds.
 # wal_batch_bytes = "60KiB"
-# blocking_threads is the width of each shard's blocking pool, where every
-# write's staging and apply, embeds and text indexing run. 0 sizes it from the
-# machine: the cores left after one per shard, split between the shards, never
-# below two. The figure in force is blocking_pool_width at GET /v1/bounds.
-# blocking_threads = 0
 arena_capacity_bytes = "1GiB"
 wal_segment_size_bytes = "256MiB"
 

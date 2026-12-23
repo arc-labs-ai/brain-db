@@ -161,9 +161,10 @@ impl SpaceOperations {
         };
         let operations = Arc::clone(&self);
         let staging = Arc::clone(&slot);
-        let staged = glommio::executor()
-            .spawn_blocking(move || operations.stage_retire(key, &staging, published, custody, job))
-            .await;
+        let staged = brain_blocking::spawn(move || {
+            operations.stage_retire(key, &staging, published, custody, job)
+        })
+        .await;
         let Some(staged) = staged else {
             return;
         };
@@ -308,19 +309,18 @@ impl SpaceOperations {
             .await
             .map_err(RetireError::lexical_close);
         let operations = Arc::clone(&self);
-        let erased = glommio::executor()
-            .spawn_blocking(move || {
-                let _span = tracing::debug_span!(
-                    "space.slot",
-                    namespace_id = key.namespace().raw(),
-                    space_id = %key.space().0,
-                )
-                .entered();
-                let outcome = lexical_closed
-                    .and_then(|()| operations.erase(&order, lsn, keys, memories, drain));
-                operations.settle(key, &slot, retired, &order, lsn, outcome)
-            })
-            .await;
+        let erased = brain_blocking::spawn(move || {
+            let _span = tracing::debug_span!(
+                "space.slot",
+                namespace_id = key.namespace().raw(),
+                space_id = %key.space().0,
+            )
+            .entered();
+            let outcome =
+                lexical_closed.and_then(|()| operations.erase(&order, lsn, keys, memories, drain));
+            operations.settle(key, &slot, retired, &order, lsn, outcome)
+        })
+        .await;
         let answer = erased.map(|()| job.answered(true, memories));
         job.reply.send(answer);
     }
@@ -383,9 +383,7 @@ impl SpaceOperations {
 async fn close_drained(mut generation: RetiringGeneration) -> RetiredGeneration {
     let mut pause = Duration::from_millis(1);
     loop {
-        let attempt = glommio::executor()
-            .spawn_blocking(move || generation.try_close())
-            .await;
+        let attempt = brain_blocking::spawn(move || generation.try_close()).await;
         match attempt {
             RetiringClose::Closed(retired) => return retired,
             RetiringClose::Held(held) => generation = held,

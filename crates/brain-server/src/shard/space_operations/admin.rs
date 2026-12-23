@@ -343,9 +343,7 @@ impl SpaceOperations {
         space: SpaceId,
     ) -> Result<Option<SlotKey>, OpError> {
         let operations = Arc::clone(self);
-        let namespace = glommio::executor()
-            .spawn_blocking(move || operations.admin_namespace(&name))
-            .await?;
+        let namespace = brain_blocking::spawn(move || operations.admin_namespace(&name)).await?;
         namespace
             .map(|namespace| SlotKey::new(namespace, space))
             .transpose()
@@ -631,24 +629,23 @@ impl SpaceOperations {
             Err(error @ OpError::NamespaceStorageUnavailable { .. }) => {
                 let stores = self.stores.clone();
                 let span = tracing::Span::current();
-                glommio::executor()
-                    .spawn_blocking(move || {
-                        span.in_scope(|| {
-                            let Some(paths) = stores.catalog().lookup(namespace) else {
-                                return Err(error);
-                            };
-                            let control = stores.get(namespace).map_err(unavailable)?;
-                            let placement =
-                                SpacePlacements::new(control.db(), paths.uuid(), NonZeroU64::MIN)
-                                    .and_then(|placements| placements.lookup(space))
-                                    .map_err(unavailable)?;
-                            match placement.map(|placement| placement.state()) {
-                                None | Some(PlacementState::Retiring { .. }) => Ok(None),
-                                _ => Err(error),
-                            }
-                        })
+                brain_blocking::spawn(move || {
+                    span.in_scope(|| {
+                        let Some(paths) = stores.catalog().lookup(namespace) else {
+                            return Err(error);
+                        };
+                        let control = stores.get(namespace).map_err(unavailable)?;
+                        let placement =
+                            SpacePlacements::new(control.db(), paths.uuid(), NonZeroU64::MIN)
+                                .and_then(|placements| placements.lookup(space))
+                                .map_err(unavailable)?;
+                        match placement.map(|placement| placement.state()) {
+                            None | Some(PlacementState::Retiring { .. }) => Ok(None),
+                            _ => Err(error),
+                        }
                     })
-                    .await
+                })
+                .await
             }
             result => result,
         }

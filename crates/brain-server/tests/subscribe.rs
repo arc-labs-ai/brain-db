@@ -151,6 +151,22 @@ impl Server {
     }
 }
 
+/// Size this process as a one-core machine: each shard's blocking pool keeps
+/// one lane and grows to two, so a test can hold every lane a shard's pool can
+/// run. Every test installs it before anything reads the bounds; the first
+/// wins and every later one finds it.
+fn install_one_core_bounds() {
+    let probe = brain_core::bounds::Probe {
+        cores: Some(1),
+        ..brain_core::bounds::Probe::unconfigured()
+    };
+    brain_core::bounds::install(brain_core::bounds::resolve(
+        &probe,
+        &brain_core::bounds::Overrides::default(),
+    ));
+    assert_eq!(brain_core::bounds::active().blocking_lanes_ceiling, 2);
+}
+
 async fn start_with_shards(n_shards: usize) -> Server {
     start_with_shards_and_limits(n_shards, ConnectionLimits::default()).await
 }
@@ -413,6 +429,7 @@ async fn read_event_within(client: &mut TcpStream, within: Duration) -> Option<F
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn subscribe_receives_encode_events() {
+    install_one_core_bounds();
     let server = start_with_shards(1).await;
 
     // Open two connections under the SAME space_id so encodes land on
@@ -494,6 +511,7 @@ async fn subscribe_receives_encode_events() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unsubscribe_emits_final_eos_and_response() {
+    install_one_core_bounds();
     let server = start_with_shards(1).await;
     let mut client = TcpStream::connect(server.addr).await.expect("connect");
     let space_id = *uuid::Uuid::now_v7().as_bytes();
@@ -556,6 +574,7 @@ async fn unsubscribe_emits_final_eos_and_response() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancel_stream_terminates_subscription() {
+    install_one_core_bounds();
     let server = start_with_shards(1).await;
     let mut client = TcpStream::connect(server.addr).await.expect("connect");
     let space_id = *uuid::Uuid::now_v7().as_bytes();
@@ -615,6 +634,7 @@ async fn cancel_stream_terminates_subscription() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn subscribe_cursor_past_tail_is_refused() {
+    install_one_core_bounds();
     let server = start_with_shards(1).await;
     let mut client = TcpStream::connect(server.addr).await.expect("connect");
     let space_id = *uuid::Uuid::now_v7().as_bytes();
@@ -654,6 +674,7 @@ async fn subscribe_cursor_past_tail_is_refused() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn double_subscribe_with_same_stream_id_errors() {
+    install_one_core_bounds();
     // Calling SUBSCRIBE twice with the same stream_id should error
     // (— stream IDs in use).
     let server = start_with_shards(1).await;
@@ -698,6 +719,7 @@ async fn double_subscribe_with_same_stream_id_errors() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn subscribe_cursor_resumes_lifecycle_history() {
+    install_one_core_bounds();
     let server = start_with_shards(1).await;
     let space_id = *uuid::Uuid::now_v7().as_bytes();
 
@@ -786,6 +808,7 @@ async fn subscribe_cursor_resumes_lifecycle_history() {
 /// History without an explicit cursor starts at the beginning of the journal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn subscribe_include_history_replays_historical_encodes() {
+    install_one_core_bounds();
     let server = start_with_shards(1).await;
     let space_id = *uuid::Uuid::now_v7().as_bytes();
 
@@ -879,6 +902,7 @@ async fn subscribe_include_history_replays_historical_encodes() {
 #[ignore = "space writes publish no subscribe events yet (P2d)"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn subscribe_spaces_filter_isolates_per_space() {
+    install_one_core_bounds();
     let server = start_with_shards(1).await;
 
     let space_a = *uuid::Uuid::now_v7().as_bytes();
@@ -1004,6 +1028,7 @@ async fn subscribe_spaces_filter_isolates_per_space() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn subscribe_zero_cursor_replays_first_lifecycle_event() {
+    install_one_core_bounds();
     let server = start_with_shards(1).await;
     let space_id = *uuid::Uuid::now_v7().as_bytes();
 
@@ -1227,7 +1252,7 @@ async fn pause_owner_blocking_workers(
         brain_metadata::api_keys::bits::RECALL,
     );
     let mut workers = Vec::new();
-    for _ in 0..brain_server::machine::shard_pool_width(brain_core::bounds::active()) {
+    for _ in 0..brain_core::bounds::active().blocking_lanes_ceiling {
         let (entered, ready) = tokio::sync::oneshot::channel();
         let (release, resume) = tokio::sync::oneshot::channel();
         let owner = server.handles[0].clone();
@@ -1265,6 +1290,7 @@ async fn resume_owner_blocking_workers(
 
 #[tokio::test]
 async fn ping_stays_responsive_during_history_subscribe_setup() {
+    install_one_core_bounds();
     let limits = ConnectionLimits {
         max_concurrent_requests: 1,
         ..ConnectionLimits::default()
@@ -1311,6 +1337,7 @@ async fn ping_stays_responsive_during_history_subscribe_setup() {
 
 #[tokio::test]
 async fn subscribe_cursor_error_releases_stream_and_request_slots() {
+    install_one_core_bounds();
     let limits = ConnectionLimits {
         max_concurrent_requests: 1,
         max_concurrent_subscriptions: 1,
@@ -1348,6 +1375,7 @@ async fn subscribe_cursor_error_releases_stream_and_request_slots() {
 
 #[tokio::test]
 async fn disconnect_ends_pending_history_subscribe() {
+    install_one_core_bounds();
     let limits = ConnectionLimits {
         max_concurrent_requests: 1,
         ..ConnectionLimits::default()
@@ -1416,6 +1444,7 @@ async fn disconnect_ends_pending_history_subscribe() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn subscribe_over_stream_cap_returns_stream_limit_exceeded() {
+    install_one_core_bounds();
     // Cap the subscription budget at 2 for this connection. The third
     // subscription must be rejected with StreamLimitExceeded rather
     // than registering an unbounded number of per-sub tasks.
@@ -1567,6 +1596,7 @@ fn similarity_filter(space: [u8; 16], reference: u128, threshold: f32) -> Subscr
 #[ignore = "space writes publish no subscribe events yet (P2d)"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn subscribe_similar_to_delivers_near_duplicate_not_unrelated() {
+    install_one_core_bounds();
     let server = start_with_shards_limits_dispatcher(
         1,
         ConnectionLimits::default(),
@@ -1696,6 +1726,7 @@ async fn encode_vector_direct_and_get_id(
 #[ignore = "space writes publish no subscribe events yet (P2d)"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn subscribe_similar_to_uses_vector_direct_anchor() {
+    install_one_core_bounds();
     // The text dispatcher yields zero vectors. The supplied vectors define
     // the similarity of these memories.
     let server = start_with_shards(1).await;
@@ -1752,6 +1783,7 @@ async fn subscribe_similar_to_uses_vector_direct_anchor() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn subscribe_similar_to_bad_reference_is_rejected() {
+    install_one_core_bounds();
     let server = start_with_shards_limits_dispatcher(
         1,
         ConnectionLimits::default(),

@@ -354,20 +354,19 @@ async fn preview_scoped_forget(
         let owner = reader.clone();
         let worker_store = Arc::clone(store);
         let span = tracing::Span::current();
-        let preview = glommio::executor()
-            .spawn_blocking(move || {
-                span.in_scope(|| {
-                    let checkpoint = || worker_store.check_preview_deadline(deadline);
-                    overlay.preview_transactional(
-                        &owner,
-                        &forget,
-                        forget_grace,
-                        checkpoint,
-                        now_unix_nanos,
-                    )
-                })
+        let preview = brain_blocking::spawn(move || {
+            span.in_scope(|| {
+                let checkpoint = || worker_store.check_preview_deadline(deadline);
+                overlay.preview_transactional(
+                    &owner,
+                    &forget,
+                    forget_grace,
+                    checkpoint,
+                    now_unix_nanos,
+                )
             })
-            .await;
+        })
+        .await;
         if matches!(&preview, Err(OpError::TxnExpired)) {
             return Err(OpError::TxnExpired);
         }

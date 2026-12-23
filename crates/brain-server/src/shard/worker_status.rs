@@ -82,9 +82,7 @@ impl WorkerStatus {
         let span = tracing::Span::current();
         glommio::spawn_local(
             async move {
-                let ready = glommio::executor()
-                    .spawn_blocking(move || span.in_scope(|| work.collect()))
-                    .await;
+                let ready = brain_blocking::spawn(move || span.in_scope(|| work.collect())).await;
                 ready.reply(&last_depths, reply).await;
             }
             .in_current_span(),

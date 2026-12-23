@@ -4548,12 +4548,11 @@ fn shared_resident_admission_commit_failure_retains_checkpoint_gap_and_owner() {
         let paths = fixture.frame_paths(fixture.first);
         let vectors = paths.vectors();
         let moved = paths.root().join("detached-vectors");
-        glommio::executor()
-            .spawn_blocking(move || {
-                std::fs::rename(&vectors, moved).unwrap();
-                std::fs::create_dir(vectors).unwrap();
-            })
-            .await;
+        brain_blocking::spawn(move || {
+            std::fs::rename(&vectors, moved).unwrap();
+            std::fs::create_dir(vectors).unwrap();
+        })
+        .await;
         deliver(message, &owner, Lsn(1));
         assert!(matches!(write.await, Err(OpError::PermanentFault(_))));
 
@@ -5241,14 +5240,13 @@ mod derivation {
             // A marked space whose queue is empty loses its hint.
             let stores = owner.stores.clone();
             let marking = Arc::clone(&owner);
-            glommio::executor()
-                .spawn_blocking(move || {
-                    marking
-                        .hints
-                        .mark(&stores, sibling, brain_metadata::SpaceWork::Derivation, 1)
-                })
-                .await
-                .unwrap();
+            brain_blocking::spawn(move || {
+                marking
+                    .hints
+                    .mark(&stores, sibling, brain_metadata::SpaceWork::Derivation, 1)
+            })
+            .await
+            .unwrap();
             let cleared = owner
                 .submit(
                     sibling,
@@ -5349,29 +5347,26 @@ mod derivation {
                     .is_empty());
                 let marking = owner.clone();
                 let span = tracing::Span::current();
-                glommio::executor()
-                    .spawn_blocking(move || {
-                        span.in_scope(|| {
-                            marking
-                                .hints
-                                .mark(&stores, cold_key, SpaceWork::Derivation, 1)
-                                .unwrap();
-                            let control = stores.get(namespace).unwrap();
-                            let txn = control.write_txn().unwrap();
-                            for index in 1..stored_hints {
-                                let kind = if index == 1 {
-                                    SpaceWork::Derivation
-                                } else {
-                                    SpaceWork::Links
-                                };
-                                assert!(
-                                    work_pending_mark(&txn, stored_space(index), kind, 1).unwrap()
-                                );
-                            }
-                            txn.commit().unwrap();
-                        });
-                    })
-                    .await;
+                brain_blocking::spawn(move || {
+                    span.in_scope(|| {
+                        marking
+                            .hints
+                            .mark(&stores, cold_key, SpaceWork::Derivation, 1)
+                            .unwrap();
+                        let control = stores.get(namespace).unwrap();
+                        let txn = control.write_txn().unwrap();
+                        for index in 1..stored_hints {
+                            let kind = if index == 1 {
+                                SpaceWork::Derivation
+                            } else {
+                                SpaceWork::Links
+                            };
+                            assert!(work_pending_mark(&txn, stored_space(index), kind, 1).unwrap());
+                        }
+                        txn.commit().unwrap();
+                    });
+                })
+                .await;
 
                 let mut cursor = None;
                 let cold = SpaceDerivationTarget::new(namespace, stored_space(0));
@@ -5427,7 +5422,7 @@ mod derivation {
                 let mark = |first, last| {
                     let stores = fixture.stores.clone();
                     let span = tracing::Span::current();
-                    glommio::executor().spawn_blocking(move || {
+                    brain_blocking::spawn(move || {
                         span.in_scope(|| {
                             let control = stores.get(namespace).unwrap();
                             let txn = control.write_txn().unwrap();
@@ -5551,19 +5546,18 @@ mod derivation {
             };
             let marking = owner.clone();
             let span = tracing::Span::current();
-            glommio::executor()
-                .spawn_blocking(move || {
-                    span.in_scope(|| {
-                        for index in [0_u8, 1, 9] {
-                            let key = SlotKey::new(namespace, space(index)).unwrap();
-                            marking
-                                .hints
-                                .mark(&stores, key, SpaceWork::Derivation, 1)
-                                .unwrap();
-                        }
-                    });
-                })
-                .await;
+            brain_blocking::spawn(move || {
+                span.in_scope(|| {
+                    for index in [0_u8, 1, 9] {
+                        let key = SlotKey::new(namespace, space(index)).unwrap();
+                        marking
+                            .hints
+                            .mark(&stores, key, SpaceWork::Derivation, 1)
+                            .unwrap();
+                    }
+                });
+            })
+            .await;
             let limit = NonZeroUsize::MIN.saturating_add(1);
             let late = SpaceDerivationTarget::new(namespace, space(9));
             let mut cursor = None;

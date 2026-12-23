@@ -347,9 +347,7 @@ impl SpaceOperations {
     ) -> Result<(), OpError> {
         if self.flow.budget_due() {
             let flow = Arc::clone(&self.flow);
-            glommio::executor()
-                .spawn_blocking(move || flow.measure_budget())
-                .await;
+            brain_blocking::spawn(move || flow.measure_budget()).await;
         }
         self.flow.admit(key, deadline).await
     }

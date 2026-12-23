@@ -163,8 +163,7 @@ impl ValidatedNativeEncode {
     ) -> Result<PreparedNativeEncode, OpError> {
         if let Some(resolver) = ctx.llm_credential_resolver.clone() {
             let namespace = self.namespace_name.clone();
-            glommio::executor()
-                .spawn_blocking(move || require_llm_for_encode(resolver.as_ref(), &namespace))
+            brain_blocking::spawn(move || require_llm_for_encode(resolver.as_ref(), &namespace))
                 .await?;
         }
         let dispatcher = crate::handlers::embed_credential::embedder_for(

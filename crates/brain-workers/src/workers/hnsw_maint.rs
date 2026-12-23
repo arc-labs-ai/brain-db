@@ -326,8 +326,8 @@ async fn rebuild_with_lease(
         async move {
             let build_index = index.clone();
             let span = tracing::Span::current();
-            let built = glommio::executor()
-                .spawn_blocking(move || {
+            let built =
+                brain_blocking::spawn(move || {
                     let _entered = span.enter();
                     if !build_index.reclaim_retired_epoch() {
                         return Ok(None);
@@ -354,9 +354,10 @@ async fn rebuild_with_lease(
                 Ok(Some((prepared, unreadable_rows, build))) => match prepared.publish() {
                     Ok(report) => {
                         let span = tracing::Span::current();
-                        glommio::executor()
-                            .spawn_blocking(move || span.in_scope(|| index.reclaim_retired_epoch()))
-                            .await;
+                        brain_blocking::spawn(move || {
+                            span.in_scope(|| index.reclaim_retired_epoch())
+                        })
+                        .await;
                         RebuildSummary::Published {
                             report,
                             unreadable_rows,
@@ -365,9 +366,7 @@ async fn rebuild_with_lease(
                     }
                     Err(stale) => {
                         let span = tracing::Span::current();
-                        glommio::executor()
-                            .spawn_blocking(move || span.in_scope(|| drop(stale)))
-                            .await;
+                        brain_blocking::spawn(move || span.in_scope(|| drop(stale))).await;
                         RebuildSummary::Stale { unreadable_rows }
                     }
                 },

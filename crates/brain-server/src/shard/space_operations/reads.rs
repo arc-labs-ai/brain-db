@@ -168,25 +168,24 @@ impl SpaceOperations {
         let grace = self.forget_grace;
         let retention = self.registry.history_retention();
         let span = tracing::Span::current();
-        glommio::executor()
-            .spawn_blocking(move || {
-                span.in_scope(|| {
-                    brain_ops::handlers::memory_inspect::inspect_resident(
-                        request,
-                        read.records(),
-                        read.keys(),
-                        brain_ops::handlers::memory_inspect::InspectContext {
-                            now,
-                            grace,
-                            retention,
-                            page,
-                            lexical: lexical.as_deref(),
-                        },
-                        |revision| self.derivation_timing.inspect((key, memory_id, revision)),
-                    )
-                })
+        brain_blocking::spawn(move || {
+            span.in_scope(|| {
+                brain_ops::handlers::memory_inspect::inspect_resident(
+                    request,
+                    read.records(),
+                    read.keys(),
+                    brain_ops::handlers::memory_inspect::InspectContext {
+                        now,
+                        grace,
+                        retention,
+                        page,
+                        lexical: lexical.as_deref(),
+                    },
+                    |revision| self.derivation_timing.inspect((key, memory_id, revision)),
+                )
             })
-            .await
+        })
+        .await
     }
 
     pub async fn memory_history(
@@ -272,18 +271,17 @@ impl SpaceOperations {
             .acquire_read(key, JobClass::Foreground, self.wait_until(None), None)
             .await?;
         let span = tracing::Span::current();
-        glommio::executor()
-            .spawn_blocking(move || {
-                span.in_scope(|| {
-                    read.records()
-                        .with_scoped_snapshot(unavailable, |txn, scope| {
-                            brain_metadata::space_schema::read_space_schema(txn, scope)
-                                .map(|schema| space_schema_namespaces(schema.as_ref()))
-                                .map_err(unavailable)
-                        })
-                })
+        brain_blocking::spawn(move || {
+            span.in_scope(|| {
+                read.records()
+                    .with_scoped_snapshot(unavailable, |txn, scope| {
+                        brain_metadata::space_schema::read_space_schema(txn, scope)
+                            .map(|schema| space_schema_namespaces(schema.as_ref()))
+                            .map_err(unavailable)
+                    })
             })
-            .await
+        })
+        .await
     }
 
     pub async fn space_state(
@@ -298,19 +296,18 @@ impl SpaceOperations {
             .await?;
         let grace = self.forget_grace;
         let span = tracing::Span::current();
-        glommio::executor()
-            .spawn_blocking(move || {
-                span.in_scope(|| {
-                    read.records()
-                        .with_scoped_snapshot(unavailable, |txn, scope| {
-                            brain_metadata::space_stats::read_space_state(txn, scope, now, grace)
-                                .map_err(|error| {
-                                    unavailable(format_args!("space {}: {error}", scope.space().0))
-                                })
-                        })
-                })
+        brain_blocking::spawn(move || {
+            span.in_scope(|| {
+                read.records()
+                    .with_scoped_snapshot(unavailable, |txn, scope| {
+                        brain_metadata::space_stats::read_space_state(txn, scope, now, grace)
+                            .map_err(|error| {
+                                unavailable(format_args!("space {}: {error}", scope.space().0))
+                            })
+                    })
             })
-            .await
+        })
+        .await
     }
 
     pub async fn space_status(
@@ -419,31 +416,29 @@ impl SpaceOperations {
             ),
         );
         let span = tracing::Span::current();
-        glommio::executor()
-            .spawn_blocking(move || {
-                span.in_scope(|| {
-                    let records = read.records();
-                    records.with_scoped_snapshot(unavailable, |txn, scope| {
-                        request.read_with_namespace_schema(
-                            txn,
-                            scope,
-                            records.identity(),
-                            read.keys(),
-                            |namespace, version| {
-                                let store =
-                                    self.stores.get(key.namespace()).map_err(unavailable)?;
-                                let namespace_txn = store.read_txn().map_err(unavailable)?;
-                                brain_ops::handlers::schema::namespace_schema_get(
-                                    &namespace_txn,
-                                    namespace,
-                                    version,
-                                )
-                            },
-                        )
-                    })
+        brain_blocking::spawn(move || {
+            span.in_scope(|| {
+                let records = read.records();
+                records.with_scoped_snapshot(unavailable, |txn, scope| {
+                    request.read_with_namespace_schema(
+                        txn,
+                        scope,
+                        records.identity(),
+                        read.keys(),
+                        |namespace, version| {
+                            let store = self.stores.get(key.namespace()).map_err(unavailable)?;
+                            let namespace_txn = store.read_txn().map_err(unavailable)?;
+                            brain_ops::handlers::schema::namespace_schema_get(
+                                &namespace_txn,
+                                namespace,
+                                version,
+                            )
+                        },
+                    )
                 })
             })
-            .await
+        })
+        .await
     }
 
     /// Serve MEMORY_GET at the clock of the caller's scoped snapshot.
@@ -566,21 +561,20 @@ impl SpaceOperations {
         let deadline = QueryDeadline::new(deadline_at, cancellation.token());
         let read = self.admit_query_read(&caller, &deadline).await?;
         let span = tracing::Span::current();
-        glommio::executor()
-            .spawn_blocking(move || {
-                span.in_scope(|| {
-                    deadline.check().map_err(OpError::RecallInterrupted)?;
-                    let result = brain_ops::handlers::query::handle_query_explain(
-                        request,
-                        read.records(),
-                        deadline_at,
-                        |subject| read.keys().payload_key(subject).map(ReadPayloadKey),
-                    );
-                    deadline.check().map_err(OpError::RecallInterrupted)?;
-                    result
-                })
+        brain_blocking::spawn(move || {
+            span.in_scope(|| {
+                deadline.check().map_err(OpError::RecallInterrupted)?;
+                let result = brain_ops::handlers::query::handle_query_explain(
+                    request,
+                    read.records(),
+                    deadline_at,
+                    |subject| read.keys().payload_key(subject).map(ReadPayloadKey),
+                );
+                deadline.check().map_err(OpError::RecallInterrupted)?;
+                result
             })
-            .await
+        })
+        .await
     }
 
     /// RECALL in the caller's exact generation. Inside a transaction it reads
@@ -630,28 +624,27 @@ impl SpaceOperations {
             };
             let span = tracing::Span::current();
             let worker_deadline = deadline.clone();
-            let (page, outcome) = glommio::executor()
-                .spawn_blocking(move || {
-                    span.in_scope(|| {
-                        lease.with_view(|view| {
-                            let policy = RecallReadPolicy::new(
-                                view.keys(),
-                                &|_, _| true,
-                                &|_| true,
-                                &worker_deadline,
-                                now_unix_nanos()?,
-                            );
-                            let pinned = view
-                                .records()
-                                .recall_read(&view.pinned().phase(), policy)
-                                .map_err(OpError::RecallRecords)?;
-                            event.execute(&pinned, view.after(), |posting, time_source| {
-                                view.posting_visible(posting, time_source)
-                            })
+            let (page, outcome) = brain_blocking::spawn(move || {
+                span.in_scope(|| {
+                    lease.with_view(|view| {
+                        let policy = RecallReadPolicy::new(
+                            view.keys(),
+                            &|_, _| true,
+                            &|_| true,
+                            &worker_deadline,
+                            now_unix_nanos()?,
+                        );
+                        let pinned = view
+                            .records()
+                            .recall_read(&view.pinned().phase(), policy)
+                            .map_err(OpError::RecallRecords)?;
+                        event.execute(&pinned, view.after(), |posting, time_source| {
+                            view.posting_visible(posting, time_source)
                         })
                     })
                 })
-                .await?;
+            })
+            .await?;
             clock.mark(brain_protocol::receipt::Stage::Execute);
             let outcome = match deadline.check() {
                 Ok(()) => outcome,
@@ -749,51 +742,48 @@ impl SpaceOperations {
             query
         };
         let span = tracing::Span::current();
-        let (result, stages) = glommio::executor()
-            .spawn_blocking(move || {
-                span.in_scope(|| {
-                    let mut stages = brain_ops::handlers::recall::ResidentRecallStages::default();
-                    let keys = published.keys();
-                    let watermark = reader.with_scoped_snapshot(unavailable, |txn, _| {
-                        brain_metadata::read_status(txn)
-                            .map(|status| {
-                                (status.accepted_write_lsn(), status.settled_through_lsn())
-                            })
-                            .map_err(unavailable)
-                    });
-                    let result = query
-                        .with_occurrence_names(Arc::clone(keys))
-                        .execute_recorded(
-                            &reader,
-                            deadline,
-                            txn_context,
-                            |subject| {
-                                #[cfg(feature = "wal-crash-test-hooks")]
-                                tracing::debug!("recall worker key lookup");
-                                keys.payload_key(subject).map(ReadPayloadKey)
-                            },
-                            &mut stages,
-                        );
-                    #[cfg(feature = "wal-crash-test-hooks")]
-                    tracing::debug!(
-                        cancelled = matches!(
-                            &result,
-                            Err(OpError::RecallInterrupted(
-                                brain_planner::executor::QueryInterrupted::Cancelled
-                            ))
-                        ),
-                        "recall worker finished"
+        let (result, stages) = brain_blocking::spawn(move || {
+            span.in_scope(|| {
+                let mut stages = brain_ops::handlers::recall::ResidentRecallStages::default();
+                let keys = published.keys();
+                let watermark = reader.with_scoped_snapshot(unavailable, |txn, _| {
+                    brain_metadata::read_status(txn)
+                        .map(|status| (status.accepted_write_lsn(), status.settled_through_lsn()))
+                        .map_err(unavailable)
+                });
+                let result = query
+                    .with_occurrence_names(Arc::clone(keys))
+                    .execute_recorded(
+                        &reader,
+                        deadline,
+                        txn_context,
+                        |subject| {
+                            #[cfg(feature = "wal-crash-test-hooks")]
+                            tracing::debug!("recall worker key lookup");
+                            keys.payload_key(subject).map(ReadPayloadKey)
+                        },
+                        &mut stages,
                     );
-                    let result = result.and_then(|mut frame| {
-                        let (accepted, settled) = watermark?;
-                        frame.accepted_write_lsn = accepted;
-                        frame.settled_through_lsn = settled;
-                        Ok(frame)
-                    });
-                    (result, stages)
-                })
+                #[cfg(feature = "wal-crash-test-hooks")]
+                tracing::debug!(
+                    cancelled = matches!(
+                        &result,
+                        Err(OpError::RecallInterrupted(
+                            brain_planner::executor::QueryInterrupted::Cancelled
+                        ))
+                    ),
+                    "recall worker finished"
+                );
+                let result = result.and_then(|mut frame| {
+                    let (accepted, settled) = watermark?;
+                    frame.accepted_write_lsn = accepted;
+                    frame.settled_through_lsn = settled;
+                    Ok(frame)
+                });
+                (result, stages)
             })
-            .await;
+        })
+        .await;
         for (stage, end) in stages.ends() {
             clock.mark_at(stage, end);
         }

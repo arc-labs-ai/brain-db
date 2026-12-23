@@ -127,9 +127,7 @@ impl StatsRebuildSlots {
         };
         if let Some(executor) = executor {
             let span = tracing::Span::current();
-            glommio::executor()
-                .spawn_blocking(move || span.in_scope(|| drop(executor)))
-                .await;
+            brain_blocking::spawn(move || span.in_scope(|| drop(executor))).await;
         }
     }
 
@@ -315,14 +313,13 @@ impl Generation {
         let work = StatsStep(Box::new(move |slot| {
             Box::pin(async move {
                 let span = tracing::Span::current();
-                let result = glommio::executor()
-                    .spawn_blocking(move || {
-                        span.in_scope(|| match slot.published() {
-                            Some(published) if published.identity() == identity => step(&published),
-                            _ => Err(AttemptError::Withdrawn),
-                        })
+                let result = brain_blocking::spawn(move || {
+                    span.in_scope(|| match slot.published() {
+                        Some(published) if published.identity() == identity => step(&published),
+                        _ => Err(AttemptError::Withdrawn),
                     })
-                    .await;
+                })
+                .await;
                 if reply.send(result).is_err() {
                     tracing::debug!("stats continuation receiver closed");
                 }
@@ -869,19 +866,18 @@ mod tests {
 
         async fn read_cardinality(reader: Arc<SlotRead>) -> (StatsAnswer<u64>, u64) {
             let span = tracing::Span::current();
-            glommio::executor()
-                .spawn_blocking(move || {
-                    span.in_scope(|| {
-                        reader
-                            .records()
-                            .with_scoped_snapshot(
-                                |error| error,
-                                |txn, scope| Ok(Self::snapshot_cardinality(txn, scope)),
-                            )
-                            .unwrap()
-                    })
+            brain_blocking::spawn(move || {
+                span.in_scope(|| {
+                    reader
+                        .records()
+                        .with_scoped_snapshot(
+                            |error| error,
+                            |txn, scope| Ok(Self::snapshot_cardinality(txn, scope)),
+                        )
+                        .unwrap()
                 })
-                .await
+            })
+            .await
         }
 
         fn park_scan(&self) -> ParkedScan {
@@ -915,8 +911,7 @@ mod tests {
             let read = published.read().unwrap();
             drop(published);
             let span = tracing::Span::current();
-            glommio::executor()
-                .spawn_blocking(move || span.in_scope(|| read.records().stats_readiness()))
+            brain_blocking::spawn(move || span.in_scope(|| read.records().stats_readiness()))
                 .await
                 .unwrap()
         }

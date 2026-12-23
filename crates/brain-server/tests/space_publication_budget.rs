@@ -119,12 +119,7 @@ async fn handshake_authok(client: &mut TcpStream, token: &[u8]) -> AuthOkPayload
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn eight_concurrent_creates_in_distinct_namespaces() {
     const CLIENTS: u8 = 8;
-    let machine = brain_server::machine::probe(
-        Some(8 * 1024 * 1024 * 1024),
-        Some(65_536),
-        1,
-        brain_server::machine::MIN_SHARD_BLOCKING_THREADS,
-    );
+    let machine = brain_server::machine::probe(Some(8 * 1024 * 1024 * 1024), Some(65_536), 1);
     let bounds = brain_core::bounds::resolve(&machine, &brain_core::bounds::Overrides::default());
     assert!(brain_core::bounds::install(bounds));
     let dir = tempfile::tempdir().expect("data dir");

@@ -11,10 +11,8 @@
 //! decide, through `Dispatcher::occupies_calling_thread`:
 //!
 //! - a pass that occupies the thread polling it — a forward pass on the local
-//!   CPU — goes to Glommio's blocking pool, inside the intra-op pool that
-//!   confines its matmul. Such a call needs a `LocalExecutor` on the calling
-//!   thread, because `glommio::executor()` resolves through a scoped
-//!   thread-local and panics where none is set.
+//!   CPU — goes to the shard's blocking pool (`brain_blocking`), inside the
+//!   intra-op pool that confines its matmul.
 //! - a pass that only waits — a request on a socket — is awaited on the
 //!   reactor itself, with no blocking lane taken and no intra-op pool
 //!   entered. How many of those a shard may have open at once is the
@@ -182,7 +180,7 @@ pub async fn embed_query_batch_reactor_safe<S: AsRef<str>>(
     .await
 }
 
-/// Runs one embedding pass on Glommio's blocking pool, inside that blocking
+/// Runs one embedding pass on the shard's blocking pool, inside that blocking
 /// thread's intra-op pool, and answers its result.
 ///
 /// A pass whose caller stopped waiting before a blocking thread picked it up
@@ -197,16 +195,15 @@ where
 {
     let waiting = Waiting::default();
     let abandoned = Arc::clone(&waiting.abandoned);
-    glommio::executor()
-        .spawn_blocking(move || {
-            if abandoned.load(Ordering::Acquire) {
-                return Err(EmbedError::BatchFailed(
-                    "the caller stopped waiting before the pass started".to_owned(),
-                ));
-            }
-            INTRA_OP_POOL.with(|pool| pool.install(pass))
-        })
-        .await
+    brain_blocking::spawn(move || {
+        if abandoned.load(Ordering::Acquire) {
+            return Err(EmbedError::BatchFailed(
+                "the caller stopped waiting before the pass started".to_owned(),
+            ));
+        }
+        INTRA_OP_POOL.with(|pool| pool.install(pass))
+    })
+    .await
 }
 
 /// Marks a queued pass abandoned once the future awaiting it is dropped.
@@ -624,47 +621,48 @@ mod tests {
         }
     }
 
-    /// With one blocking thread busy, a query embed whose caller times out
-    /// while it waits in the queue never starts its pass; the pass already
-    /// running finishes and answers its own caller.
+    /// With every lane the pool may run busy, a query embed whose caller
+    /// times out while it waits in the queue never starts its pass; the
+    /// passes already running finish and answer their own callers.
     #[test]
     fn a_pass_abandoned_while_queued_never_runs() {
         let counted = Arc::new(CountedPass::default());
         let embedder: Arc<dyn Dispatcher> = counted.clone();
-        glommio::LocalExecutorBuilder::new(glommio::Placement::Unbound)
-            .blocking_thread_pool_placement(glommio::PoolPlacement::Unbound(1))
+        let lanes = glommio::LocalExecutorBuilder::new(glommio::Placement::Unbound)
             .make()
-            .expect("executor with one blocking thread")
+            .expect("executor")
             .run(async move {
-                let running = glommio::spawn_local({
-                    let embedder = Arc::clone(&embedder);
-                    async move { embed_query_reactor_safe(&embedder, "running").await }
-                });
+                assert!(brain_blocking::install(brain_blocking::Pool::new(
+                    brain_core::bounds::BlockingLanes::for_machine(Some(1), 1),
+                    "blk-abandoned",
+                ))
+                .is_ok());
+                let lanes = brain_blocking::stats().expect("installed pool").ceiling;
+                let running: Vec<_> = (0..lanes)
+                    .map(|_| {
+                        let embedder = Arc::clone(&embedder);
+                        glommio::spawn_local(async move {
+                            embed_query_reactor_safe(&embedder, "running").await
+                        })
+                    })
+                    .collect();
                 glommio::timer::sleep(std::time::Duration::from_millis(20)).await;
                 let queued = glommio::timer::timeout(std::time::Duration::from_millis(20), async {
                     Ok(embed_query_reactor_safe(&embedder, "queued").await)
                 })
                 .await;
                 assert!(queued.is_err(), "the queued embed outlived its caller");
-                running.await.expect("the running pass answers");
+                for pass in running {
+                    pass.await.expect("a running pass answers");
+                }
                 glommio::timer::sleep(COUNTED_PASS * 2).await;
+                lanes
             });
         assert_eq!(
             counted.started.load(Ordering::SeqCst),
-            1,
+            lanes,
             "the abandoned pass ran on the blocking pool"
         );
-    }
-
-    /// For a pass that occupies the thread polling it, the offload is the
-    /// contract and not an optimisation: with no reactor to move the work off,
-    /// the helper refuses loudly instead of quietly blocking the calling
-    /// thread for the duration of a forward pass.
-    #[test]
-    #[should_panic(expected = "executor")]
-    fn an_occupying_embed_without_an_executor_panics() {
-        let embedder: Arc<dyn Dispatcher> = Arc::new(LengthMarker);
-        let _ = futures_lite::future::block_on(embed_reactor_safe(&embedder, "cue"));
     }
 
     /// Writes the trailing serial of the text it embedded into lane 0, so a
@@ -1539,10 +1537,16 @@ mod tests {
 
     /// Drive `requests` simultaneous window embeds on one shard whose blocking
     /// pool is `pool` lanes wide.
+    /// Drive `requests` batched embeds on a shard whose blocking pool runs at
+    /// most `pool` lanes.
     fn drive_window(embedder: Arc<dyn Dispatcher>, pool: usize, requests: usize) -> WindowRun {
+        let lanes = brain_core::bounds::BlockingLanes::for_machine(Some(pool.div_ceil(2)), 1);
+        assert_eq!(lanes.ceiling(), pool, "a pool of {pool} lanes at most");
         glommio::LocalExecutorBuilder::new(glommio::Placement::Unbound)
-            .blocking_thread_pool_placement(glommio::PoolPlacement::Unbound(pool))
             .spawn(move || async move {
+                assert!(
+                    brain_blocking::install(brain_blocking::Pool::new(lanes, "blk-window")).is_ok()
+                );
                 let mut tasks = Vec::with_capacity(requests);
                 for serial in 0..requests {
                     let embedder = Arc::clone(&embedder);

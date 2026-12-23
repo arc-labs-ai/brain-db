@@ -272,12 +272,11 @@ impl OperationReceipts {
     ) -> Result<Option<Receipt>, OpError> {
         let store = self.store.clone();
         let span = tracing::Span::current();
-        glommio::executor()
-            .spawn_blocking(move || {
-                span.in_scope(|| store.lookup(scope.namespace, scope.space, by, unix_seconds()))
-            })
-            .await
-            .map_err(|error| OpError::Internal(format!("receipt lookup: {error}")))
+        brain_blocking::spawn(move || {
+            span.in_scope(|| store.lookup(scope.namespace, scope.space, by, unix_seconds()))
+        })
+        .await
+        .map_err(|error| OpError::Internal(format!("receipt lookup: {error}")))
     }
 
     fn mark_dirty(&self) {
@@ -351,9 +350,10 @@ impl OperationReceipts {
         self.flushes.set(self.flushes.get() + 1);
         let store = self.store.clone();
         let span = tracing::Span::current();
-        let result = glommio::executor()
-            .spawn_blocking(move || span.in_scope(|| store.commit_batch(&batch, unix_seconds())))
-            .await;
+        let result = brain_blocking::spawn(move || {
+            span.in_scope(|| store.commit_batch(&batch, unix_seconds()))
+        })
+        .await;
         match result {
             Ok(summary) => {
                 self.entries.set(summary.entries);

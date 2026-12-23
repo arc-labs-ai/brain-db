@@ -28,6 +28,7 @@ wal-crash-test-hooks = []
 [dependencies]
 # The import set is kept minimal so this crate compiles on non-Linux hosts.
 brain-crypto = { path = "../brain-crypto" }
+brain-blocking = { path = "../brain-blocking" }
 brain-core = { path = "../brain-core" }
 
 arc-swap.workspace = true

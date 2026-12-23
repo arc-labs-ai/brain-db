@@ -2,21 +2,20 @@
 //!
 //! A dispatcher that runs its model on the calling thread occupies a blocking
 //! lane for the whole pass, so the number of passes a shard may run at once is
-//! the width of the pool those lanes come from. Refusing a request the right to
+//! the lanes the pool those lanes come from always keeps. Refusing a request the right to
 //! open its own pass is what makes a batch form: a request that finds no room
 //! waits and is collected by a pass already running, which is worth the
 //! amortisation a shared forward pass gives back.
 //!
-//! This crate cannot see that pool. The pool belongs to the executor the
-//! process builds per shard, and the figure arrives from outside through
+//! This crate cannot see that pool. The pool belongs to the shard that
+//! offloads to it, and the figure arrives from outside through
 //! [`configure`], exactly as the lexical writer heaps arrive at
 //! `brain_ops::index::text_indexer::writer_heap` and the redb page caches at
 //! `brain_metadata::page_cache`.
 //!
 //! What this module owns is the answer for a process nobody configured:
 //! benchmarks, tooling, tests, and anything else that embeds without a startup
-//! path. Those run on an executor built with glommio's own default pool, which
-//! is one thread wide.
+//! path. Those admit one pass, the fewest lanes any pool keeps.
 //!
 //! A dispatcher that reaches its model over the network is not bound by this
 //! at all — its request parks on a socket and occupies no lane — and reports
@@ -25,18 +24,17 @@
 
 use std::sync::OnceLock;
 
-/// Passes allowed when nothing configured a pool width.
+/// Passes allowed when nothing configured the lanes a pool keeps.
 ///
-/// Glommio builds an executor's blocking pool one thread wide unless the
-/// builder says otherwise, and a second pass admitted against a one-thread
-/// pool queues inside it: it amortises nothing and delays the pass in front of
-/// it.
+/// Every pool keeps at least one lane, and a pass admitted beyond the lanes a
+/// pool keeps waits for the pool to grow: it amortises nothing and delays the
+/// pass in front of it.
 const DEFAULT_CONCURRENT_PASSES: usize = 1;
 
 static PASSES: OnceLock<usize> = OnceLock::new();
 
-/// Set the blocking-pool width every shard in this process runs. First call
-/// wins.
+/// Set the blocking lanes every shard's pool in this process always keeps.
+/// First call wins.
 ///
 /// Must run before any shard embeds. A later call is ignored rather than
 /// panicking — a process already serving writes must not die over a tuning
@@ -70,8 +68,8 @@ mod tests {
 
     #[test]
     fn the_default_admits_one_pass() {
-        // glommio's own pool is one thread wide, and a second pass admitted
-        // against it queues rather than runs.
+        // Every pool keeps at least one lane, and a second pass admitted
+        // against one lane queues rather than runs.
         const { assert!(DEFAULT_CONCURRENT_PASSES == 1) }
     }
 

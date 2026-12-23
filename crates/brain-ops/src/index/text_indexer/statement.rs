@@ -997,73 +997,81 @@ async fn flush_off_reactor(
     space: brain_index::SpaceAddress,
 ) -> (super::OpenWriter<StatementFields>, Flushed) {
     let span = tracing::Span::current();
-    glommio::executor()
-        .spawn_blocking(move || {
-            span.in_scope(|| {
-                let mut open = open;
-                let mut tracked = Vec::new();
-                let mut applied = false;
-                for op in ops {
-                    let result = match op {
-                        StatementTextOp::Tracked(batch) if batch.identity != open.fields.identity => {
-                            batch.acknowledge(Err(StatementPublicationError::Interrupted));
-                            continue;
-                        }
-                        StatementTextOp::Tracked(mut batch) => {
-                            let operations = std::mem::take(&mut batch.ops).iter()
-                                .map(|op| project_op(&open.fields, op))
-                                .collect::<Result<Vec<_>, _>>();
-                            match operations {
-                                Ok(operations) => {
-                                    tracked.push(batch);
-                                    operations.into_iter().flatten().try_for_each(|op| op.apply(&open.writer))
-                                }
-                                Err(error) => {
-                                    batch.acknowledge(Err(StatementPublicationError::Write(error)));
-                                    continue;
-                                }
+    brain_blocking::spawn(move || {
+        span.in_scope(|| {
+            let mut open = open;
+            let mut tracked = Vec::new();
+            let mut applied = false;
+            for op in ops {
+                let result = match op {
+                    StatementTextOp::Tracked(batch) if batch.identity != open.fields.identity => {
+                        batch.acknowledge(Err(StatementPublicationError::Interrupted));
+                        continue;
+                    }
+                    StatementTextOp::Tracked(mut batch) => {
+                        let operations = std::mem::take(&mut batch.ops)
+                            .iter()
+                            .map(|op| project_op(&open.fields, op))
+                            .collect::<Result<Vec<_>, _>>();
+                        match operations {
+                            Ok(operations) => {
+                                tracked.push(batch);
+                                operations
+                                    .into_iter()
+                                    .flatten()
+                                    .try_for_each(|op| op.apply(&open.writer))
                             }
-                        }
-                        op => match project_op(&open.fields, &op) {
-                            Ok(Some(op)) => op.apply(&open.writer),
-                            Ok(None) => continue,
                             Err(error) => {
-                                warn!(%error, "statement text projection refused");
+                                batch.acknowledge(Err(StatementPublicationError::Write(error)));
                                 continue;
                             }
-                        },
-                    };
-                    if let Err(error) = result {
-                        error!(%error, "statement text write failed; uncommitted changes discarded");
-                        for batch in tracked {
-                            batch.acknowledge(Err(StatementPublicationError::Write(error.clone())));
                         }
-                        return (open, Flushed::Failed);
                     }
-                    applied = true;
-                }
-                if !applied {
-                    return (open, Flushed::Nothing);
-                }
-                let ok = commit_with_retry(&mut open.writer, &open.commit_gen).is_ok();
-                if !tracked.is_empty() {
-                    let visibility =
-                        ok.then(|| reload_statement_reader(&indexes, space, &open.commit_gen));
+                    op => match project_op(&open.fields, &op) {
+                        Ok(Some(op)) => op.apply(&open.writer),
+                        Ok(None) => continue,
+                        Err(error) => {
+                            warn!(%error, "statement text projection refused");
+                            continue;
+                        }
+                    },
+                };
+                if let Err(error) = result {
+                    error!(%error, "statement text write failed; uncommitted changes discarded");
                     for batch in tracked {
-                        let result = match &visibility {
-                            Some(Ok(())) => Ok(()),
-                            Some(Err(error)) => {
-                                Err(StatementPublicationError::Reader(error.clone()))
-                            }
-                            None => Err(StatementPublicationError::Commit),
-                        };
-                        batch.acknowledge(result);
+                        batch.acknowledge(Err(StatementPublicationError::Write(error.clone())));
                     }
+                    return (open, Flushed::Failed);
                 }
-                (open, if ok { Flushed::Committed } else { Flushed::Failed })
-            })
+                applied = true;
+            }
+            if !applied {
+                return (open, Flushed::Nothing);
+            }
+            let ok = commit_with_retry(&mut open.writer, &open.commit_gen).is_ok();
+            if !tracked.is_empty() {
+                let visibility =
+                    ok.then(|| reload_statement_reader(&indexes, space, &open.commit_gen));
+                for batch in tracked {
+                    let result = match &visibility {
+                        Some(Ok(())) => Ok(()),
+                        Some(Err(error)) => Err(StatementPublicationError::Reader(error.clone())),
+                        None => Err(StatementPublicationError::Commit),
+                    };
+                    batch.acknowledge(result);
+                }
+            }
+            (
+                open,
+                if ok {
+                    Flushed::Committed
+                } else {
+                    Flushed::Failed
+                },
+            )
         })
-        .await
+    })
+    .await
 }
 
 #[cfg(target_os = "linux")]

@@ -283,12 +283,7 @@ pub fn run() -> ExitCode {
     // The whole table is logged and served at `GET /v1/bounds`, because a
     // sizing value nobody reports is one nobody can tell is wrong.
     let bounds = brain_core::bounds::resolve(
-        &machine::probe(
-            available,
-            fd_soft_limit,
-            cfg.storage.shards(),
-            cfg.shard.blocking_threads,
-        ),
+        &machine::probe(available, fd_soft_limit, cfg.storage.shards()),
         &cfg.bounds_overrides(),
     );
     // Every shard keeps two spaces resident with a segment handle each, so a
@@ -316,7 +311,8 @@ pub fn run() -> ExitCode {
             derivation_preparation_bytes = bounds.derivation_preparation_bytes,
             shards = bounds.shards,
             cores_per_shard = bounds.cores_per_shard,
-            blocking_pool_width = bounds.blocking_pool_width,
+            blocking_lanes_min = bounds.blocking_lanes_min,
+            blocking_lanes_ceiling = bounds.blocking_lanes_ceiling,
             text_writers_per_shard = bounds.text_writers_per_shard,
             embed_passes_per_shard = bounds.embed_passes_per_shard,
             wal_batch_bytes = bounds.wal_batch_bytes,

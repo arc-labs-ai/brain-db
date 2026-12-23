@@ -9,6 +9,7 @@ publish.workspace = true
 description = "Background workers for Brain (decay, consolidation, GC, etc.)."
 
 [dependencies]
+brain-blocking = { path = "../brain-blocking" }
 brain-core = { path = "../brain-core" }
 brain-embed = { path = "../brain-embed" }
 brain-extractors = { path = "../brain-extractors" }

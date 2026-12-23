@@ -193,11 +193,10 @@ impl WritePipeline {
             held,
             writes,
             stopped,
-        } = glommio::executor()
-            .spawn_blocking(move || {
-                span.in_scope(|| operations.stage_group(key, held, published, custody, group))
-            })
-            .await;
+        } = brain_blocking::spawn(move || {
+            span.in_scope(|| operations.stage_group(key, held, published, custody, group))
+        })
+        .await;
         self.held = held;
         let mut seats = Some(seats);
         if !writes.is_empty() {
@@ -280,14 +279,13 @@ impl WritePipeline {
         let key = self.key;
         let faulted = self.faulted;
         let span = tracing::Span::current();
-        let (held, applied) = glommio::executor()
-            .spawn_blocking(move || {
-                span.in_scope(|| {
-                    let applied = operations.apply_group(key, &held, members, faulted);
-                    (held, applied)
-                })
+        let (held, applied) = brain_blocking::spawn(move || {
+            span.in_scope(|| {
+                let applied = operations.apply_group(key, &held, members, faulted);
+                (held, applied)
             })
-            .await;
+        })
+        .await;
         self.faulted |= applied.iter().any(|applied| applied.faulted());
         let mut published = self
             .slot

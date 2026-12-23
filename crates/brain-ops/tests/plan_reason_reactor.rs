@@ -102,12 +102,11 @@ mod plan_reason_space {
                 QueryDeadline::new(Instant::now() + Duration::from_secs(2), Arc::default());
             let load_keys = self.space().payload_key_loader(resident.identity().space());
             let span = Span::current();
-            let result = glommio::executor()
-                .spawn_blocking(move || {
-                    span.in_scope(|| recall.execute(&resident, deadline, None, load_keys))
-                })
-                .await
-                .unwrap();
+            let result = brain_blocking::spawn(move || {
+                span.in_scope(|| recall.execute(&resident, deadline, None, load_keys))
+            })
+            .await
+            .unwrap();
             assert!(
                 result
                     .memories

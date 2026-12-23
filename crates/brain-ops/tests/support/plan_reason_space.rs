@@ -98,11 +98,10 @@ impl PlanReasonSpace {
         let keys = self.published.read_keys(space).clone();
         let deadline = QueryDeadline::new(deadline_at, Arc::default());
         let span = Span::current();
-        glommio::executor()
-            .spawn_blocking(move || {
-                span.in_scope(|| prepared.execute(&reader, &keys, None, &deadline))
-            })
-            .await
+        brain_blocking::spawn(move || {
+            span.in_scope(|| prepared.execute(&reader, &keys, None, &deadline))
+        })
+        .await
     }
 
     pub fn anchor(&self) -> MemoryId {

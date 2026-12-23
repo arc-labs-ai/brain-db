@@ -360,9 +360,9 @@ impl WalRetentionSource for WalDirRetentionSource {
         Box::pin(async move {
             let (tx, rx) = flume::bounded(1);
             glommio::spawn_local(async move {
-                let listed = glommio::executor()
-                    .spawn_blocking(move || list_retention_segments(dir, uuid, durable_lsn))
-                    .await;
+                let listed =
+                    brain_blocking::spawn(move || list_retention_segments(dir, uuid, durable_lsn))
+                        .await;
                 let _ = tx.send_async(listed).await;
             })
             .detach();
@@ -375,20 +375,19 @@ impl WalRetentionSource for WalDirRetentionSource {
     fn delete_segment(&self, segment_id: u64) -> WalDeleteFuture<'_> {
         let path = self.segment_path(segment_id);
         Box::pin(async move {
-            glommio::executor()
-                .spawn_blocking(move || match std::fs::remove_file(&path) {
-                    Ok(()) => Ok(()),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        // Idempotent. The worker may retry, or a concurrent
-                        // path may have removed the file.
-                        Ok(())
-                    }
-                    Err(e) => Err(WalRetentionSourceError::Failed(format!(
-                        "remove_file {}: {e}",
-                        path.display()
-                    ))),
-                })
-                .await
+            brain_blocking::spawn(move || match std::fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    // Idempotent. The worker may retry, or a concurrent
+                    // path may have removed the file.
+                    Ok(())
+                }
+                Err(e) => Err(WalRetentionSourceError::Failed(format!(
+                    "remove_file {}: {e}",
+                    path.display()
+                ))),
+            })
+            .await
         })
     }
 }
@@ -579,13 +578,12 @@ impl ShardSnapshotSource {
         // persisted high-water mark only grows.
         glommio::spawn_local(async move {
             let _permit = permit;
-            glommio::executor()
-                .spawn_blocking(move || {
-                    #[cfg(test)]
-                    assert_ne!(std::thread::current().id(), reactor_thread);
-                    persist_snapshot_high_water(&root, id)
-                })
-                .await
+            brain_blocking::spawn(move || {
+                #[cfg(test)]
+                assert_ne!(std::thread::current().id(), reactor_thread);
+                persist_snapshot_high_water(&root, id)
+            })
+            .await
         })
         .detach()
         .await
@@ -1032,19 +1030,18 @@ impl SnapshotSource for ShardSnapshotSource {
             );
             let snapshots_root = self.snapshots_root.clone();
             let snapshot_span = tracing::Span::current();
-            glommio::executor()
-                .spawn_blocking(move || -> Result<(), SnapshotSourceError> {
-                    let _entered = snapshot_span.enter();
-                    publish_snapshot_bundle(
-                        staging,
-                        &manifest,
-                        &final_dir,
-                        &snapshots_root,
-                        snap_id,
-                        sync_path,
-                    )
-                })
-                .await?;
+            brain_blocking::spawn(move || -> Result<(), SnapshotSourceError> {
+                let _entered = snapshot_span.enter();
+                publish_snapshot_bundle(
+                    staging,
+                    &manifest,
+                    &final_dir,
+                    &snapshots_root,
+                    snap_id,
+                    sync_path,
+                )
+            })
+            .await?;
 
             Ok(snap_id)
         })

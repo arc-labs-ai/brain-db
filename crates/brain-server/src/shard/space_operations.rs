@@ -600,29 +600,28 @@ impl SpaceOperations {
         let identity = published.identity();
         let read = published.read()?;
         drop(published);
-        let authority = glommio::executor()
-            .spawn_blocking(move || {
-                if read
-                    .records()
-                    .transaction_receipt(transaction_id)
-                    .map_err(use_refusal)?
-                    .is_some()
-                {
-                    return Err(OpError::InvalidRequest(
-                        "transaction ID has already committed in this space".into(),
-                    ));
-                }
-                TxnAuthority::new(
-                    identity,
-                    key.namespace(),
-                    caller.space_id,
-                    caller.space_string.clone(),
-                    caller.mention_subject(),
-                    caller.trust_tier(),
-                    caller.connection_id,
-                )
-            })
-            .await?;
+        let authority = brain_blocking::spawn(move || {
+            if read
+                .records()
+                .transaction_receipt(transaction_id)
+                .map_err(use_refusal)?
+                .is_some()
+            {
+                return Err(OpError::InvalidRequest(
+                    "transaction ID has already committed in this space".into(),
+                ));
+            }
+            TxnAuthority::new(
+                identity,
+                key.namespace(),
+                caller.space_id,
+                caller.space_string.clone(),
+                caller.mention_subject(),
+                caller.trust_tier(),
+                caller.connection_id,
+            )
+        })
+        .await?;
         brain_ops::handlers::txn::begin_scoped(request, authority, store)
     }
 
@@ -675,12 +674,11 @@ impl SpaceOperations {
         if authority.tier() != TrustTier::Observed {
             return Ok(caller);
         }
-        let namespace = glommio::executor()
-            .spawn_blocking(move || {
-                self.namespace_name(authority.namespace())
-                    .map(|name| (name, authority))
-            })
-            .await;
+        let namespace = brain_blocking::spawn(move || {
+            self.namespace_name(authority.namespace())
+                .map(|name| (name, authority))
+        })
+        .await;
         let (namespace, authority) = namespace?;
         Ok(RequestCaller::from_scope(
             authority.space(),
@@ -742,21 +740,20 @@ impl SpaceOperations {
     ) -> Result<(SlotKey, TxnAuthority), OpError> {
         let key = self.slot_key(&caller).await?;
         let span = tracing::Span::current();
-        let authority = glommio::executor()
-            .spawn_blocking(move || {
-                span.in_scope(|| {
-                    let request = brain_ops::handlers::txn::TxnRequestScope::new(
-                        key.namespace(),
-                        caller.space_id,
-                        caller.space_string.clone(),
-                        caller.mention_subject(),
-                        caller.trust_tier(),
-                        caller.connection_id,
-                    )?;
-                    store.scoped_authority_for_request(txn_id, &request)
-                })
+        let authority = brain_blocking::spawn(move || {
+            span.in_scope(|| {
+                let request = brain_ops::handlers::txn::TxnRequestScope::new(
+                    key.namespace(),
+                    caller.space_id,
+                    caller.space_string.clone(),
+                    caller.mention_subject(),
+                    caller.trust_tier(),
+                    caller.connection_id,
+                )?;
+                store.scoped_authority_for_request(txn_id, &request)
             })
-            .await?;
+        })
+        .await?;
         Ok((key, authority))
     }
 
@@ -1134,11 +1131,10 @@ impl SpaceOperations {
         let operations = Arc::clone(self);
         let resolving = caller.clone();
         let span = tracing::Span::current();
-        let namespace = glommio::executor()
-            .spawn_blocking(move || {
-                span.in_scope(|| operations.resolve_authenticated_namespace(&resolving))
-            })
-            .await?;
+        let namespace = brain_blocking::spawn(move || {
+            span.in_scope(|| operations.resolve_authenticated_namespace(&resolving))
+        })
+        .await?;
         SlotKey::new(namespace, caller.space_id)
     }
 
@@ -1165,11 +1161,10 @@ impl SpaceOperations {
         };
         let operations = Arc::clone(&self);
         let span = tracing::Span::current();
-        let staged = glommio::executor()
-            .spawn_blocking(move || {
-                span.in_scope(|| operations.stage_group(key, None, published, custody, group))
-            })
-            .await;
+        let staged = brain_blocking::spawn(move || {
+            span.in_scope(|| operations.stage_group(key, None, published, custody, group))
+        })
+        .await;
         let StagedGroup {
             held,
             writes,
@@ -1219,14 +1214,13 @@ impl SpaceOperations {
             .collect();
         let operations = Arc::clone(self);
         let span = tracing::Span::current();
-        let (published, applied) = glommio::executor()
-            .spawn_blocking(move || {
-                span.in_scope(|| {
-                    let applied = operations.apply_group(key, &held, members, false);
-                    (Arc::clone(&held.published), applied)
-                })
+        let (published, applied) = brain_blocking::spawn(move || {
+            span.in_scope(|| {
+                let applied = operations.apply_group(key, &held, members, false);
+                (Arc::clone(&held.published), applied)
             })
-            .await;
+        })
+        .await;
         let mut published = published;
         for (applied, mut stages) in applied.into_iter().zip(stages) {
             if let Some(stages) = stages.as_mut() {
@@ -1574,57 +1568,50 @@ impl SpaceOperations {
     ) -> Result<Vec<MemoryLexicalDelta>, String> {
         let read = published.read().map_err(|error| error.to_string())?;
         let span = tracing::Span::current();
-        glommio::executor()
-            .spawn_blocking(move || {
-                span.in_scope(|| {
-                    read.records().with_scoped_snapshot(
-                        |error| error.to_string(),
-                        |txn, scope| {
-                            let keys = read.keys();
-                            let texts = brain_metadata::TextReader::open(txn, Some(keys), scope)
-                                .map_err(|error| error.to_string())?;
-                            let memories = txn
-                                .open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
-                                .map_err(|error| error.to_string())?;
-                            changes
-                                .into_iter()
-                                .map(|(id, hard)| {
-                                    if let Some(hard) = hard {
-                                        return Ok(MemoryLexicalDelta::delete(lsn.raw(), id, hard));
-                                    }
-                                    let row = memories
-                                        .get(id.to_be_bytes())
-                                        .map_err(|error| error.to_string())?
-                                        .map(|row| row.value());
-                                    let Some(row) = row.filter(|row| {
-                                        row.is_active()
-                                            && scope.owns(row.namespace_id, row.space_id_bytes)
-                                    }) else {
-                                        return Ok(MemoryLexicalDelta::delete(
-                                            lsn.raw(),
-                                            id,
-                                            false,
-                                        ));
-                                    };
-                                    let document = MemoryDocument::from_records(
-                                        txn,
-                                        &texts,
-                                        Some(keys),
-                                        Some(keys),
-                                        &row,
-                                    )
+        brain_blocking::spawn(move || {
+            span.in_scope(|| {
+                read.records().with_scoped_snapshot(
+                    |error| error.to_string(),
+                    |txn, scope| {
+                        let keys = read.keys();
+                        let texts = brain_metadata::TextReader::open(txn, Some(keys), scope)
+                            .map_err(|error| error.to_string())?;
+                        let memories = txn
+                            .open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
+                            .map_err(|error| error.to_string())?;
+                        changes
+                            .into_iter()
+                            .map(|(id, hard)| {
+                                if let Some(hard) = hard {
+                                    return Ok(MemoryLexicalDelta::delete(lsn.raw(), id, hard));
+                                }
+                                let row = memories
+                                    .get(id.to_be_bytes())
                                     .map_err(|error| error.to_string())?
-                                    .ok_or_else(|| {
-                                        "active lexical source has no text".to_owned()
-                                    })?;
-                                    Ok(MemoryLexicalDelta::upsert(lsn.raw(), document))
-                                })
-                                .collect::<Result<Vec<_>, String>>()
-                        },
-                    )
-                })
+                                    .map(|row| row.value());
+                                let Some(row) = row.filter(|row| {
+                                    row.is_active()
+                                        && scope.owns(row.namespace_id, row.space_id_bytes)
+                                }) else {
+                                    return Ok(MemoryLexicalDelta::delete(lsn.raw(), id, false));
+                                };
+                                let document = MemoryDocument::from_records(
+                                    txn,
+                                    &texts,
+                                    Some(keys),
+                                    Some(keys),
+                                    &row,
+                                )
+                                .map_err(|error| error.to_string())?
+                                .ok_or_else(|| "active lexical source has no text".to_owned())?;
+                                Ok(MemoryLexicalDelta::upsert(lsn.raw(), document))
+                            })
+                            .collect::<Result<Vec<_>, String>>()
+                    },
+                )
             })
-            .await
+        })
+        .await
     }
 
     /// Publish one applied derivation's statements and close its lexical
@@ -1670,19 +1657,18 @@ impl SpaceOperations {
     ) -> Result<Vec<PendingLexicalChange>, String> {
         let read = published.read().map_err(|error| error.to_string())?;
         let span = tracing::Span::current();
-        glommio::executor()
-            .spawn_blocking(move || {
-                span.in_scope(|| {
-                    read.records().with_scoped_snapshot(
-                        |error| error.to_string(),
-                        |txn, _| {
-                            pending_lexical_changes(txn, after, before, limit)
-                                .map_err(|error| error.to_string())
-                        },
-                    )
-                })
+        brain_blocking::spawn(move || {
+            span.in_scope(|| {
+                read.records().with_scoped_snapshot(
+                    |error| error.to_string(),
+                    |txn, _| {
+                        pending_lexical_changes(txn, after, before, limit)
+                            .map_err(|error| error.to_string())
+                    },
+                )
             })
-            .await
+        })
+        .await
     }
 
     /// Dispatch one page of the pending lexical changes committed before
@@ -1798,48 +1784,47 @@ impl SpaceOperations {
             }
         };
         let span = tracing::Span::current();
-        let projected = glommio::executor()
-            .spawn_blocking(move || {
-                span.in_scope(|| {
-                    read.records().with_scoped_snapshot(
-                        |error| error.to_string(),
-                        |txn, scope| {
-                            let mut batch = StatementTextBatch::default();
-                            let mut members = Vec::new();
-                            for change in pending {
-                                let projected = project_lexical_subject(
-                                    txn,
-                                    identity,
-                                    scope,
-                                    read.keys(),
-                                    change.subject(),
-                                );
-                                let (documents, count) = match projected {
-                                    Ok(projected) => projected,
-                                    Err(error) if members.is_empty() => {
-                                        return Ok((
-                                            vec![LexicalMember::pending(change, 0)],
-                                            Err(error),
-                                        ));
-                                    }
-                                    Err(_) => break,
-                                };
-                                match batch.merge(documents) {
-                                    Ok(()) => members.push(LexicalMember::pending(change, count)),
-                                    Err(documents) if members.is_empty() => {
-                                        batch = documents;
-                                        members.push(LexicalMember::pending(change, count));
-                                        break;
-                                    }
-                                    Err(_) => break,
+        let projected = brain_blocking::spawn(move || {
+            span.in_scope(|| {
+                read.records().with_scoped_snapshot(
+                    |error| error.to_string(),
+                    |txn, scope| {
+                        let mut batch = StatementTextBatch::default();
+                        let mut members = Vec::new();
+                        for change in pending {
+                            let projected = project_lexical_subject(
+                                txn,
+                                identity,
+                                scope,
+                                read.keys(),
+                                change.subject(),
+                            );
+                            let (documents, count) = match projected {
+                                Ok(projected) => projected,
+                                Err(error) if members.is_empty() => {
+                                    return Ok((
+                                        vec![LexicalMember::pending(change, 0)],
+                                        Err(error),
+                                    ));
                                 }
+                                Err(_) => break,
+                            };
+                            match batch.merge(documents) {
+                                Ok(()) => members.push(LexicalMember::pending(change, count)),
+                                Err(documents) if members.is_empty() => {
+                                    batch = documents;
+                                    members.push(LexicalMember::pending(change, count));
+                                    break;
+                                }
+                                Err(_) => break,
                             }
-                            Ok((members, Ok(batch)))
-                        },
-                    )
-                })
+                        }
+                        Ok((members, Ok(batch)))
+                    },
+                )
             })
-            .await;
+        })
+        .await;
         Some(projected.unwrap_or_else(|error| (vec![LexicalMember::pending(first, 0)], Err(error))))
     }
 
@@ -1954,23 +1939,22 @@ impl SpaceOperations {
         let changes = members.len();
         let span = tracing::Span::current();
         let identity = published.identity();
-        let (recorded, observations) = glommio::executor()
-            .spawn_blocking(move || {
-                capture(|| {
-                    span.in_scope(|| {
-                        writer.commit(&published, |txn| {
-                            let at = now_unix_nanos().map_err(|error| error.to_string())?;
-                            let mut outcomes = Vec::with_capacity(members.len());
-                            for member in &members {
-                                outcomes.push((member.change, member.fail(&txn, at)?));
-                            }
-                            txn.commit().map_err(|error| error.to_string())?;
-                            Ok(outcomes)
-                        })
+        let (recorded, observations) = brain_blocking::spawn(move || {
+            capture(|| {
+                span.in_scope(|| {
+                    writer.commit(&published, |txn| {
+                        let at = now_unix_nanos().map_err(|error| error.to_string())?;
+                        let mut outcomes = Vec::with_capacity(members.len());
+                        for member in &members {
+                            outcomes.push((member.change, member.fail(&txn, at)?));
+                        }
+                        txn.commit().map_err(|error| error.to_string())?;
+                        Ok(outcomes)
                     })
                 })
             })
-            .await;
+        })
+        .await;
         let outcomes = match recorded {
             Ok(outcomes) => outcomes,
             Err(record_error) => {
@@ -2050,46 +2034,42 @@ impl SpaceOperations {
         let identity = published.identity();
         let read = published.read().map_err(|error| error.to_string())?;
         let span = tracing::Span::current();
-        glommio::executor()
-            .spawn_blocking(move || {
-                span.in_scope(|| {
-                    read.records().with_scoped_snapshot(
-                        |error| error.to_string(),
-                        |txn, scope| {
-                            let mut fact_documents = Vec::with_capacity(facts.len());
-                            for id in facts {
-                                if let Some(document) =
-                                    canonical_fact_document(txn, scope, read.keys(), id)
-                                        .map_err(|error| error.to_string())?
-                                {
-                                    fact_documents.push(document);
-                                }
+        brain_blocking::spawn(move || {
+            span.in_scope(|| {
+                read.records().with_scoped_snapshot(
+                    |error| error.to_string(),
+                    |txn, scope| {
+                        let mut fact_documents = Vec::with_capacity(facts.len());
+                        for id in facts {
+                            if let Some(document) =
+                                canonical_fact_document(txn, scope, read.keys(), id)
+                                    .map_err(|error| error.to_string())?
+                            {
+                                fact_documents.push(document);
                             }
-                            let mut search_documents = Vec::with_capacity(derived.len());
-                            for (source, id) in derived {
-                                let document = space_derived_document(
-                                    txn,
-                                    identity,
-                                    scope,
-                                    read.keys(),
-                                    source,
-                                    id,
-                                )
-                                .map_err(|error| error.to_string())?
-                                .ok_or_else(|| {
-                                    "committed derived document could not be projected".to_owned()
-                                })?;
-                                search_documents.push(document);
-                            }
-                            Ok::<_, String>(StatementTextBatch::new(
-                                fact_documents,
-                                search_documents,
-                            ))
-                        },
-                    )
-                })
+                        }
+                        let mut search_documents = Vec::with_capacity(derived.len());
+                        for (source, id) in derived {
+                            let document = space_derived_document(
+                                txn,
+                                identity,
+                                scope,
+                                read.keys(),
+                                source,
+                                id,
+                            )
+                            .map_err(|error| error.to_string())?
+                            .ok_or_else(|| {
+                                "committed derived document could not be projected".to_owned()
+                            })?;
+                            search_documents.push(document);
+                        }
+                        Ok::<_, String>(StatementTextBatch::new(fact_documents, search_documents))
+                    },
+                )
             })
-            .await
+        })
+        .await
     }
 
     /// Enqueue `documents` as one tracked publication of `published`'s
@@ -2166,31 +2146,30 @@ impl SpaceOperations {
         >,
     ) {
         let span = tracing::Span::current();
-        glommio::executor()
-            .spawn_blocking(move || {
-                let (result, observations) = capture(|| {
-                    span.in_scope(|| {
-                        let read = published.read().map_err(|error| error.to_string())?;
-                        let (scope, derived) = Self::read_source_derived_texts(&read, &members)?;
-                        let analyzer = ProcessLexicalAnalyzer;
-                        let lexical = LexicalIndexing::new(&analyzer, read.keys());
-                        writer.commit(&published, |txn| {
-                            let at = now_unix_nanos().map_err(|error| error.to_string())?;
-                            for member in &members {
-                                member.complete(&txn, at)?;
-                            }
-                            for texts in &derived {
-                                lexical
-                                    .file_derived(&txn, scope.namespace_id, scope.space(), texts)
-                                    .map_err(|error| error.to_string())?;
-                            }
-                            txn.commit().map_err(|error| error.to_string())
-                        })
+        brain_blocking::spawn(move || {
+            let (result, observations) = capture(|| {
+                span.in_scope(|| {
+                    let read = published.read().map_err(|error| error.to_string())?;
+                    let (scope, derived) = Self::read_source_derived_texts(&read, &members)?;
+                    let analyzer = ProcessLexicalAnalyzer;
+                    let lexical = LexicalIndexing::new(&analyzer, read.keys());
+                    writer.commit(&published, |txn| {
+                        let at = now_unix_nanos().map_err(|error| error.to_string())?;
+                        for member in &members {
+                            member.complete(&txn, at)?;
+                        }
+                        for texts in &derived {
+                            lexical
+                                .file_derived(&txn, scope.namespace_id, scope.space(), texts)
+                                .map_err(|error| error.to_string())?;
+                        }
+                        txn.commit().map_err(|error| error.to_string())
                     })
-                });
-                (members, result.map(|()| (observations, Instant::now())))
-            })
-            .await
+                })
+            });
+            (members, result.map(|()| (observations, Instant::now())))
+        })
+        .await
     }
 
     /// Stage `group`'s writes in admission order under the space's single

@@ -242,7 +242,7 @@ impl Extractor for PipelineFailureStub {
 /// Drive `worker.run_cycle` to completion.
 ///
 /// The cycle reaches `brain_ops::embedding`, which offloads onto
-/// `glommio::executor().spawn_blocking(..)`. `glommio::executor()` resolves
+/// `brain_blocking::spawn(..)`. `glommio::executor()` resolves
 /// through a scoped thread-local and panics on a thread that has no executor,
 /// so the engine future has to be polled inside one. `LocalExecutor::run`
 /// drives it on *this* thread and imposes no `Send`/`'static` bound, which is

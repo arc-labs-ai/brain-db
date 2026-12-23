@@ -14,7 +14,7 @@ impl FrameIo {
         F: FnOnce() -> Result<T, WriterError> + Send + 'static,
     {
         match self {
-            Self::Glommio => glommio::executor().spawn_blocking(job).await,
+            Self::Glommio => brain_blocking::spawn(job).await,
             Self::Thread => {
                 let (sender, receiver) = tokio::sync::oneshot::channel();
                 std::thread::Builder::new()

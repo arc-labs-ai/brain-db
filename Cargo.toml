@@ -7,6 +7,7 @@
 resolver = "2"
 members = [
     "crates/brain-core",
+    "crates/brain-blocking",
     "crates/brain-crypto",
     "crates/brain-protocol",
     "crates/brain-storage",

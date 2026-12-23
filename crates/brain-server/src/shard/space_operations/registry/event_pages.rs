@@ -536,14 +536,13 @@ impl EventPages {
             let Some(pages) = owner.upgrade() else {
                 return;
             };
-            let next = glommio::executor()
-                .spawn_blocking(move || {
-                    let mut leases = pages.leases.lock();
-                    let next = leases.prune(Instant::now());
-                    leases.expiry_running = next.is_some();
-                    next
-                })
-                .await;
+            let next = brain_blocking::spawn(move || {
+                let mut leases = pages.leases.lock();
+                let next = leases.prune(Instant::now());
+                leases.expiry_running = next.is_some();
+                next
+            })
+            .await;
             let Some(next) = next else {
                 return;
             };
@@ -581,14 +580,13 @@ impl<J: LaneWork> SpaceRegistry<J> {
         deadline.check().map_err(OpError::RecallInterrupted)?;
         let pages = Arc::clone(&self.event_pages);
         let span = tracing::Span::current();
-        let (seat, binding) = glommio::executor()
-            .spawn_blocking(move || {
-                span.in_scope(|| {
-                    binding.require_current()?;
-                    Ok::<_, OpError>((pages.reserve()?, binding))
-                })
+        let (seat, binding) = brain_blocking::spawn(move || {
+            span.in_scope(|| {
+                binding.require_current()?;
+                Ok::<_, OpError>((pages.reserve()?, binding))
             })
-            .await?;
+        })
+        .await?;
         let (published, read) = self
             .acquire_read(
                 binding.key,
@@ -610,31 +608,30 @@ impl<J: LaneWork> SpaceRegistry<J> {
         };
         drop(published);
         let span = tracing::Span::current();
-        let lease = glommio::executor()
-            .spawn_blocking(move || {
-                span.in_scope(|| {
-                    seat.require_running()?;
-                    let overlay = binding.overlay(generation.identity)?;
-                    let snapshot = read
-                        .records()
-                        .pin_snapshot()
-                        .map_err(OpError::RecallRecords)?;
-                    Ok::<_, OpError>(EventPageLease {
-                        page: Box::new(Page {
-                            snapshot,
-                            read,
-                            generation,
-                            binding,
-                            overlay,
-                            sequence: 0,
-                            last: None,
-                        }),
-                        custody,
-                        seat,
-                    })
+        let lease = brain_blocking::spawn(move || {
+            span.in_scope(|| {
+                seat.require_running()?;
+                let overlay = binding.overlay(generation.identity)?;
+                let snapshot = read
+                    .records()
+                    .pin_snapshot()
+                    .map_err(OpError::RecallRecords)?;
+                Ok::<_, OpError>(EventPageLease {
+                    page: Box::new(Page {
+                        snapshot,
+                        read,
+                        generation,
+                        binding,
+                        overlay,
+                        sequence: 0,
+                        last: None,
+                    }),
+                    custody,
+                    seat,
                 })
             })
-            .await?;
+        })
+        .await?;
         deadline.check().map_err(OpError::RecallInterrupted)?;
         Ok(lease)
     }
@@ -649,15 +646,14 @@ impl<J: LaneWork> SpaceRegistry<J> {
         deadline.check().map_err(OpError::RecallInterrupted)?;
         let pages = Arc::clone(&self.event_pages);
         let span = tracing::Span::current();
-        let (seat, page) = glommio::executor()
-            .spawn_blocking(move || {
-                span.in_scope(|| {
-                    let (seat, page) = pages.claim(position, &binding)?;
-                    page.binding.require_current()?;
-                    Ok::<_, OpError>((seat, page))
-                })
+        let (seat, page) = brain_blocking::spawn(move || {
+            span.in_scope(|| {
+                let (seat, page) = pages.claim(position, &binding)?;
+                page.binding.require_current()?;
+                Ok::<_, OpError>((seat, page))
             })
-            .await?;
+        })
+        .await?;
         let custody = self.event_custody(page.binding.key, &page.generation)?;
         let lease = EventPageLease {
             page,

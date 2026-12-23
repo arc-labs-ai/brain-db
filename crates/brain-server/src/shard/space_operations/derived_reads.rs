@@ -59,8 +59,7 @@ impl SpaceOperations {
     ) -> Result<Vec<SpaceDerivationTarget>, SpaceDerivationPortError> {
         if !self.hints.list(kind).loaded() {
             let operations = Arc::clone(&self);
-            glommio::executor()
-                .spawn_blocking(move || operations.hints.load(&operations.stores, kind))
+            brain_blocking::spawn(move || operations.hints.load(&operations.stores, kind))
                 .await
                 .map_err(port_error)?;
         }
@@ -123,26 +122,23 @@ impl SpaceOperations {
         let identity = published.identity();
         let limit = limit.get().min(MAX_CONSOLIDATION_LOAD);
         let span = tracing::Span::current();
-        glommio::executor()
-            .spawn_blocking(move || {
-                span.in_scope(|| {
-                    read.records()
-                        .with_scoped_snapshot(port_unavailable, |txn, scope| {
-                            let loaded = consolidation_queue(txn, limit)
-                                .map_err(port_unavailable)?
-                                .into_iter()
-                                .map(|(memory, _)| memory)
-                                .collect();
-                            let reader =
-                                ConsolidationReader::open(txn, scope).map_err(port_unavailable)?;
-                            ConsolidationGraph::read(identity, loaded, |memory| {
-                                reader.facts(memory)
-                            })
+        brain_blocking::spawn(move || {
+            span.in_scope(|| {
+                read.records()
+                    .with_scoped_snapshot(port_unavailable, |txn, scope| {
+                        let loaded = consolidation_queue(txn, limit)
+                            .map_err(port_unavailable)?
+                            .into_iter()
+                            .map(|(memory, _)| memory)
+                            .collect();
+                        let reader =
+                            ConsolidationReader::open(txn, scope).map_err(port_unavailable)?;
+                        ConsolidationGraph::read(identity, loaded, |memory| reader.facts(memory))
                             .map_err(port_unavailable)
-                        })
-                })
+                    })
             })
-            .await
+        })
+        .await
     }
 
     /// The namespace's name and the plaintext of each of `sources`, in
@@ -156,38 +152,37 @@ impl SpaceOperations {
     ) -> Result<(String, Option<ConsolidationSourceTexts>), SpaceDerivationPortError> {
         let read = self.target_read(target).await?;
         let operations = Arc::clone(&self);
-        glommio::executor()
-            .spawn_blocking(move || {
-                let namespace = operations
-                    .namespace_name(target.namespace())
-                    .map_err(port_error)?;
-                let mut texts = Vec::with_capacity(sources.len());
-                let mut said_at: Option<CreatedAt> = None;
-                for source in sources {
-                    let content = read
-                        .records()
-                        .memory_content_get(source, read.keys())
-                        .map_err(port_unavailable)?;
-                    let Some((row, Some(text), _)) = content else {
-                        return Ok((namespace, None));
-                    };
-                    let stated = row
-                        .open_source_context(Some(read.keys()), &text)
-                        .map_err(port_unavailable)?
-                        .and_then(|context| context.created_at().cloned());
-                    if let Some(stated) = stated {
-                        if said_at
-                            .as_ref()
-                            .is_none_or(|latest| stated.timeline_nanos() > latest.timeline_nanos())
-                        {
-                            said_at = Some(stated);
-                        }
+        brain_blocking::spawn(move || {
+            let namespace = operations
+                .namespace_name(target.namespace())
+                .map_err(port_error)?;
+            let mut texts = Vec::with_capacity(sources.len());
+            let mut said_at: Option<CreatedAt> = None;
+            for source in sources {
+                let content = read
+                    .records()
+                    .memory_content_get(source, read.keys())
+                    .map_err(port_unavailable)?;
+                let Some((row, Some(text), _)) = content else {
+                    return Ok((namespace, None));
+                };
+                let stated = row
+                    .open_source_context(Some(read.keys()), &text)
+                    .map_err(port_unavailable)?
+                    .and_then(|context| context.created_at().cloned());
+                if let Some(stated) = stated {
+                    if said_at
+                        .as_ref()
+                        .is_none_or(|latest| stated.timeline_nanos() > latest.timeline_nanos())
+                    {
+                        said_at = Some(stated);
                     }
-                    texts.push(text);
                 }
-                Ok((namespace, Some(ConsolidationSourceTexts { texts, said_at })))
-            })
-            .await
+                texts.push(text);
+            }
+            Ok((namespace, Some(ConsolidationSourceTexts { texts, said_at })))
+        })
+        .await
     }
 
     /// Clear the target's `Consolidation` hint when its queue, read on its
@@ -209,14 +204,13 @@ impl SpaceOperations {
     ) -> Result<Vec<MemoryId>, SpaceDerivationPortError> {
         let read = self.target_read(target).await?;
         let limit = limit.get().min(MAX_LINK_SOURCES);
-        glommio::executor()
-            .spawn_blocking(move || {
-                read.records()
-                    .with_scoped_snapshot(port_unavailable, |txn, _| {
-                        link_queue(txn, limit).map_err(port_unavailable)
-                    })
-            })
-            .await
+        brain_blocking::spawn(move || {
+            read.records()
+                .with_scoped_snapshot(port_unavailable, |txn, _| {
+                    link_queue(txn, limit).map_err(port_unavailable)
+                })
+        })
+        .await
     }
 
     /// Plan the links of `sources` against one snapshot of the target's
@@ -241,22 +235,21 @@ impl SpaceOperations {
         let derived_at = now_unix_nanos().map_err(port_error)?;
         let batch = link_batch_id(published.identity(), derived_at, &sources);
         let span = tracing::Span::current();
-        let plan = glommio::executor()
-            .spawn_blocking(move || {
-                span.in_scope(|| {
-                    propose_space_links(
-                        read.records(),
-                        read.keys(),
-                        published.vectors(),
-                        &policy,
-                        &sources,
-                        batch,
-                        derived_at,
-                    )
-                    .map_err(port_unavailable)
-                })
+        let plan = brain_blocking::spawn(move || {
+            span.in_scope(|| {
+                propose_space_links(
+                    read.records(),
+                    read.keys(),
+                    published.vectors(),
+                    &policy,
+                    &sources,
+                    batch,
+                    derived_at,
+                )
+                .map_err(port_unavailable)
             })
-            .await?;
+        })
+        .await?;
         Ok(match plan {
             SpaceLinkPlan::Warming { rows } => SpaceLinkProposal::Warming { rows },
             SpaceLinkPlan::Planned(planned) => SpaceLinkProposal::Planned(planned),
@@ -296,20 +289,18 @@ impl SpaceOperations {
         for _ in 0..UNNAMED_SETTLE_ROUNDS {
             let read = self.target_read(target).await?;
             let operations = Arc::clone(&self);
-            let (namespace_name, queued) = glommio::executor()
-                .spawn_blocking(move || {
-                    let queued =
-                        read.records()
-                            .with_scoped_snapshot(port_unavailable, |txn, _| {
-                                entity_embed_queue(txn, read.keys(), limit)
-                                    .map_err(port_unavailable)
-                            })?;
-                    let name = operations
-                        .namespace_name(target.namespace())
-                        .map_err(port_error)?;
-                    Ok::<_, SpaceDerivationPortError>((Arc::<str>::from(name), queued))
-                })
-                .await?;
+            let (namespace_name, queued) = brain_blocking::spawn(move || {
+                let queued = read
+                    .records()
+                    .with_scoped_snapshot(port_unavailable, |txn, _| {
+                        entity_embed_queue(txn, read.keys(), limit).map_err(port_unavailable)
+                    })?;
+                let name = operations
+                    .namespace_name(target.namespace())
+                    .map_err(port_error)?;
+                Ok::<_, SpaceDerivationPortError>((Arc::<str>::from(name), queued))
+            })
+            .await?;
             if queued.is_empty() {
                 self.clear_target_hint(target, SpaceWork::EntityVectors)
                     .await?;
@@ -351,14 +342,13 @@ impl SpaceOperations {
         };
         let keys = Arc::clone(published.keys());
         drop(published);
-        let entries = glommio::executor()
-            .spawn_blocking(move || {
-                vectors
-                    .iter()
-                    .map(|vector| vector_entry(&keys, model_fp, vector))
-                    .collect::<Result<Vec<_>, _>>()
-            })
-            .await?;
+        let entries = brain_blocking::spawn(move || {
+            vectors
+                .iter()
+                .map(|vector| vector_entry(&keys, model_fp, vector))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .await?;
         let applied = self.commit_entity_vectors(target, entries).await?;
         Ok(applied
             .settlements()
@@ -374,18 +364,17 @@ impl SpaceOperations {
     ) -> Result<bool, OpError> {
         let key = self.slot_key(&caller).await?;
         let published = self.published(key, JobClass::Foreground, None).await?;
-        glommio::executor()
-            .spawn_blocking(move || {
-                let read = published.read()?;
-                let frames = read.records().frame_paths().map_err(unavailable)?;
-                read.records()
-                    .with_scoped_snapshot(unavailable, |txn, scope| {
-                        entity_vector_rows(txn, &frames, scope, read.keys(), None, 1)
-                            .map(|page| !page.rows.is_empty() || page.resume_after.is_some())
-                            .map_err(unavailable)
-                    })
-            })
-            .await
+        brain_blocking::spawn(move || {
+            let read = published.read()?;
+            let frames = read.records().frame_paths().map_err(unavailable)?;
+            read.records()
+                .with_scoped_snapshot(unavailable, |txn, scope| {
+                    entity_vector_rows(txn, &frames, scope, read.keys(), None, 1)
+                        .map(|page| !page.rows.is_empty() || page.resume_after.is_some())
+                        .map_err(unavailable)
+                })
+        })
+        .await
     }
 
     /// The embedding tier of a type-hinted ENTITY_RESOLVE in the caller's
@@ -407,41 +396,40 @@ impl SpaceOperations {
             .acquire_read(key, JobClass::Foreground, self.wait_until(None), None)
             .await?;
         let span = tracing::Span::current();
-        glommio::executor()
-            .spawn_blocking(move || {
-                span.in_scope(|| {
-                    let vectors = published.vectors();
-                    with_vector_snapshot(read.records(), read.keys(), |snapshot| {
-                        let hits = match vectors.entity_hits(
-                            snapshot,
-                            model_fp,
-                            &query,
-                            ENTITY_RESOLVE_VECTOR_HITS,
-                        )? {
-                            EntityHits::Hits(hits) => hits,
-                            EntityHits::Warming => {
-                                tracing::debug!(
-                                    index = "warming",
-                                    "entity vector index cannot answer; resolved NotFound"
-                                );
-                                Vec::new()
-                            }
-                            EntityHits::OverCapacity => {
-                                tracing::debug!(
-                                    index = "over_capacity",
-                                    "entity vector index cannot answer; resolved NotFound"
-                                );
-                                Vec::new()
-                            }
-                        };
-                        resolve
-                            .resolve_in(snapshot.txn(), snapshot.scope(), read.keys(), &hits)
-                            .map_err(VectorReadError::Op)
-                    })
-                    .map_err(VectorReadError::into_op_error)
+        brain_blocking::spawn(move || {
+            span.in_scope(|| {
+                let vectors = published.vectors();
+                with_vector_snapshot(read.records(), read.keys(), |snapshot| {
+                    let hits = match vectors.entity_hits(
+                        snapshot,
+                        model_fp,
+                        &query,
+                        ENTITY_RESOLVE_VECTOR_HITS,
+                    )? {
+                        EntityHits::Hits(hits) => hits,
+                        EntityHits::Warming => {
+                            tracing::debug!(
+                                index = "warming",
+                                "entity vector index cannot answer; resolved NotFound"
+                            );
+                            Vec::new()
+                        }
+                        EntityHits::OverCapacity => {
+                            tracing::debug!(
+                                index = "over_capacity",
+                                "entity vector index cannot answer; resolved NotFound"
+                            );
+                            Vec::new()
+                        }
+                    };
+                    resolve
+                        .resolve_in(snapshot.txn(), snapshot.scope(), read.keys(), &hits)
+                        .map_err(VectorReadError::Op)
                 })
+                .map_err(VectorReadError::into_op_error)
             })
-            .await
+        })
+        .await
     }
 
     /// An admitted reader of the target's published generation. A target

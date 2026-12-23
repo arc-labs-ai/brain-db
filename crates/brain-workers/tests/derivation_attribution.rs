@@ -559,9 +559,8 @@ async fn measure_with(
         enqueue(&fx, memory_id(i as u64 + 1), &memory_text(i + 7), true);
     }
 
-    // The cycle's embed calls go through `glommio::executor().spawn_blocking`,
-    // and `glommio::executor()` panics on a thread with no executor set, so the
-    // engine future is polled inside one. `LocalExecutor::run` drives it on this
+    // The engine future is polled inside a glommio executor, as on a shard.
+    // `LocalExecutor::run` drives it on this
     // thread with no `Send`/`'static` bound, keeping the `!Send` fixture borrowed
     // in place. Built before the clock starts: ring setup is not cycle cost.
     let ex = glommio::LocalExecutor::default();

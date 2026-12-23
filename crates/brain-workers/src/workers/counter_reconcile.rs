@@ -119,19 +119,18 @@ async fn reconcile_until_shutdown(
                 let store = Arc::clone(&metadata);
                 let remaining = cfg.batch_size - summary.scanned;
                 let span = Span::current();
-                let (edge_cursor, snapshot) = glommio::executor()
-                    .spawn_blocking(move || {
-                        span.in_scope(|| {
-                            let rtxn = store
-                                .read_txn()
-                                .map_err(|e| WorkerError::Ops(format!("reconcile rtxn: {e}")))?;
-                            let cursor = counter_reconcile_cursor::read(&rtxn)
-                                .map_err(|e| WorkerError::Ops(format!("read edge cursor: {e}")))?;
-                            let snapshot = collect_mismatches(&rtxn, cursor, remaining, deadline)?;
-                            Ok::<_, WorkerError>((cursor, snapshot))
-                        })
+                let (edge_cursor, snapshot) = brain_blocking::spawn(move || {
+                    span.in_scope(|| {
+                        let rtxn = store
+                            .read_txn()
+                            .map_err(|e| WorkerError::Ops(format!("reconcile rtxn: {e}")))?;
+                        let cursor = counter_reconcile_cursor::read(&rtxn)
+                            .map_err(|e| WorkerError::Ops(format!("read edge cursor: {e}")))?;
+                        let snapshot = collect_mismatches(&rtxn, cursor, remaining, deadline)?;
+                        Ok::<_, WorkerError>((cursor, snapshot))
                     })
-                    .await?;
+                })
+                .await?;
                 if edge_cursor != snapshot.next || !snapshot.mismatches.is_empty() {
                     let wtxn = metadata
                         .write_txn()
@@ -158,11 +157,10 @@ async fn reconcile_until_shutdown(
                 let store = Arc::clone(&metadata);
                 let span = Span::current();
                 let registry_started = Instant::now();
-                let registry = glommio::executor()
-                    .spawn_blocking(move || {
-                        span.in_scope(|| plan_registry_repairs(&store, registry_cursor, deadline))
-                    })
-                    .await?;
+                let registry = brain_blocking::spawn(move || {
+                    span.in_scope(|| plan_registry_repairs(&store, registry_cursor, deadline))
+                })
+                .await?;
                 registry_plan_with_queue += registry_started.elapsed();
                 let applied = commit_registry_repairs(&metadata, &registry, &is_shutdown).await?;
                 summary.spaces_fixed += applied.spaces_fixed;

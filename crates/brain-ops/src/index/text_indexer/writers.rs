@@ -174,20 +174,19 @@ impl<F> SpaceWriters<F> {
         let scope = self.scope;
         if let Some(open) = self.open.remove(&space) {
             let indexes = Arc::clone(&self.indexes);
-            let retained = glommio::executor()
-                .spawn_blocking(move || -> Result<_, CheckoutError> {
-                    let Some(previous) = open.lexical.upgrade() else {
-                        return Ok(None);
-                    };
-                    let current = indexes.get_existing(space)?;
-                    let Some(current) = current.filter(|current| Arc::ptr_eq(current, &previous))
-                    else {
-                        return Ok(None);
-                    };
-                    admit_handle(&indexes, space, scope, &current)?;
-                    Ok(Some(open))
-                })
-                .await;
+            let retained = brain_blocking::spawn(move || -> Result<_, CheckoutError> {
+                let Some(previous) = open.lexical.upgrade() else {
+                    return Ok(None);
+                };
+                let current = indexes.get_existing(space)?;
+                let Some(current) = current.filter(|current| Arc::ptr_eq(current, &previous))
+                else {
+                    return Ok(None);
+                };
+                admit_handle(&indexes, space, scope, &current)?;
+                Ok(Some(open))
+            })
+            .await;
             match retained {
                 Ok(Some(open)) => return Checkout::Ready(Box::new(open)),
                 Ok(None) => {}
@@ -199,20 +198,19 @@ impl<F> SpaceWriters<F> {
             return Checkout::NoPermit;
         };
         let indexes = Arc::clone(&self.indexes);
-        let built = glommio::executor()
-            .spawn_blocking(move || -> Result<_, E> {
-                let lexical = indexes.get(space).map_err(CheckoutError::from)?;
-                let handle = scope_handle(&lexical, scope);
-                let fields = resolve(handle)?;
-                let writer = build_indexer_writer(&indexes, space, scope, &lexical)?;
-                Ok((
-                    writer,
-                    fields,
-                    handle.commit_generation_counter(),
-                    Arc::downgrade(&lexical),
-                ))
-            })
-            .await;
+        let built = brain_blocking::spawn(move || -> Result<_, E> {
+            let lexical = indexes.get(space).map_err(CheckoutError::from)?;
+            let handle = scope_handle(&lexical, scope);
+            let fields = resolve(handle)?;
+            let writer = build_indexer_writer(&indexes, space, scope, &lexical)?;
+            Ok((
+                writer,
+                fields,
+                handle.commit_generation_counter(),
+                Arc::downgrade(&lexical),
+            ))
+        })
+        .await;
         match built {
             Ok((writer, fields, commit_gen, lexical)) => Checkout::Ready(Box::new(OpenWriter {
                 writer,

@@ -319,6 +319,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "brain-blocking"
+version = "0.4.3"
+dependencies = [
+ "brain-core",
+ "libc",
+ "tracing",
+]
+
+[[package]]
 name = "brain-core"
 version = "0.4.3"
 dependencies = [
@@ -536,6 +545,7 @@ name = "brain-ops"
 version = "0.4.3"
 dependencies = [
  "blake3",
+ "brain-blocking",
  "brain-core",
  "brain-crypto",
  "brain-embed",
@@ -650,6 +660,7 @@ dependencies = [
  "backtrace",
  "base64 0.22.1",
  "blake3",
+ "brain-blocking",
  "brain-core",
  "brain-crypto",
  "brain-embed",
@@ -741,6 +752,7 @@ version = "0.4.3"
 dependencies = [
  "arc-swap",
  "blake3",
+ "brain-blocking",
  "brain-core",
  "brain-crypto",
  "brain-embed",

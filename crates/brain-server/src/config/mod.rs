@@ -624,14 +624,6 @@ pub struct ShardConfig {
     /// [`brain_ops::DEFAULT_WRITE_EMBED_HEDGE_PERCENT`].
     #[serde(default = "default_write_embed_hedge_percent")]
     pub write_embed_hedge_percent: u8,
-    /// Blocking threads one shard's executor runs: every ENCODE's and
-    /// derivation record's staging and apply, embeds and text indexing share
-    /// them. `0` (the default) sizes them from the machine — the cores
-    /// `available_parallelism` reports less one per shard, split between the
-    /// shards. Never below two. The figure in force is `blocking_pool_width`
-    /// at boot and at `GET /v1/bounds`.
-    #[serde(default)]
-    pub blocking_threads: usize,
 }
 
 fn default_write_embed_hedge_percent() -> u8 {
@@ -2668,7 +2660,6 @@ impl Config {
                 wal_segment_size_bytes: 1u64 << 20,
                 wal_batch_bytes: None,
                 write_embed_hedge_percent: default_write_embed_hedge_percent(),
-                blocking_threads: 0,
             },
             bounds: BoundsConfig::default(),
             hnsw: HnswConfig {

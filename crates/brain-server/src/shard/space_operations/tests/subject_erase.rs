@@ -346,18 +346,17 @@ fn warm_memory_index_drops_forgotten_and_erased_rows() {
         drop(published);
         let span = tracing::Span::current();
         let warming = Arc::clone(&vectors);
-        glommio::executor()
-            .spawn_blocking(move || {
-                span.in_scope(|| {
-                    let revision = warming.memory_revision().unwrap();
-                    with_vector_snapshot(read.records(), read.keys(), |snapshot| {
-                        warming.warm_memories(snapshot, &revision)?;
-                        Ok::<_, SpaceVectorsError>(())
-                    })
+        brain_blocking::spawn(move || {
+            span.in_scope(|| {
+                let revision = warming.memory_revision().unwrap();
+                with_vector_snapshot(read.records(), read.keys(), |snapshot| {
+                    warming.warm_memories(snapshot, &revision)?;
+                    Ok::<_, SpaceVectorsError>(())
                 })
             })
-            .await
-            .unwrap();
+        })
+        .await
+        .unwrap();
         assert_eq!(vectors.memory_state(), WarmState::Warm { rows: 2 });
 
         for (memory, subject, lsn) in [(fixture.memory(1), Some(ALICE), 4), (unindexed, None, 5)] {
@@ -530,14 +529,13 @@ async fn read_settlement(owner: &Arc<SpaceOperations>, key: SlotKey) -> SpaceSet
         .unwrap()
         .read()
         .unwrap();
-    glommio::executor()
-        .spawn_blocking(move || {
-            read.records().with_scoped_snapshot(unavailable, |txn, _| {
-                brain_metadata::read_status(txn).map_err(unavailable)
-            })
+    brain_blocking::spawn(move || {
+        read.records().with_scoped_snapshot(unavailable, |txn, _| {
+            brain_metadata::read_status(txn).map_err(unavailable)
         })
-        .await
-        .unwrap()
+    })
+    .await
+    .unwrap()
 }
 
 #[test]

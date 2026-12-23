@@ -639,9 +639,7 @@ async fn admit_catalog_store(ctx: &OpsContext) -> Result<brain_planner::SharedMe
 pub async fn blocking_storage<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) -> T {
     let span = tracing::Span::current();
     #[cfg(target_os = "linux")]
-    return glommio::executor()
-        .spawn_blocking(move || span.in_scope(job))
-        .await;
+    return brain_blocking::spawn(move || span.in_scope(job)).await;
     #[cfg(not(target_os = "linux"))]
     span.in_scope(job)
 }

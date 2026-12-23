@@ -309,16 +309,15 @@ impl SpaceOperations {
         if !self.hints.list(SpaceWork::Derivation).loaded() {
             let operations = Arc::clone(&self);
             let span = tracing::Span::current();
-            glommio::executor()
-                .spawn_blocking(move || {
-                    span.in_scope(|| {
-                        operations
-                            .hints
-                            .load(&operations.stores, SpaceWork::Derivation)
-                    })
+            brain_blocking::spawn(move || {
+                span.in_scope(|| {
+                    operations
+                        .hints
+                        .load(&operations.stores, SpaceWork::Derivation)
                 })
-                .await
-                .map_err(port_error)?;
+            })
+            .await
+            .map_err(port_error)?;
         }
         let marked = self.hints.list(SpaceWork::Derivation);
         let (resident, cold): (Vec<_>, Vec<_>) = marked
@@ -329,12 +328,11 @@ impl SpaceOperations {
 
         let mut next = *cursor;
         let span = tracing::Span::current();
-        let (next, result) = glommio::executor()
-            .spawn_blocking(move || {
-                let result = span.in_scope(|| self.derivation_hint_page(&mut next));
-                (next, result)
-            })
-            .await;
+        let (next, result) = brain_blocking::spawn(move || {
+            let result = span.in_scope(|| self.derivation_hint_page(&mut next));
+            (next, result)
+        })
+        .await;
         *cursor = next;
         let mut listed: Vec<_> = resident.into_iter().chain(cold).take(limit.get()).collect();
         if let Some(key) = result?.filter(|key| !listed.contains(key)) {
@@ -416,34 +414,33 @@ impl SpaceOperations {
             let can_scan = page_admission.is_some();
             let operations = Arc::clone(&self);
             let span = tracing::Span::current();
-            let queue = glommio::executor()
-                .spawn_blocking(move || {
-                    span.in_scope(|| {
-                        let records = read.records();
-                        let queued = records
-                            .derivation_queue(limit.get())
-                            .map_err(port_unavailable)?;
-                        if can_scan {
-                            let page_first =
-                                records.with_scoped_snapshot(port_unavailable, |txn, scope| {
-                                    schema_page_precedes(
-                                        txn,
-                                        scope,
-                                        records.identity(),
-                                        queued.first().map(|&(id, _)| id),
-                                    )
-                                    .map_err(port_unavailable)
-                                })?;
-                            if page_first {
-                                return Ok(DerivationQueueRead::Scan(read));
-                            }
+            let queue = brain_blocking::spawn(move || {
+                span.in_scope(|| {
+                    let records = read.records();
+                    let queued = records
+                        .derivation_queue(limit.get())
+                        .map_err(port_unavailable)?;
+                    if can_scan {
+                        let page_first =
+                            records.with_scoped_snapshot(port_unavailable, |txn, scope| {
+                                schema_page_precedes(
+                                    txn,
+                                    scope,
+                                    records.identity(),
+                                    queued.first().map(|&(id, _)| id),
+                                )
+                                .map_err(port_unavailable)
+                            })?;
+                        if page_first {
+                            return Ok(DerivationQueueRead::Scan(read));
                         }
-                        operations
-                            .load_inputs(&read, target, queued)
-                            .map(DerivationQueueRead::Inputs)
-                    })
+                    }
+                    operations
+                        .load_inputs(&read, target, queued)
+                        .map(DerivationQueueRead::Inputs)
                 })
-                .await?;
+            })
+            .await?;
             match queue {
                 DerivationQueueRead::Inputs(inputs) if !inputs.is_empty() => return Ok(inputs),
                 DerivationQueueRead::Inputs(_) => break,
@@ -538,30 +535,27 @@ impl SpaceOperations {
             Err(error) => return Err(self.port_refusal(target, error).await),
         };
         let span = tracing::Span::current();
-        glommio::executor()
-            .spawn_blocking(move || {
-                span.in_scope(|| {
-                    let queued =
-                        read.records()
-                            .with_scoped_snapshot(port_unavailable, |txn, _| {
-                                let table = match txn.open_table(EXTRACTION_QUEUE_TABLE) {
-                                    Ok(table) => table,
-                                    Err(redb::TableError::TableDoesNotExist(_)) => {
-                                        return Ok(Vec::new())
-                                    }
-                                    Err(error) => return Err(port_unavailable(error)),
-                                };
-                                queued_retry_ids(ids, |id| {
-                                    table
-                                        .get(id.to_be_bytes())
-                                        .map(|row| row.map(|entry| entry.value()))
-                                        .map_err(port_unavailable)
-                                })
-                            })?;
-                    self.load_inputs(&read, target, queued)
-                })
+        brain_blocking::spawn(move || {
+            span.in_scope(|| {
+                let queued = read
+                    .records()
+                    .with_scoped_snapshot(port_unavailable, |txn, _| {
+                        let table = match txn.open_table(EXTRACTION_QUEUE_TABLE) {
+                            Ok(table) => table,
+                            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+                            Err(error) => return Err(port_unavailable(error)),
+                        };
+                        queued_retry_ids(ids, |id| {
+                            table
+                                .get(id.to_be_bytes())
+                                .map(|row| row.map(|entry| entry.value()))
+                                .map_err(port_unavailable)
+                        })
+                    })?;
+                self.load_inputs(&read, target, queued)
             })
-            .await
+        })
+        .await
     }
 
     /// Commit 1..=[`MAX_DERIVATIONS_PER_RECORD`] memories' derivations to the
@@ -628,9 +622,7 @@ impl SpaceOperations {
             return port_error(error);
         }
         let operations = Arc::clone(self);
-        glommio::executor()
-            .spawn_blocking(move || operations.forget_target(target, &error))
-            .await;
+        brain_blocking::spawn(move || operations.forget_target(target, &error)).await;
         SpaceDerivationPortError::SpaceGone
     }
 

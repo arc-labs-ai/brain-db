@@ -137,20 +137,17 @@ impl SpaceOperations {
     /// leaves the backlog incomplete.
     pub async fn rebuild_derivation_backlog(self: &Arc<Self>) {
         let operations = Arc::clone(self);
-        let marked = glommio::executor()
-            .spawn_blocking(move || operations.marked_derivation_spaces())
-            .await;
+        let marked = brain_blocking::spawn(move || operations.marked_derivation_spaces()).await;
         for key in marked {
             let target = SpaceDerivationTarget::new(key.namespace(), key.space());
             let measured = match self.published(key, JobClass::Background, None).await {
                 Ok(published) => {
                     let read = published.read();
                     drop(published);
-                    glommio::executor()
-                        .spawn_blocking(move || {
-                            read?.records().derivation_queue_len().map_err(unavailable)
-                        })
-                        .await
+                    brain_blocking::spawn(move || {
+                        read?.records().derivation_queue_len().map_err(unavailable)
+                    })
+                    .await
                 }
                 Err(error) => Err(error),
             };

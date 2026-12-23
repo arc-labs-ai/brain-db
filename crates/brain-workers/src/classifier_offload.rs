@@ -247,7 +247,7 @@ impl Drop for CancelOnDrop {
 impl Default for GlommioClassifierOffload {
     fn default() -> Self {
         let bounds = brain_core::bounds::active();
-        Self::with_lane_count(bounds.blocking_pool_width)
+        Self::with_lane_count(bounds.blocking_lanes_min)
     }
 }
 
@@ -959,13 +959,17 @@ mod tests {
     }
 
     /// A classification waiting on the extraction worker holds a classifier
-    /// lane, never a thread of the shard's blocking pool: storage work on a
-    /// one-thread pool still runs at once.
+    /// lane, never a lane of the shard's blocking pool: storage work on a pool
+    /// that keeps one lane still runs at once.
     #[test]
     fn storage_work_runs_while_every_classifier_lane_is_busy() {
         glommio::LocalExecutorBuilder::default()
-            .blocking_thread_pool_placement(glommio::PoolPlacement::Unbound(1))
             .spawn(|| async {
+                assert!(brain_blocking::install(brain_blocking::Pool::new(
+                    brain_core::bounds::BlockingLanes::for_machine(Some(1), 1),
+                    "blk-storage",
+                ))
+                .is_ok());
                 let offload = GlommioClassifierOffload::with_lanes(1, usize::MAX);
                 let (entered, running) = flume::bounded(1);
                 let (release, blocked) = flume::bounded(0);
@@ -982,7 +986,7 @@ mod tests {
                 running.recv_async().await.unwrap();
                 let started = std::time::Instant::now();
                 glommio::timer::timeout(Duration::from_secs(2), async {
-                    glommio::executor().spawn_blocking(|| ()).await;
+                    brain_blocking::spawn(|| ()).await;
                     Ok(())
                 })
                 .await

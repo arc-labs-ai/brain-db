@@ -153,7 +153,7 @@ use self::adapters::{
     WalDirRetentionSource,
 };
 use flume::{Receiver, Sender};
-use glommio::{ExecutorJoinHandle, LocalExecutorBuilder, Placement, PoolPlacement};
+use glommio::{ExecutorJoinHandle, LocalExecutorBuilder, Placement};
 use tokio::sync::oneshot;
 use tracing::{debug, error, info, warn, Instrument as _};
 
@@ -3160,59 +3160,58 @@ impl QuarantineLiftJob {
             let lexical_indexes = self.lexical_indexes;
             let lexical_keys = Arc::new(self.lexical_keys.admitting(id));
             let span = tracing::Span::current();
-            let replayed = glommio::executor()
-                .spawn_blocking(move || {
-                    span.in_scope(|| {
-                        match custody.check_custody(&namespace) {
-                            Ok(()) => {}
-                            Err(keys::NamespaceKeystoreError::ReplicaLost { .. }) => {
-                                return Ok(None);
-                            }
-                            Err(error) => return Err(error.to_string()),
+            let replayed = brain_blocking::spawn(move || {
+                span.in_scope(|| {
+                    match custody.check_custody(&namespace) {
+                        Ok(()) => {}
+                        Err(keys::NamespaceKeystoreError::ReplicaLost { .. }) => {
+                            return Ok(None);
                         }
-                        let shard_paths = ShardPaths::at(&restore_root);
-                        let mut faulted = Vec::new();
-                        let mut replayable = Vec::with_capacity(faults.len());
-                        for fault in faults {
-                            let records = space_recovery::faulted_records(
-                                &shard_paths.wal_dir(),
-                                shard_uuid,
-                                fault.identity(),
-                                fault.lsn(),
-                            )
-                            .map_err(|error| error.to_string())?;
-                            if let Some(records) = records {
-                                faulted.extend(records);
-                                replayable.push(fault);
-                            }
-                        }
-                        let held = space_recovery::replay_held_namespace(
-                            &restore_stores,
-                            Arc::clone(&custody),
-                            &shard_paths,
+                        Err(error) => return Err(error.to_string()),
+                    }
+                    let shard_paths = ShardPaths::at(&restore_root);
+                    let mut faulted = Vec::new();
+                    let mut replayable = Vec::with_capacity(faults.len());
+                    for fault in faults {
+                        let records = space_recovery::faulted_records(
+                            &shard_paths.wal_dir(),
                             shard_uuid,
-                            id,
-                            address,
-                            resident,
-                            faulted,
+                            fault.identity(),
+                            fault.lsn(),
                         )
                         .map_err(|error| error.to_string())?;
-                        let records_repairs = held.records_repairs;
-                        let store = restore_stores.get(id).map_err(|error| error.to_string())?;
-                        let dirs = lexical_keys.dirs();
-                        let mut recovery =
-                            tantivy_recovery::LexicalRecovery::new(&lexical_indexes, dirs.as_ref())
-                                .with_records_repairs(records_repairs);
-                        lexical_keys
-                            .recover(&mut recovery, id, store.as_ref())
-                            .map_err(|error| error.to_string())?;
-                        recovery.finish().log();
-                        quarantine::HeldRecords::remove(&namespace)
-                            .map_err(|error| error.to_string())?;
-                        Ok(Some((held.replayed, held.marked_work, replayable)))
-                    })
+                        if let Some(records) = records {
+                            faulted.extend(records);
+                            replayable.push(fault);
+                        }
+                    }
+                    let held = space_recovery::replay_held_namespace(
+                        &restore_stores,
+                        Arc::clone(&custody),
+                        &shard_paths,
+                        shard_uuid,
+                        id,
+                        address,
+                        resident,
+                        faulted,
+                    )
+                    .map_err(|error| error.to_string())?;
+                    let records_repairs = held.records_repairs;
+                    let store = restore_stores.get(id).map_err(|error| error.to_string())?;
+                    let dirs = lexical_keys.dirs();
+                    let mut recovery =
+                        tantivy_recovery::LexicalRecovery::new(&lexical_indexes, dirs.as_ref())
+                            .with_records_repairs(records_repairs);
+                    lexical_keys
+                        .recover(&mut recovery, id, store.as_ref())
+                        .map_err(|error| error.to_string())?;
+                    recovery.finish().log();
+                    quarantine::HeldRecords::remove(&namespace)
+                        .map_err(|error| error.to_string())?;
+                    Ok(Some((held.replayed, held.marked_work, replayable)))
                 })
-                .await?;
+            })
+            .await?;
             let Some((held_replayed, marked_work, replayable)) = replayed else {
                 return Ok(None);
             };
@@ -3224,11 +3223,10 @@ impl QuarantineLiftJob {
             let mut saturation = {
                 let (root, stores) = (pause_root.clone(), stores.clone());
                 let span = tracing::Span::current();
-                glommio::executor()
-                    .spawn_blocking(move || {
-                        span.in_scope(|| lift_pause::saturate_if_requested(&root, &stores, id))
-                    })
-                    .await
+                brain_blocking::spawn(move || {
+                    span.in_scope(|| lift_pause::saturate_if_requested(&root, &stores, id))
+                })
+                .await
             };
 
             for attempt in 1..=LIFT_INDEX_ATTEMPTS {
@@ -3237,17 +3235,16 @@ impl QuarantineLiftJob {
                 let stores = stores.clone();
                 let shard_root = self.shard_root.clone();
                 let span = tracing::Span::current();
-                let entity_result = glommio::executor()
-                    .spawn_blocking(move || {
-                        span.in_scope(|| {
-                            rebuild::rebuild_entity_hnsw(
-                                &entity_hnsw,
-                                &rebuild::NamespaceSweep::complete(&stores, &shard_root)?,
-                                embedder.as_ref(),
-                            )
-                        })
+                let entity_result = brain_blocking::spawn(move || {
+                    span.in_scope(|| {
+                        rebuild::rebuild_entity_hnsw(
+                            &entity_hnsw,
+                            &rebuild::NamespaceSweep::complete(&stores, &shard_root)?,
+                            embedder.as_ref(),
+                        )
                     })
-                    .await;
+                })
+                .await;
                 let result = match entity_result {
                     Ok(_) => match rebuild_memory_index(&self.hnsw_shared, source.clone()).await {
                         Ok(RebuildOutcome::Published { report, .. }) => Ok(report.new_epoch),
@@ -3785,44 +3782,42 @@ impl Shard {
         let wal_dir = brain_storage::ShardPaths::at(&self.shard_root).wal_dir();
         let span = tracing::Span::current();
         async move {
-            glommio::executor()
-                .spawn_blocking(move || {
-                    span.in_scope(|| {
-                        let (wal_size_bytes, wal_segments) =
-                            brain_storage::wal_segment_stats(&wal_dir);
-                        let mut metadata_size_bytes = 0;
-                        let mut arena_slots_used = 0;
-                        for store in stores.sweep_targets() {
-                            match std::fs::metadata(store.path()) {
-                                Ok(metadata) => metadata_size_bytes += metadata.len(),
-                                Err(error) => debug!(%error, "storage size unavailable"),
-                            }
-                            match store
-                                .read_txn()
-                                .map_err(|error| error.to_string())
-                                .and_then(|txn| {
-                                    let table = txn
-                                        .open_table(MEMORIES_TABLE)
-                                        .map_err(|error| error.to_string())?;
-                                    table.len().map_err(|error| error.to_string())
-                                }) {
-                                Ok(rows) => arena_slots_used += rows,
-                                Err(error) => debug!(%error, "storage row count unavailable"),
-                            }
+            brain_blocking::spawn(move || {
+                span.in_scope(|| {
+                    let (wal_size_bytes, wal_segments) = brain_storage::wal_segment_stats(&wal_dir);
+                    let mut metadata_size_bytes = 0;
+                    let mut arena_slots_used = 0;
+                    for store in stores.sweep_targets() {
+                        match std::fs::metadata(store.path()) {
+                            Ok(metadata) => metadata_size_bytes += metadata.len(),
+                            Err(error) => debug!(%error, "storage size unavailable"),
                         }
-                        let slot_bytes = brain_storage::SLOT_SIZE_BYTES as u64;
-                        StorageStatsSnapshot {
-                            wal_size_bytes,
-                            wal_segments,
-                            metadata_size_bytes,
-                            arena_capacity_bytes: capacity_slots * slot_bytes,
-                            arena_used_bytes: arena_slots_used * slot_bytes,
-                            arena_slots_used,
-                            arena_slots_free: 0,
+                        match store
+                            .read_txn()
+                            .map_err(|error| error.to_string())
+                            .and_then(|txn| {
+                                let table = txn
+                                    .open_table(MEMORIES_TABLE)
+                                    .map_err(|error| error.to_string())?;
+                                table.len().map_err(|error| error.to_string())
+                            }) {
+                            Ok(rows) => arena_slots_used += rows,
+                            Err(error) => debug!(%error, "storage row count unavailable"),
                         }
-                    })
+                    }
+                    let slot_bytes = brain_storage::SLOT_SIZE_BYTES as u64;
+                    StorageStatsSnapshot {
+                        wal_size_bytes,
+                        wal_segments,
+                        metadata_size_bytes,
+                        arena_capacity_bytes: capacity_slots * slot_bytes,
+                        arena_used_bytes: arena_slots_used * slot_bytes,
+                        arena_slots_used,
+                        arena_slots_free: 0,
+                    }
                 })
-                .await
+            })
+            .await
         }
     }
 
@@ -3912,11 +3907,10 @@ impl Shard {
         let stores = self.ops.executor.stores.clone();
         let root = self.shard_root.clone();
         let span = tracing::Span::current();
-        let sweep = glommio::executor()
-            .spawn_blocking(move || {
-                span.in_scope(|| rebuild::NamespaceSweep::complete(&stores, &root))
-            })
-            .await?;
+        let sweep = brain_blocking::spawn(move || {
+            span.in_scope(|| rebuild::NamespaceSweep::complete(&stores, &root))
+        })
+        .await?;
         let sweep = Arc::new(sweep);
         let catalog = self.ops.executor.stores.catalog().clone();
 
@@ -3931,17 +3925,16 @@ impl Shard {
             };
             let span = tracing::Span::current();
             let sweep = Arc::clone(&sweep);
-            let placements = glommio::executor()
-                .spawn_blocking(move || {
-                    span.in_scope(|| -> Result<_, String> {
-                        let Some(control) = sweep.open(namespace)? else {
-                            return Ok(Vec::new());
-                        };
-                        tantivy_recovery::namespace_placements(namespace, &control, &paths)
-                            .map_err(|error| error.to_string())
-                    })
+            let placements = brain_blocking::spawn(move || {
+                span.in_scope(|| -> Result<_, String> {
+                    let Some(control) = sweep.open(namespace)? else {
+                        return Ok(Vec::new());
+                    };
+                    tantivy_recovery::namespace_placements(namespace, &control, &paths)
+                        .map_err(|error| error.to_string())
                 })
-                .await;
+            })
+            .await;
             let placements = match placements {
                 Ok(placements) => placements,
                 Err(error) => {
@@ -4037,11 +4030,10 @@ impl LexicalRebuildCoordinator {
             .map_err(|error| error.to_string())?;
         let indexes = Arc::clone(&self.indexes);
         let span = tracing::Span::current();
-        glommio::executor()
-            .spawn_blocking(move || {
-                span.in_scope(|| rebuild_lexical_snapshot(&indexes, space, &read))
-            })
-            .await
+        brain_blocking::spawn(move || {
+            span.in_scope(|| rebuild_lexical_snapshot(&indexes, space, &read))
+        })
+        .await
     }
 
     async fn run_repairs(
@@ -4085,22 +4077,21 @@ impl LexicalRebuildCoordinator {
         let space = request.space();
         let expected = request.identity();
         let stores = stores.clone();
-        let placement = glommio::executor()
-            .spawn_blocking(move || {
-                let Some(paths) = stores.catalog().lookup(space.namespace()) else {
-                    return Ok(None);
-                };
-                let control = stores
-                    .get(space.namespace())
-                    .map_err(|error| error.to_string())?;
-                if paths.metadata_db() != control.path() {
-                    return Err("lexical repair control store has a different owner".to_owned());
-                }
-                SpacePlacements::new(control.db(), paths.uuid(), NonZeroU64::MIN)
-                    .and_then(|placements| placements.lookup(space.space()))
-                    .map_err(|error| error.to_string())
-            })
-            .await?;
+        let placement = brain_blocking::spawn(move || {
+            let Some(paths) = stores.catalog().lookup(space.namespace()) else {
+                return Ok(None);
+            };
+            let control = stores
+                .get(space.namespace())
+                .map_err(|error| error.to_string())?;
+            if paths.metadata_db() != control.path() {
+                return Err("lexical repair control store has a different owner".to_owned());
+            }
+            SpacePlacements::new(control.db(), paths.uuid(), NonZeroU64::MIN)
+                .and_then(|placements| placements.lookup(space.space()))
+                .map_err(|error| error.to_string())
+        })
+        .await?;
         let Some(placement) = placement else {
             return Ok(MemoryRepairAck::Obsolete);
         };
@@ -4551,9 +4542,9 @@ async fn open_namespace_backlog(stores: NamespaceStores, stop: Rc<Cell<bool>>) {
         }
         let stores = stores.clone();
         let span = tracing::Span::current();
-        let result = glommio::executor()
-            .spawn_blocking(move || span.in_scope(move || stores.get(namespace).map(drop)))
-            .await;
+        let result =
+            brain_blocking::spawn(move || span.in_scope(move || stores.get(namespace).map(drop)))
+                .await;
         match result {
             Ok(()) => summary.opened += 1,
             Err(error) => {
@@ -5401,7 +5392,6 @@ fn spawn_shard_with_bounds(
     schema_budget: Option<crate::machine::SchemaShardBudget>,
 ) -> Result<(ShardHandle, ShardJoiner), ShardError> {
     let init_started = std::time::Instant::now();
-    let blocking_threads = crate::machine::shard_pool_width(bounds);
     let span = tracing::info_span!("shard", shard_id);
     let _entered = span.enter();
     let executor_span = span.clone();
@@ -5412,7 +5402,6 @@ fn spawn_shard_with_bounds(
         None => {
             let bounds = brain_core::bounds::MachineBounds {
                 shards: 1,
-                blocking_pool_width: crate::machine::shard_pool_width(bounds),
                 ..*bounds
             };
             let memory = crate::machine::reserve_boot_memory(None, &bounds)
@@ -6252,16 +6241,15 @@ fn spawn_shard_with_bounds(
                 return;
             };
             let span = tracing::Span::current();
-            let stats_scans = glommio::executor()
-                .spawn_blocking(move || {
-                    span.in_scope(|| {
-                        crate::machine::StatsScanExecutor::new(
-                            stats_envelope,
-                            brain_core::bounds::active(),
-                        )
-                    })
+            let stats_scans = brain_blocking::spawn(move || {
+                span.in_scope(|| {
+                    crate::machine::StatsScanExecutor::new(
+                        stats_envelope,
+                        brain_core::bounds::active(),
+                    )
                 })
-                .await;
+            })
+            .await;
             let stats_scans = match stats_scans {
                 Ok(executor) => Arc::new(executor),
                 Err(error) => {
@@ -6302,9 +6290,7 @@ fn spawn_shard_with_bounds(
                 Ok(space_operations) => space_operations,
                 Err(error) => {
                     let span = tracing::Span::current();
-                    glommio::executor()
-                        .spawn_blocking(move || span.in_scope(|| drop(stats_scans)))
-                        .await;
+                    brain_blocking::spawn(move || span.in_scope(|| drop(stats_scans))).await;
                     if shard_ready_tx
                         .send(Err(ShardError::SpaceRegistry(error.to_string())))
                         .is_err()
@@ -6601,19 +6587,18 @@ fn spawn_shard_with_bounds(
             let params = hnsw_shared.params();
             let memory_snapshots_root = snapshots_root_for_executor.clone();
             let recovery_span = tracing::Span::current();
-            let outcome = glommio::executor()
-                .spawn_blocking(move || {
-                    let _entered = recovery_span.enter();
-                    clean_interrupted_snapshots(&memory_snapshots_root);
-                    let (snapshot, snapshot_dir) =
-                        load_memory_snapshot(&memory_snapshots_root, shard_uuid);
-                    let started = std::time::Instant::now();
-                    let scan = source.snapshot_vectors()?;
-                    let (index, summary) = recover_memory_index(params, snapshot, scan)?;
-                    let elapsed_ms = started.elapsed().as_millis() as u64;
-                    Ok::<_, brain_workers::RebuildError>((index, summary, elapsed_ms, snapshot_dir))
-                })
-                .await;
+            let outcome = brain_blocking::spawn(move || {
+                let _entered = recovery_span.enter();
+                clean_interrupted_snapshots(&memory_snapshots_root);
+                let (snapshot, snapshot_dir) =
+                    load_memory_snapshot(&memory_snapshots_root, shard_uuid);
+                let started = std::time::Instant::now();
+                let scan = source.snapshot_vectors()?;
+                let (index, summary) = recover_memory_index(params, snapshot, scan)?;
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                Ok::<_, brain_workers::RebuildError>((index, summary, elapsed_ms, snapshot_dir))
+            })
+            .await;
             let derived_snap_dir = match outcome {
                 Ok((index, summary, elapsed_ms, snapshot_dir)) => {
                     let nodes = index.len();
@@ -7203,10 +7188,9 @@ fn spawn_shard_with_bounds(
         run.instrument(executor_span)
     };
     let join_handle = LocalExecutorBuilder::new(placement)
-        // Everything this shard moves off its reactor shares this pool; its
-        // width is the resolved machine bound the CPU embedder's pass bound
-        // is also read from (`machine::shard_pool_width`).
-        .blocking_thread_pool_placement(PoolPlacement::Unbound(blocking_threads))
+        // The executor's own blocking pool serves only glommio's file
+        // syscalls; everything this shard offloads runs on its adaptive pool
+        // (`brain_blocking`).
         .name(&format!("brain-shard-{shard_id}"))
         .spawn(run_shard)
         .map_err(|e| ShardError::Spawn(e.to_string()))?;
@@ -7574,9 +7558,10 @@ async fn shard_main_loop(
                 let stores = shard.ops.executor.stores.clone();
                 let spaces = shard.space_operations.derivation_backlog().clone();
                 let span = tracing::Span::current();
-                let backlog = glommio::executor()
-                    .spawn_blocking(move || span.in_scope(|| extraction_backlog(&stores, &spaces)))
-                    .await;
+                let backlog = brain_blocking::spawn(move || {
+                    span.in_scope(|| extraction_backlog(&stores, &spaces))
+                })
+                .await;
                 if reply_tx.send_async(backlog).await.is_err() {
                     debug!("ExtractionBacklog reply dropped (caller gone)");
                 }
@@ -7883,7 +7868,7 @@ async fn shard_main_loop(
                                 _ => None,
                             };
                             let span = tracing::Span::current();
-                            let namespace = glommio::executor().spawn_blocking(move || {
+                            let namespace = brain_blocking::spawn(move || {
                                 span.in_scope(|| operations.receipt_namespace(&resolving, create))
                             }).await?;
                             let scope = operation_receipts::ReceiptScope {
@@ -10021,7 +10006,7 @@ mod tests {
 
         let consumer = CacheConsumer::SpacePublicationPageCaches;
         let bounds = brain_core::bounds::MachineBounds {
-            blocking_pool_width: 1,
+            blocking_lanes_min: 1,
             ..*brain_core::bounds::active()
         };
         let bytes = bounds.space_publication_cache_bytes_per_store;
@@ -10124,7 +10109,7 @@ mod tests {
         .with_space_string("publication-cycles".into());
         // One cycle more than the envelope has grants: a grant a cycle failed
         // to return would refuse the last create.
-        let cycles = u8::try_from(brain_core::bounds::active().blocking_pool_width + 1).unwrap();
+        let cycles = u8::try_from(brain_core::bounds::active().blocking_lanes_min + 1).unwrap();
         for cycle in 1..=cycles {
             let created = handle
                 .dispatch_op(

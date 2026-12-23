@@ -517,20 +517,19 @@ async fn namespace_name_for(ctx: &OpsContext) -> Result<std::borrow::Cow<'_, str
 
     let store = ctx.executor.stores.shared().clone();
     let span = tracing::Span::current();
-    glommio::executor()
-        .spawn_blocking(move || {
-            span.in_scope(|| {
-                let unavailable = || OpError::NamespaceStorageUnavailable {
-                    detail: "embedding namespace name unavailable".into(),
-                };
-                let read = store.read_txn().map_err(|_| unavailable())?;
-                brain_metadata::namespace::namespace_name(&read, id)
-                    .map_err(|_| unavailable())?
-                    .ok_or_else(unavailable)
-            })
+    brain_blocking::spawn(move || {
+        span.in_scope(|| {
+            let unavailable = || OpError::NamespaceStorageUnavailable {
+                detail: "embedding namespace name unavailable".into(),
+            };
+            let read = store.read_txn().map_err(|_| unavailable())?;
+            brain_metadata::namespace::namespace_name(&read, id)
+                .map_err(|_| unavailable())?
+                .ok_or_else(unavailable)
         })
-        .await
-        .map(std::borrow::Cow::Owned)
+    })
+    .await
+    .map(std::borrow::Cow::Owned)
 }
 
 /// Whether a resolved credential came from the namespace base rather than the

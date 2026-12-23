@@ -559,7 +559,7 @@ impl RealWriterHandle {
             .stores
             .admit(write.namespace, |open| async move {
                 match self.frame_io {
-                    FrameIo::Glommio => glommio::executor().spawn_blocking(open).await,
+                    FrameIo::Glommio => brain_blocking::spawn(open).await,
                     FrameIo::Thread => open(),
                 }
             })
@@ -1927,7 +1927,7 @@ mod tests {
             let store = writer
                 .stores
                 .admit(namespace, |open| async move {
-                    glommio::executor().spawn_blocking(open).await
+                    brain_blocking::spawn(open).await
                 })
                 .await
                 .unwrap();

@@ -389,18 +389,14 @@ pub struct Probe {
     /// Shards this deployment runs. Every per-shard bound divides the
     /// process's cores and memory by it.
     pub shards: usize,
-    /// Blocking threads one shard's executor runs. Offloaded work — an embed,
-    /// a classifier pass, a lexical commit — occupies one for its whole
-    /// duration.
-    pub blocking_pool_width: usize,
     /// Lexical index writers one shard holds. Every per-writer bound divides
     /// the process's share by this times the shard count.
     pub text_writers_per_shard: usize,
 }
 
 impl Probe {
-    /// What a process that senses nothing reports: no memory reading, one
-    /// shard, and glommio's own one-thread blocking pool. Cores are read from
+    /// What a process that senses nothing reports: no memory reading and one
+    /// shard. Cores are read from
     /// the host, which needs no cascade and no platform branch.
     ///
     /// This is what benchmarks, tooling and tests resolve against. A server
@@ -422,7 +418,6 @@ impl Probe {
             embedding_cache_bytes: 0,
             fd_soft_limit: None,
             shards: 1,
-            blocking_pool_width: 1,
             text_writers_per_shard: TEXT_WRITERS_PER_SHARD,
         }
     }
@@ -488,13 +483,17 @@ pub struct MachineBounds {
     pub shards: usize,
     /// Cores one shard may claim. An unknown core count yields one.
     pub cores_per_shard: usize,
-    /// Blocking threads one shard's executor runs.
-    pub blocking_pool_width: usize,
+    /// Blocking lanes one shard keeps however idle it is, and the fewest its
+    /// pool grows to on demand ([`BlockingLanes::min`]).
+    pub blocking_lanes_min: usize,
+    /// Blocking lanes one shard's pool can grow to when its work waits on
+    /// the device ([`BlockingLanes::ceiling`]).
+    pub blocking_lanes_ceiling: usize,
     /// Lexical index writers one shard holds.
     pub text_writers_per_shard: usize,
     /// Embedding forward passes one shard may have inside its model at once.
     /// A pass that runs on the calling thread holds a blocking lane for its
-    /// whole duration, so a shard may run as many as it has lanes.
+    /// whole duration, so a shard runs as many as the lanes it always keeps.
     pub embed_passes_per_shard: usize,
     /// Write-record bytes the derivation request lane is sized against:
     /// [`MachineBounds::requests_per_shard`] is this over
@@ -615,13 +614,12 @@ pub struct MachineBounds {
     /// Threads this process's runtime tiers run at once: one executor per
     /// shard plus every runtime's workers.
     pub runtime_threads_total: usize,
-    /// Blocking threads this process's shard executors run at once.
+    /// Blocking threads this process's shard pools can run at once: every
+    /// shard at its ceiling.
     ///
-    /// Reported rather than counted against the cores: a lane is parked until
-    /// a shard offloads to it, and the width exists so one multi-second item
-    /// cannot monopolise the pool. What bounds the work inside those lanes is
-    /// [`MachineBounds::embed_passes_per_shard`], which is held to the pool's
-    /// own width.
+    /// Reported rather than counted against the cores: a lane exists only
+    /// while its shard's work queues for one, and a pool adds a lane only
+    /// while the process has CPU to spare or the work waits on the device.
     pub blocking_threads_total: usize,
 }
 
@@ -643,6 +641,13 @@ impl MachineBounds {
 }
 
 impl MachineBounds {
+    /// The range each shard's blocking pool runs in: the same rule that
+    /// resolved [`Self::blocking_lanes_min`] and [`Self::blocking_lanes_ceiling`].
+    #[must_use]
+    pub fn blocking_lanes(&self) -> BlockingLanes {
+        BlockingLanes::for_machine(self.cores, self.shards)
+    }
+
     /// Bytes shared by provider payloads and namespace-sweep preparation.
     /// The exact-space reservation leaves at least half for this shared pool.
     #[must_use]
@@ -668,13 +673,14 @@ impl Default for MachineBounds {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Violation {
     /// An embedding pass holds a blocking lane for its whole duration, so a
-    /// shard cannot run more passes than it has lanes: the surplus queues
-    /// inside the pool, amortises nothing, and delays the pass in front of it.
+    /// shard runs no more passes than the lanes it always keeps: a surplus
+    /// pass would wait for the pool to grow, amortise nothing, and delay the
+    /// pass in front of it.
     #[error(
-        "embed_passes_per_shard {passes} exceeds blocking_pool_width {width}: \
+        "embed_passes_per_shard {passes} exceeds blocking_lanes_min {lanes}: \
          the surplus passes would queue inside the pool"
     )]
-    EmbedPassesExceedPool { passes: usize, width: usize },
+    EmbedPassesExceedPool { passes: usize, lanes: usize },
     /// A forward pass carries memories out of the micro-batch it was handed,
     /// so a pass wider than the batch is headroom no memory can fill and the
     /// last pass of every batch runs short.
@@ -782,6 +788,71 @@ pub struct DescriptorShortfall {
 // The rule
 // ---------------------------------------------------------------------------
 
+/// The range one shard's blocking pool runs in, from the cores
+/// `available_parallelism` reports (which honours the process's CPU quota and
+/// affinity) and the shard count.
+///
+/// A shard keeps its share of the cores, rounded up, however idle it is. Above
+/// that a pool grows only on measured demand: one core per lane while its jobs
+/// run on the CPU, and one more lane per core for the share of each job's
+/// time spent waiting on the device rather than running. Its ceiling is
+/// therefore twice the cores, reached only by work that is all device wait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockingLanes {
+    min: usize,
+    cores: usize,
+}
+
+impl BlockingLanes {
+    /// The lanes of one of `shards` shards on a machine of `cores` cores. An
+    /// unknown core count counts as one core.
+    #[must_use]
+    pub fn for_machine(cores: Option<usize>, shards: usize) -> Self {
+        let cores = cores.unwrap_or(1).max(1);
+        Self {
+            min: cores.div_ceil(shards.max(1)),
+            cores,
+        }
+    }
+
+    /// Lanes the pool keeps however idle it is, and grants on demand without
+    /// a measurement.
+    #[must_use]
+    pub fn min(self) -> usize {
+        self.min
+    }
+
+    /// The cores the pool is sized from.
+    #[must_use]
+    pub fn cores(self) -> usize {
+        self.cores
+    }
+
+    /// The most lanes the pool ever runs.
+    #[must_use]
+    pub fn ceiling(self) -> usize {
+        self.cores.saturating_mul(2)
+    }
+
+    /// The most lanes the pool runs while its jobs spend `busy` of every
+    /// `service` on a CPU: a lane per core, plus a core's worth of lanes for
+    /// each job's share spent waiting. Never below [`Self::min`]; a pool that
+    /// has measured nothing runs at most one lane per core.
+    #[must_use]
+    pub fn limit(self, busy: std::time::Duration, service: std::time::Duration) -> usize {
+        let service = service.as_nanos();
+        let waiting = service.saturating_sub(busy.as_nanos());
+        let waiting_lanes = if service == 0 {
+            0
+        } else {
+            usize::try_from((self.cores as u128 * waiting).div_ceil(service)).unwrap_or(self.cores)
+        };
+        self.cores
+            .saturating_add(waiting_lanes)
+            .clamp(self.min, self.ceiling())
+    }
+}
+
 /// Requests one shard admits at once, given its group-commit batch budget.
 ///
 /// A request is admitted only if its write record fits in the batch the shard
@@ -847,7 +918,8 @@ fn per_unit_share(share_bytes: Option<u64>, units: usize, floor: u64) -> u64 {
 pub fn resolve(probe: &Probe, overrides: &Overrides) -> MachineBounds {
     let shards = probe.shards.max(1);
     let cores_per_shard = probe.cores.map_or(1, |cores| cores / shards).max(1);
-    let blocking_pool_width = probe.blocking_pool_width.max(1);
+    let blocking_lanes = BlockingLanes::for_machine(probe.cores, shards);
+    let blocking_lanes_min = blocking_lanes.min();
     let text_writers_per_shard = probe.text_writers_per_shard.max(1);
     let derivation_share_bytes = probe.derivation_share_bytes.unwrap_or(0);
 
@@ -966,9 +1038,7 @@ pub fn resolve(probe: &Probe, overrides: &Overrides) -> MachineBounds {
         );
     let scan_cache_bytes =
         stats_rebuild_scan_cache_bytes_per_store.checked_mul(stats_rebuild_scans_per_shard as u64);
-    let publication_cache_bytes = slot
-        .slot_cache_bytes
-        .checked_mul(blocking_pool_width as u64);
+    let publication_cache_bytes = slot.slot_cache_bytes.checked_mul(blocking_lanes_min as u64);
     let slot_records = slot.slot_cache_bytes.checked_mul(slot.max_resident as u64);
     let fixed_metadata = slot_records.and_then(|bytes| {
         bytes
@@ -1018,7 +1088,7 @@ pub fn resolve(probe: &Probe, overrides: &Overrides) -> MachineBounds {
                         slot.max_resident as u64,
                     ),
                     (
-                        blocking_pool_width.clamp(1, MAX_STATEMENT_EMBED_PERMITS) as u64
+                        blocking_lanes_min.clamp(1, MAX_STATEMENT_EMBED_PERMITS) as u64
                             * STATEMENT_EMBED_PERMIT_BYTES,
                         1,
                     ),
@@ -1066,9 +1136,10 @@ pub fn resolve(probe: &Probe, overrides: &Overrides) -> MachineBounds {
         derivation_preparation_bytes,
         shards,
         cores_per_shard,
-        blocking_pool_width,
+        blocking_lanes_min,
+        blocking_lanes_ceiling: blocking_lanes.ceiling(),
         text_writers_per_shard,
-        embed_passes_per_shard: blocking_pool_width,
+        embed_passes_per_shard: blocking_lanes_min,
         wal_batch_bytes,
         requests_per_shard,
         max_requests_in_flight,
@@ -1111,7 +1182,7 @@ pub fn resolve(probe: &Probe, overrides: &Overrides) -> MachineBounds {
             + conn_worker_threads
             + provider_worker_threads
             + bridge_worker_threads,
-        blocking_threads_total: shards.saturating_mul(blocking_pool_width),
+        blocking_threads_total: shards.saturating_mul(blocking_lanes.ceiling()),
     }
 }
 
@@ -1125,13 +1196,13 @@ pub fn resolve(probe: &Probe, overrides: &Overrides) -> MachineBounds {
 ///
 /// The one invariant that is not here is the sum of the process-wide memory
 /// shares, which is checked at compile time by the server's machine sensor
-/// that owns the percentages. The shard executors' blocking pools are not in
-/// this thread tally: a lane is parked until a shard offloads to it.
+/// that owns the percentages. The shard pools' blocking lanes are not in this
+/// thread tally: a lane exists only while its shard's work queues for one.
 pub fn check(bounds: &MachineBounds) -> Result<(), Violation> {
-    if bounds.embed_passes_per_shard > bounds.blocking_pool_width {
+    if bounds.embed_passes_per_shard > bounds.blocking_lanes_min {
         return Err(Violation::EmbedPassesExceedPool {
             passes: bounds.embed_passes_per_shard,
-            width: bounds.blocking_pool_width,
+            lanes: bounds.blocking_lanes_min,
         });
     }
     if bounds.classifier_batch > bounds.llm_fanout {
@@ -1321,13 +1392,14 @@ pub struct StatementVectorBounds {
 }
 
 impl StatementVectorBounds {
-    /// Resolves the per-shard permit count from the machine's blocking pool width.
+    /// Resolves the per-shard permit count from the blocking lanes a shard
+    /// always keeps.
     #[must_use]
     pub fn for_machine(machine: &MachineBounds) -> Self {
         Self {
             permits: nonzero_usize(
                 machine
-                    .blocking_pool_width
+                    .blocking_lanes_min
                     .clamp(1, MAX_STATEMENT_EMBED_PERMITS) as u64,
             ),
         }
@@ -1813,7 +1885,6 @@ mod tests {
             embedding_cache_bytes: 0,
             fd_soft_limit: Some(DEFAULT_FD_SOFT_LIMIT),
             shards,
-            blocking_pool_width: 2,
             text_writers_per_shard: TEXT_WRITERS_PER_SHARD,
         }
     }
@@ -1861,7 +1932,7 @@ mod tests {
             let machine = resolve(&input, &Overrides::default());
             let slot = space_registry_bounds(&machine, machine.requests_per_shard);
             let old_fixed = MIN_METADATA_PAGE_CACHE_BYTES
-                + slot.slot_cache_bytes() * machine.blocking_pool_width as u64
+                + slot.slot_cache_bytes() * machine.blocking_lanes_min as u64
                 + machine.stats_rebuild_scan_cache_bytes_per_store
                     * machine.stats_rebuild_scans_per_shard as u64
                 + (slot.slot_charge_bytes() + slot.slot_store().warm_vector_bytes())
@@ -1882,7 +1953,7 @@ mod tests {
                 - ERASURE_RECEIPTS_CACHE_BYTES
                 - MIN_METADATA_PAGE_CACHE_BYTES
                 - slot.slot_cache_bytes()
-                    * (slot.max_resident() + machine.blocking_pool_width) as u64
+                    * (slot.max_resident() + machine.blocking_lanes_min) as u64
                 - machine.stats_rebuild_scan_cache_bytes_per_store
                     * machine.stats_rebuild_scans_per_shard as u64;
             assert!(metadata_headroom >= old_headroom, "share {share}");
@@ -2002,7 +2073,6 @@ mod tests {
                 embedding_cache_bytes: 0,
                 fd_soft_limit: None,
                 shards: 1,
-                blocking_pool_width: 1,
                 text_writers_per_shard: TEXT_WRITERS_PER_SHARD,
             },
             &Overrides::default(),
@@ -2241,7 +2311,6 @@ mod tests {
                 embedding_cache_bytes: 0,
                 fd_soft_limit: None,
                 shards: 9,
-                blocking_pool_width: 1,
                 text_writers_per_shard: TEXT_WRITERS_PER_SHARD,
             },
             &Overrides::default(),
@@ -2286,8 +2355,7 @@ mod tests {
             bounds.metadata_page_cache_bytes
                 + bounds.api_keys_cache_bytes_per_store
                 + bounds.erasure_receipts_cache_bytes_per_store
-                + bounds.space_publication_cache_bytes_per_store
-                    * bounds.blocking_pool_width as u64
+                + bounds.space_publication_cache_bytes_per_store * bounds.blocking_lanes_min as u64
                 + bounds.stats_rebuild_scan_cache_bytes_per_store
                     * bounds.stats_rebuild_scans_per_shard as u64
                 + bounds.space_records_cache_bytes_per_store * slot.max_resident() as u64
@@ -2387,7 +2455,6 @@ mod tests {
                 embedding_cache_bytes: 0,
                 fd_soft_limit: None,
                 shards: 1,
-                blocking_pool_width: 2,
                 text_writers_per_shard: TEXT_WRITERS_PER_SHARD,
             },
             &Overrides::default(),
@@ -2498,35 +2565,60 @@ mod tests {
     // Siblings
     // -----------------------------------------------------------------
 
+    /// A pass holds a lane for its whole duration, so a shard runs as many
+    /// passes as the lanes it always keeps: its share of the cores.
     #[test]
-    fn the_embed_bound_is_the_pool_width_the_executor_was_built_with() {
-        for width in [1usize, 2, 4] {
-            let bounds = resolve(
-                &Probe {
-                    blocking_pool_width: width,
-                    ..probe(8 * GIB, 4, 1)
-                },
-                &Overrides::default(),
-            );
+    fn the_embed_bound_is_the_lanes_a_shard_always_keeps() {
+        for (cores, shards, lanes) in [(4usize, 1usize, 4usize), (16, 4, 4), (15, 14, 2), (8, 3, 3)]
+        {
+            let bounds = resolve(&probe(8 * GIB, cores, shards), &Overrides::default());
             assert_eq!(
-                bounds.embed_passes_per_shard, width,
-                "a pass holds a lane for its whole duration, so every lane may \
-                 hold one"
+                bounds.blocking_lanes_min, lanes,
+                "{cores} cores, {shards} shards"
             );
+            assert_eq!(bounds.embed_passes_per_shard, lanes);
+            assert_eq!(bounds.blocking_lanes_ceiling, 2 * cores);
         }
     }
 
+    /// A pool runs one lane per core while its jobs run on the CPU, adds a
+    /// core's worth of lanes for each job's share spent waiting, and never
+    /// leaves the range the machine gives it.
     #[test]
-    fn a_pool_width_of_zero_still_admits_one_pass() {
+    fn blocking_lanes_follow_the_measured_waiting_share() {
+        use std::time::Duration;
+        let ms = Duration::from_millis;
+        let lanes = BlockingLanes::for_machine(Some(8), 4);
+        assert_eq!((lanes.min(), lanes.cores(), lanes.ceiling()), (2, 8, 16));
+        assert_eq!(lanes.limit(ms(0), ms(0)), 8, "nothing measured yet");
+        assert_eq!(lanes.limit(ms(10), ms(10)), 8, "all CPU");
+        assert_eq!(lanes.limit(ms(5), ms(10)), 12, "half waiting");
+        assert_eq!(lanes.limit(ms(1), ms(10)), 16);
+        assert_eq!(lanes.limit(ms(0), ms(10)), 16, "all device wait");
+        assert_eq!(lanes.limit(ms(20), ms(10)), 8, "CPU beyond wall time");
+        let unsensed = BlockingLanes::for_machine(None, 4);
+        assert_eq!(
+            (
+                unsensed.min(),
+                unsensed.limit(ms(0), ms(10)),
+                unsensed.ceiling()
+            ),
+            (1, 2, 2)
+        );
+    }
+
+    #[test]
+    fn an_unsensed_core_count_still_admits_one_pass() {
         let bounds = resolve(
             &Probe {
-                blocking_pool_width: 0,
+                cores: None,
                 ..probe(8 * GIB, 4, 1)
             },
             &Overrides::default(),
         );
         assert_eq!(bounds.embed_passes_per_shard, 1);
-        assert_eq!(bounds.blocking_pool_width, 1);
+        assert_eq!(bounds.blocking_lanes_min, 1);
+        assert_eq!(bounds.blocking_lanes_ceiling, 2);
     }
 
     /// Every sensed core count leaves a table whose runtime tiers fit the
@@ -2593,7 +2685,6 @@ mod tests {
                 embedding_cache_bytes: 0,
                 fd_soft_limit: None,
                 shards: 1,
-                blocking_pool_width: 1,
                 text_writers_per_shard: TEXT_WRITERS_PER_SHARD,
             },
             &Overrides::default(),
@@ -2620,12 +2711,12 @@ mod tests {
     #[test]
     fn more_passes_than_lanes_is_refused() {
         let mut b = consistent();
-        b.embed_passes_per_shard = b.blocking_pool_width + 1;
+        b.embed_passes_per_shard = b.blocking_lanes_min + 1;
         assert_eq!(
             check(&b),
             Err(Violation::EmbedPassesExceedPool {
-                passes: b.blocking_pool_width + 1,
-                width: b.blocking_pool_width,
+                passes: b.blocking_lanes_min + 1,
+                lanes: b.blocking_lanes_min,
             })
         );
     }
@@ -2705,12 +2796,13 @@ mod tests {
         );
     }
 
-    /// A lane is parked until a shard offloads to it, so the blocking pool is
-    /// reported for the operator rather than counted against a core.
+    /// A lane exists only while its shard's work queues for one, so the
+    /// blocking pools are reported for the operator rather than counted
+    /// against a core.
     #[test]
     fn the_blocking_pools_are_reported_but_not_counted_against_the_cores() {
         let bounds = resolve(&probe(24 * GIB, 10, 9), &Overrides::default());
-        assert_eq!(bounds.blocking_threads_total, 18);
+        assert_eq!(bounds.blocking_threads_total, 9 * 20);
         assert!(bounds.blocking_threads_total > bounds.cores.unwrap());
         check(&bounds).expect("blocking pools are not in the runtime tally");
     }
@@ -2733,7 +2825,7 @@ mod tests {
     #[should_panic(expected = "refusing to start on inconsistent machine bounds")]
     fn installing_an_inconsistent_table_refuses_to_start() {
         let mut b = consistent();
-        b.embed_passes_per_shard = b.blocking_pool_width + 1;
+        b.embed_passes_per_shard = b.blocking_lanes_min + 1;
         install(b);
     }
 
@@ -2764,7 +2856,8 @@ mod tests {
             "derivation_preparation_bytes",
             "shards",
             "cores_per_shard",
-            "blocking_pool_width",
+            "blocking_lanes_min",
+            "blocking_lanes_ceiling",
             "text_writers_per_shard",
             "embed_passes_per_shard",
             "wal_batch_bytes",
@@ -2810,7 +2903,7 @@ mod tests {
         }
         assert_eq!(
             json.as_object().expect("an object").len(),
-            48,
+            49,
             "a field added to the table must be added to the report"
         );
     }
@@ -2909,7 +3002,6 @@ mod tests {
                 embedding_cache_bytes: 0,
                 fd_soft_limit: None,
                 shards: 1,
-                blocking_pool_width: 1,
                 text_writers_per_shard: TEXT_WRITERS_PER_SHARD,
             },
             &Overrides::default(),

@@ -1595,8 +1595,12 @@ fn credential_store_ingress_parked_mutation_keeps_sibling_progress_and_revokes_c
     use std::time::Duration;
 
     glommio::LocalExecutorBuilder::default()
-        .blocking_thread_pool_placement(glommio::PoolPlacement::Unbound(2))
         .spawn(|| async {
+            assert!(brain_blocking::install(brain_blocking::Pool::new(
+                brain_core::bounds::BlockingLanes::for_machine(Some(2), 1),
+                "blk-credential",
+            ))
+            .is_ok());
             let mut fixture = build_cached(EmbedCredentialProbeOutcome::Ok, Some(HOUSE_SPACE), 16);
             let tenant = fixture.ctx.executor.stores.admit_namespace(NS).unwrap();
             fixture.ctx.executor.stores.get(tenant).unwrap();
@@ -1763,8 +1767,12 @@ fn credential_store_recall_parked_open_keeps_sibling_progress() {
     use tracing::Instrument;
 
     glommio::LocalExecutorBuilder::default()
-        .blocking_thread_pool_placement(glommio::PoolPlacement::Unbound(2))
         .spawn(|| async {
+            assert!(brain_blocking::install(brain_blocking::Pool::new(
+                brain_core::bounds::BlockingLanes::for_machine(Some(2), 1),
+                "blk-credential",
+            ))
+            .is_ok());
             for cancel in [false, true] {
                 let (fixture, operator_calls) = published_operator();
                 let caller = fixture.caller(fixture.space(EXACT_SPACE), bits::FULL);

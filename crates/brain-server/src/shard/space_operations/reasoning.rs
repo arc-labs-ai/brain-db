@@ -173,9 +173,7 @@ async fn run_reasoning_worker<T: Send + 'static>(
     run: impl FnOnce() -> T + Send + 'static,
 ) -> T {
     let span = tracing::Span::current();
-    glommio::executor()
-        .spawn_blocking(move || span.in_scope(run))
-        .await
+    brain_blocking::spawn(move || span.in_scope(run)).await
 }
 
 #[cfg(test)]

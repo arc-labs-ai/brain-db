@@ -75,18 +75,12 @@ impl SpaceOperations {
             .map_err(|_| OpError::PermanentFault("space creation clock exceeds u64".into()))?;
         let operations = Arc::clone(self);
         let span = tracing::Span::current();
-        glommio::executor()
-            .spawn_blocking(move || {
-                span.in_scope(|| {
-                    operations.publish_blocking(
-                        caller,
-                        prepared.into_parts(),
-                        now_unix_nanos,
-                        cache,
-                    )
-                })
+        brain_blocking::spawn(move || {
+            span.in_scope(|| {
+                operations.publish_blocking(caller, prepared.into_parts(), now_unix_nanos, cache)
             })
-            .await
+        })
+        .await
     }
 
     /// Answer a SPACE_CREATE from the slot of the space `active` published.
@@ -121,10 +115,11 @@ impl SpaceOperations {
         let read = published.read()?;
         drop(published);
         let span = tracing::Span::current();
-        let (created, row) = glommio::executor()
-            .spawn_blocking(move || span.in_scope(|| read.records().read_active_creation(active)))
-            .await
-            .map_err(unavailable)?;
+        let (created, row) = brain_blocking::spawn(move || {
+            span.in_scope(|| read.records().read_active_creation(active))
+        })
+        .await
+        .map_err(unavailable)?;
         if extraction.is_some_and(|mode| mode != row.extraction) {
             return Err(OpError::InvalidField {
                 field: "extraction".into(),

@@ -5048,38 +5048,35 @@ mod tests {
                     loop {
                         let reader = reader.clone();
                         let span = span.clone();
-                        let observed = glommio::executor()
-                            .spawn_blocking(move || {
-                                span.in_scope(|| {
-                                    reader.with_scoped_snapshot(
-                                        |error| error,
-                                        |read, scope| {
-                                            let StatsAnswer::Exact(indexed) = kind(read, scope)
-                                            else {
-                                                return Ok(None);
-                                            };
-                                            let recounted = read
-                                                .open_table(MEMORIES_TABLE)
-                                                .unwrap()
-                                                .iter()
-                                                .unwrap()
-                                                .map(|entry| entry.unwrap().1.value())
-                                                .filter(|row| {
-                                                    row.namespace_id == scope.namespace_id
-                                                        && row.space_id_bytes
-                                                            == scope.space_id_bytes
-                                                        && row.is_active()
-                                                        && row.kind == EPISODIC
-                                                })
-                                                .count()
-                                                as u64;
-                                            Ok(Some((indexed, recounted)))
-                                        },
-                                    )
-                                })
+                        let observed = brain_blocking::spawn(move || {
+                            span.in_scope(|| {
+                                reader.with_scoped_snapshot(
+                                    |error| error,
+                                    |read, scope| {
+                                        let StatsAnswer::Exact(indexed) = kind(read, scope) else {
+                                            return Ok(None);
+                                        };
+                                        let recounted = read
+                                            .open_table(MEMORIES_TABLE)
+                                            .unwrap()
+                                            .iter()
+                                            .unwrap()
+                                            .map(|entry| entry.unwrap().1.value())
+                                            .filter(|row| {
+                                                row.namespace_id == scope.namespace_id
+                                                    && row.space_id_bytes == scope.space_id_bytes
+                                                    && row.is_active()
+                                                    && row.kind == EPISODIC
+                                            })
+                                            .count()
+                                            as u64;
+                                        Ok(Some((indexed, recounted)))
+                                    },
+                                )
                             })
-                            .await
-                            .unwrap();
+                        })
+                        .await
+                        .unwrap();
                         if let Some((indexed, recounted)) = observed {
                             assert_eq!(recounted, 1);
                             assert_eq!(indexed, recounted);

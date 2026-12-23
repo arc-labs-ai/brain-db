@@ -1185,10 +1185,7 @@ async fn request_repair(
         Some(identity) => identity,
         None => {
             let dirs = Arc::clone(indexes.dirs());
-            match glommio::executor()
-                .spawn_blocking(move || dirs.generation(space))
-                .await
-            {
+            match brain_blocking::spawn(move || dirs.generation(space)).await {
                 Ok(Some(identity)) => identity,
                 Ok(None) => {
                     *pending_total -= batch.ops.len();
@@ -1515,23 +1512,22 @@ async fn flush_off_reactor(
     open: super::OpenWriter<MemoryWriterFields>,
     ops: Vec<MemoryTextOp>,
 ) -> (super::OpenWriter<MemoryWriterFields>, bool) {
-    glommio::executor()
-        .spawn_blocking(move || {
-            let mut open = open;
-            let ok = match flush_documents(&mut open, ops) {
-                Ok(()) => true,
-                Err(error) => {
-                    error!(
-                        target: "brain_ops::text_indexer",
-                        %error,
-                        "memory text indexer could not publish a commit",
-                    );
-                    false
-                }
-            };
-            (open, ok)
-        })
-        .await
+    brain_blocking::spawn(move || {
+        let mut open = open;
+        let ok = match flush_documents(&mut open, ops) {
+            Ok(()) => true,
+            Err(error) => {
+                error!(
+                    target: "brain_ops::text_indexer",
+                    %error,
+                    "memory text indexer could not publish a commit",
+                );
+                false
+            }
+        };
+        (open, ok)
+    })
+    .await
 }
 
 #[cfg(target_os = "linux")]

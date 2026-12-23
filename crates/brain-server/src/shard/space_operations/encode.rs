@@ -462,8 +462,7 @@ impl SpaceOperations {
             }
             let read = published.read()?;
             let span = tracing::Span::current();
-            let (receipt, settlement) = glommio::executor()
-                .spawn_blocking(move || {
+            let (receipt, settlement) = brain_blocking::spawn(move || {
                     span.in_scope(|| {
                         read.records()
                             .with_scoped_snapshot(unavailable, |txn, scope| {
@@ -609,27 +608,24 @@ impl SpaceOperations {
         let authority_for_preflight = authority.clone();
         let store = Arc::clone(&ctx.txn_store);
         let preflight_read = read.clone();
-        let (replay, has_active_schema) = glommio::executor()
-            .spawn_blocking(move || {
-                let replay = store.scoped_encode_replay(
-                    txn_id,
-                    &authority_for_preflight,
-                    request_id,
-                    request_hash,
-                )?;
-                let has_active_schema =
-                    preflight_read
-                        .records()
-                        .with_scoped_snapshot(unavailable, |txn, scope| {
-                            brain_metadata::space_schema::read_space_schema(txn, scope)
-                                .map(|overlay| {
-                                    overlay.is_some_and(|schema| !schema.decls().is_empty())
-                                })
-                                .map_err(unavailable)
-                        })?;
-                Ok::<_, OpError>((replay, has_active_schema))
-            })
-            .await?;
+        let (replay, has_active_schema) = brain_blocking::spawn(move || {
+            let replay = store.scoped_encode_replay(
+                txn_id,
+                &authority_for_preflight,
+                request_id,
+                request_hash,
+            )?;
+            let has_active_schema =
+                preflight_read
+                    .records()
+                    .with_scoped_snapshot(unavailable, |txn, scope| {
+                        brain_metadata::space_schema::read_space_schema(txn, scope)
+                            .map(|overlay| overlay.is_some_and(|schema| !schema.decls().is_empty()))
+                            .map_err(unavailable)
+                    })?;
+            Ok::<_, OpError>((replay, has_active_schema))
+        })
+        .await?;
         if let Some(memory_id) = replay {
             return Ok(buffered_encode_ack(
                 memory_id,
@@ -647,20 +643,19 @@ impl SpaceOperations {
         let store = Arc::clone(&ctx.txn_store);
         let session_id = prepared.session_id().raw();
         let embedding_model_fp = prepared.embedding_model_fp();
-        let memory_id = glommio::executor()
-            .spawn_blocking(move || {
-                let slot = writer.reserve_memory_slot().map_err(|error| {
-                    OpError::ExecError(brain_planner::ExecError::WriterFailed(error))
-                })?;
-                let memory_id = read
-                    .records()
-                    .memory_id_for_slot(slot)
-                    .map_err(unavailable)?;
-                let ingested_at = now_unix_nanos()?;
-                let buffered = prepared.into_buffered_encode(memory_id, vector, ingested_at)?;
-                store.admit_scoped_encode(txn_id, &authority_for_admission, buffered)
-            })
-            .await?;
+        let memory_id = brain_blocking::spawn(move || {
+            let slot = writer.reserve_memory_slot().map_err(|error| {
+                OpError::ExecError(brain_planner::ExecError::WriterFailed(error))
+            })?;
+            let memory_id = read
+                .records()
+                .memory_id_for_slot(slot)
+                .map_err(unavailable)?;
+            let ingested_at = now_unix_nanos()?;
+            let buffered = prepared.into_buffered_encode(memory_id, vector, ingested_at)?;
+            store.admit_scoped_encode(txn_id, &authority_for_admission, buffered)
+        })
+        .await?;
 
         Ok(buffered_encode_ack(
             memory_id,

@@ -233,25 +233,24 @@ impl SpaceOperations {
         };
         let operations = Arc::clone(&self);
         let span = tracing::Span::current();
-        let (name, queued, pending_visibility) = glommio::executor()
-            .spawn_blocking(move || {
-                span.in_scope(|| {
-                    let (queued, pending_visibility) =
-                        read.records()
-                            .with_scoped_snapshot(port_unavailable, |txn, scope| {
-                                let queued = statement_embed_queue(txn, read.keys(), scope, limit)
-                                    .map_err(port_unavailable)?;
-                                let pending = StatementEmbedCandidate::has_pending_visibility(txn)
-                                    .map_err(port_unavailable)?;
-                                Ok((queued, pending))
-                            })?;
-                    let name = operations
-                        .namespace_name(target.namespace())
-                        .map_err(port_error)?;
-                    Ok::<_, SpaceDerivationPortError>((name, queued, pending_visibility))
-                })
+        let (name, queued, pending_visibility) = brain_blocking::spawn(move || {
+            span.in_scope(|| {
+                let (queued, pending_visibility) =
+                    read.records()
+                        .with_scoped_snapshot(port_unavailable, |txn, scope| {
+                            let queued = statement_embed_queue(txn, read.keys(), scope, limit)
+                                .map_err(port_unavailable)?;
+                            let pending = StatementEmbedCandidate::has_pending_visibility(txn)
+                                .map_err(port_unavailable)?;
+                            Ok((queued, pending))
+                        })?;
+                let name = operations
+                    .namespace_name(target.namespace())
+                    .map_err(port_error)?;
+                Ok::<_, SpaceDerivationPortError>((name, queued, pending_visibility))
             })
-            .await?;
+        })
+        .await?;
         let claimed = if queued.is_empty() {
             queued
         } else {
@@ -318,33 +317,30 @@ impl SpaceOperations {
         };
         let key = SlotKey::new(target.namespace(), target.space()).map_err(port_error)?;
         let span = tracing::Span::current();
-        let entries = glommio::executor()
-            .spawn_blocking(move || {
-                span.in_scope(|| {
-                    let mut entries = Vec::with_capacity(vectors.len() + withdrawn.len());
-                    for vector in vectors {
-                        entries.push(
-                            StatementVectorEntry::new_vector(
-                                vector.id(),
-                                vector.token(),
-                                vector.sealed_under(),
-                                model_fp,
-                                Box::new(*vector.vector()),
-                            )
-                            .map_err(|error| {
-                                port_error(OpError::InvalidRequest(error.to_string()))
-                            })?,
-                        );
-                    }
-                    entries.extend(
-                        withdrawn
-                            .into_iter()
-                            .map(|(id, token)| StatementVectorEntry::withdrawn(id, token)),
+        let entries = brain_blocking::spawn(move || {
+            span.in_scope(|| {
+                let mut entries = Vec::with_capacity(vectors.len() + withdrawn.len());
+                for vector in vectors {
+                    entries.push(
+                        StatementVectorEntry::new_vector(
+                            vector.id(),
+                            vector.token(),
+                            vector.sealed_under(),
+                            model_fp,
+                            Box::new(*vector.vector()),
+                        )
+                        .map_err(|error| port_error(OpError::InvalidRequest(error.to_string())))?,
                     );
-                    Ok::<_, SpaceDerivationPortError>(entries)
-                })
+                }
+                entries.extend(
+                    withdrawn
+                        .into_iter()
+                        .map(|(id, token)| StatementVectorEntry::withdrawn(id, token)),
+                );
+                Ok::<_, SpaceDerivationPortError>(entries)
             })
-            .await?;
+        })
+        .await?;
         let applied = self
             .submit(
                 key,
@@ -388,29 +384,28 @@ impl SpaceOperations {
         let width = shard.settings().width();
         let cap = self.resident_statement_rows(width);
         let span = tracing::Span::current();
-        let visible = glommio::executor()
-            .spawn_blocking(move || {
-                span.in_scope(|| {
-                    let vectors = published.vectors();
-                    if vectors.hype().is_cold() {
-                        let read = published.read().map_err(port_unavailable)?;
-                        warm_resident_hype(vectors, &read, published.identity(), cap, width)?;
-                    }
-                    if vectors.statements().is_cold() {
-                        let read = published.read().map_err(port_unavailable)?;
-                        warm_resident_statements(
-                            vectors,
-                            &read,
-                            published.namespace(),
-                            &directory,
-                            cap,
-                            width,
-                        )?;
-                    }
-                    resident_awaiting_visibility(&published, width)
-                })
+        let visible = brain_blocking::spawn(move || {
+            span.in_scope(|| {
+                let vectors = published.vectors();
+                if vectors.hype().is_cold() {
+                    let read = published.read().map_err(port_unavailable)?;
+                    warm_resident_hype(vectors, &read, published.identity(), cap, width)?;
+                }
+                if vectors.statements().is_cold() {
+                    let read = published.read().map_err(port_unavailable)?;
+                    warm_resident_statements(
+                        vectors,
+                        &read,
+                        published.namespace(),
+                        &directory,
+                        cap,
+                        width,
+                    )?;
+                }
+                resident_awaiting_visibility(&published, width)
             })
-            .await?;
+        })
+        .await?;
         if visible.is_empty() {
             return Ok(());
         }
@@ -462,7 +457,7 @@ impl SpaceOperations {
             let owes_visibility = &owes_visibility;
             async move {
                 let read = read?;
-                let warm = glommio::executor().spawn_blocking(move || {
+                let warm = brain_blocking::spawn(move || {
                     span.in_scope(|| {
                         let owed = match set {
                             ResidentVectorSet::Statements if vectors.statements().is_cold() => {

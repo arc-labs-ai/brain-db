@@ -163,52 +163,46 @@ impl SpaceOperations {
         };
         let operations = Arc::clone(&self);
         let span = tracing::Span::current();
-        let load = glommio::executor()
-            .spawn_blocking(move || {
-                span.in_scope(|| {
-                    let name = operations
-                        .namespace_name(target.namespace())
-                        .map_err(port_error)?;
-                    read.records()
-                        .with_scoped_snapshot(port_unavailable, |txn, scope| {
-                            let queued =
-                                memory_embed_queue(txn, limit.get()).map_err(port_unavailable)?;
-                            let memories =
-                                txn.open_table(MEMORIES_TABLE).map_err(port_unavailable)?;
-                            let mut jobs = Vec::with_capacity(queued.len());
-                            let mut withdrawn = Vec::new();
-                            for memory in queued {
-                                let row = memories
-                                    .get(memory.to_be_bytes())
-                                    .map_err(port_unavailable)?
-                                    .map(|row| row.value())
-                                    .filter(|row| {
-                                        row.is_active()
-                                            && scope.owns(row.namespace_id, row.space_id_bytes)
-                                    });
-                                let Some(row) = row else {
-                                    withdrawn.push(memory);
-                                    continue;
-                                };
-                                let meaning = read.keys().payload_key(row.subject()).ok().and_then(
-                                    |payload_key| {
-                                        meaning_text(txn, scope, &row, payload_key.as_ref())
-                                    },
-                                );
-                                match meaning {
-                                    Some(meaning) => jobs.push(MemoryEmbedJob::new(
-                                        memory,
-                                        meaning,
-                                        row.subject(),
-                                    )),
-                                    None => withdrawn.push(memory),
+        let load = brain_blocking::spawn(move || {
+            span.in_scope(|| {
+                let name = operations
+                    .namespace_name(target.namespace())
+                    .map_err(port_error)?;
+                read.records()
+                    .with_scoped_snapshot(port_unavailable, |txn, scope| {
+                        let queued =
+                            memory_embed_queue(txn, limit.get()).map_err(port_unavailable)?;
+                        let memories = txn.open_table(MEMORIES_TABLE).map_err(port_unavailable)?;
+                        let mut jobs = Vec::with_capacity(queued.len());
+                        let mut withdrawn = Vec::new();
+                        for memory in queued {
+                            let row = memories
+                                .get(memory.to_be_bytes())
+                                .map_err(port_unavailable)?
+                                .map(|row| row.value())
+                                .filter(|row| {
+                                    row.is_active()
+                                        && scope.owns(row.namespace_id, row.space_id_bytes)
+                                });
+                            let Some(row) = row else {
+                                withdrawn.push(memory);
+                                continue;
+                            };
+                            let meaning = read.keys().payload_key(row.subject()).ok().and_then(
+                                |payload_key| meaning_text(txn, scope, &row, payload_key.as_ref()),
+                            );
+                            match meaning {
+                                Some(meaning) => {
+                                    jobs.push(MemoryEmbedJob::new(memory, meaning, row.subject()))
                                 }
+                                None => withdrawn.push(memory),
                             }
-                            Ok(MemoryEmbedLoad::new(Arc::from(name), jobs, withdrawn))
-                        })
-                })
+                        }
+                        Ok(MemoryEmbedLoad::new(Arc::from(name), jobs, withdrawn))
+                    })
             })
-            .await?;
+        })
+        .await?;
         if load.is_empty() {
             if let Err(error) = self
                 .submit(
