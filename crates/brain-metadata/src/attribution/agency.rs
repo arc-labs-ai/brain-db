@@ -17,7 +17,7 @@ use brain_core::EntityKind;
 use brain_protocol::schema::{DetectionLabelGroup, Schema, SchemaItem};
 use redb::{ReadTransaction, WriteTransaction};
 
-use crate::facet::HoldsPredicate;
+use crate::sets::HoldsPredicate;
 use crate::space_schema::{
     read_space_schema, read_space_schema_inside_wtxn, ActiveSpaceSchema, SpaceSchemaError,
 };

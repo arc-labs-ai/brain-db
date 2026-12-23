@@ -118,7 +118,7 @@ impl ClaimModality {
     }
 
     /// Whether the source asserts the claim: what holds or a commitment. Only
-    /// an asserted claim supports a fact, a premise or a facet member; a modal
+    /// an asserted claim supports a fact, a premise or a set member; a modal
     /// one is evidence of what was said.
     #[must_use]
     pub const fn is_asserted(self) -> bool {

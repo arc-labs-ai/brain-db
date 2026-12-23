@@ -30,7 +30,7 @@ use super::admission_bind::{BoundCandidate, BoundHolding, MissingHolderEvidence,
 use crate::assertion_ports::{
     prepare_effects, AdmissionInput, OwnerRefusal, PreparedAssertionEffects,
 };
-use crate::facet::HoldsPredicate;
+use crate::sets::HoldsPredicate;
 use crate::space_assertion::{
     co_subjects, entity, entity_links, fillers, subject_entity, validate_assertion_citations,
 };

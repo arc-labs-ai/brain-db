@@ -635,7 +635,7 @@ A `RECALL` is answered in **one** response frame carrying EOS; it does not strea
     },
     ...
   ],
-  "facets":            <array of at most 6 FacetView maps, when non-empty>,
+  "sets":              <array of SetView maps, when non-empty>,
   "is_final":          <bool: matches the EOS flag, redundantly>,
   "cumulative_count":  <u32>,
   "estimated_remaining": <u32 or null>,

@@ -1,8 +1,11 @@
-//! Structured recall evidence: the claims a hit evidences and the facets a
+//! Structured recall evidence: the claims a hit evidences and the sets a
 //! frame aggregates per holder.
 //!
-//! Every list here is capped, and the decoder refuses a frame that exceeds a
-//! cap, so a reader sizes its buffers from these constants.
+//! A hit's lists are capped, and the decoder refuses a frame that exceeds a
+//! cap. A set's members and occurrences are bounded by the response's byte
+//! budget instead: a server lists them while they fit and marks the rest
+//! truncated, and the decoder checks that each count covers what is listed.
+//! The protocol's frame size bounds what any decoder buffers.
 
 use std::fmt;
 use std::marker::PhantomData;
@@ -22,14 +25,6 @@ pub const MAX_HIT_CLAIMS: usize = 6;
 pub const MAX_LISTED_CLAIM_SOURCES: usize = 3;
 /// Most entity classes an entity value carries.
 pub const MAX_VALUE_CLASSES: usize = 2;
-/// Most facets one recall frame carries.
-pub const MAX_FACETS: usize = 6;
-/// Most members one facet lists; `FacetView::total` keeps the scanned count.
-pub const MAX_FACET_MEMBERS: usize = 32;
-/// Most occurrences one facet member lists.
-pub const MAX_MEMBER_OCCURRENCES: usize = 8;
-/// Most occurrences across every facet of one frame.
-pub const MAX_FRAME_OCCURRENCES: usize = 64;
 /// Longest occurrence quote, in UTF-8 bytes.
 pub const MAX_OCCURRENCE_QUOTE_BYTES: usize = 160;
 
@@ -42,14 +37,16 @@ pub enum EvidenceBoundError {
     QuoteTooLong { bytes: usize },
     #[error("{listed} listed sources do not match a count of {count}")]
     SourcesMismatch { count: u32, listed: usize },
-    #[error("a facet total of {total} disagrees with {members} members (truncated: {truncated})")]
-    FacetTotal {
+    #[error("a set total of {total} disagrees with {members} members (truncated: {truncated})")]
+    SetTotal {
         total: u32,
         members: usize,
         truncated: bool,
     },
-    #[error("{count} occurrences exceed the frame cap of {MAX_FRAME_OCCURRENCES}")]
-    FrameOccurrences { count: usize },
+    #[error("an occurrence total of {total} is below the {listed} occurrences listed")]
+    OccurrenceTotal { total: u32, listed: usize },
+    #[error("a set member's quote must come from one of its listed occurrences")]
+    QuoteSource,
     #[error("a path's completion disagrees with its edges, answer, score or order")]
     PathShape,
 }
@@ -159,7 +156,7 @@ impl<'de, T: Deserialize<'de>, const N: usize> Deserialize<'de> for Capped<T, N>
 /// The claims one recalled memory carries.
 pub type HitClaims = Capped<HitClaim, MAX_HIT_CLAIMS>;
 
-/// An entity a claim or facet names.
+/// An entity a claim or set names.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EntityRefWire {
@@ -340,92 +337,73 @@ impl From<ClaimSources> for ClaimSourcesFields {
     }
 }
 
-/// A facet: the live members one holder has under one key.
-///
-/// `total` is the scanned member count. An untruncated facet lists every
-/// member, so `total` equals the member count; a truncated one lists fewer.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "FacetViewFields", into = "FacetViewFields")]
-pub struct FacetView {
-    holder: EntityRefWire,
-    key: FacetKeyWire,
-    members: Capped<FacetMemberWire, MAX_FACET_MEMBERS>,
-    total: u32,
-    truncated: bool,
-    occurrences: Option<FacetOccurrencesWire>,
+/// Why a set lists fewer members, or a member fewer occurrences, than it has.
+/// A deadline outranks the budget: a set the deadline shortened says so
+/// whatever the budget then cut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SetTruncationWire {
+    /// The response's byte budget was spent; `total` is exact.
+    Budget,
+    /// The request deadline stopped the read; `total` is a lower bound.
+    Deadline,
 }
 
-/// What the holder's occurrences under a facet's key count: present for
-/// events the holder took part in, absent for holdings and facts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FacetOccurrencesWire {
-    /// Distinct occurrences, each counted once however often it was told.
-    pub occurrences: u32,
-    /// Repeating happenings told under the key ("every morning"): when any
-    /// is listed, the number of occurrences is open-ended.
-    pub open_ended: u32,
-    /// Occurrences only their telling keeps apart from an earlier one: told
-    /// in another conversation window with no overlapping stated day, so
-    /// each is possibly a restatement.
-    pub possibly_restated: u32,
+/// A set: the members one holder has under the spans its cue bound.
+///
+/// Members satisfy every span not marked `relaxed`. `total` counts every
+/// member found; an untruncated set lists all of them, a truncated one lists
+/// fewer and says why.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "SetViewFields", into = "SetViewFields")]
+pub struct SetView {
+    holder: EntityRefWire,
+    spans: Vec<SetSpanWire>,
+    members: Vec<SetMemberWire>,
+    total: u32,
+    truncation: Option<SetTruncationWire>,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct FacetViewFields {
+struct SetViewFields {
     holder: EntityRefWire,
-    key: FacetKeyWire,
-    members: Capped<FacetMemberWire, MAX_FACET_MEMBERS>,
+    spans: Vec<SetSpanWire>,
+    members: Vec<SetMemberWire>,
     total: u32,
-    truncated: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    occurrences: Option<FacetOccurrencesWire>,
+    truncation: Option<SetTruncationWire>,
 }
 
-impl FacetView {
-    /// A facet of `holder` under `key`, refused when `total` disagrees with
+impl SetView {
+    /// A set of `holder` under `spans`, refused when `total` disagrees with
     /// the members listed.
     pub fn new(
         holder: EntityRefWire,
-        key: FacetKeyWire,
-        members: Capped<FacetMemberWire, MAX_FACET_MEMBERS>,
+        spans: Vec<SetSpanWire>,
+        members: Vec<SetMemberWire>,
         total: u32,
-        truncated: bool,
+        truncation: Option<SetTruncationWire>,
     ) -> Result<Self, EvidenceBoundError> {
         let listed = u32::try_from(members.len()).unwrap_or(u32::MAX);
-        let consistent = if truncated {
+        let consistent = if truncation.is_some() {
             total >= listed
         } else {
             total == listed
         };
         if !consistent {
-            return Err(EvidenceBoundError::FacetTotal {
+            return Err(EvidenceBoundError::SetTotal {
                 total,
                 members: members.len(),
-                truncated,
+                truncated: truncation.is_some(),
             });
         }
         Ok(Self {
             holder,
-            key,
+            spans,
             members,
             total,
-            truncated,
-            occurrences: None,
+            truncation,
         })
-    }
-
-    /// The facet with the holder's occurrence counts under its key.
-    #[must_use]
-    pub const fn with_occurrences(mut self, occurrences: FacetOccurrencesWire) -> Self {
-        self.occurrences = Some(occurrences);
-        self
-    }
-
-    #[must_use]
-    pub const fn occurrences(&self) -> Option<FacetOccurrencesWire> {
-        self.occurrences
     }
 
     #[must_use]
@@ -433,13 +411,14 @@ impl FacetView {
         &self.holder
     }
 
+    /// Every span the cue bound for the holder, in cue order.
     #[must_use]
-    pub fn key(&self) -> &FacetKeyWire {
-        &self.key
+    pub fn spans(&self) -> &[SetSpanWire] {
+        &self.spans
     }
 
     #[must_use]
-    pub fn members(&self) -> &[FacetMemberWire] {
+    pub fn members(&self) -> &[SetMemberWire] {
         &self.members
     }
 
@@ -449,89 +428,316 @@ impl FacetView {
     }
 
     #[must_use]
-    pub const fn truncated(&self) -> bool {
-        self.truncated
-    }
-
-    fn occurrence_count(&self) -> usize {
-        self.members
-            .iter()
-            .map(|member| member.occurrences.len())
-            .sum()
+    pub const fn truncation(&self) -> Option<SetTruncationWire> {
+        self.truncation
     }
 }
 
-impl TryFrom<FacetViewFields> for FacetView {
+impl TryFrom<SetViewFields> for SetView {
     type Error = EvidenceBoundError;
 
-    fn try_from(fields: FacetViewFields) -> Result<Self, Self::Error> {
+    fn try_from(fields: SetViewFields) -> Result<Self, Self::Error> {
         Self::new(
             fields.holder,
-            fields.key,
+            fields.spans,
             fields.members,
             fields.total,
-            fields.truncated,
+            fields.truncation,
         )
-        .map(|view| match fields.occurrences {
-            Some(occurrences) => view.with_occurrences(occurrences),
-            None => view,
-        })
     }
 }
 
-impl From<FacetView> for FacetViewFields {
-    fn from(view: FacetView) -> Self {
+impl From<SetView> for SetViewFields {
+    fn from(view: SetView) -> Self {
         Self {
             holder: view.holder,
-            key: view.key,
+            spans: view.spans,
             members: view.members,
             total: view.total,
-            truncated: view.truncated,
-            occurrences: view.occurrences,
+            truncation: view.truncation,
         }
     }
 }
 
-/// What a facet groups its members by.
+/// One cue span of a set: the ways its words bound, and whether the read
+/// dropped it because no set satisfies it beside the others.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct FacetKeyWire {
-    /// The relation, class or holds label the facet was read under.
+pub struct SetSpanWire {
+    pub readings: Vec<SetReadingWire>,
+    pub relaxed: bool,
+    /// The holder's occurrences under the span's readings; omitted for
+    /// holdings and facts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurrences: Option<SetOccurrencesWire>,
+}
+
+/// What the holder's occurrences under a span count: present for events the
+/// holder took part in, absent for holdings and facts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetOccurrencesWire {
+    /// Distinct occurrences, each counted once however often it was told.
+    pub occurrences: u32,
+    /// Repeating happenings told under the span ("every morning"): when any
+    /// is listed, the number of occurrences is open-ended.
+    pub open_ended: u32,
+    /// Occurrences only their telling keeps apart from an earlier one: told
+    /// in another conversation window with no overlapping stated day, so
+    /// each is possibly a restatement.
+    pub possibly_restated: u32,
+}
+
+/// One way a span's words bound.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetReadingWire {
+    /// The relation, class or holds label read.
     pub label: String,
-    pub kind: FacetKeyKindWire,
+    pub kind: SetReadingKindWire,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum FacetKeyKindWire {
-    /// One relation sense group.
+pub enum SetReadingKindWire {
+    /// The holder's claims under a relation, the holder as subject.
     Relation,
-    /// Values of one entity class.
+    /// The claims under a relation whose object is the holder; the members
+    /// are their subjects.
+    RelationOf,
+    /// The holder's values of one entity class.
     Class,
     /// Everything the holder holds.
     Holds,
 }
 
-/// One member of a facet and where it occurred.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FacetMemberWire {
-    pub claim: HitClaim,
-    pub occurrences: Capped<FacetOccurrenceWire, MAX_MEMBER_OCCURRENCES>,
+/// Which end of its claim a member holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemberRoleWire {
+    /// The member is the claim's object, what the holder has.
+    Object,
+    /// The member is the claim's subject; the holder is its object.
+    Subject,
 }
 
-/// One occurrence of a facet member: a citing memory on one day, or one
+/// Where a member's words can be read: the page hit that already shows a
+/// memory telling it, or a quote of the first memory telling it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum MemberEvidenceWire {
+    /// The zero-based rank of the page hit whose memory tells the member.
+    Hit { rank: u32 },
+    /// A quote of a memory telling the member, one of its listed
+    /// occurrences.
+    Quote {
+        memory_id: WireMemoryId,
+        text: OccurrenceQuote,
+    },
+}
+
+/// One member of a set and where it occurred.
+///
+/// `occurrence_total` counts every occurrence the reader may see; the
+/// occurrences listed are the earliest of them, as many as fit the budget.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "SetMemberFields", into = "SetMemberFields")]
+pub struct SetMemberWire {
+    claim: HitClaim,
+    role: MemberRoleWire,
+    occurrences: Vec<SetOccurrenceWire>,
+    occurrence_total: u32,
+    evidence: MemberEvidenceWire,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetMemberFields {
+    claim: HitClaim,
+    role: MemberRoleWire,
+    occurrences: Vec<SetOccurrenceWire>,
+    occurrence_total: u32,
+    evidence: MemberEvidenceWire,
+}
+
+impl SetMemberWire {
+    /// A member, refused when `occurrence_total` is below the occurrences
+    /// listed or its quote cites a memory none of them is.
+    pub fn new(
+        claim: HitClaim,
+        role: MemberRoleWire,
+        occurrences: Vec<SetOccurrenceWire>,
+        occurrence_total: u32,
+        evidence: MemberEvidenceWire,
+    ) -> Result<Self, EvidenceBoundError> {
+        if (occurrence_total as usize) < occurrences.len() {
+            return Err(EvidenceBoundError::OccurrenceTotal {
+                total: occurrence_total,
+                listed: occurrences.len(),
+            });
+        }
+        if let MemberEvidenceWire::Quote { memory_id, .. } = &evidence {
+            if !occurrences.iter().any(|o| o.memory_id == *memory_id) {
+                return Err(EvidenceBoundError::QuoteSource);
+            }
+        }
+        Ok(Self {
+            claim,
+            role,
+            occurrences,
+            occurrence_total,
+            evidence,
+        })
+    }
+
+    #[must_use]
+    pub fn claim(&self) -> &HitClaim {
+        &self.claim
+    }
+
+    #[must_use]
+    pub const fn role(&self) -> MemberRoleWire {
+        self.role
+    }
+
+    #[must_use]
+    pub fn occurrences(&self) -> &[SetOccurrenceWire] {
+        &self.occurrences
+    }
+
+    #[must_use]
+    pub const fn occurrence_total(&self) -> u32 {
+        self.occurrence_total
+    }
+
+    #[must_use]
+    pub fn evidence(&self) -> &MemberEvidenceWire {
+        &self.evidence
+    }
+}
+
+impl SetMemberWire {
+    /// This member with the longest prefix of its occurrences whose encoding
+    /// fits `bytes` and still lists the occurrence its quote cites; `None`
+    /// when not even the shortest such prefix fits.
+    fn trimmed_within(&self, bytes: usize) -> Option<Self> {
+        let least = match &self.evidence {
+            MemberEvidenceWire::Quote { memory_id, .. } => {
+                self.occurrences
+                    .iter()
+                    .position(|o| o.memory_id == *memory_id)?
+                    + 1
+            }
+            MemberEvidenceWire::Hit { .. } => 1,
+        };
+        let with = |count: usize| Self {
+            occurrences: self.occurrences[..count].to_vec(),
+            ..self.clone()
+        };
+        if least > self.occurrences.len() || encoded_len(&with(least)) > bytes {
+            return None;
+        }
+        // Encoded size grows with the prefix, so the longest fitting prefix
+        // is found by bisection.
+        let (mut fits, mut over) = (least, self.occurrences.len());
+        while over - fits > 1 {
+            let mid = fits + (over - fits) / 2;
+            if encoded_len(&with(mid)) <= bytes {
+                fits = mid;
+            } else {
+                over = mid;
+            }
+        }
+        Some(with(fits))
+    }
+}
+
+/// Encoded bytes a fitting has left.
+struct ByteBudget(usize);
+
+impl ByteBudget {
+    fn take(&mut self, bytes: usize) -> bool {
+        match self.0.checked_sub(bytes) {
+            Some(rest) => {
+                self.0 = rest;
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// Bytes a value encodes to on the wire, counted without buffering it.
+#[must_use]
+pub fn encoded_len<T: Serialize>(value: &T) -> usize {
+    struct Counter(usize);
+    impl std::io::Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(bytes.len());
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter(0);
+    // Encoding into a counter fails only on a value serde cannot encode,
+    // which no wire type is; such a value counts as unbounded.
+    match ciborium::into_writer(value, &mut counter) {
+        Ok(()) => counter.0,
+        Err(_) => usize::MAX,
+    }
+}
+
+/// Bytes a CBOR array header of `len` items takes (RFC 8949 §3.1: the length
+/// fits the initial byte below 24, else follows it in 1, 2, 4 or 8 bytes).
+const fn array_header(len: usize) -> usize {
+    match len {
+        0..=23 => 1,
+        24..=0xff => 2,
+        0x100..=0xffff => 3,
+        0x1_0000..=0xffff_ffff => 5,
+        _ => 9,
+    }
+}
+
+impl TryFrom<SetMemberFields> for SetMemberWire {
+    type Error = EvidenceBoundError;
+
+    fn try_from(fields: SetMemberFields) -> Result<Self, Self::Error> {
+        Self::new(
+            fields.claim,
+            fields.role,
+            fields.occurrences,
+            fields.occurrence_total,
+            fields.evidence,
+        )
+    }
+}
+
+impl From<SetMemberWire> for SetMemberFields {
+    fn from(member: SetMemberWire) -> Self {
+        Self {
+            claim: member.claim,
+            role: member.role,
+            occurrences: member.occurrences,
+            occurrence_total: member.occurrence_total,
+            evidence: member.evidence,
+        }
+    }
+}
+
+/// One occurrence of a set member: a citing memory on one day, or one
 /// undated citing memory.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct FacetOccurrenceWire {
+pub struct SetOccurrenceWire {
     pub memory_id: WireMemoryId,
     pub session_ordinal: Option<u64>,
     /// The claim's event time, else when the citing memory happened as its
     /// source says (a zone-less calendar time read as UTC); `None` when
     /// neither is known.
     pub at_unix_nanos: Option<u64>,
-    pub quote: OccurrenceQuote,
 }
 
 /// The cited text of an occurrence, at most
@@ -575,23 +781,84 @@ impl From<OccurrenceQuote> for String {
     }
 }
 
-/// The facets of one recall frame: at most [`MAX_FACETS`], with at most
-/// [`MAX_FRAME_OCCURRENCES`] occurrences across them.
+/// The sets of one recall frame, in plan order.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(
-    try_from = "Capped<FacetView, MAX_FACETS>",
-    into = "Capped<FacetView, MAX_FACETS>"
-)]
-pub struct Facets(Capped<FacetView, MAX_FACETS>);
+#[serde(transparent)]
+pub struct Sets(Vec<SetView>);
 
-impl Facets {
-    /// The facets, refused over either cap.
-    pub fn new(facets: Capped<FacetView, MAX_FACETS>) -> Result<Self, EvidenceBoundError> {
-        let count = facets.iter().map(FacetView::occurrence_count).sum();
-        if count > MAX_FRAME_OCCURRENCES {
-            return Err(EvidenceBoundError::FrameOccurrences { count });
+impl Sets {
+    #[must_use]
+    pub fn new(sets: Vec<SetView>) -> Self {
+        Self(sets)
+    }
+
+    /// `sets` as listed within `budget` encoded bytes: whole when they fit.
+    ///
+    /// Otherwise every set's holder, spans, total and a truncation mark are
+    /// reserved first, in order, so
+    /// each set kept keeps its total; a set whose reservation does not fit,
+    /// and every later one, is dropped. Members then fill in order, each with
+    /// its occurrences in order, while the encoded value stays within
+    /// `budget`. The first member that does not fit whole ends the filling:
+    /// it is kept with the longest prefix of its occurrences that fits and
+    /// still holds the occurrence its quote cites, if any, and every set it
+    /// or a later set lists short of its total says `budget` unless the
+    /// deadline already shortened it.
+    #[must_use]
+    pub fn fitted(sets: Vec<SetView>, budget: usize) -> Self {
+        let whole = Self(sets);
+        if encoded_len(&whole) <= budget {
+            return whole;
         }
-        Ok(Self(facets))
+        let sets = whole.0;
+        let mut left = ByteBudget(budget);
+        if !left.take(array_header(sets.len())) {
+            return Self::default();
+        }
+        let mut kept = Vec::with_capacity(sets.len());
+        for set in sets {
+            let skeleton = SetView {
+                members: Vec::new(),
+                truncation: Some(set.truncation.map_or(SetTruncationWire::Budget, |cut| {
+                    cut.max(SetTruncationWire::Budget)
+                })),
+                ..set.clone()
+            };
+            let reserved =
+                encoded_len(&skeleton) - array_header(0) + array_header(set.members.len());
+            if !left.take(reserved) {
+                break;
+            }
+            kept.push(set);
+        }
+        let mut spent = false;
+        for set in &mut kept {
+            let members = std::mem::take(&mut set.members);
+            let mut listed = Vec::with_capacity(members.len());
+            for member in members {
+                if spent {
+                    break;
+                }
+                if left.take(encoded_len(&member)) {
+                    listed.push(member);
+                    continue;
+                }
+                spent = true;
+                if let Some(trimmed) = member.trimmed_within(left.0) {
+                    left.take(encoded_len(&trimmed));
+                    listed.push(trimmed);
+                }
+            }
+            let complete = u32::try_from(listed.len()).ok() == Some(set.total)
+                && listed
+                    .iter()
+                    .all(|member| member.occurrences.len() == member.occurrence_total as usize);
+            if !complete && set.truncation.is_none() {
+                set.truncation = Some(SetTruncationWire::Budget);
+            }
+            set.members = listed;
+        }
+        Self(kept)
     }
 
     #[must_use]
@@ -600,24 +867,10 @@ impl Facets {
     }
 }
 
-impl Deref for Facets {
-    type Target = [FacetView];
+impl Deref for Sets {
+    type Target = [SetView];
 
-    fn deref(&self) -> &[FacetView] {
+    fn deref(&self) -> &[SetView] {
         &self.0
-    }
-}
-
-impl TryFrom<Capped<FacetView, MAX_FACETS>> for Facets {
-    type Error = EvidenceBoundError;
-
-    fn try_from(facets: Capped<FacetView, MAX_FACETS>) -> Result<Self, Self::Error> {
-        Self::new(facets)
-    }
-}
-
-impl From<Facets> for Capped<FacetView, MAX_FACETS> {
-    fn from(facets: Facets) -> Self {
-        facets.0
     }
 }

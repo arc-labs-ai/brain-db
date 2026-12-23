@@ -102,7 +102,7 @@ For each section, this file gives a one-paragraph summary, key dependencies, and
 
 ## 13. Retrievers
 
-**Summary.** What resident exact-space RECALL does with a cue: independent lexical, semantic, statement-vector, answered-question and reverse-index lanes; Reciprocal Rank Fusion (k = 30) adding one vote per independent ranking; graph reach (occurrence walk, second hop) that admits memories but never votes; weighing, succession and page reservation; relevance, claims, facets and the premise check beside the page. No router, per-lane weights or cross-encoder on the read path.
+**Summary.** What resident exact-space RECALL does with a cue: independent lexical, semantic, statement-vector, answered-question and reverse-index lanes; Reciprocal Rank Fusion (k = 30) adding one vote per independent ranking; graph reach (occurrence walk, second hop) that admits memories but never votes; weighing, succession and page reservation; relevance, claims, sets and the premise check beside the page. No router, per-lane weights or cross-encoder on the read path.
 
 **Depends on.** [02](../02_data_model/00_purpose.md), [07](../07_embedding/00_purpose.md), [09](../09_indexing/00_purpose.md), [10](../10_metadata/00_purpose.md), [11](../11_extractors/00_purpose.md), [12](../12_query_optimizer/00_purpose.md). **Depended on by.** [05](../05_operations/00_purpose.md), [06](../06_sdk/00_purpose.md), [19](../19_benchmarks/00_purpose.md).
 

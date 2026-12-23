@@ -28,7 +28,7 @@ impl LiteralId {
 /// - Chat "he called the clinic", no antecedent → words "he", label `pro_form`.
 ///
 /// A literal subject is evidence of what was said. It never supports a claim,
-/// a premise or a facet and is never a graph step.
+/// a premise or a set and is never a graph step.
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub struct LiteralSubject {
     words: Box<str>,

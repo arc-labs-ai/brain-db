@@ -118,8 +118,8 @@ use brain_metadata::attribution::{
     MemoryEvidence, Quantity, SubjectBasis, UnresolvedRelation,
 };
 use brain_metadata::entity::ops::entity_identity_get;
-use brain_metadata::facet::HoldsPredicate;
 use brain_metadata::schema::predicate::{files_property, predicate_get, predicate_surface};
+use brain_metadata::sets::HoldsPredicate;
 use brain_metadata::{declared_vocabulary, DeclScope, DeclaredVocabulary, RowScope};
 use brain_protocol::ops::assertion_read::{DeclaredAgentView, ReferenceLabelView};
 use brain_protocol::ops::memory::{

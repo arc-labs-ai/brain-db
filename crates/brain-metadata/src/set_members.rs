@@ -15,7 +15,10 @@
 //! - each class its object entity is tagged with, with the object as the
 //!   member;
 //! - when its object is an entity, the between set of that entity, with its
-//!   relation sense as the member.
+//!   relation sense as the member;
+//! - when its object is an entity, that entity's converse set under its
+//!   relation sense, with its subject as the member: the object holds the
+//!   claim in the object role.
 //!
 //! Every statement row change goes through [`refile_statement`], called by
 //! the statement row writer in the same write transaction, so supersession,
@@ -55,12 +58,13 @@ struct UndecodableObject {
     statement: [u8; 16],
 }
 
-/// The entries one filed claim supports in its holder's sets.
+/// The entries one filed claim supports, each in the sets of the holder it
+/// is paired with. The inline capacity is layout only: a claim about an
+/// entity of any number of classes files them all.
 struct Filing {
     scope: RowScope,
-    holder: EntityId,
     claim: StatementId,
-    entries: SmallVec<[SetEntry; 4]>,
+    entries: SmallVec<[(EntityId, SetEntry); 4]>,
 }
 
 /// Whether `row` is a member claim.
@@ -113,24 +117,28 @@ fn filing(txn: &WriteTransaction, row: &StatementMetadata) -> Result<Option<Fili
     })?;
     let scope = row.scope();
     let predicate = PredicateId::from(row.predicate_id);
+    let holder = EntityId::from_bytes(row.subject_entity_bytes);
     let member = SetMember::of_object(&object);
     let mut entries = SmallVec::new();
-    entries.push(entry(SetKey::Relation(predicate), member));
+    entries.push((holder, entry(SetKey::Relation(predicate), member)));
     if let StatementObject::Entity(value) = object {
-        entries.push(entry(
-            SetKey::Between(value),
-            SetMember::Relation(predicate),
+        entries.push((
+            holder,
+            entry(SetKey::Between(value), SetMember::Relation(predicate)),
+        ));
+        entries.push((
+            value,
+            entry(SetKey::RelationOf(predicate), SetMember::Entity(holder)),
         ));
         let by_entity = txn
             .open_table(CLASSES_BY_ENTITY_TABLE)
             .map_err(table_error)?;
         for class in classes_of_entity(&by_entity, scope, value, usize::MAX)? {
-            entries.push(entry(SetKey::Class(class), member));
+            entries.push((holder, entry(SetKey::Class(class), member)));
         }
     }
     Ok(Some(Filing {
         scope,
-        holder: EntityId::from_bytes(row.subject_entity_bytes),
         claim: StatementId::from_bytes(row.statement_id_bytes),
         entries,
     }))
@@ -160,16 +168,16 @@ pub fn refile_statement(
         .open_table(SET_MEMBER_CLAIMS_TABLE)
         .map_err(table_error)?;
     if let Some(old) = &old {
-        for entry in &old.entries {
+        for (holder, entry) in &old.entries {
             let kept = new.as_ref().is_some_and(|new| {
-                new.scope == old.scope && new.holder == old.holder && new.entries.contains(entry)
+                new.scope == old.scope && new.entries.contains(&(*holder, *entry))
             });
             if !kept {
                 unfile_claim(
                     &mut members,
                     &mut claims,
                     old.scope,
-                    old.holder,
+                    *holder,
                     *entry,
                     old.claim,
                 )?;
@@ -177,12 +185,12 @@ pub fn refile_statement(
         }
     }
     if let Some(new) = &new {
-        for entry in &new.entries {
+        for (holder, entry) in &new.entries {
             file_claim(
                 &mut members,
                 &mut claims,
                 new.scope,
-                new.holder,
+                *holder,
                 *entry,
                 new.claim,
             )?;

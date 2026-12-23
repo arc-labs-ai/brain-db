@@ -6,9 +6,7 @@ use brain_core::{
     PredicateId, SessionId, SourceGroup, SpaceId, Statement, StatementId, StatementKind,
     StatementObject, StatementValue, SubjectRef, TrustTier, WriterChannel,
 };
-use brain_metadata::facet::{
-    FacetBudget, FacetKey, MemoryOccurredTimes, OccurredTimeError, Truncation,
-};
+use brain_metadata::sets::{MemoryOccurredTimes, OccurredTimeError, SetReading};
 use brain_metadata::tables::entity_class::ClassTagWriter;
 use brain_metadata::tables::entity_mention::{
     InventoryBudget, InventoryLookupError, InventoryMatch,
@@ -18,26 +16,24 @@ use brain_protocol::ops::memory::MAX_OCCURRENCE_QUOTE_BYTES;
 use brain_storage::{NamespaceUuid, SpaceIdentity};
 use uuid::Uuid;
 
-use super::{
-    quote_of, read_facets, FacetScope, OccurrenceSources, RecallFacets, RecallFacetsError,
-};
+use super::{quote_of, read_sets, OccurrenceSources, RecallSets, RecallSetsError, SetScope};
 use crate::plan::recall::{AggregateOperator, AnswerTypeCandidate, RecallSlotInput, SlotInventory};
 use crate::query::{BoundQuery, QueryScope, RowPredicateSummary};
 
 const NOW: u64 = 1_700_000_000_000_000_000;
 const DAY: u64 = 86_400 * 1_000_000_000;
-const NATE: EntityId = EntityId::from_bytes([2; 16]);
-const JOANNA: EntityId = EntityId::from_bytes([3; 16]);
-const CHESS_OPEN: EntityId = EntityId::from_bytes([5; 16]);
-const SPRING_CUP: EntityId = EntityId::from_bytes([6; 16]);
-const MAX_DOG: EntityId = EntityId::from_bytes([7; 16]);
-const WIN: u32 = 11;
-const ENTER: u32 = 12;
-const FEED: u32 = 13;
-const TOURNAMENT: u32 = 40;
+const ATLAS: EntityId = EntityId::from_bytes([2; 16]);
+const ORION: EntityId = EntityId::from_bytes([3; 16]);
+const BILLING: EntityId = EntityId::from_bytes([5; 16]);
+const LEDGER: EntityId = EntityId::from_bytes([6; 16]);
+const BUILD_BOX: EntityId = EntityId::from_bytes([7; 16]);
+const OWN: u32 = 11;
+const DEPLOY: u32 = 12;
+const PATCH: u32 = 13;
+const APP: u32 = 40;
 
-/// Two people, the relation stems "won" and "entered", and the class
-/// "tournament".
+/// Two teams, the relation stems "own" and "deployed", and the class
+/// "app".
 struct Inventory;
 
 impl SlotInventory for Inventory {
@@ -48,8 +44,8 @@ impl SlotInventory for Inventory {
     ) -> Result<InventoryMatch<EntityId>, InventoryLookupError> {
         budget.probe()?;
         Ok(match span {
-            "nate" => InventoryMatch::Unique(NATE),
-            "joanna" => InventoryMatch::Unique(JOANNA),
+            "atlas" => InventoryMatch::Unique(ATLAS),
+            "orion" => InventoryMatch::Unique(ORION),
             _ => InventoryMatch::Unknown,
         })
     }
@@ -61,8 +57,8 @@ impl SlotInventory for Inventory {
     ) -> Result<InventoryMatch<PredicateId>, InventoryLookupError> {
         budget.probe()?;
         Ok(match span {
-            "won" => InventoryMatch::Unique(PredicateId::from(WIN)),
-            "entered" => InventoryMatch::Unique(PredicateId::from(ENTER)),
+            "own" => InventoryMatch::Unique(PredicateId::from(OWN)),
+            "deploy" | "deployed" => InventoryMatch::Unique(PredicateId::from(DEPLOY)),
             _ => InventoryMatch::Unknown,
         })
     }
@@ -94,9 +90,9 @@ impl SlotInventory for Inventory {
     ) -> Result<InventoryMatch<AnswerTypeCandidate>, InventoryLookupError> {
         budget.probe()?;
         Ok(match span {
-            "tournament" => InventoryMatch::Unique(AnswerTypeCandidate::EntityType(
-                EntityTypeId::from(TOURNAMENT),
-            )),
+            "app" => {
+                InventoryMatch::Unique(AnswerTypeCandidate::EntityType(EntityTypeId::from(APP)))
+            }
             _ => InventoryMatch::Unknown,
         })
     }
@@ -132,7 +128,7 @@ fn aggregate(cue: &str) -> AggregateOperator {
     )
     .resolve(&bound)
     .expect("binding reads no storage");
-    AggregateOperator::plan(&slots).expect("the cue binds a holder and a key")
+    AggregateOperator::plan(&slots).expect("the cue binds a holder and a span")
 }
 
 fn scope() -> RowScope {
@@ -192,7 +188,7 @@ struct Store {
 
 fn store(statements: &[Statement], tags: &[(EntityId, u32)]) -> Store {
     let dir = tempfile::tempdir().expect("temp dir");
-    let db = MetadataDb::open(dir.path().join("facets.redb")).expect("open metadata");
+    let db = MetadataDb::open(dir.path().join("sets.redb")).expect("open metadata");
     let wtxn = db.statement_write_txn().expect("statement txn");
     for statement in statements {
         brain_metadata::statement::write_statement_rows(&wtxn, scope(), SessionId::NONE, statement)
@@ -238,192 +234,150 @@ impl MemoryOccurredTimes for Sources {
 }
 
 impl OccurrenceSources for Sources {
-    fn admitted_text(&mut self, memory: MemoryId) -> Result<Option<String>, RecallFacetsError> {
+    fn admits(&mut self, memory: MemoryId) -> Result<bool, RecallSetsError> {
+        Ok(self.texts.get(&memory).is_some_and(Option::is_some))
+    }
+
+    fn admitted_text(&mut self, memory: MemoryId) -> Result<Option<String>, RecallSetsError> {
         self.opened += 1;
         Ok(self.texts.get(&memory).cloned().flatten())
     }
 }
 
-fn read(
-    store: &Store,
-    cue: &str,
-    budget: FacetBudget,
-    deadline: Option<Instant>,
-    sources: &mut Sources,
-) -> RecallFacets {
+fn read(store: &Store, cue: &str, deadline: Option<Instant>, sources: &mut Sources) -> RecallSets {
     let rtxn = store.db.read_txn().expect("read txn");
-    read_facets(
-        FacetScope {
+    read_sets(
+        SetScope {
             rtxn: &rtxn,
             scope: scope(),
             now_unix_nanos: NOW,
         },
         &aggregate(cue),
-        (budget, deadline),
+        deadline,
         sources,
     )
-    .expect("facets read")
+    .expect("sets read")
 }
 
-fn values(facets: &RecallFacets, holder: EntityId) -> Vec<StatementObject> {
-    let mut values: Vec<StatementObject> = facets
-        .facets()
+fn values(sets: &RecallSets, holder: EntityId) -> Vec<StatementObject> {
+    let mut values: Vec<StatementObject> = sets
+        .sets()
         .iter()
-        .filter(|facet| facet.holder() == holder)
-        .flat_map(|facet| facet.members().iter().map(|member| member.value.clone()))
+        .filter(|set| set.holder() == holder)
+        .flat_map(|set| set.members().iter().map(|member| member.value.clone()))
         .collect();
     values.sort_by_key(|value| format!("{value:?}"));
     values
 }
 
-/// Nate won the Chess Open twice and the Regional Cup twice; Joanna won the
-/// Spelling Bee once.
-fn wins() -> Vec<Statement> {
+/// Atlas owns the billing API, told twice, and the ledger, told twice; Orion
+/// owns the search index, told once.
+fn owned() -> Vec<Statement> {
     vec![
-        claim(NATE, WIN, text("Chess Open"), &[(1, 1), (2, 3)]),
-        claim(NATE, WIN, text("Regional Cup"), &[(3, 5), (5, 6)]),
-        claim(JOANNA, WIN, text("Spelling Bee"), &[(4, 2)]),
+        claim(ATLAS, OWN, text("billing API"), &[(1, 1), (2, 3)]),
+        claim(ATLAS, OWN, text("ledger"), &[(3, 5), (5, 6)]),
+        claim(ORION, OWN, text("search index"), &[(4, 2)]),
     ]
 }
 
-fn win_texts() -> Sources {
+fn owned_texts() -> Sources {
     Sources::with(&[
-        (1, Some("I won the Chess Open today!")),
+        (1, Some("Atlas took over the billing API today.")),
         (
             2,
             Some(
-                "Long story, and I will spare you most of it, but the bus broke down twice, the \
-                 venue moved across town, the café ran out of coffee, and still — the Chess Open \
-                 is mine again.",
+                "Long thread, and most of it is about the migration window, the rollback plan, \
+                 the on-call rota and who signs off — but in the end the billing API is Atlas's \
+                 again.",
             ),
         ),
-        (3, Some("Took the Regional Cup.")),
-        (4, Some("Joanna: I won the Spelling Bee!")),
-        (5, Some("Regional Cup again, can you believe it")),
+        (3, Some("The ledger moves to Atlas.")),
+        (4, Some("Orion: we own the search index.")),
+        (5, Some("Ledger ownership confirmed for Atlas")),
     ])
 }
 
 #[test]
-fn a_bound_holder_and_key_return_only_the_holders_members_with_quoted_occurrences() {
-    let store = store(&wins(), &[]);
-    let mut sources = win_texts();
-    let facets = read(
-        &store,
-        "Which tournaments has Nate won?",
-        FacetBudget::for_request(None),
-        None,
-        &mut sources,
-    );
+fn a_bound_holder_and_span_return_only_the_holders_members_with_one_quote_each() {
+    let store = store(&owned(), &[]);
+    let mut sources = owned_texts();
+    let sets = read(&store, "Which apps does Atlas own?", None, &mut sources);
 
+    assert_eq!(sets.sets().len(), 1);
+    let set = &sets.sets()[0];
+    assert_eq!(set.holder(), ATLAS);
+    assert!(matches!(
+        set.spans()[0].readings(),
+        [SetReading::Relation(_), ..]
+    ));
     assert_eq!(
-        facets.facets().len(),
-        1,
-        "the untagged class facet is empty"
+        set.relaxed(),
+        &[1],
+        "no member is tagged an app, so the class span is dropped and reported"
     );
-    let facet = &facets.facets()[0];
-    assert_eq!(facet.holder(), NATE);
-    assert!(matches!(facet.key(), FacetKey::Relation(_)));
-    assert_eq!(facet.total(), 2);
-    assert!(!facet.truncated());
+    assert_eq!(set.total(), 2);
+    assert!(!set.stopped());
     assert_eq!(
-        values(&facets, NATE),
-        [text("Chess Open"), text("Regional Cup")],
-        "Joanna's win is never Nate's member"
+        values(&sets, ATLAS),
+        [text("billing API"), text("ledger")],
+        "Orion's app is never Atlas's member"
     );
-    for member in facet.members() {
+    for member in set.members() {
         assert_eq!(member.occurrences.len(), 2);
-        assert_eq!(member.occurrence_total, 2);
-        for occurrence in &member.occurrences {
-            let quote = facets
-                .quote(occurrence.memory)
-                .expect("a listed occurrence is quoted");
-            assert!(quote.as_str().len() <= MAX_OCCURRENCE_QUOTE_BYTES);
-        }
+        let quote = sets
+            .quote(member.occurrences[0].memory)
+            .expect("a member's first occurrence is quoted");
+        assert!(quote.as_str().len() <= MAX_OCCURRENCE_QUOTE_BYTES);
     }
-    let late = facets.quote(memory(2)).expect("quoted").as_str();
-    assert!(late.contains("Chess Open"), "{late}");
     assert!(
-        facets.quote(memory(4)).is_none(),
-        "Joanna's memory is never opened"
+        sets.quote(memory(4)).is_none(),
+        "Orion's memory is never opened"
     );
+    assert_eq!(sources.opened, 2, "one quote per member");
 }
 
 #[test]
-fn a_claim_told_once_is_not_a_facet() {
-    let store = store(&wins(), &[]);
-    let mut sources = win_texts();
-    let facets = read(
-        &store,
-        "Which tournaments has Joanna won?",
-        FacetBudget::for_request(None),
-        None,
-        &mut sources,
-    );
-    assert!(facets.is_empty());
+fn a_claim_told_once_is_not_a_set() {
+    let store = store(&owned(), &[]);
+    let mut sources = owned_texts();
+    let sets = read(&store, "Which apps does Orion own?", None, &mut sources);
+    assert!(sets.is_empty());
 }
 
 #[test]
 fn occurrences_the_reader_is_refused_are_never_listed_counted_or_quoted() {
-    let store = store(&wins(), &[]);
+    let store = store(&owned(), &[]);
     let mut sources = Sources::with(&[
-        (1, Some("I won the Chess Open today!")),
-        (2, Some("The Chess Open is mine again.")),
+        (1, Some("Atlas took over the billing API today.")),
+        (2, Some("The billing API is Atlas's again.")),
         (3, None),
         (5, None),
     ]);
-    let facets = read(
-        &store,
-        "Which tournaments has Nate won?",
-        FacetBudget::for_request(None),
-        None,
-        &mut sources,
-    );
-    assert_eq!(values(&facets, NATE), [text("Chess Open")]);
-    let facet = &facets.facets()[0];
+    let sets = read(&store, "Which apps does Atlas own?", None, &mut sources);
+    assert_eq!(values(&sets, ATLAS), [text("billing API")]);
+    let set = &sets.sets()[0];
     assert_eq!(
-        facet.total(),
+        set.total(),
         1,
         "a member the reader is refused is not counted"
     );
-    assert!(!facet.truncated());
-    assert!(facets.quote(memory(3)).is_none());
-    assert!(facets.quote(memory(5)).is_none());
+    assert!(!set.stopped());
+    assert!(sets.quote(memory(3)).is_none());
+    assert!(sets.quote(memory(5)).is_none());
 }
 
 #[test]
-fn a_passed_deadline_returns_no_facets_and_opens_no_memory() {
-    let store = store(&wins(), &[]);
-    let mut sources = win_texts();
-    let passed = Instant::now();
-    let facets = read(
+fn a_passed_deadline_returns_no_sets_and_opens_no_memory() {
+    let store = store(&owned(), &[]);
+    let mut sources = owned_texts();
+    let sets = read(
         &store,
-        "Which tournaments has Nate won?",
-        FacetBudget::for_request(Some(passed)),
-        Some(passed),
+        "Which apps does Atlas own?",
+        Some(Instant::now()),
         &mut sources,
     );
-    assert!(facets.is_empty());
+    assert!(sets.is_empty());
     assert_eq!(sources.opened, 0);
-}
-
-#[test]
-fn a_spent_row_budget_stops_the_read_and_marks_its_facet_truncated() {
-    let store = store(&wins(), &[]);
-    let mut sources = win_texts();
-    // One cell row, one statement row and one row per citing memory's time
-    // for the first member, then one more cell row: the second member's
-    // statement is never loaded.
-    let facets = read(
-        &store,
-        "Which tournaments has Nate won?",
-        FacetBudget::new(5, 64, None),
-        None,
-        &mut sources,
-    );
-    assert_eq!(facets.facets().len(), 1);
-    let facet = &facets.facets()[0];
-    assert_eq!(facet.members().len(), 1);
-    assert_eq!(facet.truncation(), Some(Truncation::Budget));
 }
 
 #[test]
@@ -431,102 +385,113 @@ fn two_holders_holding_one_value_mark_it_shared_and_keep_their_own_values_apart(
     let store = store(
         &[
             claim(
-                NATE,
-                WIN,
-                StatementObject::Entity(CHESS_OPEN),
+                ATLAS,
+                OWN,
+                StatementObject::Entity(BILLING),
                 &[(1, 1), (2, 3)],
             ),
-            claim(NATE, WIN, StatementObject::Entity(SPRING_CUP), &[(3, 5)]),
+            claim(ATLAS, OWN, StatementObject::Entity(LEDGER), &[(3, 5)]),
             claim(
-                JOANNA,
-                WIN,
-                StatementObject::Entity(CHESS_OPEN),
+                ORION,
+                OWN,
+                StatementObject::Entity(BILLING),
                 &[(4, 2), (5, 4)],
             ),
         ],
-        &[],
+        &[(BILLING, APP), (LEDGER, APP)],
     );
     let mut sources = Sources::with(&[
-        (1, Some("Nate won the open")),
-        (2, Some("Nate won it again")),
-        (3, Some("Nate took the spring cup")),
-        (4, Some("Joanna won the open")),
-        (5, Some("Joanna won the open too")),
+        (1, Some("Atlas owns billing")),
+        (2, Some("Atlas still owns billing")),
+        (3, Some("Atlas took the ledger")),
+        (4, Some("Orion co-owns billing")),
+        (5, Some("Orion co-owns billing too")),
     ]);
-    let facets = read(
+    let sets = read(
         &store,
-        "Which tournaments have Nate and Joanna won?",
-        FacetBudget::for_request(None),
+        "Which apps do Atlas and Orion own?",
         None,
         &mut sources,
     );
     let shared = |holder: EntityId, value: EntityId| {
-        facets
-            .facets()
+        sets.sets()
             .iter()
-            .filter(|facet| facet.holder() == holder)
-            .flat_map(|facet| facet.members())
+            .filter(|set| set.holder() == holder)
+            .flat_map(|set| set.members())
             .find(|member| member.value.as_entity() == Some(value))
             .map(|member| member.shared)
     };
-    assert_eq!(shared(NATE, CHESS_OPEN), Some(true));
-    assert_eq!(shared(JOANNA, CHESS_OPEN), Some(true));
-    assert_eq!(shared(NATE, SPRING_CUP), Some(false));
-    assert_eq!(shared(JOANNA, SPRING_CUP), None);
+    assert_eq!(shared(ATLAS, BILLING), Some(true));
+    assert_eq!(shared(ORION, BILLING), Some(true));
+    assert_eq!(shared(ATLAS, LEDGER), Some(false));
+    assert_eq!(shared(ORION, LEDGER), None);
 }
 
 #[test]
-fn a_class_key_reads_the_holders_claims_about_entities_of_that_class() {
+fn a_class_span_reads_the_holders_claims_about_entities_of_that_class() {
     let store = store(
         &[
-            claim(NATE, ENTER, StatementObject::Entity(CHESS_OPEN), &[(1, 1)]),
-            claim(NATE, WIN, StatementObject::Entity(SPRING_CUP), &[(2, 3)]),
+            claim(ATLAS, DEPLOY, StatementObject::Entity(BILLING), &[(1, 1)]),
+            claim(ATLAS, OWN, StatementObject::Entity(LEDGER), &[(2, 3)]),
             claim(
-                NATE,
-                FEED,
-                StatementObject::Entity(MAX_DOG),
+                ATLAS,
+                PATCH,
+                StatementObject::Entity(BUILD_BOX),
                 &[(3, 4), (4, 5)],
             ),
-            claim(
-                JOANNA,
-                ENTER,
-                StatementObject::Entity(SPRING_CUP),
-                &[(5, 2)],
-            ),
+            claim(ORION, DEPLOY, StatementObject::Entity(LEDGER), &[(5, 2)]),
         ],
-        &[(CHESS_OPEN, TOURNAMENT), (SPRING_CUP, TOURNAMENT)],
+        &[(BILLING, APP), (LEDGER, APP)],
     );
     let mut sources = Sources::with(&[
-        (1, Some("Signed up for the open")),
-        (2, Some("Won the spring cup")),
-        (3, Some("Fed Max")),
-        (4, Some("Fed Max again")),
-        (5, Some("Joanna entered the spring cup")),
+        (1, Some("Deployed billing")),
+        (2, Some("Owns the ledger")),
+        (3, Some("Patched the build box")),
+        (4, Some("Patched the build box again")),
+        (5, Some("Orion deployed the ledger")),
     ]);
-    let facets = read(
-        &store,
-        "Which tournaments did Nate play?",
-        FacetBudget::for_request(None),
-        None,
-        &mut sources,
-    );
-    assert_eq!(facets.facets().len(), 1);
+    let sets = read(&store, "Which apps did Atlas run?", None, &mut sources);
+    assert_eq!(sets.sets().len(), 1);
+    assert!(matches!(
+        sets.sets()[0].spans()[0].readings(),
+        [SetReading::Class(class)] if *class == EntityTypeId::from(APP)
+    ));
     assert_eq!(
-        facets.facets()[0].key(),
-        &FacetKey::Class(EntityTypeId::from(TOURNAMENT))
-    );
-    assert_eq!(
-        values(&facets, NATE),
+        values(&sets, ATLAS),
         {
             let mut expected = vec![
-                StatementObject::Entity(CHESS_OPEN),
-                StatementObject::Entity(SPRING_CUP),
+                StatementObject::Entity(BILLING),
+                StatementObject::Entity(LEDGER),
             ];
             expected.sort_by_key(|value| format!("{value:?}"));
             expected
         },
-        "the dog is not a tournament and Joanna's entry is not Nate's"
+        "the build box is not an app and Orion's deploy is not Atlas's"
     );
+}
+
+/// The apps Atlas deployed: the relation span and the
+/// class span conjoin, and a value under the relation outside the class is
+/// no member.
+#[test]
+fn a_relation_span_and_a_class_span_conjoin() {
+    let store = store(
+        &[
+            claim(ATLAS, DEPLOY, StatementObject::Entity(BILLING), &[(1, 1)]),
+            claim(ATLAS, DEPLOY, StatementObject::Entity(LEDGER), &[(2, 3)]),
+            claim(ATLAS, DEPLOY, StatementObject::Entity(BUILD_BOX), &[(3, 4)]),
+        ],
+        &[(BILLING, APP), (LEDGER, APP)],
+    );
+    let mut sources = Sources::with(&[
+        (1, Some("Deployed billing")),
+        (2, Some("Deployed the ledger")),
+        (3, Some("Deployed the build box")),
+    ]);
+    let sets = read(&store, "Which apps has Atlas deployed?", None, &mut sources);
+    let set = &sets.sets()[0];
+    assert!(set.relaxed().is_empty());
+    assert_eq!(set.total(), 2);
 }
 
 #[test]

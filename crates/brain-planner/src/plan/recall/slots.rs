@@ -274,6 +274,7 @@ pub struct AnswerSlot {
     head: Option<Range<usize>>,
     head_terms: Vec<String>,
     class: SlotResolution<AnswerTypeCandidate>,
+    class_spans: Vec<SlotResolution<AnswerTypeCandidate>>,
 }
 
 impl AnswerSlot {
@@ -303,6 +304,13 @@ impl AnswerSlot {
     #[must_use]
     pub fn class(&self) -> &SlotResolution<AnswerTypeCandidate> {
         &self.class
+    }
+
+    /// What each class span names, in cue order: the candidates of one span
+    /// are alternative readings of its words, two spans are two constraints.
+    #[must_use]
+    pub fn class_spans(&self) -> &[SlotResolution<AnswerTypeCandidate>] {
+        &self.class_spans
     }
 }
 
@@ -410,6 +418,7 @@ impl RecallSlots {
                 head: None,
                 head_terms: Vec::new(),
                 class: SlotResolution::Unknown,
+                class_spans: Vec::new(),
             },
             time: SlotResolution::Unknown,
             filter,
@@ -779,6 +788,7 @@ impl<'a> RecallSlotInput<'a> {
                 .unwrap_or_default(),
             head: resolved.head,
             class: resolved.class,
+            class_spans: resolved.class_spans,
         };
         slots.status = match resolved.stopped {
             Some((stage, stop)) => RecallSlotStatus::Partial { stage, stop },
@@ -939,7 +949,7 @@ impl Binding<'_, '_> {
             }
             Some(_) => None,
         };
-        let (head, class) = match stopped {
+        let (head, class, class_spans) = match stopped {
             None => {
                 let found = cue.find(&mut occupied, deadline, |span| {
                     match inventory.answer_types(span, budget)? {
@@ -950,7 +960,7 @@ impl Binding<'_, '_> {
                 match found.stop {
                     Some(stop) => {
                         stopped = Some((SlotStage::AnswerType, stop));
-                        (None, SlotResolution::Unknown)
+                        (None, SlotResolution::Unknown, Vec::new())
                     }
                     None => (
                         found
@@ -959,10 +969,11 @@ impl Binding<'_, '_> {
                             .map(|(tokens, _)| tokens.clone())
                             .min_by_key(|tokens| tokens.start),
                         merge_slots(&found.matches),
+                        found.matches.into_iter().map(|(_, slot)| slot).collect(),
                     ),
                 }
             }
-            Some(_) => (None, SlotResolution::Unknown),
+            Some(_) => (None, SlotResolution::Unknown, Vec::new()),
         };
         let holdings = match stopped {
             None => match self.holdings(&operands, budget)? {
@@ -1014,6 +1025,7 @@ impl Binding<'_, '_> {
             values: values.into_iter().collect(),
             head,
             class,
+            class_spans,
             bound: occupied & !unjoined,
             stopped,
         }))
@@ -1391,6 +1403,7 @@ struct ResolvedSpans {
     values: Vec<StoredValue>,
     head: Option<Range<usize>>,
     class: SlotResolution<AnswerTypeCandidate>,
+    class_spans: Vec<SlotResolution<AnswerTypeCandidate>>,
     /// The words a slot bound, as a word mask.
     bound: u64,
     stopped: Option<(SlotStage, SlotStop)>,
@@ -2892,7 +2905,7 @@ mod tests {
         );
         assert!(
             crate::plan::recall::AggregateOperator::plan(&slots).is_some(),
-            "a bound holder and keys plan the facet reads, whatever the language"
+            "a bound holder and spans plan the set reads, whatever the language"
         );
     }
 }

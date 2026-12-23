@@ -5,7 +5,7 @@
 > vectors, statements, answered questions and the reverse index; Reciprocal
 > Rank Fusion adds one vote per independent ranking. Graph reach admits
 > memories but never votes. Weighing, succession and page selection shape the
-> page; relevance, claims, facets and the premise check travel beside it. No
+> page; relevance, claims, sets and the premise check travel beside it. No
 > model runs on the read path.
 
 ## Status
@@ -106,11 +106,15 @@ candidate. Every step is a bounded point lookup.
   (`resident_exact_recall.rs`, `read_claim_lane`), returned in `claims`. Hit
   claims, the live claims each returned memory states, are read after
   hydration (`resident_exact_recall_statements.rs`, `RecallEvidence::read`).
-- **Facets** (`resident_exact_recall_facets.rs`): a recall whose slots bind a
-  holder and a key carries an aggregate. Each planned facet reads one holder
-  under one key from the statement indexes within one request budget. Facets
-  never admit a hit; a facet is returned when it lists at least two members or
-  two occurrences.
+- **Sets** (`resident_exact_recall_sets.rs`): a recall whose slots bind a
+  holder and a span carries an aggregate. Each planned set reads one holder
+  from the set index: the members in every span the cue bound (a span's
+  readings alternatives, its relation in the role the holder's stored claims
+  give it), relaxing the fewest spans that leave a set and reporting them.
+  Every member is listed and counted until the request deadline; the
+  response's byte budget decides how many reach the wire. Sets never admit a
+  hit; a set is returned when it holds at least two members or two
+  occurrences.
 - **Premise** (`resident_exact_recall_premise.rs`): whether the evidence holds
   what the cue presupposes about its named entities. It reads the live claims
   of the strongest answering memories (`PREMISE_HITS = 3`) and returns

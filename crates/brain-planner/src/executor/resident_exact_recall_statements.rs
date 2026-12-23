@@ -7,8 +7,8 @@ use crate::executor::claim_text::{
     MatchedStatement, RelationClass, RelationLabel, StatedClaim, MAX_LABEL_CLASSES,
     MAX_LISTED_SOURCES, MAX_SOURCE_READS,
 };
-use crate::executor::resident_exact_recall_facets::admitted_quotes;
-use crate::executor::{recall_facets, RecallFacets, ResidentRecallRead};
+use crate::executor::resident_exact_recall_sets::admitted_quotes;
+use crate::executor::{recall_sets, RecallSets, ResidentRecallRead};
 use brain_metadata::StepFar;
 use brain_protocol::ops::memory::OccurrenceQuote;
 
@@ -31,9 +31,9 @@ use brain_index::{
     SpaceAddress,
 };
 use brain_metadata::entity::ops::entity_identity_get;
-use brain_metadata::facet::{FacetKey, HoldsPredicate, MemberCurrency};
 use brain_metadata::schema::predicate::predicate_get;
 use brain_metadata::schema::predicate::{files_property, predicate_surface};
+use brain_metadata::sets::{HoldsPredicate, MemberCurrency, SetReading};
 use brain_metadata::statement::embed_text::bound_embed_text;
 use brain_metadata::statement::resolve::polarity_from_byte;
 use brain_metadata::statement::{evidence_overflow_load, statement_get};
@@ -1951,16 +1951,16 @@ fn render(
     }))
 }
 
-/// What the claims and facets of one recall state, read over the recall's
+/// What the claims and sets of one recall state, read over the recall's
 /// pinned snapshot as its reader may see them.
 ///
 /// Reading them never fails a recall: a storage fault while describing the
-/// hits' claims leaves every claim out, and one while reading facets leaves
-/// every facet out; [`RecallEvidence::omitted`] says which.
+/// hits' claims leaves every claim out, and one while reading sets leaves
+/// every set out; [`RecallEvidence::omitted`] says which.
 #[derive(Debug, Default)]
 pub struct RecallEvidence {
     claims: HashMap<StatementId, StatedClaim>,
-    facets: RecallFacets,
+    sets: RecallSets,
     walk: Option<RecalledWalk>,
     labels: ClaimLabels,
     omitted: EvidenceOmissions,
@@ -2012,7 +2012,7 @@ impl RecalledWalk {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EvidenceOmissions {
     pub claims: bool,
-    pub facets: bool,
+    pub sets: bool,
 }
 
 impl RecallEvidence {
@@ -2029,10 +2029,10 @@ impl RecallEvidence {
         let mut reader = match EvidenceReader::open(read) {
             Ok(reader) => reader,
             Err(error) => {
-                tracing::warn!(error = %error, "recall evidence unreadable; claims and facets omitted");
+                tracing::warn!(error = %error, "recall evidence unreadable; claims and sets omitted");
                 evidence.omitted = EvidenceOmissions {
                     claims: true,
-                    facets: work.is_some_and(|work| work.aggregate().is_some()),
+                    sets: work.is_some_and(|work| work.aggregate().is_some()),
                 };
                 return evidence;
             }
@@ -2043,14 +2043,14 @@ impl RecallEvidence {
             evidence.omitted.claims = true;
         }
         if let Some(work) = work {
-            match recall_facets(read, work)
+            match recall_sets(read, work)
                 .map_err(|error| QueryExecutionError::from(index_error(error)))
-                .and_then(|facets| reader.facet_labels(&facets).map(|()| facets))
+                .and_then(|sets| reader.set_labels(&sets).map(|()| sets))
             {
-                Ok(facets) => evidence.facets = facets,
+                Ok(sets) => evidence.sets = sets,
                 Err(error) => {
-                    tracing::warn!(error = %error, "recall facets unreadable; facets omitted");
-                    evidence.omitted.facets = true;
+                    tracing::warn!(error = %error, "recall sets unreadable; sets omitted");
+                    evidence.omitted.sets = true;
                 }
             }
         }
@@ -2094,8 +2094,8 @@ impl RecallEvidence {
     }
 
     #[must_use]
-    pub fn facets(&self) -> &RecallFacets {
-        &self.facets
+    pub fn sets(&self) -> &RecallSets {
+        &self.sets
     }
 
     #[must_use]
@@ -2255,29 +2255,33 @@ impl<'r, 'a> EvidenceReader<'r, 'a> {
         }))
     }
 
-    /// Label every holder, relation and value entity `facets` lists, each
+    /// Label every holder, relation and value entity `sets` lists, each
     /// entity named as the first occurrence that cites it spells it, and read
     /// the session ordinal of every listed occurrence.
-    fn facet_labels(&mut self, facets: &RecallFacets) -> RecallResult<()> {
-        for facet in facets.facets() {
-            match facet.key() {
-                FacetKey::Relation(senses) => {
-                    for sense in senses.senses() {
-                        self.relation(*sense)?;
+    fn set_labels(&mut self, sets: &RecallSets) -> RecallResult<()> {
+        for set in sets.sets() {
+            for reading in set.spans().iter().flat_map(|span| span.readings()) {
+                match reading {
+                    SetReading::Relation(senses) | SetReading::RelationOf(senses) => {
+                        for sense in senses.senses() {
+                            self.relation(*sense)?;
+                        }
                     }
-                }
-                FacetKey::Holds(holds) => self.relation(holds.id())?,
-                FacetKey::Class(class) => {
-                    if let Some(definition) = self.types.get(class.raw()).map_err(index_error)? {
-                        self.labels.classes.insert(*class, definition.value().name);
+                    SetReading::Holds(holds) => self.relation(holds.id())?,
+                    SetReading::Class(class) => {
+                        if let Some(definition) =
+                            self.types.get(class.raw()).map_err(index_error)?
+                        {
+                            self.labels.classes.insert(*class, definition.value().name);
+                        }
                     }
                 }
             }
-            for member in facet.members() {
+            for member in set.members() {
                 let Some(first) = member.occurrences.first().map(|o| o.memory) else {
                     continue;
                 };
-                self.entity(facet.holder(), first)?;
+                self.entity(set.holder(), first)?;
                 self.relation(member.predicate)?;
                 if let Some(value) = member.value.as_entity() {
                     self.entity(value, first)?;

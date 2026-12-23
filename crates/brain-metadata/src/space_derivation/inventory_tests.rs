@@ -604,7 +604,7 @@ impl Clinic {
         };
         let ward = entity("cardiology ward", interned("unit", 2));
         let pump = entity("infusion pump", interned("device", 3));
-        let holds = crate::facet::HoldsPredicate::resolve_for_write(&wtxn)
+        let holds = crate::sets::HoldsPredicate::resolve_for_write(&wtxn)
             .unwrap()
             .expect("brain:holds seeded")
             .id();

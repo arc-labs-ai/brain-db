@@ -1,75 +1,43 @@
-//! The aggregate operator: facets planned beside a ranked recall.
+//! The aggregate operator: set reads planned beside a ranked recall.
 //!
 //! An aggregate is planned from the bound slots alone, whatever words the cue
 //! asks with. It exists when the cue binds at least one **holder** (a subject
 //! operand resolved to one entity, a possessor included) and at least one
-//! **key**:
+//! **span** that names stored sets:
 //!
-//! - the relation slot, as the group of senses its spans bound (a coined stem
-//!   bound to several predicates reads them all), or
-//! - the answer-type slot, when it bound an entity class.
+//! - each relation span, as the senses it bound, read in the role the stored
+//!   claims give the holder under the cue's relation — its subject, its
+//!   object, or either end when the claims hold it at both or at neither;
+//! - each class span, as the entity classes its words name; a hierarchy is
+//!   not a class.
 //!
-//! A relation key is read for a holder only when the holder is the relation's
-//! subject or its role is unknown; a holder the cue places as the relation's
-//! object is read under class keys alone. Every bound is fixed here: at most
-//! [`MAX_AGGREGATE_HOLDERS`] holders and [`MAX_AGGREGATE_KEYS`] keys, so at
-//! most six facet reads. A cue that binds more holders, or more classes than
-//! keys remain, plans no aggregate or no class key rather than picking among
-//! them; a cue that binds neither a holder nor a key plans none, and its
-//! recall is the ranked page alone. Whether the answer is a set is the
-//! data's to say: the executor returns a facet only when the holder has
-//! several members under its key, with their total as the count.
+//! Every holder gets one read: its members must satisfy every span (AND
+//! across spans, OR within one span's readings), relaxed as little as the
+//! data requires ([`brain_metadata::sets`]). No count of holders or spans is
+//! capped here: the cue's bound slots bound them, the request deadline bounds
+//! the reads, and the response's byte budget bounds what is sent. A cue that
+//! binds neither a holder nor a span plans none, and its recall is the
+//! ranked page alone. Whether the answer is a set is the data's to say: the
+//! executor returns a set only when the holder has several members under its
+//! spans, with their total as the count.
 
-use brain_core::{EntityId, EntityTypeId};
-use brain_metadata::facet::RelationSenses;
+use brain_core::EntityId;
+use brain_metadata::sets::{RelationSenses, SetQuery, SetReading, SetSpan};
 
-use super::{AnswerTypeCandidate, RecallSlots, RelationSlot, SlotResolution, TraversalDirection};
+use super::{AnswerTypeCandidate, RecallSlots, SlotResolution, TraversalDirection};
 use crate::query::RowPredicateSummary;
 
-/// Most holders one aggregate reads.
-pub const MAX_AGGREGATE_HOLDERS: usize = 2;
-/// Most keys one aggregate reads.
-pub const MAX_AGGREGATE_KEYS: usize = 3;
-
-/// What an aggregate groups a holder's claims by.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum AggregateKey {
-    /// The senses the cue's relation slot bound.
-    Relation(RelationSenses),
-    /// An entity class the cue's answer-type slot bound.
-    Class(EntityTypeId),
-}
-
-/// One facet read: one holder under one key.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct FacetRead {
-    holder: EntityId,
-    key: AggregateKey,
-}
-
-impl FacetRead {
-    #[must_use]
-    pub const fn holder(&self) -> EntityId {
-        self.holder
-    }
-
-    #[must_use]
-    pub const fn key(&self) -> &AggregateKey {
-        &self.key
-    }
-}
-
-/// The facet reads a recall plans beside its ranked page, holder by holder in
-/// cue order, each holder's keys relation first.
+/// The set reads a recall plans beside its ranked page, one per holder in
+/// cue order, each with the cue's relation spans first and its class spans
+/// after, in cue order.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AggregateOperator {
-    reads: Vec<FacetRead>,
+    reads: Vec<SetQuery>,
 }
 
 impl AggregateOperator {
     /// The aggregate the bound `slots` plan, or `None` when they bind no
-    /// holder, no key, more than [`MAX_AGGREGATE_HOLDERS`] holders, or a
-    /// contradictory filter.
+    /// holder, no span, or a contradictory filter.
     #[must_use]
     pub fn plan(slots: &RecallSlots) -> Option<Self> {
         if slots.filter() == RowPredicateSummary::Contradictory {
@@ -81,79 +49,89 @@ impl AggregateOperator {
                 continue;
             };
             match holders.iter_mut().find(|(held, _)| *held == entity) {
-                // One entity named twice is one holder; it is the relation's
-                // subject when any of its spans places it there.
-                Some((_, direction)) => {
-                    if operand.direction() != Some(TraversalDirection::Incoming) {
-                        *direction = operand.direction();
-                    }
-                }
+                // One entity named twice is one holder, holding every end any
+                // of its occurrences holds.
+                Some((_, direction)) => *direction = either(*direction, operand.direction()),
                 None => holders.push((entity, operand.direction())),
             }
         }
-        if holders.is_empty() || holders.len() > MAX_AGGREGATE_HOLDERS {
-            return None;
-        }
-
-        let relation = relation_senses(slots.relation());
-        let room = MAX_AGGREGATE_KEYS - usize::from(relation.is_some());
-        let classes = entity_classes(slots.answer_type(), room);
-
-        let mut reads = Vec::new();
-        for (holder, direction) in holders {
-            if let Some(senses) = &relation {
-                if direction != Some(TraversalDirection::Incoming) {
-                    reads.push(FacetRead {
-                        holder,
-                        key: AggregateKey::Relation(senses.clone()),
-                    });
-                }
-            }
-            reads.extend(classes.iter().map(|class| FacetRead {
-                holder,
-                key: AggregateKey::Class(*class),
-            }));
-        }
+        let classes = class_spans(slots.answer().class_spans());
+        let reads: Vec<SetQuery> = holders
+            .into_iter()
+            .filter_map(|(holder, direction)| {
+                let mut spans: Vec<SetSpan> = slots
+                    .relation()
+                    .map(|relation| relation.spans())
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|span| relation_span(span.senses(), direction))
+                    .collect();
+                spans.extend(classes.iter().cloned());
+                SetQuery::new(holder, spans).ok()
+            })
+            .collect();
         (!reads.is_empty()).then_some(Self { reads })
     }
 
-    /// The reads in plan order: at most
-    /// [`MAX_AGGREGATE_HOLDERS`] × [`MAX_AGGREGATE_KEYS`].
+    /// One read per holder, in cue order.
     #[must_use]
-    pub fn reads(&self) -> &[FacetRead] {
+    pub fn reads(&self) -> &[SetQuery] {
         &self.reads
     }
 }
 
-/// The relation slot's senses, or `None` when it bound none or more than one
-/// relation facet groups.
-fn relation_senses(relation: Option<&RelationSlot>) -> Option<RelationSenses> {
-    RelationSenses::new(relation?.senses()).ok()
+/// The ends two occurrences of one holder hold together.
+fn either(
+    a: Option<TraversalDirection>,
+    b: Option<TraversalDirection>,
+) -> Option<TraversalDirection> {
+    match (a, b) {
+        (None, known) | (known, None) => known,
+        (Some(a), Some(b)) if a == b => Some(a),
+        _ => Some(TraversalDirection::Both),
+    }
 }
 
-/// The entity classes the answer-type slot bound, or none when they exceed
-/// `room`. A hierarchy relation is not a class.
-fn entity_classes(
-    answer_type: &SlotResolution<AnswerTypeCandidate>,
-    room: usize,
-) -> Vec<EntityTypeId> {
-    let candidates: &[AnswerTypeCandidate] = match answer_type {
-        SlotResolution::Unknown => &[],
-        SlotResolution::Resolved(candidate) => std::slice::from_ref(candidate),
-        SlotResolution::Ambiguous(candidates) => candidates,
+/// A relation span's readings for a holder holding `direction` of the
+/// joining claims: the subject end reads the holder's own set, the object
+/// end its converse set, and both or neither read either end.
+fn relation_span(
+    senses: &[brain_core::PredicateId],
+    direction: Option<TraversalDirection>,
+) -> Option<SetSpan> {
+    let senses = RelationSenses::new(senses).ok()?;
+    let readings = match direction {
+        Some(TraversalDirection::Outgoing) => vec![SetReading::Relation(senses)],
+        Some(TraversalDirection::Incoming) => vec![SetReading::RelationOf(senses)],
+        Some(TraversalDirection::Both) | None => vec![
+            SetReading::Relation(senses.clone()),
+            SetReading::RelationOf(senses),
+        ],
     };
-    let mut classes: Vec<EntityTypeId> = Vec::new();
-    for candidate in candidates {
-        if let AnswerTypeCandidate::EntityType(class) = candidate {
-            if !classes.contains(class) {
-                classes.push(*class);
-            }
-        }
-    }
-    if classes.len() > room {
-        classes.clear();
-    }
-    classes
+    SetSpan::new(readings).ok()
+}
+
+/// One span per class span that names an entity class, its classes as
+/// alternative readings.
+fn class_spans(spans: &[SlotResolution<AnswerTypeCandidate>]) -> Vec<SetSpan> {
+    spans
+        .iter()
+        .filter_map(|span| {
+            let candidates: &[AnswerTypeCandidate] = match span {
+                SlotResolution::Unknown => &[],
+                SlotResolution::Resolved(candidate) => std::slice::from_ref(candidate),
+                SlotResolution::Ambiguous(candidates) => candidates,
+            };
+            let readings: Vec<SetReading> = candidates
+                .iter()
+                .filter_map(|candidate| match candidate {
+                    AnswerTypeCandidate::EntityType(class) => Some(SetReading::Class(*class)),
+                    _ => None,
+                })
+                .collect();
+            SetSpan::new(readings).ok()
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -161,11 +139,11 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use brain_core::{EntityId, EntityTypeId, PredicateId, SpaceId};
-    use brain_metadata::facet::RelationSenses;
+    use brain_metadata::sets::{RelationSenses, SetQuery, SetReading, SetSpan};
     use brain_storage::{NamespaceUuid, SpaceIdentity};
     use uuid::Uuid;
 
-    use super::{AggregateKey, AggregateOperator, FacetRead};
+    use super::AggregateOperator;
     use crate::plan::recall::{
         AnswerTypeCandidate, RankedRecallWork, RecallSlotInput, RecallSlots, SlotInventory,
         StatementKindBudgets,
@@ -175,19 +153,19 @@ mod tests {
         InventoryBudget, InventoryLookupError, InventoryMatch,
     };
 
-    const NATE: EntityId = EntityId::from_bytes([2; 16]);
-    const JOANNA: EntityId = EntityId::from_bytes([3; 16]);
-    const CAROLINE: EntityId = EntityId::from_bytes([4; 16]);
-    const WIN: u32 = 11;
-    const WIN_AT: u32 = 12;
-    const PLAY: u32 = 13;
-    const TOURNAMENT: u32 = 40;
-    const GAME: u32 = 41;
-    const HOBBY_TREE: u32 = 42;
+    const MARIA: EntityId = EntityId::from_bytes([2; 16]);
+    const LEE: EntityId = EntityId::from_bytes([3; 16]);
+    const KIM: EntityId = EntityId::from_bytes([4; 16]);
+    const PRESCRIBE: u32 = 11;
+    const PRESCRIBE_FOR: u32 = 12;
+    const TAKE: u32 = 13;
+    const DRUG: u32 = 40;
+    const PUMP: u32 = 41;
+    const THERAPY_TREE: u32 = 42;
 
     /// Three people, a coined relation stem bound to two senses, one bound to
-    /// one, and class and hierarchy labels spelled in the singular. Caroline
-    /// is the object of every stored claim; the others are subjects.
+    /// one, and class and hierarchy labels spelled in the singular. Kim is
+    /// the object of every stored claim; the others are subjects.
     struct Inventory;
 
     impl SlotInventory for Inventory {
@@ -198,9 +176,9 @@ mod tests {
         ) -> Result<InventoryMatch<EntityId>, InventoryLookupError> {
             budget.probe()?;
             Ok(match span {
-                "nate" => InventoryMatch::Unique(NATE),
-                "joanna" => InventoryMatch::Unique(JOANNA),
-                "caroline" => InventoryMatch::Unique(CAROLINE),
+                "maria" => InventoryMatch::Unique(MARIA),
+                "lee" => InventoryMatch::Unique(LEE),
+                "kim" => InventoryMatch::Unique(KIM),
                 _ => InventoryMatch::Unknown,
             })
         }
@@ -212,11 +190,11 @@ mod tests {
         ) -> Result<InventoryMatch<PredicateId>, InventoryLookupError> {
             budget.probe()?;
             Ok(match span {
-                "won" => InventoryMatch::Ambiguous(vec![
-                    PredicateId::from(WIN),
-                    PredicateId::from(WIN_AT),
+                "prescribed" => InventoryMatch::Ambiguous(vec![
+                    PredicateId::from(PRESCRIBE),
+                    PredicateId::from(PRESCRIBE_FOR),
                 ]),
-                "play" => InventoryMatch::Unique(PredicateId::from(PLAY)),
+                "take" => InventoryMatch::Unique(PredicateId::from(TAKE)),
                 _ => InventoryMatch::Unknown,
             })
         }
@@ -229,7 +207,7 @@ mod tests {
             budget: &mut InventoryBudget,
         ) -> Result<Vec<crate::plan::recall::RelationLink>, InventoryLookupError> {
             budget.probe()?;
-            let end = if entity == CAROLINE {
+            let end = if entity == KIM {
                 crate::plan::recall::LinkEnd::Object
             } else {
                 crate::plan::recall::LinkEnd::Subject
@@ -247,14 +225,14 @@ mod tests {
         ) -> Result<InventoryMatch<AnswerTypeCandidate>, InventoryLookupError> {
             budget.probe()?;
             Ok(match span {
-                "tournament" => InventoryMatch::Unique(AnswerTypeCandidate::EntityType(
-                    EntityTypeId::from(TOURNAMENT),
+                "drug" => InventoryMatch::Unique(AnswerTypeCandidate::EntityType(
+                    EntityTypeId::from(DRUG),
                 )),
-                "game" => InventoryMatch::Unique(AnswerTypeCandidate::EntityType(
-                    EntityTypeId::from(GAME),
+                "pump" => InventoryMatch::Unique(AnswerTypeCandidate::EntityType(
+                    EntityTypeId::from(PUMP),
                 )),
-                "hobby" => InventoryMatch::Unique(AnswerTypeCandidate::Hierarchy(
-                    brain_core::RelationTypeId::from(HOBBY_TREE),
+                "therapy" => InventoryMatch::Unique(AnswerTypeCandidate::Hierarchy(
+                    brain_core::RelationTypeId::from(THERAPY_TREE),
                 )),
                 _ => InventoryMatch::Unknown,
             })
@@ -297,44 +275,49 @@ mod tests {
         AggregateOperator::plan(&bind(cue))
     }
 
-    fn won() -> AggregateKey {
-        AggregateKey::Relation(
-            RelationSenses::new(&[PredicateId::from(WIN), PredicateId::from(WIN_AT)])
-                .expect("two senses"),
-        )
+    fn senses(ids: &[u32]) -> RelationSenses {
+        let ids: Vec<PredicateId> = ids.iter().copied().map(PredicateId::from).collect();
+        RelationSenses::new(&ids).expect("senses")
     }
 
-    fn class(id: u32) -> AggregateKey {
-        AggregateKey::Class(EntityTypeId::from(id))
+    fn subject_of(ids: &[u32]) -> SetSpan {
+        SetSpan::new(vec![SetReading::Relation(senses(ids))]).expect("span")
     }
 
-    fn reads(aggregate: &AggregateOperator) -> Vec<(EntityId, AggregateKey)> {
-        aggregate
-            .reads()
-            .iter()
-            .map(|read: &FacetRead| (read.holder(), read.key().clone()))
-            .collect()
+    fn object_of(ids: &[u32]) -> SetSpan {
+        SetSpan::new(vec![SetReading::RelationOf(senses(ids))]).expect("span")
+    }
+
+    fn class(id: u32) -> SetSpan {
+        SetSpan::new(vec![SetReading::Class(EntityTypeId::from(id))]).expect("span")
+    }
+
+    fn read(holder: EntityId, spans: Vec<SetSpan>) -> SetQuery {
+        SetQuery::new(holder, spans).expect("query")
     }
 
     #[test]
-    fn a_bound_holder_and_a_plural_class_plan_the_holders_relation_and_class_facets() {
-        let aggregate = plan("Which tournaments has Nate won?").expect("holder and keys bound");
+    fn a_bound_holder_reads_the_conjunction_of_its_relation_and_class_spans() {
+        let aggregate = plan("Which drugs has Maria prescribed?").expect("holder and spans bound");
         assert_eq!(
-            reads(&aggregate),
-            [(NATE, won()), (NATE, class(TOURNAMENT))],
-            "the stem's two senses are one key, and the plural binds the singular class"
+            aggregate.reads(),
+            [read(
+                MARIA,
+                vec![subject_of(&[PRESCRIBE, PRESCRIBE_FOR]), class(DRUG)]
+            )],
+            "the stem's two senses are one span's readings, and the plural binds the class"
         );
     }
 
     #[test]
-    fn the_same_binding_plans_the_same_facets_whatever_words_ask_for_it() {
+    fn the_same_binding_plans_the_same_reads_whatever_words_ask_for_it() {
         // No question word is read: a count, a list and a bare statement that
-        // bind the same holder and keys plan the same reads.
-        let expected = plan("How many tournaments has Nate won?").expect("bound");
+        // bind the same holder and spans plan the same reads.
+        let expected = plan("How many drugs has Maria prescribed?").expect("bound");
         for cue in [
-            "List the tournaments Nate won",
-            "Nate won tournaments",
-            "tournaments Nate won",
+            "List the drugs Maria prescribed",
+            "Maria prescribed drugs",
+            "drugs Maria prescribed",
         ] {
             assert_eq!(plan(cue).as_ref(), Some(&expected), "{cue}");
         }
@@ -342,54 +325,47 @@ mod tests {
 
     #[test]
     fn a_possessor_is_a_holder_of_the_class_its_cue_names() {
-        let aggregate = plan("What are Joanna's games?").expect("possessor and class bound");
-        assert_eq!(reads(&aggregate), [(JOANNA, class(GAME))]);
+        let aggregate = plan("What are Maria's pumps?").expect("possessor and class bound");
+        assert_eq!(aggregate.reads(), [read(MARIA, vec![class(PUMP)])]);
     }
 
     #[test]
-    fn two_holders_each_read_every_key() {
-        let aggregate = plan("Which games do Nate and Joanna play?").expect("two holders bound");
-        let play = AggregateKey::Relation(
-            RelationSenses::new(&[PredicateId::from(PLAY)]).expect("one sense"),
-        );
+    fn every_bound_holder_gets_its_own_read_however_many_the_cue_names() {
+        let aggregate =
+            plan("Which drugs do Maria, Lee and Kim take?").expect("three holders bound");
         assert_eq!(
-            reads(&aggregate),
+            aggregate.reads(),
             [
-                (NATE, play.clone()),
-                (NATE, class(GAME)),
-                (JOANNA, play),
-                (JOANNA, class(GAME)),
+                read(MARIA, vec![subject_of(&[TAKE]), class(DRUG)]),
+                read(LEE, vec![subject_of(&[TAKE]), class(DRUG)]),
+                read(KIM, vec![object_of(&[TAKE]), class(DRUG)]),
             ]
         );
     }
 
     #[test]
-    fn a_holder_its_stored_claims_hold_as_the_relations_object_reads_only_its_class_keys() {
-        for cue in [
-            "Which games play with Caroline?",
-            "Which games does Caroline play?",
-        ] {
-            let aggregate = plan(cue).expect("an object holder still has a class");
-            assert_eq!(reads(&aggregate), [(CAROLINE, class(GAME))], "{cue}");
+    fn a_holder_its_stored_claims_hold_as_the_object_reads_the_relation_in_that_role() {
+        for cue in ["Which drugs take Kim?", "Which drugs does Kim take?"] {
+            let aggregate = plan(cue).expect("an object holder reads its converse set");
+            assert_eq!(
+                aggregate.reads(),
+                [read(KIM, vec![object_of(&[TAKE]), class(DRUG)])],
+                "{cue}"
+            );
         }
     }
 
     #[test]
     fn a_cue_without_a_bound_holder_plans_no_aggregate() {
-        assert_eq!(plan("Which tournaments were won?"), None);
-        assert_eq!(plan("How many games are there?"), None);
+        assert_eq!(plan("Which drugs were prescribed?"), None);
+        assert_eq!(plan("How many pumps are there?"), None);
     }
 
     #[test]
-    fn a_holder_without_a_bound_key_plans_no_aggregate() {
-        assert_eq!(plan("What did Nate say yesterday?"), None);
+    fn a_holder_without_a_bound_span_plans_no_aggregate() {
+        assert_eq!(plan("What did Maria say yesterday?"), None);
         // A hierarchy answer type is not a class.
-        assert_eq!(plan("What hobby does Nate have?"), None);
-    }
-
-    #[test]
-    fn more_holders_than_an_aggregate_reads_plan_none_rather_than_a_pick() {
-        assert_eq!(plan("Which games do Nate, Joanna and Caroline play?"), None);
+        assert_eq!(plan("What therapy does Maria have?"), None);
     }
 
     #[test]
@@ -407,7 +383,7 @@ mod tests {
 
     #[test]
     fn ranked_work_carries_the_aggregate_its_slots_plan() {
-        let slots = bind("Which tournaments has Nate won?");
+        let slots = bind("Which drugs has Maria prescribed?");
         let expected = AggregateOperator::plan(&slots);
         let work = RankedRecallWork::new(slots, StatementKindBudgets::new(0));
         assert!(expected.is_some());

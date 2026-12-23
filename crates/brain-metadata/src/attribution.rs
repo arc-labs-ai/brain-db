@@ -42,7 +42,7 @@ use std::collections::HashSet;
 use brain_core::nodes::statement::{Statement, StatementObject, SubjectRef};
 use brain_core::{ClaimModality, EdgeKindRef, EntityId, MemoryId, NodeRef, StatementId};
 
-use crate::facet::HoldsPredicate;
+use crate::sets::HoldsPredicate;
 use crate::statement::statement_get;
 use crate::tables::edge::walk_outgoing;
 use crate::tables::entity_type::ENTITY_TYPES_TABLE;

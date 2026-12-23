@@ -5,7 +5,7 @@ use brain_core::{
     ClaimModality, EntityId, EntityTypeId, MemoryId, Polarity, PredicateId, StatementId,
     StatementKind, StatementObject, StatementValue,
 };
-use brain_metadata::facet::MemberCurrency;
+use brain_metadata::sets::MemberCurrency;
 
 /// An extracted statement that helped retrieve a memory, as rendered text.
 #[derive(Clone, Debug, PartialEq)]
@@ -86,12 +86,12 @@ pub struct EntityLabel {
     pub classes: Vec<String>,
 }
 
-/// The labels the claims and facets of one recall refer to, each read once.
+/// The labels the claims and sets of one recall refer to, each read once.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ClaimLabels {
     pub entities: HashMap<EntityId, EntityLabel>,
     pub relations: HashMap<PredicateId, RelationLabel>,
-    /// The name of every class a facet is keyed by.
+    /// The name of every class a set span reads.
     pub classes: HashMap<EntityTypeId, String>,
     /// The session ordinal of every listed source and occurrence memory.
     pub ordinals: HashMap<MemoryId, Option<u64>>,

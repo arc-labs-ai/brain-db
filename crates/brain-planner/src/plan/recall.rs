@@ -14,9 +14,7 @@ mod aggregate;
 mod chain;
 mod said_at_window;
 mod slots;
-pub use aggregate::{
-    AggregateKey, AggregateOperator, FacetRead, MAX_AGGREGATE_HOLDERS, MAX_AGGREGATE_KEYS,
-};
+pub use aggregate::AggregateOperator;
 pub use chain::{ChainAnchor, ChainAnswer, ChainStep, JoinedStep, RelationChain, StepEnds};
 pub use said_at_window::{SaidAtSpan, SaidAtWindow, MAX_SAID_AT_SPANS};
 pub use slots::{
@@ -80,8 +78,8 @@ impl RankedRecallWork {
         self.reverse
     }
 
-    /// The facets planned beside the ranked page; `None` when the slots bind
-    /// no holder and key.
+    /// The sets planned beside the ranked page; `None` when the slots bind
+    /// no holder and span.
     #[must_use]
     pub fn aggregate(&self) -> Option<&AggregateOperator> {
         self.aggregate.as_ref()

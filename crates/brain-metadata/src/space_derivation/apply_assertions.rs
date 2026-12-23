@@ -327,7 +327,7 @@ pub fn apply_prepared_assertion_set(
     let mut aliases = Vec::new();
     let mut open_vocabulary = OpenVocabulary::default();
     let edges = LabelledEdges::of(txn, derivation, &open_vocabulary, &effects.assertions, at)?;
-    let holds = crate::facet::HoldsPredicate::resolve_for_write(txn)?.map(|holds| holds.id());
+    let holds = crate::sets::HoldsPredicate::resolve_for_write(txn)?.map(|holds| holds.id());
     let mut holding_range = None;
     let dated_starts = DatedStarts::of(&effects.assertions, &times);
     let stated_ends = StatedEnds::of(&effects.assertions, &times, &dated_starts);

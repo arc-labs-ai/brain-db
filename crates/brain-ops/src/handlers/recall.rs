@@ -58,8 +58,8 @@ use brain_protocol::ops::memory::{
     EVENT_MAX_INTERSECT_OPERANDS,
 };
 use brain_protocol::{
-    ExchangeMember, Facets, MemoryKindWire, MemoryLifecycleWire, MemoryListStateWire,
-    RetrieverNameWire, ServerRequestId,
+    ExchangeMember, MemoryKindWire, MemoryLifecycleWire, MemoryListStateWire, RetrieverNameWire,
+    ServerRequestId, Sets,
 };
 
 use brain_planner::resolution::{
@@ -84,6 +84,12 @@ pub const DEFAULT_RECALL_RESULTS: u32 = 50;
 
 /// Maximum number of entries in a recall session filter.
 pub const MAX_RECALL_FILTER_ENTRIES: usize = 1024;
+
+/// Payload bytes a recall response keeps beyond its frame body, for the
+/// response envelope: ids, the receipt's fixed-width counters and stage
+/// timings, all far under this bound. The resident recall ceiling is held to
+/// it, and the frame's sets fill the payload up to it.
+pub const RECALL_ENVELOPE_RESERVE_BYTES: usize = 64 * 1024;
 
 const EVENT_SCAN_ROWS: u64 = 4_096;
 const EVENT_WORK: OperatorBudget = OperatorBudget::new(
@@ -1532,19 +1538,22 @@ impl ResidentRecall {
             .then_some(brain_protocol::ops::memory::RecallDegradedWire::SemanticUnavailable);
         frame.relevance = relevance.into();
         frame.premise = premise;
-        let (facets, omitted) = wire_evidence::frame_facets(&evidence);
-        frame.facets = facets;
         let (paths, walk, walk_deadline) = wire_evidence::frame_paths(&evidence);
         frame.paths = paths;
         if walk_deadline && frame.degraded.is_none() {
             frame.degraded = Some(brain_protocol::ops::memory::RecallDegradedWire::GraphWalk);
         }
         if let Some(trace) = frame.trace.as_mut() {
-            trace.diagnostics.omitted_evidence = omitted;
             trace.walk = walk;
         }
         if let Some(outcome) = &claim_outcome {
             attach_claim_evidence(&mut frame, outcome.reading());
+        }
+        // The sets fill what the payload has left, so they are attached last.
+        let (sets, omitted) = wire_evidence::frame_sets(&evidence, &frame);
+        frame.sets = sets;
+        if let Some(trace) = frame.trace.as_mut() {
+            trace.diagnostics.omitted_evidence = omitted;
         }
         if let Some(stages) = stages {
             stages.rank_end = Some(Instant::now());
@@ -2178,7 +2187,7 @@ fn recall_frame(
         relevance: brain_protocol::ops::memory::RecallRelevanceWire::Unjudged,
         premise: None,
         memories,
-        facets: Facets::default(),
+        sets: Sets::default(),
         paths: Default::default(),
         is_final: true,
         cumulative_count,
@@ -3413,7 +3422,7 @@ pub mod tests {
         const FUSED_CEILING: usize = 65_536 + 4096 + MAX_RECALL_RESULTS as usize;
         const TEXT_BUDGET: usize = 8 * 1024 * 1024;
         const EDGE_BUDGET: usize = 4096;
-        const ENVELOPE_RESERVE: usize = 64 * 1024;
+        const ENVELOPE_RESERVE: usize = crate::handlers::recall::RECALL_ENVELOPE_RESERVE_BYTES;
         let hit_count = MAX_RECALL_RESULTS as usize;
         let lanes = [
             retriever_to_wire_name(Retriever::Semantic),

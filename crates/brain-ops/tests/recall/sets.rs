@@ -1,14 +1,14 @@
-//! A holder's facet through RECALL: every member under a relation or class
-//! key past the ranked page, dated occurrences and an exact total, kept in
-//! step with supersession, FORGET and entity merges, and bounded by the
-//! request's row budget.
+//! A holder's set through RECALL: every member in the spans the cue binds,
+//! past the ranked page, with dated occurrences and an exact total, kept in
+//! step with supersession, FORGET and entity merges; a span no member
+//! satisfies beside the others is relaxed and reported, and the response's
+//! byte budget bounds what is listed, never the total.
 
 use brain_core::time::CivilDateTime;
 use brain_core::EntityTypeId;
 use brain_metadata::entity::merge::{merge_entity, MergeActor};
-use brain_metadata::facet::MAX_REQUEST_ROW_READS;
 use brain_metadata::MetadataDb;
-use brain_protocol::ops::memory::FacetView;
+use brain_protocol::ops::memory::{SetMemberWire, SetView};
 
 use super::*;
 
@@ -113,26 +113,41 @@ fn how_many_won(max_results: u32) -> RecallRequest {
     }
 }
 
-/// The frame's facet of `holder` under the key labelled `label`.
-fn facet<'a>(
+/// The frame's set of `holder` whose kept spans include one reading
+/// labelled `label` of `kind`.
+fn set_of<'a>(
     frame: &'a RecallResponseFrame,
     holder: EntityId,
-    kind: FacetKeyKindWire,
+    kind: SetReadingKindWire,
     label: &str,
-) -> Option<&'a FacetView> {
-    frame.facets.iter().find(|facet| {
-        facet.holder().id == holder.to_bytes()
-            && facet.key().kind == kind
-            && facet.key().label == label
+) -> Option<&'a SetView> {
+    frame.sets.iter().find(|set| {
+        set.holder().id == holder.to_bytes()
+            && set.spans().iter().any(|span| {
+                !span.relaxed
+                    && span
+                        .readings
+                        .iter()
+                        .any(|reading| reading.kind == kind && reading.label == label)
+            })
     })
 }
 
-/// The entity ids a facet's members are valued by, sorted.
-fn member_values(facet: &FacetView) -> Vec<[u8; 16]> {
-    let mut values: Vec<[u8; 16]> = facet
+/// The words a member's evidence points at: the page hit's text, or its
+/// quote.
+fn evidence_text<'a>(frame: &'a RecallResponseFrame, member: &'a SetMemberWire) -> &'a str {
+    match member.evidence() {
+        MemberEvidenceWire::Hit { rank } => &frame.memories[*rank as usize].text,
+        MemberEvidenceWire::Quote { text, .. } => text.as_str(),
+    }
+}
+
+/// The entity ids a set's members are valued by, sorted.
+fn member_values(set: &SetView) -> Vec<[u8; 16]> {
+    let mut values: Vec<[u8; 16]> = set
         .members()
         .iter()
-        .map(|member| match &member.claim.value {
+        .map(|member| match &member.claim().value {
             ClaimValueWire::Entity { entity, .. } => entity.id,
             other => panic!("a win is valued by the tournament: {other:?}"),
         })
@@ -155,23 +170,32 @@ fn how_many_tournaments_a_holder_won_lists_every_win_past_the_page_dated_with_an
 
         let frame = corpus.recall(how_many_won(3), None).await.unwrap();
         assert!(frame.memories.len() <= 3, "the ranked page keeps its size");
-        let facet = facet(&frame, told.holder, FacetKeyKindWire::Class, "tournament")
+        let set = set_of(&frame, told.holder, SetReadingKindWire::Class, "tournament")
             .expect("the plural answer type binds the tournament class for the holder");
-        assert_eq!(facet.holder().name.as_deref(), Some(HOLDER));
-        assert_eq!(facet.total() as usize, WINS, "the total is exact");
-        assert!(!facet.truncated());
-        assert_eq!(member_values(facet), sorted_ids(&told.tournaments));
+        assert!(
+            set.spans().iter().all(|span| !span.relaxed),
+            "every win is of a tournament, so no span is relaxed"
+        );
+        assert_eq!(set.holder().name.as_deref(), Some(HOLDER));
+        assert_eq!(set.total() as usize, WINS, "the total is exact");
+        assert_eq!(set.truncation(), None);
+        assert_eq!(member_values(set), sorted_ids(&told.tournaments));
         let mut dated: Vec<(u128, u64)> = Vec::new();
-        for member in facet.members() {
-            assert_eq!(member.claim.currency, ClaimCurrencyWire::Current);
-            assert_eq!(member.claim.kind, ClaimKindWire::Event);
-            assert_eq!(member.occurrences.len(), 1, "one telling is one occurrence");
-            let occurrence = &member.occurrences[0];
+        for member in set.members() {
+            assert_eq!(member.claim().currency, ClaimCurrencyWire::Current);
+            assert_eq!(member.claim().kind, ClaimKindWire::Event);
             assert_eq!(
-                occurrence.at_unix_nanos, member.claim.event_at_unix_nanos,
+                member.occurrences().len(),
+                1,
+                "one telling is one occurrence"
+            );
+            let occurrence = &member.occurrences()[0];
+            assert_eq!(
+                occurrence.at_unix_nanos,
+                member.claim().event_at_unix_nanos,
                 "an occurrence is dated by the win"
             );
-            assert!(occurrence.quote.as_str().contains("Harbor Open"));
+            assert!(evidence_text(&frame, member).contains("Harbor Open"));
             dated.push((
                 occurrence.memory_id,
                 occurrence.at_unix_nanos.expect("a win is dated"),
@@ -188,16 +212,16 @@ fn how_many_tournaments_a_holder_won_lists_every_win_past_the_page_dated_with_an
         assert_eq!(dated, expected, "every win occurred once, on its own day");
         assert!(
             frame
-                .facets
+                .sets
                 .iter()
-                .all(|facet| facet.holder().id == told.holder.to_bytes()),
-            "the other person's wins are never a facet of the holder"
+                .all(|set| set.holder().id == told.holder.to_bytes()),
+            "the other person's wins are never a set of the holder"
         );
         let cited: Vec<u128> = frame
-            .facets
+            .sets
             .iter()
-            .flat_map(|facet| facet.members())
-            .flat_map(|member| member.occurrences.iter())
+            .flat_map(|set| set.members())
+            .flat_map(|member| member.occurrences().iter())
             .map(|occurrence| occurrence.memory_id)
             .collect();
         assert!(
@@ -221,7 +245,7 @@ fn said_at_utc(index: usize) -> u64 {
 }
 
 #[test]
-fn a_facet_occurrence_is_dated_by_when_its_memory_happened_not_when_it_was_ingested() {
+fn a_set_occurrence_is_dated_by_when_its_memory_happened_not_when_it_was_ingested() {
     run_in_glommio(|| async {
         let corpus = Corpus::new();
         let space = corpus.0.space;
@@ -277,13 +301,13 @@ fn a_facet_occurrence_is_dated_by_when_its_memory_happened_not_when_it_was_inges
         drop(db);
 
         let frame = corpus.recall(how_many_won(2), None).await.unwrap();
-        let facet = facet(&frame, holder, FacetKeyKindWire::Class, "tournament")
+        let set = set_of(&frame, holder, SetReadingKindWire::Class, "tournament")
             .expect("the plural answer type binds the tournament class for the holder");
-        assert_eq!(facet.total(), 3);
-        let mut dated: Vec<(u128, Option<u64>)> = facet
+        assert_eq!(set.total(), 3);
+        let mut dated: Vec<(u128, Option<u64>)> = set
             .members()
             .iter()
-            .flat_map(|member| member.occurrences.iter())
+            .flat_map(|member| member.occurrences().iter())
             .map(|occurrence| (occurrence.memory_id, occurrence.at_unix_nanos))
             .collect();
         dated.sort_unstable();
@@ -309,7 +333,7 @@ fn a_facet_occurrence_is_dated_by_when_its_memory_happened_not_when_it_was_inges
 }
 
 #[test]
-fn forgetting_the_memory_that_told_one_win_drops_that_win_from_the_facet() {
+fn forgetting_the_memory_that_told_one_win_drops_that_win_from_the_set() {
     run_in_glommio(|| async {
         let corpus = Corpus::new();
         let told = tournaments(&corpus);
@@ -317,17 +341,17 @@ fn forgetting_the_memory_that_told_one_win_drops_that_win_from_the_facet() {
         corpus.hard_forget(told.sources[4]);
 
         let frame = corpus.recall(how_many_won(3), None).await.unwrap();
-        let facet = facet(&frame, told.holder, FacetKeyKindWire::Class, "tournament")
-            .expect("the remaining wins are still a facet");
-        assert_eq!(facet.total() as usize, WINS - 1);
-        assert!(!facet.truncated());
+        let set = set_of(&frame, told.holder, SetReadingKindWire::Class, "tournament")
+            .expect("the remaining wins are still a set");
+        assert_eq!(set.total() as usize, WINS - 1);
+        assert_eq!(set.truncation(), None);
         let mut remaining = told.tournaments.clone();
         remaining.remove(4);
-        assert_eq!(member_values(facet), sorted_ids(&remaining));
-        assert!(facet
+        assert_eq!(member_values(set), sorted_ids(&remaining));
+        assert!(set
             .members()
             .iter()
-            .flat_map(|member| member.occurrences.iter())
+            .flat_map(|member| member.occurrences().iter())
             .all(|occurrence| occurrence.memory_id != told.sources[4].raw()));
     });
 }
@@ -369,17 +393,17 @@ fn a_holders_superseded_value_is_listed_as_superseded_beside_its_current_success
             .recall(request("Avery North assignment", ""), None)
             .await
             .unwrap();
-        let facet = facet(&frame, holder, FacetKeyKindWire::Relation, "assignment")
-            .expect("a holder's two values under one relation are a facet");
-        assert_eq!(facet.total(), 2);
-        let mut currencies: Vec<(String, ClaimCurrencyWire)> = facet
+        let set = set_of(&frame, holder, SetReadingKindWire::Relation, "assignment")
+            .expect("a holder's two values under one relation are a set");
+        assert_eq!(set.total(), 2);
+        let mut currencies: Vec<(String, ClaimCurrencyWire)> = set
             .members()
             .iter()
             .map(|member| {
-                let ClaimValueWire::Literal { text } = &member.claim.value else {
+                let ClaimValueWire::Literal { text } = &member.claim().value else {
                     panic!("an assignment is a literal");
                 };
-                (text.clone(), member.claim.currency)
+                (text.clone(), member.claim().currency)
             })
             .collect();
         currencies.sort_by(|left, right| left.0.cmp(&right.0));
@@ -436,31 +460,44 @@ fn merging_an_entity_into_a_holders_win_lists_the_win_under_the_merged_entitys_c
         let (unmerged, told) = championships(false);
         let before = unmerged.recall(ask(), None).await.unwrap();
         assert!(
-            facet(
+            set_of(
                 &before,
                 told.holder,
-                FacetKeyKindWire::Class,
+                SetReadingKindWire::Class,
                 "championship"
             )
             .is_none(),
-            "no win of the holder is a championship before the merge"
+            "no win of the holder is a championship before the merge, so that span is relaxed"
         );
+        let relaxed = set_of(&before, told.holder, SetReadingKindWire::Relation, WON)
+            .expect("the wins are still the holder's set");
+        assert_eq!(relaxed.total() as usize, WINS);
+        assert!(relaxed.spans().iter().any(|span| span.relaxed
+            && span
+                .readings
+                .iter()
+                .any(|reading| reading.label == "championship")));
 
         let (merged, told) = championships(true);
         let after = merged.recall(ask(), None).await.unwrap();
-        let facet = facet(&after, told.holder, FacetKeyKindWire::Class, "championship")
-            .expect("the survivors carry the merged entities' class");
-        assert_eq!(facet.total(), 2);
-        assert_eq!(member_values(facet), sorted_ids(&told.tournaments[..2]));
+        let set = set_of(
+            &after,
+            told.holder,
+            SetReadingKindWire::Class,
+            "championship",
+        )
+        .expect("the survivors carry the merged entities' class");
+        assert_eq!(set.total(), 2, "only the wins that are championships");
+        assert_eq!(member_values(set), sorted_ids(&told.tournaments[..2]));
     });
 }
 
 #[test]
-fn a_holder_past_the_row_budget_gets_a_truncated_facet_with_a_lower_bound_and_an_unchanged_page() {
+fn a_holder_with_hundreds_of_values_gets_every_one_with_an_exact_total_and_an_unchanged_page() {
     run_in_glommio(|| async {
         let corpus = Corpus::new();
         let space = corpus.0.space;
-        let members = MAX_REQUEST_ROW_READS as usize;
+        let members = 400;
         let sources: Vec<MemoryId> = (0..4)
             .map(|index| corpus.seed(&format!("He listed interests, part {index}."), 42))
             .collect();
@@ -488,15 +525,11 @@ fn a_holder_past_the_row_budget_gets_a_truncated_facet_with_a_lower_bound_and_an
             )
             .await
             .unwrap();
-        let facet = facet(&frame, holder, FacetKeyKindWire::Relation, RELATION)
-            .expect("a facet the budget stopped is still returned");
-        assert!(facet.truncated(), "the row budget stops the read");
-        assert!(
-            (facet.total() as usize) < members,
-            "the scanned total is a lower bound"
-        );
-        assert!(facet.total() as usize >= facet.members().len());
-        assert_eq!(facet.members().len(), MAX_FACET_MEMBERS);
+        let set = set_of(&frame, holder, SetReadingKindWire::Relation, RELATION)
+            .expect("a holder's many values are a set");
+        assert_eq!(set.truncation(), None);
+        assert_eq!(set.total() as usize, members, "the total is exact");
+        assert_eq!(set.members().len(), members, "no count caps the listing");
 
         let ranked: BTreeSet<u128> = multihop(&frame)
             .ranks
@@ -511,13 +544,13 @@ fn a_holder_past_the_row_budget_gets_a_truncated_facet_with_a_lower_bound_and_an
                 .memories
                 .iter()
                 .all(|hit| ranked.contains(&hit.memory_id)),
-            "every hit is one the lanes ranked; no facet occurrence is admitted as a hit"
+            "every hit is one the lanes ranked; no set occurrence is admitted as a hit"
         );
     });
 }
 
 #[test]
-fn a_holder_with_several_values_gets_a_facet_and_a_holder_with_one_gets_none_in_any_language() {
+fn a_holder_with_several_values_gets_a_set_and_a_holder_with_one_gets_none_in_any_language() {
     run_in_glommio(|| async {
         let corpus = Corpus::new();
         let space = corpus.0.space;
@@ -548,10 +581,10 @@ fn a_holder_with_several_values_gets_a_facet_and_a_holder_with_one_gets_none_in_
             )
             .await
             .unwrap();
-        let facet = facet(&frame, weber, FacetKeyKindWire::Relation, "verschrieben")
-            .expect("a holder's several values under the bound relation are a facet");
-        assert_eq!(facet.total(), 3);
-        assert_eq!(facet.members().len(), 3);
+        let set = set_of(&frame, weber, SetReadingKindWire::Relation, "verschrieben")
+            .expect("a holder's several values under the bound relation are a set");
+        assert_eq!(set.total(), 3);
+        assert_eq!(set.members().len(), 3);
 
         let frame = corpus
             .recall(
@@ -561,7 +594,7 @@ fn a_holder_with_several_values_gets_a_facet_and_a_holder_with_one_gets_none_in_
             .await
             .unwrap();
         assert!(
-            frame.facets.is_empty(),
+            frame.sets.is_empty(),
             "a holder's one value is an answer, not a set"
         );
     });

@@ -320,7 +320,7 @@
         "graph": null
       }
     ],
-    "facets": [
+    "sets": [
       {
         "holder": {
           "id": [
@@ -344,10 +344,17 @@
           "name": "Ana",
           "kind": "person"
         },
-        "key": {
-          "label": "drink",
-          "kind": "class"
-        },
+        "spans": [
+          {
+            "readings": [
+              {
+                "label": "drink",
+                "kind": "class"
+              }
+            ],
+            "relaxed": false
+          }
+        ],
         "members": [
           {
             "claim": {
@@ -430,18 +437,25 @@
                 ]
               }
             },
+            "role": "object",
             "occurrences": [
               {
                 "memory_id": 554597137599862466578806341632,
                 "session_ordinal": 2,
-                "at_unix_nanos": 1700000000123000000,
-                "quote": "Ana likes coffee"
+                "at_unix_nanos": 1700000000123000000
               }
-            ]
+            ],
+            "occurrence_total": 2,
+            "evidence": {
+              "quote": {
+                "memory_id": 554597137599862466578806341632,
+                "text": "Ana likes coffee"
+              }
+            }
           }
         ],
         "total": 3,
-        "truncated": true
+        "truncation": "budget"
       }
     ],
     "is_final": true,

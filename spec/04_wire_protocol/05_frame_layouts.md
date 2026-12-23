@@ -1223,7 +1223,7 @@ struct RecallResponseFrame {
     evidence_complete: bool,
     relevance: RecallRelevanceWire,
     memories: Vec<MemoryResult>,
-    facets: Vec<FacetView>,                  // at most 6; omitted when empty
+    sets: Vec<SetView>,                      // omitted when empty
     is_final: bool,
     cumulative_count: u32,
     estimated_remaining: Option<u32>,
@@ -1262,7 +1262,7 @@ struct ClaimView {
 | `evidence_complete` | Whether all cited memories are present in `memories`. For Passages, dropping any candidate makes it false. For Scalar and Empty it is true. A gap in evidence leaves the answer shape intact. |
 | `relevance` | Unjudged=0, Matched=1, NoMatch=2. Whether a Passages answer found anything that answers the cue, judged per memory against the space's own statistics (§13.01 "Relevance: no match"). NoMatch returns no memories. Every other shape is Unjudged. |
 | `premise` | Omitted when the recall did not judge it. Whether a Passages answer's evidence holds the cue's premise: `state` Supported=1, Contradicted=2, NoEvidence=3, Contested=4, Unknown=5; `asked` the entities the cue names; `found` the holders holding the support (Supported), the other subjects whose claim excludes the named one (Contradicted `other_subject`), the entities both affirmed and denied (Contested), or the other subjects holding the asked fact (Unknown `other_holder`). `contradiction` (present exactly when Contradicted): OtherSubject=1, another subject holds the asked thing under a relation the schema declares to hold for one subject per object (a relation type of cardinality one-to-one or one-to-many); Value=2, a named subject's single-valued property holds another value; Denied=3, the named subjects' own claims deny the premise in more memories than affirm it. The absence of the named subject's claims never contradicts a premise. `unknown` (present exactly when Unknown): Unresolved=1, ExtractionPending=2, ExtractionFailed=3, ReadFault=4, OtherHolder=5 (no named subject holds a matching fact and other subjects do, under no relation that excludes the named one; `claims` then lists their claims). Only an actual fact bears on a premise: an intent, an arrangement, a duty or a permission neither supports nor denies it, so a premise held only as an intent is NoEvidence. Contested: the answering memories hold actual facts affirming and denying the premise on one element that nothing orders in time (no later `valid_from` ends the other); every memory holding one carries the hit flag `CONTESTED`. |
-| `facets` | Omitted when empty. What each holder the cue binds has under each key the cue binds, read past the hit limit; see `FacetView` below. At most 6 facets and 64 occurrences across them. |
+| `sets` | Omitted when empty. What each holder the cue binds has under the spans the cue binds, read past the hit limit; see `SetView` below. Every member and occurrence the read found is listed while the frame fits one payload beside the response envelope; what does not fit is counted in `total` and `occurrence_total` and marked by `truncation`. |
 | `trace` | Omitted unless requested. |
 | `settled_through_lsn` | The space's settled watermark when the read started: every write at or below it finished processing (meaning, links, facts) and is visible to this read, or ended in a terminal failure that SPACE_STATUS reports. A memory found by text can be newer. |
 | `accepted_write_lsn` | The space's newest accepted write when the read started. |
@@ -1270,7 +1270,7 @@ struct ClaimView {
 
 When omitted, `shape` decodes as Passages, `shape_disposition` as
 NotDeclared, `claims` and `claims_next_cursor` as empty arrays, and
-`evidence_complete` as false, `relevance` as Unjudged and `facets` as an empty array. The `estimated_remaining` value may be null.
+`evidence_complete` as false, `relevance` as Unjudged and `sets` as an empty array. The `estimated_remaining` value may be null.
 For Passages, `memories` are the answer. For claim shapes they carry the
 answer's evidence.
 
@@ -1348,24 +1348,43 @@ struct ClaimSources {
 
 struct ClaimSource { memory_id: MemoryId, session_ordinal: Option<u64> }
 
-struct FacetView {
+struct SetView {
     holder: EntityRef,
-    key: FacetKey,                           // { label: String, kind: "relation" | "class" | "holds" }
-    members: Vec<FacetMember>,               // at most 32
-    total: u32,                              // members scanned; equals members.len() unless truncated
-    truncated: bool,
+    spans: Vec<SetSpan>,                     // every span the cue bound for the holder, in cue order
+    members: Vec<SetMember>,                 // members of every span not relaxed
+    total: u32,                              // members found; equals members.len() unless truncated
+    truncation: Option<SetTruncation>,       // "budget" (total exact) | "deadline" (total a lower bound); null when complete
 }
 
-struct FacetMember {
+struct SetSpan {
+    readings: Vec<SetReading>,               // the ways the span's words bound; a member satisfies any one
+    relaxed: bool,                           // dropped because no set satisfies it beside the kept spans
+    occurrences: Option<SetOccurrences>,     // the holder's occurrences under the span; omitted for holdings and facts
+}
+
+struct SetOccurrences {
+    occurrences: u32,                        // distinct occurrences, each counted once however often told
+    open_ended: u32,                         // repeating happenings told under the span: the count is open-ended when any
+    possibly_restated: u32,                  // occurrences only their telling keeps apart from an earlier one
+}
+
+struct SetReading {
+    label: String,
+    kind: SetReadingKind,                    // "relation" | "relation_of" | "class" | "holds"
+}
+
+struct SetMember {
     claim: HitClaim,
-    occurrences: Vec<FacetOccurrence>,       // at most 8
+    role: MemberRole,                        // "object": the holder has it; "subject": it holds the holder
+    occurrences: Vec<SetOccurrence>,         // earliest first
+    occurrence_total: u32,                   // occurrences the reader may see; at least occurrences.len()
+    evidence: MemberEvidence,                // { hit: { rank } } | { quote: { memory_id, text } }
 }
 
-struct FacetOccurrence {
+struct SetOccurrence {
     memory_id: MemoryId,
     session_ordinal: Option<u64>,
     at_unix_nanos: Option<u64>,              // the claim's event time, else when the memory happened (created_at, zone-less read as UTC), else null
-    quote: String,                           // at most 160 UTF-8 bytes
 }
 
 struct ExchangeMember {
@@ -1394,13 +1413,17 @@ and the memories that cite it. The exact-space path projects at most four
 distinct claims per memory and can return fewer when its text allowance runs
 out.
 
-Every list in `claims` and `facets` is capped, and a decoder refuses a frame
-that exceeds a cap: 6 claims per hit, 3 listed sources per claim, 2 classes
-per entity value, 6 facets per frame, 32 members per facet, 8 occurrences per
-member, 64 occurrences per frame and 160 bytes per quote. A `ClaimSources`
-whose `first` is not exactly `min(count, 3)` long, and a `FacetView` whose
-`total` is below its member count (or differs from it when not
-`truncated`), are refused.
+Every list in `claims` is capped, and a decoder refuses a frame that exceeds
+a cap: 6 claims per hit, 3 listed sources per claim, 2 classes per entity
+value and 160 bytes per quote. `sets` carries no count cap: the frame payload
+bounds it, and a server lists sets, members and occurrences in order while
+the frame fits. A
+`ClaimSources` whose `first` is not exactly `min(count, 3)` long, a `SetView`
+whose `total` is below its member count (or differs from it when
+`truncation` is null), a `SetMember` whose `occurrence_total` is below its
+listed occurrences, and a member quote citing a memory none of its listed
+occurrences is, are refused. A member's `evidence` is `hit` when a page hit
+is a memory telling it, else a quote of its first listed occurrence.
 
 `matched_question` follows `claims` in the encoded map. Its value
 is CBOR null or a map with `ordinal` (uint32), `source` (`hyde` or `turn`),

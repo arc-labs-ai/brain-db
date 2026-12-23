@@ -1,36 +1,36 @@
 //! A recall's structured evidence on the wire: the claims each hit carries and
-//! the frame's facets, built from what the executor read over the recall's
+//! the frame's sets, built from what the executor read over the recall's
 //! pinned snapshot.
 //!
 //! A claim is attributed to its holder entity and states its relation, value,
 //! qualification, currency and the memories the reader may see citing it. A
 //! matched statement the executor could not describe is not sent, and neither
-//! is a facet member whose relation was not labelled. Every list keeps the wire
-//! caps: [`brain_protocol::ops::memory::MAX_HIT_CLAIMS`] per hit, [`MAX_FACETS`] per frame, and the facet and
-//! occurrence caps [`FacetView`] and [`Facets`] enforce.
+//! is a set member whose relation was not labelled. A hit keeps
+//! [`brain_protocol::ops::memory::MAX_HIT_CLAIMS`] claims; the sets fill the
+//! response's set budget ([`sets`]).
 //!
 //! The graph walk's paths go beside them: each path from its anchor, every
 //! edge with its claim's relation, direction, ends and the admitted memories
 //! that cite it with their quotes. A path whose relation was not labelled, or
 //! that does not fit the wire's bounds, is not sent.
 
+mod sets;
+
+pub use sets::frame_sets;
+
 use brain_core::{EntityId, MemoryId, StatementKind, StatementObject, StatementValue};
-use brain_metadata::facet::{FacetKey, FacetMember, MemberCurrency};
+use brain_metadata::sets::MemberCurrency;
 use brain_metadata::{StepEnd, StepFar};
 use brain_planner::executor::claim_text::{
     claim_modality, claim_object_display, ClaimLabels, MatchedStatement, RelationClass, StatedClaim,
 };
-use brain_planner::executor::{
-    RecallEvidence, RecalledFacet, RecalledWalk, WalkCompletion, WalkPath, WalkStop,
-};
+use brain_planner::executor::{RecallEvidence, RecalledWalk, WalkCompletion, WalkPath, WalkStop};
 use brain_protocol::ops::memory::{
     Capped, ClaimCurrencyWire, ClaimKindWire, ClaimRelationWire, ClaimSourceWire, ClaimSources,
-    ClaimValueWire, EntityRefWire, EvidenceBoundError, FacetKeyKindWire, FacetKeyWire,
-    FacetMemberWire, FacetOccurrenceWire, FacetOccurrencesWire, FacetView, Facets, HitClaim,
-    HitClaims, PathAnchorWire, PathCompletionWire, PathDirectionWire, PathEdgeWire, PathMemoryWire,
-    PathStopWire, PathView, Paths, PropertyCardinalityWire, RecallTraceEvidencePart,
-    RecallTraceWalk, RecallTraceWalkDepth, RecallTraceWalkPath, RecallTraceWalkRefusals,
-    RecallTraceWalkStop, RelationClassWire, MAX_FACETS, MAX_PATHS,
+    ClaimValueWire, EntityRefWire, EvidenceBoundError, HitClaim, HitClaims, PathAnchorWire,
+    PathCompletionWire, PathDirectionWire, PathEdgeWire, PathMemoryWire, PathStopWire, PathView,
+    Paths, PropertyCardinalityWire, RecallTraceWalk, RecallTraceWalkDepth, RecallTraceWalkPath,
+    RecallTraceWalkRefusals, RecallTraceWalkStop, RelationClassWire, MAX_PATHS,
 };
 
 /// The claims of one hit: each matched statement the executor described, in
@@ -40,29 +40,6 @@ pub fn hit_claims(evidence: &RecallEvidence, matched: Vec<MatchedStatement>) -> 
         let claim = evidence.claim(statement.statement)?;
         stated_claim(claim, statement.subject, &statement.text, evidence.labels())
     }))
-}
-
-/// The frame's facets, or the part a fault left out: facets the executor could
-/// not read, or read but could not fit the wire's bounds, are omitted whole.
-pub fn frame_facets(evidence: &RecallEvidence) -> (Facets, Vec<RecallTraceEvidencePart>) {
-    let mut omitted = Vec::new();
-    if evidence.omitted().claims {
-        omitted.push(RecallTraceEvidencePart::Claims);
-    }
-    let facets = if evidence.omitted().facets {
-        omitted.push(RecallTraceEvidencePart::Facets);
-        Facets::default()
-    } else {
-        match facet_views(evidence) {
-            Ok(facets) => facets,
-            Err(error) => {
-                tracing::warn!(error = %error, "recall facets exceed the wire bounds; facets omitted");
-                omitted.push(RecallTraceEvidencePart::Facets);
-                Facets::default()
-            }
-        }
-    };
-    (facets, omitted)
 }
 
 /// The frame's graph paths, complete before partial and by descending score,
@@ -210,98 +187,6 @@ fn path_view(
         path.score() as f32,
         u8::try_from(path.truncated_steps()).unwrap_or(u8::MAX),
     ))
-}
-
-fn facet_views(evidence: &RecallEvidence) -> Result<Facets, EvidenceBoundError> {
-    let mut views = Capped::<FacetView, MAX_FACETS>::default();
-    for facet in evidence.facets().facets() {
-        let Some(key) = facet_key(facet.key(), evidence.labels()) else {
-            continue;
-        };
-        if views.try_push(facet_view(facet, key, evidence)?).is_err() {
-            break;
-        }
-    }
-    Facets::new(views)
-}
-
-fn facet_view(
-    facet: &RecalledFacet,
-    key: FacetKeyWire,
-    evidence: &RecallEvidence,
-) -> Result<FacetView, EvidenceBoundError> {
-    let labels = evidence.labels();
-    let holder = entity_ref(facet.holder(), labels);
-    let mut members = Capped::default();
-    let mut unlisted = 0u32;
-    for member in facet.members() {
-        let listed = member_claim(member, facet.holder(), labels).map(|claim| FacetMemberWire {
-            claim,
-            occurrences: Capped::first_of(member.occurrences.iter().filter_map(|occurrence| {
-                Some(FacetOccurrenceWire {
-                    memory_id: occurrence.memory.raw(),
-                    session_ordinal: labels.ordinal(occurrence.memory),
-                    at_unix_nanos: occurrence.at_unix_nanos,
-                    quote: evidence.facets().quote(occurrence.memory)?.clone(),
-                })
-            })),
-        });
-        if !listed.is_some_and(|listed| members.try_push(listed).is_ok()) {
-            unlisted += 1;
-        }
-    }
-    let total = facet
-        .total()
-        .saturating_sub(if facet.truncated() { 0 } else { unlisted });
-    let view = FacetView::new(holder, key, members, total, facet.truncated())?;
-    Ok(match facet.occurrence_counts() {
-        Some(counts) => view.with_occurrences(FacetOccurrencesWire {
-            occurrences: counts.occurrences,
-            open_ended: counts.open_ended,
-            possibly_restated: counts.possibly_restated,
-        }),
-        None => view,
-    })
-}
-
-fn facet_key(key: &FacetKey, labels: &ClaimLabels) -> Option<FacetKeyWire> {
-    Some(match key {
-        FacetKey::Relation(senses) => FacetKeyWire {
-            label: labels.relation(*senses.senses().first()?)?.label.clone(),
-            kind: FacetKeyKindWire::Relation,
-        },
-        FacetKey::Class(class) => FacetKeyWire {
-            label: labels.class(*class)?.to_owned(),
-            kind: FacetKeyKindWire::Class,
-        },
-        FacetKey::Holds(holds) => FacetKeyWire {
-            label: labels.relation(holds.id())?.label.clone(),
-            kind: FacetKeyKindWire::Holds,
-        },
-    })
-}
-
-/// A facet member as a claim of `holder`: affirming, as every member is, and
-/// sourced by the memories of its listed occurrences.
-fn member_claim(member: &FacetMember, holder: EntityId, labels: &ClaimLabels) -> Option<HitClaim> {
-    let holder_ref = entity_ref(holder, labels);
-    let sources: Vec<MemoryId> = member
-        .occurrences
-        .iter()
-        .map(|occurrence| occurrence.memory)
-        .collect();
-    Some(HitClaim {
-        subject_text: holder_ref.name.clone().unwrap_or_default(),
-        holder: Some(holder_ref),
-        relation: relation(member.predicate, labels)?,
-        value: claim_value(&member.value, "", labels),
-        polarity: brain_core::nodes::Polarity::Positive,
-        modality: claim_modality(member.modality),
-        kind: claim_kind(member.kind),
-        event_at_unix_nanos: member.event_at_unix_nanos,
-        currency: currency(member.currency),
-        sources: claim_sources(u32::try_from(sources.len()).ok()?, &sources, labels)?,
-    })
 }
 
 fn stated_claim(

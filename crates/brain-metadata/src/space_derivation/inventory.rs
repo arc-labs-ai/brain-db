@@ -765,7 +765,7 @@ impl<'a> ScopedRecallInventory<'a> {
         budget: &mut InventoryBudget,
     ) -> Result<Vec<EntityId>, InventoryLookupError> {
         budget.probe()?;
-        let Some(holds) = crate::facet::HoldsPredicate::resolve(self.txn)? else {
+        let Some(holds) = crate::sets::HoldsPredicate::resolve(self.txn)? else {
             return Ok(Vec::new());
         };
         let step = StepRead::new(self.txn, self.scope, at, self.admits_source);

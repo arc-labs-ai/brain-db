@@ -8,6 +8,8 @@
 //!   tagged with one class;
 //! - [`SetKey::Between`] — the relation senses the holder has with one value
 //!   entity;
+//! - [`SetKey::RelationOf`] — the subjects of the claims under one relation
+//!   sense whose object is the holder: the holder's set in the object role;
 //! - [`SetKey::Occurrences`] — the occurrences of one event sense the holder
 //!   took part in, one member per occurrence however often it was told;
 //! - [`SetKey::OccurrencesOfClass`] — the holder's occurrences whose theme is
@@ -71,6 +73,7 @@ const KIND_CLASS: u8 = 1;
 const KIND_BETWEEN: u8 = 2;
 const KIND_OCCURRENCES: u8 = 3;
 const KIND_OCCURRENCES_OF_CLASS: u8 = 4;
+const KIND_RELATION_OF: u8 = 5;
 
 const MEMBER_ENTITY: u8 = 0;
 const MEMBER_VALUE: u8 = 1;
@@ -91,6 +94,9 @@ pub enum SetKey {
     Occurrences(PredicateId),
     /// The holder's occurrences whose theme is tagged with one class.
     OccurrencesOfClass(EntityTypeId),
+    /// The subject entities of the claims under one relation sense whose
+    /// object is the holder.
+    RelationOf(PredicateId),
 }
 
 impl SetKey {
@@ -101,6 +107,7 @@ impl SetKey {
             Self::Between(_) => KIND_BETWEEN,
             Self::Occurrences(_) => KIND_OCCURRENCES,
             Self::OccurrencesOfClass(_) => KIND_OCCURRENCES_OF_CLASS,
+            Self::RelationOf(_) => KIND_RELATION_OF,
         }
     }
 
@@ -108,7 +115,9 @@ impl SetKey {
     fn prefix(self) -> ([u8; 16], usize) {
         let mut bytes = [0u8; 16];
         match self {
-            Self::Relation(predicate) | Self::Occurrences(predicate) => {
+            Self::Relation(predicate)
+            | Self::Occurrences(predicate)
+            | Self::RelationOf(predicate) => {
                 bytes[..4].copy_from_slice(&predicate.raw().to_be_bytes());
                 (bytes, 4)
             }
@@ -121,8 +130,9 @@ impl SetKey {
     }
 
     /// Whether `member` can belong to a set under this key: a relation or
-    /// class set gathers values, a between set gathers relation senses, an
-    /// occurrence set gathers events.
+    /// class set gathers values, a converse relation set gathers subject
+    /// entities, a between set gathers relation senses, an occurrence set
+    /// gathers events.
     const fn admits(self, member: SetMember) -> bool {
         matches!(
             (self, member),
@@ -130,6 +140,7 @@ impl SetKey {
                 Self::Relation(_) | Self::Class(_),
                 SetMember::Entity(_) | SetMember::Value(_)
             ) | (Self::Between(_), SetMember::Relation(_))
+                | (Self::RelationOf(_), SetMember::Entity(_))
                 | (
                     Self::Occurrences(_) | Self::OccurrencesOfClass(_),
                     SetMember::Event(_) | SetMember::OpenEnded(_) | SetMember::PossiblyRestated(_)
@@ -288,6 +299,10 @@ impl SetEntry {
                     _ => None,
                 }
             }
+            SetKey::RelationOf(_) => {
+                let bytes: [u8; 16] = tail[5..].try_into().ok()?;
+                (tail[4] == MEMBER_ENTITY).then(|| SetMember::Entity(EntityId::from_bytes(bytes)))
+            }
             SetKey::Occurrences(_) | SetKey::OccurrencesOfClass(_) => {
                 let event = EventId::from_bytes(tail[5..].try_into().ok()?);
                 match tail[4] {
@@ -445,7 +460,8 @@ pub struct SetRow {
 }
 
 /// One set's members in member order, read one row at a time, so several
-/// sets of one holder can be walked in step: a union or a merge-join.
+/// sets of one holder can be walked in step: a union or a merge-join
+/// ([`crate::sets`]).
 pub struct SetCursor<'t> {
     key: SetKey,
     rows: redb::Range<'t, SetMemberKey, u32>,
@@ -509,53 +525,6 @@ impl<'t> SetCursor<'t> {
             self.read = false;
         }
     }
-}
-
-/// The members every cursor's set holds, in member order, at most `limit` of
-/// them: a merge-join that reads each set's rows once, O(k₁ + … + kₙ).
-pub fn intersect_sets(
-    cursors: &mut [SetCursor<'_>],
-    limit: usize,
-) -> Result<Vec<SetMember>, SetReadError> {
-    let mut shared = Vec::new();
-    if cursors.is_empty() {
-        return Ok(shared);
-    }
-    'members: while shared.len() < limit {
-        let mut greatest: Option<SetMember> = None;
-        for cursor in cursors.iter_mut() {
-            match cursor.peek()? {
-                Some(row) => {
-                    if greatest.is_none_or(|greatest| row.member > greatest) {
-                        greatest = Some(row.member);
-                    }
-                }
-                None => break 'members,
-            }
-        }
-        let Some(greatest) = greatest else {
-            break;
-        };
-        let mut all = true;
-        for cursor in cursors.iter_mut() {
-            while let Some(row) = cursor.peek()? {
-                if row.member >= greatest {
-                    break;
-                }
-                cursor.advance();
-            }
-            if cursor.peek()?.map(|row| row.member) != Some(greatest) {
-                all = false;
-            }
-        }
-        if all {
-            shared.push(greatest);
-            for cursor in cursors.iter_mut() {
-                cursor.advance();
-            }
-        }
-    }
-    Ok(shared)
 }
 
 /// `holder`'s members under `key` in `scope` after `after` (exclusive, `None`
@@ -928,38 +897,6 @@ mod tests {
             rest.iter().map(|row| row.member).collect::<Vec<_>>(),
             vec![sense(3)]
         );
-    }
-
-    /// Two sets of one holder intersect by a merge-join on the member: only
-    /// members both hold, in member order, each set's rows read once.
-    #[test]
-    fn two_sets_of_a_holder_intersect_on_their_shared_members() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = fresh_db(&dir);
-        let class = SetKey::Class(EntityTypeId::from(4));
-        for byte in [2u8, 3, 5, 8] {
-            let entry = SetEntry::new(relation(1), SetMember::Entity(entity(byte))).unwrap();
-            file(&db, scope(), entity(1), entry, claim(byte), true);
-        }
-        for byte in [3u8, 4, 8, 9] {
-            let entry = SetEntry::new(class, SetMember::Entity(entity(byte))).unwrap();
-            file(&db, scope(), entity(1), entry, claim(100 + byte), true);
-        }
-        let rtxn = db.begin_read().unwrap();
-        let table = rtxn.open_table(SET_MEMBERS_TABLE).unwrap();
-        let mut cursors = vec![
-            SetCursor::open(&table, scope(), entity(1), relation(1)).unwrap(),
-            SetCursor::open(&table, scope(), entity(1), class).unwrap(),
-        ];
-        assert_eq!(
-            intersect_sets(&mut cursors, usize::MAX).unwrap(),
-            vec![SetMember::Entity(entity(3)), SetMember::Entity(entity(8))]
-        );
-        let mut empty = vec![
-            SetCursor::open(&table, scope(), entity(1), relation(1)).unwrap(),
-            SetCursor::open(&table, scope(), entity(1), relation(2)).unwrap(),
-        ];
-        assert!(intersect_sets(&mut empty, usize::MAX).unwrap().is_empty());
     }
 
     /// A member's claims are one range, and purging a space erases its rows

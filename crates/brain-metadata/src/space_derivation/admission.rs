@@ -25,8 +25,8 @@ use crate::entity::ops::{
     AssertionEntityResolution, NamedBy, OPEN_ASSERTION_ENTITY_TYPE,
 };
 use crate::entity::partial_names::{entity_named_in_part, PartialName};
-use crate::facet::HoldsPredicate;
 use crate::schema::declared::{ActiveVocabulary, PredicateMatch};
+use crate::sets::HoldsPredicate;
 use crate::tables::entity_mention::{EntityKeys, NameTag, SubjectId};
 use crate::StatementWriteTransaction;
 

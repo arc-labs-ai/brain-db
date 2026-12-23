@@ -20,13 +20,13 @@
 //!   without it.
 //! - A recalled holding carries its holder, relation class, entity value with
 //!   its classes, currency and citing memories; a cue binding a holder and a
-//!   class returns the holder's members as a facet, and a facet past its
-//!   member cap is truncated with its total kept, never omitted.
+//!   class returns the holder's members as a set, one member per value, and a
+//!   large set keeps its exact total within one response payload.
 
 use brain_core::nodes::{Modality, Polarity};
 use brain_protocol::ops::memory::{
-    ClaimCurrencyWire, ClaimValueWire, FacetKeyKindWire, HitClaim, RelationClassWire,
-    MAX_FACET_MEMBERS,
+    encoded_len, ClaimCurrencyWire, ClaimValueWire, HitClaim, RelationClassWire,
+    SetReadingKindWire, SetView,
 };
 use brain_protocol::ops::statement::StatementView;
 
@@ -564,51 +564,70 @@ async fn named_turtles(count: usize) -> Lab {
     lab
 }
 
+/// The frame's set of `holder` with a kept class span.
+fn class_set(recalled: &Recalled, holder: [u8; 16]) -> &SetView {
+    recalled
+        .frame
+        .sets
+        .iter()
+        .find(|set| {
+            set.holder().id == holder
+                && set.spans().iter().any(|span| {
+                    !span.relaxed
+                        && span
+                            .readings
+                            .iter()
+                            .any(|reading| reading.kind == SetReadingKindWire::Class)
+                })
+        })
+        .unwrap_or_else(|| panic!("Nate's turtles set: {:?}", recalled.frame.sets))
+}
+
+fn omitted_evidence(recalled: &Recalled) -> usize {
+    recalled
+        .frame
+        .trace
+        .as_ref()
+        .map_or(0, |trace| trace.diagnostics.omitted_evidence.len())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_cue_binding_a_holder_and_a_class_returns_the_holders_members_as_a_current_sourced_facet()
-{
+async fn a_cue_binding_a_holder_and_a_class_returns_the_holders_members_as_a_current_sourced_set() {
     let mut lab = named_turtles(2).await;
     let nate = lab.entity("Nate").await.entity_id;
     let recalled = lab.recall("Which turtles does Nate have?").await;
-    let facet = recalled
-        .frame
-        .facets
+    let set = class_set(&recalled, nate);
+    assert!(set
+        .spans()
         .iter()
-        .find(|facet| facet.holder().id == nate && facet.key().kind == FacetKeyKindWire::Class)
-        .unwrap_or_else(|| panic!("Nate's turtles facet: {:?}", recalled.frame.facets));
-    assert_eq!(facet.key().label, "turtle");
-    assert!(!facet.truncated());
-    assert_eq!(facet.total() as usize, facet.members().len());
-    // A member is one value: each turtle is one member, held and fed, shown
-    // through either claim.
-    let mut turtles: Vec<[u8; 16]> = facet
+        .flat_map(|span| &span.readings)
+        .any(|reading| reading.label == "turtle"));
+    assert_eq!(set.truncation(), None);
+    assert_eq!(set.total() as usize, set.members().len());
+    // A member is a value: each turtle is one member, whether told through
+    // its feeding, its holding or both.
+    let mut turtles: Vec<[u8; 16]> = set
         .members()
         .iter()
-        .filter_map(|member| match &member.claim.value {
+        .filter_map(|member| match &member.claim().value {
             ClaimValueWire::Entity { entity, .. } => Some(entity.id),
             _ => None,
         })
         .collect();
     turtles.sort_unstable();
+    assert_eq!(turtles.len(), 2, "{set:?}");
     turtles.dedup();
-    assert_eq!(turtles.len(), 2, "{facet:?}");
-    assert_eq!(facet.members().len(), 2, "{facet:?}");
-    for member in facet.members() {
+    assert_eq!(turtles.len(), 2, "one member per turtle: {set:?}");
+    for member in set.members() {
         assert_eq!(
-            member.claim.currency,
+            member.claim().currency,
             ClaimCurrencyWire::Current,
             "{member:?}"
         );
-        assert_eq!(member.claim.sources.count(), 1, "{member:?}");
-        assert_eq!(member.occurrences.len(), 1, "{member:?}");
+        assert_eq!(member.claim().sources.count(), 1, "{member:?}");
+        assert_eq!(member.occurrences().len(), 1, "{member:?}");
     }
-    let omitted = recalled
-        .frame
-        .trace
-        .as_ref()
-        .map(|trace| trace.diagnostics.omitted_evidence.clone())
-        .unwrap_or_default();
-    assert!(omitted.is_empty(), "{omitted:?}");
+    assert_eq!(omitted_evidence(&recalled), 0);
     for turtle in ["Shell0", "Shell1"] {
         affirmed_holding(&mut lab, "Nate", turtle).await;
     }
@@ -616,27 +635,29 @@ async fn a_cue_binding_a_holder_and_a_class_returns_the_holders_members_as_a_cur
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_facet_past_its_member_cap_is_truncated_with_its_total_and_never_omitted() {
-    let count = MAX_FACET_MEMBERS + 2;
+async fn a_large_set_keeps_its_exact_total_within_one_payload_and_is_never_omitted() {
+    let count = 34;
     let mut lab = named_turtles(count).await;
     let nate = lab.entity("Nate").await.entity_id;
     let recalled = lab.recall("Which turtles does Nate have?").await;
-    let facet = recalled
-        .frame
-        .facets
-        .iter()
-        .find(|facet| facet.holder().id == nate && facet.key().kind == FacetKeyKindWire::Class)
-        .unwrap_or_else(|| panic!("Nate's turtles facet: {:?}", recalled.frame.facets));
-    assert_eq!(facet.members().len(), MAX_FACET_MEMBERS);
-    assert!(facet.total() as usize >= count, "{}", facet.total());
-    assert!(facet.truncated());
-    let omitted = recalled
-        .frame
-        .trace
-        .as_ref()
-        .map(|trace| trace.diagnostics.omitted_evidence.clone())
-        .unwrap_or_default();
-    assert!(omitted.is_empty(), "{omitted:?}");
+    let set = class_set(&recalled, nate);
+    assert_eq!(set.total() as usize, count, "{}", set.total());
+    assert!(set.members().len() <= count);
+    assert_eq!(
+        set.truncation().is_none(),
+        set.members().len() == count,
+        "a listing is marked exactly when it is short"
+    );
+    let mut rest = recalled.frame.clone();
+    rest.sets = Default::default();
+    assert!(
+        encoded_len(&rest)
+            + encoded_len(&recalled.frame.sets)
+            + brain_ops::handlers::recall::RECALL_ENVELOPE_RESERVE_BYTES
+            <= brain_protocol::MAX_PAYLOAD_BYTES,
+        "the frame with its sets fits one payload"
+    );
+    assert_eq!(omitted_evidence(&recalled), 0);
     lab.stop().await;
 }
 

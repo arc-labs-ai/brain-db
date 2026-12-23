@@ -221,7 +221,7 @@ pub const SPACE_SAID_AT_KEY_LEN: usize = 4 + 16 + 8 + 16;
 
 /// When a memory's source says it was said, as one instant: an instant as
 /// stated, a calendar time shifted by its written UTC offset, and a calendar
-/// time with no offset read as UTC (the same rule said-at ordering and facet
+/// time with no offset read as UTC (the same rule said-at ordering and set
 /// dating use). `None` when the source names no time or the instant falls
 /// outside the signed 64-bit nanosecond range (years 1677 to 2262).
 #[must_use]

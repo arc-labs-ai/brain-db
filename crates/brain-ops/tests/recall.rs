@@ -76,8 +76,8 @@ use brain_planner::executor::{QueryDeadline, QueryExecutionError};
 use brain_protocol::envelope::request::{ForgetMode, MemoryKindWire, RecallRequest};
 use brain_protocol::envelope::response::RecallResponseFrame;
 use brain_protocol::ops::memory::{
-    ClaimCurrencyWire, ClaimKindWire, ClaimSourceWire, ClaimValueWire, FacetKeyKindWire,
-    RelationClassWire, MAX_FACET_MEMBERS, MAX_FRAME_OCCURRENCES,
+    ClaimCurrencyWire, ClaimKindWire, ClaimSourceWire, ClaimValueWire, MemberEvidenceWire,
+    MemberRoleWire, RelationClassWire, SetReadingKindWire,
 };
 use brain_protocol::ops::memory::{
     MultihopRecallTrace, RecallTraceAdmission, RecallTraceLane, RecallTraceRefusal,
@@ -2712,31 +2712,44 @@ async fn interests(corpus: &Corpus, count: usize) -> Vec<MemoryId> {
 }
 
 #[test]
-fn a_cue_naming_a_holder_and_a_relation_returns_the_holders_members_as_a_facet() {
+fn a_cue_naming_a_holder_and_a_relation_returns_the_holders_members_as_a_set() {
     run_in_glommio(|| async {
         let corpus = Corpus::new();
         let sources = interests(&corpus, 2).await;
 
         let frame = corpus.recall(request(QUESTION, ""), None).await.unwrap();
-        assert_eq!(frame.facets.len(), 1);
-        let facet = &frame.facets[0];
-        assert_eq!(facet.holder().name.as_deref(), Some(NAME));
-        assert_eq!(facet.key().label, RELATION);
-        assert_eq!(facet.key().kind, FacetKeyKindWire::Relation);
-        assert_eq!(facet.total(), 2);
-        assert!(!facet.truncated());
-        let mut told: Vec<u128> = facet
+        assert_eq!(frame.sets.len(), 1);
+        let set = &frame.sets[0];
+        assert_eq!(set.holder().name.as_deref(), Some(NAME));
+        assert_eq!(set.spans().len(), 1);
+        assert!(!set.spans()[0].relaxed);
+        assert_eq!(set.spans()[0].readings[0].label, RELATION);
+        assert_eq!(
+            set.spans()[0].readings[0].kind,
+            SetReadingKindWire::Relation
+        );
+        assert_eq!(set.total(), 2);
+        assert_eq!(set.truncation(), None);
+        let mut told: Vec<u128> = set
             .members()
             .iter()
             .map(|member| {
-                assert_eq!(member.claim.currency, ClaimCurrencyWire::Current);
-                assert_eq!(member.claim.relation.label, RELATION);
-                assert_eq!(member.occurrences.len(), 1);
-                assert!(member.occurrences[0]
-                    .quote
-                    .as_str()
-                    .starts_with("He enjoyed topic"));
-                member.occurrences[0].memory_id
+                assert_eq!(member.claim().currency, ClaimCurrencyWire::Current);
+                assert_eq!(member.claim().relation.label, RELATION);
+                assert_eq!(member.role(), MemberRoleWire::Object);
+                assert_eq!(member.occurrences().len(), 1);
+                assert_eq!(member.occurrence_total(), 1);
+                let memory = member.occurrences()[0].memory_id;
+                match member.evidence() {
+                    MemberEvidenceWire::Hit { rank } => {
+                        assert_eq!(frame.memories[*rank as usize].memory_id, memory);
+                    }
+                    MemberEvidenceWire::Quote { memory_id, text } => {
+                        assert_eq!(*memory_id, memory);
+                        assert!(text.as_str().starts_with("He enjoyed topic"));
+                    }
+                }
+                memory
             })
             .collect();
         told.sort_unstable();
@@ -2746,32 +2759,80 @@ fn a_cue_naming_a_holder_and_a_relation_returns_the_holders_members_as_a_facet()
 
         let unheld = corpus.recall(request(RELATION, ""), None).await.unwrap();
         assert!(
-            unheld.facets.is_empty(),
-            "a cue binding no holder plans no facet"
+            unheld.sets.is_empty(),
+            "a cue binding no holder plans no set"
         );
     });
 }
 
+fn cbor_len<T: serde::Serialize>(value: &T) -> usize {
+    brain_protocol::ops::memory::encoded_len(value)
+}
+
+/// The encoded frame as it would be sent without its sets.
+fn without_sets(frame: &RecallResponseFrame) -> usize {
+    let mut rest = frame.clone();
+    rest.sets = Default::default();
+    cbor_len(&rest)
+}
+
 #[test]
-fn a_facet_lists_at_most_its_member_cap_and_counts_every_member() {
+fn a_set_larger_than_the_page_lists_every_member_past_it_with_an_exact_total() {
     run_in_glommio(|| async {
         let corpus = Corpus::new();
-        interests(&corpus, MAX_FACET_MEMBERS + 8).await;
+        let count = 120;
+        interests(&corpus, count).await;
 
         let frame = corpus.recall(request(QUESTION, ""), None).await.unwrap();
-        assert_eq!(frame.facets.len(), 1);
-        let facet = &frame.facets[0];
-        assert_eq!(facet.members().len(), MAX_FACET_MEMBERS);
-        assert_eq!(facet.total() as usize, MAX_FACET_MEMBERS + 8);
-        assert!(facet.truncated());
-        let occurrences: usize = frame
-            .facets
-            .iter()
-            .flat_map(|facet| facet.members())
-            .map(|member| member.occurrences.len())
-            .sum();
-        assert!(occurrences <= MAX_FRAME_OCCURRENCES);
+        assert_eq!(frame.sets.len(), 1);
+        let set = &frame.sets[0];
+        assert_eq!(set.total() as usize, count, "the total counts every member");
+        assert_eq!(set.members().len(), count, "the payload holds them all");
+        assert_eq!(set.truncation(), None);
     });
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(12))]
+
+    /// Whatever the set's size and the page's, the frame with its sets fits
+    /// one response payload beside the envelope reserve, the total stays
+    /// exact, and a listing is marked exactly when it is short.
+    #[test]
+    fn a_frame_with_its_sets_fits_one_payload_and_marks_exactly_a_short_listing(
+        count in 2usize..120,
+        max_results in 1u32..8,
+    ) {
+        run_in_glommio(move || async move {
+            let corpus = Corpus::new();
+            interests(&corpus, count).await;
+            let frame = corpus
+                .recall(
+                    RecallRequest {
+                        max_results,
+                        ..request(QUESTION, "")
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(
+                without_sets(&frame)
+                    + cbor_len(&frame.sets)
+                    + brain_ops::handlers::recall::RECALL_ENVELOPE_RESERVE_BYTES
+                    <= brain_protocol::MAX_PAYLOAD_BYTES
+            );
+            assert_eq!(frame.sets.len(), 1);
+            for set in frame.sets.iter() {
+                assert_eq!(set.total() as usize, count);
+                let full = set.members().len() == count
+                    && set.members().iter().all(|member| {
+                        member.occurrences().len() as u32 == member.occurrence_total()
+                    });
+                assert_eq!(set.truncation().is_none(), full, "{set:?}");
+            }
+        });
+    }
 }
 
 impl Corpus {
@@ -2805,7 +2866,7 @@ impl Corpus {
     }
 }
 
-#[path = "recall/facets.rs"]
-mod facets;
 #[path = "recall/said_at_window.rs"]
 mod said_at_window;
+#[path = "recall/sets.rs"]
+mod sets;

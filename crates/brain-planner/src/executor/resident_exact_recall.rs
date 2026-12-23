@@ -1630,7 +1630,7 @@ pub struct ExactRecallOutput {
 }
 
 impl ExactRecallOutput {
-    /// What the hits' matched statements and the planned facets state; empty
+    /// What the hits' matched statements and the planned sets state; empty
     /// for a recall read without a pinned recall read.
     pub fn take_evidence(&mut self) -> RecallEvidence {
         std::mem::take(&mut self.evidence)

@@ -2,13 +2,13 @@ use brain_core::nodes::{Modality, Polarity};
 use brain_protocol::codec::opcode::Opcode;
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::{
-    AnswerShapeWire, Capped, ClaimCurrencyWire, ClaimKindWire, ClaimRelationWire, ClaimSourceWire,
-    ClaimSources, ClaimValueWire, EntityRefWire, EvidenceBoundError, FacetKeyKindWire,
-    FacetKeyWire, FacetMemberWire, FacetOccurrenceWire, FacetOccurrencesWire, FacetView, Facets,
-    HitClaim, HitClaims, MatchedQuestion, MatchedQuestionSourceWire, MemoryKindWire, MemoryResult,
-    OccurrenceQuote, PropertyCardinalityWire, RecallResponseFrame, RelationClassWire,
-    RetrieverNameWire, ShapeDispositionWire, MAX_FACETS, MAX_FACET_MEMBERS, MAX_HIT_CLAIMS,
-    MAX_MEMBER_OCCURRENCES, MAX_OCCURRENCE_QUOTE_BYTES,
+    encoded_len, AnswerShapeWire, Capped, ClaimCurrencyWire, ClaimKindWire, ClaimRelationWire,
+    ClaimSourceWire, ClaimSources, ClaimValueWire, EntityRefWire, EvidenceBoundError, HitClaim,
+    HitClaims, MatchedQuestion, MatchedQuestionSourceWire, MemberEvidenceWire, MemberRoleWire,
+    MemoryKindWire, MemoryResult, OccurrenceQuote, PropertyCardinalityWire, RecallResponseFrame,
+    RelationClassWire, RetrieverNameWire, SetMemberWire, SetOccurrenceWire, SetOccurrencesWire,
+    SetReadingKindWire, SetReadingWire, SetSpanWire, SetTruncationWire, SetView, Sets,
+    ShapeDispositionWire, MAX_HIT_CLAIMS, MAX_OCCURRENCE_QUOTE_BYTES,
 };
 use brain_protocol::{Known, MemoryLifecycleWire, MemoryPipelineWire, UnknownReason};
 use brain_protocol::{
@@ -57,7 +57,7 @@ fn hit(memory_id: u128) -> MemoryResult {
     }
 }
 
-fn frame(memories: Vec<MemoryResult>, facets: Facets) -> RecallResponseFrame {
+fn frame(memories: Vec<MemoryResult>, sets: Sets) -> RecallResponseFrame {
     RecallResponseFrame {
         event_result: None,
         shape: AnswerShapeWire::Passages,
@@ -73,7 +73,7 @@ fn frame(memories: Vec<MemoryResult>, facets: Facets) -> RecallResponseFrame {
         is_final: true,
         cumulative_count: memories.len() as u32,
         memories,
-        facets,
+        sets,
         paths: Default::default(),
         estimated_remaining: None,
         trace: None,
@@ -191,38 +191,68 @@ fn claim_of_every_value() -> Vec<HitClaim> {
     ]
 }
 
-fn occurrence(memory_id: u128) -> FacetOccurrenceWire {
-    FacetOccurrenceWire {
+fn occurrence(memory_id: u128) -> SetOccurrenceWire {
+    SetOccurrenceWire {
         memory_id,
         session_ordinal: Some(2),
         at_unix_nanos: Some(1_700_000_000_000_000_000),
-        quote: OccurrenceQuote::new("I won the regional tournament!".into()).unwrap(),
     }
 }
 
-fn facet(members: usize, occurrences_each: usize, total: u32, truncated: bool) -> FacetView {
-    let members = (0..members)
-        .map(|_| FacetMemberWire {
-            claim: holding_claim(),
-            occurrences: Capped::first_of((0..occurrences_each as u128).map(occurrence)),
-        })
-        .collect();
-    FacetView::new(
-        entity(0x01, "Nate", "person"),
-        FacetKeyWire {
-            label: "tournament".into(),
-            kind: FacetKeyKindWire::Class,
+fn member(occurrences: usize) -> SetMemberWire {
+    SetMemberWire::new(
+        holding_claim(),
+        MemberRoleWire::Object,
+        (0..occurrences as u128).map(occurrence).collect(),
+        u32::try_from(occurrences).unwrap(),
+        MemberEvidenceWire::Quote {
+            memory_id: 0,
+            text: OccurrenceQuote::new("The clinic stocks the infusion pump.".into()).unwrap(),
         },
-        Capped::new(members).unwrap(),
-        total,
-        truncated,
     )
-    .expect("facet total agrees with its members")
+    .expect("a member quoting its first occurrence")
+}
+
+fn spans() -> Vec<SetSpanWire> {
+    vec![
+        SetSpanWire {
+            readings: vec![SetReadingWire {
+                label: "stocks".into(),
+                kind: SetReadingKindWire::Relation,
+            }],
+            relaxed: false,
+            occurrences: None,
+        },
+        SetSpanWire {
+            readings: vec![SetReadingWire {
+                label: "device".into(),
+                kind: SetReadingKindWire::Class,
+            }],
+            relaxed: true,
+            occurrences: None,
+        },
+    ]
+}
+
+fn set_of(
+    members: usize,
+    occurrences_each: usize,
+    total: u32,
+    truncation: Option<SetTruncationWire>,
+) -> SetView {
+    SetView::new(
+        entity(0x01, "Clinic", "organization"),
+        spans(),
+        (0..members).map(|_| member(occurrences_each)).collect(),
+        total,
+        truncation,
+    )
+    .expect("set total agrees with its members")
 }
 
 /// Replaces `key` in the CBOR map at `path` (a chain of map keys and array
 /// indices) with `value`.
-fn set(payload: &mut Value, path: &[&str], key: &str, value: Value) {
+fn put(payload: &mut Value, path: &[&str], key: &str, value: Value) {
     let mut node = payload;
     for step in path {
         node = match step.parse::<usize>() {
@@ -295,7 +325,7 @@ fn recall_round_trips_claims_of_every_value_kind_and_a_hit_without_claims() {
             },
             hit(8),
         ],
-        Facets::default(),
+        Sets::default(),
     );
     let bytes = ResponseBody::Recall(expected.clone()).encode();
 
@@ -303,76 +333,84 @@ fn recall_round_trips_claims_of_every_value_kind_and_a_hit_without_claims() {
 }
 
 #[test]
-fn recall_round_trips_facets_and_omits_an_empty_facet_list() {
-    let facets =
-        Facets::new(Capped::new(vec![facet(3, 8, 3, false), facet(2, 4, 40, true)]).unwrap())
-            .unwrap();
-    let expected = frame(vec![hit(7)], facets);
+fn recall_round_trips_sets_and_omits_an_empty_set_list() {
+    let sets = Sets::new(vec![
+        set_of(3, 8, 3, None),
+        set_of(2, 4, 40, Some(SetTruncationWire::Budget)),
+        set_of(1, 1, 7, Some(SetTruncationWire::Deadline)),
+    ]);
+    let expected = frame(vec![hit(7)], sets);
     let bytes = ResponseBody::Recall(expected.clone()).encode();
     assert_eq!(decode_frame(&bytes), expected);
 
-    let without = payload(frame(vec![hit(7)], Facets::default()));
+    let without = payload(frame(vec![hit(7)], Sets::default()));
     assert!(
         without
             .as_map()
             .unwrap()
             .iter()
-            .all(|(key, _)| key.as_text() != Some("facets")),
-        "an empty facet list is omitted from the wire"
+            .all(|(key, _)| key.as_text() != Some("sets")),
+        "an empty set list is omitted from the wire"
     );
-    assert!(decode_frame(&encode_value(&without)).facets.is_empty());
+    assert!(decode_frame(&encode_value(&without)).sets.is_empty());
 }
 
 #[test]
-fn a_facets_occurrence_counts_round_trip_and_are_omitted_when_absent() {
-    let counted = facet(2, 1, 2, false).with_occurrences(FacetOccurrencesWire {
+fn a_set_lists_any_number_of_members_and_occurrences_the_frame_carries() {
+    let large = Sets::new(vec![set_of(200, 40, 200, None); 12]);
+    let expected = frame(vec![hit(7)], large);
+    let bytes = ResponseBody::Recall(expected.clone()).encode();
+    assert_eq!(decode_frame(&bytes), expected);
+}
+
+#[test]
+fn a_spans_occurrence_counts_round_trip_and_are_omitted_when_absent() {
+    let counts = SetOccurrencesWire {
         occurrences: 3,
         open_ended: 1,
         possibly_restated: 1,
-    });
-    let expected = frame(
-        vec![hit(7)],
-        Facets::new(Capped::new(vec![counted, facet(1, 1, 1, false)]).unwrap()).unwrap(),
-    );
+    };
+    let mut counted = spans();
+    counted[0].occurrences = Some(counts);
+    let set = SetView::new(
+        entity(0x01, "Clinic", "organization"),
+        counted,
+        vec![member(1)],
+        1,
+        None,
+    )
+    .unwrap();
+    let expected = frame(vec![hit(7)], Sets::new(vec![set]));
     let bytes = ResponseBody::Recall(expected.clone()).encode();
     let decoded = decode_frame(&bytes);
     assert_eq!(decoded, expected);
-    let occurrences: Vec<_> = decoded.facets.iter().map(FacetView::occurrences).collect();
-    assert_eq!(
-        occurrences,
-        vec![
-            Some(FacetOccurrencesWire {
-                occurrences: 3,
-                open_ended: 1,
-                possibly_restated: 1,
-            }),
-            None,
-        ]
-    );
-    let wire = payload(expected);
-    let facets = wire
-        .as_map()
-        .unwrap()
+    let occurrences: Vec<_> = decoded.sets[0]
+        .spans()
         .iter()
-        .find(|(key, _)| key.as_text() == Some("facets"))
-        .unwrap()
-        .1
-        .as_array()
-        .unwrap();
-    let has_occurrences = |facet: &Value| {
-        facet
-            .as_map()
+        .map(|span| span.occurrences)
+        .collect();
+    assert_eq!(occurrences, vec![Some(counts), None]);
+    let wire = payload(expected);
+    let field = |map: &Value, name: &str| {
+        map.as_map()
             .unwrap()
             .iter()
-            .any(|(key, _)| key.as_text() == Some("occurrences"))
+            .find(|(key, _)| key.as_text() == Some(name))
+            .map(|(_, value)| value.clone())
     };
-    assert!(has_occurrences(&facets[0]));
-    assert!(!has_occurrences(&facets[1]), "absent counts are omitted");
+    let sets = field(&wire, "sets").unwrap();
+    let spans = field(&sets.as_array().unwrap()[0], "spans").unwrap();
+    let spans = spans.as_array().unwrap();
+    assert!(field(&spans[0], "occurrences").is_some());
+    assert!(
+        field(&spans[1], "occurrences").is_none(),
+        "absent counts are omitted"
+    );
 }
 
 #[test]
 fn recall_rejects_an_omitted_claims_key() {
-    let mut payload = payload(frame(vec![hit(7)], Facets::default()));
+    let mut payload = payload(frame(vec![hit(7)], Sets::default()));
     let hit_map = payload
         .as_map_mut()
         .unwrap()
@@ -401,10 +439,10 @@ fn recall_refuses_a_hit_with_more_claims_than_the_cap() {
             claims: HitClaims::new(vec![holding_claim()]).unwrap(),
             ..hit(7)
         }],
-        Facets::default(),
+        Sets::default(),
     ));
     let one = at(&payload, &["memories", "0", "claims", "0"]);
-    set(
+    put(
         &mut payload,
         &["memories", "0"],
         "claims",
@@ -449,9 +487,9 @@ fn claim_sources_list_exactly_the_first_three_of_their_count() {
             claims: HitClaims::new(vec![holding_claim()]).unwrap(),
             ..hit(7)
         }],
-        Facets::default(),
+        Sets::default(),
     ));
-    set(
+    put(
         &mut payload,
         &["memories", "0", "claims", "0", "sources"],
         "count",
@@ -462,90 +500,90 @@ fn claim_sources_list_exactly_the_first_three_of_their_count() {
 }
 
 #[test]
-fn a_facet_total_must_cover_its_members_and_match_when_untruncated() {
-    let members = || Capped::new(vec![facet(1, 1, 1, false).members()[0].clone()]).unwrap();
-    let holder = || entity(0x01, "Nate", "person");
-    let key = || FacetKeyWire {
-        label: "won".into(),
-        kind: FacetKeyKindWire::Relation,
-    };
-    assert!(FacetView::new(holder(), key(), members(), 1, false).is_ok());
-    assert!(FacetView::new(holder(), key(), members(), 9, true).is_ok());
-    for (total, truncated) in [(2, false), (0, false), (0, true)] {
+fn a_set_total_must_cover_its_members_and_match_when_untruncated() {
+    let members = || vec![member(1)];
+    let holder = || entity(0x01, "Clinic", "organization");
+    let budget = Some(SetTruncationWire::Budget);
+    assert!(SetView::new(holder(), spans(), members(), 1, None).is_ok());
+    assert!(SetView::new(holder(), spans(), members(), 9, budget).is_ok());
+    for (total, truncation) in [(2, None), (0, None), (0, budget)] {
         assert_eq!(
-            FacetView::new(holder(), key(), members(), total, truncated),
-            Err(EvidenceBoundError::FacetTotal {
+            SetView::new(holder(), spans(), members(), total, truncation),
+            Err(EvidenceBoundError::SetTotal {
                 total,
                 members: 1,
-                truncated
+                truncated: truncation.is_some()
             })
         );
     }
 
-    let mut payload = payload(frame(
-        vec![hit(7)],
-        Facets::new(Capped::new(vec![facet(2, 1, 2, false)]).unwrap()).unwrap(),
-    ));
-    set(
+    let mut payload = payload(frame(vec![hit(7)], Sets::new(vec![set_of(2, 1, 2, None)])));
+    put(
         &mut payload,
-        &["facets", "0"],
+        &["sets", "0"],
         "total",
         Value::Integer(3.into()),
     );
     let error = decode_error(&encode_value(&payload));
-    assert!(error.contains("facet total"), "{error}");
+    assert!(error.contains("set total"), "{error}");
 }
 
 #[test]
-fn facets_refuse_lists_over_their_caps() {
-    assert_eq!(
-        Facets::new(Capped::new(vec![facet(9, MAX_MEMBER_OCCURRENCES, 9, false)]).unwrap()),
-        Err(EvidenceBoundError::FrameOccurrences { count: 72 })
-    );
-    assert!(
-        Facets::new(Capped::new(vec![facet(8, MAX_MEMBER_OCCURRENCES, 8, false)]).unwrap()).is_ok()
-    );
-    assert!(
-        Capped::<FacetView, MAX_FACETS>::new(vec![facet(1, 1, 1, false); MAX_FACETS + 1]).is_err()
-    );
-    assert!(Capped::<FacetMemberWire, MAX_FACET_MEMBERS>::new(vec![
-        facet(1, 1, 1, false).members()
-            [0]
-        .clone();
-        MAX_FACET_MEMBERS + 1
-    ])
-    .is_err());
-
-    let base = || {
-        payload(frame(
-            vec![hit(7)],
-            Facets::new(Capped::new(vec![facet(1, 1, 1, false)]).unwrap()).unwrap(),
-        ))
+fn a_member_counts_at_least_the_occurrences_it_lists_and_quotes_one_of_them() {
+    let quote = |memory_id| MemberEvidenceWire::Quote {
+        memory_id,
+        text: OccurrenceQuote::new("stocked".into()).unwrap(),
     };
-    let mut too_many_facets = base();
-    let one = at(&too_many_facets, &["facets", "0"]);
-    set(
-        &mut too_many_facets,
-        &[],
-        "facets",
-        Value::Array(vec![one; MAX_FACETS + 1]),
+    let listed = || vec![occurrence(1), occurrence(2)];
+    assert!(SetMemberWire::new(
+        holding_claim(),
+        MemberRoleWire::Subject,
+        listed(),
+        9,
+        quote(2)
+    )
+    .is_ok());
+    assert!(SetMemberWire::new(
+        holding_claim(),
+        MemberRoleWire::Object,
+        listed(),
+        2,
+        MemberEvidenceWire::Hit { rank: 0 }
+    )
+    .is_ok());
+    assert_eq!(
+        SetMemberWire::new(
+            holding_claim(),
+            MemberRoleWire::Object,
+            listed(),
+            1,
+            quote(1)
+        ),
+        Err(EvidenceBoundError::OccurrenceTotal {
+            total: 1,
+            listed: 2
+        })
     );
-    let error = decode_error(&encode_value(&too_many_facets));
-    assert!(error.contains("at most 6"), "{error}");
+    assert_eq!(
+        SetMemberWire::new(
+            holding_claim(),
+            MemberRoleWire::Object,
+            listed(),
+            2,
+            quote(3)
+        ),
+        Err(EvidenceBoundError::QuoteSource)
+    );
 
-    let mut too_many_occurrences = base();
-    let one = at(
-        &too_many_occurrences,
-        &["facets", "0", "members", "0", "occurrences", "0"],
+    let mut payload = payload(frame(vec![hit(7)], Sets::new(vec![set_of(1, 2, 1, None)])));
+    put(
+        &mut payload,
+        &["sets", "0", "members", "0"],
+        "occurrence_total",
+        Value::Integer(1.into()),
     );
-    set(
-        &mut too_many_occurrences,
-        &["facets", "0", "members", "0"],
-        "occurrences",
-        Value::Array(vec![one; MAX_MEMBER_OCCURRENCES + 1]),
-    );
-    let error = decode_error(&encode_value(&too_many_occurrences));
-    assert!(error.contains("at most 8"), "{error}");
+    let error = decode_error(&encode_value(&payload));
+    assert!(error.contains("occurrence total"), "{error}");
 }
 
 #[test]
@@ -559,14 +597,11 @@ fn an_occurrence_quote_is_at_most_160_bytes() {
     assert_eq!(clipped.as_str().len(), MAX_OCCURRENCE_QUOTE_BYTES);
     assert_eq!(OccurrenceQuote::clipped("short").as_str(), "short");
 
-    let mut payload = payload(frame(
-        vec![hit(7)],
-        Facets::new(Capped::new(vec![facet(1, 1, 1, false)]).unwrap()).unwrap(),
-    ));
-    set(
+    let mut payload = payload(frame(vec![hit(7)], Sets::new(vec![set_of(1, 1, 1, None)])));
+    put(
         &mut payload,
-        &["facets", "0", "members", "0", "occurrences", "0"],
-        "quote",
+        &["sets", "0", "members", "0", "evidence", "quote"],
+        "text",
         Value::Text("x".repeat(MAX_OCCURRENCE_QUOTE_BYTES + 1)),
     );
     let error = decode_error(&encode_value(&payload));
@@ -667,7 +702,7 @@ fn chain_paths() -> Paths {
 
 #[test]
 fn recall_paths_round_trip_and_are_omitted_when_empty() {
-    let mut expected = frame(vec![hit(7)], Facets::default());
+    let mut expected = frame(vec![hit(7)], Sets::default());
     expected.paths = chain_paths();
     assert_eq!(
         expected.paths[0].answer(),
@@ -685,7 +720,7 @@ fn recall_paths_round_trip_and_are_omitted_when_empty() {
     let bytes = ResponseBody::Recall(expected.clone()).encode();
     assert_eq!(decode_frame(&bytes), expected);
 
-    let without = payload(frame(vec![hit(7)], Facets::default()));
+    let without = payload(frame(vec![hit(7)], Sets::default()));
     assert!(
         without
             .as_map()
@@ -726,7 +761,7 @@ fn a_path_whose_completion_disagrees_with_its_edges_is_refused() {
     assert_eq!(partial_first, Err(EvidenceBoundError::PathShape));
 
     let mut tampered = payload({
-        let mut frame = frame(vec![hit(7)], Facets::default());
+        let mut frame = frame(vec![hit(7)], Sets::default());
         frame.paths = chain_paths();
         frame
     });
@@ -745,4 +780,105 @@ fn a_path_whose_completion_disagrees_with_its_edges_is_refused() {
         ResponseBody::decode(Opcode::RecallResp, &encode_value(&tampered)).is_err(),
         "a complete path without its answer is refused on decode"
     );
+}
+
+/// A generated set: its member count, each member's occurrence count and
+/// quoted occurrence (or a page hit), and whether the deadline cut it.
+fn generated_set(members: Vec<(usize, Option<usize>)>, unlisted: u32, deadline: bool) -> SetView {
+    let listed: Vec<SetMemberWire> = members
+        .iter()
+        .enumerate()
+        .map(|(index, (occurrences, quoted))| {
+            let base = (index as u128) << 16;
+            let evidence = match quoted {
+                Some(at) => MemberEvidenceWire::Quote {
+                    memory_id: base + (*at % occurrences) as u128,
+                    text: OccurrenceQuote::new("quoted".into()).unwrap(),
+                },
+                None => MemberEvidenceWire::Hit { rank: 0 },
+            };
+            SetMemberWire::new(
+                holding_claim(),
+                MemberRoleWire::Object,
+                (0..*occurrences as u128)
+                    .map(|o| occurrence(base + o))
+                    .collect(),
+                *occurrences as u32,
+                evidence,
+            )
+            .unwrap()
+        })
+        .collect();
+    let total = listed.len() as u32 + if deadline { unlisted } else { 0 };
+    SetView::new(
+        entity(0x01, "Clinic", "organization"),
+        spans(),
+        listed,
+        total,
+        deadline.then_some(SetTruncationWire::Deadline),
+    )
+    .unwrap()
+}
+
+fn generated_sets() -> impl proptest::strategy::Strategy<Value = Vec<SetView>> {
+    use proptest::prelude::*;
+    prop::collection::vec(
+        (
+            prop::collection::vec((1usize..8, prop::option::of(0usize..8)), 0..12),
+            0u32..5,
+            any::<bool>(),
+        )
+            .prop_map(|(members, unlisted, deadline)| generated_set(members, unlisted, deadline)),
+        0..5,
+    )
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
+
+    /// Fitting never exceeds the budget, keeps a prefix of the sets, each
+    /// set's total and a prefix of its members and their occurrences, keeps
+    /// every member's quote among its listed occurrences, and marks a set
+    /// exactly when its listing is short.
+    #[test]
+    fn fitted_sets_stay_within_the_budget_and_mark_exactly_what_they_cut(
+        sets in generated_sets(),
+        budget in 0usize..6_000,
+    ) {
+        let fitted = Sets::fitted(sets.clone(), budget);
+        proptest::prop_assert!(encoded_len(&fitted) <= budget);
+        proptest::prop_assert!(fitted.len() <= sets.len());
+        for (kept, whole) in fitted.iter().zip(&sets) {
+            proptest::prop_assert_eq!(kept.holder(), whole.holder());
+            proptest::prop_assert_eq!(kept.spans(), whole.spans());
+            proptest::prop_assert_eq!(kept.total(), whole.total());
+            proptest::prop_assert!(kept.members().len() <= whole.members().len());
+            let mut complete = kept.members().len() as u32 == kept.total();
+            for (member, original) in kept.members().iter().zip(whole.members()) {
+                proptest::prop_assert_eq!(member.claim(), original.claim());
+                proptest::prop_assert_eq!(member.occurrence_total(), original.occurrence_total());
+                proptest::prop_assert_eq!(member.evidence(), original.evidence());
+                let listed = member.occurrences();
+                proptest::prop_assert!(!listed.is_empty());
+                proptest::prop_assert_eq!(listed, &original.occurrences()[..listed.len()]);
+                complete &= listed.len() as u32 == member.occurrence_total();
+            }
+            let expected = match whole.truncation() {
+                Some(SetTruncationWire::Deadline) => Some(SetTruncationWire::Deadline),
+                _ if complete => None,
+                _ => Some(SetTruncationWire::Budget),
+            };
+            proptest::prop_assert_eq!(kept.truncation(), expected);
+        }
+        // Decoding re-checks every count and quote the fitting kept.
+        let bytes = ResponseBody::Recall(frame(vec![hit(7)], fitted.clone())).encode();
+        proptest::prop_assert_eq!(decode_frame(&bytes).sets, fitted);
+    }
+
+    /// A budget the sets fit within changes nothing.
+    #[test]
+    fn sets_within_their_budget_are_kept_whole(sets in generated_sets()) {
+        let whole = Sets::new(sets.clone());
+        proptest::prop_assert_eq!(Sets::fitted(sets, encoded_len(&whole)), whole);
+    }
 }

@@ -1,7 +1,6 @@
-//! One holder's facet read within a request's budget.
+//! One holder's set read: every member listed, bounded only by the deadline.
 //!
-//! - `relation/holder_5k`: a holder with 5 000 members under one relation;
-//!   the read stops at the request's row budget and returns a truncated view.
+//! - `relation/holder_5k`: a holder with 5 000 members under one relation.
 //! - `class/holder_5k`: the same holder's 5 000 claims about entities of one
 //!   class, read under the class key.
 //! - `class/space_50k_entities`: a space holding 50 000 entities of one class
@@ -9,13 +8,14 @@
 //!   that class: the cost follows the holder's members, not the space.
 //! - `relation/space_50k_entities`: the same holder's 20 members under the
 //!   relation key in the same space.
+//! - `conjunction/holder_5k`: the 5 000-member holder's relation set joined
+//!   with its class set.
 //!
-//! Every read spends one [`FacetBudget::for_request`]: 2 048 rows, 64
-//! occurrences, 32 listed members, no deadline. After criterion, each case is
-//! timed `SAMPLES` more times and its p50, p99, rows spent and the store's
-//! bytes are printed as `facet_read` lines.
+//! Every read spends one [`SetReadBudget`] with no deadline. After criterion,
+//! each case is timed `SAMPLES` more times and its p50, p99, rows read and the
+//! store's bytes are printed as `set_read` lines.
 //!
-//! Run: `cargo bench -p brain-metadata --bench facet_read`.
+//! Run: `cargo bench -p brain-metadata --bench set_read`.
 
 use std::time::{Duration, Instant};
 
@@ -24,9 +24,9 @@ use brain_core::{
     PredicateId, SessionId, SourceGroup, Statement, StatementId, StatementKind, StatementObject,
     SubjectRef, TrustTier, WriterChannel,
 };
-use brain_metadata::facet::{
-    read_facet, FacetBudget, FacetKey, FacetView, MemoryOccurredTimes, OccurredTimeError,
-    RelationSenses, MAX_FACET_MEMBERS, MAX_REQUEST_OCCURRENCES, MAX_REQUEST_ROW_READS,
+use brain_metadata::sets::{
+    read_set, MemoryOccurredTimes, OccurredTimeError, RelationSenses, SetQuery, SetReadBudget,
+    SetReading, SetSpan, SetView,
 };
 use brain_metadata::statement::write_statement_rows;
 use brain_metadata::tables::entity_class::ClassTagWriter;
@@ -119,7 +119,7 @@ struct Store {
 
 fn open() -> (TempDir, MetadataDb) {
     let dir = TempDir::new().expect("tempdir");
-    let db = MetadataDb::open(dir.path().join("facet.redb")).expect("open db");
+    let db = MetadataDb::open(dir.path().join("sets.redb")).expect("open db");
     (dir, db)
 }
 
@@ -183,12 +183,15 @@ fn space_50k() -> Store {
     finish(dir, db, holder)
 }
 
-fn relation() -> FacetKey {
-    FacetKey::Relation(RelationSenses::new(&[PredicateId::from(WON)]).expect("one sense"))
+fn relation() -> SetSpan {
+    SetSpan::new(vec![SetReading::Relation(
+        RelationSenses::new(&[PredicateId::from(WON)]).expect("one sense"),
+    )])
+    .expect("one reading")
 }
 
-fn class() -> FacetKey {
-    FacetKey::Class(EntityTypeId::from(TOURNAMENT))
+fn class() -> SetSpan {
+    SetSpan::new(vec![SetReading::Class(EntityTypeId::from(TOURNAMENT))]).expect("one reading")
 }
 
 /// Memories whose sources name no time.
@@ -200,27 +203,19 @@ impl MemoryOccurredTimes for Undated {
     }
 }
 
-/// One request's read of `store`'s holder under `key`, and the rows it left.
-fn read(store: &Store, key: &FacetKey) -> (FacetView, u32) {
+/// One request's read of `store`'s holder under `spans`, and the rows it read.
+fn read(store: &Store, spans: &[SetSpan]) -> (SetView, u64) {
     let rtxn = store.db.read_txn().expect("read txn");
-    let mut budget = FacetBudget::for_request(None);
-    let view = read_facet(
-        &rtxn,
-        scope(),
-        store.holder,
-        key,
-        NOW,
-        &mut budget,
-        &mut Undated,
-    )
-    .expect("facet");
-    (view, budget.rows_left())
+    let mut budget = SetReadBudget::new(None);
+    let query = SetQuery::new(store.holder, spans.to_vec()).expect("spans");
+    let view = read_set(&rtxn, scope(), &query, NOW, &mut budget, &mut Undated).expect("set");
+    (view, budget.rows_read())
 }
 
 struct Case {
     name: &'static str,
     store: Store,
-    key: FacetKey,
+    key: Vec<SetSpan>,
 }
 
 fn cases() -> Vec<Case> {
@@ -228,32 +223,38 @@ fn cases() -> Vec<Case> {
     let holder_class = holder_5k();
     let space = space_50k();
     let space_relation = space_50k();
+    let conjunction = holder_5k();
     vec![
         Case {
             name: "relation/holder_5k",
             store: holder,
-            key: relation(),
+            key: vec![relation()],
         },
         Case {
             name: "class/holder_5k",
             store: holder_class,
-            key: class(),
+            key: vec![class()],
         },
         Case {
             name: "class/space_50k_entities",
             store: space,
-            key: class(),
+            key: vec![class()],
         },
         Case {
             name: "relation/space_50k_entities",
             store: space_relation,
-            key: relation(),
+            key: vec![relation()],
+        },
+        Case {
+            name: "conjunction/holder_5k",
+            store: conjunction,
+            key: vec![relation(), class()],
         },
     ]
 }
 
 fn bench(c: &mut Criterion, cases: &[Case]) {
-    let mut group = c.benchmark_group("facet_read");
+    let mut group = c.benchmark_group("set_read");
     for case in cases {
         group.bench_function(case.name, |b| {
             b.iter(|| black_box(read(&case.store, &case.key)));
@@ -279,13 +280,10 @@ fn class_tag_bytes() -> f64 {
 
 fn report(cases: &[Case]) {
     println!(
-        "facet_read class_tag_bytes={:.1} over={SPACE_ENTITIES}",
+        "set_read class_tag_bytes={:.1} over={SPACE_ENTITIES}",
         class_tag_bytes()
     );
-    println!(
-        "facet_read budget rows={MAX_REQUEST_ROW_READS} occurrences={MAX_REQUEST_OCCURRENCES} \
-         members={MAX_FACET_MEMBERS} deadline=none samples={SAMPLES}"
-    );
+    println!("set_read deadline=none samples={SAMPLES}");
     for case in cases {
         let mut times = Vec::with_capacity(SAMPLES);
         let mut last = None;
@@ -296,18 +294,18 @@ fn report(cases: &[Case]) {
             last = Some(read);
         }
         times.sort_unstable();
-        let (view, rows_left) = last.expect("one sample");
+        let (view, rows_read) = last.expect("one sample");
         println!(
-            "facet_read case={} p50_us={:.1} p99_us={:.1} max_us={:.1} listed={} total={} \
-             truncation={:?} rows_spent={} stored_bytes={}",
+            "set_read case={} p50_us={:.1} p99_us={:.1} max_us={:.1} listed={} total={} \
+             stopped={} rows_read={} stored_bytes={}",
             case.name,
             percentile(&times, 0.50).as_secs_f64() * 1e6,
             percentile(&times, 0.99).as_secs_f64() * 1e6,
             times[times.len() - 1].as_secs_f64() * 1e6,
             view.members().len(),
             view.total(),
-            view.truncation(),
-            MAX_REQUEST_ROW_READS - rows_left,
+            view.stopped(),
+            rows_read,
             case.store.bytes,
         );
     }

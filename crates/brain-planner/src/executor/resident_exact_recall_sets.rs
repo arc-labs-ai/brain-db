@@ -1,18 +1,19 @@
-//! Recall facets — the aggregate a recall planned, executed past the ranked
+//! Recall sets — the aggregate a recall planned, executed past the ranked
 //! page.
 //!
-//! A recall whose slots bind a holder and a key carries an
-//! [`AggregateOperator`]; every other recall carries none and gets no facets.
-//! Each planned read is one [`read_facet`] of one holder under one key, and
-//! every read of one request spends from one [`FacetBudget`]: its row and
-//! occurrence bounds and the request deadline. A read the budget or the
-//! deadline stopped is returned marked truncated, and no read starts after the
-//! budget is spent.
+//! A recall whose slots bind a holder and a span carries an
+//! [`AggregateOperator`]; every other recall carries none and gets no sets.
+//! Each planned read is one [`read_set`] of one holder under its spans, and
+//! every read of one request spends one [`SetReadBudget`] bounded by the
+//! request deadline. A read the deadline stopped is returned marked, and no
+//! read starts after the deadline.
 //!
-//! Facets never touch the ranked page: they are read beside it from the
-//! statement indexes and returned as their own output, and no member memory is
-//! admitted as a hit. Each listed occurrence instead carries a quote of at most
-//! [`MAX_OCCURRENCE_QUOTE_BYTES`] from the memory that tells it.
+//! Sets never touch the ranked page: they are read beside it from the set
+//! index and returned as their own output, and no member memory is admitted
+//! as a hit. Each member carries one quote of at most
+//! [`MAX_OCCURRENCE_QUOTE_BYTES`] from the first memory telling it that the
+//! reader is admitted to; how many members and occurrences a response carries
+//! is the response's byte budget, applied where it is encoded.
 //!
 //! An occurrence of a member with no event time is dated by when its memory
 //! was said: the said-at instant its row carries, from the source's
@@ -21,18 +22,19 @@
 //! undated; when it was ingested is never used.
 //!
 //! An occurrence is listed only when the reader is admitted to its memory; a
-//! member none of whose listed occurrences the reader is admitted to is not
-//! returned. A facet is returned when, after that, it lists a member and has at
-//! least two members or two occurrences: what one claim told once is already
-//! the claim lane's answer, not a collection.
+//! member none of whose occurrences the reader is admitted to is neither
+//! listed nor counted. A set is returned when, after that, it lists a member
+//! and has at least [`SET_SHAPE_MEMBERS`] members or occurrences: what one
+//! claim told once is already the claim lane's answer, not a collection.
 
 use std::collections::HashMap;
 use std::time::Instant;
 
 use brain_core::{EntityId, MemoryId, StatementObject, StatementValue};
-use brain_metadata::facet::{
-    mark_shared, read_facet, FacetBudget, FacetKey, FacetMember, FacetReadError, FacetView,
-    HoldsPredicate, MemoryOccurredTimes, OccurredTimeError, OccurrenceCounts, Truncation,
+use brain_metadata::sets::{
+    mark_shared, read_set, HoldsPredicate, ListedMember, MemoryOccurredTimes, OccurredTimeError,
+    OccurrenceCounts, SetQuery, SetReadBudget, SetReading, SetSpan, SetView, SetsReadError,
+    SET_SHAPE_MEMBERS,
 };
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::{PredicateOpError, RowScope, TextReader};
@@ -40,139 +42,143 @@ use brain_protocol::ops::memory::{OccurrenceQuote, MAX_OCCURRENCE_QUOTE_BYTES};
 use redb::{ReadTransaction, ReadableTable};
 
 use crate::executor::{ResidentRecallRead, ResidentSpaceRecordsError};
-use crate::plan::recall::{AggregateKey, AggregateOperator, RankedRecallWork};
+use crate::plan::recall::{AggregateOperator, RankedRecallWork};
 
-/// The facets of one recall, in plan order, with the quote of every memory an
-/// occurrence cites.
+/// The sets of one recall, in plan order, with the quote of each member.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct RecallFacets {
-    facets: Vec<RecalledFacet>,
+pub struct RecallSets {
+    sets: Vec<RecalledSet>,
     quotes: HashMap<MemoryId, OccurrenceQuote>,
 }
 
-impl RecallFacets {
+impl RecallSets {
     #[must_use]
-    pub fn facets(&self) -> &[RecalledFacet] {
-        &self.facets
+    pub fn sets(&self) -> &[RecalledSet] {
+        &self.sets
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.facets.is_empty()
+        self.sets.is_empty()
     }
 
-    /// The quote of an occurrence's memory; present for every listed
-    /// occurrence.
+    /// The quote of a memory telling a member; present for each member's
+    /// first listed occurrence.
     #[must_use]
     pub fn quote(&self, memory: MemoryId) -> Option<&OccurrenceQuote> {
         self.quotes.get(&memory)
     }
 }
 
-/// What one holder has under one key, as the reader may see it.
+/// What one holder has under its spans, as the reader may see it.
 #[derive(Clone, Debug, PartialEq)]
-pub struct RecalledFacet {
-    holder: EntityId,
-    key: FacetKey,
-    members: Vec<FacetMember>,
+pub struct RecalledSet {
+    query: SetQuery,
+    relaxed: Vec<usize>,
+    occurrences: Vec<Option<OccurrenceCounts>>,
+    members: Vec<ListedMember>,
     total: u32,
-    truncation: Option<Truncation>,
-    occurrences: Option<OccurrenceCounts>,
+    stopped: bool,
 }
 
-impl RecalledFacet {
+impl RecalledSet {
     #[must_use]
     pub const fn holder(&self) -> EntityId {
-        self.holder
+        self.query.holder()
     }
 
+    /// Every span the cue bound for the holder, kept or relaxed.
     #[must_use]
-    pub const fn key(&self) -> &FacetKey {
-        &self.key
+    pub fn spans(&self) -> &[SetSpan] {
+        self.query.spans()
     }
 
-    /// Listed members, each with at least one listed occurrence.
+    /// The indexes of the spans the read dropped, ascending.
     #[must_use]
-    pub fn members(&self) -> &[FacetMember] {
+    pub fn relaxed(&self) -> &[usize] {
+        &self.relaxed
+    }
+
+    /// The holder's occurrences under each span, in span order, each counted
+    /// once however often it was told; `None` for holdings and facts, and
+    /// for every span when the reader is refused, or could not be checked
+    /// for, a memory the set cites.
+    #[must_use]
+    pub fn occurrence_counts(&self) -> &[Option<OccurrenceCounts>] {
+        &self.occurrences
+    }
+
+    /// Every member the reader may see, each with at least one occurrence.
+    #[must_use]
+    pub fn members(&self) -> &[ListedMember] {
         &self.members
     }
 
-    /// Members scanned, less those the reader is refused; never below the
-    /// listed count.
+    /// Members found less those the reader is refused: exact unless
+    /// [`Self::stopped`], then a lower bound; never below the listed count.
     #[must_use]
     pub const fn total(&self) -> u32 {
         self.total
     }
 
+    /// Whether the deadline stopped the read or the check of what the reader
+    /// may see.
     #[must_use]
-    pub const fn truncation(&self) -> Option<Truncation> {
-        self.truncation
+    pub const fn stopped(&self) -> bool {
+        self.stopped
     }
 
-    #[must_use]
-    pub const fn truncated(&self) -> bool {
-        self.truncation.is_some()
-    }
-
-    /// The holder's occurrences under the key, each counted once however
-    /// often it was told; absent for holdings and facts, and when the reader
-    /// is refused a memory the facet cites.
-    #[must_use]
-    pub const fn occurrence_counts(&self) -> Option<OccurrenceCounts> {
-        self.occurrences
-    }
-
-    fn occurrences(&self) -> u32 {
+    fn occurrences(&self) -> usize {
         self.members
             .iter()
-            .map(|member| member.occurrence_total)
+            .map(|member| member.occurrences.len())
             .sum()
     }
 }
 
-/// A facet read failed on storage.
+/// A set read failed on storage.
 #[derive(Debug, thiserror::Error)]
-pub enum RecallFacetsError {
+pub enum RecallSetsError {
     #[error(transparent)]
-    Facet(#[from] FacetReadError),
-    #[error("facet holds predicate: {0}")]
+    Set(#[from] SetsReadError),
+    #[error("set holds predicate: {0}")]
     Holds(#[from] PredicateOpError),
     #[error(transparent)]
     Records(#[from] ResidentSpaceRecordsError),
 }
 
 /// Execute the aggregate `work` planned, within the recall's deadline. A
-/// recall that planned none gets no facets and reads nothing.
-pub fn recall_facets(
+/// recall that planned none gets no sets and reads nothing.
+pub fn recall_sets(
     read: &ResidentRecallRead<'_>,
     work: &RankedRecallWork,
-) -> Result<RecallFacets, RecallFacetsError> {
+) -> Result<RecallSets, RecallSetsError> {
     let Some(aggregate) = work.aggregate() else {
-        return Ok(RecallFacets::default());
+        return Ok(RecallSets::default());
     };
     let deadline = read.deadline().expires_at();
     let mut sources = AdmittedSources::open(read)?;
-    read_facets(
-        FacetScope {
+    read_sets(
+        SetScope {
             rtxn: read.transaction(),
             scope: read.scope(),
             now_unix_nanos: read.read_at(),
         },
         aggregate,
-        (FacetBudget::for_request(Some(deadline)), Some(deadline)),
+        Some(deadline),
         &mut sources,
     )
 }
 
 /// The quote of each of `memories` the reader is admitted to, each read once,
-/// cut as an occurrence's quote is around the spelling it is paired with;
-/// none for a memory the reader may not read, and none read once `deadline`
-/// has passed.
+/// cut as a member's quote is around the spelling it is paired with; none
+/// for a memory the reader may not read, and none read once `deadline` has
+/// passed.
 pub fn admitted_quotes<'s>(
     read: &ResidentRecallRead<'_>,
     memories: impl IntoIterator<Item = (MemoryId, Option<&'s str>)>,
     deadline: Instant,
-) -> Result<HashMap<MemoryId, OccurrenceQuote>, RecallFacetsError> {
+) -> Result<HashMap<MemoryId, OccurrenceQuote>, RecallSetsError> {
     let mut sources = AdmittedSources::open(read)?;
     let mut quotes = HashMap::new();
     for (memory, anchor) in memories {
@@ -189,9 +195,9 @@ pub fn admitted_quotes<'s>(
     Ok(quotes)
 }
 
-/// The snapshot one request's facets are read from.
+/// The snapshot one request's sets are read from.
 #[derive(Clone, Copy)]
-struct FacetScope<'a> {
+struct SetScope<'a> {
     rtxn: &'a ReadTransaction,
     scope: RowScope,
     now_unix_nanos: u64,
@@ -199,9 +205,12 @@ struct FacetScope<'a> {
 
 /// The memories occurrences cite, as the recall's reader may read them.
 trait OccurrenceSources: MemoryOccurredTimes {
+    /// Whether the reader is admitted to `memory`.
+    fn admits(&mut self, memory: MemoryId) -> Result<bool, RecallSetsError>;
+
     /// The text of `memory`, or `None` when the reader is not admitted to it
     /// or it is gone. An admitted memory without text reads as empty.
-    fn admitted_text(&mut self, memory: MemoryId) -> Result<Option<String>, RecallFacetsError>;
+    fn admitted_text(&mut self, memory: MemoryId) -> Result<Option<String>, RecallSetsError>;
 }
 
 struct AdmittedSources<'r, 'a> {
@@ -233,7 +242,14 @@ impl AdmittedSources<'_, '_> {
 }
 
 impl OccurrenceSources for AdmittedSources<'_, '_> {
-    fn admitted_text(&mut self, memory: MemoryId) -> Result<Option<String>, RecallFacetsError> {
+    fn admits(&mut self, memory: MemoryId) -> Result<bool, RecallSetsError> {
+        Ok(self
+            .admitted_row(memory)
+            .map_err(ResidentSpaceRecordsError::from)?
+            .is_some())
+    }
+
+    fn admitted_text(&mut self, memory: MemoryId) -> Result<Option<String>, RecallSetsError> {
         let Some(row) = self
             .admitted_row(memory)
             .map_err(ResidentSpaceRecordsError::from)?
@@ -261,27 +277,25 @@ impl MemoryOccurredTimes for AdmittedSources<'_, '_> {
     }
 }
 
-/// Read every planned facet from `at`, spending `budget` until `deadline`,
-/// then keep what the reader may see and render each listed occurrence's
-/// quote.
-fn read_facets(
-    at: FacetScope<'_>,
+/// Read every planned set from `at` until `deadline`, then keep what the
+/// reader may see and quote each member's first occurrence.
+fn read_sets(
+    at: SetScope<'_>,
     aggregate: &AggregateOperator,
-    (mut budget, deadline): (FacetBudget, Option<Instant>),
+    deadline: Option<Instant>,
     sources: &mut dyn OccurrenceSources,
-) -> Result<RecallFacets, RecallFacetsError> {
+) -> Result<RecallSets, RecallSetsError> {
     let holds = HoldsPredicate::resolve(at.rtxn)?;
-    let mut views: Vec<FacetView> = Vec::with_capacity(aggregate.reads().len());
+    let mut budget = SetReadBudget::new(deadline);
+    let mut views: Vec<SetView> = Vec::with_capacity(aggregate.reads().len());
     for planned in aggregate.reads() {
-        if budget.exhausted().is_some() {
+        if budget.stopped() {
             break;
         }
-        let key = facet_key(planned.key(), holds);
-        views.push(read_facet(
+        views.push(read_set(
             at.rtxn,
             at.scope,
-            planned.holder(),
-            &key,
+            &with_holds(planned, holds),
             at.now_unix_nanos,
             &mut budget,
             &mut *sources,
@@ -292,60 +306,72 @@ fn read_facets(
     let mut admitted = Admitted {
         sources,
         deadline,
-        texts: HashMap::new(),
+        seen: HashMap::new(),
         stopped: false,
     };
-    let mut facets = Vec::with_capacity(views.len());
-    for view in &views {
-        let facet = admitted.facet(view)?;
-        if facet.members.is_empty() || (facet.total < 2 && facet.occurrences() < 2) {
+    let mut sets = Vec::with_capacity(views.len());
+    for view in views {
+        let set = admitted.set(view)?;
+        let shaped =
+            set.total >= SET_SHAPE_MEMBERS || set.occurrences() >= SET_SHAPE_MEMBERS as usize;
+        if set.members.is_empty() || !shaped {
             continue;
         }
-        facets.push(facet);
+        sets.push(set);
     }
 
     let mut quotes = HashMap::new();
-    for facet in &facets {
-        for member in &facet.members {
-            let anchor = value_anchor(&member.value);
-            for occurrence in &member.occurrences {
-                if let Some(text) = admitted
-                    .texts
-                    .get(&occurrence.memory)
-                    .and_then(Option::as_ref)
-                {
-                    quotes
-                        .entry(occurrence.memory)
-                        .or_insert_with(|| quote_of(text, anchor));
-                }
+    for set in &sets {
+        for member in &set.members {
+            let Some(first) = member.occurrences.first() else {
+                continue;
+            };
+            if quotes.contains_key(&first.memory) || admitted.past_deadline() {
+                continue;
+            }
+            if let Some(text) = admitted.sources.admitted_text(first.memory)? {
+                quotes.insert(first.memory, quote_of(&text, value_anchor(&member.value)));
             }
         }
     }
     tracing::debug!(
         planned = aggregate.reads().len() as u64,
-        read = views.len() as u64,
-        returned = facets.len() as u64,
-        rows_left = u64::from(budget.rows_left()),
-        stop = budget.exhausted().map(truncation_label),
-        "recall facets read"
+        returned = sets.len() as u64,
+        rows_read = budget.rows_read(),
+        stopped = budget.stopped(),
+        "recall sets read"
     );
-    Ok(RecallFacets { facets, quotes })
+    Ok(RecallSets { sets, quotes })
 }
 
-/// The store's key for a planned key: a relation bound to the holds predicate
-/// alone is the holder's holdings.
-fn facet_key(key: &AggregateKey, holds: Option<HoldsPredicate>) -> FacetKey {
-    match key {
-        AggregateKey::Relation(senses) => match holds {
-            Some(holds) if senses.senses() == [holds.id()] => FacetKey::Holds(holds),
-            _ => FacetKey::Relation(senses.clone()),
-        },
-        AggregateKey::Class(class) => FacetKey::Class(*class),
-    }
+/// `planned` with every relation reading bound to the holds predicate alone
+/// read as the holder's holdings.
+fn with_holds(planned: &SetQuery, holds: Option<HoldsPredicate>) -> SetQuery {
+    let Some(holds) = holds else {
+        return planned.clone();
+    };
+    let spans = planned
+        .spans()
+        .iter()
+        .map(|span| {
+            let readings = span
+                .readings()
+                .iter()
+                .map(|reading| match reading {
+                    SetReading::Relation(senses) if senses.senses() == [holds.id()] => {
+                        SetReading::Holds(holds)
+                    }
+                    other => other.clone(),
+                })
+                .collect();
+            SetSpan::new(readings).unwrap_or_else(|_| span.clone())
+        })
+        .collect();
+    SetQuery::new(planned.holder(), spans).unwrap_or_else(|_| planned.clone())
 }
 
-/// Mark the members two holders' facets under one key share.
-fn mark_shared_pairs(views: &mut [FacetView]) {
+/// Mark the members two holders' sets under the same spans share.
+fn mark_shared_pairs(views: &mut [SetView]) {
     for split in 1..views.len() {
         let (earlier, later) = views.split_at_mut(split);
         let current = &mut later[0];
@@ -355,20 +381,26 @@ fn mark_shared_pairs(views: &mut [FacetView]) {
     }
 }
 
-/// The occurrence memories one request has opened, and whether the deadline
-/// stopped it from opening more.
+/// The occurrence memories one request has checked, and whether the deadline
+/// stopped it from checking more.
 struct Admitted<'s> {
     sources: &'s mut dyn OccurrenceSources,
     deadline: Option<Instant>,
-    /// `None` for a memory the reader is refused.
-    texts: HashMap<MemoryId, Option<String>>,
+    seen: HashMap<MemoryId, bool>,
     stopped: bool,
 }
 
 impl Admitted<'_> {
+    fn past_deadline(&mut self) -> bool {
+        if !self.stopped && self.deadline.is_some_and(|at| Instant::now() >= at) {
+            self.stopped = true;
+        }
+        self.stopped
+    }
+
     /// `view` without the occurrences the reader is refused, or could not be
-    /// shown before the deadline, and without the members left with none.
-    fn facet(&mut self, view: &FacetView) -> Result<RecalledFacet, RecallFacetsError> {
+    /// checked before the deadline, and without the members left with none.
+    fn set(&mut self, view: SetView) -> Result<RecalledSet, RecallSetsError> {
         let mut members = Vec::with_capacity(view.members().len());
         let mut refused = 0u32;
         let mut unverified = false;
@@ -376,7 +408,7 @@ impl Admitted<'_> {
         for member in view.members() {
             let mut kept = member.clone();
             kept.occurrences.clear();
-            let mut refused_here = 0u32;
+            let mut refused_here = 0usize;
             for occurrence in &member.occurrences {
                 match self.admits(occurrence.memory)? {
                     Some(true) => kept.occurrences.push(*occurrence),
@@ -384,10 +416,9 @@ impl Admitted<'_> {
                     None => unverified = true,
                 }
             }
-            kept.occurrence_total = kept.occurrence_total.saturating_sub(refused_here);
             any_refused |= refused_here > 0;
             if kept.occurrences.is_empty() {
-                if refused_here > 0 && refused_here as usize == member.occurrences.len() {
+                if refused_here > 0 && refused_here == member.occurrences.len() {
                     refused += 1;
                 } else {
                     unverified = true;
@@ -400,36 +431,32 @@ impl Admitted<'_> {
             .total()
             .saturating_sub(refused)
             .max(u32::try_from(members.len()).unwrap_or(u32::MAX));
-        let truncation = view.truncation().or_else(|| {
-            unverified.then_some(if self.stopped {
-                Truncation::Deadline
-            } else {
-                Truncation::Budget
-            })
-        });
-        Ok(RecalledFacet {
-            holder: view.holder(),
-            key: view.key().clone(),
+        let withheld = any_refused || unverified;
+        Ok(RecalledSet {
+            stopped: view.stopped() || unverified,
+            relaxed: view.relaxed().to_vec(),
+            occurrences: view
+                .occurrences()
+                .iter()
+                .map(|counts| counts.filter(|_| !withheld))
+                .collect(),
+            query: view.query().clone(),
             members,
             total,
-            truncation,
-            occurrences: view.occurrences().filter(|_| !any_refused),
         })
     }
 
     /// Whether the reader is admitted to `memory`; `None` once the deadline
-    /// stopped further reads.
-    fn admits(&mut self, memory: MemoryId) -> Result<Option<bool>, RecallFacetsError> {
-        if let Some(text) = self.texts.get(&memory) {
-            return Ok(Some(text.is_some()));
+    /// stopped further checks.
+    fn admits(&mut self, memory: MemoryId) -> Result<Option<bool>, RecallSetsError> {
+        if let Some(admitted) = self.seen.get(&memory) {
+            return Ok(Some(*admitted));
         }
-        if self.stopped || self.deadline.is_some_and(|at| Instant::now() >= at) {
-            self.stopped = true;
+        if self.past_deadline() {
             return Ok(None);
         }
-        let text = self.sources.admitted_text(memory)?;
-        let admitted = text.is_some();
-        self.texts.insert(memory, text);
+        let admitted = self.sources.admits(memory)?;
+        self.seen.insert(memory, admitted);
         Ok(Some(admitted))
     }
 }
@@ -473,14 +500,6 @@ fn quote_of(text: &str, anchor: Option<&str>) -> OccurrenceQuote {
     OccurrenceQuote::clipped(text[start..].trim_start())
 }
 
-fn truncation_label(truncation: Truncation) -> &'static str {
-    match truncation {
-        Truncation::Members => "members",
-        Truncation::Budget => "budget",
-        Truncation::Deadline => "deadline",
-    }
-}
-
 #[cfg(test)]
-#[path = "resident_exact_recall_facets_tests.rs"]
+#[path = "resident_exact_recall_sets_tests.rs"]
 mod tests;

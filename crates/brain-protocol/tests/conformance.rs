@@ -2731,77 +2731,79 @@ define predicate calibrated {
             edges_in_count: 0,
             graph: None,
         }],
-        facets: brain_protocol::Facets::new(
-            brain_protocol::Capped::new(vec![brain_protocol::FacetView::new(
-                brain_protocol::EntityRefWire {
-                    id: [0x0a; 16],
-                    name: Some("Ana".into()),
-                    kind: Some("person".into()),
-                },
-                brain_protocol::FacetKeyWire {
+        sets: brain_protocol::Sets::new(vec![brain_protocol::SetView::new(
+            brain_protocol::EntityRefWire {
+                id: [0x0a; 16],
+                name: Some("Ana".into()),
+                kind: Some("person".into()),
+            },
+            vec![brain_protocol::SetSpanWire {
+                readings: vec![brain_protocol::SetReadingWire {
                     label: "drink".into(),
-                    kind: brain_protocol::FacetKeyKindWire::Class,
-                },
-                brain_protocol::Capped::new(vec![brain_protocol::FacetMemberWire {
-                    claim: brain_protocol::HitClaim {
-                        holder: Some(brain_protocol::EntityRefWire {
-                            id: [0x0a; 16],
-                            name: Some("Ana".into()),
-                            kind: Some("person".into()),
-                        }),
-                        subject_text: "Ana".into(),
-                        relation: brain_protocol::ClaimRelationWire {
-                            label: "holds".into(),
-                            class: brain_protocol::RelationClassWire::Holding,
-                        },
-                        value: brain_protocol::ClaimValueWire::Entity {
-                            entity: brain_protocol::EntityRefWire {
-                                id: [0x0b; 16],
-                                name: Some("coffee".into()),
-                                kind: Some("thing".into()),
-                            },
-                            classes: brain_protocol::Capped::new(vec!["drink".into()])
-                                .expect("one class"),
-                        },
-                        polarity: brain_core::nodes::Polarity::Positive,
-                        modality: brain_core::nodes::Modality::Intended,
-                        kind: brain_protocol::ClaimKindWire::State,
-                        event_at_unix_nanos: None,
-                        currency: brain_protocol::ClaimCurrencyWire::Ended,
-                        sources: brain_protocol::ClaimSources::new(
-                            4,
-                            brain_protocol::Capped::new(
-                                [11_u128, 12, 13]
-                                    .into_iter()
-                                    .map(|memory_id| brain_protocol::ClaimSourceWire {
-                                        memory_id,
-                                        session_ordinal: Some(2),
-                                    })
-                                    .collect(),
-                            )
-                            .expect("three listed sources"),
-                        )
-                        .expect("three of four sources listed"),
+                    kind: brain_protocol::SetReadingKindWire::Class,
+                }],
+                relaxed: false,
+                occurrences: None,
+            }],
+            vec![brain_protocol::SetMemberWire::new(
+                brain_protocol::HitClaim {
+                    holder: Some(brain_protocol::EntityRefWire {
+                        id: [0x0a; 16],
+                        name: Some("Ana".into()),
+                        kind: Some("person".into()),
+                    }),
+                    subject_text: "Ana".into(),
+                    relation: brain_protocol::ClaimRelationWire {
+                        label: "holds".into(),
+                        class: brain_protocol::RelationClassWire::Holding,
                     },
-                    occurrences: brain_protocol::Capped::new(vec![
-                        brain_protocol::FacetOccurrenceWire {
-                            memory_id: recalled_memory.raw(),
-                            session_ordinal: Some(2),
-                            at_unix_nanos: Some(INGESTED_AT),
-                            quote: brain_protocol::OccurrenceQuote::new("Ana likes coffee".into())
-                                .expect("short quote"),
+                    value: brain_protocol::ClaimValueWire::Entity {
+                        entity: brain_protocol::EntityRefWire {
+                            id: [0x0b; 16],
+                            name: Some("coffee".into()),
+                            kind: Some("thing".into()),
                         },
-                    ])
-                    .expect("one occurrence"),
-                }])
-                .expect("one member"),
-                3,
-                true,
+                        classes: brain_protocol::Capped::new(vec!["drink".into()])
+                            .expect("one class"),
+                    },
+                    polarity: brain_core::nodes::Polarity::Positive,
+                    modality: brain_core::nodes::Modality::Intended,
+                    kind: brain_protocol::ClaimKindWire::State,
+                    event_at_unix_nanos: None,
+                    currency: brain_protocol::ClaimCurrencyWire::Ended,
+                    sources: brain_protocol::ClaimSources::new(
+                        4,
+                        brain_protocol::Capped::new(
+                            [11_u128, 12, 13]
+                                .into_iter()
+                                .map(|memory_id| brain_protocol::ClaimSourceWire {
+                                    memory_id,
+                                    session_ordinal: Some(2),
+                                })
+                                .collect(),
+                        )
+                        .expect("three listed sources"),
+                    )
+                    .expect("three of four sources listed"),
+                },
+                brain_protocol::MemberRoleWire::Object,
+                vec![brain_protocol::SetOccurrenceWire {
+                    memory_id: recalled_memory.raw(),
+                    session_ordinal: Some(2),
+                    at_unix_nanos: Some(INGESTED_AT),
+                }],
+                2,
+                brain_protocol::MemberEvidenceWire::Quote {
+                    memory_id: recalled_memory.raw(),
+                    text: brain_protocol::OccurrenceQuote::new("Ana likes coffee".into())
+                        .expect("short quote"),
+                },
             )
-            .expect("a truncated facet of three scanned members")])
-            .expect("one facet"),
+            .expect("a member quoting its listed occurrence")],
+            3,
+            Some(brain_protocol::SetTruncationWire::Budget),
         )
-        .expect("one occurrence in the frame"),
+        .expect("a budget-truncated set of three members")]),
         paths: Default::default(),
         is_final: true,
         cumulative_count: 1,
@@ -2846,7 +2848,7 @@ define predicate calibrated {
         relevance: brain_protocol::ops::memory::RecallRelevanceWire::Unjudged,
         premise: None,
         memories: Vec::new(),
-        facets: Default::default(),
+        sets: Default::default(),
         paths: Default::default(),
         is_final: true,
         cumulative_count: 0,
@@ -2907,7 +2909,7 @@ define predicate calibrated {
         relevance: brain_protocol::ops::memory::RecallRelevanceWire::Unjudged,
         premise: None,
         memories: Vec::new(),
-        facets: Default::default(),
+        sets: Default::default(),
         paths: Default::default(),
         is_final: true,
         cumulative_count: 0,
@@ -2936,7 +2938,7 @@ define predicate calibrated {
         relevance: brain_protocol::ops::memory::RecallRelevanceWire::Unjudged,
         premise: None,
         memories: recall_resp.memories.clone(),
-        facets: Default::default(),
+        sets: Default::default(),
         paths: Default::default(),
         is_final: true,
         cumulative_count: 1,
@@ -4342,7 +4344,7 @@ define predicate calibrated {
         relevance: brain_protocol::ops::memory::RecallRelevanceWire::Unjudged,
         premise: None,
         memories: Vec::new(),
-        facets: Default::default(),
+        sets: Default::default(),
         paths: Default::default(),
         is_final: true,
         cumulative_count: 0,

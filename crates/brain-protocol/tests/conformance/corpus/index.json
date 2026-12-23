@@ -195,13 +195,13 @@
     "name": "resp_recall",
     "opcode": "0x00A1",
     "kind": "response",
-    "payload_len": 2830
+    "payload_len": 2929
   },
   {
     "name": "resp_recall_semantic_unavailable",
     "opcode": "0x00A1",
     "kind": "response",
-    "payload_len": 2840
+    "payload_len": 2939
   },
   {
     "name": "resp_recall_empty",

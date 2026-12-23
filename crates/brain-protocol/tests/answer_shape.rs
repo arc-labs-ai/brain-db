@@ -77,7 +77,7 @@ fn base_frame() -> RecallResponseFrame {
         relevance: brain_protocol::ops::memory::RecallRelevanceWire::Unjudged,
         premise: None,
         memories: Vec::new(),
-        facets: Default::default(),
+        sets: Default::default(),
         paths: Default::default(),
         is_final: true,
         cumulative_count: 0,

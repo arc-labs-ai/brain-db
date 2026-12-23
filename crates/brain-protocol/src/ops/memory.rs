@@ -2672,10 +2672,10 @@ pub struct RecallResponseFrame {
     /// The memories that evidence the answer. For `PASSAGES` these are the
     /// answer; for every claim shape they are its provenance.
     pub memories: Vec<MemoryResult>,
-    /// What each holder the cue binds has under each key the cue binds,
+    /// What each holder the cue binds has under the spans the cue binds,
     /// past the hit limit. Omitted from the wire when empty.
-    #[serde(default, skip_serializing_if = "Facets::is_empty")]
-    pub facets: Facets,
+    #[serde(default, skip_serializing_if = "Sets::is_empty")]
+    pub sets: Sets,
     /// The graph paths a cue's chain of relations walked from its bound
     /// subjects: complete paths first. Omitted from the wire when empty.
     #[serde(default, skip_serializing_if = "Paths::is_empty")]
@@ -2731,7 +2731,7 @@ impl RecallResponseFrame {
             relevance: RecallRelevanceWire::Unjudged,
             premise: None,
             memories: Vec::new(),
-            facets: Facets::default(),
+            sets: Sets::default(),
             paths: Paths::default(),
             is_final: true,
             cumulative_count: 0,
@@ -2911,7 +2911,7 @@ pub struct RecallTraceDiagnostics {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relevance: Option<RecallTraceRelevance>,
     /// Parts of the frame's evidence a read fault left out; empty when the
-    /// frame carries every claim and facet the recall read.
+    /// frame carries every claim and set the recall read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub omitted_evidence: Vec<RecallTraceEvidencePart>,
 }
@@ -2922,8 +2922,8 @@ pub struct RecallTraceDiagnostics {
 pub enum RecallTraceEvidencePart {
     /// The structured claims on the hits.
     Claims,
-    /// The frame's facets.
-    Facets,
+    /// The frame's sets.
+    Sets,
 }
 
 /// The populations a passage recall measured from the space's answered

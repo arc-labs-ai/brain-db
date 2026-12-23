@@ -796,39 +796,43 @@ fn an_occurrence_count_is_one_range_with_its_witnesses() {
     assert_eq!(occurrences(&db, holder, sense), 1);
 }
 
-/// A facet read with no memory dated.
+/// A set read with no memory dated.
 struct Undated;
 
-impl crate::facet::MemoryOccurredTimes for Undated {
+impl crate::sets::MemoryOccurredTimes for Undated {
     fn occurred_at(
         &mut self,
         _memory: MemoryId,
-    ) -> Result<Option<u64>, crate::facet::OccurredTimeError> {
+    ) -> Result<Option<u64>, crate::sets::OccurredTimeError> {
         Ok(None)
     }
 }
 
-fn facet(
+/// `holder`'s set under one relation span of `sense`.
+fn relation_set(
     db: &crate::MetadataDb,
     holder: EntityId,
-    key: &crate::facet::FacetKey,
-) -> crate::facet::FacetView {
+    sense: PredicateId,
+) -> crate::sets::SetView {
+    use crate::sets::{RelationSenses, SetQuery, SetReading, SetSpan};
+    let span = SetSpan::new(vec![SetReading::Relation(
+        RelationSenses::new(&[sense]).unwrap(),
+    )])
+    .unwrap();
     let read = db.read_txn().unwrap();
-    crate::facet::read_facet(
+    crate::sets::read_set(
         &read,
         scope(),
-        holder,
-        key,
+        &SetQuery::new(holder, vec![span]).unwrap(),
         u64::MAX,
-        &mut crate::facet::FacetBudget::for_request(None),
+        &mut crate::sets::SetReadBudget::new(None),
         &mut Undated,
     )
     .unwrap()
 }
 
 #[test]
-fn a_facet_of_an_event_sense_counts_occurrences_and_one_of_facts_lists_members_only() {
-    use crate::facet::{FacetKey, RelationSenses};
+fn a_span_of_an_event_sense_counts_occurrences_and_one_of_facts_lists_members_only() {
     let (_dir, db, first) = fixture();
     let text = "Mia Chen merged the fix on 2023-04-02. Mia Chen merged the fix after review. Mia Chen merges docs every week.";
     let active = vocabulary(&db);
@@ -851,12 +855,9 @@ fn a_facet_of_an_event_sense_counts_occurrences_and_one_of_facts_lists_members_o
     );
     input.publish(&db, first, 9);
     let (holder, sense) = holder_and_sense(&db, first);
-    let key = FacetKey::Relation(RelationSenses::new(&[sense]).unwrap());
-    let view = facet(&db, holder, &key);
+    let view = relation_set(&db, holder, sense);
     assert_eq!(view.total(), 2, "two distinct values were told");
-    let counted = view
-        .occurrences()
-        .expect("an event sense counts occurrences");
+    let counted = view.occurrences()[0].expect("an event sense counts occurrences");
     assert_eq!(counted.occurrences, 1, "however often it was told");
 
     let (_dir, db, first) = fixture();
@@ -878,10 +879,13 @@ fn a_facet_of_an_event_sense_counts_occurrences_and_one_of_facts_lists_members_o
     let SubjectRef::Entity(holder) = claim.subject else {
         panic!("an entity holds the fact");
     };
-    let key = FacetKey::Relation(RelationSenses::new(&[claim.predicate]).unwrap());
-    let view = facet(&db, holder, &key);
+    let view = relation_set(&db, holder, claim.predicate);
     assert_eq!(view.total(), 1);
-    assert_eq!(view.occurrences(), None, "a fact sense lists members only");
+    assert_eq!(
+        view.occurrences(),
+        [None],
+        "a fact sense lists members only"
+    );
 }
 
 /// Generated streams of tellings in one session: invariants that hold for
