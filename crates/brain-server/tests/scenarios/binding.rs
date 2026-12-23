@@ -2,7 +2,8 @@
 //! declared roles and the holding's kinds:
 //!
 //! - "I" with no declared speaker binds no one: the fact files no claim and
-//!   counts as unbound.
+//!   no entity, and its statement is about the words "I", so it is not
+//!   refused as unbound.
 //! - A holding that violates the range the schema declares for
 //!   `brain:holds` ("Writing holds Joanna": a thing holding a person) files no
 //!   holding, while its assertion stays stored and a thing still holds its
@@ -94,23 +95,32 @@ async fn a_holding_violating_the_declared_range_files_no_holding_and_keeps_its_a
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn first_person_words_with_no_declared_speaker_file_no_claim_and_count_as_unbound() {
+async fn first_person_words_with_no_declared_speaker_bind_no_one_and_file_a_statement_about_the_words(
+) {
     let mut lab = Lab::boot(Setup::default()).await;
     let before = lab.metric(REFUSED, "check=\"unbound\"").await;
-    lab.write(
-        &Memory::new("I paid the rent today.").said_on("2022-04-04"),
-        &Composition::new().fact(
-            Fact::new("I paid the rent", "pay", "give money owed")
-                .subject(labelled("I", "speaker"))
-                .object(Role::literal("the rent")),
-        ),
-    )
-    .await
-    .settled();
+    let written = lab
+        .write(
+            &Memory::new("I paid the rent today.").said_on("2022-04-04"),
+            &Composition::new().fact(
+                Fact::new("I paid the rent", "pay", "give money owed")
+                    .subject(labelled("I", "speaker"))
+                    .object(Role::literal("the rent")),
+            ),
+        )
+        .await
+        .settled();
     assert!(lab.statements().await.is_empty(), "no one paid on record");
-    assert!(
-        lab.metric(REFUSED, "check=\"unbound\"").await > before,
-        "the claim is unbound"
+    assert!(lab.entities().await.is_empty(), "the words name no entity");
+    assert_eq!(
+        written.extracted(),
+        Some((0, 1)),
+        "the fact files one statement, about the words \"I\""
+    );
+    assert_eq!(
+        lab.metric(REFUSED, "check=\"unbound\"").await,
+        before,
+        "a fact filing a statement about its words is not refused as unbound"
     );
     lab.stop().await;
 }
