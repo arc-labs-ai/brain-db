@@ -8,6 +8,7 @@
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::time::Instant;
 
 use brain_core::{MemoryId, StatementId};
 use brain_metadata::{SpaceLinkApplied, SpaceLinkPolicy};
@@ -240,8 +241,9 @@ impl SpaceMemoryVectorPort for SpaceMemoryVectorAdapter {
         &self,
         target: SpaceDerivationTarget,
         limit: NonZeroUsize,
+        deadline: Instant,
     ) -> PortFuture<'_, MemoryEmbedLoad> {
-        Box::pin(Arc::clone(&self.owner).memory_embed_load(target, limit))
+        Box::pin(Arc::clone(&self.owner).memory_embed_load(target, limit, deadline))
     }
 
     /// Commits the vectors and withdrawals as one record; answers how many
@@ -252,8 +254,12 @@ impl SpaceMemoryVectorPort for SpaceMemoryVectorAdapter {
         model_fp: [u8; 16],
         vectors: Vec<EmbeddedMemory>,
         withdrawn: Vec<MemoryId>,
+        deadline: Instant,
     ) -> PortFuture<'_, usize> {
-        Box::pin(Arc::clone(&self.owner).store_memory_vectors(target, model_fp, vectors, withdrawn))
+        Box::pin(
+            Arc::clone(&self.owner)
+                .store_memory_vectors(target, model_fp, vectors, withdrawn, deadline),
+        )
     }
 }
 

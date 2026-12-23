@@ -3,12 +3,28 @@
 //! acknowledged once its record is durable and its row applied, and its
 //! memory waits in the generation's embedding queue for this task.
 //!
-//! Each turn lists the spaces whose memory-vector hint is set, and drains
-//! each one in batches of at most [`MEMORY_VECTORS_PER_BATCH`] memories: one
-//! provider call per batch, one owner commit per batch. Spaces drain
-//! concurrently up to the task's permits; one space's batches run in order,
-//! so a space never has two commits in flight. A failed embed commits
-//! nothing: the memories stay queued and the space backs off.
+//! Each turn lists the spaces whose memory-vector hint is set and runs up to
+//! [`MEMORY_VECTOR_ROUNDS_PER_TURN`] rounds. A round loads at most
+//! [`MEMORY_VECTORS_PER_LOAD`] queued memories of every space still draining,
+//! embeds them in provider calls shared across spaces, and commits each
+//! space's vectors as that space's own record. One provider call carries the
+//! memories of spaces of one namespace whose provider embeds under the same
+//! credential and model, at most [`MEMORY_VECTOR_CALL_TEXTS`] texts and at
+//! most [`MEMORY_VECTOR_CALL_BYTES`] text bytes (a single larger text goes
+//! alone); its vectors are routed back to their own (namespace, space).
+//! Provider calls run concurrently up to the task's permits; a space has at
+//! most one commit in flight, and its rounds run in order.
+//!
+//! A call the provider refuses for its input ([`EmbedError::is_permanent`])
+//! is split in halves until the refused memory stands alone, so it fails only
+//! itself: every other memory, of its space or another, is committed. A call
+//! that fails for any other reason fails the memories it carried in each of
+//! its spaces. A memory that was not embedded stays queued and its space
+//! backs off.
+//!
+//! A turn has a deadline of [`MEMORY_VECTOR_TURN_MS`]. No round starts after
+//! it, the owner's lane waits end at it, and a provider call still running at
+//! it fails as a provider timeout.
 
 use std::cell::RefCell;
 use std::fmt;
@@ -16,10 +32,11 @@ use std::future::Future;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::rc::Rc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use brain_core::{MemoryId, SubjectId, VECTOR_DIM};
-use brain_embed::EmbedError;
+use brain_core::{MemoryId, NamespaceId, SubjectId, VECTOR_DIM};
+use brain_embed::{Dispatcher, EmbedError};
 use brain_ops::OpsContext;
 use futures_lite::future::or;
 use futures_util::{stream::FuturesUnordered, FutureExt, StreamExt};
@@ -29,12 +46,20 @@ use tracing::{debug, warn};
 use super::space_backoff::{SpaceBackoff, FAULT_BACKOFF_BASE_MS, FAULT_BACKOFF_MAX_MS};
 use super::space_derivation::{PortFuture, SpaceDerivationPortError, SpaceDerivationTarget};
 
-/// Memories one batch embeds in one provider call and commits as one record.
-pub const MEMORY_VECTORS_PER_BATCH: usize = 32;
+/// Queued memories one space loads per round, and so the most vectors one
+/// space commits as one record.
+pub const MEMORY_VECTORS_PER_LOAD: usize = 32;
+/// The most texts one provider call embeds.
+pub const MEMORY_VECTOR_CALL_TEXTS: usize = 32;
+/// The most text bytes one provider call carries; a single text larger than
+/// this is embedded alone.
+pub const MEMORY_VECTOR_CALL_BYTES: usize = 256 * 1024;
 /// Spaces one turn lists.
 pub const MEMORY_VECTOR_TARGETS_PER_TURN: usize = 16;
-/// Batches one space runs per turn before the task lists spaces again.
-pub const MEMORY_VECTOR_BATCHES_PER_SPACE: usize = 16;
+/// Rounds one turn runs before the task lists spaces again.
+pub const MEMORY_VECTOR_ROUNDS_PER_TURN: usize = 16;
+/// How long one turn may run: lane waits and provider calls end at it.
+pub const MEMORY_VECTOR_TURN_MS: u64 = 120_000;
 /// The longest the task sleeps without a wake.
 pub const MEMORY_VECTOR_IDLE_MS: u64 = 1_000;
 
@@ -84,14 +109,14 @@ impl fmt::Debug for MemoryEmbedJob {
 /// empty load means the queue was empty and the owner cleared the hint.
 #[derive(Clone, Debug)]
 pub struct MemoryEmbedLoad {
-    namespace_name: std::sync::Arc<str>,
+    namespace_name: Arc<str>,
     jobs: Vec<MemoryEmbedJob>,
     withdrawn: Vec<MemoryId>,
 }
 
 impl MemoryEmbedLoad {
     pub fn new(
-        namespace_name: std::sync::Arc<str>,
+        namespace_name: Arc<str>,
         jobs: Vec<MemoryEmbedJob>,
         withdrawn: Vec<MemoryId>,
     ) -> Self {
@@ -153,15 +178,18 @@ impl EmbeddedMemory {
 ///
 /// - `pending_spaces` lists spaces whose memory-vector hint is set.
 /// - `load` answers at most `limit` queued memories of the space.
-/// - `commit` stores 1..=[`MEMORY_VECTORS_PER_BATCH`] vectors made by
+/// - `commit` stores 1..=[`MEMORY_VECTORS_PER_LOAD`] vectors made by
 ///   `model_fp`, and settles `withdrawn` without a vector, as one record; it
 ///   answers how many vectors it stored. An error commits nothing.
+///
+/// `load` and `commit` give up waiting for the space's lane at `deadline`.
 pub trait SpaceMemoryVectorPort {
     fn pending_spaces(&self, limit: NonZeroUsize) -> PortFuture<'_, Vec<SpaceDerivationTarget>>;
     fn load(
         &self,
         target: SpaceDerivationTarget,
         limit: NonZeroUsize,
+        deadline: Instant,
     ) -> PortFuture<'_, MemoryEmbedLoad>;
     fn commit(
         &self,
@@ -169,42 +197,31 @@ pub trait SpaceMemoryVectorPort {
         model_fp: [u8; 16],
         vectors: Vec<EmbeddedMemory>,
         withdrawn: Vec<MemoryId>,
+        deadline: Instant,
     ) -> PortFuture<'_, usize>;
 }
 
-/// The vectors of one embed call, in input order, and the model that made them.
-pub struct EmbeddedTexts {
-    model_fp: [u8; 16],
-    vectors: Vec<[f32; VECTOR_DIM]>,
-}
+type ProviderFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Arc<dyn Dispatcher>, EmbedError>> + 'a>>;
 
-impl EmbeddedTexts {
-    pub fn new(model_fp: [u8; 16], vectors: Vec<[f32; VECTOR_DIM]>) -> Self {
-        Self { model_fp, vectors }
-    }
-}
-
-type EmbedFuture<'a> = Pin<Box<dyn Future<Output = Result<EmbeddedTexts, EmbedError>> + 'a>>;
-
-/// Embeds memory texts on the embedder of the space's namespace.
+/// Selects the provider that embeds a space's memories: the embedder of the
+/// space's namespace.
 pub trait MemoryEmbedder {
-    fn embed<'a>(
+    fn provider<'a>(
         &'a self,
         target: SpaceDerivationTarget,
         namespace_name: &'a str,
-        texts: Vec<String>,
-    ) -> EmbedFuture<'a>;
+    ) -> ProviderFuture<'a>;
 }
 
 impl MemoryEmbedder for OpsContext {
-    fn embed<'a>(
+    fn provider<'a>(
         &'a self,
         target: SpaceDerivationTarget,
         namespace_name: &'a str,
-        texts: Vec<String>,
-    ) -> EmbedFuture<'a> {
+    ) -> ProviderFuture<'a> {
         Box::pin(async move {
-            let embedder = brain_ops::handlers::embed_credential::embedder_for(
+            brain_ops::handlers::embed_credential::embedder_for(
                 self,
                 namespace_name,
                 target.space().into(),
@@ -214,10 +231,7 @@ impl MemoryEmbedder for OpsContext {
             .map_err(|error| EmbedError::ProviderTransport {
                 provider: "tenant credential resolver",
                 detail: error.to_string(),
-            })?;
-            let model_fp = embedder.fingerprint();
-            let vectors = brain_ops::embedding::embed_batch_reactor_safe(&embedder, texts).await?;
-            Ok(EmbeddedTexts { model_fp, vectors })
+            })
         })
     }
 }
@@ -226,6 +240,9 @@ impl MemoryEmbedder for OpsContext {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct MemoryVectorReport {
     spaces: usize,
+    rounds: usize,
+    calls: usize,
+    splits: usize,
     batches: usize,
     embedded: usize,
     stored: usize,
@@ -242,6 +259,11 @@ impl MemoryVectorReport {
         self.stored
     }
 
+    /// Provider calls the turn made.
+    pub fn calls(&self) -> usize {
+        self.calls
+    }
+
     fn log(&self) {
         if self.spaces == 0 && self.backing_off == 0 {
             return;
@@ -249,6 +271,9 @@ impl MemoryVectorReport {
         debug!(
             target: "brain_workers::space_memory_vectors",
             spaces = self.spaces,
+            rounds = self.rounds,
+            calls = self.calls,
+            splits = self.splits,
             batches = self.batches,
             embedded = self.embedded,
             stored = self.stored,
@@ -263,14 +288,126 @@ impl MemoryVectorReport {
     }
 }
 
-/// How one space's batch ended.
-enum BatchEnd {
+/// The provider identity calls are shared under: spaces of one namespace
+/// whose provider embeds under one credential and one model.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ProviderKey {
+    namespace: NamespaceId,
+    credential: Option<[u8; 16]>,
+    model: [u8; 16],
+}
+
+/// One space's memories in one round, and what became of each.
+struct SpaceRound {
+    target: SpaceDerivationTarget,
+    /// `None` when the round has only withdrawals to settle.
+    provider: Option<(ProviderKey, Arc<dyn Dispatcher>)>,
+    identities: Vec<(MemoryId, Option<SubjectId>)>,
+    vectors: Vec<Option<Box<[f32; VECTOR_DIM]>>>,
+    withdrawn: Vec<MemoryId>,
+    /// Whether any of its memories failed to embed this round.
+    failed: bool,
+}
+
+/// How preparing one space's round ended.
+enum Prepared {
     /// The queue was found empty.
     Drained,
-    /// A batch committed; the queue may hold more.
-    Committed,
-    /// Shutdown, an embed failure or an owner refusal ended the turn.
+    /// The owner or the provider selection failed; the space backs off.
     Stopped,
+    Ready(SpaceRound, Vec<String>),
+}
+
+/// One provider call: texts of one provider key, each tagged with its space
+/// (an index into the round's spaces) and its position in that space.
+struct ProviderCall {
+    provider: Arc<dyn Dispatcher>,
+    members: Vec<(usize, usize)>,
+    texts: Vec<String>,
+}
+
+impl ProviderCall {
+    fn split(mut self) -> (Self, Self) {
+        let half = self.members.len() / 2;
+        let members = self.members.split_off(half);
+        let texts = self.texts.split_off(half);
+        let rest = Self {
+            provider: Arc::clone(&self.provider),
+            members,
+            texts,
+        };
+        (self, rest)
+    }
+}
+
+enum CallOutcome {
+    Embedded(Vec<[f32; VECTOR_DIM]>),
+    Failed(EmbedError),
+    Stopped,
+}
+
+/// Pack the round's texts into provider calls: one provider key per call, at
+/// most [`MEMORY_VECTOR_CALL_TEXTS`] texts and [`MEMORY_VECTOR_CALL_BYTES`]
+/// bytes each, never empty.
+fn pack(spaces: &[SpaceRound], texts: Vec<Vec<String>>) -> Vec<ProviderCall> {
+    let mut order: Vec<usize> = (0..spaces.len())
+        .filter(|&index| spaces[index].provider.is_some())
+        .collect();
+    order.sort_by_key(|&index| spaces[index].provider.as_ref().map(|(key, _)| *key));
+    let mut texts: Vec<Option<Vec<String>>> = texts.into_iter().map(Some).collect();
+    let mut calls = Vec::new();
+    let mut open: Option<(ProviderKey, ProviderCall, usize)> = None;
+    for index in order {
+        let Some((key, provider)) = spaces[index].provider.as_ref() else {
+            continue;
+        };
+        let Some(space_texts) = texts[index].take() else {
+            continue;
+        };
+        for (position, text) in space_texts.into_iter().enumerate() {
+            let fits = open.as_ref().is_some_and(|(open_key, call, bytes)| {
+                open_key == key
+                    && call.texts.len() < MEMORY_VECTOR_CALL_TEXTS
+                    && bytes.saturating_add(text.len()) <= MEMORY_VECTOR_CALL_BYTES
+            });
+            if !fits {
+                if let Some((_, call, _)) = open.take() {
+                    calls.push(call);
+                }
+                open = Some((
+                    *key,
+                    ProviderCall {
+                        provider: Arc::clone(provider),
+                        members: Vec::with_capacity(MEMORY_VECTOR_CALL_TEXTS),
+                        texts: Vec::with_capacity(MEMORY_VECTOR_CALL_TEXTS),
+                    },
+                    0,
+                ));
+            }
+            if let Some((_, call, bytes)) = open.as_mut() {
+                *bytes = bytes.saturating_add(text.len());
+                call.members.push((index, position));
+                call.texts.push(text);
+            }
+        }
+    }
+    if let Some((_, call, _)) = open {
+        calls.push(call);
+    }
+    calls
+}
+
+/// Embed `texts` as passages in one pass, off the reactor when the provider
+/// occupies its calling thread.
+async fn embed_texts(
+    provider: &Arc<dyn Dispatcher>,
+    texts: &[String],
+) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
+    if provider.occupies_calling_thread() {
+        return brain_ops::embedding::embed_batch_reactor_safe(provider, texts.to_vec()).await;
+    }
+    let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+    provider.embed_batch(&refs).await
 }
 
 pub struct MemoryVectorTask {
@@ -281,7 +418,7 @@ pub struct MemoryVectorTask {
 }
 
 impl MemoryVectorTask {
-    /// `permits` bounds how many spaces embed at once.
+    /// `permits` bounds how many provider calls run at once.
     pub fn new(
         port: Rc<dyn SpaceMemoryVectorPort>,
         embedder: Rc<dyn MemoryEmbedder>,
@@ -327,7 +464,7 @@ impl MemoryVectorTask {
         }
     }
 
-    /// One turn: drain every listed space that is due.
+    /// One turn: drain every listed space that is due, round by round.
     pub async fn turn(
         &self,
         stop: &(impl Future<Output = Result<(), flume::RecvError>> + Clone),
@@ -337,6 +474,7 @@ impl MemoryVectorTask {
         if !self.backoff.borrow().phase_due(now_unix_nanos()) {
             return;
         }
+        let deadline = Instant::now() + Duration::from_millis(MEMORY_VECTOR_TURN_MS);
         let targets = match self.port.pending_spaces(TARGETS).await {
             Ok(targets) => targets,
             Err(error) => {
@@ -344,127 +482,258 @@ impl MemoryVectorTask {
                 return;
             }
         };
-        let mut spaces = FuturesUnordered::new();
+        let mut active = Vec::with_capacity(targets.len().min(TARGETS.get()));
         for target in targets.into_iter().take(TARGETS.get()) {
-            if !self.backoff.borrow().space_due(target, now_unix_nanos()) {
+            if self.backoff.borrow().space_due(target, now_unix_nanos()) {
+                active.push(target);
+            } else {
                 report.borrow_mut().backing_off += 1;
-                continue;
             }
-            spaces.push(self.drain(target, stop.clone(), report));
         }
-        while spaces.next().await.is_some() {}
-    }
-
-    async fn drain(
-        &self,
-        target: SpaceDerivationTarget,
-        stop: impl Future<Output = Result<(), flume::RecvError>> + Clone,
-        report: &RefCell<MemoryVectorReport>,
-    ) {
-        let Some(permit) = or(
-            stop.clone().map(|_| None),
-            self.permits.acquire_permit(1).map(Some),
-        )
-        .await
-        else {
-            return;
-        };
-        let _permit = permit.expect("memory vector semaphore stays open");
-        report.borrow_mut().spaces += 1;
-        for _ in 0..MEMORY_VECTOR_BATCHES_PER_SPACE {
-            match self.batch(target, stop.clone(), report).await {
-                BatchEnd::Committed => continue,
-                BatchEnd::Drained => {
-                    report.borrow_mut().drained += 1;
-                    self.backoff.borrow_mut().forget(target);
-                    return;
-                }
-                BatchEnd::Stopped => return,
+        report.borrow_mut().spaces = active.len();
+        for _ in 0..MEMORY_VECTOR_ROUNDS_PER_TURN {
+            if active.is_empty()
+                || Instant::now() >= deadline
+                || stop.clone().now_or_never().is_some()
+            {
+                return;
             }
+            active = self.round(active, deadline, stop, report).await;
         }
     }
 
-    async fn batch(
+    /// One round over `active`: load, embed in shared calls, commit per
+    /// space. Answers the spaces that committed and may hold more.
+    async fn round(
+        &self,
+        active: Vec<SpaceDerivationTarget>,
+        deadline: Instant,
+        stop: &(impl Future<Output = Result<(), flume::RecvError>> + Clone),
+        report: &RefCell<MemoryVectorReport>,
+    ) -> Vec<SpaceDerivationTarget> {
+        report.borrow_mut().rounds += 1;
+        let mut prepared: FuturesUnordered<_> = active
+            .into_iter()
+            .map(|target| self.prepare(target, deadline, report))
+            .collect();
+        let mut spaces = Vec::new();
+        let mut texts = Vec::new();
+        while let Some(outcome) = prepared.next().await {
+            if let Prepared::Ready(space, space_texts) = outcome {
+                spaces.push(space);
+                texts.push(space_texts);
+            }
+        }
+        drop(prepared);
+        if !self
+            .embed_round(&mut spaces, texts, deadline, stop, report)
+            .await
+        {
+            return Vec::new();
+        }
+        let mut commits: FuturesUnordered<_> = spaces
+            .into_iter()
+            .map(|space| self.commit(space, deadline, report))
+            .collect();
+        let mut next = Vec::new();
+        while let Some(continues) = commits.next().await {
+            next.extend(continues);
+        }
+        next
+    }
+
+    /// Load the space's next memories and select their provider.
+    async fn prepare(
         &self,
         target: SpaceDerivationTarget,
-        stop: impl Future<Output = Result<(), flume::RecvError>> + Clone,
+        deadline: Instant,
         report: &RefCell<MemoryVectorReport>,
-    ) -> BatchEnd {
-        const LIMIT: NonZeroUsize = NonZeroUsize::new(MEMORY_VECTORS_PER_BATCH).unwrap();
-        if stop.clone().now_or_never().is_some() {
-            return BatchEnd::Stopped;
-        }
-        let load = match self.port.load(target, LIMIT).await {
+    ) -> Prepared {
+        const LIMIT: NonZeroUsize = NonZeroUsize::new(MEMORY_VECTORS_PER_LOAD).unwrap();
+        let load = match self.port.load(target, LIMIT, deadline).await {
             Ok(load) => load,
             Err(error) => {
                 self.port_error(Some(target), error, report);
-                return BatchEnd::Stopped;
+                return Prepared::Stopped;
             }
         };
         if load.is_empty() {
-            return BatchEnd::Drained;
+            report.borrow_mut().drained += 1;
+            self.backoff.borrow_mut().forget(target);
+            return Prepared::Drained;
         }
         let MemoryEmbedLoad {
             namespace_name,
             jobs,
             withdrawn,
         } = load;
-        let (model_fp, vectors) = if jobs.is_empty() {
-            ([0; 16], Vec::new())
+        let provider = if jobs.is_empty() {
+            None
         } else {
-            let mut identities = Vec::with_capacity(jobs.len());
-            let texts = jobs
-                .into_iter()
-                .map(|job| {
-                    identities.push((job.memory, job.sealed_under));
-                    job.text
-                })
-                .collect();
-            let embed = self.embedder.embed(target, &namespace_name, texts);
-            let Some(result) = or(stop.clone().map(|_| None), embed.map(Some)).await else {
-                return BatchEnd::Stopped;
-            };
-            let embedded = match result {
-                Ok(embedded) if embedded.vectors.len() == identities.len() => embedded,
-                Ok(embedded) => {
-                    self.embed_error(
-                        target,
-                        EmbedError::ProviderRowCountMismatch {
-                            provider: "memory-vectors",
-                            expected: identities.len(),
-                            got: embedded.vectors.len(),
-                        },
-                        report,
-                    );
-                    return BatchEnd::Stopped;
+            match self.embedder.provider(target, &namespace_name).await {
+                Ok(provider) => {
+                    let key = ProviderKey {
+                        namespace: target.namespace(),
+                        credential: provider.credential_identity(),
+                        model: provider.fingerprint(),
+                    };
+                    Some((key, provider))
                 }
                 Err(error) => {
-                    self.embed_error(target, error, report);
-                    return BatchEnd::Stopped;
+                    self.embed_error(target, &error, report);
+                    return Prepared::Stopped;
                 }
-            };
-            let vectors: Vec<_> = identities
-                .into_iter()
-                .zip(embedded.vectors)
-                .map(|((memory, sealed_under), vector)| {
-                    EmbeddedMemory::new(memory, sealed_under, Box::new(vector))
-                })
-                .collect();
-            report.borrow_mut().embedded += vectors.len();
-            (embedded.model_fp, vectors)
+            }
         };
+        let mut identities = Vec::with_capacity(jobs.len());
+        let texts: Vec<String> = jobs
+            .into_iter()
+            .map(|job| {
+                identities.push((job.memory, job.sealed_under));
+                job.text
+            })
+            .collect();
+        let vectors = (0..identities.len()).map(|_| None).collect();
+        Prepared::Ready(
+            SpaceRound {
+                target,
+                provider,
+                identities,
+                vectors,
+                withdrawn,
+                failed: false,
+            },
+            texts,
+        )
+    }
+
+    /// Embed every space's texts in shared provider calls and route each
+    /// vector back to its space. Answers `false` when `stop` fired.
+    async fn embed_round(
+        &self,
+        spaces: &mut [SpaceRound],
+        texts: Vec<Vec<String>>,
+        deadline: Instant,
+        stop: &(impl Future<Output = Result<(), flume::RecvError>> + Clone),
+        report: &RefCell<MemoryVectorReport>,
+    ) -> bool {
+        let mut calls: FuturesUnordered<_> = pack(spaces, texts)
+            .into_iter()
+            .map(|call| self.call(call, deadline, stop.clone(), report))
+            .collect();
+        while let Some((call, outcome)) = calls.next().await {
+            match outcome {
+                CallOutcome::Stopped => return false,
+                CallOutcome::Embedded(vectors) => {
+                    report.borrow_mut().embedded += vectors.len();
+                    for (&(space, position), vector) in call.members.iter().zip(vectors) {
+                        spaces[space].vectors[position] = Some(Box::new(vector));
+                    }
+                }
+                CallOutcome::Failed(error) if error.is_permanent() && call.members.len() > 1 => {
+                    report.borrow_mut().splits += 1;
+                    let (head, tail) = call.split();
+                    calls.push(self.call(head, deadline, stop.clone(), report));
+                    calls.push(self.call(tail, deadline, stop.clone(), report));
+                }
+                CallOutcome::Failed(error) => {
+                    for &(space, _) in &call.members {
+                        let space = &mut spaces[space];
+                        if !space.failed {
+                            space.failed = true;
+                            self.embed_error(space.target, &error, report);
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Run one provider call under a permit, cut at `deadline` or `stop`.
+    async fn call(
+        &self,
+        call: ProviderCall,
+        deadline: Instant,
+        stop: impl Future<Output = Result<(), flume::RecvError>> + Clone,
+        report: &RefCell<MemoryVectorReport>,
+    ) -> (ProviderCall, CallOutcome) {
+        let Some(permit) = or(
+            stop.clone().map(|_| None),
+            self.permits.acquire_permit(1).map(Some),
+        )
+        .await
+        else {
+            return (call, CallOutcome::Stopped);
+        };
+        let _permit = permit.expect("memory vector semaphore stays open");
+        report.borrow_mut().calls += 1;
+        let expected = call.texts.len();
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let outcome = {
+            let embed = embed_texts(&call.provider, &call.texts).map(|result| match result {
+                Ok(vectors) if vectors.len() == expected => CallOutcome::Embedded(vectors),
+                Ok(vectors) => CallOutcome::Failed(EmbedError::ProviderRowCountMismatch {
+                    provider: "memory-vectors",
+                    expected,
+                    got: vectors.len(),
+                }),
+                Err(error) => CallOutcome::Failed(error),
+            });
+            let timed = or(embed, async {
+                glommio::timer::sleep(remaining).await;
+                CallOutcome::Failed(EmbedError::ProviderTimeout {
+                    provider: "memory-vectors",
+                })
+            });
+            or(stop.map(|_| CallOutcome::Stopped), timed).await
+        };
+        (call, outcome)
+    }
+
+    /// Commit the space's embedded memories and withdrawals as one record.
+    /// Answers the space when it may hold more.
+    async fn commit(
+        &self,
+        space: SpaceRound,
+        deadline: Instant,
+        report: &RefCell<MemoryVectorReport>,
+    ) -> Option<SpaceDerivationTarget> {
+        let SpaceRound {
+            target,
+            provider,
+            identities,
+            vectors,
+            withdrawn,
+            failed,
+        } = space;
+        let model_fp = provider.map_or([0; 16], |(key, _)| key.model);
+        let vectors: Vec<EmbeddedMemory> = identities
+            .into_iter()
+            .zip(vectors)
+            .filter_map(|((memory, sealed_under), vector)| {
+                vector.map(|vector| EmbeddedMemory::new(memory, sealed_under, vector))
+            })
+            .collect();
+        if vectors.is_empty() && withdrawn.is_empty() {
+            return None;
+        }
         let withdrawn_count = withdrawn.len();
         report.borrow_mut().batches += 1;
-        match self.port.commit(target, model_fp, vectors, withdrawn).await {
+        match self
+            .port
+            .commit(target, model_fp, vectors, withdrawn, deadline)
+            .await
+        {
             Ok(stored) => {
                 let mut report = report.borrow_mut();
                 report.stored += stored;
                 report.withdrawn += withdrawn_count;
-                BatchEnd::Committed
+                (!failed).then_some(target)
             }
             Err(error) => {
                 self.port_error(Some(target), error, report);
-                BatchEnd::Stopped
+                None
             }
         }
     }
@@ -514,7 +783,7 @@ impl MemoryVectorTask {
     fn embed_error(
         &self,
         target: SpaceDerivationTarget,
-        error: EmbedError,
+        error: &EmbedError,
         report: &RefCell<MemoryVectorReport>,
     ) {
         let now = now_unix_nanos();
@@ -556,4 +825,341 @@ fn now_unix_nanos() -> u64 {
         .map_or(0, |duration| {
             u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Mutex;
+
+    use brain_core::SpaceId;
+
+    use super::*;
+
+    /// Embeds `memory <n>` as a vector whose first component is `n`, and
+    /// refuses as a client error any batch holding a text marked `refused`.
+    #[derive(Default)]
+    struct StubProvider {
+        batches: Mutex<Vec<Vec<String>>>,
+    }
+
+    impl StubProvider {
+        fn calls(&self) -> usize {
+            self.batches.lock().unwrap().len()
+        }
+
+        fn batch_sizes(&self) -> Vec<usize> {
+            self.batches.lock().unwrap().iter().map(Vec::len).collect()
+        }
+
+        fn batch_bytes(&self) -> Vec<usize> {
+            self.batches
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|batch| batch.iter().map(String::len).sum())
+                .collect()
+        }
+    }
+
+    impl Dispatcher for StubProvider {
+        fn embed<'a>(&'a self, _text: &'a str) -> brain_embed::EmbedFuture<'a> {
+            Box::pin(async move { unreachable!("memory vectors embed in batches") })
+        }
+
+        fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+            self.batches
+                .lock()
+                .unwrap()
+                .push(texts.iter().map(|text| (*text).to_owned()).collect());
+            Box::pin(async move {
+                if texts.iter().any(|text| text.ends_with("refused")) {
+                    return Err(EmbedError::ProviderError {
+                        provider: "stub",
+                        status: 400,
+                        message: "input refused".into(),
+                    });
+                }
+                Ok(texts
+                    .iter()
+                    .map(|text| {
+                        let mut vector = [0.0_f32; VECTOR_DIM];
+                        vector[0] = memory_number(text) as f32;
+                        vector
+                    })
+                    .collect())
+            })
+        }
+
+        fn query_prefix(&self) -> &str {
+            ""
+        }
+
+        fn occupies_calling_thread(&self) -> bool {
+            false
+        }
+
+        fn fingerprint(&self) -> [u8; 16] {
+            [7; 16]
+        }
+    }
+
+    fn memory_number(text: &str) -> u64 {
+        text.split_whitespace()
+            .nth(1)
+            .and_then(|number| number.parse().ok())
+            .expect("stub texts read `memory <n> ...`")
+    }
+
+    struct StubEmbedder {
+        provider: Arc<StubProvider>,
+    }
+
+    impl MemoryEmbedder for StubEmbedder {
+        fn provider<'a>(
+            &'a self,
+            _target: SpaceDerivationTarget,
+            _namespace_name: &'a str,
+        ) -> ProviderFuture<'a> {
+            let provider: Arc<dyn Dispatcher> = self.provider.clone();
+            Box::pin(async move { Ok(provider) })
+        }
+    }
+
+    /// Spaces' embedding queues; a commit removes what it settled.
+    #[derive(Default)]
+    struct StubOwner {
+        queues: RefCell<BTreeMap<SpaceDerivationTarget, Vec<(MemoryId, String)>>>,
+        stored: RefCell<BTreeMap<SpaceDerivationTarget, Vec<(MemoryId, f32)>>>,
+    }
+
+    impl SpaceMemoryVectorPort for StubOwner {
+        fn pending_spaces(
+            &self,
+            limit: NonZeroUsize,
+        ) -> PortFuture<'_, Vec<SpaceDerivationTarget>> {
+            let targets = self
+                .queues
+                .borrow()
+                .keys()
+                .copied()
+                .take(limit.get())
+                .collect();
+            Box::pin(async move { Ok(targets) })
+        }
+
+        fn load(
+            &self,
+            target: SpaceDerivationTarget,
+            limit: NonZeroUsize,
+            _deadline: Instant,
+        ) -> PortFuture<'_, MemoryEmbedLoad> {
+            let jobs = self
+                .queues
+                .borrow()
+                .get(&target)
+                .map(|queue| {
+                    queue
+                        .iter()
+                        .take(limit.get())
+                        .map(|(memory, text)| MemoryEmbedJob::new(*memory, text.clone(), None))
+                        .collect()
+                })
+                .unwrap_or_default();
+            Box::pin(async move { Ok(MemoryEmbedLoad::new(Arc::from("ns"), jobs, Vec::new())) })
+        }
+
+        fn commit(
+            &self,
+            target: SpaceDerivationTarget,
+            _model_fp: [u8; 16],
+            vectors: Vec<EmbeddedMemory>,
+            _withdrawn: Vec<MemoryId>,
+            _deadline: Instant,
+        ) -> PortFuture<'_, usize> {
+            let settled: BTreeSet<MemoryId> = vectors.iter().map(EmbeddedMemory::memory).collect();
+            if let Some(queue) = self.queues.borrow_mut().get_mut(&target) {
+                queue.retain(|(memory, _)| !settled.contains(memory));
+            }
+            let count = vectors.len();
+            self.stored.borrow_mut().entry(target).or_default().extend(
+                vectors
+                    .iter()
+                    .map(|vector| (vector.memory(), vector.vector()[0])),
+            );
+            Box::pin(async move { Ok(count) })
+        }
+    }
+
+    fn target(space: u8) -> SpaceDerivationTarget {
+        SpaceDerivationTarget::new(NamespaceId(1), SpaceId::from([space; 16]))
+    }
+
+    /// `per_space` memories in each of `spaces` spaces, numbered so every
+    /// memory's number is unique; `text` decorates each text.
+    fn owner_with(spaces: u8, per_space: u64, text: impl Fn(u64) -> String) -> Rc<StubOwner> {
+        let owner = StubOwner::default();
+        for space in 0..spaces {
+            let queue = (0..per_space)
+                .map(|n| {
+                    let number = u64::from(space) * 1_000 + n;
+                    (MemoryId::pack(1, number, 1), text(number))
+                })
+                .collect();
+            owner.queues.borrow_mut().insert(target(space), queue);
+        }
+        Rc::new(owner)
+    }
+
+    /// Run `turns` turns of a task over `owner` and `provider`.
+    async fn drain(owner: Rc<StubOwner>, provider: Arc<StubProvider>, turns: usize) {
+        let task = MemoryVectorTask::new(
+            owner.clone(),
+            Rc::new(StubEmbedder { provider }),
+            NonZeroUsize::new(4).unwrap(),
+        );
+        let (_stop_tx, stop_rx) = flume::bounded::<()>(1);
+        let stop = stop_rx.recv_async().shared();
+        for _ in 0..turns {
+            let report = RefCell::new(MemoryVectorReport::default());
+            task.turn(&stop, &report).await;
+        }
+    }
+
+    fn assert_each_memory_got_its_own_vector(owner: &StubOwner) {
+        for stored in owner.stored.borrow().values() {
+            for (memory, first) in stored {
+                assert_eq!(
+                    *first,
+                    memory.slot() as f32,
+                    "memory {} got another vector",
+                    memory.slot()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn memories_of_several_spaces_share_one_provider_call_and_each_gets_its_own_vector() {
+        brain_ops::test_support::run_in_glommio(|| async {
+            let owner = owner_with(3, 5, |n| format!("memory {n}"));
+            let provider = Arc::new(StubProvider::default());
+            drain(owner.clone(), provider.clone(), 1).await;
+
+            assert_eq!(
+                provider.calls(),
+                1,
+                "three spaces' 15 memories fit one call"
+            );
+            assert_eq!(provider.batch_sizes(), vec![15]);
+            for space in 0..3 {
+                let stored = owner.stored.borrow();
+                let stored = &stored[&target(space)];
+                assert_eq!(stored.len(), 5, "space {space} commits its own memories");
+                assert!(stored
+                    .iter()
+                    .all(|(memory, _)| memory.slot() / 1_000 == u64::from(space)));
+            }
+            assert_each_memory_got_its_own_vector(&owner);
+            assert!(owner.queues.borrow().values().all(Vec::is_empty));
+        });
+    }
+
+    #[test]
+    fn a_refused_memory_fails_alone_and_every_other_space_commits() {
+        brain_ops::test_support::run_in_glommio(|| async {
+            let refused = 1_003;
+            let owner = owner_with(3, 8, |n| {
+                if n == refused {
+                    format!("memory {n} refused")
+                } else {
+                    format!("memory {n}")
+                }
+            });
+            let provider = Arc::new(StubProvider::default());
+            drain(owner.clone(), provider.clone(), 1).await;
+
+            for space in [0, 2] {
+                assert_eq!(owner.stored.borrow()[&target(space)].len(), 8);
+                assert!(owner.queues.borrow()[&target(space)].is_empty());
+            }
+            assert_eq!(
+                owner.stored.borrow()[&target(1)].len(),
+                7,
+                "the refused memory's own space keeps its other memories"
+            );
+            let left: Vec<u64> = owner.queues.borrow()[&target(1)]
+                .iter()
+                .map(|(memory, _)| memory.slot())
+                .collect();
+            assert_eq!(left, vec![refused], "only the refused memory stays queued");
+            assert_each_memory_got_its_own_vector(&owner);
+            // One shared call, then halving down to the refused memory:
+            // 24 → 12 → 6 → 3 → 2 → 1 refused, each with a sibling.
+            assert!(provider.calls() <= 1 + 2 * 5, "{} calls", provider.calls());
+        });
+    }
+
+    #[test]
+    fn a_provider_call_carries_at_most_the_text_and_byte_caps() {
+        brain_ops::test_support::run_in_glommio(|| async {
+            let owner = owner_with(3, 32, |n| format!("memory {n}"));
+            let provider = Arc::new(StubProvider::default());
+            drain(owner.clone(), provider.clone(), 1).await;
+            assert_eq!(provider.batch_sizes(), vec![MEMORY_VECTOR_CALL_TEXTS; 3]);
+            assert!(owner.queues.borrow().values().all(Vec::is_empty));
+
+            let third = MEMORY_VECTOR_CALL_BYTES / 3;
+            let owner = owner_with(2, 3, |n| {
+                let mut text = format!("memory {n} ");
+                text.push_str(&"x".repeat(third - text.len()));
+                text
+            });
+            let provider = Arc::new(StubProvider::default());
+            drain(owner.clone(), provider.clone(), 1).await;
+            assert!(provider
+                .batch_bytes()
+                .iter()
+                .all(|&bytes| bytes <= MEMORY_VECTOR_CALL_BYTES));
+            assert_eq!(
+                provider.batch_sizes(),
+                vec![3, 3],
+                "three thirds fill one call"
+            );
+            assert_each_memory_got_its_own_vector(&owner);
+
+            let owner = owner_with(1, 2, |n| {
+                let mut text = format!("memory {n} ");
+                text.push_str(&"x".repeat(MEMORY_VECTOR_CALL_BYTES));
+                text
+            });
+            let provider = Arc::new(StubProvider::default());
+            drain(owner.clone(), provider.clone(), 1).await;
+            assert_eq!(
+                provider.batch_sizes(),
+                vec![1, 1],
+                "a text over the byte cap is embedded alone"
+            );
+            assert!(owner.queues.borrow().values().all(Vec::is_empty));
+        });
+    }
+
+    #[test]
+    fn ten_spaces_of_a_hundred_memories_fill_calls_across_spaces() {
+        brain_ops::test_support::run_in_glommio(|| async {
+            let owner = owner_with(10, 100, |n| format!("memory {n}"));
+            let provider = Arc::new(StubProvider::default());
+            drain(owner.clone(), provider.clone(), 1).await;
+            assert!(owner.queues.borrow().values().all(Vec::is_empty));
+            assert_each_memory_got_its_own_vector(&owner);
+            // Per-space calls take ceil(100 / 32) = 4 calls each, 40 in all.
+            // Across spaces: three rounds of ten full calls, then 40 texts
+            // in two calls.
+            assert_eq!(provider.calls(), 32, "sizes {:?}", provider.batch_sizes());
+            assert!(provider
+                .batch_sizes()
+                .iter()
+                .all(|&size| size <= MEMORY_VECTOR_CALL_TEXTS));
+        });
+    }
 }

@@ -4,6 +4,7 @@
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::time::Instant;
 
 use brain_core::{MemoryId, RequestId, VECTOR_DIM};
 use brain_metadata::tables::memory::MEMORIES_TABLE;
@@ -138,16 +139,23 @@ impl SpaceOperations {
 
     /// At most `limit` queued memories of the target's published generation
     /// with their texts, and the queued memories that are no longer active.
-    /// An empty queue clears the space's hint.
+    /// An empty queue clears the space's hint. Waits for the space's lane end
+    /// at `deadline`.
     pub async fn memory_embed_load(
         self: Arc<Self>,
         target: SpaceDerivationTarget,
         limit: NonZeroUsize,
+        deadline: Instant,
     ) -> Result<MemoryEmbedLoad, SpaceDerivationPortError> {
         let key = SlotKey::new(target.namespace(), target.space()).map_err(port_error)?;
         let read = match self
             .registry
-            .acquire_read(key, JobClass::Background, self.wait_until(None), None)
+            .acquire_read(
+                key,
+                JobClass::Background,
+                self.wait_until(Some(deadline)),
+                None,
+            )
             .await
         {
             Ok((_published, read)) => read,
@@ -207,7 +215,7 @@ impl SpaceOperations {
                     key,
                     HintClear::of(SpaceWork::MemoryVectors),
                     JobClass::Background,
-                    None,
+                    Some(deadline),
                 )
                 .await
             {
@@ -218,13 +226,15 @@ impl SpaceOperations {
     }
 
     /// Commit embedded memories and withdrawn ones as one record; answers how
-    /// many vectors were stored.
+    /// many vectors were stored. The write waits for the space's lane until
+    /// `deadline`.
     pub async fn store_memory_vectors(
         self: Arc<Self>,
         target: SpaceDerivationTarget,
         model_fp: [u8; 16],
         vectors: Vec<EmbeddedMemory>,
         withdrawn: Vec<MemoryId>,
+        deadline: Instant,
     ) -> Result<usize, SpaceDerivationPortError> {
         let key = SlotKey::new(target.namespace(), target.space()).map_err(port_error)?;
         let mut entries = Vec::with_capacity(vectors.len() + withdrawn.len());
@@ -244,7 +254,7 @@ impl SpaceOperations {
                 key,
                 MemoryVectorsWrite { entries },
                 JobClass::Background,
-                None,
+                Some(deadline),
             )
             .await
             .map_err(port_error)?;

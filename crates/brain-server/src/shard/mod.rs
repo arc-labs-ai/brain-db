@@ -8772,8 +8772,8 @@ const _: fn() = || {
 // Unit tests
 // ---------------------------------------------------------------------------
 
-/// Spaces one shard embeds memories for at once: the machine's parallelism,
-/// at most eight.
+/// Provider calls one shard's memory embedding task runs at once: the
+/// machine's parallelism, at most eight.
 fn memory_vector_permits() -> NonZeroUsize {
     std::thread::available_parallelism().map_or(NonZeroUsize::MIN, |cores| {
         cores.min(NonZeroUsize::new(8).unwrap_or(NonZeroUsize::MIN))
