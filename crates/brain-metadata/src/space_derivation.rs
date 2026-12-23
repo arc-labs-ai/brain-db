@@ -7283,6 +7283,7 @@ mod tests {
     mod denial_in_time;
     mod derived_texts;
     mod described_subjects;
+    mod event_occurrences;
     mod followup_window;
     mod kinded_identity;
     mod known_properties;

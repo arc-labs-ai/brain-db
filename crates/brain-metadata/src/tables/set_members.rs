@@ -7,7 +7,17 @@
 //! - [`SetKey::Class`] — the value entities of the holder's claims that are
 //!   tagged with one class;
 //! - [`SetKey::Between`] — the relation senses the holder has with one value
-//!   entity.
+//!   entity;
+//! - [`SetKey::Occurrences`] — the occurrences of one event sense the holder
+//!   took part in, one member per occurrence however often it was told;
+//! - [`SetKey::OccurrencesOfClass`] — the holder's occurrences whose theme is
+//!   tagged with one class.
+//!
+//! An occurrence set also lists, apart from its occurrences, the repeating
+//! happenings told under it ([`SetMember::OpenEnded`]) and the occurrences
+//! only their telling keeps apart from an earlier one
+//! ([`SetMember::PossiblyRestated`]); its claims are the witnesses telling
+//! each member.
 //!
 //! Two tables hold a set:
 //!
@@ -30,6 +40,7 @@
 //! holder + 1 key kind + 21 key and member) and its value 4; a claim row's key
 //! adds the 16-byte statement id, 74 bytes, with an empty value.
 
+use brain_core::nodes::EventId;
 use brain_core::{
     EntityId, EntityTypeId, PredicateId, StatementId, StatementObject, StatementValue,
 };
@@ -58,9 +69,14 @@ pub const SET_MEMBER_CLAIMS_TABLE: TableDefinition<'static, SetClaimKey, ()> =
 const KIND_RELATION: u8 = 0;
 const KIND_CLASS: u8 = 1;
 const KIND_BETWEEN: u8 = 2;
+const KIND_OCCURRENCES: u8 = 3;
+const KIND_OCCURRENCES_OF_CLASS: u8 = 4;
 
 const MEMBER_ENTITY: u8 = 0;
 const MEMBER_VALUE: u8 = 1;
+const MEMBER_EVENT: u8 = 2;
+const MEMBER_OPEN_ENDED: u8 = 3;
+const MEMBER_POSSIBLY_RESTATED: u8 = 4;
 
 /// What a set gathers a holder's claims under.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -71,6 +87,10 @@ pub enum SetKey {
     Class(EntityTypeId),
     /// The relation senses the holder has with one value entity.
     Between(EntityId),
+    /// The occurrences of one event sense the holder took part in.
+    Occurrences(PredicateId),
+    /// The holder's occurrences whose theme is tagged with one class.
+    OccurrencesOfClass(EntityTypeId),
 }
 
 impl SetKey {
@@ -79,6 +99,8 @@ impl SetKey {
             Self::Relation(_) => KIND_RELATION,
             Self::Class(_) => KIND_CLASS,
             Self::Between(_) => KIND_BETWEEN,
+            Self::Occurrences(_) => KIND_OCCURRENCES,
+            Self::OccurrencesOfClass(_) => KIND_OCCURRENCES_OF_CLASS,
         }
     }
 
@@ -86,11 +108,11 @@ impl SetKey {
     fn prefix(self) -> ([u8; 16], usize) {
         let mut bytes = [0u8; 16];
         match self {
-            Self::Relation(predicate) => {
+            Self::Relation(predicate) | Self::Occurrences(predicate) => {
                 bytes[..4].copy_from_slice(&predicate.raw().to_be_bytes());
                 (bytes, 4)
             }
-            Self::Class(class) => {
+            Self::Class(class) | Self::OccurrencesOfClass(class) => {
                 bytes[..4].copy_from_slice(&class.raw().to_be_bytes());
                 (bytes, 4)
             }
@@ -99,7 +121,8 @@ impl SetKey {
     }
 
     /// Whether `member` can belong to a set under this key: a relation or
-    /// class set gathers values, a between set gathers relation senses.
+    /// class set gathers values, a between set gathers relation senses, an
+    /// occurrence set gathers events.
     const fn admits(self, member: SetMember) -> bool {
         matches!(
             (self, member),
@@ -107,6 +130,10 @@ impl SetKey {
                 Self::Relation(_) | Self::Class(_),
                 SetMember::Entity(_) | SetMember::Value(_)
             ) | (Self::Between(_), SetMember::Relation(_))
+                | (
+                    Self::Occurrences(_) | Self::OccurrencesOfClass(_),
+                    SetMember::Event(_) | SetMember::OpenEnded(_) | SetMember::PossiblyRestated(_)
+                )
         )
     }
 }
@@ -157,6 +184,14 @@ pub enum SetMember {
     Value(ValueDigest),
     /// A relation sense, the member of a between set.
     Relation(PredicateId),
+    /// One occurrence, a member of an occurrence set.
+    Event(EventId),
+    /// A repeating happening told under an occurrence set: evidence that its
+    /// count is open-ended, not an occurrence.
+    OpenEnded(EventId),
+    /// An occurrence of the set that only its telling keeps apart from an
+    /// earlier one; it is also an [`Self::Event`] member.
+    PossiblyRestated(EventId),
 }
 
 impl SetMember {
@@ -219,6 +254,11 @@ impl SetEntry {
                 let (tag, bytes) = match member {
                     SetMember::Entity(entity) => (MEMBER_ENTITY, entity.to_bytes()),
                     SetMember::Value(value) => (MEMBER_VALUE, value.to_bytes()),
+                    SetMember::Event(event) => (MEMBER_EVENT, event.to_bytes()),
+                    SetMember::OpenEnded(event) => (MEMBER_OPEN_ENDED, event.to_bytes()),
+                    SetMember::PossiblyRestated(event) => {
+                        (MEMBER_POSSIBLY_RESTATED, event.to_bytes())
+                    }
                     SetMember::Relation(_) => unreachable!("SetEntry::new admits no such member"),
                 };
                 tail[4] = tag;
@@ -245,6 +285,15 @@ impl SetEntry {
                 match tail[4] {
                     MEMBER_ENTITY => Some(SetMember::Entity(EntityId::from_bytes(bytes))),
                     MEMBER_VALUE => Some(SetMember::Value(ValueDigest(bytes))),
+                    _ => None,
+                }
+            }
+            SetKey::Occurrences(_) | SetKey::OccurrencesOfClass(_) => {
+                let event = EventId::from_bytes(tail[5..].try_into().ok()?);
+                match tail[4] {
+                    MEMBER_EVENT => Some(SetMember::Event(event)),
+                    MEMBER_OPEN_ENDED => Some(SetMember::OpenEnded(event)),
+                    MEMBER_POSSIBLY_RESTATED => Some(SetMember::PossiblyRestated(event)),
                     _ => None,
                 }
             }
@@ -562,6 +611,66 @@ pub fn set_len(
         count = count.saturating_add(1);
     }
     Ok(count)
+}
+
+/// What one occurrence set of a holder counts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OccurrenceCounts {
+    /// Distinct occurrences, however often each was told.
+    pub occurrences: u32,
+    /// Repeating happenings told under the set, counted apart: the number
+    /// of occurrences is open-ended when any is listed.
+    pub open_ended: u32,
+    /// Occurrences only their telling keeps apart from an earlier one.
+    pub possibly_restated: u32,
+}
+
+impl OccurrenceCounts {
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.occurrences == 0 && self.open_ended == 0
+    }
+
+    /// Both counts together, member by member.
+    #[must_use]
+    pub const fn plus(self, other: Self) -> Self {
+        Self {
+            occurrences: self.occurrences.saturating_add(other.occurrences),
+            open_ended: self.open_ended.saturating_add(other.open_ended),
+            possibly_restated: self
+                .possibly_restated
+                .saturating_add(other.possibly_restated),
+        }
+    }
+}
+
+/// What `holder`'s occurrence set under `key` counts: one range, exact. A
+/// key that is not an occurrence key counts nothing.
+pub fn occurrence_counts(
+    members: &impl ReadableTable<SetMemberKey, u32>,
+    scope: RowScope,
+    holder: EntityId,
+    key: SetKey,
+) -> Result<OccurrenceCounts, SetReadError> {
+    let mut counts = OccurrenceCounts::default();
+    if !matches!(key, SetKey::Occurrences(_) | SetKey::OccurrencesOfClass(_)) {
+        return Ok(counts);
+    }
+    let (low, high) = set_bounds(scope, holder, key);
+    for row in members.range(low..=high)? {
+        let (stored, _) = row?;
+        let (.., tail) = stored.value();
+        let tally = match SetEntry::member_of(key, &tail).ok_or(CorruptSetRow { key })? {
+            SetMember::Event(_) => &mut counts.occurrences,
+            SetMember::OpenEnded(_) => &mut counts.open_ended,
+            SetMember::PossiblyRestated(_) => &mut counts.possibly_restated,
+            SetMember::Entity(_) | SetMember::Value(_) | SetMember::Relation(_) => {
+                return Err(CorruptSetRow { key }.into())
+            }
+        };
+        *tally = tally.saturating_add(1);
+    }
+    Ok(counts)
 }
 
 /// The claims supporting `entry` in `holder`'s sets, ascending by statement

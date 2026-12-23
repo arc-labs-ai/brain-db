@@ -8,7 +8,8 @@ use brain_core::nodes::statement::{EvidenceSpan, FactObjectKey, FactValidationEr
 use brain_core::nodes::{
     AnchorRelation, AssertionKind, AssertionTimeBound, AssertionTimeBounds, EpisodeId,
     EventDistinctKey, EventId, EventIdentity, EventInterval, EventRecord, EventRole, EventTime,
-    EventTimeBasis, EventTimePrecision, Modality, Polarity, Recurrence, UnresolvedEventTimeReason,
+    EventTimeBasis, EventTimePrecision, Modality, OccurrenceStanding, Polarity, Recurrence,
+    StatedInterval, UnresolvedEventTimeReason,
 };
 use brain_core::time::{CivilDateTime, Span, TimePoint, TimePrecision};
 use brain_core::truth::claim::SourceGroup;
@@ -17,9 +18,14 @@ use redb::{ReadTransaction, ReadableTable, TableDefinition, TableError, WriteTra
 use serde::{Deserialize, Serialize};
 
 use super::{corruption, StorageResult, MAX_OCCURRENCE_LOOKUP};
+use crate::set_members::{refile_occurrence, OccurrenceWitness};
 use crate::tables::memory::MEMORIES_TABLE;
 use crate::tables::scope::RowScope;
 use crate::tables::statement::{decode_object, OpenStatementRows};
+
+mod identity;
+
+pub use identity::{discourse_window, refile_theme_class, OccurrenceTelling};
 
 type Id = [u8; 16];
 type SpanKey = (Id, u32, u32);
@@ -164,6 +170,34 @@ impl EventPostingTime {
             _ => return Err(crate::SpaceDerivationInvalid::Event.into()),
         }
         Ok(Self(bytes))
+    }
+
+    /// The interval the time's known instant bounds give, the one the
+    /// event-time index files the witness under.
+    fn instant_interval(self) -> StorageResult<Option<EventInterval>> {
+        let Some(time) = self.event_time()? else {
+            return Ok(None);
+        };
+        let instant = |bound, limit| match bound {
+            AssertionTimeBound::Open if time.anchor.is_none() => Some(limit),
+            AssertionTimeBound::Known(TimePoint::Instant(nanos)) => {
+                Some(nanos.clamp(0, i128::from(u64::MAX)) as u64)
+            }
+            _ => None,
+        };
+        let interval = instant(time.bounds.start(), 0).zip(instant(time.bounds.end(), u64::MAX));
+        Ok(interval.and_then(|(start, end)| EventInterval::new(start, end).ok()))
+    }
+
+    /// The interval the assertion states from a cited source span, `None`
+    /// for a time the composer inferred or one with no known instant bounds.
+    pub fn stated_interval(self) -> StorageResult<Option<StatedInterval>> {
+        let Some(time) = self.event_time()?.filter(|time| time.span.is_some()) else {
+            return Ok(None);
+        };
+        Ok(self
+            .instant_interval()?
+            .map(|interval| StatedInterval::new(interval, time.precision)))
     }
 
     pub fn from_bytes(bytes: [u8; Self::ENCODED_LEN]) -> StorageResult<Self> {
@@ -508,12 +542,17 @@ impl StoredTime {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct EventMemberBody {
+    namespace: u32,
+    space: Id,
     episode: Option<EpisodeId>,
     predicate: PredicateId,
     participants: Vec<(EntityId, EventRole)>,
+    /// The participants a proper name in the telling bound.
+    named: Vec<EntityId>,
     object: StatementObject,
     created_at: Option<u64>,
     recorded_at: u64,
+    possibly_restated: bool,
 }
 
 fn encode_qualification(qualification: RelationQualification) -> [u8; 3] {
@@ -583,22 +622,10 @@ impl EventMemberTime {
     }
 
     fn indexed_interval(self) -> StorageResult<Option<EventInterval>> {
-        let Self::Assertion { packed, .. } = self else {
-            return Ok(self.authored_time()?.map(|(interval, _, _)| interval));
-        };
-        let Some(time) = packed.event_time()? else {
-            return Ok(None);
-        };
-        // Only known instant bounds contribute to the event-time index.
-        let instant = |bound, limit| match bound {
-            AssertionTimeBound::Open if time.anchor.is_none() => Some(limit),
-            AssertionTimeBound::Known(TimePoint::Instant(nanos)) => {
-                Some(nanos.clamp(0, i128::from(u64::MAX)) as u64)
-            }
-            _ => None,
-        };
-        let interval = instant(time.bounds.start(), 0).zip(instant(time.bounds.end(), u64::MAX));
-        Ok(interval.and_then(|(start, end)| EventInterval::new(start, end).ok()))
+        match self {
+            Self::Assertion { packed, .. } => packed.instant_interval(),
+            Self::Authored(_) => Ok(self.authored_time()?.map(|(interval, _, _)| interval)),
+        }
     }
 }
 
@@ -609,22 +636,63 @@ struct EventMember {
 }
 
 impl EventMember {
-    fn new(event: &EventRecord, object: FactObjectKey, time: EventMemberTime) -> Self {
+    fn new(
+        scope: RowScope,
+        event: &EventRecord,
+        object: FactObjectKey,
+        time: EventMemberTime,
+    ) -> Self {
         let times = event.times();
+        let mut named: Vec<EntityId> = event
+            .participants()
+            .iter()
+            .filter(|participant| participant.is_named())
+            .map(|participant| participant.entity())
+            .collect();
+        named.dedup();
+        let mut participants: Vec<(EntityId, EventRole)> = event
+            .participants()
+            .iter()
+            .map(|participant| (participant.entity(), participant.role()))
+            .collect();
+        participants.dedup();
         Self {
             body: EventMemberBody {
+                namespace: scope.namespace_id,
+                space: scope.space_id_bytes,
                 episode: event.episode().map(|episode| episode.id()),
                 predicate: event.predicate(),
-                participants: event
-                    .participants()
-                    .iter()
-                    .map(|participant| (participant.entity(), participant.role()))
-                    .collect(),
+                participants,
+                named,
                 object: object.into(),
                 created_at: times.created_at_unix_nanos(),
                 recorded_at: times.recorded_at_unix_nanos(),
+                possibly_restated: event.is_possibly_restated(),
             },
             time,
+        }
+    }
+
+    /// What the witness under `key` contributes to its holders' occurrence
+    /// sets: an authored event is one occurrence, an asserted one counts as
+    /// its qualifications say.
+    fn occurrence(&self, key: MemberKey) -> OccurrenceWitness<'_> {
+        let standing = match self.time {
+            EventMemberTime::Authored(_) => OccurrenceStanding::Member,
+            EventMemberTime::Assertion { qualifications, .. } => OccurrenceStanding::of(
+                qualifications.polarity,
+                qualifications.modality,
+                qualifications.recurrence,
+            ),
+        };
+        OccurrenceWitness {
+            scope: RowScope::from_bytes(self.body.namespace, self.body.space),
+            event: EventId::from_bytes(key.1),
+            sense: self.body.predicate,
+            claim: StatementId::from_bytes(key.2),
+            participants: &self.body.participants,
+            standing,
+            possibly_restated: self.body.possibly_restated,
         }
     }
 
@@ -963,7 +1031,7 @@ fn publish_member(
             }
             let object = decode_object(&row.object_blob).ok_or_else(corruption)?;
             let object = FactObjectKey::try_from(&object).map_err(|_| corruption())?;
-            let member = EventMember::new(event, object, time);
+            let member = EventMember::new(scope, event, object, time);
             if let Some(previous) = members.get(key)? {
                 if EventMember::decode(previous.value())? != member {
                     return Err(crate::SpaceDerivationCorruption::ConflictingRepeat.into());
@@ -975,8 +1043,29 @@ fn publish_member(
             txn.open_table(FACTS)?.insert((fact, key), ())?;
             update_postings(txn, key, &member, true)?;
             update_time(txn, key, member.time, true)?;
+            refile_occurrence(txn, &member.occurrence(key), true)?;
         }
     }
+    Ok(())
+}
+
+/// Withdraw the occurrence filing of the witness under `key`, which left the
+/// live witnesses, once no live witness of its claim tells the same
+/// occurrence.
+fn unfile_occurrence(
+    txn: &WriteTransaction,
+    members: &impl ReadableTable<MemberKey, &'static [u8]>,
+    facts: &impl ReadableTable<(Id, MemberKey), ()>,
+    key: MemberKey,
+    member: &EventMember,
+) -> StorageResult<()> {
+    for entry in facts.range((key.2, FIRST_MEMBER)..=(key.2, LAST_MEMBER))? {
+        let (_, other) = entry?.0.value();
+        if other != key && other.1 == key.1 && members.get(other)?.is_some() {
+            return Ok(());
+        }
+    }
+    refile_occurrence(txn, &member.occurrence(key), false)?;
     Ok(())
 }
 
@@ -1015,6 +1104,7 @@ pub fn withdraw_event_source(
             facts.remove((key.2, key))?;
         }
     }
+    let mut withdrawn = Vec::new();
     for member in members.extract_if(range, |_, _| true)? {
         let (key, raw) = member?;
         let key = key.value();
@@ -1027,6 +1117,10 @@ pub fn withdraw_event_source(
             archive.insert(key, raw.value())?;
             update_time_range(txn, key, member.time, false)?;
         }
+        withdrawn.push((key, member));
+    }
+    for (key, member) in &withdrawn {
+        unfile_occurrence(txn, &members, &facts, *key, member)?;
     }
     let mut time_sources = txn.open_table(TIME_SOURCES)?;
     let source_key = source.to_be_bytes();
@@ -1118,6 +1212,7 @@ pub fn restore_event_source(
         members.insert(key, encoded.as_slice())?;
         update_postings(txn, key, &member, true)?;
         update_time_range(txn, key, member.time, true)?;
+        refile_occurrence(txn, &member.occurrence(key), true)?;
     }
 
     let time_sources = txn.open_table(TIME_SOURCES)?;
@@ -1161,18 +1256,23 @@ pub fn forget_event_fact(
             source_bound(source, LAST_MEMBER),
         )
     });
+    let mut withdrawn = Vec::new();
     for entry in facts.extract_if((fact, first)..=(fact, last), |_, _| true)? {
         let (entry, _) = entry?;
         let (_, key) = entry.value();
         let member = if let Some(row) = members.remove(key)? {
             let member = EventMember::decode(row.value())?;
             update_postings(txn, key, &member, false)?;
+            withdrawn.push((key, member.clone()));
             member
         } else {
             let row = archive.remove(key)?.ok_or_else(corruption)?;
             EventMember::decode(row.value())?
         };
         update_time(txn, key, member.time, false)?;
+    }
+    for (key, member) in &withdrawn {
+        unfile_occurrence(txn, &members, &facts, *key, member)?;
     }
     Ok(())
 }

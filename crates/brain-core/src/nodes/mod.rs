@@ -37,7 +37,8 @@ pub use entity::{Entity, EntityAttributes, EntityKind, EntityType};
 pub use event::{
     EpisodeId, EventContribution, EventDistinctKey, EventId, EventIdentity, EventInterval,
     EventParticipant, EventRecord, EventRole, EventSourceKey, EventTime, EventTimeAnchor,
-    EventTimeBasis, EventTimePrecision, EventTimes, EventValidationError,
+    EventTimeBasis, EventTimePrecision, EventTimes, EventValidationError, MentionParticipant,
+    OccurrenceMatch, OccurrenceMention, OccurrenceStanding, StatedInterval,
     UnresolvedEventTimeReason,
 };
 pub use kinds::{

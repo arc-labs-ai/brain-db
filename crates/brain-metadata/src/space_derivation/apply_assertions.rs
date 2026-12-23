@@ -10,8 +10,9 @@ use brain_core::nodes::relation::{GenericRelationSlot, OpenRelationLabel, Relati
 use brain_core::nodes::statement::{CanonicalFact, EvidenceSpan};
 use brain_core::nodes::{
     AssertionKind, AssertionTimeBound, AssertionTimeBounds, EntityKind, EventContribution, EventId,
-    EventIdentity, EventParticipant, EventRecord, EventRole, EventSourceKey, EventTime, EventTimes,
-    Polarity as AssertionPolarity, PredicateResolution, UnresolvedEventTimeReason,
+    EventRecord, EventSourceKey, EventTime, EventTimes, MentionParticipant, OccurrenceMention,
+    OccurrenceStanding, Polarity as AssertionPolarity, PredicateResolution,
+    UnresolvedEventTimeReason,
 };
 use brain_core::truth::{ClaimModality, Polarity, WriterChannel};
 use brain_core::{
@@ -298,6 +299,7 @@ pub fn apply_prepared_assertion_set(
         .iter()
         .map(|projected| (projected.row.id().ordinal(), projected.row.assertion()))
         .collect();
+    let window = crate::space_occurrence::discourse_window(txn, memory)?;
     // Every mention is written in fact order before any fact projects: an
     // entity is created at its first mention, whichever fact uses it first.
     for projected in &effects.assertions {
@@ -571,12 +573,29 @@ pub fn apply_prepared_assertion_set(
                     derivation.identity.generation(),
                     EventSourceKey::new(first, id.generation().get(), id.ordinal()),
                 );
-                let participants = effects
-                    .mentions
-                    .iter()
-                    .filter(|mention| mention.role.is_some())
-                    .map(|mention| EventParticipant::new(mention.entity, EventRole::Participant))
-                    .collect();
+                let participants = crate::space_occurrence::event_participants(assertion);
+                let telling = crate::space_occurrence::OccurrenceTelling::resolve(
+                    txn,
+                    scope,
+                    &OccurrenceMention::new(
+                        predicate_id,
+                        memory,
+                        participants.iter().map(|participant| MentionParticipant {
+                            role: participant.role(),
+                            entity: participant.entity(),
+                            named: participant.is_named(),
+                        }),
+                        posting_time.stated_interval()?,
+                        window.iter().copied(),
+                        OccurrenceStanding::of(
+                            assertion.polarity(),
+                            assertion.modality(),
+                            assertion.recurrence(),
+                        ),
+                    ),
+                    event,
+                    first,
+                )?;
                 let contributions = vec![EventContribution::new(
                     EventSourceKey::new(first, id.generation().get(), id.ordinal()),
                     writer.source_group(),
@@ -592,8 +611,8 @@ pub fn apply_prepared_assertion_set(
                         .and_then(|time| instant_nanos(time.value())),
                     at,
                 );
-                let record = EventRecord::new(
-                    EventIdentity::Canonical(event),
+                let mut record = EventRecord::new(
+                    telling.identity(),
                     None,
                     predicate_id,
                     times,
@@ -601,6 +620,9 @@ pub fn apply_prepared_assertion_set(
                     contributions,
                 )
                 .map_err(|_| SpaceDerivationInvalid::Event)?;
+                if telling.possibly_restated() {
+                    record = record.possibly_restated();
+                }
                 crate::space_occurrence::EventPosting::publish_assertion(
                     txn,
                     scope,
@@ -608,7 +630,7 @@ pub fn apply_prepared_assertion_set(
                     row,
                     resolved_time,
                 )?;
-                event_id = Some(event);
+                event_id = Some(telling.identity().id());
             }
         }
         // Each stated amount beside the fact's value holds as the value of

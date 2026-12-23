@@ -3,14 +3,17 @@
 mod events;
 
 pub use events::{
-    event_postings, event_time_postings, forget_event_fact, forget_event_source, publish_event,
-    restore_event_source, withdraw_event_source, EventLookup, EventPosting, EventPostingCursor,
-    EventPostingPage, EventPostingStart, EventPostingTime, EventProjection, EventTimeSource,
-    EventWitness,
+    discourse_window, event_postings, event_time_postings, forget_event_fact, forget_event_source,
+    publish_event, refile_theme_class, restore_event_source, withdraw_event_source, EventLookup,
+    EventPosting, EventPostingCursor, EventPostingPage, EventPostingStart, EventPostingTime,
+    EventProjection, EventTimeSource, EventWitness, OccurrenceTelling,
 };
 
 use brain_core::nodes::assertion_derivation::{AssertionId, DerivationGeneration, DerivationKey};
-use brain_core::nodes::{Assertion, AttributionAgent, Citation, StructuralSlot, Value};
+use brain_core::nodes::{
+    Assertion, AttributionAgent, Citation, EventParticipant, EventRole, ReferenceLabel,
+    StructuralSlot, Value,
+};
 use brain_core::time::Span;
 use brain_core::{EntityId, MemoryId};
 use redb::{ReadTransaction, ReadableTable, TableDefinition, TableError};
@@ -23,6 +26,42 @@ use crate::StatementWriteTransaction;
 
 pub const MAX_OCCURRENCE_RECORDS: usize = 8;
 pub const MAX_OCCURRENCE_LOOKUP: usize = 64;
+
+/// The entities taking part in an asserted event, each in the role its slot
+/// gives it, marked named when a proper name in the telling bound it.
+///
+/// - Chat "Mia sent Ana the key" → Mia actor, Ana recipient.
+/// - Clinical note "Ana Ruiz was moved to ward 4" → Ana Ruiz actor, ward 4
+///   destination.
+#[must_use]
+pub fn event_participants(assertion: &Assertion) -> Vec<EventParticipant> {
+    let roles = assertion
+        .roles()
+        .iter()
+        .map(|role| (role.slot(), role.filler()));
+    let circumstances = assertion
+        .circumstances()
+        .iter()
+        .map(|item| (item.slot(), item.filler()));
+    roles
+        .chain(circumstances)
+        .filter_map(|(slot, filler)| {
+            let Value::Entity { id, .. } = &filler.value else {
+                return None;
+            };
+            let role = EventRole::of_slot(slot);
+            let named = filler
+                .reference
+                .as_ref()
+                .is_some_and(|reference| reference.label() == ReferenceLabel::Named);
+            Some(if named {
+                EventParticipant::named(*id, role)
+            } else {
+                EventParticipant::new(*id, role)
+            })
+        })
+        .collect()
+}
 
 /// Entity witnesses inherit the assertion's ordered slots and citations.
 #[derive(Clone, Copy, Debug)]

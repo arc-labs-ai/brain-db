@@ -130,10 +130,46 @@ pub fn session_predecessors(
     row: &MemoryMetadata,
     limit: usize,
 ) -> Result<Vec<MemoryId>, redb::Error> {
+    let timeline = txn.open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE)?;
+    session_neighbours(&timeline, id, row, limit, SessionSide::Before)
+}
+
+/// Which side of a memory [`session_neighbours`] reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionSide {
+    /// Ingested before the memory, newest first.
+    Before,
+    /// Ingested after the memory, oldest first.
+    After,
+}
+
+/// The memories of `row`'s session in its space ingested on `side` of `row`,
+/// nearest first, at most `limit` of them, among the
+/// [`SESSION_PREDECESSOR_SCAN_ROWS`] timeline rows nearest it. A memory with
+/// no session (`0`) has none. A memory named here may since have been
+/// forgotten or belong to another subject; the caller reads each one's live
+/// row.
+///
+/// # Errors
+/// Storage errors from the timeline index.
+pub fn session_neighbours(
+    timeline: &impl ReadableTable<&'static [u8], ()>,
+    id: MemoryId,
+    row: &MemoryMetadata,
+    limit: usize,
+    side: SessionSide,
+) -> Result<Vec<MemoryId>, redb::Error> {
     if row.session_id == 0 || limit == 0 {
         return Ok(Vec::new());
     }
-    let upper = space_timeline_key(
+    let own = space_timeline_key(
+        row.namespace_id,
+        row.space_id_bytes,
+        row.ingested_at,
+        row.session_id,
+        id.to_be_bytes(),
+    );
+    let before = space_timeline_key(
         row.namespace_id,
         row.space_id_bytes,
         row.ingested_at,
@@ -141,13 +177,17 @@ pub fn session_predecessors(
         id.to_be_bytes(),
     );
     let lower = space_timeline_prefix_space(row.namespace_id, row.space_id_bytes);
-    let timeline = txn.open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE)?;
+    let mut upper = [0xff; SPACE_TIMELINE_KEY_LEN];
+    upper[..lower.len()].copy_from_slice(&lower);
+    let rows: Box<dyn Iterator<Item = _>> = match side {
+        SessionSide::Before => Box::new(timeline.range(lower.as_slice()..before.as_slice())?.rev()),
+        SessionSide::After => Box::new(timeline.range((
+            Bound::Excluded(own.as_slice()),
+            Bound::Included(upper.as_slice()),
+        ))?),
+    };
     let mut found = Vec::with_capacity(limit);
-    for entry in timeline
-        .range(lower.as_slice()..upper.as_slice())?
-        .rev()
-        .take(SESSION_PREDECESSOR_SCAN_ROWS)
-    {
+    for entry in rows.take(SESSION_PREDECESSOR_SCAN_ROWS) {
         let (key, _) = entry?;
         let Ok(key) = <&[u8; SPACE_TIMELINE_KEY_LEN]>::try_from(key.value()) else {
             continue;

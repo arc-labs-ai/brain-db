@@ -22,8 +22,16 @@
 //! FORGET, merge rerouting, reclamation and purge keep the sets exact without
 //! a path of their own. A class tag change goes through [`refile_class`],
 //! called by the class tag writer, which refiles every claim about the tagged
-//! entity.
+//! entity and every occurrence whose theme it is.
+//!
+//! An event witness is filed by [`refile_occurrence`], called by the event
+//! store as a witness is published, withdrawn or restored: each actor and
+//! recipient of the occurrence holds it in its occurrence set under the
+//! event's sense and under each class its theme is tagged with, and the
+//! witness's claim supports that member. A restatement adds a claim under the
+//! member it joins, so the count is unchanged.
 
+use brain_core::nodes::{EventId, EventRole, OccurrenceStanding};
 use brain_core::{EntityId, EntityTypeId, PredicateId, StatementId, StatementObject};
 use redb::{ReadableTable, StorageError, TableError, WriteTransaction};
 use smallvec::SmallVec;
@@ -194,6 +202,7 @@ pub fn refile_class(
     class: EntityTypeId,
     tagged: bool,
 ) -> Result<(), StorageError> {
+    crate::space_occurrence::refile_theme_class(txn, scope, entity, class, tagged)?;
     let claims_about: Vec<[u8; 16]> = {
         let by_object = txn
             .open_table(STATEMENTS_BY_OBJECT_ENTITY_TABLE)
@@ -236,6 +245,124 @@ pub fn refile_class(
         }
     }
     Ok(())
+}
+
+/// One witness of an occurrence, as its holders' occurrence sets file it.
+#[derive(Clone, Copy, Debug)]
+pub struct OccurrenceWitness<'a> {
+    pub scope: RowScope,
+    pub event: EventId,
+    pub sense: PredicateId,
+    /// The claim the witness tells.
+    pub claim: StatementId,
+    pub participants: &'a [(EntityId, EventRole)],
+    pub standing: OccurrenceStanding,
+    pub possibly_restated: bool,
+}
+
+impl OccurrenceWitness<'_> {
+    /// The occurrence's holders: its actors and recipients.
+    fn holders(&self) -> impl Iterator<Item = EntityId> + '_ {
+        let mut prior = None;
+        self.participants.iter().filter_map(move |&(entity, role)| {
+            let holds = matches!(role, EventRole::Actor | EventRole::Recipient);
+            (holds && prior.replace(entity) != Some(entity)).then_some(entity)
+        })
+    }
+
+    fn themes(&self) -> impl Iterator<Item = EntityId> + '_ {
+        self.participants
+            .iter()
+            .filter(|&&(_, role)| role == EventRole::Theme)
+            .map(|&(entity, _)| entity)
+    }
+
+    /// The members the witness supports in an occurrence set.
+    fn members(&self) -> SmallVec<[SetMember; 2]> {
+        match self.standing {
+            OccurrenceStanding::Member if self.possibly_restated => smallvec::smallvec![
+                SetMember::Event(self.event),
+                SetMember::PossiblyRestated(self.event)
+            ],
+            OccurrenceStanding::Member => smallvec::smallvec![SetMember::Event(self.event)],
+            OccurrenceStanding::OpenEnded => smallvec::smallvec![SetMember::OpenEnded(self.event)],
+            OccurrenceStanding::None => SmallVec::new(),
+        }
+    }
+
+    fn file(
+        &self,
+        members: &mut redb::Table<'_, crate::tables::set_members::SetMemberKey, u32>,
+        claims: &mut redb::Table<'_, crate::tables::set_members::SetClaimKey, ()>,
+        keys: &[SetKey],
+        filed: bool,
+    ) -> Result<(), StorageError> {
+        let holders: SmallVec<[EntityId; 2]> = self.holders().collect();
+        for member in self.members() {
+            for &key in keys {
+                for &holder in &holders {
+                    let entry = entry(key, member);
+                    if filed {
+                        file_claim(members, claims, self.scope, holder, entry, self.claim)?;
+                    } else {
+                        unfile_claim(members, claims, self.scope, holder, entry, self.claim)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// File `witness` into its holders' occurrence sets (`filed`) or withdraw it:
+/// under the event's sense, and under each class its themes are tagged with.
+pub fn refile_occurrence(
+    txn: &WriteTransaction,
+    witness: &OccurrenceWitness<'_>,
+    filed: bool,
+) -> Result<(), StorageError> {
+    if witness.members().is_empty() || witness.holders().next().is_none() {
+        return Ok(());
+    }
+    let mut keys: SmallVec<[SetKey; 4]> = smallvec::smallvec![SetKey::Occurrences(witness.sense)];
+    {
+        let by_entity = txn
+            .open_table(CLASSES_BY_ENTITY_TABLE)
+            .map_err(table_error)?;
+        for theme in witness.themes() {
+            for class in classes_of_entity(&by_entity, witness.scope, theme, usize::MAX)? {
+                let key = SetKey::OccurrencesOfClass(class);
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+        }
+    }
+    let mut members = txn.open_table(SET_MEMBERS_TABLE).map_err(table_error)?;
+    let mut claims = txn
+        .open_table(SET_MEMBER_CLAIMS_TABLE)
+        .map_err(table_error)?;
+    witness.file(&mut members, &mut claims, &keys, filed)
+}
+
+/// File `witness`, whose theme was just tagged with `class` (`tagged`) or had
+/// it removed, into or out of its holders' occurrence sets under `class`.
+pub fn refile_occurrence_class(
+    txn: &WriteTransaction,
+    witness: &OccurrenceWitness<'_>,
+    class: EntityTypeId,
+    tagged: bool,
+) -> Result<(), StorageError> {
+    let mut members = txn.open_table(SET_MEMBERS_TABLE).map_err(table_error)?;
+    let mut claims = txn
+        .open_table(SET_MEMBER_CLAIMS_TABLE)
+        .map_err(table_error)?;
+    witness.file(
+        &mut members,
+        &mut claims,
+        &[SetKey::OccurrencesOfClass(class)],
+        tagged,
+    )
 }
 
 /// Erase every set row of `scope` and return the member rows erased.

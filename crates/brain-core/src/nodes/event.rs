@@ -5,6 +5,12 @@ use super::statement::{EvidenceSpan, FactObjectKey};
 use crate::ids::{EntityId, MemoryId, PredicateId, StatementId};
 use crate::truth::claim::SourceGroup;
 
+mod occurrence_match;
+
+pub use occurrence_match::{
+    MentionParticipant, OccurrenceMatch, OccurrenceMention, OccurrenceStanding, StatedInterval,
+};
+
 /// The identity of one occurrence within its generation.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct EventId(Uuid);
@@ -310,12 +316,32 @@ pub enum EventRole {
 pub struct EventParticipant {
     entity: EntityId,
     role: EventRole,
+    named: bool,
 }
 
 impl EventParticipant {
     #[must_use]
     pub const fn new(entity: EntityId, role: EventRole) -> Self {
-        Self { entity, role }
+        Self {
+            entity,
+            role,
+            named: false,
+        }
+    }
+
+    /// A participant a proper name in the telling bound.
+    #[must_use]
+    pub const fn named(entity: EntityId, role: EventRole) -> Self {
+        Self {
+            entity,
+            role,
+            named: true,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_named(self) -> bool {
+        self.named
     }
 
     #[must_use]
@@ -371,6 +397,7 @@ pub struct EventRecord {
     times: EventTimes,
     participants: Vec<EventParticipant>,
     contributions: Vec<EventContribution>,
+    possibly_restated: bool,
 }
 
 impl EventRecord {
@@ -396,7 +423,22 @@ impl EventRecord {
             times,
             participants,
             contributions,
+            possibly_restated: false,
         })
+    }
+
+    /// The record of an occurrence that only its telling keeps apart from an
+    /// earlier one: told in another discourse window with no overlapping
+    /// stated day.
+    #[must_use]
+    pub const fn possibly_restated(mut self) -> Self {
+        self.possibly_restated = true;
+        self
+    }
+
+    #[must_use]
+    pub const fn is_possibly_restated(&self) -> bool {
+        self.possibly_restated
     }
 
     #[must_use]
