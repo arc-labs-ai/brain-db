@@ -487,7 +487,18 @@ async fn assertion_times_anchor_on_source_creation() {
     let packed = posting.assertion_time().unwrap();
     assert_eq!(packed.assertion_id(event_memory).unwrap(), event_assertion);
     assert_eq!(packed.event_time().unwrap().unwrap().bounds, interval);
-    assert_eq!(posting.created_at_unix_nanos(), None);
+    // A source time written without an offset reads as UTC, the memory's
+    // said-at, and the event posting carries that instant.
+    let said_at = brain_metadata::tables::memory::said_at_instant(&context).unwrap();
+    assert_eq!(
+        i128::from(said_at),
+        date(2022, 11, 11, 0, 6).utc_nanos(),
+        "said-at of a floating source time"
+    );
+    assert_eq!(
+        posting.created_at_unix_nanos(),
+        Some(u64::try_from(said_at).unwrap())
+    );
     assert!(posting.recorded_at_unix_nanos() >= record.ingested_at);
 }
 
