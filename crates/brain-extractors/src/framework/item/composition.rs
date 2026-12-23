@@ -144,8 +144,9 @@ fn decode_document(
                         &mut Some(&mut repaired),
                     )?;
                 }
-                let fact: Fact = serde_json::from_value(std::mem::take(row))
+                let mut fact: Fact = serde_json::from_value(std::mem::take(row))
                     .map_err(|_| path.refuse(ComposeReason::InvalidSchema))?;
+                fact.settle_deixis(input.source(), path);
                 if fact.speech_act {
                     deictic.extend(fact.deictic_quotes(input.memory_text(), scope));
                     return Err(path.refuse(ComposeReason::SpeechAct));
@@ -750,6 +751,37 @@ struct BoundFact {
 }
 
 impl Fact {
+    /// Replaces the reference label of every role and holder whose quoted
+    /// words are a person-deictic form with what the words themselves refer
+    /// to ([`Reference::settle`]); every other label stays as composed.
+    fn settle_deixis(&mut self, source: Option<&SourceContext>, path: FactFieldPath) {
+        let settle = |words: &str, reference: &mut Option<Reference>| {
+            let Some(settled) = Reference::settle(words, *reference, source) else {
+                return;
+            };
+            if settled.overruled {
+                brain_core::derivation_timing::binding_repair(
+                    brain_core::derivation_timing::BindingRepair::DeixisLabelOverruled,
+                );
+                tracing::debug!(
+                    path = %path,
+                    label = ?reference.map(Reference::as_str),
+                    reference = settled.reference.as_str(),
+                    "compose reference label overruled by its deictic words"
+                );
+            }
+            *reference = Some(settled.reference);
+        };
+        for role in &mut self.roles {
+            if let Surface::Quote(words) = &role.surface {
+                settle(words, &mut role.reference);
+            }
+            if let Some(holder) = &mut role.holder {
+                settle(&holder.quote, &mut holder.reference);
+            }
+        }
+    }
+
     fn bind(
         self,
         input: ComposeInput<'_>,

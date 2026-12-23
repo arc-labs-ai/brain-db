@@ -171,6 +171,8 @@ static SAFETY_NET_RUNS: AtomicU64 = AtomicU64::new(0);
 static PROVIDER_THROTTLES: AtomicU64 = AtomicU64::new(0);
 static UNCITED_RESTATEMENTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static MISFILED_OBJECTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static BINDING_REPAIRS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static CLAIMS_UNBOUND: AtomicU64 = AtomicU64::new(0);
 
 /// How a memory composed again for stating an offered cell's value without
 /// citing the cell committed that value outside the cell.
@@ -217,6 +219,34 @@ impl MisfiledObject {
             Self::Refiled => "refiled",
             Self::StillMisfiled => "still_misfiled",
             Self::RetryUnusable => "retry_unusable",
+        }
+    }
+}
+
+/// A composed binding Brain corrects before filing a fact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BindingRepair {
+    /// A role's or holder's words are a person-deictic form ("I", "your")
+    /// whose person the composer's reference label contradicts; the words
+    /// decide who they refer to.
+    DeixisLabelOverruled,
+    /// A holding whose holder is recorded as a non-agent kind (a thing, a
+    /// place) and whose held referent is an agent ("Writing holds Joanna")
+    /// is not filed.
+    HoldingDroppedNonAgentHolder,
+}
+
+impl BindingRepair {
+    pub const ALL: [Self; 2] = [
+        Self::DeixisLabelOverruled,
+        Self::HoldingDroppedNonAgentHolder,
+    ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::DeixisLabelOverruled => "deixis_label_overruled",
+            Self::HoldingDroppedNonAgentHolder => "holding_dropped_non_agent_holder",
         }
     }
 }
@@ -270,6 +300,29 @@ pub fn misfiled_object(outcome: MisfiledObject) {
 #[must_use]
 pub fn misfiled_objects(outcome: MisfiledObject) -> u64 {
     MISFILED_OBJECTS[outcome as usize].load(Relaxed)
+}
+
+/// Counts one binding Brain corrected before filing.
+pub fn binding_repair(repair: BindingRepair) {
+    BINDING_REPAIRS[repair as usize].fetch_add(1, Relaxed);
+}
+
+/// Bindings corrected before filing, so far.
+#[must_use]
+pub fn binding_repairs(repair: BindingRepair) -> u64 {
+    BINDING_REPAIRS[repair as usize].load(Relaxed)
+}
+
+/// Counts `count` asserted facts a committed memory filed no claim for
+/// because no entity subject is bound.
+pub fn claims_unbound(count: u32) {
+    CLAIMS_UNBOUND.fetch_add(u64::from(count), Relaxed);
+}
+
+/// Asserted facts filed with no claim for want of a bound subject, so far.
+#[must_use]
+pub fn claims_unbound_total() -> u64 {
+    CLAIMS_UNBOUND.load(Relaxed)
 }
 
 pub fn provider_throttle() {

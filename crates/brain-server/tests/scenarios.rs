@@ -18,6 +18,8 @@ mod fixtures;
 #[path = "scenarios/harness/mod.rs"]
 mod harness;
 
+#[path = "scenarios/binding.rs"]
+mod binding;
 #[path = "scenarios/entities.rs"]
 mod entities;
 #[path = "scenarios/failure.rs"]

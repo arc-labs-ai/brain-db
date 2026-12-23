@@ -127,6 +127,7 @@ mod hype_graph;
 mod known_properties;
 mod lexical_publication;
 mod memory_links;
+mod mood;
 mod own_ends;
 mod receipts;
 mod requeue;
@@ -182,7 +183,7 @@ const SUPERSEDED_RECEIPTS: TableDefinition<([u8; 17], u64), &[u8]> =
 /// Maximum question text length in UTF-8 bytes accepted by any stage.
 pub const MAX_ARTIFACT_QUESTION_BYTES: usize = 256;
 const RECEIPT_TAG: [u8; 4] = *b"BDRV";
-const RECEIPT_BASE_LEN: usize = 4 + 16 + 16 + 16 + 4 + 17 + 32 + 32 + 8 + 28 + 2;
+const RECEIPT_BASE_LEN: usize = 4 + 16 + 16 + 16 + 4 + 17 + 32 + 32 + 8 + 32 + 2;
 const BODY_PURPOSE: &str = "brain:space-derivation";
 const DIGEST_DOMAIN: &[u8] = b"brain:space-derivation-digest";
 /// The entity type no declared type uses; it separates receipt digests from
@@ -1675,6 +1676,9 @@ pub struct DerivedCounts {
     /// space's schema does not admit for its predicate, and a statement or
     /// relation naming an entity whose merge ends at a deleted entity.
     pub dropped: u32,
+    /// Facts the source asserts under a predicate that filed no claim because
+    /// no entity subject is bound.
+    pub claims_unbound: u32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -3654,6 +3658,7 @@ fn apply_prepared_assertion_set(
         lsn,
         at,
     )?;
+    let holds = crate::facet::HoldsPredicate::resolve_for_write(txn)?.map(|holds| holds.id());
     let dated_starts = DatedStarts::of(&effects.assertions, &times);
     let stated_ends = StatedEnds::of(&effects.assertions, &times, &dated_starts);
     let own_ends = OwnEnds::of(&effects.assertions, &times, &dated_starts, text);
@@ -3700,6 +3705,7 @@ fn apply_prepared_assertion_set(
         if assertion.nested() && effects.statement.is_none() {
             continue;
         }
+        rows.counts.claims_unbound += u32::from(effects.unbound);
         let resolved_time = times[&id.ordinal()];
         let posting_time = crate::space_occurrence::EventPostingTime::new(row, resolved_time)?;
         AssertionProjection::Occurrence(id).record(txn, memory, posting_time, at)?;
@@ -3770,6 +3776,12 @@ fn apply_prepared_assertion_set(
                 || property != (effect.predicate == ProjectedPredicate::Property)
             {
                 return Err(OwnerRefusal::EffectsMismatch.into());
+            }
+            if holds == Some(predicate_id)
+                && non_agent_holds_agent(txn, effect.subject, &effect.object)?
+            {
+                drop_non_agent_holding(memory, id.ordinal());
+                continue 'statement;
             }
             let predicate_name = match effect.predicate {
                 ProjectedPredicate::Declared(_) => None,
@@ -4055,7 +4067,12 @@ fn apply_prepared_assertion_set(
 
         // Each holding the fact states or marks is a standing claim of its
         // holder under the system `holds` predicate, from when the fact holds.
+        // A holder recorded as a non-agent kind never holds an agent.
         for (index, holding) in effects.holdings.into_iter().enumerate() {
+            if non_agent_holds_agent(txn, holding.holder, &holding.object)? {
+                drop_non_agent_holding(memory, id.ordinal());
+                continue;
+            }
             let predicate = {
                 let predicates = txn.open_table(PREDICATES_TABLE)?;
                 let row = predicates
@@ -4331,7 +4348,51 @@ fn apply_prepared_assertion_set(
         )
         .map_err(schema_rebuild_error)?;
     }
+    if rows.counts.claims_unbound > 0 {
+        brain_core::derivation_timing::claims_unbound(rows.counts.claims_unbound);
+        tracing::debug!(
+            target: "brain_ops::write_trace",
+            memory_id = %format_args!("{:032x}", u128::from(memory)),
+            claims_unbound = rows.counts.claims_unbound,
+            "write: asserted facts filed no claim for want of a bound subject"
+        );
+    }
     Ok(rows)
+}
+
+/// Counts and traces one `brain:holds` claim of an agent by a non-agent
+/// holder that the fact at `ordinal` of `memory` does not file.
+fn drop_non_agent_holding(memory: MemoryId, ordinal: u32) {
+    brain_core::derivation_timing::binding_repair(
+        brain_core::derivation_timing::BindingRepair::HoldingDroppedNonAgentHolder,
+    );
+    tracing::debug!(
+        target: "brain_ops::write_trace",
+        memory_id = %format_args!("{:032x}", u128::from(memory)),
+        ordinal,
+        "write: holding of an agent by a non-agent holder dropped"
+    );
+}
+
+/// Whether `holder`, under `brain:holds`, is an entity recorded as a non-agent kind (a thing, a
+/// place) holding an entity recorded as an agent kind: "Writing holds
+/// Joanna". A holder or held entity with no recorded kind never decides it,
+/// and every other holding keeps its declared part semantics ("the tart holds
+/// raspberries").
+fn non_agent_holds_agent(
+    txn: &WriteTransaction,
+    holder: EntityId,
+    object: &StatementObject,
+) -> Result<bool, SpaceDerivationError> {
+    let StatementObject::Entity(held) = *object else {
+        return Ok(false);
+    };
+    let agent = |entity| -> Result<Option<bool>, SpaceDerivationError> {
+        Ok(entity_identity_get_inside_wtxn(txn, entity)?
+            .and_then(|row| row.kind)
+            .map(|kind| crate::attribution::is_agent_kind(&kind)))
+    };
+    Ok(agent(holder)? == Some(false) && agent(held)? == Some(true))
 }
 
 /// When one projected fact holds and happened. Its statement and every edge
@@ -6685,6 +6746,7 @@ fn encode_receipt(receipt: SpaceDerivationReceipt) -> Vec<u8> {
         receipt.counts.retracted,
         receipt.counts.proposals,
         receipt.counts.dropped,
+        receipt.counts.claims_unbound,
     ] {
         bytes.extend_from_slice(&count.to_be_bytes());
     }
@@ -6731,6 +6793,7 @@ fn decode_receipt(
         retracted: count()?,
         proposals: count()?,
         dropped: count()?,
+        claims_unbound: count()?,
     };
     let stale = match reader.u8() {
         Some(0) => false,
@@ -9886,6 +9949,7 @@ mod tests {
         }
     }
 
+    mod asked_and_unbound;
     mod batch;
     mod batch_identity;
     mod composed_move;

@@ -35,7 +35,7 @@ pub use retriever::{
 };
 pub use tokenizer::{
     active_lexical_language, build_analyzer, is_unsegmented_script, lexical_terms, BrainTokenizer,
-    BRAIN_TOKENIZER_NAME,
+    GrammaticalPerson, PersonDeixis, BRAIN_TOKENIZER_NAME,
 };
 
 /// Suffix for the directory holding the replacement index during a rebuild.

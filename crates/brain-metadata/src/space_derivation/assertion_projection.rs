@@ -225,6 +225,10 @@ pub struct AssertionEffects<'a> {
     /// The class of each entity the fact names, whether or not the source
     /// asserts the fact: a class says what the referent is.
     pub classes: Vec<ClassEffect>,
+    /// The source asserts the fact under a predicate, yet it files no claim
+    /// because no entity subject is bound: an "I" with no declared speaker,
+    /// a subject the words leave unnamed.
+    pub unbound: bool,
 }
 
 /// The sealed assertion supplies roles, time and qualifications to each effect.
@@ -521,7 +525,9 @@ fn project_row<'a, 's: 'a>(
     };
     // Only a fact the source asserts as holding files a statement. Content
     // its subject reports of itself files its statement and links nothing.
-    let asserted = assertion.modality().is_asserted();
+    // A fact the source asks about asserts nothing, whatever its modality.
+    let asked = super::mood::asks(input.text(), assertion.span());
+    let asserted = assertion.modality().is_asserted() && !asked;
     // A fact that tells a self-report files no claim beside the told one.
     let statement = statement.filter(|_| asserted && telling != Telling::Teller);
     let shared = if statement.is_some() {
@@ -529,11 +535,16 @@ fn project_row<'a, 's: 'a>(
     } else {
         Vec::new()
     };
-    let edges = if assertion.nested() {
+    let edges = if assertion.nested() || asked {
         Vec::new()
     } else {
         edges
     };
+    let unbound = asserted
+        && !assertion.nested()
+        && assertion.predicate().is_some()
+        && statement.is_none()
+        && subject_entity(assertion).is_none();
     let amounts = match (&statement, asserted) {
         (Some(statement), true) => stated_amounts(assertion, statement.subject, input.text()),
         _ => Vec::new(),
@@ -585,6 +596,7 @@ fn project_row<'a, 's: 'a>(
         edges,
         holdings,
         classes,
+        unbound,
     })
 }
 
@@ -2204,6 +2216,7 @@ mod tests {
             edges: Vec::new(),
             holdings: Vec::new(),
             classes: Vec::new(),
+            unbound: false,
         };
         let mut rows = vec![
             // Sensor: the reading's own value is no second amount.

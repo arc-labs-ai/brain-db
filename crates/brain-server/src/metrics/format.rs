@@ -265,6 +265,32 @@ fn emit_derivation_timing(out: &mut String) {
             derivation_timing::misfiled_objects(outcome)
         );
     }
+    const REPAIRED: &str = "brain_derivation_binding_repairs_total";
+    emit_header(
+        out,
+        REPAIRED,
+        "Composed bindings corrected before filing: a deictic word overruling its reference label, a non-agent holder of an agent dropped.",
+        "counter",
+    );
+    for repair in derivation_timing::BindingRepair::ALL {
+        let _ = writeln!(
+            out,
+            "{REPAIRED}{{repair=\"{}\"}} {}",
+            repair.label(),
+            derivation_timing::binding_repairs(repair)
+        );
+    }
+    emit_header(
+        out,
+        "brain_derivation_claims_unbound_total",
+        "Asserted facts committed with no claim because no entity subject is bound.",
+        "counter",
+    );
+    emit_scalar(
+        out,
+        "brain_derivation_claims_unbound_total",
+        derivation_timing::claims_unbound_total(),
+    );
     emit_header(
         out,
         "brain_llm_provider_throttles_total",

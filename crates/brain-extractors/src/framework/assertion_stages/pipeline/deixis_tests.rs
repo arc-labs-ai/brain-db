@@ -92,6 +92,8 @@ enum Held {
 struct Grounded {
     /// One entry per fact: `None` for a rejected fact, else its roles.
     facts: Vec<Option<Vec<Held>>>,
+    /// Who each fact's composed holders bind, in fact order.
+    holders: Vec<CandidateEntityRef>,
     rejected: Vec<ComposeReason>,
     unresolved: usize,
 }
@@ -157,6 +159,14 @@ fn ground(text: &str, source: &SourceContext, facts: Vec<Value>, detected: &[&st
     let mut rows = composed.into_candidates().into_vec();
     ground::bind(&input, findings.value(), &[], &deixis, &mut rows, 64);
     let mut rejected = Vec::new();
+    let holders = rows
+        .iter()
+        .filter_map(|row| match &row.outcome {
+            CandidateOutcome::Decoded(candidate) => Some(candidate),
+            CandidateOutcome::Rejected(_) => None,
+        })
+        .flat_map(|candidate| candidate.holders().map(|holder| holder.holder().reference))
+        .collect();
     let facts = rows
         .iter()
         .map(|row| match &row.outcome {
@@ -204,6 +214,7 @@ fn ground(text: &str, source: &SourceContext, facts: Vec<Value>, detected: &[&st
         .collect();
     Grounded {
         facts,
+        holders,
         rejected,
         unresolved,
     }
@@ -358,7 +369,7 @@ fn a_reader_is_the_declared_audience_group_and_otherwise_an_open_subject_never_a
 }
 
 #[test]
-fn a_speaker_group_is_the_declared_organization_and_otherwise_unresolved() {
+fn a_speaker_group_is_the_declared_organization_and_otherwise_the_speaker() {
     let text = "We require badges in the lab";
     let roles = json!([{"role": "subject", "quote": "We", "ref": "speaker_group"}]);
     let policy = |organization: Option<&str>| {
@@ -385,8 +396,11 @@ fn a_speaker_group_is_the_declared_organization_and_otherwise_unresolved() {
         &[Held::Agent(CandidateSourceRole::Organization)]
     );
     let unknown = ground(text, &policy(None), vec![fact(text, roles)], &["We"]);
-    assert_eq!(unknown.facts[0].as_ref().unwrap(), &[]);
-    assert_eq!(unknown.unresolved, 1);
+    assert_eq!(
+        unknown.facts[0].as_ref().unwrap(),
+        &[Held::Agent(CandidateSourceRole::Creator)]
+    );
+    assert_eq!(unknown.unresolved, 0);
 }
 
 #[test]
@@ -509,5 +523,192 @@ fn a_speech_act_is_not_a_fact_and_its_second_person_words_never_become_an_entity
         !roles.contains(&Held::Referent("you".into()))
             && !roles.contains(&Held::Referent("I".into())),
         "{roles:?}"
+    );
+}
+
+/// A fact in `text` of the claim kind `predicate` names, with `modality`.
+fn kind_of(text: &str, base_form: &str, modality: &str, roles: Value) -> Value {
+    let mut row = fact(text, roles);
+    row["predicate"]["base_form"] = json!(base_form);
+    row["modality"] = json!(modality);
+    row
+}
+
+#[test]
+fn first_person_words_bind_the_speaker_and_second_person_words_the_addressee_in_every_claim_kind() {
+    let text = "I hosted the cooking show. I am a nurse. I plan to visit Kyoto. \
+                I have a dog. You won the tournament. I fed your cat.";
+    let source = chat(text, "Joanna", &["Nate"]);
+    let facts = vec![
+        // An act, labelled as composed.
+        kind_of(
+            "I hosted the cooking show",
+            "host",
+            "actual",
+            json!([
+                {"role": "subject", "quote": "I", "ref": "speaker"},
+                {"role": "object", "quote": "the cooking show", "ref": "described"}
+            ]),
+        ),
+        // An attribute, a job title, with no label on the words.
+        kind_of(
+            "I am a nurse",
+            "work as",
+            "actual",
+            json!([
+                {"role": "subject", "quote": "I"},
+                {"role": "job title", "quote": "a nurse", "ref": "described"}
+            ]),
+        ),
+        // A plan.
+        kind_of(
+            "I plan to visit Kyoto",
+            "visit",
+            "intended",
+            json!([
+                {"role": "subject", "quote": "I", "ref": "speaker"},
+                {"role": "destination", "quote": "Kyoto", "ref": "named"}
+            ]),
+        ),
+        // A holding.
+        {
+            let mut held = kind_of(
+                "I have a dog",
+                "have",
+                "actual",
+                json!([
+                    {"role": "subject", "quote": "I", "ref": "speaker"},
+                    {"role": "object", "quote": "a dog", "ref": "described"}
+                ]),
+            );
+            held["holding"] = json!(true);
+            held
+        },
+        // The addressee's act.
+        kind_of(
+            "You won the tournament",
+            "win",
+            "actual",
+            json!([
+                {"role": "subject", "quote": "You", "ref": "addressee"},
+                {"role": "object", "quote": "the tournament", "ref": "described"}
+            ]),
+        ),
+        // The speaker's act on the addressee's possession.
+        kind_of(
+            "I fed your cat",
+            "feed",
+            "actual",
+            json!([
+                {"role": "subject", "quote": "I", "ref": "speaker"},
+                {"role": "object", "quote": "your cat", "ref": "described",
+                    "holder": {"quote": "your", "ref": "addressee", "name": null}}
+            ]),
+        ),
+    ];
+    let grounded = ground(text, &source, facts, &["Kyoto"]);
+    assert!(grounded.rejected.is_empty(), "{:?}", grounded.rejected);
+    let subjects: Vec<&Held> = grounded
+        .facts
+        .iter()
+        .map(|roles| &roles.as_ref().unwrap()[0])
+        .collect();
+    let speaker = Held::Agent(CandidateSourceRole::Creator);
+    let addressee = Held::Agent(CandidateSourceRole::Audience);
+    assert_eq!(
+        subjects,
+        [&speaker, &speaker, &speaker, &speaker, &addressee, &speaker]
+    );
+    assert_eq!(
+        grounded.holders,
+        [CandidateEntityRef::Source(CandidateSourceRole::Audience)]
+    );
+    assert_eq!(grounded.unresolved, 0);
+}
+
+#[test]
+fn a_reference_label_contradicting_deictic_words_is_overruled_and_counted() {
+    use brain_core::derivation_timing::{binding_repairs, BindingRepair};
+
+    let text = "I moved to Lyon. You adopted my cat.";
+    let source = chat(text, "Joanna", &["Nate"]);
+    let before = binding_repairs(BindingRepair::DeixisLabelOverruled);
+    let grounded = ground(
+        text,
+        &source,
+        vec![
+            fact(
+                "I moved to Lyon",
+                json!([
+                    {"role": "subject", "quote": "I", "ref": "addressee"},
+                    {"role": "destination", "quote": "Lyon", "ref": "named"}
+                ]),
+            ),
+            fact(
+                "You adopted my cat",
+                json!([
+                    {"role": "subject", "quote": "You", "ref": "named", "name": "Joanna", "kind": "person"},
+                    {"role": "object", "quote": "my cat", "ref": "described",
+                        "holder": {"quote": "my", "ref": "addressee", "name": null}}
+                ]),
+            ),
+        ],
+        &["Lyon"],
+    );
+    let roles = |index: usize| grounded.facts[index].as_ref().unwrap();
+    assert_eq!(roles(0)[0], Held::Agent(CandidateSourceRole::Creator));
+    assert_eq!(roles(1)[0], Held::Agent(CandidateSourceRole::Audience));
+    assert_eq!(
+        grounded.holders,
+        [CandidateEntityRef::Source(CandidateSourceRole::Creator)]
+    );
+    assert!(
+        binding_repairs(BindingRepair::DeixisLabelOverruled) - before >= 3,
+        "each contradicted label is counted"
+    );
+}
+
+#[test]
+fn deictic_words_with_no_declared_speaker_bind_no_one_whatever_their_label_names() {
+    let text = "I paid the rent";
+    let anonymous = source(text, None, &[], Vec::new(), UtteranceParts::default());
+    let grounded = ground(
+        text,
+        &anonymous,
+        vec![fact(
+            text,
+            json!([
+                {"role": "subject", "quote": "I", "ref": "named", "name": "Nate", "kind": "person"},
+                {"role": "object", "quote": "the rent", "ref": "described"}
+            ]),
+        )],
+        &["I"],
+    );
+    assert_eq!(
+        grounded.facts[0].as_ref().unwrap(),
+        &[Held::Literal("the rent".into())]
+    );
+    assert_eq!(grounded.unresolved, 1);
+}
+
+#[test]
+fn words_that_are_no_deictic_form_keep_the_composers_label() {
+    let text = "Nate moved to Lyon";
+    let source = chat(text, "Joanna", &["Nate"]);
+    let grounded = ground(
+        text,
+        &source,
+        vec![fact(
+            text,
+            json!([
+                {"role": "subject", "quote": "Nate", "ref": "named"},
+                {"role": "destination", "quote": "Lyon", "ref": "named"}
+            ]),
+        )],
+        &["Nate", "Lyon"],
+    );
+    assert_eq!(
+        grounded.facts[0].as_ref().unwrap()[0],
+        Held::Referent("Nate".into())
     );
 }
