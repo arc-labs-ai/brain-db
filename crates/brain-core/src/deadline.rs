@@ -162,7 +162,9 @@ impl StageShare {
         Self { cost: 1, total: 1 }
     }
 
-    fn of(self, remaining: Duration) -> Duration {
+    /// This share of `remaining`; never more than `remaining`.
+    #[must_use]
+    pub fn of(self, remaining: Duration) -> Duration {
         let nanos = remaining.as_nanos() * self.cost / self.total.max(1);
         Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX)).min(remaining)
     }

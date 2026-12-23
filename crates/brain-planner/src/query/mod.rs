@@ -6,6 +6,7 @@ mod logical;
 mod physical;
 mod scope;
 mod stats;
+mod vector_access;
 
 pub use crate::recall_limits::{GRAPH_DEPTH, GRAPH_FANOUT, MAX_RECALL_RESULTS};
 pub use budget::{Estimate, OperatorBudget, OperatorMetrics, QueryBudget, QueryBudgetError};
@@ -19,6 +20,9 @@ pub use physical::{
 pub use scope::*;
 pub use stats::{
     LexicalState, SpaceCounts, SpacePlanContext, SpaceStats, SpaceStatsError, VectorResidency,
+};
+pub use vector_access::{
+    AnnState, VectorAccess, VectorAccessStats, VectorCosts, VectorPath, VECTOR_CANDIDATES,
 };
 
 #[cfg(test)]

@@ -9,6 +9,7 @@ use crate::config::PlannerConfig;
 use crate::recall_limits::LEXICAL_CANDIDATES;
 
 use super::budget::QueryBudget;
+use super::vector_access::VectorAccessStats;
 
 /// Whether the space's lexical postings can answer a cue.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -109,6 +110,7 @@ struct ObservedSpace {
     vectors: VectorResidency,
     applied_lsn: Lsn,
     epoch: u64,
+    vector_access: Option<VectorAccessStats>,
 }
 
 impl SpaceStats {
@@ -145,8 +147,28 @@ impl SpaceStats {
                 vectors,
                 applied_lsn,
                 epoch,
+                vector_access: None,
             }),
         })
+    }
+
+    /// The same statistics with what the memory-vector lane's access path is chosen from.
+    /// Unknown statistics stay unknown: a caller that has not observed the space plans
+    /// without them.
+    #[must_use]
+    pub fn with_vector_access(self, access: VectorAccessStats) -> Self {
+        Self {
+            observed: self.observed.map(|observed| ObservedSpace {
+                vector_access: Some(access),
+                ..observed
+            }),
+        }
+    }
+
+    /// What the memory-vector lane's access path is chosen from, when the caller read it.
+    #[must_use]
+    pub fn vector_access(&self) -> Option<VectorAccessStats> {
+        self.observed.and_then(|observed| observed.vector_access)
     }
 
     #[must_use]
@@ -261,8 +283,11 @@ impl<'a> SpacePlanContext<'a> {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroUsize;
+    use std::time::Duration;
+
     use super::*;
-    use crate::query::OperatorBudget;
+    use crate::query::{AnnState, OperatorBudget, VectorCosts};
 
     #[test]
     fn unknown_stats_report_nothing() {
@@ -275,6 +300,40 @@ mod tests {
         assert_eq!(stats.applied_lsn(), None);
         assert_eq!(stats.epoch(), None);
         assert_eq!(stats.lexical_postings(), None);
+        assert_eq!(stats.vector_access(), None);
+    }
+
+    #[test]
+    fn vector_access_stats_ride_only_on_observed_stats() {
+        let access = VectorAccessStats::new(
+            AnnState::Ready {
+                nodes: 3,
+                tombstoned: 1,
+            },
+            VectorCosts::new(Some(Duration::from_nanos(5)), None, None),
+            Duration::from_millis(2),
+            NonZeroUsize::MIN,
+        );
+        assert_eq!(
+            SpaceStats::unknown()
+                .with_vector_access(access)
+                .vector_access(),
+            None
+        );
+        let counts = SpaceCounts::new(3, 3, 0, 0).unwrap();
+        let observed = SpaceStats::observed(
+            counts,
+            LexicalState::Ready,
+            VectorResidency::OnDisk,
+            Lsn(1),
+            0,
+        )
+        .unwrap();
+        assert_eq!(observed.vector_access(), None);
+        let planned = observed.with_vector_access(access);
+        assert_eq!(planned.vector_access(), Some(access));
+        assert_eq!(planned.counts(), observed.counts());
+        assert_eq!(planned.applied_lsn(), observed.applied_lsn());
     }
 
     #[test]
