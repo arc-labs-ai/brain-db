@@ -166,7 +166,7 @@ pub fn histogram(stage: Stage, outcome: Outcome) -> ([u64; BUCKETS], f64) {
 ///
 /// Totals and the parts inside them: [`Self::Staging`] holds
 /// [`Self::StageReads`], [`Self::EntityResolution`],
-/// [`Self::QuestionEntities`], [`Self::CheckApply`] and [`Self::Seal`];
+/// [`Self::QuestionEntities`] and [`Self::Seal`];
 /// [`Self::Apply`] holds [`Self::MemberApply`] (which
 /// holds [`Self::StatementIndexing`] and [`Self::MemoryLinks`]),
 /// [`Self::History`], [`Self::RedbCommit`], [`Self::Hype`] and
@@ -186,9 +186,6 @@ pub enum CommitStage {
     EntityResolution,
     /// Resolving the entities each member's answered questions name.
     QuestionEntities,
-    /// Applying each prepared member in a transaction that is rolled back,
-    /// to check the members together before the record is logged.
-    CheckApply,
     /// Sealing each accepted member's entry and packing the WAL record.
     Seal,
     /// From the end of staging until the record is durable: the WAL append
@@ -219,13 +216,12 @@ pub enum CommitStage {
 }
 
 impl CommitStage {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 17] = [
         Self::LaneWait,
         Self::Staging,
         Self::StageReads,
         Self::EntityResolution,
         Self::QuestionEntities,
-        Self::CheckApply,
         Self::Seal,
         Self::Wal,
         Self::ApplyWait,
@@ -247,7 +243,6 @@ impl CommitStage {
             Self::StageReads => "stage_reads",
             Self::EntityResolution => "entity_resolution",
             Self::QuestionEntities => "question_entities",
-            Self::CheckApply => "check_apply",
             Self::Seal => "seal",
             Self::Wal => "wal",
             Self::ApplyWait => "apply_wait",

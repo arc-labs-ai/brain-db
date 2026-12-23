@@ -82,7 +82,6 @@ impl CommitClock {
             stage_reads_us = us(CommitStage::StageReads),
             entity_resolution_us = us(CommitStage::EntityResolution),
             question_entities_us = us(CommitStage::QuestionEntities),
-            check_apply_us = us(CommitStage::CheckApply),
             seal_us = us(CommitStage::Seal),
             wal_us = us(CommitStage::Wal),
             apply_wait_us = us(CommitStage::ApplyWait),
