@@ -378,7 +378,6 @@ impl<K: Copy + Ord> WarmIndex<K> {
 
 fn new_index<K: Copy + Ord>(capacity: NonZeroUsize) -> FlatVectorIndex<K> {
     FlatVectorIndex::with_capacity(capacity.get())
-        .unwrap_or_else(|_| unreachable!("warm vector rows never exceed the flat index maximum"))
 }
 
 /// One vector a warm index holds: its key, the subject whose key seals it
@@ -1342,11 +1341,9 @@ pub mod fixture {
 mod tests {
     use std::num::NonZeroUsize;
 
-    use brain_core::bounds::{
-        SlotStoreBounds, MAX_WARM_VECTOR_ROWS, MIN_WARM_VECTOR_ROWS, WARM_VECTOR_ROW_BYTES,
-    };
+    use brain_core::bounds::{SlotStoreBounds, MIN_WARM_VECTOR_ROWS, WARM_VECTOR_ROW_BYTES};
     use brain_core::{EntityId, MemoryId};
-    use brain_index::{FlatVectorIndex, FLAT_INDEX_MAX_ROWS};
+    use brain_index::FlatVectorIndex;
 
     use super::fixture::*;
     use super::*;
@@ -1527,8 +1524,6 @@ mod tests {
             WARM_VECTOR_ROW_BYTES as usize,
             FlatVectorIndex::<EntityId>::ROW_BYTES
         );
-        assert_eq!(MAX_WARM_VECTOR_ROWS, FLAT_INDEX_MAX_ROWS);
-        assert_eq!(MAX_WARM_VECTOR_ROWS as u64, crate::recall_limits::SCAN_ROWS);
         assert_eq!(MIN_WARM_VECTOR_ROWS, WARM_ROWS_PER_STEP);
     }
 
@@ -1821,7 +1816,10 @@ mod tests {
             small.capacity(),
             NonZeroUsize::new(WARM_ROWS_PER_STEP).unwrap()
         );
-        assert_eq!(vectors(&g).capacity().get(), MAX_WARM_VECTOR_ROWS);
+        let large = large_slot();
+        assert_eq!(vectors(&g).capacity(), large.warm_vector_rows());
+        assert!(large.warm_vector_rows() > small.capacity());
+        assert!(large.warm_vector_bytes() <= large.page_cache_bytes().get() as u64);
     }
 
     /// Build time and resident bytes for 10 000 stored memory vectors: the

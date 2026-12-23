@@ -4,15 +4,11 @@
 //! parallel key, partition, model and norm arrays. Removal is swap-remove, so
 //! every array stays dense and row `i` of each array describes the same entry.
 //!
-//! An index holds at most [`FLAT_INDEX_MAX_ROWS`] rows; a space past that cap
-//! is served by an approximate index behind the same [`SpaceVectorIndex`]
-//! trait. A query scores every row: O(n · `VECTOR_DIM`) multiply-adds for
+//! An index holds at most the capacity its owner sizes it for from its memory
+//! budget. A query scores every row: O(n · `VECTOR_DIM`) multiply-adds for
 //! n rows, and allocates only the returned top-k vector.
 
 use crate::params::VECTOR_DIM;
-
-/// The most rows a [`FlatVectorIndex`] can be sized for.
-pub const FLAT_INDEX_MAX_ROWS: usize = 4096;
 
 /// Rows reserved by the first insert; later growth doubles up to the capacity.
 const MIN_RESERVED_ROWS: usize = 64;
@@ -26,14 +22,6 @@ pub type VectorTag = [u8; 16];
 #[error("flat vector index is full at {capacity} rows")]
 pub struct FlatIndexFull {
     pub capacity: usize,
-}
-
-/// A capacity above [`FLAT_INDEX_MAX_ROWS`] was requested.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("flat vector index capacity {requested} exceeds the maximum of {max} rows")]
-pub struct FlatCapacityTooLarge {
-    pub requested: usize,
-    pub max: usize,
 }
 
 /// A per-space vector index answering exact-or-better top-k cosine queries.
@@ -93,14 +81,9 @@ impl<K: Copy + Ord> FlatVectorIndex<K> {
 
     /// An empty index that refuses inserts beyond `capacity` rows. Memory is
     /// reserved as rows arrive, never beyond `capacity`.
-    pub fn with_capacity(capacity: usize) -> Result<Self, FlatCapacityTooLarge> {
-        if capacity > FLAT_INDEX_MAX_ROWS {
-            return Err(FlatCapacityTooLarge {
-                requested: capacity,
-                max: FLAT_INDEX_MAX_ROWS,
-            });
-        }
-        Ok(Self {
+    #[must_use]
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
             capacity,
             reserved_rows: 0,
             vectors: Vec::new(),
@@ -108,7 +91,7 @@ impl<K: Copy + Ord> FlatVectorIndex<K> {
             partitions: Vec::new(),
             models: Vec::new(),
             norms: Vec::new(),
-        })
+        }
     }
 
     pub fn capacity(&self) -> usize {
@@ -314,7 +297,7 @@ mod tests {
         let rows: Vec<(u32, [f32; VECTOR_DIM])> = (0..300u32)
             .map(|key| (key * 7 % 1000, random_vector(u64::from(key) + 1)))
             .collect();
-        let mut index = FlatVectorIndex::with_capacity(FLAT_INDEX_MAX_ROWS).unwrap();
+        let mut index = FlatVectorIndex::with_capacity(300);
         for (key, v) in &rows {
             index.insert(*key, P0, M0, v).unwrap();
         }
@@ -334,7 +317,7 @@ mod tests {
 
     #[test]
     fn flat_filters_on_partition_and_model() {
-        let mut index = FlatVectorIndex::with_capacity(8).unwrap();
+        let mut index = FlatVectorIndex::with_capacity(8);
         let v = axis(0);
         index.insert(1u32, P0, M0, &v).unwrap();
         index.insert(2, P1, M0, &v).unwrap();
@@ -353,14 +336,7 @@ mod tests {
 
     #[test]
     fn flat_refuses_past_capacity() {
-        assert_eq!(
-            FlatVectorIndex::<u32>::with_capacity(FLAT_INDEX_MAX_ROWS + 1).unwrap_err(),
-            FlatCapacityTooLarge {
-                requested: FLAT_INDEX_MAX_ROWS + 1,
-                max: FLAT_INDEX_MAX_ROWS,
-            }
-        );
-        let mut index = FlatVectorIndex::with_capacity(3).unwrap();
+        let mut index = FlatVectorIndex::with_capacity(3);
         for key in 0..3u32 {
             index.insert(key, P0, M0, &axis(key as usize)).unwrap();
         }
@@ -385,26 +361,27 @@ mod tests {
     }
 
     #[test]
-    fn flat_full_capacity_holds_max_rows() {
-        let mut index = FlatVectorIndex::with_capacity(FLAT_INDEX_MAX_ROWS).unwrap();
-        for key in 0..FLAT_INDEX_MAX_ROWS {
+    fn flat_full_capacity_holds_every_row_it_was_sized_for() {
+        // Any capacity is accepted; one past a doubling step checks that
+        // growth stops at the capacity rather than at a power of two.
+        let capacity = MIN_RESERVED_ROWS * 4 + 1;
+        let mut index = FlatVectorIndex::with_capacity(capacity);
+        for key in 0..capacity {
             index.insert(key, P0, M0, &axis(key % VECTOR_DIM)).unwrap();
         }
         assert_eq!(
-            index.insert(FLAT_INDEX_MAX_ROWS, P0, M0, &axis(0)),
-            Err(FlatIndexFull {
-                capacity: FLAT_INDEX_MAX_ROWS
-            })
+            index.insert(capacity, P0, M0, &axis(0)),
+            Err(FlatIndexFull { capacity })
         );
         assert_eq!(
             index.bytes(),
-            FLAT_INDEX_MAX_ROWS * FlatVectorIndex::<usize>::ROW_BYTES
+            capacity * FlatVectorIndex::<usize>::ROW_BYTES
         );
     }
 
     #[test]
     fn flat_swap_remove_keeps_keys_consistent() {
-        let mut index = FlatVectorIndex::with_capacity(16).unwrap();
+        let mut index = FlatVectorIndex::with_capacity(16);
         for key in 0..8u32 {
             let partition = [u8::try_from(key).unwrap(); 16];
             index
@@ -452,7 +429,7 @@ mod tests {
         assert_eq!(cosine(&axis(0), &axis(0)), Some(1.0));
         assert_eq!(cosine(&axis(0), &axis(1)), Some(0.0));
 
-        let mut index = FlatVectorIndex::with_capacity(8).unwrap();
+        let mut index = FlatVectorIndex::with_capacity(8);
         index.insert(1u32, P0, M0, &zero).unwrap();
         index.insert(2, P0, M0, &nan).unwrap();
         index.insert(3, P0, M0, &inf).unwrap();
@@ -469,7 +446,7 @@ mod tests {
             FlatVectorIndex::<u64>::ROW_BYTES,
             VECTOR_DIM * 4 + 8 + 16 + 16 + 4
         );
-        let mut index = FlatVectorIndex::with_capacity(100).unwrap();
+        let mut index = FlatVectorIndex::with_capacity(100);
         assert_eq!(index.bytes(), 0);
         index.insert(0u64, P0, M0, &axis(0)).unwrap();
         assert_eq!(index.bytes(), 64 * FlatVectorIndex::<u64>::ROW_BYTES);
@@ -492,8 +469,8 @@ mod tests {
     fn flat_top_k_ties_break_by_key_deterministically() {
         let v = random_vector(42);
         let keys: [u32; 10] = [17, 3, 99, 8, 42, 1, 64, 23, 5, 70];
-        let mut forward = FlatVectorIndex::with_capacity(16).unwrap();
-        let mut backward = FlatVectorIndex::with_capacity(16).unwrap();
+        let mut forward = FlatVectorIndex::with_capacity(16);
+        let mut backward = FlatVectorIndex::with_capacity(16);
         for key in keys {
             forward.insert(key, P0, M0, &v).unwrap();
         }

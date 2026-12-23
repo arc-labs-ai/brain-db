@@ -51,10 +51,7 @@ pub use entity_hnsw::{
     EntityHnswError, EntityHnswIndex, EntityHnswParams, EntityVectorIndex,
     RebuildReport as EntityRebuildReport,
 };
-pub use flat::{
-    cosine, FlatCapacityTooLarge, FlatIndexFull, FlatVectorIndex, SpaceVectorIndex, VectorTag,
-    FLAT_INDEX_MAX_ROWS,
-};
+pub use flat::{cosine, FlatIndexFull, FlatVectorIndex, SpaceVectorIndex, VectorTag};
 pub use graph_retriever::{
     proximity_score, validate_depth as validate_graph_depth, Direction, GraphAnchor, GraphError,
     GraphQuery, GraphRetriever, GraphRetrieverConfig, GraphScope,

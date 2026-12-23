@@ -1348,11 +1348,8 @@ const SLOT_STORE_FDS: usize = 1;
 /// tags, and the vector's norm.
 pub const WARM_VECTOR_ROW_BYTES: u64 = (crate::VECTOR_DIM * 4 + 16 + 16 + 16 + 4) as u64;
 
-/// The most rows one warm vector index holds, however large the slot: the
-/// rows an exact space scan admits.
-pub const MAX_WARM_VECTOR_ROWS: usize = 4096;
-
-/// The fewest rows one warm vector index holds: one warming step.
+/// The fewest rows one warm vector index holds: one warming step, so the
+/// smallest slot still completes the step it starts.
 pub const MIN_WARM_VECTOR_ROWS: usize = 512;
 
 /// Warm vector indexes one resident space holds: its memories and its
@@ -1660,13 +1657,14 @@ fn warm_vector_bytes(rows: NonZeroUsize) -> u64 {
 }
 
 /// Rows per warm vector index for a slot whose page cache is
-/// `slot_cache_bytes`: both indexes together fit one page cache's worth,
-/// between [`MIN_WARM_VECTOR_ROWS`] and [`MAX_WARM_VECTOR_ROWS`] rows each.
+/// `slot_cache_bytes`: both indexes together fit one page cache's worth, and
+/// each holds at least [`MIN_WARM_VECTOR_ROWS`]. The page cache is bounded,
+/// so the rows are too.
 fn warm_vector_rows(slot_cache_bytes: u64) -> NonZeroUsize {
     let rows = slot_cache_bytes / WARM_VECTOR_INDEXES_PER_SLOT / WARM_VECTOR_ROW_BYTES;
     let rows = usize::try_from(rows)
         .unwrap_or(usize::MAX)
-        .clamp(MIN_WARM_VECTOR_ROWS, MAX_WARM_VECTOR_ROWS);
+        .max(MIN_WARM_VECTOR_ROWS);
     NonZeroUsize::new(rows).unwrap_or(NonZeroUsize::MIN)
 }
 
@@ -3509,18 +3507,35 @@ mod tests {
     #[test]
     fn slot_store_warm_vector_rows_fit_one_page_cache_within_bounds() {
         assert_eq!(WARM_VECTOR_ROW_BYTES, 4148);
-        let rows = |share| {
-            space_registry_at(share, 15)
-                .slot_store()
-                .warm_vector_rows()
-                .get()
-        };
-        assert_eq!(rows(0), MIN_WARM_VECTOR_ROWS);
-        assert_eq!(rows(GIB), (16 * MIB / 2 / WARM_VECTOR_ROW_BYTES) as usize);
-        assert_eq!(rows(GIB), 2022);
-        assert_eq!(rows(4 * GIB), MAX_WARM_VECTOR_ROWS);
-        assert_eq!(rows(u64::MAX), MAX_WARM_VECTOR_ROWS);
-        let store = space_registry_at(GIB, 15).slot_store();
+        let store_at = |share| space_registry_at(share, 15).slot_store();
+        for share in [0, MIB, 64 * MIB, GIB, 4 * GIB, 64 * GIB, u64::MAX] {
+            let store = store_at(share);
+            let page_cache = store.page_cache_bytes().get() as u64;
+            let rows = store.warm_vector_rows().get();
+            let derived =
+                (page_cache / WARM_VECTOR_INDEXES_PER_SLOT / WARM_VECTOR_ROW_BYTES) as usize;
+            assert_eq!(rows, derived.max(MIN_WARM_VECTOR_ROWS), "share {share}");
+            assert!(rows >= MIN_WARM_VECTOR_ROWS, "share {share}");
+            if derived >= MIN_WARM_VECTOR_ROWS {
+                assert!(
+                    rows as u64 * WARM_VECTOR_INDEXES_PER_SLOT * WARM_VECTOR_ROW_BYTES
+                        <= page_cache,
+                    "share {share}"
+                );
+            }
+            assert_eq!(
+                store.warm_vector_bytes(),
+                warm_vector_bytes(store.warm_vector_rows())
+            );
+        }
+        assert_eq!(store_at(0).warm_vector_rows().get(), MIN_WARM_VECTOR_ROWS);
+        assert_eq!(store_at(GIB).warm_vector_rows().get(), 2022);
+        assert_eq!(
+            store_at(u64::MAX).warm_vector_rows().get(),
+            (MAX_SPACE_SLOT_CACHE_BYTES / WARM_VECTOR_INDEXES_PER_SLOT / WARM_VECTOR_ROW_BYTES)
+                as usize
+        );
+        let store = store_at(GIB);
         assert!(store.warm_vector_bytes() <= store.page_cache_bytes().get() as u64);
         let owner = store.with_page_cache_bytes(NonZeroUsize::MIN);
         assert_eq!(owner.warm_vector_rows(), store.warm_vector_rows());
