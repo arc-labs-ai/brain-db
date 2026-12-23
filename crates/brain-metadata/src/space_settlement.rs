@@ -595,6 +595,15 @@ impl MemoryPipeline {
             .any(|stage| self.outstanding[stage.index()] != 0)
     }
 
+    /// Whether extraction or a stage depending on it ended this attempt in a
+    /// terminal failure.
+    pub fn extraction_failed(&self) -> bool {
+        Stage::EXTRACTION_FAMILY.iter().any(|stage| {
+            self.stage(*stage)
+                .is_some_and(|entry| matches!(entry.state(), PipelineStageState::Failed(_)))
+        })
+    }
+
     pub fn processing_stage(&self) -> Option<ReportedStage> {
         Stage::PROJECTED
             .into_iter()

@@ -8,7 +8,7 @@ use brain_core::nodes::{Attachment, CreatedAt, SourceContext};
 use brain_core::{EntityId, MemoryKind, PredicateId, StatementId};
 use brain_index::tantivy_shard::{tokenizer::lexical_terms, SpeakerCue};
 use brain_index::{LexicalGenerationIdentity, LexicalRetriever, RankedItem, RankedItemId};
-use brain_metadata::attribution::memory_claims;
+use brain_metadata::attribution::{memory_evidence, ExtractionState, MemoryEvidence};
 use brain_metadata::cascade::ForgetGrace;
 use brain_metadata::schema::predicate::predicate_get;
 use brain_metadata::space_usage::{
@@ -3564,7 +3564,11 @@ impl ResidentSpaceUse {
                         let claims = |hit: &ResidentMemoryHit| {
                             let scope =
                                 RowScope::from_bytes(hit.row.namespace_id, hit.row.space_id_bytes);
-                            memory_claims(txn, scope, hit.row.memory_id(), CLAIM_READS)
+                            let memory = hit.row.memory_id();
+                            // A read fault reads as a memory holding no claim.
+                            memory_evidence(txn, scope, memory, CLAIM_READS).unwrap_or_else(|_| {
+                                MemoryEvidence::new(memory, ExtractionState::Pending, Vec::new())
+                            })
                         };
                         if relevance == Relevance::NoMatch {
                             judged_premise =

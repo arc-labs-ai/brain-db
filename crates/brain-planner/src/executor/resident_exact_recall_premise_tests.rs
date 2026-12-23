@@ -1,10 +1,12 @@
-use brain_core::{ClaimModality, EntityId, MemoryId, PredicateId};
-use brain_metadata::attribution::{HoldingClaim, MemoryClaim, MemoryClaims};
+use brain_core::{ClaimModality, EntityId, MemoryId, Polarity, PredicateId, StatementId};
+use brain_metadata::attribution::{
+    BoundSubject, ClaimBinding, ClaimValue, ExtractionState, HoldingClaim, MemoryEvidence,
+};
 use brain_protocol::ops::memory::{PremiseStateWire, PremiseWire};
 
 use super::{
-    ActHolder, Elements, Evidence, Placement, Possession, PremiseCheck, PremiseCue, PremiseLexicon,
-    PremiseState, Tie,
+    ActHolder, Claim, Elements, Evidence, Placement, Possession, PremiseCheck, PremiseCue,
+    PremiseLexicon, PremiseState, Tie,
 };
 use crate::plan::recall::{RecallSlots, SpelledRelation};
 use crate::query::RowPredicateSummary;
@@ -70,8 +72,8 @@ fn cue(asked: &[u8]) -> PremiseCue {
 }
 
 /// A claim of `subject` about nothing the cue can name.
-fn fact(subject: u8, predicate: u32) -> MemoryClaim {
-    MemoryClaim {
+fn fact(subject: u8, predicate: u32) -> Claim {
+    Claim {
         subject: entity(subject),
         predicate: PredicateId::from(predicate),
         object: None,
@@ -82,47 +84,70 @@ fn fact(subject: u8, predicate: u32) -> MemoryClaim {
 }
 
 /// A claim of `subject` about the entity `object`.
-fn about(subject: u8, predicate: u32, object: u8) -> MemoryClaim {
-    MemoryClaim {
+fn about(subject: u8, predicate: u32, object: u8) -> Claim {
+    Claim {
         object: Some(entity(object)),
         ..fact(subject, predicate)
     }
 }
 
-fn denied(claim: MemoryClaim) -> MemoryClaim {
-    MemoryClaim {
+fn denied(claim: Claim) -> Claim {
+    Claim {
         denied: true,
         ..claim
     }
 }
 
 /// `claim` as an intent rather than an act.
-fn intended(claim: MemoryClaim) -> MemoryClaim {
-    MemoryClaim {
+fn intended(claim: Claim) -> Claim {
+    Claim {
         modality: ClaimModality::Intended,
         ..claim
     }
 }
 
 /// `claim`, holding from the world-time instant `at`.
-fn dated(claim: MemoryClaim, at: u64) -> MemoryClaim {
-    MemoryClaim {
+fn dated(claim: Claim, at: u64) -> Claim {
+    Claim {
         since: Some(at),
         ..claim
     }
 }
 
-fn memory(claims: Vec<MemoryClaim>) -> Evidence {
-    mentioning(&[], claims)
-}
-
-/// A memory holding `claims` that mentions `mentions`.
-fn mentioning(mentions: &[u8], claims: Vec<MemoryClaim>) -> Evidence {
+fn memory(claims: Vec<Claim>) -> Evidence {
     Evidence {
         memory: next_memory(),
         claims,
-        mentions: entities(mentions),
     }
+}
+
+/// `claim` as the store reads it: a statement binding its subject, an agent.
+fn bound(claim: Claim) -> ClaimBinding {
+    ClaimBinding::new(
+        StatementId::new(),
+        BoundSubject::Entity {
+            id: claim.subject,
+            agent: true,
+        },
+        claim.predicate,
+        claim.object.map_or(ClaimValue::None, ClaimValue::Entity),
+        if claim.denied {
+            Polarity::Denied
+        } else {
+            Polarity::Affirmed
+        },
+        claim.modality,
+        claim.since,
+    )
+}
+
+/// A settled memory holding `claims`.
+fn settled(claims: Vec<Claim>) -> MemoryEvidence {
+    MemoryEvidence::new(
+        next_memory(),
+        ExtractionState::Settled,
+        claims.into_iter().map(bound).collect(),
+    )
 }
 
 /// The holders the cue puts in the subject role and the things beside them,
@@ -395,43 +420,32 @@ fn a_cue_naming_no_entity_or_nothing_beyond_its_names_is_not_judged() {
 }
 
 #[test]
-fn a_things_own_claim_in_a_memory_mentioning_its_possessor_supports_the_possessor() {
+fn a_things_own_claim_binds_no_possessor() {
     // "When did Yara's firstborn arrive?" over "Yara's firstborn arrived on
-    // the night the year turns over".
-    let premise = cue(&[YARA, FIRSTBORN]);
-    let elements = role(&[YARA], &[FIRSTBORN], Some(ARRIVE));
+    // the night the year turns over", Yara only named beside the claim.
     let check = judged(
-        &premise,
-        &elements,
-        &[mentioning(
-            &[YARA, FIRSTBORN],
-            vec![fact(FIRSTBORN, ARRIVE)],
-        )],
+        &cue(&[YARA, FIRSTBORN]),
+        &role(&[YARA], &[FIRSTBORN], Some(ARRIVE)),
+        &[memory(vec![fact(FIRSTBORN, ARRIVE)])],
     );
-    assert_eq!(check.state(), PremiseState::Supported);
-    assert_eq!(check.found(), [entity(YARA)]);
-    let elsewhere = judged(
-        &premise,
-        &elements,
-        &[mentioning(&[FIRSTBORN], vec![fact(FIRSTBORN, ARRIVE)])],
-    );
-    assert_eq!(elsewhere.state(), PremiseState::NoEvidence);
+    assert_eq!(check.state(), PremiseState::NoEvidence);
+    assert!(check.found().is_empty());
 }
 
 #[test]
-fn another_subjects_claims_in_memories_mentioning_the_holder_never_contradict() {
-    // "What are Nate's plans for his screenplay?" over memories in which
-    // Joanna plans for the screenplay Nate is mentioned beside.
+fn another_subjects_claims_contradict_though_the_holder_is_named_beside_them() {
+    // "What are Nate's plans for his screenplay?" over two memories in which
+    // Joanna plans for the screenplay, addressing Nate.
     let check = judged(
         &cue(&[NATE, SCREENPLAY]),
         &role(&[NATE], &[SCREENPLAY], None),
         &[
-            mentioning(&[NATE, JOANNA], vec![about(JOANNA, PLAN, SCREENPLAY)]),
-            mentioning(&[NATE, JOANNA], vec![about(JOANNA, PLAN, SCREENPLAY)]),
+            memory(vec![about(JOANNA, PLAN, SCREENPLAY)]),
+            memory(vec![about(JOANNA, PLAN, SCREENPLAY)]),
         ],
     );
-    assert_eq!(check.state(), PremiseState::NoEvidence);
-    assert!(check.found().is_empty());
+    assert_eq!(check.state(), PremiseState::Contradicted);
+    assert_eq!(check.found(), [entity(JOANNA)]);
 }
 
 #[test]
@@ -450,26 +464,26 @@ fn places_the_speaker_visited_held_by_the_answering_memories_support_their_quest
     // by other predicates.
     let visited = judged(&premise, &unplaced(&[MOMA, MET], Some(VISIT)), &evidence);
     assert_eq!(visited.state(), PremiseState::Supported);
-    // A memory that only mentions the place holds it.
-    let mentioned = judged(
+    // A memory whose claims never place the place does not hold it.
+    let unplaced_claims = judged(
         &premise,
         &unplaced(&[MOMA, MET], None),
         &[
-            mentioning(&[MET], vec![fact(SPEAKER, ATTEND)]),
-            mentioning(&[MOMA], vec![fact(SPEAKER, TOUR)]),
+            memory(vec![fact(SPEAKER, ATTEND)]),
+            memory(vec![fact(SPEAKER, TOUR)]),
         ],
     );
-    assert_eq!(mentioned.state(), PremiseState::Supported);
-    // A mention in a memory stating nothing actual, or only committing to
-    // the place, holds nothing.
+    assert_eq!(unplaced_claims.state(), PremiseState::NoEvidence);
+    // A memory stating nothing, or only committing to the place, holds
+    // nothing.
     for met in [
-        mentioning(&[MET], Vec::new()),
-        mentioning(&[MET], vec![intended(about(SPEAKER, VISIT, MET))]),
+        memory(Vec::new()),
+        memory(vec![intended(about(SPEAKER, VISIT, MET))]),
     ] {
         let unheld = judged(
             &premise,
             &unplaced(&[MOMA, MET], None),
-            &[met, mentioning(&[MOMA], vec![fact(SPEAKER, TOUR)])],
+            &[met, memory(vec![fact(SPEAKER, TOUR)])],
         );
         assert_eq!(unheld.state(), PremiseState::NoEvidence);
     }
@@ -491,7 +505,7 @@ fn a_place_no_answering_memory_holds_leaves_the_speakers_question_without_eviden
         &unplaced(&[MOMA, MET], None),
         &[
             memory(vec![about(SPEAKER, ATTEND, MET)]),
-            mentioning(&[BROOKLYN], vec![about(SPEAKER, VISIT, BROOKLYN)]),
+            memory(vec![about(SPEAKER, VISIT, BROOKLYN)]),
         ],
     );
     assert_eq!(one_of_two.state(), PremiseState::NoEvidence);
@@ -499,12 +513,12 @@ fn a_place_no_answering_memory_holds_leaves_the_speakers_question_without_eviden
 }
 
 #[test]
-fn two_named_things_no_answering_memory_mentions_have_no_evidence() {
+fn two_named_things_no_answering_memory_holds_have_no_evidence() {
     let check = judged(
         &cue(&[MOMA, MET]),
         &unplaced(&[MOMA, MET], None),
         &[
-            mentioning(&[BROOKLYN], vec![about(SPEAKER, VISIT, BROOKLYN)]),
+            memory(vec![about(SPEAKER, VISIT, BROOKLYN)]),
             memory(vec![fact(JOANNA, SEE)]),
         ],
     );
@@ -513,15 +527,15 @@ fn two_named_things_no_answering_memory_mentions_have_no_evidence() {
 }
 
 #[test]
-fn a_mention_in_memories_denying_the_premise_never_holds_it() {
+fn denials_in_two_memories_contradict_a_presupposed_holding() {
     // "How long has Nate had his turtles?" over memories saying he never had.
     let check = judged(
         &cue(&[NATE, TURTLES]),
         &unplaced(&[NATE, TURTLES], None),
         &[
             memory(vec![fact(JOANNA, SEE)]),
-            mentioning(&[NATE, TURTLES], vec![denied(about(NATE, HAVE, TURTLES))]),
-            mentioning(&[NATE, TURTLES], vec![denied(about(NATE, HAVE, TURTLES))]),
+            memory(vec![denied(about(NATE, HAVE, TURTLES))]),
+            memory(vec![denied(about(NATE, HAVE, TURTLES))]),
         ],
     );
     assert_eq!(check.state(), PremiseState::Contradicted);
@@ -551,28 +565,12 @@ fn a_stated_relation_between_two_placed_names_is_judged_by_its_direction() {
 
 /// Answering memories in rank order: each holds the speaker's visit to one
 /// place, the first `before` of them to a place the cue does not name.
-fn answering(before: usize, named: &[u8]) -> Vec<(f32, MemoryClaims)> {
-    let mut hits: Vec<(f32, MemoryClaims)> = (0..before)
-        .map(|_| {
-            (
-                0.9,
-                MemoryClaims {
-                    memory: next_memory(),
-                    claims: vec![about(SPEAKER, VISIT, BROOKLYN)],
-                    mentions: entities(&[BROOKLYN]),
-                },
-            )
-        })
+fn answering(before: usize, named: &[u8]) -> Vec<(f32, MemoryEvidence)> {
+    let mut hits: Vec<(f32, MemoryEvidence)> = (0..before)
+        .map(|_| (0.9, settled(vec![about(SPEAKER, VISIT, BROOKLYN)])))
         .collect();
     for place in named {
-        hits.push((
-            0.9,
-            MemoryClaims {
-                memory: next_memory(),
-                claims: vec![about(SPEAKER, VISIT, *place)],
-                mentions: entities(&[*place]),
-            },
-        ));
+        hits.push((0.9, settled(vec![about(SPEAKER, VISIT, *place)])));
     }
     hits
 }
@@ -581,7 +579,7 @@ fn answering(before: usize, named: &[u8]) -> Vec<(f32, MemoryClaims)> {
 fn each_further_named_place_widens_the_answering_memories_read_by_one() {
     let slots = RecallSlots::unbound(RowPredicateSummary::Unfiltered);
     let premise = cue(&[MET, MOMA]);
-    let judge = |hits: Vec<(f32, MemoryClaims)>| {
+    let judge = |hits: Vec<(f32, MemoryEvidence)>| {
         PremiseCheck::of_slots(&premise, &slots, &Unrecorded, hits, |claims| claims)
             .expect("two named places are judged")
             .state()
@@ -604,11 +602,8 @@ fn each_further_named_place_widens_the_answering_memories_read_by_one() {
 fn an_affirmed_and_a_denied_claim_nothing_orders_contest_the_premise_and_name_both_memories() {
     // "How did I build the routes?" over "I never wrote the routes" and "I
     // implemented the routes", said on one day.
-    let never = mentioning(
-        &[ROUTES],
-        vec![dated(denied(about(SPEAKER, WRITE, ROUTES)), 5)],
-    );
-    let implemented = mentioning(&[ROUTES], vec![dated(about(SPEAKER, IMPLEMENT, ROUTES), 5)]);
+    let never = memory(vec![dated(denied(about(SPEAKER, WRITE, ROUTES)), 5)]);
+    let implemented = memory(vec![dated(about(SPEAKER, IMPLEMENT, ROUTES), 5)]);
     let memories = [never.memory, implemented.memory];
     let check = judged(
         &cue(&[ROUTES]),
@@ -681,10 +676,7 @@ fn an_intent_and_an_actual_claim_never_contest() {
     let check = judged(
         &cue(&[LOGIN_MODULE]),
         &elements,
-        &[
-            mentioning(&[LOGIN_MODULE], vec![trying]),
-            mentioning(&[LOGIN_MODULE], vec![never]),
-        ],
+        &[memory(vec![trying]), memory(vec![never])],
     );
     assert_ne!(check.state(), PremiseState::Contested);
     assert!(check.contested().is_empty());
@@ -712,14 +704,10 @@ fn an_act_held_only_as_an_intent_has_no_evidence() {
         let intent = judged(
             &cue(&[LOGIN_MODULE]),
             &elements,
-            &[mentioning(&[LOGIN_MODULE], vec![intended(trying)])],
+            &[memory(vec![intended(trying)])],
         );
         assert_eq!(intent.state(), PremiseState::NoEvidence);
-        let act = judged(
-            &cue(&[LOGIN_MODULE]),
-            &elements,
-            &[mentioning(&[LOGIN_MODULE], vec![trying])],
-        );
+        let act = judged(&cue(&[LOGIN_MODULE]), &elements, &[memory(vec![trying])]);
         assert_eq!(act.state(), PremiseState::Supported);
     }
     // A holder's intent never supports the holder's premise.
@@ -734,9 +722,9 @@ fn an_act_held_only_as_an_intent_has_no_evidence() {
 #[test]
 fn things_held_only_in_a_wish_leave_the_speakers_question_without_evidence() {
     // "How did the feedback influence the improvements I made?" over "I want
-    // improvements based on feedback": a wish files no claim, and its
-    // mentions hold nothing.
-    let wished = [mentioning(&[IMPROVEMENTS, FEEDBACK], Vec::new())];
+    // improvements based on feedback": a wish files no claim, so nothing is
+    // held.
+    let wished = [memory(Vec::new())];
     let both = judged(
         &cue(&[FEEDBACK, IMPROVEMENTS]),
         &unplaced(&[FEEDBACK, IMPROVEMENTS], None),
@@ -753,10 +741,7 @@ fn things_held_only_in_a_wish_leave_the_speakers_question_without_evidence() {
     let made = judged(
         &cue(&[IMPROVEMENTS]),
         &unplaced(&[IMPROVEMENTS], None),
-        &[mentioning(
-            &[IMPROVEMENTS],
-            vec![about(SPEAKER, IMPLEMENT, IMPROVEMENTS)],
-        )],
+        &[memory(vec![about(SPEAKER, IMPLEMENT, IMPROVEMENTS)])],
     );
     assert_eq!(made.state(), PremiseState::Supported);
 }
@@ -765,7 +750,7 @@ fn things_held_only_in_a_wish_leave_the_speakers_question_without_evidence() {
 fn one_presupposed_name_that_holds_claims_of_its_own_is_not_judged_without_a_relation() {
     // "How long has Nate had his snakes?": Nate holds claims, so the cue asks
     // about a thing of his it does not place.
-    let evidence = [mentioning(&[NATE], vec![about(NATE, HAVE, TURTLES)])];
+    let evidence = [memory(vec![about(NATE, HAVE, TURTLES)])];
     assert_eq!(
         PremiseCheck::judge(&cue(&[NATE]), &unplaced(&[NATE], None), &evidence),
         None
@@ -779,17 +764,14 @@ fn one_presupposed_name_that_holds_claims_of_its_own_is_not_judged_without_a_rel
 fn a_duty_in_force_bears_on_its_premise_and_never_contests_an_act() {
     // "How often must I rotate the routes?" over "You must rotate the routes
     // monthly": a duty is a norm in force, not a pending act.
-    let duty = |claim: MemoryClaim| MemoryClaim {
+    let duty = |claim: Claim| Claim {
         modality: ClaimModality::Required,
         ..claim
     };
     let rule = judged(
         &cue(&[ROUTES]),
         &unplaced(&[ROUTES], None),
-        &[mentioning(
-            &[ROUTES],
-            vec![duty(about(SPEAKER, IMPLEMENT, ROUTES))],
-        )],
+        &[memory(vec![duty(about(SPEAKER, IMPLEMENT, ROUTES))])],
     );
     assert_eq!(rule.state(), PremiseState::Supported);
     // "You must rotate the routes" beside "I never rotated the routes".
@@ -830,7 +812,7 @@ impl PremiseLexicon for Unrecorded {
         None
     }
 
-    fn claims_about(&self, _: EntityId, _: usize) -> Vec<MemoryClaim> {
+    fn claims_about(&self, _: EntityId, _: usize) -> Vec<Claim> {
         Vec::new()
     }
 
@@ -843,7 +825,7 @@ impl PremiseLexicon for Unrecorded {
 /// `properties` file property values and whose entities have the recorded
 /// `kinds`.
 struct Recorded {
-    claims: Vec<MemoryClaim>,
+    claims: Vec<Claim>,
     held: Vec<(u8, HoldingClaim)>,
     properties: Vec<u32>,
     kinds: Vec<(u8, &'static str)>,
@@ -867,7 +849,7 @@ impl PremiseLexicon for Recorded {
             .map(|(_, kind)| (*kind).to_owned())
     }
 
-    fn claims_about(&self, thing: EntityId, limit: usize) -> Vec<MemoryClaim> {
+    fn claims_about(&self, thing: EntityId, limit: usize) -> Vec<Claim> {
         self.claims
             .iter()
             .filter(|claim| claim.object == Some(thing))
@@ -1342,7 +1324,7 @@ fn acted(holder: u8, relation: u32, subjects: &[(u8, &str)]) -> Elements {
 /// Answering memories addressed to Joanna in which Nate watched a movie.
 fn nate_watched(memories: usize) -> Vec<Evidence> {
     (0..memories)
-        .map(|_| mentioning(&[JOANNA], vec![about(NATE, WATCH, LITTLE_WOMEN)]))
+        .map(|_| memory(vec![about(NATE, WATCH, LITTLE_WOMEN)]))
         .collect()
 }
 

@@ -14,7 +14,7 @@
 //!   entities someone unnamed holds (`my visit to MoMA and the Met`, `the
 //!   routes I implemented`): the premise presupposes each of them is held. It
 //!   is supported when every one is the subject or object of a bearing live
-//!   claim, or is mentioned beside one, in an answering memory; the memories
+//!   claim in an answering memory; the memories
 //!   read are the strongest [`PREMISE_HITS`] and one more for each further
 //!   named entity.
 //! - A pending claim — an intent or an arrangement — never bears on a
@@ -31,15 +31,15 @@
 //! - Contested: an affirming and a denying bearing claim of one kind on one
 //!   element (a holder, or a presupposed named entity) that nothing ends.
 //!   Every memory holding one of them is a contested memory.
-//! - Otherwise a holder's affirming bearing claim supports the premise, and
-//!   so does a thing's own claim of the asked relation in a memory that
-//!   mentions a holder (`Zane's firstborn arrived`). When the strongest
-//!   answering memory supports it, nothing contradicts it.
+//! - Otherwise a holder's affirming bearing claim supports the premise. A
+//!   mention binds nobody: naming a holder in a memory is no claim of the
+//!   holder's. When the strongest answering memory supports it, nothing
+//!   contradicts it.
 //! - Contradiction needs corroboration: the named entities' denying bearing
 //!   claims, in at least [`CORROBORATION`] memories, outnumber their
 //!   supporting ones; or nothing supports a holder's premise and another
 //!   subject, and no other, holds claims about exactly the premise's thing
-//!   in at least [`CORROBORATION`] memories that mention no holder. One claim
+//!   in at least [`CORROBORATION`] memories. One claim
 //!   of another subject never contradicts, and neither do other subjects'
 //!   claims when several subjects hold them or the premise names no thing
 //!   or no holder.
@@ -82,9 +82,9 @@
 //!   storing no holding claim judges exactly as by property values alone.
 //!   A contested judgement stays contested.
 
-use brain_core::{EntityId, MemoryId, PredicateId};
+use brain_core::{ClaimModality, EntityId, MemoryId, PredicateId};
 use brain_metadata::attribution::{
-    holds_claims, object_claims, type_is_person, HoldingClaim, MemoryClaim, MemoryClaims,
+    holds_claims, is_agent_kind, object_claims, ClaimBinding, HoldingClaim, MemoryEvidence,
 };
 use brain_metadata::entity::ops::entity_identity_get;
 use brain_metadata::facet::HoldsPredicate;
@@ -169,7 +169,7 @@ pub trait PremiseLexicon {
     fn kind(&self, entity: EntityId) -> Option<String>;
 
     /// The space's live claims whose object is `thing`, at most `limit`.
-    fn claims_about(&self, thing: EntityId, limit: usize) -> Vec<MemoryClaim>;
+    fn claims_about(&self, thing: EntityId, limit: usize) -> Vec<Claim>;
 
     /// The space's current `brain:holds` claims whose object is `thing`,
     /// with the memories citing each, reading at most `limit` rows.
@@ -227,8 +227,10 @@ impl PremiseLexicon for StoredLexicon<'_> {
             .and_then(|row| row.kind)
     }
 
-    fn claims_about(&self, thing: EntityId, limit: usize) -> Vec<MemoryClaim> {
+    fn claims_about(&self, thing: EntityId, limit: usize) -> Vec<Claim> {
         object_claims(self.txn, self.scope, thing, limit)
+            .map(|claims| claims.iter().filter_map(Claim::of).collect())
+            .unwrap_or_default()
     }
 
     fn holdings(&self, thing: EntityId, limit: usize) -> Vec<HoldingClaim> {
@@ -241,50 +243,58 @@ impl PremiseLexicon for StoredLexicon<'_> {
     }
 }
 
-/// Whether the recorded `kind` is an agent's: one that acts and holds, a
-/// person or an organization.
-fn is_agent_kind(kind: &str) -> bool {
-    type_is_person(kind) || kind.eq_ignore_ascii_case("organization")
+/// A live claim whose subject is a resolved entity: its subject, its
+/// predicate, the entity it is about when its value is one, whether it denies
+/// what it states, its modality, and the instant it holds from.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Claim {
+    subject: EntityId,
+    predicate: PredicateId,
+    object: Option<EntityId>,
+    denied: bool,
+    modality: ClaimModality,
+    since: Option<u64>,
 }
 
-/// One memory's evidence: the live claims it holds and the entities it
-/// mentions.
-struct Evidence {
-    memory: MemoryId,
-    claims: Vec<MemoryClaim>,
-    mentions: Vec<EntityId>,
-}
-
-impl From<MemoryClaims> for Evidence {
-    fn from(held: MemoryClaims) -> Self {
-        Self {
-            memory: held.memory,
-            claims: held.claims,
-            mentions: held.mentions,
-        }
-    }
-}
-
-impl Evidence {
-    /// Whether the memory holds an affirming claim that is not pending:
-    /// something it states as holding, beside which a mention is held.
-    fn states_held(&self) -> bool {
-        self.claims
-            .iter()
-            .any(|claim| !claim.modality.is_pending() && !claim.denied)
-    }
-
-    /// Whether a pending claim of the memory names `entity`: a mention of it
-    /// may be only that intent.
-    fn intends(&self, entity: EntityId) -> bool {
-        self.claims.iter().any(|claim| {
-            claim.modality.is_pending() && (claim.subject == entity || claim.object == Some(entity))
+impl Claim {
+    /// The claim `binding` makes about its subject; `None` when it binds no
+    /// entity.
+    fn of(binding: &ClaimBinding) -> Option<Self> {
+        Some(Self {
+            subject: binding.bound_entity()?,
+            predicate: binding.relation(),
+            object: binding.value().entity(),
+            denied: binding.denied(),
+            modality: binding.modality(),
+            since: binding.since(),
         })
     }
 }
 
+/// One memory's evidence: the live claims bound to an entity it holds, each
+/// once.
+struct Evidence {
+    memory: MemoryId,
+    claims: Vec<Claim>,
+}
+
+impl From<MemoryEvidence> for Evidence {
+    fn from(held: MemoryEvidence) -> Self {
+        let mut claims: Vec<Claim> = Vec::new();
+        for claim in held.bound().filter_map(Claim::of) {
+            if !claims.contains(&claim) {
+                claims.push(claim);
+            }
+        }
+        Self {
+            memory: held.memory(),
+            claims,
+        }
+    }
+}
+
 /// Whether `claim` can bear on a premise: it is not pending.
-fn may_bear(claim: &MemoryClaim) -> bool {
+fn may_bear(claim: &Claim) -> bool {
     !claim.modality.is_pending()
 }
 
@@ -313,7 +323,7 @@ impl Bearing {
 struct Bearings(Vec<Bearing>);
 
 impl Bearings {
-    fn add(&mut self, element: EntityId, memory: usize, claim: &MemoryClaim) {
+    fn add(&mut self, element: EntityId, memory: usize, claim: &Claim) {
         self.0.push(Bearing {
             element,
             memory,
@@ -720,7 +730,7 @@ impl Elements {
     }
 
     /// Whether `claim` is of the asked relation, when the cue asks one.
-    fn of_relation(&self, claim: &MemoryClaim) -> bool {
+    fn of_relation(&self, claim: &Claim) -> bool {
         self.relation.is_empty() || self.relation.contains(&claim.predicate)
     }
 }
@@ -735,7 +745,7 @@ struct HeldPremise<'a> {
 
 impl HeldPremise<'_> {
     /// Whether `claim` is about one of the premise's things, when it has any.
-    fn about_thing(&self, claim: &MemoryClaim) -> bool {
+    fn about_thing(&self, claim: &Claim) -> bool {
         self.things.is_empty()
             || claim
                 .object
@@ -743,13 +753,13 @@ impl HeldPremise<'_> {
     }
 
     /// Whether `claim` bears on a holder's premise.
-    fn bears(&self, claim: &MemoryClaim) -> bool {
+    fn bears(&self, claim: &Claim) -> bool {
         self.elements.of_relation(claim) && self.about_thing(claim)
     }
 
     /// Whether `claim` is a thing's own claim of the asked relation: the
     /// thing the premise puts beside its holders acts or is described.
-    fn of_thing(&self, claim: &MemoryClaim) -> bool {
+    fn of_thing(&self, claim: &Claim) -> bool {
         self.things.contains(&claim.subject) && self.elements.of_relation(claim)
     }
 }
@@ -863,7 +873,7 @@ impl PremiseCheck {
         slots: &RecallSlots,
         lexicon: &impl PremiseLexicon,
         hits: impl IntoIterator<Item = (f32, H)>,
-        claims: impl Fn(H) -> MemoryClaims,
+        claims: impl Fn(H) -> MemoryEvidence,
     ) -> Option<Self> {
         if cue.asked.is_empty() {
             return None;
@@ -892,7 +902,7 @@ impl PremiseCheck {
         cue: &PremiseCue,
         slots: &RecallSlots,
         lexicon: &impl PremiseLexicon,
-        claims: impl FnOnce() -> Vec<MemoryClaims>,
+        claims: impl FnOnce() -> Vec<MemoryEvidence>,
     ) -> Option<Self> {
         if cue.asked.is_empty() {
             return None;
@@ -936,37 +946,23 @@ impl PremiseCheck {
         })
     }
 
-    /// The judgement of a premise whose holders the cue names. A fact held
-    /// by a named entity that is not a holder supports only as a thing's own
-    /// claim in a memory mentioning a holder; another subject's claims count
-    /// against the premise in memories that mention no holder, or as the
-    /// act holder's rival in memories whose claims never place the holder.
+    /// The judgement of a premise whose holders the cue names. Only a
+    /// holder's own claims bear on it; a thing's own claim binds no holder.
+    /// Another subject's claims count against the premise, or as the act
+    /// holder's rival.
     fn judge_held(cue: &PremiseCue, premise: &HeldPremise<'_>, evidence: &[Evidence]) -> Judged {
         let mut bearings = Bearings::default();
         let mut others = Holdings::default();
         for (memory, evidence) in evidence.iter().take(PREMISE_HITS).enumerate() {
-            let mentioned: Vec<EntityId> = premise
-                .holders
-                .iter()
-                .filter(|holder| evidence.mentions.contains(holder))
-                .copied()
-                .collect();
             for claim in &evidence.claims {
                 let subject = claim.subject;
-                let bears = may_bear(claim);
                 if premise.holders.contains(&subject) {
-                    if bears && premise.bears(claim) {
+                    if may_bear(claim) && premise.bears(claim) {
                         bearings.add(subject, memory, claim);
                     }
-                } else if premise.of_thing(claim) {
-                    if bears && !claim.denied {
-                        for holder in &mentioned {
-                            bearings.add(*holder, memory, claim);
-                        }
-                    }
-                } else if !cue.asked.contains(&subject)
+                } else if !premise.of_thing(claim)
+                    && !cue.asked.contains(&subject)
                     && !claim.denied
-                    && mentioned.is_empty()
                     && !premise.things.is_empty()
                     && premise.bears(claim)
                 {
@@ -1010,9 +1006,7 @@ impl PremiseCheck {
 
     /// The judgement of a premise presupposing each of `named` is held. A
     /// named entity is held in a memory where it is the subject or object of
-    /// an affirming bearing claim, or where the memory states something held,
-    /// mentions it, intends nothing about it and denies nothing of the
-    /// premise. A denying bearing claim bears on a named entity it has as
+    /// an affirming bearing claim. A denying bearing claim bears on a named entity it has as
     /// its subject or object, of the asked relation when there is one; when
     /// the cue names several, a named subject's denial bears only when it is
     /// about another named entity. Supported names every named entity, in
@@ -1067,16 +1061,6 @@ impl PremiseCheck {
             }
         }
         let denying_memories = denial.memories();
-        for (memory, evidence) in evidence.iter().enumerate() {
-            if denying_memories.contains(&memory) || !evidence.states_held() {
-                continue;
-            }
-            for mention in &evidence.mentions {
-                if named.contains(mention) && !evidence.intends(*mention) {
-                    hold(*mention, memory);
-                }
-            }
-        }
         holding.sort_unstable();
         let denying = denying_memories.len();
         let strongest_holds = holding.first() == Some(&0);

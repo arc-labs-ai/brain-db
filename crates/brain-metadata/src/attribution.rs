@@ -41,7 +41,7 @@ use std::collections::HashSet;
 
 use brain_core::nodes::statement::{Statement, StatementObject, SubjectRef};
 use brain_core::{
-    ClaimModality, EdgeKindRef, EntityId, EvidenceRef, MemoryId, NodeRef, PredicateId, StatementId,
+    ClaimModality, EdgeKindRef, EntityId, EvidenceRef, MemoryId, NodeRef, StatementId,
 };
 
 use crate::facet::HoldsPredicate;
@@ -50,6 +50,13 @@ use crate::tables::edge::walk_outgoing;
 use crate::tables::entity_type::ENTITY_TYPES_TABLE;
 use crate::tables::statement::{STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_BY_OBJECT_ENTITY_TABLE};
 use crate::RowScope;
+
+mod claim_binding;
+
+pub use claim_binding::{
+    is_agent_kind, memory_evidence, object_claims, BoundSubject, ClaimBinding, ClaimReadError,
+    ClaimTime, ClaimValue, ExtractionState, Literal, MemoryEvidence, Quantity, UnboundReason,
+};
 
 /// What a memory's stored rows say about which entities it concerns.
 ///
@@ -282,133 +289,6 @@ pub fn memory_binding(
     binding
 }
 
-/// One live claim a memory is evidence for: its subject, its predicate, the
-/// entity it is about when its object is one, whether it denies what it
-/// states, whether it states what holds or a commitment, and the world-time
-/// instant it holds from (its `valid_from`, else its event time).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct MemoryClaim {
-    pub subject: EntityId,
-    pub predicate: PredicateId,
-    pub object: Option<EntityId>,
-    pub denied: bool,
-    pub modality: ClaimModality,
-    pub since: Option<u64>,
-}
-
-/// What one memory holds about entities: the live claims it is evidence for
-/// and the entities it mentions, each once.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct MemoryClaims {
-    pub memory: MemoryId,
-    pub claims: Vec<MemoryClaim>,
-    pub mentions: Vec<EntityId>,
-}
-
-impl MemoryClaims {
-    /// `memory`, holding no claim and mentioning nothing.
-    #[must_use]
-    pub const fn empty(memory: MemoryId) -> Self {
-        Self {
-            memory,
-            claims: Vec::new(),
-            mentions: Vec::new(),
-        }
-    }
-}
-
-/// Each live claim `memory` is evidence for and each entity it mentions,
-/// once each, reading at most `limit` of either. Like [`memory_binding`] it
-/// fails open: a read fault yields no claim and no mention, so it is never
-/// the reason a premise is judged contradicted.
-///
-/// - "I signed up for a pottery class" by Melanie → claims `[(Melanie,
-///   sign_up_for, pottery class), (pottery class, start_date, none)]`, both
-///   affirmed and actual; mentions `[Melanie, pottery class]`.
-#[must_use]
-pub fn memory_claims(
-    rtxn: &redb::ReadTransaction,
-    scope: RowScope,
-    memory: MemoryId,
-    limit: usize,
-) -> MemoryClaims {
-    let mut held = MemoryClaims::empty(memory);
-    if let Ok(rows) = walk_outgoing(rtxn, NodeRef::Memory(memory), Some(EdgeKindRef::Mentions)) {
-        for (_, to, _, _) in rows.into_iter().take(limit) {
-            if let NodeRef::Entity(id) = to {
-                if !held.mentions.contains(&id) {
-                    held.mentions.push(id);
-                }
-            }
-        }
-    }
-    let Ok(table) = rtxn.open_table(STATEMENTS_BY_EVIDENCE_TABLE) else {
-        return held;
-    };
-    let mid = memory.to_be_bytes();
-    let lo = (scope.namespace_id, scope.space_id_bytes, mid, [0u8; 16]);
-    let hi = (scope.namespace_id, scope.space_id_bytes, mid, [0xFFu8; 16]);
-    let Ok(range) = table.range(lo..=hi) else {
-        return held;
-    };
-    for entry in range.take(limit) {
-        let Ok((key, _)) = entry else { continue };
-        let (_, _, _, id) = key.value();
-        if let Some(claim) = live_claim(rtxn, StatementId::from_bytes(id)) {
-            if !held.claims.contains(&claim) {
-                held.claims.push(claim);
-            }
-        }
-    }
-    held
-}
-
-/// Each live claim of the space `scope` whose object is the entity `thing`,
-/// once each, reading at most `limit` index rows. Like [`memory_claims`] it
-/// fails open: a read fault yields no claim.
-///
-/// - Chat "Nate keeps two turtles as pets", "Joanna loves the turtles" →
-///   for the turtles `[(Nate, pets, turtles), (Joanna, love, turtles)]`.
-#[must_use]
-pub fn object_claims(
-    rtxn: &redb::ReadTransaction,
-    scope: RowScope,
-    thing: EntityId,
-    limit: usize,
-) -> Vec<MemoryClaim> {
-    let mut claims: Vec<MemoryClaim> = Vec::new();
-    let Ok(table) = rtxn.open_table(STATEMENTS_BY_OBJECT_ENTITY_TABLE) else {
-        return claims;
-    };
-    let entity = thing.to_bytes();
-    let lo = (
-        scope.namespace_id,
-        scope.space_id_bytes,
-        entity,
-        0u8,
-        [0u8; 16],
-    );
-    let hi = (
-        scope.namespace_id,
-        scope.space_id_bytes,
-        entity,
-        u8::MAX,
-        [0xFFu8; 16],
-    );
-    let Ok(range) = table.range(lo..=hi) else {
-        return claims;
-    };
-    for entry in range.take(limit) {
-        let Ok((_, id)) = entry else { continue };
-        if let Some(claim) = live_claim(rtxn, StatementId::from_bytes(id.value())) {
-            if !claims.contains(&claim) {
-                claims.push(claim);
-            }
-        }
-    }
-    claims
-}
-
 /// One holding of a thing: who holds it, whether the claim denies the holding,
 /// its modality, and how many distinct memories cite it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -422,9 +302,8 @@ pub struct HoldingClaim {
 /// Each current `brain:holds` claim of the space `scope` whose object is the
 /// entity `thing`, once each, reading at most `limit` object-index rows. A claim
 /// that is superseded, tombstoned, displaced from `Current` or outside its
-/// validity window at `now` is not a holding. Like [`object_claims`] it fails
-/// open: a read fault yields no holding, so it is never the reason a premise is
-/// judged contradicted.
+/// validity window at `now` is not a holding. It fails
+/// open: a read fault yields no holding.
 ///
 /// - Chat "I took my turtles out for a walk" by Nate, twice, and "Joanna loves
 ///   the turtles" → for the turtles `[(Nate, affirmed, actual, 2 sources)]`;
@@ -499,25 +378,6 @@ fn citing_memories(rtxn: &redb::ReadTransaction, scope: RowScope, evidence: &Evi
     memories.sort_unstable();
     memories.dedup();
     u32::try_from(memories.len()).unwrap_or(u32::MAX)
-}
-
-/// The claim the statement `id` makes, when it is live and its subject is an
-/// entity.
-fn live_claim(rtxn: &redb::ReadTransaction, id: StatementId) -> Option<MemoryClaim> {
-    let statement = statement_get(rtxn, id).ok().flatten()?;
-    if statement.tombstoned || statement.superseded_by.is_some() {
-        return None;
-    }
-    Some(MemoryClaim {
-        subject: statement.subject.as_entity()?,
-        predicate: statement.predicate,
-        object: statement.object.as_entity(),
-        denied: statement.polarity.is_denied(),
-        modality: statement.modality,
-        since: statement
-            .valid_from_unix_nanos
-            .or(statement.event_at_unix_nanos),
-    })
 }
 
 #[cfg(test)]
