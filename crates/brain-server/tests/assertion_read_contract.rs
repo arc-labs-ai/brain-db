@@ -47,7 +47,7 @@ use brain_protocol::ops::assertion_read::{
 };
 use brain_protocol::ops::graph::GraphEdgeKindWire;
 use brain_protocol::ops::memory::{
-    MemoryListDirWire, MemoryListSortWire, RecallTraceAdmission, RecallTraceLane,
+    MemoryListDirWire, MemoryListSortWire, RecallTraceAdmission, RecallTraceLane, TraceEvidenceId,
 };
 use brain_protocol::{
     EncodeRequest, EncodeResponse, EntityTypeListRequest, ErrorCodeWire, EvidenceRefWire, Frame,
@@ -512,6 +512,37 @@ async fn qualified_relations_are_readable_and_only_eligible_edges_vote() {
         assert_eq!(step.recurrence, edge.qualifiers.recurrence);
     }
 
+    // A cue's relation binds where a stored claim joins it to a bound
+    // operand: one claim holds Orchid under the relation, cited by a memory
+    // no seeded edge cites.
+    let courier = client
+        .create_entity(SPACE, SUBJECT, person_type, "Courier")
+        .await;
+    let claim_source = encode(&mut client, "Orchid dispatches Courier at dawn.", None)
+        .await
+        .memory_id;
+    let (_, answer) = client
+        .call(RequestBody::StatementCreate(StatementCreateRequest {
+            kind: StatementKindWire::Relation,
+            subject: from,
+            predicate: DISPATCHES.into(),
+            object: StatementObjectWire::EntityRef(courier),
+            confidence: 0.9,
+            evidence: EvidenceRefWire::Inline(vec![claim_source.to_be_bytes()]),
+            extractor_id: 0,
+            valid_from_unix_nanos: 0,
+            valid_to_unix_nanos: 0,
+            event_at_unix_nanos: 0,
+            schema_version: 0,
+            session_id: SESSION,
+            act_as: SPACE.act_as(SUBJECT),
+        }))
+        .await;
+    assert!(
+        matches!(answer, ResponseBody::StatementCreate(_)),
+        "STATEMENT_CREATE failed: {answer:?}"
+    );
+
     let mut query = request("dispatches roster", 20);
     query.subject_name = "Orchid".into();
     query.include_graph = true;
@@ -531,12 +562,15 @@ async fn qualified_relations_are_readable_and_only_eligible_edges_vote() {
         .dispositions
         .as_ref()
         .expect("vote dispositions");
+    // An edge's vote names its source memory as evidence; a claim's names
+    // the claim.
     let mut votes: Vec<_> = diagnostics
         .rows
         .iter()
         .filter(|row| {
             row.lane == RecallTraceLane::ReverseIndex
                 && row.admission == RecallTraceAdmission::Admitted
+                && matches!(row.evidence, Some(TraceEvidenceId::Memory(_)))
         })
         .map(|row| row.source_memory_id.expect("admitted source"))
         .collect();
