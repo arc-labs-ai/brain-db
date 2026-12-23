@@ -1,20 +1,13 @@
 #!/usr/bin/env bash
 #
-# Download the NER and reranker models:
-#
-#   1. NER model       — fastino/gliner2.5-multi-v1 (zero-shot boundary NER)
-#   2. Reranker        — BAAI/bge-reranker-base (cross-encoder,
-#                        BertForSequenceClassification, num_labels=1)
-#                        — drives the W2.2 rerank pass
+# Download the NER model: fastino/gliner2.5-multi-v1 (zero-shot boundary NER).
 #
 # GLiNER is zero-shot: labels are the active schema's entity-type
 # qnames, passed per `predict()` call. No per-schema retraining,
 # no OntoNotes relabel layer.
 #
-# brain-server requires the NER model on disk. An enabled reranker
-# requires its model on disk or the shard refuses to start. This script
-# downloads both by default; --no-rerank downloads only NER for
-# configurations with `[rerank] enabled = false`.
+# brain-server requires the NER model on disk. No reranker model is
+# downloaded: the default build loads none.
 #
 # What it places where:
 #
@@ -25,53 +18,23 @@
 #                          ├── config.json
 #                          └── encoder_config/config.json
 #
-#   $XDG_DATA_HOME/brain/models/bge-reranker-base/
-#                          ├── config.json
-#                          ├── tokenizer.json
-#                          └── model.safetensors      (~1.1 GiB, BertForSequenceClassification fp32)
-#
 #   ($XDG_DATA_HOME defaults to $HOME/.local/share)
 #
-# Override destinations with $BRAIN_NER_MODEL_PATH and
-# $BRAIN_RERANK_MODEL_DIR respectively. When set, brain-server uses
-# the env value verbatim; otherwise it discovers these models at
-# their XDG default locations.
+# Override the destination with $BRAIN_NER_MODEL_PATH. When set,
+# brain-server uses the env value verbatim; otherwise it discovers the
+# model at its XDG default location.
 #
 # Usage:
-#   ./.devcontainer/bootstrap-model.sh                  # NER + reranker (default)
-#   ./.devcontainer/bootstrap-model.sh --only ner       # NER only
-#   ./.devcontainer/bootstrap-model.sh --only rerank    # reranker only
-#   ./.devcontainer/bootstrap-model.sh --no-rerank      # NER only; skip the ~1.1 GiB reranker
+#   ./.devcontainer/bootstrap-model.sh                  # NER
+#   ./.devcontainer/bootstrap-model.sh --only ner       # NER (the one model)
 #   ./.devcontainer/bootstrap-model.sh --force          # re-download even if files exist
 #   ./.devcontainer/bootstrap-model.sh --verify         # check existing files; no download
 
 set -euo pipefail
 
 # ---------------------------------------------------------------------------
-# Model configuration. Each model is a named scope; selecting which
-# scopes to process happens via --only.
+# Model configuration.
 # ---------------------------------------------------------------------------
-
-configure_rerank() {
-  MODEL_KEY="rerank"
-  MODEL_REPO="BAAI/bge-reranker-base"
-  MODEL_NAME="bge-reranker-base"
-  HF_BASE="https://huggingface.co/${MODEL_REPO}/resolve/main"
-  FILES_REMOTE=(config.json tokenizer.json model.safetensors)
-  FILES_VERIFY=("${FILES_REMOTE[@]}")
-  WEIGHT_FLOOR=100000000
-
-  if [[ -n "${BRAIN_RERANK_MODEL_DIR:-}" ]]; then
-    DEST="${BRAIN_RERANK_MODEL_DIR}"
-  elif [[ -n "${XDG_DATA_HOME:-}" ]]; then
-    DEST="${XDG_DATA_HOME}/brain/models/${MODEL_NAME}"
-  else
-    DEST="${HOME}/.local/share/brain/models/${MODEL_NAME}"
-  fi
-
-  ENV_NAME="BRAIN_RERANK_MODEL_DIR"
-  ENV_VALUE="${BRAIN_RERANK_MODEL_DIR:-}"
-}
 
 configure_ner() {
   MODEL_KEY="ner"
@@ -88,7 +51,6 @@ configure_ner() {
 FORCE=0
 VERIFY_ONLY=0
 ONLY=""
-EXCLUDE_RERANK=0
 i=0
 args=("$@")
 while [[ $i -lt $# ]]; do
@@ -96,18 +58,17 @@ while [[ $i -lt $# ]]; do
   case "$arg" in
     --force)  FORCE=1 ;;
     --verify) VERIFY_ONLY=1 ;;
-    --no-rerank) EXCLUDE_RERANK=1 ;;
     --only)
       i=$((i + 1))
       if [[ $i -ge $# ]]; then
-        echo "error: --only requires an argument (ner | rerank)" >&2
+        echo "error: --only requires an argument (ner)" >&2
         exit 2
       fi
       ONLY="${args[$i]}"
       case "$ONLY" in
-        ner|rerank) ;;
+        ner) ;;
         *)
-          echo "error: --only must be 'ner' or 'rerank', got: $ONLY" >&2
+          echo "error: --only must be 'ner', got: $ONLY" >&2
           exit 2
           ;;
       esac
@@ -124,14 +85,6 @@ while [[ $i -lt $# ]]; do
   esac
   i=$((i + 1))
 done
-
-SCOPES=()
-if [[ -z "$ONLY" || "$ONLY" == "ner" ]];    then SCOPES+=(ner);    fi
-# Download the reranker by default. --no-rerank selects NER only;
-# --only rerank selects the reranker alone.
-if [[ "$ONLY" == "rerank" ]] || { [[ -z "$ONLY" ]] && [[ "$EXCLUDE_RERANK" -eq 0 ]]; }; then
-  SCOPES+=(rerank)
-fi
 
 # ---------------------------------------------------------------------------
 # Tooling preflight.
@@ -154,10 +107,6 @@ fi
 # ---------------------------------------------------------------------------
 # Helpers.
 # ---------------------------------------------------------------------------
-
-file_size() {
-  stat -c %s "$1" 2>/dev/null || stat -f %z "$1"
-}
 
 run_ner() {
   require_tool python3
@@ -300,76 +249,6 @@ print(f"verified {REPOSITORY}@{REVISION} (F16 encoder): {destination}")
 PYTHON
 }
 
-verify_scope() {
-  echo "verifying ${MODEL_KEY} model files in: ${DEST}"
-  local missing=()
-  for f in "${FILES_VERIFY[@]}"; do
-    if [[ -f "${DEST}/${f}" ]]; then
-      echo "  ✓ ${f} ($(du -h "${DEST}/${f}" | cut -f1))"
-    else
-      echo "  ✗ ${f} (missing)"
-      missing+=("$f")
-    fi
-  done
-  if [[ ${#missing[@]} -eq 0 ]]; then
-    return 0
-  fi
-  echo
-  echo "missing ${#missing[@]} file(s) in ${MODEL_KEY}; re-run without --verify to download." >&2
-  return 1
-}
-
-download_scope() {
-  mkdir -p "${DEST}"
-  echo "downloading ${MODEL_REPO} → ${DEST}"
-  echo
-  for entry in "${FILES_REMOTE[@]}"; do
-    local local_name remote_path
-    if [[ "${entry}" == *=* ]]; then
-      local_name="${entry%%=*}"
-      remote_path="${entry#*=}"
-    else
-      local_name="${entry}"
-      remote_path="${entry}"
-    fi
-    local target="${DEST}/${local_name}"
-    if [[ -f "${target}" && "${FORCE}" -eq 0 ]]; then
-      echo "  ✓ ${local_name} already present (use --force to re-download)"
-      continue
-    fi
-    local url="${HF_BASE}/${remote_path}"
-    echo "  → ${local_name}"
-    if ! curl --fail --location --retry 3 --retry-delay 2 \
-              --progress-bar \
-              --output "${target}" "${url}"; then
-      echo "error: download failed for ${local_name}" >&2
-      echo "  url: ${url}" >&2
-      echo "  target: ${target}" >&2
-      rm -f "${target}"
-      exit 1
-    fi
-  done
-
-  echo
-  echo "verifying download:"
-  for entry in "${FILES_REMOTE[@]}"; do
-    local local_name="${entry%%=*}"
-    if [[ -f "${DEST}/${local_name}" ]]; then
-      echo "  ✓ ${local_name} ($(file_size "${DEST}/${local_name}") bytes)"
-    fi
-  done
-
-  local weight_size
-  weight_size=$(file_size "${DEST}/model.safetensors")
-  if [[ "${weight_size}" -lt "${WEIGHT_FLOOR}" ]]; then
-    echo
-    echo "warning: model.safetensors is only ${weight_size} bytes; expected > ${WEIGHT_FLOOR}." >&2
-    echo "the download likely failed silently. inspect ${DEST}/model.safetensors" >&2
-    echo "and re-run with --force." >&2
-    exit 1
-  fi
-}
-
 print_start_hint() {
   echo
   echo "${MODEL_KEY} model ready at: ${DEST}"
@@ -384,37 +263,17 @@ print_start_hint() {
 # Main.
 # ---------------------------------------------------------------------------
 
-ANY_MISSING=0
-for scope in "${SCOPES[@]}"; do
-  "configure_${scope}"
-  if [[ "$scope" == "ner" ]]; then
-    if [[ "$VERIFY_ONLY" -eq 1 ]]; then
-      run_ner || ANY_MISSING=1
-    else
-      run_ner
-    fi
-  elif [[ "$VERIFY_ONLY" -eq 1 ]]; then
-    verify_scope || ANY_MISSING=1
-  else
-    download_scope
-  fi
-done
-
+configure_ner
 if [[ "$VERIFY_ONLY" -eq 1 ]]; then
-  if [[ "${ANY_MISSING}" -eq 0 ]]; then
-    echo
-    echo "all required files present."
-    exit 0
-  else
-    exit 1
-  fi
+  run_ner
+  echo
+  echo "all required files present."
+  exit 0
 fi
+run_ner
 
 echo
-echo "models ready. start brain-server:"
-for scope in "${SCOPES[@]}"; do
-  "configure_${scope}"
-  print_start_hint
-done
+echo "model ready. start brain-server:"
+print_start_hint
 echo
 echo "  ./target/release/brain-server"

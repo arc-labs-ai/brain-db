@@ -31,9 +31,9 @@ just check-skills
 # Required model bootstrap.
 #
 # brain-server requires the GLiNER2.5 Multi classifier on disk.
-# Bootstrap installs the classifier and the reranker. The reranker is required
-# when enabled. The embedding endpoint requires BRAIN_EMBED_OPENAI_KEY
-# before starting the server.
+# Bootstrap installs the classifier; no reranker model is downloaded.
+# The embedding endpoint requires BRAIN_EMBED_OPENAI_KEY before starting
+# the server.
 #
 # The installer verifies the pinned GLiNER assets and packs the encoder
 # weights as F16 using Python's standard library.
@@ -50,7 +50,7 @@ if [[ "${BRAIN_SKIP_MODEL_BOOTSTRAP:-0}" == "1" ]]; then
   echo "==> Skipping model bootstrap (BRAIN_SKIP_MODEL_BOOTSTRAP=1)"
 else
   echo
-  echo "==> Bootstrapping models (fastino/gliner2.5-multi-v1 + BAAI/bge-reranker-base)"
+  echo "==> Bootstrapping models (fastino/gliner2.5-multi-v1)"
   echo "    set BRAIN_SKIP_MODEL_BOOTSTRAP=1 to opt out of this step"
   if ! ./.devcontainer/bootstrap-model.sh; then
     echo
@@ -70,7 +70,7 @@ Container ready. Useful commands:
   cargo run --bin brain-server -- --config config/dev.toml
 
 Models live at:
-  /root/.local/share/brain/models/{gliner2.5-multi-v1,bge-reranker-base}/
+  /root/.local/share/brain/models/gliner2.5-multi-v1/
 
 See README.md "Development environment" for the full reference.
 EOF

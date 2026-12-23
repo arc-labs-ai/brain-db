@@ -94,7 +94,7 @@ Every Statement carries four timestamps, splitting object time (when the claim i
 
 Object time answers "when was this true?"; record time answers "when did Brain believe this?". The split is what makes `as_of(record_time)` queries possible: "what did Brain believe about Priya's role on March 1st?" returns rows whose record window contains March 1st, even if those rows have since been superseded.
 
-See [`07_statement.md`](07_statement.md) for the storage layout and [`../13_retrievers/05_retrieval_query.md`](../13_retrievers/05_retrieval_query.md) for the filter-chain integration.
+See [`07_statement.md`](07_statement.md) for the storage layout and [`../13_retrievers/00_purpose.md`](../13_retrievers/00_purpose.md) for the filter-chain integration.
 
 ## Rule 6: Schemas can evolve; data must be migratable
 

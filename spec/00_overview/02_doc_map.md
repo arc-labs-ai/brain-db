@@ -102,7 +102,7 @@ For each section, this file gives a one-paragraph summary, key dependencies, and
 
 ## 13. Retrievers
 
-**Summary.** Three retrievers (semantic, lexical, graph) — three, and no fourth. Weighted RRF rank fusion with an adaptive smoothing constant (15 / 30 / 60 by candidate-pool size) and adaptive top-K. Query router with five classes: entity-anchored, exact-term, list/aggregation, paraphrase, default. Filter chain (type / temporal / confidence / tombstone / supersession). Post-processing: per-hit graph enrichment side-channel, relation traversal (depth, branching, cycle detection), and a cross-encoder rerank stage for which **no model ships** — enabling it without one refuses the boot.
+**Summary.** What resident exact-space RECALL does with a cue: independent lexical, semantic, statement-vector, answered-question and reverse-index lanes; Reciprocal Rank Fusion (k = 30) adding one vote per independent ranking; graph reach (occurrence walk, second hop) that admits memories but never votes; weighing, succession and page reservation; relevance, claims, facets and the premise check beside the page. No router, per-lane weights or cross-encoder on the read path.
 
 **Depends on.** [02](../02_data_model/00_purpose.md), [07](../07_embedding/00_purpose.md), [09](../09_indexing/00_purpose.md), [10](../10_metadata/00_purpose.md), [11](../11_extractors/00_purpose.md), [12](../12_query_optimizer/00_purpose.md). **Depended on by.** [05](../05_operations/00_purpose.md), [06](../06_sdk/00_purpose.md), [19](../19_benchmarks/00_purpose.md).
 

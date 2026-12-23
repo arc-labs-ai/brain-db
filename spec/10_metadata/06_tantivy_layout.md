@@ -6,7 +6,7 @@ directory names and field lists.
 
 Consumers:
 - LexicalRetriever — reads. See
-  [`../13_retrievers/02_lexical_retriever.md`](../13_retrievers/02_lexical_retriever.md).
+  [`../13_retrievers/00_purpose.md`](../13_retrievers/00_purpose.md).
 - Text-indexer workers — writes. See
   [`../15_background_workers/06_typed_graph_workers.md`](../15_background_workers/06_typed_graph_workers.md).
 - Directory init + `Index::open` at shard spawn.
@@ -35,7 +35,7 @@ in §5 below. They are absent in steady state.
 ## 2. Schemas
 
 The schemas are normative — Brain wires them verbatim, and
-[`../13_retrievers/02_lexical_retriever.md`](../13_retrievers/02_lexical_retriever.md)
+[`../13_retrievers/00_purpose.md`](../13_retrievers/00_purpose.md)
 relies on the exact field set for filters.
 
 ### `memory_text.tantivy/`
@@ -43,7 +43,7 @@ relies on the exact field set for filters.
 | Field | Type | Options |
 |---|---|---|
 | `memory_id` | bytes | `INDEXED \| STORED` — 16 big-endian bytes of the packed u128 `MemoryId`. Indexed so the text-indexer worker can `delete_term` by id (idempotent upsert + FORGET); stored so the lexical retriever surfaces it in `RankedItem.id`. |
-| `text` | text | `TEXT` (tokenized + stemmed + indexed for BM25). Uses the custom analyzer from [`../13_retrievers/02_lexical_retriever.md`](../13_retrievers/02_lexical_retriever.md). |
+| `text` | text | `TEXT` (tokenized + stemmed + indexed for BM25). Uses the custom analyzer from [`../13_retrievers/00_purpose.md`](../13_retrievers/00_purpose.md). |
 | `space_id` | bytes | `INDEXED \| STORED` (16-byte UUID; indexed for exact-match filter; not tokenized). |
 | `kind` | u64 | `INDEXED` (memory kind enum). |
 | `ingested_at` | u64 | `INDEXED \| FAST`; Brain acceptance time in Unix nanoseconds. Millisecond filter bounds include each bucket's full nanosecond range. |
@@ -56,7 +56,7 @@ Six fields, in that order. The schema is the whole field set; `memory_text` carr
 | Field | Type | Options |
 |---|---|---|
 | `statement_id` | bytes (u128) | `INDEXED \| STORED` — 16 big-endian bytes of the u128 `StatementId`. Indexed so the statement text-indexer worker can `delete_term` by id (tombstone / supersede); stored so retrieval surfaces it in `RankedItem.id`. |
-| `subject_name` | text | `TEXT` with the analyzer from [`../13_retrievers/02_lexical_retriever.md`](../13_retrievers/02_lexical_retriever.md); lets queries match the subject's canonical entity name. |
+| `subject_name` | text | `TEXT` with the analyzer from [`../13_retrievers/00_purpose.md`](../13_retrievers/00_purpose.md); lets queries match the subject's canonical entity name. |
 | `predicate_name` | text | `STRING` — a text field whose whole value is indexed as one untokenised term, giving exact-match semantics without leaving the text-field analyzer path. The predicate's `name`, not its id. |
 | `predicate_id` | u64 | `INDEXED` for exact filter — the alternative to `predicate_name` for callers that already resolved the id. |
 | `object_text` | text | `TEXT` with the same analyzer. |

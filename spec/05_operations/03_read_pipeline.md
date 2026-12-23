@@ -211,11 +211,11 @@ score. The returned summary's sources are reachable through `include_edges`
 capability-refusal code to return. The one control is deploy-time
 `[rerank] enabled`, which **defaults to `false`** in both `config/dev.toml` and
 `config/docker.toml`. The shipped pipeline is therefore RRF-only — and more than
-disabled: **no cross-encoder model ships in the image at all**, so
-`enabled = true` with nothing on disk is a **fatal boot error**; the shard
-refuses to start rather than fall back to RRF behind the operator's back.
-`MemoryResult.rerank_score` is `None` and `RecallTrace.rerank` is `None` on every
-read from a default deployment.
+disabled: the default build leaves out the opt-in `rerank` cargo feature and no
+cross-encoder model ships or is downloaded, so `enabled = true` is a **fatal
+boot error**; the shard refuses to start rather than fall back to RRF behind
+the operator's back. `MemoryResult.rerank_score` is `None` and
+`RecallTrace.rerank` reports `applied: false` on every read.
 
 Every query uses the planner. The active schema supplies vocabulary for
 predicate-aware reads and for the assertions published by the write path.

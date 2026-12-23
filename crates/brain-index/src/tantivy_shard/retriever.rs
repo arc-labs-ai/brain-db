@@ -193,14 +193,9 @@ pub struct LexicalRetrieverConfig {
     pub bm25_k1: f32,
     pub bm25_b: f32,
     pub min_score: Option<f32>,
-    /// The planner's soft budget, carried for completeness and NOT read by
-    /// this retriever. Enforcement is deliberately caller-side: the executor
-    /// compares elapsed time against it, warns, and labels the lane
-    /// `RetrieverStatus::Timeout` while still passing the results to fusion
-    /// (`brain-planner/src/retrieval/executor/logic.rs`). A retriever that
-    /// cancelled on this value would contradict
-    /// `spec/13_retrievers/02_lexical_retriever.md` §7, which requires the
-    /// budget to be soft and a late result to still reach fusion.
+    /// A soft budget this retriever never reads: a query runs to completion,
+    /// so a late result still reaches fusion. The request deadline is the
+    /// only hard stop.
     pub timeout_ms: u32,
 }
 
@@ -284,16 +279,8 @@ pub enum RankedItemId {
 pub enum LexicalError {
     #[error("query parse failed: {0}")]
     QueryParseFailed(String),
-    /// Declared by `spec/13_retrievers/02_lexical_retriever.md` §6 and
-    /// **never constructed**, which is correct rather than an oversight: the
-    /// timeout is soft, so this retriever runs the tantivy query to
-    /// completion and the executor labels the lane instead.
-    ///
-    /// Returning it would make things worse twice over. The executor maps
-    /// every `LexicalError` to `RetrieverInvocationError::Failure`, so a
-    /// timeout would be reported on the wire as a failure rather than a
-    /// timeout; and the statement probe's `?` would discard the memory
-    /// probe's already-collected hits, turning a slow lane into an empty one.
+    /// Never constructed: the timeout is soft, so this retriever runs the
+    /// tantivy query to completion rather than discard the hits it has.
     #[error("query timed out after {0} ms")]
     Timeout(u32),
     #[error("internal: {0}")]

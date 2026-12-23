@@ -476,7 +476,8 @@ max_summary_chars = 4096
 # Off by default: rerank only reorders already-retrieved candidates and
 # can't surface what retrieval+grounding missed. Solve recall correctness
 # upstream; flip to true only to A/B the cross-encoder's ordering, and only
-# with a cross-encoder on disk — set BRAIN_RERANK_MODEL_DIR or place weights
-# at the XDG default path. Enabled with no model on disk, the shard refuses to
-# start rather than fall back to RRF behind the operator's back.
+# in a build with the `rerank` cargo feature and BRAIN_RERANK_MODEL_DIR naming
+# a cross-encoder directory; nothing ships or downloads one. Enabled with no
+# model on disk, the shard refuses to start rather than fall back to RRF
+# behind the operator's back.
 enabled = false

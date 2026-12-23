@@ -13,6 +13,7 @@ name = "brain-server"
 path = "src/main.rs"
 
 [features]
+# Opt-in cross-encoder rerank; the default build loads no reranker.
 rerank = ["dep:brain-rerank", "brain-ops/rerank"]
 default = ["telemetry"]
 telemetry = ["brain-telemetry/telemetry", "brain-storage/telemetry", "dep:reqwest"]

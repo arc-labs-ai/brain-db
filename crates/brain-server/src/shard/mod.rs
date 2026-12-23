@@ -5780,9 +5780,8 @@ fn spawn_shard_with_bounds(
                 // to RRF otherwise, and the operator wouldn't notice
                 // the rerank capability is dead.
                 return Err(ShardError::CrossEncoderInitFailed(
-                    "no cross-encoder model found (set BRAIN_RERANK_MODEL_DIR or place \
-                     weights at the XDG default path); set [rerank] enabled = false to \
-                     opt out explicitly"
+                    "no cross-encoder model found (set BRAIN_RERANK_MODEL_DIR to its \
+                     directory); set [rerank] enabled = false to opt out explicitly"
                         .to_string(),
                 ));
             }

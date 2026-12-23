@@ -9,6 +9,7 @@ publish.workspace = true
 description = "Cognitive operations: encode, recall, plan, reason, forget."
 
 [features]
+# Opt-in cross-encoder rerank; the default build loads no reranker.
 rerank = ["dep:brain-rerank"]
 
 [dependencies]

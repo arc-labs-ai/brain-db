@@ -241,7 +241,7 @@ Brain's tests verify:
 
 ## Text indexer workers
 
-Normative spec for the memory + statement text indexer workers introduced by [`./00_purpose.md`](./00_purpose.md) (rows 15–16 of the workers table). Implements the writes that [`../10_metadata/06_tantivy_layout.md`](../10_metadata/06_tantivy_layout.md) stores and [`../13_retrievers/02_lexical_retriever.md`](../13_retrievers/02_lexical_retriever.md) reads.
+Normative spec for the memory + statement text indexer workers introduced by [`./00_purpose.md`](./00_purpose.md) (rows 15–16 of the workers table). Implements the writes that [`../10_metadata/06_tantivy_layout.md`](../10_metadata/06_tantivy_layout.md) stores and [`../13_retrievers/00_purpose.md`](../13_retrievers/00_purpose.md) reads.
 
 Brain ships:
 - `MemoryTextIndexer` worker.
@@ -261,7 +261,7 @@ Both are fed by bounded `flume` channels, `DEFAULT_QUEUE_CAPACITY = 4096`.
 
 Both **backpressure on overflow** rather than dropping. They are the only part of the derivation picture that does: every scheduler-registered derivation worker (extractor, auto-edge, temporal-edge, causal-edge) drops on a full channel and records it. Backpressuring would be impossible from the worker queue — a task there cannot hold a request's post-commit step open — which is why these two live in the request lane.
 
-**Justification:** lexical recall is a correctness property of query (see [`../13_retrievers/05_retrieval_query.md`](../13_retrievers/05_retrieval_query.md)). Silent index drift — where a memory exists in redb but not in tantivy — would mean clients see incomplete results without any audit trail. Backpressure is preferable: the foreground op waits a few milliseconds, the user sees a slightly slower ENCODE, but the index stays consistent.
+**Justification:** lexical recall is a correctness property of query (see [`../13_retrievers/00_purpose.md`](../13_retrievers/00_purpose.md)). Silent index drift — where a memory exists in redb but not in tantivy — would mean clients see incomplete results without any audit trail. Backpressure is preferable: the foreground op waits a few milliseconds, the user sees a slightly slower ENCODE, but the index stays consistent.
 
 When the queue is at capacity:
 - The post-commit pipeline `await`s on the channel send.
@@ -657,7 +657,7 @@ at end of table: cursor wraps to the start
 
 A **shorter τ decays faster**, so Preference evidence (60 d) ages out considerably faster than Fact evidence (365 d). Fact, Attribute, Relation, Directive and `Custom` kinds all use the fact τ. Event evidence does **not** decay at all by default (`event_decay_disabled = true`); with that off, Event uses the fact τ.
 
-**Effect on the ranker:** `confidence` is one of the post-fusion ranking inputs (see [`../13_retrievers/01_rrf_fusion.md`](../13_retrievers/01_rrf_fusion.md)). Without the sweep, confidence is frozen at whatever extraction wrote and aged evidence keeps ranking as though it were fresh; with it, decay reaches ranks at the worker's cadence, in steps of at most `max_change_per_tick`.
+**Effect on the ranker:** `confidence` is one of the post-fusion ranking inputs (see [`../13_retrievers/00_purpose.md`](../13_retrievers/00_purpose.md)). Without the sweep, confidence is frozen at whatever extraction wrote and aged evidence keeps ranking as though it were fresh; with it, decay reaches ranks at the worker's cadence, in steps of at most `max_change_per_tick`.
 
 **No audit row** for confidence refresh — the rewrite is a derived-value adjustment, not a system-of-record event.
 

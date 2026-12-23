@@ -456,10 +456,12 @@ tree, not a roadmap summary.
 - **Single-node. No replication.** Node loss means restore-from-snapshot.
   Clustering and replication are both unstarted.
 - **Linux only.** `io_uring` and friends. The build fails loudly elsewhere.
-- **Cross-encoder rerank ships off, with no weights.** `[rerank] enabled =
-  false`, and the published image carries no cross-encoder model. Setting
-  `enabled = true` without weights is **not** a graceful degradation to
-  RRF-only: the shard fails to spawn with `CrossEncoderInitFailed`. Left
+- **Cross-encoder rerank ships off, with no weights.** The default build
+  leaves out the opt-in `rerank` cargo feature and loads no reranker,
+  `[rerank] enabled = false`, and no image or script downloads a
+  cross-encoder model. Setting `enabled = true` is **not** a graceful
+  degradation to RRF-only: the shard fails to spawn with
+  `CrossEncoderInitFailed`. Left
   disabled, every recall orders by RRF alone, nothing is refused, and
   `GET_CAPABILITIES` reports `rerank: false` so a client knows what it holds.
 - **Consolidation produces nothing by default.** The worker runs, but

@@ -106,7 +106,7 @@ Specified at 1M relations per shard. Workload assumptions in §1 apply.
 
 CREATE numbers assume inline evidence + 3–4 secondary index writes per `relation_create` (RELATIONS + BY_FROM + BY_TO + BY_EVIDENCE; ×2 directional writes if symmetric). Cardinality auto-supersede adds ~1 ms for the pre-create lookup + the old-row rewrite + index flip.
 
-TRAVERSE numbers assume default `max_branching_factor = 1000` per [`../13_retrievers/06_post_processing.md`](../13_retrievers/06_post_processing.md). Pathological super-nodes (single relation with > 1000 out-edges) truncate at the cap and emit a tracing::warn for operator visibility.
+TRAVERSE numbers assume default `max_branching_factor = 1000` per [`../13_retrievers/00_purpose.md`](../13_retrievers/00_purpose.md). Pathological super-nodes (single relation with > 1000 out-edges) truncate at the cap and emit a tracing::warn for operator visibility.
 
 ### 2.5 typed graph — deferred targets
 
@@ -201,7 +201,7 @@ contribute to ENCODE's P99 budget.
 
 LexicalRetriever is per-shard and runs against the tantivy
 indexes laid out in [`../10_metadata/06_tantivy_layout.md`](../10_metadata/06_tantivy_layout.md).
-Filters and BM25 parameters per [`../13_retrievers/02_lexical_retriever.md`](../13_retrievers/02_lexical_retriever.md).
+Filters and BM25 parameters per [`../13_retrievers/00_purpose.md`](../13_retrievers/00_purpose.md).
 The text-indexer workers maintain the indexes on the near-foreground
 priority lane; benches use shard-local scale.
 
@@ -222,8 +222,8 @@ covers only the per-retriever LexicalRetriever numbers.
 ### 2.10 typed graph — query
 
 Query latency is dominated by per-retriever wall-time;
-RRF fusion (see [`../13_retrievers/01_rrf_fusion.md`](../13_retrievers/01_rrf_fusion.md))
-and the filter chain (see [`../13_retrievers/05_retrieval_query.md`](../13_retrievers/05_retrieval_query.md))
+RRF fusion (see [`../13_retrievers/00_purpose.md`](../13_retrievers/00_purpose.md))
+and the filter chain (see [`../13_retrievers/00_purpose.md`](../13_retrievers/00_purpose.md))
 add sub-ms overhead. The gate at this section measures three
 retrievers in parallel (semantic + lexical + graph at depth 1)
 plus the cross-cutting operations.
@@ -262,7 +262,7 @@ Notes:
 - The query end-to-end is approximately `max(per-retriever) + filter + fusion`, not their sum — retrievers run in parallel on the shard's executor.
 - Production-scale validation (100 K memories / 1 M statements / 100 K entities) is the acceptance gate; this section validates these targets at the 10 K corpus scale used by the bench harnesses.
 - `EXPLAIN` skips the executor entirely — cost is plan construction (router + cost estimate + pre-filter computation).
-- Streaming queries (limit > 100; see streaming results in [`../13_retrievers/05_retrieval_query.md`](../13_retrievers/05_retrieval_query.md)) use the SUBSCRIBE wire path; per-emit latency is retrieval-query latency divided across the result chunks.
+- Streaming queries (limit > 100; see streaming results in [`../13_retrievers/00_purpose.md`](../13_retrievers/00_purpose.md)) use the SUBSCRIBE wire path; per-emit latency is retrieval-query latency divided across the result chunks.
 
 ### 2.11 Perf gates
 

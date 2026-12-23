@@ -50,7 +50,6 @@ for limits and terminal error codes.
 
 ## Spec
 
-- [`../../spec/13_retrievers/05_retrieval_query.md`](../../spec/13_retrievers/05_retrieval_query.md)
 - [`../../spec/13_retrievers/00_purpose.md`](../../spec/13_retrievers/00_purpose.md)
 - [`../../spec/05_operations/03_read_pipeline.md`](../../spec/05_operations/03_read_pipeline.md)
 

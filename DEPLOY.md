@@ -170,9 +170,10 @@ which is one more reason the two fingerprints must never mix. A memory beyond
 
 ### Cross-encoder rerank is not available in this release
 
-`[rerank]` ships `enabled = false` and the image carries no cross-encoder model.
-Opt-in rerank requests return `CapabilityNotEnabled`, and
-the `GET_CAPABILITIES` wire op reports `rerank: false`. Retrieval fuses with RRF.
+The image is built without the opt-in `rerank` cargo feature, carries no
+cross-encoder model, and `[rerank]` ships `enabled = false`, so no shard loads a
+reranker. `enabled = true` in this build refuses to boot. The
+`GET_CAPABILITIES` wire op reports `rerank: false`. Retrieval fuses with RRF.
 
 ### Local named-entity recognition
 
@@ -415,7 +416,7 @@ startup with an error naming the environment variable.
 | `BRAIN__ADMIN__TOKEN` | Required operator admin secret. |
 | `BRAIN__STORAGE__SHARD_COUNT` | Number of shards. Each shard pins one core. |
 | `BRAIN__SHARD__ARENA_CAPACITY_BYTES` | Per-shard vector arena capacity, for example `4GiB`. |
-| `BRAIN__RERANK__ENABLED` | Enables the cross-encoder reranker. The stock image requires a separate reranker model to boot with this enabled. |
+| `BRAIN__RERANK__ENABLED` | Enables the cross-encoder reranker. Only a build with the `rerank` cargo feature and `BRAIN_RERANK_MODEL_DIR` naming a model directory boots with it enabled; the stock image refuses. |
 | `BRAIN__MONITORING__TRACING__ENABLED` and `BRAIN__MONITORING__TRACING__ENDPOINT` | OTLP tracing. |
 | `BRAIN__MONITORING__LOGGING__LEVEL` | Overrides `[monitoring.logging] level` using EnvFilter directives such as `info,brain_server=debug`. Bootstrap logging uses `info`. Brain ignores `RUST_LOG`. |
 

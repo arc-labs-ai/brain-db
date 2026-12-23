@@ -38,7 +38,7 @@ Targets apply at:
 - Default memory-HNSW parameters: `M=16`, `ef_construction=200`, `ef_search=64`, with per-query `ef_search` overrides capped at 500 (`crates/brain-index/src/params.rs:28-30,86-110`).
 - Mix of fresh and aged data.
 
-The statement corpus is tuned differently — `M=32`, `ef_search=128` — because statement renderings cluster more tightly than memory prose; see [`../13_retrievers/03_semantic_retriever.md`](../13_retrievers/03_semantic_retriever.md) §1. Recall targets in this section are stated for the memory corpus.
+The statement corpus is tuned differently — `M=32`, `ef_search=128` — because statement renderings cluster more tightly than memory prose; see [`../13_retrievers/00_purpose.md`](../13_retrievers/00_purpose.md) §1. Recall targets in this section are stated for the memory corpus.
 
 A single-space query may not touch the HNSW at all: a space at or below 20 000 live memories is served by an exact per-space scan whose recall is 1.0 by construction (see [`../20_tenancy/00_purpose.md`](../20_tenancy/00_purpose.md) §6). The approximate-recall targets below describe the shared-index path, which is what a large space or a namespace-wide read uses.
 

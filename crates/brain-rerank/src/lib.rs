@@ -12,9 +12,11 @@
 //! `normalize(fused_score) + 0.5 · normalize(logit)`, so fusion leads
 //! and the cross-encoder refines, then trims to the requested `top_k`.
 //!
-//! **Running the reranker takes more than a config switch.** It needs
-//! both `[rerank] enabled = true` and the `bge-reranker-base` weights on
-//! disk, and the published image carries no such weights. Enabling it
+//! **The default build loads no reranker.** This crate compiles only with
+//! the opt-in `rerank` cargo feature of `brain-server`, and running it needs
+//! `[rerank] enabled = true` plus a model directory named in
+//! `BRAIN_RERANK_MODEL_DIR`; no image, script or config ships or downloads
+//! the weights. Enabling it
 //! without them is not a degradation to RRF-only ranking: the shard
 //! fails to spawn with `CrossEncoderInitFailed`. Left disabled — the
 //! default — every recall orders by RRF alone and no request is
@@ -33,49 +35,21 @@ pub use service::RerankService;
 use std::env;
 use std::path::PathBuf;
 
-/// Default discovery name for the bge-reranker-base directory
-/// under `$XDG_DATA_HOME/brain/models/`.
-const MODEL_DIR_NAME: &str = "bge-reranker-base";
-
-/// Environment override; when set, used verbatim.
+/// The one place a cross-encoder model directory is named. No default
+/// location exists: a process without it set finds no model.
 const ENV_VAR: &str = "BRAIN_RERANK_MODEL_DIR";
 
-/// Resolve the cross-encoder model directory using the discovery
-/// strategy `brain-extractors` uses for local classifier inference:
-/// explicit env var → `$XDG_DATA_HOME` →
-/// `$HOME/.local/share/brain/models/`.
-///
-/// Returns `None` only when neither env var nor `$HOME` is set
-/// (vanishingly rare; CI / containers always set one).
+/// The cross-encoder model directory the operator named in
+/// `BRAIN_RERANK_MODEL_DIR`. `None` when it is unset or empty.
 #[must_use]
-pub fn auto_discover_model_dir() -> Option<PathBuf> {
-    if let Ok(explicit) = env::var(ENV_VAR) {
-        let p = PathBuf::from(explicit);
-        if !p.as_os_str().is_empty() {
-            return Some(p);
-        }
-    }
-    if let Ok(xdg) = env::var("XDG_DATA_HOME") {
-        let mut p = PathBuf::from(xdg);
-        p.push("brain");
-        p.push("models");
-        p.push(MODEL_DIR_NAME);
-        return Some(p);
-    }
-    if let Ok(home) = env::var("HOME") {
-        let mut p = PathBuf::from(home);
-        p.push(".local");
-        p.push("share");
-        p.push("brain");
-        p.push("models");
-        p.push(MODEL_DIR_NAME);
-        return Some(p);
-    }
-    None
+pub fn configured_model_dir() -> Option<PathBuf> {
+    env::var_os(ENV_VAR)
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
 }
 
-/// Load the discovered cross-encoder, returning `Ok(None)` rather than
-/// an error when auto-discovery yields a path that is not a directory.
+/// Load the configured cross-encoder, returning `Ok(None)` when no
+/// directory is configured or the configured path is not a directory.
 ///
 /// `Ok(None)` is not a fallback: the shard spawn path only calls this
 /// when the operator set `[rerank] enabled = true`, and turns `None`
@@ -85,7 +59,7 @@ pub fn auto_discover_model_dir() -> Option<PathBuf> {
 /// Hard errors (corrupt weights, unsupported device on an existing
 /// directory) propagate so operators see the cause.
 pub fn try_load() -> Result<Option<CrossEncoder>, RerankError> {
-    let Some(dir) = auto_discover_model_dir() else {
+    let Some(dir) = configured_model_dir() else {
         return Ok(None);
     };
     if !dir.is_dir() {
@@ -103,12 +77,8 @@ pub fn try_load() -> Result<Option<CrossEncoder>, RerankError> {
 mod tests {
     use super::*;
 
-    // These tests mutate the process-global `BRAIN_RERANK_MODEL_DIR`
-    // env var, so they must not run concurrently — otherwise one
-    // test's `remove_var` lets another fall through to XDG discovery
-    // (which finds a real bootstrapped model in a dev container).
-    // Serialise them through a module-local lock; recover from
-    // poisoning so one panicking test doesn't cascade.
+    // These tests mutate the process-global `BRAIN_RERANK_MODEL_DIR`,
+    // so they run one at a time.
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn env_guard() -> std::sync::MutexGuard<'static, ()> {
@@ -116,24 +86,20 @@ mod tests {
     }
 
     #[test]
-    fn auto_discover_returns_a_path_in_test_env() {
+    fn no_model_directory_is_found_unless_the_operator_names_one() {
         let _env = env_guard();
-        // CI / dev containers always set HOME at minimum.
-        let path = auto_discover_model_dir();
-        if env::var("HOME").is_ok() || env::var("XDG_DATA_HOME").is_ok() {
-            assert!(path.is_some());
-        }
+        env::remove_var(ENV_VAR);
+        assert_eq!(configured_model_dir(), None);
+        assert!(matches!(try_load(), Ok(None)));
     }
 
     #[test]
-    fn auto_discover_honours_env_override() {
+    fn the_named_model_directory_is_used_verbatim() {
         let _env = env_guard();
-        // Use a unique sentinel value so we don't clash with the
-        // ambient env on whatever workstation this runs on.
         env::set_var(ENV_VAR, "/tmp/brain-rerank-test-override");
-        let path = auto_discover_model_dir();
+        let path = configured_model_dir();
         env::remove_var(ENV_VAR);
-        assert_eq!(path, Some(PathBuf::from("/tmp/brain-rerank-test-override")),);
+        assert_eq!(path, Some(PathBuf::from("/tmp/brain-rerank-test-override")));
     }
 
     #[test]
