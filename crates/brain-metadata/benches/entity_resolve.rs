@@ -71,7 +71,7 @@ fn build_fixture(n: usize) -> Fixture {
             bench_scope(),
             &entity,
             Some(FIXTURE_SUBJECT),
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             brain_core::MemoryId::from_raw(1),
             now,
         )

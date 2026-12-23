@@ -96,7 +96,7 @@ fn build_fixture(n: usize) -> Fixture {
                 bench_scope(),
                 &subj,
                 Some(FIXTURE_SUBJECT),
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 brain_core::MemoryId::from_raw(1),
                 now,
             )
@@ -117,7 +117,7 @@ fn build_fixture(n: usize) -> Fixture {
                 bench_scope(),
                 &obj,
                 Some(FIXTURE_SUBJECT),
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 brain_core::MemoryId::from_raw(1),
                 now,
             )
@@ -139,14 +139,8 @@ fn build_fixture(n: usize) -> Fixture {
                 now,
                 1,
             );
-            statement_create(
-                &wtxn,
-                bench_scope(),
-                brain_core::SessionId::DEFAULT,
-                &s,
-                now,
-            )
-            .expect("statement_create");
+            statement_create(&wtxn, bench_scope(), brain_core::SessionId::NONE, &s, now)
+                .expect("statement_create");
             seeded.push((subj_id, related_to, stmt_id));
         }
         wtxn.commit().expect("commit");
@@ -185,7 +179,7 @@ fn bench_statement_create_fact(c: &mut Criterion) {
                 bench_scope(),
                 &e,
                 Some(FIXTURE_SUBJECT),
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 brain_core::MemoryId::from_raw(1),
                 now,
             )
@@ -219,7 +213,7 @@ fn bench_statement_create_fact(c: &mut Criterion) {
             statement_create(
                 &wtxn,
                 bench_scope(),
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 black_box(&s),
                 now,
             )
@@ -319,7 +313,7 @@ fn bench_statement_supersede(c: &mut Criterion) {
             let written = statement_supersede(
                 &wtxn,
                 bench_scope(),
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 old_id,
                 black_box(&new_stmt),
                 now,

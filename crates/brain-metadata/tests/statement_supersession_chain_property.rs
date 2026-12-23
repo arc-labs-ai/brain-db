@@ -81,7 +81,7 @@ fn put_entity(db: &MetadataDb, name: &str) -> EntityId {
         scope(),
         &Entity::new_active(id, EntityTypeId(1), name.into(), normalize_name(name), T0),
         Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         brain_core::MemoryId::from_raw(1),
         T0,
     )
@@ -154,7 +154,7 @@ fn create_value_stmt(
         s.valid_from_unix_nanos = Some(extracted_at);
     }
     let wtxn = db.statement_write_txn().unwrap();
-    let stored = statement_create(&wtxn, scope(), SessionId::DEFAULT, &s, extracted_at).unwrap();
+    let stored = statement_create(&wtxn, scope(), SessionId::NONE, &s, extracted_at).unwrap();
     wtxn.commit().unwrap();
     stored
 }

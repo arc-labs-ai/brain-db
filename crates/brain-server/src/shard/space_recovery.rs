@@ -4621,7 +4621,7 @@ mod tests {
             scope,
             &entity,
             Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             fixture.memory(),
             0,
         )
@@ -5140,9 +5140,12 @@ mod tests {
                 &read,
                 fixture.namespace.raw(),
                 encode.identity().space().into(),
-                0,
+                None,
+                usize::MAX,
             )
-            .unwrap();
+            .unwrap()
+            .into_parts()
+            .0;
             let receipt = read_session_create_receipt(&read, request, at)
                 .unwrap()
                 .unwrap();

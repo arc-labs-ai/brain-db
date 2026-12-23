@@ -681,7 +681,7 @@ pub struct RelationLinkPayload {
     /// The per-utterance session this relation was extracted from. A
     /// grouping column (never part of the isolation prefix); carried so
     /// recovery rebuilds the sidecar with its session and subscribe-replay
-    /// routes the event to the right session. `SessionId::DEFAULT` (0)
+    /// routes the event to the right session. `SessionId::NONE` (0)
     /// when the source memory had no explicit session.
     pub session_id: SessionId,
     /// Schemaless-path intern hint: `Some((namespace, name))` when the
@@ -2102,7 +2102,7 @@ mod tests {
             // Non-system namespace so the round-trip proves the field
             // survives the relation-link codec.
             namespace_id: NamespaceId::from(9),
-            // Non-default session so the round-trip proves the session
+            // A real session so the round-trip proves the session
             // survives the relation-link codec.
             session_id: SessionId::from(11),
             relation_type_intern_hint: None,

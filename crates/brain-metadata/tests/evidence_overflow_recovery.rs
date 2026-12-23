@@ -98,7 +98,7 @@ fn seeded(
             memory,
             scope().namespace(),
             scope().space(),
-            SessionId::DEFAULT,
+            SessionId::NONE,
             memory.slot(),
             memory.version(),
             None,
@@ -128,7 +128,7 @@ fn seeded(
         scope(),
         &Entity::new_active(subject, EntityTypeId(1), "Acme".into(), "Acme".into(), T0),
         Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         MemoryId::from_raw(1),
         T0,
     )
@@ -207,7 +207,7 @@ fn live_create(
     };
     let s = claim(s_id, subject, predicate, object, reference);
     let wtxn = md.statement_write_txn().unwrap();
-    statement_create(&wtxn, scope(), SessionId::DEFAULT, &s, T0).expect("live create");
+    statement_create(&wtxn, scope(), SessionId::NONE, &s, T0).expect("live create");
     wtxn.commit().unwrap();
     s
 }
@@ -698,7 +698,7 @@ fn a_replayed_supersession_keeps_the_replacements_overflow_evidence() {
         EvidenceRef::Overflow(oid),
     );
     let wtxn = live.statement_write_txn().unwrap();
-    statement_supersede(&wtxn, scope(), SessionId::DEFAULT, old_id, &new, T0).expect("supersede");
+    statement_supersede(&wtxn, scope(), SessionId::NONE, old_id, &new, T0).expect("supersede");
     wtxn.commit().unwrap();
     assert_eq!(
         resolved_evidence(live.db(), new_id).unwrap(),

@@ -104,7 +104,7 @@ fn store(subjects: &[SubjectId]) -> (tempfile::TempDir, MetadataDb, Arc<InMemory
 fn mention(subject: SubjectId, memory: u128, at: u64, spelling: &str) -> MentionWrite {
     MentionWrite::named(
         subject,
-        SessionId::DEFAULT,
+        SessionId::NONE,
         MemoryId::from_raw(memory),
         at,
         spelling,
@@ -122,7 +122,7 @@ fn seed_memory(
         id,
         NamespaceId::SYSTEM,
         SpaceId::from(SPACE),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         u64::try_from(memory).unwrap(),
         0,
         None,
@@ -381,7 +381,7 @@ fn a_statement_citing_the_entity_keeps_the_row_unnamed_and_stays_current() {
     statement_create(
         &wtxn,
         scope(),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         &fact(&wtxn, statement_id, id, predicate, 9),
         NOW,
     )
@@ -723,7 +723,7 @@ fn phase_two_keeps_an_orphaned_row_that_something_readable_still_cites() {
     statement_create(
         &wtxn,
         scope(),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         &fact(&wtxn, statement_id, id, predicate, 9),
         NOW,
     )

@@ -97,15 +97,17 @@ impl Default for SpaceId {
 
 /// Client-supplied session (conversation) identifier. Space-scoped
 /// — two spaces can both have `SessionId(1)` and they are unrelated.
-/// `SessionId(0)` is reserved for the default session.
+/// `SessionId(0)` is [`SessionId::NONE`]: the row belongs to no session.
 #[derive(
     Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize,
 )]
 pub struct SessionId(pub u64);
 
 impl SessionId {
-    /// The default session, automatically present for every space.
-    pub const DEFAULT: Self = Self(0);
+    /// No session. A memory written without a session carries it; it is
+    /// never a registry row, never listed or counted as a session, and a
+    /// session filter naming it selects the sessionless rows.
+    pub const NONE: Self = Self(0);
 
     #[must_use]
     pub const fn raw(self) -> u64 {
@@ -890,8 +892,8 @@ mod tests {
 
     #[test]
     fn session_id_default_is_zero() {
-        assert_eq!(SessionId::default(), SessionId::DEFAULT);
-        assert_eq!(SessionId::DEFAULT.raw(), 0);
+        assert_eq!(SessionId::default(), SessionId::NONE);
+        assert_eq!(SessionId::NONE.raw(), 0);
     }
 
     proptest! {

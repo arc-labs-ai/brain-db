@@ -930,7 +930,7 @@ mod tests {
             scope(),
             &entity,
             Some(subject),
-            SessionId::DEFAULT,
+            SessionId::NONE,
             MemoryId::from_raw(1),
             NOW,
         )

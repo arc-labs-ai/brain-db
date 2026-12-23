@@ -195,13 +195,8 @@ fn store(statements: &[Statement], tags: &[(EntityId, u32)]) -> Store {
     let db = MetadataDb::open(dir.path().join("facets.redb")).expect("open metadata");
     let wtxn = db.statement_write_txn().expect("statement txn");
     for statement in statements {
-        brain_metadata::statement::write_statement_rows(
-            &wtxn,
-            scope(),
-            SessionId::DEFAULT,
-            statement,
-        )
-        .expect("write statement");
+        brain_metadata::statement::write_statement_rows(&wtxn, scope(), SessionId::NONE, statement)
+            .expect("write statement");
     }
     wtxn.commit().expect("commit statements");
     let wtxn = db.write_txn().expect("write txn");

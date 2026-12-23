@@ -541,7 +541,7 @@ mod tests {
             1,
         );
         assert_eq!(
-            statement_create(&wtxn, scope, SessionId::DEFAULT, &claim, TS).unwrap(),
+            statement_create(&wtxn, scope, SessionId::NONE, &claim, TS).unwrap(),
             claim.id,
         );
         wtxn.commit().unwrap();

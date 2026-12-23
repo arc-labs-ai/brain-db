@@ -48,7 +48,7 @@ fn put_entity(db: &redb::Database, name: &str) -> EntityId {
         scope(),
         &Entity::new_active(id, EntityTypeId(1), name.into(), name.into(), T0),
         Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         MemoryId::from_raw(1),
         T0,
     )
@@ -75,12 +75,12 @@ fn claim(
 ) -> StatementId {
     let id = StatementId::new();
     let wtxn = brain_metadata::StatementWriteTransaction::begin(db, None).unwrap();
-    let memory = MemoryId::pack(1, SessionId::DEFAULT.into(), 0);
+    let memory = MemoryId::pack(1, SessionId::NONE.into(), 0);
     let row = MemoryMetadata::new_active(
         memory,
         scope().namespace(),
         scope().space(),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         memory.slot(),
         memory.version(),
         None,
@@ -129,7 +129,7 @@ fn claim(
     stmt.valid_from_unix_nanos = valid.0;
     stmt.valid_to_unix_nanos = valid.1;
     let written =
-        statement_create(&wtxn, scope(), SessionId::DEFAULT, &stmt, T0).expect("create claim");
+        statement_create(&wtxn, scope(), SessionId::NONE, &stmt, T0).expect("create claim");
     wtxn.commit().unwrap();
     written
 }

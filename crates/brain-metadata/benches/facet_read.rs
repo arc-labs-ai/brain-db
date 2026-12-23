@@ -88,7 +88,7 @@ fn write(db: &MetadataDb, statements: &[Statement]) {
     for chunk in statements.chunks(BATCH) {
         let wtxn = db.statement_write_txn().expect("write txn");
         for statement in chunk {
-            write_statement_rows(&wtxn, scope(), SessionId::DEFAULT, statement)
+            write_statement_rows(&wtxn, scope(), SessionId::NONE, statement)
                 .expect("statement rows");
         }
         wtxn.commit().expect("commit statements");

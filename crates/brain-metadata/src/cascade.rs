@@ -1479,7 +1479,7 @@ mod edge_cascade_tests {
             test_scope(),
             &e,
             Some(crate::tables::entity_mention::FIXTURE_SUBJECT),
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             brain_core::MemoryId::from_raw(1),
             0,
         )
@@ -1647,7 +1647,7 @@ mod edge_cascade_tests {
             &wtxn,
             test_scope(),
             &RelationAttribution::Unattributed,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &r,
             NOW,
         )
@@ -1696,7 +1696,7 @@ mod edge_cascade_tests {
             &wtxn,
             test_scope(),
             &RelationAttribution::Unattributed,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &r,
             NOW,
         )
@@ -1768,7 +1768,7 @@ mod edge_cascade_tests {
             &wtxn,
             test_scope(),
             &RelationAttribution::Unattributed,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &r,
             NOW,
         )
@@ -1822,7 +1822,7 @@ mod edge_cascade_tests {
             &wtxn,
             test_scope(),
             &RelationAttribution::Unattributed,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &r,
             NOW,
         )
@@ -1931,7 +1931,7 @@ pub mod statement_cascade_overflow_tests {
             test_scope(),
             &e,
             Some(crate::tables::entity_mention::FIXTURE_SUBJECT),
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             brain_core::MemoryId::from_raw(1),
             0,
         )
@@ -1966,7 +1966,7 @@ pub mod statement_cascade_overflow_tests {
                 *memory,
                 scope.namespace(),
                 scope.space(),
-                SessionId::DEFAULT,
+                SessionId::NONE,
                 memory.slot(),
                 memory.version(),
                 None,
@@ -2026,14 +2026,14 @@ pub mod statement_cascade_overflow_tests {
             1,
         );
         let wtxn = db.statement_write_txn().unwrap();
-        statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &s, NOW).unwrap();
+        statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &s, NOW).unwrap();
         wtxn.commit().unwrap();
         id
     }
 
     fn ids(n: usize) -> Vec<MemoryId> {
         (0..n)
-            .map(|i| MemoryId::pack((i as u16 + 1).into(), SessionId::DEFAULT.into(), 0))
+            .map(|i| MemoryId::pack((i as u16 + 1).into(), SessionId::NONE.into(), 0))
             .collect()
     }
 
@@ -2100,7 +2100,7 @@ pub mod statement_cascade_overflow_tests {
         incoming.evidence = evidence;
         let txn = db.statement_write_txn().unwrap();
         assert_eq!(
-            statement_create(&txn, test_scope(), SessionId::DEFAULT, &incoming, NOW).unwrap(),
+            statement_create(&txn, test_scope(), SessionId::NONE, &incoming, NOW).unwrap(),
             id,
         );
         txn.commit().unwrap();
@@ -2315,7 +2315,7 @@ pub mod statement_cascade_overflow_tests {
         crate::statement::statement_supersede(
             &txn,
             test_scope(),
-            SessionId::DEFAULT,
+            SessionId::NONE,
             id,
             &replacement,
             NOW + 1,
@@ -2567,7 +2567,7 @@ pub mod statement_cascade_overflow_tests {
             crate::statement::statement_supersede(
                 &wtxn,
                 test_scope(),
-                SessionId::DEFAULT,
+                SessionId::NONE,
                 stmt,
                 &replacement,
                 NOW + 1,
@@ -2920,7 +2920,7 @@ mod tests {
             1,
         );
         assert_eq!(
-            statement_create(wtxn, scope, SessionId::DEFAULT, &statement, NOW).unwrap(),
+            statement_create(wtxn, scope, SessionId::NONE, &statement, NOW).unwrap(),
             statement.id,
         );
         statement.id
@@ -2982,7 +2982,7 @@ mod tests {
                 memory,
                 scope.namespace(),
                 scope.space(),
-                SessionId::DEFAULT,
+                SessionId::NONE,
                 memory.slot(),
                 memory.version(),
                 None,

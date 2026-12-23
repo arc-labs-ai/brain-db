@@ -42,7 +42,7 @@ fn put_entity(db: &redb::Database, name: &str, kind: Option<&str>) -> EntityId {
         scope(),
         &Entity::new_active(id, EntityTypeId(1), name.into(), name.into(), T0),
         Some(crate::tables::entity_mention::FIXTURE_SUBJECT),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         MemoryId::from_raw(1),
         T0,
     )
@@ -96,7 +96,7 @@ fn claim(
         memory,
         scope().namespace(),
         scope().space(),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         memory.slot(),
         memory.version(),
         None,
@@ -118,7 +118,7 @@ fn claim(
         memory.to_be_bytes(),
     )
     .unwrap();
-    statement_create(&wtxn, scope(), SessionId::DEFAULT, &statement, T0).unwrap();
+    statement_create(&wtxn, scope(), SessionId::NONE, &statement, T0).unwrap();
     wtxn.commit().unwrap();
     id
 }
@@ -137,7 +137,7 @@ fn a_persons_claim_binds_the_person_as_an_agent_and_its_entity_value() {
     let db = md.db();
     let joanna = put_entity(db, "Joanna", Some(EntityKind::PERSON));
     let tilly = put_entity(db, "Tilly", None);
-    let turn = MemoryId::pack(1, SessionId::DEFAULT.into(), 1);
+    let turn = MemoryId::pack(1, SessionId::NONE.into(), 1);
     let id = claim(
         db,
         turn,
@@ -170,7 +170,7 @@ fn a_things_claim_binds_the_thing_but_not_as_an_agent() {
     let db = md.db();
     let tart = put_entity(db, "tart", Some(EntityKind::PLACE));
     let unkinded = put_entity(db, "cork board", None);
-    let turn = MemoryId::pack(1, SessionId::DEFAULT.into(), 2);
+    let turn = MemoryId::pack(1, SessionId::NONE.into(), 2);
     claim(
         db,
         turn,
@@ -208,7 +208,7 @@ fn a_memory_subject_is_kept_unbound_and_never_bound_evidence() {
     let (_dir, md) = open_db();
     let db = md.db();
     let nate = put_entity(db, "Nate", Some(EntityKind::PERSON));
-    let turn = MemoryId::pack(1, SessionId::DEFAULT.into(), 3);
+    let turn = MemoryId::pack(1, SessionId::NONE.into(), 3);
     claim(
         db,
         turn,
@@ -255,7 +255,7 @@ fn a_superseded_or_tombstoned_claim_is_no_evidence() {
     let (_dir, md) = open_db();
     let db = md.db();
     let nate = put_entity(db, "Nate", Some(EntityKind::PERSON));
-    let turn = MemoryId::pack(1, SessionId::DEFAULT.into(), 4);
+    let turn = MemoryId::pack(1, SessionId::NONE.into(), 4);
     claim(
         db,
         turn,
@@ -288,7 +288,7 @@ fn values_read_as_literal_quantity_time_flag_or_none() {
     let (_dir, md) = open_db();
     let db = md.db();
     let nate = put_entity(db, "Nate", Some(EntityKind::PERSON));
-    let turn = MemoryId::pack(1, SessionId::DEFAULT.into(), 5);
+    let turn = MemoryId::pack(1, SessionId::NONE.into(), 5);
     let stated = StatedTime::parse("2023-05-07").unwrap();
     let cases = [
         (
@@ -352,7 +352,7 @@ fn a_denied_intended_dated_claim_keeps_its_polarity_modality_and_instant() {
     let (_dir, md) = open_db();
     let db = md.db();
     let nate = put_entity(db, "Nate", Some(EntityKind::PERSON));
-    let turn = MemoryId::pack(1, SessionId::DEFAULT.into(), 6);
+    let turn = MemoryId::pack(1, SessionId::NONE.into(), 6);
     claim(
         db,
         turn,
@@ -376,7 +376,7 @@ fn a_denied_intended_dated_claim_keeps_its_polarity_modality_and_instant() {
 #[test]
 fn a_memory_with_no_recorded_write_reads_as_extraction_pending() {
     let (_dir, md) = open_db();
-    let turn = MemoryId::pack(1, SessionId::DEFAULT.into(), 7);
+    let turn = MemoryId::pack(1, SessionId::NONE.into(), 7);
     let read = evidence(&md, turn);
     assert_eq!(read.extraction(), ExtractionState::Pending);
     assert!(read.claims().is_empty());
@@ -433,7 +433,7 @@ mod extraction {
     }
 
     fn turn() -> MemoryId {
-        MemoryId::pack(1, SessionId::DEFAULT.into(), 1)
+        MemoryId::pack(1, SessionId::NONE.into(), 1)
     }
 
     #[test]

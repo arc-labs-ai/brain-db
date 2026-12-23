@@ -326,7 +326,7 @@ pub fn apply_supersede_relation(
     // from touching any table when the target is foreign / absent.
     relation_scope_guard(wtxn, *old_id, write)?;
     // Explicit RELATION_SUPERSEDE carries no session on the phase; the
-    // replacement row lands in the default session. A knowledge-space row
+    // replacement row carries no session. A knowledge-space row
     // belongs to the tenant, so it names no end user whoever wrote it.
     let attribution = match (subject, keys) {
         (_, Some(k)) if scope.is_knowledge_space() => {
@@ -348,7 +348,7 @@ pub fn apply_supersede_relation(
         wtxn,
         scope,
         &attribution,
-        brain_core::SessionId::DEFAULT,
+        brain_core::SessionId::NONE,
         *old_id,
         &replacement_row,
         *at_unix_nanos,
@@ -439,7 +439,7 @@ mod tenant_wall_tests {
             scope,
             &e,
             Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-            SessionId::DEFAULT,
+            SessionId::NONE,
             brain_core::MemoryId::from_raw(1),
             1,
         )
@@ -492,7 +492,7 @@ mod tenant_wall_tests {
             &wtxn,
             scope_a(),
             &brain_metadata::tables::relation::RelationAttribution::Unattributed,
-            SessionId::DEFAULT,
+            SessionId::NONE,
             &r,
             NOW,
         )
@@ -623,7 +623,7 @@ mod content_dedup_tests {
             id: RelationId::new(),
             ty,
             subject: Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-            session: SessionId::DEFAULT,
+            session: SessionId::NONE,
             from,
             to,
             polarity: Polarity::Affirmed,
@@ -672,7 +672,7 @@ mod content_dedup_tests {
                 scope,
                 &e,
                 Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-                SessionId::DEFAULT,
+                SessionId::NONE,
                 brain_core::MemoryId::from_raw(1),
                 1,
             )
@@ -761,7 +761,7 @@ mod missing_endpoint_tests {
             id: RelationId::new(),
             ty,
             subject: Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-            session: SessionId::DEFAULT,
+            session: SessionId::NONE,
             from,
             to,
             polarity: Polarity::Affirmed,
@@ -795,7 +795,7 @@ mod missing_endpoint_tests {
             scope,
             &e,
             Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-            SessionId::DEFAULT,
+            SessionId::NONE,
             brain_core::MemoryId::from_raw(1),
             1,
         )
@@ -1060,7 +1060,7 @@ mod subject_tests {
                 scope,
                 &e,
                 (!scope.is_knowledge_space()).then_some(FIXTURE_SUBJECT),
-                SessionId::DEFAULT,
+                SessionId::NONE,
                 brain_core::MemoryId::from_raw(1),
                 1,
             )
@@ -1097,7 +1097,7 @@ mod subject_tests {
             id: RelationId::new(),
             ty: f.ty,
             subject,
-            session: SessionId::DEFAULT,
+            session: SessionId::NONE,
             from: f.from,
             to: f.to,
             polarity: Polarity::Affirmed,

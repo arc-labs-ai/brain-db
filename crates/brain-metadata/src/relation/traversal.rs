@@ -380,7 +380,7 @@ mod tests {
             test_scope(),
             &e,
             Some(crate::tables::entity_mention::FIXTURE_SUBJECT),
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             brain_core::MemoryId::from_raw(1),
             0,
         )
@@ -436,7 +436,7 @@ mod tests {
             &wtxn,
             test_scope(),
             &RelationAttribution::Unattributed,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &r,
             0,
         )
@@ -470,7 +470,7 @@ mod tests {
             &wtxn,
             test_scope(),
             &RelationAttribution::Unattributed,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &r,
             0,
         )
@@ -950,7 +950,7 @@ mod tests {
                 &wtxn,
                 test_scope(),
                 &RelationAttribution::Unattributed,
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 &r,
                 0,
             )

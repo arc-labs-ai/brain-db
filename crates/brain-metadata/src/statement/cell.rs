@@ -959,7 +959,7 @@ mod tests {
             test_scope(),
             &e,
             Some(crate::tables::entity_mention::FIXTURE_SUBJECT),
-            SessionId::DEFAULT,
+            SessionId::NONE,
             brain_core::MemoryId::from_raw(1),
             T0,
         )
@@ -1026,7 +1026,7 @@ mod tests {
 
     fn write(db: &crate::MetadataDb, s: &Statement, now: u64) -> StatementId {
         let wtxn = db.statement_write_txn().unwrap();
-        let id = statement_create(&wtxn, test_scope(), SessionId::DEFAULT, s, now).unwrap();
+        let id = statement_create(&wtxn, test_scope(), SessionId::NONE, s, now).unwrap();
         wtxn.commit().unwrap();
         id
     }

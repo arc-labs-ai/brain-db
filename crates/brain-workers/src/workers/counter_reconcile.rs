@@ -719,7 +719,7 @@ mod tests {
             id,
             namespace,
             SpaceId::default(),
-            SessionId::DEFAULT,
+            SessionId::NONE,
             id.slot(),
             id.version(),
             None,
@@ -830,14 +830,7 @@ mod tests {
                 let fx = fixture();
                 let namespace = NamespaceId::SYSTEM;
                 let space = SpaceId::default();
-                seed_space_memory(
-                    &fx.metadata,
-                    100,
-                    namespace,
-                    space,
-                    active,
-                    SessionId::DEFAULT,
-                );
+                seed_space_memory(&fx.metadata, 100, namespace, space, active, SessionId::NONE);
                 let key = session_key(namespace.raw(), space.into(), 0);
                 let mut session = SessionMetadata::new(42, Some("test session".into()));
                 session.memory_count = 99;
@@ -866,14 +859,7 @@ mod tests {
             let namespace = NamespaceId::SYSTEM;
             let space = SpaceId::default();
             let mut expected = seed_space(&fx.metadata, namespace, space, 99, 0);
-            seed_space_memory(
-                &fx.metadata,
-                100,
-                namespace,
-                space,
-                true,
-                SessionId::DEFAULT,
-            );
+            seed_space_memory(&fx.metadata, 100, namespace, space, true, SessionId::NONE);
             let worker = CounterReconcileWorker::new();
             let snapshot = plan_registry_repairs(
                 &fx.metadata,
@@ -898,14 +884,7 @@ mod tests {
             let namespace = NamespaceId::SYSTEM;
             let space = SpaceId::default();
             let mut expected = seed_space(&fx.metadata, namespace, space, 0, 0);
-            seed_space_memory(
-                &fx.metadata,
-                100,
-                namespace,
-                space,
-                false,
-                SessionId::DEFAULT,
-            );
+            seed_space_memory(&fx.metadata, 100, namespace, space, false, SessionId::NONE);
             let worker = CounterReconcileWorker::new();
             let snapshot = plan_registry_repairs(
                 &fx.metadata,
@@ -930,22 +909,8 @@ mod tests {
             let namespace = NamespaceId::SYSTEM;
             let space = SpaceId::default();
             let expected = seed_space(&fx.metadata, namespace, space, 1, 1);
-            seed_space_memory(
-                &fx.metadata,
-                100,
-                namespace,
-                space,
-                true,
-                SessionId::DEFAULT,
-            );
-            seed_space_memory(
-                &fx.metadata,
-                101,
-                namespace,
-                space,
-                false,
-                SessionId::DEFAULT,
-            );
+            seed_space_memory(&fx.metadata, 100, namespace, space, true, SessionId::NONE);
+            seed_space_memory(&fx.metadata, 101, namespace, space, false, SessionId::NONE);
             let worker = CounterReconcileWorker::new();
             let snapshot = plan_registry_repairs(
                 &fx.metadata,
@@ -971,22 +936,8 @@ mod tests {
             let namespace = NamespaceId::SYSTEM;
             let space = SpaceId::default();
             let mut expected = seed_space(&fx.metadata, namespace, space, 2, 0);
-            seed_space_memory(
-                &fx.metadata,
-                100,
-                namespace,
-                space,
-                true,
-                SessionId::DEFAULT,
-            );
-            seed_space_memory(
-                &fx.metadata,
-                101,
-                namespace,
-                space,
-                false,
-                SessionId::DEFAULT,
-            );
+            seed_space_memory(&fx.metadata, 100, namespace, space, true, SessionId::NONE);
+            seed_space_memory(&fx.metadata, 101, namespace, space, false, SessionId::NONE);
             let worker = CounterReconcileWorker::new();
 
             let fixed = do_reconcile_cycle(&worker, &fx.ctx).await.unwrap();
@@ -1149,7 +1100,7 @@ mod tests {
                 namespace_a,
                 space_a,
                 true,
-                SessionId::DEFAULT,
+                SessionId::NONE,
             );
             seed_space_memory(
                 &fx.metadata,
@@ -1157,7 +1108,7 @@ mod tests {
                 namespace_a,
                 space_b,
                 false,
-                SessionId::DEFAULT,
+                SessionId::NONE,
             );
             seed_space_memory(
                 &fx.metadata,
@@ -1165,7 +1116,7 @@ mod tests {
                 namespace_b,
                 space_a,
                 true,
-                SessionId::DEFAULT,
+                SessionId::NONE,
             );
             seed_space_memory(
                 &fx.metadata,
@@ -1173,7 +1124,7 @@ mod tests {
                 namespace_b,
                 space_a,
                 false,
-                SessionId::DEFAULT,
+                SessionId::NONE,
             );
             let worker = CounterReconcileWorker::new();
 
@@ -1265,7 +1216,7 @@ mod tests {
             NamespaceId::SYSTEM,
             SpaceId::default(),
             true,
-            SessionId::DEFAULT,
+            SessionId::NONE,
         );
         let read = fx.metadata.read_txn().unwrap();
         let config = WorkerConfig::defaults_for(WorkerKind::CounterReconcile);

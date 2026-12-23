@@ -313,7 +313,7 @@ mod tests {
                 id,
                 self.namespace,
                 self.space,
-                SessionId::DEFAULT,
+                SessionId::NONE,
                 id.slot(),
                 id.version(),
                 None,

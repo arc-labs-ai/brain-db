@@ -158,7 +158,7 @@ fn seed_entity(fx: &Fixture, canonical: &str, vec_: [f32; VECTOR_DIM]) -> Entity
             __ts(),
             &ent,
             Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             brain_core::MemoryId::from_raw(1),
             1,
         )
@@ -415,7 +415,7 @@ fn a_proposal_whose_source_has_no_readable_name_stays_pending() {
             __ts(),
             &ent,
             Some(erased_subject),
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             brain_core::MemoryId::from_raw(2),
             1,
         )

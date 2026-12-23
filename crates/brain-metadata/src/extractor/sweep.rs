@@ -701,7 +701,7 @@ mod reclaim_tests {
             id,
             scope.namespace(),
             scope.space(),
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             id.slot(),
             id.version(),
             None,
@@ -736,7 +736,7 @@ mod reclaim_tests {
         let id = EntityId::new();
         let mention = MentionWrite {
             subject: Some(crate::tables::entity_mention::FIXTURE_SUBJECT),
-            session: brain_core::SessionId::DEFAULT,
+            session: brain_core::SessionId::NONE,
             memory_id: brain_core::MemoryId::from_raw(1),
             recorded_at_unix_nanos: 0,
             payload: MentionPayload::new(name, AttributeIntent::Set(Vec::new())),
@@ -799,7 +799,7 @@ mod reclaim_tests {
         let p = intern_fact(db, pred, false);
         let s = fresh_fact(subj, p, obj);
         let wtxn = db.statement_write_txn().unwrap();
-        statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &s, T0).unwrap();
+        statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &s, T0).unwrap();
         wtxn.commit().unwrap();
         let wtxn = db.statement_write_txn().unwrap();
         statement_retract(&wtxn, s.id, TombstoneReason::Retract, T0).unwrap();
@@ -906,7 +906,7 @@ mod reclaim_tests {
         let p = intern_fact_with_retention(db, tag, ttl_secs);
         let s = fresh_fact(subj, p, obj);
         let wtxn = db.statement_write_txn().unwrap();
-        statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &s, T0).unwrap();
+        statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &s, T0).unwrap();
         wtxn.commit().unwrap();
         s.id
     }
@@ -943,7 +943,7 @@ mod reclaim_tests {
         crate::statement::statement_supersede(
             &txn,
             scope,
-            SessionId::DEFAULT,
+            SessionId::NONE,
             id,
             &replacement,
             T0 + 1,
@@ -1027,7 +1027,7 @@ mod reclaim_tests {
         let p = intern_fact(&mut db, "p_tomb", false);
         let s = fresh_fact(subj, p, obj);
         let wtxn = db.statement_write_txn().unwrap();
-        statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &s, T0).unwrap();
+        statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &s, T0).unwrap();
         wtxn.commit().unwrap();
         let wtxn = db.statement_write_txn().unwrap();
         statement_tombstone(&wtxn, s.id, TombstoneReason::UserRequest, T0).unwrap();
@@ -1052,11 +1052,11 @@ mod reclaim_tests {
         let f1 = fresh_fact(subj, p, o1);
         let f2 = fresh_fact(subj, p, o2);
         let wtxn = db.statement_write_txn().unwrap();
-        statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &f1, T0).unwrap();
+        statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &f1, T0).unwrap();
         wtxn.commit().unwrap();
         // f2 auto-supersedes f1 (stateful predicate).
         let wtxn = db.statement_write_txn().unwrap();
-        statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &f2, T0).unwrap();
+        statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &f2, T0).unwrap();
         wtxn.commit().unwrap();
 
         let now = T0 + GRACE * 10;
@@ -1109,7 +1109,7 @@ mod reclaim_tests {
         let wtxn = db.statement_write_txn().unwrap();
         let mem = seed_evidence_memory(
             &wtxn,
-            MemoryId::pack(7, brain_core::SessionId::DEFAULT.into(), 0),
+            MemoryId::pack(7, brain_core::SessionId::NONE.into(), 0),
         );
         let mut s = fresh_fact(subj, p, obj);
         let mut sv = SmallVec::<[EvidenceEntry; INLINE_EVIDENCE_CAP]>::new();
@@ -1122,7 +1122,7 @@ mod reclaim_tests {
         ));
         s.evidence = EvidenceRef::Inline(Box::new(sv));
 
-        statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &s, T0).unwrap();
+        statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &s, T0).unwrap();
         wtxn.commit().unwrap();
         let wtxn = db.statement_write_txn().unwrap();
         statement_retract(&wtxn, s.id, TombstoneReason::Retract, T0).unwrap();
@@ -1218,13 +1218,13 @@ mod reclaim_tests {
         let mut f2 = fresh_fact(subj, p, o2);
         f2.valid_from_unix_nanos = Some(T0 + 1);
         let wtxn = db.statement_write_txn().unwrap();
-        statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &f1, T0).unwrap();
+        statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &f1, T0).unwrap();
         wtxn.commit().unwrap();
         let wtxn = db.statement_write_txn().unwrap();
         statement_create(
             &wtxn,
             test_scope(),
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &f2,
             T0 + 1,
         )
@@ -1332,7 +1332,7 @@ mod supersession_sweep_tests {
             id,
             scope.namespace(),
             scope.space(),
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             id.slot(),
             id.version(),
             None,
@@ -1367,7 +1367,7 @@ mod supersession_sweep_tests {
         let id = EntityId::new();
         let mention = MentionWrite {
             subject: Some(crate::tables::entity_mention::FIXTURE_SUBJECT),
-            session: brain_core::SessionId::DEFAULT,
+            session: brain_core::SessionId::NONE,
             memory_id: brain_core::MemoryId::from_raw(1),
             recorded_at_unix_nanos: 0,
             payload: MentionPayload::new(name, AttributeIntent::Set(Vec::new())),
@@ -1451,7 +1451,7 @@ mod supersession_sweep_tests {
         let wtxn = db.statement_write_txn().unwrap();
         let mem = seed_evidence_memory(
             &wtxn,
-            MemoryId::pack(7, brain_core::SessionId::DEFAULT.into(), 0),
+            MemoryId::pack(7, brain_core::SessionId::NONE.into(), 0),
         );
         // One writer channel declaring world time on both claims is rung 3's
         // channel-identity trigger, so f2 supersedes f1: f1 gets
@@ -1592,14 +1592,14 @@ mod supersession_sweep_tests {
         let wtxn = db.statement_write_txn().unwrap();
         let mem = seed_evidence_memory(
             &wtxn,
-            MemoryId::pack(9, brain_core::SessionId::DEFAULT.into(), 0),
+            MemoryId::pack(9, brain_core::SessionId::NONE.into(), 0),
         );
         let f1 = fact_with_evidence(subj, p, o1, mem);
         let f2 = fact_with_evidence(subj, p, o2, mem);
-        statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &f1, T0).unwrap();
+        statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &f1, T0).unwrap();
         wtxn.commit().unwrap();
         let wtxn = db.statement_write_txn().unwrap();
-        statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &f2, T0).unwrap();
+        statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &f2, T0).unwrap();
         wtxn.commit().unwrap();
 
         let wtxn = db.statement_write_txn().unwrap();
@@ -1623,7 +1623,7 @@ mod supersession_sweep_tests {
         let wtxn = db.statement_write_txn().unwrap();
         let mem = seed_evidence_memory(
             &wtxn,
-            MemoryId::pack(11, brain_core::SessionId::DEFAULT.into(), 0),
+            MemoryId::pack(11, brain_core::SessionId::NONE.into(), 0),
         );
         // World time on one channel, so f2 supersedes f1 and leaves a victim
         // for the sweep to count.
@@ -1631,10 +1631,10 @@ mod supersession_sweep_tests {
         f1.valid_from_unix_nanos = Some(T0 - 1);
         let mut f2 = fact_with_evidence(subj, p, o2, mem);
         f2.valid_from_unix_nanos = Some(T0);
-        statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &f1, T0).unwrap();
+        statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &f1, T0).unwrap();
         wtxn.commit().unwrap();
         let wtxn = db.statement_write_txn().unwrap();
-        statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &f2, T0).unwrap();
+        statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &f2, T0).unwrap();
         wtxn.commit().unwrap();
 
         let now = T0 + RETENTION_NS;

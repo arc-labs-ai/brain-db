@@ -87,7 +87,7 @@ fn put_subject(metadata: &SharedMetadataDb) -> EntityId {
             NOW,
         ),
         Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-        brain_core::SessionId::DEFAULT,
+        brain_core::SessionId::NONE,
         brain_core::MemoryId::from_raw(1),
         1,
     )
@@ -98,13 +98,13 @@ fn put_subject(metadata: &SharedMetadataDb) -> EntityId {
 
 /// Evidence is stored in the namespace and space that own the statement.
 fn seed_evidence_memory(wtxn: &redb::WriteTransaction) -> MemoryId {
-    let id = MemoryId::pack(1, SessionId::DEFAULT.into(), 0);
+    let id = MemoryId::pack(1, SessionId::NONE.into(), 0);
     let scope = __ts();
     let row = MemoryMetadata::new_active(
         id,
         scope.namespace(),
         scope.space(),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         id.slot(),
         id.version(),
         None,
@@ -161,7 +161,7 @@ fn write_statement(
         1,
     );
     let sid = stmt.id;
-    statement_create(&wtxn, __ts(), brain_core::SessionId::DEFAULT, &stmt, NOW).unwrap();
+    statement_create(&wtxn, __ts(), brain_core::SessionId::NONE, &stmt, NOW).unwrap();
     wtxn.commit().unwrap();
     sid
 }

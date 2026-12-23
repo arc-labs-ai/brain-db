@@ -177,8 +177,8 @@ pub fn phase_to_wal_payload(
                     space_id: write.space_id,
                     namespace_id: write.namespace,
                     // Explicit RELATION_SUPERSEDE carries no session on the
-                    // phase; the replacement lands in the default session.
-                    session_id: brain_core::SessionId::DEFAULT,
+                    // phase; the replacement carries no session.
+                    session_id: brain_core::SessionId::NONE,
                     relation_type_intern_hint: None,
                 },
             }))
@@ -1271,7 +1271,7 @@ mod tests {
             vector: Some(Box::new([0.0; brain_core::VECTOR_DIM])),
             kind: MemoryKind::Episodic,
             salience: Salience::default(),
-            session_id: SessionId::DEFAULT,
+            session_id: SessionId::NONE,
             ingested_at: 4,
             arena_slot: 11,
             embedding_model_fp: [0; 16],
@@ -1296,7 +1296,7 @@ mod tests {
             id: EntityId::new(),
             ty: EntityTypeId::from(1),
             subject: Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-            session: SessionId::DEFAULT,
+            session: SessionId::NONE,
             canonical: "Priya Patel".into(),
             attributes: EntityAttributes::default(),
             created_at_unix_nanos: 1_700_000_000_000,
@@ -1334,7 +1334,7 @@ mod tests {
         let phase = Phase::UpdateEntity {
             id: EntityId::new(),
             subject: Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-            session: SessionId::DEFAULT,
+            session: SessionId::NONE,
             spelling: "New Name".into(),
             attributes_blob: vec![],
             at_unix_nanos: 1_700_000_000_000,
@@ -1354,7 +1354,7 @@ mod tests {
         let phase = Phase::RenameEntity {
             id: EntityId::new(),
             subject: Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-            session: SessionId::DEFAULT,
+            session: SessionId::NONE,
             new_spelling: "New Canonical".into(),
             at_unix_nanos: 1_700_000_000_000,
         };
@@ -1504,7 +1504,7 @@ mod tests {
         let phase = Phase::UpsertStatement {
             id: StatementId::new(),
             kind: StatementKind::Fact,
-            session: SessionId::DEFAULT,
+            session: SessionId::NONE,
             subject: SubjectRef::Entity(EntityId::new()),
             predicate: PredicateId::from(0),
             object: StatementObject::Value(StatementValue::Text("blue".into())),
@@ -1566,7 +1566,7 @@ mod tests {
             id,
             ty: RelationTypeId::from(0),
             subject: Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-            session: SessionId::DEFAULT,
+            session: SessionId::NONE,
             from,
             to: EntityId::new(),
             polarity: Polarity::Denied,
@@ -1774,7 +1774,7 @@ mod tests {
                 id: RelationId::new(),
                 ty: RelationTypeId::from(0),
                 subject,
-                session: SessionId::DEFAULT,
+                session: SessionId::NONE,
                 from: EntityId::new(),
                 to: EntityId::new(),
                 polarity: Polarity::Affirmed,

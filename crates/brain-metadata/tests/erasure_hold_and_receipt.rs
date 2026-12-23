@@ -241,7 +241,7 @@ fn name_it(
         brain_core::EntityType::PERSON_ID,
         &MentionWrite::named(
             subject,
-            SessionId::DEFAULT,
+            SessionId::NONE,
             MemoryId::from_raw(memory),
             NOW,
             spelling,

@@ -87,7 +87,7 @@ fn make_entity(db: &MetadataDb, keys: &InMemoryEntityKeys, name: &str) -> Entity
         scope(),
         &e,
         Some(alice()),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         MemoryId::from_raw(1),
         T0,
     )

@@ -1190,7 +1190,7 @@ pub fn metadata_from_statement(s: &Statement, scope: RowScope) -> StatementMetad
         // Default session; the create/supersede helpers stamp the real
         // per-utterance session onto the row after building it (the
         // brain-core `Statement` carries no session slot).
-        session_id: brain_core::SessionId::DEFAULT.raw(),
+        session_id: brain_core::SessionId::NONE.raw(),
         chain_root_bytes: s.chain_root.to_bytes(),
         version: s.version,
         kind: s.kind.as_u8(),
@@ -1324,7 +1324,7 @@ mod tests {
 
     fn sample_evidence_entry(byte: u8, confidence_milli: u16) -> EvidenceEntry {
         EvidenceEntry {
-            memory_id: MemoryId::pack((byte as u16).into(), SessionId::DEFAULT.into(), 0),
+            memory_id: MemoryId::pack((byte as u16).into(), SessionId::NONE.into(), 0),
             // Each entry carries a distinct corroborating credential group.
             source_group: brain_core::SourceGroup::from_group_id(u64::from(byte) + 100),
             confidence_milli,
@@ -1343,7 +1343,7 @@ mod tests {
             StatementObject::Value(StatementValue::Bool(true)),
             StatementObject::Value(StatementValue::UnixNanos(1_700_000_000)),
             StatementObject::Value(StatementValue::Blob(vec![0xDE, 0xAD, 0xBE, 0xEF])),
-            StatementObject::Memory(MemoryId::pack(7, SessionId::DEFAULT.into(), 0)),
+            StatementObject::Memory(MemoryId::pack(7, SessionId::NONE.into(), 0)),
             StatementObject::Statement(StatementId::new()),
         ];
         for o in cases {
@@ -1366,7 +1366,7 @@ mod tests {
             brain_core::WriterChannel::delegated(
                 3,
                 9,
-                SubjectRef::Memory(MemoryId::pack(3, SessionId::DEFAULT.into(), 0)),
+                SubjectRef::Memory(MemoryId::pack(3, SessionId::NONE.into(), 0)),
             ),
         ];
         for writer in channels {

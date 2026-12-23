@@ -55,7 +55,7 @@ fn eligible(row: &StatementMetadata, source: MemoryId, as_of: Option<u64>) -> bo
         source,
         source.namespace(),
         scope.space(),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         1,
         1,
         None,

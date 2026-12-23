@@ -41,14 +41,14 @@ fn open_db() -> (tempfile::TempDir, MetadataDb) {
 /// Create the statement subject and a resident evidence memory with its scope membership.
 fn put_subject(db: &redb::Database) -> (EntityId, MemoryId) {
     let id = EntityId::new();
-    let memory_id = MemoryId::pack(1, SessionId::DEFAULT.into(), 0);
+    let memory_id = MemoryId::pack(1, SessionId::NONE.into(), 0);
     let scope = RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xAB; 16]);
     let wtxn = db.begin_write().unwrap();
     let memory = MemoryMetadata::new_active(
         memory_id,
         scope.namespace_id.into(),
         scope.space_id_bytes.into(),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         memory_id.slot(),
         memory_id.version(),
         None,
@@ -76,7 +76,7 @@ fn put_subject(db: &redb::Database) -> (EntityId, MemoryId) {
         scope,
         &Entity::new_active(id, EntityTypeId(1), "anchor".into(), "anchor".into(), T0),
         Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-        brain_core::SessionId::DEFAULT,
+        brain_core::SessionId::NONE,
         memory_id,
         T0,
     )
@@ -219,7 +219,7 @@ fn statement_round_trips(
         let written = statement_create(
             &wtxn,
             RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xAB; 16]),
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &stmt,
             T0,
         )
@@ -319,7 +319,7 @@ fn known_text_value_roundtrips() {
         statement_create(
             &wtxn,
             RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xAB; 16]),
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &stmt,
             T0,
         )

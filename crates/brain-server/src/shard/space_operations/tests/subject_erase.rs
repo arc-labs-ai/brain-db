@@ -316,7 +316,7 @@ fn warm_memory_index_drops_forgotten_and_erased_rows() {
                 vector: Some(Box::new([0.0; VECTOR_DIM])),
                 kind: MemoryKind::Episodic,
                 salience: Salience::default(),
-                session_id: SessionId::DEFAULT,
+                session_id: SessionId::NONE,
                 subject: MemorySubject::for_scope(fixture.namespace, first.space(), None).unwrap(),
                 tier: tenant.trust_tier(),
                 ingested_at: 100,

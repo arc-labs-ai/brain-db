@@ -739,7 +739,7 @@ mod tests {
 
     fn sample_evidence() -> EvidenceRef {
         let entry = EvidenceEntry::from_parts(
-            MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+            MemoryId::pack(1, SessionId::NONE.into(), 0),
             SourceGroup::from_group_id(1),
             0.9,
             1_700_000_000_000_000_000,
@@ -901,7 +901,7 @@ mod tests {
 
     fn entry_by(source_group_id: u64, memory: u64, extractor: u32) -> EvidenceEntry {
         EvidenceEntry::from_parts(
-            MemoryId::pack(1, SessionId::DEFAULT.into(), memory as u32),
+            MemoryId::pack(1, SessionId::NONE.into(), memory as u32),
             SourceGroup::from_group_id(source_group_id),
             0.9,
             1_700_000_000_000_000_000,
@@ -934,14 +934,14 @@ mod tests {
     #[test]
     fn confidence_and_timestamp_are_not_part_of_the_key() {
         let a = EvidenceEntry::from_parts(
-            MemoryId::pack(1, SessionId::DEFAULT.into(), 7),
+            MemoryId::pack(1, SessionId::NONE.into(), 7),
             SourceGroup::from_group_id(1),
             0.1,
             1,
             ExtractorId::from(0),
         );
         let b = EvidenceEntry::from_parts(
-            MemoryId::pack(1, SessionId::DEFAULT.into(), 7),
+            MemoryId::pack(1, SessionId::NONE.into(), 7),
             SourceGroup::from_group_id(1),
             0.99,
             999_999,

@@ -269,7 +269,7 @@ fn make_entity(metadata: &MetadataDb, name: &str) -> EntityId {
         EntityType::PERSON_ID,
         &MentionWrite::named(
             FIXTURE_SUBJECT,
-            SessionId::DEFAULT,
+            SessionId::NONE,
             MemoryId::from(0u128),
             1_700_000_000_000_000_000,
             name,
@@ -343,7 +343,7 @@ fn attach_statement(
     let id = statement_create(
         &wtxn,
         test_scope(),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         &s,
         1_700_000_000_000_000_001,
     )

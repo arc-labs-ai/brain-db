@@ -70,7 +70,7 @@ fn register_entity(db: &MetadataDb, name: &str) -> EntityId {
         scope(),
         &entity,
         Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         brain_core::MemoryId::from_raw(1),
         1,
     )
@@ -360,7 +360,7 @@ fn encode_member(
         request_id: request,
         space_id: identity.space(),
         namespace_id: NamespaceId::from(OWNER_NAMESPACE),
-        session_id: SessionId::DEFAULT,
+        session_id: SessionId::NONE,
         kind: MemoryKind::Episodic,
         salience_initial: 0.5,
         embedding_model_fp: [0; 16],
@@ -621,7 +621,7 @@ fn a_relation_create_refused_at_write_time_leaves_no_row_after_replay() {
             id: relation_id,
             ty,
             subject: Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-            session: SessionId::DEFAULT,
+            session: SessionId::NONE,
             from,
             to,
             polarity: Polarity::Affirmed,
@@ -814,7 +814,7 @@ fn upsert_entity_phase(id: EntityId, name: &str) -> Phase {
         id,
         ty: EntityType::PERSON_ID,
         subject: Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-        session: SessionId::DEFAULT,
+        session: SessionId::NONE,
         canonical: name.into(),
         attributes: brain_core::EntityAttributes::default(),
         created_at_unix_nanos: NOW,
@@ -954,7 +954,7 @@ fn a_statement_tombstone_from_another_space_leaves_the_row_current_after_replay(
             Phase::UpsertStatement {
                 id,
                 kind: brain_core::StatementKind::Fact,
-                session: SessionId::DEFAULT,
+                session: SessionId::NONE,
                 subject: brain_core::SubjectRef::Entity(subject),
                 predicate: brain_core::PredicateId::from(0),
                 object: brain_core::StatementObject::Value(brain_core::StatementValue::Text(
@@ -1065,7 +1065,7 @@ fn a_relation_tombstone_from_another_space_leaves_the_sidecar_current_after_repl
                 id,
                 ty: brain_core::RelationTypeId::from(0),
                 subject: Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-                session: SessionId::DEFAULT,
+                session: SessionId::NONE,
                 from: endpoints[0],
                 to,
                 polarity: Polarity::Affirmed,
@@ -1231,7 +1231,7 @@ fn an_entity_update_from_another_namespace_leaves_the_row_unchanged_after_replay
         Phase::UpdateEntity {
             id: updated,
             subject: Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-            session: SessionId::DEFAULT,
+            session: SessionId::NONE,
             spelling: "Updated Again".into(),
             attributes_blob: Vec::new(),
             at_unix_nanos: NOW + 5,
@@ -1245,7 +1245,7 @@ fn an_entity_update_from_another_namespace_leaves_the_row_unchanged_after_replay
         Phase::UpdateEntity {
             id: defended,
             subject: Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-            session: SessionId::DEFAULT,
+            session: SessionId::NONE,
             spelling: "Hijacked By Tenant B".into(),
             attributes_blob: Vec::new(),
             at_unix_nanos: NOW + 5,
@@ -1329,7 +1329,7 @@ fn an_entity_rename_from_another_space_leaves_the_name_alone_after_replay() {
         Phase::RenameEntity {
             id: renamed,
             subject: Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-            session: SessionId::DEFAULT,
+            session: SessionId::NONE,
             new_spelling: "Renamed Again".into(),
             at_unix_nanos: NOW + 5,
         },
@@ -1342,7 +1342,7 @@ fn an_entity_rename_from_another_space_leaves_the_name_alone_after_replay() {
         Phase::RenameEntity {
             id: defended,
             subject: Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-            session: SessionId::DEFAULT,
+            session: SessionId::NONE,
             new_spelling: "Renamed By Other Space".into(),
             at_unix_nanos: NOW + 5,
         },
@@ -1614,7 +1614,7 @@ fn a_statement_supersede_from_another_namespace_leaves_the_row_current_after_rep
         Phase::UpsertStatement {
             id: defended,
             kind: brain_core::StatementKind::Fact,
-            session: SessionId::DEFAULT,
+            session: SessionId::NONE,
             subject: brain_core::SubjectRef::Entity(subject),
             predicate: brain_core::PredicateId::from(0),
             object: brain_core::StatementObject::Value(brain_core::StatementValue::Text(
@@ -1719,7 +1719,7 @@ fn upsert_memory_phase(id: brain_core::MemoryId) -> Phase {
         vector: Some(Box::new([0.0f32; brain_core::VECTOR_DIM])),
         kind: brain_core::MemoryKind::Episodic,
         salience: brain_core::Salience::default(),
-        session_id: SessionId::DEFAULT,
+        session_id: SessionId::NONE,
         ingested_at: NOW,
         arena_slot: id.slot(),
         embedding_model_fp: [0u8; 16],

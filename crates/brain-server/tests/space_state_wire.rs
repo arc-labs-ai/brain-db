@@ -282,6 +282,18 @@ async fn space_state_wire_matches_mixed_write_recount() {
     let Count::Exact { value: sessions } = before_session.sessions else {
         panic!("expected an exact session count");
     };
+    assert_eq!(sessions, 0, "sessionless writes are no session");
+    let no_session = client
+        .call(RequestBody::SessionGet(brain_protocol::SessionGetRequest {
+            session_id: 0,
+            act_as: act_as(),
+        }))
+        .await
+        .1;
+    assert!(
+        matches!(&no_session, ResponseBody::Error(error) if error.code == ErrorCodeWire::MemoryNotFound),
+        "{no_session:?}"
+    );
     assert!(matches!(populated.counts, Known::Exact { value }
         if value.memories == exact(2) && value.entities == exact(2) && value.relations == exact(1)
             && value.sessions == exact(sessions + 1)));

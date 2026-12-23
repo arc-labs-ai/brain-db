@@ -675,7 +675,7 @@ mod index {
             EntityType::PERSON_ID,
             &MentionWrite::named(
                 FIXTURE_SUBJECT,
-                SessionId::DEFAULT,
+                SessionId::NONE,
                 memory(1),
                 NOW,
                 "Priya Patel",
@@ -747,7 +747,7 @@ mod index {
         s.valid_from_unix_nanos = Some(at);
         s.valid_to_unix_nanos = valid_to;
         let wtxn = db.statement_write_txn().expect("wtxn");
-        statement_create(&wtxn, scope(), SessionId::DEFAULT, &s, at).expect("create");
+        statement_create(&wtxn, scope(), SessionId::NONE, &s, at).expect("create");
         wtxn.commit().expect("commit");
         id
     }
@@ -1046,7 +1046,7 @@ mod index {
             1,
         );
         let wtxn = db.statement_write_txn().expect("wtxn");
-        statement_create(&wtxn, scope(), SessionId::DEFAULT, &s, NOW).expect("create");
+        statement_create(&wtxn, scope(), SessionId::NONE, &s, NOW).expect("create");
         wtxn.commit().expect("commit");
     }
 }

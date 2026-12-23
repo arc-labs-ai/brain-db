@@ -51,7 +51,7 @@ pub fn write_memory(
                 id,
                 scope.namespace(),
                 scope.space(),
-                SessionId::DEFAULT,
+                SessionId::NONE,
                 id.slot(),
                 id.version(),
                 None,

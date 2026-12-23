@@ -3552,7 +3552,7 @@ mod tests {
     fn mention(memory: u128, at: u64, spelling: &str) -> MentionWrite {
         MentionWrite::named(
             FIXTURE_SUBJECT,
-            SessionId::DEFAULT,
+            SessionId::NONE,
             MemoryId::from_raw(memory),
             at,
             spelling,
@@ -3670,7 +3670,7 @@ mod tests {
         let wtxn = db.write_txn().unwrap();
         let create = MentionWrite {
             subject: Some(FIXTURE_SUBJECT),
-            session: SessionId::DEFAULT,
+            session: SessionId::NONE,
             memory_id: MemoryId::from_raw(0),
             recorded_at_unix_nanos: NOW,
             payload: MentionPayload::new("Priya Patel", AttributeIntent::Set(b"A".to_vec())),
@@ -3945,7 +3945,7 @@ mod tests {
                 &txn,
                 &keys,
                 other,
-                &MentionWrite::named(second_subject, SessionId::DEFAULT, MEMORY, NOW + 1, "Bobby"),
+                &MentionWrite::named(second_subject, SessionId::NONE, MEMORY, NOW + 1, "Bobby"),
             )
             .unwrap();
             txn.commit().unwrap();
@@ -4034,7 +4034,7 @@ mod tests {
                 test_scope(),
                 other,
                 EntityType::PERSON_ID,
-                &MentionWrite::named(second_subject, SessionId::DEFAULT, MEMORY, NOW + 1, "Bob"),
+                &MentionWrite::named(second_subject, SessionId::NONE, MEMORY, NOW + 1, "Bob"),
             )
             .unwrap();
             txn.commit().unwrap();
@@ -4088,7 +4088,7 @@ mod tests {
             id,
             brain_core::NamespaceId::from(scope.namespace_id),
             brain_core::SpaceId::from(scope.space_id_bytes),
-            SessionId::DEFAULT,
+            SessionId::NONE,
             0,
             0,
             Some(crate::tables::memory::MemorySubject::new(FIXTURE_SUBJECT).unwrap()),

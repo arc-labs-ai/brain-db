@@ -107,7 +107,7 @@ fn build_entity_fixture() -> EntityFixture {
                 EntityType::PERSON_ID,
                 &MentionWrite::named(
                     FIXTURE_SUBJECT,
-                    brain_core::SessionId::DEFAULT,
+                    brain_core::SessionId::NONE,
                     MemoryId::from(0u128),
                     T0,
                     &name,
@@ -156,7 +156,7 @@ fn build_entity_fixture() -> EntityFixture {
                 &wtxn,
                 __ts(),
                 &RelationAttribution::Unattributed,
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 &r,
                 T0,
             );

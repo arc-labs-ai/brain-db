@@ -51,7 +51,7 @@ fn seed_memories(db: &MetadataDb, ids: &[MemoryId]) {
             *id,
             NamespaceId::from(7),
             scope().space(),
-            SessionId::DEFAULT,
+            SessionId::NONE,
             id.slot(),
             id.version(),
             None,
@@ -108,7 +108,7 @@ fn entity(db: &MetadataDb, name: &str, citing: MemoryId) -> EntityId {
         scope(),
         &row,
         Some(FIXTURE_SUBJECT),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         citing,
         NOW,
     )
@@ -168,7 +168,7 @@ fn statement(
         NOW,
         1,
     );
-    statement_create(&wtxn, scope(), SessionId::DEFAULT, &row, NOW).unwrap();
+    statement_create(&wtxn, scope(), SessionId::NONE, &row, NOW).unwrap();
     wtxn.commit().unwrap();
     id
 }
@@ -204,7 +204,7 @@ fn relation(db: &MetadataDb, from: EntityId, to: EntityId, evidence: Vec<MemoryI
         &wtxn,
         scope(),
         &RelationAttribution::Unattributed,
-        SessionId::DEFAULT,
+        SessionId::NONE,
         &row,
         NOW,
     )
@@ -807,7 +807,7 @@ fn an_entity_keeps_its_classes_while_another_memory_cites_it() {
         priya,
         &crate::entity::ops::MentionWrite::named(
             FIXTURE_SUBJECT,
-            SessionId::DEFAULT,
+            SessionId::NONE,
             second,
             NOW,
             "Priya",

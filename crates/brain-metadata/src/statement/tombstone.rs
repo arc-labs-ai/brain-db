@@ -249,7 +249,7 @@ mod tests {
             test_scope(),
             &e,
             Some(crate::tables::entity_mention::FIXTURE_SUBJECT),
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             brain_core::MemoryId::from_raw(1),
             1_700_000_000_000_000_000,
         )
@@ -345,7 +345,7 @@ mod tests {
         statement_create(
             &wtxn,
             test_scope(),
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &s,
             1_700_000_000_000_000_000,
         )
@@ -378,7 +378,7 @@ mod tests {
         statement_create(
             &wtxn,
             test_scope(),
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &s,
             1_700_000_000_000_000_000,
         )
@@ -437,7 +437,7 @@ mod tests {
         statement_create(
             &wtxn,
             test_scope(),
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &s,
             1_700_000_000_000_000_000,
         )
@@ -480,14 +480,7 @@ mod tests {
         let claim = fresh_fact(subject, predicate, "paris");
         {
             let wtxn = db.statement_write_txn().unwrap();
-            statement_create(
-                &wtxn,
-                test_scope(),
-                brain_core::SessionId::DEFAULT,
-                &claim,
-                1,
-            )
-            .unwrap();
+            statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &claim, 1).unwrap();
             wtxn.commit().unwrap();
         }
         {

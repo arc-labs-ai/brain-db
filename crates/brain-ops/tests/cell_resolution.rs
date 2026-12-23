@@ -116,7 +116,7 @@ impl Fixture {
             self.scope(),
             &entity,
             Some(FIXTURE_SUBJECT),
-            SessionId::DEFAULT,
+            SessionId::NONE,
             self.evidence,
             1,
         )
@@ -154,7 +154,7 @@ impl Fixture {
             valid_from,
             (valid_to != 0).then_some(valid_to),
             ExtractorId::from(0),
-            SessionId::DEFAULT,
+            SessionId::NONE,
             brain_ops::clock::now_unix_nanos(),
             1,
             self.caller(bits::FULL).claim_writer().unwrap(),
@@ -189,7 +189,7 @@ fn fixture() -> Fixture {
         space,
         "claim evidence",
         MemoryKind::Episodic,
-        SessionId::DEFAULT,
+        SessionId::NONE,
         &[0.0; VECTOR_DIM],
     );
     let stores = &published.context().executor.stores;

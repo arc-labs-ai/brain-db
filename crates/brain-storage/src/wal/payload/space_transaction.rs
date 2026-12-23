@@ -41,7 +41,7 @@ pub enum SpaceTransactionOperationPayload {
     /// record, so a replay forgets exactly the same set. The apply forgets a
     /// listed memory only while it is active and still belongs to
     /// `session_id` in this space; any other listed memory is left as it is.
-    /// A session FORGET never names the default session, and lists between 1
+    /// A session FORGET never names no session, and lists between 1
     /// and [`MAX_SPACE_TRANSACTION_OPS`] memories of its namespace in strictly
     /// ascending order.
     ForgetSession {
@@ -173,7 +173,7 @@ fn encode_forget_session(
     bytes
 }
 
-/// Refuses a session FORGET that names the default session, or whose memory
+/// Refuses a session FORGET that names no session, or whose memory
 /// list is empty, longer than [`MAX_SPACE_TRANSACTION_OPS`], not strictly
 /// ascending, or names a memory of another namespace.
 fn validate_forget_session(
@@ -181,9 +181,9 @@ fn validate_forget_session(
     session_id: SessionId,
     memories: &[MemoryId],
 ) -> Result<(), SpaceTransactionPayloadError> {
-    if session_id == SessionId::DEFAULT {
+    if session_id == SessionId::NONE {
         return Err(SpaceTransactionPayloadError::Invalid(
-            "session FORGET names the default session",
+            "session FORGET names no session",
         ));
     }
     if memories.is_empty() || memories.len() > MAX_SPACE_TRANSACTION_OPS {
@@ -573,7 +573,7 @@ impl SpaceTransactionOperation {
     /// still active in it when the record applies.
     ///
     /// # Errors
-    /// Refuses the default session, and a memory list that is empty, longer
+    /// Refuses no session, and a memory list that is empty, longer
     /// than [`MAX_SPACE_TRANSACTION_OPS`], not strictly ascending, or names a
     /// memory of another namespace.
     #[allow(clippy::too_many_arguments)]
@@ -676,9 +676,9 @@ impl SpaceTransactionOperation {
             session_id, state, ..
         } = payload
         {
-            if session_id == SessionId::DEFAULT {
+            if session_id == SessionId::NONE {
                 return Err(SpaceTransactionPayloadError::Invalid(
-                    "DELETE names the default session",
+                    "DELETE names no session",
                 ));
             }
             if matches!(state, SessionDeleteState::Draining { incarnation, .. } if incarnation.0.is_nil())
@@ -2011,9 +2011,9 @@ mod tests {
         let foreign_namespace = vec![MemoryId::pack(8, 1, 1)];
         for (session_id, memories, refusal) in [
             (
-                SessionId::DEFAULT,
+                SessionId::NONE,
                 ids(&[1]),
-                "session FORGET names the default session",
+                "session FORGET names no session",
             ),
             (
                 session,
@@ -2124,7 +2124,7 @@ mod tests {
         );
         let mut default_session = pair.clone();
         default_session[body_at + 20..body_at + 28].copy_from_slice(&0u64.to_le_bytes());
-        refused(&default_session, "session FORGET names the default session");
+        refused(&default_session, "session FORGET names no session");
 
         let with_count = |count: u16| {
             let mut bytes = pair.clone();

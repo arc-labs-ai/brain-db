@@ -571,7 +571,7 @@ mod relation_prereqs {
                 scope,
                 &entity,
                 Some(crate::tables::entity_mention::FIXTURE_SUBJECT),
-                SessionId::DEFAULT,
+                SessionId::NONE,
                 brain_core::MemoryId::from_raw(1),
                 0,
             )

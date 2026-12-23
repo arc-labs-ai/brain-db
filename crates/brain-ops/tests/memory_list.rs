@@ -128,7 +128,7 @@ fn seed_memories(
                 id,
                 namespace,
                 space,
-                SessionId::DEFAULT,
+                SessionId::NONE,
                 slot,
                 id.version(),
                 Some(MemorySubject::new(FIXTURE_SUBJECT).unwrap()),

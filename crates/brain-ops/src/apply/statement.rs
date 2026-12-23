@@ -199,7 +199,7 @@ pub fn apply_supersede_statement(
     // from touching any table when the target is foreign / absent.
     statement_scope_guard(wtxn, *old_id, write)?;
     // Explicit STATEMENT_SUPERSEDE carries no session on the phase; the
-    // replacement row lands in the default session (session grouping is
+    // replacement row carries no session (session grouping is
     // driven by the write-path UpsertStatement, not the supersede verb).
     let citations = wtxn
         .authored_citations(scope, new_statement, keys)
@@ -207,7 +207,7 @@ pub fn apply_supersede_statement(
     let id = statement_supersede(
         wtxn,
         scope,
-        brain_core::SessionId::DEFAULT,
+        brain_core::SessionId::NONE,
         *old_id,
         new_statement.as_ref(),
         *at_unix_nanos,
@@ -539,7 +539,7 @@ mod tenant_wall_tests {
             scope,
             &e,
             Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-            SessionId::DEFAULT,
+            SessionId::NONE,
             brain_core::MemoryId::from_raw(1),
             1,
         )
@@ -590,7 +590,7 @@ mod tenant_wall_tests {
         let pred = intern_fact(db, "knows");
         let s = fresh_fact(subj, pred, "lovelace");
         let wtxn = db.statement_write_txn().unwrap();
-        statement_create(&wtxn, scope_a(), SessionId::DEFAULT, &s, NOW).unwrap();
+        statement_create(&wtxn, scope_a(), SessionId::NONE, &s, NOW).unwrap();
         wtxn.commit().unwrap();
         s.id
     }
@@ -672,7 +672,7 @@ mod tenant_wall_tests {
         let old = fresh_fact(subj, pred, "cobol");
         {
             let wtxn = db.statement_write_txn().unwrap();
-            statement_create(&wtxn, scope_a(), SessionId::DEFAULT, &old, NOW).unwrap();
+            statement_create(&wtxn, scope_a(), SessionId::NONE, &old, NOW).unwrap();
             wtxn.commit().unwrap();
         }
         let replacement = fresh_fact(subj, pred, "flow-matic");
@@ -763,7 +763,7 @@ mod content_dedup_tests {
         Phase::UpsertStatement {
             id: StatementId::new(),
             kind: StatementKind::Fact,
-            session: SessionId::DEFAULT,
+            session: SessionId::NONE,
             subject: SubjectRef::Entity(subject),
             predicate,
             object: StatementObject::Value(StatementValue::Text("lovelace".into())),
@@ -814,7 +814,7 @@ mod content_dedup_tests {
                 scope,
                 &entity,
                 Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-                SessionId::DEFAULT,
+                SessionId::NONE,
                 brain_core::MemoryId::from_raw(1),
                 1,
             )
@@ -881,7 +881,7 @@ mod content_dedup_tests {
                 scope,
                 &e,
                 Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-                SessionId::DEFAULT,
+                SessionId::NONE,
                 brain_core::MemoryId::from_raw(1),
                 1,
             )
@@ -1213,7 +1213,7 @@ mod asserted_by_tests {
             scope(),
             &e,
             Some(FIXTURE_SUBJECT),
-            SessionId::DEFAULT,
+            SessionId::NONE,
             brain_core::MemoryId::from_raw(1),
             1,
         )
@@ -1242,7 +1242,7 @@ mod asserted_by_tests {
         Phase::UpsertStatement {
             id: StatementId::new(),
             kind: StatementKind::Fact,
-            session: SessionId::DEFAULT,
+            session: SessionId::NONE,
             subject: SubjectRef::Entity(subject),
             predicate,
             object: StatementObject::Value(StatementValue::Text("lovelace".into())),

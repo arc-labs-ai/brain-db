@@ -117,7 +117,7 @@ mod edit {
             scope(),
             &Entity::new_active(subject, EntityTypeId(1), "ada".into(), "ada".into(), AT),
             Some(FIXTURE_SUBJECT),
-            SessionId::DEFAULT,
+            SessionId::NONE,
             evidence,
             AT,
         )
@@ -154,8 +154,7 @@ mod edit {
             1,
         );
         statement.valid_from_unix_nanos = Some(AT);
-        brain_metadata::statement_create(&txn, scope(), SessionId::DEFAULT, &statement, AT)
-            .unwrap();
+        brain_metadata::statement_create(&txn, scope(), SessionId::NONE, &statement, AT).unwrap();
         txn.commit().unwrap();
         id
     }

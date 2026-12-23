@@ -369,7 +369,7 @@ fn seal_memory(
         vector: Some(summary.vector),
         kind: MemoryKind::Consolidated,
         salience: Salience::new(CONSOLIDATED_SALIENCE),
-        session_id: SessionId::DEFAULT,
+        session_id: SessionId::NONE,
         subject: memory_subject,
         tier,
         ingested_at: bare.at_unix_nanos(),

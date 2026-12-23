@@ -914,7 +914,7 @@ mod project_view_tests {
         for (id, name) in [(acme, "Acme Corp"), (maria, "Maria Chen")] {
             let mention = MentionWrite::named(
                 FIXTURE_SUBJECT,
-                SessionId::DEFAULT,
+                SessionId::NONE,
                 MemoryId::from_raw(1),
                 1,
                 name,
@@ -1510,7 +1510,7 @@ mod auto_supersede_question_bridge_tests {
             scope_for(fx.space),
             &e,
             Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-            SessionId::DEFAULT,
+            SessionId::NONE,
             brain_core::MemoryId::from_raw(1),
             1,
         )
@@ -1579,7 +1579,7 @@ mod auto_supersede_question_bridge_tests {
         let phase = Phase::UpsertStatement {
             id: s.id,
             kind: s.kind,
-            session: SessionId::DEFAULT,
+            session: SessionId::NONE,
             subject: s.subject,
             predicate: s.predicate,
             object: s.object.clone(),

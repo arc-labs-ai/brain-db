@@ -359,7 +359,7 @@ impl NativeSpaceEdit {
                     new_tier: *new_tier,
                 }
             }
-            EditRequest::Graph(graph) => graph.stage(snapshot, scope, SessionId::DEFAULT)?,
+            EditRequest::Graph(graph) => graph.stage(snapshot, scope, SessionId::NONE)?,
         };
         let origin = SpaceEditOrigin {
             identity: target.identity,
@@ -880,7 +880,7 @@ mod tests {
                 scope,
                 &Entity::new_active(subject, EntityTypeId(1), "ada".into(), "ada".into(), T0),
                 Some(FIXTURE_SUBJECT),
-                SessionId::DEFAULT,
+                SessionId::NONE,
                 evidence,
                 T0,
             )
@@ -941,7 +941,7 @@ mod tests {
             );
             statement.valid_from_unix_nanos = Some(T0);
             let wtxn = self.db.statement_write_txn().unwrap();
-            statement_create(&wtxn, self.scope, SessionId::DEFAULT, &statement, T0).unwrap();
+            statement_create(&wtxn, self.scope, SessionId::NONE, &statement, T0).unwrap();
             wtxn.commit().unwrap();
             id
         }

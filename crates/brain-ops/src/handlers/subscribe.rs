@@ -287,10 +287,10 @@ impl ParsedFilter {
             }
         }
         if let Some(sessions) = &self.session_filter {
-            // An encode stamps the session its memory was written under, so the
-            // default session is a session like any other: an `Encoded` event
-            // satisfies a session filter only when that filter names its
-            // session. Typed-graph, edge and stage events belong to no
+            // An encode stamps the session its memory was written under, and a
+            // sessionless encode stamps `0`: an `Encoded` event satisfies a
+            // session filter only when that filter names its session (or `0`
+            // for a sessionless write). Typed-graph, edge and stage events belong to no
             // conversation and are published unstamped, so a session-scoped
             // subscriber still receives them and keeps the graph half of its
             // feed.

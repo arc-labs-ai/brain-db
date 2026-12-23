@@ -232,7 +232,7 @@ fn seed_relation_prereqs(meta: &MetadataDb) -> RelationTypeId {
             scope,
             &entity,
             Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-            SessionId::DEFAULT,
+            SessionId::NONE,
             brain_core::MemoryId::from_raw(1),
             T0,
         )
@@ -276,7 +276,7 @@ fn sample_relation_link(rid_byte: u8, ty: RelationTypeId) -> RelationLinkPayload
         extracted_at_unix_nanos: T0,
         space_id: aid(7),
         namespace_id: brain_core::NamespaceId::from(7),
-        session_id: brain_core::SessionId::DEFAULT,
+        session_id: brain_core::SessionId::NONE,
         relation_type_intern_hint: None,
     }
 }

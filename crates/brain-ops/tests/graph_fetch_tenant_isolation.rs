@@ -89,7 +89,7 @@ fn seed_entity(
 ) {
     let mention = MentionWrite {
         subject: Some(FIXTURE_SUBJECT),
-        session: SessionId::DEFAULT,
+        session: SessionId::NONE,
         memory_id: MemoryId::from_raw(1),
         recorded_at_unix_nanos: 1,
         payload: MentionPayload::new(name, AttributeIntent::Set(Vec::new())),
@@ -123,7 +123,7 @@ fn seed_statement(
     brain_metadata::statement::crud::statement_create(
         txn,
         scope,
-        SessionId::DEFAULT,
+        SessionId::NONE,
         &Statement::new_root(
             StatementId::new(),
             StatementKind::Fact,
@@ -180,7 +180,7 @@ fn seed_relation(
         txn,
         scope,
         &brain_metadata::tables::relation::RelationAttribution::Unattributed,
-        SessionId::DEFAULT,
+        SessionId::NONE,
         &Relation::new_root(
             RelationId::new(),
             ty,

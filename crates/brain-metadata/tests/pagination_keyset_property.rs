@@ -106,7 +106,7 @@ fn put_entity(db: &MetadataDb, scope: RowScope, name: &str) -> EntityId {
             T0,
         ),
         Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         brain_core::MemoryId::from_raw(1),
         T0,
     )
@@ -191,7 +191,7 @@ fn create(
     let spans = wtxn
         .authored_citations(scope, statement, Some(&keys))
         .unwrap();
-    let id = statement_create(wtxn, scope, SessionId::DEFAULT, statement, T0).unwrap();
+    let id = statement_create(wtxn, scope, SessionId::NONE, statement, T0).unwrap();
     wtxn.attach_authored_citations(scope, id, &spans).unwrap();
     id
 }
@@ -455,7 +455,7 @@ proptest! {
                             T0,
                         ),
                         Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-                        SessionId::DEFAULT,
+                        SessionId::NONE,
                         brain_core::MemoryId::from_raw(1),
                         T0,
                     )
@@ -575,7 +575,7 @@ proptest! {
                 let rid = statement_supersede(
                     &wtxn,
                     scope,
-                    SessionId::DEFAULT,
+                    SessionId::NONE,
                     victim,
                     &replacement,
                     T0,
@@ -659,7 +659,7 @@ proptest! {
                 scope,
                 &Entity::new_active(a, EntityType::PERSON_ID, "anchor".into(), normalize_name("anchor"), T0),
                 Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-                SessionId::DEFAULT,
+                SessionId::NONE,
                 brain_core::MemoryId::from_raw(1),
                 T0,
             )
@@ -678,7 +678,7 @@ proptest! {
                         T0,
                     ),
                     Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-                    SessionId::DEFAULT,
+                    SessionId::NONE,
                     brain_core::MemoryId::from_raw(1),
                     T0,
                 )
@@ -688,7 +688,7 @@ proptest! {
                 let r = Relation::new_root(
                     RelationId::new(), rtype, from, to, 0.9, vec![], ExtractorId::from(0), T0, false,
                 );
-                let id = relation_create(&wtxn, scope, &RelationAttribution::Unattributed, SessionId::DEFAULT, &r, T0).unwrap();
+                let id = relation_create(&wtxn, scope, &RelationAttribution::Unattributed, SessionId::NONE, &r, T0).unwrap();
                 expected.insert(id.to_bytes());
             }
             wtxn.commit().unwrap();
@@ -741,7 +741,7 @@ proptest! {
                 scope,
                 &Entity::new_active(a, EntityType::PERSON_ID, "anchor".into(), normalize_name("anchor"), T0),
                 Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-                SessionId::DEFAULT,
+                SessionId::NONE,
                 brain_core::MemoryId::from_raw(1),
                 T0,
             )
@@ -760,7 +760,7 @@ proptest! {
                         T0,
                     ),
                     Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-                    SessionId::DEFAULT,
+                    SessionId::NONE,
                     brain_core::MemoryId::from_raw(1),
                     T0,
                 )
@@ -768,7 +768,7 @@ proptest! {
                 let r = Relation::new_root(
                     RelationId::new(), rtype, a, peer, 0.9, vec![], ExtractorId::from(0), T0, false,
                 );
-                created.push(relation_create(&wtxn, scope, &RelationAttribution::Unattributed, SessionId::DEFAULT, &r, T0).unwrap());
+                created.push(relation_create(&wtxn, scope, &RelationAttribution::Unattributed, SessionId::NONE, &r, T0).unwrap());
             }
             wtxn.commit().unwrap();
             anchor = a;

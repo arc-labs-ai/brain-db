@@ -87,7 +87,7 @@ fn open_db() -> (tempfile::TempDir, MetadataDb) {
     // Every claim in this suite cites one resident evidence memory; the fixture
     // seeds it with the store so a claim builder needs no write access.
     let wtxn = md.db().begin_write().unwrap();
-    let evidence = MemoryId::pack(NamespaceId::SYSTEM.raw(), SessionId::DEFAULT.into(), 0);
+    let evidence = MemoryId::pack(NamespaceId::SYSTEM.raw(), SessionId::NONE.into(), 0);
     resident_memory::write_memory(&wtxn, scope(), evidence).unwrap();
     resident_memory::write_memory_text(&wtxn, evidence, "ada works at acme");
     wtxn.commit().unwrap();
@@ -102,7 +102,7 @@ fn put_entity(db: &redb::Database, id: EntityId, name: &str) {
         scope(),
         &Entity::new_active(id, EntityTypeId(1), name.into(), name.into(), T0),
         Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         MemoryId::from_raw(1),
         T0,
     )
@@ -127,7 +127,7 @@ fn claim(
     tier: TrustTier,
     valid_from: Option<u64>,
 ) -> Statement {
-    let memory = MemoryId::pack(NamespaceId::SYSTEM.raw(), SessionId::DEFAULT.into(), 0);
+    let memory = MemoryId::pack(NamespaceId::SYSTEM.raw(), SessionId::NONE.into(), 0);
     let evidence = EvidenceEntry {
         memory_id: memory,
         source_group: brain_core::SourceGroup::from_group_id(1),
@@ -156,7 +156,7 @@ fn claim(
 
 fn create(db: &redb::Database, s: &Statement) {
     let wtxn = brain_metadata::StatementWriteTransaction::begin(db, None).unwrap();
-    statement_create(&wtxn, scope(), SessionId::DEFAULT, s, T0).expect("create");
+    statement_create(&wtxn, scope(), SessionId::NONE, s, T0).expect("create");
     wtxn.commit().unwrap();
 }
 
@@ -345,7 +345,7 @@ fn seed_displacement(
     );
     {
         let wtxn = brain_metadata::StatementWriteTransaction::begin(db, None).unwrap();
-        statement_supersede(&wtxn, scope(), SessionId::DEFAULT, ids.0, &winner, T0 + DAY)
+        statement_supersede(&wtxn, scope(), SessionId::NONE, ids.0, &winner, T0 + DAY)
             .expect("supersede");
         wtxn.commit().unwrap();
     }

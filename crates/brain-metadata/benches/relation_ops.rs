@@ -83,7 +83,7 @@ fn build_fixture(n: usize) -> Fixture {
                 bench_scope(),
                 &subj,
                 Some(FIXTURE_SUBJECT),
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 brain_core::MemoryId::from_raw(1),
                 now,
             )
@@ -104,7 +104,7 @@ fn build_fixture(n: usize) -> Fixture {
                 bench_scope(),
                 &obj,
                 Some(FIXTURE_SUBJECT),
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 brain_core::MemoryId::from_raw(1),
                 now,
             )
@@ -126,7 +126,7 @@ fn build_fixture(n: usize) -> Fixture {
                 &wtxn,
                 bench_scope(),
                 &brain_metadata::RelationAttribution::Unattributed,
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 &r,
                 now,
             )
@@ -182,7 +182,7 @@ fn bench_relation_create(c: &mut Criterion) {
                 bench_scope(),
                 &se,
                 Some(FIXTURE_SUBJECT),
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 brain_core::MemoryId::from_raw(1),
                 now,
             )
@@ -193,7 +193,7 @@ fn bench_relation_create(c: &mut Criterion) {
                 bench_scope(),
                 &oe,
                 Some(FIXTURE_SUBJECT),
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 brain_core::MemoryId::from_raw(1),
                 now,
             )
@@ -224,7 +224,7 @@ fn bench_relation_create(c: &mut Criterion) {
                 &wtxn,
                 bench_scope(),
                 &brain_metadata::RelationAttribution::Unattributed,
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 black_box(&r),
                 now,
             )

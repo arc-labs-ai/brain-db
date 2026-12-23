@@ -5381,7 +5381,7 @@ fn memory_scope_and_session(
                     brain_core::NamespaceId::SYSTEM.raw(),
                     [0u8; 16],
                 ),
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
             )
         })
 }
@@ -7260,7 +7260,7 @@ fn run_apply_body(
                         brain_core::NamespaceId::SYSTEM.raw(),
                         [0u8; 16],
                     ),
-                    brain_core::SessionId::DEFAULT,
+                    brain_core::SessionId::NONE,
                 )
             })
     };
@@ -9990,7 +9990,7 @@ mod tests {
                         id,
                         brain_core::NamespaceId::SYSTEM,
                         brain_core::SpaceId::from([0u8; 16]),
-                        brain_core::SessionId::DEFAULT,
+                        brain_core::SessionId::NONE,
                         id.slot(),
                         id.version(),
                         Some(MemorySubject::new(subject).unwrap()),
@@ -14168,7 +14168,7 @@ mod tests {
             id,
             scope.namespace(),
             scope.space(),
-            SessionId::DEFAULT,
+            SessionId::NONE,
             0,
             0,
             None,

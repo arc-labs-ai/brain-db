@@ -128,7 +128,7 @@ fn make_entity(metadata: &SharedMetadataDb, name: &str, created: u64) -> EntityI
         __ts(),
         &e,
         Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-        brain_core::SessionId::DEFAULT,
+        brain_core::SessionId::NONE,
         brain_core::MemoryId::from_raw(1),
         1,
     )
@@ -163,7 +163,7 @@ fn seed_evidence_memory(wtxn: &redb::WriteTransaction, created: u64) -> MemoryId
         id,
         scope.namespace(),
         scope.space(),
-        brain_core::SessionId::DEFAULT,
+        brain_core::SessionId::NONE,
         id.slot(),
         id.version(),
         None,
@@ -220,7 +220,7 @@ fn seed_statement(
         1,
     );
     s.confidence = conf;
-    statement_create(&wtxn, __ts(), brain_core::SessionId::DEFAULT, &s, created).unwrap();
+    statement_create(&wtxn, __ts(), brain_core::SessionId::NONE, &s, created).unwrap();
     wtxn.commit().unwrap();
     id
 }

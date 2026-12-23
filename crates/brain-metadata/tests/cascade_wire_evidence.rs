@@ -67,7 +67,7 @@ fn put_entity(db: &MetadataDb, name: &str) -> EntityId {
             NOW,
         ),
         Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         brain_core::MemoryId::from_raw(1),
         NOW,
     )
@@ -96,7 +96,7 @@ fn intern_fact_pred(db: &MetadataDb, name: &str) -> PredicateId {
 
 fn memory_ids(db: &MetadataDb, n: usize) -> Vec<MemoryId> {
     let ids: Vec<_> = (0..n)
-        .map(|i| MemoryId::pack((i as u16 + 1).into(), SessionId::DEFAULT.into(), 0))
+        .map(|i| MemoryId::pack((i as u16 + 1).into(), SessionId::NONE.into(), 0))
         .collect();
     let wtxn = db.write_txn().unwrap();
     for memory in &ids {
@@ -104,7 +104,7 @@ fn memory_ids(db: &MetadataDb, n: usize) -> Vec<MemoryId> {
             *memory,
             scope().namespace(),
             scope().space(),
-            SessionId::DEFAULT,
+            SessionId::NONE,
             memory.slot(),
             memory.version(),
             None,
@@ -168,7 +168,7 @@ fn create_wire_written_fact(db: &MetadataDb, ids: &[MemoryId]) -> StatementId {
         NOW,
         1,
     );
-    let id = statement_create(&wtxn, scope(), SessionId::DEFAULT, &s, NOW).unwrap();
+    let id = statement_create(&wtxn, scope(), SessionId::NONE, &s, NOW).unwrap();
     wtxn.commit().unwrap();
     id
 }
@@ -324,7 +324,7 @@ fn create_mixed_evidence_fact(db: &MetadataDb, ids: &[MemoryId]) -> StatementId 
         NOW,
         1,
     );
-    let id = statement_create(&wtxn, scope(), SessionId::DEFAULT, &s, NOW).unwrap();
+    let id = statement_create(&wtxn, scope(), SessionId::NONE, &s, NOW).unwrap();
     wtxn.commit().unwrap();
     id
 }

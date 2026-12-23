@@ -330,7 +330,7 @@ pub fn relation_list_to(
 /// List the relations extracted within one session, narrowed by
 /// `filter`'s row predicates (`relation_type`, `current_only`).
 ///
-/// `session` names exactly one session. `SessionId::DEFAULT` selects the
+/// `session` names exactly one session. `SessionId::NONE` selects the
 /// relations carrying no session and nothing else; every other value
 /// selects that session and nothing else. No value means "every session" —
 /// a caller wanting the whole space anchors on an endpoint via
@@ -1883,7 +1883,7 @@ mod tests {
             scope,
             &e,
             subject,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             brain_core::MemoryId::from_raw(1),
             0,
         )
@@ -1907,7 +1907,7 @@ mod tests {
             test_scope(),
             &e,
             Some(crate::tables::entity_mention::FIXTURE_SUBJECT),
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             brain_core::MemoryId::from_raw(1),
             0,
         )
@@ -1932,7 +1932,7 @@ mod tests {
             test_scope(),
             &e,
             Some(crate::tables::entity_mention::FIXTURE_SUBJECT),
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             brain_core::MemoryId::from_raw(1),
             0,
         )
@@ -1957,7 +1957,7 @@ mod tests {
             test_scope(),
             &e,
             Some(crate::tables::entity_mention::FIXTURE_SUBJECT),
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             brain_core::MemoryId::from_raw(1),
             0,
         )
@@ -2067,7 +2067,7 @@ mod tests {
             &wtxn,
             test_scope(),
             &RelationAttribution::Unattributed,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &first,
             0,
         )
@@ -2093,7 +2093,7 @@ mod tests {
             &wtxn,
             other_scope,
             &RelationAttribution::Unattributed,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &second,
             0,
         )
@@ -2123,7 +2123,7 @@ mod tests {
             &wtxn,
             test_scope(),
             &RelationAttribution::Unattributed,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &r,
             0,
         )
@@ -2151,7 +2151,7 @@ mod tests {
             &wtxn,
             test_scope(),
             &RelationAttribution::Unattributed,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &r,
             0,
         )
@@ -2188,7 +2188,7 @@ mod tests {
                 subject: FIXTURE_SUBJECT,
                 keys: &keys,
             },
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &relation,
             0,
         )
@@ -2236,7 +2236,7 @@ mod tests {
             &wtxn,
             test_scope(),
             &RelationAttribution::Unattributed,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &r,
             0,
         )
@@ -2255,7 +2255,7 @@ mod tests {
             &wtxn,
             test_scope(),
             &RelationAttribution::Unattributed,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &r,
             0,
         )
@@ -2273,7 +2273,7 @@ mod tests {
             &wtxn,
             test_scope(),
             &RelationAttribution::Unattributed,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &r,
             0,
         )
@@ -2344,7 +2344,7 @@ mod tests {
                     &wtxn,
                     scope,
                     &attribution,
-                    brain_core::SessionId::DEFAULT,
+                    brain_core::SessionId::NONE,
                     &relation,
                     0,
                 )
@@ -2410,7 +2410,7 @@ mod tests {
                 &wtxn,
                 scope,
                 &RelationAttribution::Unattributed,
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 &relation,
                 0,
             )
@@ -2469,7 +2469,7 @@ mod tests {
                     &wtxn,
                     scope,
                     &RelationAttribution::Unattributed,
-                    brain_core::SessionId::DEFAULT,
+                    brain_core::SessionId::NONE,
                     &relation,
                     0,
                 )
@@ -2485,7 +2485,7 @@ mod tests {
                     &wtxn,
                     scope,
                     &RelationAttribution::Unattributed,
-                    brain_core::SessionId::DEFAULT,
+                    brain_core::SessionId::NONE,
                     &relation,
                     0,
                 )
@@ -2543,7 +2543,7 @@ mod tests {
             &wtxn,
             scope,
             &RelationAttribution::Tenant { keys: &keys },
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &relation,
             0,
         )
@@ -2571,7 +2571,7 @@ mod tests {
         let ty = intern_type(&mut db, "directed", Cardinality::ManyToMany, false);
         let old = fresh_rel(ty, from, to, false);
         let replacement = fresh_rel(ty, from, other, false);
-        let session = brain_core::SessionId::DEFAULT;
+        let session = brain_core::SessionId::NONE;
         create_in_session(&mut db, session, &old);
 
         let wtxn = db.write_txn().unwrap();
@@ -2607,7 +2607,7 @@ mod tests {
         let to = make_entity(&mut db, "to");
         let ty = intern_type(&mut db, "connected", Cardinality::ManyToMany, symmetric);
         let old = fresh_rel(ty, from, to, symmetric);
-        let session = brain_core::SessionId::DEFAULT;
+        let session = brain_core::SessionId::NONE;
         create_in_session(&mut db, session, &old);
         let (from, to) = if swap_endpoints {
             let (first, second) = canonical_pair(from, to);
@@ -2670,7 +2670,7 @@ mod tests {
                 &wtxn,
                 scope,
                 &RelationAttribution::Unattributed,
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 &old,
                 0,
             )
@@ -2693,7 +2693,7 @@ mod tests {
                     &wtxn,
                     scope,
                     &RelationAttribution::Unattributed,
-                    brain_core::SessionId::DEFAULT,
+                    brain_core::SessionId::NONE,
                     old.id,
                     &replacement,
                     1,
@@ -2705,7 +2705,7 @@ mod tests {
                     &wtxn,
                     scope,
                     &RelationAttribution::Unattributed,
-                    brain_core::SessionId::DEFAULT,
+                    brain_core::SessionId::NONE,
                     old.id,
                     &replacement,
                     1,
@@ -2795,7 +2795,7 @@ mod tests {
             &wtxn,
             test_scope(),
             &RelationAttribution::Unattributed,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &r,
             0,
         )
@@ -2838,7 +2838,7 @@ mod tests {
             &wtxn,
             test_scope(),
             &RelationAttribution::Unattributed,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &r,
             0,
         )
@@ -2883,7 +2883,7 @@ mod tests {
             &wtxn,
             test_scope(),
             &RelationAttribution::Unattributed,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &r,
             0,
         )
@@ -2917,7 +2917,7 @@ mod tests {
             &wtxn,
             test_scope(),
             &RelationAttribution::Unattributed,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &r,
             0,
         )
@@ -2960,7 +2960,7 @@ mod tests {
             &wtxn,
             test_scope(),
             &RelationAttribution::Unattributed,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &r,
             0,
         )
@@ -3012,7 +3012,7 @@ mod tests {
             &wtxn,
             test_scope(),
             &RelationAttribution::Unattributed,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &r,
             0,
         )
@@ -3044,7 +3044,7 @@ mod tests {
             &wtxn,
             test_scope(),
             &RelationAttribution::Unattributed,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &r,
             0,
         )
@@ -3083,7 +3083,7 @@ mod tests {
             &wtxn,
             test_scope(),
             &RelationAttribution::Unattributed,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &r,
             0,
         )
@@ -3108,7 +3108,7 @@ mod tests {
             &wtxn,
             test_scope(),
             &RelationAttribution::Unattributed,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &r,
             0,
         )
@@ -3143,7 +3143,7 @@ mod tests {
             &wtxn,
             test_scope(),
             &RelationAttribution::Unattributed,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &r,
             0,
         )
@@ -3181,7 +3181,7 @@ mod tests {
             &wtxn,
             test_scope(),
             &RelationAttribution::Unattributed,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &r,
             0,
         )
@@ -3204,7 +3204,7 @@ mod tests {
             &wtxn,
             test_scope(),
             &RelationAttribution::Unattributed,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &r,
             3,
         )
@@ -3251,7 +3251,7 @@ mod tests {
                     &wtxn,
                     test_scope(),
                     &RelationAttribution::Unattributed,
-                    brain_core::SessionId::DEFAULT,
+                    brain_core::SessionId::NONE,
                     relation,
                     1,
                 )
@@ -3417,7 +3417,7 @@ mod tests {
             &wtxn,
             test_scope(),
             &RelationAttribution::Unattributed,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &r1,
             0,
         )
@@ -3430,7 +3430,7 @@ mod tests {
             &wtxn,
             test_scope(),
             &RelationAttribution::Unattributed,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &r2,
             1,
         )
@@ -3459,7 +3459,7 @@ mod tests {
             &wtxn,
             test_scope(),
             &RelationAttribution::Unattributed,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &r1,
             0,
         )
@@ -3473,7 +3473,7 @@ mod tests {
             &wtxn,
             test_scope(),
             &RelationAttribution::Unattributed,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &r2,
             1,
         )
@@ -3503,7 +3503,7 @@ mod tests {
             &wtxn,
             test_scope(),
             &RelationAttribution::Unattributed,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &r1,
             0,
         )
@@ -3512,7 +3512,7 @@ mod tests {
             &wtxn,
             test_scope(),
             &RelationAttribution::Unattributed,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &r2,
             1,
         )
@@ -3545,7 +3545,7 @@ mod tests {
             &wtxn,
             test_scope(),
             &RelationAttribution::Unattributed,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &r1,
             0,
         )
@@ -3560,7 +3560,7 @@ mod tests {
             &wtxn,
             test_scope(),
             &RelationAttribution::Unattributed,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &r2,
             1,
         )
@@ -3603,7 +3603,7 @@ mod tests {
                 &wtxn,
                 test_scope(),
                 &RelationAttribution::Unattributed,
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 &r,
                 lsn as u64,
             )
@@ -3654,7 +3654,7 @@ mod tests {
                 &wtxn,
                 test_scope(),
                 &RelationAttribution::Unattributed,
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 &r,
                 lsn as u64,
             )
@@ -3689,7 +3689,7 @@ mod tests {
             &wtxn,
             test_scope(),
             &RelationAttribution::Unattributed,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &r,
             0,
         )
@@ -3728,7 +3728,7 @@ mod tests {
             &wtxn,
             test_scope(),
             &RelationAttribution::Unattributed,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &r1,
             0,
         )
@@ -3745,7 +3745,7 @@ mod tests {
             &wtxn,
             test_scope(),
             &RelationAttribution::Unattributed,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &r2,
             2,
         )
@@ -3777,7 +3777,7 @@ mod tests {
             &wtxn,
             test_scope(),
             &RelationAttribution::Unattributed,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &r1,
             0,
         )
@@ -3788,7 +3788,7 @@ mod tests {
             &wtxn,
             test_scope(),
             &RelationAttribution::Unattributed,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &r2,
             1,
         )
@@ -3799,7 +3799,7 @@ mod tests {
             &wtxn,
             test_scope(),
             &RelationAttribution::Unattributed,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &r3,
             2,
         )
@@ -3829,7 +3829,7 @@ mod tests {
             &wtxn,
             test_scope(),
             &RelationAttribution::Unattributed,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &r1,
             0,
         )
@@ -3838,7 +3838,7 @@ mod tests {
             &wtxn,
             test_scope(),
             &RelationAttribution::Unattributed,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &r2,
             1,
         )
@@ -3875,7 +3875,7 @@ mod tests {
         let ty = intern_type(&mut db, "membership_edge", Cardinality::ManyToMany, false);
         let memory = MemoryId::from_raw(41);
         let other_memory = MemoryId::from_raw(42);
-        let session = brain_core::SessionId::DEFAULT;
+        let session = brain_core::SessionId::NONE;
 
         let wtxn = db.write_txn().unwrap();
         let mut owner = [4; 64];
@@ -4062,7 +4062,7 @@ mod tests {
         let a = make_entity(&mut db, "ev-a");
         let b = make_entity(&mut db, "ev-b");
         let t = intern_type(&mut db, "ev_type", Cardinality::ManyToMany, false);
-        let mem = MemoryId::pack(1, brain_core::SessionId::DEFAULT.into(), 0);
+        let mem = MemoryId::pack(1, brain_core::SessionId::NONE.into(), 0);
         let mut r = fresh_rel(t, a, b, false);
         r.evidence = vec![mem];
 
@@ -4071,7 +4071,7 @@ mod tests {
             &wtxn,
             test_scope(),
             &RelationAttribution::Unattributed,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &r,
             0,
         )
@@ -4096,7 +4096,7 @@ mod tests {
             &wtxn,
             test_scope(),
             &RelationAttribution::Unattributed,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &r,
             0,
         )
@@ -4128,7 +4128,7 @@ mod tests {
         let seven = fresh_rel(t, a, b, false);
         let none = fresh_rel(t, a, c, false);
         let seven_id = create_in_session(&mut db, brain_core::SessionId(7), &seven);
-        let none_id = create_in_session(&mut db, brain_core::SessionId::DEFAULT, &none);
+        let none_id = create_in_session(&mut db, brain_core::SessionId::NONE, &none);
         assert_ne!(seven_id, none_id);
         let rtxn = db.read_txn().unwrap();
         let table = rtxn.open_table(RELATION_METADATA_TABLE).unwrap();
@@ -4172,7 +4172,7 @@ mod tests {
         let none = fresh_rel(t, a, d, false);
         let seven_id = create_in_session(&mut db, brain_core::SessionId(7), &seven);
         let nine_id = create_in_session(&mut db, brain_core::SessionId(9), &nine);
-        let none_id = create_in_session(&mut db, brain_core::SessionId::DEFAULT, &none);
+        let none_id = create_in_session(&mut db, brain_core::SessionId::NONE, &none);
         assert_ne!(seven_id, nine_id);
         assert_ne!(seven_id, none_id);
         let rtxn = db.read_txn().unwrap();
@@ -4207,13 +4207,13 @@ mod tests {
         let tagged = fresh_rel(t, a, b, false);
         let untagged = fresh_rel(t, a, c, false);
         let tagged_id = create_in_session(&mut db, brain_core::SessionId(7), &tagged);
-        let untagged_id = create_in_session(&mut db, brain_core::SessionId::DEFAULT, &untagged);
+        let untagged_id = create_in_session(&mut db, brain_core::SessionId::NONE, &untagged);
         assert_ne!(tagged_id, untagged_id);
         let rtxn = db.read_txn().unwrap();
         let rows = relation_list_in_session(
             &rtxn,
             test_scope(),
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &RelationListFilter::default(),
             false,
         )
@@ -4239,7 +4239,7 @@ mod tests {
             &wtxn,
             test_scope(),
             &RelationAttribution::Unattributed,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &old,
             0,
         )
@@ -4254,7 +4254,7 @@ mod tests {
             &wtxn,
             other_scope,
             &RelationAttribution::Unattributed,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             old.id,
             &new,
             1,

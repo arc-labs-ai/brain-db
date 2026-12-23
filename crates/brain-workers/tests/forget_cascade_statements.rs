@@ -190,7 +190,7 @@ fn make_entity(metadata: &MetadataDb, name: &str) -> EntityId {
         scope(),
         &e,
         Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-        brain_core::SessionId::DEFAULT,
+        brain_core::SessionId::NONE,
         memory(3),
         1,
     )
@@ -258,14 +258,7 @@ fn seed_statement(
     );
     s.confidence = stmt_conf;
     let wtxn = metadata.statement_write_txn().unwrap();
-    statement_create(
-        &wtxn,
-        scope(),
-        brain_core::SessionId::DEFAULT,
-        &s,
-        RECORDED_AT,
-    )
-    .unwrap();
+    statement_create(&wtxn, scope(), brain_core::SessionId::NONE, &s, RECORDED_AT).unwrap();
     wtxn.commit().unwrap();
     id
 }

@@ -229,7 +229,7 @@ fn build(spec: &GraphSpec) -> (MetadataDb, tempfile::TempDir, BuiltGraph) {
             scope(),
             &e,
             Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-            SessionId::DEFAULT,
+            SessionId::NONE,
             brain_core::MemoryId::from_raw(1),
             NOW,
         )
@@ -277,7 +277,7 @@ fn build(spec: &GraphSpec) -> (MetadataDb, tempfile::TempDir, BuiltGraph) {
             1,
         );
         let wtxn = db.statement_write_txn().unwrap();
-        let id = statement_create(&wtxn, scope(), SessionId::DEFAULT, &s, NOW).unwrap();
+        let id = statement_create(&wtxn, scope(), SessionId::NONE, &s, NOW).unwrap();
         wtxn.commit().unwrap();
         stmt_ids.push(id);
         stmt_adj.push((subj_idx, obj_idx));
@@ -324,7 +324,7 @@ fn build(spec: &GraphSpec) -> (MetadataDb, tempfile::TempDir, BuiltGraph) {
             &wtxn,
             scope(),
             &RelationAttribution::Unattributed,
-            SessionId::DEFAULT,
+            SessionId::NONE,
             &r,
             NOW,
         )

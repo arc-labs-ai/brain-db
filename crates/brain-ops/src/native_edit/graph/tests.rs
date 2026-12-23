@@ -83,7 +83,7 @@ impl Generation {
             self.scope,
             &Entity::new_active(id, PERSON, name.into(), name.into(), T0),
             Some(FIXTURE_SUBJECT),
-            SessionId::DEFAULT,
+            SessionId::NONE,
             self.evidence,
             T0,
         )
@@ -112,7 +112,7 @@ impl Generation {
             &wtxn,
             self.scope,
             &RelationAttribution::Unattributed,
-            SessionId::DEFAULT,
+            SessionId::NONE,
             &Relation::new_root(
                 id,
                 relation_type,

@@ -357,7 +357,7 @@ fn memories_row_counts_stay_constant_and_track_replay() {
     keys.admit_subject(owner, [3; 32]);
     let [from, to] = [EntityId::new(), EntityId::new()];
     let mention =
-        |slot, at, name| MentionWrite::named(owner, SessionId::DEFAULT, memory(slot), at, name);
+        |slot, at, name| MentionWrite::named(owner, SessionId::NONE, memory(slot), at, name);
     for (entity, slot, name) in [(from, 1, "Alice"), (to, 2, "Bob")] {
         entity_put(
             &txn,
@@ -415,20 +415,13 @@ fn memories_row_counts_stay_constant_and_track_replay() {
     let first_claim = statement_create(
         &txn,
         scope,
-        SessionId::DEFAULT,
+        SessionId::NONE,
         &claim(from, predicate, 1, "draft"),
         1,
     )
     .unwrap();
-    let original = relation_create(
-        &txn,
-        scope,
-        &attribution,
-        SessionId::DEFAULT,
-        &relation(1),
-        1,
-    )
-    .unwrap();
+    let original =
+        relation_create(&txn, scope, &attribution, SessionId::NONE, &relation(1), 1).unwrap();
     ScopedEdgeWriter::new(&txn, scope, identity)
         .unwrap()
         .link(source, KIND, target, zero_disambiguator(), &edge)
@@ -461,7 +454,7 @@ fn memories_row_counts_stay_constant_and_track_replay() {
     let second_claim = statement_create(
         &txn,
         scope,
-        SessionId::DEFAULT,
+        SessionId::NONE,
         &claim(from, predicate, 2, "ready"),
         2,
     )
@@ -470,7 +463,7 @@ fn memories_row_counts_stay_constant_and_track_replay() {
         &txn,
         scope,
         &attribution,
-        SessionId::DEFAULT,
+        SessionId::NONE,
         original,
         &relation(2),
         2,
@@ -506,7 +499,7 @@ fn memories_row_counts_stay_constant_and_track_replay() {
         &txn,
         scope,
         &attribution,
-        SessionId::DEFAULT,
+        SessionId::NONE,
         replacement,
         &relation(3),
         3,
@@ -548,7 +541,7 @@ fn people_count_tracks_person_entities() {
     let [person, alias, organization] = [EntityId::new(), EntityId::new(), EntityId::new()];
     let organization_type = EntityTypeId::from(2);
     let mention =
-        |slot, time, name| MentionWrite::named(owner, SessionId::DEFAULT, memory(slot), time, name);
+        |slot, time, name| MentionWrite::named(owner, SessionId::NONE, memory(slot), time, name);
 
     let txn = db.statement_write_txn().unwrap();
     for slot in 1..=10 {

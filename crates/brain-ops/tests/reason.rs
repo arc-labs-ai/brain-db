@@ -439,7 +439,7 @@ fn seed_entity(
         scope,
         &e,
         Some(brain_core::SubjectId::from_bytes([0x51; 16])),
-        brain_core::SessionId::DEFAULT,
+        brain_core::SessionId::NONE,
         memory_id,
         1,
     )
@@ -504,7 +504,7 @@ fn reason_analogical_fit_populates_trace_and_can_tag_inference_kind() {
         brain_metadata::statement::statement_create(
             &wtxn,
             scope,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &obs_stmt,
             0,
         )
@@ -530,7 +530,7 @@ fn reason_analogical_fit_populates_trace_and_can_tag_inference_kind() {
         brain_metadata::statement::statement_create(
             &wtxn,
             scope,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &cand_stmt,
             0,
         )

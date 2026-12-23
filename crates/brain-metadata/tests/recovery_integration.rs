@@ -1479,7 +1479,7 @@ fn seed_relation_prereqs(meta: &MetadataDb, endpoints: &[u8]) -> brain_core::Rel
             scope,
             &entity,
             Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-            SessionId::DEFAULT,
+            SessionId::NONE,
             brain_core::MemoryId::from_raw(1),
             T0,
         )
@@ -1531,7 +1531,7 @@ fn relation_link_payload(
         extracted_at_unix_nanos: T0,
         space_id: aid(1),
         namespace_id: brain_core::NamespaceId::from(9),
-        session_id: brain_core::SessionId::DEFAULT,
+        session_id: brain_core::SessionId::NONE,
         relation_type_intern_hint: None,
     }
 }
@@ -1663,7 +1663,7 @@ fn scenario_i_entity_create_phase_body_replays() {
         row: EntityMetadata::new_identity(entity_id, scope, brain_core::EntityTypeId::from(1), tag),
         mention: brain_metadata::recovery::phase_bodies::MentionBody {
             subject: brain_metadata::tables::entity_mention::FIXTURE_SUBJECT.to_bytes(),
-            session_id: brain_core::SessionId::DEFAULT.raw(),
+            session_id: brain_core::SessionId::NONE.raw(),
             memory_id: brain_core::MemoryId::from_raw(1).to_be_bytes(),
             recorded_at_unix_nanos: T0,
             spelling: "Priya Patel".into(),

@@ -950,7 +950,7 @@ mod tests {
             id,
             brain_core::NamespaceId::from(scope.namespace_id),
             scope.space_id_bytes.into(),
-            SessionId::DEFAULT,
+            SessionId::NONE,
             0,
             1,
             None,
@@ -993,7 +993,7 @@ mod tests {
         id: MemoryId,
     ) -> String {
         let error =
-            statement_create(wtxn, test_scope(), SessionId::DEFAULT, statement, T0).unwrap_err();
+            statement_create(wtxn, test_scope(), SessionId::NONE, statement, T0).unwrap_err();
         assert!(matches!(error, StatementOpError::UnknownEvidenceMemory(found) if found == id));
         let message = error.to_string();
         assert_eq!(message, format!("evidence memory {id:?} not found"));
@@ -1088,7 +1088,7 @@ mod tests {
         assert!(!memory.is_active());
         assert!(!memory.is_hard_forgotten());
         assert_eq!(
-            statement_create(&wtxn, test_scope(), SessionId::DEFAULT, &statement, T0).unwrap(),
+            statement_create(&wtxn, test_scope(), SessionId::NONE, &statement, T0).unwrap(),
             statement.id,
         );
         wtxn.commit().unwrap();
@@ -1164,8 +1164,7 @@ mod tests {
             incoming.id = StatementId::new();
             incoming.chain_root = incoming.id;
             assert_eq!(
-                statement_create(&txn, scope, brain_core::SessionId::DEFAULT, &incoming, 1)
-                    .unwrap(),
+                statement_create(&txn, scope, brain_core::SessionId::NONE, &incoming, 1).unwrap(),
                 incoming.id,
             );
             txn.commit().unwrap();
@@ -1202,7 +1201,7 @@ mod tests {
             let error = super::super::cell::resolve_cell(
                 &wtxn,
                 test_scope(),
-                SessionId::DEFAULT,
+                SessionId::NONE,
                 &statement,
                 &pred,
                 false,
@@ -1232,7 +1231,7 @@ mod tests {
                 super::super::cell::resolve_cell(
                     &wtxn,
                     test_scope(),
-                    SessionId::DEFAULT,
+                    SessionId::NONE,
                     &statement,
                     &pred,
                     false,
@@ -1280,7 +1279,7 @@ mod tests {
             scope,
             &e,
             Some(crate::tables::entity_mention::FIXTURE_SUBJECT),
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             brain_core::MemoryId::from_raw(1),
             0,
         )
@@ -1468,7 +1467,7 @@ mod tests {
         let sid = {
             let wtxn = db.statement_write_txn().unwrap();
             let s = fresh_fact(subj, pred, obj);
-            let id = statement_create(&wtxn, test_scope(), SessionId::DEFAULT, &s, T0).unwrap();
+            let id = statement_create(&wtxn, test_scope(), SessionId::NONE, &s, T0).unwrap();
             wtxn.commit().unwrap();
             id
         };
@@ -1518,7 +1517,7 @@ mod tests {
         {
             let wtxn = db.statement_write_txn().unwrap();
             let s = fresh_fact(other_subject, pred, other_object);
-            statement_create(&wtxn, other_scope, SessionId::DEFAULT, &s, T0 + 2).unwrap();
+            statement_create(&wtxn, other_scope, SessionId::NONE, &s, T0 + 2).unwrap();
             wtxn.commit().unwrap();
         }
         {
@@ -1544,7 +1543,7 @@ mod tests {
         let id = statement_create(
             &wtxn,
             test_scope(),
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &s,
             1_700_000_000_000_000_001,
         )
@@ -1573,7 +1572,7 @@ mod tests {
 
         let s = fresh_fact(subj, pred, obj);
         let wtxn = db.statement_write_txn().unwrap();
-        statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &s, 0).unwrap();
+        statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &s, 0).unwrap();
         wtxn.commit().unwrap();
 
         let rtxn = db.read_txn().unwrap();
@@ -1648,7 +1647,7 @@ mod tests {
         let s1 = fresh_fact(subj, pred, obj);
         let wtxn = db.statement_write_txn().unwrap();
         let id1 =
-            statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &s1, 0).unwrap();
+            statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &s1, 0).unwrap();
         wtxn.commit().unwrap();
 
         // The retry: identical content, fresh StatementId.
@@ -1656,7 +1655,7 @@ mod tests {
         assert_ne!(s1.id, s2.id);
         let wtxn = db.statement_write_txn().unwrap();
         let id2 =
-            statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &s2, 1).unwrap();
+            statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &s2, 1).unwrap();
         wtxn.commit().unwrap();
 
         assert_eq!(id2, id1, "identical re-apply must return the existing id");
@@ -1689,7 +1688,7 @@ mod tests {
         for obj in [obj_a, obj_b] {
             let s = fresh_fact(subj, pred, obj);
             let wtxn = db.statement_write_txn().unwrap();
-            statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &s, 0).unwrap();
+            statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &s, 0).unwrap();
             wtxn.commit().unwrap();
         }
 
@@ -1717,8 +1716,8 @@ mod tests {
         let e1 = fresh_event(subj, pred, 1_700_000_100_000_000_000);
         let e2 = fresh_event(subj, pred, 1_700_000_200_000_000_000);
         let wtxn = db.statement_write_txn().unwrap();
-        statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &e1, 0).unwrap();
-        statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &e2, 1).unwrap();
+        statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &e1, 0).unwrap();
+        statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &e2, 1).unwrap();
         wtxn.commit().unwrap();
 
         // Retry of e1: same object, same event_at, fresh id → no-op.
@@ -1727,7 +1726,7 @@ mod tests {
         let dup_id = statement_create(
             &wtxn,
             test_scope(),
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &e1_retry,
             2,
         )
@@ -1767,7 +1766,7 @@ mod tests {
 
         let p1 = fresh_pref(subj, pred, "async");
         let wtxn = db.statement_write_txn().unwrap();
-        statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &p1, T0).unwrap();
+        statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &p1, T0).unwrap();
         wtxn.commit().unwrap();
 
         let p2 = fresh_pref(subj, pred, "written-agendas");
@@ -1775,7 +1774,7 @@ mod tests {
         statement_create(
             &wtxn,
             test_scope(),
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &p2,
             T0 + 1,
         )
@@ -1809,8 +1808,8 @@ mod tests {
         let f1 = fresh_fact(subj, pred, target1);
         let f2 = fresh_fact(subj, pred, target2);
         let wtxn = db.statement_write_txn().unwrap();
-        statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &f1, 0).unwrap();
-        statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &f2, 0).unwrap();
+        statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &f1, 0).unwrap();
+        statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &f2, 0).unwrap();
         wtxn.commit().unwrap();
 
         let rtxn = db.read_txn().unwrap();
@@ -1833,7 +1832,7 @@ mod tests {
 
         let a1 = fresh_attr(subj, pred, "Paris");
         let wtxn = db.statement_write_txn().unwrap();
-        statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &a1, T0).unwrap();
+        statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &a1, T0).unwrap();
         wtxn.commit().unwrap();
 
         let a2 = fresh_attr(subj, pred, "Berlin");
@@ -1841,7 +1840,7 @@ mod tests {
         statement_create(
             &wtxn,
             test_scope(),
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &a2,
             T0 + 1,
         )
@@ -1881,8 +1880,8 @@ mod tests {
         let e1 = fresh_event(subj, pred, 1_700_000_000);
         let e2 = fresh_event(subj, pred, 1_800_000_000);
         let wtxn = db.statement_write_txn().unwrap();
-        statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &e1, 0).unwrap();
-        statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &e2, 0).unwrap();
+        statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &e1, 0).unwrap();
+        statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &e2, 0).unwrap();
         wtxn.commit().unwrap();
 
         let rtxn = db.read_txn().unwrap();
@@ -1910,7 +1909,7 @@ mod tests {
         let mut s = fresh_event(subj, pred, 1_700_000_000);
         s.event_at_unix_nanos = None;
         let wtxn = db.statement_write_txn().unwrap();
-        let id = statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &s, 0)
+        let id = statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &s, 0)
             .expect("dateless Event should persist");
         wtxn.commit().unwrap();
 
@@ -1930,8 +1929,8 @@ mod tests {
         let mut s = fresh_fact(subj, pred, obj);
         s.event_at_unix_nanos = Some(123);
         let wtxn = db.statement_write_txn().unwrap();
-        let err = statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &s, 0)
-            .unwrap_err();
+        let err =
+            statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &s, 0).unwrap_err();
         matches!(err, StatementOpError::InvalidArgument(_))
             .then_some(())
             .expect("expected InvalidArgument");
@@ -1944,8 +1943,8 @@ mod tests {
         let obj = make_entity(&mut db, "x");
         let s = fresh_fact(subj, PredicateId::from(9999), obj);
         let wtxn = db.statement_write_txn().unwrap();
-        let err = statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &s, 0)
-            .unwrap_err();
+        let err =
+            statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &s, 0).unwrap_err();
         matches!(err, StatementOpError::UnknownPredicate(9999))
             .then_some(())
             .expect("expected UnknownPredicate");
@@ -1959,8 +1958,8 @@ mod tests {
         let phantom_obj = EntityId::new();
         let s = fresh_fact(phantom_subj, pred, phantom_obj);
         let wtxn = db.statement_write_txn().unwrap();
-        let err = statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &s, 0)
-            .unwrap_err();
+        let err =
+            statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &s, 0).unwrap_err();
         matches!(err, StatementOpError::UnknownSubject(_))
             .then_some(())
             .expect("expected UnknownSubject");
@@ -1997,8 +1996,7 @@ mod tests {
         let wtxn = db.statement_write_txn().unwrap();
         let refused = |subject| {
             let s = fresh_fact(subject, pred, object);
-            let error =
-                statement_create(&wtxn, test_scope(), SessionId::DEFAULT, &s, T0).unwrap_err();
+            let error = statement_create(&wtxn, test_scope(), SessionId::NONE, &s, T0).unwrap_err();
             let stored = wtxn
                 .open_statement_rows()
                 .unwrap()
@@ -2018,7 +2016,7 @@ mod tests {
                 if id == loser && into == survivor
         ));
         let s = fresh_fact(survivor, pred, object);
-        statement_create(&wtxn, test_scope(), SessionId::DEFAULT, &s, T0)
+        statement_create(&wtxn, test_scope(), SessionId::NONE, &s, T0)
             .expect("the survivor takes the claim");
     }
 
@@ -2037,7 +2035,7 @@ mod tests {
         statement_create(
             &wtxn,
             foreign_scope,
-            SessionId::DEFAULT,
+            SessionId::NONE,
             &foreign_statement,
             T0,
         )
@@ -2055,8 +2053,7 @@ mod tests {
         for object in cases {
             let mut statement = fresh_event(subject, predicate, T0);
             statement.object = object;
-            let err =
-                statement_create(&wtxn, scope, SessionId::DEFAULT, &statement, T0).unwrap_err();
+            let err = statement_create(&wtxn, scope, SessionId::NONE, &statement, T0).unwrap_err();
             match (statement.object, err) {
                 (StatementObject::Entity(id), StatementOpError::UnknownObjectEntity(found)) => {
                     assert_eq!(found, id);
@@ -2090,7 +2087,7 @@ mod tests {
         let object = put_entity(&wtxn, scope, "object");
         let statement = fresh_fact(subject, predicate, object);
 
-        let id = statement_create(&wtxn, scope, SessionId::DEFAULT, &statement, T0).unwrap();
+        let id = statement_create(&wtxn, scope, SessionId::NONE, &statement, T0).unwrap();
         assert_eq!(id, statement.id);
         wtxn.commit().unwrap();
         let rtxn = db.read_txn().unwrap();
@@ -2123,7 +2120,7 @@ mod tests {
             test_scope(),
             &e,
             Some(crate::tables::entity_mention::FIXTURE_SUBJECT),
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             brain_core::MemoryId::from_raw(1),
             0,
         )
@@ -2165,7 +2162,7 @@ mod tests {
 
         let s = fresh_fact(subj, pred, org);
         let wtxn = db.statement_write_txn().unwrap();
-        statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &s, 0).unwrap();
+        statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &s, 0).unwrap();
         wtxn.commit().unwrap();
 
         let rtxn = db.read_txn().unwrap();
@@ -2181,8 +2178,8 @@ mod tests {
 
         let s = fresh_fact(subj, pred, person_object);
         let wtxn = db.statement_write_txn().unwrap();
-        let err = statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &s, 0)
-            .unwrap_err();
+        let err =
+            statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &s, 0).unwrap_err();
         match err {
             StatementOpError::ObjectEntityTypeMismatch {
                 entity,
@@ -2209,7 +2206,7 @@ mod tests {
 
         let s = fresh_fact(subj, pred, concept);
         let wtxn = db.statement_write_txn().unwrap();
-        statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &s, 0).unwrap();
+        statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &s, 0).unwrap();
         wtxn.commit().unwrap();
     }
 
@@ -2221,8 +2218,8 @@ mod tests {
         let mut s = fresh_fact(EntityId::new(), pred, obj);
         s.subject = SubjectRef::Pending(brain_core::AuditId::new());
         let wtxn = db.statement_write_txn().unwrap();
-        let err = statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &s, 0)
-            .unwrap_err();
+        let err =
+            statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &s, 0).unwrap_err();
         matches!(err, StatementOpError::InvalidArgument(_))
             .then_some(())
             .expect("expected InvalidArgument for Pending subject");
@@ -2244,11 +2241,11 @@ mod tests {
         let f2 = fresh_fact(subj, pred, obj_b);
 
         let wtxn = db.statement_write_txn().unwrap();
-        statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &f1, T0).unwrap();
+        statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &f1, T0).unwrap();
         statement_create(
             &wtxn,
             test_scope(),
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &f2,
             T0 + 1,
         )
@@ -2279,7 +2276,7 @@ mod tests {
 
         let f1 = fresh_fact(subj, pred, obj);
         let wtxn = db.statement_write_txn().unwrap();
-        statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &f1, 0).unwrap();
+        statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &f1, 0).unwrap();
         wtxn.commit().unwrap();
 
         let f2 = fresh_fact(subj, pred, obj);
@@ -2287,7 +2284,7 @@ mod tests {
         statement_supersede(
             &wtxn,
             test_scope(),
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             f1.id,
             &f2,
             1,
@@ -2300,7 +2297,7 @@ mod tests {
         statement_supersede(
             &wtxn,
             test_scope(),
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             f2.id,
             &f3,
             2,
@@ -2325,7 +2322,7 @@ mod tests {
         let mut f1 = fresh_fact(subj, pred, obj);
         f1.valid_to_unix_nanos = Some(123_000_000);
         let wtxn = db.statement_write_txn().unwrap();
-        statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &f1, 0).unwrap();
+        statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &f1, 0).unwrap();
         wtxn.commit().unwrap();
 
         let f2 = fresh_fact(subj, pred, obj);
@@ -2333,7 +2330,7 @@ mod tests {
         statement_supersede(
             &wtxn,
             test_scope(),
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             f1.id,
             &f2,
             999_999_999_999,
@@ -2355,7 +2352,7 @@ mod tests {
 
         let e1 = fresh_event(subj, pred, 1);
         let wtxn = db.statement_write_txn().unwrap();
-        statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &e1, 0).unwrap();
+        statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &e1, 0).unwrap();
         wtxn.commit().unwrap();
 
         let e2 = fresh_event(subj, pred, 2);
@@ -2363,7 +2360,7 @@ mod tests {
         let err = statement_supersede(
             &wtxn,
             test_scope(),
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             e1.id,
             &e2,
             0,
@@ -2383,7 +2380,7 @@ mod tests {
         let f = fresh_fact(subj, pred, obj);
 
         let wtxn = db.statement_write_txn().unwrap();
-        statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &f, 0).unwrap();
+        statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &f, 0).unwrap();
         wtxn.commit().unwrap();
 
         let wtxn = db.statement_write_txn().unwrap();
@@ -2445,7 +2442,7 @@ mod tests {
         let subj = make_entity(&mut db, "priya");
         let obj = make_entity(&mut db, "x");
         let pred = intern_fact_entity_pred(&mut db, "role8");
-        let mem = MemoryId::pack(7, SessionId::DEFAULT.into(), 0);
+        let mem = MemoryId::pack(7, SessionId::NONE.into(), 0);
         let mut f = fresh_fact(subj, pred, obj);
         f.evidence = EvidenceRef::Inline(Box::new({
             let entry = EvidenceEntry::from_parts(
@@ -2462,7 +2459,7 @@ mod tests {
 
         let wtxn = db.statement_write_txn().unwrap();
         resident_memory::write_memory(&wtxn, test_scope(), mem).unwrap();
-        statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &f, 0).unwrap();
+        statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &f, 0).unwrap();
         wtxn.commit().unwrap();
 
         let wtxn = db.statement_write_txn().unwrap();
@@ -2499,7 +2496,7 @@ mod tests {
             p.valid_from_unix_nanos = Some(at);
             ids.push(p.id);
             let wtxn = db.statement_write_txn().unwrap();
-            statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &p, at).unwrap();
+            statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &p, at).unwrap();
             wtxn.commit().unwrap();
         }
         let (p1, p2, p3) = (ids[0], ids[1], ids[2]);
@@ -2529,11 +2526,11 @@ mod tests {
         p2.valid_from_unix_nanos = Some(T0 + 1_000);
 
         let wtxn = db.statement_write_txn().unwrap();
-        statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &p1, T0).unwrap();
+        statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &p1, T0).unwrap();
         statement_create(
             &wtxn,
             test_scope(),
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &p2,
             T0 + 1_000,
         )
@@ -2563,7 +2560,7 @@ mod tests {
         s.confidence = 0.3;
 
         let wtxn = db.statement_write_txn().unwrap();
-        statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &s, 0).unwrap();
+        statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &s, 0).unwrap();
         wtxn.commit().unwrap();
 
         let rtxn = db.read_txn().unwrap();
@@ -2594,7 +2591,7 @@ mod tests {
         let entries: Vec<EvidenceEntry> = (1..=10)
             .map(|i| {
                 EvidenceEntry::from_parts(
-                    MemoryId::pack((i as u16).into(), SessionId::DEFAULT.into(), 0),
+                    MemoryId::pack((i as u16).into(), SessionId::NONE.into(), 0),
                     brain_core::SourceGroup::from_group_id(1),
                     0.7,
                     1_700_000_000_000_000_000,
@@ -2610,7 +2607,7 @@ mod tests {
         let overflow_id = allocate_evidence_overflow(&wtxn, test_scope(), &entries, 1).unwrap();
         let mut s = fresh_fact(subj, pred, obj);
         s.evidence = EvidenceRef::Overflow(overflow_id);
-        statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &s, 0).unwrap();
+        statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &s, 0).unwrap();
         wtxn.commit().unwrap();
 
         let rtxn = db.read_txn().unwrap();
@@ -2658,7 +2655,7 @@ mod tests {
                             // key recorded twice.
         let entry = |writer_key: u64, conf: f32| {
             EvidenceEntry::from_parts(
-                MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+                MemoryId::pack(1, SessionId::NONE.into(), 0),
                 brain_core::SourceGroup::from_group_id(writer_key),
                 conf,
                 1_700_000_000_000_000_000,
@@ -2674,13 +2671,13 @@ mod tests {
         resident_memory::write_memory(
             &wtxn,
             test_scope(),
-            MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+            MemoryId::pack(1, SessionId::NONE.into(), 0),
         )
         .unwrap();
         statement_create(
             &wtxn,
             test_scope(),
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &s,
             1_700_000_000_000_000_000,
         )
@@ -2710,7 +2707,7 @@ mod tests {
         let mut s = fresh_fact(subj, pred, obj);
         s.confidence = 0.42;
         let entry_zero = EvidenceEntry {
-            memory_id: MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+            memory_id: MemoryId::pack(1, SessionId::NONE.into(), 0),
             source_group: brain_core::SourceGroup::from_group_id(1),
             confidence_milli: 0,
             timestamp_unix_nanos: 0,
@@ -2724,13 +2721,13 @@ mod tests {
         resident_memory::write_memory(
             &wtxn,
             test_scope(),
-            MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+            MemoryId::pack(1, SessionId::NONE.into(), 0),
         )
         .unwrap();
         statement_create(
             &wtxn,
             test_scope(),
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &s,
             1_700_000_000_000_000_000,
         )
@@ -2764,7 +2761,7 @@ mod tests {
         s.valid_from_unix_nanos = Some(historical);
 
         let wtxn = db.statement_write_txn().unwrap();
-        let id = statement_create(&wtxn, test_scope(), SessionId::DEFAULT, &s, arrival).unwrap();
+        let id = statement_create(&wtxn, test_scope(), SessionId::NONE, &s, arrival).unwrap();
         wtxn.commit().unwrap();
 
         let rtxn = db.read_txn().unwrap();
@@ -2797,8 +2794,8 @@ mod tests {
         f2.valid_from_unix_nanos = Some(T0 + 200);
 
         let wtxn = db.statement_write_txn().unwrap();
-        statement_create(&wtxn, test_scope(), SessionId::DEFAULT, &f1, T0).unwrap();
-        statement_create(&wtxn, test_scope(), SessionId::DEFAULT, &f2, T0 + 1).unwrap();
+        statement_create(&wtxn, test_scope(), SessionId::NONE, &f1, T0).unwrap();
+        statement_create(&wtxn, test_scope(), SessionId::NONE, &f2, T0 + 1).unwrap();
         wtxn.commit().unwrap();
 
         let rtxn = db.read_txn().unwrap();
@@ -2839,8 +2836,8 @@ mod tests {
         f2.valid_to_unix_nanos = Some(T0 + 400);
 
         let wtxn = db.statement_write_txn().unwrap();
-        statement_create(&wtxn, test_scope(), SessionId::DEFAULT, &f1, T0).unwrap();
-        statement_create(&wtxn, test_scope(), SessionId::DEFAULT, &f2, T0 + 1).unwrap();
+        statement_create(&wtxn, test_scope(), SessionId::NONE, &f1, T0).unwrap();
+        statement_create(&wtxn, test_scope(), SessionId::NONE, &f2, T0 + 1).unwrap();
         wtxn.commit().unwrap();
 
         let rtxn = db.read_txn().unwrap();
@@ -2912,7 +2909,7 @@ mod tests {
 
         let s = fresh_fact(org_subject, pred, object);
         let wtxn = db.statement_write_txn().unwrap();
-        statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &s, 0).unwrap();
+        statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &s, 0).unwrap();
         wtxn.commit().unwrap();
 
         let rtxn = db.read_txn().unwrap();
@@ -2931,7 +2928,7 @@ mod tests {
 
         let s = fresh_fact(person_subject, pred, object);
         let wtxn = db.statement_write_txn().unwrap();
-        let err = statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &s, 0)
+        let err = statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &s, 0)
             .expect_err("a wrong-typed subject must be refused");
         match err {
             StatementOpError::SubjectEntityTypeMismatch {
@@ -2957,7 +2954,7 @@ mod tests {
 
         let s = fresh_fact(person_subject, pred, object);
         let wtxn = db.statement_write_txn().unwrap();
-        statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &s, 0).unwrap();
+        statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &s, 0).unwrap();
         wtxn.commit().unwrap();
 
         let rtxn = db.read_txn().unwrap();
@@ -2996,7 +2993,7 @@ mod tests {
         {
             let wtxn = db.statement_write_txn().unwrap();
             let s = fresh_fact(subj, pred, obj);
-            statement_create(&wtxn, test_scope(), SessionId::DEFAULT, &s, T0).unwrap();
+            statement_create(&wtxn, test_scope(), SessionId::NONE, &s, T0).unwrap();
             wtxn.commit().unwrap();
         }
 
@@ -3054,7 +3051,7 @@ mod tests {
         let earlier_id = earlier.id;
         {
             let wtxn = db.statement_write_txn().unwrap();
-            statement_create(&wtxn, test_scope(), SessionId::DEFAULT, &earlier, T0).unwrap();
+            statement_create(&wtxn, test_scope(), SessionId::NONE, &earlier, T0).unwrap();
             wtxn.commit().unwrap();
         }
 
@@ -3064,7 +3061,7 @@ mod tests {
         let later_id = later.id;
         {
             let wtxn = db.statement_write_txn().unwrap();
-            statement_create(&wtxn, test_scope(), SessionId::DEFAULT, &later, T0 + 1_000).unwrap();
+            statement_create(&wtxn, test_scope(), SessionId::NONE, &later, T0 + 1_000).unwrap();
             wtxn.commit().unwrap();
         }
 

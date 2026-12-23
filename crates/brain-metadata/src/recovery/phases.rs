@@ -1396,7 +1396,7 @@ mod tests {
     fn mention_body(spelling: &str, at: u64) -> crate::recovery::phase_bodies::MentionBody {
         crate::recovery::phase_bodies::MentionBody {
             subject: FIXTURE_SUBJECT.to_bytes(),
-            session_id: brain_core::SessionId::DEFAULT.raw(),
+            session_id: brain_core::SessionId::NONE.raw(),
             memory_id: brain_core::MemoryId::from_raw(1).to_be_bytes(),
             recorded_at_unix_nanos: at,
             spelling: spelling.to_owned(),
@@ -1896,7 +1896,7 @@ mod tests {
                 test_scope(),
                 &e,
                 Some(FIXTURE_SUBJECT),
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 brain_core::MemoryId::from_raw(1),
                 NOW,
             )
@@ -2005,7 +2005,7 @@ mod tests {
                     test_scope(),
                     e,
                     Some(FIXTURE_SUBJECT),
-                    brain_core::SessionId::DEFAULT,
+                    brain_core::SessionId::NONE,
                     brain_core::MemoryId::from_raw(1),
                     NOW,
                 )
@@ -2072,7 +2072,7 @@ mod tests {
                 test_scope(),
                 &e,
                 Some(FIXTURE_SUBJECT),
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 brain_core::MemoryId::from_raw(1),
                 NOW,
             )
@@ -2122,7 +2122,7 @@ mod tests {
                 test_scope(),
                 &e,
                 Some(FIXTURE_SUBJECT),
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 brain_core::MemoryId::from_raw(1),
                 NOW,
             )
@@ -2242,7 +2242,7 @@ mod tests {
                 test_scope(),
                 entity,
                 Some(FIXTURE_SUBJECT),
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 brain_core::MemoryId::from_raw(1),
                 NOW,
             )
@@ -2344,7 +2344,7 @@ mod tests {
                 test_scope(),
                 &holder,
                 Some(FIXTURE_SUBJECT),
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 brain_core::MemoryId::from_raw(1),
                 NOW,
             )
@@ -2355,7 +2355,7 @@ mod tests {
                 test_scope(),
                 &mover,
                 Some(FIXTURE_SUBJECT),
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 brain_core::MemoryId::from_raw(1),
                 NOW,
             )
@@ -2410,7 +2410,7 @@ mod tests {
                 test_scope(),
                 &e,
                 Some(FIXTURE_SUBJECT),
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 brain_core::MemoryId::from_raw(1),
                 NOW,
             )
@@ -2473,7 +2473,7 @@ mod tests {
                 test_scope(),
                 &winner,
                 Some(FIXTURE_SUBJECT),
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 brain_core::MemoryId::from_raw(1),
                 NOW,
             )
@@ -2484,7 +2484,7 @@ mod tests {
                 test_scope(),
                 &target,
                 Some(FIXTURE_SUBJECT),
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 brain_core::MemoryId::from_raw(1),
                 NOW,
             )
@@ -2539,7 +2539,7 @@ mod tests {
                 test_scope(),
                 &winner,
                 Some(FIXTURE_SUBJECT),
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 brain_core::MemoryId::from_raw(1),
                 NOW,
             )
@@ -2550,7 +2550,7 @@ mod tests {
                 test_scope(),
                 &target,
                 Some(FIXTURE_SUBJECT),
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 brain_core::MemoryId::from_raw(1),
                 NOW,
             )
@@ -2601,7 +2601,7 @@ mod tests {
                 test_scope(),
                 &e,
                 Some(FIXTURE_SUBJECT),
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 brain_core::MemoryId::from_raw(1),
                 NOW,
             )
@@ -2672,7 +2672,7 @@ mod tests {
                 test_scope(),
                 &survivor,
                 Some(FIXTURE_SUBJECT),
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 brain_core::MemoryId::from_raw(1),
                 NOW,
             )
@@ -2683,7 +2683,7 @@ mod tests {
                 test_scope(),
                 &merged,
                 Some(FIXTURE_SUBJECT),
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 brain_core::MemoryId::from_raw(1),
                 NOW,
             )
@@ -2746,7 +2746,7 @@ mod tests {
                 test_scope(),
                 &survivor,
                 Some(FIXTURE_SUBJECT),
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 brain_core::MemoryId::from_raw(1),
                 NOW,
             )
@@ -2757,7 +2757,7 @@ mod tests {
                 test_scope(),
                 &merged,
                 Some(FIXTURE_SUBJECT),
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 brain_core::MemoryId::from_raw(1),
                 NOW,
             )
@@ -2833,7 +2833,7 @@ mod tests {
                 test_scope(),
                 &only,
                 Some(FIXTURE_SUBJECT),
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 brain_core::MemoryId::from_raw(1),
                 NOW,
             )
@@ -2870,7 +2870,7 @@ mod tests {
                 test_scope(),
                 &other,
                 Some(FIXTURE_SUBJECT),
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 brain_core::MemoryId::from_raw(1),
                 NOW,
             )
@@ -2924,7 +2924,7 @@ mod tests {
                 test_scope(),
                 &survivor,
                 Some(FIXTURE_SUBJECT),
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 brain_core::MemoryId::from_raw(1),
                 NOW,
             )
@@ -2935,7 +2935,7 @@ mod tests {
                 test_scope(),
                 &merged,
                 Some(FIXTURE_SUBJECT),
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 brain_core::MemoryId::from_raw(1),
                 NOW,
             )
@@ -3014,7 +3014,7 @@ mod tests {
                     test_scope(),
                     e,
                     Some(FIXTURE_SUBJECT),
-                    brain_core::SessionId::DEFAULT,
+                    brain_core::SessionId::NONE,
                     brain_core::MemoryId::from_raw(1),
                     NOW,
                 )
@@ -3088,7 +3088,7 @@ mod tests {
                 test_scope(),
                 &e,
                 Some(FIXTURE_SUBJECT),
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 brain_core::MemoryId::from_raw(1),
                 NOW,
             )
@@ -3142,7 +3142,7 @@ mod tests {
                 test_scope(),
                 &e,
                 Some(FIXTURE_SUBJECT),
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 brain_core::MemoryId::from_raw(1),
                 NOW,
             )
@@ -3191,7 +3191,7 @@ mod tests {
                     test_scope(),
                     e,
                     Some(FIXTURE_SUBJECT),
-                    brain_core::SessionId::DEFAULT,
+                    brain_core::SessionId::NONE,
                     brain_core::MemoryId::from_raw(1),
                     NOW,
                 )
@@ -3266,7 +3266,7 @@ mod tests {
                 test_scope(),
                 &e,
                 Some(FIXTURE_SUBJECT),
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 brain_core::MemoryId::from_raw(1),
                 NOW,
             )
@@ -3318,7 +3318,7 @@ mod tests {
                 test_scope(),
                 &e,
                 Some(FIXTURE_SUBJECT),
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 brain_core::MemoryId::from_raw(1),
                 NOW,
             )
@@ -3373,7 +3373,7 @@ mod tests {
                     test_scope(),
                     e,
                     Some(FIXTURE_SUBJECT),
-                    brain_core::SessionId::DEFAULT,
+                    brain_core::SessionId::NONE,
                     brain_core::MemoryId::from_raw(1),
                     NOW,
                 )
@@ -3457,7 +3457,7 @@ mod tests {
                 sibling_space_scope(),
                 &survivor,
                 Some(FIXTURE_SUBJECT),
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 brain_core::MemoryId::from_raw(1),
                 NOW,
             )
@@ -3468,7 +3468,7 @@ mod tests {
                 test_scope(),
                 &source,
                 Some(FIXTURE_SUBJECT),
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 brain_core::MemoryId::from_raw(1),
                 NOW,
             )
@@ -3520,7 +3520,7 @@ mod tests {
                 test_scope(),
                 &survivor,
                 Some(FIXTURE_SUBJECT),
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 brain_core::MemoryId::from_raw(1),
                 NOW,
             )
@@ -3531,7 +3531,7 @@ mod tests {
                 sibling_space_scope(),
                 &source,
                 Some(FIXTURE_SUBJECT),
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 brain_core::MemoryId::from_raw(1),
                 NOW,
             )
@@ -3581,7 +3581,7 @@ mod tests {
                     test_scope(),
                     e,
                     Some(FIXTURE_SUBJECT),
-                    brain_core::SessionId::DEFAULT,
+                    brain_core::SessionId::NONE,
                     brain_core::MemoryId::from_raw(1),
                     NOW,
                 )
@@ -3638,7 +3638,7 @@ mod tests {
                     test_scope(),
                     e,
                     Some(FIXTURE_SUBJECT),
-                    brain_core::SessionId::DEFAULT,
+                    brain_core::SessionId::NONE,
                     brain_core::MemoryId::from_raw(1),
                     NOW,
                 )
@@ -3718,7 +3718,7 @@ mod tests {
                     test_scope(),
                     e,
                     Some(FIXTURE_SUBJECT),
-                    brain_core::SessionId::DEFAULT,
+                    brain_core::SessionId::NONE,
                     brain_core::MemoryId::from_raw(1),
                     NOW,
                 )
@@ -3773,7 +3773,7 @@ mod tests {
                     test_scope(),
                     e,
                     Some(FIXTURE_SUBJECT),
-                    brain_core::SessionId::DEFAULT,
+                    brain_core::SessionId::NONE,
                     brain_core::MemoryId::from_raw(1),
                     NOW,
                 )
@@ -4285,7 +4285,7 @@ define predicate admires {
             test_scope(),
             &e,
             Some(FIXTURE_SUBJECT),
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             brain_core::MemoryId::from_raw(1),
             NOW,
         )
@@ -4651,7 +4651,7 @@ define predicate admires {
                     scope,
                     entity,
                     Some(FIXTURE_SUBJECT),
-                    SessionId::DEFAULT,
+                    SessionId::NONE,
                     MemoryId::from_raw(1),
                     NOW,
                 )
@@ -4675,7 +4675,7 @@ define predicate admires {
                 )
                 .unwrap();
                 assert_eq!(
-                    statement_create(&txn, scope, SessionId::DEFAULT, &statement, NOW).unwrap(),
+                    statement_create(&txn, scope, SessionId::NONE, &statement, NOW).unwrap(),
                     statement.id
                 );
             }
@@ -4786,7 +4786,7 @@ define predicate admires {
             vec![sid]
         );
         assert!(
-            statement_list_in_session(&rtxn, scope, SessionId::DEFAULT, &filter, &extra)
+            statement_list_in_session(&rtxn, scope, SessionId::NONE, &filter, &extra)
                 .unwrap()
                 .is_empty()
         );

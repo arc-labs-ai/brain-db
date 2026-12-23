@@ -1318,13 +1318,7 @@ mod tests {
                 scope,
                 entity,
                 EntityType::PERSON_ID,
-                &MentionWrite::named(
-                    subject,
-                    SessionId::DEFAULT,
-                    erased_memory,
-                    1,
-                    "erased subject",
-                ),
+                &MentionWrite::named(subject, SessionId::NONE, erased_memory, 1, "erased subject"),
             )
             .unwrap();
             write.commit().unwrap();
@@ -1408,7 +1402,7 @@ mod tests {
                 memory,
                 NamespaceId::SYSTEM,
                 space,
-                SessionId::DEFAULT,
+                SessionId::NONE,
                 188,
                 0,
                 None,
@@ -1429,7 +1423,7 @@ mod tests {
                     EntityType::PERSON_ID,
                     &MentionWrite::named(
                         FIXTURE_SUBJECT,
-                        SessionId::DEFAULT,
+                        SessionId::NONE,
                         memory,
                         now,
                         "archived subject",

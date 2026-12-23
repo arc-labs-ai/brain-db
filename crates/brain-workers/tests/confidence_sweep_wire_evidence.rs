@@ -87,7 +87,7 @@ fn seed_evidence_memory(wtxn: &redb::WriteTransaction, id: MemoryId, created_at:
         id,
         scope.namespace(),
         scope.space(),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         id.slot(),
         id.version(),
         None,
@@ -137,7 +137,7 @@ fn seed_wire_written_fact(
             extracted_at,
         ),
         Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         brain_core::MemoryId::from_raw(1),
         1,
     )
@@ -154,7 +154,7 @@ fn seed_wire_written_fact(
             extracted_at,
         ),
         Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         brain_core::MemoryId::from_raw(1),
         1,
     )
@@ -172,7 +172,7 @@ fn seed_wire_written_fact(
     let evidence = EvidenceRef::inline_from_slice(&[EvidenceEntry {
         memory_id: seed_evidence_memory(
             &wtxn,
-            MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+            MemoryId::pack(1, SessionId::NONE.into(), 0),
             extracted_at,
         ),
         source_group: brain_core::SourceGroup::from_group_id(1),
@@ -195,7 +195,7 @@ fn seed_wire_written_fact(
         extracted_at,
         1,
     );
-    let id = statement_create(&wtxn, scope(), SessionId::DEFAULT, &s, extracted_at).unwrap();
+    let id = statement_create(&wtxn, scope(), SessionId::NONE, &s, extracted_at).unwrap();
     wtxn.commit().unwrap();
     id
 }
@@ -294,7 +294,7 @@ fn seed_mixed_evidence_fact(
             extracted_at,
         ),
         Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         brain_core::MemoryId::from_raw(1),
         1,
     )
@@ -311,7 +311,7 @@ fn seed_mixed_evidence_fact(
             extracted_at,
         ),
         Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         brain_core::MemoryId::from_raw(1),
         1,
     )
@@ -329,7 +329,7 @@ fn seed_mixed_evidence_fact(
         EvidenceEntry::from_parts(
             seed_evidence_memory(
                 &wtxn,
-                MemoryId::pack(2, SessionId::DEFAULT.into(), 0),
+                MemoryId::pack(2, SessionId::NONE.into(), 0),
                 extracted_at,
             ),
             brain_core::SourceGroup::from_group_id(1),
@@ -340,7 +340,7 @@ fn seed_mixed_evidence_fact(
         EvidenceEntry {
             memory_id: seed_evidence_memory(
                 &wtxn,
-                MemoryId::pack(3, SessionId::DEFAULT.into(), 0),
+                MemoryId::pack(3, SessionId::NONE.into(), 0),
                 extracted_at,
             ),
             source_group: brain_core::SourceGroup::from_group_id(1),
@@ -364,7 +364,7 @@ fn seed_mixed_evidence_fact(
         extracted_at,
         1,
     );
-    let id = statement_create(&wtxn, scope(), SessionId::DEFAULT, &s, extracted_at).unwrap();
+    let id = statement_create(&wtxn, scope(), SessionId::NONE, &s, extracted_at).unwrap();
     wtxn.commit().unwrap();
     id
 }

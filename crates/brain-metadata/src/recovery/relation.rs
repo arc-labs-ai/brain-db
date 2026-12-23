@@ -707,7 +707,7 @@ mod tests {
                 crate::registry::keys::InMemorySpaceKeys::new(),
             ));
         let ty = seed_prereqs(&db, &[1, 2, 9], false);
-        let payload = sample_relation_link(2, SessionId::DEFAULT, ty);
+        let payload = sample_relation_link(2, SessionId::NONE, ty);
         let relation_id = payload.relation_id;
 
         // A relation in a named session shares the shard: the default-session
@@ -725,7 +725,7 @@ mod tests {
         let rtxn = db.read_txn().unwrap();
         let filter = RelationListFilter::default();
         assert_eq!(
-            relation_list_in_session(&rtxn, scope(), SessionId::DEFAULT, &filter, false)
+            relation_list_in_session(&rtxn, scope(), SessionId::NONE, &filter, false)
                 .unwrap()
                 .iter()
                 .map(|r| r.id)

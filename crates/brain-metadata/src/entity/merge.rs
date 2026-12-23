@@ -1438,7 +1438,7 @@ mod tests {
             test_scope(),
             e,
             Some(SUBJECT),
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             brain_core::MemoryId::from_raw(1),
             NOW,
         )
@@ -1817,7 +1817,7 @@ mod tests {
         );
         let wtxn = db.statement_write_txn().unwrap();
         let id =
-            statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &s, NOW).unwrap();
+            statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &s, NOW).unwrap();
         wtxn.commit().unwrap();
         id
     }
@@ -1864,7 +1864,7 @@ mod tests {
             &wtxn,
             test_scope(),
             &RelationAttribution::Unattributed,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &r,
             NOW,
         )
@@ -2038,14 +2038,7 @@ mod tests {
             1,
         );
         let txn = db.statement_write_txn().unwrap();
-        statement_create(
-            &txn,
-            test_scope(),
-            brain_core::SessionId::DEFAULT,
-            &claim,
-            NOW,
-        )
-        .unwrap();
+        statement_create(&txn, test_scope(), brain_core::SessionId::NONE, &claim, NOW).unwrap();
         txn.commit().unwrap();
         let counts = |txn: &WriteTransaction, id: StatementId| {
             let writes = txn.open_table(WRITES).unwrap();
@@ -2111,7 +2104,7 @@ mod tests {
         crate::statement::statement_supersede(
             &txn,
             scope,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             original,
             &replacement,
             LATER,
@@ -2551,7 +2544,7 @@ mod tests {
             id,
             brain_core::NamespaceId::from(scope.namespace_id),
             brain_core::SpaceId::from(scope.space_id_bytes),
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             0,
             0,
             None,
@@ -2581,7 +2574,7 @@ mod tests {
             test_scope(),
             &e,
             Some(SUBJECT),
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             brain_core::MemoryId::from_raw(memories[0]),
             NOW,
         )
@@ -2593,7 +2586,7 @@ mod tests {
                 e.id,
                 &crate::entity::ops::MentionWrite::named(
                     SUBJECT,
-                    brain_core::SessionId::DEFAULT,
+                    brain_core::SessionId::NONE,
                     brain_core::MemoryId::from_raw(*memory),
                     NOW + i as u64,
                     canonical,
@@ -2744,7 +2737,7 @@ mod tests {
                 alyss,
                 &crate::entity::ops::MentionWrite::named(
                     SUBJECT,
-                    brain_core::SessionId::DEFAULT,
+                    brain_core::SessionId::NONE,
                     MemoryId::from_raw(1),
                     NOW + 1,
                     "Aly",
@@ -2850,7 +2843,7 @@ mod tests {
         );
         let wtxn = db.statement_write_txn().unwrap();
         let id =
-            statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &s, NOW).unwrap();
+            statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &s, NOW).unwrap();
         wtxn.commit().unwrap();
         id
     }
@@ -2919,7 +2912,7 @@ mod tests {
         s.valid_from_unix_nanos = Some(valid_from);
         let wtxn = db.statement_write_txn().unwrap();
         let id =
-            statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &s, NOW).unwrap();
+            statement_create(&wtxn, test_scope(), brain_core::SessionId::NONE, &s, NOW).unwrap();
         wtxn.commit().unwrap();
         id
     }
@@ -3258,7 +3251,7 @@ mod tests {
             crate::statement::write_statement_rows(
                 &wtxn,
                 test_scope(),
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 &s,
             )
             .unwrap();

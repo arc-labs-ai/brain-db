@@ -843,7 +843,7 @@ mod tests {
             update(),
             SpaceEditOp::EntityUpdate {
                 id: entity(0x50),
-                session: SessionId::DEFAULT,
+                session: SessionId::NONE,
                 spellings: spellings(&["Ada"], None),
             },
             SpaceEditOp::EntityRename {
@@ -1026,7 +1026,7 @@ mod tests {
             origin(None),
             SpaceEditOp::EntityRename {
                 id: entity(0x51),
-                session: SessionId::DEFAULT,
+                session: SessionId::NONE,
                 spelling: EntitySpelling::new("Ada").unwrap(),
             },
         )

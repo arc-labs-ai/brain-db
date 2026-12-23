@@ -626,7 +626,7 @@ mod tests {
     fn mention(spelling: &str, memory: u128) -> MentionWrite {
         MentionWrite::named(
             FIXTURE_SUBJECT,
-            SessionId::DEFAULT,
+            SessionId::NONE,
             MemoryId::from_raw(memory),
             NOW,
             spelling,

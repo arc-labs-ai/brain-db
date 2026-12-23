@@ -92,7 +92,7 @@ fn put_entity(metadata: &Arc<MetadataDb>, name: &str, type_id: EntityTypeId) -> 
         __ts(),
         &entity,
         Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-        brain_core::SessionId::DEFAULT,
+        brain_core::SessionId::NONE,
         brain_core::MemoryId::from_raw(1),
         1,
     )
@@ -143,7 +143,7 @@ fn create_relation(
         &wtxn,
         __ts(),
         &brain_metadata::tables::relation::RelationAttribution::Unattributed,
-        brain_core::SessionId::DEFAULT,
+        brain_core::SessionId::NONE,
         &r,
         0,
     )
@@ -1306,7 +1306,7 @@ mod unified_walk {
             statement_create(
                 &wtxn,
                 __ts(),
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 &stmt,
                 1_700_000_000_000_000_000,
             )
@@ -1610,7 +1610,7 @@ mod tenant_isolation {
             scope,
             &entity,
             Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-            SessionId::DEFAULT,
+            SessionId::NONE,
             brain_core::MemoryId::from_raw(1),
             1,
         )
@@ -1643,7 +1643,7 @@ mod tenant_isolation {
             &wtxn,
             scope,
             &brain_metadata::tables::relation::RelationAttribution::Unattributed,
-            SessionId::DEFAULT,
+            SessionId::NONE,
             &r,
             0,
         )
@@ -1918,7 +1918,7 @@ fn put_entity_scoped(
         scope,
         &entity,
         Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-        brain_core::SessionId::DEFAULT,
+        brain_core::SessionId::NONE,
         brain_core::MemoryId::from_raw(1),
         1,
     )
@@ -1953,7 +1953,7 @@ fn create_relation_scoped(
         &wtxn,
         scope,
         &brain_metadata::tables::relation::RelationAttribution::Unattributed,
-        brain_core::SessionId::DEFAULT,
+        brain_core::SessionId::NONE,
         &r,
         0,
     )

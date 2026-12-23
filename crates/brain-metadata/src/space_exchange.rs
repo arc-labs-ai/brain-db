@@ -207,13 +207,12 @@ pub fn append(
     id: MemoryId,
 ) -> Result<(), brain_storage::recovery::MetadataSinkError> {
     use crate::recovery::memory::exchange_storage_error;
-    use crate::tables::session::DEFAULT_SESSION_ID;
     use brain_storage::recovery::MetadataSinkError;
 
     let mut row = read_row(txn, id.to_be_bytes())
         .map_err(exchange_storage_error)?
         .ok_or_else(|| MetadataSinkError::Corruption("exchange anchor row is missing".into()))?;
-    if row.session_id == DEFAULT_SESSION_ID {
+    if row.session_id == brain_core::SessionId::NONE.raw() {
         return Ok(());
     }
     let (ordinal, previous) = append_session_turn(txn, &row)?;

@@ -170,7 +170,7 @@ mod tests {
                 T0,
             ),
             Some(FIXTURE_SUBJECT),
-            SessionId::DEFAULT,
+            SessionId::NONE,
             MemoryId::from_raw(1),
             0,
         )

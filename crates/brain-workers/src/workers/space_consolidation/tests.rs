@@ -310,7 +310,7 @@ fn row(memory: MemoryId, kind: MemoryKind, subject: u8) -> MemoryMetadata {
         memory,
         NamespaceId::from(NS),
         space(),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         memory.slot(),
         memory.version(),
         Some(MemorySubject::new(SubjectId::from_bytes([subject; 16])).unwrap()),

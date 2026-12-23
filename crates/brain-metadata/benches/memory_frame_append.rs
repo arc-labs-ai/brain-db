@@ -34,7 +34,7 @@ fn row(slot: u64) -> MemoryMetadata {
         id,
         NamespaceId::SYSTEM,
         SpaceId::from(SPACE),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         id.slot(),
         id.version(),
         Some(MemorySubject::new(FIXTURE_SUBJECT).expect("fixture subject")),

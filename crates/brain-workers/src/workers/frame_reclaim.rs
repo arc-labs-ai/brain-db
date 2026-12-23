@@ -883,7 +883,7 @@ mod tests {
             vector: Some(Box::new([n as f32 / 16.0; VECTOR_DIM])),
             kind: MemoryKind::Episodic,
             salience: brain_core::Salience::default(),
-            session_id: SessionId::DEFAULT,
+            session_id: SessionId::NONE,
             ingested_at: 1_700_000_000_000,
             arena_slot: n,
             embedding_model_fp: [0; 16],

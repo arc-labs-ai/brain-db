@@ -67,7 +67,7 @@ fn put_typed_entity(db: &redb::Database, name: &str, entity_type: EntityTypeId) 
         scope(),
         &Entity::new_active(id, entity_type, name.into(), name.into(), T0),
         Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         brain_core::MemoryId::from_raw(1),
         T0,
     )
@@ -152,7 +152,7 @@ fn write_statement(
         memory,
         scope().namespace(),
         scope().space(),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         memory.slot(),
         memory.version(),
         None,
@@ -174,7 +174,7 @@ fn write_statement(
         memory.to_be_bytes(),
     )
     .unwrap();
-    statement_create(&wtxn, scope(), SessionId::DEFAULT, &stmt, T0).expect("create");
+    statement_create(&wtxn, scope(), SessionId::NONE, &stmt, T0).expect("create");
     wtxn.commit().unwrap();
     sid
 }
@@ -210,7 +210,7 @@ fn binding(md: &MetadataDb, memory: MemoryId) -> MemoryBinding {
 #[test]
 fn an_untouched_memory_has_an_empty_binding_and_is_admitted() {
     let (_dir, md) = open_db();
-    let m = MemoryId::pack(1, SessionId::DEFAULT.into(), 1);
+    let m = MemoryId::pack(1, SessionId::NONE.into(), 1);
     let b = binding(&md, m);
     assert_eq!(b, MemoryBinding::default(), "no rows → no binding");
     let anchors = set(&[EntityId::new()]);
@@ -231,7 +231,7 @@ fn a_statement_contributes_both_its_subject_and_object_roles() {
     let melanie = put_entity(db, "Melanie");
     let caroline = put_entity(db, "Caroline");
     let stranger = EntityId::new();
-    let m = MemoryId::pack(1, SessionId::DEFAULT.into(), 2);
+    let m = MemoryId::pack(1, SessionId::NONE.into(), 2);
 
     write_statement(db, m, melanie, StatementObject::Entity(caroline), |_| {});
     mention(db, m, caroline);
@@ -268,7 +268,7 @@ fn a_superseded_statement_contributes_no_roles() {
     let (_dir, md) = open_db();
     let db = md.db();
     let melanie = put_entity(db, "Melanie");
-    let m = MemoryId::pack(1, SessionId::DEFAULT.into(), 3);
+    let m = MemoryId::pack(1, SessionId::NONE.into(), 3);
 
     let replacement = StatementId::new();
     write_statement(
@@ -301,7 +301,7 @@ fn a_tombstoned_statement_contributes_no_roles() {
     let (_dir, md) = open_db();
     let db = md.db();
     let melanie = put_entity(db, "Melanie");
-    let m = MemoryId::pack(1, SessionId::DEFAULT.into(), 4);
+    let m = MemoryId::pack(1, SessionId::NONE.into(), 4);
 
     // `statement_create` refuses a born-tombstoned row by design, so retract
     // it the way the substrate does — through the tombstone op.
@@ -341,7 +341,7 @@ fn a_mention_only_memory_carries_just_its_mentions() {
     let db = md.db();
     let melanie = put_entity(db, "Melanie");
     let caroline = EntityId::new();
-    let m = MemoryId::pack(1, SessionId::DEFAULT.into(), 5);
+    let m = MemoryId::pack(1, SessionId::NONE.into(), 5);
 
     mention(db, m, melanie);
 
@@ -369,7 +369,7 @@ fn a_statement_in_another_space_does_not_bind() {
     let (_dir, md) = open_db();
     let db = md.db();
     let melanie = put_entity(db, "Melanie");
-    let m = MemoryId::pack(1, SessionId::DEFAULT.into(), 6);
+    let m = MemoryId::pack(1, SessionId::NONE.into(), 6);
     write_statement(
         db,
         m,

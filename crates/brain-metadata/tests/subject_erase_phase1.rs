@@ -161,7 +161,7 @@ fn store(keys: &Arc<Keys>) -> (tempfile::TempDir, MetadataDb) {
 fn mention(subject: SubjectId, memory: u128, at: u64, spelling: &str) -> MentionWrite {
     MentionWrite::named(
         subject,
-        SessionId::DEFAULT,
+        SessionId::NONE,
         MemoryId::from_raw(memory),
         at,
         spelling,
@@ -357,7 +357,7 @@ fn phase_1_drops_aids_for_subject_named_memories_with_or_without_mentions_once()
                 id,
                 NamespaceId::SYSTEM,
                 SpaceId::from(scope().space_id_bytes),
-                SessionId::DEFAULT,
+                SessionId::NONE,
                 id.slot(),
                 id.version(),
                 Some(MemorySubject::new(subject).unwrap()),
@@ -820,7 +820,7 @@ fn phase_1_unnames_the_statements_an_erased_subject_asserted() {
     let write = |value: &str, by: Option<SubjectId>| -> StatementId {
         let s = claim(subject, predicate, value, by);
         let wtxn = db.statement_write_txn().unwrap();
-        let id = statement_create(&wtxn, scope(), SessionId::DEFAULT, &s, NOW).unwrap();
+        let id = statement_create(&wtxn, scope(), SessionId::NONE, &s, NOW).unwrap();
         wtxn.commit().unwrap();
         id
     };

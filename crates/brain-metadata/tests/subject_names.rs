@@ -64,7 +64,7 @@ fn mention(
         memory,
         scope.namespace(),
         scope.space(),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         slot,
         0,
         None,
@@ -87,7 +87,7 @@ fn mention(
     )
     .unwrap();
     txn.commit().unwrap();
-    MentionWrite::named(subject, SessionId::DEFAULT, memory, NOW + slot, spelling)
+    MentionWrite::named(subject, SessionId::NONE, memory, NOW + slot, spelling)
 }
 
 fn check(db: &MetadataDb, scope: RowScope, keys: &Keys, stage: &str) -> Names {

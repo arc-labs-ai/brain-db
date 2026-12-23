@@ -103,11 +103,6 @@ pub const SESSIONS_TABLE: TableDefinition<'static, [u8; 28], SessionMetadata> =
 pub const SESSION_BY_SCOPE_TABLE: TableDefinition<'static, [u8; 36], ()> =
     TableDefinition::new("session_by_scope");
 
-/// The default session (`session_id = 0`). Present implicitly for every
-/// space; memories encoded without an explicit session land here. It is
-/// never deletable.
-pub const DEFAULT_SESSION_ID: u64 = 0;
-
 /// Build the 28-byte `(namespace, space, session)` record key.
 #[must_use]
 pub fn session_key(namespace_id: u32, space_id: [u8; 16], session_id: u64) -> [u8; 28] {

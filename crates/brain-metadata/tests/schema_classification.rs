@@ -60,7 +60,7 @@ fn put_anchor_entity(db: &redb::Database) -> EntityId {
         RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xAB; 16]),
         &Entity::new_active(id, EntityTypeId(1), "anchor".into(), "anchor".into(), T0),
         Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-        brain_core::SessionId::DEFAULT,
+        brain_core::SessionId::NONE,
         brain_core::MemoryId::from_raw(1),
         T0,
     )
@@ -79,12 +79,12 @@ fn write_statement(
     let pid = predicate_intern_or_get(&wtxn, DeclScope::base(predicate_ns), predicate_name, 0, T0)
         .unwrap();
     let scope = RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xAB; 16]);
-    let memory = MemoryId::pack(1, SessionId::DEFAULT.into(), 0);
+    let memory = MemoryId::pack(1, SessionId::NONE.into(), 0);
     let row = MemoryMetadata::new_active(
         memory,
         scope.namespace(),
         scope.space(),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         memory.slot(),
         memory.version(),
         None,
@@ -131,7 +131,7 @@ fn write_statement(
     let sid = statement_create(
         &wtxn,
         RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xAB; 16]),
-        brain_core::SessionId::DEFAULT,
+        brain_core::SessionId::NONE,
         &stmt,
         T0,
     )

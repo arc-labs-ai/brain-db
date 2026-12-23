@@ -1864,7 +1864,7 @@ mod tests {
         MentionContext {
             keys: k,
             subject: Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-            session: brain_core::SessionId::DEFAULT,
+            session: brain_core::SessionId::NONE,
             memory_id: brain_core::MemoryId::from_raw(1),
         }
     }
@@ -1978,7 +1978,7 @@ mod tests {
                     id,
                     scope.namespace(),
                     scope.space(),
-                    brain_core::SessionId::DEFAULT,
+                    brain_core::SessionId::NONE,
                     0,
                     0,
                     None,
@@ -2252,7 +2252,7 @@ mod tests {
                 test_scope(),
                 &existing,
                 Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 brain_core::MemoryId::from_raw(1),
                 1,
             )
@@ -2296,7 +2296,7 @@ mod tests {
                 test_scope(),
                 &existing,
                 Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 brain_core::MemoryId::from_raw(1),
                 1,
             )
@@ -2339,7 +2339,7 @@ mod tests {
                 test_scope(),
                 &full,
                 Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 brain_core::MemoryId::from_raw(1),
                 1,
             )
@@ -2386,7 +2386,7 @@ mod tests {
                 test_scope(),
                 &e,
                 Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 brain_core::MemoryId::from_raw(1),
                 1,
             )
@@ -2472,7 +2472,7 @@ mod tests {
                 test_scope(),
                 &target,
                 Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 brain_core::MemoryId::from_raw(1),
                 1,
             )
@@ -2483,7 +2483,7 @@ mod tests {
                 test_scope(),
                 &other,
                 Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 brain_core::MemoryId::from_raw(1),
                 1,
             )
@@ -2844,7 +2844,7 @@ mod tests {
             test_scope(),
             &person_apple,
             Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             brain_core::MemoryId::from_raw(1),
             1,
         )
@@ -3073,7 +3073,7 @@ mod tests {
             test_scope(),
             &ent,
             Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             brain_core::MemoryId::from_raw(1),
             1,
         )

@@ -99,7 +99,7 @@ fn seed_entity(
         scope,
         &entity,
         Some(FIXTURE_SUBJECT),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         MemoryId::from_raw(1),
         1,
     )
@@ -123,7 +123,7 @@ fn seed_statement(
     brain_metadata::statement::crud::statement_create(
         txn,
         scope,
-        SessionId::DEFAULT,
+        SessionId::NONE,
         &Statement::new_root(
             StatementId::new(),
             StatementKind::Fact,
@@ -189,7 +189,7 @@ fn build_fixture() -> PublishedSpace {
             id,
             fixture.namespace(),
             space,
-            SessionId::DEFAULT,
+            SessionId::NONE,
             slot,
             1,
             None,

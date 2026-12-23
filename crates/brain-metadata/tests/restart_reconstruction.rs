@@ -1077,7 +1077,7 @@ fn a_replayed_statement_is_readable_after_replay_and_after_a_clean_restart() {
         ),
         mention: MentionBody {
             subject: fixture_subject(),
-            session_id: SessionId::DEFAULT.raw(),
+            session_id: SessionId::NONE.raw(),
             memory_id: memory_id(1).to_be_bytes(),
             recorded_at_unix_nanos: T0,
             spelling: "Priya Patel".into(),
@@ -1187,7 +1187,7 @@ fn a_replayed_entitys_mention_is_readable_after_restart_when_the_store_holds_a_n
         row: EntityMetadata::new_identity(entity, scope(), brain_core::EntityTypeId::from(1), tag),
         mention: MentionBody {
             subject: fixture_subject(),
-            session_id: SessionId::DEFAULT.raw(),
+            session_id: SessionId::NONE.raw(),
             memory_id: memory_id(1).to_be_bytes(),
             recorded_at_unix_nanos: T0,
             spelling: "Priya Patel".into(),
@@ -1258,7 +1258,7 @@ fn a_replayed_entity_phase_rebuilds_its_mention() {
         row: EntityMetadata::new_identity(entity, scope(), brain_core::EntityTypeId::from(1), tag),
         mention: MentionBody {
             subject: fixture_subject(),
-            session_id: SessionId::DEFAULT.raw(),
+            session_id: SessionId::NONE.raw(),
             memory_id: memory_id(1).to_be_bytes(),
             recorded_at_unix_nanos: T0,
             spelling: "Priya Patel".into(),

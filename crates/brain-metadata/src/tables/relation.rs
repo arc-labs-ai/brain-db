@@ -757,7 +757,7 @@ pub fn metadata_from_relation(
         // Default session; `relation_create`/`relation_supersede` stamp the
         // real per-utterance session onto the row after building it (the
         // brain-core `Relation` carries no session slot).
-        session_id: brain_core::SessionId::DEFAULT.raw(),
+        session_id: brain_core::SessionId::NONE.raw(),
         from_tag: NodeRef::Entity(r.from_entity).tag(),
         from_bytes: r.from_entity.to_bytes(),
         to_tag: NodeRef::Entity(r.to_entity).tag(),
@@ -1106,7 +1106,7 @@ mod tests {
         assert!(row.has_properties());
         assert_eq!(row.scope(), test_scope());
         assert_eq!(row.entity_endpoints(), Some((r.from_entity, r.to_entity)));
-        assert_eq!(row.session(), brain_core::SessionId::DEFAULT);
+        assert_eq!(row.session(), brain_core::SessionId::NONE);
         let shape = relation_from_metadata(r.id, &row);
         assert_eq!(shape.relation_type, r.relation_type);
         assert!(

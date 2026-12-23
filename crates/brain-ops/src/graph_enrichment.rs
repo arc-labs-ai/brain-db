@@ -357,7 +357,7 @@ mod tests {
             scope(),
             &entity,
             Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-            SessionId::DEFAULT,
+            SessionId::NONE,
             brain_core::MemoryId::from_raw(1),
             1,
         )
@@ -453,7 +453,7 @@ mod tests {
             scope(),
             &entity,
             Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-            SessionId::DEFAULT,
+            SessionId::NONE,
             brain_core::MemoryId::from_raw(1),
             1,
         )

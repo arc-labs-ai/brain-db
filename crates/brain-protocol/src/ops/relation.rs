@@ -34,7 +34,7 @@ pub struct RelationCreateRequest {
     pub valid_from_unix_nanos: u64,
     pub valid_to_unix_nanos: u64,
     /// Optional conversation/run this relation belongs to. `0`
-    /// (`SessionId::DEFAULT`, the default when omitted) is the default
+    /// (`SessionId::NONE`, the default when omitted) is the default
     /// session. A grouping key, not an isolation boundary — the server
     /// stamps it onto the relation row for session-scoped read coherence.
     #[serde(default)]

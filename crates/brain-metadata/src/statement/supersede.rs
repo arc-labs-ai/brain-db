@@ -353,7 +353,7 @@ mod question_vector_tests {
             test_scope(),
             &entity,
             Some(crate::tables::entity_mention::FIXTURE_SUBJECT),
-            SessionId::DEFAULT,
+            SessionId::NONE,
             brain_core::MemoryId::from_raw(1),
             1_700_000_000_000_000_000,
         )
@@ -417,7 +417,7 @@ mod question_vector_tests {
 
     fn create(db: &mut crate::MetadataDb, statement: &Statement) {
         let wtxn = db.statement_write_txn().unwrap();
-        statement_create(&wtxn, test_scope(), SessionId::DEFAULT, statement, 1).unwrap();
+        statement_create(&wtxn, test_scope(), SessionId::NONE, statement, 1).unwrap();
         wtxn.commit().unwrap();
     }
 
@@ -458,7 +458,7 @@ mod question_vector_tests {
         let new = fresh_fact(subject, predicate, "new");
         let wtxn = db.statement_write_txn().unwrap();
         let returned =
-            statement_supersede(&wtxn, test_scope(), SessionId::DEFAULT, old.id, &new, 2).unwrap();
+            statement_supersede(&wtxn, test_scope(), SessionId::NONE, old.id, &new, 2).unwrap();
         wtxn.commit().unwrap();
 
         assert_eq!(returned, new.id);

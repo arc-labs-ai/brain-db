@@ -102,7 +102,7 @@ fn make_entity(db: &MetadataDb, name: &str) -> EntityId {
             NOW,
         ),
         Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         brain_core::MemoryId::from_raw(1),
         NOW,
     )
@@ -116,12 +116,12 @@ fn statement_for(
     predicate: brain_core::PredicateId,
     subject: EntityId,
 ) -> Statement {
-    let memory = MemoryId::pack(1, SessionId::DEFAULT.into(), 0);
+    let memory = MemoryId::pack(1, SessionId::NONE.into(), 0);
     let row = MemoryMetadata::new_active(
         memory,
         scope().namespace(),
         scope().space(),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         memory.slot(),
         memory.version(),
         None,
@@ -596,8 +596,8 @@ fn apply(
             let pid = predicate_intern_or_get(&w, DeclScope::base(NS), PREDICATES[name], 0, NOW)
                 .map_err(model_rejection)?;
             let s = statement_for(&w, pid, entities[0]);
-            let id = statement_create(&w, scope(), SessionId::DEFAULT, &s, NOW)
-                .map_err(model_rejection)?;
+            let id =
+                statement_create(&w, scope(), SessionId::NONE, &s, NOW).map_err(model_rejection)?;
             w.commit().unwrap();
             model.statements.push((id, qname(PREDICATES[name])));
             Ok(format!("sid={id:?} pid={}", pid.raw()))
@@ -614,7 +614,7 @@ fn apply(
                 &w,
                 scope(),
                 &RelationAttribution::Unattributed,
-                SessionId::DEFAULT,
+                SessionId::NONE,
                 &r,
                 NOW,
             )
@@ -639,7 +639,7 @@ fn apply(
             next.id = StatementId::new();
             drop(rtxn);
             let w = db.statement_write_txn().unwrap();
-            let id = statement_supersede(&w, scope(), SessionId::DEFAULT, old, &next, NOW)
+            let id = statement_supersede(&w, scope(), SessionId::NONE, old, &next, NOW)
                 .map_err(model_rejection)?;
             w.commit().unwrap();
             model.statements.push((id, written));
@@ -665,7 +665,7 @@ fn apply(
                 &w,
                 scope(),
                 &RelationAttribution::Unattributed,
-                SessionId::DEFAULT,
+                SessionId::NONE,
                 old,
                 &next,
                 NOW,
@@ -756,7 +756,7 @@ fn dropping_the_highest_numbered_predicate_then_declaring_a_new_one_leaves_old_r
         let w = db.statement_write_txn().unwrap();
         let p = predicate_intern_or_get(&w, DeclScope::base(NS), name, 0, NOW).unwrap();
         let s = statement_for(&w, p, subject);
-        let id = statement_create(&w, scope(), SessionId::DEFAULT, &s, NOW).unwrap();
+        let id = statement_create(&w, scope(), SessionId::NONE, &s, NOW).unwrap();
         w.commit().unwrap();
         model.statements.push((id, qname(name)));
     }
@@ -792,7 +792,7 @@ fn replacing_a_schema_that_redeclares_the_same_names_keeps_its_rows_named() {
     let sid = statement_create(
         &w,
         scope(),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         &statement_for(&w, p, subject),
         NOW,
     )
@@ -801,7 +801,7 @@ fn replacing_a_schema_that_redeclares_the_same_names_keeps_its_rows_named() {
         &w,
         scope(),
         &RelationAttribution::Unattributed,
-        SessionId::DEFAULT,
+        SessionId::NONE,
         &relation_for(r, subject, other),
         NOW,
     )

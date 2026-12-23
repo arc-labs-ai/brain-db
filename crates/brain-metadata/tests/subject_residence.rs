@@ -63,7 +63,7 @@ fn put_entity(db: &MetadataDb, scope: RowScope, id: EntityId, name: &str) {
         scope,
         &e,
         Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         MemoryId::from_raw(1),
         T0,
     )
@@ -117,7 +117,7 @@ fn refusal(
 ) -> (String, std::mem::Discriminant<StatementOpError>) {
     let s = claim(subject, predicate, "engineer");
     let wtxn = db.statement_write_txn().unwrap();
-    let err = statement_create(&wtxn, scope, SessionId::DEFAULT, &s, T0)
+    let err = statement_create(&wtxn, scope, SessionId::NONE, &s, T0)
         .expect_err("the write must be refused");
     drop(wtxn);
     (format!("{err}"), std::mem::discriminant(&err))
@@ -173,7 +173,7 @@ fn the_resident_space_may_still_claim_about_its_own_subject() {
 
     let s = claim(subject, predicate, "engineer");
     let wtxn = db.statement_write_txn().unwrap();
-    statement_create(&wtxn, space_a(), SessionId::DEFAULT, &s, T0).unwrap();
+    statement_create(&wtxn, space_a(), SessionId::NONE, &s, T0).unwrap();
     wtxn.commit().unwrap();
 
     let rtxn = db.read_txn().unwrap();
@@ -197,7 +197,7 @@ fn two_spaces_cannot_share_one_cell() {
     {
         let s = claim(subject, predicate, "engineer");
         let wtxn = db.statement_write_txn().unwrap();
-        statement_create(&wtxn, space_a(), SessionId::DEFAULT, &s, T0).unwrap();
+        statement_create(&wtxn, space_a(), SessionId::NONE, &s, T0).unwrap();
         wtxn.commit().unwrap();
     }
     {
@@ -205,7 +205,7 @@ fn two_spaces_cannot_share_one_cell() {
         let wtxn = db.statement_write_txn().unwrap();
         assert!(
             matches!(
-                statement_create(&wtxn, space_b(), SessionId::DEFAULT, &s, T0 + 1),
+                statement_create(&wtxn, space_b(), SessionId::NONE, &s, T0 + 1),
                 Err(StatementOpError::UnknownSubject(_)),
             ),
             "the second space's claim on the same cell is refused",

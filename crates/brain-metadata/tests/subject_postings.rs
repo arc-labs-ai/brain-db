@@ -58,7 +58,7 @@ fn put_entity(
         scope,
         &Entity::new_active(id, EntityType::PERSON_ID, name.into(), name.into(), NOW),
         Some(FIXTURE_SUBJECT),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         memory,
         NOW,
     )
@@ -81,7 +81,7 @@ fn put_claim(
         memory,
         scope.namespace(),
         scope.space(),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         memory.slot(),
         memory.version(),
         None,
@@ -133,7 +133,7 @@ fn put_claim(
     );
     claim.asserted_by = Some(FIXTURE_SUBJECT);
     let id = txn
-        .create_authored_fact(scope, SessionId::DEFAULT, &claim, keys, NOW)
+        .create_authored_fact(scope, SessionId::NONE, &claim, keys, NOW)
         .unwrap()
         .stored_id(claim.id);
     txn.commit().unwrap();

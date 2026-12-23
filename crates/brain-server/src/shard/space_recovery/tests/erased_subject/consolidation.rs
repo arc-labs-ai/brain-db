@@ -42,7 +42,7 @@ fn subject_consolidation(
             vector: Some(Box::new([0.5; brain_core::VECTOR_DIM])),
             kind: MemoryKind::Consolidated,
             salience: Salience::default(),
-            session_id: SessionId::DEFAULT,
+            session_id: SessionId::NONE,
             subject: Some(MemorySubject::new(subject()).unwrap()),
             tier: TrustTier::Observed,
             ingested_at: STEP_AT,

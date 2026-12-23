@@ -581,7 +581,7 @@ fn relative_event_keeps_civil_source_minute_and_prior_civil_day() {
     let memory = Memory {
         id: MemoryId::pack(0, 1, 0),
         space: SpaceId::new(),
-        session_id: SessionId::DEFAULT,
+        session_id: SessionId::NONE,
         kind: MemoryKind::Episodic,
         salience: Salience::default(),
         text: Some(text.into()),

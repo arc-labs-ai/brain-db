@@ -58,7 +58,7 @@ fn fixture() -> Fixture {
         scope,
         &Entity::new_active(subject, EntityTypeId(1), "ada".into(), "ada".into(), T0),
         Some(FIXTURE_SUBJECT),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         evidence,
         T0,
     )
@@ -132,7 +132,7 @@ impl Fixture {
         );
         s.valid_from_unix_nanos = Some(T0);
         let wtxn = self.db.statement_write_txn().unwrap();
-        statement_create(&wtxn, self.scope, SessionId::DEFAULT, &s, T0).unwrap();
+        statement_create(&wtxn, self.scope, SessionId::NONE, &s, T0).unwrap();
         wtxn.commit().unwrap();
         id
     }
@@ -656,7 +656,7 @@ fn constructors_enforce_bounds() {
         valid_from_unix_nanos: Some(2),
         valid_to_unix_nanos: None,
         extractor_id: ExtractorId::default(),
-        session_id: SessionId::DEFAULT,
+        session_id: SessionId::NONE,
         schema_version: 1,
     };
     let memories: Vec<_> = (1..=9)
@@ -820,7 +820,7 @@ impl Fixture {
             self.scope,
             &Entity::new_active(id, PERSON, name.into(), name.into(), T0),
             Some(FIXTURE_SUBJECT),
-            SessionId::DEFAULT,
+            SessionId::NONE,
             self.evidence,
             T0,
         )
@@ -888,7 +888,7 @@ impl Fixture {
             &wtxn,
             self.scope,
             &RelationAttribution::Unattributed,
-            SessionId::DEFAULT,
+            SessionId::NONE,
             &brain_core::Relation::new_root(
                 id,
                 relation_type,
@@ -1476,7 +1476,7 @@ fn entity_and_relation_constructors_enforce_bounds() {
         valid_from_unix_nanos: None,
         valid_to_unix_nanos: None,
         extractor_id: ExtractorId::default(),
-        session_id: SessionId::DEFAULT,
+        session_id: SessionId::NONE,
     };
     let memories: Vec<_> = (1..=9)
         .map(|slot| MemoryId::pack(f.namespace.raw(), slot, 1))

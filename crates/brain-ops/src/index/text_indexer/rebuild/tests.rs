@@ -194,7 +194,7 @@ fn put_entity(metadata: &mut MetadataDb, name: &str, type_id: EntityTypeId) -> E
         __ts(),
         &entity,
         Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-        brain_core::SessionId::DEFAULT,
+        brain_core::SessionId::NONE,
         brain_core::MemoryId::from_raw(1),
         1,
     )
@@ -281,7 +281,7 @@ fn create_statement(
         source,
         NS,
         home().space(),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         500,
         1,
         None,
@@ -331,7 +331,7 @@ fn create_statement(
     let created = wtxn
         .create_authored_fact(
             __ts(),
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             &stmt,
             metadata.entity_keys().unwrap(),
             0,
@@ -531,7 +531,7 @@ fn rebuild_statements_indexes_an_event_fact_with_a_source_citation() {
         .expect("statement transaction");
     wtxn.create_authored_fact(
         __ts(),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         &event,
         metadata.entity_keys().unwrap(),
         at,

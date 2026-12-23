@@ -112,14 +112,14 @@ fn put_memories(db: &MetadataDb, count: usize) -> Vec<MemoryId> {
         .map(|i| {
             let id = MemoryId::pack(
                 u16::try_from(i.checked_add(1).unwrap()).unwrap().into(),
-                SessionId::DEFAULT.into(),
+                SessionId::NONE.into(),
                 0,
             );
             let memory = MemoryMetadata::new_active(
                 id,
                 sc.namespace_id.into(),
                 sc.space_id_bytes.into(),
-                SessionId::DEFAULT,
+                SessionId::NONE,
                 id.slot(),
                 id.version(),
                 None,
@@ -159,7 +159,7 @@ fn put_entity(db: &MetadataDb, name: &str) -> EntityId {
             NOW,
         ),
         Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         brain_core::MemoryId::from_raw(1),
         NOW,
     )
@@ -244,7 +244,7 @@ fn create_fact(
         NOW,
         1,
     );
-    let id = statement_create(&wtxn, scope(), SessionId::DEFAULT, &s, NOW).unwrap();
+    let id = statement_create(&wtxn, scope(), SessionId::NONE, &s, NOW).unwrap();
     wtxn.commit().unwrap();
     id
 }
@@ -275,7 +275,7 @@ fn create_relation(
         &wtxn,
         scope(),
         &RelationAttribution::Unattributed,
-        SessionId::DEFAULT,
+        SessionId::NONE,
         &r,
         NOW,
     )

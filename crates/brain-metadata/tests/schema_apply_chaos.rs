@@ -37,12 +37,12 @@ const T0: u64 = 1_700_000_000_000_000_000;
 
 /// A resident source memory and its membership in the statement's scope.
 fn seed_memory(wtxn: &redb::WriteTransaction, scope: RowScope) -> MemoryId {
-    let memory = MemoryId::pack(1, SessionId::DEFAULT.into(), 0);
+    let memory = MemoryId::pack(1, SessionId::NONE.into(), 0);
     let row = MemoryMetadata::new_active(
         memory,
         scope.namespace(),
         scope.space(),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         memory.slot(),
         memory.version(),
         None,
@@ -318,7 +318,7 @@ fn aborted_extension_preserves_active_schema() {
                 T0,
             ),
             Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-            SessionId::DEFAULT,
+            SessionId::NONE,
             MemoryId::from_raw(1),
             T0,
         )
@@ -347,7 +347,7 @@ fn aborted_extension_preserves_active_schema() {
             T0,
             0,
         );
-        let sid = statement_create(&wtxn, scope, SessionId::DEFAULT, &statement, T0).unwrap();
+        let sid = statement_create(&wtxn, scope, SessionId::NONE, &statement, T0).unwrap();
         wtxn.commit().unwrap();
         sid
     };
@@ -558,7 +558,7 @@ fn seed_open_vocab_statement(db: &Database, name: &str) -> StatementId {
         T0,
         0,
     );
-    let sid = statement_create(&wtxn, scope, SessionId::DEFAULT, &statement, T0).unwrap();
+    let sid = statement_create(&wtxn, scope, SessionId::NONE, &statement, T0).unwrap();
     wtxn.commit().unwrap();
     sid
 }

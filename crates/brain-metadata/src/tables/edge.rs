@@ -1961,7 +1961,7 @@ mod tests {
                     mid(slot),
                     NamespaceId::from(owner.namespace_id),
                     owner.space(),
-                    SessionId::DEFAULT,
+                    SessionId::NONE,
                     slot,
                     1,
                     None,

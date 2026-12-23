@@ -1385,7 +1385,7 @@ mod traverse_tests {
                 None,
                 &MentionWrite::named(
                     FIXTURE_SUBJECT,
-                    SessionId::DEFAULT,
+                    SessionId::NONE,
                     MemoryId::from_raw(1),
                     1,
                     name,
@@ -1415,7 +1415,7 @@ mod traverse_tests {
                     &wtxn,
                     scope,
                     &RelationAttribution::Unattributed,
-                    SessionId::DEFAULT,
+                    SessionId::NONE,
                     &plan,
                     0,
                 )

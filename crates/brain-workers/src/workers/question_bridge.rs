@@ -355,7 +355,7 @@ mod tests {
             scope(),
             &e,
             Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-            SessionId::DEFAULT,
+            SessionId::NONE,
             brain_core::MemoryId::from_raw(1),
             1,
         )
@@ -427,7 +427,7 @@ mod tests {
         );
         s.valid_from_unix_nanos = Some(valid_from);
         let wtxn = db.statement_write_txn().unwrap();
-        let id = statement_create(&wtxn, scope(), SessionId::DEFAULT, &s, NOW).unwrap();
+        let id = statement_create(&wtxn, scope(), SessionId::NONE, &s, NOW).unwrap();
         wtxn.commit().unwrap();
         id
     }

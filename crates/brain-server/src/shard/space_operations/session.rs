@@ -52,6 +52,14 @@ impl SpaceOperations {
         request: SessionCreateRequest,
     ) -> Result<SessionCreateResponse, OpError> {
         caller.require(brain_metadata::api_keys::bits::ENCODE, "SESSION_CREATE")?;
+        if SessionId(request.session_id) == SessionId::NONE {
+            return Err(OpError::InvalidField {
+                field: "session_id".into(),
+                expected: Some("a nonzero session id".into()),
+                actual: Some("0".into()),
+                reason: "session_id 0 names no session".into(),
+            });
+        }
         if let Some(title) = &request.title {
             if title.len() > SESSION_TITLE_MAX_BYTES {
                 return Err(OpError::InvalidField {
@@ -205,7 +213,7 @@ pub struct PendingSessionForget {
 
 impl SpaceOperations {
     /// Drain and remove a session of the caller's exact generation.
-    /// Requires FORGET. The default session cannot be removed.
+    /// Requires FORGET. Session `0` is no session and is refused.
     pub async fn delete_session(
         self: Arc<Self>,
         caller: RequestCaller,
@@ -213,9 +221,9 @@ impl SpaceOperations {
     ) -> Result<SessionDeleteResponse, OpError> {
         caller.require(brain_metadata::api_keys::bits::FORGET, "SESSION_DELETE")?;
         let session = SessionId(request.session_id);
-        if session == SessionId::DEFAULT {
+        if session == SessionId::NONE {
             return Err(OpError::InvalidRequest(
-                "the default session (session_id = 0) is non-deletable".into(),
+                "session_id 0 names no session".into(),
             ));
         }
         let key = self.slot_key(&caller).await?;

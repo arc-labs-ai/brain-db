@@ -167,7 +167,7 @@ pub struct GraphRetrieverConfig {
     /// traversed, so a request scoped to one conversation receives a typed
     /// graph built only from that conversation's evidence.
     ///
-    /// `SessionId::DEFAULT` (`0`) is an ordinary member — listing it selects
+    /// `SessionId::NONE` (`0`) is an ordinary member — listing it selects
     /// exactly the rows carrying no session. It never means "every session".
     ///
     /// Entity rows carry no per-session identity (the same person appears
@@ -239,7 +239,7 @@ impl GraphRetrieverConfig {
 
     /// Whether the walk's session narrowing admits `session`. An empty
     /// narrowing admits every session; a non-empty one admits exactly its
-    /// listed members, `SessionId::DEFAULT` (`0`) among them.
+    /// listed members, `SessionId::NONE` (`0`) among them.
     #[must_use]
     pub fn admits_session(&self, session: u64) -> bool {
         self.session_ids.is_empty() || self.session_ids.contains(&session)

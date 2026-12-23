@@ -387,7 +387,7 @@ fn recover_rebuilds_statements_with_join() {
         memory,
         NS,
         home().space(),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         1,
         1,
         None,
@@ -423,7 +423,7 @@ fn recover_rebuilds_statements_with_join() {
         scope,
         alice,
         entity_type,
-        &MentionWrite::named(FIXTURE_SUBJECT, SessionId::DEFAULT, memory, 0, "Alice"),
+        &MentionWrite::named(FIXTURE_SUBJECT, SessionId::NONE, memory, 0, "Alice"),
     )
     .unwrap();
     let predicate = predicate_intern_or_get(&txn, DeclScope::base("brain"), "knows", 0, 0).unwrap();
@@ -451,7 +451,7 @@ fn recover_rebuilds_statements_with_join() {
         0,
         1,
     );
-    txn.create_authored_fact(scope, SessionId::DEFAULT, &statement, &keys, 1)
+    txn.create_authored_fact(scope, SessionId::NONE, &statement, &keys, 1)
         .unwrap();
     txn.commit().unwrap();
     drop(records);
@@ -499,7 +499,7 @@ fn commit_memory_row(txn: &redb::WriteTransaction) {
         memory,
         NS,
         home().space(),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         1,
         1,
         None,

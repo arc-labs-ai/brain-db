@@ -623,7 +623,7 @@ fn evidence_entry_by(
     EvidenceEntry::from_parts(
         MemoryId::pack(
             (memory_byte as u16).into(),
-            brain_core::SessionId::DEFAULT.into(),
+            brain_core::SessionId::NONE.into(),
             0,
         ),
         brain_core::SourceGroup::from_group_id(source_group_id),
@@ -854,13 +854,13 @@ mod tests {
 
     /// Evidence memories are resident in the statement's namespace and space.
     fn seed_evidence_memory(wtxn: &redb::WriteTransaction, slot: u32, created_at: u64) -> MemoryId {
-        let id = MemoryId::pack(slot, SessionId::DEFAULT.into(), 0);
+        let id = MemoryId::pack(slot, SessionId::NONE.into(), 0);
         let scope = __ts();
         let row = MemoryMetadata::new_active(
             id,
             scope.namespace(),
             scope.space(),
-            SessionId::DEFAULT,
+            SessionId::NONE,
             id.slot(),
             id.version(),
             None,
@@ -912,8 +912,8 @@ mod tests {
                 extracted_at,
             ),
             Some(FIXTURE_SUBJECT),
-            SessionId::DEFAULT,
-            MemoryId::pack(u32::from(n) + 1, SessionId::DEFAULT.into(), 0),
+            SessionId::NONE,
+            MemoryId::pack(u32::from(n) + 1, SessionId::NONE.into(), 0),
             extracted_at,
         )
         .unwrap();
@@ -929,8 +929,8 @@ mod tests {
                 extracted_at,
             ),
             Some(FIXTURE_SUBJECT),
-            SessionId::DEFAULT,
-            MemoryId::pack(u32::from(n) + 1, SessionId::DEFAULT.into(), 0),
+            SessionId::NONE,
+            MemoryId::pack(u32::from(n) + 1, SessionId::NONE.into(), 0),
             extracted_at,
         )
         .unwrap();
@@ -975,14 +975,8 @@ mod tests {
         if matches!(kind, StatementKind::Event) {
             s.event_at_unix_nanos = Some(extracted_at);
         }
-        let id = statement_create(
-            &wtxn,
-            __ts(),
-            brain_core::SessionId::DEFAULT,
-            &s,
-            extracted_at,
-        )
-        .unwrap();
+        let id =
+            statement_create(&wtxn, __ts(), brain_core::SessionId::NONE, &s, extracted_at).unwrap();
         wtxn.commit().unwrap();
         id
     }
@@ -1370,8 +1364,8 @@ mod tests {
                     extracted_at,
                 ),
                 Some(FIXTURE_SUBJECT),
-                SessionId::DEFAULT,
-                MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+                SessionId::NONE,
+                MemoryId::pack(1, SessionId::NONE.into(), 0),
                 extracted_at,
             )
             .unwrap();
@@ -1387,8 +1381,8 @@ mod tests {
                     extracted_at,
                 ),
                 Some(FIXTURE_SUBJECT),
-                SessionId::DEFAULT,
-                MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+                SessionId::NONE,
+                MemoryId::pack(1, SessionId::NONE.into(), 0),
                 extracted_at,
             )
             .unwrap();
@@ -1437,14 +1431,8 @@ mod tests {
                 extracted_at,
                 1,
             );
-            let id = statement_create(
-                &wtxn,
-                __ts(),
-                brain_core::SessionId::DEFAULT,
-                &s,
-                extracted_at,
-            )
-            .unwrap();
+            let id = statement_create(&wtxn, __ts(), brain_core::SessionId::NONE, &s, extracted_at)
+                .unwrap();
             wtxn.commit().unwrap();
             id
         };

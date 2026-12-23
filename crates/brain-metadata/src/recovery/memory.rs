@@ -5432,7 +5432,7 @@ mod tests {
             seed_statement_with_evidence(
                 &db,
                 scope,
-                SessionId::DEFAULT,
+                SessionId::NONE,
                 memory(2),
                 memory_id,
                 FORGOT_AT - 1,
@@ -5483,7 +5483,7 @@ mod tests {
             let identity = pin.identity();
             let scope = RowScope::new(NAMESPACE, identity.space());
             let memory_id = memory(1);
-            seed_statement_with_evidence(&db, scope, SessionId::DEFAULT, memory(2), memory_id, AT);
+            seed_statement_with_evidence(&db, scope, SessionId::NONE, memory(2), memory_id, AT);
             let write = db.write_txn().unwrap();
             crate::test_support::fixture_entity_types(&write, NAMESPACE.raw());
             let relation_type = relation_type_intern(
@@ -5514,7 +5514,7 @@ mod tests {
                     scope,
                     &entity,
                     Some(FIXTURE_SUBJECT),
-                    SessionId::DEFAULT,
+                    SessionId::NONE,
                     memory(2),
                     AT,
                 )
@@ -5536,7 +5536,7 @@ mod tests {
                 &write,
                 scope,
                 &RelationAttribution::Unattributed,
-                SessionId::DEFAULT,
+                SessionId::NONE,
                 &relation,
                 AT,
             )
@@ -7190,7 +7190,7 @@ mod tests {
             memory_id,
             namespace,
             space,
-            SessionId::DEFAULT,
+            SessionId::NONE,
             memory_id.slot(),
             memory_id.version(),
             None,
@@ -8065,7 +8065,7 @@ mod tests {
             memory_id,
             namespace,
             space,
-            SessionId::DEFAULT,
+            SessionId::NONE,
             memory_id.slot(),
             memory_id.version(),
             None,
@@ -8178,7 +8178,7 @@ mod tests {
             memory_id,
             namespace,
             space,
-            SessionId::DEFAULT,
+            SessionId::NONE,
             memory_id.slot(),
             memory_id.version(),
             None,

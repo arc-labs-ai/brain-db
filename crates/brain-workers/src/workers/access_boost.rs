@@ -314,12 +314,12 @@ mod tests {
         namespace: NamespaceId,
         salience: f32,
     ) -> MemoryId {
-        let mid = MemoryId::pack(n.into(), SessionId::DEFAULT.into(), 0);
+        let mid = MemoryId::pack(n.into(), SessionId::NONE.into(), 0);
         let row = MemoryMetadata::new_active(
             mid,
             namespace,
             SpaceId::default(),
-            SessionId::DEFAULT,
+            SessionId::NONE,
             mid.slot(),
             mid.version(),
             None,

@@ -1882,7 +1882,7 @@ mod tests {
                 id,
                 NamespaceId::SYSTEM,
                 self.scope.space(),
-                SessionId::DEFAULT,
+                SessionId::NONE,
                 id.slot(),
                 id.version(),
                 subject.map(|subject| MemorySubject::new(subject).unwrap()),

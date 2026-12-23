@@ -268,7 +268,7 @@ fn plant_memory(
 }
 
 /// `plant_memory` for the space lanes, where the slot version and the session
-/// never vary: version 1, the default session.
+/// never vary: version 1, no session.
 fn plant_space_memory(
     metadata: &MetadataDb,
     slot: u64,
@@ -3331,7 +3331,7 @@ fn statement_wall_fixture() -> (
                 1,
             ),
             Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-            SessionId::DEFAULT,
+            SessionId::NONE,
             brain_core::MemoryId::from_raw(1),
             1,
         )
@@ -3351,7 +3351,7 @@ fn statement_wall_fixture() -> (
             1,
             1,
         );
-        brain_metadata::statement::crud::statement_create(&wtxn, scope, SessionId::DEFAULT, &st, 1)
+        brain_metadata::statement::crud::statement_create(&wtxn, scope, SessionId::NONE, &st, 1)
             .unwrap();
         wtxn.commit().unwrap();
         ids.push(st.id);
@@ -3476,7 +3476,7 @@ fn statement_session_fixture() -> (
             1,
         ),
         Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         brain_core::MemoryId::from_raw(1),
         1,
     )

@@ -615,7 +615,7 @@ mod tests {
 
     fn ids(n: usize) -> Vec<MemoryId> {
         (0..n)
-            .map(|i| MemoryId::pack((i as u16).into(), SessionId::DEFAULT.into(), 0))
+            .map(|i| MemoryId::pack((i as u16).into(), SessionId::NONE.into(), 0))
             .collect()
     }
 
@@ -931,7 +931,7 @@ mod tests {
         let entries: Vec<EvidenceEntry> = (0..12)
             .map(|i| {
                 EvidenceEntry::from_parts(
-                    MemoryId::pack(i, SessionId::DEFAULT.into(), 0),
+                    MemoryId::pack(i, SessionId::NONE.into(), 0),
                     SourceGroup::from_group_id(u64::from(i) + 100),
                     0.5 + (i as f32) * 0.01,
                     1_700_000_000 + i as u64,

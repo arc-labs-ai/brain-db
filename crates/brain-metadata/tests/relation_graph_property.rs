@@ -66,7 +66,7 @@ fn make_entity(db: &MetadataDb, name: &str) -> EntityId {
         scope(),
         &e,
         Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         brain_core::MemoryId::from_raw(1),
         T0,
     )
@@ -126,7 +126,7 @@ fn try_create(db: &MetadataDb, r: &Relation) {
         &wtxn,
         scope(),
         &RelationAttribution::Unattributed,
-        SessionId::DEFAULT,
+        SessionId::NONE,
         r,
         T0,
     ) {
@@ -317,7 +317,7 @@ proptest! {
         let r = fresh_rel(sym, a, b, true);
         let sym_id = {
             let wtxn = db.write_txn().unwrap();
-            let id = relation_create(&wtxn, scope(), &RelationAttribution::Unattributed, SessionId::DEFAULT, &r, T0).unwrap();
+            let id = relation_create(&wtxn, scope(), &RelationAttribution::Unattributed, SessionId::NONE, &r, T0).unwrap();
             wtxn.commit().unwrap();
             id
         };
@@ -343,7 +343,7 @@ proptest! {
         {
             let wtxn = db.write_txn().unwrap();
             let mirror_id =
-                relation_create(&wtxn, scope(), &RelationAttribution::Unattributed, SessionId::DEFAULT, &mirror, T0).unwrap();
+                relation_create(&wtxn, scope(), &RelationAttribution::Unattributed, SessionId::NONE, &mirror, T0).unwrap();
             wtxn.commit().unwrap();
             prop_assert_eq!(mirror_id, sym_id, "(B,A) did not dedup onto (A,B)");
         }
@@ -356,7 +356,7 @@ proptest! {
         let ar = fresh_rel(asym, a, b, false);
         let asym_id = {
             let wtxn = db.write_txn().unwrap();
-            let id = relation_create(&wtxn, scope(), &RelationAttribution::Unattributed, SessionId::DEFAULT, &ar, T0).unwrap();
+            let id = relation_create(&wtxn, scope(), &RelationAttribution::Unattributed, SessionId::NONE, &ar, T0).unwrap();
             wtxn.commit().unwrap();
             id
         };
@@ -532,7 +532,7 @@ fn symmetric_bookend_visible_from_both_sides() {
             &wtxn,
             scope(),
             &RelationAttribution::Unattributed,
-            SessionId::DEFAULT,
+            SessionId::NONE,
             &r,
             T0,
         )

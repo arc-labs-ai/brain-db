@@ -228,7 +228,7 @@ fn a_knowledge_space_entity_is_created_and_its_mention_names_no_subject() {
         &db,
         &keys,
         knowledge_scope(),
-        &MentionWrite::tenant_named(SessionId::DEFAULT, MemoryId::from_raw(1), NOW, "Acme Corp"),
+        &MentionWrite::tenant_named(SessionId::NONE, MemoryId::from_raw(1), NOW, "Acme Corp"),
     );
 
     assert_eq!(rendered_name(&db, &keys, id).as_deref(), Some("Acme Corp"));
@@ -266,7 +266,7 @@ fn a_knowledge_space_mention_refuses_a_subject_and_an_ordinary_one_takes_a_tenan
         person(),
         &MentionWrite::named(
             alice(),
-            SessionId::DEFAULT,
+            SessionId::NONE,
             MemoryId::from_raw(1),
             NOW,
             "Acme Corp",
@@ -289,7 +289,7 @@ fn a_knowledge_space_mention_refuses_a_subject_and_an_ordinary_one_takes_a_tenan
         &own_db,
         &own_keys,
         own_scope(),
-        &MentionWrite::tenant_named(SessionId::DEFAULT, MemoryId::from_raw(1), NOW, "Acme Corp"),
+        &MentionWrite::tenant_named(SessionId::NONE, MemoryId::from_raw(1), NOW, "Acme Corp"),
     );
     assert_eq!(
         rendered_name(&own_db, &own_keys, id).as_deref(),
@@ -322,18 +322,13 @@ fn a_knowledge_space_relation_refuses_a_subject_and_an_ordinary_one_refuses_tena
         &db,
         &keys,
         knowledge_scope(),
-        &MentionWrite::tenant_named(
-            SessionId::DEFAULT,
-            MemoryId::from_raw(1),
-            NOW,
-            "Priya Patel",
-        ),
+        &MentionWrite::tenant_named(SessionId::NONE, MemoryId::from_raw(1), NOW, "Priya Patel"),
     );
     let to = name_it(
         &db,
         &keys,
         knowledge_scope(),
-        &MentionWrite::tenant_named(SessionId::DEFAULT, MemoryId::from_raw(1), NOW, "Acme Corp"),
+        &MentionWrite::tenant_named(SessionId::NONE, MemoryId::from_raw(1), NOW, "Acme Corp"),
     );
 
     let wtxn = db.write_txn().unwrap();
@@ -344,7 +339,7 @@ fn a_knowledge_space_relation_refuses_a_subject_and_an_ordinary_one_refuses_tena
             subject: alice(),
             keys: keys.as_ref(),
         },
-        SessionId::DEFAULT,
+        SessionId::NONE,
         &relation(ty, from, to, 1),
         NOW,
     );
@@ -359,7 +354,7 @@ fn a_knowledge_space_relation_refuses_a_subject_and_an_ordinary_one_refuses_tena
         &RelationAttribution::Tenant {
             keys: keys.as_ref(),
         },
-        SessionId::DEFAULT,
+        SessionId::NONE,
         &relation(ty, from, to, 1),
         NOW,
     );
@@ -406,19 +401,14 @@ fn two_spaces() -> TwoSpaces {
         &db,
         &keys,
         knowledge_scope(),
-        &MentionWrite::tenant_named(
-            SessionId::DEFAULT,
-            MemoryId::from_raw(1),
-            NOW,
-            "Priya Patel",
-        ),
+        &MentionWrite::tenant_named(SessionId::NONE, MemoryId::from_raw(1), NOW, "Priya Patel"),
     );
     let k_to = name_it(
         &db,
         &keys,
         knowledge_scope(),
         &MentionWrite::tenant_named(
-            SessionId::DEFAULT,
+            SessionId::NONE,
             MemoryId::from_raw(1),
             NOW + SEC,
             "Acme Corp",
@@ -445,7 +435,7 @@ fn two_spaces() -> TwoSpaces {
         own_scope(),
         &MentionWrite::named(
             alice(),
-            SessionId::DEFAULT,
+            SessionId::NONE,
             MemoryId::from_raw(2),
             NOW,
             "Priya Patel",
@@ -457,7 +447,7 @@ fn two_spaces() -> TwoSpaces {
         own_scope(),
         &MentionWrite::named(
             alice(),
-            SessionId::DEFAULT,
+            SessionId::NONE,
             MemoryId::from_raw(2),
             NOW + SEC,
             "Acme Corp",
@@ -749,7 +739,7 @@ fn a_space_sealed_payload_is_not_presentable_as_a_subjects_own() {
             subject: None,
             properties: Some(&properties),
         },
-        SessionId::DEFAULT,
+        SessionId::NONE,
         &relation(ty, w.own_entity, w.own_entity, 9),
         NOW,
     );

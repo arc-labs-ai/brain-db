@@ -971,7 +971,7 @@ mod tests {
             __ts(),
             &ent,
             Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             brain_core::MemoryId::from_raw(1),
             1,
         )

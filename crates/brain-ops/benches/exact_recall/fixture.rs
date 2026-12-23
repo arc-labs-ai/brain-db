@@ -308,7 +308,7 @@ impl SeededSpace {
                 vector: Some(Box::new(unit_vector())),
                 kind: MemoryKind::Episodic,
                 salience: Salience::default(),
-                session_id: SessionId::DEFAULT,
+                session_id: SessionId::NONE,
                 subject: None,
                 tier: TrustTier::Observed,
                 ingested_at: 11 + step,
@@ -392,7 +392,7 @@ fn seed(
                     id,
                     NamespaceId(NAMESPACE),
                     identity.space(),
-                    SessionId::DEFAULT,
+                    SessionId::NONE,
                     id.slot(),
                     id.version(),
                     subject,
@@ -438,7 +438,7 @@ fn seed_fact(db: &MetadataDb, scope: RowScope, keys: &GenerationReadKeys) {
     let txn = db.statement_write_txn().unwrap();
     let source = memory_id(WITNESS_SLOT);
     let entity = EntityId::new();
-    let session = SessionId::DEFAULT;
+    let session = SessionId::NONE;
     entity_put(
         &txn,
         keys,

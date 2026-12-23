@@ -596,7 +596,7 @@ pub fn statement_cell_read(
 /// List the statements extracted within one session, narrowed by
 /// `filter`'s row predicates and `extra`.
 ///
-/// `session` names exactly one session. [`SessionId::DEFAULT`] selects the
+/// `session` names exactly one session. [`SessionId::NONE`] selects the
 /// statements carrying no session and nothing else; every other value
 /// selects that session and nothing else. No value means "every session" —
 /// a caller wanting the whole space calls [`statement_list`] instead.
@@ -1041,7 +1041,7 @@ mod tests {
             source,
             NamespaceId::SYSTEM,
             SpaceId::from(scope.space_id_bytes),
-            SessionId::DEFAULT,
+            SessionId::NONE,
             1,
             1,
             Some(MemorySubject::new(FIXTURE_SUBJECT).unwrap()),
@@ -1078,7 +1078,7 @@ mod tests {
             test_scope(),
             &e,
             Some(crate::tables::entity_mention::FIXTURE_SUBJECT),
-            SessionId::DEFAULT,
+            SessionId::NONE,
             brain_core::MemoryId::from_raw(1),
             T0,
         )
@@ -1137,7 +1137,7 @@ mod tests {
     }
 
     fn create(db: &crate::MetadataDb, s: &Statement) -> StatementId {
-        create_in_session(db, SessionId::DEFAULT, s)
+        create_in_session(db, SessionId::NONE, s)
     }
 
     fn create_in_session(db: &crate::MetadataDb, session: SessionId, s: &Statement) -> StatementId {
@@ -1216,15 +1216,9 @@ mod tests {
         for i in 1..5u64 {
             let next = fact(subj, pred, make_entity(&db, &format!("obj{i}")), 0.9);
             let wtxn = db.statement_write_txn().unwrap();
-            latest = statement_supersede(
-                &wtxn,
-                test_scope(),
-                SessionId::DEFAULT,
-                latest,
-                &next,
-                T0 + i,
-            )
-            .unwrap();
+            latest =
+                statement_supersede(&wtxn, test_scope(), SessionId::NONE, latest, &next, T0 + i)
+                    .unwrap();
             wtxn.commit().unwrap();
         }
 
@@ -1324,7 +1318,7 @@ mod tests {
             let id = statement_supersede(
                 &wtxn,
                 test_scope(),
-                SessionId::DEFAULT,
+                SessionId::NONE,
                 victim,
                 &replacement,
                 T0,
@@ -1580,7 +1574,7 @@ mod tests {
         );
         let default_id = create_in_session(
             &db,
-            SessionId::DEFAULT,
+            SessionId::NONE,
             &fact(
                 subject,
                 predicate,
@@ -1627,7 +1621,7 @@ mod tests {
         );
         let _none = create_in_session(
             &db,
-            SessionId::DEFAULT,
+            SessionId::NONE,
             &fact(subject, predicate, make_entity(&db, "none"), 0.9),
         );
         let rtxn = db.read_txn().unwrap();
@@ -1657,14 +1651,14 @@ mod tests {
         );
         let none = create_in_session(
             &db,
-            SessionId::DEFAULT,
+            SessionId::NONE,
             &fact(subject, predicate, make_entity(&db, "untagged"), 0.9),
         );
         let rtxn = db.read_txn().unwrap();
         let rows = statement_list_in_session(
             &rtxn,
             test_scope(),
-            SessionId::DEFAULT,
+            SessionId::NONE,
             &history_filter(None, None),
             &StatementPageExtra::default(),
         )

@@ -129,7 +129,7 @@ fn make_entity(metadata: &SharedMetadataDb, name: &str, created: u64) -> EntityI
         __ts(),
         &e,
         Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-        brain_core::SessionId::DEFAULT,
+        brain_core::SessionId::NONE,
         brain_core::MemoryId::from_raw(1),
         // The MENTION's `recorded_at`, which is what the GC grace is measured
         // from: an entity row holds no timestamp, so the `created` passed to
@@ -187,7 +187,7 @@ fn seed_subject_statement(
         1,
     );
     let wtxn = metadata.statement_write_txn().unwrap();
-    statement_create(&wtxn, __ts(), brain_core::SessionId::DEFAULT, &s, created).unwrap();
+    statement_create(&wtxn, __ts(), brain_core::SessionId::NONE, &s, created).unwrap();
     wtxn.commit().unwrap();
     id
 }

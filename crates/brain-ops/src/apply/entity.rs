@@ -567,7 +567,7 @@ mod tests {
             id,
             ty: EntityType::PERSON_ID,
             subject: Some(FIXTURE_SUBJECT),
-            session: brain_core::SessionId::DEFAULT,
+            session: brain_core::SessionId::NONE,
             canonical: name.into(),
             attributes: EntityAttributes::empty(),
             created_at_unix_nanos: NOW,
@@ -631,7 +631,7 @@ mod tests {
         let phase = Phase::UpdateEntity {
             id,
             subject: Some(FIXTURE_SUBJECT),
-            session: brain_core::SessionId::DEFAULT,
+            session: brain_core::SessionId::NONE,
             spelling: "Alice Liddell".into(),
             attributes_blob: Vec::new(),
             at_unix_nanos: NOW + 1_000,
@@ -660,7 +660,7 @@ mod tests {
         let phase = Phase::RenameEntity {
             id,
             subject: Some(FIXTURE_SUBJECT),
-            session: brain_core::SessionId::DEFAULT,
+            session: brain_core::SessionId::NONE,
             new_spelling: "Alicia".into(),
             at_unix_nanos: NOW + 1_000,
         };
@@ -736,7 +736,7 @@ mod tests {
         let phase = Phase::UpdateEntity {
             id,
             subject: Some(FIXTURE_SUBJECT),
-            session: brain_core::SessionId::DEFAULT,
+            session: brain_core::SessionId::NONE,
             spelling: "Mallory".into(),
             attributes_blob: Vec::new(),
             at_unix_nanos: NOW + 1_000,
@@ -767,7 +767,7 @@ mod tests {
         let phase = Phase::RenameEntity {
             id,
             subject: Some(FIXTURE_SUBJECT),
-            session: brain_core::SessionId::DEFAULT,
+            session: brain_core::SessionId::NONE,
             new_spelling: "Mallory".into(),
             at_unix_nanos: NOW + 1_000,
         };
@@ -913,7 +913,7 @@ mod tests {
         let update = Phase::UpdateEntity {
             id: retired,
             subject: Some(FIXTURE_SUBJECT),
-            session: brain_core::SessionId::DEFAULT,
+            session: brain_core::SessionId::NONE,
             spelling: "Retired Update".into(),
             attributes_blob: Vec::new(),
             at_unix_nanos: NOW + 3,
@@ -921,7 +921,7 @@ mod tests {
         let rename = Phase::RenameEntity {
             id: source,
             subject: Some(FIXTURE_SUBJECT),
-            session: brain_core::SessionId::DEFAULT,
+            session: brain_core::SessionId::NONE,
             new_spelling: "Merged Rename".into(),
             at_unix_nanos: NOW + 4,
         };

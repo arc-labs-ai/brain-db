@@ -1367,7 +1367,7 @@ mod tests {
             test_scope(),
             &e,
             Some(crate::tables::entity_mention::FIXTURE_SUBJECT),
-            SessionId::DEFAULT,
+            SessionId::NONE,
             brain_core::MemoryId::from_raw(1),
             T0,
         )
@@ -1440,7 +1440,7 @@ mod tests {
 
     fn write(db: &crate::MetadataDb, s: &Statement, now: u64) -> StatementId {
         let wtxn = db.statement_write_txn().unwrap();
-        let id = statement_create(&wtxn, test_scope(), SessionId::DEFAULT, s, now).unwrap();
+        let id = statement_create(&wtxn, test_scope(), SessionId::NONE, s, now).unwrap();
         wtxn.commit().unwrap();
         id
     }
@@ -2013,7 +2013,7 @@ mod tests {
             ExtractorId::from(0),
         )]);
         let txn = db.statement_write_txn().unwrap();
-        insert_current(&txn, scope, SessionId::DEFAULT, &later, T0 + 1).unwrap();
+        insert_current(&txn, scope, SessionId::NONE, &later, T0 + 1).unwrap();
         txn.commit().unwrap();
         let check = |expected: fn(usize) -> u64| {
             assert_statement_counts(&db, identity, &memories, expected);
@@ -2088,8 +2088,8 @@ mod tests {
             let mut later = claim(subj, pred, "berlin", TrustTier::Observed, writer);
             later.evidence = citing(&[3, 4, 5, 6, 7, 8]);
             later.extracted_at_unix_nanos = T0 + 1;
-            insert_current(&wtxn, scope, SessionId::DEFAULT, &earlier, T0).unwrap();
-            insert_current(&wtxn, scope, SessionId::DEFAULT, &later, T0 + 1).unwrap();
+            insert_current(&wtxn, scope, SessionId::NONE, &earlier, T0).unwrap();
+            insert_current(&wtxn, scope, SessionId::NONE, &later, T0 + 1).unwrap();
             wtxn.commit().unwrap();
             let earlier_before = load(&db, earlier.id);
             let later_before = load(&db, later.id);
@@ -2399,7 +2399,7 @@ mod tests {
         let ending = crate::statement::crud::statement_create_resolved(
             &wtxn,
             test_scope(),
-            SessionId::DEFAULT,
+            SessionId::NONE,
             s,
             now,
         )

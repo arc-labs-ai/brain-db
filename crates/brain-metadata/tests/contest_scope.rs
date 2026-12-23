@@ -88,7 +88,7 @@ fn make_subject(db: &MetadataDb, scope: RowScope, name: &str) -> EntityId {
         scope,
         &e,
         Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         MemoryId::from_raw(1),
         T0,
     )
@@ -149,8 +149,8 @@ fn contest_the_cell(
     let first = claim(subject, predicate, values.0, 1);
     let second = claim(subject, predicate, values.1, 2);
     let wtxn = db.statement_write_txn().unwrap();
-    statement_create(&wtxn, scope, SessionId::DEFAULT, &first, T0).unwrap();
-    statement_create(&wtxn, scope, SessionId::DEFAULT, &second, T0 + 1).unwrap();
+    statement_create(&wtxn, scope, SessionId::NONE, &first, T0).unwrap();
+    statement_create(&wtxn, scope, SessionId::NONE, &second, T0 + 1).unwrap();
     wtxn.commit().unwrap();
     (first.id, second.id)
 }
@@ -288,7 +288,7 @@ fn a_single_valued_cell_takes_new_claims_into_its_open_dispute_until_resolution(
 
     let wtxn = db.statement_write_txn().unwrap();
     assert_eq!(
-        statement_create(&wtxn, scope, SessionId::DEFAULT, &c, T0 + 2).unwrap(),
+        statement_create(&wtxn, scope, SessionId::NONE, &c, T0 + 2).unwrap(),
         c.id
     );
     wtxn.commit().unwrap();
@@ -321,7 +321,7 @@ fn a_single_valued_cell_takes_new_claims_into_its_open_dispute_until_resolution(
     next.tier = TrustTier::Asserted;
     let wtxn = db.statement_write_txn().unwrap();
     assert_eq!(
-        statement_create(&wtxn, scope, SessionId::DEFAULT, &next, T0 + 4).unwrap(),
+        statement_create(&wtxn, scope, SessionId::NONE, &next, T0 + 4).unwrap(),
         next.id
     );
     wtxn.commit().unwrap();

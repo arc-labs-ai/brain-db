@@ -11,7 +11,7 @@ use brain_core::{
 #[test]
 fn public_types_construct() {
     let _ = SpaceId::new();
-    let _ = SessionId::DEFAULT;
+    let _ = SessionId::NONE;
     let _ = SessionId(42);
     let _ = RequestId::new();
     let _ = TxnId::new();

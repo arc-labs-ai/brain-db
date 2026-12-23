@@ -110,7 +110,7 @@ fn seed_entity(txn: &redb::WriteTransaction, scope: RowScope, id: u32, name: &st
     let id = EntityId::from_bytes((u128::from(id) + 1).to_be_bytes());
     let mention = MentionWrite {
         subject: Some(FIXTURE_SUBJECT),
-        session: SessionId::DEFAULT,
+        session: SessionId::NONE,
         memory_id: MemoryId::from_raw(1),
         recorded_at_unix_nanos: 1,
         payload: MentionPayload::new(name, AttributeIntent::Set(Vec::new())),
@@ -177,7 +177,7 @@ fn seed_statement(
     );
     txn.create_authored_fact(
         scope,
-        SessionId::DEFAULT,
+        SessionId::NONE,
         &statement,
         &fixture_entity_keys(),
         1,
@@ -205,7 +205,7 @@ fn seed_relation(
         txn,
         scope,
         &RelationAttribution::Unattributed,
-        SessionId::DEFAULT,
+        SessionId::NONE,
         &Relation::new_root(
             RelationId::new(),
             relation_type,

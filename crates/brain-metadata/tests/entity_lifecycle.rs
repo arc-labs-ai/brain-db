@@ -86,7 +86,7 @@ fn seed_memories(db: &MetadataDb, memories: impl IntoIterator<Item = u128>) {
                 id,
                 scope().namespace(),
                 scope().space(),
-                SessionId::DEFAULT,
+                SessionId::NONE,
                 0,
                 0,
                 None,
@@ -181,7 +181,7 @@ fn bob() -> SubjectId {
 fn mention(subject: SubjectId, memory: u128, at: u64, spelling: &str) -> MentionWrite {
     MentionWrite::named(
         subject,
-        SessionId::DEFAULT,
+        SessionId::NONE,
         MemoryId::from_raw(memory),
         at,
         spelling,
@@ -198,7 +198,7 @@ fn entity_get_returns_updated_attributes_and_the_original_name() {
     let id = EntityId::new();
     let create = MentionWrite {
         subject: Some(alice()),
-        session: SessionId::DEFAULT,
+        session: SessionId::NONE,
         memory_id: MemoryId::from_raw(0),
         recorded_at_unix_nanos: NOW,
         payload: MentionPayload::new("Priya Patel", AttributeIntent::Set(b"A".to_vec())),
@@ -306,7 +306,7 @@ fn empty_attribute_update_survives_rename_live_and_on_wal_replay() {
     let at = |offset| NOW + offset * SEC;
     let mention_body = |offset, spelling: &str, attributes: &[u8]| MentionBody {
         subject: alice().to_bytes(),
-        session_id: SessionId::DEFAULT.raw(),
+        session_id: SessionId::NONE.raw(),
         memory_id: MemoryId::from_raw(0).to_be_bytes(),
         recorded_at_unix_nanos: at(offset),
         spelling: spelling.to_owned(),
@@ -523,7 +523,7 @@ fn repeated_spelling_after_an_alias_keeps_canonical_name_live_and_on_wal_replay(
     let scope = scope();
     let body = |memory, offset: u64, spelling: &str| MentionBody {
         subject: alice().to_bytes(),
-        session_id: SessionId::DEFAULT.raw(),
+        session_id: SessionId::NONE.raw(),
         memory_id: MemoryId::from_raw(memory).to_be_bytes(),
         recorded_at_unix_nanos: NOW + offset * SEC,
         spelling: spelling.to_owned(),
@@ -824,7 +824,7 @@ impl MentionHistory {
         for &(memory, offset, spelling, attributes) in sightings {
             let mention = MentionBody {
                 subject: alice().to_bytes(),
-                session_id: SessionId::DEFAULT.raw(),
+                session_id: SessionId::NONE.raw(),
                 memory_id: history_memory(memory).to_be_bytes(),
                 recorded_at_unix_nanos: NOW + offset,
                 spelling: spelling.to_owned(),
@@ -1784,7 +1784,7 @@ fn a_surviving_statement_keeps_a_nameless_row_alive_and_does_not_become_unsuppor
     statement_create(
         &wtxn,
         scope(),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         &fact(&wtxn, statement_id, id, predicate, MemoryId::from_raw(7)),
         NOW,
     )
@@ -1897,7 +1897,7 @@ fn an_entity_cited_only_by_a_voided_claim_is_collectable() {
     statement_create(
         &wtxn,
         scope(),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         &fact(&wtxn, statement_id, id, predicate, MemoryId::from_raw(7)),
         NOW,
     )
@@ -2110,7 +2110,7 @@ fn erasing_one_contributor_loses_exactly_the_edges_that_subject_asserted() {
         &wtxn,
         scope(),
         &RelationAttribution::Unattributed,
-        SessionId::DEFAULT,
+        SessionId::NONE,
         &shared,
         NOW,
     )
@@ -2123,7 +2123,7 @@ fn erasing_one_contributor_loses_exactly_the_edges_that_subject_asserted() {
         &wtxn,
         scope(),
         &RelationAttribution::Unattributed,
-        SessionId::DEFAULT,
+        SessionId::NONE,
         &alices_only,
         NOW,
     )
@@ -2208,7 +2208,7 @@ fn fact(
         evidence,
         scope().namespace(),
         scope().space(),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         evidence.slot(),
         evidence.version(),
         None,

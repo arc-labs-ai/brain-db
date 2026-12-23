@@ -795,13 +795,13 @@ fn entity_edits(fixture: &Fixture, records: &mut Vec<Sealed>, commit: bool) {
     push(Sealed::Space(subject_entity(fixture)));
     let update = SpaceEditOp::EntityUpdate {
         id: EntityId::from_bytes(ACME),
-        session: SessionId::DEFAULT,
+        session: SessionId::NONE,
         spellings: EntitySpellings::new(vec![EntitySpelling::new("Acme").unwrap()], None).unwrap(),
     };
     push(Sealed::Edit(subject_edit(fixture, EDITS[0], update)));
     let rename = SpaceEditOp::EntityRename {
         id: EntityId::from_bytes(ACME),
-        session: SessionId::DEFAULT,
+        session: SessionId::NONE,
         spelling: EntitySpelling::new("Acme Inc").unwrap(),
     };
     push(Sealed::Edit(subject_edit(fixture, EDITS[1], rename)));
@@ -870,7 +870,7 @@ fn entity_edit_of_a_never_admitted_subject_still_refuses() {
         EDITS[0],
         SpaceEditOp::EntityRename {
             id: EntityId::from_bytes(ACME),
-            session: SessionId::DEFAULT,
+            session: SessionId::NONE,
             spelling: EntitySpelling::new("Acme").unwrap(),
         },
     );

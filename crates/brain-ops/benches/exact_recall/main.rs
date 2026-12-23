@@ -132,7 +132,7 @@ mod linux {
             },
             max_results: MAX_RESULTS,
             confidence_threshold: 0.0,
-            session_filter: Some(vec![u64::from(brain_core::SessionId::DEFAULT)]),
+            session_filter: Some(vec![u64::from(brain_core::SessionId::NONE)]),
             age_bound_unix_nanos: None,
             as_of_record_time_unix_nanos: None,
             kinds: Vec::new(),

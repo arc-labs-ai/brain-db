@@ -170,7 +170,7 @@ pub struct StatementCreateRequest {
     pub event_at_unix_nanos: u64,
     pub schema_version: u32,
     /// Optional conversation/run this statement belongs to. `0`
-    /// (`SessionId::DEFAULT`, the default when omitted) is the default
+    /// (`SessionId::NONE`, the default when omitted) is the default
     /// session. A grouping key, not an isolation boundary — the server
     /// stamps it onto the statement row so a session-scoped RECALL shows
     /// this statement alongside its session's memories.
@@ -1126,7 +1126,7 @@ mod tests_resp {
     use smallvec::SmallVec;
 
     fn mem(byte: u16) -> MemoryId {
-        MemoryId::pack(byte.into(), SessionId::DEFAULT.into(), 0)
+        MemoryId::pack(byte.into(), SessionId::NONE.into(), 0)
     }
 
     fn sample_statement(object: StatementObject) -> Statement {
@@ -1272,7 +1272,7 @@ mod tests_resp {
 
     #[test]
     fn wire_evidence_uses_the_authenticated_source_group() {
-        let memory = MemoryId::pack(1, SessionId::DEFAULT.into(), 7);
+        let memory = MemoryId::pack(1, SessionId::NONE.into(), 7);
         let wire = EvidenceRefWire::Inline(vec![memory.to_be_bytes()]);
         let alice =
             brain_core::WriterChannel::delegated(7, 70, SubjectRef::Entity(EntityId::new()));

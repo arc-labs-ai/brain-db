@@ -180,7 +180,7 @@ fn seed_causal_statement(
         __ts(),
         &entity,
         Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-        brain_core::SessionId::DEFAULT,
+        brain_core::SessionId::NONE,
         brain_core::MemoryId::from_raw(1),
         1,
     )
@@ -215,14 +215,8 @@ fn seed_causal_statement(
         now,
         1,
     );
-    statement_create(
-        &wtxn,
-        __ts(),
-        brain_core::SessionId::DEFAULT,
-        &statement,
-        now,
-    )
-    .expect("statement_create");
+    statement_create(&wtxn, __ts(), brain_core::SessionId::NONE, &statement, now)
+        .expect("statement_create");
     drop(statement);
     wtxn.commit().unwrap();
     sid

@@ -243,7 +243,7 @@ mod tests {
             id,
             scope.namespace(),
             scope.space(),
-            SessionId::DEFAULT,
+            SessionId::NONE,
             id.slot(),
             id.version(),
             None,
@@ -284,7 +284,7 @@ mod tests {
             test_scope(),
             &e,
             Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             brain_core::MemoryId::from_raw(1),
             1,
         )
@@ -326,7 +326,7 @@ mod tests {
                 extracted_at_unix_nanos: NOW,
                 is_stateful: false,
                 event_at_unix_nanos: None,
-                session_id: SessionId::DEFAULT,
+                session_id: SessionId::NONE,
                 polarity: brain_core::Polarity::Affirmed,
                 tier: brain_core::TrustTier::Observed,
                 writer: brain_core::WriterChannel::first_party(1),
@@ -379,7 +379,7 @@ mod tests {
                 test_scope(),
                 &e,
                 Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-                brain_core::SessionId::DEFAULT,
+                brain_core::SessionId::NONE,
                 brain_core::MemoryId::from_raw(1),
                 1,
             )
@@ -408,7 +408,7 @@ mod tests {
                 extractor_id: ExtractorId::from(12),
                 is_symmetric: false,
                 extracted_at_unix_nanos: NOW,
-                session_id: SessionId::DEFAULT,
+                session_id: SessionId::NONE,
                 subject: Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
             };
             let rid = relation_create_internal(&wtxn, test_scope(), &payload, None).unwrap();

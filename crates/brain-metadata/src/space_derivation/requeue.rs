@@ -824,7 +824,7 @@ mod tests {
             id,
             NamespaceId::from(7),
             scope().space(),
-            SessionId::DEFAULT,
+            SessionId::NONE,
             slot,
             1,
             None,

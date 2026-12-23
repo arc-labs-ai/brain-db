@@ -107,7 +107,7 @@ fn consolidated_memory(
             vector: Some(Box::new([0.4; brain_core::VECTOR_DIM])),
             kind: MemoryKind::Consolidated,
             salience: Salience::default(),
-            session_id: SessionId::DEFAULT,
+            session_id: SessionId::NONE,
             subject: None,
             tier: TrustTier::Observed,
             ingested_at: STEP_AT,

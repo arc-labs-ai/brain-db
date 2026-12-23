@@ -82,7 +82,7 @@ fn make_entity_in(db: &MetadataDb, at: RowScope, name: &str) -> EntityId {
         at,
         &e,
         Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         brain_core::MemoryId::from_raw(1),
         T0,
     )
@@ -148,7 +148,7 @@ fn add_edge(
         &wtxn,
         scope(),
         &RelationAttribution::Unattributed,
-        SessionId::DEFAULT,
+        SessionId::NONE,
         &r,
         T0,
     );
@@ -208,9 +208,8 @@ fn write_fact(
     );
     s.valid_from_unix_nanos = Some(T0);
     let wtxn = db.statement_write_txn().unwrap();
-    let id =
-        brain_metadata::statement::statement_create(&wtxn, scope(), SessionId::DEFAULT, &s, T0)
-            .unwrap();
+    let id = brain_metadata::statement::statement_create(&wtxn, scope(), SessionId::NONE, &s, T0)
+        .unwrap();
     wtxn.commit().unwrap();
     id
 }
@@ -370,7 +369,7 @@ fn dropping_the_volatile_keyword_clears_the_flag() {
     let sid = brain_metadata::statement::statement_create(
         &wtxn,
         scope(),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         &statement,
         T0,
     )
@@ -501,7 +500,7 @@ fn the_hierarchy_keyword_reaches_the_stored_row() {
             scope(),
             &place,
             Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
-            SessionId::DEFAULT,
+            SessionId::NONE,
             brain_core::MemoryId::from_raw(1),
             T0,
         )

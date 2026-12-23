@@ -66,7 +66,7 @@ fn make_test_entity(metadata: &MetadataDb, name: &str) -> EntityId {
         EntityType::PERSON_ID,
         &MentionWrite::named(
             FIXTURE_SUBJECT,
-            brain_core::SessionId::DEFAULT,
+            brain_core::SessionId::NONE,
             MemoryId::from(0u128),
             1_700_000_000_000_000_000,
             name,
@@ -134,7 +134,7 @@ fn make_test_statement(
     let id = statement_create(
         &wtxn,
         test_scope(),
-        brain_core::SessionId::DEFAULT,
+        brain_core::SessionId::NONE,
         &s,
         1_700_000_000_000_000_001,
     )

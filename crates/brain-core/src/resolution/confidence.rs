@@ -139,7 +139,7 @@ mod tests {
 
     fn evi(confidence: f32, timestamp_unix_nanos: u64) -> EvidenceEntry {
         EvidenceEntry::from_parts(
-            MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+            MemoryId::pack(1, SessionId::NONE.into(), 0),
             crate::SourceGroup::from_group_id(1),
             confidence,
             timestamp_unix_nanos,
@@ -245,7 +245,7 @@ mod proptests {
     fn evi_strategy() -> impl Strategy<Value = EvidenceEntry> {
         (0.0f32..=1.0f32, 0u64..2_000_000_000_000_000_000u64).prop_map(|(c, ts)| {
             EvidenceEntry::from_parts(
-                MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+                MemoryId::pack(1, SessionId::NONE.into(), 0),
                 crate::SourceGroup::from_group_id(1),
                 c,
                 ts,
@@ -256,7 +256,7 @@ mod proptests {
 
     fn evi_at(confidence: f32, timestamp_unix_nanos: u64) -> EvidenceEntry {
         EvidenceEntry::from_parts(
-            MemoryId::pack(1, SessionId::DEFAULT.into(), 0),
+            MemoryId::pack(1, SessionId::NONE.into(), 0),
             crate::SourceGroup::from_group_id(1),
             confidence,
             timestamp_unix_nanos,

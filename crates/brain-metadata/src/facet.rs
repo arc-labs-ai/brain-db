@@ -939,7 +939,7 @@ mod tests {
     fn put(db: &crate::MetadataDb, scope: RowScope, statements: &[Statement]) {
         let wtxn = db.statement_write_txn().unwrap();
         for statement in statements {
-            crate::statement::write_statement_rows(&wtxn, scope, SessionId::DEFAULT, statement)
+            crate::statement::write_statement_rows(&wtxn, scope, SessionId::NONE, statement)
                 .unwrap();
         }
         wtxn.commit().unwrap();

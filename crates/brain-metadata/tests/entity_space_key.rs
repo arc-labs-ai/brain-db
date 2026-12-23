@@ -129,7 +129,7 @@ fn refusal(err: &KeystoreError) -> String {
 fn mention(subject: SubjectId, memory: u128, at: u64, spelling: &str) -> MentionWrite {
     MentionWrite::named(
         subject,
-        SessionId::DEFAULT,
+        SessionId::NONE,
         MemoryId::from_raw(memory),
         at,
         spelling,
