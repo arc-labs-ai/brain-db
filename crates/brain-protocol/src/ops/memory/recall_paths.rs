@@ -18,10 +18,14 @@ use crate::{WireMemoryId, WireUuid};
 
 /// Most paths one recall frame carries: the frame's capped-collection bound.
 pub const MAX_PATHS: usize = MAX_FACETS;
-/// Most relations one path crosses.
+/// Most relations one path crosses: a wire-format bound, like every capped
+/// list of the frame. A decoder refuses a longer path, so one path's bytes
+/// are bounded by this many edges of [`MAX_EDGE_MEMORIES`] quotes each, and
+/// the walk refuses a chain deeper than a path can be sent.
 pub const MAX_PATH_EDGES: usize = 8;
-/// Most evidence memories one path edge lists.
-pub const MAX_EDGE_MEMORIES: usize = 2;
+/// Most evidence memories one path edge lists: an edge is a claim, and lists
+/// its citing memories as a recalled claim does.
+pub const MAX_EDGE_MEMORIES: usize = super::hit_evidence::MAX_LISTED_CLAIM_SOURCES;
 
 /// The subject a path starts from.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

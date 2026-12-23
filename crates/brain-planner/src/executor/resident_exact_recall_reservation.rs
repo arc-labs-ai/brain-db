@@ -81,6 +81,8 @@ impl PageReservation {
     /// Adds each walk memory `ranks` does not hold below every candidate in
     /// it, in place order, with no lane vote. Returns how many were added.
     pub fn admit_walk(&self, ranks: &mut Vec<FusedItem>) -> usize {
+        // With no lane candidate the floor is one rank-one vote's fused
+        // score under the fusion constant, the most any single vote adds.
         let mut floor = ranks
             .iter()
             .map(|item| item.fused_score)
@@ -92,6 +94,8 @@ impl PageReservation {
             if ranks.iter().any(|item| item.id == id) {
                 continue;
             }
+            // Halving keeps each admitted memory above zero and strictly
+            // below the one before it, in place order, with no scale of its own.
             floor /= 2.0;
             ranks.push(FusedItem {
                 id,
