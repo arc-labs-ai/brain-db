@@ -4,7 +4,7 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 
 use brain_core::{NamespaceId, SpaceId};
-use brain_metadata::{PlacementState, PublishedSpaceRecords, SpacePlacements};
+use brain_metadata::{PlacementState, PublishedSpaceRecords, SpacePlacements, SpaceSummaries};
 use brain_ops::OpError;
 
 use super::errors::unavailable;
@@ -22,6 +22,8 @@ impl SpaceOperations {
     /// has no history eligible for maintenance, and neither has a space whose
     /// storage failed its repair check: that space refuses every operation,
     /// its fault was reported when it was recorded, and its history waits.
+    /// A closed generation whose summary holds no expired history is left
+    /// closed: a pass opens only the spaces it has work in.
     pub async fn expire_history(
         self: &Arc<Self>,
         namespace: NamespaceId,
@@ -30,6 +32,13 @@ impl SpaceOperations {
         budget: NonZeroUsize,
     ) -> Result<usize, OpError> {
         let key = SlotKey::new(namespace, space)?;
+        if self.registry.resident(key).is_none()
+            && self
+                .closed_without_expired_history(namespace, space, now)
+                .await
+        {
+            return Ok(0);
+        }
         match self
             .submit(
                 key,
@@ -72,6 +81,52 @@ impl SpaceOperations {
             }
             result => result,
         }
+    }
+}
+
+impl SpaceOperations {
+    /// Whether the active generation of `space` is closed with a summary
+    /// that holds no history past its age limit at `now`, read from the
+    /// namespace control store without opening the space. Any other state,
+    /// and a control store that cannot be read here, answers `false` and is
+    /// left to the open, which reports its own failure.
+    async fn closed_without_expired_history(
+        self: &Arc<Self>,
+        namespace: NamespaceId,
+        space: SpaceId,
+        now: u64,
+    ) -> bool {
+        let stores = self.stores.clone();
+        let retention = self.registry.history_retention();
+        let span = tracing::Span::current();
+        brain_blocking::spawn(move || {
+            span.in_scope(|| {
+                let Some(paths) = stores.catalog().lookup(namespace) else {
+                    return false;
+                };
+                let Ok(control) = stores.get(namespace) else {
+                    return false;
+                };
+                let placement = SpacePlacements::new(control.db(), paths.uuid(), NonZeroU64::MIN)
+                    .and_then(|placements| placements.lookup(space));
+                let Ok(Some(placement)) = placement else {
+                    return false;
+                };
+                if !matches!(placement.state(), PlacementState::Active(_)) {
+                    return false;
+                }
+                SpaceSummaries::new(control.db())
+                    .read(&[placement.intent().identity()])
+                    .is_ok_and(|summaries| {
+                        summaries
+                            .into_iter()
+                            .flatten()
+                            .next()
+                            .is_some_and(|summary| !summary.holds_expired_history(retention, now))
+                    })
+            })
+        })
+        .await
     }
 }
 
@@ -339,6 +394,121 @@ mod tests {
                         })
                         .unwrap();
                     drop((slot, published));
+                    owner.close().await;
+                    assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
+                    Ok(())
+                })
+                .await
+                .expect("history expiry fixture timed out");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn history_expiry_leaves_a_closed_space_closed_until_its_oldest_history_is_due() {
+        let (root, keys, caller) = published_encode_fixture();
+        glommio::LocalExecutorBuilder::default()
+            .spawn(move || async move {
+                glommio::timer::timeout(Duration::from_secs(15), async move {
+                    let shard_root = root.path().join("0");
+                    let paths = ShardPaths::at(&shard_root);
+                    let shared = Arc::new(MetadataDb::open(paths.metadata_db()).unwrap());
+                    let stores = NamespaceStores::try_new(shared, &shard_root).unwrap();
+                    let retention = HistoryRetention::new(
+                        NonZeroU32::new(100).unwrap(),
+                        NonZeroU64::new(10).unwrap(),
+                    );
+                    let (wal, drain) = channel_wal_sink();
+                    let make_owner = || {
+                        Arc::new(
+                            SpaceOperations::new(
+                                stores.clone(),
+                                Some(Arc::clone(&keys)),
+                                wal.clone(),
+                                RedbCommittedWatermark::new(),
+                            )
+                            .unwrap()
+                            .with_history_retention(retention)
+                            .unwrap(),
+                        )
+                    };
+                    let seed_owner = make_owner();
+                    let key = seed_owner.slot_key(&caller).await.unwrap();
+                    let namespace = key.namespace();
+                    let seed = seed_owner
+                        .published(key, JobClass::Foreground, None)
+                        .await
+                        .unwrap();
+                    // History stamped 5 and 10: due once `now` passes 15, then 20.
+                    seed.records()
+                        .try_write(seed.identity())
+                        .unwrap()
+                        .resident()
+                        .commit_with_records(seed.placement(), unavailable, |_, txn| {
+                            for slot in 1..=2 {
+                                append_history(
+                                    &txn,
+                                    MemoryId::pack(namespace.raw(), slot, 1),
+                                    5 * slot,
+                                    slot,
+                                    &[HistoryEvent {
+                                        change: HistoryChange::Stored,
+                                        by_memory: None,
+                                        actor: None,
+                                    }],
+                                    retention,
+                                )
+                                .unwrap();
+                            }
+                            txn.commit().unwrap();
+                            Ok(())
+                        })
+                        .unwrap();
+                    drop(seed);
+                    seed_owner.close().await;
+
+                    let budget = NonZeroUsize::new(2).unwrap();
+                    let owner = make_owner();
+                    for now in [0, 10, 15] {
+                        assert_eq!(
+                            owner
+                                .expire_history(namespace, key.space(), now, budget)
+                                .await
+                                .unwrap(),
+                            0
+                        );
+                        assert!(
+                            owner.registry.resident(key).is_none(),
+                            "nothing is due at {now}, so the space stays closed"
+                        );
+                    }
+                    assert_eq!(
+                        owner
+                            .expire_history(namespace, key.space(), 16, budget)
+                            .await
+                            .unwrap(),
+                        1
+                    );
+                    assert!(
+                        owner.registry.resident(key).is_some(),
+                        "due history opens the space"
+                    );
+                    owner.close().await;
+
+                    let owner = make_owner();
+                    assert_eq!(
+                        owner
+                            .expire_history(namespace, key.space(), 20, budget)
+                            .await
+                            .unwrap(),
+                        0
+                    );
+                    assert!(
+                        owner.registry.resident(key).is_none(),
+                        "the close recorded the next oldest stamp, which is not yet due"
+                    );
                     owner.close().await;
                     assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
                     Ok(())

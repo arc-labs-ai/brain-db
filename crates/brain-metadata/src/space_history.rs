@@ -196,6 +196,13 @@ impl HistoryRetention {
     fn cutoff(self, now: u64) -> u64 {
         now.saturating_sub(self.max_age_nanos.get())
     }
+
+    /// Whether an entry stamped `stamp` is past its age limit at `now`, the
+    /// rule [`prune_history`] removes by.
+    #[must_use]
+    pub fn has_expired(self, stamp: u64, now: u64) -> bool {
+        stamp < self.cutoff(now)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -744,6 +751,18 @@ pub fn prune_history(
     Ok(removed)
 }
 
+/// The stamp of the generation's oldest retained history entry, from its
+/// age index; `None` when it retains none.
+pub fn oldest_history_stamp(txn: &ReadTransaction) -> Result<Option<u64>, HistoryStoreError> {
+    let age = match txn.open_table(AGE) {
+        Ok(age) => age,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let oldest = age.first()?.map(|(key, _)| key.value().0 .0);
+    Ok(oldest)
+}
+
 /// Reads share the exact-space transaction used to inspect authoritative rows.
 pub struct HistorySnapshot {
     entries: ReadOnlyTable<&'static [u8], &'static [u8]>,
@@ -950,6 +969,66 @@ mod tests {
     use super::*;
     use brain_core::EdgeKind;
     use redb::{Database, ReadableDatabase};
+
+    #[test]
+    fn the_oldest_retained_stamp_is_due_exactly_when_prune_would_remove_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::create(dir.path().join("history.redb")).unwrap();
+        let retention =
+            HistoryRetention::new(NonZeroU32::new(24).unwrap(), NonZeroU64::new(10).unwrap());
+        let oldest = |db: &Database| oldest_history_stamp(&db.begin_read().unwrap()).unwrap();
+        assert_eq!(oldest(&db), None, "a store that never held history");
+
+        let txn = db.begin_write().unwrap();
+        initialize_history(&txn).unwrap();
+        txn.commit().unwrap();
+        assert_eq!(oldest(&db), None, "an empty age index");
+
+        let txn = db.begin_write().unwrap();
+        for (slot, stamp) in [(1, 7), (2, 3), (3, 12)] {
+            let stored = HistoryEvent {
+                change: HistoryChange::Stored,
+                by_memory: None,
+                actor: None,
+            };
+            append_history(
+                &txn,
+                MemoryId::pack(7, slot, 1),
+                stamp,
+                slot,
+                &[stored],
+                retention,
+            )
+            .unwrap();
+        }
+        txn.commit().unwrap();
+        assert_eq!(oldest(&db), Some(3));
+
+        for now in [3, 13, 14, 17, 18, 22, 23] {
+            let txn = db.begin_write().unwrap();
+            let before = oldest_history_stamp_in(&txn);
+            let removed = prune_history(&txn, retention, now, NonZeroUsize::MIN).unwrap();
+            txn.abort().unwrap();
+            let due = before.is_some_and(|stamp| retention.has_expired(stamp, now));
+            assert_eq!(removed == 1, due, "now {now}, oldest {before:?}");
+        }
+
+        let txn = db.begin_write().unwrap();
+        assert_eq!(
+            prune_history(&txn, retention, 17, NonZeroUsize::new(8).unwrap()).unwrap(),
+            1
+        );
+        txn.commit().unwrap();
+        assert_eq!(oldest(&db), Some(7), "a prune advances the oldest stamp");
+    }
+
+    fn oldest_history_stamp_in(txn: &WriteTransaction) -> Option<u64> {
+        txn.open_table(AGE)
+            .unwrap()
+            .first()
+            .unwrap()
+            .map(|(key, _)| key.value().0 .0)
+    }
 
     #[test]
     fn memories_history_timeline_visits() {

@@ -1,4 +1,7 @@
 //! Native SPACE_LIST over a real placement catalog and keystore.
+//!
+//! Every test runs with two namespace stores and three resident spaces per
+//! shard, so a test's second namespace is admitted beside its first.
 
 #![cfg(target_os = "linux")]
 
@@ -97,6 +100,7 @@ fn refused_field(response: ResponseBody) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lists_created_spaces_and_excludes_retired_spaces_across_restart() {
+    support_harness::install_multi_namespace_bounds();
     let data = tempfile::tempdir().expect("isolated data directory");
     let server = start_with_real_keystore(data.path()).await;
     let mut client = Client::connect(&server, &[TENANT]).await;
@@ -129,6 +133,7 @@ async fn lists_created_spaces_and_excludes_retired_spaces_across_restart() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lists_only_the_callers_namespace() {
+    support_harness::install_multi_namespace_bounds();
     let data = tempfile::tempdir().expect("isolated data directory");
     let server = start_with_real_keystore(data.path()).await;
     let mut first = Client::connect(&server, &[TENANT]).await;
@@ -163,6 +168,7 @@ async fn create_numbered_space(client: &mut Client, index: usize) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pages_cross_their_boundaries_without_gaps_or_duplicates() {
+    support_harness::install_multi_namespace_bounds();
     let data = tempfile::tempdir().expect("isolated data directory");
     let server = start_with_real_keystore(data.path()).await;
     let mut client = Client::connect(&server, &[TENANT]).await;
@@ -271,6 +277,7 @@ fn by_name<'a>(rows: &'a [SpaceView], name: &str) -> &'a SpaceView {
 /// reopens the space and the next listing shows it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn closed_spaces_are_listed_without_opening_them() {
+    support_harness::install_multi_namespace_bounds();
     let data = tempfile::tempdir().expect("isolated data directory");
     let server = start_with_real_keystore(data.path()).await;
     let mut client = Client::connect(&server, &[TENANT]).await;
@@ -347,6 +354,7 @@ async fn closed_spaces_are_listed_without_opening_them() {
 /// or a string no space can have.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn named_spaces_page_and_refuse_a_bad_list() {
+    support_harness::install_multi_namespace_bounds();
     let data = tempfile::tempdir().expect("isolated data directory");
     let server = start_with_real_keystore(data.path()).await;
     let mut client = Client::connect(&server, &[TENANT]).await;

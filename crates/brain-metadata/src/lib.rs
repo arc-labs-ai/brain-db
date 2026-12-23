@@ -358,9 +358,10 @@ pub use space_forget_cascade::{
     SpaceForgetRevert, SpaceForgetTransition, SpaceMemoryState,
 };
 pub use space_history::{
-    append_history, prune_history, HistoryActor, HistoryChange, HistoryEntry, HistoryEvent,
-    HistoryForgetMode, HistoryLinkKey, HistoryLinkState, HistoryPage, HistoryPosition,
-    HistoryRelation, HistoryRetention, HistorySection, HistorySnapshot, HistoryStoreError,
+    append_history, oldest_history_stamp, prune_history, HistoryActor, HistoryChange, HistoryEntry,
+    HistoryEvent, HistoryForgetMode, HistoryLinkKey, HistoryLinkState, HistoryPage,
+    HistoryPosition, HistoryRelation, HistoryRetention, HistorySection, HistorySnapshot,
+    HistoryStoreError,
 };
 pub use space_link::{
     apply_space_link_in_txn, check_consolidation_sources, check_space_link,

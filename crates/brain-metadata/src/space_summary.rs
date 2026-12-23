@@ -8,10 +8,16 @@
 //! generation's registry row. A generation with no summary — resident, or
 //! last stopped without a close — is read from its own records.
 //!
+//! A summary also holds the stamp of the generation's oldest retained
+//! history entry, so history expiry leaves a closed generation closed until
+//! that entry is due.
+//!
 //! A summary is keyed like its space's placement and removed in the same
 //! transaction as that placement.
 
 use brain_storage::SpaceIdentity;
+
+use crate::HistoryRetention;
 use redb::{
     Database, Durability, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction,
 };
@@ -21,7 +27,8 @@ type Key = [u8; 32];
 const SUMMARIES: TableDefinition<'static, &'static Key, &'static [u8]> =
     TableDefinition::new("space_summaries");
 /// generation (16) | created (8) | last active (8) | memories (8) | sessions (4)
-const FIXED_LEN: usize = 44;
+/// | holds history (1) | oldest history stamp (8)
+const FIXED_LEN: usize = 53;
 
 /// The registry row a SPACE_LIST row shows for one space generation.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -31,6 +38,7 @@ pub struct SpaceSummary {
     last_active_unix_nanos: u64,
     memory_count: u64,
     session_count: u32,
+    oldest_history_stamp: Option<u64>,
 }
 
 impl SpaceSummary {
@@ -41,6 +49,7 @@ impl SpaceSummary {
         last_active_unix_nanos: u64,
         memory_count: u64,
         session_count: u32,
+        oldest_history_stamp: Option<u64>,
     ) -> Self {
         Self {
             space,
@@ -48,7 +57,16 @@ impl SpaceSummary {
             last_active_unix_nanos,
             memory_count,
             session_count,
+            oldest_history_stamp,
         }
+    }
+
+    /// Whether the generation retains a history entry past its age limit at
+    /// `now`: the only state in which history expiry has work in it.
+    #[must_use]
+    pub fn holds_expired_history(&self, retention: HistoryRetention, now: u64) -> bool {
+        self.oldest_history_stamp
+            .is_some_and(|stamp| retention.has_expired(stamp, now))
     }
 
     /// The space string the registry holds; empty for a key-bound space
@@ -201,6 +219,8 @@ fn encode(identity: SpaceIdentity, summary: &SpaceSummary) -> Vec<u8> {
     bytes.extend(summary.last_active_unix_nanos.to_be_bytes());
     bytes.extend(summary.memory_count.to_be_bytes());
     bytes.extend(summary.session_count.to_be_bytes());
+    bytes.push(u8::from(summary.oldest_history_stamp.is_some()));
+    bytes.extend(summary.oldest_history_stamp.unwrap_or(0).to_be_bytes());
     bytes.extend(summary.space.as_bytes());
     bytes
 }
@@ -224,6 +244,11 @@ fn decode(
     };
     let mut sessions = [0; 4];
     sessions.copy_from_slice(&bytes[40..44]);
+    let oldest_history_stamp = match bytes[44] {
+        0 => None,
+        1 => Some(u64_at(45)),
+        _ => return Err(SpaceSummaryError::Corrupt),
+    };
     let space = std::str::from_utf8(&bytes[FIXED_LEN..])
         .map_err(|_| SpaceSummaryError::Corrupt)?
         .to_owned();
@@ -233,6 +258,7 @@ fn decode(
         last_active_unix_nanos: u64_at(24),
         memory_count: u64_at(32),
         session_count: u32::from_be_bytes(sessions),
+        oldest_history_stamp,
     }))
 }
 
@@ -253,7 +279,7 @@ mod tests {
     }
 
     fn summary(space: &str, memories: u64) -> SpaceSummary {
-        SpaceSummary::new(space.into(), 10, 20, memories, 3)
+        SpaceSummary::new(space.into(), 10, 20, memories, 3, Some(memories))
     }
 
     fn database() -> (tempfile::TempDir, Database) {
@@ -308,6 +334,32 @@ mod tests {
             summaries.read(&[identity(1, 1), identity(2, 1)]).unwrap(),
             [None, None]
         );
+    }
+
+    #[test]
+    fn a_summary_holds_expired_history_only_once_its_oldest_entry_is_due() {
+        let (_dir, db) = database();
+        let summaries = SpaceSummaries::new(&db);
+        let none = SpaceSummary::new("empty".into(), 1, 2, 0, 0, None);
+        let held = SpaceSummary::new("held".into(), 1, 2, 4, 0, Some(30));
+        summaries
+            .record(&[
+                (identity(1, 1), none.clone()),
+                (identity(2, 1), held.clone()),
+            ])
+            .unwrap();
+        assert_eq!(
+            summaries.read(&[identity(1, 1), identity(2, 1)]).unwrap(),
+            [Some(none.clone()), Some(held.clone())]
+        );
+
+        let retention = HistoryRetention::new(
+            std::num::NonZeroU32::MIN,
+            std::num::NonZeroU64::new(10).unwrap(),
+        );
+        assert!(!none.holds_expired_history(retention, u64::MAX));
+        assert!(!held.holds_expired_history(retention, 40));
+        assert!(held.holds_expired_history(retention, 41));
     }
 
     #[test]

@@ -2199,6 +2199,14 @@ impl ResidentSpaceUse {
             *self.identity().space().0.as_bytes(),
         )?)
     }
+
+    /// The stamp of the generation's oldest retained history entry; `None`
+    /// when it retains none.
+    pub fn oldest_history_stamp(&self) -> Result<Option<u64>, ResidentSpaceRecordsError> {
+        let txn = self.records.db.read_txn().map_err(MetadataDbError::from)?;
+        brain_metadata::oldest_history_stamp(&txn)
+            .map_err(|error| SpaceRecordsError::from(error).into())
+    }
 }
 
 /// A counted reader of one published generation: the shared records and one
@@ -2450,6 +2458,10 @@ impl ResidentSpaceRead {
 
     pub fn registry_read(&self) -> Result<Option<SpaceMetadata>, ResidentSpaceRecordsError> {
         self.resident.registry_read()
+    }
+
+    pub fn oldest_history_stamp(&self) -> Result<Option<u64>, ResidentSpaceRecordsError> {
+        self.resident.oldest_history_stamp()
     }
 
     pub fn read_active_creation(
