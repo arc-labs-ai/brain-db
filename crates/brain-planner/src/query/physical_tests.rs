@@ -4,6 +4,7 @@ use brain_core::SpaceId;
 use brain_storage::{NamespaceUuid, SpaceIdentity};
 use uuid::Uuid;
 
+use super::super::VectorAccess;
 use super::*;
 
 fn scope(namespace: NamespaceUuid, space: u128, generation: u128) -> QueryScope {
@@ -59,7 +60,7 @@ fn leaf_cannot_change_scope() {
 }
 
 #[test]
-fn physical_graph_claim_strategies_accepted() {
+fn physical_graph_claim_and_vector_strategies_accepted() {
     let authorized = scope(NamespaceUuid::allocate(), 1, 2);
     let authorized_query = bound(authorized);
     let budget = OperatorBudget::new(4, 0, 0, 0);
@@ -77,21 +78,8 @@ fn physical_graph_claim_strategies_accepted() {
         let plan = build(strategy).expect("graph and claim leaves are accepted");
         assert_eq!(plan.scope(), authorized);
     }
-    assert_eq!(
-        build(AccessStrategy::Ann),
-        Err(PhysicalPlanError::ReservedAccessStrategy(
-            AccessStrategy::Ann
-        ))
-    );
-
-    for row_cap in [0, 5] {
-        assert_eq!(
-            build(AccessStrategy::ExactVectorScan { row_cap }),
-            Err(PhysicalPlanError::InvalidRowCap)
-        );
-    }
-    let strategy = AccessStrategy::ExactVectorScan { row_cap: 4 };
-    let plan = build(strategy).expect("scan at row ceiling");
+    let strategy = AccessStrategy::Vector(VectorAccess::unplanned());
+    let plan = build(strategy).expect("a vector lane is accepted at any row count");
     let PhysicalPlan::Access(access) = &plan else {
         panic!("expected an access leaf");
     };

@@ -10,8 +10,7 @@ use super::*;
 use crate::config::PlannerConfig;
 use crate::error::PlanError;
 use crate::recall_limits::{
-    CANDIDATES, CLAIM_ROWS, GRAPH_EDGE_ENTRIES, GRAPH_FANOUT, LEXICAL_CANDIDATES, RETURNED_EDGES,
-    SCAN_ROWS, TEXT_BYTES, TXN_OVERLAY_ENTRIES,
+    CLAIM_ROWS, GRAPH_EDGE_ENTRIES, GRAPH_FANOUT, LEXICAL_CANDIDATES, TXN_OVERLAY_ENTRIES,
 };
 use crate::retrieval::fusion::DEFAULT_K;
 
@@ -125,7 +124,7 @@ fn exact_recall_lowers_to_current_pipeline() {
     let filter = UnaryOperator::Filter(bound.row_predicate());
     access(
         unary(vector, filter),
-        AccessStrategy::ExactVectorScan { row_cap: 4096 },
+        AccessStrategy::Vector(VectorAccess::unplanned()),
     );
     access(unary(lexical, filter), AccessStrategy::GenerationPostings);
 }
@@ -219,10 +218,7 @@ fn lowering_fuses_three_ranked_lanes() {
     let [vector, lexical_lane, graph_lane] = fuse.inputs() else {
         panic!("expected three lanes");
     };
-    access(
-        vector,
-        AccessStrategy::ExactVectorScan { row_cap: SCAN_ROWS },
-    );
+    access(vector, AccessStrategy::Vector(VectorAccess::unplanned()));
     access(lexical_lane, AccessStrategy::GenerationPostings);
     access(graph_lane, AccessStrategy::Graph);
 
@@ -277,7 +273,10 @@ fn lowered_budget_matches_resident_limits() {
     );
     assert_eq!(limited.budget(), OperatorBudget::new(0, 3, 0, 0));
     let fused = unary(limited, UnaryOperator::Limit(bound.limit()));
-    assert_eq!(fused.budget(), OperatorBudget::new(0, 69_632, 0, 0));
+    assert_eq!(
+        fused.budget(),
+        OperatorBudget::new(0, VECTOR_CANDIDATES + LEXICAL_CANDIDATES, 0, 0)
+    );
     let PhysicalPlan::Fuse(fuse) = fused else {
         panic!("expected two-lane fusion");
     };
@@ -288,8 +287,8 @@ fn lowered_budget_matches_resident_limits() {
     for (filtered, strategy, budget) in [
         (
             vector,
-            AccessStrategy::ExactVectorScan { row_cap: 4096 },
-            OperatorBudget::new(4096, 4096, 0, 0),
+            AccessStrategy::Vector(VectorAccess::unplanned()),
+            OperatorBudget::new(0, VECTOR_CANDIDATES, 0, 0),
         ),
         (
             lexical,
@@ -393,8 +392,8 @@ fn rewritten_pruned_recall_preserves_surviving_lane_ranking() {
         ),
         (
             rewritten_recall(filtered, contradictory),
-            AccessStrategy::ExactVectorScan { row_cap: SCAN_ROWS },
-            SCAN_ROWS,
+            AccessStrategy::Vector(VectorAccess::unplanned()),
+            VECTOR_CANDIDATES,
             true,
         ),
         (
@@ -629,12 +628,7 @@ fn graph_seeds_must_be_the_sibling_direct_lanes() {
 }
 
 fn recall_envelope() -> QueryBudget {
-    QueryBudget::new(OperatorBudget::new(
-        CANDIDATES,
-        CANDIDATES,
-        TEXT_BYTES,
-        RETURNED_EDGES,
-    ))
+    EXACT_RECALL_BUDGET
 }
 
 fn observed(rows: u64, vector_rows: u64, lexical: LexicalState) -> SpaceStats {
@@ -671,50 +665,97 @@ fn leaf_estimates(plan: &PhysicalPlan) -> Vec<(AccessStrategy, Estimate)> {
 }
 
 #[test]
-fn planned_lowering_refuses_vector_scan_over_cap() {
-    let cue_only = bound(3, None);
+fn a_space_past_any_row_count_lowers_a_vector_lane() {
     let bound = bound(3, Some(384));
     let claim = ClaimLookup::new(&bound, declared_cell()).unwrap();
-    let over = observed(SCAN_ROWS + 1, SCAN_ROWS + 1, LexicalState::Ready);
-    let refused = Err(ExactRecallLoweringError::InvalidShape {
-        operator: "AnnTopK",
-        cause: UnsupportedShape::ScanRowsExceeded {
-            rows: 4097,
-            cap: 4096,
-        },
-    });
-    for logical in [
-        recall(&bound, true),
-        graph_recall(&bound, seeds(&bound), 1),
-        hydrate_ranked(
-            &bound,
-            LogicalPlan::AnnTopK(AnnTopK::new(&bound, 384, 12).unwrap()),
-        ),
-    ] {
-        assert_eq!(planned(&bound, &logical, None, over), refused);
-        assert_eq!(planned(&bound, &logical, Some(&claim), over), refused);
-        assert!(planned(
-            &bound,
-            &logical,
-            None,
-            observed(SCAN_ROWS + 1, SCAN_ROWS, LexicalState::Ready)
-        )
-        .is_ok());
-    }
-
-    let lexical_only = planned(
-        &cue_only,
-        &recall(&cue_only, false),
-        None,
-        observed(100_000, 100_000, LexicalState::Ready),
+    let limit = bound.limit();
+    let exact_row = Duration::from_micros(1);
+    let stats = VectorAccessStats::new(
+        AnnState::Absent,
+        VectorCosts::new(Some(exact_row), None, None),
+        Duration::from_millis(50),
+        NonZeroUsize::MIN,
     );
-    assert!(lexical_only.is_ok());
+    for rows in [0, 10, LEXICAL_CANDIDATES + 1, u64::from(u32::MAX), u64::MAX] {
+        for logical in [
+            recall(&bound, true),
+            graph_recall(&bound, seeds(&bound), 1),
+            hydrate_ranked(
+                &bound,
+                LogicalPlan::AnnTopK(AnnTopK::new(&bound, 384, 12).unwrap()),
+            ),
+        ] {
+            for claim in [None, Some(&claim)] {
+                let unplanned = lowered_past_any_cost(
+                    &bound,
+                    &logical,
+                    claim,
+                    observed(rows, rows, LexicalState::Ready),
+                );
+                assert_eq!(
+                    vector_leaf(unplanned.pipeline().unwrap()),
+                    (VectorAccess::unplanned(), Estimate::Exact(rows))
+                );
+                let with_access =
+                    observed(rows, rows, LexicalState::Ready).with_vector_access(stats);
+                let chosen = lowered_past_any_cost(&bound, &logical, claim, with_access);
+                assert_eq!(
+                    vector_leaf(chosen.pipeline().unwrap()),
+                    (
+                        VectorAccess::plan(rows, &stats, limit),
+                        Estimate::Exact(rows)
+                    )
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_vector_lane_without_known_rows_is_unplanned() {
+    let bound = bound(3, Some(384));
+    let plan = PhysicalPlan::lower_exact_recall(&bound, &recall(&bound, true)).unwrap();
+    assert_eq!(
+        vector_leaf(plan.pipeline().unwrap()),
+        (VectorAccess::unplanned(), Estimate::Unknown)
+    );
+}
+
+/// Lowers under a cost budget no estimate exceeds, so only lowering itself can refuse.
+fn lowered_past_any_cost(
+    bound: &BoundQuery,
+    logical: &LogicalPlan,
+    claim: Option<&ClaimLookup>,
+    stats: SpaceStats,
+) -> ExactRecallPlan {
+    let config = PlannerConfig {
+        cost_budget_ms: f32::INFINITY,
+        ..PlannerConfig::default()
+    };
+    let context = SpacePlanContext::new(&config, stats, recall_envelope());
+    PhysicalPlan::lower_exact_recall_planned(bound, logical, claim, &context)
+        .unwrap()
+        .into_plan()
+}
+
+fn vector_leaf(plan: &PhysicalPlan) -> (VectorAccess, Estimate) {
+    let vectors: Vec<_> = leaf_estimates(plan)
+        .into_iter()
+        .filter_map(|(strategy, estimate)| match strategy {
+            AccessStrategy::Vector(access) => Some((access, estimate)),
+            _ => None,
+        })
+        .collect();
+    let [vector] = vectors.as_slice() else {
+        panic!("expected one vector leaf, got {vectors:?}");
+    };
+    *vector
 }
 
 #[test]
 fn planned_scan_leaves_carry_exact_estimates() {
     let bound = bound(3, Some(384));
-    for (rows, vector_rows) in [(0, 0), (10, 7), (SCAN_ROWS + 9, SCAN_ROWS)] {
+    for (rows, vector_rows) in [(0, 0), (10, 7), (4_105, 4_096)] {
         let plan = planned(
             &bound,
             &recall(&bound, true),
@@ -726,8 +767,8 @@ fn planned_scan_leaves_carry_exact_estimates() {
             leaf_estimates(plan.pipeline().unwrap()),
             vec![
                 (
-                    AccessStrategy::ExactVectorScan { row_cap: SCAN_ROWS },
-                    Estimate::Exact(vector_rows),
+                    AccessStrategy::Vector(VectorAccess::unplanned()),
+                    Estimate::Exact(vector_rows)
                 ),
                 (
                     AccessStrategy::GenerationPostings,
@@ -857,7 +898,7 @@ fn planned_lowering_stores_the_admitted_estimate() {
 #[test]
 fn planned_lowering_refuses_plans_over_the_cost_budget() {
     let bound = bound(3, Some(384));
-    let stats = observed(SCAN_ROWS, SCAN_ROWS, LexicalState::Ready);
+    let stats = observed(4_096, 4_096, LexicalState::Ready);
     let admitted_config = PlannerConfig::default();
     let admitted = SpacePlanContext::new(&admitted_config, stats, recall_envelope());
     let estimate =

@@ -4681,7 +4681,7 @@ fn exact_recall_pruned_lanes_follow_physical_ranking() {
             survivor == Retriever::Lexical
         );
         assert_eq!(
-            matches!(access.strategy(), AccessStrategy::ExactVectorScan { .. }),
+            matches!(access.strategy(), AccessStrategy::Vector(_)),
             survivor == Retriever::Semantic
         );
 

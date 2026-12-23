@@ -2,13 +2,14 @@ use std::num::{NonZeroU32, NonZeroUsize};
 
 use super::budget::{Estimate, OperatorBudget};
 use super::scope::{BoundQuery, QueryScope, RowPredicateSummary};
+use super::vector_access::VectorAccess;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AccessStrategy {
-    ExactVectorScan { row_cap: u64 },
+    /// The memory-vector lane, read by the path the plan chose from the space's statistics.
+    Vector(VectorAccess),
     GenerationPostings,
     StatementPostings,
-    Ann,
     Graph,
     Claim,
 }
@@ -64,20 +65,6 @@ impl PhysicalPlan {
     ) -> Result<Self, PhysicalPlanError> {
         if scope != bound.scope() {
             return Err(PhysicalPlanError::ScopeMismatch);
-        }
-        match strategy {
-            AccessStrategy::ExactVectorScan { row_cap } => {
-                if row_cap == 0 || row_cap > budget.rows() {
-                    return Err(PhysicalPlanError::InvalidRowCap);
-                }
-            }
-            AccessStrategy::GenerationPostings
-            | AccessStrategy::StatementPostings
-            | AccessStrategy::Graph
-            | AccessStrategy::Claim => {}
-            AccessStrategy::Ann => {
-                return Err(PhysicalPlanError::ReservedAccessStrategy(strategy));
-            }
         }
         Ok(Self::Access(PhysicalAccess {
             scope,
@@ -203,10 +190,6 @@ pub enum PhysicalPlanError {
     ScopeMismatch,
     #[error("physical fusion requires between two and four lanes")]
     InvalidFuseInputCount,
-    #[error("exact vector scan row cap must be positive and within the operator row budget")]
-    InvalidRowCap,
-    #[error("access strategy {0:?} is reserved")]
-    ReservedAccessStrategy(AccessStrategy),
 }
 
 #[cfg(test)]

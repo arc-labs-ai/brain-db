@@ -415,9 +415,7 @@ impl RecallWork {
     fn visit(&mut self, plan: &PhysicalPlan) {
         match plan {
             PhysicalPlan::Access(node) => match node.strategy() {
-                AccessStrategy::ExactVectorScan { .. } | AccessStrategy::Ann => {
-                    self.vector_lanes += 1;
-                }
+                AccessStrategy::Vector(_) => self.vector_lanes += 1,
                 AccessStrategy::GenerationPostings => self.lexical_lanes += 1,
                 AccessStrategy::StatementPostings => {
                     self.statement_candidates += plan.budget().candidates()

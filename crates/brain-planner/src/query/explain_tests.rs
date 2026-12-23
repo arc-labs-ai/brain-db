@@ -6,8 +6,8 @@ use brain_storage::{NamespaceUuid, SpaceIdentity};
 use uuid::Uuid;
 
 use super::super::{
-    AnnTopK, BoundQuery, ClaimCell, ClaimLookup, Fuse, GraphExpand, Hydrate, LexicalTopK, Limit,
-    OperatorBudget, TxnOverlay,
+    AnnState, AnnTopK, BoundQuery, ClaimCell, ClaimLookup, Fuse, GraphExpand, Hydrate, LexicalTopK,
+    Limit, OperatorBudget, TxnOverlay, VectorAccessStats, VectorCosts,
 };
 use super::*;
 
@@ -37,7 +37,7 @@ fn physical(bound: &BoundQuery) -> PhysicalPlan {
     let fuse = PhysicalPlan::fuse(
         vec![
             leaf(
-                AccessStrategy::ExactVectorScan { row_cap: 6 },
+                AccessStrategy::Vector(VectorAccess::unplanned()),
                 Estimate::Estimated(4),
             ),
             leaf(AccessStrategy::GenerationPostings, Estimate::Exact(0)),
@@ -68,7 +68,7 @@ fn physical_explain_is_deterministic() {
         [
             "  Limit limit=1 budget(rows=8, candidates=4, bytes=256, fanout=2) estimate=unknown",
             "    Fuse rrf_k=60 budget(rows=8, candidates=4, bytes=256, fanout=2) estimate=unknown",
-            "      Access strategy=ExactVectorScan row_cap=6 budget(rows=8, candidates=4, bytes=256, fanout=2) estimate=estimated(4)",
+            "      Access strategy=Vector path=exact rows=unknown estimate_us=unknown share_us=deadline budget(rows=8, candidates=4, bytes=256, fanout=2) estimate=estimated(4)",
             "      Access strategy=GenerationPostings budget(rows=8, candidates=4, bytes=256, fanout=2) estimate=exact(0)",
         ],
     );
@@ -108,7 +108,7 @@ fn exact_recall_explain_marks_conditional_access_and_rank() {
             conditional_cost.as_str(),
             "    Limit limit=1 budget(rows=8, candidates=4, bytes=256, fanout=2) estimate=unknown",
             "      Fuse rrf_k=60 choice=estimated/deferred budget(rows=8, candidates=4, bytes=256, fanout=2) estimate=unknown",
-            "        Access strategy=ExactVectorScan row_cap=6 choice=estimated/deferred budget(rows=8, candidates=4, bytes=256, fanout=2) estimate=estimated(4)",
+            "        Access strategy=Vector path=exact rows=unknown estimate_us=unknown share_us=deadline choice=estimated/deferred budget(rows=8, candidates=4, bytes=256, fanout=2) estimate=estimated(4)",
             "        Access strategy=GenerationPostings budget(rows=8, candidates=4, bytes=256, fanout=2) estimate=exact(0)",
         ],
     );
@@ -129,7 +129,7 @@ fn explain_renders_four_lane_fuse() {
     let plan = PhysicalPlan::fuse(
         vec![
             leaf(AccessStrategy::GenerationPostings),
-            leaf(AccessStrategy::ExactVectorScan { row_cap: 6 }),
+            leaf(AccessStrategy::Vector(VectorAccess::unplanned())),
             leaf(AccessStrategy::Graph),
             leaf(AccessStrategy::Claim),
         ],
@@ -146,7 +146,7 @@ fn explain_renders_four_lane_fuse() {
     for (line, prefix) in lines.iter().skip(2).zip([
         "  Fuse rrf_k=60 ",
         "    Access strategy=GenerationPostings ",
-        "    Access strategy=ExactVectorScan row_cap=6 ",
+        "    Access strategy=Vector path=exact rows=unknown estimate_us=unknown share_us=deadline ",
         "    Access strategy=Graph ",
         "    Access strategy=Claim ",
     ]) {
@@ -208,7 +208,7 @@ fn exact_recall_explain_renders_graph_overlay_and_claim_lane() {
             "    Limit limit=1",
             "      TxnOverlay",
             "        Fuse rrf_k=30",
-            "          Access strategy=ExactVectorScan row_cap=4096",
+            "          Access strategy=Vector path=exact rows=unknown estimate_us=unknown share_us=deadline",
             "          Access strategy=GenerationPostings",
             "          Access strategy=Graph",
             "  ClaimLookup beside=ranked",
@@ -330,4 +330,67 @@ fn exact_recall_explain_renders_each_cost() {
         &format!("  If embedding is available choice=estimated/deferred cost={embedded_cost:.3}ms")
             .as_str()
     ));
+}
+
+#[test]
+fn explain_shows_the_planned_vector_path_with_its_estimate_and_share() {
+    let bound = bound("cue", &[1.0]);
+    let rows = 10_000;
+    let ef_search = NonZeroUsize::new(16).unwrap();
+    let stats = VectorAccessStats::new(
+        AnnState::Ready {
+            nodes: rows,
+            tombstoned: 0,
+        },
+        VectorCosts::new(
+            Some(Duration::from_millis(1)),
+            Some(Duration::from_millis(2)),
+            Some(Duration::from_millis(3)),
+        ),
+        Duration::from_millis(100),
+        ef_search,
+    );
+    let ann = VectorAccess::plan(rows, &stats, NonZeroUsize::MIN);
+    let bounded = VectorAccess::plan(
+        rows,
+        &VectorAccessStats::new(
+            AnnState::Absent,
+            stats.costs(),
+            stats.time_left(),
+            ef_search,
+        ),
+        NonZeroUsize::MIN,
+    );
+    let micros = |value: Option<Duration>| value.unwrap().as_micros();
+    for (access, expected) in [
+        (
+            ann,
+            format!(
+                "Access strategy=Vector path=ann ef={ef_search} rows={rows} estimate_us={} share_us={}",
+                micros(ann.estimate()),
+                micros(ann.share()),
+            ),
+        ),
+        (
+            bounded,
+            format!(
+                "Access strategy=Vector path=exact-bounded rows={rows} estimate_us={} share_us={}",
+                micros(bounded.estimate()),
+                micros(bounded.share()),
+            ),
+        ),
+    ] {
+        let leaf = PhysicalPlan::leaf(
+            &bound,
+            bound.scope(),
+            AccessStrategy::Vector(access),
+            OperatorBudget::default(),
+            Estimate::Exact(rows),
+        )
+        .unwrap();
+        let rendered =
+            ExactRecallPlan::Pipeline(leaf).explain(NonZeroUsize::MIN, None, &SpaceStats::unknown());
+        let line = rendered.lines().nth(2).unwrap();
+        assert_eq!(line.split(" budget(").next().unwrap().trim_start(), expected);
+    }
 }

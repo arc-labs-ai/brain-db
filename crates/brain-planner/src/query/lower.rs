@@ -1,4 +1,5 @@
-use std::num::NonZeroU32;
+use std::mem::discriminant;
+use std::num::{NonZeroU32, NonZeroUsize};
 
 use crate::config::PlannerConfig;
 use crate::cost::check_space_recall_budget;
@@ -7,13 +8,14 @@ use crate::plan::recall::{
     RankedRecallWork, RecallSlotInput, RecallSlots, ScopedRecallLoweringError, StatementKindBudgets,
 };
 use crate::recall_limits::{
-    CANDIDATES, CLAIM_ROWS, GRAPH_EDGE_ENTRIES, LEXICAL_CANDIDATES, RETURNED_EDGES, SCAN_ROWS,
-    TEXT_BYTES, TXN_OVERLAY_ENTRIES,
+    CANDIDATES, CLAIM_ROWS, GRAPH_EDGE_ENTRIES, LEXICAL_CANDIDATES, RETURNED_EDGES, TEXT_BYTES,
+    TXN_OVERLAY_ENTRIES,
 };
 use crate::retrieval::fusion::DEFAULT_K;
 
 use super::super::logical::{ClaimCell, ClaimLookup, LogicalPlan};
 use super::super::stats::{LexicalState, SpacePlanContext, SpaceStats};
+use super::super::vector_access::{VectorAccess, VECTOR_CANDIDATES};
 use super::super::{QueryBudget, QueryBudgetError, RowPredicateSummary};
 use super::{
     AccessStrategy, BoundQuery, Estimate, OperatorBudget, PhysicalPlan, PhysicalPlanError,
@@ -38,7 +40,7 @@ pub enum ExactRecallPlan {
     /// All access leaves read the same authorized generation.
     Pipeline(PhysicalPlan),
     /// A declared claim cell answered beside the ranked pipeline, which may select no rows.
-    Claimed(ClaimedRecall),
+    Claimed(Box<ClaimedRecall>),
 }
 
 /// Ranked pipeline plus the claim lane, which is answer data and never a fusion input.
@@ -211,10 +213,9 @@ impl PhysicalPlan {
     /// Lowers exact recall against the space's statistics and estimates its cost once.
     /// With known statistics, scan leaves carry exact row estimates, Limit and Hydrate
     /// carry an estimated `min(limit, rows)` that bounds the rows returned from above,
-    /// since deleted, filtered and below-floor rows return fewer, and before any
-    /// snapshot opens the plan is refused when a vector lane would scan more vector
-    /// rows than one exact scan reads, or when its estimated cost exceeds the
-    /// configured cost budget.
+    /// since deleted, filtered and below-floor rows return fewer, and a vector lane carries
+    /// the access path chosen from the space's vector statistics. Before any snapshot opens
+    /// the plan is refused only when its estimated cost exceeds the configured cost budget.
     pub fn lower_exact_recall_planned(
         bound: &BoundQuery,
         logical: &LogicalPlan,
@@ -299,13 +300,13 @@ fn lower_shape(
         OperatorBudget::new(CLAIM_ROWS as u64, CLAIM_ROWS as u64, 0, 0),
         Estimate::Unknown,
     )?;
-    Ok(ExactRecallPlan::Claimed(ClaimedRecall {
+    Ok(ExactRecallPlan::Claimed(Box::new(ClaimedRecall {
         ranked,
         claim: ClaimLane {
             leaf,
             cell: claim.cell().clone(),
         },
-    }))
+    })))
 }
 
 fn lower_ranked(
@@ -337,7 +338,7 @@ fn lower_ranked(
         LogicalPlan::Fuse(fuse) => fuse.inputs(),
         lane => std::slice::from_ref(lane),
     };
-    let Some(ranked) = lower_fusion(bound, lanes, context, work)? else {
+    let Some(ranked) = lower_fusion(bound, lanes, context, work, limit.limit())? else {
         return Ok(None);
     };
     let candidates = limit.limit().get() as u64;
@@ -375,6 +376,7 @@ fn lower_fusion(
     inputs: &[LogicalPlan],
     context: &SpacePlanContext<'_>,
     work: &RankedRecallWork,
+    limit: NonZeroUsize,
 ) -> Result<Option<PhysicalPlan>, ExactRecallLoweringError> {
     let lanes = inputs
         .iter()
@@ -398,16 +400,25 @@ fn lower_fusion(
         if matches!(lane, LogicalPlan::TxnOverlay(_)) {
             return Err(invalid_shape(lane, UnsupportedShape::OverlayInsideLane));
         }
-        let (plan, strategy) =
-            lower_lane(bound, lane, inputs, context.stats(), lexical_candidates)?;
-        if strategies.contains(&strategy) {
+        let (plan, strategy) = lower_lane(
+            bound,
+            lane,
+            inputs,
+            context.stats(),
+            lexical_candidates,
+            limit,
+        )?;
+        if strategies
+            .iter()
+            .any(|lowered| discriminant(lowered) == discriminant(&strategy))
+        {
             return Err(ExactRecallLoweringError::InvalidFusionInputs);
         }
         match strategy {
             AccessStrategy::GenerationPostings => {
                 retrieval.push(OperatorBudget::new(0, plan.budget().candidates(), 0, 0));
             }
-            AccessStrategy::ExactVectorScan { .. } => retrieval.push(plan.budget()),
+            AccessStrategy::Vector(_) => retrieval.push(plan.budget()),
             _ => {}
         }
         strategies.push(strategy);
@@ -434,7 +445,7 @@ fn lower_fusion(
             .pop()
             .map(|lane| rank_single_lane(lane, reverse.candidates())));
     }
-    let fusion_candidates = SCAN_ROWS + LEXICAL_CANDIDATES + statement_candidates;
+    let fusion_candidates = VECTOR_CANDIDATES + LEXICAL_CANDIDATES + statement_candidates;
     Ok(Some(PhysicalPlan::fuse(
         lowered,
         RRF_K,
@@ -478,13 +489,15 @@ fn rank_single_lane(lane: PhysicalPlan, reverse_candidates: u64) -> PhysicalPlan
     )
 }
 
-/// Lowers one ranked lane; `siblings` are the fusion inputs the lane belongs to.
+/// Lowers one ranked lane; `siblings` are the fusion inputs the lane belongs to and `limit`
+/// the page the recall returns.
 fn lower_lane(
     bound: &BoundQuery,
     logical: &LogicalPlan,
     siblings: &[LogicalPlan],
     stats: &SpaceStats,
     lexical_candidates: u64,
+    limit: NonZeroUsize,
 ) -> Result<(PhysicalPlan, AccessStrategy), ExactRecallLoweringError> {
     let (leaf, filter) = unfiltered_leaf(logical);
     let (strategy, budget, estimate) = match leaf {
@@ -492,23 +505,15 @@ fn lower_lane(
             if bound.vector_dimension() != Some(node.vector_dimension().get()) {
                 return Err(ExactRecallLoweringError::VectorDimensionMismatch);
             }
-            let estimate = match stats.vector_rows() {
-                Some(rows) if rows > SCAN_ROWS => {
-                    return Err(invalid_shape(
-                        leaf,
-                        UnsupportedShape::ScanRowsExceeded {
-                            rows,
-                            cap: SCAN_ROWS,
-                        },
-                    ));
-                }
-                Some(rows) => Estimate::Exact(rows),
-                None => Estimate::Unknown,
+            let rows = stats.vector_rows();
+            let access = match (rows, stats.vector_access()) {
+                (Some(rows), Some(vector_stats)) => VectorAccess::plan(rows, &vector_stats, limit),
+                _ => VectorAccess::unplanned(),
             };
             (
-                AccessStrategy::ExactVectorScan { row_cap: SCAN_ROWS },
-                OperatorBudget::new(SCAN_ROWS, SCAN_ROWS, 0, 0),
-                estimate,
+                AccessStrategy::Vector(access),
+                OperatorBudget::new(0, VECTOR_CANDIDATES, 0, 0),
+                rows.map_or(Estimate::Unknown, Estimate::Exact),
             )
         }
         LogicalPlan::LexicalTopK(_) => {

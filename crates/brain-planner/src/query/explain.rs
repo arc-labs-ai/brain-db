@@ -6,6 +6,7 @@ use super::logical::LogicalPlan;
 use super::physical::{AccessStrategy, ExactRecallPlan, PhysicalPlan, UnaryOperator};
 use super::scope::{QueryScope, RowPredicateSummary};
 use super::stats::SpaceStats;
+use super::vector_access::{VectorAccess, VectorPath};
 
 impl LogicalPlan {
     /// Render the scoped operator tree using only plan metadata.
@@ -179,7 +180,7 @@ fn render_physical(
     if embedding_deferred
         && (matches!(plan, PhysicalPlan::Fuse(_))
             || matches!(plan, PhysicalPlan::Access(node)
-                if matches!(node.strategy(), AccessStrategy::ExactVectorScan { .. })))
+                if matches!(node.strategy(), AccessStrategy::Vector(_))))
     {
         write!(output, " choice=estimated/deferred")?;
     }
@@ -220,14 +221,34 @@ fn render_physical(
 
 fn render_access(output: &mut String, strategy: AccessStrategy) -> fmt::Result {
     match strategy {
-        AccessStrategy::ExactVectorScan { row_cap } => {
-            write!(output, "Access strategy=ExactVectorScan row_cap={row_cap}")
-        }
+        AccessStrategy::Vector(access) => render_vector_access(output, access),
         AccessStrategy::GenerationPostings => write!(output, "Access strategy=GenerationPostings"),
         AccessStrategy::StatementPostings => write!(output, "Access strategy=StatementPostings"),
-        AccessStrategy::Ann => write!(output, "Access strategy=Ann"),
         AccessStrategy::Graph => write!(output, "Access strategy=Graph"),
         AccessStrategy::Claim => write!(output, "Access strategy=Claim"),
+    }
+}
+
+/// `Access strategy=Vector path=<name>[ ef=N] rows=<n|unknown> estimate_us=<n|unknown>
+/// share_us=<n|deadline>`: the planned path, the rows it plans over, its estimated cost and
+/// the share of the deadline it may spend (`deadline` when it runs to the request deadline).
+fn render_vector_access(output: &mut String, access: VectorAccess) -> fmt::Result {
+    let path = access.path();
+    write!(output, "Access strategy=Vector path={}", path.name())?;
+    if let VectorPath::Ann { ef } = path {
+        write!(output, " ef={ef}")?;
+    }
+    match access.rows() {
+        Some(rows) => write!(output, " rows={rows}")?,
+        None => write!(output, " rows=unknown")?,
+    }
+    match access.estimate() {
+        Some(estimate) => write!(output, " estimate_us={}", estimate.as_micros())?,
+        None => write!(output, " estimate_us=unknown")?,
+    }
+    match access.share() {
+        Some(share) => write!(output, " share_us={}", share.as_micros()),
+        None => write!(output, " share_us=deadline"),
     }
 }
 

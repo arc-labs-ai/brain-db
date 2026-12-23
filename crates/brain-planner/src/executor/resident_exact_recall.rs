@@ -55,10 +55,10 @@ use crate::plan::recall::{
 use crate::query::{
     AccessStrategy, ClaimLane, Estimate, ExactRecallPlan, OperatorBudget, OperatorMetrics,
     PhysicalPlan, PlannedRecall, QueryBudget, QueryBudgetError, QueryScope, RowPredicateSummary,
-    UnaryOperator,
+    UnaryOperator, VectorAccess, VectorPath, EXACT_RECALL_BUDGET, VECTOR_CANDIDATES,
 };
 use crate::recall_limits::{
-    CANDIDATES, CLAIM_ROWS, GRAPH_EDGE_ENTRIES, GRAPH_FANOUT, GRAPH_SEEDS, LEXICAL_CANDIDATES,
+    CLAIM_ROWS, GRAPH_EDGE_ENTRIES, GRAPH_FANOUT, GRAPH_SEEDS, LEXICAL_CANDIDATES,
     MAX_RECALL_RESULTS, RETURNED_EDGES, SCAN_ROWS, STALE_EVIDENCE_CLAIMS, STATEMENT_CANDIDATES,
     TEXT_BYTES, TXN_OVERLAY_ENTRIES,
 };
@@ -1779,9 +1779,7 @@ fn access_operator(plan: &PhysicalPlan) -> ObservedOperator {
     match node.strategy() {
         AccessStrategy::GenerationPostings => ObservedOperator::LexicalAccess,
         AccessStrategy::StatementPostings => ObservedOperator::StatementAccess,
-        AccessStrategy::ExactVectorScan { .. } | AccessStrategy::Ann => {
-            ObservedOperator::SemanticAccess
-        }
+        AccessStrategy::Vector(_) => ObservedOperator::SemanticAccess,
         AccessStrategy::Graph => ObservedOperator::GraphExpand,
         AccessStrategy::Claim => ObservedOperator::ClaimLookup,
     }
@@ -2132,7 +2130,8 @@ impl LaneWork {
 }
 
 struct SemanticLane<'a> {
-    row_cap: u64,
+    /// The access path the plan chose for the lane.
+    access: VectorAccess,
     budget: OperatorBudget,
     vector: QueryVector<'a>,
     /// A candidate is retained only when its cosine score reaches this value.
@@ -2347,12 +2346,11 @@ impl<'a, 'inputs> RecallPipeline<'a, 'inputs> {
                     enforce_ceiling(budget.candidates(), LEXICAL_CANDIDATES)?;
                     lexical = Some(budget);
                 }
-                AccessStrategy::ExactVectorScan { row_cap } if semantic.is_none() => {
+                AccessStrategy::Vector(access) if semantic.is_none() => {
                     envelope.admit(&[budget])?;
-                    enforce_ceiling(budget.rows(), SCAN_ROWS)?;
-                    enforce_ceiling(budget.candidates(), SCAN_ROWS)?;
+                    enforce_ceiling(budget.candidates(), VECTOR_CANDIDATES)?;
                     semantic = Some(SemanticLane {
-                        row_cap,
+                        access,
                         budget,
                         vector: inputs
                             .vector
@@ -2554,12 +2552,7 @@ fn enforce_ceiling(count: u64, ceiling: u64) -> Result<(), QueryBudgetError> {
 }
 
 fn exact_recall_budget() -> QueryBudget {
-    QueryBudget::new(OperatorBudget::new(
-        CANDIDATES,
-        CANDIDATES,
-        TEXT_BYTES,
-        RETURNED_EDGES,
-    ))
+    EXACT_RECALL_BUDGET
 }
 
 impl ResidentSpaceRead {
@@ -2982,20 +2975,14 @@ impl ResidentSpaceUse {
                     let mut semantic_relevance = SemanticRelevance::default();
                     let limit = pipeline.limit.get();
                     if let Some(lane) = &pipeline.semantic {
+                        // The lane holds no pinned index, so it carries out only the exact
+                        // paths; a plan that probes an index is not executable here.
+                        if matches!(lane.access.path(), VectorPath::Ann { .. }) {
+                            return Err(QueryExecutionError::InvalidRecallPlan);
+                        }
                         let start = metrics.is_some().then(Instant::now);
                         let mut work = metrics.is_some().then(LaneWork::default);
                         let committed = table.len().map_err(ResidentSpaceRecordsError::from)?;
-                        let pending_rows = inputs
-                            .overlay
-                            .as_ref()
-                            .map_or(0, |overlay| overlay.encodes.len() as u64);
-                        if committed.saturating_add(pending_rows) > lane.row_cap {
-                            return Err(ResidentSpaceRecordsError::SearchBudget {
-                                resource: "row",
-                                limit: lane.row_cap,
-                            }
-                            .into());
-                        }
                         let mut relevance_scan =
                             inputs.answered_questions.and_then(|(questions, width)| {
                                 let (model, vector) = lane.vector;
@@ -5292,7 +5279,7 @@ mod tests {
                     plan_leaf(
                         &bound,
                         scope,
-                        AccessStrategy::ExactVectorScan { row_cap: 100 },
+                        AccessStrategy::Vector(VectorAccess::unplanned()),
                     ),
                 ],
                 NonZeroU32::MIN,
@@ -5419,7 +5406,7 @@ mod tests {
         let semantic = plan_leaf(
             &bound,
             scope,
-            AccessStrategy::ExactVectorScan { row_cap: 100 },
+            AccessStrategy::Vector(VectorAccess::unplanned()),
         );
         let lexical = plan_leaf(&bound, scope, AccessStrategy::GenerationPostings);
         let ranked = PhysicalPlan::fuse(
