@@ -2596,9 +2596,28 @@ pub enum AssertionEntityEvidence {
     Text(brain_core::time::Span),
 }
 
+/// How a spelling named the one live entity it resolved to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NamedBy {
+    /// The entity's own name, and no other live entity holds the spelling.
+    Name,
+    /// An alias, or a name whose entity was merged into the one it names.
+    Alias,
+    /// The one of the mention's kind among several the spelling names.
+    Kind,
+}
+
 pub enum AssertionEntityResolution<'a> {
-    Existing(EntityId),
-    Vacant { tag: NameTag, spelling: &'a str },
+    Existing(EntityId, NamedBy),
+    Vacant {
+        tag: NameTag,
+        spelling: &'a str,
+    },
+    /// The spelling names several live entities, none alone of the mention's
+    /// kind.
+    Several,
+    /// A blank or over-long spelling, or one naming a dead entity or more
+    /// entities than a merge gathers.
     Unresolved,
 }
 
@@ -2641,7 +2660,8 @@ pub fn resolve_assertion_entity<'a>(
 /// Resolve `spelling`, a mention of `kind`, against the names and aliases of
 /// `entity_type` in `scope`: the one live entity it names, whatever its kind,
 /// else the one of exactly `kind` among several; `Vacant` when it names none,
-/// and `Unresolved` when it names several of other kinds or a dead one.
+/// `Several` when it names several of other kinds, and `Unresolved` when it
+/// names a dead one.
 pub fn resolve_assertion_spelling<'a>(
     txn: &WriteTransaction,
     keys: &dyn EntityKeys,
@@ -2651,39 +2671,41 @@ pub fn resolve_assertion_spelling<'a>(
     kind: Option<&brain_core::EntityKind>,
 ) -> Result<AssertionEntityResolution<'a>, EntityOpError> {
     let tag = name_tag_of(keys, entity_type, spelling)?;
-    let Some(named) = named_by_tag(txn, scope, entity_type, tag)? else {
+    let Some((named, own_name)) = named_by_tag(txn, scope, entity_type, tag)? else {
         return Ok(AssertionEntityResolution::Unresolved);
     };
-    let resolved = match named.as_slice() {
-        [] => return Ok(AssertionEntityResolution::Vacant { tag, spelling }),
-        [(only, _)] => Some(*only),
+    Ok(match named.as_slice() {
+        [] => AssertionEntityResolution::Vacant { tag, spelling },
+        [(only, _)] if own_name == Some(*only) => {
+            AssertionEntityResolution::Existing(*only, NamedBy::Name)
+        }
+        [(only, _)] => AssertionEntityResolution::Existing(*only, NamedBy::Alias),
         several => {
             let mut same = several.iter().filter(|(_, held)| {
                 kind.is_some_and(|kind| held.as_deref() == Some(kind.as_str()))
             });
             match (same.next(), same.next()) {
-                (Some((only, _)), None) => Some(*only),
-                _ => None,
+                (Some((only, _)), None) => {
+                    AssertionEntityResolution::Existing(*only, NamedBy::Kind)
+                }
+                _ => AssertionEntityResolution::Several,
             }
         }
-    };
-    Ok(resolved.map_or(
-        AssertionEntityResolution::Unresolved,
-        AssertionEntityResolution::Existing,
-    ))
+    })
 }
 
 /// Live entities a spelling names, each with its kind.
 type NamedSurvivors = Vec<(EntityId, Option<String>)>;
 
-/// The live survivors `tag` names as a name or an alias, each with its kind;
-/// `None` when one is dead or they exceed the merge fan-in.
+/// The live survivors `tag` names as a name or an alias, each with its kind,
+/// and the entity holding `tag` as its own name when that entity is live and
+/// unmerged; `None` when one is dead or they exceed the merge fan-in.
 fn named_by_tag(
     txn: &WriteTransaction,
     scope: RowScope,
     entity_type: EntityTypeId,
     tag: NameTag,
-) -> Result<Option<NamedSurvivors>, EntityOpError> {
+) -> Result<Option<(NamedSurvivors, Option<EntityId>)>, EntityOpError> {
     let (namespace, space, type_raw) =
         (scope.namespace_id, scope.space_id_bytes, entity_type.raw());
     let names = txn.open_table(ENTITY_BY_NAME_TAG_TABLE)?;
@@ -2696,6 +2718,8 @@ fn named_by_tag(
     let alias_ids = aliases
         .range(alias_range)?
         .map(|entry| entry.map(|(key, _)| key.value().4));
+    let own = canonical.map(EntityId::from_bytes);
+    let mut own_name = None;
     let mut named: NamedSurvivors = Vec::new();
     for (index, id) in canonical.into_iter().map(Ok).chain(alias_ids).enumerate() {
         let id = EntityId::from_bytes(id?);
@@ -2705,12 +2729,15 @@ fn named_by_tag(
         let Some(survivor) = scoped_assertion_survivor(txn, scope, entity_type, id)? else {
             return Ok(None);
         };
+        if index == 0 && own == Some(survivor) {
+            own_name = own;
+        }
         if named.iter().all(|(seen, _)| *seen != survivor) {
             let held = entity_identity_get_inside_wtxn(txn, survivor)?.and_then(|row| row.kind);
             named.push((survivor, held));
         }
     }
-    Ok(Some(named))
+    Ok(Some((named, own_name)))
 }
 
 fn scoped_assertion_survivor(

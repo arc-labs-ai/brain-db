@@ -8,6 +8,7 @@ use super::liveness::vocabulary;
 use super::*;
 use crate::entity::merge_proposals_of;
 use crate::entity::ops::entity_get;
+use brain_core::derivation_timing::{identity_path_results, IdentityPath, IdentityPaths};
 use brain_core::nodes::assertion_derivation::{
     AssertionCandidate, AssertionCandidateParts, CandidateEntity, CandidateEntityRef,
     CandidateOutcome, CandidatePredicate, CandidateRole, CandidateSlot, CitationRef, ComposeLimits,
@@ -87,6 +88,18 @@ fn publish(
     verb: &str,
     roles: Vec<CandidateRole>,
 ) -> Vec<EntityId> {
+    publish_traced(db, vocabulary, slot, text, verb, roles).0
+}
+
+/// As [`publish`], with the identity paths the memory's preparation took.
+fn publish_traced(
+    db: &crate::MetadataDb,
+    vocabulary: &Arc<ActiveVocabulary>,
+    slot: u64,
+    text: &str,
+    verb: &str,
+    roles: Vec<CandidateRole>,
+) -> (Vec<EntityId>, IdentityPaths) {
     let assertion = AssertionCandidate::new(AssertionCandidateParts {
         id: 1,
         text: text.into(),
@@ -157,6 +170,7 @@ fn publish(
     let input =
         AdmissionInput::new(identity(), scope(), &attempt, text, &findings, &compose).unwrap();
     let prepared = prepare_assertion_set(&txn, &keys(), vocabulary, input).unwrap();
+    let paths = prepared.identity_paths();
     let bound: Vec<EntityId> = prepared
         .rows()
         .rows()
@@ -174,7 +188,7 @@ fn publish(
     )
     .unwrap();
     commit_space_derivation(txn, &derivation, &keys(), Lsn(slot * 10)).unwrap();
-    bound
+    (bound, paths)
 }
 
 fn kind_of(db: &crate::MetadataDb, id: EntityId) -> Option<String> {
@@ -523,6 +537,68 @@ fn a_first_name_or_a_short_company_name_binds_the_one_full_name_holding_it() {
         )],
     );
     assert_eq!(again, full[..1]);
+}
+
+#[test]
+fn a_first_name_bound_by_part_of_a_full_name_counts_as_non_exact_and_the_full_name_does_not() {
+    let (_dir, db, _) = fixture();
+    let vocabulary = vocabulary(&db);
+    let subject = |text: &str, name: &str| {
+        vec![role(
+            &vocabulary,
+            text,
+            StructuralSlot::Subject,
+            name,
+            0,
+            Some("person"),
+        )]
+    };
+    let text = "Margaret Okonkwo joined the board.";
+    let (full, created) = publish_traced(
+        &db,
+        &vocabulary,
+        1,
+        text,
+        "join",
+        subject(text, "Margaret Okonkwo"),
+    );
+    assert_eq!(created.count(IdentityPath::PartialNameMiss), 1);
+    assert_eq!(
+        created.non_exact(),
+        0,
+        "a new name binds no entity non-exactly"
+    );
+
+    let counted = identity_path_results(IdentityPath::PartialName);
+    let text = "Margaret thanked the board.";
+    let (short, partial) = publish_traced(
+        &db,
+        &vocabulary,
+        2,
+        text,
+        "thank",
+        subject(text, "Margaret"),
+    );
+    assert_eq!(short, full);
+    assert_eq!(partial.count(IdentityPath::PartialName), 1);
+    assert_eq!(partial.non_exact(), 1);
+    assert!(identity_path_results(IdentityPath::PartialName) > counted);
+
+    let text = "Margaret Okonkwo left early.";
+    let (again, exact) = publish_traced(
+        &db,
+        &vocabulary,
+        3,
+        text,
+        "leave",
+        subject(text, "Margaret Okonkwo"),
+    );
+    assert_eq!(again, full);
+    assert_eq!(
+        exact,
+        IdentityPaths::new(),
+        "the full name binds by its own name"
+    );
 }
 
 #[test]

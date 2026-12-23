@@ -226,6 +226,57 @@ fn emit_derivation_commit_stages(out: &mut String) {
     emit_scalar(out, MEMBERS, derivation_timing::commit_members());
 }
 
+/// How prepared derivation results resolved their identities: results per
+/// path other than the exact name, and non-exact resolutions per result.
+fn emit_derivation_identity_paths(out: &mut String) {
+    use brain_core::derivation_timing::{self, IdentityPath, IDENTITY_PATH_BUCKETS};
+
+    const PATHS: &str = "brain_derivation_identity_path_results_total";
+    emit_header(
+        out,
+        PATHS,
+        "Prepared derivation results with at least one identity resolved by the path, other than the exact name.",
+        "counter",
+    );
+    for path in IdentityPath::ALL {
+        let _ = writeln!(
+            out,
+            "{PATHS}{{path=\"{}\"}} {}",
+            path.label(),
+            derivation_timing::identity_path_results(path)
+        );
+    }
+    const SENSITIVE: &str = "brain_derivation_identity_order_sensitive_results_total";
+    emit_header(
+        out,
+        SENSITIVE,
+        "Prepared derivation results with any identity resolution other than the exact name, partial-name misses included.",
+        "counter",
+    );
+    emit_scalar(
+        out,
+        SENSITIVE,
+        derivation_timing::identity_order_sensitive_results(),
+    );
+    const NON_EXACT: &str = "brain_derivation_identity_non_exact_resolutions";
+    emit_header(
+        out,
+        NON_EXACT,
+        "Identity resolutions per prepared derivation result that decided an entity other than by its exact name.",
+        "histogram",
+    );
+    let (bins, sum) = derivation_timing::identity_non_exact_histogram();
+    let mut count = 0;
+    for (bound, bin) in IDENTITY_PATH_BUCKETS.into_iter().zip(bins) {
+        count += bin;
+        let _ = writeln!(out, "{NON_EXACT}_bucket{{le=\"{bound}\"}} {count}");
+    }
+    count += bins[IDENTITY_PATH_BUCKETS.len()];
+    let _ = writeln!(out, "{NON_EXACT}_bucket{{le=\"+Inf\"}} {count}");
+    let _ = writeln!(out, "{NON_EXACT}_count {count}");
+    let _ = writeln!(out, "{NON_EXACT}_sum {sum}");
+}
+
 fn emit_derivation_timing(out: &mut String) {
     use brain_core::derivation_timing::{self, InFlight, Outcome, Stage, BUCKETS_MS};
 
@@ -260,6 +311,7 @@ fn emit_derivation_timing(out: &mut String) {
         }
     }
     emit_derivation_commit_stages(out);
+    emit_derivation_identity_paths(out);
     const IN_FLIGHT: &str = "brain_derivation_in_flight";
     emit_header(
         out,

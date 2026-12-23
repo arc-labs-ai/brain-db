@@ -3,6 +3,8 @@
 //! one, or is refused.
 
 use std::cell::{Cell, RefCell};
+
+use brain_core::derivation_timing::{IdentityPath, IdentityPaths};
 use std::collections::{BTreeMap, HashMap};
 
 use brain_core::nodes::assertion::MAX_SLOT_SPAN_BYTES;
@@ -18,7 +20,7 @@ use brain_core::{EntityId, EntityTypeId, PredicateId};
 use crate::assertion_ports::{prepare_set, AdmissionInput, OwnerRefusal, PreparedAssertionSet};
 use crate::entity::ops::{
     entity_identity_get_inside_wtxn, name_tag_of, normalize_name, resolve_assertion_entity,
-    resolve_assertion_spelling, AssertionEntityEvidence, AssertionEntityResolution,
+    resolve_assertion_spelling, AssertionEntityEvidence, AssertionEntityResolution, NamedBy,
     OPEN_ASSERTION_ENTITY_TYPE,
 };
 use crate::entity::partial_names::{entity_named_in_part, PartialName};
@@ -75,6 +77,9 @@ struct OwnerAdmission<'a> {
     /// For a derived memory, the entities its sources bound: it refers to
     /// these alone and creates none.
     restating: Option<restatement::RestatedEntities>,
+    /// The identity paths this admission's resolutions took other than the
+    /// exact name.
+    paths: Cell<IdentityPaths>,
     error: Cell<Option<SpaceDerivationError>>,
 }
 
@@ -302,8 +307,11 @@ impl OwnerAdmission<'_> {
                 spelling,
                 None,
             ) {
-                Ok(AssertionEntityResolution::Existing(id)) => Some(id),
-                Ok(AssertionEntityResolution::Unresolved) => {
+                Ok(AssertionEntityResolution::Existing(id, by)) => {
+                    self.note_named_by(by);
+                    Some(id)
+                }
+                Ok(AssertionEntityResolution::Several | AssertionEntityResolution::Unresolved) => {
                     ambiguous = true;
                     None
                 }
@@ -322,7 +330,10 @@ impl OwnerAdmission<'_> {
             }
         }
         let known = match found {
-            _ if ambiguous => KnownName::Several,
+            _ if ambiguous => {
+                self.note(IdentityPath::Ambiguous);
+                KnownName::Several
+            }
             Some(found) => KnownName::One(found),
             None => KnownName::Absent,
         };
@@ -394,10 +405,30 @@ impl OwnerAdmission<'_> {
         }
         match entity_identity_get_inside_wtxn(self.txn, id) {
             Ok(Some(row)) if row.merged_into_bytes.is_none() => {
+                if row.kind.is_none() {
+                    self.note(IdentityPath::KindSettle);
+                }
                 self.settled.borrow_mut().insert(id, kind.clone());
             }
             Ok(_) => {}
             Err(error) => self.error.set(Some(error.into())),
+        }
+    }
+
+    /// Counts one resolution that took `path`.
+    fn note(&self, path: IdentityPath) {
+        let mut paths = self.paths.get();
+        paths.note(path);
+        self.paths.set(paths);
+    }
+
+    /// Counts the path of an existing entity a spelling named other than by
+    /// its own name.
+    fn note_named_by(&self, by: NamedBy) {
+        match by {
+            NamedBy::Name => {}
+            NamedBy::Alias => self.note(IdentityPath::Alias),
+            NamedBy::Kind => self.note(IdentityPath::KindQualified),
         }
     }
 
@@ -423,15 +454,14 @@ impl OwnerAdmission<'_> {
         };
         let resolved =
             tag_holder(self.txn, self.keys, scope, entity_type, spelling).and_then(|holder| {
-                let holder = match holder {
+                Ok(match holder {
                     TagHolder::Vacant => return by_names(),
-                    TagHolder::Direct(id) => id,
+                    TagHolder::Direct(id) => AssertionEntityResolution::Existing(id, NamedBy::Name),
                     TagHolder::Merged { into, .. } if live_entity_in(self.txn, scope, into)? => {
-                        into
+                        AssertionEntityResolution::Existing(into, NamedBy::Alias)
                     }
-                    _ => return Ok(AssertionEntityResolution::Unresolved),
-                };
-                Ok(AssertionEntityResolution::Existing(holder))
+                    _ => AssertionEntityResolution::Unresolved,
+                })
             });
         self.stage_identity(entity_type, resolved, kind, sourced)
     }
@@ -475,7 +505,8 @@ impl OwnerAdmission<'_> {
         sourced: bool,
     ) -> Option<EntityId> {
         match evidence {
-            Ok(AssertionEntityResolution::Existing(id)) => {
+            Ok(AssertionEntityResolution::Existing(id, by)) => {
+                self.note_named_by(by);
                 let bound = self
                     .restating
                     .as_ref()
@@ -485,6 +516,10 @@ impl OwnerAdmission<'_> {
                     self.settle_kind(id, kind.as_ref());
                 }
                 bound
+            }
+            Ok(AssertionEntityResolution::Several) => {
+                self.note(IdentityPath::Ambiguous);
+                None
             }
             Ok(AssertionEntityResolution::Unresolved) => None,
             Ok(AssertionEntityResolution::Vacant { .. })
@@ -526,9 +561,18 @@ impl OwnerAdmission<'_> {
                         kind,
                         spelling,
                     ) {
-                        Ok(PartialName::One(id)) => return Some(id),
-                        Ok(PartialName::Several(candidates)) => candidates,
-                        Ok(PartialName::None) => Vec::new(),
+                        Ok(PartialName::One(id)) => {
+                            self.note(IdentityPath::PartialName);
+                            return Some(id);
+                        }
+                        Ok(PartialName::Several(candidates)) => {
+                            self.note(IdentityPath::PartialName);
+                            candidates
+                        }
+                        Ok(PartialName::None) => {
+                            self.note(IdentityPath::PartialNameMiss);
+                            Vec::new()
+                        }
                         Err(error) => {
                             self.error.set(Some(error.into()));
                             return None;
@@ -662,6 +706,7 @@ impl SpaceDerivation {
             restating: source_claims
                 .as_ref()
                 .map(restatement::SourceClaims::entities),
+            paths: Cell::default(),
             error: Cell::default(),
         };
         let labels = input.schema().detection_labels();
@@ -948,8 +993,32 @@ impl SpaceDerivation {
             rows.source_revision(),
         )?
         .filter(|ticket| ticket.target() == rows.schema_generation_id());
-        Ok(prepare_set(rows, effects, ticket)?)
+        let paths = resolver.paths.get();
+        let prepared = prepare_set(rows, effects, ticket)?.with_identity_paths(paths);
+        record_identity_paths(key.memory_id(), paths);
+        Ok(prepared)
     }
+}
+
+/// Counts the identity paths one prepared result took and traces them when
+/// any resolution took a path other than the exact name.
+fn record_identity_paths(memory: brain_core::MemoryId, paths: IdentityPaths) {
+    paths.record();
+    if !paths.order_sensitive() {
+        return;
+    }
+    tracing::debug!(
+        target: "brain_ops::write_trace",
+        memory_id = %format_args!("{:032x}", u128::from(memory)),
+        non_exact = paths.non_exact(),
+        partial_name = paths.count(IdentityPath::PartialName),
+        partial_name_miss = paths.count(IdentityPath::PartialNameMiss),
+        alias = paths.count(IdentityPath::Alias),
+        ambiguous = paths.count(IdentityPath::Ambiguous),
+        kind_qualified = paths.count(IdentityPath::KindQualified),
+        kind_settle = paths.count(IdentityPath::KindSettle),
+        "write: identity resolved other than by exact name"
+    );
 }
 
 fn unresolved_anchor(

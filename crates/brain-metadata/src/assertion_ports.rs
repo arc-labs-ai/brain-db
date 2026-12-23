@@ -1,3 +1,4 @@
+use brain_core::derivation_timing::IdentityPaths;
 use brain_core::nodes::assertion_derivation::{
     AdmissionReason, AssertionSchema, AssertionSetRows, CandidateOutcome, CandidateSlot,
     ComposedAssertions, ComposedCandidate, DerivationAttemptContext, DerivationError,
@@ -166,6 +167,7 @@ pub struct PreparedAssertionSet {
     rows: AssertionSetRows,
     effects: PreparedAssertionEffects,
     ticket: Option<SchemaRebuildTicket>,
+    identity_paths: IdentityPaths,
 }
 
 impl PreparedAssertionSet {
@@ -179,6 +181,18 @@ impl PreparedAssertionSet {
 
     pub const fn effects(&self) -> &PreparedAssertionEffects {
         &self.effects
+    }
+
+    /// The identity paths the preparation's resolutions took other than the
+    /// exact name.
+    pub const fn identity_paths(&self) -> IdentityPaths {
+        self.identity_paths
+    }
+
+    #[must_use]
+    pub fn with_identity_paths(mut self, paths: IdentityPaths) -> Self {
+        self.identity_paths = paths;
+        self
     }
 
     pub const fn ticket(&self) -> Option<&SchemaRebuildTicket> {
@@ -241,6 +255,7 @@ pub fn prepare_set(
         rows,
         effects,
         ticket,
+        identity_paths: IdentityPaths::new(),
     })
 }
 

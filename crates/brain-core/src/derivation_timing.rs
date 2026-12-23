@@ -581,6 +581,159 @@ pub fn claims_unbound_total() -> u64 {
     CLAIMS_UNBOUND.load(Relaxed)
 }
 
+/// An identity resolution that did not name its entity by the entity's own
+/// name alone. Each one reads index state that a memory committed before it
+/// may still change: the entity it binds depends on which memories already
+/// committed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdentityPath {
+    /// A vacant name matched as a part of the names of existing entities of
+    /// its kind ("Jordan" for "Jordan Lee").
+    PartialName,
+    /// A vacant name looked up as a part of existing names of its kind and
+    /// matched none, so a new entity was staged.
+    PartialNameMiss,
+    /// A name held as another entity's alias, or merged into its survivor.
+    Alias,
+    /// A name several live entities hold, none alone of the mention's kind,
+    /// so it bound none.
+    Ambiguous,
+    /// A name several live entities hold, bound to the one of the mention's
+    /// kind.
+    KindQualified,
+    /// An existing entity with no kind takes its kind from this memory.
+    KindSettle,
+}
+
+impl IdentityPath {
+    pub const ALL: [Self; 6] = [
+        Self::PartialName,
+        Self::PartialNameMiss,
+        Self::Alias,
+        Self::Ambiguous,
+        Self::KindQualified,
+        Self::KindSettle,
+    ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::PartialName => "partial_name",
+            Self::PartialNameMiss => "partial_name_miss",
+            Self::Alias => "alias",
+            Self::Ambiguous => "ambiguous",
+            Self::KindQualified => "kind_qualified",
+            Self::KindSettle => "kind_settle",
+        }
+    }
+
+    /// Whether the path decided which entity a name binds. A miss decided
+    /// nothing: the name staged a new entity exactly as an unmatched name
+    /// does, though the lookup read the words of existing names.
+    #[must_use]
+    pub const fn decides_identity(self) -> bool {
+        !matches!(self, Self::PartialNameMiss)
+    }
+}
+
+/// Upper bounds of the non-exact resolutions-per-result buckets; the final
+/// slot counts results above the last bound.
+pub const IDENTITY_PATH_BUCKETS: [u32; 6] = [0, 1, 2, 4, 8, 16];
+const IDENTITY_PATH_SLOTS: usize = IDENTITY_PATH_BUCKETS.len() + 1;
+
+static IDENTITY_RESULTS: AtomicU64 = AtomicU64::new(0);
+static IDENTITY_PATH_RESULTS: [AtomicU64; IdentityPath::ALL.len()] =
+    [const { AtomicU64::new(0) }; IdentityPath::ALL.len()];
+static IDENTITY_ORDER_SENSITIVE_RESULTS: AtomicU64 = AtomicU64::new(0);
+static IDENTITY_NON_EXACT_BINS: [AtomicU64; IDENTITY_PATH_SLOTS] =
+    [const { AtomicU64::new(0) }; IDENTITY_PATH_SLOTS];
+static IDENTITY_NON_EXACT_SUM: AtomicU64 = AtomicU64::new(0);
+
+/// The identity paths one prepared result took, each counted per
+/// resolution.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IdentityPaths([u32; IdentityPath::ALL.len()]);
+
+impl IdentityPaths {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Counts one resolution that took `path`.
+    pub fn note(&mut self, path: IdentityPath) {
+        let count = &mut self.0[path as usize];
+        *count = count.saturating_add(1);
+    }
+
+    /// Resolutions that took `path`.
+    #[must_use]
+    pub fn count(&self, path: IdentityPath) -> u32 {
+        self.0[path as usize]
+    }
+
+    /// Resolutions whose path decided which entity a name binds.
+    #[must_use]
+    pub fn non_exact(&self) -> u32 {
+        IdentityPath::ALL
+            .into_iter()
+            .filter(|path| path.decides_identity())
+            .fold(0u32, |sum, path| sum.saturating_add(self.count(path)))
+    }
+
+    /// Whether any resolution took a path other than the exact name.
+    #[must_use]
+    pub fn order_sensitive(&self) -> bool {
+        self.0.iter().any(|&count| count > 0)
+    }
+
+    /// Adds this prepared result to the process's identity-path counters.
+    pub fn record(&self) {
+        IDENTITY_RESULTS.fetch_add(1, Relaxed);
+        for path in IdentityPath::ALL {
+            if self.count(path) > 0 {
+                IDENTITY_PATH_RESULTS[path as usize].fetch_add(1, Relaxed);
+            }
+        }
+        if self.order_sensitive() {
+            IDENTITY_ORDER_SENSITIVE_RESULTS.fetch_add(1, Relaxed);
+        }
+        let non_exact = self.non_exact();
+        IDENTITY_NON_EXACT_SUM.fetch_add(u64::from(non_exact), Relaxed);
+        let slot = IDENTITY_PATH_BUCKETS.partition_point(|&bound| bound < non_exact);
+        IDENTITY_NON_EXACT_BINS[slot].fetch_add(1, Relaxed);
+    }
+}
+
+/// Prepared results counted so far.
+#[must_use]
+pub fn identity_results() -> u64 {
+    IDENTITY_RESULTS.load(Relaxed)
+}
+
+/// Prepared results with at least one resolution that took `path`, so far.
+#[must_use]
+pub fn identity_path_results(path: IdentityPath) -> u64 {
+    IDENTITY_PATH_RESULTS[path as usize].load(Relaxed)
+}
+
+/// Prepared results with any resolution other than the exact name, misses
+/// included, so far.
+#[must_use]
+pub fn identity_order_sensitive_results() -> u64 {
+    IDENTITY_ORDER_SENSITIVE_RESULTS.load(Relaxed)
+}
+
+/// Bucket counts of non-exact resolutions per prepared result (bounds
+/// [`IDENTITY_PATH_BUCKETS`], then the overflow slot) and their sum.
+#[must_use]
+pub fn identity_non_exact_histogram() -> ([u64; IDENTITY_PATH_SLOTS], u64) {
+    (
+        std::array::from_fn(|slot| IDENTITY_NON_EXACT_BINS[slot].load(Relaxed)),
+        IDENTITY_NON_EXACT_SUM.load(Relaxed),
+    )
+}
+
 pub fn provider_throttle() {
     PROVIDER_THROTTLES.fetch_add(1, Relaxed);
 }
@@ -754,6 +907,19 @@ mod tests {
                 .sum();
             assert_eq!(count, 1, "{}", stage.label());
         }
+    }
+
+    #[test]
+    fn a_partial_name_miss_reads_words_but_decides_no_identity() {
+        let mut paths = IdentityPaths::new();
+        assert!(!paths.order_sensitive());
+        paths.note(IdentityPath::PartialNameMiss);
+        assert!(paths.order_sensitive());
+        assert_eq!(paths.non_exact(), 0);
+        paths.note(IdentityPath::PartialName);
+        paths.note(IdentityPath::KindSettle);
+        assert_eq!(paths.non_exact(), 2);
+        assert_eq!(paths.count(IdentityPath::PartialNameMiss), 1);
     }
 
     #[test]
