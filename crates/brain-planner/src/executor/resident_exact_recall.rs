@@ -110,6 +110,10 @@ mod said_at;
 pub mod statements;
 #[path = "resident_exact_recall_succession.rs"]
 mod succession;
+#[path = "resident_exact_recall_walk.rs"]
+mod walk;
+#[path = "resident_exact_recall_walk_read.rs"]
+mod walk_read;
 #[path = "resident_exact_recall_weighing.rs"]
 mod weighing;
 use consolidated::DerivedFromReads;
@@ -137,7 +141,8 @@ use statements::{
     StatementEvidencePair, StatementExhaustion, StatementLane, StatementLaneProbe, StatementLanes,
     StatementMatchRead, StatementProjection, StatementScorerVotes,
 };
-pub use statements::{EvidenceOmissions, RecallEvidence};
+pub use statements::{EvidenceOmissions, RecallEvidence, RecalledWalk};
+pub use walk::{PathEdge, WalkCompletion, WalkDepth, WalkPath, WalkReport, WalkStop};
 use weighing::{weigh_at_salience_floor, BoundedWeighing, CandidateReads, WeighingDrops};
 
 const CHECKPOINT_INTERVAL: usize = 64;
@@ -1597,6 +1602,14 @@ impl RecallWeigher {
     }
 }
 
+fn step_fault(error: brain_metadata::StepError) -> QueryExecutionError {
+    match error {
+        brain_metadata::StepError::Table(error) => ResidentSpaceRecordsError::from(error),
+        brain_metadata::StepError::Storage(error) => ResidentSpaceRecordsError::from(error),
+    }
+    .into()
+}
+
 fn usage_fault(error: SpaceUsageError) -> QueryExecutionError {
     match error {
         SpaceUsageError::Table(error) => ResidentSpaceRecordsError::from(error),
@@ -1613,6 +1626,7 @@ pub struct ExactRecallOutput {
     relevance: Relevance,
     premise: Option<PremiseCheck>,
     evidence: RecallEvidence,
+    walk: Option<RecalledWalk>,
 }
 
 impl ExactRecallOutput {
@@ -2604,6 +2618,7 @@ impl ResidentSpaceRead {
                     capture_trace,
                 )?;
                 if let Some(read) = admitted.as_ref() {
+                    let walk = output.walk.take();
                     output.evidence = RecallEvidence::read(
                         read,
                         planned.ranked_work(),
@@ -2611,6 +2626,7 @@ impl ResidentSpaceRead {
                             .hits
                             .iter()
                             .map(|hit| (&hit.row, hit.matched_statements.as_slice())),
+                        walk,
                     );
                 }
                 check.check()?;
@@ -2716,6 +2732,7 @@ impl ResidentSpaceUse {
             )
         };
         let mut trace = new_trace()?;
+        let mut walk_outcome = None;
         let mut hits = Vec::new();
         let mut relevance = Relevance::Unjudged;
         let mut premise = None;
@@ -3275,6 +3292,39 @@ impl ResidentSpaceUse {
                             !facts.is_empty()
                         });
                     }
+                    let walk_start = metrics.is_some().then(Instant::now);
+                    let mut walked = match (admitted, slots.chain(), pipeline.graph_budget) {
+                        (Some(recall_read), Some(chain), Some(budget))
+                            if recall_read.graph_enabled() =>
+                        {
+                            let rows = budget.rows().saturating_sub(occurrence.visited as u64);
+                            let limits = walk::WalkLimits {
+                                rows: u32::try_from(rows).unwrap_or(u32::MAX),
+                                event_from_unix_nanos: slots
+                                    .time()
+                                    .resolved()
+                                    .and_then(|time| time.event_from_unix_nanos),
+                                first_reserve: occurrences::DEADLINE_RESERVE,
+                                max_paths: brain_protocol::ops::memory::MAX_PATHS,
+                            };
+                            let mut graph = walk_read::WalkRead::new(recall_read, &visible);
+                            Some(walk::walk(&mut graph, chain, limits).map_err(step_fault)?)
+                        }
+                        _ => None,
+                    };
+                    if let Some(answer) = walked.as_ref().and_then(walk::WalkReport::answer) {
+                        reservation = reservation.with_walk(answer.reserved_memories());
+                        reservation.admit_walk(&mut ranks);
+                    }
+                    if let (Some(report), Some(start)) = (walked.as_ref(), walk_start) {
+                        tracing::debug!(
+                            reads = u64::from(report.reads()),
+                            rows = u64::from(report.rows()),
+                            paths = report.paths().len() as u64,
+                            elapsed_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX),
+                            "recall graph walk"
+                        );
+                    }
                     if let Some(filter) = inputs.source_time_filter {
                         let mut admitted_ranks = Vec::with_capacity(ranks.len());
                         for item in ranks {
@@ -3436,6 +3486,17 @@ impl ResidentSpaceUse {
 
                     let (mut ranks, weights, drops) = weighing.finish(&mut reads)?;
                     reservation.place(&mut ranks, limit);
+                    let on_page = ranks
+                        .iter()
+                        .take(limit)
+                        .filter(|item| {
+                            reservation
+                                .walk()
+                                .iter()
+                                .any(|memory| item.id == RankedItemId::Memory(*memory))
+                        })
+                        .count();
+                    walk_outcome = walked.take().map(|report| RecalledWalk::new(report, on_page));
                     if let Some(metrics) = &mut metrics {
                         metrics.weighing = WeighingAccount::of(candidates, &drops);
                     }
@@ -3706,6 +3767,7 @@ impl ResidentSpaceUse {
             relevance,
             premise,
             evidence: RecallEvidence::default(),
+            walk: walk_outcome,
         })
     }
 

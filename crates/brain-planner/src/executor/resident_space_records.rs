@@ -6,7 +6,8 @@ mod exact_recall;
 pub use exact_recall::statements as statement_lanes;
 pub use exact_recall::{
     ClaimOutcome, EvidenceOmissions, ExactRecallInputs, ExactRecallMetrics, ExactRecallOutput,
-    HitRowSource, RecallEvidence, RecallLaneMetrics, WeighingAccount,
+    HitRowSource, PathEdge, RecallEvidence, RecallLaneMetrics, RecalledWalk, WalkCompletion,
+    WalkDepth, WalkPath, WalkReport, WalkStop, WeighingAccount,
 };
 
 #[path = "resident_space_postings.rs"]
