@@ -300,10 +300,11 @@ impl Fixture {
         fixture
     }
 
-    /// Stores a memory-text calibration of the fixture's embedding model in
-    /// `identity` measured over many arbitrary pairs, all at cosine one half,
-    /// so the fixture's equal vectors are related and the few pairs a test's
-    /// link records add almost never move the bar.
+    /// Stores memory-text and entity-name calibrations of the fixture's
+    /// embedding models (memories under `[1; 16]`, entity vectors under
+    /// `[0x3C; 16]`) in `identity`, measured over many arbitrary pairs all at
+    /// cosine one half, so the fixture's equal vectors are related and the
+    /// few pairs a test's records add almost never move the bar.
     fn calibrate(&self, identity: SpaceIdentity) {
         use brain_core::similarity_calibration::{pair_draw, SimilarityPopulation, SAMPLE};
         let samples: Vec<_> = (0..(SAMPLE * 1024) as u32)
@@ -311,13 +312,12 @@ impl Fixture {
             .collect();
         let db = MetadataDb::open(self.frame_paths(identity).records()).unwrap();
         let txn = db.write_txn().unwrap();
-        brain_metadata::observe_calibration(
-            &txn,
-            [1; 16],
-            SimilarityPopulation::MemoryText,
-            &samples,
-        )
-        .unwrap();
+        for (model, population) in [
+            ([1; 16], SimilarityPopulation::MemoryText),
+            ([0x3C; 16], SimilarityPopulation::EntityName),
+        ] {
+            brain_metadata::observe_calibration(&txn, model, population, &samples).unwrap();
+        }
         txn.commit().unwrap();
     }
 

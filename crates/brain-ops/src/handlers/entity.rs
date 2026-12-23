@@ -3,6 +3,7 @@
 use redb::ReadableTable;
 use std::collections::{HashMap, HashSet};
 
+use brain_core::similarity_calibration::{SimilarityCalibration, SimilarityPopulation};
 use brain_core::{Entity, EntityAttributes, EntityId, EntityTypeId};
 use brain_metadata::entity::duplicates::merge_proposal_counterparts;
 use brain_metadata::entity::ops::{
@@ -28,28 +29,15 @@ use crate::handlers::limits::{
 };
 use crate::handlers::list_page::{name_cursor, page_limit};
 
-/// Resolver tier-3 (embedding) tunables: search the entity HNSW for the top-5
-/// nearest and resolve to a unique candidate whose cosine clears 0.78.
+/// The most candidates one tier-3 answer lists: the response's candidate
+/// list bound, not a similarity cut-off.
 const EMBEDDING_TOP_K: usize = 5;
-const EMBEDDING_THRESHOLD: f32 = 0.78;
 /// The nearest entity vectors one tier-3 resolve reads: four per answer
 /// slot, so hits outside the scope, the type hint or the name band still
 /// leave room for in-band ones. Hits beyond this many are not read.
 pub const ENTITY_RESOLVE_VECTOR_HITS: usize = EMBEDDING_TOP_K * 4;
 /// Maximum number of resolution context characters consumed by tier-3 embedding.
 const RESOLUTION_CONTEXT_EMBED_CHARS: usize = 100;
-
-/// Lexical corroboration floor for a tier-3 embedding hit. Raw name embeddings
-/// are noisy — two unrelated short names ("Zelda", "Alice") sit close enough in
-/// the embedding space to clear the cosine floor, which would silently alias distinct
-/// entities. Neither signal alone is trusted: an embedding hit only resolves if
-/// the candidate also shares this much trigram-Jaccard with the matched entity's
-/// name/aliases. That admits misspellings and variants (moderate overlap on both
-/// axes) while rejecting semantically-near-but-lexically-disjoint names (which
-/// score ~0 here and fall through to NotFound). The floor sits
-/// well below tier-2's standalone 0.85 bar because it is corroboration, not a
-/// standalone match.
-const EMBEDDING_LEXICAL_CORROBORATION: f32 = 0.3;
 
 /// Whether `id`'s primary row belongs to `scope`. The brain-core [`Entity`]
 /// returned by `entity_get` drops the scope (brain-core has no slot for it),
@@ -438,18 +426,40 @@ impl EntityVectorResolve {
 
     /// The embedding tier's answer over `hits`, the `(entity, cosine)`
     /// nearest neighbours of [`Self::embed_text`] among `scope`'s entity
-    /// vectors; see [`entity_resolve_by_vector_in`].
+    /// vectors of embedding model `model`, judged by the space's entity-name
+    /// calibration of that model; see [`entity_resolve_by_vector_in`].
     ///
     /// # Errors
-    /// As [`entity_resolve_by_vector_in`].
+    /// As [`entity_resolve_by_vector_in`]; Internal for a calibration that
+    /// cannot be read.
     pub fn resolve_in(
         &self,
         rtxn: &redb::ReadTransaction,
         scope: brain_metadata::RowScope,
         keys: &dyn EntityKeys,
+        model: [u8; 16],
         hits: &[(EntityId, f32)],
     ) -> Result<EntityResolveResponse, OpError> {
-        entity_resolve_by_vector_in(rtxn, scope, keys, &self.request, hits)
+        let calibration =
+            brain_metadata::read_calibration(rtxn, model, SimilarityPopulation::EntityName)
+                .map_err(|error| OpError::Internal(format!("entity name calibration: {error}")))?;
+        self.decide(rtxn, scope, keys, &calibration, hits)
+    }
+
+    /// The embedding tier's answer over `hits` judged by `calibration`; see
+    /// [`entity_resolve_by_vector_in`].
+    ///
+    /// # Errors
+    /// As [`entity_resolve_by_vector_in`].
+    pub fn decide(
+        &self,
+        rtxn: &redb::ReadTransaction,
+        scope: brain_metadata::RowScope,
+        keys: &dyn EntityKeys,
+        calibration: &SimilarityCalibration,
+        hits: &[(EntityId, f32)],
+    ) -> Result<EntityResolveResponse, OpError> {
+        entity_resolve_by_vector_in(rtxn, scope, keys, &self.request, calibration, hits)
     }
 }
 
@@ -457,13 +467,13 @@ impl EntityVectorResolve {
 /// `scope`, given `hits`: the `(entity, cosine)` nearest neighbours of the
 /// request's embedding among stored vectors of the same embedding model.
 ///
-/// The namespace tier-3 rule decides: only the
-/// [`ENTITY_RESOLVE_VECTOR_HITS`] highest-scoring hits are read; a hit counts
-/// when its cosine is at least 0.78, its entity belongs to `scope`, has the
-/// hinted type and a readable name, and that name or an alias shares enough
-/// trigrams with the candidate; merged hits count as their survivor. One
-/// counted entity is Resolved at tier 3, several (at most five) are
-/// Ambiguous, none is NotFound. A request without a type hint is NotFound:
+/// Only the [`ENTITY_RESOLVE_VECTOR_HITS`] highest-scoring hits are read; a
+/// hit counts when `calibration` relates its cosine, its entity belongs to
+/// `scope`, has the hinted type and a readable name, and that name or an
+/// alias shares a trigram with the candidate; merged hits count as their
+/// survivor. A cosine never binds a name: one to five counted entities are
+/// listed as Ambiguous candidates at tier 3, none is NotFound, and a cold
+/// calibration counts nothing. A request without a type hint is NotFound:
 /// the exact tiers alone decide it.
 ///
 /// # Errors
@@ -474,13 +484,17 @@ pub fn entity_resolve_by_vector_in(
     scope: brain_metadata::RowScope,
     keys: &dyn EntityKeys,
     req: &EntityResolveRequest,
+    calibration: &SimilarityCalibration,
     hits: &[(EntityId, f32)],
 ) -> Result<EntityResolveResponse, OpError> {
     validate_entity_resolve_request(req)?;
     if req.entity_type_hint == 0 {
         return Ok(resolve_not_found());
     }
-    Ok(resolve_by_vector(rtxn, scope, keys, req, hits)?.unwrap_or_else(resolve_not_found))
+    Ok(
+        resolve_by_vector(rtxn, scope, keys, req, calibration, hits)?
+            .unwrap_or_else(resolve_not_found),
+    )
 }
 
 fn validate_entity_resolve_request(req: &EntityResolveRequest) -> Result<(), OpError> {
@@ -776,26 +790,25 @@ fn resolution_embed_text(req: &EntityResolveRequest) -> std::borrow::Cow<'_, str
 
 /// The tier-3 decision over the `(entity, cosine)` hits of the candidate's embedding.
 ///
-/// The [`ENTITY_RESOLVE_VECTOR_HITS`] highest-scoring hits at or above
-/// `EMBEDDING_THRESHOLD` are read in score order. A hit counts only when its
+/// The [`ENTITY_RESOLVE_VECTOR_HITS`] highest-scoring hits that
+/// `calibration` relates are read in score order. A hit counts only when its
 /// row belongs to `scope` and to the type hint (`0` accepts any type), its
-/// name is readable, the candidate shares at least
-/// `EMBEDDING_LEXICAL_CORROBORATION` trigram-Jaccard with that name and its
+/// name is readable, the candidate shares a trigram with that name or its
 /// aliases, and it is live; a merged hit counts as its survivor, once. A
-/// missing row drops the hit. One counted entity is Resolved at tier 3; two to
-/// `EMBEDDING_TOP_K` are Ambiguous with the best score as confidence; none is
-/// `None`.
+/// missing row drops the hit. One to `EMBEDDING_TOP_K` counted entities are
+/// Ambiguous candidates with the best score as confidence; none is `None`.
 fn resolve_by_vector(
     rtxn: &redb::ReadTransaction,
     scope: brain_metadata::RowScope,
     keys: &dyn EntityKeys,
     req: &EntityResolveRequest,
+    calibration: &SimilarityCalibration,
     hits: &[(EntityId, f32)],
 ) -> Result<Option<EntityResolveResponse>, OpError> {
     let mut ranked: Vec<(EntityId, f32)> = hits
         .iter()
         .copied()
-        .filter(|(_, score)| *score >= EMBEDDING_THRESHOLD)
+        .filter(|(_, score)| calibration.related(*score))
         .collect();
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
     ranked.truncate(ENTITY_RESOLVE_VECTOR_HITS);
@@ -812,9 +825,9 @@ fn resolve_by_vector(
         if !(scope_ok && type_ok) {
             continue;
         }
-        // An embedding hit alone aliases unrelated short names: the
-        // candidate must also share trigrams with the entity's readable
-        // name and aliases.
+        // A cosine alone relates names that share no spelling: the
+        // candidate must also share a trigram with the entity's readable
+        // name or aliases.
         let Some(cand_entity) = entity_get(rtxn, keys, id).map_err(OpError::from)? else {
             continue;
         };
@@ -822,7 +835,7 @@ fn resolve_by_vector(
             continue;
         }
         let cand_trigrams = trigrams_of_entity(&cand_entity);
-        if jaccard(&candidate_trigrams, &cand_trigrams) < EMBEDDING_LEXICAL_CORROBORATION {
+        if candidate_trigrams.is_disjoint(&cand_trigrams) {
             continue;
         }
         let Some(survivor) = live_resolve_candidate(rtxn, keys, id)? else {
@@ -837,27 +850,15 @@ fn resolve_by_vector(
         }
     }
 
-    Ok(match in_band.as_slice() {
-        [] => None,
-        [(id, score)] => Some(EntityResolveResponse {
-            outcome: ResolutionOutcomeWire::Resolved,
-            tier: 3,
-            confidence: *score,
-            resolved_entity: id.to_bytes(),
-            candidate_ids: Vec::new(),
-            audit_id: [0; 16],
-            short_form: false,
-        }),
-        many => Some(EntityResolveResponse {
-            outcome: ResolutionOutcomeWire::Ambiguous,
-            tier: 3,
-            confidence: many[0].1,
-            resolved_entity: [0; 16],
-            candidate_ids: many.iter().map(|(id, _)| id.to_bytes()).collect(),
-            audit_id: [0; 16],
-            short_form: false,
-        }),
-    })
+    Ok(in_band.first().map(|(_, best)| EntityResolveResponse {
+        outcome: ResolutionOutcomeWire::Ambiguous,
+        tier: 3,
+        confidence: *best,
+        resolved_entity: [0; 16],
+        candidate_ids: in_band.iter().map(|(id, _)| id.to_bytes()).collect(),
+        audit_id: [0; 16],
+        short_form: false,
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -1319,8 +1320,17 @@ mod tests {
         assert!(validate_entity_create_request(&req).is_ok());
     }
 
+    /// A calibration whose arbitrary entity-name pairs all score `bar`.
+    fn calibrated_at(bar: f32) -> SimilarityCalibration {
+        let mut calibration = SimilarityCalibration::default();
+        for draw in 0..brain_core::similarity_calibration::SAMPLE as u64 {
+            calibration.observe(bar, draw);
+        }
+        calibration
+    }
+
     #[test]
-    fn resolve_tier3_rule_accepts_any_type_without_a_hint() {
+    fn resolve_tier3_lists_a_related_hit_of_any_type_without_a_hint() {
         let dir = tempfile::tempdir().unwrap();
         let db = fixture_store(&dir);
         let keys = fixture_entity_keys();
@@ -1352,22 +1362,26 @@ mod tests {
             act_as: None,
         };
 
+        let warm = calibrated_at(0.78);
+
         // The namespace path's rule: no hint accepts the entity of any type.
-        let answer = resolve_by_vector(&rtxn, scope, &keys, &request(0), &[(id, 0.9)])
+        let answer = resolve_by_vector(&rtxn, scope, &keys, &request(0), &warm, &[(id, 0.9)])
             .unwrap()
-            .expect("an in-band hit of any type counts without a hint");
-        assert_eq!(answer.outcome, ResolutionOutcomeWire::Resolved);
+            .expect("a related hit of any type counts without a hint");
+        assert_eq!(answer.outcome, ResolutionOutcomeWire::Ambiguous);
         assert_eq!(answer.tier, 3);
 
         // Without a hint the exact tiers alone decide a resolve.
         let answer =
-            entity_resolve_by_vector_in(&rtxn, scope, &keys, &request(0), &[(id, 0.9)]).unwrap();
+            entity_resolve_by_vector_in(&rtxn, scope, &keys, &request(0), &warm, &[(id, 0.9)])
+                .unwrap();
         assert_eq!(answer.outcome, ResolutionOutcomeWire::NotFound);
         let person = EntityType::PERSON_ID.raw();
         let answer =
-            entity_resolve_by_vector_in(&rtxn, scope, &keys, &request(person), &[(id, 0.9)])
+            entity_resolve_by_vector_in(&rtxn, scope, &keys, &request(person), &warm, &[(id, 0.9)])
                 .unwrap();
-        assert_eq!(answer.resolved_entity, id.to_bytes());
+        assert_eq!(answer.candidate_ids, vec![id.to_bytes()]);
+        assert_eq!(answer.resolved_entity, [0; 16]);
         let error = entity_resolve_by_vector_in(
             &rtxn,
             scope,
@@ -1376,10 +1390,19 @@ mod tests {
                 candidate_name: " ".into(),
                 ..request(person)
             },
+            &warm,
             &[(id, 0.9)],
         )
         .unwrap_err();
         assert!(matches!(error, OpError::InvalidRequest(_)), "{error:?}");
+
+        // A cosine alone never binds or lists a name while the space's
+        // calibration is cold, however close the hit.
+        let cold = SimilarityCalibration::default();
+        let answer =
+            entity_resolve_by_vector_in(&rtxn, scope, &keys, &request(person), &cold, &[(id, 1.0)])
+                .unwrap();
+        assert_eq!(answer.outcome, ResolutionOutcomeWire::NotFound);
     }
 
     #[test]

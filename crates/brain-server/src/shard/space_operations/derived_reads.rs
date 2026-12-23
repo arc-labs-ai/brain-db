@@ -423,7 +423,13 @@ impl SpaceOperations {
                         }
                     };
                     resolve
-                        .resolve_in(snapshot.txn(), snapshot.scope(), read.keys(), &hits)
+                        .resolve_in(
+                            snapshot.txn(),
+                            snapshot.scope(),
+                            read.keys(),
+                            model_fp,
+                            &hits,
+                        )
                         .map_err(VectorReadError::Op)
                 })
                 .map_err(VectorReadError::into_op_error)

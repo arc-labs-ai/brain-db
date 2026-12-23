@@ -41,6 +41,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::marker::PhantomData;
 
 use crate::space_stats::{record_resident_cardinality, ResidentCardinality};
+use brain_core::similarity_calibration::{pair_draw, pair_key, SimilarityPopulation};
 use brain_core::{EntityId, EntityTypeId, NamespaceId, SubjectId, VECTOR_DIM};
 use brain_crypto::SealedSecret;
 use brain_storage::frames::pipeline::{open_frame, FrameAppender, PipelineError};
@@ -252,6 +253,8 @@ pub enum SpaceEntityVectorsError {
     Settlement(Box<crate::SettlementError>),
     #[error("memory vector link queue: {0}")]
     LinkQueue(Box<crate::SpaceLinkError>),
+    #[error("entity name calibration: {0}")]
+    Calibration(#[from] crate::SimilarityCalibrationError),
 }
 
 // ---------------------------------------------------------------------------
@@ -1116,6 +1119,7 @@ fn apply(
     }
 
     if let Some(paths) = frames {
+        fold_name_pairs(txn, paths, scope, keys, record.batch, &storable)?;
         store_vectors(txn, paths, scope, keys, &storable)?;
     }
     {
@@ -1166,6 +1170,123 @@ fn apply(
 }
 
 /// Decides one entry against the current state of `txn`, writing nothing.
+/// Folds into the space's entity-name calibration of each embedding model
+/// the cosines between the vectors one record stores and vectors the space
+/// already holds: as many pairs as the calibration lacks while it is cold,
+/// one once it is warm. Each stored peer is the first pointer at or after a
+/// key spread uniformly over the stored entity key range by the entry and
+/// batch ids, so the choice never depends on similarity and a record folds
+/// the same pairs whenever it applies to the same stored state. A peer of
+/// another model, not live in `scope`, or whose key is gone measures
+/// nothing.
+fn fold_name_pairs(
+    txn: &WriteTransaction,
+    frames: &SpacePaths,
+    scope: RowScope,
+    keys: &dyn EntityKeys,
+    batch: [u8; 16],
+    stored: &[&EntityVectorEntry],
+) -> Result<(), SpaceEntityVectorsError> {
+    let mut models: Vec<[u8; 16]> = stored.iter().filter_map(|e| e.model_fp()).collect();
+    models.sort_unstable();
+    models.dedup();
+    for model in models {
+        let fresh: Vec<(EntityId, &[f32; VECTOR_DIM])> = stored
+            .iter()
+            .filter(|entry| entry.model_fp() == Some(model))
+            .filter_map(|entry| entry.vector().map(|vector| (entry.entity, vector)))
+            .collect();
+        let wanted = crate::read_calibration_in_txn(txn, model, SimilarityPopulation::EntityName)?
+            .deficit()
+            .max(1);
+        let draws = wanted.div_ceil(fresh.len().max(1));
+        let peers = drawn_peers(txn, scope, keys, model, batch, &fresh, draws)?;
+        let mut pointed: Vec<(EntityId, EntityVectorPointer)> = peers
+            .iter()
+            .map(|(_, peer, pointer)| (*peer, *pointer))
+            .collect();
+        pointed.sort_by_key(|(peer, _)| peer.to_bytes());
+        pointed.dedup_by_key(|(peer, _)| peer.to_bytes());
+        let rows = open_pointed_vectors(frames, scope, keys, pointed)?;
+        let mut samples = Vec::with_capacity(peers.len());
+        for (index, (at, peer, _)) in peers.iter().enumerate() {
+            let Ok(row) = rows.binary_search_by_key(&peer.to_bytes(), |row| row.entity.to_bytes())
+            else {
+                continue;
+            };
+            let (entity, vector) = fresh[*at];
+            if let Some(score) = cosine(vector, &rows[row].vector) {
+                let draw = pair_draw(entity.to_bytes(), batch, index as u32);
+                samples.push(crate::PairSample::new(score, draw));
+            }
+        }
+        crate::observe_calibration(txn, model, SimilarityPopulation::EntityName, &samples)?;
+    }
+    Ok(())
+}
+
+/// Up to `draws` distinct stored peers of each `fresh` entry, as
+/// `(entry index, peer, pointer)`: live in `scope`, of `model`, readable
+/// under a held key, and not the entry itself.
+fn drawn_peers(
+    txn: &WriteTransaction,
+    scope: RowScope,
+    keys: &dyn EntityKeys,
+    model: [u8; 16],
+    batch: [u8; 16],
+    fresh: &[(EntityId, &[f32; VECTOR_DIM])],
+    draws: usize,
+) -> Result<Vec<(usize, EntityId, EntityVectorPointer)>, SpaceEntityVectorsError> {
+    let pointers = txn.open_table(POINTERS)?;
+    let (Some(first), Some(last)) = (pointers.first()?, pointers.last()?) else {
+        return Ok(Vec::new());
+    };
+    let low = u128::from_be_bytes(first.0.value());
+    let span = u128::from_be_bytes(last.0.value()) - low;
+    drop((first, last));
+    let mut peers = Vec::with_capacity(fresh.len() * draws);
+    for (at, (entity, _)) in fresh.iter().enumerate() {
+        let mut drawn = HashSet::with_capacity(draws);
+        for index in (0u32..).take(draws) {
+            let spread = u128::from_be_bytes(pair_key(entity.to_bytes(), batch, index));
+            let key = low + span.checked_add(1).map_or(spread, |width| spread % width);
+            let Some(entry) = pointers.range(key.to_be_bytes()..)?.next() else {
+                continue;
+            };
+            let (peer, pointer) = entry?;
+            let peer = EntityId::from_bytes(peer.value());
+            let pointer = EntityVectorPointer::decode(pointer.value())?;
+            if peer == *entity || pointer.model != model || !drawn.insert(peer) {
+                continue;
+            }
+            let live = entity_identity_get_inside_wtxn(txn, peer)?
+                .is_some_and(|row| row.scope() == scope && is_live(&row));
+            let key_held = match pointer.subject {
+                Some(subject) => keys.holds_subject(subject),
+                None => keys.holds_space_payload_key(),
+            };
+            if live && key_held {
+                peers.push((at, peer, pointer));
+            }
+        }
+    }
+    Ok(peers)
+}
+
+/// The cosine of two vectors in [-1, 1]; `None` when either has no
+/// direction.
+fn cosine(a: &[f32; VECTOR_DIM], b: &[f32; VECTOR_DIM]) -> Option<f32> {
+    let (mut dot, mut aa, mut bb) = (0.0f64, 0.0f64, 0.0f64);
+    for (x, y) in a.iter().zip(b) {
+        let (x, y) = (f64::from(*x), f64::from(*y));
+        dot += x * y;
+        aa += x * x;
+        bb += y * y;
+    }
+    let norm = (aa * bb).sqrt();
+    (norm > 0.0 && norm.is_finite()).then(|| (dot / norm).clamp(-1.0, 1.0) as f32)
+}
+
 fn settle(
     txn: &WriteTransaction,
     keys: &dyn EntityKeys,
@@ -1385,6 +1506,18 @@ pub fn entity_vector_rows(
             wanted.push((entity, pointer));
         }
     }
+    let rows = open_pointed_vectors(frames, scope, keys, wanted)?;
+    Ok(EntityVectorPage { rows, resume_after })
+}
+
+/// The vectors `wanted` points at, sorted by entity; a vector whose sealing
+/// key is gone is left out.
+fn open_pointed_vectors(
+    frames: &SpacePaths,
+    scope: RowScope,
+    keys: &dyn SubjectDataKeys,
+    mut wanted: Vec<(EntityId, EntityVectorPointer)>,
+) -> Result<Vec<EntityVectorRow>, SpaceEntityVectorsError> {
     wanted.sort_by_key(|(entity, p)| (p.pointer.segment, p.pointer.frame_offset, *entity));
 
     let crypto = FrameCrypto::new(scope, keys);
@@ -1463,7 +1596,7 @@ pub fn entity_vector_rows(
         index = end;
     }
     rows.sort_by_key(|row| row.entity.to_bytes());
-    Ok(EntityVectorPage { rows, resume_after })
+    Ok(rows)
 }
 
 fn wipe(rows: &mut Vec<(u128, [f32; VECTOR_DIM])>) {
@@ -2207,6 +2340,43 @@ mod tests {
             erased.record().clone().seal(&keys()),
             Err(SpaceEntityVectorsError::Unreadable)
         ));
+    }
+
+    #[test]
+    fn applying_a_vector_folds_its_cosine_to_a_stored_peer_into_the_name_calibration() {
+        use brain_core::similarity_calibration::SimilarityPopulation;
+        let calibration = |f: &Fixture| {
+            crate::read_calibration(
+                &f.db.read_txn().unwrap(),
+                MODEL,
+                SimilarityPopulation::EntityName,
+            )
+            .unwrap()
+        };
+        let f = fixture();
+        create(&f, 0x41, "Alice Johnson", Some(ALICE), 2);
+        let first = request(queue(&f, &keys()).remove(0))
+            .into_entry(MODEL, &vector(0.1))
+            .unwrap();
+        let sealed = record(1, vec![first]).seal(&keys()).unwrap();
+        commit(&f, &sealed, &keys(), 20).unwrap();
+        // The first vector has no stored peer to measure against.
+        assert_eq!(calibration(&f).observed(), 0);
+
+        create(&f, 0x42, "Acme Corporation", None, 3);
+        let second = request(queue(&f, &keys()).remove(0))
+            .into_entry(MODEL, &vector(0.2))
+            .unwrap();
+        let sealed = record(2, vec![second]).seal(&keys()).unwrap();
+        commit(&f, &sealed, &keys(), 21).unwrap();
+        // Every draw lands on the one stored peer, measured once.
+        assert_eq!(calibration(&f).observed(), 1);
+
+        // An exact repeat hits the receipt and folds nothing more.
+        commit(&f, &sealed, &keys(), 22).unwrap();
+        assert_eq!(calibration(&f).observed(), 1);
+        // One pair is far from the sample a judgement needs.
+        assert!(!calibration(&f).related(1.0));
     }
 
     #[test]

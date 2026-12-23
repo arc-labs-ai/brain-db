@@ -874,6 +874,16 @@ fn lexical(
     answer
 }
 
+/// A space whose arbitrary entity-name pairs all score 0.78: a cosine is
+/// related only above it.
+fn calibrated() -> brain_core::similarity_calibration::SimilarityCalibration {
+    let mut calibration = brain_core::similarity_calibration::SimilarityCalibration::default();
+    for draw in 0..brain_core::similarity_calibration::SAMPLE as u64 {
+        calibration.observe(0.78, draw);
+    }
+    calibration
+}
+
 fn by_vector(
     txn: &redb::ReadTransaction,
     keys: &dyn EntityKeys,
@@ -884,7 +894,7 @@ fn by_vector(
     prepare(entity_resolve(name, hint, false))
         .vector_resolve()
         .expect("a type-hinted resolve has an embedding tier")
-        .resolve_in(txn, own_scope(), keys, hits)
+        .decide(txn, own_scope(), keys, &calibrated(), hits)
         .unwrap()
 }
 
@@ -926,6 +936,7 @@ fn only_a_type_hinted_resolve_continues_to_the_vector_tier() {
         own_scope(),
         &fixture_entity_keys(),
         &request,
+        &calibrated(),
         &[(fixture.alice, 0.99)],
     )
     .unwrap();
@@ -933,7 +944,7 @@ fn only_a_type_hinted_resolve_continues_to_the_vector_tier() {
 }
 
 #[test]
-fn a_unique_in_band_hit_resolves_at_tier_3() {
+fn a_unique_related_hit_is_listed_never_bound_at_tier_3() {
     let fixture = graph_fixture();
     let txn = fixture.db.read_txn().unwrap();
     let keys = fixture_entity_keys();
@@ -951,15 +962,15 @@ fn a_unique_in_band_hit_resolves_at_tier_3() {
         person,
         &[(fixture.bob, 0.95), (fixture.alice, 0.9)],
     );
-    assert_eq!(answer.outcome, ResolutionOutcomeWire::Resolved);
+    assert_eq!(answer.outcome, ResolutionOutcomeWire::Ambiguous);
     assert_eq!(answer.tier, 3);
     assert_eq!(answer.confidence, 0.9);
-    assert_eq!(answer.resolved_entity, fixture.alice.to_bytes());
-    assert!(answer.candidate_ids.is_empty());
+    assert_eq!(answer.resolved_entity, [0; 16]);
+    assert_eq!(answer.candidate_ids, vec![fixture.alice.to_bytes()]);
 }
 
 #[test]
-fn two_in_band_hits_are_ambiguous_best_first() {
+fn two_related_hits_are_ambiguous_best_first() {
     let fixture = graph_fixture();
     let alicia = EntityId::from_bytes([0xa2; 16]);
     put_person(&fixture.db, alicia, "Alicia Johnston", own_scope());
@@ -996,8 +1007,9 @@ fn a_foreign_type_scope_or_score_is_not_found() {
         ("Alice Jonson", person + 1, vec![(fixture.alice, 0.95)]),
         // Carol belongs to the sibling space.
         ("Carol Jone", person, vec![(fixture.foreign, 0.99)]),
-        // Under the 0.78 band.
+        // At or under the calibrated bar.
         ("Alice Jonson", person, vec![(fixture.alice, 0.77)]),
+        ("Alice Jonson", person, vec![(fixture.alice, 0.78)]),
         ("Alice Jonson", person, vec![(fixture.alice, f32::NAN)]),
         // No row.
         (
@@ -1029,7 +1041,7 @@ fn the_vector_tier_reads_only_the_nearest_hits() {
     let mut hits = vec![(fixture.alice, 0.9)];
     hits.extend(std::iter::repeat_n((fixture.foreign, 0.99), limit - 1));
     let answer = by_vector(&txn, &keys, "Alice Jonson", person, &hits);
-    assert_eq!(answer.outcome, ResolutionOutcomeWire::Resolved);
+    assert_eq!(answer.candidate_ids, vec![fixture.alice.to_bytes()]);
 
     hits.push((fixture.foreign, 0.99));
     let answer = by_vector(&txn, &keys, "Alice Jonson", person, &hits);
@@ -1059,7 +1071,7 @@ fn an_entity_whose_name_does_not_open_is_not_a_tier_3_answer() {
         person,
         &[(fixture.alice, 0.95)],
     );
-    assert_eq!(answer.outcome, ResolutionOutcomeWire::Resolved);
+    assert_eq!(answer.candidate_ids, vec![fixture.alice.to_bytes()]);
 }
 
 mod schema;

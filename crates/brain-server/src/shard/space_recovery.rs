@@ -2652,6 +2652,7 @@ fn entity_vectors_refusal(
     lsn: Lsn,
     error: SpaceEntityVectorsError,
 ) -> MetadataSinkError {
+    use brain_metadata::SimilarityCalibrationError;
     let detail = format!(
         "space entity vectors at lsn {} refused by generation {}: {error}",
         lsn.raw(),
@@ -2663,6 +2664,9 @@ fn entity_vectors_refusal(
         | SpaceEntityVectorsError::Commit(_)
         | SpaceEntityVectorsError::Frame(_)
         | SpaceEntityVectorsError::LinkQueue(_)
+        | SpaceEntityVectorsError::Calibration(
+            SimilarityCalibrationError::Table(_) | SimilarityCalibrationError::Storage(_),
+        )
         | SpaceEntityVectorsError::Entity(EntityOpError::Storage(_) | EntityOpError::Table(_)) => {
             MetadataSinkError::Transient(detail)
         }
@@ -2686,6 +2690,7 @@ fn entity_vectors_refusal(
         | SpaceEntityVectorsError::Pointer(_)
         | SpaceEntityVectorsError::ReclaimWatch(_)
         | SpaceEntityVectorsError::MemoryFrame(_)
+        | SpaceEntityVectorsError::Calibration(SimilarityCalibrationError::Corrupt(_))
         | SpaceEntityVectorsError::Settlement(_) => MetadataSinkError::Corruption(detail),
     }
 }

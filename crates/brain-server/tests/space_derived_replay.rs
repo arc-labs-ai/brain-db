@@ -355,17 +355,18 @@ async fn an_entity_vector_record_synced_before_a_crash_replays_once() {
         );
         assert_eq!(embed_queue_len(&db), 1);
     }
+    calibrate(data_dir.path(), &[TARGET], MODEL, ORTHOGONAL);
 
-    // A clean boot replays the record: the entity resolves by its vector at
-    // once, and the entity phase embeds nothing.
+    // A clean boot replays the record: tier 3 lists the entity by its vector
+    // at once, and the entity phase embeds nothing.
     let dispatcher = keyword_dispatcher();
     let server =
         start_with_real_keystore_with_dispatcher(data_dir.path(), dispatcher.clone()).await;
     let mut svc = Client::connect(&server, &[NAMESPACE]).await;
     let answer = svc.resolve(TARGET, ACME_VARIANT, organization).await;
     assert_eq!(
-        (answer.outcome, answer.tier, answer.resolved_entity),
-        (ResolutionOutcomeWire::Resolved, 3, acme),
+        (answer.outcome, answer.tier, answer.candidate_ids),
+        (ResolutionOutcomeWire::Ambiguous, 3, vec![acme]),
         "the replayed vector answers"
     );
     wait_hint_cleared(data_dir.path(), scratch.path(), SpaceWork::EntityVectors).await;

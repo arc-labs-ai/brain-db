@@ -483,8 +483,10 @@ impl Client {
         }
     }
 
-    /// Poll until `candidate` resolves to an entity at tier 3.
-    pub async fn wait_resolved_by_vector(
+    /// Poll until tier 3 lists `candidate`'s vector neighbours as candidates,
+    /// and answer the listing. A cosine never binds a name, so tier 3 answers
+    /// Ambiguous, never Resolved.
+    pub async fn wait_listed_by_vector(
         &mut self,
         space: Space,
         candidate: &str,
@@ -493,8 +495,12 @@ impl Client {
         let started = Instant::now();
         loop {
             let answer = self.resolve(space, candidate, type_hint).await;
-            if answer.outcome == brain_protocol::ResolutionOutcomeWire::Resolved {
-                assert_eq!(answer.tier, 3, "{candidate} resolves by vector: {answer:?}");
+            if answer.outcome == brain_protocol::ResolutionOutcomeWire::Ambiguous {
+                assert_eq!(
+                    answer.tier, 3,
+                    "{candidate} is listed by vector: {answer:?}"
+                );
+                assert_eq!(answer.resolved_entity, [0; 16], "{answer:?}");
                 return answer;
             }
             assert_eq!(
@@ -504,7 +510,7 @@ impl Client {
             );
             assert!(
                 started.elapsed() < POLL_DEADLINE,
-                "{candidate} never resolved by vector in {space:?}"
+                "{candidate} was never listed by vector in {space:?}"
             );
             tokio::time::sleep(POLL_INTERVAL).await;
         }

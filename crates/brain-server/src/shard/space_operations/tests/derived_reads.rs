@@ -654,10 +654,12 @@ fn entity_vector_ports_store_admit_and_resolve_one_model_in_one_space() {
             reads_before + 1,
             "resolve_entity_by_vector"
         );
+        // A cosine lists the stored entity as a candidate; it never binds it.
         assert_eq!(
             (resolved.outcome, resolved.tier, resolved.resolved_entity),
-            (ResolutionOutcomeWire::Resolved, 3, entity.to_bytes())
+            (ResolutionOutcomeWire::Ambiguous, 3, [0; 16])
         );
+        assert_eq!(resolved.candidate_ids, vec![entity.to_bytes()]);
 
         // Vectors of another embedding model never answer.
         let other = owner
