@@ -374,11 +374,19 @@ mod tests {
 
     fn listed(db: &redb::Database, scope: crate::tables::scope::TypeScope) -> Vec<String> {
         let rtxn = db.begin_read().unwrap();
-        let mut names: Vec<String> = crate::entity::types::entity_type_list_scoped(&rtxn, scope)
-            .unwrap()
-            .into_iter()
-            .map(|row| row.name)
-            .collect();
+        let mut names: Vec<String> = crate::entity::types::entity_type_list_scoped(
+            &rtxn,
+            scope,
+            None,
+            usize::MAX,
+            usize::MAX,
+        )
+        .unwrap()
+        .into_parts()
+        .0
+        .into_iter()
+        .map(|row| row.name)
+        .collect();
         names.sort();
         names
     }

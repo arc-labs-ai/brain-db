@@ -198,7 +198,11 @@ async fn entity_names(client: &mut TcpStream, stream_id: &mut u32) -> Vec<String
     let types = match call(
         client,
         stream_id,
-        RequestBody::EntityTypeList(EntityTypeListRequest { act_as: None }),
+        RequestBody::EntityTypeList(EntityTypeListRequest {
+            limit: brain_protocol::ENTITY_TYPE_LIST_MAX_LIMIT,
+            cursor: Vec::new(),
+            act_as: None,
+        }),
     )
     .await
     {
@@ -302,27 +306,32 @@ async fn extractor_list_returns_seeded_builtins() {
         .expect("connect");
     complete_handshake(&mut client, &server.token).await;
 
-    let (opcode, body) = round_trip(
-        &mut client,
-        1,
-        RequestBody::ExtractorList(ExtractorListRequest { act_as: None }),
-    )
-    .await;
-    assert_eq!(opcode, Opcode::ExtractorListResp.as_u16());
-    match body {
-        ResponseBody::ExtractorList(r) => {
-            assert!(r.is_final);
-            // The system-schema bootstrap seeds the two extraction stages.
-            let mut names: Vec<&str> = r.items.iter().map(|i| i.name.as_str()).collect();
-            names.sort_unstable();
-            assert_eq!(names, ["classifier", "llm_predicate"]);
-            assert_eq!(r.total, 2);
-            for item in &r.items {
-                assert_eq!(item.namespace, "brain");
-            }
-        }
-        other => panic!("expected ExtractorListResp, got {other:?}"),
+    // The system-schema bootstrap seeds the two extraction stages; one per
+    // page crosses a page boundary in qualified-name order.
+    let mut names = Vec::new();
+    let mut cursor = Vec::new();
+    for (stream_id, last) in [(1, false), (3, true)] {
+        let (opcode, body) = round_trip(
+            &mut client,
+            stream_id,
+            RequestBody::ExtractorList(ExtractorListRequest {
+                limit: 1,
+                cursor: cursor.clone(),
+                act_as: None,
+            }),
+        )
+        .await;
+        assert_eq!(opcode, Opcode::ExtractorListResp.as_u16(), "{body:?}");
+        let ResponseBody::ExtractorList(r) = body else {
+            panic!("expected ExtractorListResp, got {body:?}");
+        };
+        assert_eq!(r.items.len(), 1);
+        assert_eq!(r.items[0].namespace, "brain");
+        names.push(r.items[0].name.clone());
+        assert_eq!(r.next_cursor.is_empty(), last, "stream {stream_id}");
+        cursor = r.next_cursor;
     }
+    assert_eq!(names, ["classifier", "llm_predicate"]);
 
     server.stop().await;
 }

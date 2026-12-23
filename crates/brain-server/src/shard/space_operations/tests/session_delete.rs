@@ -302,7 +302,8 @@ impl Seeder<'_> {
     async fn sessions(&self, space: SpaceIdentity) -> Vec<brain_protocol::SessionView> {
         let caller = full_caller(space);
         let request = RequestBody::SessionList(brain_protocol::SessionListRequest {
-            limit: 0,
+            limit: brain_protocol::SESSION_LIST_MAX_LIMIT,
+            cursor: Vec::new(),
             act_as: None,
         });
         let read = brain_ops::NativeSpaceRead::prepare(&caller, request).unwrap();
@@ -464,7 +465,7 @@ fn session_delete_forgets_a_large_session_in_three_records_and_nothing_else() {
         seed.encode(space, forgotten, DELETED).await;
         seed.encode(space, 3_001, KEPT).await;
         seed.encode_many(space, 3_002..=3_003, KEPT).await;
-        seed.encode(space, 3_004, SessionId::DEFAULT).await;
+        seed.encode(space, 3_004, SessionId::NONE).await;
         seed.encode(sibling, 4_001, DELETED).await;
 
         let (answer, records) = seed.delete(space, request(DELETED, false)).await;
@@ -587,10 +588,10 @@ fn session_delete_soft_restores_and_hard_is_refused_under_legal_hold() {
     });
 }
 
-/// The default session and a caller without FORGET are refused before any
+/// Session `0` and a caller without FORGET are refused before any
 /// record.
 #[test]
-fn session_delete_refuses_the_default_session_and_a_caller_without_forget() {
+fn session_delete_refuses_no_session_and_a_caller_without_forget() {
     let fixture = Fixture::new();
     run(move || async move {
         let (owner, drain) = fixture.owner();
@@ -601,8 +602,8 @@ fn session_delete_refuses_the_default_session_and_a_caller_without_forget() {
             lsn: 0,
         };
         let space = fixture.first;
-        seed.encode(space, 1, SessionId::DEFAULT).await;
-        let (default, _) = seed.delete(space, request(SessionId::DEFAULT, false)).await;
+        seed.encode(space, 1, SessionId::NONE).await;
+        let (default, _) = seed.delete(space, request(SessionId::NONE, false)).await;
         assert!(matches!(default, Err(OpError::InvalidRequest(_))));
         let no_forget = seed
             .owner
@@ -615,6 +616,30 @@ fn session_delete_refuses_the_default_session_and_a_caller_without_forget() {
         );
         seed.assert_no_record();
         assert_eq!(seed.active(space).await.len(), 1);
+        seed.owner.close().await;
+    });
+}
+
+/// Session `0` names no session: creating it is refused before any record.
+#[test]
+fn session_create_refuses_no_session() {
+    let fixture = Fixture::new();
+    run(move || async move {
+        let (owner, drain) = fixture.owner();
+        let mut seed = Seeder {
+            fixture: &fixture,
+            owner,
+            drain,
+            lsn: 0,
+        };
+        let space = fixture.first;
+        let (refused, records) = seed.create(space, SessionId::NONE, [1; 16], None).await;
+        assert!(
+            matches!(&refused, Err(OpError::InvalidField { field, .. }) if field == "session_id"),
+            "{refused:?}"
+        );
+        assert_eq!(records, 0);
+        seed.assert_no_record();
         seed.owner.close().await;
     });
 }

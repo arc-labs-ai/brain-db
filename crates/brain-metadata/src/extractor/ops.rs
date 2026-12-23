@@ -4,10 +4,13 @@
 //! patterns: qname-keyed uniqueness, idempotent intern,
 //! `AlreadyExists` on diverging redefinition.
 
+use std::ops::Bound;
+
 use brain_core::{ExtractorId, ExtractorKind};
 use brain_protocol::schema::validator::validate_schema_name;
 use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 
+use crate::scope_merge::merge_page;
 use crate::tables::extractor::{
     ExtractorDefinition, EXTRACTORS_BY_SCOPE_TABLE, EXTRACTORS_TABLE, EXTRACTOR_ID_HIGH_WATER_TABLE,
 };
@@ -321,8 +324,32 @@ pub fn extractor_list(
     Ok(out)
 }
 
-/// Every extractor a caller in `space` resolves, among those declared in one
-/// of `namespaces`.
+/// One page of [`extractor_list_resolved`], in qualified-name order.
+#[derive(Debug, Default)]
+pub struct ExtractorPage {
+    extractors: Vec<ExtractorDefinition>,
+    next: Option<String>,
+    visited: usize,
+}
+
+impl ExtractorPage {
+    /// The listed extractors, and the qualified name to resume after when
+    /// more may follow.
+    #[must_use]
+    pub fn into_parts(self) -> (Vec<ExtractorDefinition>, Option<String>) {
+        (self.extractors, self.next)
+    }
+
+    /// Scope-index entries the page read, look-ahead included.
+    #[must_use]
+    pub fn entries_visited(&self) -> usize {
+        self.visited
+    }
+}
+
+/// One page of the extractors a caller in `space` resolves, among those
+/// declared in one of `namespaces`, by qualified name ascending, starting
+/// strictly after the qualified name `after`.
 ///
 /// Two boundaries, and a listing has to respect both:
 ///
@@ -332,9 +359,13 @@ pub fn extractor_list(
 ///   this layer has no opinion about which namespace is the system one.
 /// - **Space.** Declarations resolve narrowest-first, so a space sees its own
 ///   overlays plus the namespace base, and a sibling space's overlay is not
-///   something it resolves. Listing by namespace alone would surface it.
+///   something it resolves.
 ///
-/// Returns definitions sorted by id so a listing is stable across calls.
+/// Reads only the `(space, "<namespace>:")` index ranges of `space`'s chain
+/// for each namespace. The page lists at most `limit` extractors and reads
+/// at most `max_scan` index entries past its first name, plus one
+/// look-ahead per range; it carries the last qualified name it visited
+/// whenever an index entry follows.
 ///
 /// # Errors
 /// [`ExtractorOpError`] on a storage failure.
@@ -342,46 +373,44 @@ pub fn extractor_list_resolved(
     rtxn: &ReadTransaction,
     space: [u8; 16],
     namespaces: &[&str],
-) -> Result<Vec<ExtractorDefinition>, ExtractorOpError> {
-    // Candidate qnames first, from the scope index: the index is one row per
-    // (declaration, scope) and is small, while resolving each candidate needs
-    // the space chain rather than a single lookup.
-    let mut candidates: Vec<String> = Vec::new();
-    {
-        let idx = rtxn.open_table(EXTRACTORS_BY_SCOPE_TABLE)?;
-        for entry in idx.iter()? {
-            let (k, _) = entry?;
-            let (_, qname) = k.value();
-            // A qname is `<namespace>:<name>`, so the part before the first
-            // colon is the declaring tenant.
-            let Some((declaring, _)) = qname.split_once(':') else {
-                continue;
-            };
-            if namespaces.contains(&declaring) && !candidates.iter().any(|q| q == qname) {
-                candidates.push(qname.to_string());
-            }
-        }
-    }
-
-    let mut ids: Vec<u32> = Vec::with_capacity(candidates.len());
-    for qname in &candidates {
-        // Narrowest-first: this is what keeps a sibling space's overlay out,
-        // and what lets a space's own override shadow the namespace base.
-        if let Some(id) = scope_get_rtxn(rtxn, qname, space)? {
-            ids.push(id);
-        }
-    }
-    ids.sort_unstable();
-    ids.dedup();
-
+    after: Option<&str>,
+    limit: usize,
+    max_scan: usize,
+) -> Result<ExtractorPage, ExtractorOpError> {
+    let idx = rtxn.open_table(EXTRACTORS_BY_SCOPE_TABLE)?;
     let t = rtxn.open_table(EXTRACTORS_TABLE)?;
-    let mut out = Vec::with_capacity(ids.len());
-    for id in ids {
-        if let Some(row) = t.get(&id)? {
-            out.push(row.value());
+    let mut owners: Vec<&str> = namespaces.to_vec();
+    owners.sort_unstable();
+    owners.dedup();
+    let mut sources = Vec::new();
+    for sp in space_chain(space) {
+        for namespace in &owners {
+            // A qname is `<namespace>:<name>`; `;` is the byte after `:`, so
+            // `[<namespace>:, <namespace>;)` holds exactly this namespace's.
+            let first = format!("{namespace}:");
+            let end = format!("{namespace};");
+            let lower = match after {
+                Some(after) if after >= end.as_str() => continue,
+                Some(after) if after >= first.as_str() => Bound::Excluded((sp, after)),
+                _ => Bound::Included((sp, first.as_str())),
+            };
+            let range = idx.range((lower, Bound::Excluded((sp, end.as_str()))))?;
+            sources.push(
+                range.map(|entry| entry.map(|(key, id)| (key.value().1.to_owned(), id.value()))),
+            );
         }
     }
-    Ok(out)
+    let mut page = ExtractorPage::default();
+    let stop = merge_page(sources, limit, max_scan, |_, id| {
+        let Some(row) = t.get(&id)?.map(|g| g.value()) else {
+            return Ok::<_, ExtractorOpError>(false);
+        };
+        page.extractors.push(row);
+        Ok(true)
+    })?;
+    page.next = stop.next;
+    page.visited = stop.visited;
+    Ok(page)
 }
 
 /// Drop every extractor `scope` declared. Extractors don't track an
@@ -723,11 +752,14 @@ mod tests {
 
     fn names_in(db: &Database, space: [u8; 16], namespaces: &[&str]) -> Vec<String> {
         let rtxn = db.begin_read().unwrap();
-        let mut out: Vec<String> = extractor_list_resolved(&rtxn, space, namespaces)
-            .unwrap()
-            .into_iter()
-            .map(|d| qname(&d.namespace, &d.name))
-            .collect();
+        let mut out: Vec<String> =
+            extractor_list_resolved(&rtxn, space, namespaces, None, usize::MAX, usize::MAX)
+                .unwrap()
+                .into_parts()
+                .0
+                .into_iter()
+                .map(|d| qname(&d.namespace, &d.name))
+                .collect();
         out.sort();
         out
     }
@@ -847,13 +879,135 @@ mod tests {
 
         // One name, and each scope resolves exactly one of them.
         let rtxn = db.begin_read().unwrap();
-        let in_team = extractor_list_resolved(&rtxn, TEAM, &["acme"]).unwrap();
+        let (in_team, _) = extractor_list_resolved(&rtxn, TEAM, &["acme"], None, 10, 10)
+            .unwrap()
+            .into_parts();
         assert_eq!(in_team.len(), 1);
         assert_eq!(in_team[0].extractor_id, overlay.raw());
 
-        let at_base = extractor_list_resolved(&rtxn, SPACE_BASE, &["acme"]).unwrap();
+        let (at_base, _) = extractor_list_resolved(&rtxn, SPACE_BASE, &["acme"], None, 10, 10)
+            .unwrap()
+            .into_parts();
         assert_eq!(at_base.len(), 1);
         assert_eq!(at_base[0].extractor_id, base.raw());
+    }
+
+    /// Every page of `space`'s listing for acme and the built-ins, `limit` at
+    /// a time: the `(qname, id)` rows and each page's length.
+    fn extractor_pages(
+        db: &Database,
+        space: [u8; 16],
+        limit: usize,
+    ) -> (Vec<(String, u32)>, Vec<usize>) {
+        let rtxn = db.begin_read().unwrap();
+        let (mut rows, mut lengths, mut after) = (Vec::new(), Vec::new(), None::<String>);
+        loop {
+            let (page, next) = extractor_list_resolved(
+                &rtxn,
+                space,
+                &["acme", SYSTEM],
+                after.as_deref(),
+                limit,
+                4096,
+            )
+            .unwrap()
+            .into_parts();
+            lengths.push(page.len());
+            rows.extend(
+                page.into_iter()
+                    .map(|d| (qname(&d.namespace, &d.name), d.extractor_id)),
+            );
+            match next {
+                Some(qname) => after = Some(qname),
+                None => return (rows, lengths),
+            }
+        }
+    }
+
+    fn in_team(wtxn: &WriteTransaction, space: [u8; 16], name: &str) -> u32 {
+        extractor_intern(
+            wtxn,
+            DeclScope::space("acme", space),
+            name,
+            ExtractorKind::Pattern,
+            1,
+            name.as_bytes().to_vec(),
+            0,
+        )
+        .unwrap()
+        .raw()
+    }
+
+    #[test]
+    fn extractor_pages_merge_the_chain_across_boundaries_narrowest_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_db(&dir);
+        let wtxn = db.begin_write().unwrap();
+        let a_base = intern_pattern(&wtxn, "acme", "a", b"a").unwrap().raw();
+        intern_pattern(&wtxn, "acme", "b", b"b").unwrap();
+        let c = intern_pattern(&wtxn, "acme", "c", b"c").unwrap().raw();
+        let b = in_team(&wtxn, TEAM, "b");
+        let d = in_team(&wtxn, TEAM, "d");
+        in_team(&wtxn, OTHER_TEAM, "e");
+        intern_pattern(&wtxn, "acmex", "f", b"f").unwrap();
+        intern_pattern(&wtxn, "globex", "g", b"g").unwrap();
+        let builtin = intern_pattern(&wtxn, SYSTEM, "h", b"h").unwrap().raw();
+        wtxn.commit().unwrap();
+
+        let expected: Vec<(String, u32)> = [
+            ("acme:a", a_base),
+            ("acme:b", b),
+            ("acme:c", c),
+            ("acme:d", d),
+            ("brain:h", builtin),
+        ]
+        .into_iter()
+        .map(|(name, id)| (name.to_owned(), id))
+        .collect();
+        let (rows, lengths) = extractor_pages(&db, TEAM, 2);
+        assert_eq!(
+            rows, expected,
+            "qname order, each once as its narrowest row; no sibling overlay, no other namespace"
+        );
+        assert_eq!(lengths, [2, 2, 1]);
+        let (whole, lengths) = extractor_pages(&db, TEAM, 5);
+        assert_eq!(
+            (whole, lengths),
+            (expected, vec![5]),
+            "an exact fit carries no cursor"
+        );
+    }
+
+    #[test]
+    fn an_extractor_page_reads_the_same_entries_at_any_registry_size() {
+        for count in [10, 1000] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = open_db(&dir);
+            let wtxn = db.begin_write().unwrap();
+            for n in 0..count {
+                let name = format!("x{n:05}");
+                intern_pattern(&wtxn, "acme", &name, b"x").unwrap();
+                intern_pattern(&wtxn, "globex", &name, b"x").unwrap();
+            }
+            wtxn.commit().unwrap();
+            let rtxn = db.begin_read().unwrap();
+            let first =
+                extractor_list_resolved(&rtxn, TEAM, &["acme", SYSTEM], None, 3, 4096).unwrap();
+            assert_eq!(
+                first.entries_visited(),
+                4,
+                "{count} extractors per tenant held"
+            );
+            let (_, next) = first.into_parts();
+            let middle =
+                extractor_list_resolved(&rtxn, TEAM, &["acme", SYSTEM], next.as_deref(), 3, 4096)
+                    .unwrap();
+            assert_eq!(
+                middle.entries_visited(),
+                4,
+                "{count} extractors per tenant held"
+            );
+        }
     }
 
     #[test]

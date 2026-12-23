@@ -4121,7 +4121,11 @@ async fn claim_client(server: &support_harness::Server, space: [u8; 16]) -> (Tcp
     let (_, types) = round_trip(
         &mut client,
         99,
-        RequestBody::EntityTypeList(EntityTypeListRequest { act_as: None }),
+        RequestBody::EntityTypeList(EntityTypeListRequest {
+            limit: brain_protocol::ENTITY_TYPE_LIST_MAX_LIMIT,
+            cursor: Vec::new(),
+            act_as: None,
+        }),
     )
     .await;
     let ResponseBody::EntityTypeList(types) = types else {

@@ -72,11 +72,33 @@ pub struct SpaceCreateResponse {
 // SPACE_LIST
 // ============================================================
 
-/// `SPACE_LIST_REQ`. Lists the caller's namespace's spaces.
+/// Most spaces one `SPACE_LIST` page returns.
+pub const SPACE_LIST_MAX_LIMIT: u32 = 1000;
+
+/// Most space catalog placements one `SPACE_LIST` page visits. A page can
+/// end short of `limit`, even empty, with a `next_cursor` when it visits
+/// this many placements of spaces that are not listed.
+pub const SPACE_LIST_MAX_SCAN: usize = 2048;
+
+/// Most space strings one `SPACE_LIST` request may name in `spaces`.
+pub const SPACE_LIST_MAX_SPACES: usize = 200;
+
+/// `SPACE_LIST_REQ`. One page of the caller's namespace's spaces, in space
+/// id order.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SpaceListRequest {
-    /// Maximum entries to return. Zero and values above 1,000 use a limit of 1,000.
+    /// Page size, validated server-side to `1..=SPACE_LIST_MAX_LIMIT`.
     pub limit: u32,
+    /// Empty on the first page; otherwise the opaque `next_cursor`.
+    pub cursor: Vec<u8>,
+    /// Empty lists every space. Otherwise `1..=SPACE_LIST_MAX_SPACES`
+    /// distinct space strings, each as `act_as.space` names a space: the
+    /// page holds only those of them that exist in the caller's namespace,
+    /// still in space id order and paged by `limit` and `cursor`. A string
+    /// naming no space of the caller's namespace is absent from the page,
+    /// not refused.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub spaces: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub act_as: Option<ActAs>,
 }
@@ -84,6 +106,8 @@ pub struct SpaceListRequest {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SpaceListResponse {
     pub spaces: Vec<SpaceView>,
+    /// Empty when the listing is exhausted; otherwise resume from it.
+    pub next_cursor: Vec<u8>,
     /// `true` when the listing covers every shard, exactly when the
     /// deployment has one shard: a space's rows are homed on one shard by
     /// `hash_space_to_shard`, and this handler sees only its own shard.

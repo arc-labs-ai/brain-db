@@ -11,10 +11,12 @@
 //! space is searched before its tenant's namespace.
 
 use std::collections::HashMap;
+use std::ops::Bound;
 
 use brain_core::{EntityTypeId, NamespaceId};
 use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 
+use crate::scope_merge::merge_page;
 use crate::system_schema::SYSTEM_SCHEMA_NAMESPACE;
 use crate::tables::entity_type::{
     EntityTypeDefinition, EntityTypeOrigin, ENTITY_TYPES_BY_SCOPE_TABLE, ENTITY_TYPES_TABLE,
@@ -137,10 +139,32 @@ pub struct ScopedEntityType {
     pub created_at_unix_nanos: u64,
 }
 
-/// Every declared entity type the given scope resolves, narrowest scope
-/// first.
+/// One page of [`entity_type_list_scoped`], in name order.
+#[derive(Default)]
+pub struct EntityTypePage {
+    types: Vec<ScopedEntityType>,
+    next: Option<String>,
+    visited: usize,
+}
+
+impl EntityTypePage {
+    /// The listed types, and the name to resume after when more may follow.
+    #[must_use]
+    pub fn into_parts(self) -> (Vec<ScopedEntityType>, Option<String>) {
+        (self.types, self.next)
+    }
+
+    /// Scope-index entries the page read, look-ahead included.
+    #[must_use]
+    pub fn entries_visited(&self) -> usize {
+        self.visited
+    }
+}
+
+/// One page of the declared entity types the given scope resolves, by name
+/// ascending, starting strictly after `after`.
 ///
-/// Walks the same `(ns, space) -> (ns, base) -> (SYSTEM, base)` ladder a
+/// Merges the same `(ns, space) -> (ns, base) -> (SYSTEM, base)` ladder a
 /// single lookup walks, so a caller is told exactly the types their own
 /// writes would resolve against — their space's overlay, their tenant's
 /// base, and the shared built-ins. A name shadowed by a narrower scope is
@@ -148,40 +172,108 @@ pub struct ScopedEntityType {
 /// vocabulary: it is never listed, and a name whose winning row is an open
 /// class lists nothing.
 ///
-/// A store with no entity type registered lists none.
+/// The page lists at most `limit` types and reads at most `max_scan` index
+/// entries past its first name, plus one look-ahead per scope. It carries
+/// the last name it visited whenever an index entry follows, so a page can
+/// be short, or empty, and still not be the last. A store with no entity
+/// type registered lists none.
 pub fn entity_type_list_scoped(
     rtxn: &ReadTransaction,
     scope: TypeScope,
-) -> Result<Vec<ScopedEntityType>, EntityTypeOpError> {
+    after: Option<&str>,
+    limit: usize,
+    max_scan: usize,
+) -> Result<EntityTypePage, EntityTypeOpError> {
     let idx = match rtxn.open_table(ENTITY_TYPES_BY_SCOPE_TABLE) {
         Ok(idx) => idx,
         // No scope index means no entity type is registered, so no scope
         // resolves any.
-        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(EntityTypePage::default()),
         Err(e) => return Err(e.into()),
     };
     let types = rtxn.open_table(ENTITY_TYPES_TABLE)?;
-    let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut out = Vec::new();
+    let mut sources = Vec::with_capacity(3);
     for (ns, sp) in scope.chain() {
-        for entry in idx.range((ns, sp, "")..=(ns, sp, "\u{10FFFF}"))? {
-            let (key, id) = entry?;
-            let (_, _, name) = key.value();
-            if !seen_names.insert(name.to_string()) {
-                continue;
-            }
-            let row = types.get(&id.value())?.map(|g| g.value());
-            if let Some(row) = row.filter(EntityTypeDefinition::is_declared) {
-                out.push(ScopedEntityType {
-                    entity_type_id: row.entity_type_id,
-                    name: row.name,
-                    namespace_id: row.namespace_id,
-                    created_at_unix_nanos: row.created_at_unix_nanos,
-                });
-            }
+        let lower = after.map_or(Bound::Included((ns, sp, "")), |name| {
+            Bound::Excluded((ns, sp, name))
+        });
+        let range = idx.range((lower, Bound::Included((ns, sp, "\u{10FFFF}"))))?;
+        sources
+            .push(range.map(|entry| entry.map(|(key, id)| (key.value().2.to_owned(), id.value()))));
+    }
+    let mut page = EntityTypePage::default();
+    let stop = merge_page(sources, limit, max_scan, |_, id| {
+        let row = types.get(&id)?.map(|g| g.value());
+        let Some(row) = row.filter(EntityTypeDefinition::is_declared) else {
+            return Ok::<_, EntityTypeOpError>(false);
+        };
+        page.types.push(ScopedEntityType {
+            entity_type_id: row.entity_type_id,
+            name: row.name,
+            namespace_id: row.namespace_id,
+            created_at_unix_nanos: row.created_at_unix_nanos,
+        });
+        Ok(true)
+    })?;
+    page.next = stop.next;
+    page.visited = stop.visited;
+    Ok(page)
+}
+
+/// The declared entity type `id` names, as the given scope resolves it: the
+/// row [`entity_type_list_scoped`] lists for `id`, or none when it lists none.
+///
+/// `id` resolves only when its name's narrowest binding in the scope chain is
+/// `id` itself and the row is declared. A row from another tenant or another
+/// space's overlay, a row shadowed by a narrower scope's row of the same name,
+/// a dropped type and an open class all resolve to none.
+///
+/// Reads one registry row and at most one scope-index entry per scope level,
+/// whatever the registry holds. A store with no entity type registered
+/// resolves no id.
+pub fn entity_type_by_id_scoped(
+    rtxn: &ReadTransaction,
+    scope: TypeScope,
+    id: u32,
+) -> Result<Option<ScopedEntityType>, EntityTypeOpError> {
+    let idx = match rtxn.open_table(ENTITY_TYPES_BY_SCOPE_TABLE) {
+        Ok(idx) => idx,
+        // No scope index means no entity type is registered, so no scope
+        // resolves any.
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let types = rtxn.open_table(ENTITY_TYPES_TABLE)?;
+    scoped_row_by_id(
+        scope,
+        id,
+        |id| Ok(types.get(&id)?.map(|g| g.value())),
+        |key| Ok(idx.get(&key)?.map(|g| g.value())),
+    )
+}
+
+/// [`entity_type_by_id_scoped`] over the two point reads it needs: `row` reads
+/// a registry row by id, `binding` reads the id a scope binds to a name.
+fn scoped_row_by_id(
+    scope: TypeScope,
+    id: u32,
+    mut row: impl FnMut(u32) -> Result<Option<EntityTypeDefinition>, EntityTypeOpError>,
+    mut binding: impl FnMut((u32, [u8; 16], &str)) -> Result<Option<u32>, EntityTypeOpError>,
+) -> Result<Option<ScopedEntityType>, EntityTypeOpError> {
+    let Some(row) = row(id)?.filter(EntityTypeDefinition::is_declared) else {
+        return Ok(None);
+    };
+    for (ns, sp) in scope.chain() {
+        if let Some(winner) = binding((ns, sp, row.name.as_str()))? {
+            return Ok((winner == id).then_some(ScopedEntityType {
+                entity_type_id: row.entity_type_id,
+                name: row.name,
+                namespace_id: row.namespace_id,
+                created_at_unix_nanos: row.created_at_unix_nanos,
+            }));
         }
     }
-    Ok(out)
+    Ok(None)
 }
 
 /// Whether `id` names a registered entity type, on a read transaction.
@@ -996,6 +1088,239 @@ mod tests {
         );
     }
 
+    /// Every page of `scope`'s listing from the first, `limit` at a time:
+    /// the `(name, id)` rows and each page's length.
+    fn type_pages(
+        db: &redb::Database,
+        scope: TypeScope,
+        limit: usize,
+    ) -> (Vec<(String, u32)>, Vec<usize>) {
+        let rtxn = db.begin_read().unwrap();
+        let (mut rows, mut lengths, mut after) = (Vec::new(), Vec::new(), None::<String>);
+        loop {
+            let (page, next) = entity_type_list_scoped(&rtxn, scope, after.as_deref(), limit, 4096)
+                .unwrap()
+                .into_parts();
+            lengths.push(page.len());
+            rows.extend(page.into_iter().map(|row| (row.name, row.entity_type_id)));
+            match next {
+                Some(name) => after = Some(name),
+                None => return (rows, lengths),
+            }
+        }
+    }
+
+    #[test]
+    fn type_pages_merge_the_chain_across_boundaries_narrowest_first() {
+        let (_dir, db) = open_db();
+        let builtin = |name| intern(&db, SYSTEM_NS, SPACE_BASE, name).raw();
+        let (alpha_builtin, beta_builtin, gamma) =
+            (builtin("Alpha"), builtin("Beta"), builtin("Gamma"));
+        let beta = intern(&db, TENANT_ONE, SPACE_BASE, "Beta").raw();
+        let delta = intern(&db, TENANT_ONE, SPACE_BASE, "Delta").raw();
+        intern(&db, TENANT_ONE, SPACE_BASE, "Zeta");
+        let alpha = intern(&db, TENANT_ONE, SPACE_A, "Alpha").raw();
+        let epsilon = intern(&db, TENANT_ONE, SPACE_A, "Epsilon").raw();
+        intern(&db, TENANT_ONE, SPACE_B, "Sibling");
+        intern(&db, TENANT_TWO, SPACE_BASE, "Foreign");
+        let wtxn = db.begin_write().unwrap();
+        open_class_type_register(&wtxn, TypeScope::space(TENANT_ONE, SPACE_A), "Zeta", NOW)
+            .unwrap();
+        wtxn.commit().unwrap();
+
+        let expected: Vec<(String, u32)> = [
+            ("Alpha", alpha),
+            ("Beta", beta),
+            ("Delta", delta),
+            ("Epsilon", epsilon),
+            ("Gamma", gamma),
+        ]
+        .into_iter()
+        .map(|(name, id)| (name.to_owned(), id))
+        .collect();
+        let (rows, lengths) = type_pages(&db, TypeScope::space(TENANT_ONE, SPACE_A), 2);
+        assert_eq!(
+            rows, expected,
+            "each name once, as its narrowest row; an open class lists nothing"
+        );
+        assert_eq!(lengths, [2, 2, 1]);
+        assert!(!rows
+            .iter()
+            .any(|(_, id)| [alpha_builtin, beta_builtin].contains(id)));
+        let (whole, lengths) = type_pages(&db, TypeScope::space(TENANT_ONE, SPACE_A), 5);
+        assert_eq!(
+            (whole, lengths),
+            (expected, vec![5, 0]),
+            "Zeta follows the fifth name, so the full page still carries a cursor"
+        );
+    }
+
+    #[test]
+    fn a_type_page_reads_the_same_entries_at_any_registry_size() {
+        for count in [10, 1000] {
+            let (_dir, db) = open_db();
+            let wtxn = db.begin_write().unwrap();
+            for n in 0..count {
+                let scope = TypeScope::base(if n % 2 == 0 { TENANT_ONE } else { SYSTEM_NS });
+                entity_type_intern(&wtxn, scope, &format!("T{n:05}"), Vec::new(), NOW).unwrap();
+            }
+            wtxn.commit().unwrap();
+            let rtxn = db.begin_read().unwrap();
+            let scope = TypeScope::space(TENANT_ONE, SPACE_A);
+            let first = entity_type_list_scoped(&rtxn, scope, None, 3, 4096).unwrap();
+            assert_eq!(first.entries_visited(), 5, "{count} types held");
+            let (_, next) = first.into_parts();
+            let middle = entity_type_list_scoped(&rtxn, scope, next.as_deref(), 3, 4096).unwrap();
+            assert_eq!(middle.entries_visited(), 5, "{count} types held");
+        }
+    }
+
+    /// `scope`'s full listing as `(id, name, namespace)` rows.
+    fn listed_rows(rtxn: &ReadTransaction, scope: TypeScope) -> Vec<(u32, String, u32)> {
+        entity_type_list_scoped(rtxn, scope, None, usize::MAX, usize::MAX)
+            .unwrap()
+            .into_parts()
+            .0
+            .into_iter()
+            .map(|row| (row.entity_type_id, row.name, row.namespace_id))
+            .collect()
+    }
+
+    #[test]
+    fn a_type_by_id_is_the_row_its_scope_lists_for_that_id() {
+        let (_dir, db) = open_db();
+        let builtin = |name| intern(&db, SYSTEM_NS, SPACE_BASE, name).raw();
+        let (alpha_builtin, beta_builtin, gamma) =
+            (builtin("Alpha"), builtin("Beta"), builtin("Gamma"));
+        let beta = intern(&db, TENANT_ONE, SPACE_BASE, "Beta").raw();
+        let delta_base = intern(&db, TENANT_ONE, SPACE_BASE, "Delta").raw();
+        let zeta_base = intern(&db, TENANT_ONE, SPACE_BASE, "Zeta").raw();
+        let alpha = intern(&db, TENANT_ONE, SPACE_A, "Alpha").raw();
+        let delta_overlay = intern(&db, TENANT_ONE, SPACE_A, "Delta").raw();
+        let sibling = intern(&db, TENANT_ONE, SPACE_B, "Sibling").raw();
+        let foreign = intern(&db, TENANT_TWO, SPACE_BASE, "Foreign").raw();
+        let dropped = intern(&db, TENANT_ONE, SPACE_BASE, "Dropped").raw();
+        let wtxn = db.begin_write().unwrap();
+        let zeta_class =
+            open_class_type_register(&wtxn, TypeScope::space(TENANT_ONE, SPACE_A), "Zeta", NOW)
+                .unwrap()
+                .raw();
+        let loose = open_class_type_register(&wtxn, TypeScope::base(TENANT_ONE), "Loose", NOW)
+            .unwrap()
+            .raw();
+        {
+            let mut idx = wtxn.open_table(ENTITY_TYPES_BY_SCOPE_TABLE).unwrap();
+            assert!(idx
+                .remove(&(TENANT_ONE, SPACE_BASE, "Dropped"))
+                .unwrap()
+                .is_some());
+        }
+        wtxn.commit().unwrap();
+
+        let rtxn = db.begin_read().unwrap();
+        let scopes = [
+            TypeScope::space(TENANT_ONE, SPACE_A),
+            TypeScope::space(TENANT_ONE, SPACE_B),
+            TypeScope::base(TENANT_ONE),
+            TypeScope::base(TENANT_TWO),
+            TypeScope::base(SYSTEM_NS),
+        ];
+        let ids = [
+            alpha_builtin,
+            beta_builtin,
+            gamma,
+            beta,
+            delta_base,
+            zeta_base,
+            alpha,
+            delta_overlay,
+            sibling,
+            foreign,
+            dropped,
+            zeta_class,
+            loose,
+            u32::MAX,
+        ];
+        for scope in scopes {
+            let listed = listed_rows(&rtxn, scope);
+            for id in ids {
+                let by_id = entity_type_by_id_scoped(&rtxn, scope, id)
+                    .unwrap()
+                    .map(|row| (row.entity_type_id, row.name, row.namespace_id));
+                let found = listed.iter().find(|row| row.0 == id).cloned();
+                assert_eq!(
+                    by_id,
+                    found,
+                    "id {id} in {:?}",
+                    scope.chain().collect::<Vec<_>>()
+                );
+            }
+        }
+
+        let overlay = TypeScope::space(TENANT_ONE, SPACE_A);
+        let resolves = |id| {
+            entity_type_by_id_scoped(&rtxn, overlay, id)
+                .unwrap()
+                .is_some()
+        };
+        assert!(
+            resolves(delta_overlay) && !resolves(delta_base),
+            "the overlay shadows the base"
+        );
+        assert!(
+            resolves(alpha) && !resolves(alpha_builtin),
+            "the overlay shadows a built-in"
+        );
+        assert!(
+            resolves(beta) && !resolves(beta_builtin),
+            "the base shadows a built-in"
+        );
+        assert!(resolves(gamma), "an unshadowed built-in resolves");
+        assert!(
+            !resolves(zeta_base) && !resolves(zeta_class),
+            "an overlay open class shadows the declared base row and names nothing"
+        );
+        assert!(!resolves(sibling) && !resolves(foreign) && !resolves(dropped) && !resolves(loose));
+    }
+
+    #[test]
+    fn a_type_by_id_reads_the_same_entries_at_any_registry_size() {
+        for count in [10, 1000] {
+            let (_dir, db) = open_db();
+            let wtxn = db.begin_write().unwrap();
+            for n in 0..count {
+                let scope = TypeScope::base(if n % 2 == 0 { TENANT_ONE } else { SYSTEM_NS });
+                entity_type_intern(&wtxn, scope, &format!("T{n:05}"), Vec::new(), NOW).unwrap();
+            }
+            wtxn.commit().unwrap();
+            let builtin = intern(&db, SYSTEM_NS, SPACE_BASE, "Last").raw();
+
+            let rtxn = db.begin_read().unwrap();
+            let types = rtxn.open_table(ENTITY_TYPES_TABLE).unwrap();
+            let idx = rtxn.open_table(ENTITY_TYPES_BY_SCOPE_TABLE).unwrap();
+            let reads = std::cell::Cell::new(0);
+            let found = scoped_row_by_id(
+                TypeScope::space(TENANT_ONE, SPACE_A),
+                builtin,
+                |id| {
+                    reads.set(reads.get() + 1);
+                    Ok(types.get(&id)?.map(|g| g.value()))
+                },
+                |key| {
+                    reads.set(reads.get() + 1);
+                    Ok(idx.get(&key)?.map(|g| g.value()))
+                },
+            )
+            .unwrap();
+            assert_eq!(found.map(|row| row.entity_type_id), Some(builtin));
+            assert_eq!(
+                reads.get(),
+                4,
+                "one row and one binding per scope level, {count} types held"
+            );
+        }
+    }
+
     /// A store that has registered no entity type resolves no name and lists
     /// no type. The scope index is created by the first registration, so a
     /// reader must treat its absence as an empty registry rather than refuse
@@ -1010,9 +1335,13 @@ mod tests {
             entity_type_lookup_rtxn(&rtxn, TypeScope::base(ACME), "Person").unwrap(),
             None,
         );
-        assert!(entity_type_list_scoped(&rtxn, TypeScope::base(ACME))
+        let (types, next) = entity_type_list_scoped(&rtxn, TypeScope::base(ACME), None, 10, 10)
             .unwrap()
-            .is_empty());
+            .into_parts();
+        assert!(types.is_empty() && next.is_none());
+        assert!(entity_type_by_id_scoped(&rtxn, TypeScope::base(ACME), 1)
+            .unwrap()
+            .is_none());
     }
 
     #[test]

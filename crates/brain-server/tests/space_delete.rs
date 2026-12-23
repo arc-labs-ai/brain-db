@@ -285,7 +285,11 @@ fn reads(space: Space, seeded: &Seeded) -> Vec<(&'static str, RequestBody)> {
         ),
         (
             "ENTITY_TYPE_LIST",
-            RequestBody::EntityTypeList(EntityTypeListRequest { act_as: reader() }),
+            RequestBody::EntityTypeList(EntityTypeListRequest {
+                limit: brain_protocol::ENTITY_TYPE_LIST_MAX_LIMIT,
+                cursor: Vec::new(),
+                act_as: reader(),
+            }),
         ),
         (
             "ENTITY_RESOLVE",
@@ -400,6 +404,8 @@ async fn seed(client: &mut Client, space: Space) -> Seeded {
     assert!(schema.validation_errors.is_empty(), "{schema:?}");
     let (_, types) = client
         .call(RequestBody::EntityTypeList(EntityTypeListRequest {
+            limit: brain_protocol::ENTITY_TYPE_LIST_MAX_LIMIT,
+            cursor: Vec::new(),
             act_as: space.act_as(SUBJECT),
         }))
         .await;
@@ -898,9 +904,9 @@ async fn session_delete_forgets_one_session_and_a_hard_delete_under_hold_is_refu
             "session nine note".to_owned(),
         ),
         (
-            encode(&mut client, TARGET, SUBJECT, 0, "default session note").await,
+            encode(&mut client, TARGET, SUBJECT, 0, "sessionless note").await,
             0,
-            "default session note".to_owned(),
+            "sessionless note".to_owned(),
         ),
     ];
 
@@ -927,7 +933,7 @@ async fn session_delete_forgets_one_session_and_a_hard_delete_under_hold_is_refu
 
     let default = refusal(
         client.call(session_delete(TARGET, 0, false)).await,
-        "SESSION_DELETE of the default session",
+        "SESSION_DELETE of session 0",
     );
     assert_eq!(default.code, ErrorCodeWire::InvalidArgument, "{default:?}");
 

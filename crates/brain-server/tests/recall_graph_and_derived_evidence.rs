@@ -211,6 +211,8 @@ async fn entity_type_id(client: &mut Client, name: &str) -> u32 {
     let (_, listed) = client
         .call(RequestBody::EntityTypeList(
             brain_protocol::EntityTypeListRequest {
+                limit: brain_protocol::ENTITY_TYPE_LIST_MAX_LIMIT,
+                cursor: Vec::new(),
                 act_as: SPACE.act_as(SUBJECT),
             },
         ))

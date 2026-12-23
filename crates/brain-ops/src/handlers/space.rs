@@ -1,51 +1,61 @@
-//! SPACE_LIST reads the effective caller's namespace catalog.
+//! SPACE_LIST reads one page of the effective caller's namespace catalog.
 
 use brain_protocol::envelope::request::SpaceListRequest;
 use brain_protocol::envelope::response::{SpaceListResponse, SpaceView};
+use brain_protocol::SPACE_LIST_MAX_LIMIT;
 
 use crate::context::OpsContext;
 use crate::error::OpError;
+use crate::handlers::list_page::{page_limit, space_cursor, SpaceFilter};
 
-use super::limits::SPACE_LIST_MAX_LIMIT;
-
+/// One page of the caller's namespace's spaces, in space id order; with
+/// `spaces`, only the named ones.
+///
+/// # Errors
+/// `InvalidField` naming `limit` outside `1..=SPACE_LIST_MAX_LIMIT`,
+/// naming a `cursor` that is not a space list cursor, or naming `spaces`
+/// that [`SpaceFilter::parse`] refuses; `Internal` when the registry cannot
+/// be read.
 pub async fn handle_space_list(
     req: SpaceListRequest,
     ctx: &OpsContext,
 ) -> Result<SpaceListResponse, OpError> {
+    let limit = page_limit(req.limit, SPACE_LIST_MAX_LIMIT)?;
+    let after = space_cursor(&req.cursor)?.map(<[u8; 16]>::from);
+    let filter = SpaceFilter::parse(req.spaces)?;
     let ns = ctx.executor.caller_namespace;
     let rtxn = ctx
         .executor
         .tenant_store()?
         .read_txn()
         .map_err(|e| OpError::Internal(format!("space_list read: {e}")))?;
-    let limit = if req.limit == 0 {
-        SPACE_LIST_MAX_LIMIT
-    } else {
-        (req.limit as usize).min(SPACE_LIST_MAX_LIMIT)
-    };
-    let rows = brain_metadata::space_list(&rtxn, ns.raw(), limit)
-        .map_err(|e| OpError::Internal(format!("space_list: {e}")))?;
+    let (rows, next) = brain_metadata::space_list(&rtxn, ns.raw(), after, limit)
+        .map_err(|e| OpError::Internal(format!("space_list: {e}")))?
+        .into_parts();
     let bound_space_id: [u8; 16] = ctx.executor.caller_space.into();
     let bound_space_name = ctx.executor.caller_space_string.clone();
     let spaces = rows
         .into_iter()
-        .map(|e| {
+        .map(|mut e| {
             let space = if e.meta.space_string.is_empty() && e.space_id == bound_space_id {
                 bound_space_name.clone()
             } else {
-                e.meta.space_string
+                std::mem::take(&mut e.meta.space_string)
             };
-            SpaceView {
-                space,
-                created_at_unix_nanos: e.meta.created_at_unix_nanos,
-                last_active_unix_nanos: e.meta.last_active_unix_nanos,
-                memory_count: e.meta.memory_count,
-                session_count: e.meta.session_count,
-            }
+            (space, e.meta)
+        })
+        .filter(|(space, _)| filter.as_ref().is_none_or(|filter| filter.contains(space)))
+        .map(|(space, meta)| SpaceView {
+            space,
+            created_at_unix_nanos: meta.created_at_unix_nanos,
+            last_active_unix_nanos: meta.last_active_unix_nanos,
+            memory_count: meta.memory_count,
+            session_count: meta.session_count,
         })
         .collect();
     Ok(SpaceListResponse {
         spaces,
+        next_cursor: next.map(Vec::from).unwrap_or_default(),
         // Spaces are spread across shards by hash(space), and this handler
         // sees only its own shard, so the listing covers everything exactly
         // when the deployment has one shard.
@@ -148,6 +158,8 @@ mod tests {
     fn list_req(limit: u32) -> SpaceListRequest {
         SpaceListRequest {
             limit,
+            cursor: Vec::new(),
+            spaces: Vec::new(),
             act_as: None,
         }
     }
@@ -175,16 +187,19 @@ mod tests {
         for name in ["beta-one", "beta-two"] {
             seed_space(&ctx, 2, name, name);
         }
-        let first = handle_space_list(list_req(0), &as_caller(&ctx, 1, "alpha"))
+        let first = handle_space_list(list_req(SPACE_LIST_MAX_LIMIT), &as_caller(&ctx, 1, "alpha"))
             .await
             .expect("list namespace 1");
-        let mut second: Vec<_> = handle_space_list(list_req(0), &as_caller(&ctx, 2, "ignored"))
-            .await
-            .expect("list namespace 2")
-            .spaces
-            .into_iter()
-            .map(|row| row.space)
-            .collect();
+        let mut second: Vec<_> = handle_space_list(
+            list_req(SPACE_LIST_MAX_LIMIT),
+            &as_caller(&ctx, 2, "ignored"),
+        )
+        .await
+        .expect("list namespace 2")
+        .spaces
+        .into_iter()
+        .map(|row| row.space)
+        .collect();
         second.sort();
         assert_eq!(
             first
@@ -204,7 +219,7 @@ mod tests {
         seed_space(&ctx, 1, "known-key-space", "");
         seed_space(&ctx, 1, "named-sibling", "named-sibling");
 
-        let listed = handle_space_list(list_req(0), &caller)
+        let listed = handle_space_list(list_req(SPACE_LIST_MAX_LIMIT), &caller)
             .await
             .expect("list caller spaces");
         let labels: Vec<_> = listed.spaces.into_iter().map(|space| space.space).collect();
@@ -213,29 +228,81 @@ mod tests {
         assert_eq!(labels.len(), 2);
     }
 
-    /// A smaller explicit limit caps the page, while zero uses the default cap.
+    /// A small limit pages the namespace, each page resuming after the last
+    /// space of the one before; a limit outside `1..=max` and a cursor that
+    /// is not a space id are refused.
     #[tokio::test]
-    async fn list_honors_small_limits_and_returns_small_namespaces_in_full() {
+    async fn list_pages_a_namespace_and_refuses_a_bad_limit_or_cursor() {
         let (_dir, ctx) = build_ctx();
         let ctx = as_caller(&ctx, 1, "one");
         for name in ["one", "two", "three"] {
             seed_space(&ctx, 1, name, name);
         }
-        assert_eq!(
-            handle_space_list(list_req(2), &ctx)
-                .await
-                .expect("limited list")
-                .spaces
-                .len(),
-            2
+        let first = handle_space_list(list_req(2), &ctx)
+            .await
+            .expect("first page");
+        assert_eq!(first.spaces.len(), 2);
+        assert_eq!(first.next_cursor.len(), 16);
+        let mut request = list_req(2);
+        request.cursor = first.next_cursor;
+        let second = handle_space_list(request, &ctx).await.expect("second page");
+        assert_eq!(second.spaces.len(), 1);
+        assert!(second.next_cursor.is_empty());
+        let mut names: Vec<_> = first
+            .spaces
+            .into_iter()
+            .chain(second.spaces)
+            .map(|row| row.space)
+            .collect();
+        names.sort();
+        assert_eq!(names, ["one", "three", "two"]);
+
+        for limit in [0, SPACE_LIST_MAX_LIMIT + 1] {
+            let refused = handle_space_list(list_req(limit), &ctx).await.unwrap_err();
+            assert!(
+                matches!(refused, OpError::InvalidField { ref field, .. } if field == "limit"),
+                "{refused:?}"
+            );
+        }
+        let mut request = list_req(2);
+        request.cursor = vec![0; 16];
+        let refused = handle_space_list(request, &ctx).await.unwrap_err();
+        assert!(
+            matches!(refused, OpError::InvalidField { ref field, .. } if field == "cursor"),
+            "{refused:?}"
         );
-        assert_eq!(
-            handle_space_list(list_req(0), &ctx)
-                .await
-                .expect("default list")
-                .spaces
-                .len(),
-            3
+    }
+
+    /// `spaces` keeps only the named spaces of the caller's namespace; a
+    /// name of no space, or of another namespace's space, is absent.
+    #[tokio::test]
+    async fn list_with_spaces_keeps_only_the_named_spaces() {
+        let (_dir, ctx) = build_ctx();
+        let caller = as_caller(&ctx, 1, "one");
+        for name in ["one", "two", "three"] {
+            seed_space(&ctx, 1, name, name);
+        }
+        seed_space(&ctx, 2, "foreign", "foreign");
+        let mut request = list_req(SPACE_LIST_MAX_LIMIT);
+        request.spaces = ["three", "one", "missing", "foreign"]
+            .map(String::from)
+            .to_vec();
+        let mut names: Vec<_> = handle_space_list(request, &caller)
+            .await
+            .expect("filtered page")
+            .spaces
+            .into_iter()
+            .map(|row| row.space)
+            .collect();
+        names.sort();
+        assert_eq!(names, ["one", "three"]);
+
+        let mut request = list_req(SPACE_LIST_MAX_LIMIT);
+        request.spaces = ["one", "one"].map(String::from).to_vec();
+        let refused = handle_space_list(request, &caller).await.unwrap_err();
+        assert!(
+            matches!(refused, OpError::InvalidField { ref field, .. } if field == "spaces"),
+            "{refused:?}"
         );
     }
 
@@ -243,9 +310,10 @@ mod tests {
     #[tokio::test]
     async fn list_on_an_untouched_namespace_is_empty_not_an_error() {
         let (_dir, ctx) = build_ctx();
-        let response = handle_space_list(list_req(0), &as_caller(&ctx, 2, "none"))
-            .await
-            .expect("untouched namespace listing");
+        let response =
+            handle_space_list(list_req(SPACE_LIST_MAX_LIMIT), &as_caller(&ctx, 2, "none"))
+                .await
+                .expect("untouched namespace listing");
         assert!(response.spaces.is_empty());
     }
 }

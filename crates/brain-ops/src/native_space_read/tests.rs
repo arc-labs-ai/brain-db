@@ -345,7 +345,7 @@ fn graph_fixture() -> GraphFixture {
             scope,
             &entity,
             Some(FIXTURE_SUBJECT),
-            SessionId::DEFAULT,
+            SessionId::NONE,
             MemoryId::from_raw(1),
             1,
         )
@@ -368,7 +368,7 @@ fn graph_fixture() -> GraphFixture {
         &wtxn,
         own_scope(),
         &RelationAttribution::Unattributed,
-        SessionId::DEFAULT,
+        SessionId::NONE,
         &Relation::new_root(
             RelationId::new(),
             relation_type,
@@ -424,7 +424,11 @@ fn memory_and_statement_reads_are_served_by_the_exact_generation() {
     for body in [
         entity_get(EntityId::from_bytes([1; 16])),
         entity_list(1),
-        RequestBody::EntityTypeList(EntityTypeListRequest { act_as: None }),
+        RequestBody::EntityTypeList(EntityTypeListRequest {
+            limit: brain_protocol::ENTITY_TYPE_LIST_MAX_LIMIT,
+            cursor: Vec::new(),
+            act_as: None,
+        }),
         graph_fetch(),
         RequestBody::RelationGet(RelationGetRequest {
             relation_id: [1; 16],
@@ -682,9 +686,10 @@ fn entity_resolve_answers_from_the_generation_and_stops_at_its_wall() {
     assert!(matches!(error, OpError::InvalidRequest(_)), "{error:?}");
 }
 
-fn session_list(limit: u32) -> RequestBody {
+fn session_list(limit: u32, cursor: Vec<u8>) -> RequestBody {
     RequestBody::SessionList(SessionListRequest {
         limit,
+        cursor,
         act_as: None,
     })
 }
@@ -701,9 +706,9 @@ fn materialize(top_k: u32) -> RequestBody {
 }
 
 #[test]
-fn session_list_reads_its_own_scope_and_is_bounded() {
-    use crate::handlers::limits::SESSION_LIST_MAX_LIMIT;
+fn session_list_reads_its_own_scope_one_page_at_a_time() {
     use brain_metadata::registry::keys::InMemorySpaceKeys;
+    use brain_protocol::SESSION_LIST_MAX_LIMIT;
 
     let dir = tempfile::tempdir().unwrap();
     let db = generation_store(&dir);
@@ -725,7 +730,8 @@ fn session_list_reads_its_own_scope_and_is_bounded() {
         )
         .unwrap();
     }
-    for session in 1..=(SESSION_LIST_MAX_LIMIT as u64 + 1) {
+    let max = u64::from(SESSION_LIST_MAX_LIMIT);
+    for session in 1..=max + 1 {
         brain_metadata::registry::create_generation_session(&wtxn, scope, session, session, None)
             .unwrap();
     }
@@ -734,29 +740,46 @@ fn session_list_reads_its_own_scope_and_is_bounded() {
 
     let txn = db.read_txn().unwrap();
     let entity_keys = fixture_entity_keys();
-    assert!(is_space_read(&session_list(0)));
-    let read = |limit, scope| {
-        let ResponseBody::SessionList(page) = prepare(session_list(limit))
+    assert!(is_space_read(&session_list(1, Vec::new())));
+    let read = |limit, cursor, scope| {
+        prepare(session_list(limit, cursor))
             .read(&txn, scope, generation(scope, 1), &entity_keys)
-            .unwrap()
-        else {
-            panic!("a SESSION_LIST answers a session page");
-        };
-        page
+            .map(|body| {
+                let ResponseBody::SessionList(page) = body else {
+                    panic!("a SESSION_LIST answers a session page");
+                };
+                page
+            })
     };
 
-    let unbounded = read(0, scope);
-    assert_eq!(unbounded.space_id, [7u8; 16]);
-    assert_eq!(unbounded.sessions.len(), SESSION_LIST_MAX_LIMIT);
+    let first = read(SESSION_LIST_MAX_LIMIT, Vec::new(), scope).unwrap();
+    assert_eq!(first.space_id, [7u8; 16]);
+    assert_eq!(first.sessions.len() as u64, max);
+    assert_eq!(first.sessions[0].session_id, max + 1, "newest first");
+    let last = read(SESSION_LIST_MAX_LIMIT, first.next_cursor, scope).unwrap();
     assert_eq!(
-        unbounded.sessions[0].session_id,
-        SESSION_LIST_MAX_LIMIT as u64 + 1,
-        "newest first"
+        last.sessions
+            .iter()
+            .map(|s| s.session_id)
+            .collect::<Vec<_>>(),
+        vec![1]
     );
-    assert_eq!(read(u32::MAX, scope).sessions.len(), SESSION_LIST_MAX_LIMIT);
-    assert_eq!(read(2, scope).sessions.len(), 2);
+    assert!(last.next_cursor.is_empty(), "the listing ends here");
 
-    let foreign = read(0, sibling);
+    for limit in [0, SESSION_LIST_MAX_LIMIT + 1] {
+        let refused = read(limit, Vec::new(), scope).unwrap_err();
+        assert!(
+            matches!(refused, OpError::InvalidField { ref field, .. } if field == "limit"),
+            "{refused:?}"
+        );
+    }
+    let refused = read(2, vec![0; 15], scope).unwrap_err();
+    assert!(
+        matches!(refused, OpError::InvalidField { ref field, .. } if field == "cursor"),
+        "{refused:?}"
+    );
+
+    let foreign = read(SESSION_LIST_MAX_LIMIT, Vec::new(), sibling).unwrap();
     assert_eq!(foreign.space_id, [8u8; 16]);
     assert_eq!(
         foreign
@@ -822,7 +845,7 @@ fn put_person(db: &MetadataDb, id: EntityId, name: &str, scope: RowScope) {
         scope,
         &entity,
         Some(FIXTURE_SUBJECT),
-        SessionId::DEFAULT,
+        SessionId::NONE,
         MemoryId::from_raw(2),
         1,
     )

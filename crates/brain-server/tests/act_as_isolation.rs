@@ -302,6 +302,8 @@ async fn declare_person_as(
         client,
         stream_id + 2,
         RequestBody::EntityTypeList(brain_protocol::EntityTypeListRequest {
+            limit: brain_protocol::ENTITY_TYPE_LIST_MAX_LIMIT,
+            cursor: Vec::new(),
             act_as: declaring(),
         }),
     )

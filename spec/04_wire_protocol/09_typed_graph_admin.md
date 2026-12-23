@@ -238,17 +238,18 @@ The version field is named `would_be_version`, not `schema_version` set to 0. A 
 
 ```rust
 pub struct ExtractorListRequest {
+    pub limit: u32,                    // 1..=EXTRACTOR_LIST_MAX_LIMIT (1000)
+    pub cursor: Vec<u8>,               // empty, or the previous page's next_cursor
     pub act_as: Option<ActAs>,         // extractors are listed for the effective namespace and space
 }
 ```
 
-#### Response — streaming, per-item `ExtractorListItem`
+#### Response — one page, qualified-name order
 
 ```rust
 pub struct ExtractorListResponseFrame {
     pub items: Vec<ExtractorListItem>,
-    pub total: u32,
-    pub is_final: bool,
+    pub next_cursor: Vec<u8>,          // empty when the listing is exhausted
 }
 
 pub struct ExtractorListItem {

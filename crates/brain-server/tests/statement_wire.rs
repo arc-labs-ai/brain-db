@@ -204,7 +204,11 @@ async fn create_space(client: &mut TcpStream) -> u32 {
     let (_, body) = round_trip(
         client,
         95,
-        RequestBody::EntityTypeList(EntityTypeListRequest { act_as: None }),
+        RequestBody::EntityTypeList(EntityTypeListRequest {
+            limit: brain_protocol::ENTITY_TYPE_LIST_MAX_LIMIT,
+            cursor: Vec::new(),
+            act_as: None,
+        }),
     )
     .await;
     let ResponseBody::EntityTypeList(listed) = body else {

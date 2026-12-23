@@ -1217,7 +1217,7 @@ impl DerivationBatch {
                 }
                 (None, _) => {
                     admit_space_key = true;
-                    (None, SessionId::DEFAULT, PlannedSettlement::Inactive)
+                    (None, SessionId::NONE, PlannedSettlement::Inactive)
                 }
             };
             answers.push(MemberAnswer::Recorded);
@@ -2244,7 +2244,7 @@ impl GraphRequest {
                             },
                         },
                         subject,
-                        SessionId::DEFAULT,
+                        SessionId::NONE,
                         stamp_now(applied_origin(operation)?)?,
                         DerivationSettlement::Graph(
                             DerivedGraph::new(
@@ -2296,15 +2296,13 @@ fn entity_type_qname(
     entity_type_id: u32,
 ) -> Result<QualifiedName, OpError> {
     let name = operation.with_scoped_snapshot(unavailable, |txn, scope| {
-        let types = brain_metadata::entity::types::entity_type_list_scoped(
+        let row = brain_metadata::entity::types::entity_type_by_id_scoped(
             txn,
             brain_metadata::TypeScope::space(scope.namespace_id, scope.space_id_bytes),
+            entity_type_id,
         )
         .map_err(unavailable)?;
-        Ok(types
-            .into_iter()
-            .find(|row| row.entity_type_id == entity_type_id)
-            .map(|row| row.name))
+        Ok(row.map(|row| row.name))
     })?;
     let name = name.ok_or_else(|| {
         OpError::InvalidRequest(format!("unknown entity_type_id {entity_type_id}"))

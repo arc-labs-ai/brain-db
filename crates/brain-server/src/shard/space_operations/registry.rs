@@ -29,6 +29,7 @@ mod metrics;
 mod open;
 mod residency;
 mod slot;
+mod summary;
 #[cfg(test)]
 mod tests;
 mod write_budget;
@@ -72,8 +73,9 @@ pub use residency::{Drain, RegistryBounds, Residency, ResidencySignal};
 use slot::SlotPhase;
 pub use slot::{
     OpenTicket, OpenTurn, OpenWait, PublishedRead, ReadySlot, SlotFault, SlotKind, SlotRead,
-    SlotRetirement, SpaceSlot,
+    SlotReadError, SlotRetirement, SpaceSlot,
 };
+use summary::ClosingSummary;
 pub use write_budget::WriteBudget;
 pub use write_lane::{
     BackgroundSeat, Backpressure, JobClass, JobSeat, LaneAdmission, LaneRunner, LaneSeats,
@@ -265,6 +267,10 @@ struct SlotTurn<J: LaneWork> {
 /// alone they start draining their readers and writer, and close after.
 pub enum EvictedRecords {
     Held(Arc<ResidentSpaceRecords>),
+    /// An idle generation leaving residency: once the registry owns its
+    /// records alone, its registry row is recorded as the space's summary
+    /// before they start draining.
+    Idle(Arc<ResidentSpaceRecords>, ClosingSummary),
     Draining(brain_planner::executor::DrainingSpaceRecords),
     /// A retired generation whose records its delete already closed: its
     /// charge releases at the next poll.
@@ -274,7 +280,7 @@ pub enum EvictedRecords {
 impl Drain for EvictedRecords {
     fn identity(&self) -> SpaceIdentity {
         match self {
-            Self::Held(records) => records.identity(),
+            Self::Held(records) | Self::Idle(records, _) => records.identity(),
             Self::Draining(records) => records.identity(),
             Self::Closed(identity) => *identity,
         }
@@ -285,6 +291,13 @@ impl Drain for EvictedRecords {
             Self::Held(records) => match Arc::try_unwrap(records) {
                 Ok(records) => records.begin_close(),
                 Err(records) => return Err(Self::Held(records)),
+            },
+            Self::Idle(records, summary) => match Arc::try_unwrap(records) {
+                Ok(records) => {
+                    summary.record(&records);
+                    records.begin_close()
+                }
+                Err(records) => return Err(Self::Idle(records, summary)),
             },
             Self::Draining(records) => records,
             Self::Closed(_) => return Ok(()),
@@ -1113,12 +1126,11 @@ impl<J: LaneWork> SpaceRegistry<J> {
             let Some((ready, published)) = slot.begin_close() else {
                 continue;
             };
+            let records = self.idle_records(ready, &published);
             self.withdraw(published);
             let mut residency = self.residency.lock();
             residency.leave_ring(&key);
-            if let Err((records, error)) =
-                residency.begin_drain(EvictedRecords::Held(ready.into_records()))
-            {
+            if let Err((records, error)) = residency.begin_drain(records) {
                 tracing::warn!(
                     error = %error,
                     space_id = %records.identity().space().0,
@@ -1212,19 +1224,23 @@ impl<J: LaneWork> SpaceRegistry<J> {
             self.slots.lock().drain().collect()
         };
         for (key, slot) in slots {
-            let contents = slot.begin_close().or_else(|| {
-                slot.drain_retiring()
-                    .map(|(_, ready, published)| (ready, published))
-            });
-            let Some((ready, published)) = contents else {
-                continue;
+            let records = match slot.begin_close() {
+                Some((ready, published)) => {
+                    let records = self.idle_records(ready, &published);
+                    self.withdraw(published);
+                    records
+                }
+                None => match slot.drain_retiring() {
+                    Some((_, ready, published)) => {
+                        self.withdraw(published);
+                        EvictedRecords::Held(ready.into_records())
+                    }
+                    None => continue,
+                },
             };
-            self.withdraw(published);
             let mut residency = self.residency.lock();
             residency.leave_ring(&key);
-            if let Err((records, error)) =
-                residency.begin_drain(EvictedRecords::Held(ready.into_records()))
-            {
+            if let Err((records, error)) = residency.begin_drain(records) {
                 tracing::warn!(
                     error = %error,
                     space_id = %records.identity().space().0,
@@ -1500,13 +1516,12 @@ impl<J: LaneWork> SpaceRegistry<J> {
             slots.remove(&key);
             contents
         };
+        let records = self.idle_records(ready, &published);
         self.withdraw(published);
         {
             let mut residency = self.residency.lock();
             residency.leave_ring(&key);
-            if let Err((_, error)) =
-                residency.begin_drain(EvictedRecords::Held(ready.into_records()))
-            {
+            if let Err((_, error)) = residency.begin_drain(records) {
                 tracing::warn!(error = %error, "space store ledger refused a reopened generation");
             }
         }
@@ -1644,8 +1659,8 @@ impl<J: LaneWork> SpaceRegistry<J> {
             let Some((ready, published)) = victim.begin_close() else {
                 continue;
             };
+            let records = self.idle_records(ready, &published);
             self.withdraw(published);
-            let records = EvictedRecords::Held(ready.into_records());
             if let Err((records, error)) = self.residency.lock().begin_drain(records) {
                 tracing::warn!(
                     error = %error,
@@ -1662,6 +1677,15 @@ impl<J: LaneWork> SpaceRegistry<J> {
             self.signal.notify();
         }
         evicted
+    }
+
+    /// The records of an idle generation leaving residency, which record
+    /// the space's summary once nothing else shares them.
+    fn idle_records(&self, ready: ReadySlot, published: &PublishedRead) -> EvictedRecords {
+        EvictedRecords::Idle(
+            ready.into_records(),
+            ClosingSummary::new(self.source.stores().clone(), published.namespace()),
+        )
     }
 
     /// Close every evicted generation nothing uses any more, releasing its

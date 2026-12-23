@@ -211,8 +211,11 @@ impl Client {
 
     /// The id of the `Person` type the connection's space declares.
     async fn person_type(&mut self) -> u32 {
-        let request =
-            RequestBody::EntityTypeList(brain_protocol::EntityTypeListRequest { act_as: None });
+        let request = RequestBody::EntityTypeList(brain_protocol::EntityTypeListRequest {
+            limit: brain_protocol::ENTITY_TYPE_LIST_MAX_LIMIT,
+            cursor: Vec::new(),
+            act_as: None,
+        });
         match self.call(request).await {
             (_, ResponseBody::EntityTypeList(listed)) => listed
                 .items

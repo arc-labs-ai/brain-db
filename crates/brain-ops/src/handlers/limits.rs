@@ -102,12 +102,12 @@ pub const SCHEMA_DROP_TARGET_MAX_BYTES: usize = QNAME_MAX_BYTES;
 /// Policy limit on kind filter entries in a memory list request.
 pub const MEMORY_LIST_KINDS_MAX_ENTRIES: usize = 64;
 
-/// Policy limit on entries per space list request.
-pub const SPACE_LIST_MAX_LIMIT: usize = 1000;
-
-/// Policy limit on sessions one exact space's SESSION_LIST returns; a limit
-/// of 0 reads this many.
-pub const SESSION_LIST_MAX_LIMIT: usize = 1000;
+/// Maximum bytes in an ENTITY_TYPE_LIST or EXTRACTOR_LIST cursor.
+///
+/// Policy. A cursor is a name the registry holds: a schema name (at most 64
+/// code points, so 256 bytes) or a `namespace:name` qualified name. One KiB
+/// covers either and bounds the index key a cursor positions at.
+pub const LIST_NAME_CURSOR_MAX_BYTES: usize = 1024;
 
 /// Maximum bytes in one uploaded schema document.
 ///

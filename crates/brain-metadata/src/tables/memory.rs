@@ -159,7 +159,7 @@ pub fn session_neighbours(
     limit: usize,
     side: SessionSide,
 ) -> Result<Vec<MemoryId>, redb::Error> {
-    if row.session_id == 0 || limit == 0 {
+    if row.session_id == brain_core::SessionId::NONE.raw() || limit == 0 {
         return Ok(Vec::new());
     }
     let own = space_timeline_key(

@@ -847,6 +847,8 @@ async fn exercise_lexical_frontier(data: &Path) {
     );
     let (_, types) = client
         .call(RequestBody::EntityTypeList(EntityTypeListRequest {
+            limit: brain_protocol::ENTITY_TYPE_LIST_MAX_LIMIT,
+            cursor: Vec::new(),
             act_as: None,
         }))
         .await;

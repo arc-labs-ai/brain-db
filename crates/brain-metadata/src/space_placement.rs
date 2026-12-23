@@ -216,6 +216,8 @@ pub enum PlacementError {
     #[error("placement page exceeds {0} rows")]
     PageLimit(usize),
     #[error(transparent)]
+    Summary(#[from] crate::space_summary::SpaceSummaryError),
+    #[error(transparent)]
     Corruption(#[from] PlacementCorruption),
     #[error("placement read/write transaction: {0}")]
     Transaction(#[from] redb::TransactionError),
@@ -602,9 +604,10 @@ pub fn revert_retiring(
     }
 }
 
-/// Remove the active or retiring row of exactly `identity` inside the
-/// caller's transaction. A missing row and another generation's row are left
-/// as found; a generation still being created is refused.
+/// Remove the active or retiring row of exactly `identity`, and its space
+/// summary, inside the caller's transaction. A missing row and another
+/// generation's row are left as found; a generation still being created is
+/// refused.
 pub fn remove_exact(
     txn: &WriteTransaction,
     identity: SpaceIdentity,
@@ -620,6 +623,7 @@ pub fn remove_exact(
     match existing.state {
         PlacementState::Active(_) | PlacementState::Retiring { .. } => {
             placements.remove(&key)?;
+            crate::space_summary::remove(txn, identity)?;
             Ok(PlacementRemoval::Removed(existing))
         }
         PlacementState::Reserved
@@ -990,9 +994,19 @@ mod tests {
         let sibling = identity(2, 1);
         let active = activate(&db, target);
         let sibling_active = activate(&db, sibling);
+        let summary = crate::SpaceSummary::new("listed".into(), 1, 2, 3, 4);
+        let summaries = crate::SpaceSummaries::new(&db);
+        summaries
+            .record(&[(target, summary.clone()), (sibling, summary.clone())])
+            .unwrap();
         assert_eq!(
             in_txn(&db, |txn| remove_exact(txn, identity(1, 2))).unwrap(),
             PlacementRemoval::OtherGeneration(active)
+        );
+        assert_eq!(
+            summaries.read(&[target]).unwrap(),
+            [Some(summary.clone())],
+            "another generation's removal keeps the summary"
         );
         assert_eq!(
             in_txn(&db, |txn| remove_exact(txn, target)).unwrap(),
@@ -1005,6 +1019,11 @@ mod tests {
         let repo = repo(&db);
         assert_eq!(repo.lookup(target.space()).unwrap(), None);
         assert_eq!(repo.lookup(sibling.space()).unwrap(), Some(sibling_active));
+        assert_eq!(
+            summaries.read(&[target, sibling]).unwrap(),
+            [None, Some(summary)],
+            "the removed placement's summary goes with it, and only its"
+        );
 
         let pending = identity(3, 1);
         repo.reserve(intent(pending, 3)).unwrap();

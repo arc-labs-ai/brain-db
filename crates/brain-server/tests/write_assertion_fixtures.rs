@@ -1550,6 +1550,8 @@ async fn create_alias(client: &mut Client, scope: Space, case: &Case) -> [u8; 16
     let (_, types) = client
         .call(RequestBody::EntityTypeList(
             brain_protocol::ops::entity::EntityTypeListRequest {
+                limit: brain_protocol::ENTITY_TYPE_LIST_MAX_LIMIT,
+                cursor: Vec::new(),
                 act_as: scope.act_as(OWNER),
             },
         ))
@@ -1864,6 +1866,8 @@ async fn user_schema_preserves_declared_clinical_assertions() {
     let (_, types) = client
         .call(RequestBody::EntityTypeList(
             brain_protocol::EntityTypeListRequest {
+                limit: brain_protocol::ENTITY_TYPE_LIST_MAX_LIMIT,
+                cursor: Vec::new(),
                 act_as: PRIMARY.act_as(OWNER),
             },
         ))

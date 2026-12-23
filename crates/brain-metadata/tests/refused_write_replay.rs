@@ -338,8 +338,10 @@ fn session_row_exists(meta: &MetadataDb, byte: u8, session_id: u64) -> bool {
 fn sessions_listed(meta: &MetadataDb, byte: u8) -> Vec<u64> {
     let s = scope(byte);
     let rtxn = meta.read_txn().unwrap();
-    brain_metadata::session_list(&rtxn, s.namespace_id, s.space_id_bytes, 0)
+    brain_metadata::session_list(&rtxn, s.namespace_id, s.space_id_bytes, None, usize::MAX)
         .unwrap()
+        .into_parts()
+        .0
         .into_iter()
         .map(|e| e.session_id)
         .collect()
@@ -546,9 +548,16 @@ fn registry_creates_naming_a_purged_space_skip_while_a_live_spaces_create_still_
          listing",
     );
     assert!(
-        brain_metadata::space_list(&meta.read_txn().unwrap(), scope(PURGED).namespace_id, 0)
-            .unwrap()
-            .is_empty(),
+        brain_metadata::space_list(
+            &meta.read_txn().unwrap(),
+            scope(PURGED).namespace_id,
+            None,
+            1
+        )
+        .unwrap()
+        .into_parts()
+        .0
+        .is_empty(),
         "a purged space must not reappear in its namespace's space listing",
     );
     assert!(

@@ -223,6 +223,8 @@ fn delegated_introspection_reaches_extractor_listing() {
         let ctx = fixture.context();
         let request = |grant| {
             RequestBody::ExtractorList(ExtractorListRequest {
+                limit: brain_protocol::EXTRACTOR_LIST_MAX_LIMIT,
+                cursor: Vec::new(),
                 act_as: act_as(grant),
             })
         };
@@ -235,7 +237,7 @@ fn delegated_introspection_reaches_extractor_listing() {
         .expect("a grant naming INTROSPECT permits extractor listing");
         match single_body(listed) {
             ResponseBody::ExtractorList(r) => {
-                assert!(r.is_final);
+                assert!(r.next_cursor.is_empty(), "one page holds the listing");
                 assert!(r.items.iter().all(|item| {
                     item.namespace == NAMESPACE_NAME
                         || item.namespace == brain_extractors::SYSTEM_NAMESPACE

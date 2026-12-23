@@ -75,7 +75,6 @@
         "created_at_unix_nanos": 1700000000000000000
       }
     ],
-    "total": 1,
-    "is_final": true
+    "next_cursor": []
   }
 }

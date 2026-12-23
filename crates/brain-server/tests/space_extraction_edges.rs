@@ -279,6 +279,8 @@ impl Client {
     async fn type_ids(&mut self, space: &str) -> BTreeSet<u32> {
         match self
             .call(RequestBody::EntityTypeList(EntityTypeListRequest {
+                limit: brain_protocol::ENTITY_TYPE_LIST_MAX_LIMIT,
+                cursor: Vec::new(),
                 act_as: act_as(space),
             }))
             .await

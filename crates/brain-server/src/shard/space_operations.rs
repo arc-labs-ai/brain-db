@@ -24,11 +24,12 @@ use brain_metadata::tables::memory::MemorySubject;
 use brain_metadata::{
     complete_lexical_change, fail_lexical_change, memory_evidenced_statements,
     pending_lexical_changes, LexicalChangeFailure, LexicalSubject, PendingLexicalChange,
-    PlacementState, SpacePlacement, SpacePlacements, SpaceWork, Stage,
+    PlacementState, SpacePlacement, SpacePlacements, SpaceSummaries, SpaceSummary, SpaceWork,
+    Stage,
     MAX_LEXICAL_PUBLICATION_ATTEMPTS,
 };
 use brain_ops::dispatch::blocking_storage;
-use brain_ops::handlers::limits::SPACE_LIST_MAX_LIMIT;
+use brain_ops::handlers::list_page::{page_limit, space_cursor, SpaceFilter};
 use brain_ops::handlers::txn::TxnAuthority;
 use brain_ops::index::text_indexer::memory::{
     MemoryDocument, MemoryLexicalBatch, MemoryLexicalDelta,
@@ -48,7 +49,7 @@ use brain_planner::executor::ResidentSpaceUse;
 use brain_protocol::envelope::response::{SpaceView, TxnAbortResponse};
 use brain_protocol::{
     SpaceDeleteRequest, SpaceDeleteResponse, SpaceListRequest, SpaceListResponse, TxnBeginRequest,
-    TxnBeginResponse,
+    TxnBeginResponse, SPACE_LIST_MAX_LIMIT, SPACE_LIST_MAX_SCAN,
 };
 use brain_storage::wal::payload::{SpaceDerivationOrigin, SpaceDerivationPayload};
 use brain_storage::wal::Lsn;
@@ -134,8 +135,8 @@ pub use registry::RegistrySample;
 pub use registry::SlotKey;
 pub use registry::SyncedFault;
 use registry::{
-    EventCursorBinding, JobClass, LaneWait, LaneWork, PublishedRead, Slot, SlotFault, SlotSource,
-    SpaceRegistry, SpaceWorkHints,
+    EventCursorBinding, JobClass, LaneWait, LaneWork, PublishedRead, Slot, SlotFault,
+    SlotReadError, SlotSource, SpaceRegistry, SpaceWorkHints,
 };
 use retire::RetireJob;
 pub use statement_vectors::{
@@ -884,6 +885,14 @@ impl SpaceOperations {
 
 /// The read seam over the shard's space registry.
 impl SpaceOperations {
+    /// One page of the caller's namespace's spaces, in space id order: the
+    /// active placements of the namespace catalog after the request's
+    /// cursor. The page lists at most `limit` spaces and visits at most
+    /// [`SPACE_LIST_MAX_SCAN`] placements; its cursor is the last placement
+    /// visited, carried only when another placement follows. With `spaces`,
+    /// the page holds only the named spaces, looked up by the id each
+    /// string derives in the caller's namespace. A listed space is read
+    /// without opening it, as [`Self::space_rows`] says.
     pub async fn list_spaces(
         self: Arc<Self>,
         caller: RequestCaller,
@@ -895,6 +904,9 @@ impl SpaceOperations {
                 "an authenticated namespace is required to list spaces".into(),
             ));
         }
+        let limit = page_limit(request.limit, SPACE_LIST_MAX_LIMIT)?;
+        let after = space_cursor(&request.cursor)?;
+        let filter = SpaceFilter::parse(request.spaces)?;
         let operations = Arc::clone(&self);
         let (namespace, caller) = blocking_storage(move || {
             let namespace = match operations.resolve_authenticated_namespace(&caller) {
@@ -905,48 +917,216 @@ impl SpaceOperations {
             Ok((namespace, caller))
         })
         .await?;
-        let limit = match request.limit {
-            0 => SPACE_LIST_MAX_LIMIT,
-            limit => (limit as usize).min(SPACE_LIST_MAX_LIMIT),
-        };
-        let mut spaces = Vec::new();
-        if let Some(namespace) = namespace {
-            let mut after = None;
-            while spaces.len() < limit {
-                let page_size = NonZeroUsize::new((limit - spaces.len()).min(64))
-                    .expect("unfilled space list page");
-                let operations = Arc::clone(&self);
-                let (placements, next) = blocking_storage(move || {
-                    operations.with_space_catalog(namespace, |catalog| {
-                        catalog
-                            .catalog_page(after, page_size)
-                            .map(|page| page.into_parts())
-                            .map_err(unavailable)
-                    })
-                })
-                .await?;
-                for placement in placements {
-                    if !matches!(placement.state(), PlacementState::Active(_)) {
-                        continue;
-                    }
-                    let space = placement.intent().identity().space();
-                    if let Some(mut row) = self.list_space_row(namespace, placement).await? {
-                        if row.space.is_empty() && space == caller.space_id {
-                            row.space.clone_from(&caller.space_string);
-                        }
-                        spaces.push(row);
-                    }
-                }
-                match next {
-                    Some(cursor) => after = Some(cursor),
-                    None => break,
-                }
+        let (spaces, next_cursor) = match (namespace, filter) {
+            (None, _) => (Vec::new(), Vec::new()),
+            (Some(namespace), None) => self.catalog_listing(namespace, limit, after).await?,
+            (Some(namespace), Some(filter)) => {
+                self.named_listing(namespace, &caller, &filter, limit, after)
+                    .await?
             }
-        }
+        };
+        let spaces = spaces
+            .into_iter()
+            .map(|(space, mut row)| {
+                if row.space.is_empty() && space == caller.space_id {
+                    row.space.clone_from(&caller.space_string);
+                }
+                row
+            })
+            .collect();
         Ok(SpaceListResponse {
             spaces,
+            next_cursor,
             cross_shard_complete,
         })
+    }
+
+    /// One page of every active placement after `after`, each row with its
+    /// space id.
+    async fn catalog_listing(
+        self: &Arc<Self>,
+        namespace: NamespaceId,
+        limit: usize,
+        mut after: Option<SpaceId>,
+    ) -> Result<(Vec<(SpaceId, SpaceView)>, Vec<u8>), OpError> {
+        let mut spaces = Vec::new();
+        let mut visited = 0;
+        loop {
+            let batch = (limit - spaces.len())
+                .min(SPACE_LIST_MAX_SCAN - visited)
+                .min(64);
+            let page_size =
+                NonZeroUsize::new(batch).expect("a page stops once its limit or scan is spent");
+            let (placements, next) = self.catalog_page(namespace, after, page_size).await?;
+            visited += placements.len();
+            if let Some(last) = placements.last() {
+                after = Some(last.intent().identity().space());
+            }
+            let active = placements
+                .into_iter()
+                .filter(|placement| matches!(placement.state(), PlacementState::Active(_)))
+                .collect();
+            spaces.extend(self.space_rows(namespace, active).await?);
+            if next.is_none() {
+                return Ok((spaces, Vec::new()));
+            }
+            if spaces.len() == limit || visited == SPACE_LIST_MAX_SCAN {
+                let (following, _) = self
+                    .catalog_page(namespace, after, NonZeroUsize::MIN)
+                    .await?;
+                let next_cursor = match after {
+                    Some(space) if !following.is_empty() => <[u8; 16]>::from(space).to_vec(),
+                    _ => Vec::new(),
+                };
+                return Ok((spaces, next_cursor));
+            }
+        }
+    }
+
+    /// One page of the spaces `filter` names that are active in
+    /// `namespace`, in space id order after `after`: at most `limit`, with
+    /// a cursor when another named space follows the last one visited.
+    async fn named_listing(
+        self: &Arc<Self>,
+        namespace: NamespaceId,
+        caller: &RequestCaller,
+        filter: &SpaceFilter,
+        limit: usize,
+        after: Option<SpaceId>,
+    ) -> Result<(Vec<(SpaceId, SpaceView)>, Vec<u8>), OpError> {
+        let named: Vec<SpaceId> = filter
+            .by_id(&caller.namespace)
+            .into_keys()
+            .filter(|space| after.is_none_or(|after| *space > after))
+            .collect();
+        let operations = Arc::clone(self);
+        let (active, next_cursor) = blocking_storage(move || {
+            operations.with_space_catalog(namespace, |catalog| {
+                let mut active = Vec::new();
+                let mut next_cursor = Vec::new();
+                for (index, space) in named.iter().enumerate() {
+                    if active.len() == limit {
+                        let last = named[index - 1];
+                        next_cursor = <[u8; 16]>::from(last).to_vec();
+                        break;
+                    }
+                    if let Some(placement) = catalog.lookup(*space).map_err(unavailable)? {
+                        if matches!(placement.state(), PlacementState::Active(_)) {
+                            active.push(placement);
+                        }
+                    }
+                }
+                Ok((active, next_cursor))
+            })
+        })
+        .await?;
+        Ok((self.space_rows(namespace, active).await?, next_cursor))
+    }
+
+    /// The registry rows of the active `placements`, in order, each read
+    /// without making its space resident: from the resident generation when
+    /// the space is resident, otherwise from the space's summary, recorded
+    /// when its generation last left residency. Only a space with neither —
+    /// one whose generation stopped without a close — is opened to read it.
+    /// A space deleted or replaced while it is read is left out. Each row
+    /// comes with its space id.
+    async fn space_rows(
+        self: &Arc<Self>,
+        namespace: NamespaceId,
+        placements: Vec<SpacePlacement>,
+    ) -> Result<Vec<(SpaceId, SpaceView)>, OpError> {
+        if placements.is_empty() {
+            return Ok(Vec::new());
+        }
+        let operations = Arc::clone(self);
+        let (mut rows, unread) = blocking_storage(move || {
+            let mut rows: Vec<Option<(SpaceId, SpaceView)>> = Vec::with_capacity(placements.len());
+            let mut cold = Vec::new();
+            for placement in placements {
+                let identity = placement.intent().identity();
+                let key = SlotKey::new(namespace, identity.space())?;
+                match operations.resident_row(key, identity)? {
+                    Some(row) => rows.push(Some((identity.space(), row))),
+                    None => {
+                        cold.push((rows.len(), placement));
+                        rows.push(None);
+                    }
+                }
+            }
+            let identities: Vec<SpaceIdentity> = cold
+                .iter()
+                .map(|(_, placement)| placement.intent().identity())
+                .collect();
+            let summaries = operations.with_space_catalog_store(namespace, |db| {
+                SpaceSummaries::new(db)
+                    .read(&identities)
+                    .map_err(unavailable)
+            })?;
+            let mut unread = Vec::new();
+            for ((index, placement), summary) in cold.into_iter().zip(summaries) {
+                match summary {
+                    Some(summary) => {
+                        rows[index] =
+                            Some((placement.intent().identity().space(), summary_view(summary)));
+                    }
+                    None => unread.push((index, placement)),
+                }
+            }
+            Ok::<_, OpError>((rows, unread))
+        })
+        .await?;
+        for (index, placement) in unread {
+            let space = placement.intent().identity().space();
+            rows[index] = self
+                .list_space_row(namespace, placement)
+                .await?
+                .map(|row| (space, row));
+        }
+        Ok(rows.into_iter().flatten().collect())
+    }
+
+    /// The registry row of `identity` when that generation is resident;
+    /// never opens it. Blocking pool only.
+    fn resident_row(
+        &self,
+        key: SlotKey,
+        identity: SpaceIdentity,
+    ) -> Result<Option<SpaceView>, OpError> {
+        let Some(published) = self.registry.resident(key) else {
+            return Ok(None);
+        };
+        if published.identity() != identity {
+            return Ok(None);
+        }
+        let read = match published.read() {
+            Ok(read) => read,
+            Err(SlotReadError::Draining) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        read.records()
+            .registry_read()
+            .map_err(use_refusal)?
+            .map(|row| Some(registry_view(row)))
+            .ok_or_else(|| unavailable("active space has no registry row"))
+    }
+
+    /// The namespace catalog's placements after `after`, at most `limit`.
+    async fn catalog_page(
+        self: &Arc<Self>,
+        namespace: NamespaceId,
+        after: Option<SpaceId>,
+        limit: NonZeroUsize,
+    ) -> Result<(Vec<SpacePlacement>, Option<SpaceId>), OpError> {
+        let operations = Arc::clone(self);
+        blocking_storage(move || {
+            operations.with_space_catalog(namespace, |catalog| {
+                catalog
+                    .catalog_page(after, limit)
+                    .map(|page| page.into_parts())
+                    .map_err(unavailable)
+            })
+        })
+        .await
     }
 
     fn with_space_catalog<T>(
@@ -958,12 +1138,26 @@ impl SpaceOperations {
             .stores
             .namespace_paths(namespace)
             .map_err(OpError::from)?;
-        let control = self.stores.get(namespace).map_err(OpError::from)?;
-        let catalog = SpacePlacements::new(control.db(), paths.uuid(), NonZeroU64::MIN)
-            .map_err(unavailable)?;
-        read(catalog)
+        self.with_space_catalog_store(namespace, |db| {
+            let catalog =
+                SpacePlacements::new(db, paths.uuid(), NonZeroU64::MIN).map_err(unavailable)?;
+            read(catalog)
+        })
     }
 
+    /// Run `read` on `namespace`'s control store, which holds its space
+    /// catalog and space summaries.
+    fn with_space_catalog_store<T>(
+        &self,
+        namespace: NamespaceId,
+        read: impl FnOnce(&redb::Database) -> Result<T, OpError>,
+    ) -> Result<T, OpError> {
+        let control = self.stores.get(namespace).map_err(OpError::from)?;
+        read(control.db())
+    }
+
+    /// The registry row of a space with neither a resident generation nor a
+    /// summary, read from its generation, which this makes resident.
     async fn list_space_row(
         self: &Arc<Self>,
         namespace: NamespaceId,
@@ -982,25 +1176,15 @@ impl SpaceOperations {
         blocking_storage(move || {
             let row = read.and_then(|read| {
                 read.records()
-                    .with_scoped_snapshot(use_refusal, |txn, scope| {
-                        brain_metadata::space_get(txn, scope.namespace_id, scope.space_id_bytes)
-                            .map_err(unavailable)?
-                            .ok_or_else(|| unavailable("active space has no registry row"))
-                    })
+                    .registry_read()
+                    .map_err(use_refusal)?
+                    .ok_or_else(|| unavailable("active space has no registry row"))
             });
             operations.with_space_catalog(namespace, |catalog| {
                 if catalog.lookup(identity.space()).map_err(unavailable)? != Some(placement) {
                     return Ok(None);
                 }
-                row.map(|row| {
-                    Some(SpaceView {
-                        space: row.space_string,
-                        created_at_unix_nanos: row.created_at_unix_nanos,
-                        last_active_unix_nanos: row.last_active_unix_nanos,
-                        memory_count: row.memory_count,
-                        session_count: row.session_count,
-                    })
-                })
+                row.map(|row| Some(registry_view(row)))
             })
         })
         .await
@@ -1040,6 +1224,28 @@ impl SpaceOperations {
     fn wait_until(&self, deadline: Option<Instant>) -> Instant {
         let limit = Instant::now() + self.registry.bounds().lane_max_wait();
         deadline.map_or(limit, |deadline| deadline.min(limit))
+    }
+}
+
+/// The SPACE_LIST row of a registry row.
+fn registry_view(row: brain_metadata::tables::space::SpaceMetadata) -> SpaceView {
+    SpaceView {
+        space: row.space_string,
+        created_at_unix_nanos: row.created_at_unix_nanos,
+        last_active_unix_nanos: row.last_active_unix_nanos,
+        memory_count: row.memory_count,
+        session_count: row.session_count,
+    }
+}
+
+/// The SPACE_LIST row of a space summary.
+fn summary_view(summary: SpaceSummary) -> SpaceView {
+    SpaceView {
+        created_at_unix_nanos: summary.created_at_unix_nanos(),
+        last_active_unix_nanos: summary.last_active_unix_nanos(),
+        memory_count: summary.memory_count(),
+        session_count: summary.session_count(),
+        space: summary.into_space(),
     }
 }
 

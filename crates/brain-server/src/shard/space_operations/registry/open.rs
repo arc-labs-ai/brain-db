@@ -5,8 +5,9 @@
 //! logged before a restart, because a live delete keeps its slot retiring
 //! until it finishes and every logged delete completes in the startup replay.
 //! An open then selects the space's active placement under its namespace custody,
-//! has the caller charge the generation against the shard's budget, then
-//! opens the generation's records with this slot's store bounds and read lane.
+//! has the caller charge the generation against the shard's budget, removes
+//! the space's summary, then opens the generation's records with this slot's
+//! store bounds and read lane.
 //! A generation the WAL reconciliation left unresolved is repaired through
 //! the shard's repair journal exactly once before it serves; each slot has its
 //! own repair intent, so slots repair independently. Nothing an open fails on
@@ -21,6 +22,7 @@ use brain_crypto::GenerationBindingId;
 use brain_metadata::{
     select_active_space, HistoryRetention, PlacementState, PublishedSpaceRecords, SpacePlacement,
     SpaceRecordsError, SpaceRepairJournal, SpaceRepairJournalError, SpaceRepairTarget,
+    SpaceSummaries,
 };
 use brain_ops::{OpError, RedbCommittedWatermark};
 use brain_planner::executor::context::NamespaceStores;
@@ -220,6 +222,9 @@ pub fn open_slot(
     }
     let (placement, binding) = (selected.placement, selected.binding);
     admit(identity)?;
+    SpaceSummaries::new(control.db())
+        .invalidate(identity)
+        .map_err(unavailable)?;
     let store = bounds.slot_store();
     let records = open_records(
         source,

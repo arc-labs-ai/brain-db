@@ -35,6 +35,7 @@ pub mod keys;
 
 use crate::StatementWriteTransaction;
 use std::num::NonZeroU64;
+use std::ops::Bound;
 
 use crate::space_stats::{record_resident_cardinality, ResidentCardinality};
 use brain_core::NamespaceId;
@@ -86,6 +87,8 @@ pub enum ScopeBound {
 
 /// Bound the live memory count at this snapshot. An empty session filter
 /// covers the whole space. Each named session contributes at most once.
+/// Sessionless memories have no per-session count, so a filter naming
+/// [`SessionId::NONE`](brain_core::SessionId::NONE) is bounded by the space.
 pub fn scope_bound(
     rtxn: &ReadTransaction,
     namespace_id: u32,
@@ -106,6 +109,9 @@ pub fn scope_bound(
     for (i, &session_id) in sessions.iter().enumerate() {
         if sessions[..i].contains(&session_id) {
             continue;
+        }
+        if session_id == brain_core::SessionId::NONE.raw() {
+            return Ok(ScopeBound::AtMost(space_count));
         }
         if let Some(row) = table.get(&session_key(namespace_id, space_id, session_id))? {
             let count = row.value().memory_count;
@@ -143,7 +149,8 @@ pub struct SessionListEntry {
 /// Upsert the space + session registry rows for a memory write, IN THE SAME
 /// wtxn as the memory. Creates rows on first sight (stamping `created_at`),
 /// otherwise advances `last_active`. Called by both the live apply path and
-/// WAL recovery so the registry survives a crash.
+/// WAL recovery so the registry survives a crash. A sessionless write
+/// ([`SessionId::NONE`](brain_core::SessionId::NONE)) touches no session row.
 ///
 /// `memory_is_new` means the write brings this memory's row into being, so
 /// the denormalized counts rise with it. False when the row is already stored —
@@ -202,6 +209,8 @@ fn mint_space_key(
     Ok(())
 }
 
+/// Upsert `session_id`'s row; `true` when this call created it. No session
+/// has no row.
 fn touch_session_row(
     wtxn: &WriteTransaction,
     namespace_id: u32,
@@ -210,6 +219,9 @@ fn touch_session_row(
     at: u64,
     memory_is_new: bool,
 ) -> Result<bool, RegistryError> {
+    if session_id == brain_core::SessionId::NONE.raw() {
+        return Ok(false);
+    }
     let key = session_key(namespace_id, space_id, session_id);
     let mut sessions = wtxn.open_table(SESSIONS_TABLE)?;
     let mut scope = wtxn.open_table(SESSION_BY_SCOPE_TABLE)?;
@@ -445,30 +457,51 @@ pub fn space_get(
     Ok(row)
 }
 
-/// List a namespace's spaces via a single range scan over the namespace
-/// prefix. `limit == 0` means "no cap".
+/// One page of a namespace's spaces, in space id order.
+#[derive(Debug, Default, PartialEq)]
+pub struct SpacePage {
+    spaces: Vec<SpaceListEntry>,
+    next: Option<[u8; 16]>,
+}
+
+impl SpacePage {
+    /// The listed spaces, and the space id to resume after when more follow.
+    #[must_use]
+    pub fn into_parts(self) -> (Vec<SpaceListEntry>, Option<[u8; 16]>) {
+        (self.spaces, self.next)
+    }
+}
+
+/// The page of `namespace_id`'s spaces whose ids follow `after`, at most
+/// `limit` of them, read by one range scan over the namespace prefix. The
+/// page carries the id of its last space when another space follows it; a
+/// `limit` of 0 answers an empty page.
 pub fn space_list(
     rtxn: &ReadTransaction,
     namespace_id: u32,
+    after: Option<[u8; 16]>,
     limit: usize,
-) -> Result<Vec<SpaceListEntry>, RegistryError> {
+) -> Result<SpacePage, RegistryError> {
     let t = rtxn.open_table(SPACES_TABLE)?;
     let (start, end) = space_range_bounds(namespace_id);
-    let mut out = Vec::new();
-    for entry in t.range(start..=end)? {
+    let lower = after.map_or(Bound::Included(start), |space| {
+        Bound::Excluded(space_key(namespace_id, space))
+    });
+    let mut page = SpacePage::default();
+    for entry in t.range((lower, Bound::Included(end)))? {
         let (k, v) = entry?;
-        let key = k.value();
         let mut space_id = [0u8; 16];
-        space_id.copy_from_slice(&key[4..20]);
-        out.push(SpaceListEntry {
+        space_id.copy_from_slice(&k.value()[4..20]);
+        if page.spaces.len() == limit {
+            page.next = page.spaces.last().map(|last| last.space_id);
+            break;
+        }
+        page.spaces.push(SpaceListEntry {
             space_id,
             meta: v.value(),
         });
-        if limit != 0 && out.len() >= limit {
-            break;
-        }
     }
-    Ok(out)
+    Ok(page)
 }
 
 /// Physically erase every row owned by `(namespace, space)`.
@@ -588,36 +621,122 @@ pub fn session_get(
     Ok(row)
 }
 
-/// List one `(namespace, space)`'s sessions newest-first via a reverse range
-/// scan over the scope index. `limit == 0` means "no cap".
+/// A position in one space's session scope index: a session page resumes
+/// strictly below it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionCursor {
+    last_active_unix_nanos: u64,
+    session_id: u64,
+}
+
+impl SessionCursor {
+    /// Bytes in a cursor on the wire: `last_active` then `session_id`, each
+    /// a big-endian `u64`.
+    pub const LEN: usize = 16;
+
+    #[must_use]
+    pub fn new(last_active_unix_nanos: u64, session_id: u64) -> Self {
+        Self {
+            last_active_unix_nanos,
+            session_id,
+        }
+    }
+
+    /// The cursor `bytes` carries, or `None` for anything but [`Self::LEN`]
+    /// bytes.
+    #[must_use]
+    pub fn from_wire(bytes: &[u8]) -> Option<Self> {
+        let bytes: [u8; Self::LEN] = bytes.try_into().ok()?;
+        let (last_active, session) = bytes.split_at(8);
+        Some(Self::new(
+            u64::from_be_bytes(last_active.try_into().ok()?),
+            u64::from_be_bytes(session.try_into().ok()?),
+        ))
+    }
+
+    /// The cursor as the wire carries it.
+    #[must_use]
+    pub fn to_wire(self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(Self::LEN);
+        bytes.extend_from_slice(&self.last_active_unix_nanos.to_be_bytes());
+        bytes.extend_from_slice(&self.session_id.to_be_bytes());
+        bytes
+    }
+
+    fn of_scope_key(key: &[u8; 36]) -> Self {
+        let mut last_active = [0u8; 8];
+        last_active.copy_from_slice(&key[20..28]);
+        let mut session = [0u8; 8];
+        session.copy_from_slice(&key[28..36]);
+        Self::new(u64::from_be_bytes(last_active), u64::from_be_bytes(session))
+    }
+}
+
+/// One page of a space's sessions, most recently active first.
+#[derive(Debug, Default, PartialEq)]
+pub struct SessionPage {
+    sessions: Vec<SessionListEntry>,
+    next: Option<SessionCursor>,
+    visited: usize,
+}
+
+impl SessionPage {
+    /// The listed sessions, and the cursor to resume after when more follow.
+    #[must_use]
+    pub fn into_parts(self) -> (Vec<SessionListEntry>, Option<SessionCursor>) {
+        (self.sessions, self.next)
+    }
+
+    /// Scope-index entries the page read, its look-ahead included.
+    #[must_use]
+    pub fn entries_visited(&self) -> usize {
+        self.visited
+    }
+}
+
+/// The page of one `(namespace, space)`'s sessions strictly below `after`
+/// in scope-index order (`last_active` descending, then session id
+/// descending), read by one reverse range scan over that scope's index. The
+/// page visits at most `limit` index entries plus one look-ahead, and
+/// carries the position of the last entry it listed when the look-ahead
+/// finds another. A `limit` of 0 answers an empty page.
 pub fn session_list(
     rtxn: &ReadTransaction,
     namespace_id: u32,
     space_id: [u8; 16],
+    after: Option<SessionCursor>,
     limit: usize,
-) -> Result<Vec<SessionListEntry>, RegistryError> {
+) -> Result<SessionPage, RegistryError> {
     let scope = rtxn.open_table(SESSION_BY_SCOPE_TABLE)?;
     let sessions = rtxn.open_table(SESSIONS_TABLE)?;
     let (start, end) = session_scope_range_bounds(namespace_id, space_id);
-    let mut out = Vec::new();
-    for entry in scope.range(start..=end)?.rev() {
+    let upper = after.map_or(Bound::Included(end), |cursor| {
+        Bound::Excluded(session_scope_key(
+            namespace_id,
+            space_id,
+            cursor.last_active_unix_nanos,
+            cursor.session_id,
+        ))
+    });
+    let mut page = SessionPage::default();
+    let mut last = None;
+    for entry in scope.range((Bound::Included(start), upper))?.rev() {
         let (k, _) = entry?;
-        let session_id = u64::from_be_bytes(
-            k.value()[28..36]
-                .try_into()
-                .expect("invariant: 8-byte session_id slice from a fixed-width key"),
-        );
-        if let Some(g) = sessions.get(&session_key(namespace_id, space_id, session_id))? {
-            out.push(SessionListEntry {
-                session_id,
+        page.visited += 1;
+        if page.visited > limit {
+            page.next = last;
+            break;
+        }
+        let position = SessionCursor::of_scope_key(&k.value());
+        last = Some(position);
+        if let Some(g) = sessions.get(&session_key(namespace_id, space_id, position.session_id))? {
+            page.sessions.push(SessionListEntry {
+                session_id: position.session_id,
                 meta: g.value(),
             });
         }
-        if limit != 0 && out.len() >= limit {
-            break;
-        }
     }
-    Ok(out)
+    Ok(page)
 }
 
 /// Remove a drained generation session and its LIST index entry.
@@ -722,6 +841,157 @@ mod tests {
         keystore_names(RowScope::from_bytes(namespace_id, space_id))
     }
 
+    /// Every session `(namespace_id, space_id)` lists, in listing order.
+    fn all_sessions(
+        r: &ReadTransaction,
+        namespace_id: u32,
+        space: [u8; 16],
+    ) -> Vec<SessionListEntry> {
+        session_list(r, namespace_id, space, None, usize::MAX)
+            .unwrap()
+            .into_parts()
+            .0
+    }
+
+    /// Seeds `count` sessions in `(3, space)`, session `n` last active at
+    /// `n / 2` so pairs tie on `last_active`.
+    fn seed_sessions(db: &MetadataDb, space: [u8; 16], count: u64) {
+        let keys = InMemorySpaceKeys::new();
+        let w = db.write_txn().unwrap();
+        space_create(&w, &keys, 3, space, String::new(), 1, None).unwrap();
+        for session in 1..=count {
+            create_generation_session(
+                &w,
+                RowScope::from_bytes(3, space),
+                session,
+                session / 2,
+                None,
+            )
+            .unwrap();
+        }
+        w.commit().unwrap();
+    }
+
+    /// Session ids of every page from the first, `limit` at a time, with
+    /// each page's length.
+    fn session_pages(r: &ReadTransaction, space: [u8; 16], limit: usize) -> (Vec<u64>, Vec<usize>) {
+        let (mut ids, mut lengths, mut after) = (Vec::new(), Vec::new(), None);
+        loop {
+            let (rows, next) = session_list(r, 3, space, after, limit)
+                .unwrap()
+                .into_parts();
+            lengths.push(rows.len());
+            ids.extend(rows.iter().map(|row| row.session_id));
+            match next {
+                Some(cursor) => after = Some(SessionCursor::from_wire(&cursor.to_wire()).unwrap()),
+                None => return (ids, lengths),
+            }
+        }
+    }
+
+    #[test]
+    fn session_pages_cross_their_boundaries_without_gaps_or_duplicates() {
+        let (_d, db) = db();
+        let space = [0x11; 16];
+        seed_sessions(&db, space, 7);
+        seed_sessions(&db, [0x12; 16], 2);
+        let r = db.read_txn().unwrap();
+
+        let (ids, lengths) = session_pages(&r, space, 3);
+        assert_eq!(
+            lengths,
+            [3, 3, 1],
+            "the last page is short and ends the listing"
+        );
+        assert_eq!(
+            ids,
+            [7, 6, 5, 4, 3, 2, 1],
+            "last_active descending, a tie by session id descending"
+        );
+        assert_eq!(
+            ids,
+            all_sessions(&r, 3, space)
+                .iter()
+                .map(|row| row.session_id)
+                .collect::<Vec<_>>()
+        );
+        let (exact, lengths) = session_pages(&r, space, 7);
+        assert_eq!(
+            (exact, lengths),
+            (ids, vec![7]),
+            "an exact fit carries no cursor"
+        );
+        let (rows, next) = session_list(&r, 3, space, None, 0).unwrap().into_parts();
+        assert!(rows.is_empty() && next.is_none());
+    }
+
+    #[test]
+    fn a_session_page_visits_its_limit_and_one_more_at_any_size() {
+        for count in [10, 1000] {
+            let (_d, db) = db();
+            let space = [0x11; 16];
+            seed_sessions(&db, space, count);
+            let r = db.read_txn().unwrap();
+            let first = session_list(&r, 3, space, None, 3).unwrap();
+            assert_eq!(first.entries_visited(), 4, "{count} sessions held");
+            let (_, next) = first.into_parts();
+            let middle = session_list(&r, 3, space, next, 3).unwrap();
+            assert_eq!(middle.entries_visited(), 4, "{count} sessions held");
+        }
+    }
+
+    #[test]
+    fn a_session_cursor_is_sixteen_big_endian_bytes() {
+        let cursor = SessionCursor::new(0x0102, 0x0304);
+        let wire = cursor.to_wire();
+        assert_eq!(wire.len(), SessionCursor::LEN);
+        assert_eq!(&wire[..8], &0x0102_u64.to_be_bytes());
+        assert_eq!(SessionCursor::from_wire(&wire), Some(cursor));
+        for length in [0, 15, 17, 32] {
+            assert_eq!(
+                SessionCursor::from_wire(&vec![0; length]),
+                None,
+                "{length} bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn space_pages_cross_their_boundaries_without_gaps_or_duplicates() {
+        let (_d, db) = db();
+        let keys = InMemorySpaceKeys::new();
+        let w = db.write_txn().unwrap();
+        for byte in 1..=7u8 {
+            space_create(&w, &keys, 3, [byte; 16], String::new(), 1, None).unwrap();
+        }
+        space_create(&w, &keys, 4, [9; 16], String::new(), 1, None).unwrap();
+        w.commit().unwrap();
+        let r = db.read_txn().unwrap();
+
+        let (mut ids, mut lengths, mut after) = (Vec::new(), Vec::new(), None);
+        loop {
+            let (rows, next) = space_list(&r, 3, after, 3).unwrap().into_parts();
+            lengths.push(rows.len());
+            ids.extend(rows.iter().map(|row| row.space_id[0]));
+            match next {
+                Some(space) => after = Some(space),
+                None => break,
+            }
+        }
+        assert_eq!(lengths, [3, 3, 1]);
+        assert_eq!(
+            ids,
+            [1, 2, 3, 4, 5, 6, 7],
+            "another namespace's space is never listed"
+        );
+        let (rows, next) = space_list(&r, 3, None, 7).unwrap().into_parts();
+        assert_eq!(
+            (rows.len(), next),
+            (7, None),
+            "an exact fit carries no cursor"
+        );
+    }
+
     #[test]
     fn implicit_touch_creates_then_bumps() {
         let (_d, db) = db();
@@ -742,10 +1012,42 @@ mod tests {
         assert_eq!(s.created_at_unix_nanos, 100);
         assert_eq!(s.last_active_unix_nanos, 300);
         assert_eq!(s.memory_count, 3);
-        assert_eq!(s.session_count, 2, "default + session 5");
-        let sessions = session_list(&r, 3, space, 0).unwrap();
-        assert_eq!(sessions.len(), 2);
-        assert_eq!(sessions[0].session_id, 5, "newest-first");
+        assert_eq!(
+            s.session_count, 1,
+            "session 5; a sessionless write is no session"
+        );
+        let sessions = all_sessions(&r, 3, space);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].session_id, 5);
+        assert!(session_get(&r, 3, space, 0).unwrap().is_none());
+        assert_eq!(
+            r.open_table(SESSIONS_TABLE).unwrap().len().unwrap(),
+            1,
+            "the census counts session rows"
+        );
+    }
+
+    #[test]
+    fn restoring_a_sessionless_memory_writes_no_session_row() {
+        let (_d, db) = db();
+        let keys = InMemorySpaceKeys::new();
+        let space = [0x11; 16];
+        let w = db.statement_write_txn().unwrap();
+        touch_on_write(&w, &keys, 3, space, "u:1", 0, 100, true).unwrap();
+        tombstone_space_memory(&w, 3, space).unwrap();
+        tombstone_session_memory(&w, 3, space, 0).unwrap();
+        restore_space_memory(&w, 3, space).unwrap();
+        restore_session_memory(&w, 3, space, 0, 100).unwrap();
+        w.commit().unwrap();
+
+        let r = db.read_txn().unwrap();
+        assert!(session_get(&r, 3, space, 0).unwrap().is_none());
+        assert!(all_sessions(&r, 3, space).is_empty());
+        assert_eq!(space_get(&r, 3, space).unwrap().unwrap().session_count, 0);
+        assert_eq!(
+            scope_bound(&r, 3, space, &[0]).unwrap(),
+            ScopeBound::AtMost(NonZeroU64::new(1).unwrap()),
+        );
     }
 
     #[test]
@@ -837,7 +1139,13 @@ mod tests {
         w.commit().unwrap();
 
         let r = db.read_txn().unwrap();
-        for (filter, expected) in [(&[][..], 4), (&[7, 7, 99][..], 2), (&[7, 8][..], 3)] {
+        for (filter, expected) in [
+            (&[][..], 4),
+            (&[7, 7, 99][..], 2),
+            (&[7, 8][..], 3),
+            (&[0][..], 4),
+            (&[8, 0][..], 4),
+        ] {
             assert_eq!(
                 scope_bound(&r, 3, space, filter).unwrap(),
                 ScopeBound::AtMost(NonZeroU64::new(expected).unwrap()),
@@ -949,7 +1257,7 @@ mod tests {
         let session = session_get(&r, 3, space, 7).unwrap().unwrap();
         assert_eq!(session.memory_count, 1);
         assert_eq!(session.created_at_unix_nanos, 100);
-        let listed = session_list(&r, 3, space, 0).unwrap();
+        let listed = all_sessions(&r, 3, space);
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].session_id, 7);
         assert_eq!(listed[0].meta, session);
@@ -1050,9 +1358,12 @@ mod tests {
 
                 let r = db.read_txn().unwrap();
                 for filter in [&[][..], &[0], &[1], &[2], filter.as_slice()] {
+                    // Sessionless rows have no per-session count: a filter
+                    // naming no session is bounded by the whole space.
+                    let whole_space = filter.is_empty() || filter.contains(&0);
                     let live = rows.iter().enumerate().filter(|(slot, state)| {
                         matches!(state, RowState::Live)
-                            && (filter.is_empty() || filter.contains(&((*slot % 3) as u64)))
+                            && (whole_space || filter.contains(&((*slot % 3) as u64)))
                     }).count() as u64;
                     let bound = scope_bound(&r, 3, space, filter).unwrap();
                     proptest::prop_assert_eq!(
@@ -1083,7 +1394,7 @@ mod tests {
         assert_eq!(s.memory_count, 1);
         assert_eq!(s.tombstone_count, 0);
         assert_eq!(s.rows_scanned(), 1);
-        assert_eq!(s.session_count, 1);
+        assert_eq!(s.session_count, 0);
         assert_eq!(s.created_at_unix_nanos, 100);
         assert_eq!(s.last_active_unix_nanos, 200);
         assert_eq!(space_get(&r, 4, space).unwrap().unwrap().memory_count, 1);
@@ -1151,7 +1462,7 @@ mod tests {
         w.commit().unwrap();
         let r = db.read_txn().unwrap();
         assert!(space_get(&r, 1, space).unwrap().is_none());
-        assert!(session_list(&r, 1, space, 0).unwrap().is_empty());
+        assert!(all_sessions(&r, 1, space).is_empty());
     }
 
     #[test]
@@ -1276,7 +1587,7 @@ mod tests {
             "a refused first write committed its session row"
         );
         assert!(
-            session_list(&r, 11, space, 0).unwrap().is_empty(),
+            all_sessions(&r, 11, space).is_empty(),
             "a refused write left a row in the session scope index"
         );
     }

@@ -371,6 +371,8 @@ async fn query_explain_returns_plan_text_without_execution() {
         1,
         RequestBody::SpaceList(SpaceListRequest {
             limit: 1,
+            cursor: Vec::new(),
+            spaces: Vec::new(),
             act_as: None,
         }),
     )
@@ -813,6 +815,8 @@ async fn space_refusal_missing_space_families() {
         1,
         RequestBody::SpaceList(SpaceListRequest {
             limit: 1,
+            cursor: Vec::new(),
+            spaces: Vec::new(),
             act_as: Some(ActAs {
                 namespace: "test".into(),
                 space: "refusal-fixture".into(),
@@ -855,6 +859,7 @@ async fn space_refusal_missing_space_families() {
         }),
         RequestBody::SessionList(SessionListRequest {
             limit: 10,
+            cursor: Vec::new(),
             act_as: None,
         }),
         explain(text_only_query("deployment failed"), None),

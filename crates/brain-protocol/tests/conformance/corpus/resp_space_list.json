@@ -74,6 +74,24 @@
         "session_count": 3
       }
     ],
+    "next_cursor": [
+      34,
+      34,
+      34,
+      34,
+      34,
+      34,
+      34,
+      34,
+      34,
+      34,
+      34,
+      34,
+      34,
+      34,
+      34,
+      34
+    ],
     "cross_shard_complete": false
   }
 }

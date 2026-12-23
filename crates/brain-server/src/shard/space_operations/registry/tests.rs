@@ -14,7 +14,7 @@ use brain_core::bounds::{resolve, MachineBounds, Overrides, Probe};
 use brain_core::{NamespaceId, SpaceId};
 use brain_metadata::{
     MetadataDb, SpacePlacements, SpaceProvisionOutcome, SpacePublicationContinuation,
-    StagedSpaceRegistration,
+    SpaceSummaries, SpaceSummary, StagedSpaceRegistration,
 };
 use brain_ops::{BackpressureCause, OpError, RedbCommittedWatermark};
 use brain_planner::executor::context::NamespaceStores;
@@ -473,6 +473,53 @@ fn a_residency_refusal_is_counted_under_the_callers_job_class() {
 
         finish_writes(&registry, a).await;
         finish_writes(&registry, c).await;
+    });
+}
+
+/// A generation that closes idle records its registry row as the space's
+/// summary; the next open of the space removes it before any write.
+#[test]
+fn a_closed_generation_leaves_its_summary_and_an_open_removes_it() {
+    let fixture = Fixture::new(2);
+    run_on_shard(move || async move {
+        let summaries = |fixture: &Fixture| {
+            let control = fixture.stores.get(fixture.namespace).unwrap();
+            SpaceSummaries::new(control.db())
+                .read(&fixture.spaces)
+                .unwrap()
+        };
+        let deadline = within(Duration::from_secs(10));
+        let key = fixture.key(0);
+        let registry = fixture.registry(bounds(GIB, 16));
+        drop(
+            registry
+                .published(key, JobClass::Foreground, deadline)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(summaries(&fixture), [None, None]);
+        registry.close().await;
+        let closed = summaries(&fixture);
+        assert_eq!(
+            closed[0].as_ref().map(SpaceSummary::space),
+            Some("space-1"),
+            "the closed generation's registry row"
+        );
+        assert_eq!(closed[1], None, "a space never resident has no summary");
+
+        let registry = fixture.registry(bounds(GIB, 16));
+        drop(
+            registry
+                .published(key, JobClass::Foreground, deadline)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            summaries(&fixture),
+            [None, None],
+            "an open removes the summary"
+        );
+        registry.close().await;
     });
 }
 

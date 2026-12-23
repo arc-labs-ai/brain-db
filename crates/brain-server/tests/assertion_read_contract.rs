@@ -132,6 +132,8 @@ async fn install_schema(server: &Server, client: &mut Client) -> (SchemaGenerati
     };
     let (_, types) = client
         .call(RequestBody::EntityTypeList(EntityTypeListRequest {
+            limit: brain_protocol::ENTITY_TYPE_LIST_MAX_LIMIT,
+            cursor: Vec::new(),
             act_as: SPACE.act_as(SUBJECT),
         }))
         .await;

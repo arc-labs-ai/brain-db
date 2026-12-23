@@ -14,6 +14,8 @@ use receipt_support::{call, connect, create_space, raw_call};
 fn list() -> RequestBody {
     RequestBody::SpaceList(SpaceListRequest {
         limit: 1,
+        cursor: Vec::new(),
+        spaces: Vec::new(),
         act_as: None,
     })
 }

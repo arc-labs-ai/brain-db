@@ -452,7 +452,11 @@ fn entity_resolve_request(act_as: Option<ActAs>, name: &str, type_hint: u32) -> 
 }
 
 fn entity_type_list_request(act_as: Option<ActAs>) -> RequestBody {
-    RequestBody::EntityTypeList(EntityTypeListRequest { act_as })
+    RequestBody::EntityTypeList(EntityTypeListRequest {
+        limit: brain_protocol::ENTITY_TYPE_LIST_MAX_LIMIT,
+        cursor: Vec::new(),
+        act_as,
+    })
 }
 
 fn relation_get_request(act_as: Option<ActAs>, relation_id: [u8; 16]) -> RequestBody {

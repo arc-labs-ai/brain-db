@@ -451,7 +451,7 @@ define predicate affect {{
                 vector: Some(Box::new(VECTOR)),
                 kind: MemoryKind::Episodic,
                 salience: Salience::default(),
-                session_id: SessionId::DEFAULT,
+                session_id: SessionId::NONE,
                 subject: MemorySubject::for_scope(
                     self.namespace,
                     identity.space(),
@@ -2232,7 +2232,7 @@ fn content_query(
         request_id: RequestId::from([request; 16]),
         request_digest: [digest; 32],
         content_hash: *blake3::hash(TEXT.as_bytes()).as_bytes(),
-        session_id: SessionId::DEFAULT,
+        session_id: SessionId::NONE,
         subject: None,
         tier: TrustTier::Observed,
         has_active_schema: schema,
@@ -2873,7 +2873,8 @@ async fn native_memory_routes_require_space() {
     }
 
     let session_list = RequestBody::SessionList(brain_protocol::SessionListRequest {
-        limit: 0,
+        limit: brain_protocol::SESSION_LIST_MAX_LIMIT,
+        cursor: Vec::new(),
         act_as: None,
     });
     let DispatchOutcome::Single(ResponseBody::SessionList(sessions)) = handle
@@ -3082,7 +3083,11 @@ define predicate formatting {{ kind: Preference object: Value<text> }}
     // naming that entity as the subject.
     let DispatchOutcome::Single(ResponseBody::EntityTypeList(types)) = handle
         .dispatch_op(
-            RequestBody::EntityTypeList(brain_protocol::EntityTypeListRequest { act_as: None }),
+            RequestBody::EntityTypeList(brain_protocol::EntityTypeListRequest {
+                limit: brain_protocol::ENTITY_TYPE_LIST_MAX_LIMIT,
+                cursor: Vec::new(),
+                act_as: None,
+            }),
             creator.clone(),
             tracing::Span::none(),
         )
@@ -3356,7 +3361,8 @@ async fn native_owner_session() {
 
     let DispatchOutcome::Single(ResponseBody::SessionList(listed)) = dispatch(
         RequestBody::SessionList(brain_protocol::SessionListRequest {
-            limit: 0,
+            limit: brain_protocol::SESSION_LIST_MAX_LIMIT,
+            cursor: Vec::new(),
             act_as: None,
         }),
     )
@@ -3438,7 +3444,8 @@ async fn native_owner_session() {
     }
     let DispatchOutcome::Single(ResponseBody::SessionList(after)) = dispatch(
         RequestBody::SessionList(brain_protocol::SessionListRequest {
-            limit: 0,
+            limit: brain_protocol::SESSION_LIST_MAX_LIMIT,
+            cursor: Vec::new(),
             act_as: None,
         }),
     )
@@ -3513,7 +3520,8 @@ async fn space_delete_removes_sessions() {
     ));
     let list = || {
         RequestBody::SessionList(brain_protocol::SessionListRequest {
-            limit: 0,
+            limit: brain_protocol::SESSION_LIST_MAX_LIMIT,
+            cursor: Vec::new(),
             act_as: None,
         })
     };
@@ -3917,7 +3925,11 @@ fn never_created_space_is_refused_as_an_invalid_argument_not_as_retryable_storag
         let list = brain_ops::NativeSpaceRead::prepare(
             &never_created,
             brain_protocol::envelope::request::RequestBody::EntityTypeList(
-                brain_protocol::EntityTypeListRequest { act_as: None },
+                brain_protocol::EntityTypeListRequest {
+                    limit: brain_protocol::ENTITY_TYPE_LIST_MAX_LIMIT,
+                    cursor: Vec::new(),
+                    act_as: None,
+                },
             ),
         )
         .unwrap();
@@ -4315,7 +4327,11 @@ fn effective_memory_subject_refuses_registered_foreign_namespace_before_keys_or_
             brain_ops::NativeSpaceRead::prepare(
                 &valid,
                 brain_protocol::envelope::request::RequestBody::EntityTypeList(
-                    brain_protocol::EntityTypeListRequest { act_as: None },
+                    brain_protocol::EntityTypeListRequest {
+                        limit: brain_protocol::ENTITY_TYPE_LIST_MAX_LIMIT,
+                        cursor: Vec::new(),
+                        act_as: None,
+                    },
                 ),
             )
             .unwrap()
@@ -4868,7 +4884,11 @@ mod derivation {
         let ResponseBody::EntityTypeList(types) = read(
             owner,
             caller,
-            RequestBody::EntityTypeList(brain_protocol::EntityTypeListRequest { act_as: None }),
+            RequestBody::EntityTypeList(brain_protocol::EntityTypeListRequest {
+                limit: brain_protocol::ENTITY_TYPE_LIST_MAX_LIMIT,
+                cursor: Vec::new(),
+                act_as: None,
+            }),
         )
         .await
         else {

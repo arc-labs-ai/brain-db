@@ -18,7 +18,7 @@ use brain_protocol::{
     EntityCreateRequest, EntityGetRequest, EntityGetResponse, EntityListItem, EntityListRequest,
     EntityListResponseFrame, EntityResolveRequest, EntityResolveResponse, EntityTypeListItem,
     EntityTypeListRequest, EntityTypeListResponseFrame, EntityView, ResolutionOutcomeWire,
-    WireUuid, MAX_DUPLICATE_CANDIDATES,
+    WireUuid, ENTITY_TYPE_LIST_MAX_LIMIT, ENTITY_TYPE_LIST_MAX_SCAN, MAX_DUPLICATE_CANDIDATES,
 };
 
 use crate::error::OpError;
@@ -26,6 +26,7 @@ use crate::handlers::cursor::{self, PageBudget};
 use crate::handlers::limits::{
     check_byte_len, ENTITY_NAME_MAX_BYTES, NAME_PREFIX_MAX_BYTES, RESOLUTION_CONTEXT_MAX_BYTES,
 };
+use crate::handlers::list_page::{name_cursor, page_limit};
 
 /// Resolver tier-3 (embedding) tunables: search the entity HNSW for the top-5
 /// nearest and resolve to a unique candidate whose cosine clears 0.78.
@@ -959,21 +960,33 @@ fn entity_to_view(e: &Entity) -> EntityView {
 // Entity error classification lives in `OpError`'s `From<EntityOpError>`
 // impl (crate::error) — handlers use `OpError::from`.
 
-/// ENTITY_TYPE_LIST of one store's read transaction: the entity types of
-/// `scope`, each with its id and qualified name. A type is declared when the
-/// active schema document of `namespace_name` names it.
+/// ENTITY_TYPE_LIST of one store's read transaction: one page of the entity
+/// types of `scope` in name order, each with its id and qualified name. A
+/// type is declared when the active schema document of `namespace_name`
+/// names it.
 ///
 /// # Errors
-/// Internal when the type registry does not read.
+/// `InvalidField` naming `limit` outside `1..=ENTITY_TYPE_LIST_MAX_LIMIT` or
+/// naming a `cursor` that is not a type name; Internal when the type
+/// registry does not read.
 pub fn entity_type_list_in(
     rtxn: &redb::ReadTransaction,
     scope: brain_metadata::RowScope,
     namespace_name: &str,
-    _req: EntityTypeListRequest,
+    req: EntityTypeListRequest,
 ) -> Result<EntityTypeListResponseFrame, OpError> {
+    let limit = page_limit(req.limit, ENTITY_TYPE_LIST_MAX_LIMIT)?;
+    let after = name_cursor(&req.cursor)?;
     let type_scope = brain_metadata::TypeScope::space(scope.namespace_id, scope.space_id_bytes);
-    let rows = brain_metadata::entity_type_list_scoped(rtxn, type_scope)
-        .map_err(|e| OpError::Internal(format!("entity_type_list: {e}")))?;
+    let (rows, next) = brain_metadata::entity_type_list_scoped(
+        rtxn,
+        type_scope,
+        after,
+        limit,
+        ENTITY_TYPE_LIST_MAX_SCAN,
+    )
+    .map_err(|e| OpError::Internal(format!("entity_type_list: {e}")))?
+    .into_parts();
 
     // Declared means "named by the active schema document", which is the
     // only thing that distinguishes a type an operator can promote or drop
@@ -992,8 +1005,10 @@ pub fn entity_type_list_in(
             created_at_unix_nanos: r.created_at_unix_nanos,
         })
         .collect();
-    let total = items.len() as u32;
-    Ok(EntityTypeListResponseFrame { items, total })
+    Ok(EntityTypeListResponseFrame {
+        items,
+        next_cursor: next.map(String::into_bytes).unwrap_or_default(),
+    })
 }
 
 #[cfg(test)]
@@ -1091,7 +1106,7 @@ mod tests {
                 let id = EntityId::new();
                 let mention = MentionWrite {
                     subject: Some(FIXTURE_SUBJECT),
-                    session: SessionId::DEFAULT,
+                    session: SessionId::NONE,
                     memory_id: MemoryId::from_raw(1),
                     recorded_at_unix_nanos: 1,
                     payload: MentionPayload::new(name, AttributeIntent::Set(Vec::new())),
@@ -1162,7 +1177,7 @@ mod tests {
                 let id = EntityId::new();
                 let mention = MentionWrite {
                     subject: Some(FIXTURE_SUBJECT),
-                    session: SessionId::DEFAULT,
+                    session: SessionId::NONE,
                     memory_id: MemoryId::from_raw(1),
                     recorded_at_unix_nanos: 1,
                     payload: MentionPayload::new(
@@ -1225,7 +1240,7 @@ mod tests {
         let other = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xCD; 16]);
         let named = |spelling: &str| MentionWrite {
             subject: Some(FIXTURE_SUBJECT),
-            session: SessionId::DEFAULT,
+            session: SessionId::NONE,
             memory_id: MemoryId::from_raw(1),
             recorded_at_unix_nanos: 1,
             payload: MentionPayload::new(spelling.to_owned(), AttributeIntent::Set(Vec::new())),
@@ -1388,7 +1403,7 @@ mod tests {
             EntityType::PERSON_ID,
             &MentionWrite::named(
                 FIXTURE_SUBJECT,
-                SessionId::DEFAULT,
+                SessionId::NONE,
                 MemoryId::from_raw(1),
                 1,
                 "Priya Patel",
@@ -1456,7 +1471,7 @@ mod tests {
                 EntityType::PERSON_ID,
                 &MentionWrite::named(
                     FIXTURE_SUBJECT,
-                    SessionId::DEFAULT,
+                    SessionId::NONE,
                     MemoryId::from_raw(1),
                     1,
                     name,
@@ -1536,7 +1551,7 @@ mod tests {
         let mention = |spelling: &str| {
             MentionWrite::named(
                 FIXTURE_SUBJECT,
-                SessionId::DEFAULT,
+                SessionId::NONE,
                 MemoryId::from_raw(1),
                 1,
                 spelling,

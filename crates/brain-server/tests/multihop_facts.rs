@@ -532,7 +532,7 @@ fn seed_noncanonical_rows(path: &Path, source: &EncodeResponse, authored: [u8; 1
     memory_subject.subject = SubjectRef::Memory(MemoryId::from_raw(source.memory_id));
     let txn = db.statement_write_txn().unwrap();
     for row in [&uncited, &memory_subject] {
-        write_statement_rows(&txn, scope(source), SessionId::DEFAULT, row).unwrap();
+        write_statement_rows(&txn, scope(source), SessionId::NONE, row).unwrap();
     }
     txn.commit().unwrap();
 }
@@ -574,7 +574,7 @@ fn assert_invalid_utf8_offset(
         let error = txn
             .create_canonical_statement(
                 scope(source),
-                SessionId::DEFAULT,
+                SessionId::NONE,
                 &statement,
                 &invalid,
                 &keys,
@@ -639,6 +639,8 @@ async fn fact_has_entity_subject_and_evidence_span() {
     drop(schema_client);
     let (_, types) = client
         .call(RequestBody::EntityTypeList(EntityTypeListRequest {
+            limit: brain_protocol::ENTITY_TYPE_LIST_MAX_LIMIT,
+            cursor: Vec::new(),
             act_as: SPACE.act_as(OWNER),
         }))
         .await;

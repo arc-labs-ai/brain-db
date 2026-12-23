@@ -71,14 +71,14 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
         ],
     ),
     ("EntityTombstoneRequest", &["entity_id", "reason"]),
-    ("EntityTypeListRequest", &[]),
+    ("EntityTypeListRequest", &["limit", "cursor"]),
     ("EntityUnmergeRequest", &["merged_entity"]),
     (
         "EntityUpdateRequest",
         &["entity_id", "canonical_name", "aliases", "attributes_blob"],
     ),
     ("ExtractBackfillRequest", &["selector"]),
-    ("ExtractorListRequest", &[]),
+    ("ExtractorListRequest", &["limit", "cursor"]),
     ("ForgetRequest", &["memory_id", "mode", "txn_id"]),
     (
         "FusionConfigWire",
@@ -140,6 +140,7 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
         &["memory_id", "limit", "group", "cursor", "act_as"],
     ),
     ("MemorySimilarRequest", &["memory_id"]),
+    ("MemorySpeakersRequest", &["limit", "cursor"]),
     (
         "MemorySupersedeRequest",
         &["memory_id", "text", "session_id"],
@@ -303,7 +304,7 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
     ("SessionCreateRequest", &["session_id"]),
     ("SessionDeleteRequest", &["session_id"]),
     ("SessionGetRequest", &["session_id"]),
-    ("SessionListRequest", &["limit"]),
+    ("SessionListRequest", &["limit", "cursor"]),
     ("SimilarityFilter", &["reference_memory_id", "threshold"]),
     (
         "SourceContextView",
@@ -319,7 +320,7 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
     ("SourceView", &["id", "title", "part_of"]),
     ("SpaceCreateRequest", &[]),
     ("SpaceDeleteRequest", &[]),
-    ("SpaceListRequest", &["limit"]),
+    ("SpaceListRequest", &["limit", "cursor"]),
     ("SpaceStateRequest", &[]),
     ("SpaceStatusRequest", &[]),
     (

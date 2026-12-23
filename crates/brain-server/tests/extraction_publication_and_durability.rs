@@ -239,6 +239,8 @@ impl Client {
     async fn entity_names(&mut self) -> Vec<String> {
         let types = match self
             .call(RequestBody::EntityTypeList(EntityTypeListRequest {
+                limit: brain_protocol::ENTITY_TYPE_LIST_MAX_LIMIT,
+                cursor: Vec::new(),
                 act_as: None,
             }))
             .await

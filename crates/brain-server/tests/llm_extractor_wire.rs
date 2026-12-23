@@ -191,7 +191,11 @@ async fn a_space_schema_refuses_an_llm_extractor() {
     let (opcode, body) = round_trip(
         &mut client,
         7,
-        RequestBody::ExtractorList(ExtractorListRequest { act_as: None }),
+        RequestBody::ExtractorList(ExtractorListRequest {
+            limit: brain_protocol::EXTRACTOR_LIST_MAX_LIMIT,
+            cursor: Vec::new(),
+            act_as: None,
+        }),
     )
     .await;
     assert_eq!(opcode, Opcode::ExtractorListResp.as_u16());

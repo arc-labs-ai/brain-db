@@ -51,6 +51,7 @@ mod row_aad;
 pub mod schema;
 mod schema_extractor_kind;
 mod set_members;
+mod scope_merge;
 pub mod space;
 mod space_assertion;
 mod space_claim;
@@ -82,6 +83,7 @@ mod space_statement_vectors;
 pub mod space_stats;
 #[cfg(target_os = "linux")]
 mod space_subject_erasure;
+mod space_summary;
 mod space_txn_receipt;
 pub mod space_usage;
 mod space_work_hint;
@@ -208,7 +210,8 @@ pub use registry::keys::{
 };
 pub use registry::{
     session_get, session_list, space_create, space_delete_registry, space_get, space_list,
-    touch_on_write, RegistryError, SessionListEntry, SpaceListEntry,
+    touch_on_write, RegistryError, SessionCursor, SessionListEntry, SessionPage, SpaceListEntry,
+    SpacePage,
 };
 pub use relation::ops::{
     relation_create, relation_get, relation_history, relation_list_from, relation_list_from_page,
@@ -225,8 +228,8 @@ pub use tables::entity_mention::{
 };
 pub use tables::lexical_postings::{
     ensure_lexical_key, insert_terms, lexical_key, remove_memory as remove_lexical_postings,
-    require_lexical_key, LexicalPostingsError, LexicalTermKey, PostingIter, PostingsReader,
-    TermDigest,
+    require_lexical_key, speaker_page, FiledSpeaker, LexicalPostingsError, LexicalTermKey,
+    PostingIter, PostingsReader, SpeakerCursor, SpeakerPage, TermDigest,
 };
 pub use tables::memory_payload::{
     ArtifactReader, MemoryKeying, MemoryPayload, MemoryPayloadClass, MemoryPayloadError, TextReader,
@@ -355,9 +358,9 @@ pub use space_forget_cascade::{
     SpaceForgetRevert, SpaceForgetTransition, SpaceMemoryState,
 };
 pub use space_history::{
-    append_history, prune_history, HistoryChange, HistoryEntry, HistoryEvent, HistoryForgetMode,
-    HistoryLinkKey, HistoryLinkState, HistoryPage, HistoryPosition, HistoryRelation,
-    HistoryRetention, HistorySection, HistorySnapshot, HistoryStoreError,
+    append_history, prune_history, HistoryActor, HistoryChange, HistoryEntry, HistoryEvent,
+    HistoryForgetMode, HistoryLinkKey, HistoryLinkState, HistoryPage, HistoryPosition,
+    HistoryRelation, HistoryRetention, HistorySection, HistorySnapshot, HistoryStoreError,
 };
 pub use space_link::{
     apply_space_link_in_txn, check_consolidation_sources, check_space_link,
@@ -409,6 +412,7 @@ pub use space_subject_erasure::{
     space_subject_sweep, GenerationSubjectErased, SpaceSubjectErasureError, SubjectSweep,
     SubjectSweepLimit, SubjectSweepStep, MAX_SUBJECT_SWEEP_MEMORIES,
 };
+pub use space_summary::{SpaceSummaries, SpaceSummary, SpaceSummaryError};
 pub use space_txn_receipt::{
     insert_space_txn_receipt, read_space_txn_receipt, SpaceTxnReceipt, SpaceTxnReceiptError,
     SpaceTxnReceiptInsert, MAX_SPACE_TXN_RECEIPTS,

@@ -239,7 +239,9 @@ mod tests {
         // SPACE_LIST sees exactly this namespace's space.
         {
             let r = db.read_txn().unwrap();
-            let spaces = brain_metadata::space_list(&r, ns.raw(), 0).unwrap();
+            let (spaces, _) = brain_metadata::space_list(&r, ns.raw(), None, 2)
+                .unwrap()
+                .into_parts();
             assert_eq!(spaces.len(), 1);
             assert_eq!(spaces[0].space_id, <[u8; 16]>::from(space));
         }
@@ -251,8 +253,10 @@ mod tests {
         ));
         {
             let r = db.read_txn().unwrap();
-            assert!(brain_metadata::space_list(&r, ns.raw(), 0)
+            assert!(brain_metadata::space_list(&r, ns.raw(), None, 1)
                 .unwrap()
+                .into_parts()
+                .0
                 .is_empty());
         }
     }

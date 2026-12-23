@@ -108,7 +108,11 @@ fn registered_type_is_available_for_entity_creation() {
 
     let list = NativeSpaceRead::prepare(
         &caller,
-        RequestBody::EntityTypeList(EntityTypeListRequest { act_as: None }),
+        RequestBody::EntityTypeList(EntityTypeListRequest {
+            limit: brain_protocol::ENTITY_TYPE_LIST_MAX_LIMIT,
+            cursor: Vec::new(),
+            act_as: None,
+        }),
     )
     .unwrap();
     let resident = fixture.read(space);

@@ -2,11 +2,13 @@
 
 use brain_core::SessionId;
 use brain_metadata::tables::session::SessionMetadata;
+use brain_metadata::SessionCursor;
 use brain_protocol::envelope::request::SessionListRequest;
 use brain_protocol::envelope::response::{SessionListResponse, SessionView};
+use brain_protocol::SESSION_LIST_MAX_LIMIT;
 
 use crate::error::OpError;
-use crate::handlers::limits::SESSION_LIST_MAX_LIMIT;
+use crate::handlers::list_page::{page_limit, session_cursor};
 
 /// Read one session in the caller's exact scope by its registry key.
 ///
@@ -29,37 +31,32 @@ pub fn session_get_in(
     Ok(session_view(session_id, row))
 }
 
-/// List `scope`'s sessions newest-first from one read transaction. A limit of
-/// 0 or above [`SESSION_LIST_MAX_LIMIT`] returns at most that many; rows of
-/// any other scope are never read.
+/// One page of `scope`'s sessions newest-first from one read transaction;
+/// rows of any other scope are never read.
 ///
 /// # Errors
-/// `Internal` when the session registry cannot be read.
+/// `InvalidField` naming `limit` outside `1..=SESSION_LIST_MAX_LIMIT` or
+/// naming a `cursor` that is not a session list cursor; `Internal` when the
+/// session registry cannot be read.
 pub fn session_list_in(
     rtxn: &redb::ReadTransaction,
     scope: brain_metadata::RowScope,
     req: SessionListRequest,
 ) -> Result<SessionListResponse, OpError> {
-    let limit = match req.limit as usize {
-        0 => SESSION_LIST_MAX_LIMIT,
-        limit => limit.min(SESSION_LIST_MAX_LIMIT),
-    };
-    let rows = brain_metadata::session_list(rtxn, scope.namespace_id, scope.space_id_bytes, limit)
-        .map_err(|e| OpError::Internal(format!("session_list: {e}")))?;
-    Ok(session_list_response(scope.space_id_bytes, rows))
-}
-
-fn session_list_response(
-    space_id: [u8; 16],
-    rows: Vec<brain_metadata::SessionListEntry>,
-) -> SessionListResponse {
-    SessionListResponse {
-        space_id,
+    let limit = page_limit(req.limit, SESSION_LIST_MAX_LIMIT)?;
+    let after = session_cursor(&req.cursor)?;
+    let page =
+        brain_metadata::session_list(rtxn, scope.namespace_id, scope.space_id_bytes, after, limit)
+            .map_err(|e| OpError::Internal(format!("session_list: {e}")))?;
+    let (rows, next) = page.into_parts();
+    Ok(SessionListResponse {
+        space_id: scope.space_id_bytes,
         sessions: rows
             .into_iter()
             .map(|entry| session_view(entry.session_id, entry.meta))
             .collect(),
-    }
+        next_cursor: next.map(SessionCursor::to_wire).unwrap_or_default(),
+    })
 }
 
 fn session_view(session_id: u64, row: SessionMetadata) -> SessionView {

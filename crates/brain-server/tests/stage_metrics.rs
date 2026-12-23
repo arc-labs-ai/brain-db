@@ -211,6 +211,8 @@ impl Client {
         self.call(
             RequestBody::SpaceList(brain_protocol::envelope::request::SpaceListRequest {
                 limit: 1,
+                cursor: Vec::new(),
+                spaces: Vec::new(),
                 act_as: None,
             }),
             RequestEnvelope::default(),
@@ -384,6 +386,8 @@ async fn drops_are_counted() {
         .call_payload(
             RequestBody::SpaceList(brain_protocol::envelope::request::SpaceListRequest {
                 limit: 1,
+                cursor: Vec::new(),
+                spaces: Vec::new(),
                 act_as: None,
             }),
             malformed_payload,

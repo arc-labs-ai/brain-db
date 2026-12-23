@@ -17,8 +17,8 @@ pub struct EntityCreateRequest {
     pub aliases: Vec<String>,
     pub attributes_blob: Vec<u8>,
     /// Optional session that first mentions this entity. `0`
-    /// (`SessionId::DEFAULT`, the default when omitted) is the default
-    /// session. Recorded as FIRST-MENTION provenance only — entity
+    /// (`SessionId::NONE`, the default when omitted) is no session.
+    /// Recorded as FIRST-MENTION provenance only — entity
     /// identity is session-agnostic and a later mention never overwrites
     /// it. A grouping column, never an isolation boundary.
     #[serde(default)]
@@ -454,6 +454,14 @@ pub struct EntityTombstoneResponse {
 // Entity type introspection
 // ============================================================
 
+/// Most entity types one `ENTITY_TYPE_LIST` page returns.
+pub const ENTITY_TYPE_LIST_MAX_LIMIT: u32 = 1000;
+
+/// Most entity-type scope-index entries one `ENTITY_TYPE_LIST` page visits.
+/// A page can end short of `limit`, even empty, with a `next_cursor` when it
+/// visits this many entries that list nothing.
+pub const ENTITY_TYPE_LIST_MAX_SCAN: usize = 4096;
+
 /// `ENTITY_TYPE_LIST` (`0x0139`). The entity types the caller can use,
 /// each with the numeric id the rest of this API takes.
 ///
@@ -463,8 +471,16 @@ pub struct EntityTombstoneResponse {
 /// document at all. A caller who read `acme:Device` off a recalled memory
 /// had no way to turn that name into the number `ENTITY_CREATE` and
 /// `ENTITY_LIST` demand, short of guessing integers.
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+///
+/// One page of the types the effective space resolves, in name order: the
+/// space's own, its namespace's and the built-ins, the narrowest scope's
+/// type winning a name.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EntityTypeListRequest {
+    /// Page size, validated server-side to `1..=ENTITY_TYPE_LIST_MAX_LIMIT`.
+    pub limit: u32,
+    /// Empty on the first page; otherwise the opaque `next_cursor`.
+    pub cursor: Vec<u8>,
     /// Effective identity this listing runs as. `None` means the
     /// connection's own key-bound identity.
     #[serde(skip_serializing_if = "Option::is_none", default)]
@@ -486,11 +502,10 @@ pub struct EntityTypeListItem {
     pub created_at_unix_nanos: u64,
 }
 
-/// `ENTITY_TYPE_LIST_RESP` (`0x01B9`). Single-frame snapshot: the registry
-/// holds the built-ins plus whatever one tenant has declared or coined,
-/// which is bounded by a domain rather than by corpus size.
+/// `ENTITY_TYPE_LIST_RESP` (`0x01B9`). One page of the listing.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EntityTypeListResponseFrame {
     pub items: Vec<EntityTypeListItem>,
-    pub total: u32,
+    /// Empty when the listing is exhausted; otherwise resume from it.
+    pub next_cursor: Vec<u8>,
 }

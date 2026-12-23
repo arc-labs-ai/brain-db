@@ -18,7 +18,6 @@ mod tests {
     use brain_ops::cache::result::{
         CacheStats, CueDigest, FilterDigest, ResultCache, ResultKey, SpaceState,
     };
-    use brain_ops::handlers::limits::SPACE_LIST_MAX_LIMIT;
     use brain_ops::handlers::space::handle_space_list;
     use brain_ops::index::frame_reader::FrameReader;
     use brain_ops::index::read_trace::{coverage_name, strategy_name, ReadTrace, SpaceRead};
@@ -26,6 +25,7 @@ mod tests {
     use brain_ops::index::space_scan::{Liveness, ScanReport};
     use brain_ops::test_support::{keyed_ops_context_for_tests, tenant_store_for};
     use brain_protocol::envelope::request::SpaceListRequest;
+    use brain_protocol::SPACE_LIST_MAX_LIMIT;
     use brain_storage::frames::pipeline::{open_frame, FrameAppender};
     use brain_storage::frames::segment::VectorSegment;
     use brain_storage::frames::writer::FrameKey;
@@ -56,7 +56,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn space_list_caps_zero_and_oversized_wire_limits() {
+    async fn a_full_space_list_page_fits_one_frame() {
         let directory = tempfile::tempdir().unwrap();
         let fixture = keyed_ops_context_for_tests(Arc::new(UnusedEmbedder), directory.path());
         let wtxn = fixture.shard.write_txn().unwrap();
@@ -68,10 +68,8 @@ mod tests {
         let mut ctx = fixture.ctx;
         ctx.executor = ctx.executor.with_caller_namespace(namespace);
         let tenant = tenant_store_for(&ctx, namespace);
-        for rows in [
-            0..SPACE_LIST_MAX_LIMIT + 1,
-            SPACE_LIST_MAX_LIMIT + 1..2 * SPACE_LIST_MAX_LIMIT,
-        ] {
+        let max = SPACE_LIST_MAX_LIMIT as usize;
+        for rows in [0..max + 1, max + 1..2 * max] {
             let wtxn = tenant.write_txn().unwrap();
             {
                 let mut table = wtxn.open_table(SPACES_TABLE).unwrap();
@@ -86,20 +84,21 @@ mod tests {
             }
             wtxn.commit().unwrap();
 
-            for limit in [0, u32::MAX] {
-                let response = handle_space_list(
-                    SpaceListRequest {
-                        limit,
-                        act_as: None,
-                    },
-                    &ctx,
-                )
-                .await
-                .unwrap();
-                assert_eq!(response.spaces.len(), SPACE_LIST_MAX_LIMIT);
-                let encoded = brain_protocol::ResponseBody::SpaceList(response).encode();
-                assert!(encoded.len() <= brain_protocol::MAX_PAYLOAD_BYTES);
-            }
+            let response = handle_space_list(
+                SpaceListRequest {
+                    limit: SPACE_LIST_MAX_LIMIT,
+                    cursor: Vec::new(),
+                    spaces: Vec::new(),
+                    act_as: None,
+                },
+                &ctx,
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.spaces.len(), max);
+            assert!(!response.next_cursor.is_empty(), "more spaces follow");
+            let encoded = brain_protocol::ResponseBody::SpaceList(response).encode();
+            assert!(encoded.len() <= brain_protocol::MAX_PAYLOAD_BYTES);
         }
     }
 

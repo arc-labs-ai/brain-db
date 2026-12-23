@@ -227,6 +227,8 @@ impl Client {
     async fn person_type(&mut self, space: &str) -> u32 {
         match self
             .call(RequestBody::EntityTypeList(EntityTypeListRequest {
+                limit: brain_protocol::ENTITY_TYPE_LIST_MAX_LIMIT,
+                cursor: Vec::new(),
                 act_as: act_as(space),
             }))
             .await
@@ -263,6 +265,8 @@ impl Client {
     async fn entities(&mut self, space: &str) -> Vec<ListedEntity> {
         let types = match self
             .call(RequestBody::EntityTypeList(EntityTypeListRequest {
+                limit: brain_protocol::ENTITY_TYPE_LIST_MAX_LIMIT,
+                cursor: Vec::new(),
                 act_as: act_as(space),
             }))
             .await
