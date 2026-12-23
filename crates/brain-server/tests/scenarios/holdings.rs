@@ -579,8 +579,8 @@ async fn a_cue_binding_a_holder_and_a_class_returns_the_holders_members_as_a_cur
     assert_eq!(facet.key().label, "turtle");
     assert!(!facet.truncated());
     assert_eq!(facet.total() as usize, facet.members().len());
-    // A member is a claim: each turtle is one through its feeding and one
-    // through its holding.
+    // A member is one value: each turtle is one member, held and fed, shown
+    // through either claim.
     let mut turtles: Vec<[u8; 16]> = facet
         .members()
         .iter()
@@ -592,13 +592,7 @@ async fn a_cue_binding_a_holder_and_a_class_returns_the_holders_members_as_a_cur
     turtles.sort_unstable();
     turtles.dedup();
     assert_eq!(turtles.len(), 2, "{facet:?}");
-    assert!(
-        facet
-            .members()
-            .iter()
-            .any(|member| member.claim.relation.class == RelationClassWire::Holding),
-        "{facet:?}"
-    );
+    assert_eq!(facet.members().len(), 2, "{facet:?}");
     for member in facet.members() {
         assert_eq!(
             member.claim.currency,
@@ -615,6 +609,9 @@ async fn a_cue_binding_a_holder_and_a_class_returns_the_holders_members_as_a_cur
         .map(|trace| trace.diagnostics.omitted_evidence.clone())
         .unwrap_or_default();
     assert!(omitted.is_empty(), "{omitted:?}");
+    for turtle in ["Shell0", "Shell1"] {
+        affirmed_holding(&mut lab, "Nate", turtle).await;
+    }
     lab.stop().await;
 }
 
