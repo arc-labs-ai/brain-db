@@ -49,9 +49,14 @@ const MAX_PARSE_WORK: usize = 1 << 18;
 const MAX_CONDITION_OPERATORS: usize = 64;
 
 /// Structural ceilings shared by embedded and uploaded schema documents.
+///
+/// `max_document_bytes` bounds the whole document, comments included.
+/// `max_declaration_bytes` bounds the bytes outside comments, which are the
+/// only bytes the parser turns into pairs, AST and verification work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SchemaParseLimits {
-    pub max_bytes: usize,
+    pub max_document_bytes: usize,
+    pub max_declaration_bytes: usize,
     pub max_nesting_depth: usize,
     pub max_work: usize,
 }
@@ -59,7 +64,8 @@ pub struct SchemaParseLimits {
 impl Default for SchemaParseLimits {
     fn default() -> Self {
         Self {
-            max_bytes: crate::MAX_PAYLOAD_BYTES,
+            max_document_bytes: crate::MAX_PAYLOAD_BYTES,
+            max_declaration_bytes: crate::MAX_PAYLOAD_BYTES,
             max_nesting_depth: MAX_NESTING_DEPTH,
             max_work: MAX_PARSE_WORK,
         }
@@ -70,12 +76,20 @@ impl Default for SchemaParseLimits {
 // Entry point.
 // ---------------------------------------------------------------------------
 
-/// Comments, regexes and heredocs are opaque outside JSON captures.
-fn check_structure(input: &str, limits: SchemaParseLimits) -> Result<(), ParseError> {
-    let max_bytes = limits.max_bytes.min(crate::MAX_PAYLOAD_BYTES);
-    if input.len() > max_bytes {
-        return Err(budget_error((1, 1), "document bytes", max_bytes));
+/// The bytes of a schema document outside its comments, under the protocol
+/// ceilings.
+pub fn schema_declaration_bytes(input: &str) -> Result<usize, ParseError> {
+    check_structure(input, SchemaParseLimits::default())
+}
+
+/// Comments, regexes and heredocs are opaque outside JSON captures. Returns
+/// the document's declaration bytes: every byte outside a comment.
+fn check_structure(input: &str, limits: SchemaParseLimits) -> Result<usize, ParseError> {
+    let max_document_bytes = limits.max_document_bytes.min(crate::MAX_PAYLOAD_BYTES);
+    if input.len() > max_document_bytes {
+        return Err(budget_error((1, 1), "document bytes", max_document_bytes));
     }
+    let max_declaration_bytes = limits.max_declaration_bytes.min(max_document_bytes);
     let max_depth = limits.max_nesting_depth.min(MAX_NESTING_DEPTH);
     let max_work = limits.max_work.min(MAX_PARSE_WORK);
     let bytes = input.as_bytes();
@@ -89,6 +103,7 @@ fn check_structure(input: &str, limits: SchemaParseLimits) -> Result<(), ParseEr
     let mut significant_end = 0;
     let mut failed_regex_end = 0;
     let mut work = 0;
+    let mut comment_bytes = 0;
 
     while i < len {
         let byte = bytes[i];
@@ -105,12 +120,23 @@ fn check_structure(input: &str, limits: SchemaParseLimits) -> Result<(), ParseEr
                 continue;
             }
             b'#' if json_depth.is_none() => {
+                let start = i;
                 while i < len && bytes[i] != b'\n' {
                     i += 1;
                 }
+                // A comment runs through the newline that ends it.
+                comment_bytes += (i - start) + usize::from(i < len);
                 continue;
             }
             _ => {}
+        }
+
+        if i - comment_bytes >= max_declaration_bytes {
+            return Err(budget_error(
+                (line, col),
+                "declaration bytes",
+                max_declaration_bytes,
+            ));
         }
 
         let within_word =
@@ -257,7 +283,15 @@ fn check_structure(input: &str, limits: SchemaParseLimits) -> Result<(), ParseEr
         significant_end = i.min(len);
     }
 
-    Ok(())
+    let declaration_bytes = len - comment_bytes;
+    if declaration_bytes > max_declaration_bytes {
+        return Err(budget_error(
+            (line, col),
+            "declaration bytes",
+            max_declaration_bytes,
+        ));
+    }
+    Ok(declaration_bytes)
 }
 
 fn is_word_byte(byte: u8) -> bool {
@@ -1611,7 +1645,7 @@ fn map_pest_error(e: pest::error::Error<Rule>) -> ParseError {
 mod tests {
     use super::*;
 
-    fn check_nesting_depth(src: &str) -> Result<(), ParseError> {
+    fn check_nesting_depth(src: &str) -> Result<usize, ParseError> {
         check_structure(src, SchemaParseLimits::default())
     }
 

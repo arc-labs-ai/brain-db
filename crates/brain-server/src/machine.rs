@@ -33,7 +33,9 @@ use brain_core::nodes::assertion_derivation::SchemaViewLimits;
 use brain_core::{CacheConsumer, CacheGrant, CacheRefusal, MemoryBudget};
 use brain_metadata::space_schema::{ActiveSchemaError, SchemaSnapshotLimits, SystemSchemaBaseline};
 use brain_metadata::system_schema::SYSTEM_SCHEMA_SOURCE;
-use brain_protocol::schema::{parse_schema_with_limits, ParseError, SchemaItem, SchemaParseLimits};
+use brain_protocol::schema::{
+    parse_schema_with_limits, schema_declaration_bytes, ParseError, SchemaItem, SchemaParseLimits,
+};
 use brain_storage::wal::payload::{SchemaPageSource, MAX_SCHEMA_PAGE_ROWS};
 use brain_storage::wal::record::{FOOTER_LEN, HEADER_LEN, MAX_PAYLOAD};
 
@@ -350,9 +352,22 @@ pub struct BootMemory {
     bounds: MachineBounds,
 }
 
-/// Preparation bytes a schema validation holds per byte of the document it
-/// parses: the source and its parser, AST and verification allocations.
-const PREPARATION_BYTES_PER_SOURCE_BYTE: usize = 16;
+/// Preparation bytes a schema validation holds per declaration byte, a byte
+/// outside a comment: its parser pairs, AST and verification allocations.
+const PREPARATION_BYTES_PER_DECLARATION_BYTE: usize = 16;
+
+/// Preparation bytes a schema validation holds per document byte, comments
+/// included: the request's document and the parsed schema's source copy.
+const PREPARATION_BYTES_PER_DOCUMENT_BYTE: usize = 2;
+
+/// Half of a validation's preparation holds document copies and half its
+/// declaration allocations.
+fn preparation_bytes_for(document_bytes: usize, declaration_bytes: usize) -> Option<usize> {
+    document_bytes
+        .checked_mul(PREPARATION_BYTES_PER_DOCUMENT_BYTE)?
+        .max(declaration_bytes.checked_mul(PREPARATION_BYTES_PER_DECLARATION_BYTE)?)
+        .checked_mul(2)
+}
 
 /// Limits resolved from the installed detector and composer.
 #[derive(Clone, Copy, Debug)]
@@ -517,10 +532,11 @@ impl BootMemory {
         // hold the embedded system schema, so the concurrent validations are
         // the blocking lanes a shard keeps less one, as many as that half
         // holds preparations of the system schema, and never fewer than one.
-        let baseline_preparation_bytes = SYSTEM_SCHEMA_SOURCE
-            .len()
-            .checked_mul(PREPARATION_BYTES_PER_SOURCE_BYTE)
-            .ok_or(SchemaBudgetError::Allocation)?;
+        let baseline_preparation_bytes = preparation_bytes_for(
+            SYSTEM_SCHEMA_SOURCE.len(),
+            schema_declaration_bytes(SYSTEM_SCHEMA_SOURCE)?,
+        )
+        .ok_or(SchemaBudgetError::Allocation)?;
         let validation_slots = NonZeroUsize::new(
             bounds
                 .blocking_lanes_min
@@ -545,11 +561,13 @@ impl BootMemory {
             .min(preparation_bytes / 2);
 
         let mut parser = SchemaParseLimits::default();
-        // Preparation holds the source and parser, AST and verification allocations.
-        parser.max_bytes = parser
-            .max_bytes
+        parser.max_document_bytes = parser
+            .max_document_bytes
             .min(brain_ops::handlers::limits::SCHEMA_DOCUMENT_MAX_BYTES)
-            .min(preparation_bytes / PREPARATION_BYTES_PER_SOURCE_BYTE);
+            .min(preparation_bytes / 2 / PREPARATION_BYTES_PER_DOCUMENT_BYTE);
+        parser.max_declaration_bytes = parser
+            .max_declaration_bytes
+            .min(preparation_bytes / 2 / PREPARATION_BYTES_PER_DECLARATION_BYTE);
         parser.max_work = parser.max_work.min(preparation_bytes / 64);
 
         let wal_payload_bytes = bounds
@@ -2525,7 +2543,14 @@ mod tests {
                 .expect("the system schema fits")
                 .into_parts();
             for shard in shards {
-                assert!(shard.limits().parser().max_bytes >= SYSTEM_SCHEMA_SOURCE.len());
+                let parser = shard.limits().parser();
+                assert!(parser.max_document_bytes >= SYSTEM_SCHEMA_SOURCE.len());
+                assert!(
+                    parser.max_declaration_bytes
+                        >= schema_declaration_bytes(SYSTEM_SCHEMA_SOURCE).unwrap()
+                );
+                parse_schema_with_limits(SYSTEM_SCHEMA_SOURCE, parser)
+                    .expect("every validation parses the system schema");
                 assert!(shard.validation_slots().get() <= lanes.saturating_sub(1).max(1));
             }
         }

@@ -19,7 +19,9 @@ pub use ast::{
 };
 pub use locate::{locate_spans, validate_located, validate_located_with};
 pub use parse_error::ParseError;
-pub use parser::{parse_schema, parse_schema_with_limits, SchemaParseLimits};
+pub use parser::{
+    parse_schema, parse_schema_with_limits, schema_declaration_bytes, SchemaParseLimits,
+};
 pub use render::{render_schema, render_schema_verified};
 pub use validator::{
     validate, validate_namespace, validate_system_schema, validate_with, DeclaredContext,

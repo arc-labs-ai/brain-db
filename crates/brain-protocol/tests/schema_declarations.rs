@@ -274,7 +274,8 @@ fn assert_parse_budget(source: &str, limits: SchemaParseLimits, resource: &str) 
 fn parser_enforces_byte_nesting_and_work_boundaries() {
     let source = format!("namespace metrology\n{LABELS}");
     let limits = SchemaParseLimits {
-        max_bytes: source.len(),
+        max_document_bytes: source.len(),
+        max_declaration_bytes: source.len(),
         max_nesting_depth: 2,
         ..SchemaParseLimits::default()
     };
@@ -282,10 +283,18 @@ fn parser_enforces_byte_nesting_and_work_boundaries() {
     assert_parse_budget(
         &source,
         SchemaParseLimits {
-            max_bytes: source.len() - 1,
+            max_document_bytes: source.len() - 1,
             ..limits
         },
         "document bytes",
+    );
+    assert_parse_budget(
+        &source,
+        SchemaParseLimits {
+            max_declaration_bytes: source.len() - 1,
+            ..limits
+        },
+        "declaration bytes",
     );
     assert_parse_budget(
         &source,
@@ -312,8 +321,67 @@ fn parser_enforces_byte_nesting_and_work_boundaries() {
     assert_parse_budget(
         &" ".repeat(brain_protocol::MAX_PAYLOAD_BYTES + 1),
         SchemaParseLimits {
-            max_bytes: usize::MAX,
+            max_document_bytes: usize::MAX,
+            max_declaration_bytes: usize::MAX,
             ..limits
+        },
+        "document bytes",
+    );
+}
+
+/// A comment line of `bytes` bytes, newline included.
+fn comment_line(bytes: usize) -> String {
+    format!("#{}\n", "c".repeat(bytes - 2))
+}
+
+#[test]
+fn comments_are_not_charged_against_the_declaration_budget() {
+    let declarations = format!("namespace metrology\n{LABELS}");
+    let commented = format!(
+        "{}{declarations}{}",
+        comment_line(64 * 1024),
+        comment_line(64 * 1024)
+    );
+    assert_eq!(
+        brain_protocol::schema::schema_declaration_bytes(&commented).unwrap(),
+        declarations.len()
+    );
+    let limits = SchemaParseLimits {
+        max_document_bytes: commented.len(),
+        max_declaration_bytes: declarations.len(),
+        ..SchemaParseLimits::default()
+    };
+    let schema = parse_schema_with_limits(&commented, limits).unwrap();
+    assert_eq!(schema.source.as_deref(), Some(commented.as_str()));
+    assert_parse_budget(
+        &commented,
+        SchemaParseLimits {
+            max_declaration_bytes: declarations.len() - 1,
+            ..limits
+        },
+        "declaration bytes",
+    );
+}
+
+#[test]
+fn a_comment_beyond_the_document_cap_is_refused() {
+    let declarations = format!("namespace metrology\n{LABELS}");
+    let commented = format!("{declarations}{}", comment_line(256 * 1024));
+    assert_parse_budget(
+        &commented,
+        SchemaParseLimits {
+            max_document_bytes: commented.len() - 1,
+            max_declaration_bytes: declarations.len(),
+            ..SchemaParseLimits::default()
+        },
+        "document bytes",
+    );
+    assert_parse_budget(
+        &comment_line(brain_protocol::MAX_PAYLOAD_BYTES + 1),
+        SchemaParseLimits {
+            max_document_bytes: usize::MAX,
+            max_declaration_bytes: 0,
+            ..SchemaParseLimits::default()
         },
         "document bytes",
     );
