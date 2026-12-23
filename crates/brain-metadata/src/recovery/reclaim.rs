@@ -43,7 +43,8 @@ impl MetadataDb {
     /// Apply a WAL-durable reclamation decision, shared by live maintenance and replay.
     /// The row removal and retirement commit together; repeated application is safe.
     /// Citing statements end in the state the FORGET cascade would leave them in,
-    /// regardless of which runs first.
+    /// regardless of which runs first. In a space records store the memory also
+    /// leaves its shared related groups, as a hard FORGET leaves them.
     ///
     /// Removes the vector pointer; an absent pointer is a no-op. This does not
     /// reclaim frame bytes: the frame retains the row's sealed vector until
@@ -460,23 +461,36 @@ mod tests {
         ts: u64,
         id: MemoryId,
     ) {
+        forget_in_space(db, pin, active, (lsn, ts), id, ForgetMode::Soft, 200);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn forget_in_space(
+        db: &MetadataDb,
+        pin: &crate::PublishedSpaceRecords,
+        active: crate::SpacePlacement,
+        (lsn, ts): (u64, u64),
+        id: MemoryId,
+        mode: ForgetMode,
+        request: u8,
+    ) {
         use super::super::tests::lifecycle_group;
         use brain_storage::wal::{payload::SpaceTransactionOperation, record::Lsn};
 
         let namespace = NamespaceId::from(1u32);
         let payload = ForgetPayload {
             memory_id: id,
-            request_id: rid(200),
+            request_id: rid(request),
             space_id: pin.identity().space(),
             namespace_id: namespace,
-            mode: ForgetMode::Soft,
+            mode,
             reason: ForgetReason::ClientRequest,
         };
         let group = lifecycle_group(
             pin,
             lsn,
             ts,
-            SpaceTransactionOperation::forget(payload, [200; 32], ts).unwrap(),
+            SpaceTransactionOperation::forget(payload, [request; 32], ts).unwrap(),
         );
         pin.commit_space_transaction_without_keys(db, namespace, active, Lsn(lsn), &group)
             .unwrap();
@@ -990,6 +1004,66 @@ mod tests {
         assert_eq!(counts(), (1, 0, 1));
         reclaim(&db, 6, victim);
         assert_eq!(counts(), (1, 0, 1));
+    }
+
+    /// A hard FORGET, and the reclamation of a soft-forgotten memory, remove
+    /// the memory from its shared related groups; a soft FORGET keeps it there.
+    /// Replaying the reclamation, or reclaiming the hard-forgotten memory,
+    /// finds nothing left to remove.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn memories_related_memberships_leave_with_hard_forget_and_reclaim() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, pin, active) = super::super::tests::open_lifecycle_records(dir.path());
+        let scope = RowScope::from_bytes(1, aid(1).into());
+        let mut ids = Vec::new();
+        for slot in 1..=3u8 {
+            let mut enc = sample_encode(u64::from(slot), 1);
+            enc.request_id = rid(slot);
+            ids.push(enc.memory_id);
+            let at = TS + u64::from(slot);
+            super::super::tests::lifecycle_encode(&db, &pin, active, u64::from(slot), at, enc);
+        }
+        let (hard, soft, keeper) = (ids[0], ids[1], ids[2]);
+        let entity = crate::RelatedAnchor::Entity(42);
+        let wtxn = db.write_txn().unwrap();
+        for &id in &ids {
+            crate::set_related_membership(&wtxn, scope, entity, id, Some(500)).unwrap();
+        }
+        wtxn.commit().unwrap();
+        let related = |id| {
+            let rtxn = db.read_txn().unwrap();
+            crate::related_page(
+                &rtxn,
+                scope,
+                id,
+                crate::RelatedGroup::SharedEntity,
+                100,
+                None,
+                |_| Ok::<_, std::convert::Infallible>(true),
+            )
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|item| item.memory)
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(related(keeper), [hard, soft]);
+
+        forget_in_space(&db, &pin, active, (4, TS + 4), hard, ForgetMode::Hard, 201);
+        assert_eq!(related(keeper), [soft]);
+        assert!(related(hard).is_empty());
+
+        soft_forget(&db, &pin, active, 5, TS + 5, soft);
+        assert_eq!(related(keeper), [soft], "a soft FORGET keeps its groups");
+
+        reclaim(&db, 6, soft);
+        assert!(related(keeper).is_empty());
+        assert!(related(soft).is_empty());
+        reclaim(&db, 6, soft);
+        reclaim(&db, 7, hard);
+        assert!(related(keeper).is_empty());
+        assert!(related(hard).is_empty());
     }
 
     #[test]

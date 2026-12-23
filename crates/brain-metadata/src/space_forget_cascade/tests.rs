@@ -486,6 +486,106 @@ fn space_hard_forget_of_a_soft_forgotten_memory_makes_its_cascade_final() {
     assert!(relation_tombstoned(&f.db, f.sole_relation));
 }
 
+/// Seeds `only` and `other` into one shared entity, relation-pair and
+/// exchange group each.
+fn seed_related(f: &Fixture) {
+    let wtxn = f.db.write_txn().unwrap();
+    for anchor in related_anchors() {
+        for id in [f.only, f.other] {
+            crate::set_related_membership(&wtxn, scope(), anchor, id, Some(800)).unwrap();
+        }
+    }
+    wtxn.commit().unwrap();
+}
+
+fn related_anchors() -> [crate::RelatedAnchor; 3] {
+    [
+        crate::RelatedAnchor::Entity(u128::from_be_bytes([5; 16])),
+        crate::RelatedAnchor::relation_pair([1; 16], 9, [2; 16]),
+        crate::RelatedAnchor::Exchange(77),
+    ]
+}
+
+/// The memories the related index lists beside `id`, per shared group, with
+/// no listing filter: what the index itself holds.
+fn related_index(db: &MetadataDb, id: MemoryId) -> Vec<Vec<MemoryId>> {
+    let rtxn = db.read_txn().unwrap();
+    [
+        crate::RelatedGroup::SharedEntity,
+        crate::RelatedGroup::SharedRelation,
+        crate::RelatedGroup::SameExchange,
+    ]
+    .into_iter()
+    .map(|group| {
+        crate::related_page(&rtxn, scope(), id, group, 100, None, |_| {
+            Ok::<_, std::convert::Infallible>(true)
+        })
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|item| item.memory)
+        .collect()
+    })
+    .collect()
+}
+
+#[test]
+fn space_hard_forget_removes_the_memory_from_shared_related_groups() {
+    let f = fixture();
+    seed_related(&f);
+    assert_eq!(related_index(&f.db, f.other), vec![vec![f.only]; 3]);
+
+    forget(&f.db, f.only, SpaceForgetTransition::HardFromActive);
+    assert_eq!(
+        related_index(&f.db, f.other),
+        vec![Vec::<MemoryId>::new(); 3]
+    );
+    assert_eq!(
+        related_index(&f.db, f.only),
+        vec![Vec::<MemoryId>::new(); 3]
+    );
+
+    // A replayed hard FORGET finds nothing left to remove.
+    forget(&f.db, f.only, SpaceForgetTransition::HardFromSoft);
+    assert_eq!(
+        related_index(&f.db, f.other),
+        vec![Vec::<MemoryId>::new(); 3]
+    );
+
+    // A memory joining the groups afterwards is listed alone.
+    let late = memory(3);
+    let wtxn = f.db.write_txn().unwrap();
+    for anchor in related_anchors() {
+        crate::set_related_membership(&wtxn, scope(), anchor, late, Some(900)).unwrap();
+    }
+    wtxn.commit().unwrap();
+    assert_eq!(related_index(&f.db, f.other), vec![vec![late]; 3]);
+}
+
+#[test]
+fn space_soft_forget_keeps_shared_related_groups_until_a_hard_forget() {
+    let f = fixture();
+    seed_related(&f);
+    let seeded = related_index(&f.db, f.other);
+
+    forget(&f.db, f.only, SpaceForgetTransition::SoftFromActive);
+    assert_eq!(related_index(&f.db, f.other), seeded);
+    assert_eq!(related_index(&f.db, f.only), vec![vec![f.other]; 3]);
+    restore(&f.db, f.only);
+    assert_eq!(related_index(&f.db, f.other), seeded);
+
+    forget(&f.db, f.only, SpaceForgetTransition::SoftFromActive);
+    forget(&f.db, f.only, SpaceForgetTransition::HardFromSoft);
+    assert_eq!(
+        related_index(&f.db, f.other),
+        vec![Vec::<MemoryId>::new(); 3]
+    );
+    assert_eq!(
+        related_index(&f.db, f.only),
+        vec![Vec::<MemoryId>::new(); 3]
+    );
+}
+
 #[test]
 fn memories_history_cascade_events() {
     use crate::space_history::{HistoryChange, HistoryEvidence};

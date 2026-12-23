@@ -301,6 +301,38 @@ pub fn set_related_membership(
     Ok(())
 }
 
+/// Removes every shared-group membership `memory` holds in `scope`: after it
+/// no shared group lists the memory and the memory lists no peer. The work is
+/// proportional to the memory's own memberships, and a memory holding none
+/// changes nothing. Link groups follow their memory edges and are untouched.
+/// The caller abandons the enclosing edit on error.
+pub fn remove_related_memberships(
+    txn: &WriteTransaction,
+    scope: RowScope,
+    memory: MemoryId,
+) -> Result<(), RelatedIndexError> {
+    const SHARED: [fn(u128) -> RelatedAnchor; 3] = [
+        RelatedAnchor::Entity,
+        RelatedAnchor::RelationPair,
+        RelatedAnchor::Exchange,
+    ];
+    let mut held = Vec::new();
+    {
+        let memberships = txn.open_table(MEMBERSHIPS)?;
+        for anchor in SHARED {
+            let (group, _) = anchor(0).parts();
+            let owner = prefix(scope, group, memory.raw());
+            for entry in memberships.range((owner, 0)..=(owner, u128::MAX))? {
+                held.push(anchor(entry?.0.value().1));
+            }
+        }
+    }
+    for anchor in held {
+        set_related_membership(txn, scope, anchor, memory, None)?;
+    }
+    Ok(())
+}
+
 /// Sets or removes one link witness. A replay with the same final value is
 /// idempotent. Contradiction has two symmetric views; supersession has two
 /// directional views.
@@ -1351,5 +1383,99 @@ mod tests {
         let second = hub_page(first.next);
         assert_eq!(peers(&second), [last]);
         assert_eq!(second.next, None);
+    }
+
+    #[test]
+    fn memories_related_memberships_leave_with_their_memory() {
+        let db = Database::builder()
+            .create_with_backend(redb::backends::InMemoryBackend::new())
+            .unwrap();
+        let scope = RowScope::from_bytes(7, [8; 16]);
+        let other_scope = RowScope::from_bytes(7, [9; 16]);
+        let memory = |slot| MemoryId::pack(7, slot, 1);
+        let (gone, kept, third) = (memory(1), memory(2), memory(3));
+        let pair = RelatedAnchor::relation_pair([1; 16], 4, [2; 16]);
+        let shared = [RelatedAnchor::Entity(10), pair, RelatedAnchor::Exchange(30)];
+        let w = db.begin_write().unwrap();
+        initialize_related(&w).unwrap();
+        for anchor in shared {
+            set_related_membership(&w, scope, anchor, gone, Some(700)).unwrap();
+            set_related_membership(&w, scope, anchor, kept, Some(600)).unwrap();
+        }
+        set_related_membership(&w, scope, RelatedAnchor::Entity(11), gone, Some(500)).unwrap();
+        set_related_membership(&w, scope, RelatedAnchor::Entity(11), third, Some(500)).unwrap();
+        set_related_membership(&w, scope, RelatedAnchor::Entity(12), gone, Some(500)).unwrap();
+        set_related_membership(&w, other_scope, RelatedAnchor::Entity(10), gone, Some(900))
+            .unwrap();
+        set_related_membership(&w, other_scope, RelatedAnchor::Entity(10), kept, Some(900))
+            .unwrap();
+        w.commit().unwrap();
+
+        let groups = [
+            RelatedGroup::SharedEntity,
+            RelatedGroup::SharedRelation,
+            RelatedGroup::SameExchange,
+        ];
+        let listed = |read: &ReadTransaction, scope, id, group| {
+            related_page(read, scope, id, group, 100, None, all)
+                .unwrap()
+                .items
+                .into_iter()
+                .map(|item| item.memory)
+                .collect::<Vec<_>>()
+        };
+        let read = db.begin_read().unwrap();
+        for group in groups {
+            assert_eq!(listed(&read, scope, kept, group), [gone], "{group:?}");
+        }
+        assert_eq!(listed(&read, scope, third, groups[0]), [gone]);
+        drop(read);
+
+        for _ in 0..2 {
+            let w = db.begin_write().unwrap();
+            remove_related_memberships(&w, scope, gone).unwrap();
+            w.commit().unwrap();
+
+            let read = db.begin_read().unwrap();
+            let held = read
+                .open_table(MEMBERSHIPS)
+                .unwrap()
+                .iter()
+                .unwrap()
+                .map(|row| row.unwrap().0.value())
+                .filter(|((_, space, _, owner), _)| {
+                    *space == scope.space_id_bytes && *owner == gone.raw()
+                })
+                .count();
+            assert_eq!(held, 0, "the removed memory holds no membership");
+            for group in groups {
+                assert!(listed(&read, scope, gone, group).is_empty(), "{group:?}");
+                assert!(listed(&read, scope, kept, group).is_empty(), "{group:?}");
+                let peers = related_page(&read, scope, kept, group, 100, None, all).unwrap();
+                assert_eq!((peers.count, peers.count_exact), (0, true), "{group:?}");
+            }
+            assert!(listed(&read, scope, third, groups[0]).is_empty());
+            let sole = prefix(scope, RelatedGroup::SharedEntity, 12);
+            assert!(read
+                .open_table(POSTING_COUNTS)
+                .unwrap()
+                .get(sole)
+                .unwrap()
+                .is_none());
+            assert_eq!(
+                read.open_table(MEMBERSHIPS)
+                    .unwrap()
+                    .iter()
+                    .unwrap()
+                    .filter(|row| {
+                        let ((_, space, _, owner), _) = row.as_ref().unwrap().0.value();
+                        space == scope.space_id_bytes && owner == kept.raw()
+                    })
+                    .count(),
+                3,
+                "a peer keeps its own memberships"
+            );
+            assert_eq!(listed(&read, other_scope, kept, groups[0]), [gone]);
+        }
     }
 }

@@ -22,6 +22,10 @@
 //! - its pending schema rebuild ticket is canceled. The extraction queue row
 //!   survives only while the original write still owes extraction settlement.
 //!
+//! A hard FORGET also removes the memory from every shared related group
+//! (shared entity, relation pair, exchange); a soft FORGET keeps those
+//! memberships so a restore lists the memory again.
+//!
 //! Memory-to-memory edges stay: reads hide an edge whose endpoint is not
 //! active, and a restore brings it back with the memory.
 //!
@@ -60,6 +64,7 @@ use crate::space_derivation::{
     discard_document, outstanding_extraction_write, SpaceDerivationCorruption, SpaceDerivationError,
 };
 use crate::space_history::{HistoryRelation, HistoryStatement};
+use crate::space_related::{remove_related_memberships, RelatedIndexError};
 use crate::space_schema::{SchemaRebuildError, SchemaRebuildState};
 use crate::space_settlement::SettlementError;
 use crate::space_stats::GraphRowTable;
@@ -627,6 +632,8 @@ pub enum SpaceForgetCascadeError {
     Queue(#[from] ExtractionQueueError),
     #[error("extraction settlement: {0}")]
     Settlement(#[from] SettlementError),
+    #[error("related index: {0}")]
+    Related(#[from] RelatedIndexError),
     #[error("redb table: {0}")]
     Table(#[from] redb::TableError),
     #[error("redb storage: {0}")]
@@ -658,6 +665,7 @@ pub fn apply_space_forget_cascade(
         }),
         SpaceForgetTransition::HardFromActive | SpaceForgetTransition::HardFromSoft => {
             discard_source_assertions(wtxn, scope, memory_id)?;
+            remove_related_memberships(wtxn, scope, memory_id)?;
             None
         }
     };
