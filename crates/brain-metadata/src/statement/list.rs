@@ -1425,6 +1425,35 @@ mod tests {
         assert_each_once(&seen, &expected);
     }
 
+    /// Leave `victim`'s primary row present with object bytes that do not
+    /// decode, as corruption in storage would. The statement row writer
+    /// refuses to store such a row, so the bytes are written to the
+    /// statements table directly, below every write path: no index or set is
+    /// touched.
+    fn corrupt_object_in_storage(db: &crate::MetadataDb, victim: StatementId) {
+        const STORED_STATEMENTS: redb::TableDefinition<'static, [u8; 16], StatementMetadata> =
+            redb::TableDefinition::new("statements");
+        let undecodable = vec![0xFF, 0xFF, 0xFF, 0xFF];
+        {
+            let wtxn = db.statement_write_txn().unwrap();
+            let mut rows = wtxn.open_statement_rows_mut().unwrap();
+            let mut row = rows.get(victim.to_bytes()).unwrap().unwrap().value();
+            row.object_blob = undecodable.clone();
+            assert!(
+                rows.put_graph_row(&victim.to_bytes(), &row).is_err(),
+                "the statement row writer refuses an object that does not decode"
+            );
+        }
+        let wtxn = db.write_txn().unwrap();
+        {
+            let mut rows = wtxn.open_table(STORED_STATEMENTS).unwrap();
+            let mut row = rows.get(victim.to_bytes()).unwrap().unwrap().value();
+            row.object_blob = undecodable;
+            rows.insert(&victim.to_bytes(), &row).unwrap();
+        }
+        wtxn.commit().unwrap();
+    }
+
     /// A PRESENT primary row whose object blob no longer decodes is
     /// corruption, not absence. Pagination must fail-stop (invariant #7:
     /// no silent corruption) rather than silently skip the row and advance
@@ -1442,20 +1471,7 @@ mod tests {
             created.push(create(&db, &fact(subj, pred, obj, 0.9)));
         }
 
-        // Corrupt one row's object blob in place, leaving the row PRESENT:
-        // `decode_object` now fails, so `statement_from_metadata` returns
-        // `None` on a present row.
-        let victim = created[1];
-        {
-            let wtxn = db.statement_write_txn().unwrap();
-            {
-                let mut t = wtxn.open_statement_rows_mut().unwrap();
-                let mut m = t.get(victim.to_bytes()).unwrap().unwrap().value();
-                m.object_blob = vec![0xFF, 0xFF, 0xFF, 0xFF];
-                t.put_graph_row(&victim.to_bytes(), &m).unwrap();
-            }
-            wtxn.commit().unwrap();
-        }
+        corrupt_object_in_storage(&db, created[1]);
 
         let filter = history_filter(Some(subj), None);
         let rtxn = db.read_txn().unwrap();
@@ -1534,19 +1550,7 @@ mod tests {
             created.push(create(&db, &fact(subj, pred, obj, 0.9)));
         }
 
-        // Corrupt one row's object blob in place, leaving the row PRESENT so
-        // `statement_from_metadata` returns `None` on a present row.
-        let victim = created[1];
-        {
-            let wtxn = db.statement_write_txn().unwrap();
-            {
-                let mut t = wtxn.open_statement_rows_mut().unwrap();
-                let mut m = t.get(victim.to_bytes()).unwrap().unwrap().value();
-                m.object_blob = vec![0xFF, 0xFF, 0xFF, 0xFF];
-                t.put_graph_row(&victim.to_bytes(), &m).unwrap();
-            }
-            wtxn.commit().unwrap();
-        }
+        corrupt_object_in_storage(&db, created[1]);
 
         let filter = history_filter(Some(subj), None);
         let rtxn = db.read_txn().unwrap();
