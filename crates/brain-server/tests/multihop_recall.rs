@@ -313,6 +313,21 @@ fn returned(answer: &RecallResponseFrame, source: u128) -> bool {
     answer.memories.iter().any(|hit| hit.memory_id == source)
 }
 
+fn admitted_sources(answer: &RecallResponseFrame, lane: RecallTraceLane) -> Vec<u128> {
+    let mut sources: Vec<u128> = multihop(answer)
+        .dispositions
+        .as_ref()
+        .expect("evidence dispositions")
+        .rows
+        .iter()
+        .filter(|row| row.lane == lane && row.admission == RecallTraceAdmission::Admitted)
+        .filter_map(|row| row.source_memory_id)
+        .collect();
+    sources.sort_unstable();
+    sources.dedup();
+    sources
+}
+
 fn assert_unresolved_relation(
     answer: &RecallResponseFrame,
     anchor: [u8; 16],
@@ -965,17 +980,34 @@ async fn mismatched_statement_and_graph_votes_contribute_nothing() {
     }
     assert!(answer.memories.iter().all(|hit| hit.claims.is_empty()));
 
-    // Beside words that tell memories apart, "beacon" carries no weight in any
-    // lexical match: no statement or occurrence is admitted on it, and only the
-    // memory whose own words hold a telling word ("archived") is a candidate.
-    // "routes" names the predicate of facts citing five of the seven memories,
-    // so it is as common as "beacon"; "archives" names facts of two.
+    // "routes" and "archives" each name a declared predicate, so the relation
+    // slot holds both senses and the anchor is read as their subject: the
+    // structured lanes admit exactly the anchor's facts under either sense, and
+    // a fact of another subject, the incoming fact, the unattested citation and
+    // the hidden memory contribute nothing. "beacon", in every memory, carries
+    // no lexical weight: the statement lexical lane admits nothing on it.
     let cue = "routes archives beacon";
     let answer = recall(&mut client, request(cue, 10, true)).await;
-    assert_unresolved_relation(
-        &answer,
-        orchid,
-        RecallTraceSlotResolution::Ambiguous { matches: 2 },
+    let slots = &multihop(&answer)
+        .slots
+        .as_ref()
+        .expect("planned slots")
+        .rows;
+    assert!(
+        slots.contains(&RecallTraceSlot::Subject {
+            operand: 0,
+            direction: Some(EdgeDirectionWire::Outgoing),
+            resolution: RecallTraceSlotResolution::Resolved {
+                value: RecallTraceSlotEntity(orchid),
+            },
+        }),
+        "{slots:?}"
+    );
+    assert!(
+        slots.contains(&RecallTraceSlot::Relation {
+            resolution: RecallTraceSlotResolution::Ambiguous { matches: 2 },
+        }),
+        "{slots:?}"
     );
     assert_eq!(
         answer
@@ -986,24 +1018,18 @@ async fn mismatched_statement_and_graph_votes_contribute_nothing() {
             .lexical_terms,
         brain_index::lexical_terms("archives")
     );
-    for lane in [StatementLexical, OccurrenceWalk] {
-        assert!(
-            multihop(&answer)
-                .dispositions
-                .as_ref()
-                .expect("evidence dispositions")
-                .rows
-                .iter()
-                .all(|row| row.lane != lane || row.admission != RecallTraceAdmission::Admitted),
-            "{lane:?} admitted a memory on a word every memory holds"
-        );
+    assert!(admitted_sources(&answer, StatementLexical).is_empty());
+    let mut anchor_facts = vec![matched, wrong_relation, mixed];
+    anchor_facts.sort_unstable();
+    for lane in [RecallTraceLane::ReverseIndex, OccurrenceWalk] {
+        assert_eq!(admitted_sources(&answer, lane), anchor_facts, "{lane:?}");
     }
     assert!(!returned(&answer, denied));
     for source in std::iter::once(matched).chain(rejected_sources) {
         assert_eq!(
             returned(&answer, source),
-            source == wrong_relation,
-            "{cue:?}: passage candidate {source:032x}"
+            anchor_facts.contains(&source),
+            "{cue:?}: candidate {source:032x}"
         );
     }
     assert!(answer.memories.iter().all(|hit| hit.claims.is_empty()));
