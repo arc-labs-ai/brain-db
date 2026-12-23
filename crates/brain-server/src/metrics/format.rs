@@ -269,7 +269,7 @@ fn emit_derivation_timing(out: &mut String) {
     emit_header(
         out,
         REPAIRED,
-        "Composed bindings corrected before filing: a deictic word overruling its reference label, a non-agent holder of an agent dropped.",
+        "Composed bindings corrected before filing: a non-agent holder of an agent dropped.",
         "counter",
     );
     for repair in derivation_timing::BindingRepair::ALL {

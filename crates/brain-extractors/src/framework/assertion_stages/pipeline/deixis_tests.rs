@@ -369,7 +369,7 @@ fn a_reader_is_the_declared_audience_group_and_otherwise_an_open_subject_never_a
 }
 
 #[test]
-fn a_speaker_group_is_the_declared_organization_and_otherwise_the_speaker() {
+fn a_speaker_group_is_the_declared_organization_and_otherwise_unresolved() {
     let text = "We require badges in the lab";
     let roles = json!([{"role": "subject", "quote": "We", "ref": "speaker_group"}]);
     let policy = |organization: Option<&str>| {
@@ -396,11 +396,8 @@ fn a_speaker_group_is_the_declared_organization_and_otherwise_the_speaker() {
         &[Held::Agent(CandidateSourceRole::Organization)]
     );
     let unknown = ground(text, &policy(None), vec![fact(text, roles)], &["We"]);
-    assert_eq!(
-        unknown.facts[0].as_ref().unwrap(),
-        &[Held::Agent(CandidateSourceRole::Creator)]
-    );
-    assert_eq!(unknown.unresolved, 0);
+    assert_eq!(unknown.facts[0].as_ref().unwrap(), &[]);
+    assert_eq!(unknown.unresolved, 1);
 }
 
 #[test]
@@ -550,13 +547,13 @@ fn first_person_words_bind_the_speaker_and_second_person_words_the_addressee_in_
                 {"role": "object", "quote": "the cooking show", "ref": "described"}
             ]),
         ),
-        // An attribute, a job title, with no label on the words.
+        // An attribute, a job title.
         kind_of(
             "I am a nurse",
             "work as",
             "actual",
             json!([
-                {"role": "subject", "quote": "I"},
+                {"role": "subject", "quote": "I", "ref": "speaker"},
                 {"role": "job title", "quote": "a nurse", "ref": "described"}
             ]),
         ),
@@ -627,72 +624,7 @@ fn first_person_words_bind_the_speaker_and_second_person_words_the_addressee_in_
 }
 
 #[test]
-fn a_reference_label_contradicting_deictic_words_is_overruled_and_counted() {
-    use brain_core::derivation_timing::{binding_repairs, BindingRepair};
-
-    let text = "I moved to Lyon. You adopted my cat.";
-    let source = chat(text, "Joanna", &["Nate"]);
-    let before = binding_repairs(BindingRepair::DeixisLabelOverruled);
-    let grounded = ground(
-        text,
-        &source,
-        vec![
-            fact(
-                "I moved to Lyon",
-                json!([
-                    {"role": "subject", "quote": "I", "ref": "addressee"},
-                    {"role": "destination", "quote": "Lyon", "ref": "named"}
-                ]),
-            ),
-            fact(
-                "You adopted my cat",
-                json!([
-                    {"role": "subject", "quote": "You", "ref": "named", "name": "Joanna", "kind": "person"},
-                    {"role": "object", "quote": "my cat", "ref": "described",
-                        "holder": {"quote": "my", "ref": "addressee", "name": null}}
-                ]),
-            ),
-        ],
-        &["Lyon"],
-    );
-    let roles = |index: usize| grounded.facts[index].as_ref().unwrap();
-    assert_eq!(roles(0)[0], Held::Agent(CandidateSourceRole::Creator));
-    assert_eq!(roles(1)[0], Held::Agent(CandidateSourceRole::Audience));
-    assert_eq!(
-        grounded.holders,
-        [CandidateEntityRef::Source(CandidateSourceRole::Creator)]
-    );
-    assert!(
-        binding_repairs(BindingRepair::DeixisLabelOverruled) - before >= 3,
-        "each contradicted label is counted"
-    );
-}
-
-#[test]
-fn deictic_words_with_no_declared_speaker_bind_no_one_whatever_their_label_names() {
-    let text = "I paid the rent";
-    let anonymous = source(text, None, &[], Vec::new(), UtteranceParts::default());
-    let grounded = ground(
-        text,
-        &anonymous,
-        vec![fact(
-            text,
-            json!([
-                {"role": "subject", "quote": "I", "ref": "named", "name": "Nate", "kind": "person"},
-                {"role": "object", "quote": "the rent", "ref": "described"}
-            ]),
-        )],
-        &["I"],
-    );
-    assert_eq!(
-        grounded.facts[0].as_ref().unwrap(),
-        &[Held::Literal("the rent".into())]
-    );
-    assert_eq!(grounded.unresolved, 1);
-}
-
-#[test]
-fn words_that_are_no_deictic_form_keep_the_composers_label() {
+fn a_named_label_binds_the_named_referent() {
     let text = "Nate moved to Lyon";
     let source = chat(text, "Joanna", &["Nate"]);
     let grounded = ground(

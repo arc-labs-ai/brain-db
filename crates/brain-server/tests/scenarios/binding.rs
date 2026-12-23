@@ -1,8 +1,6 @@
-//! Who a stored claim binds is decided by Brain at write, not taken from the
-//! composer's labels:
+//! Who a stored claim binds is decided by Brain at write, from the source's
+//! declared roles and the holding's kinds:
 //!
-//! - "I" and "my" bind the turn's speaker, whatever reference label the
-//!   composer gave them; a contradicted label is counted.
 //! - "I" with no declared speaker binds no one: the fact files no claim and
 //!   counts as unbound.
 //! - A thing never holds a person ("Writing holds Joanna"), while a thing
@@ -84,40 +82,6 @@ async fn a_thing_never_holds_a_person_while_a_thing_still_holds_its_parts() {
         .metric(REPAIRS, "repair=\"holding_dropped_non_agent_holder\"")
         .await;
     assert!(after > before, "the dropped holding is counted");
-    lab.stop().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn first_person_words_bind_the_speaker_even_when_the_label_names_the_addressee() {
-    let mut lab = Lab::boot(Setup::default()).await;
-    let before = lab
-        .metric(REPAIRS, "repair=\"deixis_label_overruled\"")
-        .await;
-    lab.write(
-        &Memory::new("I adopted a dog last week.")
-            .turn("Joanna", "Nate")
-            .said_on("2022-04-03"),
-        &Composition::new()
-            .fact(
-                Fact::new("I adopted a dog", "adopt", "take into one's home")
-                    .subject(labelled("I", "addressee"))
-                    .object(thing("a dog", "dog")),
-            )
-            .name("dog", Kind::Thing),
-    )
-    .await
-    .settled();
-    let joanna = lab.entity("Joanna").await.entity_id;
-    let nate = lab.entity("Nate").await.entity_id;
-    assert_eq!(lab.claims_of(joanna).await.len(), 1, "the speaker adopted");
-    assert!(
-        lab.claims_of(nate).await.is_empty(),
-        "the addressee did not"
-    );
-    let after = lab
-        .metric(REPAIRS, "repair=\"deixis_label_overruled\"")
-        .await;
-    assert!(after > before, "the overruled label is counted");
     lab.stop().await;
 }
 

@@ -88,13 +88,6 @@ pub fn bind(
 ) {
     let labels = input.schema().detection_labels();
     let text = input.memory_text();
-    let reference_words = super::identity::reference_words(input);
-    // A reference word ("he", "them", "my brother") is no referent: it names
-    // no entity, however a detector or the composer labels it.
-    let refers = |span: Span| {
-        span.slice(text)
-            .is_ok_and(|surface| reference_words.is_some_and(|words| words.is_reference(surface)))
-    };
     let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
     let typed_spans: HashSet<_> = findings
         .as_slice()
@@ -110,7 +103,7 @@ pub fn bind(
         .as_slice()
         .iter()
         .filter(|hit| labels.kind(hit.label) == Some(LabelGroupKind::Entity))
-        .filter(|hit| !deictic.covers(hit.span) && !refers(hit.span))
+        .filter(|hit| !deictic.covers(hit.span))
         .filter(|hit| {
             labels
                 .get(hit.label)
@@ -132,7 +125,7 @@ pub fn bind(
         names
             .iter()
             .filter(|name| !detected.contains(&(name.span.start(), name.span.end())))
-            .filter(|name| !deictic.covers(name.span) && !refers(name.span))
+            .filter(|name| !deictic.covers(name.span))
             .filter(|name| {
                 name.label
                     .is_none_or(|label| labels.kind(label) == Some(LabelGroupKind::Entity))

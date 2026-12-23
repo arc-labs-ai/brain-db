@@ -3021,35 +3021,6 @@ fn a_pro_form_holder_binds_the_name_an_earlier_turn_spells() {
 }
 
 #[test]
-fn a_kinship_word_or_pronoun_never_holds_and_the_fact_keeps_its_role() {
-    // Family chat and a ward note: "my brother" and "her" name no one by
-    // themselves, so neither becomes a holder entity.
-    let text = "My brother's car broke down. Her chart was updated.";
-    let output = fixture(
-        text,
-        json!({"assertions": [
-            fact_with_roles("My brother's car broke down", json!([
-                {"role": "subject", "quote": "My brother's car", "ref": "described", "class": "car",
-                    "holder": {"quote": "My brother", "ref": "described", "name": "brother"}}
-            ])),
-            fact_with_roles("Her chart was updated", json!([
-                {"role": "subject", "quote": "Her chart", "ref": "described", "class": "chart",
-                    "holder": {"quote": "Her", "ref": "described", "name": "Her"}}
-            ])),
-        ]}),
-    );
-    assert!(rejections(&output).is_empty(), "{:?}", rejections(&output));
-    for index in 0..2 {
-        let fact = decoded(&output, index);
-        assert_eq!(fact.holders().count(), 0, "fact {index}");
-        assert!(
-            fact.fields().next().is_some(),
-            "fact {index} keeps its role"
-        );
-    }
-}
-
-#[test]
 fn a_holder_outside_its_filler_holding_itself_or_naming_no_one_is_dropped_and_the_fact_kept() {
     let text =
         "Omar sold the boat. Leah waved. His car broke. Your plan worked. Omar fixed the boat.";

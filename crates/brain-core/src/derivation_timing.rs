@@ -171,7 +171,8 @@ static SAFETY_NET_RUNS: AtomicU64 = AtomicU64::new(0);
 static PROVIDER_THROTTLES: AtomicU64 = AtomicU64::new(0);
 static UNCITED_RESTATEMENTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static MISFILED_OBJECTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-static BINDING_REPAIRS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static BINDING_REPAIRS: [AtomicU64; BindingRepair::ALL.len()] =
+    [const { AtomicU64::new(0) }; BindingRepair::ALL.len()];
 static CLAIMS_UNBOUND: AtomicU64 = AtomicU64::new(0);
 
 /// How a memory composed again for stating an offered cell's value without
@@ -226,10 +227,6 @@ impl MisfiledObject {
 /// A composed binding Brain corrects before filing a fact.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BindingRepair {
-    /// A role's or holder's words are a person-deictic form ("I", "your")
-    /// whose person the composer's reference label contradicts; the words
-    /// decide who they refer to.
-    DeixisLabelOverruled,
     /// A holding whose holder is recorded as a non-agent kind (a thing, a
     /// place) and whose held referent is an agent ("Writing holds Joanna")
     /// is not filed.
@@ -237,15 +234,11 @@ pub enum BindingRepair {
 }
 
 impl BindingRepair {
-    pub const ALL: [Self; 2] = [
-        Self::DeixisLabelOverruled,
-        Self::HoldingDroppedNonAgentHolder,
-    ];
+    pub const ALL: [Self; 1] = [Self::HoldingDroppedNonAgentHolder];
 
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::DeixisLabelOverruled => "deixis_label_overruled",
             Self::HoldingDroppedNonAgentHolder => "holding_dropped_non_agent_holder",
         }
     }
