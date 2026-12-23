@@ -17,6 +17,8 @@ serde.workspace = true
 smallvec.workspace = true
 # Creator names fold to NFC before exact matching.
 unicode-normalization.workspace = true
+# Whole-word judgements follow Unicode word segmentation (UAX #29).
+unicode-segmentation = "1.13.2"
 
 [dev-dependencies]
 proptest.workspace = true

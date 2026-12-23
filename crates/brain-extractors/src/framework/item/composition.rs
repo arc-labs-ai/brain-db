@@ -24,9 +24,9 @@ use brain_core::nodes::{
     StructuralSlot, STATED_TIME_VALUE,
 };
 use brain_core::time::Span;
+use brain_core::{stands_as_words, stands_as_words_by};
 use serde::Deserialize;
 use serde_json::Value;
-use unicode_segmentation::UnicodeSegmentation;
 
 use deixis::{Reference, Resolution};
 
@@ -361,30 +361,6 @@ fn whole_word_occurrences<'a>(
             .then(|| Span::new(u32::try_from(from).ok()?, u32::try_from(to).ok()?).ok())
             .flatten()
     })
-}
-
-/// Whether `text[from..to]` stands as whole words: neither end cuts through a
-/// word of `text`.
-/// - "Mariah" holds `Maria` → no; "Maria's" → yes.
-/// - "マリア・ロペスは" holds `マリア・ロペス` → yes; the particle is its own word.
-fn stands_as_words(text: &str, from: usize, to: usize) -> bool {
-    let before = text[..from].chars().next_back();
-    let after = text[to..].chars().next();
-    !cuts_word(text, from, before, char::is_alphanumeric)
-        && !cuts_word(text, to, after, char::is_alphanumeric)
-}
-
-/// Whether a span edge at byte `at` of `text` cuts through a word: the
-/// character `outside` the edge is a `word` character and Unicode word
-/// segmentation (UAX #29) places no boundary at `at`. Scripts written without
-/// spaces separate their words by these boundaries, not by spacing.
-fn cuts_word(text: &str, at: usize, outside: Option<char>, word: fn(char) -> bool) -> bool {
-    outside.is_some_and(word)
-        && !text
-            .split_word_bound_indices()
-            .map(|(start, _)| start)
-            .take_while(|start| *start <= at)
-            .any(|start| start == at)
 }
 
 /// The proposed questions whose answer quotes are found in the window, at most
@@ -869,11 +845,9 @@ impl Fact {
             .filter(|quote| !quote.normalized())
             .map(|quote| quote.span())
             .filter(|surface| {
-                let word = |ch: char| ch.is_alphanumeric() || ch == '_';
                 let start = surface.start() as usize - span.start() as usize;
                 let end = surface.end() as usize - span.start() as usize;
-                !cuts_word(text, start, text[..start].chars().next_back(), word)
-                    && !cuts_word(text, end, text[end..].chars().next(), word)
+                stands_as_words_by(text, start, end, |ch| ch.is_alphanumeric() || ch == '_')
             });
         let surface_text = surface
             .and_then(|span| span.slice(input.memory_text()).ok())
