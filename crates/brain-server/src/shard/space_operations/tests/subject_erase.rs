@@ -413,7 +413,7 @@ fn warm_memory_index_retirement_before_link_wal() {
         let (one, two) = (fixture.memory(1), fixture.memory(2));
         encode_as(&fixture, &owner, &drain, first, Some(ALICE), 1, 1).await;
         encode_as(&fixture, &owner, &drain, first, Some(BOB), 2, 2).await;
-        let policy = SpaceLinkPolicy::new(Some(AutoEdgePolicy::new(3, 0.5).unwrap()), None);
+        let policy = SpaceLinkPolicy::new(Some(AutoEdgePolicy::new(3).unwrap()), None);
 
         let SpaceLinkProposal::Planned(stale) = owner
             .clone()
@@ -549,7 +549,7 @@ fn warm_memory_index_restore_stales_an_older_proposal() {
         encode_as(&fixture, &owner, &drain, first, Some(ALICE), 1, 1).await;
         encode_as(&fixture, &owner, &drain, first, Some(ALICE), 2, 2).await;
         encode_as(&fixture, &owner, &drain, first, Some(ALICE), 3, 3).await;
-        let policy = SpaceLinkPolicy::new(Some(AutoEdgePolicy::new(3, 0.5).unwrap()), None);
+        let policy = SpaceLinkPolicy::new(Some(AutoEdgePolicy::new(3).unwrap()), None);
         let key = SlotKey::new(fixture.namespace, first.space()).unwrap();
         let vectors = Arc::clone(
             owner
@@ -665,7 +665,7 @@ async fn link_pass(
     let limit = NonZeroUsize::new(16).unwrap();
     let sources = owner.clone().link_sources(target, limit).await.unwrap();
     assert_eq!(sources, expected);
-    let policy = SpaceLinkPolicy::new(Some(AutoEdgePolicy::new(3, 0.5).unwrap()), None);
+    let policy = SpaceLinkPolicy::new(Some(AutoEdgePolicy::new(3).unwrap()), None);
     let SpaceLinkProposal::Planned(batch) = owner
         .clone()
         .propose_links(target, sources, policy)

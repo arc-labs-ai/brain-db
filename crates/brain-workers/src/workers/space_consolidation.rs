@@ -15,8 +15,10 @@
 //! A candidate is an active `Episodic` memory of the space that is not yet
 //! consolidated: no active `Consolidated` memory of the space holds a
 //! `DerivedFrom` edge to it. Two candidates of the same subject are linked
-//! when each is among the other's [`MUTUAL_NEIGHBOURS`] strongest `SimilarTo`
-//! peers and their edge weighs at least [`CONSOLIDATION_SIMILARITY_MIN`].
+//! when each is among the other's [`MUTUAL_NEIGHBOURS`] strongest related
+//! `SimilarTo` peers: peers whose edge weight the generation's memory-text
+//! calibration of the memory's embedding model judges related. While that
+//! calibration is cold a memory has no related peer and forms no cluster.
 //! Links join clusters strongest first; a link that would grow a cluster past
 //! [`MAX_CLUSTER_SOURCES`] is skipped. A cluster of at least
 //! [`MIN_CLUSTER_SOURCES`] that holds a loaded memory is consolidated.
@@ -61,13 +63,14 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use brain_core::derivation_timing::{
     Cycle as StageCycle, Outcome as TimingOutcome, Sample as StageSample, Stage as TimingStage,
 };
+use brain_core::similarity_calibration::{SimilarityCalibration, SimilarityPopulation};
 use brain_core::{EdgeKind, EdgeKindRef, MemoryId, MemoryKind, NodeRef, RequestId, SubjectId};
 use brain_metadata::tables::edge::{
     range_bounds, EdgeData, EdgeKey, EdgeOpError, EDGES_REVERSE_TABLE, EDGES_TABLE,
 };
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::tables::scope::RowScope;
-use brain_metadata::{CONSOLIDATION_SIMILARITY_MIN, MAX_SIMILAR_TO_DEGREE};
+use brain_metadata::{read_calibration, SimilarityCalibrationError, MAX_SIMILAR_TO_DEGREE};
 use brain_storage::SpaceIdentity;
 use redb::{ReadOnlyTable, ReadTransaction, ReadableTable};
 use tracing::{debug, info, warn};
@@ -132,8 +135,8 @@ impl SimilarPeer {
     }
 }
 
-/// A memory that can be consolidated: its subject and its `SimilarTo` peers,
-/// strongest first, ties in memory-id order.
+/// A memory that can be consolidated: its subject and its related `SimilarTo`
+/// peers, strongest first, ties in memory-id order.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Candidate {
     subject: Option<SubjectId>,
@@ -159,13 +162,9 @@ impl Candidate {
         Self { subject, similar }
     }
 
-    /// The [`MUTUAL_NEIGHBOURS`] strongest peers that weigh at least
-    /// [`CONSOLIDATION_SIMILARITY_MIN`].
+    /// The [`MUTUAL_NEIGHBOURS`] strongest peers.
     fn nearest(&self) -> impl Iterator<Item = &SimilarPeer> {
-        self.similar
-            .iter()
-            .take(MUTUAL_NEIGHBOURS)
-            .filter(|link| link.weight >= CONSOLIDATION_SIMILARITY_MIN)
+        self.similar.iter().take(MUTUAL_NEIGHBOURS)
     }
 
     fn is_nearest(&self, peer: MemoryId) -> bool {
@@ -188,18 +187,32 @@ pub enum ConsolidationFacts {
 /// (the edge is symmetric, so every peer is an outgoing row), and at most
 /// [`INCOMING_READ_CAP`] incoming `DerivedFrom` edges. A memory with more
 /// incoming `DerivedFrom` edges than that is read as ineligible.
-pub struct ConsolidationReader {
+pub struct ConsolidationReader<'t> {
+    txn: &'t ReadTransaction,
     scope: RowScope,
     memories: ReadOnlyTable<[u8; 16], MemoryMetadata>,
     edges: ReadOnlyTable<&'static [u8], EdgeData>,
     reverse: ReadOnlyTable<&'static [u8], EdgeData>,
+    /// Each embedding model's memory-text calibration once read.
+    calibrations: std::cell::RefCell<BTreeMap<[u8; 16], SimilarityCalibration>>,
 }
 
-impl ConsolidationReader {
+/// A consolidation snapshot read that failed.
+#[derive(Debug, thiserror::Error)]
+pub enum ConsolidationReadError {
+    #[error(transparent)]
+    Edge(#[from] EdgeOpError),
+    #[error(transparent)]
+    Calibration(#[from] SimilarityCalibrationError),
+}
+
+impl<'t> ConsolidationReader<'t> {
     /// # Errors
     /// The snapshot's memory or edge tables cannot be opened.
-    pub fn open(txn: &ReadTransaction, scope: RowScope) -> Result<Self, EdgeOpError> {
+    pub fn open(txn: &'t ReadTransaction, scope: RowScope) -> Result<Self, EdgeOpError> {
         Ok(Self {
+            txn,
+            calibrations: std::cell::RefCell::new(BTreeMap::new()),
             scope,
             memories: txn.open_table(MEMORIES_TABLE)?,
             edges: txn.open_table(EDGES_TABLE)?,
@@ -209,17 +222,37 @@ impl ConsolidationReader {
 
     /// # Errors
     /// A table read fails or an edge key is corrupt.
-    pub fn facts(&self, memory: MemoryId) -> Result<ConsolidationFacts, EdgeOpError> {
+    pub fn facts(&self, memory: MemoryId) -> Result<ConsolidationFacts, ConsolidationReadError> {
         let Some(row) = self.active(memory)? else {
             return Ok(ConsolidationFacts::Ineligible);
         };
         if row.kind() != Ok(MemoryKind::Episodic) || self.consolidated(memory)? != Some(false) {
             return Ok(ConsolidationFacts::Ineligible);
         }
+        let calibration = self.calibration(row.embedding_model_fp)?;
+        let similar = self
+            .similar(memory)?
+            .into_iter()
+            .filter(|peer| calibration.related(peer.weight))
+            .collect();
         Ok(ConsolidationFacts::Candidate(Candidate::new(
             row.subject(),
-            self.similar(memory)?,
+            similar,
         )))
+    }
+
+    fn calibration(
+        &self,
+        model: [u8; 16],
+    ) -> Result<SimilarityCalibration, SimilarityCalibrationError> {
+        if let Some(calibration) = self.calibrations.borrow().get(&model) {
+            return Ok(calibration.clone());
+        }
+        let calibration = read_calibration(self.txn, model, SimilarityPopulation::MemoryText)?;
+        self.calibrations
+            .borrow_mut()
+            .insert(model, calibration.clone());
+        Ok(calibration)
     }
 
     /// The memory's row when it is an active memory of the scope.

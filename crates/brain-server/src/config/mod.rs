@@ -1132,10 +1132,10 @@ impl WorkersConfig {
     ///
     /// # Errors
     /// Refuses an enabled `auto_edge` whose `top_k` is outside
-    /// `1..=MAX_SIMILAR_PER_SOURCE` or whose `similarity_threshold` is not in
-    /// `(0, 1]`, and an enabled `temporal_edge` whose `window_seconds` is zero,
-    /// whose `weight_min` is not in `(0, 1)` or whose `topical_threshold` is
-    /// not in `[0, 1]`.
+    /// `1..=MAX_SIMILAR_PER_SOURCE`, and an enabled `temporal_edge` whose
+    /// `window_seconds` is zero or whose `weight_min` is not in `(0, 1)`. Which
+    /// cosines are similar is decided by each space's own calibration, never
+    /// by a configured cut.
     pub fn space_link_policy(&self) -> Result<brain_metadata::SpaceLinkPolicy, ConfigError> {
         let invalid = |section: &str, error: brain_metadata::SpaceLinkInvalid| {
             ConfigError::Invariant(format!("workers.{section}: {error}"))
@@ -1144,11 +1144,8 @@ impl WorkersConfig {
             .auto_edge
             .enabled
             .then(|| {
-                brain_metadata::AutoEdgePolicy::new(
-                    self.auto_edge.top_k,
-                    self.auto_edge.similarity_threshold,
-                )
-                .map_err(|error| invalid("auto_edge", error))
+                brain_metadata::AutoEdgePolicy::new(self.auto_edge.top_k)
+                    .map_err(|error| invalid("auto_edge", error))
             })
             .transpose()?;
         let temporal = self
@@ -1158,7 +1155,6 @@ impl WorkersConfig {
                 brain_metadata::TemporalEdgePolicy::new(
                     self.temporal_edge.window_seconds,
                     self.temporal_edge.weight_min,
-                    self.temporal_edge.topical_threshold,
                     self.temporal_edge.cross_session,
                 )
                 .map_err(|error| invalid("temporal_edge", error))
@@ -3362,18 +3358,17 @@ key_env = "BRAIN_TEST_EMBEDDER_KEY"
     #[test]
     fn space_link_policy_resolves_both_edge_sections() {
         let cfg: FrameReclaimTestConfig = toml::from_str(
-            "[workers.auto_edge]\ntop_k = 3\nsimilarity_threshold = 0.9\n\
+            "[workers.auto_edge]\ntop_k = 3\n\
              [workers.temporal_edge]\nwindow_seconds = 60\nweight_min = 0.2\n\
-             topical_threshold = 0.5\ncross_session = true\n",
+             cross_session = true\n",
         )
         .unwrap();
         let policy = cfg.workers.space_link_policy().unwrap();
         let auto = policy.auto().expect("auto_edge is enabled");
-        assert_eq!((auto.top_k(), auto.threshold()), (3, 0.9));
+        assert_eq!(auto.top_k(), 3);
         let temporal = policy.temporal().expect("temporal_edge is enabled");
         assert_eq!(temporal.window_nanos(), 60_000_000_000);
         assert_eq!(temporal.weight_min(), 0.2);
-        assert_eq!(temporal.topical(), 0.5);
         assert!(temporal.cross_session());
 
         let defaults = WorkersConfig::default().space_link_policy().unwrap();
@@ -3401,19 +3396,11 @@ key_env = "BRAIN_TEST_EMBEDDER_KEY"
         for (document, section) in [
             ("[workers.auto_edge]\ntop_k = 9\n", "workers.auto_edge"),
             (
-                "[workers.auto_edge]\nsimilarity_threshold = 0.0\n",
-                "workers.auto_edge",
-            ),
-            (
                 "[workers.temporal_edge]\nwindow_seconds = 0\n",
                 "workers.temporal_edge",
             ),
             (
                 "[workers.temporal_edge]\nweight_min = 1.0\n",
-                "workers.temporal_edge",
-            ),
-            (
-                "[workers.temporal_edge]\ntopical_threshold = 1.5\n",
                 "workers.temporal_edge",
             ),
         ] {

@@ -142,6 +142,8 @@ pub enum ResidentSpaceRecordsError {
     #[error(transparent)]
     Claim(#[from] SpaceClaimError),
     #[error(transparent)]
+    Calibration(#[from] brain_metadata::SimilarityCalibrationError),
+    #[error(transparent)]
     Derivation(#[from] SpaceDerivationError),
     #[error(transparent)]
     Edit(#[from] SpaceEditError),

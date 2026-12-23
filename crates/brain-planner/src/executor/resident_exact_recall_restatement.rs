@@ -2,19 +2,17 @@ use std::collections::HashMap;
 
 use brain_core::nodes::statement::{Statement, StatementObject, SubjectRef};
 use brain_core::nodes::CreatedAt;
+use brain_core::similarity_calibration::{SimilarityCalibration, SimilarityPopulation};
 use brain_core::{EdgeKind, EdgeKindRef, MemoryId, NodeRef};
 use brain_metadata::statement::evidence::read_memory_statements_page;
 use brain_metadata::tables::edge::{range_bounds, EdgeData, EdgeKey, EdgeOpError, EDGES_TABLE};
-use brain_metadata::{RowScope, MAX_SIMILAR_TO_DEGREE};
+use brain_metadata::tables::memory::MEMORIES_TABLE;
+use brain_metadata::{read_calibration, RowScope, MAX_SIMILAR_TO_DEGREE};
 use redb::ReadableTable;
 
 use super::{RecallResult, RecallTxnOverlay, ResidentSpaceRecordsError};
 
 type EdgeTable = redb::ReadOnlyTable<&'static [u8], EdgeData>;
-
-/// The least stored `SimilarTo` weight (the text-vector cosine the link stage
-/// measured at write time) at which one memory can restate another.
-pub const RESTATEMENT_SIMILARITY_MIN: f32 = 0.95;
 
 /// The most claims of one memory compared; a memory evidencing more is never
 /// judged a restatement.
@@ -44,8 +42,10 @@ impl Utterance {
     }
 }
 
-/// A memory restates a page hit when a stored `SimilarTo` link of at least
-/// [`RESTATEMENT_SIMILARITY_MIN`] joins them, one speaker said both at one
+/// A memory restates a page hit when a stored `SimilarTo` link whose weight
+/// (the text-vector cosine the link stage measured at write time) the
+/// generation's calibration of the memory's embedding model judges related
+/// joins them, one speaker said both at one
 /// stated time, and both evidence the same non-empty set of claims. A pair
 /// whose claims differ in any value or polarity, or that names a
 /// claim only one of them evidences, is two pieces of evidence; so is a pair
@@ -59,6 +59,8 @@ pub struct Restatements {
     edges: Option<EdgeTable>,
     /// Each memory's claims once read; `None` when they are not comparable.
     claims: HashMap<MemoryId, Option<Vec<Statement>>>,
+    /// Each embedding model's memory-text calibration once read.
+    calibrations: HashMap<[u8; 16], SimilarityCalibration>,
 }
 
 impl Restatements {
@@ -68,6 +70,7 @@ impl Restatements {
             as_of,
             edges: None,
             claims: HashMap::new(),
+            calibrations: HashMap::new(),
         }
     }
 
@@ -105,14 +108,34 @@ impl Restatements {
         Ok(false)
     }
 
-    /// The memories `id` holds a `SimilarTo` link of at least
-    /// [`RESTATEMENT_SIMILARITY_MIN`] to.
+    /// The memories `id` holds a `SimilarTo` link to whose weight the
+    /// calibration of `id`'s embedding model judges related; none while it is
+    /// cold or `id` has no row.
     fn similar_peers(
         &mut self,
         txn: &redb::ReadTransaction,
         overlay: Option<&RecallTxnOverlay>,
         id: MemoryId,
     ) -> RecallResult<Vec<MemoryId>> {
+        let model = {
+            let memories = txn
+                .open_table(MEMORIES_TABLE)
+                .map_err(ResidentSpaceRecordsError::from)?;
+            let row = memories
+                .get(id.to_be_bytes())
+                .map_err(ResidentSpaceRecordsError::from)?;
+            match row {
+                Some(row) => row.value().embedding_model_fp,
+                None => return Ok(Vec::new()),
+            }
+        };
+        let calibration = match self.calibrations.entry(model) {
+            std::collections::hash_map::Entry::Occupied(held) => held.into_mut(),
+            std::collections::hash_map::Entry::Vacant(slot) => slot.insert(
+                read_calibration(txn, model, SimilarityPopulation::MemoryText)
+                    .map_err(ResidentSpaceRecordsError::from)?,
+            ),
+        };
         let edges = match &mut self.edges {
             Some(table) => table,
             slot => slot.insert(
@@ -134,7 +157,7 @@ impl Restatements {
                 continue;
             };
             if key.from != anchor
-                || data.value().weight < RESTATEMENT_SIMILARITY_MIN
+                || !calibration.related(data.value().weight)
                 || overlay
                     .is_some_and(|overlay| overlay.unlink_matches(id, EdgeKind::SimilarTo, peer))
             {

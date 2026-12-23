@@ -82,6 +82,8 @@ pub enum SpaceVectorsError {
     EntityVectors(#[from] SpaceEntityVectorsError),
     #[error(transparent)]
     Link(#[from] SpaceLinkInvalid),
+    #[error(transparent)]
+    Calibration(#[from] brain_metadata::SimilarityCalibrationError),
     #[error("memory table: {0}")]
     Table(#[from] redb::TableError),
     #[error("memory storage: {0}")]
@@ -1149,6 +1151,26 @@ pub mod fixture {
             txn.commit().unwrap();
         }
 
+        /// Store a full [`brain_core::similarity_calibration::SAMPLE`] of
+        /// memory-text pairs under `model` whose bar lies just below
+        /// `least_related`, so exactly the cosines at or above it are related.
+        pub fn calibrate(&self, model: [u8; 16], least_related: f32) {
+            use brain_core::similarity_calibration::{SimilarityPopulation, SAMPLE};
+            let bar = f32::from_bits(least_related.to_bits() - 1);
+            let samples: Vec<_> = (0..SAMPLE as u64)
+                .map(|draw| brain_metadata::PairSample::new(bar, draw))
+                .collect();
+            let txn = self.db.write_txn().unwrap();
+            brain_metadata::observe_calibration(
+                &txn,
+                model,
+                SimilarityPopulation::MemoryText,
+                &samples,
+            )
+            .unwrap();
+            txn.commit().unwrap();
+        }
+
         /// Mark memory `slot` forgotten, leaving its row and timeline entry.
         pub fn forget(&self, slot: u64) {
             self.set_active(slot, false);
@@ -1366,7 +1388,7 @@ mod tests {
         let g = Arc::new(Generation::new(1));
         g.add(&[Memory::new(1, axis(0)), Memory::new(2, axis(0))]);
         let v = vectors(&g);
-        let policy = SpaceLinkPolicy::new(Some(AutoEdgePolicy::new(3, 0.5).unwrap()), None);
+        let policy = SpaceLinkPolicy::new(Some(AutoEdgePolicy::new(3).unwrap()), None);
         let revision = v.memory_revision().unwrap();
 
         let stale = g.snapshot(|snapshot| {
@@ -1432,6 +1454,7 @@ mod tests {
 
         let g = Generation::new(1);
         g.add(&[Memory::new(1, axis(0)), Memory::new(2, axis(0))]);
+        g.calibrate(MODEL, 0.8);
         let v = vectors(&g);
         assert_eq!(warm_memories_fully(&g, &v), [WarmStep::Warm]);
 
@@ -1441,7 +1464,7 @@ mod tests {
         assert_eq!(v.memory_state(), WarmState::Warm { rows: 1 });
 
         let old_revision = v.memory_revision().unwrap();
-        let policy = SpaceLinkPolicy::new(Some(AutoEdgePolicy::new(3, 0.5).unwrap()), None);
+        let policy = SpaceLinkPolicy::new(Some(AutoEdgePolicy::new(3).unwrap()), None);
         g.snapshot(|stale| {
             assert!(!stale.memory(id(1)).unwrap().unwrap().is_active());
             let change = v.begin_memory_change();

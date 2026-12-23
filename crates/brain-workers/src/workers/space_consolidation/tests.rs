@@ -139,14 +139,6 @@ fn clusters_need_mutual_strong_neighbours() {
     .plan();
     assert!(plan.clusters().is_empty());
 
-    // A mutual pair below the consolidation weight does not cluster.
-    let plan = graph(
-        &[1],
-        vec![(1, candidate(&[(2, 0.85)])), (2, candidate(&[(1, 0.85)]))],
-    )
-    .plan();
-    assert!(plan.clusters().is_empty());
-
     // A mutual strong pair clusters even when only one end was loaded.
     let plan = graph(
         &[1],
@@ -175,7 +167,7 @@ fn ineligible_memories_never_cluster() {
 fn graph_reads_loaded_memories_and_their_nearest_neighbours_once() {
     let reads = RefCell::new(Vec::new());
     let nodes: BTreeMap<MemoryId, ConsolidationFacts> = [
-        (mem(1), candidate(&[(2, 0.95), (3, 0.5)])),
+        (mem(1), candidate(&[(2, 0.95)])),
         (mem(2), candidate(&[(1, 0.95)])),
         (mem(4), ConsolidationFacts::Ineligible),
     ]
@@ -191,7 +183,7 @@ fn graph_reads_loaded_memories_and_their_nearest_neighbours_once() {
         )
     })
     .unwrap();
-    // The weak peer 3 is never read, and 2 is read once.
+    // Only related peers are candidates' neighbours; 2 is read once.
     assert_eq!(*reads.borrow(), vec![1, 2, 4]);
     assert_eq!(graph.loaded(), &[mem(1), mem(2), mem(4)]);
 }
@@ -348,6 +340,40 @@ fn put(db: &MetadataDb, rows: &[MemoryMetadata], edges: &[(u64, EdgeKind, u64, f
     wtxn.commit().unwrap();
 }
 
+/// A full calibration of the rows' model whose bar lies just below
+/// `least_related`.
+fn calibrate(db: &MetadataDb, least_related: f32) {
+    use brain_core::similarity_calibration::{SimilarityPopulation, SAMPLE};
+    let bar = f32::from_bits(least_related.to_bits() - 1);
+    let samples: Vec<_> = (0..SAMPLE as u64)
+        .map(|draw| brain_metadata::PairSample::new(bar, draw))
+        .collect();
+    let wtxn = db.write_txn().unwrap();
+    brain_metadata::observe_calibration(&wtxn, [0; 16], SimilarityPopulation::MemoryText, &samples)
+        .unwrap();
+    wtxn.commit().unwrap();
+}
+
+#[test]
+fn reader_relates_only_peers_above_the_calibrated_bar() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = MetadataDb::open(dir.path().join("records.redb")).unwrap();
+    put(
+        &db,
+        &[
+            row(mem(1), MemoryKind::Episodic, 1),
+            row(mem(2), MemoryKind::Episodic, 1),
+            row(mem(3), MemoryKind::Episodic, 1),
+        ],
+        &[
+            (1, EdgeKind::SimilarTo, 2, 0.85),
+            (1, EdgeKind::SimilarTo, 3, 0.95),
+        ],
+    );
+    calibrate(&db, 0.9);
+    assert_eq!(read_facts(&db, 1), candidate(&[(3, 0.95)]));
+}
+
 fn read_facts(db: &MetadataDb, slot: u64) -> ConsolidationFacts {
     let rtxn = db.read_txn().unwrap();
     let reader =
@@ -380,7 +406,10 @@ fn reader_finds_candidates_and_skips_consolidated_sources() {
             (1, EdgeKind::DerivedFrom, 3, 1.0),
         ],
     );
-    // Both SimilarTo edges of 1 are read, strongest first.
+    // While the calibration is cold no peer is related.
+    assert_eq!(read_facts(&db, 1), candidate(&[]));
+    calibrate(&db, 0.9);
+    // Both related SimilarTo edges of 1 are read, strongest first.
     assert_eq!(read_facts(&db, 1), candidate(&[(3, 0.95), (2, 0.9)]));
     // 2 derives into an active Consolidated memory.
     assert_eq!(read_facts(&db, 2), ConsolidationFacts::Ineligible);

@@ -69,9 +69,9 @@ where
     panic!("the background seat never freed");
 }
 
-/// Similarity links only: the three nearest at cosine 0.5 or more.
+/// Similarity links only: the three nearest the space's calibration relates.
 fn similarity_only() -> SpaceLinkPolicy {
-    SpaceLinkPolicy::new(Some(AutoEdgePolicy::new(3, 0.5).unwrap()), None)
+    SpaceLinkPolicy::new(Some(AutoEdgePolicy::new(3).unwrap()), None)
 }
 
 #[test]

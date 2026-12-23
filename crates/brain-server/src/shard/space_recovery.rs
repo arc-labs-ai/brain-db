@@ -2570,7 +2570,7 @@ fn link_refusal(
     error: SpaceLinkError,
 ) -> MetadataSinkError {
     use brain_metadata::tables::edge::{EdgeOpError, ScopedEdgeError};
-    use brain_metadata::MemoryCountError;
+    use brain_metadata::{MemoryCountError, SimilarityCalibrationError};
 
     let detail = format!(
         "space link at lsn {} refused by generation {}: {error}",
@@ -2589,8 +2589,12 @@ fn link_refusal(
                 | MemoryCountError::Storage(_)
                 | MemoryCountError::Edge(EdgeOpError::Storage(_) | EdgeOpError::Table(_)),
             ),
+        )
+        | SpaceLinkError::Calibration(
+            SimilarityCalibrationError::Table(_) | SimilarityCalibrationError::Storage(_),
         ) => MetadataSinkError::Transient(detail),
-        SpaceLinkError::Corruption(
+        SpaceLinkError::Calibration(SimilarityCalibrationError::Corrupt(_))
+        | SpaceLinkError::Corruption(
             SpaceLinkCorruption::ConflictingRepeat
             | SpaceLinkCorruption::WrongOwner
             | SpaceLinkCorruption::ReceiptEncoding

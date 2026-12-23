@@ -27,6 +27,8 @@ use crate::plan::common::SessionScope;
 use crate::retrieval::filters::read_created_at;
 use std::cell::RefCell;
 
+use brain_core::similarity_calibration::{SimilarityCalibration, SimilarityPopulation};
+
 /// Multiplier applied to evidence that is older than the newest evidence
 /// asserting the opposite state (or whose statement has been closed /
 /// superseded). Halving rather than dropping keeps the item visible in
@@ -37,12 +39,6 @@ pub const STALE_FACTOR: f32 = 0.5;
 /// than its own evidence — the claim is the newer record, so it wins, but
 /// the disagreement still costs it a little certainty.
 pub const OLDER_CONTRADICTION_FACTOR: f32 = 0.8;
-
-/// ANN cosine at or above which one shared salient token is enough to
-/// call a hit topical (paraphrases share few surface tokens).
-const HIGH_SIM_ONE_TOKEN: f32 = 0.80;
-/// ANN cosine at or above which a hit is topical with no token overlap.
-const HIGH_SIM_NO_TOKEN: f32 = 0.90;
 
 /// Per-subject cap on the outward statement fan-out.
 const OUTWARD_STATEMENTS_PER_SUBJECT: usize = 64;
@@ -230,15 +226,15 @@ impl Profile {
         self.tokens.intersection(other).count()
     }
 
-    /// Whether a candidate with `tokens` (and ANN cosine `sim`, `0.0`
-    /// when unknown) is about the same topic.
-    fn topical(&self, tokens: &HashSet<String>, sim: f32) -> bool {
+    /// Whether a candidate with `tokens` is about the same topic: it shares
+    /// enough salient tokens, or its ANN cosine is `similar` (related by the
+    /// space's calibration; never while that is cold).
+    fn topical(&self, tokens: &HashSet<String>, similar: bool) -> bool {
         if self.tokens.is_empty() {
             return false;
         }
-        let overlap = self.overlap(tokens);
         let need = self.tokens.len().min(2);
-        overlap >= need || (overlap >= 1 && sim >= HIGH_SIM_ONE_TOKEN) || sim >= HIGH_SIM_NO_TOKEN
+        self.overlap(tokens) >= need || similar
     }
 }
 
@@ -256,8 +252,8 @@ pub enum Stance {
     Unrelated,
 }
 
-fn classify(observation: &Profile, candidate: &Profile, similarity: f32) -> Stance {
-    if !observation.topical(&candidate.tokens, similarity) {
+fn classify(observation: &Profile, candidate: &Profile, similar: bool) -> Stance {
+    if !observation.topical(&candidate.tokens, similar) {
         return Stance::Unrelated;
     }
     match (&observation.asserted, &candidate.asserted) {
@@ -375,6 +371,8 @@ pub struct StanceRows<'a> {
     scope: RowScope,
     admission: Admission<'a>,
     failure: RefCell<Option<ExecError>>,
+    /// Each embedding model's memory-text calibration once read.
+    calibrations: RefCell<HashMap<[u8; 16], SimilarityCalibration>>,
 }
 
 impl<'a> StanceRows<'a> {
@@ -384,6 +382,7 @@ impl<'a> StanceRows<'a> {
             scope,
             admission: Admission::RowScope,
             failure: RefCell::new(None),
+            calibrations: RefCell::new(HashMap::new()),
         }
     }
 
@@ -407,6 +406,7 @@ impl<'a> StanceRows<'a> {
             scope,
             admission: Admission::Sessions { ctx, sessions },
             failure: RefCell::new(None),
+            calibrations: RefCell::new(HashMap::new()),
         }
     }
 
@@ -480,6 +480,37 @@ impl<'a> StanceRows<'a> {
         ))
     }
 
+    /// Whether `memory`'s ANN cosine `sim` is related by the calibration of
+    /// its embedding model; never for a memory without a row or a cold
+    /// calibration.
+    fn similar(&self, memory: MemoryId, sim: f32) -> bool {
+        let Some(row) = scoped_memory(self.rtxn, self.scope, memory) else {
+            return false;
+        };
+        let model = row.embedding_model_fp;
+        let mut calibrations = self.calibrations.borrow_mut();
+        let calibration = match calibrations.entry(model) {
+            std::collections::hash_map::Entry::Occupied(held) => held.into_mut(),
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                match brain_metadata::read_calibration(
+                    self.rtxn,
+                    model,
+                    SimilarityPopulation::MemoryText,
+                ) {
+                    Ok(calibration) => slot.insert(calibration),
+                    Err(error) => {
+                        if self.exact_context().is_some() {
+                            self.failure
+                                .replace(Some(super::reasoning_read::read_error(error)));
+                        }
+                        return false;
+                    }
+                }
+            }
+        };
+        calibration.related(sim)
+    }
+
     fn source_stance(
         &self,
         memory: MemoryId,
@@ -487,6 +518,7 @@ impl<'a> StanceRows<'a> {
         observation: &Profile,
         sim: f32,
     ) -> (Profile, Stance) {
+        let sim = self.similar(memory, sim);
         let fallback = || {
             let profile = Profile::of(text);
             let stance = classify(observation, &profile, sim);
@@ -1018,7 +1050,7 @@ pub fn derive_claims_with(
                     || !item.asserted.as_ref().is_some_and(|other| {
                         asserted.comparable(other) && asserted.polarity != other.polarity
                     })
-                    || !claim_profile.topical(&item.tokens, 0.0)
+                    || !claim_profile.topical(&item.tokens, false)
                 {
                     continue;
                 }
@@ -1094,7 +1126,7 @@ mod tests {
             polarity: Polarity::Positive,
             recurrence: Recurrence::Single,
         });
-        assert_eq!(classify(&observation, &observation, 1.0), Stance::Supports);
+        assert_eq!(classify(&observation, &observation, true), Stance::Supports);
 
         let mut candidate = observation.clone();
         candidate.asserted = Some(AssertedStance {
@@ -1103,7 +1135,10 @@ mod tests {
             polarity: Polarity::Negative,
             recurrence: Recurrence::Single,
         });
-        assert_eq!(classify(&observation, &candidate, 1.0), Stance::Contradicts);
+        assert_eq!(
+            classify(&observation, &candidate, true),
+            Stance::Contradicts
+        );
 
         candidate.asserted = Some(AssertedStance {
             predicate: PredicateSense::Declared(brain_core::PredicateId::from(1)),
@@ -1112,11 +1147,11 @@ mod tests {
             recurrence: Recurrence::Recurring,
         });
         assert_eq!(
-            classify(&observation, &candidate, 1.0),
+            classify(&observation, &candidate, true),
             Stance::Undetermined
         );
         assert_eq!(
-            classify(&observation, &Profile::of(CONTEXT), 0.8),
+            classify(&observation, &Profile::of(CONTEXT), true),
             Stance::Undetermined
         );
     }
@@ -1133,13 +1168,13 @@ mod tests {
             obs.tokens
         );
         assert!(
-            obs.topical(&cand, 0.0),
+            obs.topical(&cand, false),
             "topical below the high-similarity gates: {:?} vs {:?}",
             obs.tokens,
             cand
         );
         assert_eq!(
-            classify(&obs, &Profile::of("東京の天気は雨です。"), 0.0),
+            classify(&obs, &Profile::of("東京の天気は雨です。"), false),
             Stance::Undetermined,
             "on topic, so not Unrelated"
         );
@@ -1151,7 +1186,7 @@ mod tests {
         // whitespace-delimited words only.
         assert!(!salient_tokens("北京").is_empty());
         let obs = Profile::of("北京的天气很好");
-        assert!(obs.topical(&salient_tokens("北京的天气不好"), 0.0));
+        assert!(obs.topical(&salient_tokens("北京的天气不好"), false));
     }
 
     #[test]
@@ -1356,5 +1391,49 @@ mod tests {
             pass.undetermined
         );
         assert_eq!(pass.unrelated, vec![a]);
+    }
+
+    /// A hit sharing no salient token is topical only when its cosine lies
+    /// above every sampled arbitrary pair of the space, and never while the
+    /// space's calibration is cold, however high the cosine.
+    #[test]
+    fn a_similarity_alone_is_topical_only_above_the_calibrated_bar() {
+        use brain_core::similarity_calibration::SAMPLE;
+        let a = MemoryId::pack(0, 3, 0);
+        let (_dir, metadata, scope) =
+            store_with(&[(a, "The billing team holds a retro every second Friday.")]);
+        let obs = Profile::of(OBS);
+        let pass = |cosine: f32| {
+            let rtxn = metadata.read_txn().expect("rtxn");
+            stance_pass(
+                &rtxn,
+                Some(&fixture_keys()),
+                scope,
+                &obs,
+                &[(a, cosine)],
+                2_000,
+            )
+            .expect("stance pass")
+        };
+        assert_eq!(
+            pass(1.0).unrelated,
+            vec![a],
+            "a cold calibration decides nothing"
+        );
+
+        let wtxn = metadata.write_txn().expect("wtxn");
+        let samples: Vec<_> = (0..SAMPLE as u64)
+            .map(|draw| brain_metadata::PairSample::new(0.4, draw))
+            .collect();
+        brain_metadata::observe_calibration(
+            &wtxn,
+            [0u8; 16],
+            SimilarityPopulation::MemoryText,
+            &samples,
+        )
+        .expect("calibrate");
+        wtxn.commit().expect("commit");
+        assert_eq!(pass(0.4).unrelated, vec![a]);
+        assert_eq!(pass(0.41).undetermined, vec![a]);
     }
 }

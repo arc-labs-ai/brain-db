@@ -4,13 +4,24 @@
 //! Planning checks the revision of its snapshot against the resident memory
 //! index. Apply rechecks edges against generation state. Only memories of
 //! the same subject are ever linked.
+//!
+//! A similarity peer is linked only when the generation's
+//! [`SimilarityPopulation::MemoryText`] calibration of the source's embedding
+//! model judges its cosine related; while that calibration is cold no
+//! similarity link is planned. Planning also measures each source's cosine to
+//! stored memories chosen by id ([`unrelated_pairs`]), which apply folds into
+//! that calibration.
 
+use std::collections::{BTreeMap, BTreeSet};
+
+use brain_core::similarity_calibration::{pair_key, SimilarityCalibration, SimilarityPopulation};
 use brain_core::{MemoryId, VECTOR_DIM};
 use brain_metadata::tables::memory::{
     space_timeline_created_at, space_timeline_key, space_timeline_memory_id,
     space_timeline_prefix_space, space_timeline_session_id, MemoryMetadata,
     MEMORIES_BY_SPACE_TIMELINE_TABLE, SPACE_TIMELINE_KEY_LEN,
 };
+use brain_metadata::{read_calibration, tables::memory::MEMORIES_TABLE};
 use brain_metadata::{
     AutoEdgePolicy, FollowedLink, LinkFailure, LinkStageOutcome, SimilarLink, SourceLinks,
     SpaceLinkBatch, SpaceLinkPolicy, SubjectDataKeys, TemporalEdgePolicy,
@@ -150,6 +161,19 @@ fn plan_at_revision(
         planned.push(None);
     }
 
+    let mut calibrations: BTreeMap<[u8; 16], SimilarityCalibration> = BTreeMap::new();
+    for (_, source) in &live {
+        let model = source.row.embedding_model_fp;
+        if let std::collections::btree_map::Entry::Vacant(slot) = calibrations.entry(model) {
+            slot.insert(read_calibration(
+                snapshot.txn(),
+                model,
+                SimilarityPopulation::MemoryText,
+            )?);
+        }
+    }
+    let with_vector = live.iter().filter(|(_, s)| s.vector.is_some()).count();
+
     let mut over_capacity = warm == WarmStep::OverCapacity;
     if policy.auto().is_some() && !over_capacity {
         let admitted: Vec<_> = live
@@ -163,14 +187,21 @@ fn plan_at_revision(
     }
 
     for (at, source) in &live {
+        let calibration = &calibrations[&source.row.embedding_model_fp];
         let (auto, similar) = match policy.auto() {
             None => (LinkStageOutcome::Failed(LinkFailure::Disabled), Vec::new()),
             Some(_) if over_capacity => (
                 LinkStageOutcome::Failed(LinkFailure::SpaceTooLarge),
                 Vec::new(),
             ),
-            Some(auto) => similar_links(snapshot, vectors, revision, auto, source)?,
+            Some(auto) => similar_links(snapshot, vectors, revision, auto, calibration, source)?,
         };
+        let draws = if calibration.deficit() == 0 {
+            1
+        } else {
+            calibration.deficit().div_ceil(with_vector.max(1))
+        };
+        let unrelated = unrelated_pairs(snapshot, source, batch, draws)?;
         let (temporal, followed) = match policy.temporal() {
             None => (LinkStageOutcome::Failed(LinkFailure::Disabled), None),
             Some(temporal) => match predecessor(snapshot, temporal, source)? {
@@ -178,9 +209,10 @@ fn plan_at_revision(
                 None => (LinkStageOutcome::Empty, None),
             },
         };
-        planned[*at] = Some(SourceLinks::new(
-            source.id, auto, similar, temporal, followed,
-        )?);
+        planned[*at] = Some(
+            SourceLinks::new(source.id, auto, similar, temporal, followed)?
+                .with_unrelated(unrelated)?,
+        );
     }
 
     let sources = sources
@@ -234,14 +266,68 @@ pub fn propose_space_links(
     })
 }
 
+/// The cosines between the source and up to `draws` distinct stored memories
+/// of its embedding model. Each draw is the first row of the memory table at
+/// or after a key spread uniformly over the table's stored key range by the
+/// source and batch ids, so a draw reads one row and the choice never depends
+/// on similarity. A drawn row that is the source, inactive, of another model
+/// or without a vector measures nothing.
+fn unrelated_pairs(
+    snapshot: &mut SpaceVectorSnapshot<'_, '_, '_>,
+    source: &Source,
+    batch: [u8; 16],
+    draws: usize,
+) -> Result<Vec<f32>, SpaceVectorsError> {
+    let Some(vector) = source.vector else {
+        return Ok(Vec::new());
+    };
+    let peers = {
+        let table = snapshot.txn().open_table(MEMORIES_TABLE)?;
+        let (Some(first), Some(last)) = (table.first()?, table.last()?) else {
+            return Ok(Vec::new());
+        };
+        let low = u128::from_be_bytes(first.0.value());
+        let span = u128::from_be_bytes(last.0.value()) - low;
+        let mut peers = Vec::with_capacity(draws);
+        for index in (0u32..).take(draws) {
+            let drawn = u128::from_be_bytes(pair_key(source.id.to_be_bytes(), batch, index));
+            let key = low + span.checked_add(1).map_or(drawn, |width| drawn % width);
+            if let Some(entry) = table.range(key.to_be_bytes()..)?.next() {
+                peers.push(MemoryId::from_be_bytes(entry?.0.value()));
+            }
+        }
+        peers
+    };
+    let mut drawn = BTreeSet::new();
+    let mut cosines = Vec::with_capacity(draws);
+    for peer in peers {
+        if peer == source.id || !drawn.insert(peer) {
+            continue;
+        }
+        let Some(row) = snapshot.memory(peer)? else {
+            continue;
+        };
+        if !row.is_active() || row.embedding_model_fp != source.row.embedding_model_fp {
+            continue;
+        }
+        if let Some(other) = snapshot.memory_vector(&row)? {
+            if let Some(cosine) = brain_index::cosine(&vector, &other) {
+                cosines.push(cosine.clamp(-1.0, 1.0));
+            }
+        }
+    }
+    Ok(cosines)
+}
+
 /// The `top_k` nearest active memories of the source's subject and
-/// embedding model scoring at least the threshold. Hits the snapshot shows
-/// retired leave the index.
+/// embedding model whose cosine `calibration` judges related; none while it
+/// is cold. Hits the snapshot shows retired leave the index.
 fn similar_links(
     snapshot: &SpaceVectorSnapshot<'_, '_, '_>,
     vectors: &ResidentSpaceVectors,
     revision: &MemoryRevision,
     policy: &AutoEdgePolicy,
+    calibration: &SimilarityCalibration,
     source: &Source,
 ) -> Result<(LinkStageOutcome, Vec<SimilarLink>), SpaceVectorsError> {
     let Some(vector) = source.vector else {
@@ -262,7 +348,7 @@ fn similar_links(
         links.clear();
         let mut retired = Vec::new();
         for (peer, score) in hits {
-            if links.len() == policy.top_k() || score < policy.threshold() {
+            if links.len() == policy.top_k() || !calibration.related(score) {
                 break;
             }
             if peer == source.id {
@@ -293,9 +379,7 @@ fn similar_links(
 /// The source's nearest earlier active memory of the same subject (and
 /// session, unless the policy links across sessions) within the window,
 /// found by walking the snapshot's timeline backwards from the source for at
-/// most [`TEMPORAL_PROBE_ROWS`] rows. A predecessor whose vector of the same
-/// model scores below the topical threshold is no link; a pair without two
-/// such vectors skips that gate.
+/// most [`TEMPORAL_PROBE_ROWS`] rows.
 fn predecessor(
     snapshot: &mut SpaceVectorSnapshot<'_, '_, '_>,
     policy: &TemporalEdgePolicy,
@@ -345,13 +429,6 @@ fn predecessor(
         if id == source.id || !row.is_active() || row.subject() != source.row.subject() {
             continue;
         }
-        if policy.topical() > 0.0 && row.embedding_model_fp == source.row.embedding_model_fp {
-            if let (Some(a), Some(b)) = (source.vector, snapshot.memory_vector(&row)?) {
-                if brain_index::cosine(&a, &b).is_some_and(|c| c < policy.topical()) {
-                    return Ok(None);
-                }
-            }
-        }
         return Ok(match policy.weight_at(gap) {
             Some(weight) => Some(FollowedLink::new(id, weight)?),
             None => None,
@@ -383,16 +460,16 @@ mod tests {
         )
     }
 
-    fn auto(top_k: usize, threshold: f32) -> AutoEdgePolicy {
-        AutoEdgePolicy::new(top_k, threshold).unwrap()
+    fn auto(top_k: usize) -> AutoEdgePolicy {
+        AutoEdgePolicy::new(top_k).unwrap()
     }
 
-    fn temporal(window_secs: u64, topical: f32, cross_session: bool) -> TemporalEdgePolicy {
-        TemporalEdgePolicy::new(window_secs, 0.1, topical, cross_session).unwrap()
+    fn temporal(window_secs: u64, cross_session: bool) -> TemporalEdgePolicy {
+        TemporalEdgePolicy::new(window_secs, 0.1, cross_session).unwrap()
     }
 
     fn both() -> SpaceLinkPolicy {
-        SpaceLinkPolicy::new(Some(auto(4, 0.8)), Some(temporal(1800, 0.4, false)))
+        SpaceLinkPolicy::new(Some(auto(4)), Some(temporal(1800, false)))
     }
 
     #[test]
@@ -400,7 +477,7 @@ mod tests {
         let g = Generation::new(1);
         g.add(&[Memory::new(1, axis(0))]);
         let v = vectors(&g);
-        let policy = SpaceLinkPolicy::new(None, Some(temporal(1800, 0.0, false)));
+        let policy = SpaceLinkPolicy::new(None, Some(temporal(1800, false)));
         let revision = v.memory_revision().unwrap();
 
         let result = g.snapshot(|snapshot| {
@@ -448,6 +525,7 @@ mod tests {
     #[test]
     fn resident_space_links_sources_of_one_batch_find_each_other() {
         let g = Generation::new(1);
+        g.calibrate(MODEL, 0.8);
         g.add(&[Memory::new(1, axis(5))]);
         let v = vectors(&g);
         // Both sources are committed after the index warmed.
@@ -465,8 +543,9 @@ mod tests {
     }
 
     #[test]
-    fn resident_space_links_similarity_keeps_threshold_top_k_subject_and_model() {
+    fn resident_space_links_similarity_keeps_related_top_k_subject_and_model() {
         let g = Generation::new(1);
+        g.calibrate(MODEL, 0.8);
         let mut alice = Memory::new(5, toward(0, 1, 0.99));
         alice.subject = Some(ALICE);
         let mut other_model = Memory::new(6, toward(0, 1, 0.99));
@@ -480,10 +559,10 @@ mod tests {
             other_model,
         ]);
         let v = vectors(&g);
-        let policy = SpaceLinkPolicy::new(Some(auto(2, 0.8)), None);
+        let policy = SpaceLinkPolicy::new(Some(auto(2)), None);
         let batch = plan(&g, &v, &policy, &[id(1)]);
         assert_eq!(peers(source(&batch, 1)), [id(2), id(3)]);
-        let policy = SpaceLinkPolicy::new(Some(auto(8, 0.8)), None);
+        let policy = SpaceLinkPolicy::new(Some(auto(8)), None);
         let batch = plan(&g, &v, &policy, &[id(1)]);
         assert_eq!(peers(source(&batch, 1)), [id(2), id(3)]);
         assert_eq!(
@@ -495,6 +574,7 @@ mod tests {
     #[test]
     fn resident_space_links_a_forgotten_peer_is_dropped_and_leaves_the_index() {
         let g = Generation::new(1);
+        g.calibrate(MODEL, 0.8);
         g.add(&[
             Memory::new(1, axis(0)),
             Memory::new(2, toward(0, 1, 0.99)),
@@ -524,7 +604,6 @@ mod tests {
             source(&batch, 3).auto(),
             LinkStageOutcome::Failed(LinkFailure::NoVector)
         );
-        // Without a vector the topical gate is skipped: slot 1 precedes it.
         assert_eq!(
             source(&batch, 3).followed().map(|f| f.predecessor()),
             Some(id(1))
@@ -606,13 +685,13 @@ mod tests {
         ]);
         g.forget(2);
         let v = vectors(&g);
-        let policy = SpaceLinkPolicy::new(None, Some(temporal(1800, 0.0, false)));
+        let policy = SpaceLinkPolicy::new(None, Some(temporal(1800, false)));
         let batch = plan(&g, &v, &policy, &[id(5)]);
         let followed = source(&batch, 5).followed().unwrap();
         assert_eq!(followed.predecessor(), id(1));
         let expected = policy.temporal().unwrap().weight_at(4 * SECOND).unwrap();
         assert_eq!(followed.weight(), expected);
-        let across = SpaceLinkPolicy::new(None, Some(temporal(1800, 0.0, true)));
+        let across = SpaceLinkPolicy::new(None, Some(temporal(1800, true)));
         let batch = plan(&g, &v, &across, &[id(5)]);
         assert_eq!(
             source(&batch, 5).followed().map(|f| f.predecessor()),
@@ -633,7 +712,7 @@ mod tests {
         memories.push(Memory::new(last, axis(0)));
         g.add(&memories);
         let v = vectors(&g);
-        let policy = SpaceLinkPolicy::new(None, Some(temporal(1800, 0.0, false)));
+        let policy = SpaceLinkPolicy::new(None, Some(temporal(1800, false)));
         let batch = plan(&g, &v, &policy, &[id(last)]);
         assert_eq!(source(&batch, last).temporal(), LinkStageOutcome::Empty);
         // One row fewer between them and the walk reaches slot 1.
@@ -648,7 +727,7 @@ mod tests {
     }
 
     #[test]
-    fn resident_space_links_predecessor_window_and_topical_gate() {
+    fn resident_space_links_predecessor_is_bounded_by_the_window_not_by_similarity() {
         let g = Generation::new(1);
         let mut old = Memory::new(1, axis(0));
         old.at = AT;
@@ -656,7 +735,7 @@ mod tests {
         recent.at = AT + 2_000 * SECOND;
         g.add(&[old, recent]);
         let v = vectors(&g);
-        let window = SpaceLinkPolicy::new(None, Some(temporal(1800, 0.0, false)));
+        let window = SpaceLinkPolicy::new(None, Some(temporal(1800, false)));
         let batch = plan(&g, &v, &window, &[id(2)]);
         assert_eq!(source(&batch, 2).temporal(), LinkStageOutcome::Empty);
 
@@ -666,14 +745,61 @@ mod tests {
             Memory::new(2, toward(0, 1, 0.3)),
             Memory::new(3, toward(0, 1, 0.5)),
         ]);
+        g.calibrate(MODEL, 0.8);
         let v = vectors(&g);
-        let gated = SpaceLinkPolicy::new(None, Some(temporal(1800, 0.4, false)));
-        let batch = plan(&g, &v, &gated, &[id(2), id(3)]);
-        assert_eq!(source(&batch, 2).temporal(), LinkStageOutcome::Empty);
+        let batch = plan(&g, &v, &window, &[id(2), id(3)]);
+        assert_eq!(
+            source(&batch, 2).followed().map(|f| f.predecessor()),
+            Some(id(1))
+        );
         assert_eq!(
             source(&batch, 3).followed().map(|f| f.predecessor()),
             Some(id(2))
         );
+    }
+
+    #[test]
+    fn resident_space_links_a_cold_calibration_never_links_on_similarity() {
+        let g = Generation::new(1);
+        let identical: Vec<_> = (1..=4).map(|s| Memory::new(s, axis(0))).collect();
+        g.add(&identical);
+        let v = vectors(&g);
+        let batch = plan(&g, &v, &both(), &[id(4)]);
+        assert!(source(&batch, 4).similar().is_empty());
+        assert_eq!(source(&batch, 4).auto(), LinkStageOutcome::Empty);
+        // Structural evidence still links: the same session's predecessor.
+        assert_eq!(
+            source(&batch, 4).followed().map(|f| f.predecessor()),
+            Some(id(3))
+        );
+    }
+
+    #[test]
+    fn resident_space_links_measure_arbitrary_pairs_bounded_by_the_calibration_deficit() {
+        use brain_core::similarity_calibration::SAMPLE;
+        let g = Generation::new(1);
+        let count = 2 * SAMPLE as u64;
+        let memories: Vec<_> = (1..=count).map(|s| Memory::new(s, random(s))).collect();
+        g.add(&memories);
+        let v = vectors(&g);
+        let cold = plan(&g, &v, &both(), &[id(1), id(2)]);
+        for slot in [1, 2] {
+            let pairs = source(&cold, slot).unrelated();
+            assert!(
+                !pairs.is_empty() && pairs.len() <= SAMPLE.div_ceil(2),
+                "{}",
+                pairs.len()
+            );
+            let expected: Vec<f32> = pairs.iter().map(|cosine| cosine.clamp(-1.0, 1.0)).collect();
+            assert_eq!(pairs, expected.as_slice());
+        }
+        g.calibrate(MODEL, 0.8);
+        let warm = plan(&g, &v, &both(), &[id(1), id(2)]);
+        for slot in [1, 2] {
+            assert!(source(&warm, slot).unrelated().len() <= 1);
+        }
+        // The same stored state and batch measure the same pairs.
+        assert_eq!(plan(&g, &v, &both(), &[id(1), id(2)]), warm);
     }
 
     #[test]

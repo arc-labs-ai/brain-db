@@ -284,7 +284,7 @@ impl Fixture {
             7,
             SpaceId::from(brain_metadata::knowledge_space(namespace.raw())),
         );
-        Self {
+        let fixture = Self {
             _root: root,
             stores,
             keys,
@@ -294,7 +294,31 @@ impl Fixture {
             first,
             sibling,
             knowledge,
-        }
+        };
+        fixture.calibrate(fixture.first);
+        fixture.calibrate(fixture.sibling);
+        fixture
+    }
+
+    /// Stores a memory-text calibration of the fixture's embedding model in
+    /// `identity` measured over many arbitrary pairs, all at cosine one half,
+    /// so the fixture's equal vectors are related and the few pairs a test's
+    /// link records add almost never move the bar.
+    fn calibrate(&self, identity: SpaceIdentity) {
+        use brain_core::similarity_calibration::{pair_draw, SimilarityPopulation, SAMPLE};
+        let samples: Vec<_> = (0..(SAMPLE * 1024) as u32)
+            .map(|index| brain_metadata::PairSample::new(0.5, pair_draw([1; 16], [2; 16], index)))
+            .collect();
+        let db = MetadataDb::open(self.frame_paths(identity).records()).unwrap();
+        let txn = db.write_txn().unwrap();
+        brain_metadata::observe_calibration(
+            &txn,
+            [1; 16],
+            SimilarityPopulation::MemoryText,
+            &samples,
+        )
+        .unwrap();
+        txn.commit().unwrap();
     }
 
     /// A fixture whose first space declares the fixture entity types.

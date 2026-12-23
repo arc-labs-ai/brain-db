@@ -8,12 +8,15 @@
 //! still holds, so the rows a record leaves are a function of the state it is
 //! applied to and the record alone.
 //!
-//! A written `SimilarTo` edge of weight at least
-//! [`CONSOLIDATION_SIMILARITY_MIN`] queues both endpoints for consolidation in
-//! the same transaction.
+//! Every written `SimilarTo` edge queues both endpoints for consolidation in
+//! the same transaction. A record also carries the arbitrary-pair cosines its
+//! planning measured for each source, and apply folds them into the
+//! generation's [`SimilarityPopulation::MemoryText`] calibration under the
+//! source's embedding model.
 
 use std::collections::{BTreeMap, HashSet};
 
+use brain_core::similarity_calibration::{pair_draw, SimilarityPopulation, SAMPLE};
 use brain_core::{EdgeKind, EdgeKindRef, MemoryId, NamespaceId, NodeRef};
 use brain_storage::{wal::Lsn, SpaceIdentity};
 use redb::{ReadTransaction, ReadableTable, Table, TableDefinition, WriteTransaction};
@@ -27,6 +30,7 @@ use crate::space_settlement::{
     apply_transition, obligation_is_open, OperationKey, OperationKind, ProgressChange,
     SettlementError, Stage, Transition, WriteKey,
 };
+use crate::space_similarity::{observe_calibration, PairSample, SimilarityCalibrationError};
 use crate::tables::edge::{
     derived_by, origin as edge_origin, range_bounds, reverse_index_key, zero_disambiguator,
     EdgeData, EdgeKey, EdgeOpError, ScopedEdgeError, ScopedEdgeWriter, EDGES_REVERSE_TABLE,
@@ -45,8 +49,6 @@ pub const MAX_SIMILAR_TO_DEGREE: usize = 16;
 /// The most outgoing `FollowedBy` edges any memory holds; apply enforces it on
 /// the predecessor.
 pub const MAX_FOLLOWED_BY_OUT: usize = 4;
-/// The least `SimilarTo` weight that queues both endpoints for consolidation.
-pub const CONSOLIDATION_SIMILARITY_MIN: f32 = 0.86;
 
 mod consolidation;
 
@@ -105,14 +107,14 @@ pub enum SpaceLinkInvalid {
     Weight,
     #[error("auto-edge top_k must be in 1..={MAX_SIMILAR_PER_SOURCE}")]
     TopK,
-    #[error("auto-edge threshold must be finite and in (0, 1]")]
-    Threshold,
     #[error("temporal window must be positive and fit in nanoseconds")]
     Window,
     #[error("temporal weight_min must be finite and in (0, 1)")]
     WeightMin,
-    #[error("temporal topical threshold must be finite and in [0, 1]")]
-    Topical,
+    #[error("{len} arbitrary-pair cosines exceed the calibration sample")]
+    TooManyPairs { len: usize },
+    #[error("an arbitrary-pair cosine must be finite and in [-1, 1]")]
+    PairCosine,
     #[error("link body encoding is invalid")]
     BodyEncoding,
 }
@@ -148,45 +150,40 @@ pub enum SpaceLinkError {
     Storage(#[from] redb::StorageError),
     #[error("redb commit: {0}")]
     Commit(#[from] redb::CommitError),
+    #[error("similarity calibration: {0}")]
+    Calibration(#[from] SimilarityCalibrationError),
 }
 
 // ---------------------------------------------------------------------------
 // Policy.
 // ---------------------------------------------------------------------------
 
-/// Similarity linking: the `top_k` nearest memories scoring at least
-/// `threshold`.
+/// Similarity linking: the `top_k` nearest memories whose cosine the
+/// generation's calibration judges related.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AutoEdgePolicy {
     top_k: usize,
-    threshold: f32,
 }
 
 impl AutoEdgePolicy {
-    pub fn new(top_k: usize, threshold: f32) -> Result<Self, SpaceLinkInvalid> {
+    pub fn new(top_k: usize) -> Result<Self, SpaceLinkInvalid> {
         if !(1..=MAX_SIMILAR_PER_SOURCE).contains(&top_k) {
             return Err(SpaceLinkInvalid::TopK);
         }
-        if !(threshold.is_finite() && threshold > 0.0 && threshold <= 1.0) {
-            return Err(SpaceLinkInvalid::Threshold);
-        }
-        Ok(Self { top_k, threshold })
+        Ok(Self { top_k })
     }
     pub fn top_k(&self) -> usize {
         self.top_k
     }
-    pub fn threshold(&self) -> f32 {
-        self.threshold
-    }
 }
 
-/// Temporal linking: the nearest earlier memory within `window`, weighted by
+/// Temporal linking: the nearest earlier memory of the same subject (and
+/// session, unless linking across sessions) within `window`, weighted by
 /// linear decay from 1 at no gap to `weight_min` at the window's end.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TemporalEdgePolicy {
     window_nanos: u64,
     weight_min: f32,
-    topical: f32,
     cross_session: bool,
 }
 
@@ -194,7 +191,6 @@ impl TemporalEdgePolicy {
     pub fn new(
         window_secs: u64,
         weight_min: f32,
-        topical: f32,
         cross_session: bool,
     ) -> Result<Self, SpaceLinkInvalid> {
         let window_nanos = window_secs
@@ -204,13 +200,9 @@ impl TemporalEdgePolicy {
         if !(weight_min.is_finite() && weight_min > 0.0 && weight_min < 1.0) {
             return Err(SpaceLinkInvalid::WeightMin);
         }
-        if !(topical.is_finite() && (0.0..=1.0).contains(&topical)) {
-            return Err(SpaceLinkInvalid::Topical);
-        }
         Ok(Self {
             window_nanos,
             weight_min,
-            topical,
             cross_session,
         })
     }
@@ -219,9 +211,6 @@ impl TemporalEdgePolicy {
     }
     pub fn weight_min(&self) -> f32 {
         self.weight_min
-    }
-    pub fn topical(&self) -> f32 {
-        self.topical
     }
     pub fn cross_session(&self) -> bool {
         self.cross_session
@@ -375,7 +364,8 @@ impl FollowedLink {
 
 /// The planned links of one queued memory. Each stage's outcome is `Linked`
 /// exactly when that stage carries links; peers are distinct and never the
-/// source.
+/// source. `unrelated` holds at most [`SAMPLE`] cosines between the source and
+/// stored memories chosen by id, never by similarity.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SourceLinks {
     source: MemoryId,
@@ -383,6 +373,7 @@ pub struct SourceLinks {
     similar: Vec<SimilarLink>,
     temporal: LinkStageOutcome,
     followed: Option<FollowedLink>,
+    unrelated: Vec<f32>,
 }
 
 impl SourceLinks {
@@ -420,7 +411,26 @@ impl SourceLinks {
             similar,
             temporal,
             followed,
+            unrelated: Vec::new(),
         })
+    }
+
+    /// The same links carrying the arbitrary-pair cosines planning measured
+    /// for the source.
+    pub fn with_unrelated(mut self, unrelated: Vec<f32>) -> Result<Self, SpaceLinkInvalid> {
+        if unrelated.len() > SAMPLE {
+            return Err(SpaceLinkInvalid::TooManyPairs {
+                len: unrelated.len(),
+            });
+        }
+        if !unrelated
+            .iter()
+            .all(|cosine| cosine.is_finite() && (-1.0..=1.0).contains(cosine))
+        {
+            return Err(SpaceLinkInvalid::PairCosine);
+        }
+        self.unrelated = unrelated;
+        Ok(self)
     }
 
     /// A source with nothing to link: both stages `Empty`.
@@ -448,6 +458,9 @@ impl SourceLinks {
     }
     pub fn followed(&self) -> Option<&FollowedLink> {
         self.followed.as_ref()
+    }
+    pub fn unrelated(&self) -> &[f32] {
+        &self.unrelated
     }
 
     fn memories(&self) -> impl Iterator<Item = MemoryId> + '_ {
@@ -526,20 +539,16 @@ impl SpaceLinkBatch {
     }
 
     /// Whether applying this record can queue a memory for consolidation:
-    /// some planned peer has weight at least [`CONSOLIDATION_SIMILARITY_MIN`].
+    /// some source plans a similarity peer.
     pub fn queues_consolidation(&self) -> bool {
-        self.sources.iter().any(|source| {
-            source
-                .similar
-                .iter()
-                .any(|link| link.weight >= CONSOLIDATION_SIMILARITY_MIN)
-        })
+        self.sources.iter().any(|source| !source.similar.is_empty())
     }
 
     /// The canonical plaintext body: source count, then each source with its
-    /// outcomes, peers and predecessor, big-endian, in record order.
+    /// outcomes, peers, predecessor and arbitrary-pair cosines, big-endian, in
+    /// record order.
     pub fn encode_body(&self) -> Vec<u8> {
-        let per_source = 16 + 2 + MAX_SIMILAR_PER_SOURCE * 20 + 2 + 20;
+        let per_source = 16 + 2 + MAX_SIMILAR_PER_SOURCE * 20 + 2 + 20 + 1 + SAMPLE * 4;
         let mut out = Vec::with_capacity(2 + self.sources.len() * per_source);
         out.extend_from_slice(&(self.sources.len() as u16).to_be_bytes());
         for source in &self.sources {
@@ -558,6 +567,10 @@ impl SpaceLinkBatch {
                     out.extend_from_slice(&f.predecessor.to_be_bytes());
                     out.extend_from_slice(&f.weight.to_bits().to_be_bytes());
                 }
+            }
+            out.push(source.unrelated.len() as u8);
+            for cosine in &source.unrelated {
+                out.extend_from_slice(&cosine.to_bits().to_be_bytes());
             }
         }
         out
@@ -600,7 +613,18 @@ impl SpaceLinkBatch {
                 }
                 _ => return Err(bad()),
             };
-            sources.push(SourceLinks::new(source, auto, similar, temporal, followed)?);
+            let pairs = usize::from(r.u8().ok_or_else(bad)?);
+            if pairs > SAMPLE {
+                return Err(SpaceLinkInvalid::TooManyPairs { len: pairs });
+            }
+            let mut unrelated = Vec::with_capacity(pairs);
+            for _ in 0..pairs {
+                unrelated.push(r.f32().ok_or_else(bad)?);
+            }
+            sources.push(
+                SourceLinks::new(source, auto, similar, temporal, followed)?
+                    .with_unrelated(unrelated)?,
+            );
         }
         if !r.is_empty() {
             return Err(bad());
@@ -757,6 +781,7 @@ pub fn materialize_space_link_tables(wtxn: &WriteTransaction) -> Result<(), redb
     wtxn.open_table(RECEIPTS)?;
     wtxn.open_table(CONSOLIDATION_QUEUE)?;
     crate::space_related::initialize_related(wtxn)?;
+    crate::space_similarity::materialize_similarity_tables(wtxn)?;
     Ok(())
 }
 
@@ -939,9 +964,10 @@ pub fn commit_space_link(
 }
 
 /// Writes the record's surviving edges, removes every source's queue row,
-/// queues both endpoints of every written `SimilarTo` edge of weight at least
-/// [`CONSOLIDATION_SIMILARITY_MIN`] for consolidation at the record's
-/// derivation instant, and writes the receipt in `txn`. Sources and their peers
+/// queues both endpoints of every written `SimilarTo` edge for consolidation
+/// at the record's derivation instant, folds each active source's
+/// arbitrary-pair cosines into the calibration of its embedding model, and
+/// writes the receipt in `txn`. Sources and their peers
 /// are processed in record order. Each source's AutoEdges and TemporalEdges
 /// obligations settle only while open under that source's write root. A restored
 /// source with closed obligations gets its edges without a settlement transition.
@@ -1077,18 +1103,28 @@ fn apply_space_link_batch(
                 );
             }
             similar_written += 1;
-            if similar.weight >= CONSOLIDATION_SIMILARITY_MIN {
-                for endpoint in [planned.source, similar.peer] {
-                    if consolidation_enqueue(
-                        &mut consolidation,
-                        endpoint,
-                        batch.derived_at_unix_nanos,
-                    )? {
-                        consolidation_queued += 1;
-                    }
+            for endpoint in [planned.source, similar.peer] {
+                if consolidation_enqueue(&mut consolidation, endpoint, batch.derived_at_unix_nanos)?
+                {
+                    consolidation_queued += 1;
                 }
             }
         }
+        let pairs: Vec<PairSample> = (0u32..)
+            .zip(&planned.unrelated)
+            .map(|(index, cosine)| {
+                PairSample::new(
+                    *cosine,
+                    pair_draw(planned.source.to_be_bytes(), batch.batch, index),
+                )
+            })
+            .collect();
+        observe_calibration(
+            txn,
+            source.embedding_model_fp,
+            SimilarityPopulation::MemoryText,
+            &pairs,
+        )?;
         let mut followed_written = 0u32;
         if let Some(followed) = planned.followed {
             let predecessor = active_memory(&memories, scope, followed.predecessor)?;
@@ -2676,35 +2712,31 @@ mod tests {
         );
         assert_eq!(SourceLinks::empty(MemoryId::from_raw(0)), Err(E::NilMemory));
 
-        assert_eq!(AutoEdgePolicy::new(0, 0.85), Err(E::TopK));
-        assert_eq!(AutoEdgePolicy::new(9, 0.85), Err(E::TopK));
-        for t in [0.0, 1.5, f32::NAN] {
-            assert_eq!(AutoEdgePolicy::new(5, t), Err(E::Threshold));
-        }
-        let auto = AutoEdgePolicy::new(MAX_SIMILAR_PER_SOURCE, 1.0).unwrap();
-        assert_eq!((auto.top_k(), auto.threshold()), (8, 1.0));
-        assert_eq!(TemporalEdgePolicy::new(0, 0.1, 0.4, false), Err(E::Window));
+        assert_eq!(AutoEdgePolicy::new(0), Err(E::TopK));
+        assert_eq!(AutoEdgePolicy::new(9), Err(E::TopK));
+        let auto = AutoEdgePolicy::new(MAX_SIMILAR_PER_SOURCE).unwrap();
+        assert_eq!(auto.top_k(), 8);
+        assert_eq!(TemporalEdgePolicy::new(0, 0.1, false), Err(E::Window));
         assert_eq!(
-            TemporalEdgePolicy::new(u64::MAX, 0.1, 0.4, false),
+            TemporalEdgePolicy::new(u64::MAX, 0.1, false),
             Err(E::Window)
         );
         for w in [0.0, 1.0, f32::NAN] {
-            assert_eq!(
-                TemporalEdgePolicy::new(1800, w, 0.4, false),
-                Err(E::WeightMin)
-            );
+            assert_eq!(TemporalEdgePolicy::new(1800, w, false), Err(E::WeightMin));
         }
-        for t in [-0.1, 1.1, f32::NAN] {
-            assert_eq!(
-                TemporalEdgePolicy::new(1800, 0.1, t, false),
-                Err(E::Topical)
-            );
+        let pairs = || SourceLinks::empty(mem(1)).unwrap();
+        assert_eq!(
+            pairs().with_unrelated(vec![0.1; SAMPLE + 1]),
+            Err(E::TooManyPairs { len: SAMPLE + 1 })
+        );
+        for cosine in [1.5, -1.5, f32::NAN] {
+            assert_eq!(pairs().with_unrelated(vec![cosine]), Err(E::PairCosine));
         }
     }
 
     #[test]
     fn space_link_temporal_weight_decays_linearly_inside_the_window() {
-        let policy = TemporalEdgePolicy::new(1800, 0.1, 0.4, true).unwrap();
+        let policy = TemporalEdgePolicy::new(1800, 0.1, true).unwrap();
         let window = policy.window_nanos();
         assert_eq!(window, 1_800_000_000_000);
         assert_eq!(policy.weight_at(0), Some(1.0));
@@ -2953,21 +2985,50 @@ mod tests {
         assert_eq!(rows(&rtxn, EDGES_TABLE), 0);
         assert_eq!(rows(&rtxn, EDGES_REVERSE_TABLE), 0);
     }
+    #[test]
+    fn applying_a_record_folds_its_arbitrary_pair_cosines_into_the_calibration_once() {
+        use crate::space_similarity::read_calibration;
+        let (_dir, db) = fixture(&[seed(1), seed(2), seed(3)]);
+        let cosines: Vec<f32> = (0..SAMPLE)
+            .map(|i| i as f32 / SAMPLE as f32 - 0.5)
+            .collect();
+        let planned = source(2, &[], None)
+            .with_unrelated(cosines.clone())
+            .unwrap();
+        let b = batch(0xE1, vec![planned]);
+        let decoded = SpaceLinkBatch::decode(
+            identity(),
+            NAMESPACE,
+            [0xE1; 16],
+            DERIVED_AT,
+            &b.encode_body(),
+        )
+        .unwrap();
+        assert_eq!(decoded, b);
+
+        commit(&db, &b, 50);
+        commit(&db, &b, 51);
+        let rtxn = db.read_txn().unwrap();
+        let stored = read_calibration(&rtxn, [0; 16], SimilarityPopulation::MemoryText).unwrap();
+        assert_eq!(stored.observed(), SAMPLE as u64);
+        assert!(stored.related(1.0));
+        assert!(!stored.related(*cosines.last().unwrap()));
+    }
+
     fn consolidation_queued_rows(db: &crate::MetadataDb) -> Vec<(MemoryId, u64)> {
         consolidation_queue(&db.read_txn().unwrap(), usize::MAX).unwrap()
     }
 
     #[test]
-    fn space_link_strong_similar_edge_queues_both_endpoints_for_consolidation() {
+    fn space_link_written_similar_edge_queues_both_endpoints_for_consolidation() {
         let bob = Seed {
             subject: Some(BOB),
             ..seed(5)
         };
         let (_dir, db) = fixture(&[seed(1), seed(2), seed(3), seed(4), bob, seed(6)]);
-        let weak = batch(0xD0, vec![source(6, &[(4, 0.85)], None)]);
-        assert!(!weak.queues_consolidation());
-        assert_eq!(commit(&db, &weak, 39).consolidation_queued(), 0);
-        assert!(edge(&db, 6, EdgeKind::SimilarTo, 4).is_some());
+        let empty = batch(0xD0, vec![source(6, &[], None)]);
+        assert!(!empty.queues_consolidation());
+        assert_eq!(commit(&db, &empty, 39).consolidation_queued(), 0);
         assert!(consolidation_queued_rows(&db).is_empty());
 
         let b = batch(
@@ -2981,19 +3042,18 @@ mod tests {
         assert!(b.queues_consolidation());
         let applied = commit(&db, &b, 40);
         assert_eq!(applied.settlements()[0].similar_written(), 3);
-        assert_eq!(applied.consolidation_queued(), 3);
-        // The 0.85 peer is linked but not queued; the other subject's peer is
-        // neither.
+        assert_eq!(applied.consolidation_queued(), 4);
+        // Every written peer is queued; the other subject's peer is neither
+        // linked nor queued.
         assert!(edge(&db, 2, EdgeKind::SimilarTo, 4).is_some());
         assert!(edge(&db, 2, EdgeKind::SimilarTo, 5).is_none());
-        assert_eq!(
-            consolidation_queued_rows(&db),
-            vec![
-                (mem(1), DERIVED_AT),
-                (mem(2), DERIVED_AT),
-                (mem(3), DERIVED_AT)
-            ]
-        );
+        let all_four = vec![
+            (mem(1), DERIVED_AT),
+            (mem(2), DERIVED_AT),
+            (mem(3), DERIVED_AT),
+            (mem(4), DERIVED_AT),
+        ];
+        assert_eq!(consolidation_queued_rows(&db), all_four);
 
         // An exact repeat queues nothing.
         assert_eq!(commit(&db, &b, 41).consolidation_queued(), 0);
@@ -3010,14 +3070,7 @@ mod tests {
         let applied = commit(&db, &later, 42);
         assert_eq!(applied.settlements()[0].similar_written(), 1);
         assert_eq!(applied.consolidation_queued(), 0);
-        assert_eq!(
-            consolidation_queued_rows(&db),
-            vec![
-                (mem(1), DERIVED_AT),
-                (mem(2), DERIVED_AT),
-                (mem(3), DERIVED_AT)
-            ]
-        );
+        assert_eq!(consolidation_queued_rows(&db), all_four);
         let rtxn = db.read_txn().unwrap();
         assert_eq!(
             consolidation_queue(&rtxn, 1).unwrap(),

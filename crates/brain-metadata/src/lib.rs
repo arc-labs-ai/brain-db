@@ -79,6 +79,7 @@ mod space_retirement;
 pub mod space_schema;
 mod space_session_index;
 mod space_settlement;
+mod space_similarity;
 mod space_statement_vectors;
 pub mod space_stats;
 #[cfg(target_os = "linux")]
@@ -371,9 +372,9 @@ pub use space_link::{
     SourceLinks, SourceSettlement, SpaceConsolidation, SpaceConsolidationError,
     SpaceConsolidationInvalid, SpaceConsolidationOutcome, SpaceLinkApplied, SpaceLinkBatch,
     SpaceLinkCorruption, SpaceLinkError, SpaceLinkInvalid, SpaceLinkOutcome, SpaceLinkPolicy,
-    SpaceLinkReceipt, TemporalEdgePolicy, CONSOLIDATION_SIMILARITY_MIN, MAX_CONSOLIDATION_SETTLED,
-    MAX_CONSOLIDATION_SOURCES, MAX_FOLLOWED_BY_OUT, MAX_LINK_SOURCES, MAX_SIMILAR_PER_SOURCE,
-    MAX_SIMILAR_TO_DEGREE, MIN_CONSOLIDATION_SOURCES,
+    SpaceLinkReceipt, TemporalEdgePolicy, MAX_CONSOLIDATION_SETTLED, MAX_CONSOLIDATION_SOURCES,
+    MAX_FOLLOWED_BY_OUT, MAX_LINK_SOURCES, MAX_SIMILAR_PER_SOURCE, MAX_SIMILAR_TO_DEGREE,
+    MIN_CONSOLIDATION_SOURCES,
 };
 pub use space_placement::{
     CreatePlacement, PlacementCorruption, PlacementError, PlacementRemoval, PlacementState,
@@ -400,6 +401,10 @@ pub use space_settlement::{
     PipelineStage, PipelineStageState, PipelineSummary, ProgressChange, ReportedStage,
     SettlementError, SpaceSettlement, Stage, StageCounts, StatusFailure, Transition, WriteEvent,
     WriteKey, WriteSettlement,
+};
+pub use space_similarity::{
+    materialize_similarity_tables, observe_calibration, read_calibration, read_calibration_in_txn,
+    PairSample, SimilarityCalibrationError,
 };
 pub use space_statement_vectors::{
     materialize_space_statement_vector_tables, statement_embed_queue, statement_embed_queue_len,
