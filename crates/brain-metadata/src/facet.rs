@@ -25,10 +25,14 @@
 //! holds as stale is not grouped, and neither is one whose validity window has
 //! not opened yet.
 //!
-//! An **occurrence** is one dated telling of a member: per claim, the event day,
-//! or, for a claim with no event time, the day a citing memory was recorded; a
-//! memory citing several of a member's claims is one occurrence of it. A win
-//! retold twice on one day is one occurrence; wins on nine days are nine.
+//! An **occurrence** is one telling of a member: per claim, the event day, or,
+//! for a claim with no event time, the day a citing memory happened — the time
+//! its source says it happened or was said, read through
+//! [`MemoryOccurredTimes`]. A citing memory whose source names no time is an
+//! undated occurrence of its own: when it was ingested is never taken for when
+//! it happened. A memory citing several of a member's claims is one occurrence
+//! of it. A win retold twice on one day is one occurrence; wins on nine days
+//! are nine, however close together the memories telling them were ingested.
 //!
 //! Every read is bounded. [`FacetBudget`] meters row reads, listed occurrences
 //! and an optional deadline across every facet of one request; a facet lists at
@@ -212,16 +216,42 @@ impl MemberCurrency {
     }
 }
 
-/// One dated telling of a member.
+/// One telling of a member.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Occurrence {
-    /// The earliest-recorded memory citing the member on this day.
+    /// The earliest memory citing the member on this day.
     pub memory: MemoryId,
-    /// The member's event time, or the citing memory's record time when the
-    /// member has none.
-    pub at_unix_nanos: u64,
+    /// The member's event time, or, when the member has none, when the citing
+    /// memory happened; `None` when neither is known.
+    pub at_unix_nanos: Option<u64>,
     /// Citations of the member that fall on this occurrence.
     pub citations: u32,
+}
+
+/// One memory's citation of a claim, dated by when the memory happened when
+/// its source says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DatedCitation {
+    pub memory: MemoryId,
+    pub at_unix_nanos: Option<u64>,
+}
+
+/// When the memories a facet cites happened.
+pub trait MemoryOccurredTimes {
+    /// The time `memory`'s source says it happened or was said; `None` when
+    /// its source names no time, or the reader may not open it.
+    fn occurred_at(&mut self, memory: MemoryId) -> Result<Option<u64>, OccurredTimeError>;
+}
+
+/// A memory's occurred time could not be read.
+#[derive(Debug, thiserror::Error)]
+#[error("memory occurred time: {0}")]
+pub struct OccurredTimeError(#[source] Box<dyn std::error::Error + Send + Sync>);
+
+impl OccurredTimeError {
+    pub fn new(cause: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self(Box::new(cause))
+    }
 }
 
 /// Most merge redirects a member's value entity is followed through.
@@ -424,14 +454,18 @@ pub enum FacetReadError {
     Statement(#[from] StatementOpError),
     #[error("facet value entity: {0}")]
     Entity(#[from] EntityOpError),
+    #[error(transparent)]
+    OccurredTime(#[from] OccurredTimeError),
 }
 
 /// Read the facet of `holder` under `key` in `scope` at `now`, spending from
-/// the request's `budget`.
+/// the request's `budget`, dating occurrences by when their memories happened
+/// as `occurred` reads it.
 ///
 /// Members are the holder's own claims only; another holder's claims are never
 /// members. The read touches O(members + occurrences) rows, or, for a class
-/// key, the cheaper of the holder's claims and the class's entities.
+/// key, the cheaper of the holder's claims and the class's entities; each
+/// distinct memory dated through `occurred` is charged one row.
 pub fn read_facet(
     rtxn: &ReadTransaction,
     scope: RowScope,
@@ -439,6 +473,7 @@ pub fn read_facet(
     key: &FacetKey,
     now_unix_nanos: u64,
     budget: &mut FacetBudget,
+    occurred: &mut dyn MemoryOccurredTimes,
 ) -> Result<FacetView, FacetReadError> {
     let mut scan = Scan {
         rtxn,
@@ -448,6 +483,7 @@ pub fn read_facet(
         members: Vec::new(),
         total: 0,
         budget,
+        occurred,
         grouping: Grouping::default(),
     };
     match key {
@@ -492,6 +528,7 @@ struct Scan<'a, 'b> {
     members: Vec<FacetMember>,
     total: u32,
     budget: &'b mut FacetBudget,
+    occurred: &'b mut dyn MemoryOccurredTimes,
     grouping: Grouping,
 }
 
@@ -506,6 +543,9 @@ struct Grouping {
     unlisted: Vec<MemberValue>,
     /// Each value entity met, resolved to the end of its merge chain.
     survivors: HashMap<EntityId, EntityId>,
+    /// When each cited memory read so far happened, `None` when its source
+    /// names no time.
+    occurred: HashMap<MemoryId, Option<u64>>,
 }
 
 /// The identity of a member.
@@ -745,7 +785,7 @@ impl Scan<'_, '_> {
                 .find(|seen| seen.memory == occurrence.memory)
             {
                 Some(seen) => {
-                    seen.at_unix_nanos = seen.at_unix_nanos.min(occurrence.at_unix_nanos);
+                    seen.at_unix_nanos = earliest(seen.at_unix_nanos, occurrence.at_unix_nanos);
                     seen.citations = seen.citations.max(occurrence.citations);
                 }
                 None => known.push(occurrence),
@@ -796,20 +836,47 @@ impl Scan<'_, '_> {
     }
 
     /// Every distinct occurrence `statement`'s evidence tells; `None` once
-    /// the budget stops the read of overflowed evidence.
+    /// the budget stops the read of overflowed evidence or of a citing
+    /// memory's occurred time.
     fn told(&mut self, statement: &Statement) -> Result<Option<Vec<Occurrence>>, FacetReadError> {
-        let mut entries = match &statement.evidence {
-            EvidenceRef::Inline(entries) => entries.to_vec(),
+        let overflowed;
+        let entries: &[EvidenceEntry] = match &statement.evidence {
+            EvidenceRef::Inline(entries) => entries,
             EvidenceRef::Overflow(overflow) => {
                 if !self.budget.charge() {
                     return Ok(None);
                 }
-                evidence_overflow_load(self.rtxn, self.scope, *overflow)?.unwrap_or_default()
+                overflowed =
+                    evidence_overflow_load(self.rtxn, self.scope, *overflow)?.unwrap_or_default();
+                &overflowed
             }
         };
+        let mut citations = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let at_unix_nanos = if statement.event_at_unix_nanos.is_some() {
+                None
+            } else {
+                match self.occurred_at(entry.memory_id)? {
+                    MemoryTime::Read(at) => at,
+                    MemoryTime::OutOfBudget => return Ok(None),
+                }
+            };
+            citations.push((
+                entry.timestamp_unix_nanos,
+                DatedCitation {
+                    memory: entry.memory_id,
+                    at_unix_nanos,
+                },
+            ));
+        }
+        citations.sort_unstable_by_key(|(recorded_at, citation)| (*recorded_at, citation.memory));
+        let mut citations: Vec<DatedCitation> = citations
+            .into_iter()
+            .map(|(_, citation)| citation)
+            .collect();
         let mut told = Vec::new();
         occurrences_of(
-            &mut entries,
+            &mut citations,
             statement.event_at_unix_nanos,
             &mut |occurrence| {
                 told.push(occurrence);
@@ -818,11 +885,30 @@ impl Scan<'_, '_> {
         Ok(Some(told))
     }
 
+    /// When `memory` happened, read once per memory per scan.
+    fn occurred_at(&mut self, memory: MemoryId) -> Result<MemoryTime, FacetReadError> {
+        if let Some(at) = self.grouping.occurred.get(&memory) {
+            return Ok(MemoryTime::Read(*at));
+        }
+        if !self.budget.charge() {
+            return Ok(MemoryTime::OutOfBudget);
+        }
+        let at = self.occurred.occurred_at(memory)?;
+        self.grouping.occurred.insert(memory, at);
+        Ok(MemoryTime::Read(at))
+    }
+
     /// List each member's earliest occurrences, member by member, from the
     /// request's occurrence pool, and count every distinct one.
     fn list_occurrences(&mut self) {
         for (member, told) in self.members.iter_mut().zip(&mut self.grouping.told) {
-            told.sort_unstable_by_key(|occurrence| (occurrence.at_unix_nanos, occurrence.memory));
+            told.sort_unstable_by_key(|occurrence| {
+                (
+                    occurrence.at_unix_nanos.is_none(),
+                    occurrence.at_unix_nanos,
+                    occurrence.memory,
+                )
+            });
             member.occurrence_total = u32::try_from(told.len()).unwrap_or(u32::MAX);
             let reserved = self.budget.take_occurrences(MAX_MEMBER_OCCURRENCES);
             member.occurrences = told.iter().take(reserved).copied().collect();
@@ -832,40 +918,82 @@ impl Scan<'_, '_> {
     }
 }
 
-/// The distinct occurrences of a claim cited by `entries`, earliest first,
+/// What a scan read of when a memory happened.
+enum MemoryTime {
+    /// When its source says it happened; `None` when it names no time.
+    Read(Option<u64>),
+    /// The budget stopped the read.
+    OutOfBudget,
+}
+
+/// Which occurrence a citation of a claim with no event time tells.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Telling {
+    /// The UTC day its memory happened on.
+    Day(u64),
+    /// Its memory names no time, so it is an occurrence of its own.
+    Undated(MemoryId),
+}
+
+impl Telling {
+    const fn of(citation: &DatedCitation) -> Self {
+        match citation.at_unix_nanos {
+            Some(at) => Self::Day(at / NANOS_PER_DAY),
+            None => Self::Undated(citation.memory),
+        }
+    }
+}
+
+/// The earlier of two occurrence times; a known time is earlier than none.
+fn earliest(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (known, None) | (None, known) => known,
+    }
+}
+
+/// The distinct occurrences of a claim cited by `citations`, earliest first,
 /// passed to `emit`; returns how many there are.
 ///
 /// With an event time every citation tells the same occurrence, which the
-/// earliest-recorded citing memory represents. Without one, citations recorded
-/// on one UTC day are one occurrence. Sorts `entries` by record time in place.
+/// first citation represents. Without one, citations whose memories happened
+/// on one UTC day are one occurrence, dated by the earliest, and each undated
+/// memory is an undated occurrence of its own, after every dated one. Sorts
+/// `citations` by time in place, keeping the given order among equals.
 pub fn occurrences_of(
-    entries: &mut [EvidenceEntry],
+    citations: &mut [DatedCitation],
     event_at_unix_nanos: Option<u64>,
     emit: &mut impl FnMut(Occurrence),
 ) -> u32 {
-    entries.sort_unstable_by_key(|entry| (entry.timestamp_unix_nanos, entry.memory_id));
-    let Some(first) = entries.first() else {
+    let Some(first) = citations.first() else {
         return 0;
     };
     if let Some(at) = event_at_unix_nanos {
         emit(Occurrence {
-            memory: first.memory_id,
-            at_unix_nanos: at,
-            citations: u32::try_from(entries.len()).unwrap_or(u32::MAX),
+            memory: first.memory,
+            at_unix_nanos: Some(at),
+            citations: u32::try_from(citations.len()).unwrap_or(u32::MAX),
         });
         return 1;
     }
+    citations.sort_by_key(|citation| {
+        (
+            citation.at_unix_nanos.is_none(),
+            citation.at_unix_nanos,
+            citation.memory,
+        )
+    });
     let mut total = 0u32;
     let mut start = 0usize;
-    while start < entries.len() {
-        let day = entries[start].timestamp_unix_nanos / NANOS_PER_DAY;
-        let end = entries[start..]
+    while start < citations.len() {
+        let telling = Telling::of(&citations[start]);
+        let end = citations[start..]
             .iter()
-            .position(|entry| entry.timestamp_unix_nanos / NANOS_PER_DAY != day)
-            .map_or(entries.len(), |offset| start + offset);
+            .position(|citation| Telling::of(citation) != telling)
+            .map_or(citations.len(), |offset| start + offset);
         emit(Occurrence {
-            memory: entries[start].memory_id,
-            at_unix_nanos: entries[start].timestamp_unix_nanos,
+            memory: citations[start].memory,
+            at_unix_nanos: citations[start].at_unix_nanos,
             citations: u32::try_from(end - start).unwrap_or(u32::MAX),
         });
         total = total.saturating_add(1);
@@ -1015,6 +1143,24 @@ mod tests {
         FacetKey::Relation(RelationSenses::new(&senses).unwrap())
     }
 
+    /// Memories whose sources name no time.
+    struct Undated;
+
+    impl MemoryOccurredTimes for Undated {
+        fn occurred_at(&mut self, _: MemoryId) -> Result<Option<u64>, OccurredTimeError> {
+            Ok(None)
+        }
+    }
+
+    /// Memories whose sources say when each happened.
+    struct Happened(HashMap<MemoryId, u64>);
+
+    impl MemoryOccurredTimes for Happened {
+        fn occurred_at(&mut self, memory: MemoryId) -> Result<Option<u64>, OccurredTimeError> {
+            Ok(self.0.get(&memory).copied())
+        }
+    }
+
     fn read(db: &crate::MetadataDb, holder: EntityId, key: &FacetKey) -> FacetView {
         let rtxn = db.read_txn().unwrap();
         read_facet(
@@ -1024,6 +1170,7 @@ mod tests {
             key,
             NOW,
             &mut FacetBudget::for_request(None),
+            &mut Undated,
         )
         .unwrap()
     }
@@ -1043,6 +1190,7 @@ mod tests {
             members: Vec::new(),
             total: 0,
             budget: &mut budget,
+            occurred: &mut Undated,
             grouping: Grouping::default(),
         };
         let class = EntityTypeId::from(class);
@@ -1174,13 +1322,13 @@ mod tests {
         let key = relation(&[10]);
         // Each member reads its cell row, its primary row and its value entity.
         let mut budget = FacetBudget::new(10, MAX_REQUEST_OCCURRENCES, None);
-        let view = read_facet(&rtxn, scope(), nate, &key, NOW, &mut budget).unwrap();
+        let view = read_facet(&rtxn, scope(), nate, &key, NOW, &mut budget, &mut Undated).unwrap();
         assert_eq!(view.truncation(), Some(Truncation::Budget));
         assert_eq!(view.members().len(), 3);
         assert_eq!(view.total(), 3);
         assert_eq!(budget.rows_left(), 0);
 
-        let next = read_facet(&rtxn, scope(), nate, &key, NOW, &mut budget).unwrap();
+        let next = read_facet(&rtxn, scope(), nate, &key, NOW, &mut budget, &mut Undated).unwrap();
         assert!(next.members().is_empty());
         assert_eq!(next.truncation(), Some(Truncation::Budget));
     }
@@ -1215,6 +1363,7 @@ mod tests {
             &FacetKey::Class(EntityTypeId::from(GAME)),
             NOW,
             &mut budget,
+            &mut Undated,
         )
         .unwrap();
         assert_eq!(view.truncation(), Some(Truncation::Budget));
@@ -1236,22 +1385,40 @@ mod tests {
         );
         let rtxn = db.read_txn().unwrap();
         let mut budget = FacetBudget::for_request(Some(Instant::now()));
-        let view = read_facet(&rtxn, scope(), nate, &relation(&[10]), NOW, &mut budget).unwrap();
+        let view = read_facet(
+            &rtxn,
+            scope(),
+            nate,
+            &relation(&[10]),
+            NOW,
+            &mut budget,
+            &mut Undated,
+        )
+        .unwrap();
         assert!(view.members().is_empty());
         assert_eq!(view.truncation(), Some(Truncation::Deadline));
+    }
+
+    fn dated(slot: u64, at_unix_nanos: Option<u64>) -> DatedCitation {
+        DatedCitation {
+            memory: memory(slot),
+            at_unix_nanos,
+        }
     }
 
     #[test]
     fn citations_on_one_day_are_one_occurrence_and_days_apart_are_separate() {
         let mut entries = vec![
-            entry(3, NOW + 2 * DAY),
-            entry(1, NOW),
-            entry(2, NOW + 60_000_000_000),
-            entry(4, NOW + 5 * DAY),
+            dated(3, Some(NOW + 2 * DAY)),
+            dated(1, Some(NOW)),
+            dated(6, None),
+            dated(2, Some(NOW + 60_000_000_000)),
+            dated(5, None),
+            dated(4, Some(NOW + 5 * DAY)),
         ];
         let mut seen = Vec::new();
         let total = occurrences_of(&mut entries, None, &mut |o| seen.push(o));
-        assert_eq!(total, 3);
+        assert_eq!(total, 5);
         let occurrence = |slot, at_unix_nanos, citations| Occurrence {
             memory: memory(slot),
             at_unix_nanos,
@@ -1260,18 +1427,104 @@ mod tests {
         assert_eq!(
             seen,
             vec![
-                occurrence(1, NOW, 2),
-                occurrence(3, NOW + 2 * DAY, 1),
-                occurrence(4, NOW + 5 * DAY, 1),
-            ]
+                occurrence(1, Some(NOW), 2),
+                occurrence(3, Some(NOW + 2 * DAY), 1),
+                occurrence(4, Some(NOW + 5 * DAY), 1),
+                occurrence(5, None, 1),
+                occurrence(6, None, 1),
+            ],
+            "each memory naming no time is an undated occurrence of its own, after the dated"
         );
 
         let mut seen = Vec::new();
         let total = occurrences_of(&mut entries, Some(NOW - DAY), &mut |o| seen.push(o));
         assert_eq!(total, 1);
-        assert_eq!(seen, vec![occurrence(1, NOW - DAY, 4)]);
+        assert_eq!(seen, vec![occurrence(1, Some(NOW - DAY), 6)]);
 
         assert_eq!(occurrences_of(&mut [], None, &mut |_| {}), 0);
+    }
+
+    #[test]
+    fn a_facet_occurrence_is_dated_by_when_its_memory_happened_not_when_it_was_ingested() {
+        let (_dir, db) = open();
+        let nate = entity(1);
+        let mut hiking = claim(nate, 10, StatementObject::Entity(entity(3)));
+        hiking.evidence = cite(&[(1, NOW), (2, NOW + 1), (3, NOW + 2)]);
+        put(&db, scope(), &[hiking]);
+        let happened = |slot: u64| NOW - 400 * DAY + slot * 7 * DAY;
+        let mut sources = Happened((1..=3).map(|slot| (memory(slot), happened(slot))).collect());
+
+        let rtxn = db.read_txn().unwrap();
+        let view = read_facet(
+            &rtxn,
+            scope(),
+            nate,
+            &relation(&[10]),
+            NOW,
+            &mut FacetBudget::for_request(None),
+            &mut sources,
+        )
+        .unwrap();
+
+        let [member] = view.members() else {
+            panic!("one value is one member: {:?}", view.members());
+        };
+        let told: Vec<(MemoryId, Option<u64>)> = member
+            .occurrences
+            .iter()
+            .map(|occurrence| (occurrence.memory, occurrence.at_unix_nanos))
+            .collect();
+        assert_eq!(
+            told,
+            (1..=3)
+                .map(|slot| (memory(slot), Some(happened(slot))))
+                .collect::<Vec<_>>(),
+            "three memories ingested together but told a week apart are three occurrences, \
+             each dated by when its memory happened"
+        );
+        assert_eq!(member.occurrence_total, 3);
+
+        let undated = read(&db, nate, &relation(&[10]));
+        assert_eq!(
+            undated.members()[0]
+                .occurrences
+                .iter()
+                .map(|occurrence| (occurrence.memory, occurrence.at_unix_nanos))
+                .collect::<Vec<_>>(),
+            (1..=3).map(|slot| (memory(slot), None)).collect::<Vec<_>>(),
+            "a memory whose source names no time is undated, never dated by its ingest"
+        );
+    }
+
+    #[test]
+    fn a_member_with_an_event_time_is_dated_by_the_event_without_reading_when_memories_happened() {
+        struct Refuses;
+        impl MemoryOccurredTimes for Refuses {
+            fn occurred_at(&mut self, memory: MemoryId) -> Result<Option<u64>, OccurredTimeError> {
+                panic!("an event's occurrence never dates {memory:?} by its memory")
+            }
+        }
+        let (_dir, db) = open();
+        let nate = entity(1);
+        let mut won = claim(nate, 10, StatementObject::Entity(entity(3)));
+        won.event_at_unix_nanos = Some(NOW - 30 * DAY);
+        won.evidence = cite(&[(1, NOW), (2, NOW + DAY)]);
+        put(&db, scope(), &[won]);
+
+        let rtxn = db.read_txn().unwrap();
+        let view = read_facet(
+            &rtxn,
+            scope(),
+            nate,
+            &relation(&[10]),
+            NOW,
+            &mut FacetBudget::for_request(None),
+            &mut Refuses,
+        )
+        .unwrap();
+        let occurrences = &view.members()[0].occurrences;
+        assert_eq!(occurrences.len(), 1);
+        assert_eq!(occurrences[0].at_unix_nanos, Some(NOW - 30 * DAY));
     }
 
     #[test]
@@ -1293,7 +1546,16 @@ mod tests {
 
         let rtxn = db.read_txn().unwrap();
         let mut budget = FacetBudget::new(MAX_REQUEST_ROW_READS, 3, None);
-        let view = read_facet(&rtxn, scope(), nate, &relation(&[10]), NOW, &mut budget).unwrap();
+        let view = read_facet(
+            &rtxn,
+            scope(),
+            nate,
+            &relation(&[10]),
+            NOW,
+            &mut budget,
+            &mut Undated,
+        )
+        .unwrap();
         assert_eq!(view.occurrence_count(), 3);
         assert_eq!(budget.occurrences_left(), 0);
         assert!(view.members().iter().all(|m| m.occurrence_total == 12));

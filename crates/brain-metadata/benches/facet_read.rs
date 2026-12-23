@@ -25,8 +25,8 @@ use brain_core::{
     SubjectRef, TrustTier, WriterChannel,
 };
 use brain_metadata::facet::{
-    read_facet, FacetBudget, FacetKey, FacetView, RelationSenses, MAX_FACET_MEMBERS,
-    MAX_REQUEST_OCCURRENCES, MAX_REQUEST_ROW_READS,
+    read_facet, FacetBudget, FacetKey, FacetView, MemoryOccurredTimes, OccurredTimeError,
+    RelationSenses, MAX_FACET_MEMBERS, MAX_REQUEST_OCCURRENCES, MAX_REQUEST_ROW_READS,
 };
 use brain_metadata::statement::write_statement_rows;
 use brain_metadata::tables::entity_class::{
@@ -200,11 +200,29 @@ fn class() -> FacetKey {
     FacetKey::Class(EntityTypeId::from(TOURNAMENT))
 }
 
+/// Memories whose sources name no time.
+struct Undated;
+
+impl MemoryOccurredTimes for Undated {
+    fn occurred_at(&mut self, _: MemoryId) -> Result<Option<u64>, OccurredTimeError> {
+        Ok(None)
+    }
+}
+
 /// One request's read of `store`'s holder under `key`, and the rows it left.
 fn read(store: &Store, key: &FacetKey) -> (FacetView, u32) {
     let rtxn = store.db.read_txn().expect("read txn");
     let mut budget = FacetBudget::for_request(None);
-    let view = read_facet(&rtxn, scope(), store.holder, key, NOW, &mut budget).expect("facet");
+    let view = read_facet(
+        &rtxn,
+        scope(),
+        store.holder,
+        key,
+        NOW,
+        &mut budget,
+        &mut Undated,
+    )
+    .expect("facet");
     (view, budget.rows_left())
 }
 

@@ -481,14 +481,17 @@ pub struct FacetMemberWire {
     pub occurrences: Capped<FacetOccurrenceWire, MAX_MEMBER_OCCURRENCES>,
 }
 
-/// One occurrence of a facet member: a citing memory on one day.
+/// One occurrence of a facet member: a citing memory on one day, or one
+/// undated citing memory.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FacetOccurrenceWire {
     pub memory_id: WireMemoryId,
     pub session_ordinal: Option<u64>,
-    /// The claim's event time, else the citing memory's record time.
-    pub at_unix_nanos: u64,
+    /// The claim's event time, else when the citing memory happened as its
+    /// source says (a zone-less calendar time read as UTC); `None` when
+    /// neither is known.
+    pub at_unix_nanos: Option<u64>,
     pub quote: OccurrenceQuote,
 }
 

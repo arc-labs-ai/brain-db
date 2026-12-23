@@ -61,7 +61,13 @@ fn buried(rank: u32, cosine: f32, second: Option<(u32, f32)>) -> (Vec<FusedItem>
     if let Some((rank, cosine)) = second {
         questions.push(item(101, rank, cosine));
     }
-    let ranks = fuse_recall_rrf(&broad, &broad, &questions, &[], DEFAULT_K);
+    let ranks = fuse_recall_rrf(
+        &broad,
+        &broad,
+        std::slice::from_ref(&questions),
+        &[],
+        DEFAULT_K,
+    );
     (ranks, questions)
 }
 

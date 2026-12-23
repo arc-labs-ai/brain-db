@@ -14,6 +14,12 @@
 //! admitted as a hit. Each listed occurrence instead carries a quote of at most
 //! [`MAX_OCCURRENCE_QUOTE_BYTES`] from the memory that tells it.
 //!
+//! An occurrence of a member with no event time is dated by when its memory
+//! happened: the start of the time its source says it happened or was said
+//! (`created_at`, the time a hit returns and the recency term reads), a
+//! calendar time with no zone read as UTC. A memory whose source names no time
+//! leaves its occurrence undated; when it was ingested is never used.
+//!
 //! An occurrence is listed only when the reader is admitted to its memory; a
 //! member none of whose listed occurrences the reader is admitted to is not
 //! returned. A facet is returned when, after that, it lists a member and has at
@@ -23,10 +29,12 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
+use brain_core::nodes::SourceContext;
+use brain_core::time::TimePoint;
 use brain_core::{EntityId, MemoryId, StatementObject, StatementValue};
 use brain_metadata::facet::{
     mark_shared, read_facet, FacetBudget, FacetKey, FacetMember, FacetReadError, FacetView,
-    HoldsPredicate, Truncation,
+    HoldsPredicate, MemoryOccurredTimes, OccurredTimeError, Truncation,
 };
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::{PredicateOpError, RowScope, TextReader};
@@ -35,6 +43,7 @@ use redb::{ReadTransaction, ReadableTable};
 
 use crate::executor::{ResidentRecallRead, ResidentSpaceRecordsError};
 use crate::plan::recall::{AggregateKey, AggregateOperator, RankedRecallWork};
+use crate::retrieval::filters::source_time_interval;
 
 /// The facets of one recall, in plan order, with the quote of every memory an
 /// occurrence cites.
@@ -158,7 +167,7 @@ struct FacetScope<'a> {
 }
 
 /// The memories occurrences cite, as the recall's reader may read them.
-trait OccurrenceSources {
+trait OccurrenceSources: MemoryOccurredTimes {
     /// The text of `memory`, or `None` when the reader is not admitted to it
     /// or it is gone. An admitted memory without text reads as empty.
     fn admitted_text(&mut self, memory: MemoryId) -> Result<Option<String>, RecallFacetsError>;
@@ -180,26 +189,65 @@ impl<'r, 'a> AdmittedSources<'r, 'a> {
     }
 }
 
+impl AdmittedSources<'_, '_> {
+    /// The row of `memory`, when the reader is admitted to it.
+    fn admitted_row(&self, memory: MemoryId) -> Result<Option<MemoryMetadata>, redb::StorageError> {
+        let key = memory.to_be_bytes();
+        Ok(self
+            .memories
+            .get(key)?
+            .map(|row| row.value())
+            .filter(|row| row.memory_id_bytes == key && self.read.admits_source(row)))
+    }
+}
+
 impl OccurrenceSources for AdmittedSources<'_, '_> {
     fn admitted_text(&mut self, memory: MemoryId) -> Result<Option<String>, RecallFacetsError> {
-        let key = memory.to_be_bytes();
         let Some(row) = self
-            .memories
-            .get(key)
+            .admitted_row(memory)
             .map_err(ResidentSpaceRecordsError::from)?
-            .map(|row| row.value())
         else {
             return Ok(None);
         };
-        if row.memory_id_bytes != key || !self.read.admits_source(&row) {
-            return Ok(None);
-        }
         let text = self
             .text
             .get_string_of_row(&row)
             .map_err(ResidentSpaceRecordsError::from)?;
         Ok(Some(text.unwrap_or_default()))
     }
+}
+
+impl MemoryOccurredTimes for AdmittedSources<'_, '_> {
+    fn occurred_at(&mut self, memory: MemoryId) -> Result<Option<u64>, OccurredTimeError> {
+        let Some(row) = self.admitted_row(memory).map_err(OccurredTimeError::new)? else {
+            return Ok(None);
+        };
+        if row.sealed_source_context().is_empty() {
+            return Ok(None);
+        }
+        let text = self
+            .text
+            .get_string_of_row(&row)
+            .map_err(OccurredTimeError::new)?
+            .unwrap_or_default();
+        let source = row
+            .open_source_context(Some(self.read.entity_keys()), &text)
+            .map_err(OccurredTimeError::new)?;
+        Ok(source.as_ref().and_then(occurred_at))
+    }
+}
+
+/// The instant `source`'s time starts at, a calendar time with no zone read
+/// as UTC; `None` when it names no time or one before the Unix epoch.
+fn occurred_at(source: &SourceContext) -> Option<u64> {
+    let nanos = match source_time_interval(source.created_at()?)?
+        .start()
+        .point()?
+    {
+        TimePoint::Instant(nanos) => nanos,
+        TimePoint::Civil(civil) => civil.utc_nanos(),
+    };
+    u64::try_from(nanos).ok()
 }
 
 /// Read every planned facet from `at`, spending `budget` until `deadline`,
@@ -225,6 +273,7 @@ fn read_facets(
             &key,
             at.now_unix_nanos,
             &mut budget,
+            &mut *sources,
         )?);
     }
     mark_shared_pairs(&mut views);

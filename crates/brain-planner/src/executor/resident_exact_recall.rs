@@ -131,9 +131,9 @@ use relevance::{
 };
 use reverse::{reverse_candidates, ReverseSource};
 use statements::{
-    statement_matches, statement_trace_lane, AdmittedStatementLane, ClaimEvidenceRanking,
-    MatchedQuestions, StatementEvidencePair, StatementExhaustion, StatementLane,
-    StatementLaneProbe, StatementLanes, StatementMatchRead, StatementProjection,
+    statement_matches, statement_trace_lane, AdmittedStatementLane, MatchedQuestions,
+    StatementEvidencePair, StatementExhaustion, StatementLane, StatementLaneProbe, StatementLanes,
+    StatementMatchRead, StatementProjection, StatementScorerVotes,
 };
 pub use statements::{EvidenceOmissions, RecallEvidence};
 use weighing::{weigh_at_salience_floor, BoundedWeighing, CandidateReads, WeighingDrops};
@@ -3037,7 +3037,7 @@ impl ResidentSpaceUse {
                         }
                     }
 
-                    let mut claim_evidence = ClaimEvidenceRanking::default();
+                    let mut statement_votes = StatementScorerVotes::default();
                     let mut by_memory: HashMap<MemoryId, Vec<StatementId>> = HashMap::new();
                     let mut questions = MatchedQuestions::default();
                     let mut seen_support = HashSet::new();
@@ -3122,7 +3122,7 @@ impl ResidentSpaceUse {
                                     .filter(|&statement| seen_support.insert((statement, memory))),
                             );
                         }
-                        claim_evidence.add(matches.ranked)?;
+                        statement_votes.add(matches.ranked)?;
                     }
                     if let Some(metrics) = &mut metrics {
                         metrics.record(
@@ -3170,18 +3170,17 @@ impl ResidentSpaceUse {
                     }
                     let fusion_start = metrics.is_some().then(Instant::now);
                     context.check()?;
-                    let statements = claim_evidence.into_ranked();
-                    let lanes = [
-                        &semantic[..],
-                        &lexical[..],
-                        &statements[..],
-                        &reverse_ranked[..],
-                    ];
+                    let statements = statement_votes.lanes();
+                    let lanes: Vec<&[RankedItem]> = [&semantic[..], &lexical[..]]
+                        .into_iter()
+                        .chain(statements.iter().map(Vec::as_slice))
+                        .chain([&reverse_ranked[..]])
+                        .collect();
                     admit_fusion(context, &lanes, pipeline.fusion.candidates())?;
                     if let Some(trace) = trace.as_mut() {
                         for (lane, items) in [
-                            (RecallTraceLane::Semantic, lanes[0]),
-                            (RecallTraceLane::ReverseIndex, lanes[3]),
+                            (RecallTraceLane::Semantic, &semantic[..]),
+                            (RecallTraceLane::ReverseIndex, &reverse_ranked[..]),
                         ] {
                             record_raw_ranks(trace, lane, items, None);
                         }
@@ -3189,7 +3188,7 @@ impl ResidentSpaceUse {
                     let mut ranks = fuse_recall_rrf(
                         &semantic,
                         &lexical,
-                        &statements,
+                        statements,
                         &reverse_ranked,
                         pipeline.rrf_k,
                     );

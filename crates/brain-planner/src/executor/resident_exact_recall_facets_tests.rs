@@ -6,7 +6,9 @@ use brain_core::{
     PredicateId, SessionId, SourceGroup, SpaceId, Statement, StatementId, StatementKind,
     StatementObject, StatementValue, SubjectRef, TrustTier, WriterChannel,
 };
-use brain_metadata::facet::{FacetBudget, FacetKey, Truncation};
+use brain_metadata::facet::{
+    FacetBudget, FacetKey, MemoryOccurredTimes, OccurredTimeError, Truncation,
+};
 use brain_metadata::tables::entity_class::{
     tag_entity_class, CLASSES_BY_ENTITY_TABLE, ENTITIES_BY_CLASS_TABLE,
 };
@@ -221,6 +223,12 @@ impl Sources {
     }
 }
 
+impl MemoryOccurredTimes for Sources {
+    fn occurred_at(&mut self, _: MemoryId) -> Result<Option<u64>, OccurredTimeError> {
+        Ok(None)
+    }
+}
+
 impl OccurrenceSources for Sources {
     fn admitted_text(&mut self, memory: MemoryId) -> Result<Option<String>, RecallFacetsError> {
         self.opened += 1;
@@ -394,12 +402,13 @@ fn a_passed_deadline_returns_no_facets_and_opens_no_memory() {
 fn a_spent_row_budget_stops_the_read_and_marks_its_facet_truncated() {
     let store = store(&wins(), &[]);
     let mut sources = win_texts();
-    // One cell row and one statement row for the first member, then one more
-    // cell row: the second member's statement is never loaded.
+    // One cell row, one statement row and one row per citing memory's time
+    // for the first member, then one more cell row: the second member's
+    // statement is never loaded.
     let facets = read(
         &store,
         "Which tournaments has Nate won?",
-        FacetBudget::new(3, 64, None),
+        FacetBudget::new(5, 64, None),
         None,
         &mut sources,
     );

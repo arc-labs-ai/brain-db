@@ -2753,7 +2753,7 @@ define predicate calibrated {
                         brain_protocol::FacetOccurrenceWire {
                             memory_id: recalled_memory.raw(),
                             session_ordinal: Some(2),
-                            at_unix_nanos: INGESTED_AT,
+                            at_unix_nanos: Some(INGESTED_AT),
                             quote: brain_protocol::OccurrenceQuote::new("Ana likes coffee".into())
                                 .expect("short quote"),
                         },

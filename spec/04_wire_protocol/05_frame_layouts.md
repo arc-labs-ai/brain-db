@@ -1329,7 +1329,7 @@ struct FacetMember {
 struct FacetOccurrence {
     memory_id: MemoryId,
     session_ordinal: Option<u64>,
-    at_unix_nanos: u64,                      // the claim's event time, else the memory's record time
+    at_unix_nanos: Option<u64>,              // the claim's event time, else when the memory happened (created_at, zone-less read as UTC), else null
     quote: String,                           // at most 160 UTF-8 bytes
 }
 

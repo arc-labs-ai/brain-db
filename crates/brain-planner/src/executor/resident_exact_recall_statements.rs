@@ -152,53 +152,32 @@ impl MatchedQuestions {
     }
 }
 
-/// One fusion ranking over the source memories promoted by statement scorers.
+/// The statement scorers' rankings of source memories, one fusion vote per
+/// scorer: a memory two scorers rank holds two votes, each at its own rank.
 #[derive(Default)]
-pub struct ClaimEvidenceRanking {
-    sources: HashMap<MemoryId, ClaimSourceRank>,
+pub struct StatementScorerVotes {
+    lanes: Vec<Vec<RankedItem>>,
 }
 
-struct ClaimSourceRank {
-    best_rank: u32,
-    scorers: usize,
-    score: f32,
-}
-
-impl ClaimEvidenceRanking {
-    /// Each scorer supplies at most one promotion per memory, in rank order.
+impl StatementScorerVotes {
+    /// Adds one scorer's ranking. A scorer ranks source memories only, at most
+    /// once each, in rank order.
     pub fn add(&mut self, matches: Vec<RankedItem>) -> RecallResult<()> {
-        for item in matches {
-            let RankedItemId::Memory(memory) = item.id else {
-                return Err(QueryExecutionError::InvalidRecallPlan);
-            };
-            let source = self.sources.entry(memory).or_insert(ClaimSourceRank {
-                best_rank: item.rank,
-                scorers: 0,
-                score: item.score,
-            });
-            source.scorers += 1;
-            if item.rank < source.best_rank {
-                source.best_rank = item.rank;
-                source.score = item.score;
-            }
+        if matches
+            .iter()
+            .any(|item| !matches!(item.id, RankedItemId::Memory(_)))
+        {
+            return Err(QueryExecutionError::InvalidRecallPlan);
+        }
+        if !matches.is_empty() {
+            self.lanes.push(matches);
         }
         Ok(())
     }
 
-    pub fn into_ranked(self) -> Vec<RankedItem> {
-        let mut sources: Vec<_> = self.sources.into_iter().collect();
-        sources.sort_unstable_by_key(|(id, source)| {
-            (source.best_rank, std::cmp::Reverse(source.scorers), *id)
-        });
-        sources
-            .into_iter()
-            .map(|(id, source)| RankedItem {
-                id: RankedItemId::Memory(id),
-                rank: source.best_rank,
-                score: source.score,
-                snippet: None,
-            })
-            .collect()
+    /// Every scorer's ranking that ranked a memory, in the order added.
+    pub fn lanes(&self) -> &[Vec<RankedItem>] {
+        &self.lanes
     }
 }
 
@@ -2265,39 +2244,99 @@ impl<'r, 'a> EvidenceReader<'r, 'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::retrieval::{fusion::fuse_rrf, router::PerRetrieverWeights};
+    use crate::retrieval::fusion::{fuse_recall_rrf, FusedItem, DEFAULT_K};
+
+    fn at_rank(memory: u64, rank: u32) -> RankedItem {
+        RankedItem {
+            id: RankedItemId::Memory(MemoryId::pack(1, memory, 1)),
+            rank,
+            score: 1.0,
+            snippet: None,
+        }
+    }
+
+    fn fused_of(fused: &[FusedItem], memory: u64) -> &FusedItem {
+        let id = RankedItemId::Memory(MemoryId::pack(1, memory, 1));
+        fused
+            .iter()
+            .find(|item| item.id == id)
+            .expect("the memory is fused")
+    }
+
+    fn statement_votes(item: &FusedItem) -> usize {
+        item.contributing
+            .iter()
+            .filter(|vote| vote.retriever == Retriever::Statement)
+            .count()
+    }
 
     #[test]
-    fn three_claim_scorers_give_one_vote_and_preserve_claim_only_recall() {
-        let claim = RankedItemId::Memory(MemoryId::pack(1, 1, 1));
-        let direct = RankedItemId::Memory(MemoryId::pack(1, 2, 1));
-        let rank_one = |id| RankedItem {
-            id,
+    fn a_memory_two_statement_scorers_rank_highly_outranks_one_a_single_scorer_ranks_first() {
+        const CORROBORATED: u64 = 1;
+        const SINGLE: u64 = 2;
+        let mut votes = StatementScorerVotes::default();
+        votes
+            .add(vec![at_rank(SINGLE, 1), at_rank(CORROBORATED, 2)])
+            .unwrap();
+        votes.add(vec![at_rank(CORROBORATED, 2)]).unwrap();
+
+        let fused = fuse_recall_rrf(&[], &[], votes.lanes(), &[], DEFAULT_K);
+
+        let corroborated = fused_of(&fused, CORROBORATED);
+        let single = fused_of(&fused, SINGLE);
+        assert_eq!(statement_votes(corroborated), 2, "each scorer votes");
+        assert_eq!(statement_votes(single), 1);
+        assert!((corroborated.fused_score - 2.0 / 32.0).abs() < f64::EPSILON);
+        assert!((single.fused_score - 1.0 / 31.0).abs() < f64::EPSILON);
+        assert_eq!(
+            fused[0].id, corroborated.id,
+            "two scorers' agreement outranks one scorer's first place"
+        );
+    }
+
+    #[test]
+    fn a_memory_no_statement_scorer_ranks_keeps_its_passage_votes_unchanged() {
+        const UNRELATED: u64 = 3;
+        const CLAIMED: u64 = 4;
+        let semantic = [at_rank(UNRELATED, 1), at_rank(CLAIMED, 5)];
+        let lexical = [at_rank(UNRELATED, 2)];
+        let mut votes = StatementScorerVotes::default();
+        for _ in 0..4 {
+            votes.add(vec![at_rank(CLAIMED, 1)]).unwrap();
+        }
+        votes.add(Vec::new()).unwrap();
+
+        let fused = fuse_recall_rrf(&semantic, &lexical, votes.lanes(), &[], DEFAULT_K);
+
+        let unrelated = fused_of(&fused, UNRELATED);
+        assert_eq!(statement_votes(unrelated), 0);
+        assert_eq!(
+            unrelated
+                .contributing
+                .iter()
+                .map(|vote| vote.retriever)
+                .collect::<Vec<_>>(),
+            [Retriever::Semantic, Retriever::Lexical]
+        );
+        assert!((unrelated.fused_score - (1.0 / 31.0 + 1.0 / 32.0)).abs() < f64::EPSILON);
+        assert_eq!(
+            votes.lanes().len(),
+            4,
+            "a scorer that ranked nothing casts no vote"
+        );
+    }
+
+    #[test]
+    fn a_statement_scorer_ranking_anything_but_source_memories_is_refused() {
+        let statement = RankedItem {
+            id: RankedItemId::Statement(StatementId::from([7; 16])),
             rank: 1,
             score: 1.0,
             snippet: None,
         };
-        let mut evidence = ClaimEvidenceRanking::default();
-        for _ in 0..3 {
-            evidence.add(vec![rank_one(claim)]).unwrap();
-        }
-
-        let fused = fuse_rrf(
-            &[
-                (Retriever::Semantic, vec![rank_one(direct)]),
-                (Retriever::Lexical, vec![rank_one(direct)]),
-                (Retriever::Statement, evidence.into_ranked()),
-            ],
-            30,
-            &PerRetrieverWeights::default(),
-        );
-        let claim_hit = fused
-            .iter()
-            .find(|item| item.id == claim)
-            .expect("claim-only hit");
-        assert_eq!(claim_hit.contributing.len(), 1);
-        assert!((claim_hit.fused_score - 1.0 / 31.0).abs() < f64::EPSILON);
-        assert_eq!(fused[0].id, direct);
+        let mut votes = StatementScorerVotes::default();
+        assert!(votes.add(vec![at_rank(1, 1), statement]).is_err());
+        assert!(votes.lanes().is_empty());
     }
 
     struct UnusedScorer;

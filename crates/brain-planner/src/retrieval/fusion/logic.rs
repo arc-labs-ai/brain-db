@@ -136,13 +136,14 @@ pub fn fuse_rrf(
     )
 }
 
-/// Exact recall contributes one merged passage lexical ranking and one independent
-/// ranking of reverse-index witnesses. Both structured sources use the Statement
-/// contribution family on the wire.
+/// Exact recall fuses the semantic lane, one merged passage lexical ranking,
+/// each statement scorer's ranking as its own vote, and one independent ranking
+/// of reverse-index witnesses. The statement scorers and the reverse witnesses
+/// use the Statement contribution family on the wire.
 pub fn fuse_recall_rrf(
     semantic: &[RankedItem],
     lexical: &[RankedItem],
-    statements: &[RankedItem],
+    statements: &[Vec<RankedItem>],
     reverse: &[RankedItem],
     k: u32,
 ) -> Vec<FusedItem> {
@@ -150,9 +151,14 @@ pub fn fuse_recall_rrf(
         [
             (Retriever::Semantic, semantic),
             (Retriever::Lexical, lexical),
-            (Retriever::Statement, statements),
-            (Retriever::Statement, reverse),
-        ],
+        ]
+        .into_iter()
+        .chain(
+            statements
+                .iter()
+                .map(|scorer| (Retriever::Statement, scorer.as_slice())),
+        )
+        .chain([(Retriever::Statement, reverse)]),
         k,
         &PerRetrieverWeights::default(),
     )

@@ -3,6 +3,7 @@
 //! step with supersession, FORGET and entity merges, and bounded by the
 //! request's row budget.
 
+use brain_core::time::CivilDateTime;
 use brain_core::EntityTypeId;
 use brain_metadata::entity::merge::{merge_entity, MergeActor};
 use brain_metadata::facet::MAX_REQUEST_ROW_READS;
@@ -171,12 +172,14 @@ fn how_many_tournaments_a_holder_won_lists_every_win_past_the_page_dated_with_an
             assert_eq!(member.occurrences.len(), 1, "one telling is one occurrence");
             let occurrence = &member.occurrences[0];
             assert_eq!(
-                Some(occurrence.at_unix_nanos),
-                member.claim.event_at_unix_nanos,
+                occurrence.at_unix_nanos, member.claim.event_at_unix_nanos,
                 "an occurrence is dated by the win"
             );
             assert!(occurrence.quote.as_str().contains("Harbor Open"));
-            dated.push((occurrence.memory_id, occurrence.at_unix_nanos));
+            dated.push((
+                occurrence.memory_id,
+                occurrence.at_unix_nanos.expect("a win is dated"),
+            ));
         }
         dated.sort_unstable();
         let mut expected: Vec<(u128, u64)> = told
@@ -204,6 +207,107 @@ fn how_many_tournaments_a_holder_won_lists_every_win_past_the_page_dated_with_an
         assert!(
             !cited.contains(&told.rival_source.raw()),
             "the other person's win is never a member"
+        );
+    });
+}
+
+/// When the memory at `index` says it was said, as a conversation records it:
+/// a calendar time to the minute with no zone, a week apart each, long before
+/// any memory was ingested.
+fn said_at(index: usize) -> CreatedAt {
+    let civil = CivilDateTime::new(2026, 1, 1 + 7 * index as u8, 13, 56, 0, 0).unwrap();
+    CreatedAt::new(TimePoint::Civil(civil), TimePrecision::Minute, None).unwrap()
+}
+
+/// `said_at(index)` read as UTC.
+fn said_at_utc(index: usize) -> u64 {
+    FIRST_DAY + index as u64 * 7 * DAY + (13 * 60 + 56) * 60_000_000_000
+}
+
+#[test]
+fn a_facet_occurrence_is_dated_by_when_its_memory_happened_not_when_it_was_ingested() {
+    run_in_glommio(|| async {
+        let corpus = Corpus::new();
+        let space = corpus.0.space;
+        // The last telling's memory names no time.
+        let tellings = [
+            "Harbor Open 0",
+            "Harbor Open 1",
+            "Harbor Open 2",
+            "Harbor Open 0",
+            "Harbor Open 1",
+        ];
+        let undated = tellings.len() - 1;
+        let sources: Vec<MemoryId> = tellings
+            .iter()
+            .enumerate()
+            .map(|(index, thing)| {
+                corpus.seed(&format!("{HOLDER} won the {thing}!"), 100 + index as u64)
+            })
+            .collect();
+        let db = redb::Database::open(corpus.0.paths.records()).unwrap();
+        let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+        {
+            let mut memories = txn.open_table(MEMORIES_TABLE).unwrap();
+            for (index, source) in sources.iter().enumerate().take(undated) {
+                let row = memories.get(source.to_be_bytes()).unwrap().unwrap().value();
+                let row = corpus.0.with_created_at(row, Some(said_at(index)));
+                memories.insert(source.to_be_bytes(), &row).unwrap();
+            }
+        }
+        let won = Corpus::predicate(&txn, corpus.scope(space), WON);
+        let tournament = class(&corpus, &txn, "tournament");
+        let holder = corpus.entity(&txn, space, HOLDER, sources[0]);
+        let mut things: Vec<(&str, EntityId)> = Vec::new();
+        let mut ingested = Vec::new();
+        for (source, thing) in sources.iter().zip(tellings) {
+            corpus.mention(&txn, holder, *source, HOLDER);
+            let entity = match things.iter().find(|(name, _)| *name == thing) {
+                Some((_, entity)) => *entity,
+                None => {
+                    let entity = corpus.entity(&txn, space, thing, *source);
+                    tag(&corpus, &txn, entity, tournament);
+                    things.push((thing, entity));
+                    entity
+                }
+            };
+            let recorded_at = Corpus::source(&txn, *source).ingested_at;
+            ingested.push(recorded_at);
+            let mut statement = Corpus::statement(holder, won, *source, "", recorded_at, None);
+            statement.object = StatementObject::Entity(entity);
+            corpus.insert(&txn, &statement, *source);
+        }
+        txn.commit().unwrap();
+        drop(db);
+
+        let frame = corpus.recall(how_many_won(2), None).await.unwrap();
+        let facet = facet(&frame, holder, FacetKeyKindWire::Class, "tournament")
+            .expect("the plural answer type binds the tournament class for the holder");
+        assert_eq!(facet.total(), 3);
+        let mut dated: Vec<(u128, Option<u64>)> = facet
+            .members()
+            .iter()
+            .flat_map(|member| member.occurrences.iter())
+            .map(|occurrence| (occurrence.memory_id, occurrence.at_unix_nanos))
+            .collect();
+        dated.sort_unstable();
+        let mut expected: Vec<(u128, Option<u64>)> = sources
+            .iter()
+            .enumerate()
+            .map(|(index, source)| (source.raw(), (index < undated).then(|| said_at_utc(index))))
+            .collect();
+        expected.sort_unstable();
+        assert_eq!(
+            dated, expected,
+            "each telling is dated by when its memory was said, read as UTC; the win retold \
+             three weeks later is a second occurrence; a memory naming no time is undated"
+        );
+        assert!(
+            dated
+                .iter()
+                .filter_map(|(_, at)| *at)
+                .all(|at| ingested.iter().all(|ingested_at| at != *ingested_at)),
+            "no occurrence carries an ingest time"
         );
     });
 }

@@ -190,7 +190,7 @@ fn occurrence(memory_id: u128) -> FacetOccurrenceWire {
     FacetOccurrenceWire {
         memory_id,
         session_ordinal: Some(2),
-        at_unix_nanos: 1_700_000_000_000_000_000,
+        at_unix_nanos: Some(1_700_000_000_000_000_000),
         quote: OccurrenceQuote::new("I won the regional tournament!".into()).unwrap(),
     }
 }
