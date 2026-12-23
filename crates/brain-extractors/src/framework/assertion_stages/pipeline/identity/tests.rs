@@ -1289,7 +1289,14 @@ fn a_person_kind_stands_only_for_a_name_the_writing_grounds() {
     // group nouns `person`, and a composer names them so. Real names keep
     // the kind: written as a name mid-sentence, only ever capitalised, a
     // definite description of one individual, or a script without case.
-    let cases: [PersonCase; 7] = [
+    let cases: [PersonCase; 9] = [
+        (
+            "They sure look like they do! Adorable!",
+            vec![detected("They", 0, "person", 0.76)],
+            kinded("subject", "They", "They", "person"),
+            "They",
+            None,
+        ),
         (
             "Writing and hanging with friends! I have a good time with people.",
             vec![
@@ -1298,6 +1305,13 @@ fn a_person_kind_stands_only_for_a_name_the_writing_grounds() {
             ],
             kinded("participant", "people", "people", "person"),
             "people",
+            None,
+        ),
+        (
+            "he said the bus was late.",
+            vec![],
+            kinded("subject", "he", "he", "person"),
+            "he",
             None,
         ),
         (
@@ -1482,129 +1496,187 @@ fn classed(role: &str, quote: &str, name: &str, class: &str) -> Value {
 }
 
 #[test]
-fn a_pronoun_or_a_kinship_word_never_names_an_entity_in_any_domain() {
-    // Chat, family note, ward note, ops log: a detector labels the pronoun
-    // a person and the composer names the role by its own words; the words
-    // stay words and no slot holds an entity for them.
-    let cases: [(&str, Vec<Detected>, Value, &str); 5] = [
-        (
-            "Thanks! he's adopted and so full of energy.",
-            vec![detected("he", 0, "person", 1.0)],
-            kinded("subject", "he", "he", "thing"),
-            "he",
-        ),
-        (
-            "My brother wrote it when we were kids.",
-            vec![detected("brother", 0, "person", 0.98)],
-            kinded("subject", "My brother", "brother", "person"),
-            "My brother",
-        ),
-        (
-            "She was discharged on Monday.",
-            vec![detected("She", 0, "person", 0.9)],
-            kinded("subject", "She", "She", "person"),
-            "She",
-        ),
-        (
-            "They restarted the primary node at noon.",
-            vec![],
-            kinded("subject", "They", "They", "organization"),
-            "They",
-        ),
-        (
-            "I love seeing them eat fruit.",
-            vec![detected("them", 0, "person", 0.84)],
-            kinded("object", "them", "them", "thing"),
-            "them",
-        ),
-    ];
-    for (text, detections, role, cited) in cases {
-        let quote = text.trim_end_matches('.');
-        let slots = ground(
-            text,
-            &detections,
-            vec![fact(quote, "act", json!([role]), None)],
-            json!([]),
-        );
-        assert!(
-            slots.iter().all(|slot| !cited.contains(&*slot.cited)),
-            "{text}: {slots:#?}"
-        );
-    }
-}
-
-#[test]
-fn a_pronoun_the_composer_resolves_to_a_name_holds_that_name() {
-    let text = "Max joined us in May; he is full of energy.";
-    let slots = ground(
-        text,
-        &[detected("he", 0, "person", 1.0)],
-        vec![
-            fact(
-                "Max joined us in May",
-                "join",
-                json!([kinded("subject", "Max", "Max", "thing")]),
-                None,
-            ),
-            fact(
-                "he is full of energy",
-                "be full of energy",
-                json!([{"role": "subject", "quote": "he", "name": "Max", "kind": "thing", "ref": "pro_form"}]),
-                None,
-            ),
-        ],
-        json!([]),
-    );
-    assert_eq!(
-        identities(&slots, |cited| cited == "he"),
-        [("Max".to_owned(), Some("thing"))],
-        "{slots:#?}"
-    );
-}
-
-#[test]
-fn a_common_noun_the_composer_classes_by_its_own_noun_names_no_entity() {
-    // Chat, household and diet notes: the name is the class itself, in the
-    // singular or the plural, never written as a proper name.
+fn a_lowercase_domain_concept_the_composer_classes_as_itself_is_an_entity() {
+    // Lab note, pharmacy, chat: a lowercase concept named and classed by its
+    // own word is a referent of its own, whatever the word.
     let cases = [
+        (
+            "The lab sequenced dna from the sample.",
+            classed("object", "dna", "dna", "dna"),
+            "dna",
+        ),
+        (
+            "She tolerates metformin well.",
+            classed("object", "metformin", "metformin", "metformin"),
+            "metformin",
+        ),
         (
             "I'm allergic to pets.",
             classed("object", "pets", "pets", "pet"),
             "pets",
         ),
-        (
-            "Wow, what game were you playing?",
-            classed("object", "game", "game", "game"),
-            "game",
-        ),
-        (
-            "Let's make a plan for the weekend.",
-            classed("object", "a plan", "plan", "plan"),
-            "a plan",
-        ),
-        (
-            "She avoids dairy products.",
-            classed(
-                "object",
-                "dairy products",
-                "dairy products",
-                "dairy product",
-            ),
-            "dairy products",
-        ),
     ];
     for (text, role, cited) in cases {
-        let quote = text.trim_end_matches(['.', '?']);
+        let quote = text.trim_end_matches('.');
         let slots = ground(
             text,
-            &[detected(cited.trim_start_matches("a "), 0, "thing", 0.85)],
+            &[],
             vec![fact(quote, "act", json!([role]), None)],
             json!([]),
         );
-        assert!(
-            slots.iter().all(|slot| slot.cited != cited),
+        assert_eq!(
+            kinds_of(&slots, cited),
+            [Some("thing")],
             "{text}: {slots:#?}"
         );
+    }
+}
+
+/// One memory over a concept spelled `{w}`, `{W}` (capitalised) or `{WW}`
+/// (upper case): its text, detections as `(surface, nth, kind, score)`,
+/// composed facts and listed names, all as templates.
+type SpellingFixture = (
+    &'static str,
+    &'static [(&'static str, usize, &'static str, f32)],
+    &'static str,
+    &'static str,
+);
+
+/// Lab, ward, pharmacy and chat memories that mention one domain concept as
+/// a bare referent, a detected span, a held object, a listed name, a
+/// sentence-initial word and inside a longer description.
+const SPELLING_FIXTURES: [SpellingFixture; 6] = [
+    (
+        "The lab sequenced {w} from the sample.",
+        &[],
+        r#"[{"id": null, "quote": "The lab sequenced {w} from the sample", "roles":
+            [{"role": "object", "quote": "{w}", "name": "{w}", "kind": "thing", "class": "{w}"}]}]"#,
+        "[]",
+    ),
+    (
+        "She started {w} in March and tolerates {w} well.",
+        &[("{w}", 0, "thing", 0.8), ("{w}", 1, "thing", 0.7)],
+        r#"[{"id": null, "quote": "She started {w} in March", "roles":
+            [{"role": "object", "quote": "{w}", "name": "{w}", "kind": "thing", "class": "medication"}]},
+           {"id": null, "quote": "tolerates {w} well", "roles":
+            [{"role": "object", "quote": "{w}", "name": "{w}", "kind": "thing", "class": "{w}"}]}]"#,
+        "[]",
+    ),
+    (
+        "The patient's {w} was sequenced at the clinic.",
+        &[("{w}", 0, "thing", 0.9)],
+        r#"[{"id": null, "quote": "The patient's {w} was sequenced", "roles":
+            [{"role": "subject", "quote": "The patient's {w}", "name": "{w}", "kind": "thing",
+              "ref": "described", "class": "{w}",
+              "holder": {"quote": "The patient", "ref": "described", "name": "patient"}}]}]"#,
+        "[]",
+    ),
+    (
+        "Dr. Imani prescribed {w} to Priya Shah.",
+        &[("Priya Shah", 0, "person", 0.95)],
+        r#"[{"id": null, "quote": "Dr. Imani prescribed {w} to Priya Shah", "roles":
+            [{"role": "subject", "quote": "Dr. Imani", "name": "Imani", "kind": "person"},
+             {"role": "object", "quote": "{w}", "name": "{w}", "kind": "thing"},
+             {"role": "recipient", "quote": "Priya Shah", "name": "Priya Shah", "kind": "person"}]}]"#,
+        r#"[{"name": "{w}", "kind": "thing"}, {"name": "Priya Shah", "kind": "person"}]"#,
+    ),
+    (
+        "{W} levels rose after the dose.",
+        &[],
+        r#"[{"id": null, "quote": "{W} levels rose", "roles":
+            [{"role": "subject", "quote": "{W} levels", "name": "{w} levels", "kind": "thing"}]}]"#,
+        "[]",
+    ),
+    (
+        "The {WW} panel came back and the {w} sample was clean.",
+        &[("{WW}", 0, "thing", 0.85)],
+        r#"[{"id": null, "quote": "The {WW} panel came back", "roles":
+            [{"role": "subject", "quote": "The {WW} panel", "name": "{WW} panel", "kind": "thing"}]},
+           {"id": null, "quote": "the {w} sample was clean", "roles":
+            [{"role": "subject", "quote": "the {w} sample", "name": "sample", "kind": "thing"}]}]"#,
+        "[]",
+    ),
+];
+
+/// `template` with the concept spelled `word` in each of its casings.
+fn spelled(template: &str, word: &str) -> String {
+    let mut capital = word.chars();
+    let capital = capital.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(capital).collect::<String>()
+    });
+    template
+        .replace("{WW}", &word.to_uppercase())
+        .replace("{W}", &capital)
+        .replace("{w}", word)
+}
+
+/// The entity decisions grounding `fixture` with the concept spelled `word`
+/// makes, written back with the concept as `{w}`/`{W}`/`{WW}` so spellings
+/// compare.
+fn spelled_decisions(fixture: &SpellingFixture, word: &str) -> Vec<Slot> {
+    let (text, detections, facts, names) = *fixture;
+    let text = spelled(text, word);
+    let detections: Vec<Detected> = detections
+        .iter()
+        .map(|&(surface, nth, kind, score)| {
+            detected(spelled(surface, word).leak(), nth, kind, score)
+        })
+        .collect();
+    let mut facts: Vec<Value> = serde_json::from_str(&spelled(facts, word)).unwrap();
+    for composed in &mut facts {
+        let Value::Object(composed) = composed else {
+            unreachable!()
+        };
+        let base = fact("", "act", json!([]), None);
+        for (key, value) in base.as_object().unwrap() {
+            composed.entry(key.clone()).or_insert_with(|| value.clone());
+        }
+    }
+    let names: Value = serde_json::from_str(&spelled(names, word)).unwrap();
+    let unspell = |value: &str| {
+        let upper = word.to_uppercase();
+        let capital = spelled("{W}", word);
+        value
+            .replace(&upper, "{WW}")
+            .replace(&capital, "{W}")
+            .replace(word, "{w}")
+    };
+    let mut decisions: Vec<Slot> = ground(&text, &detections, facts, names)
+        .into_iter()
+        .map(|slot| Slot {
+            cited: unspell(&slot.cited),
+            name: unspell(&slot.name),
+            kind: slot.kind,
+        })
+        .collect();
+    decisions.sort_unstable_by(|left, right| {
+        (&left.cited, &left.name, left.kind).cmp(&(&right.cited, &right.name, right.kind))
+    });
+    decisions
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+    /// Respelling a domain concept with any other word of the same shape —
+    /// "dna" or "metformin" as a random lowercase token — changes no entity,
+    /// literal, name or kind decision: identity never keys on the word.
+    #[test]
+    fn respelling_a_concept_changes_no_identity_decision(token in "[a-z]{4,9}") {
+        for concept in ["dna", "metformin"] {
+            for fixture in &SPELLING_FIXTURES {
+                let words = [fixture.0, fixture.2, fixture.3]
+                    .iter()
+                    .map(|template| spelled(template, "").to_lowercase())
+                    .collect::<String>();
+                proptest::prop_assume!(!words.contains(&token) && !token.contains(concept));
+                proptest::prop_assert_eq!(
+                    spelled_decisions(fixture, concept),
+                    spelled_decisions(fixture, &token),
+                    "{} as {}", fixture.0, token
+                );
+            }
+        }
     }
 }
 

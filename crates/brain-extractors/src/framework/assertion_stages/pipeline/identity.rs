@@ -60,21 +60,6 @@
 //!   Without either it binds an entity the space already holds by that
 //!   name, and creates none. A bare referent ("amlodipine" named
 //!   `amlodipine`), a listed proper name and a detected name are unchanged.
-//! - **Reference words.** A spelling of the memory language's closed class
-//!   of reference words — a pronoun, a demonstrative or locative pro-form, a
-//!   determiner alone, a generic kinship noun ("he", "them", "here", "my
-//!   brother") — is never a name: a detector span or listed name spelled so
-//!   is no referent, and a role the composer names by one keeps its cited
-//!   words instead of an entity.
-//! - **Class mentions.** A name no word of which the memory or an earlier
-//!   turn writes as a proper name, with no digit, is a common noun. A common
-//!   noun the composer classes by its own noun ("allergic to pets" of class
-//!   pet, "what game were you playing" of class game) names the class, not
-//!   an individual, and its roles keep their cited words — unless the memory
-//!   singles one out: a definite determiner, demonstrative or possessive
-//!   opens its quote ("the turtles", "my pets"), the composer marks whose it
-//!   is, the fact states its subject holds it ("I have two turtles"), or a
-//!   role refers back to it by other words ("a plan … pitched it").
 //! - **Short forms.** A one-word person name that begins exactly one word of
 //!   the name of exactly one individual the source declares or an earlier
 //!   turn's speaker names ("Jo" to Joanna) is that individual, unless the
@@ -98,29 +83,12 @@ use std::collections::hash_map::Entry;
 use brain_core::nodes::EntityKind;
 
 use brain_core::nodes::assertion_derivation::{
-    CandidateCitation, CandidateEntity, CandidateRole, CitationRef, DetectionLabelId,
-    DetectionLabels, NamedMention,
+    CandidateEntity, CandidateRole, DetectionLabelId, DetectionLabels, NamedMention,
 };
 use brain_core::nodes::{AssertionEntityType, EntityTypeResolution, StructuralSlot};
 
-use brain_index::tantivy_shard::{noun_stems, ReferenceWords};
-
 use super::ground::EMBEDDED_REFERENT;
 use super::*;
-
-/// The closed-class reference words of the memory's language: the source's
-/// declared language, else the process's lexical language.
-pub fn reference_words(input: &ComposeInput<'_>) -> Option<&'static ReferenceWords> {
-    match input.source().and_then(SourceContext::lang) {
-        Some(language) => ReferenceWords::for_language(language),
-        None => ReferenceWords::active(),
-    }
-}
-
-/// Whether `surface` is, as a whole, a reference word of the memory language.
-fn refers(words: Option<&ReferenceWords>, surface: &str) -> bool {
-    words.is_some_and(|words| words.is_reference(surface))
-}
 
 /// How strongly the text establishes a spelling as the referent's name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -236,16 +204,6 @@ struct Occurrence {
     label: Option<DetectionLabelId>,
     /// The composer's name for a role's quoted words, when it named them.
     named: Option<Box<str>>,
-    /// A referent grounding found inside the fact's evidence that no role of
-    /// the fact holds.
-    embedded: bool,
-    /// The class the composer gives the role quoting the referent, or the
-    /// role whose quote holds it.
-    class: Option<Box<str>>,
-    /// Whether the memory singles the referent out: the composer marks whose
-    /// it is, the fact states its subject holds it, or the quote opens with a
-    /// definite determiner, a demonstrative or a possessive.
-    singled: bool,
 }
 
 /// Gives every entity slot of `rows` the canonical name and kind of the
@@ -258,7 +216,6 @@ pub fn unify(
 ) {
     let labels = input.schema().detection_labels();
     let text = input.memory_text();
-    let words = reference_words(input);
     let split = SplitKinds::of(labels, text, findings, names, rows);
     let mut spellings = Spellings::default();
     let mut referents: Vec<(Span, usize)> = Vec::new();
@@ -269,9 +226,6 @@ pub fn unify(
         let Ok(surface) = hit.span.slice(text) else {
             continue;
         };
-        if refers(words, surface) {
-            continue;
-        }
         let index = spellings.offer(
             surface,
             hit.span.start(),
@@ -294,9 +248,6 @@ pub fn unify(
         let Ok(surface) = name.span.slice(text) else {
             continue;
         };
-        if refers(words, surface) {
-            continue;
-        }
         let kind = split.kind_at(surface, name.span);
         let index = spellings.offer(surface, name.span.start(), Standing::Named, kind);
         if let (Some(label), None) = (name.label, kind) {
@@ -309,10 +260,7 @@ pub fn unify(
     }
     referents.sort_by_key(|(span, _)| (span.start(), span.end()));
 
-    let (referring, occurrences): (Vec<Occurrence>, Vec<Occurrence>) =
-        occurrences(labels, words, text, findings, rows, &split, &mut spellings)
-            .into_iter()
-            .partition(|occurrence| refers(words, &spellings.rows[occurrence.spelling].text));
+    let occurrences = occurrences(labels, text, findings, rows, &split, &mut spellings);
     let ambiguous = ambiguous_spellings(text, &referents, &occurrences);
     for occurrence in &occurrences {
         if let Some(name) = &occurrence.named {
@@ -333,24 +281,14 @@ pub fn unify(
     short_forms(labels, &context, &occurrences, &mut spellings);
 
     let mut referent_of = referents_of(&mut spellings);
-    let language = input.source().and_then(SourceContext::lang);
-    let class_mentions = weigh_evidence(
+    weigh_evidence(
         labels,
         &context,
-        language,
         &occurrences,
         &mut spellings,
         &mut referent_of,
     );
     rewrite(labels, rows, &occurrences, &spellings, &referent_of);
-    let mut words_only = referring;
-    words_only.extend(
-        occurrences
-            .into_iter()
-            .filter(|occurrence| class_mentions[occurrence.spelling]),
-    );
-    words_only.sort_unstable_by_key(|occurrence| (occurrence.row, occurrence.field));
-    keep_words(text, rows, &words_only);
 }
 
 /// The kind a span of a split spelling takes, and its side of the split.
@@ -559,21 +497,6 @@ impl<'a> NameContext<'a> {
                 })
     }
 
-    /// Whether the writing marks `name` as a proper name rather than a common
-    /// noun: a word of it holds a digit, the memory or an earlier turn writes
-    /// a word of it with an uppercase letter away from a sentence start, or it
-    /// is written in a script without letter case, where the writing marks
-    /// nothing and a model's word for it stands.
-    fn marks(&self, name: &str) -> bool {
-        !name
-            .chars()
-            .any(|ch| ch.is_uppercase() || ch.is_lowercase())
-            || name.chars().any(char::is_numeric)
-            || std::iter::once(self.text)
-                .chain(self.turns.iter().copied())
-                .any(|text| words_mark_name(text, name))
-    }
-
     /// Whether the writing of the memory and of its earlier turns lets
     /// `name` be a person's name, whatever kind a model gave it:
     /// - it names an individual the source declares or an earlier turn's
@@ -676,66 +599,6 @@ fn short_forms(
     }
 }
 
-/// Turns each role of `occurrences` (sorted by row and field) into its cited
-/// words, and drops each such referent found inside a fact's evidence that no
-/// role holds: a reference word or a class mention refers, but names no
-/// entity.
-fn keep_words(text: &str, rows: &mut [ComposedCandidate], occurrences: &[Occurrence]) {
-    let mut start = 0;
-    while start < occurrences.len() {
-        let row = occurrences[start].row;
-        let end = start
-            + occurrences[start..]
-                .iter()
-                .take_while(|occurrence| occurrence.row == row)
-                .count();
-        let in_row = &occurrences[start..end];
-        start = end;
-        let CandidateOutcome::Decoded(candidate) = &mut rows[row].outcome else {
-            continue;
-        };
-        let mut parts = candidate.parts().clone();
-        let roles = parts.roles.len();
-        let mut dropped = Vec::new();
-        for occurrence in in_row {
-            if occurrence.embedded {
-                dropped.push(occurrence.field);
-                continue;
-            }
-            let Ok(words) = occurrence.span.slice(text) else {
-                continue;
-            };
-            let field = if occurrence.field < roles {
-                parts.roles.get_mut(occurrence.field)
-            } else {
-                parts.circumstances.get_mut(occurrence.field - roles)
-            };
-            let Some(
-                CandidateRole::Slot { value, .. }
-                | CandidateRole::Content { value, .. }
-                | CandidateRole::Reason { value, .. }
-                | CandidateRole::Qualifier { value, .. },
-            ) = field
-            else {
-                continue;
-            };
-            *value = CandidateSlot::Literal {
-                text: words.into(),
-                citation: CandidateCitation::Quote(CitationRef::Text(occurrence.span)),
-            };
-        }
-        dropped.sort_unstable();
-        for field in dropped.into_iter().rev() {
-            if field < roles {
-                parts.roles.remove(field);
-            } else {
-                parts.circumstances.remove(field - roles);
-            }
-        }
-        let _ = candidate.replace_grounded_parts(parts);
-    }
-}
-
 /// Decides, per referent, whether the memory gives it the evidence a new
 /// entity needs; a referent without it keeps no kind.
 ///
@@ -748,28 +611,21 @@ fn keep_words(text: &str, rows: &mut [ComposedCandidate], occurrences: &[Occurre
 ///   role citing a detected span, a role whose quote is its name, name
 ///   evidence in the memory ([`name_evidence`]) or a word an earlier turn
 ///   marks as a proper name, or a later reference back by other words ("both"
-///   for "turtles"). A common noun the composer classes by its own noun, that
-///   the writing does not mark ([`NameContext::marks`]) and the memory does
-///   not single out ([`Occurrence::singled`]) or refer back to ("allergic to
-///   pets", "what game"), is never evidenced: it names the class, and the
-///   returned flag, per spelling, says its roles keep their words.
+///   for "turtles").
 fn weigh_evidence(
     labels: &DetectionLabels,
     context: &NameContext<'_>,
-    language: Option<&str>,
     occurrences: &[Occurrence],
     spellings: &mut Spellings,
     referent_of: &mut [Referent],
-) -> Vec<bool> {
+) {
     let text = context.text;
     let count = spellings.rows.len();
     let roots: Vec<usize> = (0..count).map(|index| spellings.root(index)).collect();
     let mut bare = vec![false; count];
-    let mut singled = vec![false; count];
     let mut composed = vec![false; count];
     let mut described = vec![false; count];
     let mut referred_back = vec![false; count];
-    let mut self_classed = vec![false; count];
     for (index, row) in spellings.rows.iter().enumerate() {
         if row.standing >= Standing::Named
             || (row.standing == Standing::Proper && row.detected.is_none())
@@ -779,13 +635,6 @@ fn weigh_evidence(
     }
     for occurrence in occurrences {
         let root = roots[occurrence.spelling];
-        singled[root] |= occurrence.singled;
-        if let Some(class) = occurrence.class.as_deref() {
-            let named = &spellings.rows[occurrence.spelling].text;
-            if noun_stems(language, named) == noun_stems(language, class) {
-                self_classed[root] = true;
-            }
-        }
         match occurrence.named.as_deref() {
             Some(name) => {
                 let quoted = occurrence.span.slice(text).ok().map(sense);
@@ -812,7 +661,6 @@ fn weigh_evidence(
             grounded[roots[index]] = true;
         }
     }
-    let mut class_mentions = vec![false; count];
     for index in 0..count {
         let root = roots[index];
         let referent = &referent_of[index];
@@ -829,20 +677,15 @@ fn weigh_evidence(
                     .filter(|&other| roots[other] != root)
                     .map(|other| &*spellings.rows[other].text)
             };
-            let marked = context.marks(name) || holds_another(name, others());
-            class_mentions[index] =
-                self_classed[root] && !singled[root] && !referred_back[root] && !marked;
-            !class_mentions[index]
-                && (bare[root]
-                    || referred_back[root]
-                    || name_evidence(text, name, composed[root], others())
-                    || context.turns.iter().any(|turn| words_mark_name(turn, name)))
+            bare[root]
+                || referred_back[root]
+                || name_evidence(text, name, composed[root], others())
+                || context.turns.iter().any(|turn| words_mark_name(turn, name))
         };
         if !evidenced {
             referent_of[index].evidenced = false;
         }
     }
-    class_mentions
 }
 
 /// Whether `name` holds another referent's name as whole words
@@ -927,7 +770,6 @@ fn written_in(text: &str, word: &str, casing: Casing) -> bool {
 
 fn occurrences(
     labels: &DetectionLabels,
-    words: Option<&ReferenceWords>,
     text: &str,
     findings: &DetectedSpans,
     rows: &[ComposedCandidate],
@@ -943,7 +785,6 @@ fn occurrences(
             let CandidateSlot::Entity(entity) = role.value() else {
                 continue;
             };
-            let embedded = matches!(role, CandidateRole::Qualifier { label, .. } if &**label == EMBEDDED_REFERENT);
             let (span, label, named, described) = match entity.reference {
                 CandidateEntityRef::Finding(id) => {
                     let Some(hit) = findings.get(id) else {
@@ -988,22 +829,6 @@ fn occurrences(
                     row.described = Some((span.start(), kind));
                 }
             }
-            let classed = candidate
-                .classes()
-                .find(|&(filler, _)| contains(filler, span));
-            let class = candidate
-                .class_of(span)
-                .or(classed.map(|(_, class)| class))
-                .map(|class| class.as_str().into());
-            let quote = classed.map_or(span, |(filler, _)| filler);
-            let singled = !embedded
-                && (candidate
-                    .holders()
-                    .any(|holder| contains(holder.filler(), span))
-                    || (candidate.holding() && role.slot() == StructuralSlot::Object)
-                    || quote
-                        .slice(text)
-                        .is_ok_and(|quote| words.is_some_and(|words| words.opens_definite(quote))));
             occurrences.push(Occurrence {
                 row,
                 field,
@@ -1012,9 +837,6 @@ fn occurrences(
                 span,
                 label,
                 named: named.map(Into::into),
-                embedded,
-                class,
-                singled,
             });
         }
     }
