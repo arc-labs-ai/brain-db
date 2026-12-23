@@ -960,6 +960,11 @@ fn purge_scoped_indexes(
         purge_range!(wtxn, crate::statement::CELL_LOG_TABLE, lo, hi);
     }
 
+    {
+        let (lo, hi) = crate::relation::edge_log_scope_bounds(scope);
+        purge_range!(wtxn, crate::relation::EDGE_LOG_TABLE, lo, hi);
+    }
+
     purge_range!(
         wtxn,
         crate::tables::statement::STATEMENTS_BY_CELL_TABLE,
@@ -1530,7 +1535,6 @@ mod tests {
     use crate::extractor::ops::extractor_intern;
     use crate::namespace::namespace_intern_or_get;
     use crate::registry::{create_generation_session, space_create};
-    use crate::relation::ops::relation_create;
     use crate::relation::types::relation_type_intern;
     use crate::schema::predicate::{predicate_intern, predicate_review_record};
     use crate::statement::crud::statement_create;
@@ -2269,13 +2273,18 @@ mod tests {
             T0,
             false,
         );
-        let relation_id = relation_create(
+        let (relation_id, _) = crate::relation::ops::relation_create_ordered(
             &wtxn,
             scope,
             &RelationAttribution::Unattributed,
             SessionId(1),
             &relation,
-            T0,
+            crate::relation::RelationOrder::Origin {
+                claim: brain_core::derivation_order::OriginKey::new(1)
+                    .expect("origin")
+                    .claim(0),
+                at_unix_nanos: T0,
+            },
         )
         .expect("relation create");
 
@@ -3359,6 +3368,7 @@ mod tests {
                 crate::aids::tables::STATEMENT_QUESTION_VECTORS_TABLE
             ),
             count!("relation_metadata", RELATION_METADATA_TABLE),
+            count!("relation_edge_log", crate::relation::EDGE_LOG_TABLE),
             count!("relations_by_session", RELATIONS_BY_SESSION_TABLE),
             count!("relation_by_evidence", RELATION_BY_EVIDENCE_TABLE),
             count!("current_relations_by_memory", CURRENT_RELATIONS_BY_MEMORY),

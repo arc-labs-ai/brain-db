@@ -30,8 +30,9 @@ use crate::entity::ops::{
     entity_record_resolved_alias, normalize_name, put_assertion_entity_ordered,
     put_kind_qualified_entity, EntityOpError, MentionOrder, MentionWrite,
 };
-use crate::relation::ops::relation_create_with_supersession;
+use crate::relation::ops::relation_create_ordered;
 use crate::relation::types::relation_type_system_declared;
+use crate::relation::RelationOrder;
 use crate::space_assertion::{AssertionProjection, SpaceAssertionTable};
 use crate::space_forget_cascade::{
     AssertionMentionWrites, AssertionProjectionSource, StatementWithdrawal,
@@ -96,6 +97,7 @@ pub fn apply_prepared_assertion_set(
     let at = derivation.at_unix_nanos();
     let origin = derivation.stamp().origin();
     let mut claims = 0u32;
+    let mut edge_ordinal = 0u32;
     let mut rows = GraphRows::default();
     let projections = AssertionProjectionSource::new(scope, memory);
     AssertionProjection::remove_for_source(txn, memory)?;
@@ -900,14 +902,18 @@ pub fn apply_prepared_assertion_set(
                 None => RelationAttribution::Unattributed,
             };
             let requested = relation_request(txn, &relation)?;
-            let (relation, predecessor) = relation_create_with_supersession(
+            let (relation, predecessor) = relation_create_ordered(
                 txn,
                 scope,
                 &attribution,
                 derivation.session,
                 &relation,
-                at,
+                RelationOrder::Origin {
+                    claim: origin.claim(edge_ordinal),
+                    at_unix_nanos: at,
+                },
             )?;
+            edge_ordinal = edge_ordinal.saturating_add(1);
             rows.objects
                 .extend(requested.committed(relation, predecessor.as_ref()));
             if let Some(predecessor) = predecessor {

@@ -547,6 +547,13 @@ impl RelationMetadata {
         self.matches_open_label(other.open_label().as_ref())
     }
 
+    /// The row labelled as `other` is.
+    #[must_use]
+    pub fn with_open_label_of(mut self, other: &Self) -> Self {
+        self.open_label.clone_from(&other.open_label);
+        self
+    }
+
     /// Decode the source endpoint of this relation row.
     ///
     /// # Errors

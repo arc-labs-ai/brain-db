@@ -51,6 +51,10 @@ use crate::tables::relation::{
 use crate::tables::scope::RowScope;
 use crate::tables::space::{space_key, SPACES_TABLE};
 
+use super::edge_log::{self, EdgeGroup, EdgeLogEntry, RelationOrder};
+
+mod edge_refold;
+
 // ---------------------------------------------------------------------------
 // Errors.
 // ---------------------------------------------------------------------------
@@ -803,6 +807,36 @@ pub fn relation_create_with_supersession(
     r: &Relation,
     now_unix_nanos: u64,
 ) -> Result<(RelationId, Option<RelationPredecessor>), RelationOpError> {
+    relation_create_ordered(
+        wtxn,
+        scope,
+        attribution,
+        session,
+        r,
+        RelationOrder::Arrival {
+            at_unix_nanos: now_unix_nanos,
+        },
+    )
+}
+
+/// [`relation_create_with_supersession`], with the relation taking its place
+/// among the relations of its type and pair by `order`.
+///
+/// A derived relation of a type relating many to many enters the edge log.
+/// When a relation already logged for its type and pair was derived from a
+/// later write, the group is re-folded in origin order and ends as it would
+/// have had every logged relation arrived in that order: the relation lands
+/// in its own row or in the row it folds into, and reports no predecessor.
+/// Otherwise the relation settles against the rows as they stand.
+pub fn relation_create_ordered(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    attribution: &RelationAttribution<'_>,
+    session: brain_core::SessionId,
+    r: &Relation,
+    order: RelationOrder,
+) -> Result<(RelationId, Option<RelationPredecessor>), RelationOpError> {
+    let now_unix_nanos = order.at_unix_nanos();
     if r.confidence.is_nan() || !(0.0..=1.0).contains(&r.confidence) {
         return Err(RelationOpError::InvalidArgument(
             "confidence must be in [0, 1] and not NaN",
@@ -885,11 +919,98 @@ pub fn relation_create_with_supersession(
         to_insert.to_entity = b;
     }
 
+    let RelationOrder::Origin {
+        claim,
+        at_unix_nanos,
+    } = order
+    else {
+        return settle_relation(
+            wtxn,
+            scope,
+            attribution,
+            session,
+            r,
+            &to_insert,
+            cardinality,
+            now_unix_nanos,
+        );
+    };
+    if cardinality != Cardinality::ManyToMany {
+        return settle_relation(
+            wtxn,
+            scope,
+            attribution,
+            session,
+            r,
+            &to_insert,
+            cardinality,
+            now_unix_nanos,
+        );
+    }
+    let group = EdgeGroup::of(
+        to_insert.relation_type,
+        to_insert.from_entity,
+        to_insert.to_entity,
+        to_insert.is_symmetric,
+    );
+    let mut entered = metadata_from_relation(&to_insert, scope, attribution)?;
+    entered.session_id = session.raw();
+    if edge_log::has_later_claim(wtxn, scope, group, claim)? {
+        let arriving = edge_refold::Arriving {
+            claim,
+            id: to_insert.id,
+            at_unix_nanos,
+            entered: entered.clone(),
+        };
+        if let Some(landed) = edge_refold::refold(wtxn, scope, group, arriving)? {
+            let entry = EdgeLogEntry {
+                entered,
+                at_unix_nanos,
+                folded_into_bytes: (landed != to_insert.id).then_some(landed.to_bytes()),
+            };
+            edge_log::put(wtxn, scope, group, claim, to_insert.id, &entry)?;
+            return Ok((landed, None));
+        }
+    }
+    let settled = settle_relation(
+        wtxn,
+        scope,
+        attribution,
+        session,
+        r,
+        &to_insert,
+        cardinality,
+        now_unix_nanos,
+    )?;
+    let entry = EdgeLogEntry {
+        entered,
+        at_unix_nanos,
+        folded_into_bytes: (settled.0 != to_insert.id).then_some(settled.0.to_bytes()),
+    };
+    edge_log::put(wtxn, scope, group, claim, to_insert.id, &entry)?;
+    Ok(settled)
+}
+
+/// Settle the prepared `to_insert` (the caller's `r` with its endpoints
+/// oriented and ordered) against the relations as they stand: fold it into
+/// the same qualified relation, requalify one stated with another modality,
+/// supersede the one its cardinality allows, or insert it.
+#[allow(clippy::too_many_arguments)]
+fn settle_relation(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    attribution: &RelationAttribution<'_>,
+    session: brain_core::SessionId,
+    r: &Relation,
+    to_insert: &Relation,
+    cardinality: Cardinality,
+    now_unix_nanos: u64,
+) -> Result<(RelationId, Option<RelationPredecessor>), RelationOpError> {
     // An active relation with the same endpoints, type and qualifiers
     // represents the same qualified fact.
-    if let Some(existing) = find_active_relation(wtxn, scope, &to_insert, |row| {
-        has_same_qualification(row, r)
-    })? {
+    if let Some(existing) =
+        find_active_relation(wtxn, scope, to_insert, |row| has_same_qualification(row, r))?
+    {
         // One row, several contributors: the fold is keyed on content
         // with no subject in it, so this subject joins the existing
         // row's enumeration rather than producing a second row. Its
@@ -902,7 +1023,7 @@ pub fn relation_create_with_supersession(
     // one modality: the later statement replaces the earlier, which stays on
     // record as superseded.
     if let Some(requalified) =
-        find_active_relation(wtxn, scope, &to_insert, |row| is_requalified(row, r))?
+        find_active_relation(wtxn, scope, to_insert, |row| is_requalified(row, r))?
     {
         return supersede_relation(
             wtxn,
@@ -910,24 +1031,17 @@ pub fn relation_create_with_supersession(
             attribution,
             session,
             requalified,
-            &to_insert,
+            to_insert,
             now_unix_nanos,
             Supersession::Cardinality,
         )
         .map(|(id, before)| (id, Some(before)));
     }
 
-    let conflicting = find_cardinality_conflicts(wtxn, scope, &to_insert, cardinality)?;
+    let conflicting = find_cardinality_conflicts(wtxn, scope, to_insert, cardinality)?;
     match conflicting.len() {
         0 => {
-            insert_new_relation(
-                wtxn,
-                scope,
-                attribution,
-                session,
-                &to_insert,
-                now_unix_nanos,
-            )?;
+            insert_new_relation(wtxn, scope, attribution, session, to_insert, now_unix_nanos)?;
             Ok((to_insert.id, None))
         }
         1 => supersede_relation(
@@ -936,7 +1050,7 @@ pub fn relation_create_with_supersession(
             attribution,
             session,
             conflicting[0],
-            &to_insert,
+            to_insert,
             now_unix_nanos,
             Supersession::Cardinality,
         )
@@ -1576,6 +1690,29 @@ fn insert_new_relation(
     r: &Relation,
     now_unix_nanos: u64,
 ) -> Result<(), RelationOpError> {
+    // Sidecar — carries the owning scope + the per-utterance session
+    // (stamped after building; the brain-core `Relation` has no session
+    // slot). Session is a grouping column, never a key.
+    let mut m = metadata_from_relation(r, scope, attribution)?;
+    m.session_id = session.raw();
+    insert_relation_row(wtxn, scope, r.id, &m, now_unix_nanos)
+}
+
+/// Write a fresh relation row `m` under `id` with its edges and every index,
+/// attributed to the subject the row names.
+fn insert_relation_row(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    id: RelationId,
+    m: &RelationMetadata,
+    now_unix_nanos: u64,
+) -> Result<(), RelationOpError> {
+    let (from_entity, to_entity) = m
+        .entity_endpoints()
+        .ok_or(RelationOpError::InvalidArgument(
+            "relation endpoints are not entities",
+        ))?;
+    let relation_type = RelationTypeId::from(m.relation_type_id);
     // Typed entity edges have no memory link count contribution.
     // Edge row(s). Symmetric typed relations write the mirror
     // explicitly here — `edge::link`'s auto-mirror is reserved for
@@ -1594,48 +1731,45 @@ fn insert_new_relation(
         edge::link(
             &mut edges,
             &mut reverse,
-            NodeRef::Entity(r.from_entity),
-            EdgeKindRef::Typed(r.relation_type),
-            NodeRef::Entity(r.to_entity),
-            r.id.to_bytes(),
+            NodeRef::Entity(from_entity),
+            EdgeKindRef::Typed(relation_type),
+            NodeRef::Entity(to_entity),
+            id.to_bytes(),
             &data,
         )?;
-        if r.is_symmetric && r.from_entity != r.to_entity {
+        if m.is_symmetric() && from_entity != to_entity {
             edge::link(
                 &mut edges,
                 &mut reverse,
-                NodeRef::Entity(r.to_entity),
-                EdgeKindRef::Typed(r.relation_type),
-                NodeRef::Entity(r.from_entity),
-                r.id.to_bytes(),
+                NodeRef::Entity(to_entity),
+                EdgeKindRef::Typed(relation_type),
+                NodeRef::Entity(from_entity),
+                id.to_bytes(),
                 &data,
             )?;
         }
     }
 
-    // Sidecar — carries the owning scope + the per-utterance session
-    // (stamped after building; the brain-core `Relation` has no session
-    // slot). Session is a grouping column, never a key.
-    let mut m = metadata_from_relation(r, scope, attribution)?;
-    m.session_id = session.raw();
     {
         let mut t = wtxn.open_table(RELATION_METADATA_TABLE)?;
-        t.put_graph_row(wtxn, &r.id.to_bytes(), &m)?;
+        t.put_graph_row(wtxn, &id.to_bytes(), m)?;
     }
 
     // Erasure enumeration — present only when the write named a subject.
-    attribute(wtxn, scope, r.id, attribution)?;
+    if let Some(subject) = m.asserted_by() {
+        crate::entity::lifecycle::relation_attribute_to_subject(wtxn, scope, id, subject)?;
+    }
 
     // Evidence reverse index.
     {
         let mut t = wtxn.open_table(RELATION_BY_EVIDENCE_TABLE)?;
-        for mem in &r.evidence {
+        for mem in &m.evidence_inline {
             t.insert(
                 &(
                     scope.namespace_id,
                     scope.space_id_bytes,
-                    mem.to_be_bytes(),
-                    r.id.to_bytes(),
+                    *mem,
+                    id.to_bytes(),
                 ),
                 &(),
             )?;
@@ -1651,7 +1785,7 @@ fn insert_new_relation(
                 scope.namespace_id,
                 scope.space_id_bytes,
                 m.session_id,
-                r.id.to_bytes(),
+                id.to_bytes(),
             ),
             &(),
         )?;
