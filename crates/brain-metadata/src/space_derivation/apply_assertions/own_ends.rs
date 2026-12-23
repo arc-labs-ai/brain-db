@@ -28,8 +28,8 @@
 use brain_core::nodes::{AssertionTimeBounds, Role};
 use brain_core::{EntityId, StatementObject};
 
-use super::assertion_projection::{statement_object, ReplayAssertionEffects};
 use super::{DatedStarts, FactValidity, StatedPiece};
+use crate::space_derivation::assertion_projection::{statement_object, ReplayAssertionEffects};
 
 /// The end each affirmed value of one memory has in that memory's own account.
 /// Bounded by the memory's facts, so a scan is the lookup.

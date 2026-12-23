@@ -1,0 +1,972 @@
+//! Admission of one memory's composed facts against the owner's pinned vocabulary and
+//! the space's live entities: every spelling resolves to one entity, is staged as a new
+//! one, or is refused.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap};
+
+use brain_core::nodes::assertion::MAX_SLOT_SPAN_BYTES;
+use brain_core::nodes::assertion_derivation::{
+    nested_ordinals, AdmissionDiagnostic, AdmissionDiagnosticKind, AdmissionDisposition,
+    AdmitReceiptRow, AssertionCandidate, AssertionSetRows, CandidateOutcome, CandidateRef,
+    CandidateSourceRole, ComposeReason, ComposeRefusal, DerivationError, DetectionLabelId,
+    FactField, FactFieldPath, FactLinkKind, FactPathSegment, LabelGroupKind,
+};
+use brain_core::nodes::{AssertionEntityType, AssertionTimeBound, AssertionTimeBounds, EntityKind};
+use brain_core::{EntityId, EntityTypeId, PredicateId};
+
+use crate::assertion_ports::{prepare_set, AdmissionInput, OwnerRefusal, PreparedAssertionSet};
+use crate::entity::ops::{
+    entity_identity_get_inside_wtxn, name_tag_of, normalize_name, resolve_assertion_entity,
+    resolve_assertion_spelling, AssertionEntityEvidence, AssertionEntityResolution,
+    OPEN_ASSERTION_ENTITY_TYPE,
+};
+use crate::entity::partial_names::{entity_named_in_part, PartialName};
+use crate::facet::HoldsPredicate;
+use crate::schema::declared::{ActiveVocabulary, PredicateMatch};
+use crate::tables::entity_mention::{EntityKeys, NameTag, SubjectId};
+use crate::StatementWriteTransaction;
+
+use super::admission_bind::{
+    names_known_entity, AdmissionBindings, AdmissionResolver, EntityEvidence, ResolvedEntity,
+};
+use super::admission_graph::ValidatedCandidateGraph;
+use super::assertion_projection::{
+    project_assertions, EntityCreation, ParticipantMention, StagedEntities,
+};
+use super::{
+    active_memory, admission_graph, assertion_projection, check_active_schema, citation_text_error,
+    live_entity_in, open_source_text, receipts, restatement, schema_ticket_for_attempt, source_str,
+    tag_holder, SpaceDerivation, SpaceDerivationError, TagHolder, ASSERTION_LIMITS,
+};
+
+/// A known name's entity and its declared type, when it has one.
+type KnownEntity = (EntityId, Option<EntityTypeId>);
+
+/// What a spelling names among the space's live entities and the ones this
+/// admission staged, across every entity type.
+#[derive(Clone, Copy)]
+enum KnownName {
+    Absent,
+    One(KnownEntity),
+    Several,
+}
+
+/// Entities an admission staged per name, each with the kind it was staged
+/// under.
+type StagedNames = BTreeMap<(EntityTypeId, NameTag), Vec<(Option<EntityKind>, EntityId)>>;
+
+struct OwnerAdmission<'a> {
+    txn: &'a StatementWriteTransaction,
+    keys: &'a dyn EntityKeys,
+    input: &'a AdmissionInput<'a>,
+    vocabulary: &'a ActiveVocabulary,
+    source_types: &'a dyn Fn(CandidateSourceRole) -> Option<EntityTypeId>,
+    subject: Option<SubjectId>,
+    finding_types: BTreeMap<(u32, u32), Option<EntityTypeId>>,
+    creations: RefCell<BTreeMap<EntityId, EntityCreation>>,
+    /// The kind each existing entity the space holds without one takes from
+    /// this memory's evidence: the first kind resolution gave it.
+    settled: RefCell<BTreeMap<EntityId, EntityKind>>,
+    /// Entities staged per name, each with the kind it was staged under.
+    names: RefCell<StagedNames>,
+    /// Known-name lookups by normalised spelling; cleared when a name is staged.
+    known: RefCell<HashMap<String, KnownName>>,
+    /// For a derived memory, the entities its sources bound: it refers to
+    /// these alone and creates none.
+    restating: Option<restatement::RestatedEntities>,
+    error: Cell<Option<SpaceDerivationError>>,
+}
+
+impl AdmissionResolver for OwnerAdmission<'_> {
+    fn resolve_predicate(&self, surface: &str) -> Option<PredicateId> {
+        match self.vocabulary.resolve_predicate(surface) {
+            PredicateMatch::Declared { definition, .. } => Some(definition.id),
+            PredicateMatch::Unresolved => None,
+        }
+    }
+
+    fn resolve_entity(
+        &self,
+        input: &AdmissionInput<'_>,
+        evidence: EntityEvidence<'_>,
+        proposed_type: Option<&AssertionEntityType>,
+    ) -> Option<ResolvedEntity> {
+        let proposed_declaration = || {
+            self.vocabulary
+                .resolve_entity_type(proposed_type?.base_form())
+        };
+        let labels = input.schema().detection_labels();
+        let kind_of = |label: DetectionLabelId| {
+            (labels.kind(label) == Some(LabelGroupKind::Entity))
+                .then(|| labels.get(label))
+                .flatten()
+                .and_then(|label| EntityKind::of_label(&label.key))
+        };
+        let kind = match &evidence {
+            EntityEvidence::Finding(finding) => kind_of(finding.label),
+            EntityEvidence::Named { label, .. } => label.and_then(kind_of),
+            // The creator takes the kind its source declares; a source agent
+            // otherwise takes the kind every referent finding spelling its
+            // name agrees on.
+            EntityEvidence::Source { role, identity } => {
+                let declared = (*role == CandidateSourceRole::Creator)
+                    .then(|| input.source_context()?.utterance().creator_kind())
+                    .flatten()
+                    .and_then(|kind| EntityKind::new(kind.as_str()));
+                declared.or_else(|| {
+                    let mut kinds = input.findings().as_slice().iter().filter_map(|finding| {
+                        (finding.span.slice(input.text()).ok()? == *identity)
+                            .then(|| kind_of(finding.label))
+                            .flatten()
+                    });
+                    kinds
+                        .next()
+                        .filter(|first| kinds.all(|other| other == *first))
+                })
+            }
+        };
+        let (id, entity_type) = match evidence {
+            EntityEvidence::Named { span, label, name } => {
+                let entity_type = label
+                    .and_then(|label| labels.get(label))
+                    .and_then(|label| label.entity_type)
+                    .or_else(|| {
+                        self.finding_types
+                            .get(&(span.start(), span.end()))
+                            .copied()
+                            .flatten()
+                    })
+                    .or_else(|| match proposed_type?.resolution() {
+                        brain_core::nodes::EntityTypeResolution::Declared(id)
+                            if self.vocabulary.declares_entity_type(id) =>
+                        {
+                            Some(id)
+                        }
+                        _ => None,
+                    })
+                    .or_else(proposed_declaration)
+                    .unwrap_or(OPEN_ASSERTION_ENTITY_TYPE);
+                let id = match name {
+                    // A role's referent resolves by the composer's name.
+                    Some(name) => self.resolve_spelling(entity_type, name, kind.clone(), false),
+                    None => self.resolve_identity(
+                        entity_type,
+                        AssertionEntityEvidence::Text(span),
+                        kind.clone(),
+                        false,
+                    ),
+                };
+                (id, entity_type)
+            }
+            EntityEvidence::Finding(finding) => {
+                let label = input.schema().detection_labels().get(finding.label)?;
+                if let Some(declared) = label.entity_type {
+                    (
+                        self.resolve_identity(
+                            declared,
+                            AssertionEntityEvidence::Finding(finding.id),
+                            kind.clone(),
+                            false,
+                        ),
+                        declared,
+                    )
+                } else {
+                    let entity_type = self
+                        .finding_types
+                        .get(&(finding.span.start(), finding.span.end()))
+                        .copied()
+                        .flatten()
+                        .or_else(proposed_declaration)
+                        .unwrap_or(OPEN_ASSERTION_ENTITY_TYPE);
+                    (
+                        self.resolve_identity(
+                            entity_type,
+                            AssertionEntityEvidence::Finding(finding.id),
+                            kind.clone(),
+                            false,
+                        ),
+                        entity_type,
+                    )
+                }
+            }
+            EntityEvidence::Source { role, identity } => {
+                let entity_type = (self.source_types)(role)
+                    .or_else(|| {
+                        let labels = input.schema().detection_labels();
+                        let mut types = input.findings().as_slice().iter().filter_map(|finding| {
+                            (finding.span.slice(input.text()).ok()? == identity)
+                                .then(|| labels.get(finding.label)?.entity_type)
+                                .flatten()
+                        });
+                        let entity_type = types.next()?;
+                        types
+                            .all(|other| other == entity_type)
+                            .then_some(entity_type)
+                    })
+                    .or_else(|| match proposed_type?.resolution() {
+                        brain_core::nodes::EntityTypeResolution::Declared(id)
+                            if self.vocabulary.declares_entity_type(id) =>
+                        {
+                            Some(id)
+                        }
+                        _ => None,
+                    })
+                    .or_else(proposed_declaration)
+                    .or_else(|| proposed_type.map(|_| OPEN_ASSERTION_ENTITY_TYPE))?;
+                (
+                    self.resolve_spelling(entity_type, identity, kind, true),
+                    entity_type,
+                )
+            }
+        };
+        Some(ResolvedEntity {
+            id: id?,
+            declared_type: (entity_type != OPEN_ASSERTION_ENTITY_TYPE).then_some(entity_type),
+        })
+    }
+
+    /// The entity `spelling` names. A derived memory names only an entity
+    /// its sources bound: by a name or alias of the space, else by the words
+    /// of one bound entity's name in order ("T-12" → "Sensor T-12").
+    fn known_entity(&self, spelling: &str) -> Option<ResolvedEntity> {
+        let Some(bound) = &self.restating else {
+            return self.known_spelling(spelling);
+        };
+        if let Some(known) = self
+            .known_spelling(spelling)
+            .filter(|known| bound.contains(known.id))
+        {
+            return Some(known);
+        }
+        self.subject?;
+        match bound.by_words(self.txn, self.keys, spelling) {
+            Ok(found) => found.map(|(id, entity_type)| ResolvedEntity {
+                id,
+                declared_type: (entity_type != OPEN_ASSERTION_ENTITY_TYPE).then_some(entity_type),
+            }),
+            Err(error) => {
+                self.error.set(Some(error));
+                None
+            }
+        }
+    }
+}
+
+impl OwnerAdmission<'_> {
+    /// The live entity of the space, or one this admission already
+    /// resolved, whose name or alias is `spelling`.
+    fn known_spelling(&self, spelling: &str) -> Option<ResolvedEntity> {
+        match self.known_name(spelling)? {
+            KnownName::One((id, declared_type)) => Some(ResolvedEntity { id, declared_type }),
+            KnownName::Absent | KnownName::Several => None,
+        }
+    }
+
+    /// What `spelling` names as a name or alias among the space's live
+    /// entities and the ones this admission staged. `None` for a memory
+    /// without a subject, a blank or over-long spelling, or a store fault,
+    /// which is kept for the admission to return.
+    fn known_name(&self, spelling: &str) -> Option<KnownName> {
+        self.subject?;
+        let key = normalize_name(spelling);
+        if key.is_empty() || spelling.len() > MAX_SLOT_SPAN_BYTES {
+            return None;
+        }
+        if let Some(known) = self.known.borrow().get(&key) {
+            return Some(*known);
+        }
+        let scope = self.input.scope();
+        let mut found = None;
+        let mut ambiguous = false;
+        for entity_type in std::iter::once(OPEN_ASSERTION_ENTITY_TYPE)
+            .chain(self.vocabulary.declared_entity_types())
+        {
+            let staged: Vec<EntityId> = match name_tag_of(self.keys, entity_type, spelling) {
+                Ok(tag) => self
+                    .names
+                    .borrow()
+                    .get(&(entity_type, tag))
+                    .map(|staged| staged.iter().map(|&(_, id)| id).collect())
+                    .unwrap_or_default(),
+                Err(error) => {
+                    self.error.set(Some(error.into()));
+                    return None;
+                }
+            };
+            let committed = match resolve_assertion_spelling(
+                self.txn,
+                self.keys,
+                scope,
+                entity_type,
+                spelling,
+                None,
+            ) {
+                Ok(AssertionEntityResolution::Existing(id)) => Some(id),
+                Ok(AssertionEntityResolution::Unresolved) => {
+                    ambiguous = true;
+                    None
+                }
+                Ok(AssertionEntityResolution::Vacant { .. }) => None,
+                Err(error) => {
+                    self.error.set(Some(error.into()));
+                    return None;
+                }
+            };
+            for id in staged.into_iter().chain(committed) {
+                ambiguous |= found.is_some_and(|(other, _)| other != id);
+                found = Some((
+                    id,
+                    (entity_type != OPEN_ASSERTION_ENTITY_TYPE).then_some(entity_type),
+                ));
+            }
+        }
+        let known = match found {
+            _ if ambiguous => KnownName::Several,
+            Some(found) => KnownName::One(found),
+            None => KnownName::Absent,
+        };
+        self.known.borrow_mut().insert(key, known);
+        Some(known)
+    }
+
+    /// The entities of the individuals the memory's source context declares
+    /// as taking part ([`brain_core::nodes::SourceContext::declared_actors`]),
+    /// each with its declared spelling. An actor resolves by that spelling: to
+    /// the one entity of any type already holding it as a name or alias whose
+    /// kind may be the same individual, else through the open type's
+    /// resolution (an entity of its kind the name is a part of, or a new one
+    /// staged with the declared agent kind). A spelling several entities hold
+    /// names none, and a derived memory registers none.
+    fn declared_actors(&self) -> Vec<ParticipantMention> {
+        let Some(context) = self.input.source_context() else {
+            return Vec::new();
+        };
+        if self.restating.is_some() {
+            return Vec::new();
+        }
+        let mut mentions: Vec<ParticipantMention> = Vec::new();
+        for (identity, agent_kind) in context.declared_actors() {
+            let spelling = identity.name();
+            let kind = agent_kind.and_then(|kind| EntityKind::new(kind.as_str()));
+            let held = match self.known_name(spelling) {
+                Some(KnownName::One((id, _))) => Some(Some(id)),
+                Some(KnownName::Absent) => Some(None),
+                Some(KnownName::Several) | None => None,
+            };
+            let entity = match held {
+                Some(Some(id)) => {
+                    self.settle_kind(id, kind.as_ref());
+                    Some(id)
+                }
+                Some(None) => {
+                    self.resolve_spelling(OPEN_ASSERTION_ENTITY_TYPE, spelling, kind, true)
+                }
+                None => None,
+            };
+            if let Some(entity) = entity {
+                if !mentions.iter().any(|mention| mention.entity == entity) {
+                    mentions.push(ParticipantMention {
+                        entity,
+                        spelling: spelling.to_owned(),
+                    });
+                }
+            }
+        }
+        mentions
+    }
+}
+
+impl OwnerAdmission<'_> {
+    /// The space's entity of `entity_type` holding `spelling` as its name, else
+    /// the one live entity a memory recorded `spelling` for as another
+    /// spelling ("T-12" for the entity named "Sensor T-12"), or a new one
+    /// staged under it with `kind`, whatever kind the existing entity holds.
+    /// Records the kind this memory's evidence gives the existing entity `id`
+    /// as the memory's one vote for its kind; the first kind this memory
+    /// gives it stands.
+    fn settle_kind(&self, id: EntityId, kind: Option<&EntityKind>) {
+        let Some(kind) = kind else {
+            return;
+        };
+        if self.settled.borrow().contains_key(&id) {
+            return;
+        }
+        match entity_identity_get_inside_wtxn(self.txn, id) {
+            Ok(Some(row)) if row.merged_into_bytes.is_none() => {
+                self.settled.borrow_mut().insert(id, kind.clone());
+            }
+            Ok(_) => {}
+            Err(error) => self.error.set(Some(error.into())),
+        }
+    }
+
+    fn resolve_spelling(
+        &self,
+        entity_type: EntityTypeId,
+        spelling: &str,
+        kind: Option<EntityKind>,
+        sourced: bool,
+    ) -> Option<EntityId> {
+        self.subject?;
+        let scope = self.input.scope();
+        let by_names = || {
+            resolve_assertion_spelling(
+                self.txn,
+                self.keys,
+                scope,
+                entity_type,
+                spelling,
+                kind.as_ref(),
+            )
+            .map_err(SpaceDerivationError::from)
+        };
+        let resolved =
+            tag_holder(self.txn, self.keys, scope, entity_type, spelling).and_then(|holder| {
+                let holder = match holder {
+                    TagHolder::Vacant => return by_names(),
+                    TagHolder::Direct(id) => id,
+                    TagHolder::Merged { into, .. } if live_entity_in(self.txn, scope, into)? => {
+                        into
+                    }
+                    _ => return Ok(AssertionEntityResolution::Unresolved),
+                };
+                Ok(AssertionEntityResolution::Existing(holder))
+            });
+        self.stage_identity(entity_type, resolved, kind, sourced)
+    }
+
+    fn resolve_identity(
+        &self,
+        entity_type: EntityTypeId,
+        evidence: AssertionEntityEvidence,
+        kind: Option<EntityKind>,
+        sourced: bool,
+    ) -> Option<EntityId> {
+        self.subject?;
+        let resolved = resolve_assertion_entity(
+            self.txn,
+            self.keys,
+            self.input,
+            entity_type,
+            evidence,
+            kind.as_ref(),
+        )
+        .map_err(SpaceDerivationError::from);
+        self.stage_identity(entity_type, resolved, kind, sourced)
+    }
+
+    /// The entity the evidence resolved to, or, when the name is vacant, the
+    /// one entity of `kind` the spelling names a part of
+    /// ([`entity_named_in_part`]), else a new one staged under the evidence's
+    /// spelling and `kind`. A new entity a part of several names could
+    /// designate carries those entities as merge candidates.
+    ///
+    /// A new entity needs typed evidence: a kind, a declared entity type, or
+    /// a source agent the envelope names. A derived memory creates none and
+    /// refers only to the entities its sources bound. Otherwise the referent
+    /// stays unresolved and admission keeps its cited words. One name staged
+    /// under several kinds stages one entity, which keeps the first kind.
+    fn stage_identity(
+        &self,
+        entity_type: EntityTypeId,
+        evidence: Result<AssertionEntityResolution<'_>, SpaceDerivationError>,
+        kind: Option<EntityKind>,
+        sourced: bool,
+    ) -> Option<EntityId> {
+        match evidence {
+            Ok(AssertionEntityResolution::Existing(id)) => {
+                let bound = self
+                    .restating
+                    .as_ref()
+                    .is_none_or(|bound| bound.contains(id))
+                    .then_some(id);
+                if bound.is_some() {
+                    self.settle_kind(id, kind.as_ref());
+                }
+                bound
+            }
+            Ok(AssertionEntityResolution::Unresolved) => None,
+            Ok(AssertionEntityResolution::Vacant { .. })
+                if self.restating.is_some()
+                    || !(sourced
+                        || kind.is_some()
+                        || entity_type != OPEN_ASSERTION_ENTITY_TYPE) =>
+            {
+                None
+            }
+            Ok(AssertionEntityResolution::Vacant { tag, spelling }) => {
+                let staged = self
+                    .names
+                    .borrow()
+                    .get(&(entity_type, tag))
+                    .and_then(|staged| staged.first().map(|&(_, id)| id));
+                if let Some(id) = staged {
+                    if let Some(kind) = &kind {
+                        if let Some(creation) = self.creations.borrow_mut().get_mut(&id) {
+                            creation.kind.get_or_insert_with(|| kind.clone());
+                        }
+                        if let Some(held) = self
+                            .names
+                            .borrow_mut()
+                            .get_mut(&(entity_type, tag))
+                            .and_then(|staged| staged.iter_mut().find(|(_, held)| *held == id))
+                        {
+                            held.0.get_or_insert_with(|| kind.clone());
+                        }
+                    }
+                    return Some(id);
+                }
+                let candidates = match &kind {
+                    Some(kind) => match entity_named_in_part(
+                        self.txn,
+                        self.keys,
+                        self.input.scope(),
+                        entity_type,
+                        kind,
+                        spelling,
+                    ) {
+                        Ok(PartialName::One(id)) => return Some(id),
+                        Ok(PartialName::Several(candidates)) => candidates,
+                        Ok(PartialName::None) => Vec::new(),
+                        Err(error) => {
+                            self.error.set(Some(error.into()));
+                            return None;
+                        }
+                    },
+                    None => Vec::new(),
+                };
+                let mut hash = blake3::Hasher::new_derive_key("brain:assertion-entity");
+                hash.update(self.input.identity().generation().as_bytes());
+                hash.update(&entity_type.raw().to_le_bytes());
+                hash.update(&tag);
+                let mut bytes = [0; 16];
+                hash.finalize_xof().fill(&mut bytes);
+                let id = EntityId::from_bytes(bytes);
+                self.known.borrow_mut().clear();
+                self.creations.borrow_mut().insert(
+                    id,
+                    EntityCreation {
+                        entity_type,
+                        spelling: spelling.to_owned(),
+                        kind: kind.clone(),
+                        candidates,
+                    },
+                );
+                self.names
+                    .borrow_mut()
+                    .entry((entity_type, tag))
+                    .or_default()
+                    .push((kind, id));
+                Some(id)
+            }
+            Err(error) => {
+                self.error.set(Some(error));
+                None
+            }
+        }
+    }
+}
+
+fn discard_fact_links(
+    candidate: &mut AssertionCandidate,
+    faults: Vec<(FactLinkKind, CandidateRef)>,
+    diagnostics: &mut Vec<AdmissionDiagnostic>,
+) {
+    let ordinal = candidate.id();
+    for (kind, target) in faults {
+        let previous = diagnostics.len();
+        diagnostics.extend(
+            candidate
+                .fact_link_paths(kind, target)
+                .map(|(author, path)| AdmissionDiagnostic {
+                    ordinal: link_author(ordinal, author),
+                    kind: AdmissionDiagnosticKind::InvalidFactLink,
+                    path: Some(path),
+                }),
+        );
+        if diagnostics.len() == previous {
+            diagnostics.push(AdmissionDiagnostic {
+                ordinal,
+                kind: AdmissionDiagnosticKind::InvalidFactLink,
+                path: None,
+            });
+        }
+        candidate.discard_fact_link(kind, target);
+    }
+}
+
+fn link_author(parent: u32, author: Option<CandidateRef>) -> u32 {
+    match author {
+        Some(CandidateRef::Local(child)) => child,
+        _ => parent,
+    }
+}
+
+/// Whether `assertion`, a fact of a derived memory, denies values none of
+/// which a source statement denies. A fact denying no value is not judged.
+fn denies_unsourced(
+    claims: &restatement::SourceClaims,
+    assertion: &brain_core::nodes::Assertion,
+    text: &str,
+) -> bool {
+    if assertion.polarity() != brain_core::nodes::Polarity::Negative {
+        return false;
+    }
+    let values = assertion_projection::value_forms(assertion, text);
+    !values.is_empty() && !claims.denies_any(&values)
+}
+
+impl SpaceDerivation {
+    /// Prepare the canonical rows and resolved effects against the owner's pinned vocabulary.
+    pub fn prepare_assertions(
+        txn: &StatementWriteTransaction,
+        keys: &dyn EntityKeys,
+        vocabulary: &ActiveVocabulary,
+        input: AdmissionInput<'_>,
+        source_types: &dyn Fn(CandidateSourceRole) -> Option<EntityTypeId>,
+    ) -> Result<PreparedAssertionSet, SpaceDerivationError> {
+        let scope = input.scope();
+        let source = active_memory(txn, scope, input.key().memory_id())?
+            .ok_or(OwnerRefusal::SourceNotActive)?;
+        if source.encoded_at_lsn != input.source_revision() {
+            return Err(OwnerRefusal::StaleSourceRevision.into());
+        }
+        let source_bytes = open_source_text(txn, keys, input.key().memory_id())?
+            .ok_or(OwnerRefusal::SourceNotActive)?;
+        let text = source_str(&source_bytes)?;
+        let source_context = source
+            .open_source_context(Some(keys), text)
+            .map_err(citation_text_error)?;
+        if text != input.text() || source_context.as_ref() != input.source_context() {
+            return Err(OwnerRefusal::StaleSourceRevision.into());
+        }
+        if vocabulary.schema().schema_generation_id() != input.schema_generation_id() {
+            return Err(OwnerRefusal::StaleSchemaGeneration.into());
+        }
+        check_active_schema(txn, input.schema().schema_generation_id())?;
+        let source_claims =
+            restatement::SourceClaims::load(txn, scope, input.key().memory_id(), &source)?;
+        let mut resolver = OwnerAdmission {
+            txn,
+            keys,
+            input: &input,
+            vocabulary,
+            source_types,
+            subject: source.subject(),
+            finding_types: BTreeMap::new(),
+            creations: RefCell::default(),
+            settled: RefCell::default(),
+            names: RefCell::default(),
+            known: RefCell::default(),
+            restating: source_claims
+                .as_ref()
+                .map(restatement::SourceClaims::entities),
+            error: Cell::default(),
+        };
+        let labels = input.schema().detection_labels();
+        for finding in input.findings().as_slice() {
+            let Some(entity_type) = labels
+                .get(finding.label)
+                .and_then(|label| label.entity_type)
+            else {
+                continue;
+            };
+            resolver
+                .finding_types
+                .entry((finding.span.start(), finding.span.end()))
+                .and_modify(|current| {
+                    if *current != Some(entity_type) {
+                        *current = None;
+                    }
+                })
+                .or_insert(Some(entity_type));
+        }
+        let bindings = AdmissionBindings::new(&input, &resolver);
+        let candidates = input.composed().as_slice();
+        let key = input.key();
+        let schema = input.schema().schema_generation_id();
+        let mut bound = BTreeMap::new();
+        let mut outcomes = Vec::with_capacity(candidates.len());
+        let mut diagnostics = Vec::new();
+        let mut repaired = BTreeMap::new();
+        let mut link_diagnostics = Vec::new();
+        let mut admission_refusals = Vec::new();
+        for row in candidates {
+            let CandidateOutcome::Decoded(candidate) = &row.outcome else {
+                continue;
+            };
+            if candidate.noun_phrase().is_some_and(|arguments| {
+                !arguments.joins_named_referents(|argument| {
+                    names_known_entity(input.text(), argument, &resolver)
+                })
+            }) {
+                let path = FactFieldPath::of_ordinal(
+                    row.ordinal,
+                    &[FactPathSegment::Field(FactField::Quote)],
+                )
+                .map_err(|_| {
+                    OwnerRefusal::from(DerivationError::AssertionMembership(row.ordinal))
+                })?;
+                admission_refusals.push((
+                    row.ordinal,
+                    ComposeRefusal::new(ComposeReason::NounPhraseDecomposition, path),
+                ));
+                continue;
+            }
+            let mut faults: Vec<_> = candidate
+                .fact_link_targets()
+                .filter(|&(_, target)| bindings.reference(target).is_err())
+                .collect();
+            faults.sort_unstable();
+            faults.dedup();
+            let mut repair_diagnostics = Vec::new();
+            let candidate = if faults.is_empty() {
+                candidate
+            } else {
+                let mut copy = candidate.clone();
+                discard_fact_links(&mut copy, faults, &mut repair_diagnostics);
+                repaired.entry(row.ordinal).or_insert(copy)
+            };
+            match bindings.bind_candidate(row.ordinal, candidate) {
+                Ok(candidate)
+                    if source_claims.as_ref().is_some_and(|claims| {
+                        denies_unsourced(claims, candidate.assertion(), input.text())
+                    }) =>
+                {
+                    let path = FactFieldPath::of_ordinal(
+                        row.ordinal,
+                        &[FactPathSegment::Field(FactField::Polarity)],
+                    )
+                    .map_err(|_| {
+                        OwnerRefusal::from(DerivationError::AssertionMembership(row.ordinal))
+                    })?;
+                    admission_refusals.push((
+                        row.ordinal,
+                        ComposeRefusal::new(ComposeReason::UnsourcedDenial, path),
+                    ));
+                }
+                Ok(candidate) => {
+                    link_diagnostics.extend(repair_diagnostics);
+                    if candidate.assertion().id() != row.ordinal {
+                        return Err(OwnerRefusal::from(DerivationError::AssertionMembership(
+                            row.ordinal,
+                        ))
+                        .into());
+                    }
+                    if bound.insert(row.ordinal, candidate).is_some() {
+                        return Err(OwnerRefusal::from(DerivationError::DuplicateOrdinal(
+                            row.ordinal,
+                        ))
+                        .into());
+                    }
+                }
+                Err(reason) => {
+                    if let Some(path) = candidate.references().find_map(|target| {
+                        (bindings.reference(target) == Err(reason))
+                            .then(|| candidate.reference_path(target))
+                            .flatten()
+                    }) {
+                        diagnostics.push(AdmissionDiagnostic {
+                            ordinal: row.ordinal,
+                            kind: AdmissionDiagnosticKind::InvalidFactLink,
+                            path: Some(path),
+                        });
+                    }
+                    outcomes.push(AdmitReceiptRow {
+                        ordinal: row.ordinal,
+                        disposition: AdmissionDisposition::Dropped(reason),
+                    });
+                }
+            }
+        }
+        if let Some(error) = resolver.error.take() {
+            return Err(error);
+        }
+        let times = ValidatedCandidateGraph::for_admission(
+            key,
+            schema,
+            bound.values().map(|row| row.assertion()),
+        )
+        .map_err(OwnerRefusal::from)?
+        .resolve_times();
+        for (ordinal, time) in times {
+            let disposition = match time {
+                Ok(time) => {
+                    if let Some(kind) = unresolved_anchor(bound[&ordinal].assertion(), time) {
+                        diagnostics.push(AdmissionDiagnostic {
+                            ordinal,
+                            kind,
+                            path: None,
+                        });
+                    }
+                    AdmissionDisposition::Admitted(key.assertion_id(ordinal))
+                }
+                Err(fault) => {
+                    let index = candidates
+                        .binary_search_by_key(&ordinal, |row| row.ordinal)
+                        .expect("bound assertion has a candidate");
+                    let CandidateOutcome::Decoded(candidate) = &candidates[index].outcome else {
+                        unreachable!("bound candidate was decoded")
+                    };
+                    if let Some(path) = candidate.references().find_map(|target| {
+                        (bindings.reference(target) == Ok(fault.target()))
+                            .then(|| candidate.reference_path(target))
+                            .flatten()
+                    }) {
+                        diagnostics.push(AdmissionDiagnostic {
+                            ordinal,
+                            kind: AdmissionDiagnosticKind::InvalidFactLink,
+                            path: Some(path),
+                        });
+                    }
+                    bound.remove(&ordinal);
+                    AdmissionDisposition::Dropped(fault.reason())
+                }
+            };
+            outcomes.push(AdmitReceiptRow {
+                ordinal,
+                disposition,
+            });
+        }
+        let invalid =
+            admission_graph::invalid_fact_links(key, bound.values().map(|row| row.assertion()));
+        for chunk in invalid.chunk_by(|left, right| left.0 == right.0) {
+            let ordinal = chunk[0].0;
+            let index = candidates
+                .binary_search_by_key(&ordinal, |row| row.ordinal)
+                .expect("bound assertion has a candidate");
+            let CandidateOutcome::Decoded(original) = &candidates[index].outcome else {
+                unreachable!("bound candidate was decoded");
+            };
+            let mut candidate = repaired
+                .remove(&ordinal)
+                .unwrap_or_else(|| original.clone());
+            let mut faults: Vec<_> = candidate
+                .fact_link_targets()
+                .filter(|&(kind, target)| {
+                    bindings
+                        .reference(target)
+                        .is_ok_and(|id| chunk.binary_search(&(ordinal, kind, id)).is_ok())
+                })
+                .collect();
+            faults.sort_unstable();
+            faults.dedup();
+            discard_fact_links(&mut candidate, faults, &mut link_diagnostics);
+            let replacement = bindings
+                .bind_candidate(ordinal, &candidate)
+                .map_err(|reason| OwnerRefusal::Projection { ordinal, reason })?;
+            bound.insert(ordinal, replacement);
+        }
+        if let Some(error) = resolver.error.take() {
+            return Err(error);
+        }
+        let mut nested = nested_ordinals(
+            candidates
+                .iter()
+                .filter(|row| {
+                    matches!(&row.outcome, CandidateOutcome::Decoded(candidate) if candidate.explicitly_nested())
+                })
+                .map(|row| row.ordinal),
+            bound.iter().flat_map(|(&ordinal, row)| {
+                admission_graph::proposition_links(ordinal, row.assertion(), |child| {
+                    bound.get(&child).map(|child| child.assertion().modality())
+                })
+            }),
+        );
+        for row in candidates {
+            let CandidateOutcome::Decoded(candidate) = &row.outcome else {
+                continue;
+            };
+            if let Some(admitted) = bound.get_mut(&row.ordinal) {
+                // An independently supported fact is published on its own when its embedding link is lost.
+                admitted.set_nested(nested.remove(&row.ordinal));
+            } else {
+                // An inverse link belongs to the child that authored it.
+                for (kind, target) in candidate.fact_link_targets() {
+                    for (author, path) in candidate.fact_link_paths(kind, target) {
+                        if let Some(CandidateRef::Local(ordinal)) = author {
+                            link_diagnostics.push(AdmissionDiagnostic {
+                                ordinal,
+                                kind: AdmissionDiagnosticKind::InvalidFactLink,
+                                path: Some(path),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        diagnostics.extend(
+            link_diagnostics
+                .into_iter()
+                .filter(|row| bound.contains_key(&row.ordinal)),
+        );
+        let candidates: Vec<_> = bound.into_values().collect();
+        let participants = resolver.declared_actors();
+        if let Some(error) = resolver.error.take() {
+            return Err(error);
+        }
+        let effects = project_assertions(
+            &input,
+            HoldsPredicate::resolve_for_write(txn)?,
+            &candidates,
+            &participants,
+            StagedEntities::new(&resolver.creations.borrow(), &resolver.settled.borrow()),
+            ASSERTION_LIMITS.max_bytes,
+        )?;
+        let mut assertions = Vec::with_capacity(candidates.len());
+        let mut downgrades = Vec::new();
+        for candidate in candidates {
+            let (assertion, slots, binding_diagnostics) = candidate.into_parts();
+            assertions.push(assertion);
+            downgrades.extend(slots);
+            diagnostics.extend(binding_diagnostics);
+        }
+        let receipt = receipts::complete_admission(
+            input.findings(),
+            input.composed(),
+            &admission_refusals,
+            outcomes,
+            downgrades,
+            diagnostics,
+        )
+        .map_err(OwnerRefusal::from)?;
+        let rows = AssertionSetRows::new(
+            key,
+            input.source_revision(),
+            input.schema().schema_generation_id(),
+            assertions,
+            receipt,
+        )
+        .map_err(OwnerRefusal::from)?;
+        let ticket = schema_ticket_for_attempt(
+            txn,
+            input.identity(),
+            input.namespace(),
+            key.memory_id(),
+            rows.schema_generation_id(),
+            rows.source_revision(),
+        )?
+        .filter(|ticket| ticket.target() == rows.schema_generation_id());
+        Ok(prepare_set(rows, effects, ticket)?)
+    }
+}
+
+fn unresolved_anchor(
+    assertion: &brain_core::nodes::Assertion,
+    bounds: Option<AssertionTimeBounds>,
+) -> Option<AdmissionDiagnosticKind> {
+    assertion.time()?.anchor()?;
+    let bounds = bounds?;
+    matches!(
+        (bounds.start(), bounds.end()),
+        (
+            AssertionTimeBound::Unknown | AssertionTimeBound::Unresolved,
+            _
+        ) | (
+            _,
+            AssertionTimeBound::Unknown | AssertionTimeBound::Unresolved
+        )
+    )
+    .then_some(AdmissionDiagnosticKind::UnresolvedTimeAnchor)
+}
