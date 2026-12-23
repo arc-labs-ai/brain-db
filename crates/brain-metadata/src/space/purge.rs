@@ -584,13 +584,13 @@ fn collect_statements(
     }
     {
         let table = wtxn.open_table(STATEMENTS_BY_OBJECT_ENTITY_TABLE)?;
-        for entry in table.range((namespace_id, space_id, [0u8; 16], 0u8, [0u8; 16])..)? {
+        for entry in table.range((namespace_id, space_id, [0u8; 16], 0u32, 0u8, [0u8; 16])..)? {
             let (key, _) = entry?;
             let key = key.value();
             if key.0 != namespace_id || key.1 != space_id {
                 break;
             }
-            ids.insert(key.4);
+            ids.insert(key.5);
         }
     }
     {
@@ -1008,8 +1008,8 @@ fn purge_scoped_indexes(
     purge_range!(
         wtxn,
         STATEMENTS_BY_OBJECT_ENTITY_TABLE,
-        (ns, sp, [0u8; 16], 0u8, [0u8; 16]),
-        (ns, sp, [0xFFu8; 16], u8::MAX, [0xFFu8; 16])
+        (ns, sp, [0u8; 16], 0u32, 0u8, [0u8; 16]),
+        (ns, sp, [0xFFu8; 16], u32::MAX, u8::MAX, [0xFFu8; 16])
     );
     purge_range!(
         wtxn,

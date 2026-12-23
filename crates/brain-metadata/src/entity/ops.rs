@@ -2227,8 +2227,8 @@ pub fn entity_is_cited_inside_wtxn(
     use crate::tables::edge::{range_bounds, EdgeKey, EDGES_REVERSE_TABLE, EDGES_TABLE};
     use crate::tables::relation::RELATION_METADATA_TABLE;
     use crate::tables::statement::{
-        OpenStatementRows, StatementMetadata, STATEMENTS_BY_OBJECT_ENTITY_TABLE,
-        STATEMENTS_BY_SUBJECT_ID_TABLE,
+        object_index_bounds, OpenStatementRows, StatementMetadata,
+        STATEMENTS_BY_OBJECT_ENTITY_TABLE, STATEMENTS_BY_SUBJECT_ID_TABLE,
     };
     use brain_core::NodeRef;
 
@@ -2248,8 +2248,7 @@ pub fn entity_is_cited_inside_wtxn(
     }
     {
         let t = wtxn.open_table(STATEMENTS_BY_OBJECT_ENTITY_TABLE)?;
-        let lo = (ns, sp, eid, 0u8, [0u8; 16]);
-        let hi = (ns, sp, eid, u8::MAX, [0xffu8; 16]);
+        let (lo, hi) = object_index_bounds(scope, eid, None);
         for entry in t.range(lo..=hi)? {
             let (_, v) = entry?;
             cited_statements.push(v.value());

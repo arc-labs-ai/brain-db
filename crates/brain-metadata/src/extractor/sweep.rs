@@ -22,10 +22,11 @@ use crate::tables::audit::{
 use crate::tables::predicate::PREDICATES_TABLE;
 use crate::tables::scope::RowScope;
 use crate::tables::statement::{
-    confidence_bucket, statement_from_metadata, tombstone_reason, OpenStatementRows,
-    StatementMetadata, STATEMENTS_BY_EVENT_TIME_TABLE, STATEMENTS_BY_OBJECT_ENTITY_TABLE,
-    STATEMENTS_BY_PREDICATE_ID_TABLE, STATEMENTS_BY_PREDICATE_TABLE,
-    STATEMENTS_BY_SUBJECT_ID_TABLE, STATEMENTS_BY_SUBJECT_TABLE, STATEMENT_CHAIN_TABLE,
+    confidence_bucket, object_index_key_of, statement_from_metadata, tombstone_reason,
+    OpenStatementRows, StatementMetadata, STATEMENTS_BY_EVENT_TIME_TABLE,
+    STATEMENTS_BY_OBJECT_ENTITY_TABLE, STATEMENTS_BY_PREDICATE_ID_TABLE,
+    STATEMENTS_BY_PREDICATE_TABLE, STATEMENTS_BY_SUBJECT_ID_TABLE, STATEMENTS_BY_SUBJECT_TABLE,
+    STATEMENT_CHAIN_TABLE,
 };
 
 /// Shared summary returned by every sweeper.
@@ -436,14 +437,14 @@ fn reclaim_one(
         &id_bytes,
     )?;
 
-    // 4. by_object_entity — only when the object is an Entity.
+    // 4. the object index — only when the object is an Entity.
     // 6. by_evidence — one row per evidence memory (inline + overflow).
     // 8. evidence_overflow row.
     // All three need the decoded brain-core view of the row.
     if let Some(stmt) = statement_from_metadata(row) {
         if let StatementObject::Entity(eid) = &stmt.object {
             let mut t = wtxn.open_table(STATEMENTS_BY_OBJECT_ENTITY_TABLE)?;
-            t.remove(&(ns, ag, eid.to_bytes(), row.kind, id_bytes))?;
+            t.remove(&object_index_key_of(row, eid.to_bytes()))?;
         }
 
         // Collect every evidence memory id (inline entries directly,
@@ -1171,6 +1172,7 @@ mod reclaim_tests {
                 sc.namespace_id,
                 sc.space_id_bytes,
                 obj.to_bytes(),
+                p.raw(),
                 StatementKind::Fact.as_u8(),
                 s.id.to_bytes(),
             ))
@@ -1529,6 +1531,7 @@ mod supersession_sweep_tests {
                 sc.namespace_id,
                 sc.space_id_bytes,
                 o1.to_bytes(),
+                p.raw(),
                 StatementKind::Fact.as_u8(),
                 f1_id,
             ))
