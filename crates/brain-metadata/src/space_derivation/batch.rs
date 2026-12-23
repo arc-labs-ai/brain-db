@@ -417,5 +417,9 @@ fn is_store_fault(error: &SpaceDerivationError) -> bool {
                 RelationTypeOpError::Storage(_) | RelationTypeOpError::Table(_)
             )
             | SpaceDerivationError::Edge(EdgeOpError::Storage(_) | EdgeOpError::Table(_))
+            | SpaceDerivationError::Agency(crate::attribution::AgencyReadError::Space(
+                crate::space_schema::SpaceSchemaError::Storage(_)
+                    | crate::space_schema::SpaceSchemaError::Table(_)
+            ))
     )
 }

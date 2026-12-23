@@ -140,6 +140,7 @@ impl PredicateDecl {
             fact_types: Vec::new(),
             stateful: Some(cardinality == PredicateCardinality::Single),
             volatile,
+            agent_holder: false,
             description: None,
             retention: None,
         };

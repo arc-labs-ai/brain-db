@@ -626,6 +626,7 @@ fn entity_type_labels(overlay: &Schema, defaults: &Schema) -> Option<DetectionLa
             key,
             prompt: prompt.into(),
             entity_type: Some(format!("{}:{name}", overlay.namespace)),
+            agent: false,
         })
         .collect();
     Some(DetectionLabelGroup {

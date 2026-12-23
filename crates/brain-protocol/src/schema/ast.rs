@@ -60,6 +60,11 @@ pub struct DetectionLabelDef {
     pub key: String,
     pub prompt: String,
     pub entity_type: Option<String>,
+    /// The label names an agent: a referent that acts and holds. An entity
+    /// recorded under this label's key is an agent to every rule the schema
+    /// declares over agents.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -151,6 +156,13 @@ pub struct PredicateDef {
     /// ("was born in") must stay non-volatile.
     #[serde(default)]
     pub volatile: bool,
+    /// An object whose recorded kind names an agent is held only by a
+    /// subject whose recorded kind names an agent: a claim whose subject is
+    /// recorded as a non-agent kind and whose object as an agent kind violates
+    /// the predicate's range. A subject or object with no recorded kind never
+    /// violates it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent_holder: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     /// Explicit time-to-live for statements of this predicate. When set, a
@@ -694,6 +706,7 @@ mod tests {
                     },
                     stateful: None,
                     volatile: false,
+                    agent_holder: false,
                     description: None,
                     retention: None,
                 }),
@@ -711,6 +724,7 @@ mod tests {
                     },
                     stateful: None,
                     volatile: false,
+                    agent_holder: false,
                     description: None,
                     retention: None,
                 }),

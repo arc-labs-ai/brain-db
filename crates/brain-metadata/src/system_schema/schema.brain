@@ -21,14 +21,14 @@ define label_group referents {
     # Research note "River Otter Foundation funded the assay." → labels.organization="River Otter Foundation".
     # System event "Pump P-7 restarted." → labels.thing="Pump P-7".
     labels: [
-        # person identifies a span naming an individual.
+        # person identifies a span naming an individual, an agent that acts and holds.
         # Chat "Tessa arrived." → person="Tessa".
         # Clinical note "Dr. Imani reviewed the scan." → person="Dr. Imani".
-        person: "named person",
-        # organization identifies a named organization or group.
+        person: agent "named person",
+        # organization identifies a named organization or group, an agent that acts and holds.
         # Email "Novum Ltd approved the quote." → organization="Novum Ltd".
         # Legal filing "Filed by the Northside Tenants Union." → organization="Northside Tenants Union".
-        organization: "named organisation or group",
+        organization: agent "named organisation or group",
         # place identifies a named physical or logical place.
         # Chat "We met in Porto." → place="Porto".
         # Research note "Samples came from Lake Kivu." → place="Lake Kivu".
@@ -125,6 +125,11 @@ define predicate holds {
     # Chat "Max is Nate's dog" and later "Max is Joanna's dog" → both holdings stand.
     # Registry "Lot 4 belongs to Ana" and later "Lot 4 belongs to Ben" → both holdings stand.
     volatile: false
+    # agent_holder: an agent is held only by an agent. A holding of an agent by a holder recorded
+    # as a non-agent kind violates the range: the assertion is stored, no holding is filed.
+    # Chat "Writing holds Joanna" → no holding; the assertion stays stored.
+    # Family note "Ana's son Leo" → Ana holds Leo.
+    agent_holder: true
     # description states which relation the declaration means.
     # Chat "my turtles" → description="The subject has, keeps, owns, is related to or includes the object."
     # Ops note "our cluster's node n7" → description="The subject has, keeps, owns, is related to or includes the object."

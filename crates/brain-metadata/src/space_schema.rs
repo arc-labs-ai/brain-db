@@ -1051,6 +1051,15 @@ pub fn read_space_schema(
     store::read(&rtxn.open_table(store::SCHEMAS)?, scope)
 }
 
+/// `scope`'s active schema read inside a write transaction, or `None` when
+/// the space declared none.
+pub fn read_space_schema_inside_wtxn(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+) -> Result<Option<ActiveSpaceSchema>, SpaceSchemaError> {
+    store::read(&wtxn.open_table(store::SCHEMAS)?, scope)
+}
+
 /// The checked effective schema of the exact owner pinned by this transaction.
 pub fn read_active_schema_snapshot(
     rtxn: &ReadTransaction,

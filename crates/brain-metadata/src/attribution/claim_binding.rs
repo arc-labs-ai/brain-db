@@ -12,11 +12,12 @@
 
 use brain_core::nodes::statement::{Statement, StatementObject, StatementValue, SubjectRef};
 use brain_core::{
-    ClaimModality, EntityId, EntityKind, MemoryId, Polarity, PredicateId, StatedTime, StatementId,
+    ClaimModality, EntityId, MemoryId, Polarity, PredicateId, StatedTime, StatementId,
 };
 use brain_storage::wal::payload::SpaceEncodeStage;
 use redb::ReadableTable;
 
+use super::agency::{AgencyReadError, AgentKinds};
 use crate::entity::ops::{entity_identity_get, EntityOpError};
 use crate::statement::{statement_get, StatementOpError};
 use crate::tables::statement::{STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_BY_OBJECT_ENTITY_TABLE};
@@ -114,9 +115,9 @@ impl ClaimBinding {
 /// The subject a claim binds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BoundSubject {
-    /// A resolved entity; `agent` when its recorded kind is a person or an
-    /// organization, the kinds that act and hold. An entity with no recorded
-    /// kind is not an agent.
+    /// A resolved entity; `agent` when the schema in force marks its recorded
+    /// kind as an agent's ([`AgentKinds`]). An entity with no recorded kind is
+    /// not an agent.
     Entity { id: EntityId, agent: bool },
     /// No entity: kept and counted, never evidence about anyone.
     Unbound(UnboundReason),
@@ -351,6 +352,8 @@ pub enum ClaimReadError {
     Entity(#[from] EntityOpError),
     #[error("extraction state read: {0}")]
     Settlement(#[from] SettlementError),
+    #[error("agent kinds read: {0}")]
+    Agency(#[from] AgencyReadError),
 }
 
 /// The evidence `memory` holds in the space `scope`: its extraction state and
@@ -388,7 +391,7 @@ pub fn memory_evidence(
     let mid = memory.to_be_bytes();
     let lo = (scope.namespace_id, scope.space_id_bytes, mid, [0u8; 16]);
     let hi = (scope.namespace_id, scope.space_id_bytes, mid, [0xFFu8; 16]);
-    let mut subjects = SubjectKinds::default();
+    let mut subjects = SubjectKinds::new(scope);
     for entry in table.range(lo..=hi)?.take(limit) {
         let (key, _) = entry?;
         let (_, _, _, id) = key.value();
@@ -435,7 +438,7 @@ pub fn object_claims(
         u8::MAX,
         [0xFFu8; 16],
     );
-    let mut subjects = SubjectKinds::default();
+    let mut subjects = SubjectKinds::new(scope);
     for entry in table.range(lo..=hi)?.take(limit) {
         let (_, id) = entry?;
         if let Some(claim) = live_binding(rtxn, StatementId::from_bytes(id.value()), &mut subjects)?
@@ -446,19 +449,23 @@ pub fn object_claims(
     Ok(claims)
 }
 
-/// Whether the recorded entity `kind` is an agent's: a person or an
-/// organization, the kinds that act and hold.
-#[must_use]
-pub fn is_agent_kind(kind: &str) -> bool {
-    kind.eq_ignore_ascii_case(EntityKind::PERSON)
-        || kind.eq_ignore_ascii_case(EntityKind::ORGANIZATION)
+/// Whether each subject entity read so far is an agent, read once per entity
+/// against the agent kinds of the space `scope`, read once when first needed.
+struct SubjectKinds {
+    scope: RowScope,
+    agents: Option<AgentKinds>,
+    seen: Vec<(EntityId, bool)>,
 }
 
-/// Whether each subject entity read so far is an agent, read once per entity.
-#[derive(Default)]
-struct SubjectKinds(Vec<(EntityId, bool)>);
-
 impl SubjectKinds {
+    const fn new(scope: RowScope) -> Self {
+        Self {
+            scope,
+            agents: None,
+            seen: Vec::new(),
+        }
+    }
+
     fn subject(
         &mut self,
         rtxn: &redb::ReadTransaction,
@@ -471,13 +478,20 @@ impl SubjectKinds {
                 return Ok(BoundSubject::Unbound(UnboundReason::SourceMemory));
             }
         };
-        if let Some((_, agent)) = self.0.iter().find(|(known, _)| *known == id) {
+        if let Some((_, agent)) = self.seen.iter().find(|(known, _)| *known == id) {
             return Ok(BoundSubject::Entity { id, agent: *agent });
         }
-        let agent = entity_identity_get(rtxn, id)?
-            .and_then(|row| row.kind)
-            .is_some_and(|kind| is_agent_kind(&kind));
-        self.0.push((id, agent));
+        let agent = match entity_identity_get(rtxn, id)?.and_then(|row| row.kind) {
+            Some(kind) => {
+                let agents = match &mut self.agents {
+                    Some(agents) => agents,
+                    agents => agents.insert(AgentKinds::of_space(rtxn, self.scope)?),
+                };
+                agents.names_agent(&kind)
+            }
+            None => false,
+        };
+        self.seen.push((id, agent));
         Ok(BoundSubject::Entity { id, agent })
     }
 }

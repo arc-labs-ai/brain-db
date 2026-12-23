@@ -324,6 +324,8 @@ pub enum SpaceDerivationError {
     EntityNotFound(EntityId),
     #[error("entity operation: {0}")]
     Entity(#[from] EntityOpError),
+    #[error("agent kinds read: {0}")]
+    Agency(#[from] crate::attribution::AgencyReadError),
     #[error("statement operation: {0}")]
     Statement(#[from] StatementOpError),
     #[error("relation operation: {0}")]
@@ -3670,6 +3672,7 @@ fn apply_prepared_assertion_set(
         at,
     )?;
     let holds = crate::facet::HoldsPredicate::resolve_for_write(txn)?.map(|holds| holds.id());
+    let mut holding_range = None;
     let dated_starts = DatedStarts::of(&effects.assertions, &times);
     let stated_ends = StatedEnds::of(&effects.assertions, &times, &dated_starts);
     let own_ends = OwnEnds::of(&effects.assertions, &times, &dated_starts, text);
@@ -3789,9 +3792,15 @@ fn apply_prepared_assertion_set(
                 return Err(OwnerRefusal::EffectsMismatch.into());
             }
             if holds == Some(predicate_id)
-                && non_agent_holds_agent(txn, effect.subject, &effect.object)?
+                && violates_holding_range(
+                    txn,
+                    scope,
+                    &mut holding_range,
+                    effect.subject,
+                    &effect.object,
+                )?
             {
-                drop_non_agent_holding(memory, id.ordinal());
+                record_holding_range_violation(memory, id.ordinal());
                 continue 'statement;
             }
             let predicate_name = match effect.predicate {
@@ -4078,10 +4087,17 @@ fn apply_prepared_assertion_set(
 
         // Each holding the fact states or marks is a standing claim of its
         // holder under the system `holds` predicate, from when the fact holds.
-        // A holder recorded as a non-agent kind never holds an agent.
+        // A holding that violates the range `brain:holds` declares is not
+        // filed; the assertion stays stored.
         for (index, holding) in effects.holdings.into_iter().enumerate() {
-            if non_agent_holds_agent(txn, holding.holder, &holding.object)? {
-                drop_non_agent_holding(memory, id.ordinal());
+            if violates_holding_range(
+                txn,
+                scope,
+                &mut holding_range,
+                holding.holder,
+                &holding.object,
+            )? {
+                record_holding_range_violation(memory, id.ordinal());
                 continue;
             }
             let predicate = {
@@ -4371,39 +4387,51 @@ fn apply_prepared_assertion_set(
     Ok(rows)
 }
 
-/// Counts and traces one `brain:holds` claim of an agent by a non-agent
-/// holder that the fact at `ordinal` of `memory` does not file.
-fn drop_non_agent_holding(memory: MemoryId, ordinal: u32) {
+/// Counts and traces one `brain:holds` claim the fact at `ordinal` of
+/// `memory` states and does not file, because it violates the range the
+/// schema declares for `brain:holds`. The assertion stays stored.
+fn record_holding_range_violation(memory: MemoryId, ordinal: u32) {
     brain_core::derivation_timing::binding_repair(
-        brain_core::derivation_timing::BindingRepair::HoldingDroppedNonAgentHolder,
+        brain_core::derivation_timing::BindingRepair::HoldingRangeViolated,
     );
     tracing::debug!(
         target: "brain_ops::write_trace",
         memory_id = %format_args!("{:032x}", u128::from(memory)),
         ordinal,
-        "write: holding of an agent by a non-agent holder dropped"
+        constraint = "holding_range",
+        "write: holding violates the declared range of brain:holds; not filed"
     );
 }
 
-/// Whether `holder`, under `brain:holds`, is an entity recorded as a non-agent kind (a thing, a
-/// place) holding an entity recorded as an agent kind: "Writing holds
-/// Joanna". A holder or held entity with no recorded kind never decides it,
-/// and every other holding keeps its declared part semantics ("the tart holds
-/// raspberries").
-fn non_agent_holds_agent(
+/// Whether `holder` holding `object` under `brain:holds` violates the range
+/// the schema in force in `scope` declares: an entity recorded as an agent
+/// kind held by one recorded as a non-agent kind ("Writing holds Joanna").
+/// A held value that is no entity, or a side with no recorded kind, never
+/// violates it, and every other holding keeps its declared part semantics
+/// ("the tart holds raspberries"). `range` is read once, when first needed.
+fn violates_holding_range(
     txn: &WriteTransaction,
+    scope: RowScope,
+    range: &mut Option<crate::attribution::HoldingRange>,
     holder: EntityId,
     object: &StatementObject,
 ) -> Result<bool, SpaceDerivationError> {
     let StatementObject::Entity(held) = *object else {
         return Ok(false);
     };
-    let agent = |entity| -> Result<Option<bool>, SpaceDerivationError> {
-        Ok(entity_identity_get_inside_wtxn(txn, entity)?
-            .and_then(|row| row.kind)
-            .map(|kind| crate::attribution::is_agent_kind(&kind)))
+    let kind = |entity| -> Result<Option<String>, SpaceDerivationError> {
+        Ok(entity_identity_get_inside_wtxn(txn, entity)?.and_then(|row| row.kind))
     };
-    Ok(agent(holder)? == Some(false) && agent(held)? == Some(true))
+    let (Some(holder), Some(held)) = (kind(holder)?, kind(held)?) else {
+        return Ok(false);
+    };
+    let range = match range {
+        Some(range) => range,
+        unread => unread.insert(crate::attribution::HoldingRange::of_space_inside_wtxn(
+            txn, scope,
+        )?),
+    };
+    Ok(!range.admits(Some(&holder), Some(&held)))
 }
 
 /// When one projected fact holds and happened. Its statement and every edge

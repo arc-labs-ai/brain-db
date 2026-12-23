@@ -330,6 +330,7 @@ fn ordinal_group(namespace: &str, first: usize, end: usize) -> Schema {
                     key: format!("sample_{ordinal}"),
                     prompt: format!("{ordinal}"),
                     entity_type: None,
+                    agent: false,
                 })
                 .collect(),
         })],
@@ -350,6 +351,7 @@ fn composed_label_ordinals_share_one_budget() {
         key: format!("sample_{capacity}"),
         prompt: capacity.to_string(),
         entity_type: None,
+        agent: false,
     });
     assert_eq!(
         validate_composed(&overlay, &system).unwrap_err()[0].code,

@@ -112,8 +112,9 @@ fn detection_label_group(out: &mut String, group: &DetectionLabelGroup) {
         group.name,
     ));
     for label in &group.labels {
+        let agent = if label.agent { "agent " } else { "" };
         out.push_str(&format!(
-            "        {}: {}",
+            "        {}: {agent}{}",
             label.key,
             string_lit(&label.prompt)
         ));
@@ -182,6 +183,9 @@ fn predicate(out: &mut String, p: &PredicateDef) {
     }
     if p.volatile {
         out.push_str("    volatile: true\n");
+    }
+    if p.agent_holder {
+        out.push_str("    agent_holder: true\n");
     }
     if let Some(d) = &p.description {
         out.push_str(&format!("    description: {}\n", string_lit(d)));

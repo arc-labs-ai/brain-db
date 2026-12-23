@@ -1,6 +1,7 @@
 use brain_core::{ClaimModality, EntityId, MemoryId, Polarity, PredicateId, StatementId};
 use brain_metadata::attribution::{
-    BoundSubject, ClaimBinding, ClaimValue, ExtractionState, HoldingClaim, MemoryEvidence,
+    AgentKinds, BoundSubject, ClaimBinding, ClaimValue, ExtractionState, HoldingClaim,
+    MemoryEvidence,
 };
 use brain_protocol::ops::memory::{PremiseStateWire, PremiseWire};
 
@@ -812,6 +813,10 @@ impl PremiseLexicon for Unrecorded {
         None
     }
 
+    fn names_agent(&self, _: &str) -> bool {
+        false
+    }
+
     fn claims_about(&self, _: EntityId, _: usize) -> Vec<Claim> {
         Vec::new()
     }
@@ -847,6 +852,11 @@ impl PremiseLexicon for Recorded {
             .iter()
             .find(|(byte, _)| entity(*byte) == id)
             .map(|(_, kind)| (*kind).to_owned())
+    }
+
+    fn names_agent(&self, kind: &str) -> bool {
+        let system = brain_metadata::system_schema::system_declarations().expect("system schema");
+        AgentKinds::declared(system.schema().as_schema()).names_agent(kind)
     }
 
     fn claims_about(&self, thing: EntityId, limit: usize) -> Vec<Claim> {
@@ -1451,7 +1461,7 @@ fn the_act_holder_is_one_placed_agent_and_its_answering_subjects_kinds() {
             (JOANNA, PERSON),
             (NATE, PERSON),
             (STORY, "thing"),
-            (QADIR, "Organization"),
+            (QADIR, "organization"),
         ],
     };
     let evidence = [

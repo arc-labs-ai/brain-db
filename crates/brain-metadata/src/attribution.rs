@@ -51,11 +51,13 @@ use crate::tables::entity_type::ENTITY_TYPES_TABLE;
 use crate::tables::statement::{STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_BY_OBJECT_ENTITY_TABLE};
 use crate::RowScope;
 
+mod agency;
 mod claim_binding;
 
+pub use agency::{AgencyReadError, AgentKinds, HoldingRange};
 pub use claim_binding::{
-    is_agent_kind, memory_evidence, object_claims, BoundSubject, ClaimBinding, ClaimReadError,
-    ClaimTime, ClaimValue, ExtractionState, Literal, MemoryEvidence, Quantity, UnboundReason,
+    memory_evidence, object_claims, BoundSubject, ClaimBinding, ClaimReadError, ClaimTime,
+    ClaimValue, ExtractionState, Literal, MemoryEvidence, Quantity, UnboundReason,
 };
 
 /// What a memory's stored rows say about which entities it concerns.

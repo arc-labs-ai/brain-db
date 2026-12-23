@@ -1826,6 +1826,7 @@ mod tests {
             object: ObjectTypeDecl::Any,
             stateful: None,
             volatile: false,
+            agent_holder: false,
             description: None,
             retention: None,
         }));
@@ -1850,6 +1851,7 @@ mod tests {
             object: ObjectTypeDecl::Any,
             stateful: None,
             volatile: false,
+            agent_holder: false,
             description: None,
             retention: None,
         }));
@@ -1874,6 +1876,7 @@ mod tests {
             object: ObjectTypeDecl::Any,
             stateful: None,
             volatile: false,
+            agent_holder: false,
             description: None,
             retention: None,
         }));
@@ -1929,6 +1932,7 @@ mod tests {
             object: ObjectTypeDecl::Any,
             stateful: None,
             volatile: false,
+            agent_holder: false,
             description: None,
             retention: None,
         }));
@@ -1957,6 +1961,7 @@ mod tests {
                 object: ObjectTypeDecl::Any,
                 stateful: None,
                 volatile: false,
+                agent_holder: false,
                 description: None,
                 retention: None,
             }));

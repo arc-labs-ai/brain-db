@@ -2377,6 +2377,9 @@ fn derivation_refusal(
         | SpaceDerivationError::Links(brain_metadata::tables::edge::ScopedEdgeError::Edge(
             brain_metadata::tables::edge::EdgeOpError::Storage(_)
             | brain_metadata::tables::edge::EdgeOpError::Table(_),
+        ))
+        | SpaceDerivationError::Agency(brain_metadata::attribution::AgencyReadError::Space(
+            SpaceSchemaError::Storage(_) | SpaceSchemaError::Table(_),
         )) => MetadataSinkError::Transient(detail),
         SpaceDerivationError::Seal(
             MentionKeyError::NoSubjectKey
@@ -2401,7 +2404,8 @@ fn derivation_refusal(
         | SpaceDerivationError::Relation(_)
         | SpaceDerivationError::Predicate(_)
         | SpaceDerivationError::RelationType(_)
-        | SpaceDerivationError::Edge(_) => MetadataSinkError::Corruption(detail),
+        | SpaceDerivationError::Edge(_)
+        | SpaceDerivationError::Agency(_) => MetadataSinkError::Corruption(detail),
     }
 }
 

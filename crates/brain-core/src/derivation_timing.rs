@@ -490,19 +490,19 @@ impl MisfiledObject {
 /// A composed binding Brain corrects before filing a fact.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BindingRepair {
-    /// A holding whose holder is recorded as a non-agent kind (a thing, a
-    /// place) and whose held referent is an agent ("Writing holds Joanna")
-    /// is not filed.
-    HoldingDroppedNonAgentHolder,
+    /// A holding that violates the range the schema declares for
+    /// `brain:holds` ("Writing holds Joanna": a non-agent kind holding an
+    /// agent kind) is not filed; its assertion stays stored.
+    HoldingRangeViolated,
 }
 
 impl BindingRepair {
-    pub const ALL: [Self; 1] = [Self::HoldingDroppedNonAgentHolder];
+    pub const ALL: [Self; 1] = [Self::HoldingRangeViolated];
 
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::HoldingDroppedNonAgentHolder => "holding_dropped_non_agent_holder",
+            Self::HoldingRangeViolated => "holding_range_violated",
         }
     }
 }

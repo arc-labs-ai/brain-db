@@ -244,7 +244,7 @@ fn a_memory_subject_is_kept_unbound_and_never_bound_evidence() {
 fn an_unresolved_subject_binds_no_entity() {
     let (_dir, md) = open_db();
     let rtxn = md.db().begin_read().unwrap();
-    let subject = SubjectKinds::default()
+    let subject = SubjectKinds::new(scope())
         .subject(&rtxn, SubjectRef::Pending(AuditId::new()))
         .unwrap();
     assert_eq!(subject, BoundSubject::Unbound(UnboundReason::Unresolved));

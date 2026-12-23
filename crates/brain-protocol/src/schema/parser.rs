@@ -449,11 +449,16 @@ fn parse_label_group_def(pair: Pair<'_, Rule>) -> Result<DetectionLabelGroup, Pa
 }
 
 fn parse_detection_label(pair: Pair<'_, Rule>) -> DetectionLabelDef {
-    let mut fields = pair.into_inner();
+    let mut fields = pair.into_inner().peekable();
+    let key = fields.next().expect("label key").as_str().to_owned();
+    let agent = fields
+        .next_if(|field| field.as_rule() == Rule::label_agent)
+        .is_some();
     DetectionLabelDef {
-        key: fields.next().expect("label key").as_str().to_owned(),
+        key,
         prompt: unquote_string(fields.next().expect("label prompt")),
         entity_type: fields.next().map(|target| target.as_str().to_owned()),
+        agent,
     }
 }
 
@@ -579,6 +584,7 @@ fn parse_predicate_def(pair: Pair<'_, Rule>) -> Result<PredicateDef, ParseError>
     let mut object: Option<ObjectTypeDecl> = None;
     let mut stateful: Option<bool> = None;
     let mut volatile = false;
+    let mut agent_holder = false;
     let mut description: Option<String> = None;
     let mut retention: Option<DurationAst> = None;
     let mut roles = Vec::new();
@@ -628,6 +634,13 @@ fn parse_predicate_def(pair: Pair<'_, Rule>) -> Result<PredicateDef, ParseError>
                     .find(|p| p.as_rule() == Rule::bool_literal)
                     .expect("volatile field always has bool_literal child");
                 volatile = b.as_str() == "true";
+            }
+            Rule::predicate_agent_holder_field => {
+                let b = child
+                    .into_inner()
+                    .find(|p| p.as_rule() == Rule::bool_literal)
+                    .expect("agent_holder field always has bool_literal child");
+                agent_holder = b.as_str() == "true";
             }
             Rule::predicate_description_field => {
                 let s = child
@@ -695,6 +708,7 @@ fn parse_predicate_def(pair: Pair<'_, Rule>) -> Result<PredicateDef, ParseError>
         fact_types,
         stateful,
         volatile,
+        agent_holder,
         description,
         retention,
     })

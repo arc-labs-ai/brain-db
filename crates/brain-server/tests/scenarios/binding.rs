@@ -3,8 +3,10 @@
 //!
 //! - "I" with no declared speaker binds no one: the fact files no claim and
 //!   counts as unbound.
-//! - A thing never holds a person ("Writing holds Joanna"), while a thing
-//!   still holds its parts ("the tart holds raspberries").
+//! - A holding that violates the range the schema declares for
+//!   `brain:holds` ("Writing holds Joanna": a thing holding a person) files no
+//!   holding, while its assertion stays stored and a thing still holds its
+//!   parts ("the tart holds raspberries").
 //! - A question asserts nothing about the one it asks: it files no claim,
 //!   while the same exchange's statements still do.
 
@@ -43,25 +45,31 @@ async fn holdings(lab: &mut Lab, holder: &str, held: &str) -> usize {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_thing_never_holds_a_person_while_a_thing_still_holds_its_parts() {
+async fn a_holding_violating_the_declared_range_files_no_holding_and_keeps_its_assertion() {
     let mut lab = Lab::boot(Setup::default()).await;
     let before = lab
-        .metric(REPAIRS, "repair=\"holding_dropped_non_agent_holder\"")
+        .metric(REPAIRS, "repair=\"holding_range_violated\"")
         .await;
-    lab.write(
-        &Memory::new("Writing holds Joanna.").said_on("2022-04-01"),
-        &Composition::new()
-            .fact(
-                Fact::new("Writing holds Joanna", "hold", "keep in a state")
-                    .subject(Role::named("Writing", Kind::Thing))
-                    .object(person("Joanna"))
-                    .holding(),
-            )
-            .name("Writing", Kind::Thing)
-            .name("Joanna", Kind::Person),
-    )
-    .await
-    .settled();
+    let violating = lab
+        .write(
+            &Memory::new("Writing holds Joanna.").said_on("2022-04-01"),
+            &Composition::new()
+                .fact(
+                    Fact::new("Writing holds Joanna", "hold", "keep in a state")
+                        .subject(Role::named("Writing", Kind::Thing))
+                        .object(person("Joanna"))
+                        .holding(),
+                )
+                .name("Writing", Kind::Thing)
+                .name("Joanna", Kind::Person),
+        )
+        .await
+        .settled();
+    assert_eq!(
+        lab.assertions(violating.memory).await.len(),
+        1,
+        "the violating assertion stays stored"
+    );
     lab.write(
         &Memory::new("The tart holds raspberries.").said_on("2022-04-02"),
         &Composition::new()
@@ -79,9 +87,9 @@ async fn a_thing_never_holds_a_person_while_a_thing_still_holds_its_parts() {
     assert_eq!(holdings(&mut lab, "Writing", "Joanna").await, 0);
     assert_eq!(holdings(&mut lab, "tart", "raspberries").await, 1);
     let after = lab
-        .metric(REPAIRS, "repair=\"holding_dropped_non_agent_holder\"")
+        .metric(REPAIRS, "repair=\"holding_range_violated\"")
         .await;
-    assert!(after > before, "the dropped holding is counted");
+    assert!(after > before, "the range violation is counted");
     lab.stop().await;
 }
 

@@ -83,7 +83,9 @@ label_group_kind_field = { "kind" ~ ":" ~ label_group_kind }
 label_group_kind = @{ "Entity" | "TimeExpression" | "Quantity" | "ActionState" | "Qualifier" }
 label_group_labels_field = { "labels" ~ ":" ~ "[" ~ detection_label_list? ~ "]" }
 detection_label_list = _{ detection_label ~ ("," ~ detection_label)* ~ ","? }
-detection_label = { identifier ~ ":" ~ string_literal ~ ("->" ~ schema_reference)? }
+detection_label = { identifier ~ ":" ~ label_agent? ~ string_literal ~ ("->" ~ schema_reference)? }
+// The label names an agent: a referent that acts and holds.
+label_agent = { "agent" }
 
 // ────────────────────────────────────────────────────────────────────────
 // Predicate
@@ -101,6 +103,7 @@ predicate_field = _{
     | predicate_object_field
     | predicate_stateful_field
     | predicate_volatile_field
+    | predicate_agent_holder_field
     | predicate_description_field
     | predicate_retention_field
     | predicate_roles_field
@@ -119,6 +122,9 @@ predicate_stateful_field    = { "stateful" ~ ":" ~ bool_literal }
 // claims from two writer channels contest. Omitted means `false`: an
 // undeclared predicate yields a conflict, never a silent overwrite.
 predicate_volatile_field    = { "volatile" ~ ":" ~ bool_literal }
+// Whether an object whose kind names an agent is held only by a subject whose
+// kind names an agent. Omitted means `false`.
+predicate_agent_holder_field = { "agent_holder" ~ ":" ~ bool_literal }
 predicate_description_field = { "description" ~ ":" ~ string_literal }
 predicate_retention_field   = { "retention" ~ ":" ~ duration_literal }
 

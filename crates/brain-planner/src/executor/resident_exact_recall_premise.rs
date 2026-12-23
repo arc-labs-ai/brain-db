@@ -83,8 +83,10 @@
 //!   A contested judgement stays contested.
 
 use brain_core::{ClaimModality, EntityId, MemoryId, PredicateId};
+use std::cell::OnceCell;
+
 use brain_metadata::attribution::{
-    holds_claims, is_agent_kind, object_claims, ClaimBinding, HoldingClaim, MemoryEvidence,
+    holds_claims, object_claims, AgentKinds, ClaimBinding, HoldingClaim, MemoryEvidence,
 };
 use brain_metadata::entity::ops::entity_identity_get;
 use brain_metadata::facet::HoldsPredicate;
@@ -168,6 +170,9 @@ pub trait PremiseLexicon {
     /// when it records one.
     fn kind(&self, entity: EntityId) -> Option<String>;
 
+    /// Whether the space's schema marks the recorded `kind` as an agent's.
+    fn names_agent(&self, kind: &str) -> bool;
+
     /// The space's live claims whose object is `thing`, at most `limit`.
     fn claims_about(&self, thing: EntityId, limit: usize) -> Vec<Claim>;
 
@@ -178,12 +183,14 @@ pub trait PremiseLexicon {
 
 /// The premise lexicon of a cue over one read transaction of the space
 /// `scope`, with holdings in force at `read_at`. A read fault reads as nothing
-/// recorded: no spelling, no property, no kind, no claim, no holding.
+/// recorded: no spelling, no property, no kind, no agent kind, no claim, no
+/// holding.
 pub struct StoredLexicon<'a> {
     txn: &'a ReadTransaction,
     scope: RowScope,
     cue: &'a str,
     read_at: u64,
+    agents: OnceCell<AgentKinds>,
 }
 
 impl<'a> StoredLexicon<'a> {
@@ -199,6 +206,7 @@ impl<'a> StoredLexicon<'a> {
             scope,
             cue,
             read_at: read_at_unix_nanos,
+            agents: OnceCell::new(),
         }
     }
 }
@@ -225,6 +233,12 @@ impl PremiseLexicon for StoredLexicon<'_> {
             .ok()
             .flatten()
             .and_then(|row| row.kind)
+    }
+
+    fn names_agent(&self, kind: &str) -> bool {
+        self.agents
+            .get_or_init(|| AgentKinds::of_space(self.txn, self.scope).unwrap_or_default())
+            .names_agent(kind)
     }
 
     fn claims_about(&self, thing: EntityId, limit: usize) -> Vec<Claim> {
@@ -543,7 +557,9 @@ impl ActHolder {
         let [holder] = holders else {
             return None;
         };
-        let kind = lexicon.kind(*holder).filter(|kind| is_agent_kind(kind))?;
+        let kind = lexicon
+            .kind(*holder)
+            .filter(|kind| lexicon.names_agent(kind))?;
         let mut subjects: Vec<(EntityId, Option<String>)> = Vec::new();
         for claim in evidence
             .iter()

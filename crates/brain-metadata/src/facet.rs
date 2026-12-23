@@ -48,6 +48,7 @@ use brain_core::{
     ClaimModality, Currency, EntityId, EntityTypeId, EvidenceEntry, EvidenceRef, MemoryId,
     PredicateId, Statement, StatementId, StatementKind, StatementObject, StatementValue,
 };
+use brain_protocol::schema::{PredicateDef, Schema, SchemaItem};
 use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 use smallvec::SmallVec;
 
@@ -117,6 +118,18 @@ impl HoldsPredicate {
     #[must_use]
     pub const fn id(self) -> PredicateId {
         self.0
+    }
+
+    /// The declaration of `brain:holds` in the system schema `schema`.
+    #[must_use]
+    pub fn declaration(schema: &Schema) -> Option<&PredicateDef> {
+        if schema.namespace != HOLDS.0 {
+            return None;
+        }
+        schema.items.iter().find_map(|item| match item {
+            SchemaItem::Predicate(predicate) if predicate.name == HOLDS.1 => Some(predicate),
+            _ => None,
+        })
     }
 }
 
