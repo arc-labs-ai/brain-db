@@ -93,7 +93,7 @@ use crate::tables::forget_undo::{forget_undo_memory_bounds, FORGET_UNDO_LOG_TABL
 use crate::tables::memory::restore_deadline;
 use crate::tables::relation::{RELATION_BY_EVIDENCE_TABLE, RELATION_METADATA_TABLE};
 use crate::tables::scope::RowScope;
-use crate::tables::statement::{EvidenceEntryRow, STATEMENTS_BY_EVIDENCE_TABLE};
+use crate::tables::statement::{EvidenceEntryRow, OpenStatementRows, STATEMENTS_BY_EVIDENCE_TABLE};
 use crate::tables::{
     AssertionForgetUndoKey, SPACE_ASSERTION_FORGET_UNDO_TABLE, SPACE_ASSERTION_SETS_TABLE,
 };
@@ -511,22 +511,37 @@ impl AssertionProjectionSource {
     }
 }
 
+/// What withdrawing a fact took from the assertions that projected it.
+pub struct FactWithdrawal {
+    /// Each relation a source stopped evidencing, with that source.
+    pub relations: Vec<(MemoryId, RelationWithdrawal)>,
+    /// Every other claim those assertions filed that now stands on nothing:
+    /// no assertion projects it and it cites no memory but the withdrawn
+    /// assertions' sources. The caller withdraws each as it withdrew the fact.
+    pub claims: Vec<StatementId>,
+}
+
 /// Withdraws everything the assertions that projected `fact` projected
-/// besides the fact itself: each assertion's search document, and its
-/// source's evidence on every relation no other assertion of
-/// that source still projects. A relation left without evidence is
-/// tombstoned and unlinked from the graph, and a source that no longer
-/// evidences a relation leaves its related group. Returns each relation a
-/// source stopped evidencing, with that source. A fact no assertion
-/// projected, or whose projections were already withdrawn, changes nothing.
+/// besides the fact itself: each assertion's search document, its source's
+/// evidence on every relation no other assertion of that source still
+/// projects, and its projection of every other claim it filed. A relation
+/// left without evidence is tombstoned and unlinked from the graph, and a
+/// source that no longer evidences a relation leaves its related group. A
+/// claim another assertion still projects, or another memory still
+/// evidences, stays; every other one is returned for the caller to
+/// withdraw. A fact no assertion projected, or whose projections were
+/// already withdrawn, changes nothing.
 pub fn withdraw_fact_projections(
     txn: &StatementWriteTransaction,
     scope: RowScope,
     fact: StatementId,
     at: u64,
-) -> Result<Vec<(MemoryId, RelationWithdrawal)>, SpaceDerivationError> {
+) -> Result<FactWithdrawal, SpaceDerivationError> {
     let mut relations = Vec::new();
-    for (memory, assertion) in AssertionProjection::Statement(fact).origins(txn)? {
+    let mut filed = BTreeSet::new();
+    let origins = AssertionProjection::Statement(fact).origins(txn)?;
+    let sources: BTreeSet<MemoryId> = origins.iter().map(|(memory, _)| *memory).collect();
+    for (memory, assertion) in origins {
         let source = AssertionProjectionSource::new(scope, memory);
         for projection in
             AssertionProjection::remove_for_assertion(txn, memory, assertion.ordinal())?
@@ -551,11 +566,34 @@ pub fn withdraw_fact_projections(
                         relations.push((memory, withdrawal));
                     }
                 }
+                AssertionProjection::Statement(claim) if claim != fact => {
+                    filed.insert(claim);
+                }
                 AssertionProjection::Statement(_) | AssertionProjection::Occurrence(_) => {}
             }
         }
     }
-    Ok(relations)
+    let mut claims = Vec::new();
+    for claim in filed {
+        if !AssertionProjection::Statement(claim)
+            .origins(txn)?
+            .is_empty()
+        {
+            continue;
+        }
+        let row = txn
+            .open_statement_rows()?
+            .get(&claim.to_bytes())?
+            .map(|guard| guard.value());
+        let Some(row) = row.filter(|row| row.scope() == scope && !row.is_tombstoned()) else {
+            continue;
+        };
+        let cited = crate::evidence_reclaim::read_statement_evidence_entries_w(txn, &row)?;
+        if cited.iter().all(|entry| sources.contains(&entry.memory_id)) {
+            claims.push(claim);
+        }
+    }
+    Ok(FactWithdrawal { relations, claims })
 }
 
 pub struct AssertionMentionWrites {

@@ -780,9 +780,9 @@ fn apply_op(
             if let Some(answer) = already_withdrawn(&row, *id)? {
                 return Ok(answer);
             }
-            history.fact_retracted(txn, &row)?;
-            statement_tombstone(txn, *id, *reason, at)?;
-            withdraw_projections(txn, scope, *id, at, history)?;
+            let withdrawal = Withdrawal::Tombstone(*reason);
+            withdraw_claim(txn, scope, &row, withdrawal, at, history)?;
+            withdraw_projections(txn, scope, *id, withdrawal, at, history)?;
             Ok(SpaceEditAnswer::Tombstoned {
                 id: *id,
                 reason: *reason,
@@ -793,9 +793,8 @@ fn apply_op(
             if let Some(answer) = already_withdrawn(&row, *id)? {
                 return Ok(answer);
             }
-            history.fact_retracted(txn, &row)?;
-            statement_retract(txn, *id, TombstoneReason::Retract, at)?;
-            withdraw_projections(txn, scope, *id, at, history)?;
+            withdraw_claim(txn, scope, &row, Withdrawal::Retract, at, history)?;
+            withdraw_projections(txn, scope, *id, Withdrawal::Retract, at, history)?;
             Ok(SpaceEditAnswer::Retracted { id: *id })
         }
         SpaceEditOp::Void {
@@ -813,7 +812,8 @@ fn apply_op(
                     VoidOutcome::Voided {
                         reverted_valid_to_count,
                     } => {
-                        withdraw_projections(txn, scope, *id, at, history)?;
+                        let withdrawal = Withdrawal::Void(*caused_end_unix_nanos);
+                        withdraw_projections(txn, scope, *id, withdrawal, at, history)?;
                         SpaceEditAnswer::Voided {
                             id: *id,
                             reverted_valid_to_count,
@@ -885,14 +885,56 @@ fn apply_op(
     }
 }
 
+/// How a claim is withdrawn: tombstoned for a reason, retracted, or voided
+/// as never having held.
+#[derive(Clone, Copy)]
+enum Withdrawal {
+    Tombstone(TombstoneReason),
+    Retract,
+    Void(Option<u64>),
+}
+
+/// Withdraws one claim `withdrawal`'s way and records it in its memories'
+/// history; a claim already withdrawn that way changes nothing.
+fn withdraw_claim(
+    txn: &StatementWriteTransaction,
+    scope: RowScope,
+    row: &StatementMetadata,
+    withdrawal: Withdrawal,
+    at: u64,
+    history: &mut EditHistory,
+) -> Result<(), SpaceEditError> {
+    let id = row.statement_id();
+    match withdrawal {
+        Withdrawal::Tombstone(reason) => {
+            history.fact_retracted(txn, row)?;
+            statement_tombstone(txn, id, reason, at)?;
+        }
+        Withdrawal::Retract => {
+            history.fact_retracted(txn, row)?;
+            statement_retract(txn, id, TombstoneReason::Retract, at)?;
+        }
+        Withdrawal::Void(caused_end) => {
+            if row.flags & RETROACTIVELY_VOIDED == 0 {
+                history.fact_retracted(txn, row)?;
+            }
+            void_statement(txn, scope, id, caused_end, &[], at)?;
+        }
+    }
+    Ok(())
+}
+
 /// A withdrawn fact takes with it what its assertions projected: their
-/// search documents, generic edges and relation evidence. Each memory that
-/// stops evidencing a relation records the relation's tombstone, or its own
-/// dropped evidence when other evidence keeps the relation.
+/// search documents, generic edges, relation evidence, and every other claim
+/// they filed that stands on nothing else, withdrawn the same way as the
+/// fact. Each memory that stops evidencing a relation records the relation's
+/// tombstone, or its own dropped evidence when other evidence keeps the
+/// relation.
 fn withdraw_projections(
     txn: &StatementWriteTransaction,
     scope: RowScope,
     fact: StatementId,
+    withdrawal: Withdrawal,
     at: u64,
     history: &mut EditHistory,
 ) -> Result<(), SpaceEditError> {
@@ -904,8 +946,8 @@ fn withdraw_projections(
             SpaceDerivationError::Relation(error) => SpaceEditError::Relation(error),
             other => SpaceEditError::Projection(Box::new(other)),
         })?;
-    for (memory, withdrawal) in withdrawn {
-        let change = match withdrawal {
+    for (memory, relation) in withdrawn.relations {
+        let change = match relation {
             RelationWithdrawal::Tombstoned(before) => HistoryChange::RelationTombstoned(before),
             RelationWithdrawal::EvidenceDropped(before) => {
                 HistoryChange::EvidenceDropped(HistoryEvidence::Relation {
@@ -915,6 +957,10 @@ fn withdraw_projections(
             }
         };
         history.record(txn, [memory.to_be_bytes()], change)?;
+    }
+    for claim in withdrawn.claims {
+        let row = row_in_scope(txn, scope, claim)?;
+        withdraw_claim(txn, scope, &row, withdrawal, at, history)?;
     }
     Ok(())
 }

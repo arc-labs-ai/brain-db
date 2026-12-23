@@ -1807,13 +1807,23 @@ async fn withdrawing_a_fact_withdraws_the_role_relations_and_search_document_it_
     recall_through_statements(&mut client, "amlodipine", prescription, 1).await;
     recall_through_statements(&mut client, "procurement", position, 1).await;
 
-    // Retracting one fact and tombstoning the other withdraws the relations
-    // each projected; the untouched fact keeps its own.
+    // Retracting one claim of a fact and tombstoning the other's withdraws
+    // every claim and relation each fact filed; the untouched fact keeps its
+    // own.
     let mut editor = claim_editor(&server, PEOPLE).await;
     withdraw_fact(&mut editor, fact("Dr. Ruiz"), true).await;
     withdraw_fact(&mut editor, fact("D. Park"), false).await;
     // A repeated withdrawal changes nothing.
     withdraw_fact(&mut editor, fact("Dr. Ruiz"), true).await;
+    let standing = statements(&mut client, PEOPLE).await;
+    for subject in ["Dr. Ruiz", "D. Park"] {
+        assert!(
+            standing
+                .iter()
+                .all(|statement| statement.subject != entity[subject]),
+            "{subject}: {standing:?}"
+        );
+    }
     let withdrawn = [
         (entity["Dr. Ruiz"], "amlodipine", prescription),
         (entity["D. Park"], "procurement", position),
