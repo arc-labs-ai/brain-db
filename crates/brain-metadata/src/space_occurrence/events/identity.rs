@@ -4,7 +4,10 @@
 //! the same occurrence: those told in its discourse window, those whose
 //! indexed time overlaps the day or finer time it states, and one witness of
 //! each occurrence its agents already hold under its sense. Each source is
-//! one bounded range read. The first match in that order names the
+//! one range read bounded by [`MAX_OCCURRENCE_LOOKUP`], the event store's
+//! visit bound for any one posting lookup; the window is the composer's own
+//! configured context ([`PrecedingTurns::MAX`]), not a bound of its own.
+//! The first match in that order names the
 //! occurrence, so the earliest telling in the window keeps its identity
 //! whichever witness is told again.
 
@@ -35,10 +38,14 @@ pub struct OccurrenceTelling {
 }
 
 impl OccurrenceTelling {
-    /// The identity of `mention`, told at `citation`: the occurrence of the
-    /// first stored witness it matches, corroborated by `citation`, else a
-    /// new occurrence `own`. A telling that is not one actual happening
-    /// never joins, and nothing joins it.
+    /// The identity of `mention`, told at `citation`: the first candidate
+    /// occurrence one of whose witnesses it matches and none of whose
+    /// witnesses it is distinct from, corroborated by `citation`; else a new
+    /// occurrence `own`. Every witness of an occurrence is compared, so a
+    /// telling never joins an occurrence through an untimed restatement of
+    /// it when another of its tellings states a time that separates them. A
+    /// telling that is not one actual happening never joins, and nothing
+    /// joins it.
     pub fn resolve(
         txn: &WriteTransaction,
         scope: RowScope,
@@ -55,19 +62,29 @@ impl OccurrenceTelling {
         {
             return Ok(telling);
         }
-        for (event, candidate) in candidates(txn, scope, mention)? {
-            match OccurrenceMatch::of(&candidate, mention) {
-                OccurrenceMatch::Same => {
-                    telling.identity = EventIdentity::Corroborated {
-                        id: event,
-                        citation,
-                    };
-                    telling.possibly_restated = false;
-                    return Ok(telling);
-                }
-                OccurrenceMatch::DistinctByTelling => telling.possibly_restated = true,
-                OccurrenceMatch::Distinct => {}
+        let mut events: Vec<EventId> = Vec::new();
+        for (event, _) in candidates(txn, scope, mention)? {
+            if !events.contains(&event) {
+                events.push(event);
             }
+        }
+        for event in events {
+            let matches: Vec<OccurrenceMatch> = witnesses_of(txn, scope, mention, event)?
+                .iter()
+                .map(|witness| OccurrenceMatch::of(witness, mention))
+                .collect();
+            if matches.contains(&OccurrenceMatch::Distinct) {
+                continue;
+            }
+            if matches.contains(&OccurrenceMatch::Same) {
+                telling.identity = EventIdentity::Corroborated {
+                    id: event,
+                    citation,
+                };
+                telling.possibly_restated = false;
+                return Ok(telling);
+            }
+            telling.possibly_restated |= matches.contains(&OccurrenceMatch::DistinctByTelling);
         }
         Ok(telling)
     }
@@ -148,6 +165,39 @@ fn mention_of(key: MemberKey, member: &EventMember) -> StorageResult<Option<Occu
         [],
         witness.standing,
     )))
+}
+
+/// The stored witnesses of `event` under the telling's sense, at most
+/// [`MAX_OCCURRENCE_LOOKUP`]: one range of the event's postings.
+fn witnesses_of(
+    txn: &WriteTransaction,
+    scope: RowScope,
+    mention: &OccurrenceMention,
+    event: EventId,
+) -> StorageResult<Vec<OccurrenceMention>> {
+    let members = txn.open_table(MEMBERS)?;
+    let postings = txn.open_table(POSTINGS)?;
+    let bytes = event.to_bytes();
+    let lookup = PostingDimension::Event.key(&bytes);
+    let tag = EventProjection::Event.tag();
+    let lower = Included((lookup, tag, &[][..], FIRST_MEMBER));
+    let upper = Excluded((lookup, tag + 1, &[][..], FIRST_MEMBER));
+    let mut witnesses = Vec::new();
+    for row in postings.range((lower, upper))?.take(MAX_OCCURRENCE_LOOKUP) {
+        let key = row?.0.value().3;
+        let Some(stored) = members.get(key)? else {
+            continue;
+        };
+        let member = EventMember::decode(stored.value())?;
+        if member.body.predicate != mention.sense()
+            || (member.body.namespace, member.body.space)
+                != (scope.namespace_id, scope.space_id_bytes)
+        {
+            continue;
+        }
+        witnesses.extend(mention_of(key, &member)?);
+    }
+    Ok(witnesses)
 }
 
 /// Every stored witness a telling could join, each read once, in the order

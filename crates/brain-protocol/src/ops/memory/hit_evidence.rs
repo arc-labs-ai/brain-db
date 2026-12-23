@@ -352,6 +352,23 @@ pub struct FacetView {
     members: Capped<FacetMemberWire, MAX_FACET_MEMBERS>,
     total: u32,
     truncated: bool,
+    occurrences: Option<FacetOccurrencesWire>,
+}
+
+/// What the holder's occurrences under a facet's key count: present for
+/// events the holder took part in, absent for holdings and facts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FacetOccurrencesWire {
+    /// Distinct occurrences, each counted once however often it was told.
+    pub occurrences: u32,
+    /// Repeating happenings told under the key ("every morning"): when any
+    /// is listed, the number of occurrences is open-ended.
+    pub open_ended: u32,
+    /// Occurrences only their telling keeps apart from an earlier one: told
+    /// in another conversation window with no overlapping stated day, so
+    /// each is possibly a restatement.
+    pub possibly_restated: u32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -362,6 +379,8 @@ struct FacetViewFields {
     members: Capped<FacetMemberWire, MAX_FACET_MEMBERS>,
     total: u32,
     truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    occurrences: Option<FacetOccurrencesWire>,
 }
 
 impl FacetView {
@@ -393,7 +412,20 @@ impl FacetView {
             members,
             total,
             truncated,
+            occurrences: None,
         })
+    }
+
+    /// The facet with the holder's occurrence counts under its key.
+    #[must_use]
+    pub const fn with_occurrences(mut self, occurrences: FacetOccurrencesWire) -> Self {
+        self.occurrences = Some(occurrences);
+        self
+    }
+
+    #[must_use]
+    pub const fn occurrences(&self) -> Option<FacetOccurrencesWire> {
+        self.occurrences
     }
 
     #[must_use]
@@ -440,6 +472,10 @@ impl TryFrom<FacetViewFields> for FacetView {
             fields.total,
             fields.truncated,
         )
+        .map(|view| match fields.occurrences {
+            Some(occurrences) => view.with_occurrences(occurrences),
+            None => view,
+        })
     }
 }
 
@@ -451,6 +487,7 @@ impl From<FacetView> for FacetViewFields {
             members: view.members,
             total: view.total,
             truncated: view.truncated,
+            occurrences: view.occurrences,
         }
     }
 }

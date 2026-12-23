@@ -32,7 +32,7 @@ use std::time::Instant;
 use brain_core::{EntityId, MemoryId, StatementObject, StatementValue};
 use brain_metadata::facet::{
     mark_shared, read_facet, FacetBudget, FacetKey, FacetMember, FacetReadError, FacetView,
-    HoldsPredicate, MemoryOccurredTimes, OccurredTimeError, Truncation,
+    HoldsPredicate, MemoryOccurredTimes, OccurredTimeError, OccurrenceCounts, Truncation,
 };
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::{PredicateOpError, RowScope, TextReader};
@@ -77,6 +77,7 @@ pub struct RecalledFacet {
     members: Vec<FacetMember>,
     total: u32,
     truncation: Option<Truncation>,
+    occurrences: Option<OccurrenceCounts>,
 }
 
 impl RecalledFacet {
@@ -111,6 +112,14 @@ impl RecalledFacet {
     #[must_use]
     pub const fn truncated(&self) -> bool {
         self.truncation.is_some()
+    }
+
+    /// The holder's occurrences under the key, each counted once however
+    /// often it was told; absent for holdings and facts, and when the reader
+    /// is refused a memory the facet cites.
+    #[must_use]
+    pub const fn occurrence_counts(&self) -> Option<OccurrenceCounts> {
+        self.occurrences
     }
 
     fn occurrences(&self) -> u32 {
@@ -363,6 +372,7 @@ impl Admitted<'_> {
         let mut members = Vec::with_capacity(view.members().len());
         let mut refused = 0u32;
         let mut unverified = false;
+        let mut any_refused = false;
         for member in view.members() {
             let mut kept = member.clone();
             kept.occurrences.clear();
@@ -375,6 +385,7 @@ impl Admitted<'_> {
                 }
             }
             kept.occurrence_total = kept.occurrence_total.saturating_sub(refused_here);
+            any_refused |= refused_here > 0;
             if kept.occurrences.is_empty() {
                 if refused_here > 0 && refused_here as usize == member.occurrences.len() {
                     refused += 1;
@@ -402,6 +413,7 @@ impl Admitted<'_> {
             members,
             total,
             truncation,
+            occurrences: view.occurrences().filter(|_| !any_refused),
         })
     }
 

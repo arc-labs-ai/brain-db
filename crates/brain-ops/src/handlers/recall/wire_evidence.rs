@@ -26,11 +26,11 @@ use brain_planner::executor::{
 use brain_protocol::ops::memory::{
     Capped, ClaimCurrencyWire, ClaimKindWire, ClaimRelationWire, ClaimSourceWire, ClaimSources,
     ClaimValueWire, EntityRefWire, EvidenceBoundError, FacetKeyKindWire, FacetKeyWire,
-    FacetMemberWire, FacetOccurrenceWire, FacetView, Facets, HitClaim, HitClaims, PathAnchorWire,
-    PathCompletionWire, PathDirectionWire, PathEdgeWire, PathMemoryWire, PathStopWire, PathView,
-    Paths, PropertyCardinalityWire, RecallTraceEvidencePart, RecallTraceWalk, RecallTraceWalkDepth,
-    RecallTraceWalkPath, RecallTraceWalkRefusals, RecallTraceWalkStop, RelationClassWire,
-    MAX_FACETS, MAX_PATHS,
+    FacetMemberWire, FacetOccurrenceWire, FacetOccurrencesWire, FacetView, Facets, HitClaim,
+    HitClaims, PathAnchorWire, PathCompletionWire, PathDirectionWire, PathEdgeWire, PathMemoryWire,
+    PathStopWire, PathView, Paths, PropertyCardinalityWire, RecallTraceEvidencePart,
+    RecallTraceWalk, RecallTraceWalkDepth, RecallTraceWalkPath, RecallTraceWalkRefusals,
+    RecallTraceWalkStop, RelationClassWire, MAX_FACETS, MAX_PATHS,
 };
 
 /// The claims of one hit: each matched statement the executor described, in
@@ -253,7 +253,15 @@ fn facet_view(
     let total = facet
         .total()
         .saturating_sub(if facet.truncated() { 0 } else { unlisted });
-    FacetView::new(holder, key, members, total, facet.truncated())
+    let view = FacetView::new(holder, key, members, total, facet.truncated())?;
+    Ok(match facet.occurrence_counts() {
+        Some(counts) => view.with_occurrences(FacetOccurrencesWire {
+            occurrences: counts.occurrences,
+            open_ended: counts.open_ended,
+            possibly_restated: counts.possibly_restated,
+        }),
+        None => view,
+    })
 }
 
 fn facet_key(key: &FacetKey, labels: &ClaimLabels) -> Option<FacetKeyWire> {

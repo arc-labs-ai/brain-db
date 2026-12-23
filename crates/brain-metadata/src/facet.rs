@@ -61,9 +61,10 @@ use crate::schema::predicate::{
 };
 use crate::statement::{evidence_overflow_load, statement_get, StatementOpError};
 use crate::tables::scope::{DeclScope, RowScope};
+pub use crate::tables::set_members::OccurrenceCounts;
 use crate::tables::set_members::{
-    member_claim_bounds, MemberKindMismatch, SetCursor, SetEntry, SetKey, SetMember, SetReadError,
-    SET_MEMBERS_TABLE, SET_MEMBER_CLAIMS_TABLE,
+    member_claim_bounds, occurrence_counts, MemberKindMismatch, SetCursor, SetEntry, SetKey,
+    SetMember, SetReadError, SET_MEMBERS_TABLE, SET_MEMBER_CLAIMS_TABLE,
 };
 
 /// Most members one facet lists.
@@ -298,6 +299,7 @@ pub struct FacetView {
     members: Vec<FacetMember>,
     total: u32,
     truncation: Option<Truncation>,
+    occurrences: Option<OccurrenceCounts>,
 }
 
 impl FacetView {
@@ -332,6 +334,15 @@ impl FacetView {
     #[must_use]
     pub const fn truncated(&self) -> bool {
         self.truncation.is_some()
+    }
+
+    /// The holder's occurrences under the key, read from its occurrence sets:
+    /// present when the key's senses are events the holder took part in (or,
+    /// for a class, events whose theme is of the class), absent for holdings
+    /// and facts. Each occurrence counts once however often it was told.
+    #[must_use]
+    pub const fn occurrences(&self) -> Option<OccurrenceCounts> {
+        self.occurrences
     }
 
     /// Listed occurrences over every member.
@@ -503,6 +514,7 @@ pub fn read_facet(
     };
     scan.sets(&keys)?;
     scan.list_occurrences();
+    let occurrences = occurrences_under(rtxn, scope, holder, key)?;
     let truncation = scan
         .budget
         .exhausted()
@@ -513,7 +525,34 @@ pub fn read_facet(
         members: scan.members,
         total: scan.total,
         truncation,
+        occurrences,
     })
+}
+
+/// What `holder`'s occurrence sets count under `key`: summed over a relation
+/// key's senses, the class's set for a class key, nothing for holdings.
+/// `None` when no occurrence and no open-ended happening is filed there.
+fn occurrences_under(
+    rtxn: &ReadTransaction,
+    scope: RowScope,
+    holder: EntityId,
+    key: &FacetKey,
+) -> Result<Option<OccurrenceCounts>, FacetReadError> {
+    let keys: SmallVec<[SetKey; MAX_RELATION_SENSES]> = match key {
+        FacetKey::Relation(senses) => senses
+            .senses()
+            .iter()
+            .map(|sense| SetKey::Occurrences(*sense))
+            .collect(),
+        FacetKey::Class(class) => smallvec::smallvec![SetKey::OccurrencesOfClass(*class)],
+        FacetKey::Holds(_) => return Ok(None),
+    };
+    let set_rows = rtxn.open_table(SET_MEMBERS_TABLE)?;
+    let mut counts = OccurrenceCounts::default();
+    for key in keys {
+        counts = counts.plus(occurrence_counts(&set_rows, scope, holder, key)?);
+    }
+    Ok((!counts.is_empty()).then_some(counts))
 }
 
 struct Scan<'a, 'b> {
@@ -725,13 +764,9 @@ impl Scan<'_, '_> {
             .map(|(_, citation)| citation)
             .collect();
         let mut told = Vec::new();
-        occurrences_of(
-            &mut citations,
-            dated_at(statement),
-            &mut |occurrence| {
-                told.push(occurrence);
-            },
-        );
+        occurrences_of(&mut citations, dated_at(statement), &mut |occurrence| {
+            told.push(occurrence);
+        });
         Ok(Some(told))
     }
 

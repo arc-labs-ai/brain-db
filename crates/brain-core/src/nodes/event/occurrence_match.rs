@@ -102,8 +102,15 @@ impl StatedInterval {
         self.interval
     }
 
-    /// Whether the stated time names a day or something finer: only such
-    /// times join tellings told in different discourse windows.
+    /// Whether the stated time names one calendar day or a part of one.
+    ///
+    /// A precision rule, not a tuned bound: a day is the finest unit a date
+    /// alone names, so two tellings dated to overlapping days or finer place
+    /// their happenings in one day. A coarser precision (week, month,
+    /// season, year) names a period holding many days, in which any number
+    /// of happenings of one sense by one agent fit; overlap of such periods
+    /// is no evidence that two tellings tell one happening. Only times this
+    /// fine join tellings told in different discourse windows.
     #[must_use]
     pub const fn is_day_or_finer(self) -> bool {
         matches!(

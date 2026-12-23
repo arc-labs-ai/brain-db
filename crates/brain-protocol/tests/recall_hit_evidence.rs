@@ -4,11 +4,11 @@ use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::{
     AnswerShapeWire, Capped, ClaimCurrencyWire, ClaimKindWire, ClaimRelationWire, ClaimSourceWire,
     ClaimSources, ClaimValueWire, EntityRefWire, EvidenceBoundError, FacetKeyKindWire,
-    FacetKeyWire, FacetMemberWire, FacetOccurrenceWire, FacetView, Facets, HitClaim, HitClaims,
-    MatchedQuestion, MatchedQuestionSourceWire, MemoryKindWire, MemoryResult, OccurrenceQuote,
-    PropertyCardinalityWire, RecallResponseFrame, RelationClassWire, RetrieverNameWire,
-    ShapeDispositionWire, MAX_FACETS, MAX_FACET_MEMBERS, MAX_HIT_CLAIMS, MAX_MEMBER_OCCURRENCES,
-    MAX_OCCURRENCE_QUOTE_BYTES,
+    FacetKeyWire, FacetMemberWire, FacetOccurrenceWire, FacetOccurrencesWire, FacetView, Facets,
+    HitClaim, HitClaims, MatchedQuestion, MatchedQuestionSourceWire, MemoryKindWire, MemoryResult,
+    OccurrenceQuote, PropertyCardinalityWire, RecallResponseFrame, RelationClassWire,
+    RetrieverNameWire, ShapeDispositionWire, MAX_FACETS, MAX_FACET_MEMBERS, MAX_HIT_CLAIMS,
+    MAX_MEMBER_OCCURRENCES, MAX_OCCURRENCE_QUOTE_BYTES,
 };
 use brain_protocol::{Known, MemoryLifecycleWire, MemoryPipelineWire, UnknownReason};
 use brain_protocol::{
@@ -321,6 +321,53 @@ fn recall_round_trips_facets_and_omits_an_empty_facet_list() {
         "an empty facet list is omitted from the wire"
     );
     assert!(decode_frame(&encode_value(&without)).facets.is_empty());
+}
+
+#[test]
+fn a_facets_occurrence_counts_round_trip_and_are_omitted_when_absent() {
+    let counted = facet(2, 1, 2, false).with_occurrences(FacetOccurrencesWire {
+        occurrences: 3,
+        open_ended: 1,
+        possibly_restated: 1,
+    });
+    let expected = frame(
+        vec![hit(7)],
+        Facets::new(Capped::new(vec![counted, facet(1, 1, 1, false)]).unwrap()).unwrap(),
+    );
+    let bytes = ResponseBody::Recall(expected.clone()).encode();
+    let decoded = decode_frame(&bytes);
+    assert_eq!(decoded, expected);
+    let occurrences: Vec<_> = decoded.facets.iter().map(FacetView::occurrences).collect();
+    assert_eq!(
+        occurrences,
+        vec![
+            Some(FacetOccurrencesWire {
+                occurrences: 3,
+                open_ended: 1,
+                possibly_restated: 1,
+            }),
+            None,
+        ]
+    );
+    let wire = payload(expected);
+    let facets = wire
+        .as_map()
+        .unwrap()
+        .iter()
+        .find(|(key, _)| key.as_text() == Some("facets"))
+        .unwrap()
+        .1
+        .as_array()
+        .unwrap();
+    let has_occurrences = |facet: &Value| {
+        facet
+            .as_map()
+            .unwrap()
+            .iter()
+            .any(|(key, _)| key.as_text() == Some("occurrences"))
+    };
+    assert!(has_occurrences(&facets[0]));
+    assert!(!has_occurrences(&facets[1]), "absent counts are omitted");
 }
 
 #[test]

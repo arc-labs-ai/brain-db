@@ -88,8 +88,9 @@ fn turns_apart(db: &crate::MetadataDb, first: u64, later: u64) -> (MemoryId, Mem
     (earlier, turn(db, later, 4, later))
 }
 
-/// One telling: `surface` with `subject` (and `object` when given), stating
-/// `time` at `precision` when given.
+/// One telling: `surface` with `subject` (and `object` when given), with
+/// `time` at `precision` when given: stated from the text's words when they
+/// spell it, else inferred by the composer with no cited words.
 struct Telling<'a> {
     surface: &'a str,
     subject: &'a str,
@@ -131,10 +132,10 @@ fn push(input: &mut FixtureExtraction<'_>, text: &str, telling: &Telling<'_>) {
     let circumstances = telling
         .time
         .map(|(value, precision)| {
-            let span = citation(text, value);
+            let span = text.contains(value).then(|| citation(text, value));
             let time = AssertionTime::new(
-                Some(value.into()),
-                Some(span),
+                span.map(|_| value.into()),
+                span,
                 Some(value.into()),
                 precision,
                 Zone::Offset(ZoneOffset::UTC),
@@ -148,7 +149,7 @@ fn push(input: &mut FixtureExtraction<'_>, text: &str, telling: &Telling<'_>) {
                     ProposedTime::new(
                         time,
                         ProposedTimeUse::Standalone,
-                        Some(CitationRef::Text(span)),
+                        span.map(CitationRef::Text),
                     )
                     .unwrap(),
                 )),
@@ -744,4 +745,475 @@ fn an_event_with_no_agent_stays_its_own_occurrence() {
         told.len(),
         "no telling without an agent joins another"
     );
+}
+
+#[test]
+fn an_occurrence_count_is_one_range_with_its_witnesses() {
+    let (_dir, db, first) = fixture();
+    let text = "Mia Chen merged the fix on 2023-04-02. Mia Chen merged the fix after review.";
+    publish(
+        &db,
+        first,
+        9,
+        text,
+        &[("Mia Chen", "person")],
+        &[
+            dated(
+                "merged",
+                "Mia Chen",
+                Some("the fix"),
+                "2023-04-02",
+                TimePrecision::Day,
+            ),
+            told("merged", "Mia Chen", Some("review")),
+        ],
+    );
+    let (holder, sense) = holder_and_sense(&db, first);
+    let read = db.read_txn().unwrap();
+    let sets = read.open_table(SET_MEMBERS_TABLE).unwrap();
+    let rows = crate::tables::set_members::set_rows(
+        &sets,
+        scope(),
+        holder,
+        SetKey::Occurrences(sense),
+        None,
+        8,
+    )
+    .unwrap();
+    assert_eq!(rows.len(), 1, "one member row: {rows:?}");
+    let SetMember::Event(event) = rows[0].member else {
+        panic!("an occurrence member: {rows:?}");
+    };
+    assert_eq!(rows[0].claims, 2, "each telling's claim supports it");
+    let claims = read.open_table(SET_MEMBER_CLAIMS_TABLE).unwrap();
+    let entry = SetEntry::new(SetKey::Occurrences(sense), SetMember::Event(event)).unwrap();
+    assert_eq!(
+        member_claims(&claims, scope(), holder, entry, 8)
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(occurrences(&db, holder, sense), 1);
+}
+
+/// A facet read with no memory dated.
+struct Undated;
+
+impl crate::facet::MemoryOccurredTimes for Undated {
+    fn occurred_at(
+        &mut self,
+        _memory: MemoryId,
+    ) -> Result<Option<u64>, crate::facet::OccurredTimeError> {
+        Ok(None)
+    }
+}
+
+fn facet(
+    db: &crate::MetadataDb,
+    holder: EntityId,
+    key: &crate::facet::FacetKey,
+) -> crate::facet::FacetView {
+    let read = db.read_txn().unwrap();
+    crate::facet::read_facet(
+        &read,
+        scope(),
+        holder,
+        key,
+        u64::MAX,
+        &mut crate::facet::FacetBudget::for_request(None),
+        &mut Undated,
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_facet_of_an_event_sense_counts_occurrences_and_one_of_facts_lists_members_only() {
+    use crate::facet::{FacetKey, RelationSenses};
+    let (_dir, db, first) = fixture();
+    let text = "Mia Chen merged the fix on 2023-04-02. Mia Chen merged the fix after review. Mia Chen merges docs every week.";
+    let active = vocabulary(&db);
+    let mut input = FixtureExtraction::new(&active, text, &[("Mia Chen", "person")]);
+    push(
+        &mut input,
+        text,
+        &dated(
+            "merged",
+            "Mia Chen",
+            Some("the fix"),
+            "2023-04-02",
+            TimePrecision::Day,
+        ),
+    );
+    push(
+        &mut input,
+        text,
+        &told("merged", "Mia Chen", Some("review")),
+    );
+    input.publish(&db, first, 9);
+    let (holder, sense) = holder_and_sense(&db, first);
+    let key = FacetKey::Relation(RelationSenses::new(&[sense]).unwrap());
+    let view = facet(&db, holder, &key);
+    assert_eq!(view.total(), 2, "two distinct values were told");
+    let counted = view
+        .occurrences()
+        .expect("an event sense counts occurrences");
+    assert_eq!(counted.occurrences, 1, "however often it was told");
+
+    let (_dir, db, first) = fixture();
+    let text = "Mia Chen works at Acme Corporation.";
+    let active = vocabulary(&db);
+    let mut input = FixtureExtraction::new(
+        &active,
+        text,
+        &[("Mia Chen", "individual"), ("Acme Corporation", "employer")],
+    );
+    input.candidate(
+        AssertionKind::State,
+        "works at",
+        &["Mia Chen", "Acme Corporation"],
+    );
+    input.publish(&db, first, 9);
+    let claims = super::own_account::statements(&db);
+    let claim = claims.first().expect("the fact files a claim");
+    let SubjectRef::Entity(holder) = claim.subject else {
+        panic!("an entity holds the fact");
+    };
+    let key = FacetKey::Relation(RelationSenses::new(&[claim.predicate]).unwrap());
+    let view = facet(&db, holder, &key);
+    assert_eq!(view.total(), 1);
+    assert_eq!(view.occurrences(), None, "a fact sense lists members only");
+}
+
+/// Generated streams of tellings in one session: invariants that hold for
+/// any data, not for chosen examples.
+mod streams {
+    use super::*;
+    use proptest::prelude::*;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    const AGENTS: [&str; 2] = ["Ana Ruiz", "Omar Haddad"];
+    const OBJECTS: [&str; 2] = ["the cup", "the final"];
+
+    /// How a telling dates its event.
+    #[derive(Clone, Copy, Debug)]
+    enum Dated {
+        Untimed,
+        /// A day, or a minute of it, its words state.
+        Stated {
+            day: u8,
+            minute: Option<u8>,
+        },
+        /// A day the composer inferred: no words cite it.
+        Inferred {
+            day: u8,
+        },
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct Step {
+        agent: usize,
+        object: usize,
+        dated: Dated,
+        /// Filler turns told before this one.
+        gap: u64,
+    }
+
+    fn dated() -> impl Strategy<Value = Dated> {
+        prop_oneof![
+            Just(Dated::Untimed),
+            (0u8..3, proptest::option::of(0u8..3))
+                .prop_map(|(day, minute)| Dated::Stated { day, minute }),
+            (0u8..3).prop_map(|day| Dated::Inferred { day }),
+        ]
+    }
+
+    fn step() -> impl Strategy<Value = Step> {
+        (
+            0usize..2,
+            0usize..2,
+            dated(),
+            prop_oneof![3 => Just(0u64), 1 => 1u64..9],
+        )
+            .prop_map(|(agent, object, dated, gap)| Step {
+                agent,
+                object,
+                dated,
+                gap,
+            })
+    }
+
+    fn time_of(dated: Dated) -> Option<(String, TimePrecision)> {
+        match dated {
+            Dated::Untimed => None,
+            Dated::Stated { day, minute: None } | Dated::Inferred { day } => {
+                Some((format!("2023-06-1{day}"), TimePrecision::Day))
+            }
+            Dated::Stated {
+                day,
+                minute: Some(minute),
+            } => Some((
+                format!("2023-06-1{day}T10:{minute:02}:00Z"),
+                TimePrecision::Minute,
+            )),
+        }
+    }
+
+    /// The stream told so far and the next free turn.
+    struct Told {
+        _dir: tempfile::TempDir,
+        db: crate::MetadataDb,
+        memories: Vec<MemoryId>,
+        next: u64,
+    }
+
+    impl Told {
+        fn new() -> Self {
+            let (dir, db, _) = fixture();
+            Self {
+                _dir: dir,
+                db,
+                memories: Vec::new(),
+                next: 2,
+            }
+        }
+
+        fn tell(&mut self, step: Step) -> MemoryId {
+            for _ in 0..step.gap {
+                turn(&self.db, self.next, 4, self.next);
+                self.next += 1;
+            }
+            let id = turn(&self.db, self.next, 4, self.next);
+            let lsn = 10 + self.next;
+            self.next += 1;
+            let agent = AGENTS[step.agent];
+            let object = OBJECTS[step.object];
+            let time = time_of(step.dated);
+            let text = match (&time, step.dated) {
+                (Some((value, _)), Dated::Stated { .. }) => {
+                    format!("{agent} won {object} on {value}.")
+                }
+                _ => format!("{agent} won {object}."),
+            };
+            let telling = Telling {
+                surface: "won",
+                subject: agent,
+                object: Some(object),
+                time: time
+                    .as_ref()
+                    .map(|(value, precision)| (value.as_str(), *precision)),
+            };
+            publish(&self.db, id, lsn, &text, &[(agent, "person")], &[telling]);
+            self.memories.push(id);
+            id
+        }
+
+        /// Every live witness: memory, occurrence, actor, sense and stated
+        /// interval.
+        fn witnesses(
+            &self,
+        ) -> Vec<(
+            MemoryId,
+            EventId,
+            EntityId,
+            PredicateId,
+            Option<StatedInterval>,
+        )> {
+            let read = self.db.read_txn().unwrap();
+            let mut all = Vec::new();
+            for &memory in &self.memories {
+                let page = event_postings(
+                    &read,
+                    &EventLookup::Source(memory),
+                    EventProjection::Event,
+                    None,
+                    EventPostingStart::First,
+                    64,
+                )
+                .unwrap();
+                for posting in page.postings {
+                    let actor = posting
+                        .participants()
+                        .iter()
+                        .find(|(_, role)| *role == EventRole::Actor)
+                        .map(|(entity, _)| *entity)
+                        .unwrap();
+                    let stated = posting.assertion_time().unwrap().stated_interval().unwrap();
+                    all.push((
+                        memory,
+                        posting.event_id(),
+                        actor,
+                        posting.predicate(),
+                        stated,
+                    ));
+                }
+            }
+            all
+        }
+
+        /// Each holder's counted occurrences, by holder and sense.
+        fn counts(&self) -> BTreeMap<(EntityId, PredicateId), OccurrenceCounts> {
+            let keys: BTreeSet<_> = self
+                .witnesses()
+                .into_iter()
+                .map(|(_, _, actor, sense, _)| (actor, sense))
+                .collect();
+            keys.into_iter()
+                .map(|(holder, sense)| ((holder, sense), counts(&self.db, holder, sense)))
+                .collect()
+        }
+
+        fn window(&self, memory: MemoryId) -> Vec<MemoryId> {
+            let txn = self.db.write_txn().unwrap();
+            let window = crate::space_occurrence::discourse_window(&txn, memory).unwrap();
+            txn.abort().unwrap();
+            window
+        }
+
+        /// The occurrences each holder's live witnesses name.
+        fn told_occurrences(&self) -> BTreeMap<(EntityId, PredicateId), BTreeSet<EventId>> {
+            let mut told: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
+            for (_, event, actor, sense, _) in self.witnesses() {
+                told.entry((actor, sense)).or_default().insert(event);
+            }
+            told
+        }
+
+        fn assert_counts_are_members(&self) {
+            for ((holder, sense), events) in self.told_occurrences() {
+                let counted = counts(&self.db, holder, sense);
+                assert_eq!(counted.occurrences as usize, events.len());
+                let read = self.db.read_txn().unwrap();
+                let sets = read.open_table(SET_MEMBERS_TABLE).unwrap();
+                let rows = crate::tables::set_members::set_rows(
+                    &sets,
+                    scope(),
+                    holder,
+                    SetKey::Occurrences(sense),
+                    None,
+                    usize::MAX,
+                )
+                .unwrap();
+                let members: BTreeSet<EventId> = rows
+                    .iter()
+                    .filter_map(|row| match row.member {
+                        SetMember::Event(event) => Some(event),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    members, events,
+                    "the set's members are the told occurrences"
+                );
+            }
+        }
+    }
+
+    use brain_core::nodes::StatedInterval;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(24))]
+
+        #[test]
+        fn a_restatement_never_increases_a_count(
+            stream in proptest::collection::vec(step(), 1..6),
+            gap in 1u64..9,
+        ) {
+            let mut told = Told::new();
+            for step in &stream {
+                told.tell(*step);
+            }
+            let before = told.counts();
+            let last = *stream.last().unwrap();
+            // Told again at once, or after other turns when it states its day.
+            let gap = match last.dated {
+                Dated::Stated { .. } => gap,
+                Dated::Untimed | Dated::Inferred { .. } => 0,
+            };
+            told.tell(Step { gap, ..last });
+            let after = told.counts();
+            for (key, counted) in &after {
+                let earlier = before.get(key).copied().unwrap_or_default();
+                prop_assert_eq!(counted.occurrences, earlier.occurrences, "{:?}", stream);
+            }
+        }
+
+        #[test]
+        fn distinct_stated_non_overlapping_times_never_join(
+            stream in proptest::collection::vec(step(), 2..7),
+        ) {
+            let mut told = Told::new();
+            for step in &stream {
+                told.tell(*step);
+            }
+            let witnesses = told.witnesses();
+            for a in &witnesses {
+                for b in &witnesses {
+                    if let (Some(x), Some(y)) = (a.4, b.4) {
+                        if !x.interval().overlaps(&y.interval()) {
+                            prop_assert_ne!(a.1, b.1, "{:?}", stream);
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn an_untimed_or_inferred_telling_joins_only_inside_its_window(
+            stream in proptest::collection::vec(step(), 2..7),
+        ) {
+            let mut told = Told::new();
+            for step in &stream {
+                told.tell(*step);
+            }
+            let witnesses = told.witnesses();
+            for a in &witnesses {
+                if a.4.is_some_and(|stated| stated.is_day_or_finer()) {
+                    continue;
+                }
+                let others: Vec<_> = witnesses
+                    .iter()
+                    .filter(|b| b.1 == a.1 && b.0 != a.0)
+                    .collect();
+                if others.is_empty() {
+                    continue;
+                }
+                let window = told.window(a.0);
+                prop_assert!(
+                    others
+                        .iter()
+                        .any(|b| window.contains(&b.0) || told.window(b.0).contains(&a.0)),
+                    "{:?}",
+                    stream
+                );
+            }
+        }
+
+        #[test]
+        fn a_count_equals_its_members(
+            stream in proptest::collection::vec(step(), 1..7),
+        ) {
+            let mut told = Told::new();
+            for step in &stream {
+                told.tell(*step);
+            }
+            told.assert_counts_are_members();
+        }
+
+        #[test]
+        fn a_withdrawal_decrements_exactly(
+            stream in proptest::collection::vec(step(), 2..7),
+            forgotten in any::<prop::sample::Index>(),
+        ) {
+            let mut told = Told::new();
+            for step in &stream {
+                told.tell(*step);
+            }
+            let memory = told.memories[forgotten.index(told.memories.len())];
+            let txn = told.db.write_txn().unwrap();
+            forget_event_source(&txn, memory).unwrap();
+            txn.commit().unwrap();
+            told.memories.retain(|&kept| kept != memory);
+            told.assert_counts_are_members();
+        }
+    }
 }
