@@ -50,7 +50,7 @@ use std::collections::BTreeMap;
 
 use brain_core::{
     canonical_pair, EdgeKindRef, EntityId, EntityTypeId, MemoryId, MergeId, NodeRef, RelationId,
-    RelationTypeId, StatementId, StatementKind, StatementObject,
+    RelationTypeId, StatementId, StatementObject,
 };
 use redb::{ReadableTable, WriteTransaction};
 
@@ -75,8 +75,8 @@ use crate::tables::relation::{RelationMetadata, RELATION_METADATA_TABLE};
 use crate::tables::scope::RowScope;
 use crate::tables::statement::{
     encode_object, object_index_bounds, object_index_key_of, OpenStatementRows, StatementMetadata,
-    STATEMENTS_BY_EVENT_TIME_TABLE, STATEMENTS_BY_OBJECT_ENTITY_TABLE,
-    STATEMENTS_BY_SUBJECT_ID_TABLE, STATEMENTS_BY_SUBJECT_TABLE, STATEMENT_CHAIN_TABLE,
+    STATEMENTS_BY_OBJECT_ENTITY_TABLE, STATEMENTS_BY_SUBJECT_ID_TABLE, STATEMENTS_BY_SUBJECT_TABLE,
+    STATEMENT_CHAIN_TABLE,
 };
 
 use crate::tables::{apply_memory_count_delta, MemoryCountDelta};
@@ -684,7 +684,6 @@ fn reroute_statements(
     let mut bys = wtxn.open_table(STATEMENTS_BY_SUBJECT_TABLE)?;
     let mut bysi = wtxn.open_table(STATEMENTS_BY_SUBJECT_ID_TABLE)?;
     let mut byo = wtxn.open_table(STATEMENTS_BY_OBJECT_ENTITY_TABLE)?;
-    let mut byt = wtxn.open_table(STATEMENTS_BY_EVENT_TIME_TABLE)?;
     let mut cht = wtxn.open_table(STATEMENT_CHAIN_TABLE)?;
     for (subj, obj, mut m) in rows {
         let old_version = m.version;
@@ -746,16 +745,6 @@ fn reroute_statements(
             )?;
             recelled.insert(m.predicate_id);
 
-            if m.kind == StatementKind::Event.as_u8() {
-                if let Some(event_at) = m.event_at_unix_nanos {
-                    byt.remove(&(ns, ag, event_at, merged_b, m.statement_id_bytes))?;
-                    byt.insert(
-                        &(ns, ag, event_at, survivor_bytes, m.statement_id_bytes),
-                        &m.statement_id_bytes,
-                    )?;
-                }
-            }
-
             if new_version != old_version {
                 cht.remove(&(ns, ag, m.chain_root_bytes, old_version))?;
                 cht.insert(
@@ -785,7 +774,7 @@ fn reroute_statements(
     // contest on the merged-away subject makes `statements_contesting` answer
     // nothing for the survivor while its rows read `Contested`, so the cell
     // read answers `EMPTY` for a contested cell.
-    drop((st, bys, bysi, byo, byt, cht));
+    drop((st, bys, bysi, byo, cht));
     let mut contests: Vec<ContestReroute> = Vec::new();
     for predicate_id in &recelled {
         let Some(moved) = crate::statement::contest_resubject(
@@ -999,7 +988,6 @@ fn reverse_statement_reroutes(
     let mut bys = wtxn.open_table(STATEMENTS_BY_SUBJECT_TABLE)?;
     let mut bysi = wtxn.open_table(STATEMENTS_BY_SUBJECT_ID_TABLE)?;
     let mut byo = wtxn.open_table(STATEMENTS_BY_OBJECT_ENTITY_TABLE)?;
-    let mut byt = wtxn.open_table(STATEMENTS_BY_EVENT_TIME_TABLE)?;
     let mut cht = wtxn.open_table(STATEMENT_CHAIN_TABLE)?;
     for r in records {
         let Some(mut m) = st.get(r.statement_id_bytes)?.map(|g| g.value()) else {
@@ -1050,16 +1038,6 @@ fn reverse_statement_reroutes(
                 m.is_current,
                 &m.statement_id_bytes,
             )?;
-
-            if m.kind == StatementKind::Event.as_u8() {
-                if let Some(event_at) = m.event_at_unix_nanos {
-                    byt.remove(&(ns, ag, event_at, survivor_b, m.statement_id_bytes))?;
-                    byt.insert(
-                        &(ns, ag, event_at, merged_b, m.statement_id_bytes),
-                        &m.statement_id_bytes,
-                    )?;
-                }
-            }
 
             if r.new_version != r.old_version {
                 cht.remove(&(ns, ag, r.chain_root_bytes, r.new_version))?;

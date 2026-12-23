@@ -22,11 +22,10 @@ use crate::tables::audit::{
 use crate::tables::predicate::PREDICATES_TABLE;
 use crate::tables::scope::RowScope;
 use crate::tables::statement::{
-    confidence_bucket, object_index_key_of, statement_from_metadata, tombstone_reason,
-    OpenStatementRows, StatementMetadata, STATEMENTS_BY_EVENT_TIME_TABLE,
-    STATEMENTS_BY_OBJECT_ENTITY_TABLE, STATEMENTS_BY_PREDICATE_ID_TABLE,
-    STATEMENTS_BY_PREDICATE_TABLE, STATEMENTS_BY_SUBJECT_ID_TABLE, STATEMENTS_BY_SUBJECT_TABLE,
-    STATEMENT_CHAIN_TABLE,
+    confidence_bucket, object_index_key_of, occurred_index_key_of, statement_from_metadata,
+    tombstone_reason, OpenStatementRows, StatementMetadata, STATEMENTS_BY_OBJECT_ENTITY_TABLE,
+    STATEMENTS_BY_OCCURRED_TABLE, STATEMENTS_BY_PREDICATE_ID_TABLE, STATEMENTS_BY_PREDICATE_TABLE,
+    STATEMENTS_BY_SUBJECT_ID_TABLE, STATEMENTS_BY_SUBJECT_TABLE, STATEMENT_CHAIN_TABLE,
 };
 
 /// Shared summary returned by every sweeper.
@@ -151,7 +150,7 @@ pub fn sweep_superseded_statements(
 /// `STATEMENTS_TABLE`, both `STATEMENTS_BY_SUBJECT_TABLE` current-bit
 /// keys, `STATEMENTS_BY_PREDICATE_TABLE`, `STATEMENTS_BY_OBJECT_ENTITY_TABLE`
 /// (object-Entity only), `STATEMENTS_BY_SESSION_TABLE`,
-/// `STATEMENTS_BY_EVENT_TIME_TABLE` (Event only),
+/// `STATEMENTS_BY_OCCURRED_TABLE` (dated claims only),
 /// `STATEMENTS_BY_EVIDENCE_TABLE` (every evidence memory), and the
 /// `EVIDENCE_OVERFLOW_TABLE` row when evidence overflowed inline, and the
 /// statement question-vector table.
@@ -469,12 +468,9 @@ fn reclaim_one(
         reclaim_evidence_overflow(wtxn, row.scope(), &stmt.evidence)?;
     }
 
-    // 5. by_event_time — only for Events.
-    if row.kind == StatementKind::Event.as_u8() {
-        if let Some(event_at) = row.event_at_unix_nanos {
-            let mut t = wtxn.open_table(STATEMENTS_BY_EVENT_TIME_TABLE)?;
-            t.remove(&(ns, ag, event_at, row.subject_entity_bytes, id_bytes))?;
-        }
+    // 5. the occurred index.
+    if let Some(key) = occurred_index_key_of(row) {
+        wtxn.open_table(STATEMENTS_BY_OCCURRED_TABLE)?.remove(key)?;
     }
 
     // 7. chain — keep the entry for a mid-chain row (its version sits

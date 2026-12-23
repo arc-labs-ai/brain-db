@@ -38,7 +38,7 @@ use crate::{
 /// One live claim and whom it binds: its statement, its subject, the relation
 /// it states, its value, whether it affirms or denies, whether it states what
 /// holds or a commitment, and the world-time instant it holds from (its
-/// `valid_from`, else its event time).
+/// `valid_from`, else its event time, else the start of its occurred time).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClaimBinding {
     statement: StatementId,
@@ -552,7 +552,12 @@ fn bind(statement: &Statement, subject: BoundSubject) -> ClaimBinding {
         statement.modality,
         statement
             .valid_from_unix_nanos
-            .or(statement.event_at_unix_nanos),
+            .or(statement.event_at_unix_nanos)
+            .or_else(|| {
+                statement
+                    .occurred
+                    .and_then(brain_core::OccurredTime::start_after_epoch)
+            }),
     )
 }
 

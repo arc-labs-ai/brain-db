@@ -945,6 +945,8 @@ impl StatementView {
             valid_to_unix_nanos: opt_nz(self.valid_to_unix_nanos),
             event_at_unix_nanos: opt_nz(self.event_at_unix_nanos),
             event_time: self.event_time.clone(),
+            // The view carries no occurred time.
+            occurred: None,
             version: self.version,
             superseded_by: opt_id(self.superseded_by),
             supersedes: opt_id(self.supersedes),

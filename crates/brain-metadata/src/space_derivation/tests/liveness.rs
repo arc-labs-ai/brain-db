@@ -384,6 +384,45 @@ impl<'a> FixtureExtraction<'a> {
         self.push(kind, surface, roles, circumstances, property);
     }
 
+    /// A candidate whose time cites `quote`, read as the calendar `value` at
+    /// `precision` with no zone fixing its offset, approximate when the
+    /// source says so.
+    pub fn dated(
+        &mut self,
+        (kind, surface, values): (AssertionKind, &str, &[&str]),
+        (quote, value, precision): (&str, &str, TimePrecision),
+        approximate: bool,
+    ) {
+        let roles = [StructuralSlot::Subject, StructuralSlot::Object]
+            .into_iter()
+            .zip(values)
+            .map(|(slot, filler)| self.slot_role(slot, filler))
+            .collect();
+        let span = citation(self.text, quote);
+        let time = AssertionTime::new(
+            Some(quote.into()),
+            Some(span),
+            Some(value.into()),
+            precision,
+            Zone::Floating,
+            approximate,
+            None,
+        )
+        .unwrap();
+        let circumstances = vec![CandidateRole::Slot {
+            slot: StructuralSlot::Time,
+            value: CandidateSlot::Time(Box::new(
+                ProposedTime::new(
+                    time,
+                    ProposedTimeUse::Standalone,
+                    Some(CitationRef::Text(span)),
+                )
+                .unwrap(),
+            )),
+        }];
+        self.push(kind, surface, roles, circumstances, None);
+    }
+
     /// The role filling `slot` with `quote`: the finding that spells it, else
     /// a literal cited by it.
     pub fn slot_role(&self, slot: StructuralSlot, quote: &str) -> CandidateRole {

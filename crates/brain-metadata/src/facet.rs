@@ -632,13 +632,13 @@ impl Scan<'_, '_> {
         let Some(told) = self.told(&statement)? else {
             return Ok(false);
         };
+        let event_at_unix_nanos = dated_at(&statement);
         let Statement {
             id,
             kind,
             predicate,
             object,
             modality,
-            event_at_unix_nanos,
             ..
         } = statement;
         if at == self.members.len() {
@@ -703,7 +703,7 @@ impl Scan<'_, '_> {
         };
         let mut citations = Vec::with_capacity(entries.len());
         for entry in entries {
-            let at_unix_nanos = if statement.event_at_unix_nanos.is_some() {
+            let at_unix_nanos = if dated_at(statement).is_some() {
                 None
             } else {
                 match self.occurred_at(entry.memory_id)? {
@@ -727,7 +727,7 @@ impl Scan<'_, '_> {
         let mut told = Vec::new();
         occurrences_of(
             &mut citations,
-            statement.event_at_unix_nanos,
+            dated_at(statement),
             &mut |occurrence| {
                 told.push(occurrence);
             },
@@ -800,6 +800,16 @@ fn earliest(a: Option<u64>, b: Option<u64>) -> Option<u64> {
         (Some(a), Some(b)) => Some(a.min(b)),
         (known, None) | (None, known) => known,
     }
+}
+
+/// When a claim's own words date what it states: its event time, else the
+/// start of its occurred time. None for a claim its words do not date.
+fn dated_at(statement: &Statement) -> Option<u64> {
+    statement.event_at_unix_nanos.or_else(|| {
+        statement
+            .occurred
+            .and_then(brain_core::OccurredTime::start_after_epoch)
+    })
 }
 
 /// The distinct occurrences of a claim cited by `citations`, earliest first,

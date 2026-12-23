@@ -495,6 +495,7 @@ pub fn apply_prepared_assertion_set(
             statement.valid_from_unix_nanos = validity.from;
             statement.valid_to_unix_nanos = validity.to;
             statement.event_at_unix_nanos = validity.event_at;
+            statement.occurred = occurred_time(dated_by, dated_time);
             if statement_kind == StatementKind::Event {
                 statement.event_time = assertion.time().and_then(brain_core::StatedTime::of);
             }
@@ -1975,10 +1976,50 @@ pub fn projection_id(id: AssertionId, domain: &'static str) -> [u8; 16] {
 }
 
 fn instant_nanos(point: brain_core::time::TimePoint) -> Option<u64> {
+    timeline_nanos(point).and_then(|nanos| u64::try_from(nanos).ok())
+}
+
+/// A resolved time point on the timeline: an instant as resolved, and a
+/// calendar time whose zone fixes no offset read as UTC, the rule a memory's
+/// said-at follows. `None` outside the signed 64-bit nanosecond range.
+fn timeline_nanos(point: brain_core::time::TimePoint) -> Option<i64> {
     match point {
-        brain_core::time::TimePoint::Instant(nanos) => u64::try_from(nanos).ok(),
-        brain_core::time::TimePoint::Civil(_) => None,
+        brain_core::time::TimePoint::Instant(nanos) => i64::try_from(nanos).ok(),
+        brain_core::time::TimePoint::Civil(civil) => i64::try_from(civil.utc_nanos()).ok(),
     }
+}
+
+/// When what a fact states happened or began: the time its own words cite,
+/// or for a told fact citing none the time its telling cites, as resolved.
+/// None for a fact citing no time, which its memory's said-at dates, and for
+/// a time whose start does not resolve. Approximate when the source says so
+/// ("around"), when either resolved bound is uncertain, or when the time only
+/// bounds a range it fell in.
+///
+/// - "started warfarin on 2024-03-02" → `[2024-03-02, 2024-03-03)`.
+/// - "deployed v2 around 10:00" → from 10:00, approximate.
+fn occurred_time(
+    dated_by: &brain_core::nodes::Assertion,
+    dated_time: Option<AssertionTimeBounds>,
+) -> Option<brain_core::OccurredTime> {
+    let time = dated_by.time().filter(|time| time.span().is_some())?;
+    let bounds = dated_time?;
+    let point = |bound| match bound {
+        AssertionTimeBound::Known(point) => Some((timeline_nanos(point)?, false)),
+        AssertionTimeBound::Uncertain(point) => Some((timeline_nanos(point)?, true)),
+        _ => None,
+    };
+    let (start, start_uncertain) = point(bounds.start())?;
+    let end = point(bounds.end());
+    let ranged = time.precision() == brain_core::time::TimePrecision::UnknownWithinRange;
+    brain_core::OccurredTime::new(
+        start,
+        end.map(|(end, _)| end),
+        time.approximate()
+            || ranged
+            || start_uncertain
+            || end.is_some_and(|(_, uncertain)| uncertain),
+    )
 }
 
 /// The bounds a claim's validity or an event's time reads: a known point, or

@@ -3249,6 +3249,12 @@ impl ResidentSpaceUse {
                             },
                         )?;
                         said_at::raise_said_in_window(&mut ranks, pipeline.rrf_k, &inside);
+                        let occurred = said_at::occurred_in_window::<QueryExecutionError>(
+                            window,
+                            (read.snapshot.txn, scope),
+                            &ranks,
+                        )?;
+                        said_at::raise_said_in_window(&mut ranks, pipeline.rrf_k, &occurred);
                     }
                     if slots.time().resolved().and_then(|time| time.event_from_unix_nanos).is_some() {
                         let mut eventless = HashSet::new();

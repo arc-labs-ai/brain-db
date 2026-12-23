@@ -109,8 +109,8 @@ use crate::tables::session::{
 };
 use crate::tables::space::{space_key, SPACES_TABLE};
 use crate::tables::statement::{
-    OpenStatementRows, EVIDENCE_OVERFLOW_TABLE, STATEMENTS_BY_EVENT_TIME_TABLE,
-    STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_BY_OBJECT_ENTITY_TABLE,
+    OpenStatementRows, EVIDENCE_OVERFLOW_TABLE, STATEMENTS_BY_EVIDENCE_TABLE,
+    STATEMENTS_BY_OBJECT_ENTITY_TABLE, STATEMENTS_BY_OCCURRED_TABLE,
     STATEMENTS_BY_PREDICATE_ID_TABLE, STATEMENTS_BY_PREDICATE_TABLE, STATEMENTS_BY_SESSION_TABLE,
     STATEMENTS_BY_SUBJECT_ID_TABLE, STATEMENTS_BY_SUBJECT_TABLE, STATEMENT_CHAIN_TABLE,
 };
@@ -598,14 +598,14 @@ fn collect_statements(
         }
     }
     {
-        let table = wtxn.open_table(STATEMENTS_BY_EVENT_TIME_TABLE)?;
-        for entry in table.range((namespace_id, space_id, 0u64, [0u8; 16], [0u8; 16])..)? {
+        let table = wtxn.open_table(STATEMENTS_BY_OCCURRED_TABLE)?;
+        for entry in table.range((namespace_id, space_id, 0u64, [0u8; 16])..)? {
             let (key, _) = entry?;
             let key = key.value();
             if key.0 != namespace_id || key.1 != space_id {
                 break;
             }
-            ids.insert(key.4);
+            ids.insert(key.3);
         }
     }
     {
@@ -1022,9 +1022,9 @@ fn purge_scoped_indexes(
     );
     purge_range!(
         wtxn,
-        STATEMENTS_BY_EVENT_TIME_TABLE,
-        (ns, sp, 0u64, [0u8; 16], [0u8; 16]),
-        (ns, sp, u64::MAX, [0xFFu8; 16], [0xFFu8; 16])
+        STATEMENTS_BY_OCCURRED_TABLE,
+        (ns, sp, 0u64, [0u8; 16]),
+        (ns, sp, u64::MAX, [0xFFu8; 16])
     );
     purge_range!(
         wtxn,
@@ -2244,6 +2244,9 @@ mod tests {
             1,
         );
         event.event_at_unix_nanos = Some(T0);
+        event.occurred = i64::try_from(T0)
+            .ok()
+            .and_then(|at| brain_core::OccurredTime::new(at, None, false));
         let event_id =
             statement_create(&wtxn, scope, SessionId(1), &event, T0).expect("event statement");
 
@@ -3363,7 +3366,7 @@ mod tests {
                 "statements_by_object_entity",
                 STATEMENTS_BY_OBJECT_ENTITY_TABLE
             ),
-            count!("statements_by_event_time", STATEMENTS_BY_EVENT_TIME_TABLE),
+            count!("statements_by_space_occurred", STATEMENTS_BY_OCCURRED_TABLE),
             count!("statements_by_evidence", STATEMENTS_BY_EVIDENCE_TABLE),
             count!("statements_by_session", STATEMENTS_BY_SESSION_TABLE),
             count!("statement_chain", STATEMENT_CHAIN_TABLE),

@@ -63,9 +63,9 @@ use crate::tables::relation::{
 };
 use crate::tables::scope::RowScope;
 use crate::tables::statement::{
-    evidence_overflow_key, tombstone_reason as stmt_tombstone_reason, EvidenceEntryRow,
-    EvidenceOverflow, OpenStatementRows, StatementMetadata, EVIDENCE_OVERFLOW_TABLE,
-    STATEMENTS_BY_EVIDENCE_TABLE,
+    evidence_overflow_key, occurred_index_key_of, tombstone_reason as stmt_tombstone_reason,
+    EvidenceEntryRow, EvidenceOverflow, OpenStatementRows, StatementMetadata,
+    EVIDENCE_OVERFLOW_TABLE, STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_BY_OCCURRED_TABLE,
 };
 
 /// Confidence threshold below which a statement that loses its only
@@ -1232,6 +1232,10 @@ fn revert_statement(
             new_conf,
             &dep_bytes,
         )?;
+        if let Some(key) = occurred_index_key_of(&row) {
+            wtxn.open_table(STATEMENTS_BY_OCCURRED_TABLE)?
+                .insert(key, ())?;
+        }
         summary.statements_untombstoned += 1;
     } else if !was_tombstoned {
         // Row stayed live through the FORGET (evidence-dropped / kept-

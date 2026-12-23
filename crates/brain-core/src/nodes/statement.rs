@@ -40,9 +40,11 @@ use crate::nodes::kinds::StatementKind;
 use crate::MemoryId;
 
 mod derived_fact;
+mod occurred_time;
 mod stated_time;
 
 pub use derived_fact::{CanonicalFact, EvidenceSpan, FactObjectKey, FactValidationError};
+pub use occurred_time::OccurredTime;
 pub use stated_time::StatedTime;
 
 // ---------------------------------------------------------------------------
@@ -509,6 +511,10 @@ pub struct Statement {
     /// `None` for a claim that is no event and for an event whose source
     /// states no time.
     pub event_time: Option<StatedTime>,
+    /// When what the claim states happened or began, as the time its own
+    /// words cite resolves; `None` when it cites no time that resolves. A
+    /// claim citing no time is not dated by its memory's said-at here.
+    pub occurred: Option<OccurredTime>,
 
     pub version: u32,
     pub superseded_by: Option<StatementId>,
@@ -599,6 +605,7 @@ impl Statement {
             valid_to_unix_nanos: None,
             event_at_unix_nanos: None,
             event_time: None,
+            occurred: None,
             version: 1,
             superseded_by: None,
             supersedes: None,

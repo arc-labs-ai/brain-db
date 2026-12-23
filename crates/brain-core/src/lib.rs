@@ -81,8 +81,8 @@ pub use nodes::{
     memory::{Memory, MemoryKind, Salience},
     relation::{canonical_pair, Relation, RelationType},
     statement::{
-        EvidenceEntry, EvidenceRef, Predicate, Slot, StatedTime, Statement, StatementObject,
-        StatementValue, SubjectRef, TombstoneReason, INLINE_EVIDENCE_CAP,
+        EvidenceEntry, EvidenceRef, OccurredTime, Predicate, Slot, StatedTime, Statement,
+        StatementObject, StatementValue, SubjectRef, TombstoneReason, INLINE_EVIDENCE_CAP,
     },
 };
 pub use resolution::{

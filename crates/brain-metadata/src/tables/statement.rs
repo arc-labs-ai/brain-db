@@ -7,7 +7,7 @@
 //! - [`STATEMENTS_BY_SUBJECT_ID_TABLE`]     — subject-anchored keyset-pagination resume.
 //! - [`STATEMENTS_BY_PREDICATE_ID_TABLE`]   — predicate-anchored keyset-pagination resume.
 //! - [`STATEMENTS_BY_OBJECT_ENTITY_TABLE`]  — the object index: `(object, predicate)`.
-//! - [`STATEMENTS_BY_EVENT_TIME_TABLE`]     — time-range Event queries.
+//! - [`STATEMENTS_BY_OCCURRED_TABLE`]       — occurred-time ranges per space.
 //! - [`STATEMENTS_BY_EVIDENCE_TABLE`]       — reverse: which statements derive from memory M.
 //! - [`STATEMENTS_BY_EVIDENCE_AS_OF_TABLE`] — record-time evidence listing.
 //! - [`STATEMENTS_BY_SESSION_TABLE`]        — session-anchored listing.
@@ -26,8 +26,8 @@ use brain_core::{
     StatementId, StatementKind,
 };
 use brain_core::{
-    EvidenceEntry, EvidenceRef, StatedTime, Statement, StatementObject, StatementValue, SubjectRef,
-    INLINE_EVIDENCE_CAP,
+    EvidenceEntry, EvidenceRef, OccurredTime, StatedTime, Statement, StatementObject,
+    StatementValue, SubjectRef, INLINE_EVIDENCE_CAP,
 };
 use redb::TableDefinition;
 use smallvec::SmallVec;
@@ -250,16 +250,113 @@ pub fn object_index_bounds(
     )
 }
 
-/// `(namespace_id, space_id_bytes, event_at_unix_nanos,
-/// subject_entity_bytes, statement_id)` → `StatementId.to_bytes()`.
-/// Time-range queries scan a prefix; the EntityId + statement_id
-/// disambiguate same-time events for the same subject.
-#[allow(clippy::type_complexity)]
-pub const STATEMENTS_BY_EVENT_TIME_TABLE: TableDefinition<
-    'static,
-    (u32, [u8; 16], u64, [u8; 16], [u8; 16]),
-    [u8; 16],
-> = TableDefinition::new("statements_by_event_time");
+/// `(namespace_id, space_id_bytes, occurred start, statement_id)` → `()`.
+///
+/// Names every statement of the space whose claim cites a time that resolves
+/// ([`brain_core::OccurredTime`]), in occurred-start order, so a time window
+/// over one `(namespace, space)` is one range scan. The start is stored with
+/// its sign bit flipped so instants before the epoch order first. An entry
+/// lives while its statement is not tombstoned: creation files it, every
+/// tombstone (withdrawal, retraction, FORGET) drops it, the FORGET undo files
+/// it again, and reclamation and space purge drop it. A reader still checks
+/// each named statement against its live row.
+pub const STATEMENTS_BY_OCCURRED_TABLE: TableDefinition<'static, OccurredIndexKey, ()> =
+    TableDefinition::new("statements_by_space_occurred");
+
+/// One key of [`STATEMENTS_BY_OCCURRED_TABLE`].
+pub type OccurredIndexKey = (u32, [u8; 16], u64, [u8; 16]);
+
+/// The occurred-index entry `row` occupies; `None` for a row with no
+/// occurred time.
+#[must_use]
+pub fn occurred_index_key_of(row: &StatementMetadata) -> Option<OccurredIndexKey> {
+    let occurred = row.occurred()?;
+    Some((
+        row.namespace_id,
+        row.space_id_bytes,
+        ordered_instant(occurred.start_unix_nanos()),
+        row.statement_id_bytes,
+    ))
+}
+
+/// The statements one occurred-time range scan named, in occurred order.
+#[derive(Debug, Default)]
+pub struct OccurredScan {
+    statements: Vec<(StatementId, i64)>,
+    complete: bool,
+}
+
+impl OccurredScan {
+    /// Each named statement and its occurred start. A statement named here
+    /// may since have been withdrawn; the caller reads each one's live row.
+    #[must_use]
+    pub fn statements(&self) -> &[(StatementId, i64)] {
+        &self.statements
+    }
+
+    /// Whether the scan named every entry of the range; `false` when the
+    /// budget ran out first.
+    #[must_use]
+    pub const fn complete(&self) -> bool {
+        self.complete
+    }
+}
+
+/// The statements of `scope` whose occurred time starts at or after `from`
+/// and before `until`, at most `budget` of them. An open bound reaches the
+/// end of the space's timeline. Work is proportional to the entries named,
+/// never to the space's size.
+///
+/// # Errors
+/// Storage errors from the occurred index.
+pub fn statements_occurred_between(
+    txn: &redb::ReadTransaction,
+    scope: RowScope,
+    from: Option<i64>,
+    until: Option<i64>,
+    budget: std::num::NonZeroUsize,
+) -> Result<OccurredScan, OccurredIndexError> {
+    use redb::ReadableTable;
+    let key = |at: u64, id: [u8; 16]| (scope.namespace_id, scope.space_id_bytes, at, id);
+    let lower = key(ordered_instant(from.unwrap_or(i64::MIN)), [0; 16]);
+    let table = txn.open_table(STATEMENTS_BY_OCCURRED_TABLE)?;
+    let entries = match until {
+        Some(until) => table.range(lower..key(ordered_instant(until), [0; 16]))?,
+        None => table.range(lower..=key(u64::MAX, [0xff; 16]))?,
+    };
+    let mut scan = OccurredScan {
+        statements: Vec::new(),
+        complete: true,
+    };
+    for entry in entries {
+        let (entry, _) = entry?;
+        let (_, _, at, id) = entry.value();
+        if scan.statements.len() == budget.get() {
+            scan.complete = false;
+            break;
+        }
+        scan.statements
+            .push((StatementId::from_bytes(id), instant_of_ordered(at)));
+    }
+    Ok(scan)
+}
+
+/// Why an occurred-index read could not complete.
+#[derive(thiserror::Error, Debug)]
+pub enum OccurredIndexError {
+    #[error("occurred index table: {0}")]
+    Table(#[from] redb::TableError),
+    #[error("occurred index storage: {0}")]
+    Storage(#[from] redb::StorageError),
+}
+
+fn ordered_instant(instant: i64) -> u64 {
+    (instant as u64) ^ (1 << 63)
+}
+
+fn instant_of_ordered(ordered: u64) -> i64 {
+    (ordered ^ (1 << 63)) as i64
+}
 
 /// Scoped posting from a source memory to a statement.
 pub type StatementEvidenceKey = (u32, [u8; 16], [u8; 16], [u8; 16]);
@@ -668,6 +765,9 @@ pub struct StatementMetadata {
     /// The event's time as its source states it, in its single
     /// [`StatedTime`] form; Event kind only.
     pub event_time: Option<String>,
+    /// When what the claim states happened or began; see
+    /// [`brain_core::OccurredTime`].
+    occurred: Option<OccurredRow>,
     pub superseded_by_bytes: Option<[u8; 16]>,
     pub supersedes_bytes: Option<[u8; 16]>,
     /// Inline evidence list, bounded at `INLINE_EVIDENCE_CAP = 8`
@@ -736,7 +836,40 @@ pub mod statement_flags {
     pub const IMPLICIT_PREDICATE: u32 = 1 << 0;
 }
 
+/// The stored form of a [`OccurredTime`]: its start, its end (equal to the
+/// start when the time bounds none) and whether it is approximate.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+struct OccurredRow {
+    start_unix_nanos: i64,
+    end_unix_nanos: i64,
+    approximate: bool,
+}
+
+impl From<OccurredTime> for OccurredRow {
+    fn from(time: OccurredTime) -> Self {
+        Self {
+            start_unix_nanos: time.start_unix_nanos(),
+            end_unix_nanos: time.end_unix_nanos().unwrap_or(time.start_unix_nanos()),
+            approximate: time.approximate(),
+        }
+    }
+}
+
+impl OccurredRow {
+    fn time(self) -> Option<OccurredTime> {
+        let end = (self.end_unix_nanos != self.start_unix_nanos).then_some(self.end_unix_nanos);
+        OccurredTime::new(self.start_unix_nanos, end, self.approximate)
+    }
+}
+
 impl StatementMetadata {
+    /// When what the claim states happened or began, when its words cite a
+    /// time that resolves.
+    #[must_use]
+    pub fn occurred(&self) -> Option<OccurredTime> {
+        self.occurred.and_then(OccurredRow::time)
+    }
+
     /// Canonical citations for an entity assertion, in insertion order.
     pub fn canonical_citations(&self) -> impl Iterator<Item = &StatementCitation> {
         let entity_fact = self.subject_kind == subject_kind_byte::ENTITY
@@ -1074,6 +1207,7 @@ pub fn metadata_from_statement(s: &Statement, scope: RowScope) -> StatementMetad
         valid_to_unix_nanos: s.valid_to_unix_nanos,
         event_at_unix_nanos: s.event_at_unix_nanos,
         event_time: s.event_time.as_ref().map(|time| time.as_str().to_owned()),
+        occurred: s.occurred.map(OccurredRow::from),
         superseded_by_bytes: s.superseded_by.map(StatementId::to_bytes),
         supersedes_bytes: s.supersedes.map(StatementId::to_bytes),
         evidence_inline,
@@ -1151,6 +1285,10 @@ pub fn statement_from_metadata(m: &StatementMetadata) -> Option<Statement> {
         event_at_unix_nanos: m.event_at_unix_nanos,
         event_time: match &m.event_time {
             Some(time) => Some(StatedTime::parse(time)?),
+            None => None,
+        },
+        occurred: match m.occurred {
+            Some(row) => Some(row.time()?),
             None => None,
         },
         version: m.version,

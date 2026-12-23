@@ -14,9 +14,9 @@ use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 use crate::tables::memory::MEMORIES_TABLE;
 use crate::tables::statement::{
     cell_index_key, confidence_bucket, evidence_overflow_key, metadata_from_statement,
-    object_index_key_of, statement_from_metadata, tombstone_reason, EvidenceOverflow,
-    OpenStatementRows, StatementMetadata, EVIDENCE_OVERFLOW_TABLE, STATEMENTS_BY_CELL_TABLE,
-    STATEMENTS_BY_EVENT_TIME_TABLE, STATEMENTS_BY_OBJECT_ENTITY_TABLE,
+    object_index_key_of, occurred_index_key_of, statement_from_metadata, tombstone_reason,
+    EvidenceOverflow, OpenStatementRows, StatementMetadata, EVIDENCE_OVERFLOW_TABLE,
+    STATEMENTS_BY_CELL_TABLE, STATEMENTS_BY_OBJECT_ENTITY_TABLE, STATEMENTS_BY_OCCURRED_TABLE,
     STATEMENTS_BY_PREDICATE_ID_TABLE, STATEMENTS_BY_PREDICATE_TABLE, STATEMENTS_BY_SESSION_TABLE,
     STATEMENTS_BY_SUBJECT_ID_TABLE, STATEMENTS_BY_SUBJECT_TABLE, STATEMENT_CHAIN_TABLE,
 };
@@ -449,21 +449,10 @@ pub fn write_statement_rows(
         )?;
     }
 
-    // 6. by_event_time — only for Events.
-    if s.kind == StatementKind::Event {
-        if let Some(event_at) = s.event_at_unix_nanos {
-            let mut t = wtxn.open_table(STATEMENTS_BY_EVENT_TIME_TABLE)?;
-            t.insert(
-                &(
-                    ns,
-                    ag,
-                    event_at,
-                    m.subject_entity_bytes,
-                    m.statement_id_bytes,
-                ),
-                &m.statement_id_bytes,
-            )?;
-        }
+    // 6. the occurred index — only when the claim cites a resolved time.
+    if let Some(key) = occurred_index_key_of(&m) {
+        wtxn.open_table(STATEMENTS_BY_OCCURRED_TABLE)?
+            .insert(key, ())?;
     }
 
     // 7. by_evidence (one per memory).

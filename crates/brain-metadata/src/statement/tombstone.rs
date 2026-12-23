@@ -4,16 +4,15 @@
 
 use crate::StatementWriteTransaction;
 use brain_core::{
-    Currency, EvidenceOverflowId, EvidenceRef, StatementId, StatementKind, StatementObject,
-    TombstoneReason,
+    Currency, EvidenceOverflowId, EvidenceRef, StatementId, StatementObject, TombstoneReason,
 };
 use redb::ReadableTable;
 
 use crate::evidence_reclaim::read_statement_evidence_entries_w;
 use crate::tables::statement::{
-    decode_object, object_index_key_of, OpenStatementRows, StatementMetadata,
-    STATEMENTS_BY_EVENT_TIME_TABLE, STATEMENTS_BY_EVIDENCE_TABLE,
-    STATEMENTS_BY_OBJECT_ENTITY_TABLE,
+    decode_object, object_index_key_of, occurred_index_key_of, OpenStatementRows,
+    StatementMetadata, STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_BY_OBJECT_ENTITY_TABLE,
+    STATEMENTS_BY_OCCURRED_TABLE,
 };
 
 use super::StatementOpError;
@@ -105,6 +104,9 @@ pub fn statement_tombstone(
         row.state_since_unix_nanos = now_unix_nanos;
     }
     row.is_current = 0;
+    if let Some(key) = occurred_index_key_of(&row) {
+        wtxn.open_table(STATEMENTS_BY_OCCURRED_TABLE)?.remove(key)?;
+    }
 
     crate::space_occurrence::forget_event_fact(wtxn, id, None)
         .map_err(|error| redb::StorageError::Io(std::io::Error::other(error)))?;
@@ -178,17 +180,8 @@ pub fn withdraw_reverse_coverage(
         txn.open_table(STATEMENTS_BY_OBJECT_ENTITY_TABLE)?
             .remove(object_index_key_of(row, object.to_bytes()))?;
     }
-    if let Some(time) = row
-        .event_at_unix_nanos
-        .filter(|_| row.kind == StatementKind::Event.as_u8())
-    {
-        txn.open_table(STATEMENTS_BY_EVENT_TIME_TABLE)?.remove((
-            ns,
-            space,
-            time,
-            row.subject_entity_bytes,
-            id,
-        ))?;
+    if let Some(key) = occurred_index_key_of(row) {
+        txn.open_table(STATEMENTS_BY_OCCURRED_TABLE)?.remove(key)?;
     }
     Ok(())
 }
