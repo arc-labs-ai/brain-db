@@ -932,3 +932,335 @@ async fn a_japanese_note_is_decided_as_the_same_english_note_is() {
     }
     assert_eq!(decided[0], decided[1], "English, then Japanese");
 }
+
+/// One domain's relation chain: two memories joined at a bridge entity, a
+/// distractor holding the last relation from another entity, the cue that
+/// asks across both, and the entity that answers it.
+struct Chain {
+    domain: &'static str,
+    lang: &'static str,
+    memories: Vec<(Memory, Composition)>,
+    cue: &'static str,
+    answer: &'static str,
+}
+
+/// A memory `text` stating `quote`: `subject` `base_form` `object`, the
+/// relation written as `words`.
+fn chain_memory(
+    text: &str,
+    lang: &'static str,
+    (quote, words, base_form, definition): (&str, &str, &str, &str),
+    subject: (&str, Kind),
+    object: (&str, Kind),
+) -> (Memory, Composition) {
+    let composition = Composition::new()
+        .fact(
+            Fact::new(quote, base_form, definition)
+                .with(
+                    "predicate",
+                    json!({
+                        "base_form": base_form,
+                        "definition": definition,
+                        "symmetric": false,
+                        "text": words,
+                    }),
+                )
+                .subject(Role::named(subject.0, subject.1))
+                .object(Role::named(object.0, object.1)),
+        )
+        .name(subject.0, subject.1)
+        .name(object.0, object.1);
+    (Memory::new(text).lang(lang), composition)
+}
+
+fn chains() -> Vec<Chain> {
+    use Kind::{Organization, Person, Place, Thing};
+    vec![
+        Chain {
+            domain: "medical",
+            lang: "en",
+            memories: vec![
+                chain_memory(
+                    "Dr. Brandt saw Maria on the ward.",
+                    "en",
+                    ("Dr. Brandt saw Maria", "saw", "see", "examine a patient"),
+                    ("Dr. Brandt", Person),
+                    ("Maria", Person),
+                ),
+                chain_memory(
+                    "Dr. Brandt prescribed apixaban.",
+                    "en",
+                    (
+                        "Dr. Brandt prescribed apixaban",
+                        "prescribed",
+                        "prescribe",
+                        "order a medicine",
+                    ),
+                    ("Dr. Brandt", Person),
+                    ("apixaban", Thing),
+                ),
+                chain_memory(
+                    "Dr. Okafor prescribed ibuprofen.",
+                    "en",
+                    (
+                        "Dr. Okafor prescribed ibuprofen",
+                        "prescribed",
+                        "prescribe",
+                        "order a medicine",
+                    ),
+                    ("Dr. Okafor", Person),
+                    ("ibuprofen", Thing),
+                ),
+            ],
+            cue: "Which drug was prescribed by the doctor who saw Maria?",
+            answer: "apixaban",
+        },
+        Chain {
+            domain: "code",
+            lang: "en",
+            memories: vec![
+                chain_memory(
+                    "billing-api depends on orders-db.",
+                    "en",
+                    (
+                        "billing-api depends on orders-db",
+                        "depends on",
+                        "depend on",
+                        "need to work",
+                    ),
+                    ("billing-api", Thing),
+                    ("orders-db", Thing),
+                ),
+                chain_memory(
+                    "orders-db runs in eu-west-1.",
+                    "en",
+                    (
+                        "orders-db runs in eu-west-1",
+                        "runs in",
+                        "run in",
+                        "be hosted in a region",
+                    ),
+                    ("orders-db", Thing),
+                    ("eu-west-1", Place),
+                ),
+                chain_memory(
+                    "search-api runs in us-east-2.",
+                    "en",
+                    (
+                        "search-api runs in us-east-2",
+                        "runs in",
+                        "run in",
+                        "be hosted in a region",
+                    ),
+                    ("search-api", Thing),
+                    ("us-east-2", Place),
+                ),
+            ],
+            cue: "Which region does the database billing-api depends on run in?",
+            answer: "eu-west-1",
+        },
+        Chain {
+            domain: "conversation",
+            lang: "en",
+            memories: vec![
+                chain_memory(
+                    "Sam adopted Rufo last spring.",
+                    "en",
+                    (
+                        "Sam adopted Rufo",
+                        "adopted",
+                        "adopt",
+                        "take an animal home",
+                    ),
+                    ("Sam", Person),
+                    ("Rufo", Thing),
+                ),
+                chain_memory(
+                    "Sam works at Northgate Clinic.",
+                    "en",
+                    (
+                        "Sam works at Northgate Clinic",
+                        "works at",
+                        "work at",
+                        "be employed by",
+                    ),
+                    ("Sam", Person),
+                    ("Northgate Clinic", Organization),
+                ),
+                chain_memory(
+                    "Lena works at Harbor Bakery.",
+                    "en",
+                    (
+                        "Lena works at Harbor Bakery",
+                        "works at",
+                        "work at",
+                        "be employed by",
+                    ),
+                    ("Lena", Person),
+                    ("Harbor Bakery", Organization),
+                ),
+            ],
+            cue: "Where does the person who adopted Rufo work at?",
+            answer: "Northgate Clinic",
+        },
+        Chain {
+            domain: "japanese",
+            lang: "ja",
+            memories: vec![
+                chain_memory(
+                    "健太がルフォを引き取った。",
+                    "ja",
+                    (
+                        "健太がルフォを引き取った",
+                        "引き取った",
+                        "引き取る",
+                        "動物を家に迎える",
+                    ),
+                    ("健太", Person),
+                    ("ルフォ", Thing),
+                ),
+                chain_memory(
+                    "健太は青葉病院に勤めている。",
+                    "ja",
+                    (
+                        "健太は青葉病院に勤めている",
+                        "勤めている",
+                        "勤める",
+                        "雇われている",
+                    ),
+                    ("健太", Person),
+                    ("青葉病院", Organization),
+                ),
+                chain_memory(
+                    "美咲は港ベーカリーに勤めている。",
+                    "ja",
+                    (
+                        "美咲は港ベーカリーに勤めている",
+                        "勤めている",
+                        "勤める",
+                        "雇われている",
+                    ),
+                    ("美咲", Person),
+                    ("港ベーカリー", Organization),
+                ),
+            ],
+            cue: "ルフォを引き取った人が勤める病院は",
+            answer: "青葉病院",
+        },
+    ]
+}
+
+/// A traced recall of `cue` in `space` with the graph read.
+async fn graph_recall(lab: &mut Lab, space: Space, cue: &str) -> crate::harness::Recalled {
+    let mut request = crate::harness::reads::recall_request(space, cue);
+    request.include_graph = true;
+    lab.recall_with(request).await
+}
+
+/// The entity a path's answer names, if it names one.
+fn answered_entity(path: &brain_protocol::ops::memory::PathView) -> Option<[u8; 16]> {
+    match path.answer()? {
+        brain_protocol::ops::memory::ClaimValueWire::Entity { entity, .. } => Some(entity.id),
+        _ => None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relation_chain_cue_is_answered_by_a_complete_path_in_every_domain() {
+    let mut outcomes = Vec::new();
+    for chain in chains() {
+        let mut lab = Lab::boot(Setup::default()).await;
+        let mut written = Vec::new();
+        for (memory, composition) in &chain.memories {
+            written.push(lab.write(memory, composition).await.settled().memory);
+        }
+        let answer = lab.entity(chain.answer).await.entity_id;
+        let recalled = graph_recall(&mut lab, SPACE, chain.cue).await;
+        let frame = &recalled.frame;
+        let walk = frame.trace.as_ref().and_then(|trace| trace.walk.clone());
+        let best = frame.paths.first();
+        let reserved = walk
+            .as_ref()
+            .and_then(|walk| walk.paths.first())
+            .map_or(0, |path| path.reserved);
+        let answer_memory = written[1];
+        eprintln!(
+            "chain {}: lang={} paths={} complete={:?} answered={} reserved={} answer_rank={:?} stop={:?} reads={:?} rows={:?} walk_us={:?}",
+            chain.domain,
+            chain.lang,
+            frame.paths.len(),
+            best.map(|path| path.completion()),
+            best.and_then(answered_entity) == Some(answer),
+            reserved,
+            recalled.rank(answer_memory),
+            walk.as_ref().and_then(|walk| walk.stop),
+            walk.as_ref().map(|walk| walk.reads),
+            walk.as_ref()
+                .map(|walk| walk.depths.iter().map(|depth| depth.rows_read).sum::<u32>()),
+            walk.as_ref().map(|walk| walk.elapsed_us),
+        );
+        outcomes.push((
+            chain.domain,
+            best.is_some_and(|path| path.is_complete()),
+            best.and_then(answered_entity) == Some(answer),
+            recalled.rank(answer_memory).is_some(),
+            best.map_or(0, |path| path.edges().len()),
+        ));
+        lab.stop().await;
+    }
+    for (domain, complete, answered, on_page, edges) in &outcomes {
+        assert!(
+            complete,
+            "{domain}: the chain is walked to its end: {outcomes:?}"
+        );
+        assert!(
+            answered,
+            "{domain}: the path answers with the chain's far entity: {outcomes:?}"
+        );
+        assert!(
+            on_page,
+            "{domain}: the answer's evidence holds a page place: {outcomes:?}"
+        );
+        assert_eq!(*edges, 2, "{domain}: one edge per relation: {outcomes:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_walk_never_crosses_spaces() {
+    let mut lab = Lab::boot(Setup::default()).await;
+    lab.create_other_space().await;
+    let chain = chains().remove(2);
+    let (adopted, adopted_composition) = &chain.memories[0];
+    let (works, works_composition) = &chain.memories[1];
+    lab.write_in(OTHER, adopted, adopted_composition)
+        .await
+        .settled();
+    lab.write_in(OTHER, works, works_composition)
+        .await
+        .settled();
+    lab.write(adopted, adopted_composition).await.settled();
+    let space_entities: BTreeSet<[u8; 16]> = lab
+        .entities()
+        .await
+        .iter()
+        .map(|entity| entity.entity_id)
+        .collect();
+
+    let recalled = graph_recall(&mut lab, SPACE, chain.cue).await;
+
+    assert!(
+        recalled.frame.paths.iter().all(|path| !path.is_complete()),
+        "this space holds no second relation, so no path completes: {:?}",
+        recalled.frame.paths
+    );
+    for path in recalled.frame.paths.iter() {
+        assert!(space_entities.contains(&path.anchor().entity.id));
+        for edge in path.edges() {
+            assert!(
+                space_entities.contains(&edge.from.id),
+                "every edge starts at an entity of this space: {edge:?}"
+            );
+        }
+    }
+    lab.stop().await;
+}
