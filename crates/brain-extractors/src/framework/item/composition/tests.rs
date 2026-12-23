@@ -1343,11 +1343,9 @@ fn compose_keeps_contrast_questions_on_subjects_the_memory_does_not_mention() {
         [
             "How tall is Mount Kenya?",
             "Who painted the Night Watch?",
-            "When does the ferry leave?",
-            "What is the boiling point of tin?",
-            "Who founded Carthage?"
+            "When does the ferry leave?"
         ],
-        "malformed and repeated contrast questions drop; five are kept"
+        "malformed and repeated contrast questions drop; three are kept"
     );
     assert_eq!(composed.as_slice().len(), 1);
     let without = fixture(text, json!({"assertions": [fact("Ana arrived in Paris.")]}));

@@ -9,14 +9,14 @@
     },
     "questions": {
       "type": "array",
-      "description": "Up to five short questions this memory answers, each with a verbatim quote of the source span that answers it.",
+      "description": "Up to three short questions this memory answers, each with a verbatim quote of the source span that answers it.",
       "items": {
         "$ref": "#/$defs/question"
       }
     },
     "contrast_questions": {
       "type": "array",
-      "description": "Up to five short questions on subjects this memory does not mention, so it answers none of them, phrased as someone would ask them.",
+      "description": "Up to three short questions on subjects this memory does not mention, so it answers none of them, phrased as someone would ask them.",
       "items": {
         "type": "string"
       }

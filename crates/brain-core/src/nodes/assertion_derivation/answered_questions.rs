@@ -10,10 +10,16 @@ use thiserror::Error;
 
 use crate::time::Span;
 
-/// Questions one memory may carry.
-pub const MAX_ANSWERED_QUESTIONS: usize = 5;
-/// Contrast questions one memory may carry.
-pub const MAX_CONTRAST_QUESTIONS: usize = 5;
+/// Questions one memory may carry: a bound of the derivation record format.
+/// The composer request, the stored record, its decoder and the resident
+/// question vectors are sized from it, so it is one format fact, not a
+/// setting. Each question costs one vector row (279 bytes at width 256) and is
+/// one more text to embed per memory.
+pub const MAX_ANSWERED_QUESTIONS: usize = 3;
+/// Contrast questions one memory may carry: a bound of the same record
+/// format, stored once per memory (260 bytes each at width 256) and held in
+/// a fixed-width resident array.
+pub const MAX_CONTRAST_QUESTIONS: usize = 3;
 /// Bytes of one question's text.
 pub const MAX_QUESTION_BYTES: usize = 256;
 
@@ -176,9 +182,9 @@ mod tests {
     }
 
     #[test]
-    fn a_memory_keeps_at_most_five_distinct_questions() {
+    fn a_memory_keeps_at_most_three_distinct_questions() {
         let question = |text: &str| AnsweredQuestion::new(text, span(0, 1)).unwrap();
-        let texts = ["Who?", "What?", "When?", "Where?", "Why?"];
+        let texts = ["Who?", "What?", "When?"];
         let mut set = AnsweredQuestions::default();
         assert!(set.offer(question("Who?")));
         assert!(!set.offer(question("Who?")));
@@ -186,44 +192,83 @@ mod tests {
             assert!(set.offer(question(text)));
         }
         assert!(set.is_full());
-        assert!(!set.offer(question("How?")));
+        assert!(!set.offer(question("Where?")));
         assert_eq!(set.len(), MAX_ANSWERED_QUESTIONS);
         let kept: Vec<&str> = set.as_slice().iter().map(AnsweredQuestion::text).collect();
         assert_eq!(kept, texts);
     }
 
     #[test]
-    fn five_proposed_questions_decode_and_a_sixth_is_refused() {
+    fn three_proposed_questions_decode_and_a_fourth_is_refused() {
         let question = |text: &str| AnsweredQuestion::new(text, span(0, 1)).unwrap();
-        let five = ["Who?", "What?", "When?", "Where?", "Why?"].map(question);
+        let three = ["Who?", "What?", "When?"].map(question);
         assert_eq!(
-            AnsweredQuestions::new(five.to_vec()).map(|set| set.len()),
-            Ok(5)
+            AnsweredQuestions::new(three.to_vec()).map(|set| set.len()),
+            Ok(3)
         );
-        let mut six = five.to_vec();
-        six.push(question("How?"));
+        let mut four = three.to_vec();
+        four.push(question("Where?"));
         assert_eq!(
-            AnsweredQuestions::new(six),
+            AnsweredQuestions::new(four),
             Err(AnsweredQuestionError::Limit)
         );
     }
 
     #[test]
-    fn a_memory_keeps_at_most_five_distinct_bounded_contrast_questions() {
+    fn a_memory_keeps_at_most_three_distinct_bounded_contrast_questions() {
         let mut set = ContrastQuestions::default();
         assert!(set.offer(" What is the capital of Peru? "));
         assert!(!set.offer("What is the capital of Peru?"));
         assert!(!set.offer("Not a question."));
-        for text in [
-            "How tall is Everest?",
-            "Who wrote Hamlet?",
-            "When did Rome fall?",
-            "Where is Timbuktu?",
-        ] {
+        for text in ["How tall is Everest?", "Who wrote Hamlet?"] {
             assert!(set.offer(text));
         }
-        assert!(!set.offer("Why is the sky blue?"));
+        assert!(!set.offer("When did Rome fall?"));
         assert_eq!(set.len(), MAX_CONTRAST_QUESTIONS);
         assert_eq!(&*set.as_slice()[0], "What is the capital of Peru?");
+    }
+
+    mod stored_count {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            /// Whatever a composer proposes, a memory keeps the first
+            /// configured count of its distinct questions, in proposal order,
+            /// and a stored set of more is refused.
+            #[test]
+            fn a_memory_keeps_the_configured_count_of_distinct_questions(
+                proposed in proptest::collection::vec(0_u8..12, 0..12),
+            ) {
+                let text = |n: &u8| format!("Question {n}?");
+                let mut distinct: Vec<String> = Vec::new();
+                for n in &proposed {
+                    if !distinct.contains(&text(n)) {
+                        distinct.push(text(n));
+                    }
+                }
+                let mut answered = AnsweredQuestions::default();
+                let mut contrast = ContrastQuestions::default();
+                for n in &proposed {
+                    answered.offer(AnsweredQuestion::new(&text(n), span(0, 1)).unwrap());
+                    contrast.offer(&text(n));
+                }
+                let kept = distinct.len().min(MAX_ANSWERED_QUESTIONS);
+                let answered: Vec<&str> = answered.as_slice().iter().map(AnsweredQuestion::text).collect();
+                prop_assert_eq!(answered, &distinct[..kept]);
+                let kept = distinct.len().min(MAX_CONTRAST_QUESTIONS);
+                let contrast: Vec<&str> = contrast.as_slice().iter().map(|q| &**q).collect();
+                prop_assert_eq!(contrast, &distinct[..kept]);
+
+                let stored: Vec<AnsweredQuestion> = distinct
+                    .iter()
+                    .map(|q| AnsweredQuestion::new(q, span(0, 1)).unwrap())
+                    .collect();
+                prop_assert_eq!(
+                    AnsweredQuestions::new(stored).is_ok(),
+                    distinct.len() <= MAX_ANSWERED_QUESTIONS
+                );
+            }
+        }
     }
 }

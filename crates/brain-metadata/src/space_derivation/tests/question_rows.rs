@@ -76,7 +76,7 @@ fn a_question_row_stores_its_own_vector_whatever_contrast_its_source_carries() {
 fn a_sources_contrast_questions_are_stored_once_however_many_questions_share_them() {
     for contrast in 0..=MAX_CONTRAST_QUESTIONS {
         let one = vec![question("Who?", Some(vector(contrast)))];
-        let five: Vec<HypeQuestion> = ["Who?", "What?", "When?", "Where?", "Why?"]
+        let three: Vec<HypeQuestion> = ["Who?", "What?", "When?"]
             .into_iter()
             .map(|text| question(text, Some(vector(contrast))))
             .collect();
@@ -85,11 +85,11 @@ fn a_sources_contrast_questions_are_stored_once_however_many_questions_share_the
             encode_contrast_row(&one).len(),
             2 + 2 + contrast * (4 + width)
         );
-        assert_eq!(encode_contrast_row(&five), encode_contrast_row(&one));
+        assert_eq!(encode_contrast_row(&three), encode_contrast_row(&one));
         let record = |questions: &[HypeQuestion]| encode_hype_questions(questions).len();
         assert_eq!(
-            record(&five) - record(&one),
-            ["What?", "When?", "Where?", "Why?"]
+            record(&three) - record(&one),
+            ["What?", "When?"]
                 .iter()
                 .map(|text| 4 + text.len() + 8 + 1 + 16 + 2 + 4 + WIDTH + 2)
                 .sum::<usize>()
@@ -141,20 +141,20 @@ fn a_truncated_padded_or_mismatched_question_record_is_refused() {
 }
 
 #[test]
-fn a_record_of_five_questions_decodes_and_a_sixth_is_refused() {
-    let five: Vec<HypeQuestion> = ["Who?", "What?", "When?", "Where?", "Why?"]
+fn a_record_of_three_questions_decodes_and_a_fourth_is_refused() {
+    let three: Vec<HypeQuestion> = ["Who?", "What?", "When?"]
         .into_iter()
         .map(|text| question(text, Some(vector(MAX_CONTRAST_QUESTIONS))))
         .collect();
-    let decoded = decode_hype_questions(&encode_hype_questions(&five)).unwrap();
-    assert_eq!(decoded, five);
+    let decoded = decode_hype_questions(&encode_hype_questions(&three)).unwrap();
+    assert_eq!(decoded, three);
 
-    let mut six = five;
-    six.push(question("How?", None));
+    let mut four = three;
+    four.push(question("Where?", None));
     assert!(matches!(
-        decode_hype_questions(&encode_hype_questions(&six)),
+        decode_hype_questions(&encode_hype_questions(&four)),
         Err(SpaceDerivationError::Invalid(
-            SpaceDerivationInvalid::TooMany { limit: 5, .. }
+            SpaceDerivationInvalid::TooMany { limit: 3, .. }
         ))
     ));
 }
@@ -206,4 +206,31 @@ fn a_sources_questions_share_one_stored_contrast_row_that_forgetting_erases() {
     let read = db.read_txn().unwrap();
     assert_eq!(hype_question_count(&read).unwrap(), 0);
     assert_eq!(hype_contrast_count(&read).unwrap(), 0);
+}
+
+mod stored_count {
+    use super::*;
+    use brain_core::nodes::assertion_derivation::MAX_ANSWERED_QUESTIONS;
+    use proptest::prelude::*;
+
+    proptest! {
+        /// A derivation record keeps every question of a memory up to the
+        /// configured count, each with its source's contrast questions, and
+        /// refuses one more.
+        #[test]
+        fn a_record_stores_up_to_the_configured_count_of_questions(
+            count in 0..=MAX_ANSWERED_QUESTIONS + 1,
+            contrast in 0..=MAX_CONTRAST_QUESTIONS,
+        ) {
+            let questions: Vec<HypeQuestion> = (0..count)
+                .map(|n| question(&format!("Question {n}?"), Some(vector(contrast))))
+                .collect();
+            let decoded = decode_hype_questions(&encode_hype_questions(&questions));
+            if count <= MAX_ANSWERED_QUESTIONS {
+                prop_assert_eq!(decoded.unwrap(), questions);
+            } else {
+                prop_assert!(decoded.is_err());
+            }
+        }
+    }
 }
