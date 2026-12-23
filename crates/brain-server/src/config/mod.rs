@@ -444,6 +444,11 @@ pub struct LlmConfig {
     pub credentials: LlmCredentialsConfig,
     /// Idle keep-alive lifetime for connections to provider origins.
     pub pool_idle_timeout_secs: std::num::NonZeroU32,
+    /// `[llm.call_ceilings."<endpoint>"]` — `"<model>" = <calls>`: the most
+    /// calls one provider key on that endpoint and model may hold at once.
+    /// A key with none grows its window to the ceiling derived from the
+    /// machine's derivation budget.
+    pub call_ceilings: brain_llm::providers::limiter::KeyCeilings,
 }
 
 impl Default for LlmConfig {
@@ -455,6 +460,7 @@ impl Default for LlmConfig {
                 brain_llm::egress::DEFAULT_POOL_IDLE_TIMEOUT_SECS,
             )
             .expect("positive provider idle timeout"),
+            call_ceilings: brain_llm::providers::limiter::KeyCeilings::default(),
         }
     }
 }
@@ -2963,6 +2969,36 @@ mod tests {
         let configured: super::LlmConfig = toml::from_str("pool_idle_timeout_secs = 15").unwrap();
         assert_eq!(configured.pool_idle_timeout_secs.get(), 15);
         assert!(toml::from_str::<super::LlmConfig>("pool_idle_timeout_secs = 0").is_err());
+    }
+
+    /// An operator names a provider key's ceiling by endpoint and model; a
+    /// key not named keeps the machine-derived ceiling, and a zero ceiling
+    /// is refused.
+    #[test]
+    fn a_provider_call_ceiling_is_configured_per_endpoint_and_model() {
+        let default: super::LlmConfig = toml::from_str("").unwrap();
+        assert!(default.call_ceilings.is_empty());
+        let configured: super::LlmConfig = toml::from_str(
+            "[call_ceilings.\"https://api.openai.com/v1\"]\n\"gpt-4.1-mini\" = 400\n",
+        )
+        .unwrap();
+        assert_eq!(
+            configured
+                .call_ceilings
+                .calls("https://api.openai.com/v1/", "gpt-4.1-mini")
+                .map(std::num::NonZeroU32::get),
+            Some(400)
+        );
+        assert_eq!(
+            configured
+                .call_ceilings
+                .calls("https://api.openai.com/v1", "gpt-4.1"),
+            None
+        );
+        assert!(toml::from_str::<super::LlmConfig>(
+            "[call_ceilings.\"https://api.openai.com/v1\"]\n\"gpt-4.1-mini\" = 0\n"
+        )
+        .is_err());
     }
 
     #[test]

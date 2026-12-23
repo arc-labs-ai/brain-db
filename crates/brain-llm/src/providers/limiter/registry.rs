@@ -5,15 +5,21 @@
 //! held as a digest of the API key, never the key itself, and is never
 //! reported.
 //!
+//! A key's window grows to the ceiling an operator configured for its
+//! endpoint and model ([`KeyCeilings`]), and otherwise to the process's own
+//! ceiling.
+//!
 //! Bounded: at the cap, limiters no call holds and idle past the ttl are
 //! swept. A limiter a call still holds is never dropped, so its window and its
 //! in-flight count cannot be reset underneath that call.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::num::NonZeroU32;
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 
 use super::adaptive::LimitBounds;
 use super::provider::{LimiterLabel, LimiterSummary, ProviderLimiter};
@@ -28,6 +34,52 @@ struct LimitKey {
     model: Box<str>,
 }
 
+/// Operator ceilings on provider keys' windows, by endpoint and then model.
+///
+/// A provider counts calls per organization and model, and only the operator
+/// knows the concurrency an endpoint grants. Every key on a listed endpoint
+/// and model grows its window to the listed calls at most, above or below the
+/// process's own ceiling. An endpoint matches with or without a trailing
+/// slash.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct KeyCeilings(BTreeMap<String, BTreeMap<String, NonZeroU32>>);
+
+impl KeyCeilings {
+    /// These ceilings, with keys on `endpoint` and `model` held to `calls`.
+    #[must_use]
+    pub fn with(mut self, endpoint: &str, model: &str, calls: NonZeroU32) -> Self {
+        self.0
+            .entry(endpoint.to_owned())
+            .or_default()
+            .insert(model.to_owned(), calls);
+        self
+    }
+
+    /// The calls a key on `endpoint` and `model` may hold, when configured.
+    #[must_use]
+    pub fn calls(&self, endpoint: &str, model: &str) -> Option<NonZeroU32> {
+        let endpoint = endpoint.trim_end_matches('/');
+        self.0
+            .iter()
+            .filter(|(listed, _)| listed.trim_end_matches('/') == endpoint)
+            .find_map(|(_, models)| models.get(model).copied())
+    }
+
+    /// Every configured ceiling as (endpoint, model, calls).
+    pub fn entries(&self) -> impl Iterator<Item = (&str, &str, NonZeroU32)> {
+        self.0.iter().flat_map(|(endpoint, models)| {
+            models
+                .iter()
+                .map(move |(model, calls)| (endpoint.as_str(), model.as_str(), *calls))
+        })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.values().all(BTreeMap::is_empty)
+    }
+}
+
 struct Held {
     limiter: Arc<ProviderLimiter>,
     last_used: Instant,
@@ -40,6 +92,7 @@ pub struct Limiters {
     /// slots from the tenant's share of it.
     tenants: Mutex<HashMap<CredentialScope, Weak<ProviderLimiter>>>,
     bounds: LimitBounds,
+    ceilings: Mutex<KeyCeilings>,
     max: usize,
     idle_ttl: Duration,
 }
@@ -59,6 +112,7 @@ impl Limiters {
             held: Mutex::new(HashMap::new()),
             tenants: Mutex::new(HashMap::new()),
             bounds,
+            ceilings: Mutex::new(KeyCeilings::default()),
             max: max.max(1),
             idle_ttl,
         }
@@ -66,6 +120,26 @@ impl Limiters {
 
     pub const fn bounds(&self) -> LimitBounds {
         self.bounds
+    }
+
+    /// Hold the keys resolved from now on to the operator's ceilings.
+    pub fn configure_ceilings(&self, ceilings: KeyCeilings) {
+        *self.ceilings.lock() = ceilings;
+    }
+
+    /// The bounds a key on `endpoint` and `model` runs at: the operator's
+    /// ceiling for it when one is configured, the process's otherwise.
+    pub fn key_bounds(&self, endpoint: &str, model: &str) -> LimitBounds {
+        self.ceilings
+            .lock()
+            .calls(endpoint, model)
+            .map_or(self.bounds, |calls| {
+                LimitBounds::new(
+                    self.bounds.floor() as usize,
+                    self.bounds.initial() as usize,
+                    calls.get() as usize,
+                )
+            })
     }
 
     /// The limiter for one key, shared by every client resolved for it, and
@@ -94,6 +168,15 @@ impl Limiters {
         limiter.map_or(self.bounds.initial() as usize, |limiter| {
             limiter.share_of(tenant)
         })
+    }
+
+    /// `tenant` has a call waiting for its share of the key its clients last
+    /// resolved. Before any key is resolved there is no window to press.
+    pub fn press_for_tenant(&self, tenant: CredentialScope) {
+        let limiter = self.tenants.lock().get(&tenant).and_then(Weak::upgrade);
+        if let Some(limiter) = limiter {
+            limiter.press();
+        }
     }
 
     /// The limiter for one key, shared by every client resolved for it.
@@ -131,7 +214,7 @@ impl Limiters {
                 provider: label(provider),
                 model: model.into(),
             },
-            self.bounds,
+            self.key_bounds(endpoint, model),
         ));
         held.insert(
             key,

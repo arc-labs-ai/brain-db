@@ -7,6 +7,12 @@
 //! halves, so does the count. Until the tenant's first call resolves a key,
 //! the slots stand at the window a key starts at.
 //!
+//! A call waiting for a slot is demand the key's window cannot see on its
+//! own, since the call never reaches the key while it waits here. Each wait
+//! and each release that leaves a call waiting presses the key, so the window
+//! grows from a scheduler's queued work as it does from callers queued at the
+//! key itself. A tenant with nothing waiting presses nothing.
+//!
 //! Executor-agnostic: waiting needs no timer or reactor, only a waker, so a
 //! shard executor that is not Tokio can await it. Waiters are admitted in
 //! arrival order, one per freed slot; a cancelled wait leaks no slot.
@@ -103,6 +109,7 @@ impl ProviderSlots {
             state.next_id += 1;
             let (grant, handed) = oneshot::channel();
             state.queue.push_back((id, grant));
+            self.press();
             (id, handed)
         };
         let mut waiting = Waiting {
@@ -128,6 +135,17 @@ impl ProviderSlots {
         let mut state = self.state.lock();
         state.held = state.held.saturating_sub(1);
         self.dispatch(&mut state);
+        if !state.queue.is_empty() {
+            self.press();
+        }
+    }
+
+    /// A call waits for one of these slots: the tenant wants more than its
+    /// share of its key's window.
+    fn press(&self) {
+        if let Capacity::Tenant { limiters, tenant } = &self.capacity {
+            limiters.press_for_tenant(*tenant);
+        }
     }
 
     /// Hand free slots to waiters, oldest first.

@@ -13,7 +13,8 @@
 //! - `adaptive` — [`AdaptiveLimit`]: the pure window.
 //! - `provider` — [`ProviderLimiter`]: one key's window shared by every shard,
 //!   with each tenant's fair share and the bounded wait for a slot.
-//! - `registry` — [`Limiters`]: the process's limiters, one per key.
+//! - `registry` — [`Limiters`]: the process's limiters, one per key, and
+//!   [`KeyCeilings`]: the operator's ceilings per endpoint and model.
 //! - `call` — [`CallAdmission`]: what a client takes before it sends.
 //! - `slots` — [`ProviderSlots`]: a scheduler's call slots for one tenant,
 //!   sized from the tenant's share of its key's window.
@@ -34,6 +35,6 @@ pub use adaptive::{
 };
 pub use call::{estimated_tokens, AdmittedCall, CallAdmission, CallWindow};
 pub use provider::{LimitPermit, LimiterLabel, LimiterSummary, ProviderLimiter, WAITERS_PER_SLOT};
-pub use registry::Limiters;
+pub use registry::{KeyCeilings, Limiters};
 pub use signal::{Budget, RateSignal, Throttle};
 pub use slots::{ProviderSlot, ProviderSlots};

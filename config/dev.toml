@@ -457,6 +457,13 @@ max_summary_chars = 4096
 # Set the model when registering the credential with LLM_CREDENTIAL_PUT.
 # model = "gpt-6-luna"
 #   BRAIN__LLM__MODEL=gpt-6-luna
+#
+# Each provider key's concurrent calls grow from the tenant start window while
+# callers wait and the provider shows no pressure, up to a ceiling derived from
+# the derivation budget. Name an endpoint's real concurrency per model to hold
+# its keys below (or above) that ceiling:
+# [llm.call_ceilings."https://api.openai.com/v1"]
+# "gpt-4.1-mini" = 400
 
 [rerank]
 # Off by default: rerank only reorders already-retrieved candidates and

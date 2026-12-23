@@ -295,3 +295,41 @@ fn a_tenant_without_room_waits_even_when_the_window_has_room() {
     assert_eq!(limit.try_admit(now, 1, false), Admit::Wait(None));
     assert_eq!(limit.in_flight(), 0);
 }
+
+/// Calls that wait outside the window — for their tenant's share, or in a
+/// scheduler's slots — are demand: the next success grows the window. Without
+/// them a window whose calls all fit never grows.
+#[test]
+fn a_caller_waiting_for_its_share_presses_the_window() {
+    let now = Instant::now();
+    let mut idle = AdaptiveLimit::new(LimitBounds::new(1, 4, 64));
+    for _ in 0..4 {
+        granted(idle.try_admit(now, 1, true));
+    }
+    assert_eq!(
+        idle.succeeded(now, &RateSignal::default(), RTT),
+        Change::None,
+        "nobody waits: the window holds"
+    );
+
+    let mut shared = AdaptiveLimit::new(LimitBounds::new(1, 4, 64));
+    granted(shared.try_admit(now, 1, true));
+    granted(shared.try_admit(now, 1, true));
+    assert_eq!(shared.try_admit(now, 1, false), Admit::Wait(None));
+    assert_eq!(
+        shared.succeeded(now, &RateSignal::default(), RTT),
+        Change::Grew { window: 5 },
+        "a tenant waiting for its share is demand on the key"
+    );
+
+    let mut slotted = AdaptiveLimit::new(LimitBounds::new(1, 4, 64));
+    for _ in 0..4 {
+        granted(slotted.try_admit(now, 1, true));
+    }
+    slotted.press();
+    assert_eq!(
+        slotted.succeeded(now, &RateSignal::default(), RTT),
+        Change::Grew { window: 5 },
+        "a call waiting in a scheduler's slots is demand on the key"
+    );
+}

@@ -4,7 +4,8 @@
 //! An AIMD window, as TCP congestion control sizes its send window:
 //!
 //! - **Additive increase.** While callers want more than the window and the
-//!   provider reports headroom, each success grows it: by one per success
+//!   provider reports headroom (a caller waiting for its tenant's share of the
+//!   window is such a want, wherever it waits), each success grows it: by one per success
 //!   until the first refusal (slow start), then by one per window's worth of
 //!   successes. Growth stops while a published budget is nearly spent, and
 //!   while the window is not being used, so an idle key never accrues a burst.
@@ -201,7 +202,8 @@ impl AdaptiveLimit {
 
     /// Admit a call estimated at `tokens`, or say what it waits for.
     /// `room` is false when the caller's tenant already holds its share of
-    /// the window: it waits for a release even when the window has room.
+    /// the window: it waits for a release even when the window has room, and
+    /// its wait presses the window as a full window's would.
     pub fn try_admit(&mut self, now: Instant, tokens: u64, room: bool) -> Admit {
         if let Some(until) = self.capped_until {
             if now < until {
@@ -222,6 +224,7 @@ impl AdaptiveLimit {
             return Admit::Wait(None);
         }
         if !room {
+            self.pressed = true;
             return Admit::Wait(None);
         }
         if let Some(guard) = &mut self.tokens {
@@ -235,6 +238,12 @@ impl AdaptiveLimit {
         }
         self.in_flight += 1;
         Admit::Granted(Ticket { epoch: self.epoch })
+    }
+
+    /// A caller waits for its tenant's share of the window outside the
+    /// window's own queue: callers want more than the window holds.
+    pub fn press(&mut self) {
+        self.pressed = true;
     }
 
     /// A call admitted under this window ended, whatever its outcome.

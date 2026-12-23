@@ -47,7 +47,7 @@ use crate::client::LlmClient;
 use crate::embedding::transport::{EmbedHttpFuture, EmbedHttpRequest, EmbedTransport};
 use crate::providers::anthropic::{AnthropicClient, AnthropicConfig, AnthropicEffort, ModelCaps};
 use crate::providers::limiter::{
-    CallAdmission, LimitBounds, LimiterSummary, Limiters, ProviderSlots,
+    CallAdmission, KeyCeilings, LimitBounds, LimiterSummary, Limiters, ProviderSlots,
 };
 use crate::providers::negotiation::RefusalMemo;
 use crate::providers::openai::{OpenAIClient, OpenAiReasoningEffort};
@@ -193,10 +193,7 @@ fn process_limiters(bounds: &brain_core::bounds::MachineBounds) -> Arc<Limiters>
 /// to, process-wide. The count moves with the window.
 #[must_use]
 pub fn namespace_slots(namespace: &str) -> ProviderSlots {
-    ProviderSlots::for_tenant(
-        process_limiters(brain_core::bounds::active()),
-        CredentialScope::from_identifier(namespace),
-    )
+    global().tenant_slots(CredentialScope::from_identifier(namespace))
 }
 
 /// The client for one tenant's resolved credential, from the process-wide
@@ -228,8 +225,9 @@ impl ClientPool {
         LimitBounds::new(1, tenant_calls, ceiling.max(tenant_calls))
     }
 
-    /// The most completion calls one provider key's window may grow to. A
-    /// window starts at the per-tenant call share and is never set below it.
+    /// The most completion calls one provider key's window may grow to when
+    /// no ceiling is configured for the key. A window starts at the
+    /// per-tenant call share and is never set below it.
     #[must_use]
     pub fn with_call_ceiling(mut self, ceiling: usize) -> Self {
         self.limiters = Arc::new(Limiters::new(
@@ -238,6 +236,23 @@ impl ClientPool {
             self.idle_ttl,
         ));
         self
+    }
+
+    /// Hold every key on a listed endpoint and model to the operator's
+    /// ceiling instead of the pool's. Applies to keys resolved from now on, so
+    /// it is set before the first client is built.
+    #[must_use]
+    pub fn with_key_ceilings(self, ceilings: KeyCeilings) -> Self {
+        self.limiters.configure_ceilings(ceilings);
+        self
+    }
+
+    /// A scheduler's provider call slots for `scope`, sized from its share of
+    /// the window of the key its clients last resolved in this pool. A call
+    /// waiting for one of them presses that window.
+    #[must_use]
+    pub fn tenant_slots(&self, scope: CredentialScope) -> ProviderSlots {
+        ProviderSlots::for_tenant(Arc::clone(&self.limiters), scope)
     }
 
     #[must_use]
@@ -413,7 +428,8 @@ impl ClientPool {
         Arc::ptr_eq(&self.limiters, &other.limiters)
     }
 
-    /// The most calls a provider key's window may grow to.
+    /// The most calls a provider key's window may grow to when no ceiling
+    /// is configured for its endpoint and model.
     pub fn call_ceiling(&self) -> usize {
         self.limiters.bounds().ceiling() as usize
     }
@@ -876,7 +892,7 @@ mod tests {
             brain_core::bounds::active()
                 .max_requests_in_flight
                 .max(brain_core::bounds::active().tenant_llm_calls),
-            "a key's window may grow to the machine's request lanes"
+            "a key's window may grow to the calls the tenant byte share pays for"
         );
         assert!(
             ClientPool::for_bounds(brain_core::bounds::active()).shares_limiters_with(global()),

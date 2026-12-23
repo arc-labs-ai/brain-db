@@ -245,6 +245,13 @@ impl ProviderLimiter {
         self.state.lock().share(tenant) as usize
     }
 
+    /// A caller waits for its tenant's share of this key outside the key's
+    /// own queue, as a scheduler's call slots do: the key's callers want more
+    /// than its window, so successes grow it.
+    pub fn press(&self) {
+        self.state.lock().limit.press();
+    }
+
     /// Calls the key holds right now.
     pub fn in_flight(&self) -> usize {
         self.state.lock().limit.in_flight() as usize

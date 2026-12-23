@@ -511,8 +511,17 @@ mod linux_main {
 
         let extraction = &cfg.extractors.llm;
         let pool = brain_llm::ClientPool::for_bounds(brain_core::bounds::active())
-            .with_extraction_settings(extraction.provider_settings().clone());
+            .with_extraction_settings(extraction.provider_settings().clone())
+            .with_key_ceilings(cfg.llm.call_ceilings.clone());
         extraction.log_provider_summary();
+        for (endpoint, model, calls) in cfg.llm.call_ceilings.entries() {
+            tracing::info!(
+                endpoint,
+                model,
+                calls = calls.get(),
+                "provider key call ceiling configured"
+            );
+        }
         Ok(Arc::new(
             crate::shard::credential_resolver::ShardCredentials::with_provider_pool(
                 Arc::new(ring),

@@ -515,7 +515,12 @@ pub struct MachineBounds {
     /// The request lane derivation fan-out, provider transports and tenant
     /// call caps are sized against, per shard.
     pub requests_per_shard: usize,
-    /// [`MachineBounds::requests_per_shard`] across every shard.
+    /// The most calls one provider key's adaptive window may grow to when
+    /// the operator configured no ceiling for the key: the calls one tenant's
+    /// byte share pays for at [`PER_MEMORY_PREP_BYTES`] each, never below the
+    /// window a key starts at. A provider call holds no write lane, so the
+    /// request lane does not bound it; the window finds the provider's own
+    /// limit inside this ceiling.
     pub max_requests_in_flight: usize,
     /// Requests one shard dispatches at once: its slice of the request share
     /// of available memory at [`REQUEST_DISPATCH_BYTES`] each, never below
@@ -540,12 +545,9 @@ pub struct MachineBounds {
     /// transports occupy do not grow with the tenants that registered an
     /// endpoint.
     pub provider_transports_max: usize,
-    /// Provider calls one tenant may have in flight at once, per shape. A
-    /// tenant's derivation calls and its write-path embeds hold separate
-    /// slots, so the two shapes together are twice this and still at most
-    /// half of [`MachineBounds::max_requests_in_flight`]. A tenant at the cap
-    /// waits for its own calls rather than occupying capacity another
-    /// tenant's write needs.
+    /// The window a provider key starts at, before its callers' demand and
+    /// the provider's answers move it, and the write-path embeds one tenant
+    /// may have in flight. A quarter of the request lanes across every shard.
     pub tenant_llm_calls: usize,
     /// Bytes one tenant may hold in flight against its provider endpoint. A
     /// ceiling on one tenant's share of
@@ -707,15 +709,13 @@ pub enum Violation {
         lanes: usize,
         per_shard: usize,
     },
-    /// A tenant at its in-flight cap must still leave room for another
-    /// tenant's write, so one tenant can never hold more than half the
-    /// requests the process admits.
+    /// A key's window starts at the tenant call count and grows to its
+    /// ceiling, so a start above the ceiling is a window no key can hold.
     #[error(
-        "tenant_llm_calls {tenant} exceeds half of max_requests_in_flight \
-         {in_flight}: one tenant could occupy the capacity every other \
-         tenant's write needs"
+        "tenant_llm_calls {start} exceeds max_requests_in_flight {ceiling}: a \
+         provider key's window would start above its ceiling"
     )]
-    TenantCallsExceedHalfTheLane { tenant: usize, in_flight: usize },
+    StartWindowAboveCeiling { start: usize, ceiling: usize },
     /// A tenant's byte ceiling is a share of the one derivation budget, so a
     /// ceiling past half of it leaves no room for a second tenant.
     #[error(
@@ -724,17 +724,17 @@ pub enum Violation {
          every other tenant's call draws on"
     )]
     TenantBudgetExceedsHalfTheBudget { tenant: u64, budget: u64 },
-    /// Every request the process admits may be in flight against a distinct
+    /// Every request lane across the shards may be serving a distinct
     /// endpoint. Fewer pooled transports than that makes a pool eviction the
     /// normal case, and every call then pays a fresh handshake.
     #[error(
         "provider_transports_max {transports} is below the {wanted} endpoints \
-         max_requests_in_flight {in_flight} could be serving at once"
+         the {lanes} request lanes could be serving at once"
     )]
     TransportsBelowRequestLane {
         transports: usize,
         wanted: usize,
-        in_flight: usize,
+        lanes: usize,
     },
     /// A tier was given workers beyond its floor on a process that already
     /// runs more threads than it has cores. Nothing is pinned, so each surplus
@@ -902,7 +902,7 @@ pub fn resolve(probe: &Probe, overrides: &Overrides) -> MachineBounds {
     let derivation_budget_bytes = derivation_share_bytes
         .max(MIN_DERIVATION_BUDGET_BYTES)
         .max((shards as u64).saturating_mul(2 * PER_MEMORY_PREP_BYTES));
-    let max_requests_in_flight = requests_per_shard.saturating_mul(shards);
+    let request_lanes = requests_per_shard.saturating_mul(shards);
     let dispatch_permits_per_shard =
         dispatch_permits_for(probe.available_memory_bytes, shards, requests_per_shard);
     let max_dispatched_requests = dispatch_permits_per_shard.saturating_mul(shards);
@@ -910,18 +910,20 @@ pub fn resolve(probe: &Probe, overrides: &Overrides) -> MachineBounds {
         .min(overrides.derivation_preparation_bytes.unwrap_or(u64::MAX))
         .max(PER_MEMORY_PREP_BYTES);
 
-    // A transport earns its sockets only while a call is in flight on it, and
-    // the process admits `max_requests_in_flight` at once, so endpoints past
-    // the lane cannot all be serving.
+    // One warm endpoint transport per request lane: endpoints past the lanes
+    // cannot all be serving.
     let provider_transports_max =
-        max_requests_in_flight.clamp(MIN_PROVIDER_TRANSPORTS, MAX_PROVIDER_TRANSPORTS);
-    // A quarter of the process each, so four saturating tenants are needed to
-    // fill it and a second tenant always fits beside the first. One call is
-    // held however narrow the lane, because a tenant that may hold none
-    // completes no stage.
-    let tenant_llm_calls =
-        (max_requests_in_flight / TENANT_SHARE_DIVISOR).max(MIN_TENANT_LLM_CALLS);
+        request_lanes.clamp(MIN_PROVIDER_TRANSPORTS, MAX_PROVIDER_TRANSPORTS);
+    // A key's window starts at a quarter of the lanes and grows from its
+    // callers' demand. One call is held however narrow the lane, because a
+    // tenant that may hold none completes no stage.
+    let tenant_llm_calls = (request_lanes / TENANT_SHARE_DIVISOR).max(MIN_TENANT_LLM_CALLS);
     let tenant_llm_budget_bytes = derivation_budget_bytes / TENANT_SHARE_DIVISOR as u64;
+    // Every call a key holds carries one memory's preparation, admitted
+    // against its tenant's byte share, so the share pays for this many.
+    let max_requests_in_flight = usize::try_from(tenant_llm_budget_bytes / PER_MEMORY_PREP_BYTES)
+        .unwrap_or(usize::MAX)
+        .max(tenant_llm_calls);
     let space_records_cache_share_bytes =
         per_unit_share(probe.space_records_cache_share_bytes, shards, 0);
     // The socket an admitted request arrived on is one of `max_connections`,
@@ -1147,10 +1149,10 @@ pub fn check(bounds: &MachineBounds) -> Result<(), Violation> {
             per_shard: bounds.requests_per_shard,
         });
     }
-    if bounds.tenant_llm_calls.saturating_mul(2) > bounds.max_requests_in_flight {
-        return Err(Violation::TenantCallsExceedHalfTheLane {
-            tenant: bounds.tenant_llm_calls,
-            in_flight: bounds.max_requests_in_flight,
+    if bounds.tenant_llm_calls > bounds.max_requests_in_flight {
+        return Err(Violation::StartWindowAboveCeiling {
+            start: bounds.tenant_llm_calls,
+            ceiling: bounds.max_requests_in_flight,
         });
     }
     if bounds.tenant_llm_budget_bytes.saturating_mul(2) > bounds.derivation_budget_bytes {
@@ -1159,12 +1161,13 @@ pub fn check(bounds: &MachineBounds) -> Result<(), Violation> {
             budget: bounds.derivation_budget_bytes,
         });
     }
-    let wanted = bounds.max_requests_in_flight.min(MAX_PROVIDER_TRANSPORTS);
+    let lanes = bounds.requests_per_shard.saturating_mul(bounds.shards);
+    let wanted = lanes.min(MAX_PROVIDER_TRANSPORTS);
     if bounds.provider_transports_max < wanted {
         return Err(Violation::TransportsBelowRequestLane {
             transports: bounds.provider_transports_max,
             wanted,
-            in_flight: bounds.max_requests_in_flight,
+            lanes,
         });
     }
     let tiers = bounds.shards
@@ -1899,8 +1902,52 @@ mod tests {
         );
         assert_eq!(small.cores_per_shard, 2);
         assert_eq!(large.cores_per_shard, 1);
-        assert_eq!(small.max_requests_in_flight, 15);
-        assert_eq!(large.max_requests_in_flight, 135);
+        assert_eq!(small.max_requests_in_flight, 204);
+        assert_eq!(large.max_requests_in_flight, 9830);
+    }
+
+    /// A provider call holds no write lane, so a key's ceiling is what its
+    /// tenant's byte share pays for, and widening the WAL lane moves the
+    /// starting window but never the ceiling.
+    #[test]
+    fn a_provider_keys_ceiling_is_its_tenant_byte_share_not_the_request_lane() {
+        for (memory, cores, shards) in [
+            (512 * MIB, 2usize, 1usize),
+            (8 * GIB, 4, 1),
+            (16 * GIB, 8, 4),
+            (24 * GIB, 10, 9),
+        ] {
+            let b = resolve(&probe(memory, cores, shards), &Overrides::default());
+            let paid = usize::try_from(b.tenant_llm_budget_bytes / PER_MEMORY_PREP_BYTES).unwrap();
+            assert_eq!(b.max_requests_in_flight, paid.max(b.tenant_llm_calls));
+            assert!(
+                b.max_requests_in_flight > b.requests_per_shard * b.shards,
+                "the ceiling {} is not the {} request lanes",
+                b.max_requests_in_flight,
+                b.requests_per_shard * b.shards
+            );
+            check(&b).expect("the provider ceiling resolves consistently");
+        }
+        let base = resolve(&probe(16 * GIB, 8, 4), &Overrides::default());
+        let wide = resolve(
+            &probe(16 * GIB, 8, 4),
+            &Overrides {
+                wal_batch_bytes: Some(DEFAULT_WAL_BATCH_BYTES * 4),
+                ..Overrides::default()
+            },
+        );
+        assert!(wide.tenant_llm_calls > base.tenant_llm_calls);
+        assert_eq!(wide.max_requests_in_flight, base.max_requests_in_flight);
+    }
+
+    /// Many shards start a key's window wide, and the ceiling never falls
+    /// below that start however small the byte share.
+    #[test]
+    fn the_provider_ceiling_never_falls_below_the_starting_window() {
+        let b = resolve(&probe(512 * MIB, 64, 64), &Overrides::default());
+        assert!(b.tenant_llm_budget_bytes / PER_MEMORY_PREP_BYTES < b.tenant_llm_calls as u64);
+        assert_eq!(b.max_requests_in_flight, b.tenant_llm_calls);
+        check(&b).expect("a start at the ceiling resolves consistently");
     }
 
     #[test]
@@ -1984,7 +2031,10 @@ mod tests {
         let bounds = resolve(&probe(8 * GIB, 4, 0), &Overrides::default());
         assert_eq!(bounds.shards, 1);
         assert_eq!(bounds.cores_per_shard, 4);
-        assert_eq!(bounds.max_requests_in_flight, bounds.requests_per_shard);
+        assert_eq!(
+            bounds.tenant_llm_calls,
+            bounds.requests_per_shard / TENANT_SHARE_DIVISOR
+        );
     }
 
     #[test]
@@ -2089,7 +2139,7 @@ mod tests {
             doubled.requests_per_shard, 30,
             "doubling the commit budget must double the lane"
         );
-        assert_eq!(doubled.max_requests_in_flight, 30);
+        assert_eq!(doubled.provider_transports_max, 30);
         assert!(
             doubled.llm_fanout > base.llm_fanout,
             "a wider lane admits a wider fan-out"
@@ -2830,8 +2880,8 @@ mod tests {
         ] {
             let b = resolve(&probe(memory, cores, shards), &Overrides::default());
             assert!(
-                b.tenant_llm_calls * 2 <= b.max_requests_in_flight,
-                "one tenant may hold {} of {} requests",
+                b.tenant_llm_calls <= b.max_requests_in_flight,
+                "a key's window starts at {} under its ceiling {}",
                 b.tenant_llm_calls,
                 b.max_requests_in_flight
             );
@@ -2854,7 +2904,7 @@ mod tests {
                 ..Overrides::default()
             },
         );
-        assert_eq!(b.max_requests_in_flight, 2);
+        assert_eq!(b.requests_per_shard, 2);
         assert_eq!(
             b.tenant_llm_calls, MIN_TENANT_LLM_CALLS,
             "a tenant that may hold no call never completes a stage"
@@ -2898,14 +2948,14 @@ mod tests {
     }
 
     #[test]
-    fn a_tenant_cap_past_half_the_lane_is_refused() {
+    fn a_starting_window_above_the_provider_ceiling_is_refused() {
         let mut b = consistent();
-        b.tenant_llm_calls = b.max_requests_in_flight / 2 + 1;
+        b.tenant_llm_calls = b.max_requests_in_flight + 1;
         assert_eq!(
             check(&b),
-            Err(Violation::TenantCallsExceedHalfTheLane {
-                tenant: b.max_requests_in_flight / 2 + 1,
-                in_flight: b.max_requests_in_flight,
+            Err(Violation::StartWindowAboveCeiling {
+                start: b.max_requests_in_flight + 1,
+                ceiling: b.max_requests_in_flight,
             })
         );
     }
@@ -2926,14 +2976,15 @@ mod tests {
     #[test]
     fn fewer_transports_than_the_request_lane_is_refused() {
         let mut b = consistent();
-        let wanted = b.max_requests_in_flight.min(MAX_PROVIDER_TRANSPORTS);
+        let lanes = b.requests_per_shard * b.shards;
+        let wanted = lanes.min(MAX_PROVIDER_TRANSPORTS);
         b.provider_transports_max = wanted - 1;
         assert_eq!(
             check(&b),
             Err(Violation::TransportsBelowRequestLane {
                 transports: wanted - 1,
                 wanted,
-                in_flight: b.max_requests_in_flight,
+                lanes,
             })
         );
     }
@@ -3181,7 +3232,7 @@ mod tests {
         // 15 requests it admits hold sockets counted in `max_connections`, not
         // here.
         let one = resolve(&probe_with_fds(8 * GIB, 1, 4096), &Overrides::default());
-        assert_eq!(one.max_requests_in_flight, 15);
+        assert_eq!(one.requests_per_shard, 15);
         assert_eq!(one.provider_transports_max, 15);
         assert_eq!(one.fd_reserve, 140);
         assert_eq!(one.segment_handle_fd_share, (4096 - 140) / 4);
