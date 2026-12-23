@@ -89,14 +89,10 @@ pub enum VoteAdmission {
 }
 
 pub fn match_evidence_path(slots: &RecallSlots, path: &LiveEvidencePath) -> VoteAdmission {
-    let Some(predicate) = slots
-        .relation()
-        .resolved()
-        .filter(|_| slots.has_structured_match())
-    else {
+    let Some(relation) = slots.relation().filter(|_| slots.has_structured_match()) else {
         return VoteAdmission::Refused(VoteRefusal::UnresolvedSlot);
     };
-    if *predicate != path.predicate {
+    if !relation.contains(path.predicate) {
         return VoteAdmission::Refused(VoteRefusal::RelationMismatch);
     }
     let mut operands = 0;
@@ -365,7 +361,7 @@ impl<'a, 'snapshot> EvidenceView<'a, 'snapshot> {
         document: Option<StatementId>,
         at: u64,
     ) -> RecallResult<Result<LiveEvidencePath, VoteRefusal>> {
-        let Some(&predicate_id) = slots.relation().resolved() else {
+        let Some(relation) = slots.relation() else {
             return Ok(Err(VoteRefusal::UnresolvedSlot));
         };
         let txn = self.read.snapshot.txn;
@@ -413,15 +409,23 @@ impl<'a, 'snapshot> EvidenceView<'a, 'snapshot> {
         let Some((from, to)) = row.entity_endpoints() else {
             return Ok(Err(VoteRefusal::DirectionMismatch));
         };
-        let Some(predicate) = predicate_get(txn, predicate_id).map_err(records)? else {
+        // The path is of the first sense whose relation type is the row's.
+        let mut sense = None;
+        for &predicate_id in relation.senses() {
+            let Some(predicate) = predicate_get(txn, predicate_id).map_err(records)? else {
+                continue;
+            };
+            if relation_type_of_predicate(txn, &predicate, self.scope.space_id_bytes)
+                .map_err(ResidentSpaceRecordsError::from)?
+                .is_some_and(|relation| relation.id.raw() == row.relation_type_id)
+            {
+                sense = Some(predicate_id);
+                break;
+            }
+        }
+        let Some(predicate_id) = sense else {
             return Ok(Err(VoteRefusal::RelationMismatch));
         };
-        if !relation_type_of_predicate(txn, &predicate, self.scope.space_id_bytes)
-            .map_err(ResidentSpaceRecordsError::from)?
-            .is_some_and(|relation| relation.id.raw() == row.relation_type_id)
-        {
-            return Ok(Err(VoteRefusal::RelationMismatch));
-        }
         Ok(Ok(LiveEvidencePath {
             route: EvidenceRoute::Relationship { id, document },
             witness,

@@ -1,7 +1,7 @@
 use redb::ReadableDatabase;
 
 use super::{
-    AnswerTypeCandidate, ClassLabelFold, InventoryBudget, InventoryMatch, ScopedRecallInventory,
+    AnswerTypeCandidate, InventoryBudget, InventoryMatch, LabelFold, ScopedRecallInventory,
 };
 use crate::entity::types::entity_type_intern;
 use crate::schema::predicate::{predicate_intern, predicate_intern_open, ObjectConstraint};
@@ -191,7 +191,7 @@ fn a_declared_predicate_resolves_by_its_folded_label_with_or_without_its_owner()
 /// `party`/`parties` fold to `parti` and `painting`/`paint` both to `paint`.
 struct SuffixFold;
 
-impl ClassLabelFold for SuffixFold {
+impl LabelFold for SuffixFold {
     fn analyzer(&self) -> &str {
         "suffix"
     }
@@ -218,7 +218,7 @@ impl ClassLabelFold for SuffixFold {
 /// A fold that leaves nothing of any label.
 struct EmptyFold;
 
-impl ClassLabelFold for EmptyFold {
+impl LabelFold for EmptyFold {
     fn analyzer(&self) -> &str {
         "empty"
     }
@@ -254,7 +254,7 @@ type SpelledAndFolded = (
 /// and the probes all of them charged.
 fn answer_types(
     db: &redb::Database,
-    fold: &dyn ClassLabelFold,
+    fold: &dyn LabelFold,
     spans: &[&str],
 ) -> (Vec<SpelledAndFolded>, usize) {
     let rtxn = db.begin_read().unwrap();
@@ -409,6 +409,101 @@ fn folded_class_labels_are_read_once_per_inventory_however_many_spans_are_looked
     let rest = PROBES - budget.probes_left() - first;
     assert!(first > 200, "{first} probes read the labels");
     assert!(rest <= 74, "{rest} probes after the first read");
+}
+
+fn folded_lookup(
+    db: &redb::Database,
+    spans: &[&str],
+) -> (Vec<InventoryMatch<brain_core::PredicateId>>, usize) {
+    let rtxn = db.begin_read().unwrap();
+    let keys = fixture_entity_keys();
+    let admits_mention = |_: Option<_>, _| true;
+    let admits_source = |_: &_| true;
+    let inventory = ScopedRecallInventory::new(
+        &rtxn,
+        RowScope::from_bytes(1, SPACE),
+        &keys,
+        &admits_mention,
+        &admits_source,
+    );
+    let mut budget = InventoryBudget::new(256, PROBES, 128);
+    let found = spans
+        .iter()
+        .map(|span| {
+            inventory
+                .lookup_folded_predicates(span, &SuffixFold, &mut budget)
+                .unwrap()
+        })
+        .collect();
+    (found, PROBES - budget.probes_left())
+}
+
+#[test]
+fn an_inflected_verb_names_the_coined_predicate_its_base_form_folds_with() {
+    let (_dir, db) = fresh_db_in();
+    let [study, signed, visit, _] = coin(
+        &db,
+        SPACE,
+        &[
+            ("study", "learn a subject"),
+            ("sign up for", "enroll in a course or activity"),
+            ("visit", "go to see a place or person"),
+            ("bake", "cook by dry heat in an oven"),
+        ],
+    )[..] else {
+        unreachable!()
+    };
+    let (found, _) = folded_lookup(
+        &db,
+        &[
+            "studies",
+            "signing up for",
+            "visits",
+            "bakery",
+            "sign up",
+            "studio",
+        ],
+    );
+    assert_eq!(
+        found,
+        [
+            InventoryMatch::Unique(study),
+            InventoryMatch::Unique(signed),
+            InventoryMatch::Unique(visit),
+            InventoryMatch::Unknown,
+            InventoryMatch::Unknown,
+            InventoryMatch::Unknown,
+        ]
+    );
+}
+
+#[test]
+fn a_folded_relation_lookup_reads_only_the_predicates_sharing_its_first_letters() {
+    let (_dir, db) = fresh_db_in();
+    let vocabulary = coined_vocabulary(300);
+    let senses: Vec<(&str, &str)> = vocabulary
+        .iter()
+        .map(|(base, definition)| (base.as_str(), definition.as_str()))
+        .collect();
+    coin(&db, SPACE, &senses);
+    let spans = ["visited", "cooked dinner", "trips", "planned to take"];
+    let (found, probes) = folded_lookup(&db, &spans);
+    assert!(found.iter().all(|found| *found == InventoryMatch::Unknown));
+    // One empty key range per span; a scan of the coined labels would charge
+    // 300 per span.
+    assert!(probes <= 16 + 4 * spans.len(), "{probes} probes");
+}
+
+#[test]
+fn a_folded_relation_lookup_names_no_predicate_of_another_space_or_an_owned_span() {
+    let (_dir, db) = fresh_db_in();
+    coin(
+        &db,
+        OTHER_SPACE,
+        &[("visit", "go to see a place or person")],
+    );
+    let (found, _) = folded_lookup(&db, &["visits", "brain:visits"]);
+    assert_eq!(found, [InventoryMatch::Unknown, InventoryMatch::Unknown]);
 }
 
 fn fresh_db_in() -> (tempfile::TempDir, redb::Database) {

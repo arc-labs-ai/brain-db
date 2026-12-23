@@ -88,7 +88,7 @@ use crate::tables::scope::RowScope;
 #[path = "../space_derivation/inventory.rs"]
 mod inventory;
 pub use inventory::{
-    AnswerTypeCandidate, ClassLabelFold, InventoryBudget, InventoryLookupError, InventoryMatch,
+    AnswerTypeCandidate, InventoryBudget, InventoryLookupError, InventoryMatch, LabelFold,
     ScopedRecallInventory,
 };
 

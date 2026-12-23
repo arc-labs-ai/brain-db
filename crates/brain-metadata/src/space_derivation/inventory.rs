@@ -90,6 +90,10 @@ impl<'a> AdmissionInput<'a> {
     }
 }
 
+/// Fewest letters a folded open-predicate range is read under; a shorter
+/// fold is looked up as spelled.
+const MIN_FOLDED_PREFIX_CHARS: usize = 2;
+
 /// Shared allowance for bounded spans, row lookups, cursor steps, and candidates.
 #[derive(Debug)]
 pub struct InventoryBudget {
@@ -157,11 +161,11 @@ pub enum InventoryMatch<T> {
     Exhausted,
 }
 
-/// The folding a cue's words and a class label share before a folded
-/// answer-type lookup compares them, such as the space's lexical analyzer,
-/// under which an inflected spelling ("parties") and the label it inflects
-/// ("party") fold alike.
-pub trait ClassLabelFold {
+/// The folding a cue's words and a class or relation label share before a
+/// folded lookup compares them, such as the space's lexical analyzer, under
+/// which an inflected spelling ("parties", "visited") and the label it
+/// inflects ("party", "visit") fold alike.
+pub trait LabelFold {
     /// Names the folding. Two folds with one name fold every label alike.
     fn analyzer(&self) -> &str;
 
@@ -313,7 +317,8 @@ pub struct ScopedRecallInventory<'a> {
     admits_mention: &'a dyn Fn(Option<SubjectId>, SessionId) -> bool,
     admits_source: &'a dyn Fn(&MemoryMetadata) -> bool,
     relation_labels: OnceCell<RelationLabels>,
-    folded_classes: OnceCell<FoldedClassLabels>,
+    folded_relations: OnceCell<FoldedLabels<PredicateId>>,
+    folded_classes: OnceCell<FoldedLabels<AnswerTypeCandidate>>,
 }
 
 /// The schema-declared and system predicates a space admits, keyed by
@@ -347,33 +352,33 @@ impl RelationLabels {
     }
 }
 
-/// Every entity type and hierarchy visible from the space, keyed by its
-/// unqualified label folded by one [`ClassLabelFold`]. Read once per
-/// inventory, that is once per pinned generation, so a cue's spans cost a
-/// map probe each; its size is bounded by the classes the space sees and the
-/// lookup allowance that reads them.
-struct FoldedClassLabels {
+/// Labels visible from the space — every entity type and hierarchy, or every
+/// declared and system predicate — keyed by the unqualified label folded by
+/// one [`LabelFold`]. Read once per inventory, that is once per pinned
+/// generation, so a cue's spans cost a map probe each; its size is bounded by
+/// the labels the space sees and the lookup allowance that reads them.
+struct FoldedLabels<T> {
     analyzer: String,
-    classes: HashMap<String, Vec<AnswerTypeCandidate>>,
+    labels: HashMap<String, Vec<T>>,
 }
 
-impl FoldedClassLabels {
-    fn new(fold: &dyn ClassLabelFold) -> Self {
+impl<T: Copy + PartialEq> FoldedLabels<T> {
+    fn new(fold: &dyn LabelFold) -> Self {
         Self {
             analyzer: fold.analyzer().to_owned(),
-            classes: HashMap::new(),
+            labels: HashMap::new(),
         }
     }
 
-    fn insert(&mut self, fold: &dyn ClassLabelFold, label: &str, class: AnswerTypeCandidate) {
-        let classes = self.classes.entry(class_label(fold, label)).or_default();
-        if !classes.contains(&class) {
-            classes.push(class);
+    fn insert(&mut self, fold: &dyn LabelFold, label: &str, value: T) {
+        let values = self.labels.entry(class_label(fold, label)).or_default();
+        if !values.contains(&value) {
+            values.push(value);
         }
     }
 
-    fn get(&self, folded: &str) -> &[AnswerTypeCandidate] {
-        self.classes.get(folded).map_or(&[], Vec::as_slice)
+    fn get(&self, folded: &str) -> &[T] {
+        self.labels.get(folded).map_or(&[], Vec::as_slice)
     }
 }
 
@@ -393,6 +398,7 @@ impl<'a> ScopedRecallInventory<'a> {
             admits_mention,
             admits_source,
             relation_labels: OnceCell::new(),
+            folded_relations: OnceCell::new(),
             folded_classes: OnceCell::new(),
         }
     }
@@ -631,6 +637,113 @@ impl<'a> ScopedRecallInventory<'a> {
         Ok(())
     }
 
+    /// The predicates whose label folds, under `fold`, to what the span
+    /// folds to: `visited` names `visit` and `signed up for` names
+    /// `sign_up_for` when the analyzer folds them alike. Predicates whose
+    /// folds differ never meet. A declared or system label is folded once per
+    /// inventory. An open predicate coined in this exact space is read from
+    /// one key range: a suffix-stripping fold keeps a word's spelling apart
+    /// from its ending and, at most, its last kept letter (`studi` for
+    /// `study`), so every stem that folds alike starts with the fold's first
+    /// word without its last letter. A span with an owner names no predicate
+    /// here; [`Self::lookup_predicates`] reads it as spelled.
+    pub fn lookup_folded_predicates(
+        &self,
+        span: &str,
+        fold: &dyn LabelFold,
+        budget: &mut InventoryBudget,
+    ) -> Result<InventoryMatch<PredicateId>, InventoryLookupError> {
+        lookup(span, budget, |span, budget, matches| {
+            if span.contains(':') {
+                return Ok(());
+            }
+            let query = class_label(fold, span);
+            budget.probe()?;
+            let read;
+            let labels = match self.folded_relations.get() {
+                Some(labels) if labels.analyzer == fold.analyzer() => labels,
+                Some(_) => {
+                    read = self.read_folded_relations(fold, budget)?;
+                    &read
+                }
+                None => {
+                    let labels = self.read_folded_relations(fold, budget)?;
+                    self.folded_relations.get_or_init(|| labels)
+                }
+            };
+            for id in labels.get(&query) {
+                budget.admit(matches, *id)?;
+            }
+            self.lookup_folded_open_predicates(&query, fold, budget, matches)
+        })
+    }
+
+    /// The declared and system predicate labels the space admits, each under
+    /// its unqualified label folded by `fold`.
+    fn read_folded_relations(
+        &self,
+        fold: &dyn LabelFold,
+        budget: &mut InventoryBudget,
+    ) -> Result<FoldedLabels<PredicateId>, InventoryLookupError> {
+        let mut folded = FoldedLabels::new(fold);
+        for (label, ids) in &self.relation_labels(budget)?.local {
+            for id in ids {
+                folded.insert(fold, label, *id);
+            }
+        }
+        Ok(folded)
+    }
+
+    /// The open predicates coined in this exact space whose readable stem
+    /// folds, under `fold`, to the folded `query`.
+    fn lookup_folded_open_predicates(
+        &self,
+        query: &str,
+        fold: &dyn LabelFold,
+        budget: &mut InventoryBudget,
+        matches: &mut BTreeSet<PredicateId>,
+    ) -> Result<(), InventoryLookupError> {
+        let first = query.split(' ').next().unwrap_or_default();
+        let mut kept = first.chars();
+        kept.next_back();
+        let prefix = kept.as_str();
+        if prefix.chars().count() < MIN_FOLDED_PREFIX_CHARS
+            || !prefix.chars().all(char::is_alphanumeric)
+        {
+            return Ok(());
+        }
+        let start = format!("{SYSTEM_SCHEMA_NAMESPACE}:{prefix}");
+        let end = format!("{start}\u{10FFFF}");
+        let space = self.scope.space_id_bytes;
+        let index = self.txn.open_table(PREDICATES_BY_SCOPE_TABLE)?;
+        let predicates = self.txn.open_table(PREDICATES_TABLE)?;
+        budget.probe()?;
+        let mut entries = index.range((space, start.as_str())..=(space, end.as_str()))?;
+        while let Some(entry) = budget.next(&mut entries)? {
+            let (key, id) = entry?;
+            let (_, qname) = key.value();
+            let Some((_, name)) = qname.split_once(':') else {
+                continue;
+            };
+            let surface = predicate_surface(name);
+            if surface == name || class_label(fold, surface) != query {
+                continue;
+            }
+            budget.probe()?;
+            let Some(row) = predicates.get(id.value())?.map(|row| row.value()) else {
+                continue;
+            };
+            if row.id().raw() == id.value()
+                && !row.origin().is_schema_declared()
+                && row.namespace == SYSTEM_SCHEMA_NAMESPACE
+                && row.name == name
+            {
+                budget.admit(matches, row.id())?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn lookup_answer_types(
         &self,
         span: &str,
@@ -670,7 +783,7 @@ impl<'a> ScopedRecallInventory<'a> {
     pub fn lookup_folded_answer_types(
         &self,
         span: &str,
-        fold: &dyn ClassLabelFold,
+        fold: &dyn LabelFold,
         budget: &mut InventoryBudget,
     ) -> Result<InventoryMatch<AnswerTypeCandidate>, InventoryLookupError> {
         lookup(span, budget, |span, budget, matches| {
@@ -703,10 +816,10 @@ impl<'a> ScopedRecallInventory<'a> {
     /// every hierarchy visible from the space, each under its folded label.
     fn read_folded_classes(
         &self,
-        fold: &dyn ClassLabelFold,
+        fold: &dyn LabelFold,
         budget: &mut InventoryBudget,
-    ) -> Result<FoldedClassLabels, InventoryLookupError> {
-        let mut labels = FoldedClassLabels::new(fold);
+    ) -> Result<FoldedLabels<AnswerTypeCandidate>, InventoryLookupError> {
+        let mut labels = FoldedLabels::new(fold);
         let scope = TypeScope::space(self.scope.namespace_id, self.scope.space_id_bytes);
         let index = self.txn.open_table(ENTITY_TYPES_BY_SCOPE_TABLE)?;
         let types = self.txn.open_table(ENTITY_TYPES_TABLE)?;
@@ -937,7 +1050,7 @@ fn schema_label(label: &str) -> String {
 
 /// `label` as a folded class lookup compares it: the schema label, folded by
 /// `fold` unless the fold leaves nothing.
-fn class_label(fold: &dyn ClassLabelFold, label: &str) -> String {
+fn class_label(fold: &dyn LabelFold, label: &str) -> String {
     let label = schema_label(label);
     let folded = fold_name(&fold.fold(&label));
     if folded.is_empty() {

@@ -1,9 +1,9 @@
 //! The aggregate operator: facets planned beside a ranked recall.
 //!
-//! An aggregate is planned from the bound slots alone, never from the words a
-//! cue asks with. It exists when the cue binds at least one **holder** (a
-//! subject operand resolved to one entity, a possessor included) and at least
-//! one **key**:
+//! An aggregate is planned from the bound slots alone, whatever words the cue
+//! asks with. It exists when the cue binds at least one **holder** (a subject
+//! operand resolved to one entity, a possessor included) and at least one
+//! **key**:
 //!
 //! - the relation slot, as the group of senses its spans bound (a coined stem
 //!   bound to several predicates reads them all), or
@@ -15,13 +15,15 @@
 //! [`MAX_AGGREGATE_HOLDERS`] holders and [`MAX_AGGREGATE_KEYS`] keys, so at
 //! most six facet reads. A cue that binds more holders, or more classes than
 //! keys remain, plans no aggregate or no class key rather than picking among
-//! them; a cue that binds neither a holder nor a key plans none, and its recall
-//! is the ranked page alone.
+//! them; a cue that binds neither a holder nor a key plans none, and its
+//! recall is the ranked page alone. Whether the answer is a set is the
+//! data's to say: the executor returns a facet only when the holder has
+//! several members under its key, with their total as the count.
 
-use brain_core::{EntityId, EntityTypeId, PredicateId};
+use brain_core::{EntityId, EntityTypeId};
 use brain_metadata::facet::RelationSenses;
 
-use super::{AnswerTypeCandidate, RecallSlots, SlotResolution, TraversalDirection};
+use super::{AnswerTypeCandidate, RecallSlots, RelationSlot, SlotResolution, TraversalDirection};
 use crate::query::RowPredicateSummary;
 
 /// Most holders one aggregate reads.
@@ -125,12 +127,8 @@ impl AggregateOperator {
 
 /// The relation slot's senses, or `None` when it bound none or more than one
 /// relation facet groups.
-fn relation_senses(relation: &SlotResolution<PredicateId>) -> Option<RelationSenses> {
-    match relation {
-        SlotResolution::Unknown => None,
-        SlotResolution::Resolved(predicate) => RelationSenses::new(&[*predicate]).ok(),
-        SlotResolution::Ambiguous(senses) => RelationSenses::new(senses).ok(),
-    }
+fn relation_senses(relation: Option<&RelationSlot>) -> Option<RelationSenses> {
+    RelationSenses::new(relation?.senses()).ok()
 }
 
 /// The entity classes the answer-type slot bound, or none when they exceed

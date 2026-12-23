@@ -4,7 +4,7 @@ use brain_core::{EntityId, PredicateId};
 use brain_index::tantivy_shard::tokenizer::lexical_terms;
 use brain_metadata::entity::ops::fold_name;
 use brain_metadata::tables::entity_mention::{
-    ClassLabelFold, InventoryBudget, InventoryLookupError, InventoryMatch,
+    InventoryBudget, InventoryLookupError, InventoryMatch, LabelFold,
 };
 
 use crate::query::{BoundQuery, QueryScope, RowPredicateSummary};
@@ -19,6 +19,9 @@ const MAX_SPAN_BYTES: usize = 256;
 const MAX_OPERANDS: usize = 8;
 const INVENTORY_PROBES: usize = 16_384;
 const INVENTORY_CANDIDATES: usize = 128;
+/// Most senses one relation slot keeps; a verb bound to more names no
+/// relation a lane can key on.
+pub const MAX_RELATION_SENSES: usize = 32;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub enum SlotResolution<T> {
@@ -51,7 +54,6 @@ pub struct SubjectOperand {
 enum OperandSlotState {
     Resolved {
         subject: EntityId,
-        relation: PredicateId,
         direction: TraversalDirection,
     },
     RelevanceOnly {
@@ -84,13 +86,11 @@ impl UnresolvedSlots {
 }
 
 impl SubjectOperand {
-    fn state(&self, relation: &SlotResolution<PredicateId>) -> OperandSlotState {
-        match (self.entity.resolved(), relation.resolved(), self.direction) {
-            (Some(&subject), Some(&relation), Some(direction)) => OperandSlotState::Resolved {
-                subject,
-                relation,
-                direction,
-            },
+    fn state(&self, relation: Option<&RelationSlot>) -> OperandSlotState {
+        match (self.entity.resolved(), relation, self.direction) {
+            (Some(&subject), Some(_), Some(direction)) => {
+                OperandSlotState::Resolved { subject, direction }
+            }
             (subject, relation, direction) => {
                 let mut unresolved = UnresolvedSlots::default();
                 if subject.is_none() {
@@ -147,15 +147,85 @@ pub struct RecallTimeConstraint {
     pub record_as_of_unix_nanos: Option<u64>,
 }
 
-/// Shape clues guide evidence retrieval.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum RecallShape {
-    #[default]
-    Unknown,
-    List,
-    Count,
-    Intersection,
-    Temporal,
+/// The relation a cue asks about: every predicate its relation spans name,
+/// as spelled or as the space's lexical analyzer folds them. Structured lanes
+/// read each sense; at least one, at most [`MAX_RELATION_SENSES`], sorted,
+/// each once.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RelationSlot {
+    senses: Vec<PredicateId>,
+    tokens: Vec<Range<usize>>,
+}
+
+impl RelationSlot {
+    /// The slot of the senses every span of `matches` bound; `None` for no
+    /// sense or more than [`MAX_RELATION_SENSES`].
+    fn new(matches: &[CueMatch<PredicateId>]) -> Option<Self> {
+        let mut senses = Vec::new();
+        for (_, found) in matches {
+            match found {
+                SlotResolution::Unknown => {}
+                SlotResolution::Resolved(sense) => senses.push(*sense),
+                SlotResolution::Ambiguous(found) => senses.extend_from_slice(found),
+            }
+        }
+        senses.sort_unstable();
+        senses.dedup();
+        (!senses.is_empty() && senses.len() <= MAX_RELATION_SENSES).then(|| Self {
+            senses,
+            tokens: matches.iter().map(|(tokens, _)| tokens.clone()).collect(),
+        })
+    }
+
+    #[must_use]
+    pub fn senses(&self) -> &[PredicateId] {
+        &self.senses
+    }
+
+    /// Whether `predicate` is one of the slot's senses.
+    #[must_use]
+    pub fn contains(&self, predicate: PredicateId) -> bool {
+        self.senses.binary_search(&predicate).is_ok()
+    }
+
+    /// Zero-based cue tokens of each span that named a sense, in cue order.
+    #[must_use]
+    pub fn tokens(&self) -> &[Range<usize>] {
+        &self.tokens
+    }
+}
+
+/// The class a cue's answer belongs to: the first cue span, outside the
+/// subjects and the relation, that names one of the space's entity classes
+/// or hierarchies, and every class such spans name.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AnswerSlot {
+    head: Option<Range<usize>>,
+    head_terms: Vec<String>,
+    class: SlotResolution<AnswerTypeCandidate>,
+}
+
+impl AnswerSlot {
+    /// Zero-based cue tokens of the first span that named a class; `None`
+    /// when no span did.
+    #[must_use]
+    pub fn head(&self) -> Option<&Range<usize>> {
+        self.head.as_ref()
+    }
+
+    /// The head's words as the space's lexical analyzer folds them
+    /// (`["recip"]` for "recipes"), the form a class or relation key is
+    /// looked up under; empty without a head.
+    #[must_use]
+    pub fn head_terms(&self) -> &[String] {
+        &self.head_terms
+    }
+
+    /// The entity classes or hierarchies the cue's class spans name.
+    #[must_use]
+    pub fn class(&self) -> &SlotResolution<AnswerTypeCandidate> {
+        &self.class
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -239,13 +309,13 @@ impl SlotStop {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RecallSlots {
     subjects: Vec<SubjectOperand>,
-    relation: SlotResolution<PredicateId>,
-    answer_type: SlotResolution<AnswerTypeCandidate>,
+    relation: Option<RelationSlot>,
+    answer: AnswerSlot,
     time: SlotResolution<RecallTimeConstraint>,
     filter: RowPredicateSummary,
-    shape: RecallShape,
     status: RecallSlotStatus,
     probes: usize,
+    value_terms: Vec<String>,
 }
 
 impl RecallSlots {
@@ -253,13 +323,17 @@ impl RecallSlots {
     pub const fn unbound(filter: RowPredicateSummary) -> Self {
         Self {
             subjects: Vec::new(),
-            relation: SlotResolution::Unknown,
-            answer_type: SlotResolution::Unknown,
+            relation: None,
+            answer: AnswerSlot {
+                head: None,
+                head_terms: Vec::new(),
+                class: SlotResolution::Unknown,
+            },
             time: SlotResolution::Unknown,
             filter,
-            shape: RecallShape::Unknown,
             status: RecallSlotStatus::Unbound,
             probes: 0,
+            value_terms: Vec::new(),
         }
     }
 
@@ -268,14 +342,31 @@ impl RecallSlots {
         &self.subjects
     }
 
+    /// The senses the cue's relation spans name; `None` when no span of the
+    /// cue names a relation.
     #[must_use]
-    pub fn relation(&self) -> &SlotResolution<PredicateId> {
-        &self.relation
+    pub fn relation(&self) -> Option<&RelationSlot> {
+        self.relation.as_ref()
     }
 
     #[must_use]
+    pub fn answer(&self) -> &AnswerSlot {
+        &self.answer
+    }
+
+    /// The classes the cue's class spans bind.
+    #[must_use]
     pub fn answer_type(&self) -> &SlotResolution<AnswerTypeCandidate> {
-        &self.answer_type
+        self.answer.class()
+    }
+
+    /// The cue's words no slot bound — outside the subjects, the relation
+    /// and the class — as the space's lexical analyzer folds them, once
+    /// each, in cue order: the values a premise presupposes ("chocolate
+    /// cake" in "Did Joanna bake a chocolate cake?").
+    #[must_use]
+    pub fn value_terms(&self) -> &[String] {
+        &self.value_terms
     }
 
     #[must_use]
@@ -286,11 +377,6 @@ impl RecallSlots {
     #[must_use]
     pub fn filter(&self) -> RowPredicateSummary {
         self.filter
-    }
-
-    #[must_use]
-    pub fn shape(&self) -> RecallShape {
-        self.shape
     }
 
     #[must_use]
@@ -317,13 +403,13 @@ impl RecallSlots {
         if self.subjects.is_empty() {
             unresolved.0 |= UnresolvedSlots::SUBJECT;
         }
-        if self.relation.resolved().is_none() {
+        if self.relation.is_none() {
             unresolved.0 |= UnresolvedSlots::RELATION;
         }
         for subject in &self.subjects {
             if let OperandSlotState::RelevanceOnly {
                 unresolved: missing,
-            } = subject.state(&self.relation)
+            } = subject.state(self.relation.as_ref())
             {
                 unresolved.0 |= missing.0;
             }
@@ -331,17 +417,12 @@ impl RecallSlots {
         (unresolved.0 != 0).then_some(unresolved)
     }
 
+    /// The entity and role of the operand at `position` when it, the
+    /// relation and its direction are all bound.
     #[must_use]
-    pub fn resolved_operand(
-        &self,
-        position: usize,
-    ) -> Option<(EntityId, PredicateId, TraversalDirection)> {
-        match self.subjects.get(position)?.state(&self.relation) {
-            OperandSlotState::Resolved {
-                subject,
-                relation,
-                direction,
-            } => Some((subject, relation, direction)),
+    pub fn structured_operand(&self, position: usize) -> Option<(EntityId, TraversalDirection)> {
+        match self.subjects.get(position)?.state(self.relation.as_ref()) {
+            OperandSlotState::Resolved { subject, direction } => Some((subject, direction)),
             OperandSlotState::RelevanceOnly { .. } => None,
         }
     }
@@ -361,6 +442,21 @@ pub trait SlotInventory {
         span: &str,
         budget: &mut InventoryBudget,
     ) -> Result<InventoryMatch<PredicateId>, InventoryLookupError>;
+
+    /// The predicates whose label the space's lexical analyzer folds as it
+    /// folds `span`, so an inflected verb ("visited") names the relation it
+    /// inflects ("visit"). An inventory that holds its labels already folded
+    /// looks the folded span up as a label.
+    fn folded_relations(
+        &self,
+        span: &str,
+        budget: &mut InventoryBudget,
+    ) -> Result<InventoryMatch<PredicateId>, InventoryLookupError> {
+        match folded_label(span) {
+            Some(folded) => self.relations(&folded, budget),
+            None => Ok(InventoryMatch::Unknown),
+        }
+    }
 
     fn answer_types(
         &self,
@@ -384,11 +480,11 @@ pub trait SlotInventory {
     }
 }
 
-/// The space's lexical analyzer as a class-label fold: a label folds to its
+/// The space's lexical analyzer as a label fold: a label folds to its
 /// analyzed terms, the form a cue's words take in the lexical index.
-struct LexicalClassFold;
+struct LexicalFold;
 
-impl ClassLabelFold for LexicalClassFold {
+impl LabelFold for LexicalFold {
     fn analyzer(&self) -> &str {
         "lexical"
     }
@@ -415,6 +511,14 @@ impl SlotInventory for ScopedRecallInventory<'_> {
         self.lookup_predicates(span, budget)
     }
 
+    fn folded_relations(
+        &self,
+        span: &str,
+        budget: &mut InventoryBudget,
+    ) -> Result<InventoryMatch<PredicateId>, InventoryLookupError> {
+        self.lookup_folded_predicates(span, &LexicalFold, budget)
+    }
+
     fn answer_types(
         &self,
         span: &str,
@@ -428,7 +532,7 @@ impl SlotInventory for ScopedRecallInventory<'_> {
         span: &str,
         budget: &mut InventoryBudget,
     ) -> Result<InventoryMatch<AnswerTypeCandidate>, InventoryLookupError> {
-        self.lookup_folded_answer_types(span, &LexicalClassFold, budget)
+        self.lookup_folded_answer_types(span, &LexicalFold, budget)
     }
 }
 
@@ -494,16 +598,30 @@ impl<'a> RecallSlotInput<'a> {
 
         let mut budget =
             InventoryBudget::new(MAX_SPAN_BYTES, INVENTORY_PROBES, INVENTORY_CANDIDATES);
-        let bound_spans = self.resolve_spans(&cue, hint, &mut budget, bound.deadline());
+        let bound_spans = Binding {
+            input: self,
+            cue: &cue,
+            deadline: bound.deadline(),
+        }
+        .resolve(hint, &mut budget);
         slots.probes = INVENTORY_PROBES - budget.probes_left();
         let Some(resolved) = bound_spans? else {
             slots.status = RecallSlotStatus::InputLimit;
             return Ok(slots);
         };
-        slots.shape = cue.shape(resolved.subjects.len());
+        slots.value_terms = cue.terms_outside(resolved.bound);
         slots.subjects = resolved.subjects;
         slots.relation = resolved.relation;
-        slots.answer_type = resolved.answer_type;
+        slots.answer = AnswerSlot {
+            head_terms: resolved
+                .head
+                .as_ref()
+                .and_then(|head| cue.span(head))
+                .map(lexical_terms)
+                .unwrap_or_default(),
+            head: resolved.head,
+            class: resolved.class,
+        };
         slots.status = match resolved.stopped {
             Some((stage, stop)) => RecallSlotStatus::Partial { stage, stop },
             None => RecallSlotStatus::Complete,
@@ -520,31 +638,45 @@ impl<'a> RecallSlotInput<'a> {
             probe_allowance = INVENTORY_PROBES as u64,
             cue_words = cue.tokens.len() as u64,
             subjects = slots.subjects.len() as u64,
-            relation = slots.relation.resolved().is_some(),
+            relation_senses = slots
+                .relation
+                .as_ref()
+                .map_or(0, |relation| relation.senses.len()) as u64,
             "recall slots bound"
         );
         Ok(slots)
     }
+}
 
-    /// Bind subjects, then the relation, then the answer type, each over the
-    /// cue words the earlier stages left free. A stage the allowance or the
-    /// deadline stops leaves its slot unknown and ends binding; the stages
-    /// before it keep what they bound. `None` when the cue names more than
-    /// [`MAX_OPERANDS`] subjects.
-    fn resolve_spans(
+/// One cue's binding against the inventory, stage by stage.
+struct Binding<'b, 'a> {
+    input: &'b RecallSlotInput<'a>,
+    cue: &'b CueSpans,
+    deadline: Instant,
+}
+
+impl Binding<'_, '_> {
+    /// Bind subjects, then the relation, then the answer's class, each over
+    /// the cue words the earlier stages left free. The relation holds every
+    /// sense its spans name. A stage the allowance or the deadline stops
+    /// leaves its slot unknown and ends binding; the stages before it keep
+    /// what they bound. `None` when the cue names more than [`MAX_OPERANDS`]
+    /// subjects.
+    fn resolve(
         &self,
-        cue: &CueSpans,
         hint: &str,
         budget: &mut InventoryBudget,
-        deadline: Instant,
     ) -> Result<Option<ResolvedSpans>, InventoryLookupError> {
+        let inventory = self.input.inventory;
+        let deadline = self.deadline;
+        let cue = self.cue;
         let mut occupied = 0;
         let mut possessors: Vec<String> = Vec::new();
         let subject_spans = cue.find(&mut occupied, deadline, |span| {
-            match self.inventory.subjects(span, budget)? {
+            match inventory.subjects(span, budget)? {
                 InventoryMatch::Unknown => match without_clitic(span) {
                     Some(host) => {
-                        let found = self.inventory.subjects(host, budget)?;
+                        let found = inventory.subjects(host, budget)?;
                         if !matches!(found, InventoryMatch::Unknown) {
                             possessors.push(span.to_owned());
                         }
@@ -562,7 +694,7 @@ impl<'a> RecallSlotInput<'a> {
             stopped = Some((SlotStage::Subjects, SlotStop::Deadline));
             None
         } else {
-            match self.inventory.subjects(hint, budget) {
+            match inventory.subjects(hint, budget) {
                 Ok(InventoryMatch::Exhausted) | Err(InventoryLookupError::Exhausted) => {
                     stopped = Some((SlotStage::Subjects, SlotStop::WorkLimit));
                     None
@@ -582,66 +714,88 @@ impl<'a> RecallSlotInput<'a> {
             return Ok(None);
         }
 
-        let relation_spans = match stopped {
+        let relation = match stopped {
             None => {
                 let found = cue.find(&mut occupied, deadline, |span| {
-                    self.inventory.relations(span, budget)
+                    self.relation_senses(span, budget)
                 })?;
                 match found.stop {
                     Some(stop) => {
                         stopped = Some((SlotStage::Relation, stop));
-                        Vec::new()
+                        None
                     }
-                    None => found.matches,
+                    None => RelationSlot::new(&found.matches),
                 }
             }
-            Some(_) => Vec::new(),
+            Some(_) => None,
         };
-        let relation = merge_slots(&relation_spans);
-        let mut subjects: Vec<_> = subject_spans
+        let relation_tokens = relation.as_ref().map_or(&[][..], RelationSlot::tokens);
+        let subjects: Vec<_> = subject_spans
             .matches
             .into_iter()
             .map(|(tokens, entity)| SubjectOperand {
-                direction: relation
-                    .resolved()
-                    .and_then(|_| cue.direction(&tokens, &relation_spans)),
+                direction: cue.direction(&tokens, relation_tokens),
                 possessor: possessors
                     .iter()
                     .any(|span| Some(span.as_str()) == cue.span(&tokens)),
                 tokens: Some(tokens),
                 entity,
             })
+            .chain(hint.map(|entity| SubjectOperand {
+                entity,
+                tokens: None,
+                direction: relation.as_ref().map(|_| TraversalDirection::Outgoing),
+                possessor: false,
+            }))
             .collect();
-        subjects.extend(hint.map(|entity| SubjectOperand {
-            entity,
-            tokens: None,
-            direction: relation.resolved().map(|_| TraversalDirection::Outgoing),
-            possessor: false,
-        }));
-        let answer_type = match stopped {
+
+        let (head, class) = match stopped {
             None => {
                 let found = cue.find(&mut occupied, deadline, |span| {
-                    match self.inventory.answer_types(span, budget)? {
-                        InventoryMatch::Unknown => self.inventory.folded_answer_types(span, budget),
+                    match inventory.answer_types(span, budget)? {
+                        InventoryMatch::Unknown => inventory.folded_answer_types(span, budget),
                         found => Ok(found),
                     }
                 })?;
                 match found.stop {
                     Some(stop) => {
                         stopped = Some((SlotStage::AnswerType, stop));
-                        SlotResolution::Unknown
+                        (None, SlotResolution::Unknown)
                     }
-                    None => merge_slots(&found.matches),
+                    None => (
+                        found
+                            .matches
+                            .iter()
+                            .map(|(tokens, _)| tokens.clone())
+                            .min_by_key(|tokens| tokens.start),
+                        merge_slots(&found.matches),
+                    ),
                 }
             }
-            Some(_) => SlotResolution::Unknown,
+            Some(_) => (None, SlotResolution::Unknown),
         };
         Ok(Some(ResolvedSpans {
             subjects,
             relation,
-            answer_type,
+            head,
+            class,
+            bound: occupied,
             stopped,
         }))
+    }
+
+    /// The predicates `span` names: as spelled, then as the space's lexical
+    /// analyzer folds it ("visited" as "visit").
+    fn relation_senses(
+        &self,
+        span: &str,
+        budget: &mut InventoryBudget,
+    ) -> Result<InventoryMatch<PredicateId>, InventoryLookupError> {
+        let inventory = self.input.inventory;
+        match inventory.relations(span, budget)? {
+            InventoryMatch::Unknown => inventory.folded_relations(span, budget),
+            found => Ok(found),
+        }
     }
 }
 
@@ -751,10 +905,8 @@ impl SpelledRelation {
         if tokens.start < self.tokens.end && self.tokens.start < tokens.end {
             return None;
         }
-        self.cue.direction(
-            tokens,
-            &[(self.tokens.clone(), SlotResolution::<PredicateId>::Unknown)],
-        )
+        self.cue
+            .direction(tokens, std::slice::from_ref(&self.tokens))
     }
 }
 
@@ -762,7 +914,7 @@ impl SpelledRelation {
 /// answer type ("tournaments") is looked up as the label it inflects
 /// ("tournament"). `None` when the analyzer leaves the span as it is.
 fn folded_label(span: &str) -> Option<String> {
-    let folded = LexicalClassFold.fold(span);
+    let folded = LexicalFold.fold(span);
     (!folded.is_empty() && folded != span).then_some(folded)
 }
 
@@ -784,8 +936,11 @@ fn without_clitic(span: &str) -> Option<&str> {
 
 struct ResolvedSpans {
     subjects: Vec<SubjectOperand>,
-    relation: SlotResolution<PredicateId>,
-    answer_type: SlotResolution<AnswerTypeCandidate>,
+    relation: Option<RelationSlot>,
+    head: Option<Range<usize>>,
+    class: SlotResolution<AnswerTypeCandidate>,
+    /// The words a slot bound, as a word mask.
+    bound: u64,
     stopped: Option<(SlotStage, SlotStop)>,
 }
 
@@ -875,15 +1030,15 @@ impl CueSpans {
         let mut stop = None;
         'spans: for len in (1..=self.tokens.len().min(MAX_SPAN_TOKENS)).rev() {
             for start in 0..=self.tokens.len() - len {
-                let mask = ((1_u64 << len) - 1) << start;
-                if *occupied & mask != 0 {
+                let end = start + len;
+                let words = mask(&(start..end));
+                if *occupied & words != 0 {
                     continue;
                 }
                 if past(deadline) {
                     stop = Some(SlotStop::Deadline);
                     break 'spans;
                 }
-                let end = start + len;
                 let span =
                     trim_outer(&self.text[self.tokens[start].start..self.tokens[end - 1].end]);
                 if span.len() > MAX_SPAN_BYTES {
@@ -898,7 +1053,7 @@ impl CueSpans {
                     Err(error) => return Err(error),
                 };
                 if !matches!(slot, SlotResolution::Unknown) {
-                    *occupied |= mask;
+                    *occupied |= words;
                     matches.push((start..end, slot));
                 }
             }
@@ -910,10 +1065,10 @@ impl CueSpans {
     fn direction(
         &self,
         subject: &Range<usize>,
-        relations: &[CueMatch<PredicateId>],
+        relations: &[Range<usize>],
     ) -> Option<TraversalDirection> {
         let mut nearest: Option<(usize, Option<TraversalDirection>)> = None;
-        for (relation, _) in relations {
+        for relation in relations {
             // In infix cues the left operand is outgoing and the right operand is incoming.
             // A label followed by "of" identifies its outgoing operand.
             let (distance, direction) = if subject.end <= relation.start {
@@ -946,33 +1101,24 @@ impl CueSpans {
         self.text.get(first.start..last.end).map(trim_outer)
     }
 
+    /// The words outside the `bound` word mask, each as the space's lexical
+    /// analyzer folds it, once each, in cue order.
+    fn terms_outside(&self, bound: u64) -> Vec<String> {
+        let mut terms: Vec<String> = Vec::new();
+        for position in (0..self.tokens.len()).filter(|position| bound & bit(*position) == 0) {
+            for term in lexical_terms(self.word(position).unwrap_or_default()) {
+                if !terms.contains(&term) {
+                    terms.push(term);
+                }
+            }
+        }
+        terms
+    }
+
     fn word(&self, position: usize) -> Option<&str> {
         self.tokens
             .get(position)
             .map(|span| trim_outer(&self.text[span.clone()]))
-    }
-
-    fn words(&self) -> impl Iterator<Item = &str> {
-        (0..self.tokens.len()).filter_map(|position| self.word(position))
-    }
-
-    fn shape(&self, operands: usize) -> RecallShape {
-        if (self.word(0) == Some("how") && self.word(1) == Some("many") && self.tokens.len() > 2)
-            || (self.word(0) == Some("count") && self.tokens.len() > 1)
-        {
-            RecallShape::Count
-        } else if operands > 1 && self.words().any(|word| word == "both") {
-            RecallShape::Intersection
-        } else if matches!(self.word(0), Some("list" | "enumerate")) {
-            RecallShape::List
-        } else if self
-            .words()
-            .any(|word| matches!(word, "before" | "after" | "during" | "when"))
-        {
-            RecallShape::Temporal
-        } else {
-            RecallShape::Unknown
-        }
     }
 }
 
@@ -981,12 +1127,16 @@ fn past(deadline: Instant) -> bool {
 }
 
 /// An exhausted lookup supplies no candidate, so it reads as unknown.
-fn into_slot<T>(found: InventoryMatch<T>) -> SlotResolution<T> {
-    match found {
-        InventoryMatch::Unknown | InventoryMatch::Exhausted => SlotResolution::Unknown,
-        InventoryMatch::Unique(value) => SlotResolution::Resolved(value),
-        InventoryMatch::Ambiguous(values) => SlotResolution::Ambiguous(values),
-    }
+/// The bit of the word at `position`; none past the mask's width.
+fn bit(position: usize) -> u64 {
+    1_u64.checked_shl(position as u32).unwrap_or(0)
+}
+
+/// The mask of the words over `tokens`.
+fn mask(tokens: &Range<usize>) -> u64 {
+    tokens
+        .clone()
+        .fold(0, |mask, position| mask | bit(position))
 }
 
 fn merge_slots<T: Copy + Ord>(matches: &[CueMatch<T>]) -> SlotResolution<T> {
@@ -1007,6 +1157,14 @@ fn merge_slots<T: Copy + Ord>(matches: &[CueMatch<T>]) -> SlotResolution<T> {
     }
 }
 
+fn into_slot<T>(found: InventoryMatch<T>) -> SlotResolution<T> {
+    match found {
+        InventoryMatch::Unknown | InventoryMatch::Exhausted => SlotResolution::Unknown,
+        InventoryMatch::Unique(value) => SlotResolution::Resolved(value),
+        InventoryMatch::Ambiguous(values) => SlotResolution::Ambiguous(values),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::ops::Range;
@@ -1014,10 +1172,10 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        folded_label, without_clitic, AnswerTypeCandidate, ClassLabelFold, InventoryBudget,
-        InventoryLookupError, InventoryMatch, LexicalClassFold, RecallSlotInput, RecallSlotStatus,
-        SlotInventory, SlotResolution, SlotStage, SlotStop, SpelledRelation, SubjectOperand,
-        TraversalDirection, INVENTORY_PROBES,
+        folded_label, without_clitic, AnswerTypeCandidate, InventoryBudget, InventoryLookupError,
+        InventoryMatch, LabelFold, LexicalFold, RecallSlotInput, RecallSlotStatus, SlotInventory,
+        SlotResolution, SlotStage, SlotStop, SpelledRelation, SubjectOperand, TraversalDirection,
+        INVENTORY_PROBES,
     };
     use crate::query::{BoundQuery, QueryScope, RowPredicateSummary};
     use brain_core::{EntityId, PredicateId, SpaceId};
@@ -1120,8 +1278,8 @@ mod tests {
         assert_eq!(slots.status(), RecallSlotStatus::Complete);
         assert_eq!(subjects(&slots), [Some(NATE), Some(JOANNA)]);
         assert_eq!(
-            slots.relation(),
-            &SlotResolution::Resolved(PredicateId::from(SIGN_UP_FOR))
+            slots.relation().map(super::RelationSlot::senses),
+            Some(&[PredicateId::from(SIGN_UP_FOR)][..])
         );
         assert!(slots.probes_used() < 400, "{} probes", slots.probes_used());
     }
@@ -1143,7 +1301,7 @@ mod tests {
             }
         );
         assert_eq!(subjects(&slots), [Some(NATE), Some(JOANNA)]);
-        assert_eq!(slots.relation(), &SlotResolution::Unknown);
+        assert_eq!(slots.relation(), None);
         assert_eq!(slots.answer_type(), &SlotResolution::Unknown);
         assert_eq!(slots.probes_used(), INVENTORY_PROBES);
         assert!(!slots.has_structured_match());
@@ -1162,7 +1320,7 @@ mod tests {
 
     #[test]
     fn the_lexical_class_fold_meets_a_plural_with_the_class_it_inflects_and_no_other() {
-        let fold = |label: &str| LexicalClassFold.fold(label);
+        let fold = |label: &str| LexicalFold.fold(label);
         for (plural, class) in [
             ("parties", "party"),
             ("paintings", "painting"),
@@ -1243,11 +1401,11 @@ mod tests {
             budget: &mut InventoryBudget,
         ) -> Result<InventoryMatch<AnswerTypeCandidate>, InventoryLookupError> {
             budget.probe()?;
-            let folded = LexicalClassFold.fold(span);
+            let folded = LexicalFold.fold(span);
             Ok(Self::found(
                 self.classes
                     .iter()
-                    .filter(|(label, _)| LexicalClassFold.fold(label) == folded)
+                    .filter(|(label, _)| LexicalFold.fold(label) == folded)
                     .map(|(_, id)| *id)
                     .collect(),
             ))
@@ -1369,5 +1527,204 @@ mod tests {
             possessor: false,
         };
         assert_eq!(relation.direction(&hint), None);
+    }
+
+    const PRIYA: EntityId = EntityId::from_bytes([6; 16]);
+    const WEBER: EntityId = EntityId::from_bytes([7; 16]);
+    const RECIPE_CLASS: u32 = 44;
+    const SERVICE_CLASS: u32 = 43;
+    const DRUG_CLASS: u32 = 45;
+
+    /// A space whose relations are stored under their base labels, some with
+    /// several senses, beside a space written in German about prescriptions.
+    struct Vocabulary;
+
+    impl Vocabulary {
+        const CLASSES: [(&'static str, u32); 3] = [
+            ("recipe", RECIPE_CLASS),
+            ("service", SERVICE_CLASS),
+            ("medikament", DRUG_CLASS),
+        ];
+
+        fn senses(label: &str) -> &'static [u32] {
+            match label {
+                "win" => &[11, 12],
+                "make" => &[21, 22, 23],
+                "deploy" => &[51],
+                "cook" => &[61],
+                "play" => &[81],
+                "verschrieben" => &[101],
+                _ => &[],
+            }
+        }
+    }
+
+    impl SlotInventory for Vocabulary {
+        fn subjects(
+            &self,
+            span: &str,
+            budget: &mut InventoryBudget,
+        ) -> Result<InventoryMatch<EntityId>, InventoryLookupError> {
+            budget.probe()?;
+            Ok(match span {
+                "nate" => InventoryMatch::Unique(NATE),
+                "joanna" => InventoryMatch::Unique(JOANNA),
+                "priya" => InventoryMatch::Unique(PRIYA),
+                "frau weber" => InventoryMatch::Unique(WEBER),
+                _ => InventoryMatch::Unknown,
+            })
+        }
+
+        fn relations(
+            &self,
+            span: &str,
+            budget: &mut InventoryBudget,
+        ) -> Result<InventoryMatch<PredicateId>, InventoryLookupError> {
+            budget.probe()?;
+            let mut ids: Vec<PredicateId> = Self::senses(span)
+                .iter()
+                .map(|id| PredicateId::from(*id))
+                .collect();
+            Ok(match ids.len() {
+                0 => InventoryMatch::Unknown,
+                1 => InventoryMatch::Unique(ids.remove(0)),
+                _ => InventoryMatch::Ambiguous(ids),
+            })
+        }
+
+        fn answer_types(
+            &self,
+            span: &str,
+            budget: &mut InventoryBudget,
+        ) -> Result<InventoryMatch<AnswerTypeCandidate>, InventoryLookupError> {
+            budget.probe()?;
+            Ok(
+                match Self::CLASSES.iter().find(|(label, _)| *label == span) {
+                    Some((_, id)) => InventoryMatch::Unique(AnswerTypeCandidate::EntityType(
+                        brain_core::EntityTypeId::from(*id),
+                    )),
+                    None => InventoryMatch::Unknown,
+                },
+            )
+        }
+
+        fn folded_answer_types(
+            &self,
+            span: &str,
+            budget: &mut InventoryBudget,
+        ) -> Result<InventoryMatch<AnswerTypeCandidate>, InventoryLookupError> {
+            let folded = LexicalFold.fold(span);
+            for (label, _) in Self::CLASSES {
+                if LexicalFold.fold(label) == folded {
+                    return self.answer_types(label, budget);
+                }
+            }
+            budget.probe()?;
+            Ok(InventoryMatch::Unknown)
+        }
+    }
+
+    fn relation(cue: &str) -> Vec<u32> {
+        bind(&Vocabulary, cue)
+            .relation()
+            .map(|relation| relation.senses().iter().map(|id| id.raw()).collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn an_inflected_verb_binds_the_relation_its_stored_label_folds_with() {
+        for (cue, senses) in [
+            ("Which services has Priya deployed?", &[51][..]),
+            ("Priya deploys the billing service", &[51]),
+            ("Joanna cooked dinner for Nate", &[61]),
+        ] {
+            assert_eq!(relation(cue), senses, "{cue}");
+        }
+    }
+
+    #[test]
+    fn a_verb_no_stored_relation_folds_with_binds_no_relation() {
+        for cue in ["Where did Priya travel last spring?", "Nate went hiking"] {
+            assert!(relation(cue).is_empty(), "{cue}");
+        }
+    }
+
+    #[test]
+    fn every_sense_the_cue_spans_name_is_one_bound_relation() {
+        assert_eq!(relation("Did Nate make it?"), [21, 22, 23]);
+        let slots = bind(&Vocabulary, "Did Nate play and win the final?");
+        let relation = slots.relation().expect("two spans name relations");
+        assert_eq!(
+            relation.senses(),
+            [11, 12, 81].map(PredicateId::from),
+            "the senses of both spans, once each"
+        );
+        assert_eq!(relation.tokens(), [2..3, 4..5]);
+        assert_eq!(
+            slots.subjects()[0].direction(),
+            Some(TraversalDirection::Outgoing)
+        );
+    }
+
+    #[test]
+    fn the_answer_class_is_the_first_span_naming_a_class_and_its_terms_fold() {
+        let slots = bind(&Vocabulary, "Which recipes did Joanna cook?");
+        assert_eq!(
+            slots.answer_type(),
+            &SlotResolution::Resolved(AnswerTypeCandidate::EntityType(
+                brain_core::EntityTypeId::from(RECIPE_CLASS)
+            ))
+        );
+        assert_eq!(slots.answer().head(), Some(&(1..2)));
+        assert_eq!(slots.answer().head_terms(), ["recip"]);
+        let slots = bind(&Vocabulary, "What did Joanna cook?");
+        assert_eq!(slots.answer().head(), None);
+        assert!(slots.answer().head_terms().is_empty());
+    }
+
+    #[test]
+    fn value_terms_are_the_cue_words_no_slot_bound_folded_once_each() {
+        let slots = bind(
+            &Vocabulary,
+            "Joanna cooked a chocolate cake, a chocolate tart",
+        );
+        let terms = slots.value_terms();
+        for term in ["chocol", "cake", "tart"] {
+            assert!(
+                terms.iter().any(|found| found == term),
+                "{term} in {terms:?}"
+            );
+        }
+        assert!(!terms
+            .iter()
+            .any(|found| found == "joanna" || found == "cook"));
+        assert_eq!(
+            terms.iter().filter(|found| *found == "chocol").count(),
+            1,
+            "{terms:?}"
+        );
+    }
+
+    #[test]
+    fn a_cue_in_any_language_binds_holder_relation_and_class_from_the_spaces_vocabulary() {
+        let slots = bind(
+            &Vocabulary,
+            "Welche Medikament wurden Frau Weber verschrieben?",
+        );
+        assert_eq!(subjects(&slots), [Some(WEBER)]);
+        assert_eq!(
+            relation("Welche Medikament wurden Frau Weber verschrieben?"),
+            [101]
+        );
+        assert_eq!(
+            slots.answer_type(),
+            &SlotResolution::Resolved(AnswerTypeCandidate::EntityType(
+                brain_core::EntityTypeId::from(DRUG_CLASS)
+            ))
+        );
+        assert!(
+            crate::plan::recall::AggregateOperator::plan(&slots).is_some(),
+            "a bound holder and keys plan the facet reads, whatever the language"
+        );
     }
 }

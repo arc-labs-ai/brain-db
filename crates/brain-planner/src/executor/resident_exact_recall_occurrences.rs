@@ -1105,8 +1105,8 @@ where
         let entity = match &walker.mode {
             WalkMode::Structured => input
                 .slots
-                .resolved_operand(position)
-                .map(|(entity, _, direction)| (entity, Some(direction))),
+                .structured_operand(position)
+                .map(|(entity, direction)| (entity, Some(direction))),
             WalkMode::RelevanceOnly(_) => operand.entity().resolved().map(|&entity| (entity, None)),
         };
         if let Some(key @ (entity, _)) = entity.filter(|key| !entities.contains(key)) {

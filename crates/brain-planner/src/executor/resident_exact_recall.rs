@@ -49,8 +49,8 @@ use crate::executor::{
     TraceLimits, TraceRow,
 };
 use crate::plan::recall::{
-    AnswerTypeCandidate, RankedRecallWork, RecallShape, RecallSlotStatus, RecallSlots,
-    SlotResolution, StatementKindBudgets, TraversalDirection,
+    AggregateOperator, AnswerTypeCandidate, RankedRecallWork, RecallSlotStatus, RecallSlots,
+    RelationSlot, SlotResolution, StatementKindBudgets, TraversalDirection,
 };
 use crate::query::{
     AccessStrategy, ClaimLane, Estimate, ExactRecallPlan, OperatorBudget, OperatorMetrics,
@@ -4130,6 +4130,16 @@ fn slot_resolution<T, U>(
     }
 }
 
+/// The relation slot as the trace reports it: one sense resolved, several
+/// as their candidates.
+fn relation_resolution(slots: &RecallSlots) -> SlotResolution<PredicateId> {
+    match slots.relation().map(RelationSlot::senses) {
+        None | Some([]) => SlotResolution::Unknown,
+        Some([sense]) => SlotResolution::Resolved(*sense),
+        Some(senses) => SlotResolution::Ambiguous(senses.to_vec()),
+    }
+}
+
 fn record_slots(trace: &mut RecallTraceSink, slots: &RecallSlots) {
     if slots.status() == RecallSlotStatus::Unbound {
         return;
@@ -4149,7 +4159,7 @@ fn record_slots(trace: &mut RecallTraceSink, slots: &RecallSlots) {
         }));
     }
     trace.record(TraceRow::Slot(RecallTraceSlot::Relation {
-        resolution: slot_resolution(slots.relation(), |id| id.raw()),
+        resolution: slot_resolution(&relation_resolution(slots), |id| id.raw()),
     }));
     trace.record(TraceRow::Slot(RecallTraceSlot::AnswerType {
         resolution: slot_resolution(slots.answer_type(), |kind| match kind {
@@ -4163,16 +4173,13 @@ fn record_slots(trace: &mut RecallTraceSink, slots: &RecallSlots) {
             until_unix_nanos: time.record_as_of_unix_nanos,
         }),
     }));
-    let shape = match slots.shape() {
-        RecallShape::List => Some(WantWire::Set),
-        RecallShape::Count => Some(WantWire::Scalar),
-        RecallShape::Unknown | RecallShape::Intersection | RecallShape::Temporal => None,
+    let resolution = match AggregateOperator::plan(slots) {
+        Some(_) => RecallTraceSlotResolution::Resolved {
+            value: WantWire::Set,
+        },
+        None => RecallTraceSlotResolution::Unknown,
     };
-    trace.record(TraceRow::Slot(RecallTraceSlot::Shape {
-        resolution: shape.map_or(RecallTraceSlotResolution::Unknown, |value| {
-            RecallTraceSlotResolution::Resolved { value }
-        }),
-    }));
+    trace.record(TraceRow::Slot(RecallTraceSlot::Shape { resolution }));
 }
 
 fn record_work(

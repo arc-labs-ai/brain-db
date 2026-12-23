@@ -632,8 +632,8 @@ impl Elements {
         evidence: &[Evidence],
         answering: bool,
     ) -> Self {
-        let (relation, spellings) = match slots.relation().resolved() {
-            Some(relation) => (vec![*relation], Vec::new()),
+        let (relation, spellings) = match slots.relation() {
+            Some(relation) => (relation.senses().to_vec(), Vec::new()),
             None => {
                 let mut relation = Vec::new();
                 let mut spellings = Vec::new();
@@ -1094,7 +1094,7 @@ fn subject_role(
             }
         }
     };
-    if slots.relation().resolved().is_some() {
+    if slots.relation().is_some() {
         for operand in slots.subjects() {
             hold(operand.direction(), operand);
         }

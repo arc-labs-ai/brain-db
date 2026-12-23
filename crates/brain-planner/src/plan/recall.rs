@@ -16,9 +16,9 @@ pub use aggregate::{
     AggregateKey, AggregateOperator, FacetRead, MAX_AGGREGATE_HOLDERS, MAX_AGGREGATE_KEYS,
 };
 pub use slots::{
-    text_subjects, AnswerTypeCandidate, RecallShape, RecallSlotInput, RecallSlotStatus,
-    RecallSlots, RecallTimeConstraint, ScopedRecallInventory, SlotInventory, SlotResolution,
-    SlotStage, SlotStop, SpelledRelation, SubjectOperand, TraversalDirection,
+    text_subjects, AnswerSlot, AnswerTypeCandidate, RecallSlotInput, RecallSlotStatus, RecallSlots,
+    RecallTimeConstraint, RelationSlot, ScopedRecallInventory, SlotInventory, SlotResolution,
+    SlotStage, SlotStop, SpelledRelation, SubjectOperand, TraversalDirection, MAX_RELATION_SENSES,
 };
 
 pub use crate::recall_limits::{

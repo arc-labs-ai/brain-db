@@ -79,11 +79,7 @@ pub fn reverse_candidates(
     admitted_budget: ReverseWorkBudget,
     trace: Option<&mut RecallTraceSink>,
 ) -> RecordsResult<ReverseLaneOutput> {
-    let Some(&predicate) = slots
-        .relation()
-        .resolved()
-        .filter(|_| slots.has_structured_match())
-    else {
+    let Some(relation) = slots.relation().filter(|_| slots.has_structured_match()) else {
         disposition(trace, Err(RecallTraceRefusal::UnresolvedSlot));
         return Ok(ReverseLaneOutput::default());
     };
@@ -91,7 +87,7 @@ pub fn reverse_candidates(
     let mut lane = ReverseLane {
         read,
         slots,
-        predicate,
+        predicate: relation.senses()[0],
         time: slots.time().resolved().copied().unwrap_or_default(),
         memories: read.transaction().open_table(MEMORIES_TABLE)?,
         texts: read.source_text_reader()?,
@@ -100,14 +96,22 @@ pub fn reverse_candidates(
         seen: HashSet::new(),
         trace,
     };
-    for (subject, object) in fact_constraints(slots) {
+    // Every sense of the cue's verb is read under the one admitted budget.
+    let constraints = fact_constraints(slots);
+    for &sense in relation.senses() {
         if lane.work.first_stop().is_some() {
             break;
         }
-        lane.facts(subject, object)?;
-    }
-    if read.graph_enabled() && lane.work.first_stop().is_none() {
-        lane.relations()?;
+        lane.predicate = sense;
+        for (subject, object) in &constraints {
+            if lane.work.first_stop().is_some() {
+                break;
+            }
+            lane.facts(*subject, *object)?;
+        }
+        if read.graph_enabled() && lane.work.first_stop().is_none() {
+            lane.relations()?;
+        }
     }
     let remaining = lane.work.remaining();
     let first_stop = lane.work.first_stop();

@@ -519,3 +519,54 @@ fn a_holder_past_the_row_budget_gets_a_truncated_facet_with_a_lower_bound_and_an
         );
     });
 }
+
+#[test]
+fn a_holder_with_several_values_gets_a_facet_and_a_holder_with_one_gets_none_in_any_language() {
+    run_in_glommio(|| async {
+        let corpus = Corpus::new();
+        let space = corpus.0.space;
+        let drugs = ["Metformin", "Ramipril", "Atorvastatin"];
+        let sources: Vec<MemoryId> = drugs
+            .iter()
+            .map(|drug| corpus.seed(&format!("Frau Weber wurde {drug} verschrieben."), 7))
+            .collect();
+        let single = corpus.seed("Herr Braun wurde Ibuprofen verschrieben.", 8);
+        let db = redb::Database::open(corpus.0.paths.records()).unwrap();
+        let txn = StatementWriteTransaction::begin(&db, None).unwrap();
+        let prescribed = Corpus::predicate(&txn, corpus.scope(space), "verschrieben");
+        let weber = corpus.entity(&txn, space, "Frau Weber", sources[0]);
+        for (drug, source) in drugs.iter().zip(&sources) {
+            corpus.mention(&txn, weber, *source, "Frau Weber");
+            corpus.fact(&txn, weber, prescribed, *source, drug);
+        }
+        let braun = corpus.entity(&txn, space, "Herr Braun", single);
+        corpus.mention(&txn, braun, single, "Herr Braun");
+        corpus.fact(&txn, braun, prescribed, single, "Ibuprofen");
+        txn.commit().unwrap();
+        drop(db);
+
+        let frame = corpus
+            .recall(
+                request("Welche Medikamente wurden Frau Weber verschrieben?", ""),
+                None,
+            )
+            .await
+            .unwrap();
+        let facet = facet(&frame, weber, FacetKeyKindWire::Relation, "verschrieben")
+            .expect("a holder's several values under the bound relation are a facet");
+        assert_eq!(facet.total(), 3);
+        assert_eq!(facet.members().len(), 3);
+
+        let frame = corpus
+            .recall(
+                request("Welche Medikamente wurden Herr Braun verschrieben?", ""),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            frame.facets.is_empty(),
+            "a holder's one value is an answer, not a set"
+        );
+    });
+}
