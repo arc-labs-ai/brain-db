@@ -115,10 +115,12 @@ async fn a_turn_of_another_session_is_never_offered_and_its_name_never_binds() {
         "another session's turn is not this memory's context"
     );
     let object = object_of(&mut lab, written.memory).await;
-    assert!(
-        object.is_none(),
-        "a name nothing offered spells is never the pronoun's referent: {object:?}"
+    assert_eq!(
+        object,
+        Some(json!({"literal": "her"})),
+        "a name nothing offered spells is never the pronoun's referent; the pro-form keeps its words"
     );
+    assert!(lab.entities_named("Shelly").await.is_empty());
     assert!(lab.entities_named("her").await.is_empty());
     assert!(
         written.extracted().is_some(),
