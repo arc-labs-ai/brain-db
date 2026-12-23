@@ -85,7 +85,6 @@ const GRACE: u64 = 3_600_000_000_000;
 /// Confidence floor below which an emptied-evidence statement tombstones.
 /// Positive, so a sole-evidence FORGET always tombstones (never
 /// kept-stale) — keeping the round-trip's two outcomes crisp.
-const THRESHOLD: f32 = 0.2;
 /// Every evidence entry carries this confidence — homogeneous so the
 /// aggregate is order-independent.
 const EV_CONF: f32 = 0.9;
@@ -291,7 +290,7 @@ fn soft_forget(db: &MetadataDb, mem: MemoryId) {
         grace_expiry_unix_nanos: NOW + GRACE,
     });
     let wtxn = db.statement_write_txn().unwrap();
-    cascade_forget_to_statements(&wtxn, mem, THRESHOLD, BATCH, NOW, undo).unwrap();
+    cascade_forget_to_statements(&wtxn, mem, BATCH, NOW, undo).unwrap();
     cascade_forget_to_edges(&wtxn, scope(), mem, NOW, undo).unwrap();
     wtxn.commit().unwrap();
 }
@@ -299,7 +298,7 @@ fn soft_forget(db: &MetadataDb, mem: MemoryId) {
 /// Hard FORGET `mem`: same cascade with `undo: None` — no undo log.
 fn hard_forget(db: &MetadataDb, mem: MemoryId) {
     let wtxn = db.statement_write_txn().unwrap();
-    cascade_forget_to_statements(&wtxn, mem, THRESHOLD, BATCH, NOW, None).unwrap();
+    cascade_forget_to_statements(&wtxn, mem, BATCH, NOW, None).unwrap();
     cascade_forget_to_edges(&wtxn, scope(), mem, NOW, None).unwrap();
     wtxn.commit().unwrap();
 }

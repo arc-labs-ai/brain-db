@@ -10,7 +10,6 @@ use brain_storage::recovery::MetadataSinkError;
 use brain_storage::wal::payload::ReclaimPayload;
 use redb::ReadableTable;
 
-use crate::cascade::DEFAULT_CASCADE_CONFIDENCE_THRESHOLD;
 use crate::db::MetadataDb;
 use crate::evidence_reclaim::{
     read_statement_evidence_entries_w, remove_evidence_memory, rescore_after_evidence_removal,
@@ -279,7 +278,6 @@ fn strip_evidence_rows(
                         &mut row,
                         &surviving,
                         at_unix_nanos,
-                        DEFAULT_CASCADE_CONFIDENCE_THRESHOLD,
                     ));
                     statements
                         .put_graph_row(statement_id, &row)

@@ -1429,11 +1429,10 @@ fn read_str(v: &Value, key: &str) -> Option<String> {
 /// Confidence assigned to an item when the LLM omits the (required)
 /// `confidence` field. Deliberately low: an unstated confidence is low trust,
 /// so the operator's `confidence_threshold` (default 0.7) decides retention
-/// rather than the model getting the benefit of the doubt. It sits below
-/// `RETRACT_MIN_CONFIDENCE` (0.7, in the worker) so a defaulted confidence can
-/// never, on its own, drive a destructive retraction. Consistent with the
-/// other tiers, which assign fixed conservative confidences (pattern 0.7,
-/// temporal/classifier 0.6) rather than 1.0.
+/// rather than the model getting the benefit of the doubt. A retraction is
+/// never projected on a defaulted confidence: it requires a stated one.
+/// Consistent with the other tiers, which assign fixed conservative
+/// confidences (pattern 0.7, temporal/classifier 0.6) rather than 1.0.
 const DEFAULT_MISSING_CONFIDENCE: f32 = 0.5;
 
 /// The LLM-emitted confidence when the model explicitly stated one, or `None`

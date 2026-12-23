@@ -9,10 +9,10 @@
 //!    `1 - prod(1 - c_i * decay(age_i, kind))`. Surviving evidence that
 //!    carries no per-entry confidence (`confidence_milli == 0`) leaves
 //!    the statement at the confidence its writer set.
-//! 3. If the evidence list becomes empty the statement's confidence is
-//!    forced to `0.0`, which is below every threshold above zero: with
-//!    the default threshold the row is tombstoned with reason
-//!    `SourceMemoryForgotten` and the orphaned overflow row reclaimed.
+//! 3. A statement stands while it holds at least one evidence entry. When
+//!    the list becomes empty its confidence is `0.0`, the row is tombstoned
+//!    with reason `SourceMemoryForgotten` and the orphaned overflow row is
+//!    reclaimed.
 //!
 //! ## Scope notes
 //!
@@ -67,13 +67,6 @@ use crate::tables::statement::{
     EvidenceEntryRow, EvidenceOverflow, OpenStatementRows, StatementMetadata,
     EVIDENCE_OVERFLOW_TABLE, STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_BY_OCCURRED_TABLE,
 };
-
-/// Confidence threshold below which a statement that loses its only
-/// piece of evidence is tombstoned. Any threshold above zero tombstones
-/// such a statement, because losing the last evidence entry forces its
-/// confidence to `0.0`. The grouped FORGET cascade uses this threshold
-/// in the same transaction as the memory tombstone.
-pub const DEFAULT_CASCADE_CONFIDENCE_THRESHOLD: f32 = 0.2;
 
 /// How long a soft FORGET stays reversible, in Unix timestamp nanoseconds.
 /// A restore within this window brings back the memory and reverses its cascade.
@@ -136,9 +129,6 @@ pub struct UndoWriteCtx {
 pub enum CascadeOutcome {
     /// Evidence list shrank; statement kept.
     EvidenceDropped { new_confidence: f32 },
-    /// Evidence became empty and the caller's threshold is zero, so the
-    /// row is kept at confidence `0.0` with stale-evidence semantics.
-    KeptStaleEvidence { confidence: f32 },
     /// Tombstoned with reason `SourceMemoryForgotten`.
     Tombstoned,
     /// The statement did not reference this memory.
@@ -175,10 +165,6 @@ pub struct CascadeSummary {
     /// evidence, in the order the cascade changed them. Each stays current
     /// with a shorter source list.
     pub evidence_dropped: Vec<brain_core::StatementId>,
-    /// Statements whose evidence emptied but that were kept rather than
-    /// tombstoned. Only reachable with a zero `confidence_threshold`,
-    /// which production does not use.
-    pub kept_stale: u64,
     /// The statements this cascade tombstoned, in the order it tombstoned them.
     /// A tombstoned statement stops being current, so a caller holding
     /// per-statement index state — the question-bridge pool — retires exactly
@@ -194,13 +180,11 @@ pub struct CascadeSummary {
 /// memories don't produce an unbounded wtxn. Statements past the cap
 /// are left untouched: the scan stops and nothing resumes it.
 ///
-/// A statement whose evidence list empties is kept only when
-/// `confidence_threshold` is zero; otherwise it is tombstoned with
-/// reason `SourceMemoryForgotten`.
+/// A statement whose evidence list empties is tombstoned with reason
+/// `SourceMemoryForgotten`; one that keeps any evidence stays current.
 pub fn cascade_forget_to_statements(
     wtxn: &StatementWriteTransaction,
     memory_id: MemoryId,
-    confidence_threshold: f32,
     batch_cap: usize,
     now_unix_nanos: u64,
     undo: Option<UndoWriteCtx>,
@@ -232,7 +216,6 @@ pub fn cascade_forget_to_statements(
         wtxn,
         affected,
         memory_bytes,
-        confidence_threshold,
         now_unix_nanos,
         undo,
         &mut summary,
@@ -250,7 +233,6 @@ pub fn cascade_forget_to_cited_statements(
     wtxn: &StatementWriteTransaction,
     scope: RowScope,
     memory_id: MemoryId,
-    confidence_threshold: f32,
     now_unix_nanos: u64,
     undo: Option<UndoWriteCtx>,
 ) -> Result<CascadeSummary, StatementOpError> {
@@ -296,7 +278,6 @@ pub fn cascade_forget_to_cited_statements(
         wtxn,
         affected,
         memory_bytes,
-        confidence_threshold,
         now_unix_nanos,
         undo,
         &mut summary,
@@ -371,7 +352,6 @@ fn cascade_affected_statements(
     wtxn: &StatementWriteTransaction,
     affected: Vec<AffectedStatement>,
     memory_bytes: [u8; 16],
-    confidence_threshold: f32,
     now_unix_nanos: u64,
     undo: Option<UndoWriteCtx>,
     summary: &mut CascadeSummary,
@@ -403,12 +383,7 @@ fn cascade_affected_statements(
             wtxn.set_statement_evidence(&row, memory_bytes, false)?;
             let entries: Vec<EvidenceEntry> =
                 remaining.iter().map(EvidenceEntryRow::to_entry).collect();
-            let effects = rescore_after_evidence_removal(
-                &mut row,
-                &entries,
-                now_unix_nanos,
-                confidence_threshold,
-            );
+            let effects = rescore_after_evidence_removal(&mut row, &entries, now_unix_nanos);
             let will_tombstone = effects.will_tombstone();
             let source = MemoryId::from_be_bytes(memory_bytes);
             if will_tombstone {
@@ -442,9 +417,6 @@ fn cascade_affected_statements(
                 table.put_graph_row(&row.statement_id_bytes, &row)?;
                 if let Some(oid) = prior_overflow_id {
                     overflow_reclaim.push((scope, oid));
-                }
-                if !will_tombstone {
-                    summary.kept_stale += 1;
                 }
                 write_statement_undo(
                     wtxn,
@@ -2342,7 +2314,7 @@ pub mod statement_cascade_overflow_tests {
         let overflow = statement_row(&db, id).evidence_overflow_id_bytes.unwrap();
         assert_statement_counts(&db, identity, &memories, |_| 1);
         let txn = db.statement_write_txn().unwrap();
-        cascade_forget_to_statements(&txn, memories[3], 0.2, 100, NOW + 1, None).unwrap();
+        cascade_forget_to_statements(&txn, memories[3], 100, NOW + 1, None).unwrap();
         assert_eq!(
             txn.open_statement_rows()
                 .unwrap()
@@ -2363,7 +2335,7 @@ pub mod statement_cascade_overflow_tests {
         let (_dir, db, identity, memories, id) = count_fixture(1);
         assert_statement_counts(&db, identity, &memories, |i| u64::from(i == 0));
         let txn = db.statement_write_txn().unwrap();
-        cascade_forget_to_statements(&txn, memories[0], 0.2, 100, NOW + 1, soft_undo()).unwrap();
+        cascade_forget_to_statements(&txn, memories[0], 100, NOW + 1, soft_undo()).unwrap();
         txn.commit().unwrap();
         assert!(statement_row(&db, id).is_tombstoned());
         assert_statement_counts(&db, identity, &memories, |_| 0);
@@ -2380,8 +2352,7 @@ pub mod statement_cascade_overflow_tests {
         let (_dir, db, identity, memories, id) = count_fixture(2);
         let txn = db.statement_write_txn().unwrap();
         let summary =
-            cascade_forget_to_statements(&txn, memories[0], 0.2, 100, NOW + 1, soft_undo())
-                .unwrap();
+            cascade_forget_to_statements(&txn, memories[0], 100, NOW + 1, soft_undo()).unwrap();
         txn.commit().unwrap();
         assert_eq!(summary.evidence_dropped.len(), 1);
         assert!(statement_row(&db, id).is_readable());
@@ -2409,7 +2380,7 @@ pub mod statement_cascade_overflow_tests {
         // Forget the first memory — leaves 8 surviving, fits inline.
         let wtxn = db.statement_write_txn().unwrap();
         let summary =
-            cascade_forget_to_statements(&wtxn, memory_ids[0], 0.2, 100, NOW + 1, None).unwrap();
+            cascade_forget_to_statements(&wtxn, memory_ids[0], 100, NOW + 1, None).unwrap();
         wtxn.commit().unwrap();
         assert_eq!(summary.evidence_dropped.len(), 1);
         assert_eq!(summary.tombstoned_statement_ids.len(), 0);
@@ -2431,7 +2402,7 @@ pub mod statement_cascade_overflow_tests {
         let stmt = make_statement(&mut db, subj, pred, ev);
 
         let wtxn = db.statement_write_txn().unwrap();
-        cascade_forget_to_statements(&wtxn, memory_ids[3], 0.2, 100, NOW + 1, None).unwrap();
+        cascade_forget_to_statements(&wtxn, memory_ids[3], 100, NOW + 1, None).unwrap();
         wtxn.commit().unwrap();
 
         let row = statement_row(&db, stmt);
@@ -2462,7 +2433,7 @@ pub mod statement_cascade_overflow_tests {
         // Forget all 9 in sequence; the last call should tombstone.
         for mid in &memory_ids {
             let wtxn = db.statement_write_txn().unwrap();
-            cascade_forget_to_statements(&wtxn, *mid, 0.2, 100, NOW + 1, None).unwrap();
+            cascade_forget_to_statements(&wtxn, *mid, 100, NOW + 1, None).unwrap();
             wtxn.commit().unwrap();
         }
 
@@ -2508,7 +2479,7 @@ pub mod statement_cascade_overflow_tests {
         }
 
         let wtxn = db.statement_write_txn().unwrap();
-        cascade_forget_to_statements(&wtxn, memory_ids[0], 0.2, 100, NOW + 2, None).unwrap();
+        cascade_forget_to_statements(&wtxn, memory_ids[0], 100, NOW + 2, None).unwrap();
         wtxn.commit().unwrap();
 
         let row = statement_row(&db, stmt);
@@ -2577,7 +2548,7 @@ pub mod statement_cascade_overflow_tests {
         }
 
         let wtxn = db.statement_write_txn().unwrap();
-        cascade_forget_to_statements(&wtxn, memory_ids[0], 0.2, 100, NOW + 2, None).unwrap();
+        cascade_forget_to_statements(&wtxn, memory_ids[0], 100, NOW + 2, None).unwrap();
         wtxn.commit().unwrap();
 
         let row = statement_row(&db, stmt);
@@ -2627,7 +2598,7 @@ pub mod statement_cascade_overflow_tests {
 
         let wtxn = db.statement_write_txn().unwrap();
         let summary =
-            cascade_forget_to_statements(&wtxn, memory_ids[0], 0.2, 100, NOW + 1, None).unwrap();
+            cascade_forget_to_statements(&wtxn, memory_ids[0], 100, NOW + 1, None).unwrap();
         wtxn.commit().unwrap();
         assert_eq!(summary.evidence_dropped.len(), 1);
         assert_eq!(summary.tombstoned_statement_ids.len(), 0);
@@ -2652,7 +2623,7 @@ pub mod statement_cascade_overflow_tests {
 
         let wtxn = db.statement_write_txn().unwrap();
         let summary =
-            cascade_forget_to_statements(&wtxn, memory_ids[0], 0.2, 100, NOW + 1, None).unwrap();
+            cascade_forget_to_statements(&wtxn, memory_ids[0], 100, NOW + 1, None).unwrap();
         wtxn.commit().unwrap();
         assert_eq!(summary.tombstoned_statement_ids.len(), 1);
 
@@ -2676,7 +2647,7 @@ pub mod statement_cascade_overflow_tests {
         }
 
         let wtxn = db.statement_write_txn().unwrap();
-        cascade_forget_to_statements(&wtxn, memory_ids[4], 0.2, 100, NOW + 1, None).unwrap();
+        cascade_forget_to_statements(&wtxn, memory_ids[4], 100, NOW + 1, None).unwrap();
         wtxn.commit().unwrap();
 
         assert!(!evidence_row_present(&db, memory_ids[4], stmt));
@@ -2704,7 +2675,7 @@ pub mod statement_cascade_overflow_tests {
 
         let wtxn = db.statement_write_txn().unwrap();
         let summary =
-            cascade_forget_to_statements(&wtxn, memory_ids[7], 0.05, 100, NOW + 1, None).unwrap();
+            cascade_forget_to_statements(&wtxn, memory_ids[7], 100, NOW + 1, None).unwrap();
         wtxn.commit().unwrap();
         assert_eq!(summary.evidence_dropped.len(), 1);
 
@@ -2743,8 +2714,7 @@ pub mod statement_cascade_overflow_tests {
 
         let wtxn = db.statement_write_txn().unwrap();
         let summary =
-            cascade_forget_to_statements(&wtxn, memory_ids[0], 0.2, 100, NOW + 1, soft_undo())
-                .unwrap();
+            cascade_forget_to_statements(&wtxn, memory_ids[0], 100, NOW + 1, soft_undo()).unwrap();
         wtxn.commit().unwrap();
         assert_eq!(summary.evidence_dropped.len(), 1);
         assert!(!evidence_row_present(&db, memory_ids[0], stmt));
@@ -2777,7 +2747,7 @@ pub mod statement_cascade_overflow_tests {
 
         // Soft FORGET tombstones it with SourceMemoryForgotten + undo.
         let wtxn = db.statement_write_txn().unwrap();
-        cascade_forget_to_statements(&wtxn, m, 0.2, 100, NOW + 1, soft_undo()).unwrap();
+        cascade_forget_to_statements(&wtxn, m, 100, NOW + 1, soft_undo()).unwrap();
         wtxn.commit().unwrap();
 
         // Rewrite the reason to UserRequest — simulating a row the operator
@@ -2829,8 +2799,7 @@ pub mod statement_cascade_overflow_tests {
         };
 
         let wtxn = db.statement_write_txn().unwrap();
-        let fsummary =
-            cascade_forget_to_statements(&wtxn, m, 0.2, 100, NOW + 1, soft_undo()).unwrap();
+        let fsummary = cascade_forget_to_statements(&wtxn, m, 100, NOW + 1, soft_undo()).unwrap();
         wtxn.commit().unwrap();
         assert_eq!(fsummary.tombstoned_statement_ids.len(), 3);
 
@@ -3074,8 +3043,7 @@ mod tests {
         // An uncommitted cascade leaves the pending dependents available for reclamation.
         let (before_reclaim, cascade_rows) = {
             let wtxn = db.statement_write_txn().unwrap();
-            let summary =
-                cascade_forget_to_statements(&wtxn, forgotten, 0.2, 256, NOW, None).unwrap();
+            let summary = cascade_forget_to_statements(&wtxn, forgotten, 256, NOW, None).unwrap();
             let table = wtxn.open_statement_rows().unwrap();
             let rows =
                 [inline, overflow].map(|id| table.get(&id.to_bytes()).unwrap().unwrap().value());
@@ -3195,11 +3163,10 @@ mod tests {
 
         let wtxn = db.statement_write_txn().unwrap();
         let after_reclaim =
-            cascade_forget_to_statements(&wtxn, forgotten, 0.2, 256, NOW + 1, None).unwrap();
+            cascade_forget_to_statements(&wtxn, forgotten, 256, NOW + 1, None).unwrap();
         wtxn.commit().unwrap();
         assert!(after_reclaim.evidence_dropped.is_empty());
         assert!(after_reclaim.tombstoned_statement_ids.is_empty());
-        assert_eq!(after_reclaim.kept_stale, 0);
         assert_eq!(statement_row(&db, inline), inline_after);
         assert_eq!(statement_row(&db, overflow), overflow_after);
         assert!(indexed_dependents(&db, space_a, forgotten).is_empty());

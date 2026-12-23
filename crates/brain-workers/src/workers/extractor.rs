@@ -6706,15 +6706,37 @@ struct ApplyBody {
     staged_entity_vectors: StagedEntityVectors,
 }
 
-/// Minimum extractor confidence for a `retract: true` mention to actually
-/// tombstone a matching stored fact. Retraction is destructive (the fact
-/// vanishes from every read until a sweep or manual restore), so a
-/// low-confidence LLM negation — the exact output most prone to
-/// hallucinated polarity ("not at Google") — must not be able to retire a
-/// real fact. The subject/predicate/object triple must still match an
-/// existing current statement, so this floor is the second gate on top of
-/// that exact-match requirement.
-pub const RETRACT_MIN_CONFIDENCE: f32 = 0.7;
+/// Whether a retraction from a memory of `retracting` provenance retires a
+/// stored claim whose (subject, predicate, object) it matches.
+///
+/// A retraction denies that the claim's object holds, so it retires only an
+/// affirmed claim of what holds: a denial is already what the retraction
+/// says, and a commitment or a modal claim is not decided by a denial of the
+/// act. A higher tier wins outright, so a retraction never retires a claim of
+/// higher provenance than its own memory. Confidence takes no part: the
+/// extractor's declared `confidence_threshold` already admitted the
+/// retraction, and the stored claim's provenance decides the rest.
+fn retraction_retires_claim(
+    polarity: brain_core::Polarity,
+    modality: brain_core::ClaimModality,
+    tier: brain_core::TrustTier,
+    retracting: brain_core::TrustTier,
+) -> bool {
+    polarity == brain_core::Polarity::Affirmed
+        && modality == brain_core::ClaimModality::Actual
+        && tier <= retracting
+}
+
+/// Whether a retraction retires a stored relation it matches: an affirmed
+/// relation stating what holds, actually or habitually. A relation carries
+/// no tier, so polarity and modality decide.
+fn retraction_retires_relation(
+    polarity: brain_core::nodes::assertion::Polarity,
+    modality: brain_core::nodes::assertion::Modality,
+) -> bool {
+    use brain_core::nodes::assertion::{Modality, Polarity};
+    polarity == Polarity::Affirmed && matches!(modality, Modality::Actual | Modality::Habitual)
+}
 
 /// Nanoseconds per day. Resolved temporal dates land at midnight UTC while a
 /// memory's anchor carries a wall-clock time-of-day, so the anchor-vs-event
@@ -7776,9 +7798,15 @@ fn run_apply_body(
                     // facts were written in an earlier cycle, so a read txn sees
                     // them; tombstoning happens in the live `wtxn`. A subject/object
                     // freshly minted this cycle simply has no prior row → no-op.
-                    if sm.retract && sm.confidence >= RETRACT_MIN_CONFIDENCE {
+                    if sm.retract {
                         let mut retired = 0u64;
-                        if let Ok(snap) = db_guard.read_txn() {
+                        // The retracting memory's provenance; an unreadable
+                        // tier retires nothing.
+                        let retracting = brain_metadata::tables::memory::derived_tier_over_evidence(
+                            &wtxn,
+                            &[memory_id],
+                        );
+                        if let (Ok(retracting), Ok(snap)) = (retracting, db_guard.read_txn()) {
                             if let Ok(rows) = brain_metadata::statement_list(
                                 &snap,
                                 source_scope,
@@ -7791,10 +7819,12 @@ fn run_apply_body(
                                     limit: 0,
                                 },
                             ) {
-                                for s in rows
-                                    .into_iter()
-                                    .filter(|s| retraction_matches(&s.object, &object))
-                                {
+                                for s in rows.into_iter().filter(|s| {
+                                    retraction_matches(&s.object, &object)
+                                        && retraction_retires_claim(
+                                            s.polarity, s.modality, s.tier, retracting,
+                                        )
+                                }) {
                                     if brain_metadata::statement_tombstone(
                                         &wtxn,
                                         s.id,
@@ -7832,8 +7862,12 @@ fn run_apply_body(
                                             limit: 0,
                                         },
                                     ) {
-                                        for r in rels.into_iter().filter(|r| r.to_entity == *to_id)
-                                        {
+                                        for r in rels.into_iter().filter(|r| {
+                                            r.to_entity == *to_id
+                                                && retraction_retires_relation(
+                                                    r.polarity, r.modality,
+                                                )
+                                        }) {
                                             if brain_metadata::relation_tombstone(&wtxn, r.id, now)
                                                 .is_ok()
                                             {
@@ -9527,10 +9561,12 @@ fn resolve_statement_object(
     ))))
 }
 
-const APPLY_STATEMENT_MIN_CONFIDENCE: f32 = 0.35;
-
-/// Statement confidence applies before graph projection. Temporal mentions
-/// and retractions have separate confidence rules.
+/// A statement is applied when its confidence is positive and at most one: a
+/// claim held with no confidence asserts nothing, and a value outside `[0, 1]`
+/// is malformed. Retention above that is the extractor's declared
+/// `confidence_threshold`, applied where the extractor admits the item, and
+/// stored confidence ranks what is kept. Temporal mentions and retractions
+/// have separate rules.
 fn normalize_statement_items<'a>(
     items: &'a [ExtractedItem],
     metrics: &ExtractorMetrics,
@@ -9541,9 +9577,9 @@ fn normalize_statement_items<'a>(
             if let ExtractedItem::StatementMention(sm) = item {
                 if !sm.subject_is_memory
                     && !sm.retract
-                    && !(APPLY_STATEMENT_MIN_CONFIDENCE..=1.0).contains(&sm.confidence)
+                    && !(sm.confidence > 0.0 && sm.confidence <= 1.0)
                 {
-                    metrics.inc_apply_dropped("statement_low_confidence");
+                    metrics.inc_apply_dropped("statement_confidence_out_of_range");
                     return false;
                 }
             }
@@ -9582,11 +9618,88 @@ mod object_normalize_tests {
     }
 
     #[test]
-    fn sub_floor_confidence_is_pruned() {
+    fn statements_are_applied_exactly_when_confidence_is_positive_and_at_most_one() {
         let metrics = ExtractorMetrics::new();
-        let items = vec![stmt("counseling", false, 0.1)];
-        let out = normalize_statement_items(&items, &metrics);
-        assert!(out.is_empty());
+        for step in -4..=44 {
+            let confidence = step as f32 / 40.0;
+            let items = vec![stmt("counseling", false, confidence)];
+            let applied = !normalize_statement_items(&items, &metrics).is_empty();
+            assert_eq!(
+                applied,
+                confidence > 0.0 && confidence <= 1.0,
+                "{confidence}"
+            );
+        }
+        for confidence in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let items = vec![stmt("counseling", false, confidence)];
+            assert!(normalize_statement_items(&items, &metrics).is_empty());
+        }
+    }
+
+    #[test]
+    fn retraction_retires_only_affirmed_actual_claims_of_no_higher_tier() {
+        use brain_core::{ClaimModality, Polarity, TrustTier};
+        let tiers = [
+            TrustTier::Reported,
+            TrustTier::Observed,
+            TrustTier::Asserted,
+            TrustTier::Curated,
+        ];
+        let modalities = [
+            ClaimModality::Actual,
+            ClaimModality::Intended,
+            ClaimModality::Scheduled,
+            ClaimModality::Required,
+            ClaimModality::Permitted,
+            ClaimModality::Possible,
+            ClaimModality::Expected,
+            ClaimModality::Desired,
+            ClaimModality::Counterfactual,
+            ClaimModality::Recommended,
+        ];
+        for polarity in [Polarity::Affirmed, Polarity::Denied] {
+            for modality in modalities {
+                for tier in tiers {
+                    for retracting in tiers {
+                        assert_eq!(
+                            retraction_retires_claim(polarity, modality, tier, retracting),
+                            polarity == Polarity::Affirmed
+                                && modality == ClaimModality::Actual
+                                && tier <= retracting,
+                            "{polarity:?} {modality:?} {tier:?} by {retracting:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn retraction_retires_only_affirmed_relations_that_hold() {
+        use brain_core::nodes::assertion::{Modality, Polarity};
+        let modalities = [
+            Modality::Actual,
+            Modality::Habitual,
+            Modality::Planned,
+            Modality::Scheduled,
+            Modality::Hypothetical,
+            Modality::Permitted,
+            Modality::Desired,
+            Modality::Possible,
+            Modality::Expected,
+            Modality::Required,
+            Modality::Counterfactual,
+            Modality::Recommended,
+        ];
+        for polarity in [Polarity::Affirmed, Polarity::Denied] {
+            for modality in modalities {
+                assert_eq!(
+                    retraction_retires_relation(polarity, modality),
+                    polarity == Polarity::Affirmed
+                        && matches!(modality, Modality::Actual | Modality::Habitual),
+                );
+            }
+        }
     }
 
     #[test]

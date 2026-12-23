@@ -237,7 +237,7 @@ fn restore_contributors(
     if entries.len() == before {
         return Ok(());
     }
-    let effects = rescore_after_evidence_removal(&mut row, &entries, at, 0.0);
+    let effects = rescore_after_evidence_removal(&mut row, &entries, at);
     super::cell::restore_evidence(txn, &mut row, entries, &prior, at)?;
     rows.put_graph_row(&id_bytes, &row)?;
     drop(rows);

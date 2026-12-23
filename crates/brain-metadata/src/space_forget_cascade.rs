@@ -56,7 +56,6 @@ use redb::{MultimapTableDefinition, ReadableTable, TableDefinition, WriteTransac
 use crate::cascade::{
     cascade_forget_to_cited_statements, cascade_forget_to_relations, cascade_revert_forget,
     CascadeHistory, CascadeRevertError, EdgeCascadeError, ForgetGrace, UndoWriteCtx,
-    DEFAULT_CASCADE_CONFIDENCE_THRESHOLD,
 };
 use crate::entity::lifecycle::{entity_archive_memory, entity_forget_revert};
 use crate::entity::ops::{
@@ -361,7 +360,7 @@ impl AssertionProjectionSource {
             crate::space_occurrence::forget_event_fact(txn, id, Some(self.memory))
                 .map_err(|error| redb::StorageError::Io(std::io::Error::other(error)))?;
         }
-        let rescored = rescore_after_evidence_removal(&mut row, &evidence, at, 0.0);
+        let rescored = rescore_after_evidence_removal(&mut row, &evidence, at);
         let prior = row.evidence_overflow_id_bytes.map(EvidenceOverflowId::from);
         let packed = pack_evidence_entries(txn, self.scope, evidence, at)?;
         match &packed {
@@ -821,14 +820,8 @@ pub fn apply_space_forget_cascade(
     if let Some(origin) = origin {
         withdraw_origin_votes(wtxn, scope, memory_id, origin)?;
     }
-    let mut statements = cascade_forget_to_cited_statements(
-        wtxn,
-        scope,
-        memory_id,
-        DEFAULT_CASCADE_CONFIDENCE_THRESHOLD,
-        forgot_at_unix_nanos,
-        undo,
-    )?;
+    let mut statements =
+        cascade_forget_to_cited_statements(wtxn, scope, memory_id, forgot_at_unix_nanos, undo)?;
     let cited = cited_entities(wtxn, scope, memory_id)?;
     let archived = entity_archive_memory(wtxn, scope, memory_id)?;
     untag_unsupported_classes(wtxn, scope, memory_id, &cited, undo.is_some())?;

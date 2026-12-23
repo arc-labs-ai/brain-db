@@ -266,7 +266,7 @@ mod tests {
                 .insert(&f.memory_a.to_be_bytes(), &forgotten)
                 .unwrap();
         }
-        let summary = cascade_forget_to_statements(&wtxn, f.memory_a, 0.2, 256, NOW, None).unwrap();
+        let summary = cascade_forget_to_statements(&wtxn, f.memory_a, 256, NOW, None).unwrap();
         cascade_forget_to_edges(&wtxn, f.space_a, f.memory_a, NOW, None).unwrap();
         wtxn.commit().unwrap();
 

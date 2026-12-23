@@ -344,7 +344,6 @@ fn subject_postings_follow_withdrawal_and_merge() {
             &txn,
             target,
             source,
-            0.5,
             NOW + 50,
             Some(UndoWriteCtx {
                 grace_expiry_unix_nanos: NOW + 100,
@@ -365,7 +364,7 @@ fn subject_postings_follow_withdrawal_and_merge() {
         );
 
         let txn = db.statement_write_txn().unwrap();
-        cascade_forget_to_cited_statements(&txn, target, source, 0.5, NOW + 52, None).unwrap();
+        cascade_forget_to_cited_statements(&txn, target, source, NOW + 52, None).unwrap();
         txn.commit().unwrap();
         check(&db, "hard forget", sibling_posting, 1);
         if !merge_first {

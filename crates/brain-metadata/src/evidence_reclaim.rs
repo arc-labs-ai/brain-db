@@ -84,13 +84,13 @@ impl EvidenceRemovalEffects {
 }
 
 /// Re-score surviving evidence with the FORGET confidence policy. Metadata-free
-/// survivors preserve the writer's confidence; exhausted evidence forces zero
-/// and tombstones at every positive threshold when the deferred effects finish.
+/// survivors preserve the writer's confidence. A statement stands while it
+/// holds at least one evidence entry: exhausted evidence forces zero and
+/// tombstones the statement when the deferred effects finish.
 pub fn rescore_after_evidence_removal(
     row: &mut StatementMetadata,
     surviving: &[EvidenceEntry],
     at_unix_nanos: u64,
-    confidence_threshold: f32,
 ) -> EvidenceRemovalEffects {
     let old_confidence = row.confidence;
     row.confidence = if surviving.is_empty() {
@@ -112,7 +112,7 @@ pub fn rescore_after_evidence_removal(
         old_confidence,
         new_confidence: row.confidence,
         statement_id: row.statement_id(),
-        tombstone: surviving.is_empty() && 0.0 < confidence_threshold,
+        tombstone: surviving.is_empty(),
         at_unix_nanos,
     }
 }
@@ -155,4 +155,66 @@ pub fn remove_evidence_memory(
         )?;
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rescore_after_evidence_removal;
+    use crate::tables::scope::RowScope;
+    use crate::tables::statement::metadata_from_statement;
+    use brain_core::{
+        EvidenceEntry, EvidenceRef, ExtractorId, MemoryId, Polarity, PredicateId, SourceGroup,
+        Statement, StatementId, StatementKind, StatementObject, StatementValue, SubjectRef,
+        TrustTier, WriterChannel,
+    };
+    use proptest::prelude::*;
+
+    fn claim(confidence: f32) -> crate::tables::statement::StatementMetadata {
+        let row = Statement::new_root(
+            StatementId::new(),
+            StatementKind::Fact,
+            SubjectRef::Memory(MemoryId::from_raw(1)),
+            PredicateId::from(1),
+            StatementObject::Value(StatementValue::Text("claim".into())),
+            Polarity::Affirmed,
+            TrustTier::Observed,
+            WriterChannel::first_party(1),
+            confidence,
+            EvidenceRef::default(),
+            ExtractorId::from(0),
+            1,
+            1,
+        );
+        metadata_from_statement(&row, RowScope::from_bytes(0, [2; 16]))
+    }
+
+    proptest! {
+        /// A statement stands while any evidence survives, whatever the
+        /// confidences involved, and losing its last entry always retires it.
+        #[test]
+        fn statement_is_retired_exactly_when_its_evidence_empties(
+            stored in 0.0f32..=1.0,
+            survivors in prop::collection::vec((0.0f32..=1.0, 0u64..1_000_000), 0..8),
+        ) {
+            let mut row = claim(stored);
+            let entries: Vec<EvidenceEntry> = survivors
+                .iter()
+                .enumerate()
+                .map(|(i, (confidence, at))| {
+                    EvidenceEntry::from_parts(
+                        MemoryId::from_raw(10 + i as u128),
+                        SourceGroup::from_group_id(1),
+                        *confidence,
+                        *at,
+                        ExtractorId::from(0),
+                    )
+                })
+                .collect();
+            let effects = rescore_after_evidence_removal(&mut row, &entries, 2_000_000);
+            prop_assert_eq!(effects.will_tombstone(), entries.is_empty());
+            if entries.is_empty() {
+                prop_assert_eq!(row.confidence, 0.0);
+            }
+        }
+    }
 }

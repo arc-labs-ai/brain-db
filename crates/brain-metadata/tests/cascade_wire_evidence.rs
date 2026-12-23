@@ -36,7 +36,6 @@ const NOW: u64 = 1_700_000_000_000_000_000;
 const CALLER_CONFIDENCE: f32 = 0.9;
 /// Confidence floor below which a statement that loses its last piece
 /// of evidence is tombstoned.
-const THRESHOLD: f32 = 0.2;
 const BATCH: usize = 256;
 
 fn scope() -> RowScope {
@@ -211,8 +210,7 @@ fn forgetting_one_of_two_wire_citations_keeps_the_callers_confidence() {
     let stmt = create_wire_written_fact(&db, &mems);
 
     let wtxn = db.statement_write_txn().unwrap();
-    let summary =
-        cascade_forget_to_statements(&wtxn, mems[0], THRESHOLD, BATCH, NOW + 1, None).unwrap();
+    let summary = cascade_forget_to_statements(&wtxn, mems[0], BATCH, NOW + 1, None).unwrap();
     wtxn.commit().unwrap();
     assert_eq!(summary.evidence_dropped.len(), 1);
     assert_eq!(summary.tombstoned_statement_ids.len(), 0);
@@ -238,8 +236,7 @@ fn reverting_a_forgotten_wire_citation_keeps_the_callers_confidence() {
 
     let wtxn = db.statement_write_txn().unwrap();
     let summary =
-        cascade_forget_to_statements(&wtxn, mems[0], THRESHOLD, BATCH, NOW + 1, soft_undo())
-            .unwrap();
+        cascade_forget_to_statements(&wtxn, mems[0], BATCH, NOW + 1, soft_undo()).unwrap();
     wtxn.commit().unwrap();
     assert_eq!(summary.evidence_dropped.len(), 1);
 
@@ -268,8 +265,7 @@ fn forgetting_the_sole_wire_citation_still_tombstones() {
     let stmt = create_wire_written_fact(&db, &mems);
 
     let wtxn = db.statement_write_txn().unwrap();
-    let summary =
-        cascade_forget_to_statements(&wtxn, mems[0], THRESHOLD, BATCH, NOW + 1, None).unwrap();
+    let summary = cascade_forget_to_statements(&wtxn, mems[0], BATCH, NOW + 1, None).unwrap();
     wtxn.commit().unwrap();
     assert_eq!(summary.tombstoned_statement_ids.len(), 1);
 
@@ -346,8 +342,7 @@ fn forgetting_one_of_three_mixed_citations_recomputes_over_the_survivors() {
     let one_fact_tau_ns: u64 = 365 * 86_400 * 1_000_000_000;
     let forget_at = NOW + one_fact_tau_ns;
     let wtxn = db.statement_write_txn().unwrap();
-    let summary =
-        cascade_forget_to_statements(&wtxn, mems[2], THRESHOLD, BATCH, forget_at, None).unwrap();
+    let summary = cascade_forget_to_statements(&wtxn, mems[2], BATCH, forget_at, None).unwrap();
     wtxn.commit().unwrap();
 
     assert_eq!(summary.evidence_dropped.len(), 1);

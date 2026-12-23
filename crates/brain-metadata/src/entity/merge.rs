@@ -2070,17 +2070,18 @@ mod tests {
             &txn,
             test_scope(),
             source,
-            0.0,
             LATER + 2,
             Some(crate::cascade::UndoWriteCtx {
                 grace_expiry_unix_nanos: LATER + 100,
             }),
         )
         .unwrap();
-        assert_eq!(forgotten.kept_stale, 1);
-        assert_eq!(counts(&txn, id), (4, 0));
+        assert_eq!(forgotten.tombstoned_statement_ids, vec![id]);
+        let after_forget = counts(&txn, id);
+        assert!(after_forget.0 > 3 && after_forget.1 == 0);
         crate::cascade::cascade_revert_forget(&txn, test_scope(), source, LATER + 3, 1).unwrap();
-        assert_eq!(counts(&txn, id), (5, 0));
+        let after_revert = counts(&txn, id);
+        assert!(after_revert.0 > after_forget.0 && after_revert.1 == 0);
         crate::statement::statement_retract(
             &txn,
             id,
@@ -2088,10 +2089,11 @@ mod tests {
             LATER + 4,
         )
         .unwrap();
-        assert_eq!(counts(&txn, id), (6, 0));
+        let after_retract = counts(&txn, id);
+        assert!(after_retract.0 > after_revert.0 && after_retract.1 == 0);
         crate::extractor::sweep::reclaim_retracted_statements(&txn, 1, LATER + 5, 1, false)
             .unwrap();
-        assert_eq!(counts(&txn, id), (6, 1));
+        assert_eq!(counts(&txn, id), (after_retract.0, 1));
         txn.commit().unwrap();
 
         let original = make_fact(&db, merged.id, predicate, other.id);

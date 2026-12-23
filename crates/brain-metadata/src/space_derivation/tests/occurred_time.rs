@@ -42,7 +42,7 @@ fn only_statement_of(db: &crate::MetadataDb, memory: MemoryId) -> Statement {
 
 fn forget(db: &crate::MetadataDb, memory: MemoryId) {
     let txn = db.statement_write_txn().unwrap();
-    crate::cascade::cascade_forget_to_cited_statements(&txn, scope(), memory, 0.2, AT + 1, None)
+    crate::cascade::cascade_forget_to_cited_statements(&txn, scope(), memory, AT + 1, None)
         .unwrap();
     txn.commit().unwrap();
 }
