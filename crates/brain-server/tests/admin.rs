@@ -748,10 +748,6 @@ async fn metrics_emits_retriever_and_query_series() {
         body.contains("brain_query_total{shard=\"0\"}"),
         "missing brain_query_total; body:\n{body}"
     );
-    assert!(
-        body.contains("brain_query_rerank_invoked_total{shard=\"0\"}"),
-        "missing brain_query_rerank_invoked_total"
-    );
     for outcome in ["single", "many", "none"] {
         let needle = format!("brain_query_outcome_total{{shard=\"0\",outcome=\"{outcome}\"}}");
         assert!(body.contains(&needle), "missing {needle}");

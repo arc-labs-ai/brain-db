@@ -402,6 +402,38 @@ fn empty_recall_cue_with_kind_filter_is_served() {
 }
 
 #[test]
+fn a_served_recall_counts_once_with_its_outcome_and_latency() {
+    run_in_glommio(|| async {
+        let fix = build_fixture();
+        fix.seed("alpha").await;
+        fix.seed("beta").await;
+        let metrics = &fix.published.context_for(fix.space).query_metrics;
+        let before = metrics.snapshot();
+
+        let frame = fix.recall(recall_req("alpha", 2)).await.unwrap();
+        let outcome = match frame.memories.len() {
+            0 => brain_ops::QueryOutcome::None,
+            1 => brain_ops::QueryOutcome::Single,
+            _ => brain_ops::QueryOutcome::Many,
+        };
+
+        let after = metrics.snapshot();
+        assert_eq!(after.total, before.total + 1);
+        assert_eq!(after.latency_ms.count, before.latency_ms.count + 1);
+        assert_eq!(after.fusion_k.count, before.fusion_k.count + 1);
+        for (index, (was, is)) in before
+            .outcome_total
+            .iter()
+            .zip(&after.outcome_total)
+            .enumerate()
+        {
+            let expected = was + u64::from(index == outcome as usize);
+            assert_eq!(*is, expected, "outcome {index}");
+        }
+    });
+}
+
+#[test]
 fn recall_cue_hit_returns_member_with_fields_plumbed() {
     run_in_glommio(|| async {
         let fix = build_fixture();

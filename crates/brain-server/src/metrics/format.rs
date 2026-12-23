@@ -1938,22 +1938,6 @@ fn emit_query_metrics(out: &mut String, shards: &[ShardHandle]) {
 
     emit_header(
         out,
-        "brain_query_rerank_invoked_total",
-        "Recalls where the cross-encoder rerank stage reordered the fused list.",
-        "counter",
-    );
-    for shard in shards {
-        let snap = shard.query_metrics().snapshot();
-        let labels = format!("{{shard=\"{}\"}}", shard.shard_id());
-        let _ = writeln!(
-            out,
-            "brain_query_rerank_invoked_total{labels} {}",
-            snap.rerank_invoked_total
-        );
-    }
-
-    emit_header(
-        out,
         "brain_query_outcome_total",
         "Served recalls by answer shape (single / many / none).",
         "counter",

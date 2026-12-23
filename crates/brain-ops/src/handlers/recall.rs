@@ -710,6 +710,9 @@ pub struct ResidentRecall {
     answered_questions: Option<(Arc<ResidentSpaceVectors>, StatementVectorWidth)>,
     planner_config: PlannerConfig,
     trace_identity: Option<(&'static str, ServerRequestId)>,
+    /// When preparation began; a served recall's latency runs from here.
+    started: Instant,
+    metrics: Arc<crate::QueryMetrics>,
 }
 
 /// How a recall's query-cue embed went, as its trace reports it.
@@ -925,6 +928,7 @@ impl ResidentRecall {
         caller: &crate::RequestCaller,
         ctx: &OpsContext,
     ) -> Result<Self, OpError> {
+        let started = Instant::now();
         caller.require(brain_metadata::api_keys::bits::RECALL, "RECALL")?;
         let claim = refuse_unsupported_resident_recall(&mut req)?;
         let (query_vector, cue_embed) = if !req.cue_text.is_empty() {
@@ -969,6 +973,8 @@ impl ResidentRecall {
             answered_questions: None,
             statement_lanes: StatementLanes::default(),
             planner_config: ctx.planner_ctx.config,
+            started,
+            metrics: Arc::clone(&ctx.query_metrics),
         })
     }
 
@@ -1298,6 +1304,7 @@ impl ResidentRecall {
         if let Some(end) = retrieve_end {
             inputs = inputs.recording_retrieval_end(end);
         }
+        let fusion_k = std::cell::Cell::new(None);
         let mut output = resident.plan_and_execute_recall(
             deadline.clone(),
             inputs,
@@ -1315,6 +1322,9 @@ impl ResidentRecall {
             (
                 |stats, admitted| {
                     let planned = self.plan(identity, &deadline, stats, admitted);
+                    if let Ok(planned) = &planned {
+                        fusion_k.set(planned.plan().pipeline().and_then(PhysicalPlan::fusion_k));
+                    }
                     if let Some(end) = plan_end {
                         *end = Some(Instant::now());
                     }
@@ -1534,6 +1544,11 @@ impl ResidentRecall {
             stages.rank_end = Some(Instant::now());
         }
         deadline.check().map_err(OpError::RecallInterrupted)?;
+        self.metrics.record(
+            self.started.elapsed().as_secs_f64() * 1000.0,
+            fusion_k.get().map(std::num::NonZeroU32::get),
+            query_outcome(&answer.shape),
+        );
         Ok(frame)
     }
 }
@@ -2181,6 +2196,21 @@ fn shape_wire(shape: &Shape) -> AnswerShapeWire {
         Shape::Scalar { .. } => AnswerShapeWire::Scalar,
         Shape::Empty(_) => AnswerShapeWire::Empty,
         Shape::Passages(_) => AnswerShapeWire::Passages,
+    }
+}
+
+/// How many answers a shape returned: one value, several, or none.
+fn query_outcome(shape: &Shape) -> crate::QueryOutcome {
+    let answers = match shape {
+        Shape::Singular(_) | Shape::Scalar { .. } => 1,
+        Shape::Set { claims, .. } | Shape::Contested(claims) => claims.len(),
+        Shape::Passages(ids) => ids.len(),
+        Shape::Empty(_) => 0,
+    };
+    match answers {
+        0 => crate::QueryOutcome::None,
+        1 => crate::QueryOutcome::Single,
+        _ => crate::QueryOutcome::Many,
     }
 }
 
@@ -3761,6 +3791,8 @@ pub mod tests {
             memory_retriever: None,
             planner_config: PlannerConfig::default(),
             trace_identity: None,
+            started: Instant::now(),
+            metrics: Arc::default(),
         };
         let deadline = QueryDeadline::new(
             Instant::now() + Duration::from_secs(30),
@@ -3848,6 +3880,8 @@ pub mod tests {
             memory_retriever: None,
             planner_config: PlannerConfig::default(),
             trace_identity: None,
+            started: Instant::now(),
+            metrics: Arc::default(),
         }
     }
 

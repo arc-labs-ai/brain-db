@@ -132,6 +132,21 @@ impl PhysicalPlan {
         }
     }
 
+    /// The reciprocal-rank constant the plan fuses its lanes at: the first
+    /// fusion or single-lane rank below this node. `None` when nothing in the
+    /// plan ranks by fusion.
+    #[must_use]
+    pub fn fusion_k(&self) -> Option<NonZeroU32> {
+        match self {
+            Self::Access(_) => None,
+            Self::Unary(node) => match node.operator {
+                UnaryOperator::SingleLaneRrf { rrf_k } => Some(rrf_k),
+                _ => node.input.fusion_k(),
+            },
+            Self::Fuse(node) => Some(node.rrf_k),
+        }
+    }
+
     #[must_use]
     pub fn budget(&self) -> OperatorBudget {
         match self {

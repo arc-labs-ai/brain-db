@@ -139,8 +139,7 @@ sampled at different instants produces spurious spikes.
 brain_query_total{shard=}                             # recalls served
 brain_query_latency_ms{shard=}                        # end-to-end recall latency (histogram)
 brain_query_outcome_total{shard=, outcome=}           # single | many | none
-brain_query_rerank_invoked_total{shard=}              # recalls the rerank stage reordered
-brain_query_fusion_k{shard=}                          # effective adaptive fusion-k, per served recall (histogram)
+brain_query_fusion_k{shard=}                          # fusion-k the plan fused at, per served recall that fused (histogram)
 
 brain_retriever_invocations_total{shard=, retriever=} # semantic | lexical | graph
 brain_retriever_candidates_total{shard=, retriever=}
@@ -149,8 +148,7 @@ brain_retriever_latency_ms{shard=, retriever=}        # per-lane wall-clock (his
 
 `brain_query_outcome_total` is the one to watch for retrieval quality: a rising
 `none` share is the signal that reads are degrading, and it is visible without
-any per-query inspection. `rerank_invoked_total` stays at zero on a default
-deployment, since rerank ships disabled.
+any per-query inspection.
 
 ## 8. Extractor and derivation metrics
 
