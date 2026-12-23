@@ -861,6 +861,7 @@ mod row {
     reason_tags!(modality_tag, read_modality, Modality, "modality";
         0 => Actual, 1 => Possible, 2 => Expected, 3 => Intended, 4 => Scheduled,
         5 => Desired, 6 => Required, 7 => Permitted, 8 => Counterfactual, 9 => Recommended,
+        10 => Asked,
     );
     reason_tags!(recurrence_tag, read_recurrence, Recurrence, "recurrence";
         0 => Single, 1 => Recurring,
@@ -1640,6 +1641,36 @@ mod row {
 
     fn invalid_tag(section: &'static str, tag: u8) -> AssertionSetCodecError {
         AssertionSetCodecError::Tag { section, tag }
+    }
+
+    #[cfg(test)]
+    mod modality_tests {
+        use super::*;
+
+        #[test]
+        fn every_modality_including_asked_is_stored_under_its_own_tag_and_reads_back() {
+            let modalities = [
+                Modality::Actual,
+                Modality::Possible,
+                Modality::Expected,
+                Modality::Intended,
+                Modality::Scheduled,
+                Modality::Desired,
+                Modality::Required,
+                Modality::Permitted,
+                Modality::Counterfactual,
+                Modality::Recommended,
+                Modality::Asked,
+            ];
+            for (tag, modality) in modalities.into_iter().enumerate() {
+                assert_eq!(modality_tag(modality), tag as u8, "{modality:?}");
+                assert_eq!(
+                    read_modality(&mut Reader::new(&[tag as u8])).unwrap(),
+                    modality
+                );
+            }
+            assert!(read_modality(&mut Reader::new(&[modalities.len() as u8])).is_err());
+        }
     }
 
     #[cfg(test)]

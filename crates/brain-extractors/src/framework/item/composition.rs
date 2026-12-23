@@ -473,7 +473,7 @@ macro_rules! wire_enum {
 }
 
 wire_enum!(WirePolarity => Polarity { Positive, Negative });
-wire_enum!(WireModality => Modality { Actual, Possible, Expected, Intended, Scheduled, Recommended, Desired, Required, Permitted, Counterfactual });
+wire_enum!(WireModality => Modality { Actual, Possible, Expected, Intended, Scheduled, Recommended, Desired, Required, Permitted, Counterfactual, Asked });
 wire_enum!(WireRecurrence => Recurrence { Single, Recurring });
 wire_enum!(WirePropertyValues => PropertyValues { One, Many });
 

@@ -150,9 +150,10 @@
             "desired",
             "required",
             "permitted",
-            "counterfactual"
+            "counterfactual",
+            "asked"
           ],
-          "description": "How the source holds the fact, independently of its time. actual: the source states it as occurring, holding or done. possible: the source states only that it might happen or hold — what someone may do, is considering or is unsure of. expected: predicted or forecast. intended: planned or meant by the one who will do it. scheduled: fixed on a calendar or timetable. recommended: advised. desired: wished or hoped for. required: a duty or obligation. permitted: allowed. counterfactual: stated as not having happened, in a condition or an imagined case. Only actual facts are recorded as what holds."
+          "description": "How the source holds the fact, independently of its time. actual: the source states it as occurring, holding or done. possible: the source states only that it might happen or hold — what someone may do, is considering or is unsure of. expected: predicted or forecast. intended: planned or meant by the one who will do it. scheduled: fixed on a calendar or timetable. recommended: advised. desired: wished or hoped for. required: a duty or obligation. permitted: allowed. counterfactual: stated as not having happened, in a condition or an imagined case. asked: the source asks whether it holds and states nothing about it, in any language and whatever its punctuation; a fact the source states stays actual even when it is quoted inside a question. Only actual facts are recorded as what holds."
         },
         "recurrence": {
           "type": "string",

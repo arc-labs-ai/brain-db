@@ -104,7 +104,8 @@ impl ClaimModality {
             | Modality::Expected
             | Modality::Desired
             | Modality::Counterfactual
-            | Modality::Recommended => return None,
+            | Modality::Recommended
+            | Modality::Asked => return None,
         })
     }
 

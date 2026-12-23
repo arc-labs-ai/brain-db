@@ -541,6 +541,8 @@ fn decode_qualification(
         Modality::Required,
         Modality::Permitted,
         Modality::Counterfactual,
+        Modality::Recommended,
+        Modality::Asked,
     ]
     .get(usize::from(modality))
     .copied()
@@ -1527,4 +1529,34 @@ pub fn event_time_postings(
             .then_with(|| left.key.cmp(&right.key))
     });
     Ok(page)
+}
+
+#[cfg(test)]
+mod qualification_tests {
+    use super::*;
+
+    #[test]
+    fn every_stored_modality_reads_back_as_the_one_written_including_recommended_and_asked() {
+        for modality in [
+            Modality::Actual,
+            Modality::Possible,
+            Modality::Expected,
+            Modality::Intended,
+            Modality::Scheduled,
+            Modality::Desired,
+            Modality::Required,
+            Modality::Permitted,
+            Modality::Counterfactual,
+            Modality::Recommended,
+            Modality::Asked,
+        ] {
+            let qualification = RelationQualification {
+                polarity: Polarity::Positive,
+                modality,
+                recurrence: Recurrence::Single,
+            };
+            let decoded = decode_qualification(encode_qualification(qualification)).unwrap();
+            assert_eq!(decoded.modality, modality);
+        }
+    }
 }

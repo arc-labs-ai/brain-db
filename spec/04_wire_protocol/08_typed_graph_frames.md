@@ -884,7 +884,7 @@ Assertion-derived relation rows carry three CBOR text qualifiers.
 | Field | Values |
 |---|---|
 | `polarity` (`Polarity`) | `positive`, `negative` |
-| `modality` (`Modality`) | `actual`, `possible`, `expected`, `intended`, `scheduled`, `desired`, `required`, `permitted`, `counterfactual` |
+| `modality` (`Modality`) | `actual`, `possible`, `expected`, `intended`, `scheduled`, `desired`, `required`, `permitted`, `counterfactual`, `recommended`, `asked` |
 | `recurrence` (`Recurrence`) | `single`, `recurring` |
 
 Relation views and traversal steps carry the qualification of the edge.

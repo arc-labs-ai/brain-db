@@ -159,7 +159,10 @@ value kinds and cardinality within the fixed structural constraints.
 
 `polarity` (`positive` or `negative`) applies to the qualified proposition.
 `modality` is one of `actual`, `possible`, `expected`, `intended`,
-`scheduled`, `recommended`, `desired`, `required`, `permitted` and `counterfactual`.
+`scheduled`, `recommended`, `desired`, `required`, `permitted`, `counterfactual` and
+`asked`. `asked` marks a proposition the source asks about and does not state; the
+composer labels it from the meaning, never from punctuation, and it is stored and
+read back like any other modality.
 Conditions and recurrence are independent. `recurrence` is `single` or
 `recurring`. `nested` marks a proposition the source does not assert on its
 own and keeps it distinguishable from the assertion framing it: another

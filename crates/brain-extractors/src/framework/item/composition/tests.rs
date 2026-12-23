@@ -14,6 +14,8 @@ use serde_json::json;
 use super::*;
 use crate::framework::assertion_stages::{ComposeStageLimits, DetectInput, DetectLimits};
 
+mod asked;
+
 fn fact(quote: &str) -> Value {
     json!({
         "id": null, "quote": quote, "predicate": {"base_form": "arrive", "definition": "reach a place", "symmetric": false},

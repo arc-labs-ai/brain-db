@@ -38,7 +38,7 @@ impl YearSide {
             | Modality::Required
             | Modality::Permitted
             | Modality::Recommended => Some(Self::NotBefore),
-            Modality::Possible => None,
+            Modality::Possible | Modality::Asked => None,
         }
     }
 }

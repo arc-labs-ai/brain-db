@@ -461,7 +461,7 @@ data are single-key maps, unless the frame specifies a numeric or internal
 tag. Assertion `kind` is `event` or `state`. `polarity` is `positive` or
 `negative`, `recurrence` is `single` or `recurring`, and `modality` is
 `actual`, `possible`, `expected`, `intended`, `scheduled`, `desired`,
-`required`, `permitted` or `counterfactual`. A slot name is one of the
+`required`, `permitted`, `counterfactual`, `recommended` or `asked`. A slot name is one of the
 [structural slots](../02_data_model/02_memory.md#canonical-assertions).
 Declared predicate names, entity types and user role names come from the
 active schema. Adding vocabulary does not add structural discriminants.

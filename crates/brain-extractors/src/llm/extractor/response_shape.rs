@@ -437,6 +437,7 @@ fn prior_fact(
         Modality::Required => "required",
         Modality::Permitted => "permitted",
         Modality::Counterfactual => "counterfactual",
+        Modality::Asked => "asked",
     };
     json!({
         "id": format!("f{}", parts.id), "quote": parts.text,

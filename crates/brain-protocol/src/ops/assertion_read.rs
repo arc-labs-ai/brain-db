@@ -1189,6 +1189,7 @@ pub enum ModalityCodec {
     Permitted,
     Counterfactual,
     Recommended,
+    Asked,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1746,5 +1747,26 @@ mod time_view_tests {
         assert_eq!(view.validate().unwrap_err(), AssertionTimeError::Rule);
         let view = AssertionTimeView::from(&repeating(Some("T09:30")));
         assert_eq!(view.validate().unwrap().value(), Some("T09:30"));
+    }
+}
+
+#[cfg(test)]
+mod modality_view_tests {
+    use brain_core::nodes::Modality;
+    use serde::{Deserialize, Serialize};
+
+    use super::ModalityCodec;
+
+    #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+    struct Inspected(#[serde(with = "ModalityCodec")] Modality);
+
+    #[test]
+    fn an_asked_assertion_reads_back_on_inspect_as_asked() {
+        let json = serde_json::to_value(Inspected(Modality::Asked)).unwrap();
+        assert_eq!(json, serde_json::json!("asked"));
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&Inspected(Modality::Asked), &mut bytes).unwrap();
+        let decoded: Inspected = ciborium::from_reader(bytes.as_slice()).unwrap();
+        assert_eq!(decoded, Inspected(Modality::Asked));
     }
 }

@@ -656,6 +656,12 @@ pub enum Modality {
     /// - Ticket "We should retry the scan" → `modality=recommended`.
     /// - Clinical note "Consider a follow-up exam" → `modality=recommended`.
     Recommended,
+
+    /// The source asks whether the proposition holds; it states nothing about it.
+    ///
+    /// - Chat "Did Maria start metformin?" → `modality=asked`.
+    /// - Clinical note "¿Tomó la dosis?" → `modality=asked`.
+    Asked,
 }
 
 impl Modality {
@@ -677,7 +683,7 @@ impl Modality {
 
     /// Whether the source asserts the proposition as holding: actual, or a
     /// commitment. Only an asserted fact files a statement; a possible,
-    /// expected, desired, advised or counterfactual one stays an assertion.
+    /// expected, desired, advised, counterfactual or asked one stays an assertion.
     ///
     /// - Lease "The tenant must give 60 days notice" → `required`: asserted.
     /// - Lease "If the landlord agrees, the tenant could give 30 days" → `possible`: not asserted.

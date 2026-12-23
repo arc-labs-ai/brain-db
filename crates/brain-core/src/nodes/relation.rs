@@ -532,6 +532,7 @@ impl Relation {
             AssertionModality::Permitted => Modality::Permitted,
             AssertionModality::Counterfactual => Modality::Counterfactual,
             AssertionModality::Recommended => Modality::Recommended,
+            AssertionModality::Asked => Modality::Hypothetical,
         };
         self
     }
