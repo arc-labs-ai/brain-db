@@ -28,7 +28,9 @@ use crate::space_assertion::{
 };
 use crate::statement::{statement_get, StatementOpError};
 use crate::tables::memory::MemoryMetadata;
-use crate::tables::statement::{STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_BY_OBJECT_ENTITY_TABLE};
+use crate::tables::statement::{
+    object_index_bounds, STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_BY_OBJECT_ENTITY_TABLE,
+};
 use crate::{
     read_pipeline, MemoryPipeline, PipelineStageState, RowScope, SettlementError, Stage, WriteKey,
 };
@@ -463,21 +465,7 @@ pub fn object_claims(
         Err(redb::TableError::TableDoesNotExist(_)) => return Ok(claims),
         Err(error) => return Err(error.into()),
     };
-    let entity = thing.to_bytes();
-    let lo = (
-        scope.namespace_id,
-        scope.space_id_bytes,
-        entity,
-        0u8,
-        [0u8; 16],
-    );
-    let hi = (
-        scope.namespace_id,
-        scope.space_id_bytes,
-        entity,
-        u8::MAX,
-        [0xFFu8; 16],
-    );
+    let (lo, hi) = object_index_bounds(scope, thing.to_bytes(), None);
     let mut subjects = SubjectKinds::new(scope);
     for entry in table.range(lo..=hi)?.take(limit) {
         let (_, id) = entry?;

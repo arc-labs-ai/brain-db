@@ -15,9 +15,9 @@ use brain_metadata::tables::{
     relation::{relation_flags, RELATION_BY_EVIDENCE_TABLE, RELATION_METADATA_TABLE},
     scope::RowScope,
     statement::{
-        confidence_bucket, decode_object, evidence_overflow_key, subject_kind_byte,
-        OpenStatementRows, StatementMetadata, EVIDENCE_OVERFLOW_TABLE,
-        STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_BY_OBJECT_ENTITY_TABLE,
+        confidence_bucket, decode_object, evidence_overflow_key, object_index_bounds,
+        object_index_key, subject_kind_byte, OpenStatementRows, StatementMetadata,
+        EVIDENCE_OVERFLOW_TABLE, STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_BY_OBJECT_ENTITY_TABLE,
         STATEMENTS_BY_PREDICATE_ID_TABLE, STATEMENTS_BY_PREDICATE_TABLE,
         STATEMENTS_BY_SUBJECT_ID_TABLE,
     },
@@ -737,7 +737,7 @@ enum FactIndex {
     Subject(EntityId),
     Predicate(PredicateId),
     HistoricalPredicate(PredicateId),
-    Object(EntityId),
+    Object(EntityId, PredicateId),
 }
 
 struct FactIndexes([Option<FactIndex>; 3]);
@@ -749,15 +749,15 @@ impl FactIndexes {
         object: Option<EntityId>,
         historical: bool,
     ) -> Self {
-        let predicate = if historical {
+        let by_predicate = if historical {
             FactIndex::HistoricalPredicate(predicate)
         } else {
             FactIndex::Predicate(predicate)
         };
         Self([
             subject.map(FactIndex::Subject),
-            Some(predicate),
-            object.map(FactIndex::Object),
+            Some(by_predicate),
+            object.map(|object| FactIndex::Object(object, predicate)),
         ])
     }
 
@@ -873,8 +873,9 @@ impl FactIndex {
             Self::Predicate(predicate) | Self::HistoricalPredicate(predicate) => {
                 row.predicate_id == predicate.raw()
             }
-            Self::Object(entity) => {
-                decode_object(&row.object_blob) == Some(StatementObject::Entity(entity))
+            Self::Object(entity, predicate) => {
+                row.predicate_id == predicate.raw()
+                    && decode_object(&row.object_blob) == Some(StatementObject::Entity(entity))
             }
         }
     }
@@ -926,16 +927,15 @@ impl FactIndex {
                     Ok(FactEntry::unique(key.value().3, self))
                 }))
             }
-            Self::Object(entity) => {
-                let entity = entity.to_bytes();
+            Self::Object(entity, predicate) => {
+                let (lo, hi) =
+                    object_index_bounds(read.scope(), entity.to_bytes(), Some(predicate.raw()));
                 let range = txn
                     .open_table(STATEMENTS_BY_OBJECT_ENTITY_TABLE)?
-                    .range_owned(
-                        (ns, space, entity, 0, first)..=(ns, space, entity, u8::MAX, last),
-                    )?;
+                    .range_owned(lo..=hi)?;
                 Box::new(range.rev().map(move |entry| {
                     let (key, value) = entry?;
-                    let (_, _, _, kind, id) = key.value();
+                    let (_, _, _, _, kind, id) = key.value();
                     Ok(FactEntry {
                         id,
                         index: self,
@@ -982,9 +982,15 @@ impl FactIndex {
                 .open_table(STATEMENTS_BY_PREDICATE_ID_TABLE)?
                 .get((ns, space, predicate.raw(), id))?
                 .is_some(),
-            Self::Object(entity) => txn
+            Self::Object(entity, predicate) => txn
                 .open_table(STATEMENTS_BY_OBJECT_ENTITY_TABLE)?
-                .get((ns, space, entity.to_bytes(), row.kind, id))?
+                .get(object_index_key(
+                    read.scope(),
+                    entity.to_bytes(),
+                    predicate.raw(),
+                    row.kind,
+                    id,
+                ))?
                 .is_some_and(|value| value.value() == id),
         })
     }

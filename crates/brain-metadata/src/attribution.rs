@@ -48,7 +48,9 @@ use crate::facet::HoldsPredicate;
 use crate::statement::{evidence_overflow_load, statement_get};
 use crate::tables::edge::walk_outgoing;
 use crate::tables::entity_type::ENTITY_TYPES_TABLE;
-use crate::tables::statement::{STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_BY_OBJECT_ENTITY_TABLE};
+use crate::tables::statement::{
+    object_index_bounds, STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_BY_OBJECT_ENTITY_TABLE,
+};
 use crate::RowScope;
 
 mod agency;
@@ -303,7 +305,8 @@ pub struct HoldingClaim {
 }
 
 /// Each current `brain:holds` claim of the space `scope` whose object is the
-/// entity `thing`, once each, reading at most `limit` object-index rows. A claim
+/// entity `thing`, once each, reading at most `limit` rows of the one
+/// `(thing, holds)` object-index range. A claim
 /// that is superseded, tombstoned, displaced from `Current` or outside its
 /// validity window at `now` is not a holding. It fails
 /// open: a read fault yields no holding.
@@ -324,21 +327,7 @@ pub fn holds_claims(
     let Ok(table) = rtxn.open_table(STATEMENTS_BY_OBJECT_ENTITY_TABLE) else {
         return holdings;
     };
-    let entity = thing.to_bytes();
-    let lo = (
-        scope.namespace_id,
-        scope.space_id_bytes,
-        entity,
-        0u8,
-        [0u8; 16],
-    );
-    let hi = (
-        scope.namespace_id,
-        scope.space_id_bytes,
-        entity,
-        u8::MAX,
-        [0xFFu8; 16],
-    );
+    let (lo, hi) = object_index_bounds(scope, thing.to_bytes(), Some(holds.id().raw()));
     let Ok(range) = table.range(lo..=hi) else {
         return holdings;
     };
@@ -347,7 +336,7 @@ pub fn holds_claims(
         let Ok(Some(statement)) = statement_get(rtxn, StatementId::from_bytes(id.value())) else {
             continue;
         };
-        if statement.predicate != holds.id() || !statement.is_current(now_unix_nanos) {
+        if !statement.is_current(now_unix_nanos) {
             continue;
         }
         let Some(holder) = statement.subject.as_entity() else {

@@ -432,7 +432,7 @@ fn fact_postings(path: &Path, fact: &StatementView, source: &EncodeResponse) -> 
         StatementObjectWire::EntityRef(entity) => Some(
             txn.open_table(STATEMENTS_BY_OBJECT_ENTITY_TABLE)
                 .unwrap()
-                .get((ns, space, entity, kind, id))
+                .get((ns, space, entity, predicate, kind, id))
                 .unwrap()
                 .is_some(),
         ),

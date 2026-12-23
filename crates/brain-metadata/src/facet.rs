@@ -63,8 +63,8 @@ use crate::tables::entity_class::{
 };
 use crate::tables::scope::{DeclScope, RowScope};
 use crate::tables::statement::{
-    cell_index_bounds, STATEMENTS_BY_CELL_TABLE, STATEMENTS_BY_OBJECT_ENTITY_TABLE,
-    STATEMENTS_BY_SUBJECT_ID_TABLE,
+    cell_index_bounds, object_index_bounds, STATEMENTS_BY_CELL_TABLE,
+    STATEMENTS_BY_OBJECT_ENTITY_TABLE, STATEMENTS_BY_SUBJECT_ID_TABLE,
 };
 
 /// Most members one facet lists.
@@ -642,7 +642,7 @@ impl Scan<'_, '_> {
                 return Ok(());
             }
             let entity = row?.0.value().3;
-            let (from, to) = object_bounds(self.scope, entity);
+            let (from, to) = object_index_bounds(self.scope, entity, None);
             for claim in by_object.range(from..=to)? {
                 if !self.budget.charge() {
                     return Ok(());
@@ -1026,27 +1026,6 @@ fn subject_bounds(scope: RowScope, holder: EntityId) -> (SubjectKey, SubjectKey)
             scope.namespace_id,
             scope.space_id_bytes,
             holder,
-            [0xffu8; 16],
-        ),
-    )
-}
-
-type ObjectKey = (u32, [u8; 16], [u8; 16], u8, [u8; 16]);
-
-fn object_bounds(scope: RowScope, entity: [u8; 16]) -> (ObjectKey, ObjectKey) {
-    (
-        (
-            scope.namespace_id,
-            scope.space_id_bytes,
-            entity,
-            0,
-            [0u8; 16],
-        ),
-        (
-            scope.namespace_id,
-            scope.space_id_bytes,
-            entity,
-            u8::MAX,
             [0xffu8; 16],
         ),
     )

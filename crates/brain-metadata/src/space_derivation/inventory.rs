@@ -39,8 +39,8 @@ use crate::tables::predicate::{
 use crate::tables::relation_type::{RELATION_TYPES_BY_SCOPE_TABLE, RELATION_TYPES_TABLE};
 use crate::tables::scope::{RowScope, TypeScope, SPACE_BASE};
 use crate::tables::statement::{
-    cell_index_bounds, decode_object, subject_kind_byte, OpenStatementRows, StatementMetadata,
-    STATEMENTS_BY_CELL_TABLE, STATEMENTS_BY_OBJECT_ENTITY_TABLE,
+    cell_index_bounds, decode_object, object_index_bounds, subject_kind_byte, OpenStatementRows,
+    StatementMetadata, STATEMENTS_BY_CELL_TABLE, STATEMENTS_BY_OBJECT_ENTITY_TABLE,
 };
 use crate::{AdmissionInput, MetadataDb, SpaceRecordsError};
 
@@ -677,8 +677,8 @@ impl<'a> ScopedRecallInventory<'a> {
     /// The senses of `senses` the space links to `entity`, each with the
     /// kinds of value its claims hold at the other end: a live claim under
     /// the sense with `entity` as its subject (one key range of the cell
-    /// index per sense), or with `entity` as its object (one key range of
-    /// the object index). A claim counts only when it is readable, in this
+    /// index per sense), or with `entity` as its object (one `(entity,
+    /// sense)` key range of the object index per sense). A claim counts only when it is readable, in this
     /// exact space, and cites a source memory the reader is admitted to or
     /// was stated directly.
     ///
@@ -725,31 +725,29 @@ impl<'a> ScopedRecallInventory<'a> {
                 }
             }
         }
-        let owner = (self.scope.namespace_id, self.scope.space_id_bytes);
-        let id = entity.to_bytes();
-        budget.probe()?;
-        let mut rows = objects.range(
-            (owner.0, owner.1, id, 0, [0; 16])..=(owner.0, owner.1, id, u8::MAX, [0xff; 16]),
-        )?;
-        while let Some(entry) = budget.next(&mut rows)? {
-            let (_, claim_id) = entry?;
+        for sense in senses {
+            let (lo, hi) = object_index_bounds(self.scope, entity.to_bytes(), Some(sense.raw()));
             budget.probe()?;
-            let Some(claim) = claims.get(claim_id.value())?.map(|row| row.value()) else {
-                continue;
-            };
-            let sense = PredicateId::from(claim.predicate_id);
-            if !senses.contains(&sense)
-                || claim.subject_kind != subject_kind_byte::ENTITY
-                || decode_object(&claim.object_blob).and_then(|object| object.as_entity())
-                    != Some(entity)
-                || !self.live_claim(&claim, &memories, budget)?
-            {
-                continue;
-            }
-            let values = links.entry((sense, LinkEnd::Object)).or_default();
-            let subject = EntityId::from_bytes(claim.subject_entity_bytes);
-            if let Some(class) = self.entity_class(subject, &entities, budget)? {
-                values.insert(StoredValue::Entity(class));
+            let mut rows = objects.range(lo..=hi)?;
+            while let Some(entry) = budget.next(&mut rows)? {
+                let (_, claim_id) = entry?;
+                budget.probe()?;
+                let Some(claim) = claims.get(claim_id.value())?.map(|row| row.value()) else {
+                    continue;
+                };
+                if claim.predicate_id != sense.raw()
+                    || claim.subject_kind != subject_kind_byte::ENTITY
+                    || decode_object(&claim.object_blob).and_then(|object| object.as_entity())
+                        != Some(entity)
+                    || !self.live_claim(&claim, &memories, budget)?
+                {
+                    continue;
+                }
+                let values = links.entry((*sense, LinkEnd::Object)).or_default();
+                let subject = EntityId::from_bytes(claim.subject_entity_bytes);
+                if let Some(class) = self.entity_class(subject, &entities, budget)? {
+                    values.insert(StoredValue::Entity(class));
+                }
             }
         }
         Ok(links
