@@ -699,6 +699,53 @@ fn compose_rule(number: u32) -> &'static str {
         .unwrap_or_else(|| panic!("rule {number}"))
 }
 
+/// Every field name and enum label the value `schema` accepts.
+fn schema_labels(schema: &Value, labels: &mut Vec<String>) {
+    match schema {
+        Value::Object(fields) => {
+            for (key, value) in fields {
+                match (key.as_str(), value) {
+                    ("properties", Value::Object(properties)) => {
+                        labels.extend(properties.keys().cloned())
+                    }
+                    ("enum", Value::Array(allowed)) => {
+                        labels.extend(allowed.iter().filter_map(Value::as_str).map(str::to_owned))
+                    }
+                    _ => {}
+                }
+                if key != "enum" {
+                    schema_labels(value, labels);
+                }
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|item| schema_labels(item, labels)),
+        _ => {}
+    }
+}
+
+#[test]
+fn compose_prompt_explains_every_label_the_compose_schema_accepts() {
+    let mut labels = Vec::new();
+    schema_labels(super::composition::response_schema(), &mut labels);
+    labels.sort();
+    labels.dedup();
+    assert!(labels.iter().any(|label| label == "flag"));
+    assert!(labels.iter().any(|label| label == "asked"));
+    let is_label_char = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let missing: Vec<_> = labels
+        .iter()
+        .filter(|label| {
+            !super::INSTRUCTION
+                .split(|c: char| !is_label_char(c))
+                .any(|word| word == label.as_str())
+        })
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "labels the compose schema accepts but the prompt never names: {missing:?}"
+    );
+}
+
 #[test]
 fn compose_rule_keeps_the_earlier_value_of_a_change_as_its_origin_and_denials_denied() {
     let rule = compose_rule(20);
@@ -765,6 +812,9 @@ fn compose_rules_resolve_pronouns_in_every_role_and_read_ability_as_actual() {
         "use actual",
         "“The robot could fail” → possible",
         "is considering or is unsure of is possible, never actual",
+        "counterfactual for what is stated as not having happened",
+        "asked for what the source only asks about and does not state",
+        "a fact the source states stays actual even when quoted inside a question",
     ] {
         assert!(modality.contains(clause), "{clause}");
     }
