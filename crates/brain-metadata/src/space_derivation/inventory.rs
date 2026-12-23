@@ -1384,6 +1384,10 @@ fn class_label(fold: &dyn LabelFold, label: &str) -> String {
     }
 }
 
+#[path = "inventory_described.rs"]
+mod described;
+pub use described::CueStatement;
+
 #[cfg(all(test, not(miri)))]
 #[path = "inventory_tests.rs"]
 mod tests;

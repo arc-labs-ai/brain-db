@@ -21,6 +21,7 @@ use crate::tables::scope::RowScope;
 use crate::tables::statement::{
     cell_index_bounds, decode_object, object_index_bounds, subject_kind_byte, OpenStatementRows,
     StatementMetadata, STATEMENTS_BY_CELL_TABLE, STATEMENTS_BY_OBJECT_ENTITY_TABLE,
+    STATEMENTS_BY_PREDICATE_ID_TABLE,
 };
 
 /// Most admitted evidence memories one edge carries, in source order.
@@ -125,6 +126,34 @@ impl StepEdge {
     #[must_use]
     pub fn evidence(&self) -> &[MemoryId] {
         &self.evidence
+    }
+
+    /// When the claim's event happened, for an event claim.
+    #[must_use]
+    pub const fn event_at_unix_nanos(&self) -> Option<u64> {
+        self.event_at_unix_nanos
+    }
+}
+
+/// One current claim under a sense that states the relation, whatever it
+/// affirms or how it holds: a denial, a plan or a permission names the
+/// relation between its ends as an actual claim does.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StatedClaim {
+    subject: EntityId,
+    object: StatementObject,
+    event_at_unix_nanos: Option<u64>,
+}
+
+impl StatedClaim {
+    #[must_use]
+    pub const fn subject(&self) -> EntityId {
+        self.subject
+    }
+
+    #[must_use]
+    pub const fn object(&self) -> &StatementObject {
+        &self.object
     }
 
     /// When the claim's event happened, for an event claim.
@@ -299,6 +328,62 @@ impl<'t> StepRead<'t> {
         Ok(outcome)
     }
 
+    /// The current claims under `sense` that bind a resolved subject and cite
+    /// a source the reader is admitted to, whatever their polarity or
+    /// modality, appended to `out`: one key range of the predicate index,
+    /// reading at most `take` index rows.
+    ///
+    /// # Errors
+    /// Storage errors.
+    pub fn stated(
+        &self,
+        sense: PredicateId,
+        take: u32,
+        out: &mut Vec<StatedClaim>,
+    ) -> Result<StepOutcome, StepError> {
+        let claims = self.txn.open_statement_rows()?;
+        let memories = self.txn.open_table(MEMORIES_TABLE)?;
+        let index = self.txn.open_table(STATEMENTS_BY_PREDICATE_ID_TABLE)?;
+        let (namespace, space) = (self.scope.namespace_id, self.scope.space_id_bytes);
+        let mut ids = index.range(
+            (namespace, space, sense.raw(), [0u8; 16])
+                ..=(namespace, space, sense.raw(), [0xff; 16]),
+        )?;
+        let mut outcome = StepOutcome::default();
+        loop {
+            if outcome.rows == take {
+                outcome.more = ids.next().transpose()?.is_some();
+                return Ok(outcome);
+            }
+            let Some((key, _)) = ids.next().transpose()? else {
+                return Ok(outcome);
+            };
+            outcome.rows += 1;
+            outcome.lookups += 1;
+            let Some(claim) = claims.get(key.value().3)?.map(|row| row.value()) else {
+                continue;
+            };
+            if claim.scope() != self.scope || claim.predicate_id != sense.raw() {
+                continue;
+            }
+            let Some(object) = decode_object(&claim.object_blob) else {
+                continue;
+            };
+            if !self.is_current(&claim) {
+                outcome.refused.count(Refusal::Superseded);
+                continue;
+            }
+            match self.sources(&claim, &memories, &mut outcome.lookups)? {
+                Ok(_) => out.push(StatedClaim {
+                    subject: EntityId::from_bytes(claim.subject_entity_bytes),
+                    object,
+                    event_at_unix_nanos: claim.event_at_unix_nanos,
+                }),
+                Err(refusal) => outcome.refused.count(refusal),
+            }
+        }
+    }
+
     fn read<I>(
         &self,
         mut ids: I,
@@ -390,7 +475,7 @@ impl<'t> StepRead<'t> {
         memories: &ReadOnlyTable<[u8; 16], MemoryMetadata>,
         lookups: &mut u32,
     ) -> Result<Result<Admitted, Refusal>, StepError> {
-        if !claim.is_readable() || !claim.is_current() || !self.in_force(claim) {
+        if !self.is_current(claim) {
             return Ok(Err(Refusal::Superseded));
         }
         if claim.polarity != polarity_byte::AFFIRMED {
@@ -399,6 +484,24 @@ impl<'t> StepRead<'t> {
         if claim.modality != modality_byte::ACTUAL {
             return Ok(Err(Refusal::Modality));
         }
+        self.sources(claim, memories, lookups)
+    }
+
+    /// Readable, neither displaced nor withdrawn, and in force at the read
+    /// instant.
+    fn is_current(&self, claim: &StatementMetadata) -> bool {
+        claim.is_readable() && claim.is_current() && self.in_force(claim)
+    }
+
+    /// The admitted sources of a claim binding a resolved subject, or why it
+    /// is refused: an unbound subject, or only sources the reader may not
+    /// read.
+    fn sources(
+        &self,
+        claim: &StatementMetadata,
+        memories: &ReadOnlyTable<[u8; 16], MemoryMetadata>,
+        lookups: &mut u32,
+    ) -> Result<Result<Admitted, Refusal>, StepError> {
         if claim.subject_kind != subject_kind_byte::ENTITY {
             return Ok(Err(Refusal::Unbound));
         }

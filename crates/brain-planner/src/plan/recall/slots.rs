@@ -12,8 +12,8 @@ use crate::query::{BoundQuery, QueryScope, RowPredicateSummary};
 
 pub use brain_metadata::relation::traversal::TraversalDirection;
 pub use brain_metadata::tables::entity_mention::{
-    AnswerTypeCandidate, LinkEnd, RelationLink, ScopedRecallInventory, StoredEntityClass,
-    StoredValue,
+    AnswerTypeCandidate, CueStatement, LinkEnd, RelationLink, ScopedRecallInventory,
+    StoredEntityClass, StoredValue,
 };
 pub use brain_metadata::ReadInstant;
 
@@ -173,10 +173,11 @@ pub struct RecallTimeConstraint {
     pub record_as_of_unix_nanos: Option<u64>,
 }
 
-/// One cue span that names a relation the space links to a bound operand:
-/// the span's words and the senses it names for which the space stores a
-/// claim holding a bound operand at either end. A span is its own key; the
-/// senses of two spans are never merged into one.
+/// One cue span that names a relation the space links to what the cue
+/// states: the span's words and the senses it names for which the space
+/// stores a claim holding a bound operand, or a literal the cue writes, at
+/// either end. A span is its own key; the senses of two spans are never
+/// merged into one.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RelationSpan {
     tokens: Range<usize>,
@@ -197,8 +198,9 @@ impl RelationSpan {
         &self.senses
     }
 
-    /// The end of the joining claims a bound operand holds: the subject,
-    /// the object, or the subject of some and the object of others.
+    /// The end of the joining claims a bound operand or the cue's own words
+    /// hold: the subject, the object, or the subject of some and the object
+    /// of others.
     #[must_use]
     pub const fn ends(&self) -> StepEnds {
         self.ends
@@ -548,6 +550,22 @@ pub trait SlotInventory {
         budget: &mut InventoryBudget,
     ) -> Result<Vec<RelationLink>, InventoryLookupError>;
 
+    /// The senses of `senses` a current claim names with an end `cue`
+    /// states — a bound operand, or a literal whose every word the cue writes
+    /// outside its subjects and the relation span — whatever the claim
+    /// affirms or how it holds, each with that end and the kinds of value
+    /// its claims hold at the other end. At most one index read per sense.
+    /// An inventory that stores no claims names none.
+    fn stated_links(
+        &self,
+        _senses: &[PredicateId],
+        _cue: CueStatement<'_>,
+        _at: ReadInstant,
+        _budget: &mut InventoryBudget,
+    ) -> Result<Vec<RelationLink>, InventoryLookupError> {
+        Ok(Vec::new())
+    }
+
     fn answer_types(
         &self,
         span: &str,
@@ -620,6 +638,16 @@ impl SlotInventory for ScopedRecallInventory<'_> {
         budget: &mut InventoryBudget,
     ) -> Result<Vec<RelationLink>, InventoryLookupError> {
         self.lookup_relation_links(senses, entity, at, budget)
+    }
+
+    fn stated_links(
+        &self,
+        senses: &[PredicateId],
+        cue: CueStatement<'_>,
+        at: ReadInstant,
+        budget: &mut InventoryBudget,
+    ) -> Result<Vec<RelationLink>, InventoryLookupError> {
+        self.lookup_stated_links(senses, cue, at, budget)
     }
 
     fn answer_types(
@@ -860,14 +888,13 @@ impl Binding<'_, '_> {
                 }
                 operands
             });
+        let subject_words = occupied;
         let mut values = BTreeSet::new();
         let mut unjoined = 0;
         let mut joined_steps = Vec::new();
         let mut pending = Vec::new();
         let mut roles = Join::default();
         let relation = match stopped {
-            // With no bound operand no claim can join a relation span.
-            None if operands.is_empty() => None,
             None => {
                 let found = cue.find(&mut occupied, deadline, |span| {
                     inventory.relations(span, budget)
@@ -877,7 +904,7 @@ impl Binding<'_, '_> {
                         stopped = Some((SlotStage::Relation, stop));
                         None
                     }
-                    None => match self.join(found.matches, &operands, budget)? {
+                    None => match self.join(found.matches, &operands, subject_words, budget)? {
                         Joined::Spans(mut join) => {
                             unjoined = join.unjoined;
                             pending = std::mem::take(&mut join.pending);
@@ -885,7 +912,9 @@ impl Binding<'_, '_> {
                                 .spans
                                 .iter()
                                 .zip(&join.reaches_entity)
-                                .filter_map(|(span, reaches)| {
+                                .zip(&join.anchored)
+                                .filter(|(_, anchored)| **anchored)
+                                .filter_map(|((span, reaches), _)| {
                                     ChainStep::new(
                                         span.tokens.clone(),
                                         span.senses.clone(),
@@ -1026,16 +1055,21 @@ impl Binding<'_, '_> {
     }
 
     /// Keep each relation span whose senses the space links to one of
-    /// `operands` by a stored claim, with only the senses that join, the end
+    /// `operands` by a live claim, with only the senses that join, the end
     /// the operand holds, and the kinds of value those claims hold opposite
-    /// the operand. A span that no claim joins is no key: its words, as a
-    /// word mask, are values the cue presupposes, never a class; a span among
-    /// them that names senses is also a pending step of a chain. One link
-    /// lookup per span and operand.
+    /// the operand. One link lookup per span and operand. A span no live
+    /// claim joins to an operand still joins the senses under which a current
+    /// claim holds an end the cue states: a bound operand, or a literal whose
+    /// every word the cue writes outside `subject_words` and the span itself;
+    /// one index read per sense. A span that no claim joins is no key: its
+    /// words, as a word mask, are values the cue presupposes, never a class;
+    /// a span among them that names senses is also a pending step of a
+    /// chain. Only a span joined to an operand is a chain's first step.
     fn join(
         &self,
         matches: Vec<CueMatch<PredicateId>>,
         operands: &[EntityId],
+        subject_words: u64,
         budget: &mut InventoryBudget,
     ) -> Result<Joined, InventoryLookupError> {
         let inventory = self.input.inventory;
@@ -1080,6 +1114,41 @@ impl Binding<'_, '_> {
                     }
                 }
             }
+            let anchored = !joined.is_empty();
+            if !anchored && !senses.is_empty() {
+                if past(self.deadline) {
+                    return Ok(Joined::Stopped(SlotStop::Deadline));
+                }
+                let span_words = mask(&tokens);
+                let words: BTreeSet<String> = (0..self.cue.tokens.len())
+                    .filter(|&position| (subject_words | span_words) & bit(position) == 0)
+                    .filter_map(|position| self.cue.word(position))
+                    .filter(|word| !word.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                let cue = CueStatement::new(operands, &words);
+                let links = match inventory.stated_links(&senses, cue, self.input.at, budget) {
+                    Err(InventoryLookupError::Exhausted) => {
+                        return Ok(Joined::Stopped(SlotStop::WorkLimit))
+                    }
+                    found => found?,
+                };
+                for link in links {
+                    if senses.contains(&link.predicate()) {
+                        joined.insert(link.predicate());
+                        let end = match link.end() {
+                            LinkEnd::Subject => StepEnds::Subject,
+                            LinkEnd::Object => StepEnds::Object,
+                        };
+                        ends = Some(ends.map_or(end, |ends| ends.union(end)));
+                        reaches_entity |= link
+                            .values()
+                            .iter()
+                            .any(|value| matches!(value, StoredValue::Entity(_)));
+                        join.values.extend(link.values().iter().cloned());
+                    }
+                }
+            }
             match ends {
                 Some(ends) if !joined.is_empty() => {
                     join.spans.push(RelationSpan {
@@ -1088,6 +1157,7 @@ impl Binding<'_, '_> {
                         ends,
                     });
                     join.reaches_entity.push(reaches_entity);
+                    join.anchored.push(anchored);
                 }
                 _ => {
                     join.unjoined |= mask(&tokens);
@@ -1273,6 +1343,9 @@ struct Join {
     /// Per joined span, whether a joining claim holds an entity opposite the
     /// operand.
     reaches_entity: Vec<bool>,
+    /// Per joined span, whether a live claim joins it to a bound operand
+    /// rather than only to an end the cue states.
+    anchored: Vec<bool>,
     /// The kinds of value the joining claims hold opposite the operands.
     values: BTreeSet<StoredValue>,
     /// The unjoined spans' words, as a word mask.
@@ -1513,6 +1586,10 @@ fn into_slot<T>(found: InventoryMatch<T>) -> SlotResolution<T> {
         InventoryMatch::Ambiguous(values) => SlotResolution::Ambiguous(values),
     }
 }
+
+#[cfg(test)]
+#[path = "slots_stated_tests.rs"]
+mod stated_tests;
 
 #[cfg(test)]
 mod tests {
