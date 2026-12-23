@@ -17,16 +17,18 @@
 //!   replaced follows the move for a question about where they lived
 //!   before, and a question through a colleague reaches the colleague's
 //!   memory.
-//! - Restatement: a memory one speaker restated at the same time with the
-//!   same claims takes one slot of a page, and the freed slot goes to the
+//! - Restatement: in a space whose similarity calibration relates the pair, a
+//!   memory one speaker restated at the same time with the same claims takes
+//!   one slot of a page, and the freed slot goes to the
 //!   next distinct memory; the same words with another value, or said on
 //!   another day, are two memories on the page.
 //! - Reserved place: an answer whose words only its answered question
 //!   shares with the cue keeps a place on the page when the answered-question
 //!   lane ranks it first, however many memories the broad lanes rank above it.
 
+use brain_core::similarity_calibration::SAMPLE;
 use brain_protocol::ops::memory::{RecallRelevanceWire, RecallTraceLane};
-use brain_protocol::RecallDegradedWire;
+use brain_protocol::{LifecycleStage, RecallDegradedWire};
 
 use serde_json::json;
 
@@ -655,9 +657,43 @@ async fn an_unrelated_question_in_a_space_of_one_question_per_memory_is_never_a_
     lab.stop().await;
 }
 
-/// The least text-vector cosine at which two memories are linked as
-/// restatements of one another.
-const RESTATEMENT_COSINE: f32 = 0.95;
+/// Writes [`SAMPLE`] memories on no topic any restatement cue asks about.
+///
+/// A pair is restated only when the space's similarity calibration relates
+/// its link, and the calibration decides nothing until it has measured
+/// [`SAMPLE`] arbitrary pairs; a space of `n` memories holds `n(n-1)/2`
+/// pairs, so these memories fill it before a pair is written. Once it is
+/// full a write measures one arbitrary pair, so the later memory of a pair
+/// measures its partner with probability `1 / n` and that score enters the
+/// sample with probability `SAMPLE / observed`: about one run in a hundred
+/// here, when the pair's own score is the bar and is not related.
+async fn calibrated(lab: &mut Lab) {
+    let unrelated: Vec<_> = (0..SAMPLE)
+        .map(|entry| {
+            (
+                Memory::new(format!("Ledger entry L{entry} was archived.")),
+                Composition::new(),
+            )
+        })
+        .collect();
+    for written in lab.write_all(&unrelated).await {
+        written.settled();
+    }
+}
+
+/// Writes `pair` in order and answers both ids, once the space's
+/// calibration related them: the later is linked to the earlier as similar.
+async fn write_related_pair(lab: &mut Lab, pair: [(Memory, Composition); 2]) -> Vec<u128> {
+    let [earlier, later] = pair;
+    let earlier = lab.write(&earlier.0, &earlier.1).await.settled();
+    let later = lab.write(&later.0, &later.1).await.settled();
+    assert!(
+        later.completed_count(LifecycleStage::AutoEdges) > 0,
+        "the calibrated space relates the pair: {:?}",
+        later.events
+    );
+    vec![earlier.memory, later.memory]
+}
 
 const CRATE_TEN: &str = "Crate 10 sits on shelf E in the cold store.";
 const CRATE_TEN_AGAIN: &str = "Crate 10 sits on shelf E in the cold store!";
@@ -678,7 +714,7 @@ fn crate_ten(text: &str, day: &'static str) -> (Memory, Composition) {
 }
 
 /// The Lisbon office's marketing budget of `amount` euros, in a sentence long
-/// enough that the two amounts' texts embed within [`RESTATEMENT_COSINE`].
+/// enough that the two amounts' texts embed closer than any arbitrary pair.
 fn budget(amount: &str, day: &'static str) -> (Memory, Composition) {
     let text = format!(
         "The quarterly marketing budget of the Lisbon harbour office, covering print flyers, \
@@ -705,21 +741,16 @@ fn budget(amount: &str, day: &'static str) -> (Memory, Composition) {
     )
 }
 
-fn cosine(lab: &Lab, left: &str, right: &str) -> f32 {
-    let (left, right) = (lab.embedder.vector_of(left), lab.embedder.vector_of(right));
-    left.iter().zip(&right).map(|(a, b)| a * b).sum()
-}
-
 /// Two memories one speaker said on one day with the same claim take one
 /// slot of a ten-hit page; the nine distinct memories fill the rest.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restated_memory_takes_one_slot_and_the_next_distinct_memory_fills_the_other() {
     let mut lab = Lab::boot(Setup::default()).await;
-    assert!(cosine(&lab, CRATE_TEN, CRATE_TEN_AGAIN) >= RESTATEMENT_COSINE);
+    calibrated(&mut lab).await;
     let distinct = write_each(&mut lab, &crates(9)).await;
-    let pair = write_each(
+    let pair = write_related_pair(
         &mut lab,
-        &[
+        [
             crate_ten(CRATE_TEN, "2026-03-14"),
             crate_ten(CRATE_TEN_AGAIN, "2026-03-14"),
         ],
@@ -747,9 +778,9 @@ async fn a_restated_memory_takes_one_slot_and_the_next_distinct_memory_fills_the
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_same_words_with_another_value_keep_both_memories() {
     let mut lab = Lab::boot(Setup::default()).await;
-    let (earlier, later) = (budget("500", "2026-03-14"), budget("600", "2026-03-14"));
-    assert!(cosine(&lab, &earlier.0.text, &later.0.text) >= RESTATEMENT_COSINE);
-    let ids = write_each(&mut lab, &[earlier, later]).await;
+    calibrated(&mut lab).await;
+    let pair = [budget("500", "2026-03-14"), budget("600", "2026-03-14")];
+    let ids = write_related_pair(&mut lab, pair).await;
     let recalled = lab
         .recall("What is the marketing budget of the Lisbon harbour office?")
         .await;
@@ -768,9 +799,10 @@ async fn the_same_words_with_another_value_keep_both_memories() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_same_claim_said_on_two_days_keeps_both_memories() {
     let mut lab = Lab::boot(Setup::default()).await;
-    let ids = write_each(
+    calibrated(&mut lab).await;
+    let ids = write_related_pair(
         &mut lab,
-        &[
+        [
             crate_ten(CRATE_TEN, "2026-03-14"),
             crate_ten(CRATE_TEN_AGAIN, "2026-04-02"),
         ],
