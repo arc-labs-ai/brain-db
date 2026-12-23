@@ -34,6 +34,11 @@ pub fn validate_statement_shape(s: &Statement) -> Result<(), StatementOpError> {
             "confidence must be in [0, 1] and not NaN",
         ));
     }
+    if matches!(s.subject, SubjectRef::Literal(_)) != s.literal_subject.is_some() {
+        return Err(StatementOpError::InvalidArgument(
+            "literal_subject is present exactly for a literal subject",
+        ));
+    }
     match s.kind {
         // An Event MAY carry no distinct event_at: a dateless or same-day action
         // (whose only resolved date equals the memory's own message anchor) still

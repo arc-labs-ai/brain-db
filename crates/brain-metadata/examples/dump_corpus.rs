@@ -152,6 +152,10 @@ fn main() {
             SubjectRef::Entity(e) => name_of(e),
             SubjectRef::Memory(_) => "<memory>".into(),
             SubjectRef::Pending(_) => "<pending>".into(),
+            SubjectRef::Literal(_) => s
+                .literal_subject
+                .as_ref()
+                .map_or_else(|| "<literal>".into(), |literal| literal.words().to_owned()),
         };
         let pred = qname_of
             .get(&s.predicate.raw())

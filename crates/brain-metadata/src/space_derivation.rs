@@ -18,8 +18,8 @@ use brain_core::nodes::{
 use brain_core::{EdgeKindRef, NodeRef};
 use brain_core::{
     EntityId, EntityTypeId, ExtractorId, MemoryId, NamespaceId, Relation, RelationId,
-    RelationTypeId, RequestId, SessionId, SpaceId, StatementId, StatementKind, StatementObject,
-    StatementValue, SubjectRef,
+    RelationTypeId, RequestId, SessionId, SpaceId, Statement, StatementId, StatementKind,
+    StatementObject, StatementValue, SubjectRef,
 };
 use brain_storage::wal::payload::{
     decode_assertion_set_rows, decode_failed_derivation_receipt, encode_assertion_set_rows,
@@ -1686,24 +1686,28 @@ pub struct SpaceStatementDocument {
 
 impl SpaceStatementDocument {
     /// Project the subject and object fields of an exact-space lexical document.
-    /// Memory subjects have no subject name.
+    /// Memory subjects have no subject name; a literal subject is named by its
+    /// words.
     pub fn project_text<E>(
-        subject: SubjectRef,
-        object: Option<&StatementObject>,
+        statement: &Statement,
         subject_name: impl FnOnce(EntityId) -> Result<Option<String>, E>,
         object_name: impl FnOnce(EntityId) -> Result<Option<String>, E>,
     ) -> Result<Option<(String, String)>, E> {
-        let subject_name = match subject {
+        let subject_name = match statement.subject {
             SubjectRef::Entity(id) => match subject_name(id)? {
                 Some(name) => name,
                 None => return Ok(None),
             },
             SubjectRef::Memory(_) => String::new(),
+            SubjectRef::Literal(_) => match &statement.literal_subject {
+                Some(literal) => literal.words().to_owned(),
+                None => return Ok(None),
+            },
             SubjectRef::Pending(_) => return Ok(None),
         };
-        let object_text = match object {
-            Some(StatementObject::Entity(id)) => object_name(*id)?.unwrap_or_default(),
-            Some(StatementObject::Value(value)) => match value {
+        let object_text = match &statement.object {
+            StatementObject::Entity(id) => object_name(*id)?.unwrap_or_default(),
+            StatementObject::Value(value) => match value {
                 StatementValue::Text(text) => text.clone(),
                 StatementValue::Integer(n) => n.to_string(),
                 StatementValue::Float(n) => n.to_string(),
@@ -4474,7 +4478,7 @@ mod tests {
     use brain_core::nodes::relation::GenericRelationSlot;
     use brain_core::nodes::{AssertionKind, EntityKind};
     use brain_core::truth::Polarity;
-    use brain_core::{MemoryKind, PredicateId, Statement, TrustTier};
+    use brain_core::{MemoryKind, PredicateId, TrustTier};
     use brain_storage::NamespaceUuid;
 
     const NAMESPACE: NamespaceId = NamespaceId(7);
@@ -7287,6 +7291,7 @@ mod tests {
     mod followup_window;
     mod kinded_identity;
     mod known_properties;
+    mod literal_subject;
     mod liveness;
     mod memory_links;
     mod naming;

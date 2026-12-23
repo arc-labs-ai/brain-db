@@ -534,9 +534,17 @@ fn a_description_without_a_kind_stays_cited_words_and_creates_no_entity_in_each_
             Some(property("amount")),
         );
         let (applied, _) = input.publish(&db, first, 10);
+        let documents = applied.into_documents();
+        let stored = super::own_account::statements(&db);
         assert!(
-            applied.into_documents().is_empty(),
-            "{text}: a holder kept as cited words projects no statement"
+            !documents.is_empty()
+                && documents
+                    .iter()
+                    .all(|document| stored.iter().any(|statement| {
+                        statement.id == document.id
+                            && matches!(statement.subject, SubjectRef::Literal(_))
+                    })),
+            "{text}: a holder kept as cited words files only statements about its words"
         );
         assert_eq!(entities(), before, "{text}: no entity for {name}");
     }

@@ -7,7 +7,8 @@
 use std::borrow::Cow;
 
 use brain_core::{
-    nodes::Assertion, time::Span, Statement, StatementObject, StatementValue, SubjectRef,
+    nodes::Assertion, time::Span, LiteralSubject, Statement, StatementObject, StatementValue,
+    SubjectRef,
 };
 
 use crate::entity::ops::entity_get;
@@ -52,21 +53,23 @@ pub fn render_embed_text(
     let predicate = predicate_get(rtxn, s.predicate)
         .map_err(|_| "predicate lookup failed")?
         .ok_or("predicate missing")?;
-    let SubjectRef::Entity(subject_id) = s.subject else {
-        if matches!(s.subject, SubjectRef::Memory(_))
-            && predicate.namespace == crate::system_schema::SYSTEM_SCHEMA_NAMESPACE
-            && predicate.name == crate::QUESTION_PREDICATE
-        {
-            if let StatementObject::Value(StatementValue::Text(text)) = &s.object {
-                return Ok(bound_embed_text(text, EMBED_TEXT_MAX_BYTES).to_owned());
-            }
+    let subject_text = match s.subject {
+        SubjectRef::Entity(subject_id) => Cow::Owned(unnamed_as_empty(
+            entity_get(rtxn, keys, subject_id)
+                .map_err(|_| "subject lookup failed")?
+                .ok_or("subject entity missing")?
+                .canonical_name,
+        )),
+        SubjectRef::Literal(_) => Cow::Borrowed(
+            s.literal_subject
+                .as_ref()
+                .map(LiteralSubject::words)
+                .ok_or("literal subject missing")?,
+        ),
+        SubjectRef::Memory(_) | SubjectRef::Pending(_) => {
+            return memory_question_text(s, &predicate);
         }
-        return Err("statement has no embedding text");
     };
-    let subject_entity = entity_get(rtxn, keys, subject_id)
-        .map_err(|_| "subject lookup failed")?
-        .ok_or("subject entity missing")?;
-
     // The embedding reads the predicate's readable name: no qname namespace
     // and no open-sense digest.
     let predicate_text = predicate_surface(&predicate.name);
@@ -86,8 +89,13 @@ pub fn render_embed_text(
         }
     };
 
-    let subject_text = subject_entity.canonical_name.as_deref().unwrap_or_default();
-    let parts = [subject_text, " ", predicate_text, " ", object_text.as_ref()];
+    let parts = [
+        subject_text.as_ref(),
+        " ",
+        predicate_text,
+        " ",
+        object_text.as_ref(),
+    ];
     let len = parts.iter().map(|part| part.len()).sum::<usize>();
     let mut text = String::with_capacity(len.min(EMBED_TEXT_MAX_BYTES));
     for part in parts {
@@ -99,6 +107,23 @@ pub fn render_embed_text(
         }
     }
     Ok(text)
+}
+
+/// A question a memory subject states embeds as its text; no other memory
+/// or pending subject has an embedding text.
+fn memory_question_text(
+    s: &Statement,
+    predicate: &brain_core::Predicate,
+) -> Result<String, &'static str> {
+    if matches!(s.subject, SubjectRef::Memory(_))
+        && predicate.namespace == crate::system_schema::SYSTEM_SCHEMA_NAMESPACE
+        && predicate.name == crate::QUESTION_PREDICATE
+    {
+        if let StatementObject::Value(StatementValue::Text(text)) = &s.object {
+            return Ok(bound_embed_text(text, EMBED_TEXT_MAX_BYTES).to_owned());
+        }
+    }
+    Err("statement has no embedding text")
 }
 
 /// This text's placeholder for an unnamed entity: nothing.

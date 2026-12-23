@@ -46,7 +46,7 @@ use crate::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use crate::tables::relation::RELATION_METADATA_TABLE;
 use crate::tables::scope::RowScope;
 use crate::tables::statement::{
-    cell_index_bounds, CellIndexKey, OpenStatementRows, STATEMENTS_BY_CELL_TABLE,
+    cell_index_bounds, subject_kind_byte, CellIndexKey, OpenStatementRows, STATEMENTS_BY_CELL_TABLE,
 };
 use crate::StatementWriteTransaction;
 
@@ -167,7 +167,10 @@ pub fn publish_memory_links(
             continue;
         };
         let row = row.value();
-        if row.scope() != scope || row.subject_entity_bytes == [0; 16] {
+        if row.scope() != scope
+            || row.subject_entity_bytes == [0; 16]
+            || row.subject_kind == subject_kind_byte::LITERAL
+        {
             continue;
         }
         let subject = EntityId::from_bytes(row.subject_entity_bytes);

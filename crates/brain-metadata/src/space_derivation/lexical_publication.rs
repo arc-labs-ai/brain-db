@@ -518,7 +518,7 @@ pub fn source_derived_texts(
         }
         let subject = match statement.subject {
             SubjectRef::Entity(entity) => Some(entity),
-            SubjectRef::Memory(_) | SubjectRef::Pending(_) => None,
+            SubjectRef::Memory(_) | SubjectRef::Pending(_) | SubjectRef::Literal(_) => None,
         };
         let object = match statement.object {
             StatementObject::Entity(entity) => Some(entity),

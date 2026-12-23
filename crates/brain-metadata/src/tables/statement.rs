@@ -26,8 +26,8 @@ use brain_core::{
     StatementId, StatementKind,
 };
 use brain_core::{
-    EvidenceEntry, EvidenceRef, OccurredTime, StatedTime, Statement, StatementObject,
-    StatementValue, SubjectRef, INLINE_EVIDENCE_CAP,
+    EvidenceEntry, EvidenceRef, LiteralSubject, OccurredTime, StatedTime, Statement,
+    StatementObject, StatementValue, SubjectRef, INLINE_EVIDENCE_CAP,
 };
 use redb::TableDefinition;
 use smallvec::SmallVec;
@@ -748,8 +748,16 @@ pub struct StatementMetadata {
     pub subject_entity_bytes: [u8; 16],
     /// Subject kind: `0` = `SubjectRef::Entity`, `1` = `SubjectRef::Pending`
     /// (in which case `subject_entity_bytes` holds the pending audit id),
-    /// `2` = `SubjectRef::Memory` (the bytes hold the source memory id).
+    /// `2` = `SubjectRef::Memory` (the bytes hold the source memory id),
+    /// `3` = `SubjectRef::Literal` (the bytes hold the words' literal id and
+    /// `literal_words` the words).
     pub subject_kind: u8,
+    /// A literal subject's reference label, its position in
+    /// [`brain_core::nodes::ReferenceLabel::ALL`]; [`NO_LABEL`] for none and
+    /// for every other subject.
+    literal_label: u8,
+    /// `1` when the occurred time is approximate, else `0`.
+    occurred_approximate: u8,
     pub predicate_id: u32,
     /// rkyv-encoded `StatementObject` (via [`encode_object`]).
     pub object_blob: Vec<u8>,
@@ -768,6 +776,9 @@ pub struct StatementMetadata {
     /// When what the claim states happened or began; see
     /// [`brain_core::OccurredTime`].
     occurred: Option<OccurredRow>,
+    /// The words of a literal subject; empty exactly when `subject_kind` is
+    /// not literal.
+    literal_words: String,
     pub superseded_by_bytes: Option<[u8; 16]>,
     pub supersedes_bytes: Option<[u8; 16]>,
     /// Inline evidence list, bounded at `INLINE_EVIDENCE_CAP = 8`
@@ -836,13 +847,13 @@ pub mod statement_flags {
     pub const IMPLICIT_PREDICATE: u32 = 1 << 0;
 }
 
-/// The stored form of a [`OccurredTime`]: its start, its end (equal to the
-/// start when the time bounds none) and whether it is approximate.
+/// The stored form of a [`OccurredTime`]'s bounds: its start and its end
+/// (equal to the start when the time bounds none). The row's
+/// `occurred_approximate` keeps whether it is approximate.
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 struct OccurredRow {
     start_unix_nanos: i64,
     end_unix_nanos: i64,
-    approximate: bool,
 }
 
 impl From<OccurredTime> for OccurredRow {
@@ -850,24 +861,67 @@ impl From<OccurredTime> for OccurredRow {
         Self {
             start_unix_nanos: time.start_unix_nanos(),
             end_unix_nanos: time.end_unix_nanos().unwrap_or(time.start_unix_nanos()),
-            approximate: time.approximate(),
         }
     }
 }
 
 impl OccurredRow {
-    fn time(self) -> Option<OccurredTime> {
+    fn time(self, approximate: bool) -> Option<OccurredTime> {
         let end = (self.end_unix_nanos != self.start_unix_nanos).then_some(self.end_unix_nanos);
-        OccurredTime::new(self.start_unix_nanos, end, self.approximate)
+        OccurredTime::new(self.start_unix_nanos, end, approximate)
     }
 }
 
+/// The stored label byte of a literal subject the composer did not label,
+/// and of every other subject: past every position of
+/// [`brain_core::nodes::ReferenceLabel::ALL`].
+const NO_LABEL: u8 = u8::MAX;
+
+fn label_byte(label: Option<brain_core::nodes::ReferenceLabel>) -> u8 {
+    label
+        .and_then(|label| {
+            brain_core::nodes::ReferenceLabel::ALL
+                .iter()
+                .position(|known| *known == label)
+        })
+        .and_then(|at| u8::try_from(at).ok())
+        .unwrap_or(NO_LABEL)
+}
+
+fn literal_subject_of(words: &str, label: u8) -> Option<LiteralSubject> {
+    let label = match label {
+        NO_LABEL => None,
+        at => Some(*brain_core::nodes::ReferenceLabel::ALL.get(usize::from(at))?),
+    };
+    LiteralSubject::new(words, label)
+}
+
 impl StatementMetadata {
+    /// The words of a literal subject, when the subject is one.
+    #[must_use]
+    pub fn literal_subject(&self) -> Option<LiteralSubject> {
+        (self.subject_kind == subject_kind_byte::LITERAL)
+            .then(|| literal_subject_of(&self.literal_words, self.literal_label))
+            .flatten()
+    }
+
+    /// Re-subject a literal-subject row to `entity`, the referent its words
+    /// were later bound to. A row of any other subject is left as it is.
+    pub fn promote_literal_subject(&mut self, entity: EntityId) {
+        if self.subject_kind == subject_kind_byte::LITERAL {
+            self.subject_kind = subject_kind_byte::ENTITY;
+            self.subject_entity_bytes = entity.to_bytes();
+            self.literal_words = String::new();
+            self.literal_label = NO_LABEL;
+        }
+    }
+
     /// When what the claim states happened or began, when its words cite a
     /// time that resolves.
     #[must_use]
     pub fn occurred(&self) -> Option<OccurredTime> {
-        self.occurred.and_then(OccurredRow::time)
+        self.occurred
+            .and_then(|row| row.time(self.occurred_approximate != 0))
     }
 
     /// Canonical citations for an entity assertion, in insertion order.
@@ -1111,6 +1165,7 @@ pub mod subject_kind_byte {
     pub const ENTITY: u8 = 0;
     pub const PENDING: u8 = 1;
     pub const MEMORY: u8 = 2;
+    pub const LITERAL: u8 = 3;
 }
 
 /// Split a subject reference into its 16 identity bytes and its kind byte.
@@ -1122,6 +1177,7 @@ pub fn subject_to_bytes(subject: SubjectRef) -> ([u8; 16], u8) {
         SubjectRef::Entity(id) => (id.to_bytes(), subject_kind_byte::ENTITY),
         SubjectRef::Pending(audit) => (audit.to_bytes(), subject_kind_byte::PENDING),
         SubjectRef::Memory(id) => (id.to_be_bytes(), subject_kind_byte::MEMORY),
+        SubjectRef::Literal(id) => (id.to_bytes(), subject_kind_byte::LITERAL),
     }
 }
 
@@ -1136,6 +1192,7 @@ pub fn subject_from_bytes(bytes: [u8; 16], kind: u8) -> Option<SubjectRef> {
         subject_kind_byte::MEMORY => {
             SubjectRef::Memory(brain_core::MemoryId::from_raw(u128::from_be_bytes(bytes)))
         }
+        subject_kind_byte::LITERAL => SubjectRef::Literal(brain_core::LiteralId::from_bytes(bytes)),
         _ => return None,
     })
 }
@@ -1208,6 +1265,12 @@ pub fn metadata_from_statement(s: &Statement, scope: RowScope) -> StatementMetad
         event_at_unix_nanos: s.event_at_unix_nanos,
         event_time: s.event_time.as_ref().map(|time| time.as_str().to_owned()),
         occurred: s.occurred.map(OccurredRow::from),
+        literal_words: s
+            .literal_subject
+            .as_ref()
+            .map_or_else(String::new, |literal| literal.words().to_owned()),
+        literal_label: label_byte(s.literal_subject.as_ref().and_then(LiteralSubject::label)),
+        occurred_approximate: u8::from(s.occurred.is_some_and(|time| time.approximate())),
         superseded_by_bytes: s.superseded_by.map(StatementId::to_bytes),
         supersedes_bytes: s.supersedes.map(StatementId::to_bytes),
         evidence_inline,
@@ -1288,8 +1351,13 @@ pub fn statement_from_metadata(m: &StatementMetadata) -> Option<Statement> {
             None => None,
         },
         occurred: match m.occurred {
-            Some(row) => Some(row.time()?),
+            Some(row) => Some(row.time(m.occurred_approximate != 0)?),
             None => None,
+        },
+        literal_subject: match subject {
+            SubjectRef::Literal(_) => Some(literal_subject_of(&m.literal_words, m.literal_label)?),
+            _ if m.literal_words.is_empty() => None,
+            _ => return None,
         },
         version: m.version,
         superseded_by: m.superseded_by_bytes.map(StatementId::from),

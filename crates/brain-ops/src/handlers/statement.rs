@@ -696,6 +696,13 @@ fn project_view(
 
     let subject = match s.subject {
         SubjectRef::Entity(id) => captions.caption(rtxn, id)?,
+        SubjectRef::Literal(_) => EntityCaptionWire {
+            name: s
+                .literal_subject
+                .as_ref()
+                .map(|literal| literal.words().to_owned()),
+            kind: None,
+        },
         SubjectRef::Pending(_) | SubjectRef::Memory(_) => EntityCaptionWire::default(),
     };
     let object = match s.object {

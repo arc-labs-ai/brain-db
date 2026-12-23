@@ -67,6 +67,7 @@ use super::{
 };
 use own_ends::OwnEnds;
 
+mod literal_statement;
 mod own_ends;
 
 pub const ASSERTION_WRITER: WriterChannel = WriterChannel::first_party(0);
@@ -309,6 +310,7 @@ pub fn apply_prepared_assertion_set(
         if let assertion_projection::MentionCitation::Span(span) = mention.provenance {
             if let Ok(cited) = span.slice(text) {
                 propose_reference_merges(txn, keys, mention.entity, cited, at)?;
+                literal_statement::promote(txn, scope, keys, mention.entity, cited, at)?;
             }
         }
         if !mentioned {
@@ -386,7 +388,7 @@ pub fn apply_prepared_assertion_set(
         }
         rows.counts.claims_unbound += u32::from(effects.refused == Some(ClaimRefusal::Unbound));
         // Nested content projects only the claim of a self-report.
-        if assertion.nested() && effects.statement.is_none() {
+        if assertion.nested() && effects.statement.is_none() && effects.literal.is_none() {
             continue;
         }
         let resolved_time = times[&id.ordinal()];
@@ -432,7 +434,10 @@ pub fn apply_prepared_assertion_set(
         }
         // The canonical predicate the fact states, the one identity its
         // statement is filed under and its edges are keyed by.
-        let canonical = if effects.statement.is_some() || !effects.edges.is_empty() {
+        let canonical = if effects.statement.is_some()
+            || effects.literal.is_some()
+            || !effects.edges.is_empty()
+        {
             open_vocabulary.canonical(txn, derivation, assertion, at)?
         } else {
             None
@@ -589,8 +594,7 @@ pub fn apply_prepared_assertion_set(
             rows.statements.push(stored);
             rows.counts.statements += 1;
             if let Some((subject_name, object_text)) = SpaceStatementDocument::project_text(
-                statement.subject,
-                Some(&statement.object),
+                &statement,
                 |entity| entity_name(txn, keys, entity),
                 |entity| entity_name(txn, keys, entity),
             )? {
@@ -678,6 +682,57 @@ pub fn apply_prepared_assertion_set(
                 event_id = Some(telling.identity().id());
             }
         }
+        // A fact binding no entity files its statement about the words naming
+        // its subject; a derived memory restates only its sources' claims.
+        if let (Some(literal), None) = (effects.literal, &source_claims) {
+            let stored = literal_statement::file(
+                txn,
+                keys,
+                literal_statement::Filing {
+                    scope,
+                    session: derivation.session,
+                    id: StatementId::from_bytes(projection_id(id, "brain:assertion-literal")),
+                    predicate: canonical.ok_or(OwnerRefusal::EffectsMismatch)?,
+                    kind: match kind {
+                        AssertionKind::Event if !property => StatementKind::Event,
+                        _ => StatementKind::Fact,
+                    },
+                    assertion,
+                    evidence: pack_evidence_ids(
+                        txn,
+                        scope,
+                        vec![memory],
+                        writer.source_group(),
+                        1.0,
+                        at,
+                        extractor,
+                    )?,
+                    tier,
+                    writer,
+                    asserted_by: derivation.subject,
+                    validity: (validity.from, validity.to, validity.event_at),
+                    occurred: occurred_time(dated_by, dated_time),
+                    at,
+                },
+                literal,
+            )?;
+            fact_ids.push(stored.id);
+            AssertionProjection::Statement(stored.id).record(txn, memory, posting_time, at)?;
+            rows.statements.push(stored.id);
+            rows.counts.statements += 1;
+            rows.documents.push(SpaceStatementDocument {
+                space: derivation.identity.space(),
+                id: stored.id,
+                subject_name: stored.subject_name,
+                predicate_id: u64::from(stored.predicate.raw()),
+                predicate_name: stored.predicate_name,
+                object_text: stored.object_text,
+                kind: stored.kind,
+                confidence: 1.0,
+                extracted_at_unix_ms: at / 1_000_000,
+                session_id: derivation.session.raw(),
+            });
+        }
         // Each stated amount beside the fact's value holds as the value of
         // the property it measures, from when the fact holds.
         let amount_validity = FactValidity::standing(
@@ -763,8 +818,7 @@ pub fn apply_prepared_assertion_set(
             rows.statements.push(stored);
             rows.counts.statements += 1;
             if let Some((subject_name, object_text)) = SpaceStatementDocument::project_text(
-                statement.subject,
-                Some(&statement.object),
+                &statement,
                 |entity| entity_name(txn, keys, entity),
                 |entity| entity_name(txn, keys, entity),
             )? {
@@ -879,8 +933,7 @@ pub fn apply_prepared_assertion_set(
             rows.statements.push(stored);
             rows.counts.statements += 1;
             if let Some((subject_name, object_text)) = SpaceStatementDocument::project_text(
-                statement.subject,
-                Some(&statement.object),
+                &statement,
                 |entity| entity_name(txn, keys, entity),
                 |entity| entity_name(txn, keys, entity),
             )? {

@@ -259,6 +259,28 @@ impl<'a> FixtureExtraction<'a> {
         candidate.associate_noun_phrase(arguments);
     }
 
+    /// Labels the words `quote` cites in the last pushed candidate with the
+    /// composer's reference `label`.
+    pub fn labelled(&mut self, quote: &str, label: brain_core::nodes::ReferenceLabel) {
+        let span = citation(self.text, quote);
+        let Some(ComposedCandidate {
+            outcome: CandidateOutcome::Decoded(candidate),
+            ..
+        }) = self.candidates.last_mut()
+        else {
+            panic!("a reference labels a decoded candidate");
+        };
+        candidate
+            .label_reference(
+                brain_core::nodes::assertion_derivation::CandidateReference {
+                    span: Some(span),
+                    label,
+                    agent: None,
+                },
+            )
+            .unwrap();
+    }
+
     /// Every candidate pushed from now on states its fact with `polarity`.
     pub fn with_polarity(&mut self, polarity: Polarity) {
         self.polarity = polarity;
@@ -835,8 +857,8 @@ fn extraction_follows_a_merge_to_the_survivor() {
 
 /// A redirect to a deleted entity downgrades each affected role to a literal
 /// and omits every projection that names the entity. A downgraded object
-/// leaves an open statement with the literal; the unaffected statement still
-/// applies.
+/// leaves an open statement with the literal, a downgraded subject a
+/// statement about its words; the unaffected statement still applies.
 #[test]
 fn extraction_drops_what_names_an_entity_merged_into_a_deleted_one() {
     let (_dir, db, first) = fixture();
@@ -860,7 +882,7 @@ fn extraction_drops_what_names_an_entity_merged_into_a_deleted_one() {
     let counts = applied.outcome().receipt().counts();
     assert_eq!(
         (counts.entities, counts.statements, counts.relations),
-        (1, 2, 0)
+        (1, 3, 0)
     );
     let StageState::Completed(admission) = rows.receipt().admit() else {
         panic!("expected a completed admission");

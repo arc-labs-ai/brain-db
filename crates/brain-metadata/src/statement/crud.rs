@@ -158,10 +158,11 @@ pub fn statement_create_ordered(
     // Entity subjects must be live entities of scope: a tombstoned subject is
     // refused, and a merged one is refused naming its survivor. Memory
     // subjects are checked with evidence below; they bypass the entity
-    // resolution ladder. Pending subjects are not supported.
+    // resolution ladder, as literal subjects do. Pending subjects are not
+    // supported.
     let subject_entity: Option<EntityId> = match s.subject {
         SubjectRef::Entity(e) => Some(e),
-        SubjectRef::Memory(_) => None,
+        SubjectRef::Memory(_) | SubjectRef::Literal(_) => None,
         SubjectRef::Pending(_) => {
             return Err(StatementOpError::InvalidArgument(
                 "pending subjects are not supported as statement subjects",
@@ -205,7 +206,10 @@ pub fn statement_create_ordered(
     let mut to_insert = s.clone();
     recompute_confidence_from_evidence(wtxn, scope, &mut to_insert, now_unix_nanos)?;
 
-    if s.kind == StatementKind::Event {
+    // A literal subject names no referent the ladder can compare: its
+    // statement is evidence of what was said, enters no cell and is current
+    // as stored, like an Event.
+    if s.kind == StatementKind::Event || matches!(s.subject, SubjectRef::Literal(_)) {
         // An Event is append-only and carries its own occurrence time, which
         // the resolution ladder never reads: two events are two occurrences
         // even when they name one object, so they do not resolve against each

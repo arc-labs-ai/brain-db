@@ -93,6 +93,7 @@ pub fn statement_supersede(
             SubjectRef::Entity(e) => e.to_bytes(),
             SubjectRef::Pending(audit) => audit.to_bytes(),
             SubjectRef::Memory(id) => id.to_be_bytes(),
+            SubjectRef::Literal(id) => id.to_bytes(),
         }
     {
         return Err(StatementOpError::SubjectMismatch);

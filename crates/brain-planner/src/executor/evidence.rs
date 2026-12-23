@@ -115,7 +115,7 @@ pub fn render_subject(
 ) -> Option<String> {
     match subject {
         SubjectRef::Entity(id) => render_entity(rtxn, keys, *id, sessions),
-        SubjectRef::Memory(_) | SubjectRef::Pending(_) => None,
+        SubjectRef::Memory(_) | SubjectRef::Pending(_) | SubjectRef::Literal(_) => None,
     }
 }
 

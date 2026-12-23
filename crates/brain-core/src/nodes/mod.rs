@@ -48,6 +48,7 @@ pub use memory::{Memory, MemoryKind, Salience};
 pub use relation::{canonical_pair, Relation, RelationType};
 pub use source_context::SourceIdentity;
 pub use statement::{
-    EvidenceEntry, EvidenceRef, OccurredTime, Predicate, Slot, StatedTime, Statement,
-    StatementObject, StatementValue, SubjectRef, TombstoneReason, INLINE_EVIDENCE_CAP,
+    EvidenceEntry, EvidenceRef, LiteralId, LiteralSubject, OccurredTime, Predicate, Slot,
+    StatedTime, Statement, StatementObject, StatementValue, SubjectRef, TombstoneReason,
+    INLINE_EVIDENCE_CAP,
 };

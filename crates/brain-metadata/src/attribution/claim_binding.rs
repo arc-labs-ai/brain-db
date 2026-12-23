@@ -136,7 +136,8 @@ pub enum BoundSubject {
 /// Why a claim binds no entity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UnboundReason {
-    /// The resolver left the subject pending: several candidates, or none.
+    /// The resolver left the subject pending (several candidates, or none),
+    /// or the subject is words no entity is bound to.
     Unresolved,
     /// The claim is about its own source memory, not an entity.
     SourceMemory,
@@ -501,7 +502,9 @@ impl SubjectKinds {
     ) -> Result<BoundSubject, ClaimReadError> {
         let id = match subject {
             SubjectRef::Entity(id) => id,
-            SubjectRef::Pending(_) => return Ok(BoundSubject::Unbound(UnboundReason::Unresolved)),
+            SubjectRef::Pending(_) | SubjectRef::Literal(_) => {
+                return Ok(BoundSubject::Unbound(UnboundReason::Unresolved));
+            }
             SubjectRef::Memory(_) => {
                 return Ok(BoundSubject::Unbound(UnboundReason::SourceMemory));
             }

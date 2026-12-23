@@ -40,10 +40,12 @@ use crate::nodes::kinds::StatementKind;
 use crate::MemoryId;
 
 mod derived_fact;
+mod literal_subject;
 mod occurred_time;
 mod stated_time;
 
 pub use derived_fact::{CanonicalFact, EvidenceSpan, FactObjectKey, FactValidationError};
+pub use literal_subject::{LiteralId, LiteralSubject};
 pub use occurred_time::OccurredTime;
 pub use stated_time::StatedTime;
 
@@ -81,6 +83,9 @@ pub enum SubjectRef {
     /// the candidate set. Query paths excluding pending subjects skip
     /// these.
     Pending(AuditId),
+    /// Words no entity is bound to ([`LiteralSubject`]); the statement's
+    /// `literal_subject` holds them.
+    Literal(LiteralId),
 }
 
 impl SubjectRef {
@@ -89,7 +94,7 @@ impl SubjectRef {
     pub fn as_entity(&self) -> Option<EntityId> {
         match self {
             Self::Entity(id) => Some(*id),
-            Self::Memory(_) | Self::Pending(_) => None,
+            Self::Memory(_) | Self::Pending(_) | Self::Literal(_) => None,
         }
     }
 
@@ -99,7 +104,7 @@ impl SubjectRef {
     pub fn as_memory(&self) -> Option<MemoryId> {
         match self {
             Self::Memory(id) => Some(*id),
-            Self::Entity(_) | Self::Pending(_) => None,
+            Self::Entity(_) | Self::Pending(_) | Self::Literal(_) => None,
         }
     }
 
@@ -515,6 +520,9 @@ pub struct Statement {
     /// words cite resolves; `None` when it cites no time that resolves. A
     /// claim citing no time is not dated by its memory's said-at here.
     pub occurred: Option<OccurredTime>,
+    /// The words of a [`SubjectRef::Literal`] subject; `None` for every other
+    /// subject.
+    pub literal_subject: Option<LiteralSubject>,
 
     pub version: u32,
     pub superseded_by: Option<StatementId>,
@@ -606,6 +614,7 @@ impl Statement {
             event_at_unix_nanos: None,
             event_time: None,
             occurred: None,
+            literal_subject: None,
             version: 1,
             superseded_by: None,
             supersedes: None,

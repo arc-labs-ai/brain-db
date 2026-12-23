@@ -897,6 +897,10 @@ fn render_statement_human_readable(
         },
         SubjectRef::Memory(mid) => format!("memory:{mid:?}"),
         SubjectRef::Pending(audit) => format!("pending:{audit:?}"),
+        SubjectRef::Literal(_) => s.literal_subject.as_ref().map_or_else(
+            || "literal".to_owned(),
+            |literal| literal.words().to_owned(),
+        ),
     };
     let predicate = match predicate_get(rtxn, s.predicate) {
         Ok(Some(p)) => p.canonical(),

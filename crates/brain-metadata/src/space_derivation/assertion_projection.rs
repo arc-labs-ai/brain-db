@@ -12,7 +12,7 @@ use brain_core::{
             AdmissionReason, AssertionPredicateDef, AssertionRowRef, AssertionSetRows,
             CandidateSourceRole, MAX_DERIVATION_CANDIDATES,
         },
-        statement::{StatedTime, StatementObject, StatementValue},
+        statement::{LiteralSubject, StatedTime, StatementObject, StatementValue},
         Assertion, AssertionTime, AttributionAgent, AttributionBasis, Citation, CitedValue,
         EntityKind, Modality, Polarity, PredicateResolution, PropertyValues, Quantity, QuantityOf,
         QuantityValue, Role, StateProperty, StructuralSlot, Value, STATED_TIME_VALUE,
@@ -137,6 +137,19 @@ pub struct StatementEffect {
     pub object: StatementObject,
 }
 
+/// The statement a fact that binds no entity files about the words naming
+/// its subject ([`LiteralSubject`]): evidence of what was said, never a
+/// claim's support.
+///
+/// - Clinical note "The patient's daughter called the ward", nobody named →
+///   "The patient's daughter" call "the ward".
+#[derive(Serialize, Deserialize)]
+pub struct LiteralEffect {
+    pub subject: LiteralSubject,
+    pub predicate: ProjectedPredicate,
+    pub object: StatementObject,
+}
+
 /// A stated amount a fact gives beside the value it states — a contract's
 /// term, a medication's dose, an outage's duration — filed as the value of
 /// the property the amount measures, held by the entity it is of, else by
@@ -223,6 +236,9 @@ pub struct AssertionEffects<'a> {
     /// submit screenplay, and Joanna submit a film contest). Empty when
     /// `statement` is none or states a property, which holds one value.
     pub roles: Vec<StatementEffect>,
+    /// The statement of a fact whose subject is words no entity is bound to
+    /// ([`LiteralEffect`]); none whenever `statement` is some.
+    pub literal: Option<LiteralEffect>,
     /// The amounts the fact states beside its value ([`AmountEffect`]), each
     /// one no other fact of the memory already states for its holder.
     pub amounts: Vec<AmountEffect>,
@@ -556,7 +572,21 @@ fn project_row<'a, 's: 'a>(
     } else {
         edges
     };
-    let refused = refusal(assertion, telling, statement.is_some());
+    let literal = match assertion
+        .predicate()
+        .map(|predicate| predicate.resolution())
+    {
+        Some(PredicateResolution::Open)
+            if statement.is_none()
+                && !asked
+                && telling != Telling::Teller
+                && (!assertion.nested() || matches!(telling, Telling::Told(_))) =>
+        {
+            project_literal(assertion, input.text())
+        }
+        _ => None,
+    };
+    let refused = refusal(assertion, telling, statement.is_some() || literal.is_some());
     let amounts = match (&statement, asserted) {
         (Some(statement), true) => stated_amounts(assertion, statement.subject, input.text()),
         _ => Vec::new(),
@@ -601,6 +631,7 @@ fn project_row<'a, 's: 'a>(
         statement,
         shared,
         roles,
+        literal,
         amounts,
         told_by: match telling {
             Telling::Told(teller) => Some(teller),
@@ -616,6 +647,7 @@ fn project_row<'a, 's: 'a>(
 /// The check that kept a fact stated under a predicate from filing a claim,
 /// in the order projection applies them: content held inside a frame an agent
 /// holds, a question, no bound subject, then no value stated for the subject.
+/// A fact whose literal subject files a statement is not refused.
 /// A fact that tells a self-report is never refused: its told content files
 /// the claim.
 fn refusal(assertion: &Assertion, telling: Telling, files: bool) -> Option<ClaimRefusal> {
@@ -853,7 +885,7 @@ fn project_open(assertion: &Assertion, text: &str) -> Result<Projected, Admissio
     // A property's value is never the words of when it holds ("renew the
     // contract for 2 years" states no price); only a typed time is.
     let value = |subject| {
-        stated_value(assertion, subject, text, property, undergoer).or_else(|| {
+        stated_value(assertion, Some(subject), text, property, undergoer).or_else(|| {
             cited_time(assertion).filter(|object| {
                 !property || matches!(object, StatementObject::Value(StatementValue::Time(_)))
             })
@@ -932,6 +964,68 @@ fn undergoer(assertion: &Assertion) -> Option<EntityId> {
     slot_filler(assertion, StructuralSlot::Object).and_then(entity)
 }
 
+/// The words a fact that binds no entity names its subject by, and whether
+/// they name what the fact affects rather than its agent: its first literal
+/// `subject` filler, else, for a fact naming no subject at all, its literal
+/// object ("the back-up was restored on Friday" → "the back-up").
+fn literal_subject(assertion: &Assertion) -> Option<(&CitedValue, bool)> {
+    if subject_entity(assertion).is_some() || undergoer(assertion).is_some() {
+        return None;
+    }
+    let literal = |filler: &&CitedValue| matches!(filler.value, Value::Literal(_));
+    let mut subjects = assertion.roles().iter().filter_map(|role| match role {
+        Role::Subject(filler) => Some(filler),
+        _ => None,
+    });
+    match subjects.next() {
+        Some(first) => std::iter::once(first)
+            .chain(subjects)
+            .find(literal)
+            .map(|filler| (filler, false)),
+        None => slot_filler(assertion, StructuralSlot::Object)
+            .filter(literal)
+            .map(|filler| (filler, true)),
+    }
+}
+
+/// A fact that binds no entity files its statement about the words naming
+/// its subject ([`literal_subject`]), with their reference record's label.
+/// Its value is the one [`stated_value`] reads, else the time the fact cites;
+/// a fact stating neither files none.
+///
+/// - Clinical note "The patient's daughter called the ward" → "The patient's
+///   daughter" call "the ward".
+/// - Ops log "the back-up was restored on Friday" → "the back-up" restore
+///   Friday.
+fn project_literal(assertion: &Assertion, text: &str) -> Option<LiteralEffect> {
+    let (filler, undergoer) = literal_subject(assertion)?;
+    let Value::Literal(words) = &filler.value else {
+        return None;
+    };
+    let subject = LiteralSubject::new(
+        words,
+        filler
+            .reference
+            .as_ref()
+            .map(brain_core::nodes::RoleReference::label),
+    )?;
+    let property = assertion.property().is_some();
+    let object = stated_value(assertion, None, text, property, undergoer).or_else(|| {
+        cited_time(assertion).filter(|object| {
+            !property || matches!(object, StatementObject::Value(StatementValue::Time(_)))
+        })
+    })?;
+    Some(LiteralEffect {
+        subject,
+        predicate: if property {
+            ProjectedPredicate::Property
+        } else {
+            ProjectedPredicate::Open
+        },
+        object,
+    })
+}
+
 /// One `related_to` edge from the entity subject, and from each of its
 /// co-subjects ([`co_subjects`]), to each entity link the caller has not
 /// already projected under a declared type: every referent a coordinated
@@ -995,7 +1089,7 @@ fn related_edges(
 /// fact stating no other value states none.
 fn stated_value(
     assertion: &Assertion,
-    subject: EntityId,
+    subject: Option<EntityId>,
     text: &str,
     property: bool,
     undergoer: bool,
@@ -1007,7 +1101,10 @@ fn stated_value(
     let value = |filler: &CitedValue| match &filler.value {
         Value::Quantity(quantity) if property => Some(quantity_text(quantity)),
         _ if named.is_some_and(|named| restates_property(filler, named, text)) => None,
-        _ => object_about(subject, filler, text),
+        _ => match subject {
+            Some(subject) => object_about(subject, filler, text),
+            None => statement_object(filler, text),
+        },
     };
     [
         StructuralSlot::Destination,
@@ -1020,7 +1117,7 @@ fn stated_value(
     .find_map(|slot| slot_filler(assertion, slot).and_then(value))
     .or_else(|| {
         (!property)
-            .then(|| co_participant(assertion, subject))
+            .then(|| subject.and_then(|subject| co_participant(assertion, subject)))
             .flatten()
     })
     .or_else(|| {
@@ -2300,6 +2397,7 @@ mod tests {
             }),
             shared: Vec::new(),
             roles: Vec::new(),
+            literal: None,
             amounts,
             told_by: None,
             edges: Vec::new(),

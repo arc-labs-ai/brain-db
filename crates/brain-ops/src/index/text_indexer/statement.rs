@@ -1443,8 +1443,7 @@ fn project_fact_row(
     let statement = brain_metadata::tables::statement::statement_from_metadata(row)
         .ok_or(StatementProjectionError::InvalidFact)?;
     let Some((subject_name, object_text)) = SpaceStatementDocument::project_text(
-        statement.subject,
-        Some(&statement.object),
+        &statement,
         |entity| scoped_entity_name(rtxn, scope, keys, entity),
         |entity| scoped_entity_name(rtxn, scope, keys, entity),
     )?
