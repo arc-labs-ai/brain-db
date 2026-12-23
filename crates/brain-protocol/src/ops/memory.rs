@@ -17,11 +17,13 @@ use crate::shared::primitives::{
 mod event_operator;
 mod hit_evidence;
 mod multihop_trace;
+mod recall_paths;
 mod time_window;
 
 pub use event_operator::*;
 pub use hit_evidence::*;
 pub use multihop_trace::*;
+pub use recall_paths::*;
 pub use time_window::*;
 
 /// Per-request effective-identity selector carried on data-plane op
@@ -2256,6 +2258,11 @@ pub enum RecallDegradedWire {
     /// without the semantic lane: term, entity and structured matches only.
     /// A later recall reads the full pipeline once the endpoint answers.
     SemanticUnavailable = 0,
+    /// The graph walk of a chain of relations stopped at the deadline before
+    /// its last relation: the frame's paths include partial ones marked
+    /// `deadline`. A recall also read without the semantic lane reports
+    /// `SemanticUnavailable`.
+    GraphWalk = 1,
 }
 
 /// Whether a passage recall's evidence holds the cue's premise, judged by
@@ -2568,6 +2575,10 @@ pub struct RecallResponseFrame {
     /// past the hit limit. Omitted from the wire when empty.
     #[serde(default, skip_serializing_if = "Facets::is_empty")]
     pub facets: Facets,
+    /// The graph paths a cue's chain of relations walked from its bound
+    /// subjects: complete paths first. Omitted from the wire when empty.
+    #[serde(default, skip_serializing_if = "Paths::is_empty")]
+    pub paths: Paths,
     pub is_final: bool,
     pub cumulative_count: u32,
     pub estimated_remaining: Option<u32>,
@@ -2620,6 +2631,7 @@ impl RecallResponseFrame {
             premise: None,
             memories: Vec::new(),
             facets: Facets::default(),
+            paths: Paths::default(),
             is_final: true,
             cumulative_count: 0,
             estimated_remaining: None,
@@ -2694,6 +2706,9 @@ pub struct RecallTrace {
     /// present on a traced recall.
     pub embed: RecallTraceEmbed,
     pub diagnostics: RecallTraceDiagnostics,
+    /// The graph walk of a recall that planned a chain of relations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub walk: Option<RecallTraceWalk>,
 }
 
 /// Work performed by the occurrence walk and the second hop.

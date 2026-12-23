@@ -50,6 +50,8 @@ pub enum EvidenceBoundError {
     },
     #[error("{count} occurrences exceed the frame cap of {MAX_FRAME_OCCURRENCES}")]
     FrameOccurrences { count: usize },
+    #[error("a path's completion disagrees with its edges, answer, score or order")]
+    PathShape,
 }
 
 /// A list of at most `N` items. Decoding refuses the `N + 1`th item without

@@ -11,6 +11,10 @@ use brain_protocol::{
     MAX_OCCURRENCE_QUOTE_BYTES,
 };
 use brain_protocol::{Known, MemoryLifecycleWire, MemoryPipelineWire, UnknownReason};
+use brain_protocol::{
+    PathAnchorWire, PathCompletionWire, PathDirectionWire, PathEdgeWire, PathMemoryWire,
+    PathStopWire, PathView, Paths,
+};
 use ciborium::Value;
 
 fn hit(memory_id: u128) -> MemoryResult {
@@ -70,6 +74,7 @@ fn frame(memories: Vec<MemoryResult>, facets: Facets) -> RecallResponseFrame {
         cumulative_count: memories.len() as u32,
         memories,
         facets,
+        paths: Default::default(),
         estimated_remaining: None,
         trace: None,
         settled_through_lsn: 0,
@@ -544,4 +549,153 @@ fn retriever_decode_refuses_unknown_discriminants() {
     for bytes in [[0x18, 0xfe], [0x18, 0xff]] {
         assert!(ciborium::from_reader::<RetrieverNameWire, _>(&bytes[..]).is_err());
     }
+}
+
+fn path_edge(from: EntityRefWire, to: ClaimValueWire, memory_id: u128) -> PathEdgeWire {
+    PathEdgeWire {
+        statement: [0x5a; 16],
+        relation: ClaimRelationWire {
+            label: "prescribes".into(),
+            class: RelationClassWire::Sense,
+        },
+        direction: PathDirectionWire::Forward,
+        from,
+        to,
+        memories: Capped::new(vec![PathMemoryWire {
+            memory_id,
+            quote: Some(OccurrenceQuote::clipped(
+                "Dr. Lena Brandt prescribes apixaban.",
+            )),
+        }])
+        .unwrap(),
+    }
+}
+
+fn chain_paths() -> Paths {
+    let maria = entity(1, "Maria", "person");
+    let brandt = entity(2, "Dr. Lena Brandt", "person");
+    let anchor = PathAnchorWire {
+        entity: maria.clone(),
+        operand: 0,
+        ambiguous: false,
+    };
+    let seen = path_edge(
+        maria,
+        ClaimValueWire::Entity {
+            entity: brandt.clone(),
+            classes: Capped::default(),
+        },
+        7,
+    );
+    let prescribes = path_edge(
+        brandt,
+        ClaimValueWire::Entity {
+            entity: entity(3, "apixaban", "drug"),
+            classes: Capped::default(),
+        },
+        8,
+    );
+    let complete = PathView::new(
+        anchor.clone(),
+        Capped::new(vec![seen.clone(), prescribes]).unwrap(),
+        PathCompletionWire::Complete,
+        0.4,
+        0,
+    )
+    .unwrap();
+    let partial = PathView::new(
+        anchor,
+        Capped::new(vec![seen]).unwrap(),
+        PathCompletionWire::Partial {
+            reached: 1,
+            of: 2,
+            stop: PathStopWire::NoEdge,
+        },
+        0.6,
+        1,
+    )
+    .unwrap();
+    Paths::new(Capped::new(vec![complete, partial]).unwrap()).unwrap()
+}
+
+#[test]
+fn recall_paths_round_trip_and_are_omitted_when_empty() {
+    let mut expected = frame(vec![hit(7)], Facets::default());
+    expected.paths = chain_paths();
+    assert_eq!(
+        expected.paths[0].answer(),
+        Some(&ClaimValueWire::Entity {
+            entity: entity(3, "apixaban", "drug"),
+            classes: Capped::default(),
+        }),
+        "a complete path answers with its last edge's far end"
+    );
+    assert_eq!(
+        expected.paths[1].answer(),
+        None,
+        "a partial path answers nothing"
+    );
+    let bytes = ResponseBody::Recall(expected.clone()).encode();
+    assert_eq!(decode_frame(&bytes), expected);
+
+    let without = payload(frame(vec![hit(7)], Facets::default()));
+    assert!(
+        without
+            .as_map()
+            .unwrap()
+            .iter()
+            .all(|(key, _)| key.as_text() != Some("paths")),
+        "an empty path list is omitted from the wire"
+    );
+    assert!(decode_frame(&encode_value(&without)).paths.is_empty());
+}
+
+#[test]
+fn a_path_whose_completion_disagrees_with_its_edges_is_refused() {
+    let paths = chain_paths();
+    let edges = paths[0].edges().to_vec();
+    let anchor = paths[0].anchor().clone();
+    let partial_claiming_more = PathView::new(
+        anchor.clone(),
+        Capped::new(edges.clone()).unwrap(),
+        PathCompletionWire::Partial {
+            reached: 1,
+            of: 3,
+            stop: PathStopWire::Deadline,
+        },
+        0.1,
+        0,
+    );
+    assert_eq!(partial_claiming_more, Err(EvidenceBoundError::PathShape));
+    let complete_without_edges = PathView::new(
+        anchor,
+        Capped::default(),
+        PathCompletionWire::Complete,
+        0.1,
+        0,
+    );
+    assert_eq!(complete_without_edges, Err(EvidenceBoundError::PathShape));
+    let partial_first = Paths::new(Capped::new(vec![paths[1].clone(), paths[0].clone()]).unwrap());
+    assert_eq!(partial_first, Err(EvidenceBoundError::PathShape));
+
+    let mut tampered = payload({
+        let mut frame = frame(vec![hit(7)], Facets::default());
+        frame.paths = chain_paths();
+        frame
+    });
+    let paths_value = tampered
+        .as_map_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|(key, _)| key.as_text() == Some("paths"))
+        .unwrap();
+    let first = &mut paths_value.1.as_array_mut().unwrap()[0];
+    first
+        .as_map_mut()
+        .unwrap()
+        .retain(|(key, _)| key.as_text() != Some("answer"));
+    assert!(
+        ResponseBody::decode(Opcode::RecallResp, &encode_value(&tampered)).is_err(),
+        "a complete path without its answer is refused on decode"
+    );
 }

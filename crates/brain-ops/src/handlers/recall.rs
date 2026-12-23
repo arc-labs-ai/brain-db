@@ -1901,6 +1901,7 @@ fn resident_recall_trace(
         ));
     }
     Some(Box::new(RecallTrace {
+        walk: None,
         occurrence: stages.occurrence,
         diagnostics: stages.diagnostics.cloned().unwrap_or_default(),
         retrievers,
@@ -2157,6 +2158,7 @@ fn recall_frame(
         premise: None,
         memories,
         facets: Facets::default(),
+        paths: Default::default(),
         is_final: true,
         cumulative_count,
         estimated_remaining: None,

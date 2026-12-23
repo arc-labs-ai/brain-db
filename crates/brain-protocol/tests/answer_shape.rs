@@ -78,6 +78,7 @@ fn base_frame() -> RecallResponseFrame {
         premise: None,
         memories: Vec::new(),
         facets: Default::default(),
+        paths: Default::default(),
         is_final: true,
         cumulative_count: 0,
         estimated_remaining: None,
