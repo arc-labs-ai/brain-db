@@ -656,16 +656,18 @@ fn entity_resolve_answers_from_the_generation_and_stops_at_its_wall() {
         answer
     };
 
-    for (name, hint, tier) in [
-        ("Alice Johnson", 0, 1),
-        ("alice johnson", person, 1),
-        ("Alice Johnson Q", person, 2),
-    ] {
+    for (name, hint) in [("Alice Johnson", 0), ("alice johnson", person)] {
         let answer = resolve(name, hint, own_scope());
         assert_eq!(answer.outcome, ResolutionOutcomeWire::Resolved, "{name}");
-        assert_eq!(answer.tier, tier, "{name}");
+        assert_eq!(answer.tier, 1, "{name}");
         assert_eq!(answer.resolved_entity, fixture.alice.to_bytes(), "{name}");
     }
+    // A spelling close to a name only lists its entity as a candidate.
+    let answer = resolve("Alice Johnson Q", person, own_scope());
+    assert_eq!(answer.outcome, ResolutionOutcomeWire::Ambiguous);
+    assert_eq!(answer.tier, 2);
+    assert_eq!(answer.resolved_entity, [0; 16]);
+    assert_eq!(answer.candidate_ids, vec![fixture.alice.to_bytes()]);
 
     for hint in [0, person] {
         let answer = resolve("Carol Jones", hint, own_scope());

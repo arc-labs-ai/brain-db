@@ -323,29 +323,23 @@ pub enum ResolutionOutcome {
 }
 ```
 
-Tier 1 is an exact name or alias. Tier 2 first tries the short-form rule: a
-candidate whose whitespace-separated tokens, after the Unicode and case fold
-name tags use, are a strict subset of the tokens of a live entity's canonical
-name or alias ("Acme" for "Acme Corp", "Chen" for "Maria Chen"). Exactly one
-such entity resolves at tier 2 with `short_form: true` and confidence 0.9
-times the share of the closest spelling's words the candidate keeps ("Acme" of
-"Acme Corp": 0.45; "hôpital louis" of "Hôpital Saint Louis": 0.6), below every
-exact name or alias (1.0), when the candidate keeps a
-word that no spelling it shortens writes as a common word — a word whose cased
-letters are all lowercase and that holds no digit ("warehouse" in "warehouse B"
-is one; "Acme", "T-12" and a word of a script without letter case are not).
-Otherwise — several such entities, or one shortened only by common words — the
-answer is `Ambiguous` with up to 8 `candidate_ids` in ascending id order and
-`short_form: true`, and none is resolved. The rule applies with and without a type hint; with a hint it
-considers that type only, then falls back to the trigram match. A script
-written without spaces between words resolves by exact name or alias.
+Tier 1 is an exact name or alias: the candidate's whole spelling, after the
+Unicode and case fold name tags use, equals a live entity's canonical name or
+alias. A name merged into another entity by an accepted merge resolves to the
+survivor. Only tier 1 resolves a candidate by its spelling: spelling similarity
+alone never identifies a referent. A candidate whose words are a strict subset
+or prefix of a name ("Acme" for "Acme Corp", "Mari" for "Maria") resolves
+nothing, and `short_form` is always `false`. With a type hint, tier 2 lists the
+entities of that type whose names share at least 0.85 trigram Jaccard with the
+candidate as `Ambiguous` `candidate_ids`, best first; it never answers
+`Resolved`.
 
 When no tier names the candidate as written, its leading words that the
 space's memories use too widely to tell apart — each held by at least half of
 the space's indexed memories, where the Robertson–Spärck Jones weight is not
 positive — are set aside, keeping at least the last word ("the patient" →
 "patient"), and the tiers run again on the rest. A rest that is an exact name
-or alias resolves at tier 2 with confidence 0.9; a looser match of the rest is
+or alias resolves at tier 2 with confidence 0.9; a trigram match of the rest is
 `Ambiguous` and lists the entities it may name.
 
 `Ambiguous` means the candidate names no one entity on its own;

@@ -377,6 +377,12 @@ fn distinct_survivors(
 /// tier. Only live survivors of `scope` are answered; an entity of another
 /// `(namespace, space)` is never a candidate.
 ///
+/// A candidate resolves only to an entity one of whose accepted names or
+/// aliases it spells exactly after the case and Unicode fold, or to the
+/// survivor an accepted merge folded that entity into. A spelling that is
+/// merely similar, such as a strict prefix or a subset of a name's words,
+/// resolves nothing: the trigram tier only lists its entities as candidates.
+///
 /// A candidate no lexical tier matches answers NotFound. The embedding tier
 /// needs the candidate's embedding and the create fallback writes, so
 /// neither is reached from here; [`EntityVectorResolve`] continues a
@@ -535,19 +541,10 @@ fn resolve_by_name(
         ..req.clone()
     };
     Ok(match resolve_surface(rtxn, scope, keys, &stripped)? {
-        Some(answer) if answer.outcome == ResolutionOutcomeWire::Resolved && answer.tier == 1 => {
+        Some(answer) if answer.outcome == ResolutionOutcomeWire::Resolved => {
             Some(EntityResolveResponse {
                 tier: 2,
                 confidence: STRIPPED_SURFACE_CONFIDENCE,
-                ..answer
-            })
-        }
-        Some(answer) if answer.outcome == ResolutionOutcomeWire::Resolved => {
-            Some(EntityResolveResponse {
-                outcome: ResolutionOutcomeWire::Ambiguous,
-                tier: 2,
-                candidate_ids: vec![answer.resolved_entity],
-                resolved_entity: [0; 16],
                 ..answer
             })
         }
@@ -657,10 +654,6 @@ fn resolve_surface(
             .map_err(OpError::from)?;
             ids = distinct_survivors(rtxn, keys, alias_hits)?;
         }
-        if ids.is_empty() {
-            return resolve_short_form(rtxn, keys, scope, None, &req.candidate_name)
-                .map(|found| Some(found.unwrap_or_else(resolve_not_found)));
-        }
         return Ok(Some(match ids.as_slice() {
             [id] => EntityResolveResponse {
                 outcome: ResolutionOutcomeWire::Resolved,
@@ -723,12 +716,9 @@ fn resolve_surface(
         }));
     }
 
-    // Tier 2: a short form of exactly one entity's name, then a trigram
-    // fuzzy match.
-    if let Some(found) = resolve_short_form(rtxn, keys, scope, Some(type_id), &req.candidate_name)?
-    {
-        return Ok(Some(found));
-    }
+    // Tier 2: names whose spelling is close to the candidate's. Spelling
+    // similarity alone never identifies a referent, so they are only listed
+    // as candidates.
     let candidate_trigrams = extract_trigrams(&candidate_norm);
     let trigram_candidates = candidates_for_query(rtxn, scope, type_id, &candidate_norm)
         .map_err(|e| OpError::Internal(format!("trigram lookup: {e}")))?;
@@ -754,78 +744,20 @@ fn resolve_surface(
             .then_with(|| a.0.to_bytes().cmp(&b.0.to_bytes()))
     });
 
-    Ok(match scored.as_slice() {
-        [] => None,
-        [(id, conf)] => Some(EntityResolveResponse {
-            outcome: ResolutionOutcomeWire::Resolved,
-            tier: 2,
-            confidence: *conf,
-            resolved_entity: id.to_bytes(),
-            candidate_ids: Vec::new(),
-            audit_id: [0; 16],
-            short_form: false,
-        }),
-        many => Some(EntityResolveResponse {
-            outcome: ResolutionOutcomeWire::Ambiguous,
-            tier: 2,
-            confidence: many[0].1,
-            resolved_entity: [0; 16],
-            candidate_ids: many.iter().map(|(id, _)| id.to_bytes()).collect(),
-            audit_id: [0; 16],
-            short_form: false,
-        }),
-    })
+    Ok(scored.first().map(|(_, best)| EntityResolveResponse {
+        outcome: ResolutionOutcomeWire::Ambiguous,
+        tier: 2,
+        confidence: *best,
+        resolved_entity: [0; 16],
+        candidate_ids: scored.iter().map(|(id, _)| id.to_bytes()).collect(),
+        audit_id: [0; 16],
+        short_form: false,
+    }))
 }
-
-/// Confidence of a short form that keeps every word of the name it
-/// shortens; a short form reports this times the share of the name's words
-/// it keeps, so it always ranks below an exact name or alias (`1.0`).
-const SHORT_FORM_CONFIDENCE: f32 = 0.9;
 
 /// Confidence of a candidate that names an entity exactly once its leading
 /// common words are set aside ("the patient" for "Patient").
 const STRIPPED_SURFACE_CONFIDENCE: f32 = 0.9;
-
-/// Tier 2's short-form rule: a candidate whose tokens are a strict subset of
-/// exactly one live entity's name or alias, keeping a word written as a name,
-/// resolves to it, flagged as a short form at [`SHORT_FORM_CONFIDENCE`] times
-/// the share of the closest spelling's words it keeps ("Acme" of "Acme
-/// Corp": 0.45); otherwise the entities that extend it are listed as
-/// ambiguous short-form candidates; `None` when none does.
-fn resolve_short_form(
-    rtxn: &redb::ReadTransaction,
-    keys: &dyn EntityKeys,
-    scope: brain_metadata::RowScope,
-    entity_type: Option<EntityTypeId>,
-    candidate: &str,
-) -> Result<Option<EntityResolveResponse>, OpError> {
-    use brain_metadata::entity::ops::{entity_resolve_short_form, ShortFormMatch};
-    Ok(
-        match entity_resolve_short_form(rtxn, keys, scope, entity_type, candidate)
-            .map_err(OpError::from)?
-        {
-            ShortFormMatch::None => None,
-            ShortFormMatch::Unique { entity, share } => Some(EntityResolveResponse {
-                outcome: ResolutionOutcomeWire::Resolved,
-                tier: 2,
-                confidence: SHORT_FORM_CONFIDENCE * share.fraction(),
-                resolved_entity: entity.to_bytes(),
-                candidate_ids: Vec::new(),
-                audit_id: [0; 16],
-                short_form: true,
-            }),
-            ShortFormMatch::Candidates(ids) => Some(EntityResolveResponse {
-                outcome: ResolutionOutcomeWire::Ambiguous,
-                tier: 2,
-                confidence: SHORT_FORM_CONFIDENCE,
-                resolved_entity: [0; 16],
-                candidate_ids: ids.iter().map(|id| id.to_bytes()).collect(),
-                audit_id: [0; 16],
-                short_form: true,
-            }),
-        },
-    )
-}
 
 /// The text tier 3 embeds: the candidate name, then a space and at most the
 /// first [`RESOLUTION_CONTEXT_EMBED_CHARS`] characters of the resolution
@@ -1616,7 +1548,7 @@ mod tests {
     }
 
     #[test]
-    fn a_short_form_resolves_to_the_one_entity_whose_name_it_shortens_in_any_domain() {
+    fn a_cue_resolves_only_by_an_exact_name_or_alias_in_any_domain() {
         let dir = tempfile::tempdir().unwrap();
         let db = fixture_store(&dir);
         let scope = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xAB; 16]);
@@ -1630,169 +1562,167 @@ mod tests {
                 (&["Sensor T-12"], open),
                 (&["Robert Smith", "Bob Smith"], open),
                 (&["Hôpital Saint Louis"], open),
-            ],
-        );
-        for (surface, expected) in [
-            ("Acme", ids[0]),
-            ("maria", ids[1]),
-            ("CHEN", ids[1]),
-            ("T-12", ids[2]),
-            ("Bob", ids[3]),
-            ("hôpital louis", ids[4]),
-        ] {
-            let answer = resolve(&db, scope, surface, 0);
-            assert_eq!(answer.outcome, ResolutionOutcomeWire::Resolved, "{surface}");
-            assert_eq!(answer.resolved_entity, expected.to_bytes(), "{surface}");
-            assert_eq!(answer.tier, 2, "{surface}");
-        }
-        // An exact name keeps tier 1; a surface that adds a token, or shares
-        // only part of one, names nothing.
-        assert_eq!(resolve(&db, scope, "Maria Chen", 0).tier, 1);
-        for surface in ["Acme Corp Ltd", "Mari", "Acme Inc"] {
-            assert_eq!(
-                resolve(&db, scope, surface, 0).outcome,
-                ResolutionOutcomeWire::NotFound,
-                "{surface}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_short_form_says_so_and_is_as_confident_as_the_share_of_the_name_it_keeps() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = fixture_store(&dir);
-        let scope = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xAB; 16]);
-        let open = EntityTypeId(0);
-        put_named(
-            &db,
-            scope,
-            &[
-                (&["Acme Corp"], open),
-                (&["Maria Chen"], open),
-                (&["Hôpital Saint Louis"], open),
-                (&["Robert Smith", "Bob Smith"], open),
-            ],
-        );
-        for (surface, kept) in [
-            ("Acme", 0.5),
-            ("Maria", 0.5),
-            ("hôpital louis", 2.0 / 3.0),
-            ("Hôpital", 1.0 / 3.0),
-            ("Bob", 0.5),
-        ] {
-            let answer = resolve(&db, scope, surface, 0);
-            assert_eq!(answer.outcome, ResolutionOutcomeWire::Resolved, "{surface}");
-            assert!(answer.short_form, "{surface}");
-            assert!(
-                (answer.confidence - 0.9 * kept).abs() < 1e-6,
-                "{surface}: {}",
-                answer.confidence
-            );
-        }
-        // An exact name or alias is no short form and outranks every one.
-        for surface in ["Acme Corp", "Bob Smith"] {
-            let answer = resolve(&db, scope, surface, 0);
-            assert_eq!(answer.outcome, ResolutionOutcomeWire::Resolved, "{surface}");
-            assert!(!answer.short_form, "{surface}");
-            assert!((answer.confidence - 1.0).abs() < f32::EPSILON, "{surface}");
-        }
-    }
-
-    #[test]
-    fn a_short_form_of_several_entities_returns_them_as_candidates() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = fixture_store(&dir);
-        let scope = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xAB; 16]);
-        let open = EntityTypeId(0);
-        let ids = put_named(
-            &db,
-            scope,
-            &[
-                (&["Maria Chen"], open),
-                (&["Maria Lopez"], open),
-                (&["payments-api"], open),
-                (&["Warehouse B"], open),
-                (&["Warehouse C"], open),
-            ],
-        );
-        for (surface, expected) in [("Maria", [ids[0], ids[1]]), ("warehouse", [ids[3], ids[4]])] {
-            let answer = resolve(&db, scope, surface, 0);
-            assert_eq!(
-                answer.outcome,
-                ResolutionOutcomeWire::Ambiguous,
-                "{surface}"
-            );
-            assert_eq!(answer.resolved_entity, [0; 16], "{surface}");
-            let mut expected = expected.map(|id| id.to_bytes()).to_vec();
-            expected.sort_unstable();
-            assert_eq!(answer.candidate_ids, expected, "{surface}");
-        }
-        // Another space's entities are never candidates.
-        let other = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xCD; 16]);
-        assert_eq!(
-            resolve(&db, other, "Maria", 0).outcome,
-            ResolutionOutcomeWire::NotFound
-        );
-    }
-
-    #[test]
-    fn a_typed_short_form_resolves_within_its_hinted_type() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = fixture_store(&dir);
-        let scope = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xAB; 16]);
-        let ids = put_named(&db, scope, &[(&["Priya Patel"], EntityType::PERSON_ID)]);
-        let answer = resolve(&db, scope, "Priya", EntityType::PERSON_ID.raw());
-        assert_eq!(answer.outcome, ResolutionOutcomeWire::Resolved);
-        assert_eq!(answer.resolved_entity, ids[0].to_bytes());
-        assert_eq!(answer.tier, 2);
-    }
-
-    #[test]
-    fn a_generic_word_alone_lists_the_longer_name_as_a_candidate_in_any_domain() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = fixture_store(&dir);
-        let scope = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xAB; 16]);
-        let open = EntityTypeId(0);
-        // Logistics, operations and clinical names whose short forms are a
-        // common word, beside names whose short forms are proper names.
-        let ids = put_named(
-            &db,
-            scope,
-            &[
                 (&["warehouse B"], open),
-                (&["payments-api on-call rotation"], open),
-                (&["cardiology ward 3"], open),
-                (&["Acme Corp"], open),
-                (&["Sensor T-12"], open),
             ],
         );
         for (surface, expected) in [
-            ("warehouse", ids[0]),
-            ("Warehouse", ids[0]),
-            ("rotation", ids[1]),
-            ("on-call rotation", ids[1]),
-            ("ward", ids[2]),
-        ] {
-            let answer = resolve(&db, scope, surface, 0);
-            assert_eq!(
-                answer.outcome,
-                ResolutionOutcomeWire::Ambiguous,
-                "{surface}"
-            );
-            assert_eq!(answer.resolved_entity, [0; 16], "{surface}");
-            assert_eq!(answer.candidate_ids, vec![expected.to_bytes()], "{surface}");
-        }
-        // A short form keeping a word written as a name still names its entity.
-        for (surface, expected) in [
-            ("B", ids[0]),
-            ("ward 3", ids[2]),
-            ("Acme", ids[3]),
-            ("T-12", ids[4]),
+            ("acme corp", ids[0]),
+            ("MARIA CHEN", ids[1]),
+            ("Sensor T-12", ids[2]),
+            ("bob smith", ids[3]),
+            ("hôpital  saint louis", ids[4]),
+            ("Warehouse B", ids[5]),
         ] {
             let answer = resolve(&db, scope, surface, 0);
             assert_eq!(answer.outcome, ResolutionOutcomeWire::Resolved, "{surface}");
             assert_eq!(answer.resolved_entity, expected.to_bytes(), "{surface}");
+            assert_eq!(answer.tier, 1, "{surface}");
+            assert!(!answer.short_form, "{surface}");
         }
+        // Some of a name's words, a prefix of it, or a name with a word
+        // added names nothing.
+        for surface in [
+            "Acme",
+            "Chen",
+            "T-12",
+            "Bob",
+            "hôpital louis",
+            "warehouse",
+            "Mari",
+            "Acme Corp Ltd",
+        ] {
+            let answer = resolve(&db, scope, surface, 0);
+            assert_eq!(answer.outcome, ResolutionOutcomeWire::NotFound, "{surface}");
+            assert_eq!(answer.resolved_entity, [0; 16], "{surface}");
+        }
+    }
+
+    /// A generated spelling of 1..=`max` letters of one script.
+    fn spelling(
+        script: std::ops::RangeInclusive<char>,
+        max: usize,
+    ) -> impl proptest::strategy::Strategy<Value = String> {
+        use proptest::strategy::Strategy;
+        proptest::collection::vec(
+            proptest::char::range(*script.start(), *script.end()),
+            1..=max,
+        )
+        .prop_map(|letters| letters.into_iter().collect())
+    }
+
+    /// A name and a longer name it is a strict prefix of, in one script:
+    /// the longer one adds letters to the last word, or adds a word.
+    fn prefix_pair() -> impl proptest::strategy::Strategy<Value = (String, String)> {
+        use proptest::prelude::*;
+        // Letter ranges of several scripts, with and without letter case
+        // and word spacing: Latin, Greek, Cyrillic, Devanagari, Arabic, Han.
+        let scripts = prop_oneof![
+            Just('a'..='z'),
+            Just('A'..='Z'),
+            Just('α'..='ω'),
+            Just('а'..='я'),
+            Just('क'..='ह'),
+            Just('ب'..='ي'),
+            Just('一'..='龥'),
+        ];
+        scripts.prop_flat_map(|script| {
+            (
+                spelling(script.clone(), 8),
+                spelling(script, 8),
+                any::<bool>(),
+            )
+                .prop_map(|(short, rest, new_word)| {
+                    let long = if new_word {
+                        format!("{short} {rest}")
+                    } else {
+                        format!("{short}{rest}")
+                    };
+                    (short, long)
+                })
+        })
+    }
+
+    /// How a generated short name relates to the longer name it prefixes.
+    #[derive(Clone, Copy, Debug)]
+    enum Link {
+        /// Nothing but the spelling links them.
+        None,
+        /// The short name is an accepted alias of the longer-named entity.
+        Alias,
+        /// An entity named by the short name was merged into the
+        /// longer-named entity by an accepted proposal.
+        Merged,
+    }
+
+    #[test]
+    fn a_strict_prefix_never_resolves_to_the_longer_name_unless_an_alias_or_merge_links_them() {
+        use brain_metadata::entity::merge::{merge_entity, MergeActor};
+        use proptest::prelude::*;
+        use proptest::test_runner::{TestCaseError, TestRunner};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = fixture_store(&dir);
+        let next_space = std::cell::Cell::new(0_u128);
+        let links = prop_oneof![Just(Link::None), Just(Link::Alias), Just(Link::Merged)];
+        let hints = prop_oneof![Just(EntityTypeId(0)), Just(EntityType::PERSON_ID)];
+        TestRunner::default()
+            .run(
+                &(prefix_pair(), links, hints),
+                |((short, long), link, hint)| {
+                    // Each case writes into a space of its own.
+                    next_space.set(next_space.get() + 1);
+                    let scope = RowScope::from_bytes(
+                        NamespaceId::SYSTEM.raw(),
+                        next_space.get().to_be_bytes(),
+                    );
+                    let long_id = match link {
+                        Link::None => put_named(&db, scope, &[(&[&long], hint)])[0],
+                        Link::Alias => put_named(&db, scope, &[(&[&long, &short], hint)])[0],
+                        Link::Merged => {
+                            let [long_id, short_id] =
+                                put_named(&db, scope, &[(&[&long], hint), (&[&short], hint)])[..]
+                            else {
+                                unreachable!("two entities written");
+                            };
+                            let txn = db.statement_write_txn().unwrap();
+                            merge_entity(
+                                &txn,
+                                long_id,
+                                short_id,
+                                1.0,
+                                "approved".into(),
+                                MergeActor::System,
+                                0,
+                                1,
+                            )
+                            .unwrap();
+                            txn.commit().unwrap();
+                            long_id
+                        }
+                    };
+                    let exact = resolve(&db, scope, &long, hint.raw());
+                    prop_assert_eq!(exact.outcome, ResolutionOutcomeWire::Resolved);
+                    prop_assert_eq!(exact.resolved_entity, long_id.to_bytes());
+                    let cue = resolve(&db, scope, &short, hint.raw());
+                    match link {
+                        Link::None => {
+                            prop_assert_ne!(cue.outcome, ResolutionOutcomeWire::Resolved);
+                            prop_assert_eq!(cue.resolved_entity, [0; 16]);
+                            prop_assert!(!cue.short_form);
+                            if hint.raw() == 0 {
+                                prop_assert_eq!(cue.outcome, ResolutionOutcomeWire::NotFound);
+                            }
+                        }
+                        Link::Alias | Link::Merged => {
+                            prop_assert_eq!(cue.outcome, ResolutionOutcomeWire::Resolved);
+                            prop_assert_eq!(cue.resolved_entity, long_id.to_bytes());
+                            prop_assert_eq!(cue.tier, 1);
+                        }
+                    }
+                    Ok::<(), TestCaseError>(())
+                },
+            )
+            .unwrap();
     }
 
     /// Files each text as one memory of `scope`'s lexical index.
@@ -1850,10 +1780,9 @@ mod tests {
             assert_eq!(answer.resolved_entity, expected.to_bytes(), "{surface}");
             assert_eq!(answer.tier, 2, "{surface}");
         }
-        // The rest is only a short form: its entity is a candidate, not a match.
+        // A rest that only shortens a name names nothing.
         let answer = resolve(&db, scope, "the sensor", 0);
-        assert_eq!(answer.outcome, ResolutionOutcomeWire::Ambiguous);
-        assert_eq!(answer.candidate_ids, vec![ids[2].to_bytes()]);
+        assert_eq!(answer.outcome, ResolutionOutcomeWire::NotFound);
         // A rare or unseen leading word is part of the name: nothing is set aside.
         for surface in ["John Chen", "pagó inquilino"] {
             let answer = resolve(&db, scope, surface, 0);
