@@ -110,18 +110,17 @@ fn an_item_takes_at_most_one_lexical_vote() {
 }
 
 #[test]
-fn each_statement_scorer_and_the_reverse_witnesses_vote_separately() {
-    let first = vec![statement_item(1, 1, 0.9)];
-    let second = vec![statement_item(1, 2, 0.8)];
+fn the_statement_ranking_and_the_reverse_witnesses_vote_separately() {
+    let statements = [statement_item(1, 2, 0.8)];
     let reverse = [statement_item(1, 1, 0.5)];
-    let fused = fuse_recall_rrf(&[], &[], &[first, second], &reverse, DEFAULT_K);
+    let fused = fuse_recall_rrf(&[], &[], &statements, &reverse, DEFAULT_K);
     assert_eq!(fused.len(), 1);
-    assert_eq!(fused[0].contributing.len(), 3);
+    assert_eq!(fused[0].contributing.len(), 2);
     assert!(fused[0]
         .contributing
         .iter()
         .all(|c| c.retriever == Retriever::Statement));
-    assert!(approx_eq(fused[0].fused_score, 2.0 / 31.0 + 1.0 / 32.0));
+    assert!(approx_eq(fused[0].fused_score, 1.0 / 31.0 + 1.0 / 32.0));
 }
 
 // ---------------------------------------------------------------------------
@@ -156,7 +155,7 @@ fn no_lanes_fuse_to_nothing() {
 #[test]
 fn memory_and_statement_ids_never_collide() {
     let semantic = [memory_item(1, 1, 0.9)];
-    let statements = vec![vec![statement_item(1, 1, 0.9)]];
+    let statements = [statement_item(1, 1, 0.9)];
     let fused = fuse_recall_rrf(&semantic, &[], &statements, &[], DEFAULT_K);
     assert_eq!(fused.len(), 2);
     assert!(find(&fused, &memory_item(1, 1, 0.0).id).is_some());
@@ -195,7 +194,7 @@ mod rrf_properties {
         fn fused_scores_are_finite_and_sorted(
             semantic in lane_strategy(),
             lexical in lane_strategy(),
-            statements in pvec(lane_strategy(), 0..3),
+            statements in lane_strategy(),
             reverse in lane_strategy(),
         ) {
             let fused = fuse_recall_rrf(&semantic, &lexical, &statements, &reverse, DEFAULT_K);
@@ -204,23 +203,6 @@ mod rrf_properties {
             }
             for w in fused.windows(2) {
                 prop_assert!(w[0].fused_score >= w[1].fused_score - 1e-12);
-            }
-        }
-
-        /// The statement scorers are interchangeable votes: their order never
-        /// changes the fused result.
-        #[test]
-        fn statement_scorer_order_never_changes_the_result(
-            statements in pvec(lane_strategy(), 0..4),
-        ) {
-            let mut reversed = statements.clone();
-            reversed.reverse();
-            let a = fuse_recall_rrf(&[], &[], &statements, &[], DEFAULT_K);
-            let b = fuse_recall_rrf(&[], &[], &reversed, &[], DEFAULT_K);
-            prop_assert_eq!(a.len(), b.len());
-            for (x, y) in a.iter().zip(b.iter()) {
-                prop_assert_eq!(x.id, y.id);
-                prop_assert!((x.fused_score - y.fused_score).abs() < 1e-12);
             }
         }
 

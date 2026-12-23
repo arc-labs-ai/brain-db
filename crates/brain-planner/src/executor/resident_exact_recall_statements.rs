@@ -157,14 +157,22 @@ impl MatchedQuestions {
     }
 }
 
-/// The statement scorers' rankings of source memories, one fusion vote per
-/// scorer: a memory two scorers rank holds two votes, each at its own rank.
+/// One fusion ranking over the source memories the statement scorers rank: a
+/// memory holds one place, at the best rank any scorer gives it, however many
+/// scorers or claims rank it. Equal ranks put the memory more scorers rank
+/// first, then the lower id.
 #[derive(Default)]
-pub struct StatementScorerVotes {
-    lanes: Vec<Vec<RankedItem>>,
+pub struct StatementRanking {
+    sources: HashMap<MemoryId, StatementSourceRank>,
 }
 
-impl StatementScorerVotes {
+struct StatementSourceRank {
+    best_rank: u32,
+    scorers: usize,
+    score: f32,
+}
+
+impl StatementRanking {
     /// Adds one scorer's ranking. A scorer ranks source memories only, at most
     /// once each, in rank order.
     pub fn add(&mut self, matches: Vec<RankedItem>) -> RecallResult<()> {
@@ -174,15 +182,39 @@ impl StatementScorerVotes {
         {
             return Err(QueryExecutionError::InvalidRecallPlan);
         }
-        if !matches.is_empty() {
-            self.lanes.push(matches);
+        for item in matches {
+            let RankedItemId::Memory(memory) = item.id else {
+                continue;
+            };
+            let source = self.sources.entry(memory).or_insert(StatementSourceRank {
+                best_rank: item.rank,
+                scorers: 0,
+                score: item.score,
+            });
+            source.scorers += 1;
+            if item.rank < source.best_rank {
+                source.best_rank = item.rank;
+                source.score = item.score;
+            }
         }
         Ok(())
     }
 
-    /// Every scorer's ranking that ranked a memory, in the order added.
-    pub fn lanes(&self) -> &[Vec<RankedItem>] {
-        &self.lanes
+    /// The merged ranking, one item per source memory, best first.
+    pub fn into_ranked(self) -> Vec<RankedItem> {
+        let mut sources: Vec<_> = self.sources.into_iter().collect();
+        sources.sort_unstable_by_key(|(id, source)| {
+            (source.best_rank, std::cmp::Reverse(source.scorers), *id)
+        });
+        sources
+            .into_iter()
+            .map(|(id, source)| RankedItem {
+                id: RankedItemId::Memory(id),
+                rank: source.best_rank,
+                score: source.score,
+                snippet: None,
+            })
+            .collect()
     }
 }
 
@@ -2386,27 +2418,48 @@ mod tests {
     }
 
     #[test]
-    fn a_memory_two_statement_scorers_rank_highly_outranks_one_a_single_scorer_ranks_first() {
+    fn a_memory_many_statement_scorers_rank_holds_one_vote_at_its_best_rank() {
         const CORROBORATED: u64 = 1;
         const SINGLE: u64 = 2;
-        let mut votes = StatementScorerVotes::default();
-        votes
+        let mut ranking = StatementRanking::default();
+        ranking
             .add(vec![at_rank(SINGLE, 1), at_rank(CORROBORATED, 2)])
             .unwrap();
-        votes.add(vec![at_rank(CORROBORATED, 2)]).unwrap();
+        for _ in 0..3 {
+            ranking.add(vec![at_rank(CORROBORATED, 2)]).unwrap();
+        }
 
-        let fused = fuse_recall_rrf(&[], &[], votes.lanes(), &[], DEFAULT_K);
+        let fused = fuse_recall_rrf(&[], &[], &ranking.into_ranked(), &[], DEFAULT_K);
 
         let corroborated = fused_of(&fused, CORROBORATED);
         let single = fused_of(&fused, SINGLE);
-        assert_eq!(statement_votes(corroborated), 2, "each scorer votes");
+        assert_eq!(
+            statement_votes(corroborated),
+            1,
+            "one vote however many scorers"
+        );
         assert_eq!(statement_votes(single), 1);
-        assert!((corroborated.fused_score - 2.0 / 32.0).abs() < f64::EPSILON);
+        assert!((corroborated.fused_score - 1.0 / 32.0).abs() < f64::EPSILON);
         assert!((single.fused_score - 1.0 / 31.0).abs() < f64::EPSILON);
         assert_eq!(
-            fused[0].id, corroborated.id,
-            "two scorers' agreement outranks one scorer's first place"
+            fused[0].id, single.id,
+            "a scorer's first place outranks many scorers' second place"
         );
+    }
+
+    #[test]
+    fn equal_best_ranks_put_the_memory_more_scorers_rank_first() {
+        let mut ranking = StatementRanking::default();
+        ranking.add(vec![at_rank(2, 1)]).unwrap();
+        ranking.add(vec![at_rank(1, 1), at_rank(2, 3)]).unwrap();
+        ranking.add(vec![at_rank(3, 4)]).unwrap();
+        ranking.add(Vec::new()).unwrap();
+
+        let ranked = ranking.into_ranked();
+
+        let order: Vec<_> = ranked.iter().map(|item| (item.id, item.rank)).collect();
+        let memory = |n| RankedItemId::Memory(MemoryId::pack(1, n, 1));
+        assert_eq!(order, [(memory(2), 1), (memory(1), 1), (memory(3), 4)]);
     }
 
     #[test]
@@ -2415,13 +2468,12 @@ mod tests {
         const CLAIMED: u64 = 4;
         let semantic = [at_rank(UNRELATED, 1), at_rank(CLAIMED, 5)];
         let lexical = [at_rank(UNRELATED, 2)];
-        let mut votes = StatementScorerVotes::default();
+        let mut ranking = StatementRanking::default();
         for _ in 0..4 {
-            votes.add(vec![at_rank(CLAIMED, 1)]).unwrap();
+            ranking.add(vec![at_rank(CLAIMED, 1)]).unwrap();
         }
-        votes.add(Vec::new()).unwrap();
 
-        let fused = fuse_recall_rrf(&semantic, &lexical, votes.lanes(), &[], DEFAULT_K);
+        let fused = fuse_recall_rrf(&semantic, &lexical, &ranking.into_ranked(), &[], DEFAULT_K);
 
         let unrelated = fused_of(&fused, UNRELATED);
         assert_eq!(statement_votes(unrelated), 0);
@@ -2434,11 +2486,8 @@ mod tests {
             [Retriever::Semantic, Retriever::Lexical]
         );
         assert!((unrelated.fused_score - (1.0 / 31.0 + 1.0 / 32.0)).abs() < f64::EPSILON);
-        assert_eq!(
-            votes.lanes().len(),
-            4,
-            "a scorer that ranked nothing casts no vote"
-        );
+        let claimed = fused_of(&fused, CLAIMED);
+        assert_eq!(statement_votes(claimed), 1);
     }
 
     #[test]
@@ -2449,9 +2498,89 @@ mod tests {
             score: 1.0,
             snippet: None,
         };
-        let mut votes = StatementScorerVotes::default();
-        assert!(votes.add(vec![at_rank(1, 1), statement]).is_err());
-        assert!(votes.lanes().is_empty());
+        let mut ranking = StatementRanking::default();
+        assert!(ranking.add(vec![at_rank(1, 1), statement]).is_err());
+        assert!(ranking.into_ranked().is_empty());
+    }
+
+    mod claim_count {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn scorer() -> impl Strategy<Value = Vec<(u64, u32)>> {
+            proptest::collection::vec((0_u64..6, 1_u32..40), 0..8)
+        }
+
+        /// One scorer's ranking: each memory once, at its first rank.
+        fn ranking(entries: &[(u64, u32)]) -> Vec<RankedItem> {
+            let mut seen = Vec::new();
+            let mut sorted = entries.to_vec();
+            sorted.sort_unstable_by_key(|&(_, rank)| rank);
+            sorted
+                .into_iter()
+                .filter(|(memory, _)| {
+                    let fresh = !seen.contains(memory);
+                    seen.push(*memory);
+                    fresh
+                })
+                .map(|(memory, rank)| at_rank(memory, rank))
+                .collect()
+        }
+
+        fn scores(
+            scorers: &[Vec<(u64, u32)>],
+            passages: &[RankedItem],
+        ) -> Vec<(RankedItemId, f64, usize)> {
+            let mut statements = StatementRanking::default();
+            for entries in scorers {
+                statements.add(ranking(entries)).unwrap();
+            }
+            let mut fused: Vec<_> =
+                fuse_recall_rrf(passages, &[], &statements.into_ranked(), &[], DEFAULT_K)
+                    .into_iter()
+                    .map(|item| (item.id, item.fused_score, statement_votes(&item)))
+                    .collect();
+            fused.sort_by_key(|(id, _, _)| format!("{id:?}"));
+            fused
+        }
+
+        proptest! {
+            /// A memory's fused score, and so its rank, does not grow with
+            /// how many claims or scorers rank it: more rankings of a memory
+            /// no better than its best leave every score unchanged, and a
+            /// memory holds at most one statement vote.
+            #[test]
+            fn a_memorys_rank_does_not_grow_with_the_claims_it_holds(
+                scorers in proptest::collection::vec(scorer(), 1..5),
+                passages in scorer(),
+                memory in 0_u64..6,
+                extra in proptest::collection::vec(0_u32..40, 1..6),
+            ) {
+                let passages = ranking(&passages);
+                let before = scores(&scorers, &passages);
+                prop_assert!(before.iter().all(|(_, _, votes)| *votes <= 1));
+                let best = scorers
+                    .iter()
+                    .flat_map(|entries| ranking(entries))
+                    .filter(|item| item.id == at_rank(memory, 1).id)
+                    .map(|item| item.rank)
+                    .min();
+                let Some(best) = best else {
+                    return Ok(());
+                };
+                let mut more = scorers.clone();
+                for offset in extra {
+                    more.push(vec![(memory, best + offset)]);
+                }
+                let after = scores(&more, &passages);
+                prop_assert_eq!(before.len(), after.len());
+                for ((id, score, _), (other, again, votes)) in before.iter().zip(&after) {
+                    prop_assert_eq!(id, other);
+                    prop_assert!((score - again).abs() < 1e-12, "{id:?}: {score} -> {again}");
+                    prop_assert!(*votes <= 1);
+                }
+            }
+        }
     }
 
     struct UnusedScorer;

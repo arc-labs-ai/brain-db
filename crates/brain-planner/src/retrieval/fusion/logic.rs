@@ -100,16 +100,16 @@ pub struct RetrieverContribution {
 }
 
 /// Exact recall fuses the semantic lane, one merged passage lexical ranking,
-/// each statement scorer's ranking as its own vote, and one independent ranking
-/// of reverse-index witnesses. The statement scorers and the reverse witnesses
-/// use the Statement contribution family on the wire. An item receives at most
-/// one lexical vote. Returns the fused items in [`RecallRank`] order on
-/// `fused_score`.
+/// one merged ranking of the statement scorers' source memories, and one
+/// independent ranking of reverse-index witnesses. The statement ranking and
+/// the reverse witnesses use the Statement contribution family on the wire. An
+/// item receives at most one lexical vote. Returns the fused items in
+/// [`RecallRank`] order on `fused_score`.
 #[must_use]
 pub fn fuse_recall_rrf(
     semantic: &[RankedItem],
     lexical: &[RankedItem],
-    statements: &[Vec<RankedItem>],
+    statements: &[RankedItem],
     reverse: &[RankedItem],
     k: u32,
 ) -> Vec<FusedItem> {
@@ -117,14 +117,9 @@ pub fn fuse_recall_rrf(
         [
             (Retriever::Semantic, semantic),
             (Retriever::Lexical, lexical),
-        ]
-        .into_iter()
-        .chain(
-            statements
-                .iter()
-                .map(|scorer| (Retriever::Statement, scorer.as_slice())),
-        )
-        .chain([(Retriever::Statement, reverse)]),
+            (Retriever::Statement, statements),
+            (Retriever::Statement, reverse),
+        ],
         k,
     )
 }
