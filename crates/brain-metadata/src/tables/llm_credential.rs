@@ -109,11 +109,9 @@ impl ProviderKind {
     /// The dialect named by an exact wire name, or `None` for an unknown name.
     #[must_use]
     pub fn from_wire_name(name: &str) -> Option<Self> {
-        match name {
-            "openai" => Some(Self::OpenAi),
-            "anthropic" => Some(Self::Anthropic),
-            _ => None,
-        }
+        [Self::OpenAi, Self::Anthropic]
+            .into_iter()
+            .find(|dialect| dialect.as_str() == name)
     }
 }
 

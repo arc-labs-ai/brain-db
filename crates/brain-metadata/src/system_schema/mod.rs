@@ -17,6 +17,7 @@ use crate::tables::scope::DeclScope;
 pub const SYSTEM_SCHEMA_SOURCE: &str = include_str!("schema.brain");
 
 /// The namespace name the system schema declares. Reserved.
+// protocol-token: Brain's reserved system namespace
 pub const SYSTEM_SCHEMA_NAMESPACE: &str = "brain";
 
 const ASSERTION_COMPOSER: &str = "llm_predicate";

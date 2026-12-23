@@ -281,11 +281,13 @@ impl RelationTypeDecl {
 
     #[must_use]
     pub fn from(&self) -> Option<&str> {
+        // protocol-token: the schema language's Any type
         (self.definition.from_type != "Any").then_some(self.definition.from_type.as_str())
     }
 
     #[must_use]
     pub fn to(&self) -> Option<&str> {
+        // protocol-token: the schema language's Any type
         (self.definition.to_type != "Any").then_some(self.definition.to_type.as_str())
     }
 }

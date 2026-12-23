@@ -10,6 +10,7 @@ use super::*;
 
 /// The qualifier label of a referent grounding found inside a fact's
 /// evidence that no role of the fact holds.
+// protocol-token: qualifier label of Brain's compose output schema
 pub const EMBEDDED_REFERENT: &str = "referent";
 
 /// One span that may name an entity: a detector finding, or a proper name the
@@ -232,6 +233,7 @@ pub fn bind(
                 {
                     (None, value)
                 }
+                // protocol-token: qualifier label of Brain's compose output schema
                 CandidateRole::Qualifier { label, value } if label.as_ref() != "type" => {
                     (Some(&**label), value)
                 }

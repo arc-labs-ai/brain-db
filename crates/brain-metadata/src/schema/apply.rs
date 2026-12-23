@@ -382,6 +382,7 @@ pub fn object_type_constraint_byte(o: &ObjectTypeDecl) -> u8 {
 #[must_use]
 pub fn declared_object_entity_type(o: &ObjectTypeDecl) -> Option<&str> {
     match o {
+        // protocol-token: the schema language's Any type
         ObjectTypeDecl::Entity { entity_type } if entity_type != "Any" => Some(entity_type),
         _ => None,
     }
@@ -404,6 +405,7 @@ fn resolve_entity_type(
     namespace: &str,
     name: &str,
 ) -> Result<Option<EntityTypeId>, EntityTypeOpError> {
+    // protocol-token: the schema language's Any type
     if name == "Any" {
         return Ok(None);
     }

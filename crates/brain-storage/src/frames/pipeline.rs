@@ -490,6 +490,7 @@ fn segment_sequences(paths: &SpacePaths) -> Result<Vec<SegmentSequence>, Pipelin
     for entry in entries {
         let entry = entry?;
         let path = entry.path();
+        // protocol-token: frame file extension
         if path.extension().and_then(|extension| extension.to_str()) != Some("vec") {
             continue;
         }

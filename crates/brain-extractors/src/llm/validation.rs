@@ -90,6 +90,7 @@ impl ResponseSchema {
                     .and_then(Value::as_object_mut)
                     .and_then(|section| section.remove("items"))
                 {
+                    // protocol-token: JSON Schema keyword / output section key
                     if section == "records" {
                         if let Some(roles) = items
                             .pointer_mut("/properties/roles")
@@ -179,6 +180,7 @@ fn normalize_nullable_required(schema: &Value, response: &mut Value) {
     };
     if schema_object
         .keys()
+        // protocol-token: JSON Schema keyword / output section key
         .any(|key| matches!(key.as_str(), "$ref" | "anyOf" | "oneOf"))
     {
         return;

@@ -75,8 +75,10 @@ impl FromStr for LogFormat {
     type Err = InvalidLogFormat;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
+        // protocol-token: log format config value
         if value.eq_ignore_ascii_case("compact") {
             Ok(Self::Compact)
+        // protocol-token: log format config value
         } else if value.eq_ignore_ascii_case("json") {
             Ok(Self::Json)
         } else {

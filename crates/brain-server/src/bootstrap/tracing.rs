@@ -216,6 +216,7 @@ fn resolve_sampler(name: &str, ratio: f64) -> Sampler {
     match name.to_ascii_lowercase().as_str() {
         "always_on" => Sampler::AlwaysOn,
         "" | "always_off" => Sampler::AlwaysOff,
+        // protocol-token: trace sampler config value
         "ratio" => Sampler::TraceIdRatioBased(ratio.clamp(0.0, 1.0)),
         "parent_based" => {
             Sampler::ParentBased(Box::new(Sampler::TraceIdRatioBased(ratio.clamp(0.0, 1.0))))

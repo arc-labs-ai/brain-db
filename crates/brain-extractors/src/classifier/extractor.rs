@@ -124,10 +124,12 @@ fn detect_failure(error: ExtractorError) -> DetectFailure {
         ExtractorError::ResourceLimit { .. } => DetectFailure::LimitExceeded,
         ExtractorError::OutputDecodeFailed { .. } => DetectFailure::InvalidOutput,
         ExtractorError::ClassifierUnavailable {
+            // protocol-token: error code of the classifier sidecar
             code: "deadline" | "batch_deadline",
             ..
         } => DetectFailure::Deadline,
         ExtractorError::ClassifierUnavailable {
+            // protocol-token: error code of the classifier sidecar
             code: "overloaded" | "offload_draining",
             ..
         } => DetectFailure::Deferred,

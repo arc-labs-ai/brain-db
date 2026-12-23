@@ -422,10 +422,14 @@ fn parse_label_group_def(pair: Pair<'_, Rule>) -> Result<DetectionLabelGroup, Pa
         match field.as_rule() {
             Rule::label_group_kind_field if kind.is_none() => {
                 kind = Some(match field_value(field).as_str() {
-                    "Entity" => LabelGroupKind::Entity,
+                    "Entity" => LabelGroupKind::Entity, // protocol-token: schema language keyword
+                    // protocol-token: schema language keyword
                     "TimeExpression" => LabelGroupKind::TimeExpression,
+                    // protocol-token: schema language keyword
                     "Quantity" => LabelGroupKind::Quantity,
+                    // protocol-token: schema language keyword
                     "ActionState" => LabelGroupKind::ActionState,
+                    // protocol-token: schema language keyword
                     "Qualifier" => LabelGroupKind::Qualifier,
                     other => unreachable!("label_group_kind produced {other:?}"),
                 });
@@ -518,11 +522,11 @@ fn parse_attr_type(pair: Pair<'_, Rule>) -> AttrType {
         .expect("attr_type always has exactly one child");
     match inner.as_rule() {
         Rule::attr_type_simple => match inner.as_str() {
-            "text" => AttrType::Text,
-            "number" => AttrType::Number,
-            "bool" => AttrType::Bool,
-            "date" => AttrType::Date,
-            "timestamp" => AttrType::Timestamp,
+            "text" => AttrType::Text,     // protocol-token: schema language keyword
+            "number" => AttrType::Number, // protocol-token: schema language keyword
+            "bool" => AttrType::Bool,     // protocol-token: schema language keyword
+            "date" => AttrType::Date,     // protocol-token: schema language keyword
+            "timestamp" => AttrType::Timestamp, // protocol-token: schema language keyword
             other => unreachable!("attr_type_simple matched {other:?}"),
         },
         Rule::attr_type_enum => {
@@ -557,6 +561,7 @@ fn parse_literal(pair: Pair<'_, Rule>) -> Result<LiteralValue, ParseError> {
     match inner.as_rule() {
         Rule::string_literal => Ok(LiteralValue::Text(unquote_string(inner))),
         Rule::number_literal => parse_number_literal(inner, line_col).map(LiteralValue::Number),
+        // protocol-token: schema language keyword
         Rule::bool_literal => Ok(LiteralValue::Bool(inner.as_str() == "true")),
         other => unreachable!("literal produced {other:?}"),
     }
@@ -626,21 +631,21 @@ fn parse_predicate_def(pair: Pair<'_, Rule>) -> Result<PredicateDef, ParseError>
                     .into_inner()
                     .find(|p| p.as_rule() == Rule::bool_literal)
                     .expect("stateful field always has bool_literal child");
-                stateful = Some(b.as_str() == "true");
+                stateful = Some(b.as_str() == "true"); // protocol-token: schema language keyword
             }
             Rule::predicate_volatile_field => {
                 let b = child
                     .into_inner()
                     .find(|p| p.as_rule() == Rule::bool_literal)
                     .expect("volatile field always has bool_literal child");
-                volatile = b.as_str() == "true";
+                volatile = b.as_str() == "true"; // protocol-token: schema language keyword
             }
             Rule::predicate_agent_holder_field => {
                 let b = child
                     .into_inner()
                     .find(|p| p.as_rule() == Rule::bool_literal)
                     .expect("agent_holder field always has bool_literal child");
-                agent_holder = b.as_str() == "true";
+                agent_holder = b.as_str() == "true"; // protocol-token: schema language keyword
             }
             Rule::predicate_description_field => {
                 let s = child
@@ -671,12 +676,15 @@ fn parse_predicate_def(pair: Pair<'_, Rule>) -> Result<PredicateDef, ParseError>
                 fact_types = child
                     .into_inner()
                     .map(|fact| match fact.as_str() {
-                        "Event" => FactTypeAst::Event,
-                        "State" => FactTypeAst::State,
+                        "Event" => FactTypeAst::Event, // protocol-token: schema language keyword
+                        "State" => FactTypeAst::State, // protocol-token: schema language keyword
+                        // protocol-token: schema language keyword
                         "Preference" => FactTypeAst::Preference,
+                        // protocol-token: schema language keyword
                         "Attribute" => FactTypeAst::Attribute,
+                        // protocol-token: schema language keyword
                         "Relationship" => FactTypeAst::Relationship,
-                        "Rule" => FactTypeAst::Rule,
+                        "Rule" => FactTypeAst::Rule, // protocol-token: schema language keyword
                         other => unreachable!("predicate_fact_type produced {other:?}"),
                     })
                     .collect();
@@ -718,8 +726,8 @@ fn parse_predicate_role(pair: Pair<'_, Rule>) -> Result<PredicateRoleDef, ParseE
     let mut fields = pair.into_inner().peekable();
     let name = fields.next().expect("role name").as_str().to_owned();
     let multiplicity = match fields.next().expect("role multiplicity").as_str() {
-        "required" => RoleMultiplicity::Required,
-        "optional" => RoleMultiplicity::Optional,
+        "required" => RoleMultiplicity::Required, // protocol-token: schema language keyword
+        "optional" => RoleMultiplicity::Optional, // protocol-token: schema language keyword
         other => unreachable!("role_multiplicity produced {other:?}"),
     };
     let mut shapes =
@@ -805,13 +813,13 @@ fn parse_predicate_relation(pair: Pair<'_, Rule>) -> PredicateRelationDef {
 
 fn parse_statement_kind(s: &str) -> StatementKindAst {
     match s {
-        "Fact" => StatementKindAst::Fact,
-        "Preference" => StatementKindAst::Preference,
-        "Event" => StatementKindAst::Event,
-        "Attribute" => StatementKindAst::Attribute,
-        "Relation" => StatementKindAst::Relation,
-        "Directive" => StatementKindAst::Directive,
-        "Any" => StatementKindAst::Any,
+        "Fact" => StatementKindAst::Fact, // protocol-token: schema language keyword
+        "Preference" => StatementKindAst::Preference, // protocol-token: schema language keyword
+        "Event" => StatementKindAst::Event, // protocol-token: schema language keyword
+        "Attribute" => StatementKindAst::Attribute, // protocol-token: schema language keyword
+        "Relation" => StatementKindAst::Relation, // protocol-token: schema language keyword
+        "Directive" => StatementKindAst::Directive, // protocol-token: schema language keyword
+        "Any" => StatementKindAst::Any,   // protocol-token: schema language keyword
         other => unreachable!("statement_kind produced {other:?}"),
     }
 }
@@ -838,8 +846,9 @@ fn parse_kind_def(pair: Pair<'_, Rule>) -> Result<KindDef, ParseError> {
                     .find(|p| p.as_rule() == Rule::kind_cardinality)
                     .expect("cardinality field always has a kind_cardinality child");
                 cardinality = Some(match p.as_str() {
+                    // protocol-token: schema language keyword
                     "single" => KindCardinalityAst::Single,
-                    "set" => KindCardinalityAst::Set,
+                    "set" => KindCardinalityAst::Set, // protocol-token: schema language keyword
                     other => unreachable!("kind_cardinality produced {other:?}"),
                 });
             }
@@ -849,9 +858,9 @@ fn parse_kind_def(pair: Pair<'_, Rule>) -> Result<KindDef, ParseError> {
                     .find(|p| p.as_rule() == Rule::temporal_model)
                     .expect("temporal field always has a temporal_model child");
                 temporal = Some(match p.as_str() {
-                    "state" => TemporalModelAst::State,
-                    "event" => TemporalModelAst::Event,
-                    "none" => TemporalModelAst::None,
+                    "state" => TemporalModelAst::State, // protocol-token: schema language keyword
+                    "event" => TemporalModelAst::Event, // protocol-token: schema language keyword
+                    "none" => TemporalModelAst::None,   // protocol-token: schema language keyword
                     other => unreachable!("temporal_model produced {other:?}"),
                 });
             }
@@ -861,10 +870,15 @@ fn parse_kind_def(pair: Pair<'_, Rule>) -> Result<KindDef, ParseError> {
                         for k in ok.into_inner() {
                             if k.as_rule() == Rule::object_kind {
                                 object.push(match k.as_str() {
+                                    // protocol-token: schema language keyword
                                     "entity" => ObjectKindAst::Entity,
+                                    // protocol-token: schema language keyword
                                     "value" => ObjectKindAst::Value,
+                                    // protocol-token: schema language keyword
                                     "time" => ObjectKindAst::Time,
+                                    // protocol-token: schema language keyword
                                     "quantity" => ObjectKindAst::Quantity,
+                                    // protocol-token: schema language keyword
                                     "list" => ObjectKindAst::List,
                                     other => unreachable!("object_kind produced {other:?}"),
                                 });
@@ -878,7 +892,7 @@ fn parse_kind_def(pair: Pair<'_, Rule>) -> Result<KindDef, ParseError> {
                     .into_inner()
                     .find(|p| p.as_rule() == Rule::bool_literal)
                     .expect("polarity field always has a bool_literal child");
-                polarity = b.as_str() == "true";
+                polarity = b.as_str() == "true"; // protocol-token: schema language keyword
             }
             Rule::kind_hint_field => {
                 let s = child
@@ -1002,7 +1016,7 @@ fn parse_relation_type_def(pair: Pair<'_, Rule>) -> Result<RelationTypeDef, Pars
                     .into_inner()
                     .find(|p| p.as_rule() == Rule::bool_literal)
                     .expect("symmetric field has bool_literal");
-                def.symmetric = b.as_str() == "true";
+                def.symmetric = b.as_str() == "true"; // protocol-token: schema language keyword
             }
             Rule::relation_hierarchy_field => {
                 let d = child
@@ -1064,11 +1078,11 @@ fn parse_cardinality(s: &str) -> CardinalityAst {
 /// the validator refuses them by name.
 fn parse_hierarchy_decl(s: &str) -> Option<HierarchyTierAst> {
     match s {
-        "false" => None,
-        "reported" => Some(HierarchyTierAst::Reported),
-        "observed" => Some(HierarchyTierAst::Observed),
-        "asserted" => Some(HierarchyTierAst::Asserted),
-        "curated" => Some(HierarchyTierAst::Curated),
+        "false" => None, // protocol-token: schema language keyword
+        "reported" => Some(HierarchyTierAst::Reported), // protocol-token: schema language keyword
+        "observed" => Some(HierarchyTierAst::Observed), // protocol-token: schema language keyword
+        "asserted" => Some(HierarchyTierAst::Asserted), // protocol-token: schema language keyword
+        "curated" => Some(HierarchyTierAst::Curated), // protocol-token: schema language keyword
         other => unreachable!("hierarchy_decl produced {other:?}"),
     }
 }
@@ -1093,9 +1107,11 @@ fn parse_extractor_def(pair: Pair<'_, Rule>) -> Result<ExtractorDef, ParseError>
                     .find(|p| p.as_rule() == Rule::extractor_kind)
                     .expect("kind field has extractor_kind");
                 kind = Some(match k.as_str() {
+                    // protocol-token: schema language keyword
                     "pattern" => ExtractorKindAst::Pattern,
+                    // protocol-token: schema language keyword
                     "classifier" => ExtractorKindAst::Classifier,
-                    "llm" => ExtractorKindAst::Llm,
+                    "llm" => ExtractorKindAst::Llm, // protocol-token: schema language keyword
                     other => unreachable!("extractor_kind {other:?}"),
                 });
             }
@@ -1159,8 +1175,8 @@ fn parse_extractor_def(pair: Pair<'_, Rule>) -> Result<ExtractorDef, ParseError>
                     .find(|p| p.as_rule() == Rule::cache_setting)
                     .expect("cache field has cache_setting");
                 fields.push(ExtractorField::Cache(match setting.as_str() {
-                    "enabled" => CacheConfig::Enabled,
-                    "disabled" => CacheConfig::Disabled,
+                    "enabled" => CacheConfig::Enabled, // protocol-token: schema language keyword
+                    "disabled" => CacheConfig::Disabled, // protocol-token: schema language keyword
                     other => unreachable!("cache_setting {other:?}"),
                 }));
             }
@@ -1333,7 +1349,9 @@ fn parse_condition_expr(pair: Pair<'_, Rule>) -> Result<ConditionExpr, ParseErro
             .expect("condition_expr binary operator must be followed by an atom");
         let right = parse_condition_atom(right_pair)?;
         left = match op {
+            // protocol-token: schema language keyword
             "and" => ConditionExpr::And(Box::new(left), Box::new(right)),
+            // protocol-token: schema language keyword
             "or" => ConditionExpr::Or(Box::new(left), Box::new(right)),
             other => unreachable!("condition_binop produced {other:?}"),
         };
@@ -1399,7 +1417,7 @@ fn parse_condition_op(s: &str) -> ConditionOp {
         "<=" => ConditionOp::Lte,
         ">" => ConditionOp::Gt,
         ">=" => ConditionOp::Gte,
-        "in" => ConditionOp::In,
+        "in" => ConditionOp::In, // protocol-token: schema language keyword
         other => unreachable!("condition_op produced {other:?}"),
     }
 }
@@ -1424,6 +1442,7 @@ fn parse_condition_value(pair: Pair<'_, Rule>) -> Result<ConditionValue, ParseEr
         Rule::number_literal => Ok(ConditionValue::Number(parse_number_literal(
             inner, line_col,
         )?)),
+        // protocol-token: schema language keyword
         Rule::bool_literal => Ok(ConditionValue::Bool(inner.as_str() == "true")),
         Rule::identifier => Ok(ConditionValue::Text(inner.as_str().to_string())),
         other => unreachable!("condition_value produced {other:?}"),
@@ -1542,9 +1561,9 @@ fn parse_cost_expr(pair: Pair<'_, Rule>) -> Result<CostExpr, ParseError> {
             }
             Rule::cost_unit => {
                 unit = match c.as_str() {
-                    "memory" => CostUnit::PerMemory,
-                    "request" => CostUnit::PerRequest,
-                    "day" => CostUnit::PerDay,
+                    "memory" => CostUnit::PerMemory, // protocol-token: schema language keyword
+                    "request" => CostUnit::PerRequest, // protocol-token: schema language keyword
+                    "day" => CostUnit::PerDay,       // protocol-token: schema language keyword
                     other => unreachable!("cost_unit {other:?}"),
                 };
             }

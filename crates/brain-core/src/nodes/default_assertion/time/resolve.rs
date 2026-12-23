@@ -917,6 +917,7 @@ impl DateComponents {
         if year.len() != 4 || fields.next().is_some() {
             return None;
         }
+        // protocol-token: ISO 8601 / TIMEX3 unknown-year placeholder
         if year == "XXXX" {
             return (sign > 0).then(|| Self::yearless(month?, day)).flatten();
         }

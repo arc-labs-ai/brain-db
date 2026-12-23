@@ -187,7 +187,7 @@ pub fn subject_is_entity(subject: SubjectRef) -> bool {
 /// classify resolved anchors before applying the gate.
 #[must_use]
 pub fn type_is_person(name: &str) -> bool {
-    name.eq_ignore_ascii_case("Person")
+    name.eq_ignore_ascii_case("Person") // protocol-token: Brain's built-in Person entity type
 }
 
 /// Keep only anchors whose stored entities can carry person-aboutness.

@@ -665,11 +665,13 @@ impl Call {
         {
             if fault
                 .message
+                // protocol-token: Anthropic API error message text
                 .contains("You have reached your specified API usage limits")
             {
                 return LlmError::QuotaExhausted.into();
             }
             if let Some(schema) =
+                // protocol-token: Anthropic API error message text
                 schema.filter(|_| fault.message.contains("compiled grammar is too large"))
             {
                 return LlmError::SchemaTooLarge {

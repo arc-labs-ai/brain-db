@@ -290,6 +290,7 @@ fn retry_after(headers: &HeaderMap, now: SystemTime) -> Option<Duration> {
 }
 
 fn stop_retrying(headers: &HeaderMap) -> bool {
+    // protocol-token: provider rate-limit header value or duration unit
     text(headers, "x-should-retry").is_some_and(|value| value.eq_ignore_ascii_case("false"))
 }
 
@@ -323,12 +324,12 @@ fn go_duration(value: &str) -> Option<Duration> {
         rest = &rest[digits..];
         let unit_len = rest.bytes().take_while(u8::is_ascii_alphabetic).count();
         let scale = match &rest[..unit_len] {
-            "h" => 3_600.0,
-            "m" => 60.0,
-            "s" => 1.0,
-            "ms" => 1e-3,
-            "us" => 1e-6,
-            "ns" => 1e-9,
+            "h" => 3_600.0, // protocol-token: provider rate-limit header value or duration unit
+            "m" => 60.0,    // protocol-token: provider rate-limit header value or duration unit
+            "s" => 1.0,     // protocol-token: provider rate-limit header value or duration unit
+            "ms" => 1e-3,   // protocol-token: provider rate-limit header value or duration unit
+            "us" => 1e-6,   // protocol-token: provider rate-limit header value or duration unit
+            "ns" => 1e-9,   // protocol-token: provider rate-limit header value or duration unit
             _ => {
                 let micro = rest.strip_prefix('µ')?;
                 if !micro.starts_with('s') {

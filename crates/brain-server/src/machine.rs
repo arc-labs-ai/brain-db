@@ -1049,7 +1049,7 @@ mod linux {
     const V2_LIMIT_FILE: &str = "memory.max";
 
     /// cgroup v1: the memory controller is a separate hierarchy.
-    const V1_CONTROLLER_DIR: &str = "memory";
+    const V1_CONTROLLER_DIR: &str = "memory"; // protocol-token: cgroup v1 controller directory
     const V1_LIMIT_FILE: &str = "memory.limit_in_bytes";
 
     /// At or above this, a cgroup limit is a sentinel for "no limit".
@@ -1105,6 +1105,7 @@ mod linux {
     fn parse_soft_limit(limits: &str, name: &[&str]) -> Option<u64> {
         limits.lines().find_map(|line| {
             let mut fields = line.split_whitespace();
+            // protocol-token: Linux procfs or cgroup file token
             if fields.next()? != "Max" {
                 return None;
             }
@@ -1114,7 +1115,7 @@ mod linux {
                 }
             }
             match fields.next()? {
-                "unlimited" => Some(u64::MAX),
+                "unlimited" => Some(u64::MAX), // protocol-token: Linux procfs or cgroup file token
                 value => value.parse::<u64>().ok(),
             }
         })
@@ -1263,6 +1264,7 @@ mod linux {
     /// Interpret the contents of a cgroup limit file.
     fn parse_limit(raw: &str) -> Limit {
         let text = raw.trim();
+        // protocol-token: Linux procfs or cgroup file token
         if text == "max" {
             return Limit::Unlimited;
         }

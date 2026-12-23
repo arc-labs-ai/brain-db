@@ -23,7 +23,7 @@ use crate::framework::trigger::TriggerDecision;
 /// framework can't depend on brain-metadata, so the literal is mirrored
 /// here (a divergence would only surface as a namespace-selection miss,
 /// caught by the worker's fallback-to-system default).
-pub const SYSTEM_NAMESPACE: &str = "brain";
+pub const SYSTEM_NAMESPACE: &str = "brain"; // protocol-token: Brain's reserved system namespace
 
 // ---------------------------------------------------------------------------
 // Bounded LLM context.

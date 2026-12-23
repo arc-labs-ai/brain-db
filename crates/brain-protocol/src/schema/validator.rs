@@ -83,11 +83,11 @@ pub enum ValidationErrorCode {
 // Constants.
 // ---------------------------------------------------------------------------
 
-const RESERVED_NAMESPACE: &str = "brain";
+const RESERVED_NAMESPACE: &str = "brain"; // protocol-token: Brain's reserved system namespace
 const ATTRIBUTE_NAME_MAX_LEN: usize = 64;
 /// Maximum number of Unicode code points in a declared schema name.
 pub const SCHEMA_NAME_MAX_LEN: usize = 64;
-const ANY_TYPE_LITERAL: &str = "Any";
+const ANY_TYPE_LITERAL: &str = "Any"; // protocol-token: the schema language's Any type
 const ORDINAL_CAPACITY: usize = u16::MAX as usize + 1;
 const MAX_DETECTION_PROMPT_BYTES: usize = 1024;
 

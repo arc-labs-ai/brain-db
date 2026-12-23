@@ -68,8 +68,8 @@ pub async fn control(
         }
     }
     let action = match action_slug {
-        "stop" => WorkerAction::Pause,
-        "start" => WorkerAction::Resume,
+        "stop" => WorkerAction::Pause, // protocol-token: admin worker action name
+        "start" => WorkerAction::Resume, // protocol-token: admin worker action name
         "run-now" => WorkerAction::RunNow,
         _ => {
             return Ok(error_response(

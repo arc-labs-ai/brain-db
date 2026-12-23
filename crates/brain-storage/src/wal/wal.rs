@@ -211,6 +211,7 @@ impl Wal {
         for entry in fs::read_dir(&dir_path)? {
             let entry = entry?;
             let path = entry.path();
+            // protocol-token: WAL segment file extension
             if path.extension().and_then(|s| s.to_str()) == Some("wal") {
                 return Err(WalError::DirectoryNotEmpty { dir: dir_path });
             }

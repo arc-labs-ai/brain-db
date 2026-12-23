@@ -113,6 +113,7 @@ pub const SPACE_VECTORS_DIR: &str = "vectors";
 /// reconstructed from the space's sealed segments and its rows, so the
 /// directory may be removed whole at any moment and is outside the snapshot
 /// set.
+// protocol-token: directory name of Brain's data layout
 pub const SPACE_DERIVED_DIR: &str = "derived";
 
 /// `namespaces.catalog` — the shard's record of which namespaces it holds and
@@ -166,7 +167,7 @@ pub const LLM_CREDENTIALS_DB_FILE: &str = "llm_credentials.redb";
 /// The keys that seal a namespace's rows sit beside those rows, under the same
 /// address, so a namespace is one self-contained directory: nothing about
 /// reaching its key material depends on what the namespace is called.
-pub const KEYSTORE_DIR: &str = "keystore";
+pub const KEYSTORE_DIR: &str = "keystore"; // protocol-token: directory name of Brain's data layout
 
 /// `keystore/entity.keystore` — the entity graph's key tree for one
 /// namespace, under the reserved entity scope.
@@ -438,6 +439,7 @@ pub fn wal_segment_stats(wal_dir: &Path) -> (u64, u64) {
     let mut segment_count = 0u64;
     for entry in entries.flatten() {
         let path = entry.path();
+        // protocol-token: WAL segment file extension
         if path.extension().and_then(|s| s.to_str()) != Some("wal") {
             continue;
         }

@@ -407,6 +407,7 @@ fn parse_run_params(query: &str) -> Result<(BackfillRange, Vec<ExtractorId>, boo
     let mut dry_run = false;
 
     for kv in query.split('&').filter(|s| !s.is_empty()) {
+        // protocol-token: admin query parameter
         if kv == "all" || kv == "all=" || kv == "all=true" {
             all = true;
         } else if let Some(rest) = kv.strip_prefix("start=") {

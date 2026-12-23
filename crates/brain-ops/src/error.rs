@@ -459,10 +459,11 @@ pub enum ErrorCode {
 /// fixes it with SPACE_CREATE, and no not-found code names a space.
 fn not_found_code(what: &str) -> ErrorCode {
     match what {
-        "space" => ErrorCode::InvalidRequest,
-        "memory" => ErrorCode::MemoryNotFound,
+        "space" => ErrorCode::InvalidRequest, // protocol-token: not-found subject label
+        "memory" => ErrorCode::MemoryNotFound, // protocol-token: not-found subject label
         "entity" | "subject entity" => ErrorCode::EntityNotFound,
-        "statement" => ErrorCode::StatementNotFound,
+        "statement" => ErrorCode::StatementNotFound, // protocol-token: not-found subject label
+        // protocol-token: not-found subject label
         "subscription" => ErrorCode::SubscriptionNotFound,
         _ => ErrorCode::NotFound,
     }

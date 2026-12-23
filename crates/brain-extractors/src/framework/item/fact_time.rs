@@ -252,6 +252,7 @@ fn checked(
     if precision.trim().is_empty() {
         return Err(mismatch(Precision));
     }
+    // protocol-token: time precision of Brain's compose output schema
     if value.is_none() && !repeats_by_rule && precision != "unknown" {
         return Err(mismatch(Precision));
     }
@@ -264,16 +265,25 @@ fn checked(
     let granularity = match precision {
         // A repeating time without a value names no calendar unit of its own.
         _ if value.is_none() => TimePrecision::Unknown,
+        // protocol-token: time precision of Brain's compose output schema
         "unknown" => TimePrecision::Unknown,
         "unknown_within_range" => TimePrecision::UnknownWithinRange,
+        // protocol-token: time precision of Brain's compose output schema
         "year" => TimePrecision::Year,
+        // protocol-token: time precision of Brain's compose output schema
         "season" => TimePrecision::Season,
+        // protocol-token: time precision of Brain's compose output schema
         "month" => TimePrecision::Month,
+        // protocol-token: time precision of Brain's compose output schema
         "week" => TimePrecision::Week,
+        // protocol-token: time precision of Brain's compose output schema
         "day" => TimePrecision::Day,
         "part_of_day" => TimePrecision::PartOfDay,
+        // protocol-token: time precision of Brain's compose output schema
         "hour" => TimePrecision::Hour,
+        // protocol-token: time precision of Brain's compose output schema
         "minute" => TimePrecision::Minute,
+        // protocol-token: time precision of Brain's compose output schema
         "second" => TimePrecision::Second,
         "nanosecond" | "nanos" => TimePrecision::Nanos,
         _ => endpoint_precision(value.as_deref().unwrap_or_default()),

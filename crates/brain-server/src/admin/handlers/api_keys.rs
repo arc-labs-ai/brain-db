@@ -144,22 +144,22 @@ impl PermissionsSpec {
                 let mut bitset: u32 = 0;
                 for name in list {
                     let bit = match name.to_ascii_uppercase().as_str() {
-                        "ENCODE" => bits::ENCODE,
-                        "RECALL" => bits::RECALL,
-                        "FORGET" => bits::FORGET,
-                        "LINK" => bits::LINK,
+                        "ENCODE" => bits::ENCODE, // protocol-token: API key capability
+                        "RECALL" => bits::RECALL, // protocol-token: API key capability
+                        "FORGET" => bits::FORGET, // protocol-token: API key capability
+                        "LINK" => bits::LINK,     // protocol-token: API key capability
                         "SCHEMA_UPLOAD" => bits::SCHEMA_UPLOAD,
-                        "ADMIN" => bits::ADMIN,
+                        "ADMIN" => bits::ADMIN, // protocol-token: API key capability
                         "ACT_AS" => bits::ACT_AS,
                         "LLM_CREDENTIAL" => bits::LLM_CREDENTIAL,
-                        "RESOLVE" => bits::RESOLVE,
-                        "INTROSPECT" => bits::INTROSPECT,
+                        "RESOLVE" => bits::RESOLVE, // protocol-token: API key capability
+                        "INTROSPECT" => bits::INTROSPECT, // protocol-token: API key capability
                         "SCHEMA_ADMIN" => bits::SCHEMA_ADMIN,
-                        "MAINTENANCE" => bits::MAINTENANCE,
+                        "MAINTENANCE" => bits::MAINTENANCE, // protocol-token: API key capability
                         "STANDARD_SPACE" => bits::STANDARD_SPACE,
                         "READ_ONLY" => bits::READ_ONLY,
                         "READ_WRITE" => bits::READ_WRITE,
-                        "FULL" => bits::FULL,
+                        "FULL" => bits::FULL, // protocol-token: API key capability
                         other => return Err(format!("unknown permission: {other:?}")),
                     };
                     bitset |= bit;

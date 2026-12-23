@@ -41,6 +41,7 @@ pub fn identifiers(
         .iter()
         .filter(|group| group.kind == LabelGroupKind::Entity)
         .flat_map(|group| group.labels.iter())
+        // protocol-token: label key of Brain's built-in Thing entity type
         .find(|label| label.key.rsplit(':').next() == Some("thing"))
         .map(|label| label.id)
     else {

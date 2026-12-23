@@ -35,6 +35,7 @@ impl TryFrom<SpaceRead> for brain_protocol::envelope::response::RecallTraceSpace
             RecallTraceCoverage as CoverageWire, RecallTraceReadStrategy as StrategyWire,
             RecallTraceSpaceTip,
         };
+        // protocol-token: Brain's recall trace label
         let scanned = matches!(read.strategy, "rescore" | "codes_then_rescore");
         Ok(Self {
             space: read.space,
@@ -43,19 +44,19 @@ impl TryFrom<SpaceRead> for brain_protocol::envelope::response::RecallTraceSpace
                 rows: read.tip.rows,
             }),
             coverage: match read.coverage {
-                "empty" => CoverageWire::Empty,
-                "covered" => CoverageWire::Covered,
-                "behind" => CoverageWire::Behind,
-                "diverged" => CoverageWire::Diverged,
+                "empty" => CoverageWire::Empty, // protocol-token: Brain's recall trace label
+                "covered" => CoverageWire::Covered, // protocol-token: Brain's recall trace label
+                "behind" => CoverageWire::Behind, // protocol-token: Brain's recall trace label
+                "diverged" => CoverageWire::Diverged, // protocol-token: Brain's recall trace label
                 "tip_unavailable" => CoverageWire::Unavailable,
                 label => return Err(SpaceReadLabelError::Coverage(label)),
             },
             strategy: match read.strategy {
-                "rescore" => StrategyWire::Rescore,
+                "rescore" => StrategyWire::Rescore, // protocol-token: Brain's recall trace label
                 "codes_then_rescore" => StrategyWire::CodesThenRescore,
                 "resident_hnsw" => StrategyWire::ResidentHnsw,
                 "shared_hnsw" => StrategyWire::SharedHnsw,
-                "mixed" => StrategyWire::Mixed,
+                "mixed" => StrategyWire::Mixed, // protocol-token: Brain's recall trace label
                 label => return Err(SpaceReadLabelError::Strategy(label)),
             },
             frames_opened: scanned.then_some(read.frames_opened),

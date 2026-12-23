@@ -232,6 +232,7 @@ pub enum Fallback {
 /// The qualifier label of the time a fact states as its value: "the standup
 /// moves to 10:00 starting Monday" → `value` = `T10:00`, beside the fact's own
 /// time (Monday), when that value holds.
+// protocol-token: qualifier label of Brain's compose output schema
 pub const STATED_TIME_VALUE: &str = "value";
 
 /// The circumstance kinds the compose contract gives an amount that names no

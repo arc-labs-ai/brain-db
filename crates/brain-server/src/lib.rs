@@ -115,6 +115,7 @@ pub fn run() -> ExitCode {
     let (config_path, config_source) =
         resolve_config_path(args.config, env::var("BRAIN_CONFIG").ok());
     let config_file = || {
+        // protocol-token: config source or trace sampler config value
         let source = if config_source == "default" {
             "default; override with --config or BRAIN_CONFIG"
         } else {
@@ -917,6 +918,7 @@ mod linux_main {
         let tracing_cfg = &cfg.monitoring.tracing;
         let sample_ppm = match tracing_cfg.sampler.as_str() {
             "always_on" => 1_000_000,
+            // protocol-token: config source or trace sampler config value
             "ratio" | "parent_based" => {
                 (tracing_cfg.sample_ratio.clamp(0.0, 1.0) * 1_000_000.0) as u32
             }

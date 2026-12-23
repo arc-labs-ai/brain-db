@@ -82,8 +82,9 @@ fn index_param(query: &str) -> Option<&str> {
 fn target_from_query(s: &str) -> Option<RebuildTarget> {
     match s {
         "memory_hnsw" | "memory" | "ann" => Some(RebuildTarget::MemoryHnsw),
+        // protocol-token: admin rebuild target name
         "entity_hnsw" | "entity" => Some(RebuildTarget::EntityHnsw),
-        "all" => Some(RebuildTarget::All),
+        "all" => Some(RebuildTarget::All), // protocol-token: admin rebuild target name
         "tantivy_memory" | "memory_text" | "lexical_memory" => Some(RebuildTarget::TantivyMemory),
         "tantivy_statement" | "statement_text" | "lexical_statement" => {
             Some(RebuildTarget::TantivyStatement)

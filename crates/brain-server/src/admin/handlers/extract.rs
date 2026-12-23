@@ -173,6 +173,7 @@ fn parse_selector(query: &str) -> Result<BackfillSelector, String> {
             memory = Some(rest);
         } else if let Some(rest) = kv.strip_prefix("since=") {
             since = Some(rest);
+        // protocol-token: admin query parameter
         } else if kv == "all" || kv == "all=" || kv == "all=true" {
             all = true;
         }

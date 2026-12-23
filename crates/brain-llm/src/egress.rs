@@ -56,7 +56,9 @@ impl EgressPolicy {
     pub fn parse_url(self, input: &str) -> Result<reqwest::Url, EgressDenied> {
         let input = input.trim();
         let (scheme, rest) = input.split_once("://").ok_or(EgressDenied::Malformed)?;
+        // protocol-token: URL scheme or special-use DNS label (RFC 6761)
         if !(scheme.eq_ignore_ascii_case("https")
+            // protocol-token: URL scheme or special-use DNS label (RFC 6761)
             || self == Self::Development && scheme.eq_ignore_ascii_case("http"))
         {
             return Err(EgressDenied::Scheme);
@@ -100,9 +102,11 @@ impl EgressPolicy {
             .rsplit('.')
             .next()
             .unwrap_or_default();
+        // protocol-token: URL scheme or special-use DNS label (RFC 6761)
         if final_label.eq_ignore_ascii_case("local") {
             return Err(EgressDenied::Multicast);
         }
+        // protocol-token: URL scheme or special-use DNS label (RFC 6761)
         if self == Self::Hosted && final_label.eq_ignore_ascii_case("localhost") {
             return Err(EgressDenied::Loopback);
         }

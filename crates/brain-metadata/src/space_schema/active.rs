@@ -694,6 +694,7 @@ impl VisibleDeclarations<'_> {
     }
 
     fn endpoint(&self, target: &mut String) -> Result<(), ValidationError> {
+        // protocol-token: the schema language's Any type
         if target != "Any" {
             self.qualify("entity_type", target)?;
         }

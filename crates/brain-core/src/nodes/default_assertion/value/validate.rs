@@ -20,6 +20,7 @@ use super::{
 /// association relation type.
 const ASSOCIATION_BASE_FORM: &str = "related_to";
 /// The definition of the association sense.
+// protocol-token: definition text of Brain's built-in association predicate
 const ASSOCIATION_DEFINITION: &str = "be associated in a way the source does not state";
 /// The association sense cites no wording, so it has no language.
 const ASSOCIATION_LANG: &str = "und";

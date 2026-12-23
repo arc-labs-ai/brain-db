@@ -17,10 +17,10 @@ use crate::client::LlmClient;
 /// credential is sealed under. A typo in either place produces a decrypt
 /// failure at runtime rather than a compile error, so there is exactly one
 /// spelling.
-pub const PROVIDER_OPENAI: &str = "openai";
+pub const PROVIDER_OPENAI: &str = "openai"; // protocol-token: provider wire name
 
 /// Canonical wire name for Anthropic. See [`PROVIDER_OPENAI`].
-pub const PROVIDER_ANTHROPIC: &str = "anthropic";
+pub const PROVIDER_ANTHROPIC: &str = "anthropic"; // protocol-token: provider wire name
 
 /// Name used for a model whose provider this build does not recognise.
 pub const PROVIDER_UNKNOWN: &str = "unknown";

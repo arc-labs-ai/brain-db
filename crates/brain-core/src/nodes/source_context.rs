@@ -123,7 +123,7 @@ fn parse_locale_region(tag: &str) -> Result<Option<(u8, u8)>, SourceContextError
 
     let mut subtags = tag.split('-').peekable();
     if subtags
-        .next_if(|part| part.eq_ignore_ascii_case("x"))
+        .next_if(|part| part.eq_ignore_ascii_case("x")) // protocol-token: BCP 47 private-use subtag
         .is_some()
     {
         check_private_use(subtags)?;
@@ -209,6 +209,7 @@ fn check_locale_suffix(
 
     let mut extensions = 0_u64;
     while let Some(part) = subtags.next() {
+        // protocol-token: BCP 47 private-use subtag
         if part.eq_ignore_ascii_case("x") {
             return check_private_use(subtags);
         }

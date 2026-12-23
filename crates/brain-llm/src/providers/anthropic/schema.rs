@@ -126,11 +126,13 @@ fn transform(node: &Value) -> Result<Value, &'static str> {
             .map(|kind| {
                 let mut branch = result.clone();
                 branch.insert("type".into(), kind);
+                // protocol-token: JSON Schema type keyword
                 if branch["type"] == "object" {
                     close_object(&mut branch, fields.get("required"))?;
                 } else {
                     branch.remove("properties");
                 }
+                // protocol-token: JSON Schema type keyword
                 if branch["type"] != "array" {
                     branch.remove("items");
                     branch.remove("minItems");
@@ -151,6 +153,7 @@ fn transform(node: &Value) -> Result<Value, &'static str> {
     {
         return Err("anyOf cannot have sibling constraints");
     }
+    // protocol-token: JSON Schema type keyword
     if result.get("type").is_some_and(|kind| kind == "object")
         || ["properties", "required", "additionalProperties"]
             .iter()

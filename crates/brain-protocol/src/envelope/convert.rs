@@ -68,6 +68,7 @@ enum EncodeGraphQualificationError {
 
 impl EncodeGraphEdge {
     fn validate_qualification(&self) -> Result<(), EncodeGraphQualificationError> {
+        // protocol-token: wire statement kind
         match (self.kind == "relation", self.polarity, self.modality) {
             (true, Some(_), Some(_)) | (false, None, None) => Ok(()),
             (true, _, _) => Err(EncodeGraphQualificationError::Missing),

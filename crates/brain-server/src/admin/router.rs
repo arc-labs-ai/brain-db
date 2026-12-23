@@ -69,6 +69,7 @@ fn admin_authorized(req: &Request<Incoming>, state: &AdminState) -> bool {
     let Ok(value) = value.to_str() else {
         return false;
     };
+    // protocol-token: HTTP Authorization scheme (RFC 6750)
     let Some(presented) = value.strip_prefix("Bearer ") else {
         return false;
     };

@@ -337,6 +337,7 @@ pub fn co_subjects(assertion: &Assertion) -> Vec<(u32, EntityId)> {
 
 /// The qualifier label of a known entity merely named inside a fact's quote,
 /// which fills no participant role of the fact.
+// protocol-token: qualifier label of Brain's compose output schema
 pub const REFERENT_QUALIFIER: &str = "referent";
 
 /// Every distinct (role, entity) pair the assertion links to `subject`, in

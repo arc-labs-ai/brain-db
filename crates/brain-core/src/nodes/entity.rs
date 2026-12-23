@@ -112,10 +112,13 @@ impl EntityKind {
     /// Longest kind, in bytes; label keys are short identifiers.
     pub const MAX_BYTES: usize = 64;
     /// The system schema's referent label for a named individual.
+    // protocol-token: built-in entity kind of Brain's system schema
     pub const PERSON: &'static str = "person";
     /// The system schema's referent label for a named organization.
+    // protocol-token: built-in entity kind of Brain's system schema
     pub const ORGANIZATION: &'static str = "organization";
     /// The system schema's referent label for a named place.
+    // protocol-token: built-in entity kind of Brain's system schema
     pub const PLACE: &'static str = "place";
 
     /// The kind for a detection label key; `None` for an empty or over-long key.

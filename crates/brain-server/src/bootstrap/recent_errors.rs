@@ -122,7 +122,7 @@ impl RecentErrorLayer {
     #[must_use]
     pub fn is_shard_span(metadata: &Metadata<'_>) -> bool {
         metadata.is_span()
-            && metadata.name() == "shard"
+            && metadata.name() == "shard" // protocol-token: Brain's tracing span name
             && metadata.target() == SHARD_MODULE
             && metadata.module_path() == Some(SHARD_MODULE)
     }

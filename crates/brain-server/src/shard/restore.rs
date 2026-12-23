@@ -167,6 +167,7 @@ pub fn restore_snapshot(
                 source,
             })?;
             let p = entry.path();
+            // protocol-token: WAL segment file extension
             if p.extension().and_then(|s| s.to_str()) == Some("wal") {
                 std::fs::remove_file(&p).map_err(|source| RestoreError::Place {
                     file: format!("rm {}", p.display()),

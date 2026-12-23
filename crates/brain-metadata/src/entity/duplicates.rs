@@ -51,7 +51,7 @@ use crate::tables::scope::RowScope;
 
 /// Registry name of the untyped entity type. A mention of this type only
 /// ever proposes.
-const UNTYPED_CONCEPT: &str = "Concept";
+const UNTYPED_CONCEPT: &str = "Concept"; // protocol-token: Brain's built-in untyped entity type
 
 /// Scale of a proposal score: trigram-Jaccard in basis points, so `10_000`
 /// is an identical trigram set.

@@ -67,20 +67,25 @@ fn locate(lines: &[&str], error: &ValidationError) -> Option<SourceSpan> {
         });
     }
     let message = error.message.as_str();
+    // protocol-token: schema language keyword or validator message
     if message.starts_with("namespace ") {
         let line = lines
             .iter()
+            // protocol-token: schema language keyword or validator message
             .position(|line| line.split_whitespace().next() == Some("namespace"))?;
         let name = definition_prefix(lines[line]).split_whitespace().nth(1)?;
+        // protocol-token: schema language keyword or validator message
         let at = lines[line].find("namespace")? + "namespace".len();
         return token_span_from(lines, line, at, name);
     }
+    // protocol-token: schema language keyword or validator message
     if let Some(rest) = message.strip_prefix("kind name ") {
         let name = first_quoted(rest)?;
         return def_span(lines, "kind", name, 1);
     }
 
     // A duplicate is located at the repeated declaration.
+    // protocol-token: schema language keyword or validator message
     if let Some(rest) = message.strip_prefix("duplicate ") {
         let (kind, rest) = split_kind(rest)?;
         let name = first_quoted(rest)?;
@@ -88,6 +93,7 @@ fn locate(lines: &[&str], error: &ValidationError) -> Option<SourceSpan> {
     }
 
     if let Some((kind, rest)) = split_kind(message) {
+        // protocol-token: schema language keyword or validator message
         let rest = rest.strip_prefix("name ").unwrap_or(rest);
         let name = first_quoted(rest)?;
         let (start, end) = def_block(lines, Some(kind), name, 1)?;
@@ -104,15 +110,18 @@ fn locate(lines: &[&str], error: &ValidationError) -> Option<SourceSpan> {
 
 /// Refine to the field a detail message names.
 fn field_span(lines: &[&str], start: usize, end: usize, detail: &str) -> Option<SourceSpan> {
+    // protocol-token: schema language keyword or validator message
     let entry = if let Some(entry) = detail.strip_prefix("label ") {
         Some(("labels", entry, "duplicates another label key"))
     } else {
         detail
+            // protocol-token: schema language keyword or validator message
             .strip_prefix("roles name ")
             .map(|entry| ("roles", entry, "must be valid and distinct"))
     };
     if let Some((field, entry, duplicate_detail)) = entry {
         let name = first_quoted(entry)?;
+        // protocol-token: schema language keyword or validator message
         let clause = if field == "roles" {
             let rest = entry.strip_prefix('"')?.get(name.len() + 1..)?;
             match rest.split_whitespace().next() {
@@ -142,7 +151,8 @@ fn field_span(lines: &[&str], start: usize, end: usize, detail: &str) -> Option<
     }
 
     let field = match detail.split_whitespace().next()? {
-        "alias" => Some("aliases"),
+        "alias" => Some("aliases"), // protocol-token: schema language keyword or validator message
+        // protocol-token: schema language keyword or validator message
         "role" if detail.starts_with("role ordinals") => Some("roles"),
         field @ ("gliner_label" | "roles" | "inverse" | "relation" | "fact_types") => Some(field),
         _ => None,
@@ -165,6 +175,7 @@ fn field_span(lines: &[&str], start: usize, end: usize, detail: &str) -> Option<
     if detail.starts_with("subject Entity<") {
         return at("subject:");
     }
+    // protocol-token: schema language keyword or validator message
     if detail.starts_with("object Entity<") || detail.starts_with("kind ") {
         return find_token_in_line_starting(
             lines,
@@ -180,9 +191,11 @@ fn field_span(lines: &[&str], start: usize, end: usize, detail: &str) -> Option<
     if detail.starts_with("`hierarchy") {
         return find_token_in_line_starting(lines, start + 1, end, "hierarchy:", "hierarchy");
     }
+    // protocol-token: schema language keyword or validator message
     if detail.starts_with("target ") {
         return at("target:");
     }
+    // protocol-token: schema language keyword or validator message
     if let Some(r) = detail.strip_prefix("field ") {
         // A repeated field: point at its second occurrence.
         let field = r.split_whitespace().next()?;
@@ -348,6 +361,7 @@ fn def_span(lines: &[&str], kind: &str, name: &str, nth: usize) -> Option<Source
 
 fn def_head(line: &str) -> Option<(&str, &str)> {
     let mut words = definition_prefix(line).split_whitespace();
+    // protocol-token: schema language keyword or validator message
     if words.next()? != "define" {
         return None;
     }

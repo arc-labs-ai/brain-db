@@ -205,6 +205,7 @@ impl WalReader {
             let path = entry.path();
             // We filter on `.wal` extension; anything else is silently ignored
             // (allows operators to drop `.bak`, `README`, etc. into the dir).
+            // protocol-token: WAL segment file extension
             if path.extension().and_then(|s| s.to_str()) != Some("wal") {
                 continue;
             }

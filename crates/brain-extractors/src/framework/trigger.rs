@@ -73,6 +73,7 @@ fn field_path(field: &[String]) -> String {
 
 fn eval_matches(field: &[String], regex: &str, mem: &Memory) -> bool {
     match field_path(field).as_str() {
+        // protocol-token: memory field of Brain's trigger expressions
         "memory.text" | "text" => {
             let text = mem.text.as_deref().unwrap_or("");
             // Compile on demand. A where-clause regex is authored once and
@@ -107,7 +108,9 @@ fn eval_atom(field: &[String], op: ConditionOp, value: &ConditionValue, mem: &Me
     // Resolve the memory-side field to a comparable string. Only the two
     // documented refs are resolvable; anything else degrades to non-match.
     let actual: String = match field_path(field).as_str() {
+        // protocol-token: memory field of Brain's trigger expressions
         "memory.text" | "text" => mem.text.clone().unwrap_or_default(),
+        // protocol-token: memory field of Brain's trigger expressions
         "memory.kind" | "kind" => memory_kind_str(mem.kind).to_string(),
         other => {
             tracing::trace!(

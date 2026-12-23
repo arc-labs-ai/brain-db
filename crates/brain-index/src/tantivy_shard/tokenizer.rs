@@ -82,7 +82,7 @@ static WORD_REGEX: LazyLock<Arc<Regex>> = LazyLock::new(|| {
 });
 
 /// Canonical name of the no-stemming mode.
-const NO_STEMMING: &str = "none";
+const NO_STEMMING: &str = "none"; // protocol-token: lexical_language config value
 
 /// Snowball stemming languages the analyzer accepts, by the name an
 /// operator writes in `[retrieval] lexical_language`. `"none"` is

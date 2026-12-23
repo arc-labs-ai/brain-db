@@ -79,10 +79,10 @@ pub fn check(
             return Err(invalid());
         }
         let matches = |value: &Value| match kind {
-            "string" => value.is_string(),
-            "object" => value.is_object(),
-            "array" => value.is_array(),
-            "null" => value.is_null(),
+            "string" => value.is_string(), // protocol-token: JSON Schema type keyword
+            "object" => value.is_object(), // protocol-token: JSON Schema type keyword
+            "array" => value.is_array(),   // protocol-token: JSON Schema type keyword
+            "null" => value.is_null(),     // protocol-token: JSON Schema type keyword
             _ => value.is_boolean(),
         };
         if !matches(value) {
@@ -151,6 +151,7 @@ pub fn check(
     if let Some(items) = value.as_array_mut() {
         let item_schema = &schema["items"];
         for (index, value) in items.iter_mut().enumerate() {
+            // protocol-token: JSON Schema type keyword
             let item_path = if item_schema["type"] == "string" {
                 path
             } else {
@@ -178,11 +179,11 @@ fn fits(schema: &Value, value: &Value) -> bool {
     }
     let typed = match schema["type"].as_str() {
         None => true,
-        Some("string") => value.is_string(),
-        Some("object") => value.is_object(),
-        Some("array") => value.is_array(),
-        Some("null") => value.is_null(),
-        Some("boolean") => value.is_boolean(),
+        Some("string") => value.is_string(), // protocol-token: JSON Schema type keyword
+        Some("object") => value.is_object(), // protocol-token: JSON Schema type keyword
+        Some("array") => value.is_array(),   // protocol-token: JSON Schema type keyword
+        Some("null") => value.is_null(),     // protocol-token: JSON Schema type keyword
+        Some("boolean") => value.is_boolean(), // protocol-token: JSON Schema type keyword
         Some(_) => false,
     };
     if !typed

@@ -847,7 +847,7 @@ pub enum EmbedderConfig {
 }
 
 /// The only `kind` this engine serves.
-pub const EMBEDDER_KIND: &str = "openai";
+pub const EMBEDDER_KIND: &str = "openai"; // protocol-token: embedder provider config value
 
 impl<'de> Deserialize<'de> for EmbedderConfig {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
@@ -2351,14 +2351,14 @@ pub fn parse_human_bytes(s: &str) -> Result<u64, ConfigError> {
         .parse()
         .map_err(|_| ConfigError::BadByteDigits(digits.to_owned()))?;
     let mult: u64 = match suffix.trim() {
-        "" | "B" => 1,
-        "KiB" => 1u64 << 10,
-        "MiB" => 1u64 << 20,
-        "GiB" => 1u64 << 30,
-        "TiB" => 1u64 << 40,
-        "KB" => 1_000,
-        "MB" => 1_000_000,
-        "GB" => 1_000_000_000,
+        "" | "B" => 1,       // protocol-token: config value syntax (byte unit or TOML boolean)
+        "KiB" => 1u64 << 10, // protocol-token: config value syntax (byte unit or TOML boolean)
+        "MiB" => 1u64 << 20, // protocol-token: config value syntax (byte unit or TOML boolean)
+        "GiB" => 1u64 << 30, // protocol-token: config value syntax (byte unit or TOML boolean)
+        "TiB" => 1u64 << 40, // protocol-token: config value syntax (byte unit or TOML boolean)
+        "KB" => 1_000,       // protocol-token: config value syntax (byte unit or TOML boolean)
+        "MB" => 1_000_000,   // protocol-token: config value syntax (byte unit or TOML boolean)
+        "GB" => 1_000_000_000, // protocol-token: config value syntax (byte unit or TOML boolean)
         other => return Err(ConfigError::BadByteSuffix(other.to_owned())),
     };
     n.checked_mul(mult).ok_or(ConfigError::Overflow)
@@ -2482,7 +2482,9 @@ fn coerce_leaf(raw: &str, force_string: bool) -> toml::Value {
         return toml::Value::String(raw.to_owned());
     }
     match raw {
+        // protocol-token: config value syntax (byte unit or TOML boolean)
         "true" => return toml::Value::Boolean(true),
+        // protocol-token: config value syntax (byte unit or TOML boolean)
         "false" => return toml::Value::Boolean(false),
         _ => {}
     }

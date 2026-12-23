@@ -404,7 +404,9 @@ impl OpenAIClient {
                     if let Some(diagnostics) = &call.diagnostics {
                         let stop = payload.choices.first().and_then(|choice| {
                             match choice.finish_reason.as_deref() {
+                                // protocol-token: OpenAI API finish_reason or error param value
                                 Some("stop") => Some("stop"),
+                                // protocol-token: OpenAI API finish_reason or error param value
                                 Some("length") => Some("length"),
                                 Some("content_filter") => Some("content_filter"),
                                 Some("tool_calls") => Some("tool_calls"),
@@ -674,6 +676,7 @@ fn refused_features(body: &str) -> Features {
     let error = &payload["error"];
     let param = refused_param(error);
     let mut features = Features::none();
+    // protocol-token: OpenAI API finish_reason or error param value
     if param == Some("temperature") && error["code"] == "unsupported_value" {
         features = features.with(Feature::ExplicitTemperature);
     }
@@ -966,6 +969,7 @@ fn decode_openai_response(
 ) -> Result<LlmResponse, LlmError> {
     let first_choice = payload.choices.first();
     let finish_reason = first_choice.and_then(|c| c.finish_reason.as_deref());
+    // protocol-token: OpenAI API finish_reason or error param value
     let truncated = finish_reason == Some("length");
     let (mut content, content_was_null, choice_was_absent) = match first_choice {
         Some(choice) => match choice.message.content.clone() {

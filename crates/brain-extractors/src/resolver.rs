@@ -343,6 +343,7 @@ fn is_declarable_type_name(name: &str) -> bool {
 
 /// Nickname resolution applies to Person mentions.
 fn surface_type_is_person(entity_type_qname: &str) -> bool {
+    // protocol-token: Brain's built-in Person entity type
     qname_to_type_name(entity_type_qname).eq_ignore_ascii_case("person")
 }
 
@@ -2031,13 +2032,16 @@ fn build_confirm_user_prompt(view: &LlmCandidateView, surface_form: &str) -> Str
 
 fn parse_confirm_reply(content: &str) -> Option<SameEntityReply> {
     let line = content.trim().lines().next()?.trim();
+    // protocol-token: reply token of Brain's same-entity prompt
     if line.eq_ignore_ascii_case("NO") {
         return Some(SameEntityReply::No);
     }
+    // protocol-token: reply token of Brain's same-entity prompt
     if line.eq_ignore_ascii_case("UNCERTAIN") {
         return Some(SameEntityReply::Uncertain);
     }
     let mut parts = line.split_whitespace();
+    // protocol-token: reply token of Brain's same-entity prompt
     if !parts.next()?.eq_ignore_ascii_case("YES") {
         return None;
     }

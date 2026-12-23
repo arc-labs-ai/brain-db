@@ -62,13 +62,13 @@ impl Frequency {
 
     fn parse(value: &str) -> Option<Self> {
         Some(match value {
-            "SECONDLY" => Self::Secondly,
-            "MINUTELY" => Self::Minutely,
-            "HOURLY" => Self::Hourly,
-            "DAILY" => Self::Daily,
-            "WEEKLY" => Self::Weekly,
-            "MONTHLY" => Self::Monthly,
-            "YEARLY" => Self::Yearly,
+            "SECONDLY" => Self::Secondly, // protocol-token: RFC 5545 RRULE token
+            "MINUTELY" => Self::Minutely, // protocol-token: RFC 5545 RRULE token
+            "HOURLY" => Self::Hourly,     // protocol-token: RFC 5545 RRULE token
+            "DAILY" => Self::Daily,       // protocol-token: RFC 5545 RRULE token
+            "WEEKLY" => Self::Weekly,     // protocol-token: RFC 5545 RRULE token
+            "MONTHLY" => Self::Monthly,   // protocol-token: RFC 5545 RRULE token
+            "YEARLY" => Self::Yearly,     // protocol-token: RFC 5545 RRULE token
             _ => return None,
         })
     }
@@ -116,13 +116,13 @@ impl Weekday {
 
     fn parse(code: &str) -> Option<Self> {
         Some(match code {
-            "MO" => Self::Monday,
-            "TU" => Self::Tuesday,
-            "WE" => Self::Wednesday,
-            "TH" => Self::Thursday,
-            "FR" => Self::Friday,
-            "SA" => Self::Saturday,
-            "SU" => Self::Sunday,
+            "MO" => Self::Monday,    // protocol-token: RFC 5545 RRULE token
+            "TU" => Self::Tuesday,   // protocol-token: RFC 5545 RRULE token
+            "WE" => Self::Wednesday, // protocol-token: RFC 5545 RRULE token
+            "TH" => Self::Thursday,  // protocol-token: RFC 5545 RRULE token
+            "FR" => Self::Friday,    // protocol-token: RFC 5545 RRULE token
+            "SA" => Self::Saturday,  // protocol-token: RFC 5545 RRULE token
+            "SU" => Self::Sunday,    // protocol-token: RFC 5545 RRULE token
             _ => return None,
         })
     }
@@ -240,37 +240,51 @@ impl RecurrenceRule {
                 return Err(RecurrenceRuleError::Syntax);
             }
             match name {
+                // protocol-token: RFC 5545 RRULE token
                 "FREQ" => once(&mut frequency, "FREQ", || {
                     Frequency::parse(value).ok_or(RecurrenceRuleError::Value("FREQ"))
                 })?,
+                // protocol-token: RFC 5545 RRULE token
                 "INTERVAL" => once(&mut interval, "INTERVAL", || positive(value, "INTERVAL"))?,
+                // protocol-token: RFC 5545 RRULE token
                 "COUNT" => once(&mut count, "COUNT", || positive(value, "COUNT"))?,
+                // protocol-token: RFC 5545 RRULE token
                 "UNTIL" => once(&mut until, "UNTIL", || end_date(value))?,
+                // protocol-token: RFC 5545 RRULE token
                 "BYSECOND" => once(&mut by_second, "BYSECOND", || {
                     list(value, "BYSECOND", |v| unsigned(v, 0, 60))
                 })?,
+                // protocol-token: RFC 5545 RRULE token
                 "BYMINUTE" => once(&mut by_minute, "BYMINUTE", || {
                     list(value, "BYMINUTE", |v| unsigned(v, 0, 59))
                 })?,
+                // protocol-token: RFC 5545 RRULE token
                 "BYHOUR" => once(&mut by_hour, "BYHOUR", || {
                     list(value, "BYHOUR", |v| unsigned(v, 0, 23))
                 })?,
+                // protocol-token: RFC 5545 RRULE token
                 "BYDAY" => once(&mut by_day, "BYDAY", || list(value, "BYDAY", weekday_num))?,
+                // protocol-token: RFC 5545 RRULE token
                 "BYMONTHDAY" => once(&mut by_month_day, "BYMONTHDAY", || {
                     list(value, "BYMONTHDAY", |v| signed(v, 31).and_then(narrow))
                 })?,
+                // protocol-token: RFC 5545 RRULE token
                 "BYYEARDAY" => once(&mut by_year_day, "BYYEARDAY", || {
                     list(value, "BYYEARDAY", |v| signed(v, 366))
                 })?,
+                // protocol-token: RFC 5545 RRULE token
                 "BYWEEKNO" => once(&mut by_week_no, "BYWEEKNO", || {
                     list(value, "BYWEEKNO", |v| signed(v, 53).and_then(narrow))
                 })?,
+                // protocol-token: RFC 5545 RRULE token
                 "BYMONTH" => once(&mut by_month, "BYMONTH", || {
                     list(value, "BYMONTH", |v| unsigned(v, 1, 12))
                 })?,
+                // protocol-token: RFC 5545 RRULE token
                 "BYSETPOS" => once(&mut by_set_pos, "BYSETPOS", || {
                     list(value, "BYSETPOS", |v| signed(v, 366))
                 })?,
+                // protocol-token: RFC 5545 RRULE token
                 "WKST" => once(&mut week_start, "WKST", || {
                     Weekday::parse(value).ok_or(RecurrenceRuleError::Value("WKST"))
                 })?,
@@ -411,6 +425,7 @@ impl RecurrenceRule {
         if fields.next().is_some() {
             return None;
         }
+        // protocol-token: RFC 5545 RRULE token
         if month == "XX" {
             return day.and_then(Self::monthly_on);
         }

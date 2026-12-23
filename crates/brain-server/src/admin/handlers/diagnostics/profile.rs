@@ -47,6 +47,7 @@ impl ProfileQuery {
                         }
                         duration_secs = Some(duration);
                     }
+                    // protocol-token: admin query parameter
                     "shard" | "duration_secs" => return Err("duplicate profile parameter"),
                     _ => return Err("unknown profile parameter"),
                 }

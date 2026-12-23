@@ -879,7 +879,8 @@ impl Fact {
         // for quoted material kept without asserting a predicate: a token of
         // Brain's own prompt protocol, so the fact is kept with no predicate.
         let residual = declared.is_none()
-            && sense.base_form() == "mention"
+            && sense.base_form() == "mention" // protocol-token: the composer's own mention sense
+            // protocol-token: the composer's own mention sense
             && sense.definition() == "mention a subject";
         let predicate = (!residual).then_some(CandidatePredicate {
             sense,
@@ -906,7 +907,7 @@ impl Fact {
         let kind = if let Some([kind]) = declared.map(|definition| definition.kinds.as_ref()) {
             *kind
         } else if self.time.quote.is_none()
-            && self.time.precision.as_ref() == "day"
+            && self.time.precision.as_ref() == "day" // protocol-token: compose output schema name
             && self.time.anchor.is_some()
         {
             AssertionKind::State
@@ -1269,6 +1270,7 @@ impl Fact {
                 }
                 StructuralSlot::Reason => circumstances.push(CandidateRole::Reason {
                     value,
+                    // protocol-token: compose output schema name
                     purpose: Some(kind.as_ref() == "purpose"),
                 }),
                 slot => circumstances.push(CandidateRole::Slot { slot, value }),
@@ -1762,11 +1764,11 @@ impl ValueFillers<'_> {
 /// slot with its purpose marked. Any other label is a qualifier of its own.
 fn circumstance_slot(kind: &str) -> StructuralSlot {
     match kind {
-        "location" => StructuralSlot::Location,
-        "manner" => StructuralSlot::Manner,
-        "condition" => StructuralSlot::Condition,
-        "reason" => StructuralSlot::Reason,
-        "purpose" => StructuralSlot::Reason,
+        "location" => StructuralSlot::Location, // protocol-token: compose output schema name
+        "manner" => StructuralSlot::Manner,     // protocol-token: compose output schema name
+        "condition" => StructuralSlot::Condition, // protocol-token: compose output schema name
+        "reason" => StructuralSlot::Reason,     // protocol-token: compose output schema name
+        "purpose" => StructuralSlot::Reason,    // protocol-token: compose output schema name
         _ => StructuralSlot::Qualifiers,
     }
 }
@@ -1776,13 +1778,13 @@ fn circumstance_slot(kind: &str) -> StructuralSlot {
 /// declared role binds, or is a qualifier of its own.
 fn role_slot(label: &str, declared: Option<StructuralSlot>) -> StructuralSlot {
     match label {
-        "subject" => StructuralSlot::Subject,
-        "object" => StructuralSlot::Object,
-        "recipient" => StructuralSlot::Recipient,
-        "participant" => StructuralSlot::Participant,
-        "origin" => StructuralSlot::Origin,
-        "destination" => StructuralSlot::Destination,
-        "content" => StructuralSlot::Content,
+        "subject" => StructuralSlot::Subject, // protocol-token: compose output schema name
+        "object" => StructuralSlot::Object,   // protocol-token: compose output schema name
+        "recipient" => StructuralSlot::Recipient, // protocol-token: compose output schema name
+        "participant" => StructuralSlot::Participant, // protocol-token: compose output schema name
+        "origin" => StructuralSlot::Origin,   // protocol-token: compose output schema name
+        "destination" => StructuralSlot::Destination, // protocol-token: compose output schema name
+        "content" => StructuralSlot::Content, // protocol-token: compose output schema name
         _ => match declared {
             Some(
                 slot @ (StructuralSlot::Reason

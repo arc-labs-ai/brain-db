@@ -256,16 +256,22 @@ macro_rules! offered_relations {
 
 impl Relation {
     offered_relations! {
+        // protocol-token: link and slot names of Brain's compose output schema
         "corrects" => Self::Link(LinkKind::Corrects),
         "exception_to" => Self::Link(LinkKind::ExceptionTo),
         "instead_of" => Self::Link(LinkKind::InsteadOf),
         "part_of" => Self::Link(LinkKind::PartOf),
+        // protocol-token: link and slot names of Brain's compose output schema
         "supports" => Self::Link(LinkKind::Supports),
         QUANTITY_SUBSET => Self::QuantitySubset,
+        // protocol-token: link and slot names of Brain's compose output schema
         "content" => Self::proposition(StructuralSlot::Content, None, false),
         "content_of" => Self::proposition(StructuralSlot::Content, None, true),
+        // protocol-token: link and slot names of Brain's compose output schema
         "condition" => Self::proposition(StructuralSlot::Condition, None, false),
+        // protocol-token: link and slot names of Brain's compose output schema
         "reason" => Self::proposition(StructuralSlot::Reason, None, false),
+        // protocol-token: link and slot names of Brain's compose output schema
         "whether" => Self::proposition(StructuralSlot::Content, Some(Question::Whether), false),
         "which_subject" => Self::which(StructuralSlot::Subject),
         "which_object" => Self::which(StructuralSlot::Object),

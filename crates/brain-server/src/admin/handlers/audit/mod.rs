@@ -88,6 +88,7 @@ fn parse_params(
 ) -> Result<AuditParams, String> {
     let by = param(query, "by").ok_or_else(|| "missing required ?by= parameter".to_string())?;
     let selector = match by {
+        // protocol-token: admin audit target name
         "memory" => {
             let raw = param(query, "memory")
                 .ok_or_else(|| "by=memory requires ?memory=<hex MemoryId>".to_string())?;
@@ -95,6 +96,7 @@ fn parse_params(
                 .ok_or_else(|| "invalid memory: expected 32 hex chars".to_string())?;
             AuditSelector::Memory(bytes)
         }
+        // protocol-token: admin audit target name
         "extractor" => {
             let raw = param(query, "extractor")
                 .ok_or_else(|| "by=extractor requires ?extractor=<u32>".to_string())?;
@@ -103,10 +105,12 @@ fn parse_params(
                 .map_err(|e| format!("invalid extractor: {e}"))?;
             AuditSelector::Extractor(id)
         }
+        // protocol-token: admin audit target name
         "time" => {
             let (since, until) = parse_window(query)?;
             AuditSelector::Time { since, until }
         }
+        // protocol-token: admin audit target name
         "resolution" => {
             let (since, until) = parse_window(query)?;
             AuditSelector::Resolution { since, until }

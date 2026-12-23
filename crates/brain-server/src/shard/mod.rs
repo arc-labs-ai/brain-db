@@ -4446,6 +4446,7 @@ fn interpret_shard_ready(
 /// an unreadable entry is not evidence that it does not.
 fn entry_is_wal_segment(entry: std::io::Result<std::fs::DirEntry>) -> std::io::Result<bool> {
     let entry = entry?;
+    // protocol-token: WAL segment file extension
     Ok(entry.path().extension().is_some_and(|ext| ext == "wal"))
 }
 

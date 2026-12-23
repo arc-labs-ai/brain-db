@@ -497,6 +497,7 @@ fn entity_kinds(
     entities: &BTreeMap<&str, EntityTypeId>,
     budget: &mut ViewBudget,
 ) -> Result<Box<[RoleValueKind]>, VocabularyError> {
+    // protocol-token: the schema language's Any type
     if target == "Any" {
         budget.entries(entities.len())?;
         return Ok(entities

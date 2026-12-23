@@ -648,6 +648,7 @@ impl LlmExtractor {
                 projection.admit(|| {
                     let mut item =
                         match name {
+                            // protocol-token: extractor output schema name
                             "entities" => project_named_entity(value, id)
                                 .ok_or(CandidateRefusal::InvalidShape),
                             "statements"
@@ -656,10 +657,13 @@ impl LlmExtractor {
                             {
                                 project_role_claim(value, turn, id)
                             }
+                            // protocol-token: extractor output schema name
                             "statements" => project_statement_open(value, id)
                                 .ok_or(CandidateRefusal::InvalidShape),
+                            // protocol-token: extractor output schema name
                             "relations" => project_relation_open(value, id)
                                 .ok_or(CandidateRefusal::InvalidShape),
+                            // protocol-token: extractor output schema name
                             "questions" => project_question(value, turn, id),
                             _ => unreachable!("extraction sections have one projector"),
                         }?;
@@ -860,8 +864,11 @@ pub fn parse_verdict(s: &str) -> Result<JudgeVerdict, JudgeError> {
         .collect::<String>()
         .to_ascii_uppercase();
     match cleaned.as_str() {
+        // protocol-token: verdict token of Brain's judge prompt
         x if x.starts_with("SUPERSEDES") => Ok(JudgeVerdict::Supersedes),
+        // protocol-token: verdict token of Brain's judge prompt
         x if x.starts_with("CONTRADICTS") => Ok(JudgeVerdict::Contradicts),
+        // protocol-token: verdict token of Brain's judge prompt
         x if x.starts_with("COEXISTS") => Ok(JudgeVerdict::Coexists),
         _ => Err(JudgeError::Parse(format!("unrecognized verdict: {s:?}"))),
     }
@@ -1400,12 +1407,12 @@ fn kind_to_byte(k: StatementKindAst) -> u8 {
 fn kind_from_name(s: &str) -> u8 {
     use brain_core::StatementKind;
     let core = match s.trim().to_ascii_lowercase().as_str() {
-        "attribute" => StatementKind::Attribute,
-        "relation" => StatementKind::Relation,
-        "preference" => StatementKind::Preference,
-        "event" => StatementKind::Event,
-        "directive" => StatementKind::Directive,
-        "fact" => StatementKind::Fact,
+        "attribute" => StatementKind::Attribute, // protocol-token: extractor output schema name
+        "relation" => StatementKind::Relation,   // protocol-token: extractor output schema name
+        "preference" => StatementKind::Preference, // protocol-token: extractor output schema name
+        "event" => StatementKind::Event,         // protocol-token: extractor output schema name
+        "directive" => StatementKind::Directive, // protocol-token: extractor output schema name
+        "fact" => StatementKind::Fact,           // protocol-token: extractor output schema name
         _ => StatementKind::Fact,
     };
     core.as_u8() + 1
@@ -1604,10 +1611,11 @@ fn project_role_claim(
         (None, None | Some(Value::Null)) => None,
         (Some(span), Some(Value::String(precision))) => {
             let precision = match precision.as_str() {
-                "year" => TimePrecision::Year,
-                "month" => TimePrecision::Month,
-                "day" => TimePrecision::Day,
-                "instant" => TimePrecision::Instant,
+                "year" => TimePrecision::Year, // protocol-token: extractor output schema name
+                "month" => TimePrecision::Month, // protocol-token: extractor output schema name
+                "day" => TimePrecision::Day,   // protocol-token: extractor output schema name
+                "instant" => TimePrecision::Instant, // protocol-token: extractor output schema name
+                // protocol-token: extractor output schema name
                 "relative" => TimePrecision::Relative,
                 _ => return Err(CandidateRefusal::InvalidPrecision),
             };
