@@ -281,10 +281,18 @@ async fn coverage_prefers_new_evidence_to_repeated_exchange() {
             assert_eq!(
                 claim.value,
                 brain_protocol::ClaimValueWire::Literal {
-                    text: EVENT_TEXT.into()
+                    text: "amber".into()
                 }
             );
             assert_eq!(claim.subject_text, "Iris");
+            assert_eq!(
+                claim
+                    .holder
+                    .as_ref()
+                    .and_then(|holder| holder.name.as_deref()),
+                Some("Iris")
+            );
+            assert_eq!(claim.relation.label, "recorded");
             assert_eq!(claim.event_at_unix_nanos, Some(EVENT_TIME));
             assert_eq!(claim.polarity, brain_core::nodes::Polarity::Positive);
             let other_hit = hit(&answer.memories, other);
@@ -714,16 +722,12 @@ fn assert_hydration_budget(answer: &RecallResponseFrame) {
             .map(|member| member.text.len())
             .sum::<usize>();
         assert!(exchange_bytes <= MAX_EXCHANGE_TEXT_BYTES);
+        // Hydration charges a claim as its rendered statement plus its
+        // subject; the fixture's one extracted statement renders as its quote.
         let fact_bytes = hit
             .claims
             .iter()
-            .map(|claim| {
-                let text = match &claim.value {
-                    brain_protocol::ClaimValueWire::Literal { text } => text.len(),
-                    _ => 0,
-                };
-                text + claim.subject_text.len()
-            })
+            .map(|claim| EVENT_TEXT.len() + claim.subject_text.len())
             .sum::<usize>();
         let bytes = (hit.text.len() + exchange_bytes + fact_bytes) as u64;
         let returned = hydration
