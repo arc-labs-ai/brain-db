@@ -14,6 +14,7 @@ use serde_json::json;
 use super::*;
 use crate::framework::assertion_stages::{ComposeStageLimits, DetectInput, DetectLimits};
 
+mod antecedent_words;
 mod asked;
 
 fn fact(quote: &str) -> Value {

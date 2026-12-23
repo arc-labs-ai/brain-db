@@ -917,7 +917,6 @@ async fn shapes(lab: &mut Lab, written: &[Written]) -> Vec<Vec<(String, String, 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "a pro-form's antecedent is matched as whole words, and Japanese writes none apart"]
 async fn a_japanese_note_is_decided_as_the_same_english_note_is() {
     let mut decided = Vec::new();
     for japanese in [false, true] {

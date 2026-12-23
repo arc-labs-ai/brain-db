@@ -26,6 +26,7 @@ use brain_core::nodes::{
 use brain_core::time::Span;
 use serde::Deserialize;
 use serde_json::Value;
+use unicode_segmentation::UnicodeSegmentation;
 
 use deixis::{Reference, Resolution};
 
@@ -345,7 +346,7 @@ pub fn referent_label(input: ComposeInput<'_>, kind: &str) -> Option<DetectionLa
         .map(|label| label.id)
 }
 
-/// Occurrences of `name` in `scope` not adjoining another letter or digit.
+/// Occurrences of `name` in `scope` that stand as whole words.
 fn whole_word_occurrences<'a>(
     text: &'a str,
     scope: Span,
@@ -356,13 +357,34 @@ fn whole_word_occurrences<'a>(
     window.match_indices(name).filter_map(move |(offset, _)| {
         let from = start + offset;
         let to = from + name.len();
-        let before = text[..from].chars().next_back();
-        let after = text[to..].chars().next();
-        if before.is_some_and(char::is_alphanumeric) || after.is_some_and(char::is_alphanumeric) {
-            return None;
-        }
-        Span::new(u32::try_from(from).ok()?, u32::try_from(to).ok()?).ok()
+        stands_as_words(text, from, to)
+            .then(|| Span::new(u32::try_from(from).ok()?, u32::try_from(to).ok()?).ok())
+            .flatten()
     })
+}
+
+/// Whether `text[from..to]` stands as whole words: neither end cuts through a
+/// word of `text`.
+/// - "Mariah" holds `Maria` → no; "Maria's" → yes.
+/// - "マリア・ロペスは" holds `マリア・ロペス` → yes; the particle is its own word.
+fn stands_as_words(text: &str, from: usize, to: usize) -> bool {
+    let before = text[..from].chars().next_back();
+    let after = text[to..].chars().next();
+    !cuts_word(text, from, before, char::is_alphanumeric)
+        && !cuts_word(text, to, after, char::is_alphanumeric)
+}
+
+/// Whether a span edge at byte `at` of `text` cuts through a word: the
+/// character `outside` the edge is a `word` character and Unicode word
+/// segmentation (UAX #29) places no boundary at `at`. Scripts written without
+/// spaces separate their words by these boundaries, not by spacing.
+fn cuts_word(text: &str, at: usize, outside: Option<char>, word: fn(char) -> bool) -> bool {
+    outside.is_some_and(word)
+        && !text
+            .split_word_bound_indices()
+            .map(|(start, _)| start)
+            .take_while(|start| *start <= at)
+            .any(|start| start == at)
 }
 
 /// The proposed questions whose answer quotes are found in the window, at most
@@ -835,8 +857,8 @@ impl Fact {
                 let word = |ch: char| ch.is_alphanumeric() || ch == '_';
                 let start = surface.start() as usize - span.start() as usize;
                 let end = surface.end() as usize - span.start() as usize;
-                !text[..start].chars().next_back().is_some_and(word)
-                    && !text[end..].chars().next().is_some_and(word)
+                !cuts_word(text, start, text[..start].chars().next_back(), word)
+                    && !cuts_word(text, end, text[end..].chars().next(), word)
             });
         let surface_text = surface
             .and_then(|span| span.slice(input.memory_text()).ok())
@@ -1917,7 +1939,8 @@ fn memory_mention(text: &str, name: &str) -> Option<Span> {
 }
 
 /// The first whole-word occurrence of `name` inside `scope`, exact first, then
-/// ignoring letter case.
+/// ignoring letter case. Whole words are judged by Unicode word segmentation,
+/// so a name written against a particle in an unspaced script is found.
 fn first_mention(text: &str, scope: Span, name: &str) -> Option<Span> {
     if let Some(span) = whole_word_occurrences(text, scope, name).next() {
         return Some(span);
@@ -1933,13 +1956,9 @@ fn first_mention(text: &str, scope: Span, name: &str) -> Option<Span> {
         let from = scope.start() as usize + offset;
         let to = from.checked_add(name.len())?;
         let candidate = text.get(from..to).filter(|_| to <= scope.end() as usize)?;
-        let before = text[..from].chars().next_back();
-        let after = text[to..].chars().next();
-        (folded(candidate) == needle
-            && !before.is_some_and(char::is_alphanumeric)
-            && !after.is_some_and(char::is_alphanumeric))
-        .then(|| Span::new(u32::try_from(from).ok()?, u32::try_from(to).ok()?).ok())
-        .flatten()
+        (folded(candidate) == needle && stands_as_words(text, from, to))
+            .then(|| Span::new(u32::try_from(from).ok()?, u32::try_from(to).ok()?).ok())
+            .flatten()
     })
 }
 
