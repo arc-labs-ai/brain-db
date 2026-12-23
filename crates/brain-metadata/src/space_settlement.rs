@@ -575,11 +575,14 @@ pub enum PipelineStageState {
     Skipped,
 }
 
+/// One stage of a write's current attempt: its latest state and when it was
+/// reached, and when the stage first became runnable in that attempt.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Archive, Deserialize, Serialize)]
 pub struct PipelineStage {
     state: PipelineStageState,
     attempt: u64,
     at_unix_nanos: Option<u64>,
+    queued_at_unix_nanos: Option<u64>,
 }
 
 impl PipelineStage {
@@ -593,6 +596,14 @@ impl PipelineStage {
 
     pub fn at_unix_nanos(self) -> Option<u64> {
         self.at_unix_nanos
+    }
+
+    /// The time of the attempt's earliest `Queued` event for this stage: the
+    /// acknowledgement for a stage the write queues, a predecessor's
+    /// completion for a stage it queues. `None` when the attempt journalled
+    /// no timed `Queued` event for the stage.
+    pub fn queued_at_unix_nanos(self) -> Option<u64> {
+        self.queued_at_unix_nanos
     }
 }
 
@@ -704,6 +715,12 @@ impl MemoryPipeline {
     }
 
     fn reduce(&mut self, item: JournalItem) -> Result<(), SettlementError> {
+        // Read before a failure clears the stages it ends.
+        let queued_in_attempt = self.stages.map(|entry| {
+            entry
+                .filter(|entry| entry.attempt == item.attempt)
+                .and_then(PipelineStage::queued_at_unix_nanos)
+        });
         let (stage, state) = match item.event {
             WriteEvent::Accepted | WriteEvent::RepairStarted => {
                 self.summary = PipelineSummary::Processing;
@@ -764,10 +781,16 @@ impl MemoryPipeline {
                 (failure.stage, PipelineStageState::Failed(failure.cause))
             }
         };
+        let queued_at = queued_in_attempt[stage.index()];
+        let queued_at_unix_nanos = match state {
+            PipelineStageState::Queued => queued_at.or(item.at_unix_nanos),
+            _ => queued_at,
+        };
         self.stages[stage.index()] = Some(PipelineStage {
             state,
             attempt: item.attempt,
             at_unix_nanos: item.at_unix_nanos,
+            queued_at_unix_nanos,
         });
         Ok(())
     }
@@ -2903,6 +2926,143 @@ mod tests {
             assert_eq!(entry.state(), PipelineStageState::Skipped);
             assert_eq!(entry.at_unix_nanos(), Some(at), "{stage:?}");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn space_settlement_stage_keeps_when_its_attempt_queued_it() {
+        let db = generation();
+        let write = WriteKey::new(100, 0);
+        let extraction = Obligation::new(Stage::Extraction, [1; 16], 1);
+        let resolution = Obligation::new(Stage::EntityResolution, [1; 16], 1);
+        let embedding = Obligation::new(Stage::Embedding, [1; 16], 1);
+        let txn = db.begin_write().unwrap();
+        for (lsn, change) in [
+            (
+                100,
+                ProgressChange::Accept {
+                    obligations: vec![extraction, embedding],
+                },
+            ),
+            (104, ProgressChange::Start(embedding)),
+            (
+                105,
+                ProgressChange::Complete {
+                    obligation: embedding,
+                    count: 1,
+                    extracted: None,
+                    successors: vec![],
+                },
+            ),
+            (109, ProgressChange::Start(extraction)),
+            (
+                110,
+                ProgressChange::Complete {
+                    obligation: extraction,
+                    count: 1,
+                    extracted: None,
+                    successors: vec![resolution],
+                },
+            ),
+            (112, ProgressChange::Start(resolution)),
+        ] {
+            apply_transition(
+                &txn,
+                Transition::new(WriteKey::new(lsn, 0), write, change).with_event_time(lsn),
+            )
+            .unwrap();
+        }
+        txn.commit().unwrap();
+
+        let pipeline = read_pipeline(&db.begin_read().unwrap(), write)
+            .unwrap()
+            .unwrap();
+        for (stage, state, queued_at, at) in [
+            (Stage::Embedding, PipelineStageState::Completed, 100, 105),
+            (Stage::Extraction, PipelineStageState::Completed, 100, 110),
+            (
+                Stage::EntityResolution,
+                PipelineStageState::Started,
+                110,
+                112,
+            ),
+        ] {
+            let entry = pipeline.stage(stage).unwrap();
+            assert_eq!(entry.state(), state, "{stage:?}");
+            assert_eq!(entry.queued_at_unix_nanos(), Some(queued_at), "{stage:?}");
+            assert_eq!(entry.at_unix_nanos(), Some(at), "{stage:?}");
+        }
+
+        // A replacement queues the stage again inside the same attempt; the
+        // stage keeps the attempt's first queue time.
+        let replacement = Obligation::new(Stage::EntityResolution, [1; 16], 2);
+        let txn = db.begin_write().unwrap();
+        apply_transition(
+            &txn,
+            Transition::new(
+                WriteKey::new(115, 0),
+                write,
+                ProgressChange::Replace {
+                    obligation: resolution,
+                    replacement,
+                },
+            )
+            .with_event_time(115),
+        )
+        .unwrap();
+        txn.commit().unwrap();
+        let pipeline = read_pipeline(&db.begin_read().unwrap(), write)
+            .unwrap()
+            .unwrap();
+        let entry = pipeline.stage(Stage::EntityResolution).unwrap();
+        assert_eq!(entry.state(), PipelineStageState::Queued);
+        assert_eq!(entry.queued_at_unix_nanos(), Some(110));
+        assert_eq!(entry.at_unix_nanos(), Some(115));
+
+        // A repair opens a new attempt, which queues its stages afresh.
+        let txn = db.begin_write().unwrap();
+        apply_transition(
+            &txn,
+            Transition::new(
+                WriteKey::new(118, 0),
+                write,
+                ProgressChange::Start(replacement),
+            )
+            .with_event_time(118),
+        )
+        .unwrap();
+        apply_transition(
+            &txn,
+            Transition::new(
+                WriteKey::new(120, 0),
+                write,
+                ProgressChange::Fail {
+                    obligation: replacement,
+                    cause: FailureCause::PermanentProviderFailure,
+                },
+            )
+            .with_event_time(120),
+        )
+        .unwrap();
+        apply_transition(
+            &txn,
+            Transition::new(
+                WriteKey::new(130, 0),
+                write,
+                ProgressChange::Repair {
+                    obligations: vec![replacement],
+                },
+            )
+            .with_event_time(130),
+        )
+        .unwrap();
+        txn.commit().unwrap();
+        let pipeline = read_pipeline(&db.begin_read().unwrap(), write)
+            .unwrap()
+            .unwrap();
+        let entry = pipeline.stage(Stage::EntityResolution).unwrap();
+        assert_eq!(entry.state(), PipelineStageState::Queued);
+        assert_eq!(entry.queued_at_unix_nanos(), Some(130));
     }
 
     #[cfg(target_os = "linux")]

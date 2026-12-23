@@ -387,6 +387,23 @@ budget omits ranked peers.
 ([Peer eligibility](../../crates/brain-ops/src/handlers/memory_similar.rs#L98),
 [exact vector scan](../../crates/brain-planner/src/executor/resident_exact_recall.rs#L3313).)
 
+### MEMORY_SPEAKERS
+
+`MEMORY_SPEAKERS` (`0x002E`) pages the distinct speakers of the effective
+space's current memories without reading a memory. The records generation
+keeps a speaker registry beside its speaker postings, in the same write
+transaction: one row per speaker digest, holding the creator's display name
+sealed under the space payload key and the number of memories filed under
+it. A hard forget removes the memory's memberships, and the row goes with
+its last one, so an erased speaker's name does not outlive its memories. A
+soft forget leaves the row; the read hides a speaker with no current
+memory and shows it again after a restore. Pages walk the registry in
+digest order, which is stable and opaque. A page returns at most `limit`
+names (1–100) and visits at most 1024 rows; `next_cursor` is set whenever
+rows remain. A space with no speakers returns an empty page.
+([Registry](../../crates/brain-metadata/src/tables/lexical_postings.rs),
+[read](../../crates/brain-ops/src/handlers/memory_speakers.rs).)
+
 ### GRAPH_FETCH — typed-graph export, not search
 
 `GRAPH_FETCH` (`0x0163`) is the enumeration analogue for the *typed graph*: a

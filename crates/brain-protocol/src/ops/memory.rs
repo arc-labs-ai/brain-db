@@ -667,6 +667,16 @@ pub enum MemoryHistoryKind {
     Reextracted,
 }
 
+/// Who made a history change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryHistoryActorKind {
+    /// Brain's extraction derived the change from the memory's text.
+    Extraction,
+    /// A caller's write; `actor` names the subject it acted as.
+    Subject,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MemoryHistoryEntry {
     /// Change record time in Unix nanoseconds.
@@ -680,12 +690,16 @@ pub struct MemoryHistoryEntry {
     pub object_id: Option<WireUuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by_memory: Option<WireMemoryId>,
+    /// The subject a `Subject` change acted as; absent for any other actor.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         with = "crate::cbor::opt_byte_array16"
     )]
     pub actor: Option<WireUuid>,
+    /// Absent when the change recorded no actor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_kind: Option<MemoryHistoryActorKind>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1067,7 +1081,7 @@ pub struct MemoryListItem {
     /// Owner space (16-byte storage key) the row belongs to.
     #[serde(with = "serde_bytes")]
     pub space_id: [u8; 16],
-    /// Session (conversation) the memory was encoded under; `0` = default.
+    /// Session (conversation) the memory was encoded under; `0` = no session.
     pub session_id: WireSessionId,
     pub session_ordinal: Option<u64>,
     pub speaker: Option<String>,
@@ -1114,6 +1128,51 @@ pub struct MemoryListResponseFrame {
     pub scanned_through: Option<u64>,
 }
 
+// ============================================================
+// MEMORY_SPEAKERS — the speaker names of the caller's memories
+// ============================================================
+
+/// Most names one `MEMORY_SPEAKERS` page returns.
+pub const MEMORY_SPEAKERS_MAX_LIMIT: u32 = 100;
+
+/// Most speaker registry rows one `MEMORY_SPEAKERS` page visits. A page
+/// can end short of `limit`, even empty, with a `next_cursor` when it
+/// visits this many rows whose speakers speak only in forgotten memories.
+pub const MEMORY_SPEAKERS_MAX_SCAN: usize = 1024;
+
+/// `MEMORY_SPEAKERS` (0x002E) — one page of the distinct speakers of the
+/// caller's current memories, in the space's own stable order.
+///
+/// A speaker is listed while at least one current (not forgotten) memory
+/// names it as its creator; each name is listed once, in the spelling it
+/// was first written with, and is exactly what MEMORY_LIST's `speaker`
+/// filter accepts.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemorySpeakersRequest {
+    /// Page size, validated server-side to `1..=MEMORY_SPEAKERS_MAX_LIMIT`.
+    pub limit: u32,
+    /// Empty on the first page; otherwise the `next_cursor` of the page
+    /// before.
+    pub cursor: Vec<u8>,
+    /// Effective identity this read runs as, on behalf of the
+    /// authenticated connection principal. `None` (the common case, and
+    /// omitted on the wire) reads the connection's own `(namespace,
+    /// space)`.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub act_as: Option<ActAs>,
+}
+
+/// Response body for `MEMORY_SPEAKERS` (`0x00AE`).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MemorySpeakersResponse {
+    /// Distinct speaker names, each listed once across the pages.
+    pub speakers: Vec<String>,
+    /// Empty when the listing is exhausted; otherwise the token to resume
+    /// with.
+    pub next_cursor: Vec<u8>,
+}
+
 /// `MEMORY_GET_REQ`. Reads canonical detail for one memory.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1135,13 +1194,22 @@ pub enum MemoryPipelineStageStateWire {
     Skipped,
 }
 
+/// One stage of a memory's current pipeline attempt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MemoryPipelineStageRecordWire {
     pub stage: MemoryPipelineStageWire,
     #[serde(flatten)]
     pub state: MemoryPipelineStageStateWire,
     pub attempt: u64,
+    /// Unix nanoseconds the stage reached `state`.
     pub at: Option<u64>,
+    /// Unix nanoseconds the stage became runnable in this attempt: the
+    /// write's acknowledgement for embedding, extraction and the link stages,
+    /// the predecessor's completion for the stages extraction queues.
+    /// `at − queued_at` is the stage's span, waiting included. Omitted when
+    /// the attempt recorded no queue time for the stage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_at: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1382,6 +1450,26 @@ pub struct InspectIndexWire {
     pub index: InspectIndexNameWire,
     pub state: MemoryPipelineWire,
     pub at: Option<u64>,
+    /// What the index holds for this memory. Present only once the index is
+    /// settled and the inspection read the sections that count it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holds: Option<InspectIndexHoldsWire>,
+}
+
+/// What one index holds for a memory, keyed by the index it describes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum InspectIndexHoldsWire {
+    /// Distinct analyzed terms across the indexed text fields.
+    Text { terms: u64, fields: u32 },
+    /// Dimensions of the memory's embedding.
+    Meaning { dims: u32 },
+    /// Questions the memory answers.
+    Question { questions: u64 },
+    /// Entities the memory mentions and relations it evidences.
+    Graph { entities: u64, relations: u64 },
+    /// Memory links in either direction.
+    RelationshipSearch { links: u64 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -4166,6 +4254,179 @@ mod memory_list_tests {
 #[cfg(test)]
 mod serde_smoke {
     use super::*;
+
+    #[test]
+    fn pipeline_stage_carries_its_queue_time_only_when_known() {
+        use crate::cbor::{from_cbor_bytes, to_cbor_bytes};
+        let stage = |queued_at| MemoryPipelineStageRecordWire {
+            stage: MemoryPipelineStageWire::Extraction,
+            state: MemoryPipelineStageStateWire::Completed,
+            attempt: 0,
+            at: Some(9_000),
+            queued_at,
+        };
+        let known = stage(Some(4_000));
+        let json = serde_json::to_value(known).unwrap();
+        assert_eq!(json["queued_at"], 4_000);
+        assert_eq!(json["at"], 9_000);
+        let bytes = to_cbor_bytes(&known);
+        assert_eq!(
+            from_cbor_bytes::<MemoryPipelineStageRecordWire>(&bytes).unwrap(),
+            known
+        );
+
+        let unknown = stage(None);
+        assert!(serde_json::to_value(unknown)
+            .unwrap()
+            .get("queued_at")
+            .is_none());
+        let bytes = to_cbor_bytes(&unknown);
+        assert_eq!(
+            from_cbor_bytes::<MemoryPipelineStageRecordWire>(&bytes).unwrap(),
+            unknown
+        );
+    }
+
+    #[test]
+    fn index_holds_and_history_actor_kind_round_trip() {
+        use crate::cbor::{from_cbor_bytes, to_cbor_bytes};
+        let index = InspectIndexWire {
+            index: InspectIndexNameWire::Graph,
+            state: MemoryPipelineWire::Settled,
+            at: Some(5),
+            holds: Some(InspectIndexHoldsWire::Graph {
+                entities: 3,
+                relations: 2,
+            }),
+        };
+        assert_eq!(
+            serde_json::to_value(&index).unwrap()["holds"],
+            serde_json::json!({"graph": {"entities": 3, "relations": 2}})
+        );
+        assert_eq!(
+            from_cbor_bytes::<InspectIndexWire>(&to_cbor_bytes(&index)).unwrap(),
+            index
+        );
+        let pending = InspectIndexWire {
+            holds: None,
+            state: MemoryPipelineWire::Processing { stage: None },
+            ..index
+        };
+        assert!(serde_json::to_value(&pending)
+            .unwrap()
+            .get("holds")
+            .is_none());
+        assert_eq!(
+            from_cbor_bytes::<InspectIndexWire>(&to_cbor_bytes(&pending)).unwrap(),
+            pending
+        );
+
+        let entry = |actor, actor_kind| MemoryHistoryEntry {
+            at: 1,
+            change: MemoryHistoryKind::FactAdded,
+            object_id: Some([2; 16]),
+            by_memory: None,
+            actor,
+            actor_kind,
+        };
+        let extracted = entry(None, Some(MemoryHistoryActorKind::Extraction));
+        assert_eq!(
+            serde_json::to_value(&extracted).unwrap()["actor_kind"],
+            "extraction"
+        );
+        let edited = entry(Some([9; 16]), Some(MemoryHistoryActorKind::Subject));
+        assert_eq!(
+            serde_json::to_value(&edited).unwrap()["actor_kind"],
+            "subject"
+        );
+        let unrecorded = entry(None, None);
+        assert!(serde_json::to_value(&unrecorded)
+            .unwrap()
+            .get("actor_kind")
+            .is_none());
+        for item in [extracted, edited, unrecorded] {
+            assert_eq!(
+                from_cbor_bytes::<MemoryHistoryEntry>(&to_cbor_bytes(&item)).unwrap(),
+                item
+            );
+        }
+    }
+
+    #[test]
+    fn memory_speakers_request_and_page_round_trip() {
+        use crate::cbor::{from_cbor_bytes, to_cbor_bytes};
+        use crate::codec::opcode::Opcode;
+        use crate::envelope::request::RequestBody;
+        use crate::envelope::response::ResponseBody;
+        let first = MemorySpeakersRequest {
+            limit: 50,
+            cursor: Vec::new(),
+            act_as: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&first).unwrap(),
+            serde_json::json!({"limit": 50, "cursor": []})
+        );
+        let resumed = MemorySpeakersRequest {
+            limit: MEMORY_SPEAKERS_MAX_LIMIT,
+            cursor: vec![7; 32],
+            act_as: Some(ActAs {
+                namespace: "acme".into(),
+                space: "acme:space".into(),
+                subject: String::new(),
+                grant: 0,
+            }),
+        };
+        for request in [first, resumed] {
+            assert_eq!(
+                from_cbor_bytes::<MemorySpeakersRequest>(&to_cbor_bytes(&request)).unwrap(),
+                request
+            );
+            let body = RequestBody::MemorySpeakers(request);
+            assert_eq!(body.opcode(), Opcode::MemorySpeakersReq);
+            assert!(body.is_read_only());
+            assert_eq!(
+                RequestBody::decode(Opcode::MemorySpeakersReq, &body.encode()).unwrap(),
+                body
+            );
+        }
+        assert!(serde_json::from_value::<MemorySpeakersRequest>(
+            serde_json::json!({"limit": 1, "cursor": [], "speaker": "Ada"})
+        )
+        .is_err());
+
+        let page = MemorySpeakersResponse {
+            speakers: vec!["Ada Lovelace".into(), "Grace".into()],
+            next_cursor: vec![9; 32],
+        };
+        let json = serde_json::to_value(&page).unwrap();
+        assert_eq!(
+            json["speakers"],
+            serde_json::json!(["Ada Lovelace", "Grace"])
+        );
+        assert_eq!(json["next_cursor"].as_array().unwrap().len(), 32);
+        let end = MemorySpeakersResponse {
+            speakers: Vec::new(),
+            next_cursor: Vec::new(),
+        };
+        for page in [page, end] {
+            assert_eq!(
+                from_cbor_bytes::<MemorySpeakersResponse>(&to_cbor_bytes(&page)).unwrap(),
+                page
+            );
+            let body = ResponseBody::MemorySpeakers(page);
+            assert_eq!(body.opcode(), Opcode::MemorySpeakersResp);
+            assert_eq!(
+                ResponseBody::decode(Opcode::MemorySpeakersResp, &body.encode()).unwrap(),
+                body
+            );
+        }
+        assert_eq!(Opcode::from_u16(0x002E).unwrap(), Opcode::MemorySpeakersReq);
+        assert_eq!(
+            Opcode::from_u16(0x00AE).unwrap(),
+            Opcode::MemorySpeakersResp
+        );
+    }
 
     #[test]
     fn recall_space_read_round_trips_through_the_wire_codec() {

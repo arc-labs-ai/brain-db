@@ -446,7 +446,16 @@ impl HistoryChange {
 pub struct HistoryEvent {
     pub change: HistoryChange,
     pub by_memory: Option<MemoryId>,
-    pub actor: Option<[u8; 16]>,
+    pub actor: Option<HistoryActor>,
+}
+
+/// Who made a recorded change.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum HistoryActor {
+    /// Extraction derived the change from the memory's text.
+    Extraction,
+    /// A caller's write, made as this subject.
+    Subject([u8; 16]),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1135,7 +1144,7 @@ mod tests {
         .map(|change| HistoryEvent {
             change,
             by_memory: Some(source),
-            actor: Some([16; 16]),
+            actor: Some(HistoryActor::Subject([16; 16])),
         });
         let limit = NonZeroUsize::new(16).unwrap();
         let txn = db.begin_write().unwrap();
@@ -1161,13 +1170,13 @@ mod tests {
         struct RawEvent {
             change: std::collections::BTreeMap<&'static str, HistoryRelation>,
             by_memory: Option<MemoryId>,
-            actor: Option<[u8; 16]>,
+            actor: Option<HistoryActor>,
         }
         ciborium::into_writer(
             &RawEvent {
                 change: [(unknown, relation)].into(),
                 by_memory: Some(source),
-                actor: Some([16; 16]),
+                actor: Some(HistoryActor::Subject([16; 16])),
             },
             &mut encoded,
         )
@@ -1501,7 +1510,7 @@ mod tests {
         let event = |change| HistoryEvent {
             change,
             by_memory: Some(target),
-            actor: Some([7; 16]),
+            actor: Some(HistoryActor::Subject([7; 16])),
         };
         let one = NonZeroUsize::MIN;
         let four = NonZeroUsize::new(4).unwrap();

@@ -86,8 +86,11 @@ fn memories_search_ports_count_sparse_candidates() {
             }
         }
         if start == 0 {
-            insert_speaker(&txn, ids[0], key.speaker_digest("ada lovelace")).unwrap();
-            insert_speaker(&txn, ids[3], key.speaker_digest("ada lovelace")).unwrap();
+            let ada = brain_core::nodes::SourceIdentity::new("Ada Lovelace".into()).unwrap();
+            let ada = key.speaker(&ada);
+            for id in [ids[0], ids[3]] {
+                insert_speaker(&txn, keys, scope.namespace_id, space, id, &ada).unwrap();
+            }
             let mut evidence = txn.open_table(ENTITY_MENTIONS_BY_MEMORY_TABLE).unwrap();
             for (owner, memory) in [(foreign_scope, ids[0]), (scope, ids[1]), (scope, ids[3])] {
                 let (mut key, _) = mentions_of_memory_bounds(owner, memory);

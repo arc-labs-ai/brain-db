@@ -173,6 +173,7 @@ impl NativeRoute {
             }
             RequestBody::EntityResolve(_)
             | RequestBody::MemoryList(_)
+            | RequestBody::MemorySpeakers(_)
             | RequestBody::StatementGet(_)
             | RequestBody::StatementHistory(_)
             | RequestBody::StatementList(_)

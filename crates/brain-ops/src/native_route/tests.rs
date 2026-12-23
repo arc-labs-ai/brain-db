@@ -414,6 +414,7 @@ const ROUTES: &[(&str, &str, &str)] = &[
         "space-required",
     ),
     ("MemoryList", "owner:Read", "space-required"),
+    ("MemorySpeakers", "owner:Read", "space-required"),
     ("StatementGet", "owner:Read", "space-required"),
     ("StatementHistory", "owner:Read", "space-required"),
     ("StatementList", "owner:Read", "space-required"),

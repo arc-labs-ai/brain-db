@@ -290,8 +290,11 @@ async fn create_space(client: &mut TcpStream) {
 
 /// The id of the `Person` type the caller's space declares.
 async fn person_type(client: &mut TcpStream) -> u32 {
-    let request =
-        RequestBody::EntityTypeList(brain_protocol::EntityTypeListRequest { act_as: None });
+    let request = RequestBody::EntityTypeList(brain_protocol::EntityTypeListRequest {
+        limit: brain_protocol::ENTITY_TYPE_LIST_MAX_LIMIT,
+        cursor: Vec::new(),
+        act_as: None,
+    });
     match call(client, request).await {
         (_, ResponseBody::EntityTypeList(listed)) => listed
             .items

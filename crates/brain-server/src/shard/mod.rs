@@ -7296,6 +7296,7 @@ pub fn is_cancellable_read(req: &RequestBody) -> bool {
         | RequestBody::Plan(_)
         | RequestBody::Reason(_)
         | RequestBody::MemoryList(_)
+        | RequestBody::MemorySpeakers(_)
         | RequestBody::MemoryInspect(_)
         | RequestBody::MemoryHistory(_)
         | RequestBody::MemoryRelated(_)
@@ -11296,8 +11297,13 @@ mod tests {
         assert!(brain_metadata::entity::types::entity_type_list_scoped(
             &rtxn,
             brain_metadata::TypeScope::base(acme.raw()),
+            None,
+            1,
+            brain_protocol::ENTITY_TYPE_LIST_MAX_SCAN,
         )
         .unwrap()
+        .into_parts()
+        .0
         .is_empty());
     }
 

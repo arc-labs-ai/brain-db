@@ -1166,7 +1166,7 @@ fn sample_entity_type_list() -> EntityTypeListResponseFrame {
                 created_at_unix_nanos: 1_700_000_000_000_000_001,
             },
         ],
-        total: 2,
+        next_cursor: b"Device".to_vec(),
     }
 }
 
@@ -1180,8 +1180,7 @@ fn sample_extractor_list() -> ExtractorListResponseFrame {
             schema_version: 1,
             created_at_unix_nanos: 1_700_000_000_000_000_000,
         }],
-        total: 1,
-        is_final: true,
+        next_cursor: Vec::new(),
     }
 }
 
@@ -1754,7 +1753,8 @@ fn single_read_cases() -> Vec<Case> {
     use brain_protocol::{
         MemoryGetRequest, MemoryGetResponse, MemoryPipelineCauseWire, MemoryPipelineDetailWire,
         MemoryPipelineStageRecordWire, MemoryPipelineStageStateWire, MemoryPipelineStageWire,
-        MemorySimilarItem, MemorySimilarRequest, MemorySimilarResponse, SessionGetRequest,
+        MemorySimilarItem, MemorySimilarRequest, MemorySimilarResponse, MemorySpeakersRequest,
+        MemorySpeakersResponse, SessionGetRequest,
     };
 
     let act_as = Some(ActAs {
@@ -1777,7 +1777,16 @@ fn single_read_cases() -> Vec<Case> {
         limit: Some(2),
         min_score: Some(0.5),
         same_speaker: true,
+        act_as: act_as.clone(),
+    };
+    let speakers = MemorySpeakersRequest {
+        limit: 2,
+        cursor: vec![0x5A; 32],
         act_as,
+    };
+    let speaker_page = MemorySpeakersResponse {
+        speakers: vec!["Ada Lovelace".into(), "Grace Hopper".into()],
+        next_cursor: vec![0x6B; 32],
     };
     let detail = MemoryGetResponse {
         text_len: memory.text.len() as u32,
@@ -1798,12 +1807,14 @@ fn single_read_cases() -> Vec<Case> {
                         },
                         attempt: 2,
                         at: Some(EVENT_AT),
+                        queued_at: None,
                     },
                     MemoryPipelineStageRecordWire {
                         stage: MemoryPipelineStageWire::EntityResolution,
                         state: MemoryPipelineStageStateWire::Skipped,
                         attempt: 1,
                         at: Some(EVENT_AT),
+                        queued_at: None,
                     },
                 ],
             },
@@ -1850,6 +1861,16 @@ fn single_read_cases() -> Vec<Case> {
             ResponseBody::MemorySimilar(peers.clone()),
             &peers,
         ),
+        req_case(
+            "req_memory_speakers",
+            RequestBody::MemorySpeakers(speakers.clone()),
+            &speakers,
+        ),
+        resp_case(
+            "resp_memory_speakers",
+            ResponseBody::MemorySpeakers(speaker_page.clone()),
+            &speaker_page,
+        ),
     ]
 }
 
@@ -1890,6 +1911,7 @@ fn memory_lifecycle_cases() -> Vec<Case> {
                 object_id: Some(SID),
                 by_memory: None,
                 actor: Some(EID),
+                actor_kind: None,
             },
             MemoryHistoryEntry {
                 at: EVENT_AT + 1,
@@ -1897,6 +1919,7 @@ fn memory_lifecycle_cases() -> Vec<Case> {
                 object_id: None,
                 by_memory: Some(replacement_id),
                 actor: None,
+                actor_kind: None,
             },
         ],
         next_cursor: vec![0x2b, 0, 0xff],
@@ -3334,7 +3357,11 @@ define predicate calibrated {
     ));
 
     // ---- Entity type introspection ----
-    let entity_type_list_req = EntityTypeListRequest { act_as: None };
+    let entity_type_list_req = EntityTypeListRequest {
+        limit: 100,
+        cursor: b"Person".to_vec(),
+        act_as: None,
+    };
     cases.push(req_case(
         "req_entity_type_list",
         RequestBody::EntityTypeList(entity_type_list_req.clone()),
@@ -3347,7 +3374,11 @@ define predicate calibrated {
     ));
 
     // ---- Extractor introspection ----
-    let extractor_list_req = ExtractorListRequest { act_as: None };
+    let extractor_list_req = ExtractorListRequest {
+        limit: 100,
+        cursor: Vec::new(),
+        act_as: None,
+    };
     cases.push(req_case(
         "req_extractor_list",
         RequestBody::ExtractorList(extractor_list_req.clone()),
@@ -3394,6 +3425,8 @@ define predicate calibrated {
     ));
     let space_list_req = SpaceListRequest {
         limit: 100,
+        cursor: vec![0x11; 16],
+        spaces: vec!["support-bot:user123".into(), "support-bot:user456".into()],
         act_as: None,
     };
     cases.push(req_case(
@@ -3409,6 +3442,7 @@ define predicate calibrated {
             memory_count: 42,
             session_count: 3,
         }],
+        next_cursor: vec![0x22; 16],
         cross_shard_complete: false,
     };
     cases.push(resp_case(
@@ -3641,6 +3675,7 @@ define predicate calibrated {
     ));
     let session_list_req = SessionListRequest {
         limit: 50,
+        cursor: Vec::new(),
         act_as: None,
     };
     cases.push(req_case(
@@ -3657,6 +3692,11 @@ define predicate calibrated {
             title: Some("project alpha".into()),
             memory_count: 12,
         }],
+        next_cursor: [
+            1_700_000_000_900_000_000_u64.to_be_bytes(),
+            7_u64.to_be_bytes(),
+        ]
+        .concat(),
     };
     cases.push(resp_case(
         "resp_session_list",
@@ -6022,6 +6062,8 @@ fn required_families() -> Vec<(&'static str, Opcode)> {
         ("session.get_resp", Opcode::SessionGetResp),
         ("memory.similar", Opcode::MemorySimilarReq),
         ("memory.similar_resp", Opcode::MemorySimilarResp),
+        ("memory.speakers", Opcode::MemorySpeakersReq),
+        ("memory.speakers_resp", Opcode::MemorySpeakersResp),
         ("memory.list", Opcode::MemoryListReq),
         ("memory.list_resp", Opcode::MemoryListResp),
         ("memory.history", Opcode::MemoryHistoryReq),

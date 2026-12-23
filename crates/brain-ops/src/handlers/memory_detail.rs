@@ -235,6 +235,7 @@ fn pipeline_wire(pipeline: &MemoryPipeline) -> MemoryPipelineDetailWire {
             },
             attempt: record.attempt(),
             at: record.at_unix_nanos(),
+            queued_at: record.queued_at_unix_nanos(),
         })
         .collect();
     MemoryPipelineDetailWire {

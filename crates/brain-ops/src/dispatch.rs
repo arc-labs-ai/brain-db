@@ -747,6 +747,7 @@ fn required_permission(req: &RequestBody) -> Option<(u32, &'static str)> {
 
         // Enumeration read — same capability as RECALL.
         RequestBody::MemoryList(_) => (perm_bits::RECALL, "MEMORY_LIST"),
+        RequestBody::MemorySpeakers(_) => (perm_bits::RECALL, "MEMORY_SPEAKERS"),
         // Per-memory inspection — same read capability.
         RequestBody::MemoryInspect(_) => (perm_bits::RECALL, "MEMORY_INSPECT"),
         RequestBody::MemoryGet(_) => (perm_bits::RECALL, "MEMORY_GET"),
@@ -1113,6 +1114,8 @@ mod tests {
                 let request =
                     RequestBody::SpaceList(brain_protocol::envelope::request::SpaceListRequest {
                         limit: 1,
+                        cursor: Vec::new(),
+                        spaces: Vec::new(),
                         act_as: None,
                     });
                 dispatch(request, nil.clone(), &ctx).await.unwrap();
@@ -1131,7 +1134,11 @@ mod tests {
                 .executor
                 .with_caller_namespace(extractor_namespace);
             let result = dispatch(
-                RequestBody::ExtractorList(brain_protocol::ExtractorListRequest { act_as: None }),
+                RequestBody::ExtractorList(brain_protocol::ExtractorListRequest {
+                    limit: brain_protocol::EXTRACTOR_LIST_MAX_LIMIT,
+                    cursor: Vec::new(),
+                    act_as: None,
+                }),
                 strict(perm_bits::FULL, "extractor-tenant", SpaceId::NIL),
                 &extractor_ctx,
             )
@@ -1506,7 +1513,11 @@ mod tests {
                 "SCHEMA_ADMIN",
             ),
             (
-                RequestBody::ExtractorList(ExtractorListRequest { act_as: None }),
+                RequestBody::ExtractorList(ExtractorListRequest {
+                    limit: brain_protocol::EXTRACTOR_LIST_MAX_LIMIT,
+                    cursor: Vec::new(),
+                    act_as: None,
+                }),
                 perm_bits::INTROSPECT,
                 "INTROSPECT",
             ),

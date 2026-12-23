@@ -10,6 +10,12 @@
 //!   the term key nor a tokenizer.
 //! - [`LEXICAL_KEY_TABLE`] and [`LEXICAL_KEY_ID_TABLE`]: the sealed term key
 //!   and the key identity required by the postings.
+//! - The speaker registry (`lexical_speaker_names`): each speaker digest to
+//!   the speaker's display name, sealed under the space payload ring, and
+//!   the number of memories filed under it, current or soft forgotten. A
+//!   hard removal releases the memory's memberships, and a speaker's row
+//!   goes with its last one, so no erased speaker's name outlives its
+//!   memories.
 //!
 //! ## The digest is keyed, and the key is erasable
 //!
@@ -20,7 +26,7 @@
 //! beside the rows, so destroying the ring closes the oracle together with
 //! the text.
 
-use std::{collections::HashMap, fmt};
+use std::{collections::HashMap, fmt, ops::Bound};
 
 use brain_core::{MemoryId, SpaceId};
 use redb::{
@@ -155,6 +161,23 @@ type SoftForgottenPosting = (u64, [u8; LEXICAL_KEY_ID_LEN], Option<u32>);
 const SOFT_FORGOTTEN_LENGTHS: TableDefinition<[u8; 16], SoftForgottenPosting> =
     TableDefinition::new("lexical_soft_forgotten_lengths");
 
+/// The speaker registry: speaker digest to the speaker's sealed display
+/// name and its membership count.
+const SPEAKER_NAMES: TableDefinition<[u8; 32], SpeakerNameRow> =
+    TableDefinition::new("lexical_speaker_names");
+
+/// One registered speaker: the display name first filed under its digest,
+/// sealed under the space payload ring and bound to the digest, and the
+/// number of memories holding a membership, current or soft forgotten.
+/// Never zero: the row is deleted with its last membership.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
+struct SpeakerNameRow {
+    name: MemoryPayload,
+    refs: u64,
+}
+
+crate::impl_redb_rkyv_value!(SpeakerNameRow, "brain_metadata::SpeakerNameRow");
+
 /// The sealed term key. One row, [`SINGLETON_ROW`].
 pub const LEXICAL_KEY_TABLE: TableDefinition<'static, u8, MemoryPayload> =
     TableDefinition::new("lexical_key");
@@ -173,6 +196,7 @@ pub const LEXICAL_TERM_KEY_LEN: usize = brain_crypto::DATA_KEY_LEN;
 pub const LEXICAL_KEY_ID_LEN: usize = 16;
 
 const LEXICAL_KEY_PURPOSE: &str = "brain:lexical-term-key";
+const SPEAKER_NAME_PURPOSE: &str = "brain:lexical-speaker-name";
 const TERM_DIGEST_DOMAIN: &[u8] = b"brain:lexical-term";
 const SPEAKER_DIGEST_DOMAIN: &[u8] = b"brain:lexical-speaker";
 
@@ -213,12 +237,39 @@ impl LexicalTermKey {
         self.digest_in(SPEAKER_DIGEST_DOMAIN, speaker)
     }
 
+    /// `creator` as a memory's speaker: filed under the digest of its
+    /// exact-match name and listed under the name as written.
+    #[must_use]
+    pub fn speaker<'a>(&self, creator: &'a brain_core::nodes::SourceIdentity) -> FiledSpeaker<'a> {
+        FiledSpeaker {
+            digest: self.speaker_digest(&creator.lookup_name()),
+            name: creator.name(),
+        }
+    }
+
     fn digest_in(&self, domain: &[u8], term: &str) -> TermDigest {
         let mut h = blake3::Hasher::new_keyed(&self.material);
         h.update(domain);
         h.update(&(term.len() as u64).to_be_bytes());
         h.update(term.as_bytes());
         TermDigest(*h.finalize().as_bytes())
+    }
+}
+
+/// A memory's speaker as filed: the digest every speaker lookup probes and
+/// the display name the speaker registry lists. Constructible only by
+/// [`LexicalTermKey::speaker`].
+#[derive(Clone, Copy, Debug)]
+pub struct FiledSpeaker<'a> {
+    digest: TermDigest,
+    name: &'a str,
+}
+
+impl FiledSpeaker<'_> {
+    /// The digest the membership is filed under.
+    #[must_use]
+    pub const fn digest(&self) -> TermDigest {
+        self.digest
     }
 }
 
@@ -299,6 +350,17 @@ fn key_aad(namespace_id: u32, space_id: SpaceId) -> RowAad {
     row.push(':');
     row.push_str(SPACE_KEYED);
     RowAad::new(namespace_id.to_string(), row, LEXICAL_KEY_PURPOSE)
+}
+
+fn speaker_name_aad(namespace_id: u32, space_id: SpaceId, digest: &[u8; 32]) -> RowAad {
+    let space_bytes: [u8; 16] = space_id.into();
+    let mut row = String::with_capacity(104);
+    push_hex(&mut row, &space_bytes);
+    row.push(':');
+    push_hex(&mut row, digest);
+    row.push(':');
+    row.push_str(SPACE_KEYED);
+    RowAad::new(namespace_id.to_string(), row, SPEAKER_NAME_PURPOSE)
 }
 
 fn open_key(
@@ -508,14 +570,20 @@ pub fn insert_terms(
 
 /// File an exact speaker match outside the body corpus. The zero frequency
 /// records membership without contributing to the document's token count.
+/// A new membership registers the speaker: its first membership seals the
+/// display name under the space payload ring of `keys`, and every later one
+/// counts toward the row. Re-filing an existing membership changes nothing.
 /// The caller aborts the transaction on any error.
 pub fn insert_speaker(
     wtxn: &redb::WriteTransaction,
+    keys: &dyn SubjectDataKeys,
+    namespace_id: u32,
+    space_id: SpaceId,
     id: MemoryId,
-    digest: TermDigest,
+    speaker: &FiledSpeaker<'_>,
 ) -> Result<(), LexicalPostingsError> {
     let id = id.to_be_bytes();
-    let digest = *digest.as_bytes();
+    let digest = *speaker.digest.as_bytes();
     let existed = wtxn
         .open_multimap_table(LEXICAL_POSTINGS_TABLE)
         .map_err(storage)?
@@ -527,6 +595,62 @@ pub fn insert_speaker(
         .map_err(storage)?;
     if !existed {
         update_speaker_total(wtxn, 0, 1)?;
+        let mut names = wtxn.open_table(SPEAKER_NAMES).map_err(storage)?;
+        let registered = names.get(digest).map_err(storage)?.map(|row| row.value());
+        let row = match registered {
+            Some(row) => SpeakerNameRow {
+                refs: row
+                    .refs
+                    .checked_add(1)
+                    .ok_or(LexicalPostingsError::CorpusStats)?,
+                name: row.name,
+            },
+            None => SpeakerNameRow {
+                name: MemoryPayload::Space(keys.seal_space_payload(
+                    &speaker_name_aad(namespace_id, space_id, &digest),
+                    speaker.name.as_bytes(),
+                )?),
+                refs: 1,
+            },
+        };
+        names.insert(digest, &row).map_err(storage)?;
+    }
+    Ok(())
+}
+
+/// Release one speaker membership per digest, deleting a registry row with
+/// its last membership.
+fn release_speakers(
+    wtxn: &redb::WriteTransaction,
+    digests: &[[u8; 32]],
+) -> Result<(), LexicalPostingsError> {
+    if digests.is_empty() {
+        return Ok(());
+    }
+    let mut names = wtxn.open_table(SPEAKER_NAMES).map_err(storage)?;
+    for digest in digests {
+        let row = names
+            .get(digest)
+            .map_err(storage)?
+            .map(|row| row.value())
+            .ok_or(LexicalPostingsError::CorpusStats)?;
+        match row.refs {
+            0 => return Err(LexicalPostingsError::CorpusStats),
+            1 => {
+                names.remove(digest).map_err(storage)?;
+            }
+            refs => {
+                names
+                    .insert(
+                        digest,
+                        &SpeakerNameRow {
+                            name: row.name,
+                            refs: refs - 1,
+                        },
+                    )
+                    .map_err(storage)?;
+            }
+        }
     }
     Ok(())
 }
@@ -567,6 +691,7 @@ fn remove_postings(
         .map_err(storage)?;
     let mut removed = 0;
     let mut speakers_removed = 0;
+    let mut released = Vec::new();
     let mut archived = archive_at
         .map(|_| wtxn.open_multimap_table(SOFT_FORGOTTEN_FORWARD))
         .transpose()
@@ -578,13 +703,18 @@ fn remove_postings(
         }
         removed += 1;
         speakers_removed += u64::from(count == SPEAKER_MEMBERSHIP);
-        if let Some(archived) = archived.as_mut() {
-            archived.insert(id, (digest, count)).map_err(storage)?;
+        match archived.as_mut() {
+            Some(archived) => {
+                archived.insert(id, (digest, count)).map_err(storage)?;
+            }
+            None if count == SPEAKER_MEMBERSHIP => released.push(digest),
+            None => {}
         }
     }
     if speakers_removed != 0 {
         update_speaker_total(wtxn, speakers_removed, 0)?;
     }
+    release_speakers(wtxn, &released)?;
     if let Some(length) = length {
         update_token_total(wtxn, length, 0)?;
     }
@@ -604,13 +734,22 @@ fn erase_soft_forgotten(
 ) -> Result<(), LexicalPostingsError> {
     let id = id.to_be_bytes();
     let mut archived = wtxn.open_table(SOFT_FORGOTTEN_LENGTHS).map_err(storage)?;
-    if archived.remove(id).map_err(storage)?.is_some() {
-        wtxn.open_multimap_table(SOFT_FORGOTTEN_FORWARD)
-            .map_err(storage)?
-            .remove_all(id)
-            .map_err(storage)?;
+    if archived.remove(id).map_err(storage)?.is_none() {
+        return Ok(());
     }
-    Ok(())
+    let mut released = Vec::new();
+    for entry in wtxn
+        .open_multimap_table(SOFT_FORGOTTEN_FORWARD)
+        .map_err(storage)?
+        .remove_all(id)
+        .map_err(storage)?
+    {
+        let (digest, count) = entry.map_err(storage)?.value();
+        if count == SPEAKER_MEMBERSHIP {
+            released.push(digest);
+        }
+    }
+    release_speakers(wtxn, &released)
 }
 
 fn posting_key_id(
@@ -715,6 +854,124 @@ fn update_speaker_total(
         .ok_or(LexicalPostingsError::CorpusStats)?;
     table.insert(SINGLETON_ROW, count).map_err(storage)?;
     Ok(())
+}
+
+/// Where a speaker page resumes: after the registry row the page before
+/// visited last.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SpeakerCursor([u8; 32]);
+
+impl fmt::Debug for SpeakerCursor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SpeakerCursor(..)")
+    }
+}
+
+impl SpeakerCursor {
+    /// Bytes in a cursor on the wire.
+    pub const LEN: usize = 32;
+
+    /// The cursor `bytes` carries, or `None` for anything but [`Self::LEN`]
+    /// bytes.
+    #[must_use]
+    pub fn from_wire(bytes: &[u8]) -> Option<Self> {
+        bytes.try_into().ok().map(Self)
+    }
+
+    /// The cursor as the wire carries it.
+    #[must_use]
+    pub fn to_wire(self) -> Vec<u8> {
+        self.0.to_vec()
+    }
+}
+
+/// One page of the speaker registry.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SpeakerPage {
+    names: Vec<String>,
+    next: Option<SpeakerCursor>,
+}
+
+impl SpeakerPage {
+    /// The listed names, and the cursor to resume after when rows remain.
+    #[must_use]
+    pub fn into_parts(self) -> (Vec<String>, Option<SpeakerCursor>) {
+        (self.names, self.next)
+    }
+}
+
+/// A page of the registered speakers after `after`, in digest order: the
+/// display name of each speaker with at least one current membership. A
+/// speaker filed only under soft-forgotten memories is skipped, and listed
+/// again once a restore refiles one. The page holds at most `limit` names
+/// and visits at most `max_scan` rows, and carries a cursor whenever rows
+/// remain past the last one it visited. A generation without speakers
+/// answers an empty page.
+///
+/// # Errors
+/// [`LexicalPostingsError::NoSpaceKey`] or
+/// [`LexicalPostingsError::KeyUnreadable`] when a listed name does not
+/// open under `keys`, and `Storage` when redb fails.
+pub fn speaker_page(
+    rtxn: &redb::ReadTransaction,
+    keys: Option<&dyn SubjectDataKeys>,
+    scope: crate::RowScope,
+    after: Option<SpeakerCursor>,
+    limit: usize,
+    max_scan: usize,
+) -> Result<SpeakerPage, LexicalPostingsError> {
+    let names = match rtxn.open_table(SPEAKER_NAMES) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(SpeakerPage::default()),
+        Err(error) => return Err(storage(error)),
+    };
+    let postings = match rtxn.open_multimap_table(LEXICAL_POSTINGS_TABLE) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(SpeakerPage::default()),
+        Err(error) => return Err(storage(error)),
+    };
+    let lower = after.map_or(Bound::Unbounded, |cursor| Bound::Excluded(cursor.0));
+    let upper: Bound<[u8; 32]> = Bound::Unbounded;
+    let mut rows = names.range((lower, upper)).map_err(storage)?;
+    let mut page = SpeakerPage::default();
+    let mut scanned = 0;
+    let mut stopped_at = None;
+    for row in rows.by_ref() {
+        let (digest, row) = row.map_err(storage)?;
+        let digest = digest.value();
+        scanned += 1;
+        if !postings.get(digest).map_err(storage)?.is_empty() {
+            page.names
+                .push(open_speaker_name(&row.value(), keys, scope, &digest)?);
+        }
+        if page.names.len() >= limit || scanned >= max_scan {
+            stopped_at = Some(digest);
+            break;
+        }
+    }
+    if let Some(digest) = stopped_at {
+        if rows.next().transpose().map_err(storage)?.is_some() {
+            page.next = Some(SpeakerCursor(digest));
+        }
+    }
+    Ok(page)
+}
+
+fn open_speaker_name(
+    row: &SpeakerNameRow,
+    keys: Option<&dyn SubjectDataKeys>,
+    scope: crate::RowScope,
+    digest: &[u8; 32],
+) -> Result<String, LexicalPostingsError> {
+    let keys = keys.ok_or(LexicalPostingsError::NoSpaceKey)?;
+    let MemoryPayload::Space(sealed) = &row.name else {
+        return Err(LexicalPostingsError::VariantMismatch);
+    };
+    let plain = keys.open_space_payload(
+        &speaker_name_aad(scope.namespace_id, scope.space(), digest),
+        sealed,
+    )?;
+    String::from_utf8(plain.to_vec()).map_err(|_| LexicalPostingsError::KeyUnreadable)
 }
 
 /// Whether this generation snapshot contains any speaker postings.
@@ -1333,5 +1590,205 @@ mod tests {
         r.open_multimap_table(LEXICAL_FORWARD_TABLE).unwrap();
         r.open_table(LEXICAL_KEY_TABLE).unwrap();
         r.open_table(LEXICAL_KEY_ID_TABLE).unwrap();
+    }
+    fn creator(name: &str) -> brain_core::nodes::SourceIdentity {
+        brain_core::nodes::SourceIdentity::new(name.into()).unwrap()
+    }
+
+    fn file_speaker(
+        db: &redb::Database,
+        keys: &InMemoryEntityKeys,
+        key: &LexicalTermKey,
+        id: MemoryId,
+        name: &str,
+    ) {
+        let creator = creator(name);
+        let w = db.begin_write().unwrap();
+        insert_terms(&w, id, &[key.digest("note")]).unwrap();
+        insert_speaker(&w, keys, NS, space(1), id, &key.speaker(&creator)).unwrap();
+        w.commit().unwrap();
+    }
+
+    fn speakers_after(
+        db: &redb::Database,
+        keys: &InMemoryEntityKeys,
+        after: Option<SpeakerCursor>,
+        limit: usize,
+        max_scan: usize,
+    ) -> (Vec<String>, Option<SpeakerCursor>) {
+        let r = db.begin_read().unwrap();
+        speaker_page(
+            &r,
+            Some(keys),
+            crate::RowScope::from_bytes(NS, space(1).into()),
+            after,
+            limit,
+            max_scan,
+        )
+        .unwrap()
+        .into_parts()
+    }
+
+    fn all_speakers(db: &redb::Database, keys: &InMemoryEntityKeys) -> Vec<String> {
+        speakers_after(db, keys, None, 100, 1024).0
+    }
+
+    fn registry_refs(db: &redb::Database, key: &LexicalTermKey, name: &str) -> Option<u64> {
+        let digest = *key.speaker(&creator(name)).digest().as_bytes();
+        let r = db.begin_read().unwrap();
+        let table = r.open_table(SPEAKER_NAMES).unwrap();
+        let refs = table.get(digest).unwrap().map(|row| row.value().refs);
+        refs
+    }
+
+    #[test]
+    fn speaker_registry_counts_memberships_and_drops_a_name_with_its_last_memory() {
+        let (_d, db) = fresh_db();
+        let keys = InMemoryEntityKeys::new([0x11; 32]);
+        let key = mint(&db, &keys);
+        assert!(all_speakers(&db, &keys).is_empty());
+
+        file_speaker(&db, &keys, &key, memory(1), "Ada Lovelace");
+        file_speaker(&db, &keys, &key, memory(2), "ADA  lovelace");
+        file_speaker(&db, &keys, &key, memory(3), "Grace");
+        // Re-filing a membership the memory already holds counts nothing.
+        file_speaker(&db, &keys, &key, memory(1), "Ada Lovelace");
+        assert_eq!(registry_refs(&db, &key, "ada lovelace"), Some(2));
+        assert_eq!(registry_refs(&db, &key, "Grace"), Some(1));
+        let mut names = all_speakers(&db, &keys);
+        names.sort();
+        assert_eq!(names, ["Ada Lovelace", "Grace"]);
+
+        let w = db.begin_write().unwrap();
+        remove_memory(&w, memory(1)).unwrap();
+        w.commit().unwrap();
+        assert_eq!(registry_refs(&db, &key, "Ada Lovelace"), Some(1));
+
+        let w = db.begin_write().unwrap();
+        remove_memory(&w, memory(2)).unwrap();
+        remove_memory(&w, memory(3)).unwrap();
+        w.commit().unwrap();
+        assert_eq!(registry_refs(&db, &key, "Ada Lovelace"), None);
+        assert_eq!(registry_refs(&db, &key, "Grace"), None);
+        assert!(all_speakers(&db, &keys).is_empty());
+        let r = db.begin_read().unwrap();
+        assert!(r.open_table(SPEAKER_NAMES).unwrap().is_empty().unwrap());
+    }
+
+    #[test]
+    fn a_soft_forgotten_speaker_is_hidden_until_restored_and_erased_with_its_archive() {
+        let (_d, db) = fresh_db();
+        let keys = InMemoryEntityKeys::new([0x11; 32]);
+        let key = mint(&db, &keys);
+        file_speaker(&db, &keys, &key, memory(1), "Ada");
+        file_speaker(&db, &keys, &key, memory(2), "Grace");
+
+        let w = db.begin_write().unwrap();
+        soft_forget_memory(&w, memory(1), 41).unwrap();
+        w.commit().unwrap();
+        assert_eq!(all_speakers(&db, &keys), ["Grace"]);
+        assert_eq!(registry_refs(&db, &key, "Ada"), Some(1));
+
+        let w = db.begin_write().unwrap();
+        restore_memory(&w, memory(1), 41).unwrap();
+        w.commit().unwrap();
+        let mut names = all_speakers(&db, &keys);
+        names.sort();
+        assert_eq!(names, ["Ada", "Grace"]);
+        assert_eq!(registry_refs(&db, &key, "Ada"), Some(1));
+
+        // A hard removal of a soft-forgotten memory releases its archived
+        // membership.
+        let w = db.begin_write().unwrap();
+        soft_forget_memory(&w, memory(1), 42).unwrap();
+        w.commit().unwrap();
+        let w = db.begin_write().unwrap();
+        remove_memory(&w, memory(1)).unwrap();
+        w.commit().unwrap();
+        assert_eq!(registry_refs(&db, &key, "Ada"), None);
+        assert_eq!(all_speakers(&db, &keys), ["Grace"]);
+    }
+
+    #[test]
+    fn speaker_pages_resume_after_their_cursor_and_stop_at_the_scan_bound() {
+        let (_d, db) = fresh_db();
+        let keys = InMemoryEntityKeys::new([0x11; 32]);
+        let key = mint(&db, &keys);
+        let names = ["Ada", "Grace", "Hedy", "Katherine", "Radia"];
+        for (slot, name) in (1..).zip(names) {
+            file_speaker(&db, &keys, &key, memory(slot), name);
+        }
+
+        let mut listed = Vec::new();
+        let mut cursor = None;
+        let mut pages = 0;
+        loop {
+            let (page, next) = speakers_after(&db, &keys, cursor, 2, 1024);
+            assert!(page.len() <= 2);
+            listed.extend(page);
+            pages += 1;
+            match next {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        assert_eq!(pages, 3);
+        listed.sort();
+        assert_eq!(listed, names);
+
+        // Soft forget all but the last speaker in digest order: a page that
+        // visits only hidden rows is empty and still resumes.
+        let order: Vec<String> = speakers_after(&db, &keys, None, 100, 1024).0;
+        let w = db.begin_write().unwrap();
+        for (slot, name) in (1..).zip(names) {
+            if name != order[4] {
+                soft_forget_memory(&w, memory(slot), 7).unwrap();
+            }
+        }
+        w.commit().unwrap();
+        let (page, next) = speakers_after(&db, &keys, None, 100, 2);
+        assert!(page.is_empty());
+        let (page, next) = speakers_after(&db, &keys, next, 100, 2);
+        assert!(page.is_empty());
+        let (page, next) = speakers_after(&db, &keys, next, 100, 2);
+        assert_eq!(page, [order[4].clone()]);
+        assert_eq!(next, None);
+
+        let full = speakers_after(&db, &keys, None, 1, 1024);
+        assert_eq!(full, (vec![order[4].clone()], None));
+    }
+
+    #[test]
+    fn a_speaker_cursor_is_exactly_one_digest() {
+        assert_eq!(SpeakerCursor::from_wire(&[]), None);
+        assert_eq!(SpeakerCursor::from_wire(&[1; 31]), None);
+        assert_eq!(SpeakerCursor::from_wire(&[1; 33]), None);
+        let cursor = SpeakerCursor::from_wire(&[1; SpeakerCursor::LEN]).unwrap();
+        assert_eq!(cursor.to_wire(), vec![1; SpeakerCursor::LEN]);
+    }
+
+    #[test]
+    fn a_speaker_name_opens_only_under_its_own_digest_and_ring() {
+        let (_d, db) = fresh_db();
+        let keys = InMemoryEntityKeys::new([0x11; 32]);
+        let key = mint(&db, &keys);
+        file_speaker(&db, &keys, &key, memory(1), "Ada");
+        file_speaker(&db, &keys, &key, memory(2), "Grace");
+        let (ada, grace) = (
+            *key.speaker(&creator("Ada")).digest().as_bytes(),
+            *key.speaker(&creator("Grace")).digest().as_bytes(),
+        );
+        let w = db.begin_write().unwrap();
+        {
+            let mut names = w.open_table(SPEAKER_NAMES).unwrap();
+            let moved = names.get(ada).unwrap().unwrap().value();
+            names.insert(grace, &moved).unwrap();
+        }
+        w.commit().unwrap();
+        let r = db.begin_read().unwrap();
+        let scope = crate::RowScope::from_bytes(NS, space(1).into());
+        assert!(speaker_page(&r, Some(&keys), scope, None, 100, 1024).is_err());
+        let other = InMemoryEntityKeys::new([0x22; 32]);
+        assert!(speaker_page(&r, Some(&other), scope, None, 100, 1024).is_err());
     }
 }

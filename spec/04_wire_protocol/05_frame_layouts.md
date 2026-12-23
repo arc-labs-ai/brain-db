@@ -26,7 +26,7 @@ The selector field is named `space`, not `space_id`. `space_id` is the derived 1
 
 | Family | Requests carrying `act_as` |
 |---|---|
-| Cognitive | `ENCODE`, `ENCODE_VECTOR_DIRECT`, `RECALL`, `PLAN`, `REASON`, `FORGET`, `LINK`, `UNLINK`, `MEMORY_LIST`, `MEMORY_INSPECT`, `MEMORY_FEEDBACK`, `MEMORY_GET`, `MEMORY_SIMILAR` |
+| Cognitive | `ENCODE`, `ENCODE_VECTOR_DIRECT`, `RECALL`, `PLAN`, `REASON`, `FORGET`, `LINK`, `UNLINK`, `MEMORY_LIST`, `MEMORY_INSPECT`, `MEMORY_FEEDBACK`, `MEMORY_GET`, `MEMORY_SIMILAR`, `MEMORY_SPEAKERS` |
 | Registry | `SPACE_CREATE`, `SPACE_LIST`, `SPACE_DELETE`, `SPACE_STATUS`, `SPACE_STATE`, `RECEIPT_LOOKUP`, `SESSION_CREATE`, `SESSION_LIST`, `SESSION_GET`, `SESSION_DELETE` |
 | LLM credential | `LLM_CREDENTIAL_PUT`, `LLM_CREDENTIAL_GET`, `LLM_CREDENTIAL_DELETE`, `LLM_CREDENTIAL_VERIFY` |
 | Schema | `SCHEMA_UPLOAD`, `SCHEMA_GET`, `SCHEMA_LIST`, `SCHEMA_VALIDATE`, `SCHEMA_REPLACE`, `SCHEMA_DROP` |
@@ -560,6 +560,28 @@ The request has `memory_id`, optional `limit` and `min_score`,
 Items form a ranked prefix that fits in the response frame. `incomplete` is
 true when the scan leaves rows unvisited or the frame budget cuts the prefix.
 
+### MEMORY_SPEAKERS (0x002E / 0x00AE)
+
+```rust
+struct MemorySpeakersRequest {
+    limit: u32,                              // 1–100
+    cursor: Vec<u8>,                         // empty on the first page
+    act_as: Option<ActAs>,
+}
+
+struct MemorySpeakersResponse {
+    speakers: Vec<String>,
+    next_cursor: Vec<u8>,                    // empty when exhausted
+}
+```
+
+Each name is the creator name of at least one current memory in the
+effective space, listed once, in the spelling it was first written with.
+A name is exactly what `MEMORY_LIST`'s `speaker` filter accepts. A page
+visits at most 1024 speaker rows, so it can be short, or empty, with a
+`next_cursor`. Resume with the `next_cursor` verbatim. Any other cursor, or
+a `limit` outside 1–100, is `InvalidField` naming the field.
+
 ### 28. MEMORY_INSPECT_REQ (0x28)
 
 ```rust
@@ -739,7 +761,9 @@ struct SpaceCreateRequest {
 }
 
 struct SpaceListRequest {
-    limit: u32,                              // 0 = no cap
+    limit: u32,                              // 1..=SPACE_LIST_MAX_LIMIT (1000)
+    cursor: Vec<u8>,                         // empty, or the 16-byte space id of the last placement the page before visited
+    spaces: Vec<String>,                     // optional, omitted when empty; 1..=SPACE_LIST_MAX_SPACES (200) distinct space strings
     act_as: Option<ActAs>,
 }
 
@@ -756,6 +780,14 @@ different mode fails with `InvalidField(extraction)`.
 
 `SPACE_DELETE` is GDPR erasure of the caller's effective space: every row under `(namespace, space)` is removed, hard and immediately. There is no soft mode.
 
+`SPACE_LIST` pages the namespace's space catalog in space id order and visits at most `SPACE_LIST_MAX_SCAN` (2048) placements per page.
+
+With `spaces`, `SPACE_LIST` answers only the named spaces: each string names a space as `act_as.space` does, and is looked up by the id it derives in the caller's namespace. The page holds the named spaces that exist, in space id order, paged by `limit` and `cursor` as the whole listing is; a string naming no space of the caller's namespace is absent from the page, not refused. More than `SPACE_LIST_MAX_SPACES` (200) strings, a string named twice, and a string `act_as.space` refuses (blank, a control character, longer than its byte cap) are refused `InvalidField(spaces)`.
+
+A listed row is read without opening its space: from the resident generation when the space is resident, otherwise from the space's summary in the namespace control store, which an idle generation records when it leaves residency and an open removes before the generation can take a write. Only a space with neither — one whose generation stopped without a close — is opened to read it.
+
+Every registry list (`SPACE_LIST`, `SESSION_LIST`, `ENTITY_TYPE_LIST`, `EXTRACTOR_LIST`) pages the same way: `limit` is required and must be in `1..=1000` (`0` and larger values are refused `InvalidField(limit)`); `cursor` is required, empty on the first page and otherwise the `next_cursor` of the page before; a cursor that does not decode for that list is refused `InvalidField(cursor)`. A non-empty `next_cursor` means rows may follow: a page can be shorter than `limit`, even empty, when its scan budget stops it, so a client pages until `next_cursor` is empty. A cursor is a position inside the caller's own `(namespace, space)` rows, never an authority.
+
 ### 33. SESSION_CREATE_REQ (0x73) / SESSION_LIST_REQ (0x74) / SESSION_DELETE_REQ (0x75)
 
 The session registry. **Non-admin**, scoped to the caller's `(namespace, space)`. A session is a conversation/run grouping within a space — soft grouping, never an isolation boundary.
@@ -768,7 +800,8 @@ struct SessionCreateRequest {
 }
 
 struct SessionListRequest {
-    limit: u32,                              // 0 = no cap
+    limit: u32,                              // 1..=SESSION_LIST_MAX_LIMIT (1000)
+    cursor: Vec<u8>,                         // empty, or last_active (u64 BE) ‖ session_id (u64 BE) of the last session listed
     act_as: Option<ActAs>,
 }
 
@@ -779,7 +812,7 @@ struct SessionDeleteRequest {
 }
 ```
 
-`SESSION_CREATE` is idempotent. `SESSION_LIST` returns one space's sessions newest-first by `last_active`. The default session (`session_id = 0`) is **non-deletable**.
+`SESSION_CREATE` is idempotent. `SESSION_LIST` pages one space's sessions newest-first by `last_active`, ties by `session_id` descending, and reads at most `limit + 1` index entries per page. The default session (`session_id = 0`) is **non-deletable**.
 
 The tenant-facing session registry includes `SESSION_GET`. `SESSION_CREATE` carries the optional `title` and is `act_as`-aware.
 
@@ -967,11 +1000,13 @@ the native `LlmCredentialMissing` error (`0x0066`).
 
 ```rust
 struct ExtractorListRequest {
+    limit: u32,                              // 1..=EXTRACTOR_LIST_MAX_LIMIT (1000)
+    cursor: Vec<u8>,                         // empty, or the UTF-8 qname of the last extractor the page before visited
     act_as: Option<ActAs>,
 }
 ```
 
-Read-only introspection of the extractors registered for the effective caller's namespace.
+Read-only introspection of the extractors the effective space resolves: its namespace's and the system namespace's, in qualified-name order, a space's own declaration shadowing its namespace's. A page reads at most `EXTRACTOR_LIST_MAX_SCAN` (4096) index entries.
 
 ### 36. ADMIN_LIST_PENDING_CONTRADICTIONS_REQ (0x178)
 
@@ -2405,6 +2440,7 @@ struct SpaceCreateResponse {
 
 struct SpaceListResponse {
     spaces: Vec<SpaceView>,                  // { space, created_at, last_active, memory_count, session_count }
+    next_cursor: Vec<u8>,                    // empty when the listing is exhausted
     cross_shard_complete: bool,
 }
 
@@ -2434,6 +2470,7 @@ struct SessionCreateResponse {
 struct SessionListResponse {
     space_id: SpaceId,
     sessions: Vec<SessionView>,              // { session_id, created_at, last_active, title, memory_count }
+    next_cursor: Vec<u8>,                    // empty when the listing is exhausted
 }
 
 struct SessionDeleteResponse {
@@ -2446,13 +2483,12 @@ struct SessionDeleteResponse {
 
 ### 69. EXTRACTOR_LIST_RESP (0x1A4)
 
-One frame, carrying the whole registry listing with EOS. Not a stream.
+One frame, carrying one page of the listing. Not a stream.
 
 ```rust
 struct ExtractorListResponseFrame {
     items: Vec<ExtractorListItem>,           // { extractor_id, namespace, name, kind, schema_version, created_at_unix_nanos }
-    total: u32,
-    is_final: bool,
+    next_cursor: Vec<u8>,                    // empty when the listing is exhausted
 }
 ```
 

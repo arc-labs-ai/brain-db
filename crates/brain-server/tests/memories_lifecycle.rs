@@ -1183,10 +1183,18 @@ async fn memories_lifecycle_failed_extraction_retries_and_adds_record_time_relat
         .expect("historical relation section");
     assert_eq!(past.total, Some(0));
     assert!(past.rows.is_empty());
-    assert!(history(&mut client, id)
-        .await
+    let derived = history(&mut client, id).await;
+    let added = derived
         .iter()
-        .any(|entry| entry.change == MemoryHistoryKind::RelationAdded));
+        .filter(|entry| entry.change == MemoryHistoryKind::RelationAdded)
+        .collect::<Vec<_>>();
+    assert!(!added.is_empty());
+    assert!(
+        added.iter().all(|entry| entry.actor_kind
+            == Some(brain_protocol::ops::memory::MemoryHistoryActorKind::Extraction)
+            && entry.actor.is_none()),
+        "extraction records itself, never a subject: {added:?}"
+    );
     drop((client, subscriber));
     server.stop().await;
 }

@@ -3,7 +3,7 @@
 //!
 //! A memory, claim, entity, relation or session of a created space lives in
 //! that space's exact generation, so the caller's generation answers
-//! MEMORY_LIST, every STATEMENT_GET, _HISTORY and _LIST, ENTITY_GET, _LIST and
+//! MEMORY_LIST, MEMORY_SPEAKERS, every STATEMENT_GET, _HISTORY and _LIST, ENTITY_GET, _LIST and
 //! ENTITY_TYPE_LIST, an ENTITY_RESOLVE that does not create, GRAPH_FETCH,
 //! every RELATION_GET, _LIST_FROM, _LIST_TO and _TRAVERSE, SESSION_LIST and
 //! MATERIALIZE_PROCEDURAL, in that generation's own `(namespace, space)`.
@@ -26,10 +26,10 @@ use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::ops::{memory::MemoryGetRequest, session::SessionGetRequest};
 use brain_protocol::{
     EntityGetRequest, EntityListRequest, EntityResolveRequest, EntityTypeListRequest,
-    GraphFetchRequest, MaterializeProceduralRequest, MemoryListRequest, RelationGetRequest,
-    RelationListFromRequest, RelationListToRequest, RelationTraverseRequest, SchemaGetRequest,
-    SchemaListRequest, SessionListRequest, StatementGetRequest, StatementHistoryRequest,
-    StatementListRequest,
+    GraphFetchRequest, MaterializeProceduralRequest, MemoryListRequest, MemorySpeakersRequest,
+    RelationGetRequest, RelationListFromRequest, RelationListToRequest, RelationTraverseRequest,
+    SchemaGetRequest, SchemaListRequest, SessionListRequest, StatementGetRequest,
+    StatementHistoryRequest, StatementListRequest,
 };
 
 use brain_storage::SpaceIdentity;
@@ -49,7 +49,7 @@ use crate::handlers::schema::{namespace_schema_get, schema_get_in, schema_list_i
 use crate::handlers::session::{session_get_in, session_list_in};
 use crate::handlers::statement::{statement_get_in, statement_history_in, statement_list_in};
 
-use crate::handlers::{memory_detail_in, MemoryDetailError, MemorySimilar};
+use crate::handlers::{memory_detail_in, memory_speakers_in, MemoryDetailError, MemorySimilar};
 
 /// An authorized similarity query for a resident generation.
 pub struct AuthorizedMemorySimilar(MemorySimilar);
@@ -144,6 +144,7 @@ pub struct NativeSpaceRead {
 #[derive(Clone, Debug)]
 enum SpaceRead {
     MemoryList(MemoryListRequest),
+    MemorySpeakers(MemorySpeakersRequest),
     StatementGet(StatementGetRequest),
     StatementHistory(StatementHistoryRequest),
     StatementList(StatementListRequest),
@@ -204,6 +205,7 @@ impl NativeSpaceRead {
         authorize_native_request(caller, &body)?;
         let read = match body {
             RequestBody::MemoryList(request) => SpaceRead::MemoryList(request),
+            RequestBody::MemorySpeakers(request) => SpaceRead::MemorySpeakers(request),
             RequestBody::StatementGet(request) => SpaceRead::StatementGet(request),
             RequestBody::StatementHistory(request) => SpaceRead::StatementHistory(request),
             RequestBody::StatementList(request) => SpaceRead::StatementList(request),
@@ -232,7 +234,8 @@ impl NativeSpaceRead {
             }
             _ => {
                 return Err(OpError::InvalidRequest(
-                    "a space read is a MEMORY_LIST, a STATEMENT_GET, _HISTORY or _LIST, an \
+                    "a space read is a MEMORY_LIST or MEMORY_SPEAKERS, a STATEMENT_GET, \
+                     _HISTORY or _LIST, an \
                      ENTITY_GET, _LIST or ENTITY_TYPE_LIST, an ENTITY_RESOLVE without \
                      allow_create, a GRAPH_FETCH, a RELATION_GET, _LIST_FROM, _LIST_TO or \
                      _TRAVERSE, a SESSION_LIST, a MATERIALIZE_PROCEDURAL, or a SCHEMA_GET or \
@@ -272,7 +275,8 @@ impl NativeSpaceRead {
     }
 
     /// Answer from one read transaction of the generation that owns `scope`.
-    /// MEMORY_LIST verifies the records owner against the pinned `generation`.
+    /// MEMORY_LIST and MEMORY_SPEAKERS verify the records owner against the
+    /// pinned `generation`.
     /// `keys` holds the generation's name tags and opens every sealed text
     /// and name under its own subject's payload key.
     ///
@@ -325,6 +329,10 @@ impl NativeSpaceRead {
                 request,
                 self.list_settings,
             )?),
+            SpaceRead::MemorySpeakers(request) => {
+                require_snapshot_owner(txn, generation)?;
+                ResponseBody::MemorySpeakers(memory_speakers_in(txn, scope, keys, request)?)
+            }
             SpaceRead::StatementGet(request) => {
                 ResponseBody::StatementGet(statement_get_in(txn, scope, keys, request)?)
             }

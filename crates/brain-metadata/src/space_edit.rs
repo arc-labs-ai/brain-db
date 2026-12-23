@@ -51,7 +51,7 @@ use crate::space_derivation::{
 };
 use crate::space_forget_cascade::{withdraw_fact_projections, RelationWithdrawal};
 use crate::space_history::{
-    append_history, HistoryChange, HistoryEvent, HistoryEvidence, HistoryStatement,
+    append_history, HistoryActor, HistoryChange, HistoryEvent, HistoryEvidence, HistoryStatement,
     HistoryStoreError,
 };
 use crate::statement::{
@@ -645,7 +645,7 @@ pub fn commit_space_edit(
 struct EditHistory {
     scope: RowScope,
     record_time: u64,
-    actor: Option<[u8; 16]>,
+    actor: Option<HistoryActor>,
     events: HashMap<MemoryId, Vec<HistoryEvent>>,
 }
 
@@ -654,7 +654,10 @@ impl EditHistory {
         Self {
             scope: edit.scope(),
             record_time: edit.origin.at_unix_nanos,
-            actor: edit.origin.subject.map(SubjectId::to_bytes),
+            actor: edit
+                .origin
+                .subject
+                .map(|subject| HistoryActor::Subject(subject.to_bytes())),
             events: HashMap::new(),
         }
     }
@@ -1073,7 +1076,7 @@ fn memories_history_fact_retract_image() {
         AT,
         1,
     );
-    statement_create(&txn, scope, SessionId::DEFAULT, &claim, AT).unwrap();
+    statement_create(&txn, scope, SessionId::NONE, &claim, AT).unwrap();
     txn.commit().unwrap();
     // Creation stores the noisy-OR of the evidence confidences, not the claim's own.
     let stored = db

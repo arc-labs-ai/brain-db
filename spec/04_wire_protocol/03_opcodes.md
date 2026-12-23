@@ -52,6 +52,8 @@ The opcode is a big-endian `u16` in the frame header (bytes 4–5). The high byt
 | 0x00AC | `SESSION_GET_RESP` | S → C | Session view |
 | 0x002D | `MEMORY_SIMILAR_REQ` | C → S | Find peers using a stored memory vector |
 | 0x00AD | `MEMORY_SIMILAR_RESP` | S → C | Scored memory rows and search completeness |
+| 0x002E | `MEMORY_SPEAKERS_REQ` | C → S | Page the distinct speakers of the caller's current memories |
+| 0x00AE | `MEMORY_SPEAKERS_RESP` | S → C | Speaker names and resume cursor |
 | 0x0035 | `MEMORY_HISTORY_REQ` | C → S | Page one memory’s retained change log |
 | 0x00B5 | `MEMORY_HISTORY_RESP` | S → C | History page and trim watermark |
 | 0x0036 | `MEMORY_RELATED_REQ` | C → S | Page related memories by evidence group |
@@ -73,8 +75,8 @@ or request a bounded derivation trace. Its response `lsn` and
 check settlement with `SPACE_STATUS`. See the
 [request and response bodies](05_frame_layouts.md#1-encode_req-0x20).
 
-`RECALL`, `MEMORY_LIST`, traced or untraced `MEMORY_INSPECT`, and
-`SUBSCRIBE` require `RECALL`. Grants and scope are evaluated for the
+`RECALL`, `MEMORY_LIST`, `MEMORY_SPEAKERS`, traced or untraced
+`MEMORY_INSPECT`, and `SUBSCRIBE` require `RECALL`. Grants and scope are evaluated for the
 effective identity selected by the key or authorized `act_as`. Memory list
 uses its recorded-time keyset. RECALL projects the hit's and exchange
 members' own optional `said_at` and the resolved `event_time` of the exact
@@ -138,14 +140,14 @@ Non-admin registry ops, scoped to the caller's `(namespace, space)` and `act_as`
 |---|---|---|---|
 | 0x0070 | `SPACE_CREATE_REQ` | C → S | Provision the caller's effective space explicitly (idempotent) |
 | 0x00F0 | `SPACE_CREATE_RESP` | S → C | Space row (echoes the space string, `created` flag, counts) |
-| 0x0071 | `SPACE_LIST_REQ` | C → S | List the caller's namespace's spaces |
-| 0x00F1 | `SPACE_LIST_RESP` | S → C | Space rows + `cross_shard_complete` |
+| 0x0071 | `SPACE_LIST_REQ` | C → S | One page (`limit`, `cursor`) of the caller's namespace's spaces, or of the ones `spaces` names |
+| 0x00F1 | `SPACE_LIST_RESP` | S → C | Space rows + `next_cursor` + `cross_shard_complete` |
 | 0x0072 | `SPACE_DELETE_REQ` | C → S | GDPR erasure of the caller's effective space |
 | 0x00F2 | `SPACE_DELETE_RESP` | S → C | Delete ack (`existed`, `memories_forgotten`) |
 | 0x0073 | `SESSION_CREATE_REQ` | C → S | Provision a session under the effective space (idempotent) |
 | 0x00F3 | `SESSION_CREATE_RESP` | S → C | Session row |
-| 0x0074 | `SESSION_LIST_REQ` | C → S | List one space's sessions, newest-first by `last_active` |
-| 0x00F4 | `SESSION_LIST_RESP` | S → C | Session rows |
+| 0x0074 | `SESSION_LIST_REQ` | C → S | One page (`limit`, `cursor`) of one space's sessions, newest-first by `last_active` |
+| 0x00F4 | `SESSION_LIST_RESP` | S → C | Session rows + `next_cursor` |
 | 0x0075 | `SESSION_DELETE_REQ` | C → S | Remove a session's memories + graph rows (soft by default) |
 | 0x00F5 | `SESSION_DELETE_RESP` | S → C | Delete ack (`existed`, `memories_forgotten`) |
 
@@ -281,7 +283,7 @@ The low byte's high bit selects direction within this namespace, mirroring the s
 | 0x0121 | `SCHEMA_GET` | version_id (latest if 0) | schema document |
 | 0x0122 | `SCHEMA_LIST` | (none) | list of versions with timestamps |
 | 0x0123 | `SCHEMA_VALIDATE` | schema document | validation_errors (without commit) |
-| 0x0124 | `EXTRACTOR_LIST` | (none) | active extractors (read-only introspection) |
+| 0x0124 | `EXTRACTOR_LIST` | `limit` (1..=1000), `cursor` | one page, by qname, of the extractors the caller resolves (read-only introspection), plus `next_cursor` |
 | 0x0125 | `SCHEMA_DROP` | target_kind (0 = predicate, 1 = relation_type) + target_name + `force` | namespace, schema_version, target_kind, target_name, dropped, live_rows, validation_errors |
 | 0x0127 | `SCHEMA_REPLACE` | schema document + `force_drop_existing: true` | namespace, schema_version, dropped_count, validation_errors |
 
@@ -302,7 +304,7 @@ The low byte's high bit selects direction within this namespace, mirroring the s
 | 0x0136 | `ENTITY_RESOLVE` | candidate_name, session, hint | ResolutionOutcome |
 | 0x0137 | `ENTITY_LIST` | filter (type, name_prefix, mention_count_min) | EntityIds |
 | 0x0138 | `ENTITY_TOMBSTONE` | EntityId, reason | confirmation |
-| 0x0139 | `ENTITY_TYPE_LIST` | (none beyond `act_as`) | the entity-type registry rows a caller may name: `entity_type_id` + `<ns>:<Name>` qname per row, plus a total (resp `0x01B9`) |
+| 0x0139 | `ENTITY_TYPE_LIST` | `limit` (1..=1000), `cursor` | one page, by name, of the entity-type registry rows a caller may name: `entity_type_id` + `<ns>:<Name>` qname per row, plus `next_cursor` (resp `0x01B9`) |
 
 ### 2.3 Statement operations (0x0140–0x014F)
 

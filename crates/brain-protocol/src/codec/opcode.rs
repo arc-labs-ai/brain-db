@@ -18,9 +18,13 @@
 //!
 //! ## Unallocated ranges
 //!
-//! Inside the `0x00xx` namespace the low bytes still unallocated are
-//! `0x7A–0x7F` (server-bound) and `0xFA–0xFE` (client-bound). `0x00FF`
-//! is `Error` and is not part of that run.
+//! Inside the `0x00xx` namespace the cognitive run `0x20–0x2F` /
+//! `0xA0–0xAF` has one pair left, `0x2F` / `0xAF`. The registry run
+//! `0x70–0x7F` has only `0x7F` left, reserved for a server-bound operation;
+//! its client-bound pair `0x00FF` is `Error`. The pairs `0x03–0x0F`,
+//! `0x12–0x1E`, `0x33–0x34`, `0x3A–0x3F`, `0x43–0x4F` and `0x51–0x5F`
+//! are unallocated. `0x61–0x6F` / `0xE1–0xEF` are retired and are never
+//! reassigned.
 //!
 use crate::error::ProtocolError;
 
@@ -74,6 +78,10 @@ pub enum Opcode {
     SessionGetResp = 0x00AC,
     MemorySimilarReq = 0x002D,
     MemorySimilarResp = 0x00AD,
+    /// The distinct speakers of the caller's current memories, one bounded
+    /// page at a time. A read: it needs the RECALL permission bit.
+    MemorySpeakersReq = 0x002E,
+    MemorySpeakersResp = 0x00AE,
 
     // Subscription
     SubscribeReq = 0x0030,
@@ -345,6 +353,8 @@ impl Opcode {
             0x00AC => Self::SessionGetResp,
             0x002D => Self::MemorySimilarReq,
             0x00AD => Self::MemorySimilarResp,
+            0x002E => Self::MemorySpeakersReq,
+            0x00AE => Self::MemorySpeakersResp,
 
             0x0030 => Self::SubscribeReq,
             0x00B0 => Self::SubscribeEvent,
@@ -643,6 +653,8 @@ mod tests {
         (0x00AC, Opcode::SessionGetResp),
         (0x002D, Opcode::MemorySimilarReq),
         (0x00AD, Opcode::MemorySimilarResp),
+        (0x002E, Opcode::MemorySpeakersReq),
+        (0x00AE, Opcode::MemorySpeakersResp),
         // Subscription
         (0x0030, Opcode::SubscribeReq),
         (0x00B0, Opcode::SubscribeEvent),

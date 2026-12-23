@@ -218,7 +218,14 @@ impl<'a> LexicalIndexing<'a> {
         let digests: Vec<TermDigest> = terms.iter().map(|t| key.digest(t)).collect();
         insert_terms(wtxn, memory_id, &digests)?;
         if let Some(creator) = source.and_then(brain_core::nodes::SourceContext::creator) {
-            insert_speaker(wtxn, memory_id, key.speaker_digest(&creator.lookup_name()))?;
+            insert_speaker(
+                wtxn,
+                self.keys,
+                namespace_id,
+                space_id,
+                memory_id,
+                &key.speaker(creator),
+            )?;
         }
         Ok(())
     }
@@ -2905,11 +2912,14 @@ mod space_encode_commit {
         }
 
         fn type_ids(txn: &ReadTransaction, scope: TypeScope) -> Vec<(u32, String)> {
-            let mut types: Vec<_> = entity_type_list_scoped(txn, scope)
-                .unwrap()
-                .into_iter()
-                .map(|row| (row.entity_type_id, row.name))
-                .collect();
+            let mut types: Vec<_> =
+                entity_type_list_scoped(txn, scope, None, usize::MAX, usize::MAX)
+                    .unwrap()
+                    .into_parts()
+                    .0
+                    .into_iter()
+                    .map(|row| (row.entity_type_id, row.name))
+                    .collect();
             types.sort();
             types
         }

@@ -54,12 +54,12 @@ use brain_planner::executor::ResidentSpaceRead;
 use brain_protocol::envelope::response::EncodeStageArtifact;
 use brain_protocol::ops::memory::InspectDerivationTiming;
 use brain_protocol::ops::memory::{
-    ExchangeMember, InspectEntityWire, InspectIndexNameWire, InspectIndexWire, InspectKeywordWire,
-    InspectQuestionWire, InspectRelationStateWire, InspectRelationWire, InspectStatementWire,
-    InspectTextRangeWire, MatchedQuestionSourceWire, MemoryHistoryEntry, MemoryHistoryKind,
-    MemoryHistoryRequest, MemoryHistoryResponse, MemoryLifecycleWire, MemoryPipelineWire,
-    MemoryRelatedGroup, MemoryRelatedGroupKind, MemoryRelatedItem, MemoryRelatedRequest,
-    MemoryRelatedResponse,
+    ExchangeMember, InspectEntityWire, InspectIndexHoldsWire, InspectIndexNameWire,
+    InspectIndexWire, InspectKeywordWire, InspectQuestionWire, InspectRelationStateWire,
+    InspectRelationWire, InspectStatementWire, InspectTextRangeWire, MatchedQuestionSourceWire,
+    MemoryHistoryEntry, MemoryHistoryKind, MemoryHistoryRequest, MemoryHistoryResponse,
+    MemoryLifecycleWire, MemoryPipelineWire, MemoryRelatedGroup, MemoryRelatedGroupKind,
+    MemoryRelatedItem, MemoryRelatedRequest, MemoryRelatedResponse,
 };
 use brain_protocol::ops::space_state::{Known, UnknownReason};
 use brain_protocol::ops::statement::StatementView;
@@ -404,8 +404,15 @@ impl<'a> MemoryLifecycleRead<'a> {
         let questions = self.questions(row, limit)?;
         let statements = self.statements(memory, as_of, limit)?;
         let exchange = self.exchange(row, &text, limit)?;
-        let indexing = inspect_indexing(&detail.pipeline, detail.memory.pipeline, limit);
         let keywords = keywords(&text, limit);
+        let counts = IndexCounts {
+            terms: keywords.total,
+            questions: questions.total,
+            entities: entities.as_ref().and_then(|section| section.total),
+            relations: relations.as_ref().and_then(|section| section.total),
+            links: links.total,
+        };
+        let indexing = inspect_indexing(&detail.pipeline, detail.memory.pipeline, counts, limit);
 
         Ok(MemoryInspectResponse {
             memory_id: memory.raw(),
@@ -1302,9 +1309,45 @@ fn inspect_text_range(span: SourceSpan) -> InspectTextRangeWire {
     }
 }
 
+/// Section totals one inspection read, which say what each index holds.
+struct IndexCounts {
+    terms: Option<u64>,
+    questions: Option<u64>,
+    entities: Option<u64>,
+    relations: Option<u64>,
+    links: Option<u64>,
+}
+
+impl IndexCounts {
+    /// What `index` holds for the memory; `None` when a count it needs was
+    /// not read.
+    fn holds(&self, index: InspectIndexNameWire) -> Option<InspectIndexHoldsWire> {
+        Some(match index {
+            InspectIndexNameWire::Text => InspectIndexHoldsWire::Text {
+                terms: self.terms?,
+                fields: u32::from(self.terms? != 0),
+            },
+            InspectIndexNameWire::Meaning => InspectIndexHoldsWire::Meaning {
+                dims: u32::try_from(brain_core::VECTOR_DIM).ok()?,
+            },
+            InspectIndexNameWire::Question => InspectIndexHoldsWire::Question {
+                questions: self.questions?,
+            },
+            InspectIndexNameWire::Graph => InspectIndexHoldsWire::Graph {
+                entities: self.entities?,
+                relations: self.relations?,
+            },
+            InspectIndexNameWire::RelationshipSearch => {
+                InspectIndexHoldsWire::RelationshipSearch { links: self.links? }
+            }
+        })
+    }
+}
+
 fn inspect_indexing(
     pipeline: &Known<brain_metadata::MemoryPipeline>,
     summary: MemoryPipelineWire,
+    counts: IndexCounts,
     limit: usize,
 ) -> MemoryInspectSection<InspectIndexWire> {
     use brain_protocol::ops::memory::{
@@ -1385,7 +1428,15 @@ fn inspect_indexing(
                     (MemoryPipelineWire::Unknown { reason: *reason }, None)
                 }
             };
-            InspectIndexWire { index, state, at }
+            let holds = matches!(state, MemoryPipelineWire::Settled)
+                .then(|| counts.holds(index))
+                .flatten();
+            InspectIndexWire {
+                index,
+                state,
+                at,
+                holds,
+            }
         })
         .collect();
     capped(rows, limit)
@@ -1481,7 +1532,9 @@ impl LifecycleCursor {
 }
 
 fn history_entry(entry: HistoryEntry) -> Result<MemoryHistoryEntry, OpError> {
+    use brain_metadata::HistoryActor;
     use brain_metadata::HistoryChange::*;
+    use brain_protocol::ops::memory::MemoryHistoryActorKind;
     use MemoryHistoryKind as Wire;
 
     let (change, object_id) = match entry.event.change {
@@ -1514,7 +1567,14 @@ fn history_entry(entry: HistoryEntry) -> Result<MemoryHistoryEntry, OpError> {
         change,
         object_id,
         by_memory: entry.event.by_memory.map(MemoryId::raw),
-        actor: entry.event.actor,
+        actor: match entry.event.actor {
+            Some(HistoryActor::Subject(subject)) => Some(subject),
+            Some(HistoryActor::Extraction) | None => None,
+        },
+        actor_kind: entry.event.actor.map(|actor| match actor {
+            HistoryActor::Extraction => MemoryHistoryActorKind::Extraction,
+            HistoryActor::Subject(_) => MemoryHistoryActorKind::Subject,
+        }),
     })
 }
 
@@ -2140,6 +2200,63 @@ mod tests {
     /// mapping is also *correct*: a transposed arm would compile fine and
     /// quietly relabel every edge a client reads — a `contradicts` edge
     /// arriving as `supports` inverts its meaning.
+    #[test]
+    fn each_index_holds_what_its_section_counted() {
+        let counts = IndexCounts {
+            terms: Some(9),
+            questions: Some(2),
+            entities: Some(3),
+            relations: Some(1),
+            links: Some(4),
+        };
+        assert_eq!(
+            counts.holds(InspectIndexNameWire::Text),
+            Some(InspectIndexHoldsWire::Text {
+                terms: 9,
+                fields: 1
+            })
+        );
+        assert_eq!(
+            counts.holds(InspectIndexNameWire::Meaning),
+            Some(InspectIndexHoldsWire::Meaning {
+                dims: brain_core::VECTOR_DIM as u32
+            })
+        );
+        assert_eq!(
+            counts.holds(InspectIndexNameWire::Question),
+            Some(InspectIndexHoldsWire::Question { questions: 2 })
+        );
+        assert_eq!(
+            counts.holds(InspectIndexNameWire::Graph),
+            Some(InspectIndexHoldsWire::Graph {
+                entities: 3,
+                relations: 1
+            })
+        );
+        assert_eq!(
+            counts.holds(InspectIndexNameWire::RelationshipSearch),
+            Some(InspectIndexHoldsWire::RelationshipSearch { links: 4 })
+        );
+        let unread = IndexCounts {
+            terms: Some(0),
+            questions: None,
+            entities: Some(3),
+            relations: None,
+            links: None,
+        };
+        assert_eq!(
+            unread.holds(InspectIndexNameWire::Text),
+            Some(InspectIndexHoldsWire::Text {
+                terms: 0,
+                fields: 0
+            }),
+            "a memory with no terms has no field in the text index"
+        );
+        assert_eq!(unread.holds(InspectIndexNameWire::Question), None);
+        assert_eq!(unread.holds(InspectIndexNameWire::Graph), None);
+        assert_eq!(unread.holds(InspectIndexNameWire::RelationshipSearch), None);
+    }
+
     #[test]
     fn edge_kind_mapping_preserves_the_discriminant() {
         let all = [

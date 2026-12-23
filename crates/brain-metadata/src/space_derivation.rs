@@ -56,7 +56,7 @@ use crate::space_encode_receipt::DerivationSummary;
 use crate::space_entity_vectors::entity_embed_enqueue;
 use crate::space_forget_cascade::{RelationWithdrawal, StatementWithdrawal};
 use crate::space_history::{
-    append_history, HistoryChange, HistoryEvent, HistoryEvidence, HistoryStoreError,
+    append_history, HistoryActor, HistoryChange, HistoryEvent, HistoryEvidence, HistoryStoreError,
 };
 use crate::space_related::{
     refresh_relation_pair_membership, set_related_membership, RelatedAnchor, RelatedIndexError,
@@ -2080,7 +2080,7 @@ impl DerivationHistory {
         self.0.entry(memory).or_default().push(HistoryEvent {
             change,
             by_memory,
-            actor: None,
+            actor: Some(HistoryActor::Extraction),
         });
     }
 

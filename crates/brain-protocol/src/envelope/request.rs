@@ -87,6 +87,7 @@ pub enum RequestBody {
     MemoryInspect(MemoryInspectRequest),
     MemoryGet(MemoryGetRequest),
     MemorySimilar(MemorySimilarRequest),
+    MemorySpeakers(MemorySpeakersRequest),
     MemoryHistory(MemoryHistoryRequest),
     MemoryRelated(MemoryRelatedRequest),
     MemorySupersede(MemorySupersedeRequest),
@@ -207,6 +208,7 @@ impl RequestBody {
             Self::MemoryInspect(_) => Opcode::MemoryInspectReq,
             Self::MemoryGet(_) => Opcode::MemoryGetReq,
             Self::MemorySimilar(_) => Opcode::MemorySimilarReq,
+            Self::MemorySpeakers(_) => Opcode::MemorySpeakersReq,
             Self::MemoryHistory(_) => Opcode::MemoryHistoryReq,
             Self::MemoryRelated(_) => Opcode::MemoryRelatedReq,
             Self::MemorySupersede(_) => Opcode::MemorySupersedeReq,
@@ -298,6 +300,7 @@ impl RequestBody {
             | Self::MemoryInspect(_)
             | Self::MemoryGet(_)
             | Self::MemorySimilar(_)
+            | Self::MemorySpeakers(_)
             | Self::MemoryHistory(_)
             | Self::MemoryRelated(_)
             | Self::GraphFetch(_)
@@ -362,6 +365,7 @@ impl RequestBody {
             Self::MemoryInspect(r) => write_cbor(r, buffer),
             Self::MemoryGet(r) => write_cbor(r, buffer),
             Self::MemorySimilar(r) => write_cbor(r, buffer),
+            Self::MemorySpeakers(r) => write_cbor(r, buffer),
             Self::MemoryHistory(r) => write_cbor(r, buffer),
             Self::MemoryRelated(r) => write_cbor(r, buffer),
             Self::MemorySupersede(r) => write_cbor(r, buffer),
@@ -467,6 +471,7 @@ impl RequestBody {
             Opcode::MemoryInspectReq => Self::MemoryInspect(from_cbor_bytes(bytes)?),
             Opcode::MemoryGetReq => Self::MemoryGet(from_cbor_bytes(bytes)?),
             Opcode::MemorySimilarReq => Self::MemorySimilar(from_cbor_bytes(bytes)?),
+            Opcode::MemorySpeakersReq => Self::MemorySpeakers(from_cbor_bytes(bytes)?),
             Opcode::MemoryHistoryReq => Self::MemoryHistory(from_cbor_bytes(bytes)?),
             Opcode::MemoryRelatedReq => Self::MemoryRelated(from_cbor_bytes(bytes)?),
             Opcode::MemorySupersedeReq => Self::MemorySupersede(from_cbor_bytes(bytes)?),
@@ -614,6 +619,7 @@ pub fn act_as_of(body: &RequestBody) -> Option<&ActAs> {
         RequestBody::MemoryInspect(r) => r.act_as.as_ref(),
         RequestBody::MemoryGet(r) => r.act_as.as_ref(),
         RequestBody::MemorySimilar(r) => r.act_as.as_ref(),
+        RequestBody::MemorySpeakers(r) => r.act_as.as_ref(),
         RequestBody::MemoryHistory(r) => r.act_as.as_ref(),
         RequestBody::MemoryRelated(r) => r.act_as.as_ref(),
         RequestBody::MemorySupersede(r) => r.act_as.as_ref(),
@@ -1666,7 +1672,11 @@ mod tests {
                 reason_message: "gone".into(),
                 act_as: sel(),
             }),
-            RequestBody::ExtractorList(ExtractorListRequest { act_as: sel() }),
+            RequestBody::ExtractorList(ExtractorListRequest {
+                limit: 10,
+                cursor: Vec::new(),
+                act_as: sel(),
+            }),
             RequestBody::QueryExplain(QueryExplainRequest {
                 query: query.clone(),
                 act_as: sel(),

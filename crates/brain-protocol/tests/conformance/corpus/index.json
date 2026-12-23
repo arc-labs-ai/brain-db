@@ -393,25 +393,25 @@
     "name": "req_entity_type_list",
     "opcode": "0x0139",
     "kind": "request",
-    "payload_len": 2
+    "payload_len": 30
   },
   {
     "name": "resp_entity_type_list",
     "opcode": "0x01B9",
     "kind": "response",
-    "payload_len": 336
+    "payload_len": 354
   },
   {
     "name": "req_extractor_list",
     "opcode": "0x0124",
     "kind": "request",
-    "payload_len": 2
+    "payload_len": 18
   },
   {
     "name": "resp_extractor_list",
     "opcode": "0x01A4",
     "kind": "response",
-    "payload_len": 284
+    "payload_len": 280
   },
   {
     "name": "req_space_create",
@@ -435,13 +435,13 @@
     "name": "req_space_list",
     "opcode": "0x0071",
     "kind": "request",
-    "payload_len": 10
+    "payload_len": 82
   },
   {
     "name": "resp_space_list",
     "opcode": "0x00F1",
     "kind": "response",
-    "payload_len": 310
+    "payload_len": 355
   },
   {
     "name": "req_space_delete",
@@ -537,13 +537,13 @@
     "name": "req_session_list",
     "opcode": "0x0074",
     "kind": "request",
-    "payload_len": 10
+    "payload_len": 18
   },
   {
     "name": "resp_session_list",
     "opcode": "0x00F4",
     "kind": "response",
-    "payload_len": 306
+    "payload_len": 341
   },
   {
     "name": "req_session_delete",
@@ -1408,6 +1408,18 @@
     "opcode": "0x00AD",
     "kind": "response",
     "payload_len": 705
+  },
+  {
+    "name": "req_memory_speakers",
+    "opcode": "0x002E",
+    "kind": "request",
+    "payload_len": 155
+  },
+  {
+    "name": "resp_memory_speakers",
+    "opcode": "0x00AE",
+    "kind": "response",
+    "payload_len": 274
   },
   {
     "name": "req_memory_history",
