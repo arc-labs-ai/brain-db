@@ -805,8 +805,9 @@ pub fn propose_reference_merges(
 ///   no declared individual, and the two entities' kinds agree when both
 ///   hold one.
 ///
-/// Spelling alone never merges: each stays its own entity until an operator
-/// approves the proposal or the data states the two alike
+/// Guarantee: spelling similarity alone never merges two referents. This
+/// writes no merge and no alias; each entity stays its own until an operator
+/// approves the proposal or the stored claims state the two alike
 /// ([`super::review::stated_alike`]). A pair already in the queue in any state
 /// is not raised again. Returns how many proposals were raised.
 pub fn propose_short_form_merges<'a>(
@@ -1124,5 +1125,63 @@ mod tests {
         assert!(merge_proposals_of(&rtxn, new_entity).unwrap().is_empty());
         let reverse = rtxn.open_table(PROPOSALS_BY_CANDIDATE).unwrap();
         assert_eq!(reverse.iter().unwrap().count(), 0);
+    }
+
+    /// One name word in Latin, Cyrillic, kana or Han script.
+    fn name_word() -> impl proptest::strategy::Strategy<Value = String> {
+        proptest::string::string_regex(
+            "([A-Z][a-z]{2,7}|[А-Я][а-я]{2,7}|[ぁ-ゖ]{3,6}|[一-龥]{3,5})",
+        )
+        .unwrap()
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(32))]
+
+        /// Spelling similarity alone never merges two referents: for any
+        /// declared name and any leading part of one of its words, the two
+        /// entities stay unmerged, at most one review proposal names them,
+        /// and the stored claims (none) never state them alike.
+        #[test]
+        fn spelling_similarity_alone_never_merges_two_referents(
+            words in proptest::collection::vec(name_word(), 1..3),
+            pick in 0usize..2,
+            cut in 0usize..16,
+            other in name_word(),
+        ) {
+            let word = &words[pick % words.len()];
+            let chars: Vec<char> = word.chars().collect();
+            let short: String = chars[..2 + cut % (chars.len() - 2)].iter().collect();
+            let full = words.join(" ");
+            let names = [normalize_name(&short), normalize_name(&full), normalize_name(&other)];
+            proptest::prop_assume!(names[0] != names[1] && names[0] != names[2] && names[1] != names[2]);
+            let (_dir, db) = fresh();
+            let short_id = put(&db, CONCEPT, &short, ALICE);
+            let full_id = put(&db, CONCEPT, &full, ALICE);
+            let other_id = put(&db, CONCEPT, &other, ALICE);
+            let wtxn = db.write_txn().unwrap();
+            let raised = propose_short_form_merges(
+                &wtxn,
+                [(short_id, short.as_str())],
+                &[(full_id, full.as_str()), (other_id, other.as_str())],
+                NOW,
+            )
+            .unwrap();
+            wtxn.commit().unwrap();
+
+            let rtxn = db.read_txn().unwrap();
+            for id in [short_id, full_id, other_id] {
+                let row = entity_identity_get(&rtxn, id).unwrap().unwrap();
+                proptest::prop_assert_eq!(row.merged_into(), None);
+            }
+            proptest::prop_assert!(raised <= 1);
+            proptest::prop_assert!(!crate::entity::review::stated_alike(
+                &rtxn,
+                scope(),
+                short_id,
+                full_id
+            )
+            .unwrap());
+        }
     }
 }
