@@ -46,13 +46,15 @@ const SETTLE_DEADLINE: Duration = Duration::from_secs(120);
 /// a time: each measures its own provider calls only.
 static ONE_DEPLOYMENT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// What the provider saw: when each compose call started and ended, relative
-/// to the provider's start.
+/// What the provider saw: when each compose call started and ended, and when
+/// the calls in flight first reached each count, relative to the provider's
+/// start.
 #[derive(Clone, Default)]
 struct Calls {
     active: usize,
     peak: usize,
-    peak_at: Duration,
+    /// `reached[k - 1]`: when `k` calls were first in flight at once.
+    reached: Vec<Duration>,
     starts: Vec<Duration>,
     ends: Vec<Duration>,
 }
@@ -126,7 +128,7 @@ async fn answer(
         calls.starts.push(started.elapsed());
         if calls.active > calls.peak {
             calls.peak = calls.active;
-            calls.peak_at = started.elapsed();
+            calls.reached.push(started.elapsed());
         }
     }
     if compose {
@@ -376,6 +378,11 @@ async fn wait_for_compose_calls(provider: &SlowProvider, count: usize) -> Durati
     provider.started.elapsed()
 }
 
+/// How long after the first call `count` calls were first in flight at once.
+fn reached_after_first_call(calls: &Calls, count: usize) -> Duration {
+    calls.reached[count - 1] - calls.starts[0]
+}
+
 /// Call start and end times in milliseconds, for the failure report.
 fn timeline(calls: &Calls) -> String {
     let ms = |times: &[Duration]| {
@@ -394,9 +401,9 @@ fn note(n: usize) -> String {
 
 /// One memory, then fourteen more written 100 ms later while the first
 /// composes: the later memories' calls start beside the first one's, so the
-/// provider reaches its admission limit within one provider latency and the
-/// fifteen settle in the time the admission limit allows, not one memory
-/// after another.
+/// provider reaches its starting admission limit within one provider latency
+/// and the fifteen settle in the time that limit allows, not one memory after
+/// another; a window that grows meanwhile only settles them sooner.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn memories_written_while_one_composes_start_their_provider_calls_at_once() {
     const LATER: usize = 14;
@@ -418,22 +425,23 @@ async fn memories_written_while_one_composes_start_their_provider_calls_at_once(
     let permits = provider_permits();
     let expected_peak = (1 + LATER).min(permits);
     let calls = provider.calls.lock().expect("calls").clone();
-    let first_call = calls.starts[0];
     let wall = settled - first_written;
     let waves = (1 + LATER).div_ceil(permits) as u32;
+    let limit_reached = reached_after_first_call(&calls, expected_peak);
     eprintln!(
-        "throughput.later_writes: permits={permits} peak={} peak_after_first_call_ms={} \
+        "throughput.later_writes: permits={permits} peak={} limit_after_first_call_ms={} \
          wall_ms={} ideal_ms={}",
         calls.peak,
-        (calls.peak_at - first_call).as_millis(),
+        limit_reached.as_millis(),
         wall.as_millis(),
         (LATENCY * waves + Duration::from_millis(100)).as_millis()
     );
     eprintln!("throughput.later_writes: {}", timeline(&calls));
     assert_peak_within(calls.peak, expected_peak);
     assert!(
-        calls.peak_at - first_call < LATENCY,
-        "the limit is reached while the first memory still composes"
+        limit_reached < LATENCY,
+        "the starting limit is reached while the first memory still composes: \
+         {limit_reached:?}"
     );
     assert!(
         wall < LATENCY * waves + Duration::from_secs(1),
@@ -469,20 +477,21 @@ async fn pending_memories_run_wave_after_wave_at_the_admission_limit_without_gap
     let calls = provider.calls.lock().expect("calls").clone();
     let waves = pending.div_ceil(permits) as u32;
     let wall = settled - written;
-    let first_call = calls.starts[0];
+    let limit_reached = reached_after_first_call(&calls, pending.min(permits));
     eprintln!(
-        "throughput.pending: permits={permits} peak={} peak_after_first_call_ms={} wall_ms={} \
+        "throughput.pending: permits={permits} peak={} limit_after_first_call_ms={} wall_ms={} \
          ideal_ms={}",
         calls.peak,
-        (calls.peak_at - first_call).as_millis(),
+        limit_reached.as_millis(),
         wall.as_millis(),
         (LATENCY * waves).as_millis()
     );
     eprintln!("throughput.pending: {}", timeline(&calls));
     assert_peak_within(calls.peak, pending.min(permits));
     assert!(
-        calls.peak_at - first_call < LATENCY,
-        "the admission limit is reached within the first provider latency"
+        limit_reached < LATENCY,
+        "the starting admission limit is reached within the first provider latency: \
+         {limit_reached:?}"
     );
     // Every call starts as soon as an earlier one frees its permit: the k-th
     // call starts by the end of the (k - permits)-th.
